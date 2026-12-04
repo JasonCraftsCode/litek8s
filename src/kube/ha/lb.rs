@@ -19,7 +19,6 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 
 use super::authority;
-use super::lincheck::http;
 
 #[derive(Default)]
 struct Pool {
@@ -48,19 +47,41 @@ impl Pool {
 }
 
 /// How the load balancer decides a server is ready.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum Check {
-    /// `GET /readyz` answers 200 (litek8s servers, plain HTTP).
     Http,
-    /// `GET /readyz` over TLS answers 200, certificate unchecked (a
-    /// kube-apiserver with anonymous `/readyz`, as behind kubeadm's haproxy).
-    Https,
-    /// The server accepts a TCP connection.
+    Https { ca: Option<String> },
     Tcp,
+}
+
+impl Check {
+    pub(crate) fn endpoint(&self, authority: &str) -> Result<crate::ui::client::Endpoint> {
+        use crate::ui::client::{Endpoint, Transport};
+        match self {
+            Self::Http => Endpoint::parse_http(&format!("http://{authority}"), None),
+            Self::Https { ca } => {
+                let tls = match ca {
+                    Some(ca) => crate::kube::join::pinned_client_config(ca)?,
+                    None => crate::ui::kube_tls_config(None, None, false)?,
+                };
+                let mut endpoint = Endpoint::parse_http(&format!("https://{authority}"), Some(tls))?;
+                if ca.is_some() && let Transport::Tls { server_name, .. } = &mut endpoint.transport {
+                    *server_name = crate::kube::join::SERVER_NAME.into();
+                }
+                Ok(endpoint)
+            }
+            Self::Tcp => anyhow::bail!("TCP health checks do not have an HTTP endpoint"),
+        }
+    }
 }
 
 /// Run the load balancer on `listen`, starting from the `seeds` servers.
 pub async fn run(listen: SocketAddr, seeds: Vec<String>, check: Check) -> Result<()> {
+    match &check {
+        Check::Https { ca: Some(ca) } => { crate::kube::join::pinned_client_config(ca)?; }
+        Check::Https { ca: None } => eprintln!("lb: HTTPS readiness uses system trust. Supply --ca-file for a private cluster CA."),
+        Check::Http | Check::Tcp => eprintln!("lb: using only the configured servers. Membership discovery requires verified HTTPS."),
+    }
     let pool = Arc::new(Mutex::new(Pool::default()));
     for s in &seeds {
         pool.lock().unwrap().servers.insert(authority(s), false);
@@ -104,22 +125,31 @@ async fn health(pool: Arc<Mutex<Pool>>, check: Check) {
     loop {
         tick.tick().await;
         let servers: Vec<String> = pool.lock().unwrap().servers.keys().cloned().collect();
-        let checks = servers.iter().map(|s| async move {
-            let ready = match check {
-                Check::Http => matches!(http(s, "GET", "/readyz", None, Duration::from_secs(2)).await, Ok((200, _))),
-                Check::Https => matches!(crate::kube::join::unverified_status(s, "/readyz", Duration::from_secs(2)).await, Ok(200)),
-                Check::Tcp => matches!(tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(s)).await, Ok(Ok(_))),
-            };
-            (s.clone(), ready)
+        let checks = servers.iter().map(|server| {
+            let check = &check;
+            async move {
+                let probe = async {
+                    if matches!(check, Check::Tcp) {
+                        return Ok(tokio::net::TcpStream::connect(server).await.is_ok());
+                    }
+                    let endpoint = check.endpoint(server)?;
+                    let response = endpoint.send(hyper::Method::GET, "/readyz", None, Vec::new()).await?;
+                    anyhow::Ok(response.status().is_success())
+                };
+                let ready = matches!(tokio::time::timeout(Duration::from_secs(2), probe).await, Ok(Ok(true)));
+                (server.clone(), ready)
+            }
         });
         let results = futures_util::future::join_all(checks).await;
         let mut learned = Vec::new();
-        if round % 10 == 0 && check == Check::Http {
+        if round % 10 == 0 && matches!(check, Check::Https { .. }) {
             for (s, ready) in &results {
                 if !*ready {
                     continue;
                 }
-                if let Ok((200, v)) = http(s, "GET", "/apis/server.litek8s.dev/v1/servers", None, Duration::from_secs(2)).await {
+                let Ok(endpoint) = check.endpoint(s) else { continue };
+                let status = tokio::time::timeout(Duration::from_secs(2), membership(&endpoint)).await;
+                if let Ok(Ok(v)) = status {
                     learned.extend(v["servers"].as_array().into_iter().flatten().filter(|m| m["voter"] == true).filter_map(|m| m["addr"].as_str().map(str::to_string)));
                     break;
                 }
@@ -139,13 +169,19 @@ async fn health(pool: Arc<Mutex<Pool>>, check: Check) {
     }
 }
 
+async fn membership(endpoint: &crate::ui::client::Endpoint) -> Result<Value> {
+    use http_body_util::BodyExt;
+    let response = endpoint.send(hyper::Method::GET, "/apis/server.litek8s.dev/v1/servers", None, Vec::new()).await?;
+    let status = response.status();
+    anyhow::ensure!(status == hyper::StatusCode::OK, "{} answered {status}", endpoint.display);
+    let body = http_body_util::Limited::new(response.into_body(), 128 * 1024).collect().await
+        .map_err(|error| anyhow::anyhow!("read server list: {error}"))?;
+    Ok(serde_json::from_slice(&body.to_bytes())?)
+}
+
 /// `litek8s server list`.
-pub async fn list(server: &str) -> Result<()> {
-    let addr = authority(server);
-    let (code, v) = http(&addr, "GET", "/apis/server.litek8s.dev/v1/servers", None, Duration::from_secs(10)).await.map_err(anyhow::Error::msg)?;
-    if code != 200 {
-        anyhow::bail!("{addr} answered {code}: {}", v.get("message").and_then(Value::as_str).unwrap_or_default());
-    }
+pub(crate) async fn list(endpoint: &crate::ui::client::Endpoint) -> Result<()> {
+    let v = tokio::time::timeout(Duration::from_secs(10), membership(endpoint)).await??;
     let last = v["last_log_index"].as_u64();
     println!("{:<20} {:<24} {:<8} {:<8} {}", "NAME", "ADDRESS", "ROLE", "VOTER", "LAG");
     for s in v["servers"].as_array().into_iter().flatten() {
@@ -173,5 +209,20 @@ pub async fn remove(server: &str, token: &str, name: &str) -> Result<()> {
         anyhow::bail!("{addr} answered {code}: {}", String::from_utf8_lossy(&body));
     }
     println!("server {name} removed; stop it and delete its data directory before it joins again");
+    Ok(())
+}
+
+pub(crate) async fn remove_authenticated(endpoint: &crate::ui::client::Endpoint, name: &str) -> Result<()> {
+    use http_body_util::BodyExt;
+    let path = format!("{}/servers/{}", super::net::PREFIX, crate::ui::client::enc(name));
+    let response = tokio::time::timeout(Duration::from_secs(60),
+        endpoint.send(hyper::Method::DELETE, &path, None, Vec::new())).await??;
+    let status = response.status();
+    if !status.is_success() {
+        let body = http_body_util::Limited::new(response.into_body(), 128 * 1024).collect().await
+            .map_err(|error| anyhow::anyhow!("read server removal response: {error}"))?;
+        anyhow::bail!("{} answered {status}: {}", endpoint.display, String::from_utf8_lossy(&body.to_bytes()));
+    }
+    println!("server {name} removed; stop its service");
     Ok(())
 }

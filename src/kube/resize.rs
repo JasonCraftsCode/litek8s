@@ -9,6 +9,7 @@ use super::{
     controllers::{scheduler, util},
     quantity,
     server::ApiState,
+    store::CommitFence,
     validation,
 };
 
@@ -415,6 +416,7 @@ pub(crate) fn allocate(
     node: &str,
     namespace: &str,
     encoded: &str,
+    fence: &CommitFence,
 ) -> Option<Value> {
     // Each node normally has one session. Serialize grants across reconnects.
     static GRANTS: Mutex<()> = Mutex::new(());
@@ -493,8 +495,15 @@ pub(crate) fn allocate(
                 );
             }
         }
-        if status == pod["status"] || util::write_status(api, "", "pods", &pod, status).is_ok() {
+        if status == pod["status"] {
             return Some(json!({}));
+        }
+        let mut updated = pod;
+        updated["status"] = status;
+        match api.update_status_guarded("", "pods", updated, fence.clone()) {
+            Ok(_) => return Some(json!({})),
+            Err(e) if e.is_conflict() => continue,
+            Err(_) => return None,
         }
     }
     None
@@ -543,16 +552,17 @@ mod tests {
         };
         assert_eq!(scheduler::allocated_pod_requests(&releasing), (400, 0));
         let key = request(&resizing);
-        assert!(allocate(&api, "other-node", "default", &key).is_none());
+        let fence = CommitFence::default();
+        assert!(allocate(&api, "other-node", "default", &key, &fence).is_none());
         assert_eq!(
-            allocate(&api, "worker", "default", &key).unwrap()["reason"],
+            allocate(&api, "worker", "default", &key, &fence).unwrap()["reason"],
             "Deferred"
         );
 
         let mut status = releasing["status"].clone();
         status["containerStatuses"][0]["resources"]["requests"]["cpu"] = json!("100m");
         util::write_status(&api, "", "pods", &releasing, status)?;
-        assert_eq!(allocate(&api, "worker", "default", &key), Some(json!({})));
+        assert_eq!(allocate(&api, "worker", "default", &key, &fence), Some(json!({})));
         let granted = api.get_object("", "pods", "default", "resizing").unwrap();
         let entry = &granted["status"]["containerStatuses"][0];
         assert_eq!(entry["allocatedResources"]["cpu"], "800m");
@@ -563,7 +573,7 @@ mod tests {
 
         let oversized = pod("oversized", "2", "100m", "100m")?;
         assert_eq!(
-            allocate(&api, "worker", "default", &request(&oversized)).unwrap()["reason"],
+            allocate(&api, "worker", "default", &request(&oversized), &fence).unwrap()["reason"],
             "Infeasible"
         );
         Ok(())

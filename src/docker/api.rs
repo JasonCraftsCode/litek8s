@@ -143,6 +143,48 @@ pub async fn serve_unix(engine: Arc<Engine>, listener: tokio::net::UnixListener)
     }
 }
 
+pub(super) async fn serve_unix_read_only(engine: Arc<Engine>, listener: tokio::net::UnixListener) {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        };
+        let engine = engine.clone();
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |request| {
+                let engine = engine.clone();
+                async move { Ok::<_, Infallible>(read_only(&engine, request).await) }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), service).await;
+        });
+    }
+}
+
+async fn read_only(engine: &Arc<Engine>, request: Request<Incoming>) -> Response<Body> {
+    let parts = segments(request.uri().path());
+    let path: Vec<&str> = parts.iter().map(String::as_str).collect();
+    match (request.method(), path.as_slice()) {
+        (&Method::GET | &Method::HEAD, ["_ping"]) | (&Method::GET, ["version"]) => {
+            dispatch(engine, request.method().clone(), &path, request).await
+                .unwrap_or_else(|error| error_resp(&error))
+        }
+        (&Method::GET, ["containers", "json"]) => {
+            // Only the "all" switch applies here. Filters can inspect data
+            // such as labels or network association that this endpoint omits.
+            let query = query_of(&request);
+            let query = query.get("all").map(|value| ("all".into(), value.clone())).into_iter().collect();
+            let items: Vec<_> = list_containers(engine, &query).as_array().into_iter().flatten()
+                .map(|container| json!({
+                    "Id": container["Id"], "Names": container["Names"], "Image": container["Image"],
+                    "State": container["State"], "Status": container["Status"],
+                })).collect();
+            json_resp(200, &json!(items))
+        }
+        _ => json_resp(403, &json!({"message": "only Docker container summaries are available on this socket"})),
+    }
+}
+
 pub async fn serve_tcp(engine: Arc<Engine>, listener: tokio::net::TcpListener) {
     loop {
         let Ok((stream, _)) = listener.accept().await else {

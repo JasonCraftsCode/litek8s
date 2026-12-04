@@ -1677,7 +1677,7 @@ async fn device_plugin_keeps_the_old_attempt_until_its_removal_is_proven() -> Re
                 !containers.contains_key("old-attempt")
                     && containers.values().any(|spec| spec.env.iter().any(|entry| entry.starts_with("DEVICE_ID=")))
             };
-            if replaced {
+            if replaced && plugin.calls.starts.load(Ordering::Relaxed) > earlier_starts {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

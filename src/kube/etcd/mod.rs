@@ -148,6 +148,8 @@ struct Keys {
     revision_base: Vec<u8>,
     importing: Vec<u8>,
     identity: Vec<u8>,
+    human_client_ca: Vec<u8>,
+    frontend_security: Vec<u8>,
     allocations: Vec<u8>,
 }
 
@@ -160,6 +162,8 @@ impl Keys {
             revision_base: format!("{prefix}/v1/revision-base").into_bytes(),
             importing: format!("{prefix}/v1/importing").into_bytes(),
             identity: format!("{prefix}/v1/identity").into_bytes(),
+            human_client_ca: format!("{prefix}/v1/human-client-ca").into_bytes(),
+            frontend_security: format!("{prefix}/v1/frontend-security/").into_bytes(),
             allocations: format!("{prefix}/v1/allocations").into_bytes(),
         }
     }

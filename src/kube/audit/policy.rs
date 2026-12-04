@@ -84,6 +84,26 @@ impl Selection {
 }
 
 impl Policy {
+    pub(super) fn builtin() -> Result<Self> {
+        Self::parse(br#"
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages: [RequestReceived]
+rules:
+  - level: Metadata
+    resources:
+      - group: ""
+        resources: [secrets, serviceaccounts/token]
+      - group: authentication.k8s.io
+      - group: authorization.k8s.io
+  - level: Metadata
+    verbs: [create, update, patch, delete, deletecollection, connect]
+  - level: None
+    nonResourceURLs: [/healthz, /healthz/*, /livez, /livez/*, /readyz, /readyz/*, /metrics, /metrics/*]
+  - level: Metadata
+"#)
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let source =
             std::fs::read(path).with_context(|| format!("read audit policy {}", path.display()))?;

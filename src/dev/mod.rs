@@ -46,6 +46,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const DEFAULT_PORT: u16 = 6443;
+pub(crate) const ADMIN_CONFIG: &str = "admin.kubeconfig";
 
 #[derive(Debug, Subcommand)]
 pub enum DevCommand {
@@ -59,6 +60,8 @@ pub enum DevCommand {
         port: Option<u16>,
         #[arg(long, help = "Do not touch the kubeconfig")]
         no_kubeconfig: bool,
+        #[arg(long, value_enum, help = "Dev API security profile (secure or local-compat)")]
+        security_profile: Option<config::SecurityProfile>,
         #[arg(long, help = "Add the context to the kubeconfig but leave the current context alone")]
         no_switch: bool,
         #[arg(long, default_value_t = 120, help = "Seconds to wait for the nodes to be Ready")]
@@ -142,6 +145,8 @@ pub enum DevCommand {
         node_port_offset: u16,
         #[arg(long)]
         registry_config: Option<PathBuf>,
+        #[arg(long)]
+        local_compat: bool,
         #[command(flatten)]
         integrations: crate::integrations::DevIntegrations,
     },
@@ -158,6 +163,8 @@ pub struct DevState {
     /// The supervisor (Linux) or VM process (macOS).
     pub pid: u32,
     pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_profile: Option<config::SecurityProfile>,
     /// `rootless`, `root` or `vm`.
     pub mode: String,
     pub started_unix_ms: u64,
@@ -188,6 +195,16 @@ pub struct DevState {
     pub nodes: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docker_socket: Option<PathBuf>,
+}
+
+impl DevState {
+    pub(crate) fn server(&self) -> String {
+        api_url(self.port, self.security_profile == Some(config::SecurityProfile::Secure))
+    }
+
+    fn cluster(&self) -> Result<cluster::Cluster> {
+        cluster::Cluster::new(self.name.as_deref().unwrap_or(cluster::DEFAULT))
+    }
 }
 
 /// `litek8s dev`'s data: `$LITEK8S_DEV_HOME`, else `<data dir>/dev`.
@@ -262,12 +279,12 @@ pub fn cluster_state(name: &str) -> Option<DevState> {
 /// Whether the API server of a running cluster answers and its nodes are
 /// Ready.
 pub async fn ready(state: &DevState) -> bool {
-    nodes_ready(state.port).await >= state.nodes.unwrap_or(1) as usize
+    nodes_ready(state).await >= state.nodes.unwrap_or(1) as usize
 }
 
-/// Ready nodes of the cluster on `port` (0 when its API does not answer).
-pub async fn ready_nodes(port: u16) -> usize {
-    nodes_ready(port).await
+/// Ready nodes of this cluster (0 when its API does not answer).
+pub async fn ready_nodes(state: &DevState) -> usize {
+    nodes_ready(state).await
 }
 
 /// CPU time (ns) everything the cluster runs has used: the cgroup on
@@ -326,7 +343,7 @@ fn log_tail(home: &Path, lines: usize) -> String {
 pub async fn run(command: DevCommand) -> Result<()> {
     match command {
         DevCommand::Up { name, node: Some(node), .. } => node_up_down(&cluster::Cluster::new(&name)?, &node, true).await,
-        DevCommand::Up { name, nodes, port, no_kubeconfig, no_switch, timeout, memory, cpus, disk, share, publish, node: None } => {
+        DevCommand::Up { name, nodes, port, no_kubeconfig, security_profile, no_switch, timeout, memory, cpus, disk, share, publish, node: None } => {
             let cluster = cluster::Cluster::new(&name)?;
             if nodes.is_some_and(|n| !(1..=10).contains(&n)) {
                 bail!("--nodes: 1 to 10");
@@ -345,6 +362,7 @@ pub async fn run(command: DevCommand) -> Result<()> {
                 UpOptions {
                     port: port.or(config.port.filter(|_| cluster.is_default())),
                     kubeconfig: !no_kubeconfig,
+                    security_profile: security_profile.unwrap_or(config.security_profile),
                     switch: !no_switch,
                     timeout: Duration::from_secs(timeout),
                     memory: memory.or(config.memory),
@@ -369,13 +387,13 @@ pub async fn run(command: DevCommand) -> Result<()> {
         DevCommand::Load { name, images } => load(&cluster::Cluster::new(&name)?, images).await,
         DevCommand::Setup => setup(),
         DevCommand::Supervise { publish, cpus, memory } => supervise(config::Publish::parse(&publish)?, cpus, memory).await,
-        DevCommand::InnerApiserver { data_dir, node_name, docker_alias, listen_also, wireguard_port, node_port_offset, registry_config, integrations } => {
+        DevCommand::InnerApiserver { data_dir, node_name, docker_alias, listen_also, wireguard_port, node_port_offset, registry_config, local_compat, integrations } => {
             // Only the file `dev up` shipped (never the machine's
             // /etc/litek8s/registries.yaml).
             if let Some(path) = &registry_config {
                 crate::registries::init(Some(path))?;
             }
-            inner_apiserver(InnerOptions { data_dir, node_name, docker_alias, listen_also, wireguard_port, node_port_offset, integrations }).await
+            inner_apiserver(InnerOptions { data_dir, node_name, docker_alias, listen_also, wireguard_port, node_port_offset, integrations, local_compat }).await
         }
         DevCommand::Cells { guest } => cells_main(guest).await,
     }
@@ -384,6 +402,7 @@ pub async fn run(command: DevCommand) -> Result<()> {
 pub struct UpOptions {
     pub port: Option<u16>,
     pub kubeconfig: bool,
+    pub security_profile: config::SecurityProfile,
     /// Make the cluster's context the current one.
     pub switch: bool,
     pub timeout: Duration,
@@ -400,8 +419,53 @@ pub struct UpOptions {
     pub integrations: crate::integrations::DevIntegrations,
 }
 
-fn server(port: u16) -> String {
-    format!("http://127.0.0.1:{port}")
+fn api_url(port: u16, secure: bool) -> String {
+    let scheme = if secure { "https" } else { "http" };
+    format!("{scheme}://127.0.0.1:{port}")
+}
+
+pub(crate) fn credentials_path(state: &DevState) -> Result<PathBuf> {
+    let home = dev_home()?;
+    let cluster = state.cluster()?;
+    Ok(cluster.home(&home).join(ADMIN_CONFIG))
+}
+
+fn credential_entry(path: &Path, port: u16, secure: bool) -> Result<kubeconfig::ClusterEntry> {
+    let server = api_url(port, secure);
+    if !secure {
+        return Ok(kubeconfig::ClusterEntry { server, ..Default::default() });
+    }
+    let content = std::fs::read_to_string(path).with_context(|| format!("read the dev API credentials at {}", path.display()))?;
+    let ca = crate::install::kubeconfig_ca(&content).context("the dev kubeconfig has no server CA")?;
+    let client_cert = crate::install::kubeconfig_client_cert(&content).context("the dev kubeconfig has no client identity")?;
+    Ok(kubeconfig::ClusterEntry { server, ca: Some(ca), client_cert: Some(client_cert), ..Default::default() })
+}
+
+pub(crate) fn dev_endpoint_from_path(path: &Path, port: u16, secure: bool) -> Result<crate::ui::client::Endpoint> {
+    let config = kubeconfig::merge_cluster("", "dev", &credential_entry(path, port, secure)?, true)?;
+    crate::ui::kube_endpoint_for(&serde_yaml::from_str(&config)?, "dev", Path::new("."))
+}
+
+pub(crate) fn endpoint(state: &DevState) -> Result<crate::ui::client::Endpoint> {
+    dev_endpoint_from_path(&credentials_path(state)?, state.port, state.security_profile == Some(config::SecurityProfile::Secure))
+}
+
+pub(crate) fn security_endpoint(state: &DevState) -> Result<crate::ui::client::Endpoint> {
+    dev_endpoint_from_path(&credentials_path(state)?, state.port, true)
+}
+
+pub(crate) fn install_context(state: &DevState, make_current: bool) -> Result<()> {
+    let entry = credential_entry(&credentials_path(state)?, state.port, state.security_profile == Some(config::SecurityProfile::Secure))?;
+    kubeconfig::install_cluster(&kubeconfig::default_path(), &state.cluster()?.context(), &entry, make_current)
+}
+
+fn warn_security_profile(state: &DevState, desired: config::SecurityProfile) {
+    if state.security_profile != Some(config::SecurityProfile::Secure) {
+        eprintln!("dev: this cluster uses loopback HTTP and permissive authorization. Select the secure profile and restart the cluster to enable HTTPS and RBAC.");
+    }
+    if state.security_profile.unwrap_or(config::SecurityProfile::LocalCompat) != desired {
+        eprintln!("dev: the selected security profile takes effect the next time the cluster starts.");
+    }
 }
 
 async fn up(cluster: &cluster::Cluster, nodes: Option<u32>, opts: UpOptions) -> Result<()> {
@@ -412,9 +476,10 @@ async fn up(cluster: &cluster::Cluster, nodes: Option<u32>, opts: UpOptions) -> 
     let context = cluster.context();
     if let Some(state) = running(&chome) {
         if opts.kubeconfig {
-            kubeconfig::install(&kubeconfig::default_path(), &context, &server(state.port), opts.switch)?;
+            install_context(&state, opts.switch)?;
         }
-        println!("{context} is already running ({}, {}, context {context})", state.mode, server(state.port));
+        warn_security_profile(&state, opts.security_profile);
+        println!("{context} is already running ({}, {}, context {context})", state.mode, state.server());
         if let Some(e) = env::running(&home) {
             warn_settings(&e, &opts);
         }
@@ -443,7 +508,7 @@ async fn up(cluster: &cluster::Cluster, nodes: Option<u32>, opts: UpOptions) -> 
     }
     cluster.save_meta(&home, &meta)?;
     let registries = registries_for_nodes(&crate::config::paths().dev_registries)?;
-    let reply = env::request(&home, &env::Request::Start { name: cluster.name.clone(), port: opts.port, nodes: meta.nodes, registries, integrations: opts.integrations }, Duration::from_secs(90))
+    let reply = env::request(&home, &env::Request::Start { name: cluster.name.clone(), port: opts.port, nodes: meta.nodes, registries, integrations: opts.integrations, security_profile: opts.security_profile }, Duration::from_secs(90))
         .await
         .map_err(|e| anyhow::anyhow!("{context} failed to start: {e:#}\n{}", logs_tail(&home, cluster, 20)))?;
     drop(lock);
@@ -453,13 +518,19 @@ async fn up(cluster: &cluster::Cluster, nodes: Option<u32>, opts: UpOptions) -> 
     let port = reply.port.context("the dev environment did not say which port")?;
     meta.port = Some(port);
     cluster.save_meta(&home, &meta)?;
-    wait_ready(&home, cluster, port, meta.nodes, opts.timeout).await?;
-    if opts.kubeconfig {
-        kubeconfig::install(&kubeconfig::default_path(), &context, &server(port), opts.switch)?;
+    let state = running(&chome).context("the dev cluster stopped during startup")?;
+    if state.security_profile != Some(opts.security_profile) {
+        let _ = stop_cluster(cluster).await;
+        bail!("the dev environment does not support the requested security profile; rebuild or update the dev environment");
     }
+    wait_ready(&home, cluster, &state, meta.nodes, opts.timeout).await?;
+    if opts.kubeconfig {
+        install_context(&state, opts.switch)?;
+    }
+    warn_security_profile(&state, opts.security_profile);
     send_docker_settings(cluster, &opts.docker, false).await;
     let nodes = if meta.nodes > 1 { format!("{} nodes, ", meta.nodes) } else { String::new() };
-    println!("{context} ready in {:.2}s ({}{}, {}, kubectl context {context})", started.elapsed().as_secs_f64(), nodes, env_state.mode, server(port));
+    println!("{context} ready in {:.2}s ({}{}, {}, kubectl context {context})", started.elapsed().as_secs_f64(), nodes, env_state.mode, state.server());
     Ok(())
 }
 
@@ -628,26 +699,26 @@ fn logs_tail(home: &Path, cluster: &cluster::Cluster, lines: usize) -> String {
     format!("log ({}):\n{}\nVM/sandbox log ({}):\n{}", clog.display(), tail(&clog, lines), env_log_path(home).display(), tail(&env_log_path(home), lines))
 }
 
-async fn wait_ready(home: &Path, cluster: &cluster::Cluster, port: u16, nodes: u32, timeout: Duration) -> Result<()> {
+async fn wait_ready(home: &Path, cluster: &cluster::Cluster, state: &DevState, nodes: u32, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     let chome = cluster.home(home);
     loop {
         if Instant::now() > deadline {
-            let ready = nodes_ready(port).await;
+            let ready = nodes_ready(state).await;
             bail!("{} did not get ready in {}s ({ready} of {nodes} nodes Ready); {}", cluster.context(), timeout.as_secs(), logs_tail(home, cluster, 30));
         }
         if running(&chome).is_none() {
             bail!("{} stopped during startup; {}", cluster.context(), logs_tail(home, cluster, 30));
         }
-        if nodes_ready(port).await >= nodes as usize {
+        if nodes_ready(state).await >= nodes as usize {
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
-async fn nodes_ready(port: u16) -> usize {
-    let Ok((status, body)) = http(port, hyper::Method::GET, "/api/v1/nodes", None).await else { return 0 };
+async fn nodes_ready(state: &DevState) -> usize {
+    let Ok((status, body)) = http(state, hyper::Method::GET, "/api/v1/nodes", None).await else { return 0 };
     if !status.is_success() {
         return 0;
     }
@@ -683,9 +754,9 @@ pub(crate) fn bind_api(port: Option<u16>, preferred: Option<u16>) -> Result<std:
 type UploadBody = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
 
 /// One request to the dev API server on localhost.
-pub(crate) async fn http(port: u16, method: hyper::Method, path: &str, body: Option<UploadBody>) -> Result<(hyper::StatusCode, Bytes)> {
-    let tcp = tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(("127.0.0.1", port))).await??;
-    let _ = tcp.set_nodelay(true);
+pub(crate) async fn http(state: &DevState, method: hyper::Method, path: &str, body: Option<UploadBody>) -> Result<(hyper::StatusCode, Bytes)> {
+    let endpoint = endpoint(state)?;
+    let tcp = endpoint.connect().await?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp)).await?;
     tokio::spawn(async move {
         let _ = conn.await;
@@ -694,7 +765,7 @@ pub(crate) async fn http(port: u16, method: hyper::Method, path: &str, body: Opt
     let req = hyper::Request::builder()
         .method(method)
         .uri(path)
-        .header(hyper::header::HOST, format!("127.0.0.1:{port}"))
+        .header(hyper::header::HOST, &endpoint.host)
         .header(hyper::header::CONTENT_TYPE, "application/x-tar")
         .body(body)?;
     let resp = sender.send_request(req).await?;
@@ -947,18 +1018,19 @@ async fn status(cluster: &cluster::Cluster) -> Result<()> {
     };
     let uptime = Duration::from_millis(now_ms().saturating_sub(state.started_unix_ms));
     out!("{context}: running ({}), pid {}, up {}s", state.mode, state.pid, uptime.as_secs());
-    out!("  server:   {} (kubectl context {context})", server(state.port));
+    out!("  server:   {} (kubectl context {context})", state.server());
+    out!("  security: {}", if state.security_profile == Some(config::SecurityProfile::Secure) { "secure" } else { "local-compat" });
     if let Some(s) = &state.docker_socket {
         out!("  docker:   unix://{}", s.display());
     }
     if let Some(ip) = &state.vm_ip {
         out!("  vm:       {ip}");
     }
-    if let Ok((_, body)) = http(state.port, hyper::Method::GET, "/api/v1/pods", None).await {
+    if let Ok((_, body)) = http(&state, hyper::Method::GET, "/api/v1/pods", None).await {
         if let Ok(list) = serde_json::from_slice::<Value>(&body) {
             let pods = list["items"].as_array().cloned().unwrap_or_default();
             let running = pods.iter().filter(|p| p.pointer("/status/phase").and_then(Value::as_str) == Some("Running")).count();
-            out!("  nodes:    {} Ready of {}", nodes_ready(state.port).await, state.nodes.unwrap_or(1));
+            out!("  nodes:    {} Ready of {}", nodes_ready(&state).await, state.nodes.unwrap_or(1));
             out!("  pods:     {running} running, {} total", pods.len());
         }
     }
@@ -1018,7 +1090,8 @@ pub async fn status_json(cluster: &cluster::Cluster) -> Result<Value> {
     v["mode"] = state.mode.clone().into();
     v["pid"] = state.pid.into();
     v["uptime_seconds"] = (now_ms().saturating_sub(state.started_unix_ms) / 1000).into();
-    v["server"] = server(state.port).into();
+    v["server"] = state.server().into();
+    v["security_profile"] = serde_json::to_value(state.security_profile.unwrap_or(config::SecurityProfile::LocalCompat))?;
     if let Some(s) = &state.docker_socket {
         v["docker_socket"] = serde_json::json!(s);
     }
@@ -1026,11 +1099,11 @@ pub async fn status_json(cluster: &cluster::Cluster) -> Result<Value> {
         v["vm_ip"] = ip.clone().into();
     }
     v["nodes"] = state.nodes.unwrap_or(1).into();
-    if let Ok((_, body)) = http(state.port, hyper::Method::GET, "/api/v1/pods", None).await {
+    if let Ok((_, body)) = http(&state, hyper::Method::GET, "/api/v1/pods", None).await {
         if let Ok(list) = serde_json::from_slice::<Value>(&body) {
             let pods = list["items"].as_array().cloned().unwrap_or_default();
             let running = pods.iter().filter(|p| p.pointer("/status/phase").and_then(Value::as_str) == Some("Running")).count();
-            v["nodes_ready"] = nodes_ready(state.port).await.into();
+            v["nodes_ready"] = nodes_ready(&state).await.into();
             v["pods_running"] = running.into();
             v["pods_total"] = pods.len().into();
         }
@@ -1053,7 +1126,7 @@ pub async fn list_json() -> Value {
                 "name": c.name,
                 "context": c.context,
                 "running": c.running.is_some(),
-                "server": c.running.as_ref().map(|s| server(s.port)),
+                "server": c.running.as_ref().map(|s| s.server()),
                 "nodes": c.nodes,
                 "memory_bytes": c.memory,
                 "created_unix_ms": c.created_unix_ms,
@@ -1247,7 +1320,7 @@ async fn load(cluster: &cluster::Cluster, images: Vec<String>) -> Result<()> {
         } else {
             (export_local_image(&image).await?, image.clone())
         };
-        let (status, reply) = http(state.port, hyper::Method::POST, crate::kube::server::IMAGES_PATH, Some(body)).await?;
+        let (status, reply) = http(&state, hyper::Method::POST, crate::kube::server::IMAGES_PATH, Some(body)).await?;
         let reply: Value = serde_json::from_slice(&reply).unwrap_or(Value::Null);
         if !status.is_success() {
             bail!("loading {what} failed: {}", reply["message"].as_str().unwrap_or(status.as_str()));
@@ -1546,6 +1619,7 @@ struct InnerOptions {
     wireguard_port: Option<u16>,
     node_port_offset: u16,
     integrations: crate::integrations::DevIntegrations,
+    local_compat: bool,
 }
 
 /// The API server inside a cell of the sandbox or the VM.
@@ -1560,13 +1634,30 @@ async fn inner_apiserver(o: InnerOptions) -> Result<()> {
     // SAFETY: set before any other thread reads the environment.
     unsafe { std::env::set_var("LITEK8S_LOADBALANCER_IP", "127.0.0.1") };
     let docker = docker_settings(guest, &o.data_dir, o.docker_alias);
-    crate::kube::serve(crate::kube::ApiServerConfig {
+    let data_dir = o.data_dir.join("state");
+    let credentials = o.data_dir.join(ADMIN_CONFIG);
+    let renewal = tokio::spawn({
+        let data_dir = data_dir.clone();
+        let credentials = credentials.clone();
+        async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
+                if let Err(error) = crate::kube::tls::renew_kubeconfig(&data_dir, &credentials, &format!("https://{listen}"), false) {
+                    eprintln!("dev: could not renew the API credentials: {error:#}");
+                }
+            }
+        }
+    });
+    let result = crate::kube::serve(crate::kube::ApiServerConfig {
         integrations: o.integrations.into(),
         node_integrations: Default::default(),
         listen,
-        data_dir: Some(o.data_dir.join("state")),
+        allow_http: o.local_compat,
+        pod_security_baseline: false,
+        pod_security_baseline_on_install: false,
+        data_dir: Some(data_dir),
         encryption_provider_config: None,
-        kubeconfig_out: None,
+        kubeconfig_out: Some(credentials),
         log_requests: false,
         run_node: true,
         node_name: Some(o.node_name.unwrap_or_else(|| guest::NODE_NAME.into())),
@@ -1594,18 +1685,20 @@ async fn inner_apiserver(o: InnerOptions) -> Result<()> {
         cluster_init: false,
         join_server: None,
         raft_port: None,
+        peer_tls_config: None,
         raft_listener: None,
         // Metrics, logs and alerts for `litek8s ui`, on a smaller budget
         // than a server's: a dev cluster should stay nearly free.
         obs: Some(crate::obs::server::ObsConfig { memory_budget: 8 << 20, ..Default::default() }),
         prometheus_listen: None,
-        // A dev cluster is the user's own: its kubeconfig has no
-        // credentials, and every client is an administrator.
-        authorization_mode: crate::kube::rbac::Mode::AlwaysAllow,
-        token_auth: Default::default(),
+        authorization_mode: if o.local_compat { crate::kube::rbac::Mode::AlwaysAllow } else { crate::kube::rbac::Mode::Rbac },
+        token_auth: crate::kube::token_auth::TokenAuthConfig { disable_join_token_auth: true, ..Default::default() },
+        additional_client_ca_file: None,
         audit: Default::default(),
     })
-    .await
+    .await;
+    renewal.abort();
+    result
 }
 
 /// The Docker API of a dev cluster: on the socket the supervisor bound
@@ -1619,6 +1712,7 @@ fn docker_settings(guest: bool, data_dir: &Path, alias: Option<String>) -> Optio
         return Some(crate::docker::Settings {
             root,
             listener: None,
+            read_only_listener: None,
             tcp: Some(std::net::SocketAddr::from(([127, 0, 0, 1], crate::docker::GUEST_PORT))),
             publisher: crate::docker::Publisher::Local,
             socket_aliases: alias.into_iter().collect(),
@@ -1638,6 +1732,7 @@ fn docker_settings(guest: bool, data_dir: &Path, alias: Option<String>) -> Optio
         Some(crate::docker::Settings {
             root,
             listener: Some(listener),
+            read_only_listener: None,
             tcp: None,
             publisher: crate::docker::Publisher::Broker,
             socket_aliases: vec![alias.unwrap_or_else(|| crate::docker::host_socket_path().to_string_lossy().to_string())],

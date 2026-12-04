@@ -71,8 +71,18 @@ pub(crate) const KUBERNETES_SERVICE_IP: &str = "10.43.0.1";
 /// 30000-32767.
 const NODE_PORTS: i64 = 2768;
 
+fn pod_security_default_key() -> ObjectKey {
+    ObjectKey::new(super::registry::INTERNAL_GROUP, "security-settings", "", "pod-security-default")
+}
+
 pub struct ApiServerConfig {
     pub listen: SocketAddr,
+    /// Accept plaintext requests alongside TLS on the primary listener.
+    pub allow_http: bool,
+    /// Use Baseline enforcement for namespaces without an explicit policy.
+    pub pod_security_baseline: bool,
+    /// Seed Baseline as the cluster's default on an installed cluster's first bootstrap.
+    pub pod_security_baseline_on_install: bool,
     /// Where the object WAL lives; `None` keeps everything in memory.
     pub data_dir: Option<PathBuf>,
     /// Optional Kubernetes EncryptionConfiguration for persistent object storage.
@@ -139,6 +149,7 @@ pub struct ApiServerConfig {
     pub join_server: Option<String>,
     /// HA: the port of the Raft listener (default: the API port + 1).
     pub raft_port: Option<u16>,
+    pub peer_tls_config: Option<PathBuf>,
     /// HA: serve Raft on this already-bound listener (tests).
     pub raft_listener: Option<std::net::TcpListener>,
     /// Built-in metrics, logs and alerts (`None`: off). Its data goes to
@@ -151,6 +162,8 @@ pub struct ApiServerConfig {
     pub authorization_mode: super::rbac::Mode,
     /// Bearer authentication settings, including the optional Kubernetes behavior.
     pub token_auth: super::token_auth::TokenAuthConfig,
+    /// Additional client certificate issuers for the Kubernetes API listener.
+    pub additional_client_ca_file: Option<PathBuf>,
     /// Request audit policy and local log, disabled by default.
     pub audit: audit::Options,
 }
@@ -204,8 +217,10 @@ pub struct ApiState {
     join_lock: std::sync::Mutex<()>,
     /// Serialize Service address checks and HTTP commits after admission.
     service_write: tokio::sync::Mutex<()>,
-    /// One namespace cascade at a time, including controller retries.
-    namespace_cleanup: std::sync::Mutex<()>,
+    /// Serialize Pod creation against namespace isolation changes on the API writer.
+    isolation_write: tokio::sync::Mutex<()>,
+    /// Prevent competing cleanup for the same namespace, including controller retries.
+    namespace_cleanup: std::sync::Mutex<HashSet<String>>,
     pub(crate) network: join::ClusterNetwork,
     /// Where NodePort allocation starts in 30000-32767 (several local dev
     /// clusters share the host's ports: each starts somewhere else).
@@ -240,6 +255,9 @@ pub struct ApiState {
     /// `--authorization-mode` and RBAC decision diagnostics.
     pub(crate) authz: super::authn::Authz,
     audit: Option<Arc<audit::Audit>>,
+    security: super::security::Status,
+    pod_security_baseline: bool,
+    pod_security_baseline_on_install: bool,
     /// This state, for the admission of its own writes (`admit_internal`),
     /// which calls webhooks with an `Arc`. Set by [`ApiState::adopt`].
     me: std::sync::OnceLock<std::sync::Weak<ApiState>>,
@@ -274,13 +292,8 @@ impl ApiState {
             std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
         }
         let signer = super::sa_token::TokenSigner::load_or_create(data_dir)?;
-        let tls = match tls::ServerTls::load_or_create(data_dir, &signer) {
-            Ok(tls) => Some(tls),
-            Err(error) => {
-                eprintln!("apiserver: TLS disabled: {error:#}");
-                None
-            }
-        };
+        let tls = Some(tls::ServerTls::load_or_create(data_dir, &signer)
+            .context("initialize required API TLS")?);
         let state = Self {
             store,
             node_integrations: Default::default(),
@@ -298,6 +311,7 @@ impl ApiState {
             join_secret: join::server_secret(data_dir, None)?,
             join_lock: std::sync::Mutex::default(),
             service_write: tokio::sync::Mutex::default(),
+            isolation_write: tokio::sync::Mutex::default(),
             namespace_cleanup: std::sync::Mutex::default(),
             network: join::ClusterNetwork::default(),
             node_port_offset: 0,
@@ -316,6 +330,9 @@ impl ApiState {
             obs: std::sync::OnceLock::new(),
             authz: Default::default(),
             audit: None,
+            security: super::security::Status::default(),
+            pod_security_baseline: false,
+            pod_security_baseline_on_install: false,
             me: Default::default(),
             rbac: Default::default(),
         };
@@ -410,6 +427,13 @@ impl ApiState {
         } else {
             self.register_stored_crds();
         }
+        let seed_baseline = self.etcd_multi().map_or_else(
+            || self.pod_security_baseline_on_install && self.pod_security_bootstrap_is_fresh(),
+            |multi| multi.pod_security_baseline_on_install,
+        );
+        if seed_baseline {
+            self.record_installed_pod_security()?;
+        }
         self.verify_service_network()?;
         if self.integrations().enable_rollout_policy {
             self.ensure(
@@ -472,9 +496,14 @@ impl ApiState {
         for (name, value) in [("system-cluster-critical", 2_000_000_000), ("system-node-critical", 2_000_001_000)] {
             self.ensure(&pc, None, json!({"metadata": {"name": name}, "value": value}))?;
         }
+        let ca = self.kubelet_ca()?;
+        self.ensure(&self.builtin("", "configmaps"), Some("kube-system"),
+            json!({"metadata": {"name": "litek8s-kubelet-ca"}, "data": {"ca.crt": ca.cert_pem()}}))?;
         for (plural, obj) in super::rbac::bootstrap_objects() {
             self.ensure(&self.builtin(super::rbac::GROUP, plural), None, obj)?;
         }
+        super::rbac::migrate_admin_group(self)?;
+        super::rbac::remove_legacy_node_grant(self)?;
         for (plural, ns, obj) in super::rbac::bootstrap_namespaced() {
             self.ensure(&self.builtin(super::rbac::GROUP, plural), Some(ns), obj)?;
         }
@@ -536,6 +565,26 @@ impl ApiState {
             }))?;
         }
         Ok(())
+    }
+
+    fn pod_security_bootstrap_is_fresh(&self) -> bool {
+        self.store.get(&pod_security_default_key()).is_none()
+            && self.store.get(&join::service_network_profile_key()).is_none()
+            && self.store.get(&ObjectKey::new("networking.k8s.io", "servicecidrs", "", "kubernetes")).is_none()
+            && self.store.get(&ObjectKey::new("", "namespaces", "", "default")).is_none()
+            && self.store.get(&ObjectKey::new("", "namespaces", "", "kube-system")).is_none()
+    }
+
+    fn record_installed_pod_security(&self) -> Result<()> {
+        let key = pod_security_default_key();
+        if self.store.get(&key).is_some() {
+            return Ok(());
+        }
+        let record = json!({"metadata": {"name": "pod-security-default", "uid": random_uid()}, "policy": "baseline"});
+        match self.store.create(key, record) {
+            Ok(_) | Err(StoreError::AlreadyExists) => Ok(()),
+            Err(error) => anyhow::bail!("could not set the installed Pod Security default: {error:?}"),
+        }
     }
 
     /// The `default/kubernetes` Endpoints and EndpointSlice: where pods reach
@@ -643,7 +692,15 @@ impl ApiState {
 
 pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     use crate::integrations::StorageBackend;
+    let extra_client_trust = config.additional_client_ca_file.as_deref().map(tls::ServerTls::read_client_trust).transpose()?;
     let ha_mode = config.cluster_init || config.join_server.is_some() || config.data_dir.as_deref().is_some_and(super::ha::is_member);
+    let node_name = config.node_name.clone().unwrap_or_else(super::agent::default_node_name);
+    anyhow::ensure!(ha_mode || config.peer_tls_config.is_none(), "--peer-tls-config requires embedded Raft");
+    let peer_tls = config.peer_tls_config.as_ref().map(|file| super::ha::peer_tls::PeerTls::load(file, &node_name))
+        .transpose()?.map(Arc::new);
+    if peer_tls.as_ref().is_some_and(|tls| tls.mode == super::ha::peer_tls::Mode::Required) {
+        config.token_auth.disable_join_token_auth = true;
+    }
     super::encryption::validate_backend(
         config.encryption_provider_config.as_deref(),
         config.data_dir.as_deref(),
@@ -656,7 +713,9 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     if config.run_node {
         anyhow::ensure!(dual_stack == config.node_ip_v6.is_some(), "set --node-ip-v6 exactly when the cluster uses dual stack");
     }
-    let audit = audit::Audit::open(&config.audit)?;
+    anyhow::ensure!(config.prometheus_listen.is_none_or(|addr| addr.ip().is_loopback()),
+        "--prometheus-listen is an unauthenticated loopback-only listener; use the authenticated API /prometheus for remote access");
+    let audit = audit::Audit::open_at(&config.audit, config.data_dir.as_deref())?;
     if config.run_node {
         config.node_integrations.validate(config.runtime)?;
         config.node_integrations.check_node_host(config.runtime)?;
@@ -732,6 +791,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             loadbalancer_owner: config.integrations.loadbalancer_owner,
             cloud_provider: config.integrations.cloud_provider,
             pod_routes_owner: config.integrations.pod_routes_owner,
+            pod_security_baseline_on_install: config.pod_security_baseline_on_install,
             settings,
         }
     });
@@ -742,7 +802,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     if let (Some(server), Some(dir)) = (&config.join_server, &config.data_dir) {
         if !super::ha::is_member(dir) {
             let token = config.token.as_deref().context("--server needs the cluster's --token")?;
-            super::ha::fetch_bootstrap(dir, server, token).await?;
+            super::ha::fetch_bootstrap(dir, server, token, peer_tls.clone()).await?;
             eprintln!("apiserver: got the cluster's certificates and keys from {server}");
         }
     }
@@ -787,6 +847,11 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         state.registry.enable_dra();
     }
     state.etcd = etcd;
+    state.pod_security_baseline = config.pod_security_baseline;
+    state.pod_security_baseline_on_install = !ha_mode && config.pod_security_baseline_on_install;
+    if let Some(roots) = extra_client_trust {
+        state.tls.as_mut().context("required API TLS is missing")?.add_client_trust(roots)?;
+    }
     if !ha_mode && !etcd_multi && let Err(error) = state.bootstrap() {
         if let Some(backend) = &state.etcd {
             backend.revoke().await;
@@ -807,31 +872,38 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     state.lifecycle = config.lifecycle.clone();
     state.set_authorization_mode(config.authorization_mode);
     state.configure_token_auth(&config.token_auth)?;
+    state.authz.tokens.start_reload(&config.token_auth);
     state.audit = audit;
     state.agents_welcome.send_replace(false);
+    state.security = super::security::Status::effective(
+        config.allow_http, config.authorization_mode, encryption.as_deref(), state.audit.is_some(),
+    );
     let state = Arc::new(state);
     state.adopt();
+    state.security.log();
+    if !ha_mode && !etcd_multi {
+        state.security.events(&state);
+        let api = state.clone();
+        tokio::spawn(async move { api.security.follow(&api).await });
+    }
     let token = state.join_token();
     if let Some(dir) = &config.data_dir {
         if !etcd_multi {
             // The whole token (with the CA hash); reading it back yields the secret.
             let path = dir.join("join-token");
-            std::fs::write(&path, &token).with_context(|| format!("failed to write {}", path.display()))?;
+            write_private(&path, token.as_bytes())?;
         } else {
             anyhow::ensure!(state.tls().is_some(), "multi-server etcd needs TLS between frontends");
         }
-        write_private(&dir.join("agent-token"), &state.agent_token())?;
+        write_private(&dir.join("agent-token"), state.agent_token().as_bytes())?;
     }
     let node_ip = config.node_ip.map(|ip| ip.to_string()).unwrap_or_else(super::agent::local_ip);
     if let Some(path) = &config.kubeconfig_out {
-        match state.tls() {
-            Some(tls) => write_admin_kubeconfig(path, tls, client_addr)?,
-            None => write_kubeconfig(path, &format!("http://{client_addr}"))?,
-        }
+        write_admin_kubeconfig(path, state.tls().context("required API TLS is missing")?, client_addr)?;
         eprintln!("apiserver: wrote kubeconfig to {}", path.display());
     }
     match config.authorization_mode {
-        super::rbac::Mode::AlwaysAllow => eprintln!("apiserver: listening on http://{addr} and https (authorization mode AlwaysAllow: no authentication, every client is an administrator)"),
+        super::rbac::Mode::AlwaysAllow => eprintln!("apiserver: listening on {addr} (authorization mode AlwaysAllow)"),
         mode => {
             let mut authn = vec!["service account tokens".to_string(), "client certificates".to_string()];
             authn.extend(state.authz.tokens.describe());
@@ -841,7 +913,6 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     if state.authz.tokens.kubernetes_authentication {
         eprintln!("apiserver: Kubernetes v1.33 token authentication enabled");
     }
-    let node_name = config.node_name.clone().unwrap_or_else(super::agent::default_node_name);
     let mut main_listener = Some(listener);
     let mut serving = None;
     if ha_mode {
@@ -868,14 +939,31 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             advertise_raft: format!("{adv_host}:{raft_port}"),
             cluster_init: config.cluster_init,
             join: config.join_server.clone(),
+            peer_tls,
         };
         let ca = state.tls().map(|t| t.ca_pem().to_string()).context("HA needs TLS between servers, and TLS is disabled")?;
         let cluster = super::ha::Cluster::start(&opts, state.store_arc(), &ca, state.join_secret(), encryption).await?;
         state.attach_ha(cluster.clone());
         raft_listener.set_nonblocking(true)?;
         cluster.runtime().spawn(serve_raft_listener(state.clone(), raft_listener));
+        if opts.cluster_init && config.pod_security_baseline_on_install && state.pod_security_bootstrap_is_fresh() {
+            // On the initializing member, publish the policy on the Raft lane
+            // before accepting any Kubernetes writes on the API listener.
+            loop {
+                let result = match cluster.read_barrier().await {
+                    Ok(()) if state.pod_security_bootstrap_is_fresh() => state.record_installed_pod_security(),
+                    Ok(()) => Ok(()),
+                    Err(error) => Err(anyhow::anyhow!(error)),
+                };
+                match result {
+                    Ok(()) => break,
+                    Err(error) => eprintln!("apiserver: waiting to initialize Pod Security: {error:#}"),
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
         // Serve before asking to join: the leader adds us through the API.
-        serving = Some(tokio::spawn(serve_listener(state.clone(), main_listener.take().unwrap())));
+        serving = Some(tokio::spawn(serve_listener_filtered(state.clone(), main_listener.take().unwrap(), false, config.allow_http)));
         if let Some(server) = &opts.join {
             cluster.join(server).await?;
         }
@@ -902,6 +990,12 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     } else if etcd_multi {
         state.sync_external_crds();
         tokio::spawn(follow_crds(state.clone()));
+        let status = state.clone();
+        tokio::spawn(async move {
+            let backend = status.etcd.as_ref().expect("external etcd");
+            let multi = backend.multi().expect("multi-server etcd");
+            multi.publish_security(&status, backend).await;
+        });
     } else {
         if external {
             tokio::spawn(follow_crds(state.clone()));
@@ -913,7 +1007,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     let extra_listener = if let Some(extra) = config.extra_listen {
         let listener = TcpListener::bind(extra).await.with_context(|| format!("failed to bind apiserver on {extra}"))?;
         let coverage = ApiListener::inspect(&listener)?;
-        tokio::spawn(serve_listener(state.clone(), listener));
+        tokio::spawn(serve_listener_filtered(state.clone(), listener, false, false));
         Some(coverage)
     } else {
         None
@@ -1009,7 +1103,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         && let Ok(extra) = TcpListener::bind(SocketAddr::new(ip, addr.port())).await
     {
         pod_listener = ApiListener::inspect(&extra)?;
-        tokio::spawn(serve_listener(state.clone(), extra));
+        tokio::spawn(serve_listener_filtered(state.clone(), extra, false, false));
     }
     let pod_port = pod_listener.addr.port();
     let gateway = match gateway {
@@ -1029,7 +1123,9 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         let advertise = config.advertise_address.clone().unwrap_or_else(|| node_ip.clone());
         format!("{advertise}:{}", addr.port())
     };
-    eprintln!("apiserver: join nodes with: litek8s agent --join https://{join_address} --token {}", state.agent_token());
+    if let Some(data_dir) = &config.data_dir {
+        eprintln!("apiserver: node enrollment endpoint https://{join_address}; credential file {}", data_dir.join("agent-token").display());
+    }
     if let (Some(agent), Some(settings)) = (&agent, config.docker.take()) {
         match agent.runtime().image_store() {
             Some(images) => match crate::docker::start(settings, images).await {
@@ -1073,14 +1169,14 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         (None, Some(listener)) if external => {
             let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
             let result = tokio::select! {
-                result = serve_listener(state.clone(), listener) => result,
+                result = serve_listener_filtered(state.clone(), listener, false, config.allow_http) => result,
                 _ = tokio::signal::ctrl_c() => Ok(()),
                 _ = term.recv() => Ok(()),
             };
             state.etcd.as_ref().unwrap().revoke().await;
             result
         }
-        (None, Some(listener)) => serve_listener(state, listener).await,
+        (None, Some(listener)) => serve_listener_filtered(state, listener, false, config.allow_http).await,
         (None, None) => Ok(()),
     }
 }
@@ -1173,9 +1269,11 @@ async fn leader_tasks(state: Arc<ApiState>) {
     if let Err(e) = state.bootstrap() {
         eprintln!("apiserver: bootstrap objects: {e:#}");
     }
+    state.security.events(&state);
     tokio::join!(
         super::controllers::run(state.clone()),
         expire_events(state.clone()),
+        state.security.follow(&state),
         publish_server_endpoints(state.clone()),
         super::rbac::run_aggregation(state.clone()),
     );
@@ -1196,10 +1294,12 @@ async fn etcd_writer_tasks(state: Arc<ApiState>) {
     if state.obs.get().is_some() {
         crate::obs::server::install_crds(&state);
     }
+    state.security.events(&state);
     multi.mark_bootstrapped(term);
     tokio::join!(
         super::controllers::run(state.clone()),
         expire_events(state.clone()),
+        state.security.follow(&state),
         super::rbac::run_aggregation(state.clone()),
     );
 }
@@ -1305,7 +1405,7 @@ async fn follow_crds(state: Arc<ApiState>) {
 /// Docker they arrive through loopback.
 async fn bind_in_cluster(state: &Arc<ApiState>, addr: SocketAddr, gateway: Option<std::net::IpAddr>, port: u16) -> Option<ApiListener> {
     let serve_also_on = |listener: TcpListener, loopback_only: bool| {
-        tokio::spawn(serve_listener_filtered(state.clone(), listener, loopback_only));
+        tokio::spawn(serve_listener_filtered(state.clone(), listener, loopback_only, false));
     };
     let mut gateway_listener = None;
     if let Some(ip) = gateway.filter(|_| addr.ip().is_loopback()) {
@@ -1340,10 +1440,10 @@ async fn bind_in_cluster(state: &Arc<ApiState>, addr: SocketAddr, gateway: Optio
 
 /// Accept connections on an already-bound listener (used by tests).
 pub async fn serve_listener(state: Arc<ApiState>, listener: TcpListener) -> Result<()> {
-    serve_listener_filtered(state, listener, false).await
+    serve_listener_filtered(state, listener, false, true).await
 }
 
-async fn serve_listener_filtered(state: Arc<ApiState>, listener: TcpListener, loopback_only: bool) -> Result<()> {
+async fn serve_listener_filtered(state: Arc<ApiState>, listener: TcpListener, loopback_only: bool, allow_http: bool) -> Result<()> {
     state.apf.follow(&state.store);
     loop {
         let (stream, peer) = listener.accept().await?;
@@ -1353,43 +1453,64 @@ async fn serve_listener_filtered(state: Arc<ApiState>, listener: TcpListener, lo
         let _ = stream.set_nodelay(true);
         let state = state.clone();
         tokio::spawn(async move {
-            // TLS and plain HTTP share the port: a TLS ClientHello starts
-            // with 0x16, an HTTP request with a method name.
-            let mut first = [0u8; 1];
-            let is_tls = matches!(stream.peek(&mut first).await, Ok(1)) && first[0] == 0x16;
+            // With opt-in HTTP only, distinguish a TLS ClientHello from plaintext.
+            let is_tls = if allow_http {
+                let mut first = [0u8; 1];
+                match tokio::time::timeout(Duration::from_secs(10), stream.peek(&mut first)).await {
+                    Ok(Ok(1)) => first[0] == 0x16,
+                    _ => return,
+                }
+            } else {
+                true
+            };
             let serve_with = |conn: super::authn::Conn| {
                 let conn = Arc::new(conn);
                 let service_state = state.clone();
                 service_fn(move |req| {
                     let state = service_state.clone();
                     let conn = conn.clone();
-                    async move { Ok::<_, Infallible>(handle(state, req, &conn, peer.ip()).await) }
+                    async move {
+                        let mut response = handle(state, req, &conn, peer.ip()).await;
+                        if !conn.encrypted {
+                            response.headers_mut().append(hyper::header::WARNING, HeaderValue::from_static(
+                                "299 litek8s \"This API request used plaintext HTTP. Switch the client to verified HTTPS.\"",
+                            ));
+                        }
+                        Ok::<_, Infallible>(response)
+                    }
                 })
             };
             match state.tls().filter(|_| is_tls) {
                 Some(tls) => {
-                    let tls_stream = match tls.accept(crate::kube::tls::OneMessagePerRecord::new(stream)).await {
-                        Ok(s) => s,
-                        Err(e) => {
+                    let cluster = state.ha();
+                    let peer_tls = cluster.as_ref().and_then(|cluster| cluster.peers.peer_tls.as_deref());
+                    let tls_stream = match tokio::time::timeout(
+                        Duration::from_secs(10), tls.accept_api(crate::kube::tls::OneMessagePerRecord::new(stream), peer_tls),
+                    ).await {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(e)) => {
                             if state.log_requests {
                                 eprintln!("apiserver: TLS handshake failed: {e}");
                             }
                             return;
                         }
+                        Err(_) => return,
                     };
-                    let service = serve_with(super::authn::Conn::from_certificates(tls_stream.get_ref().1.peer_certificates()));
+                    let Ok(conn) = super::authn::Conn::from_tls(tls_stream.get_ref().1) else { return };
+                    let service = serve_with(conn);
                     let _ = http1::Builder::new()
                         .serve_connection(TokioIo::new(tls_stream), service)
                         .with_upgrades()
                         .await;
                 }
-                None => {
+                None if !is_tls && allow_http => {
                     let service = serve_with(super::authn::Conn::default());
                     let _ = http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), service)
                         .with_upgrades()
                         .await;
                 }
+                None => {}
             }
         });
     }
@@ -1404,18 +1525,22 @@ pub(super) async fn serve_raft_listener(state: Arc<ApiState>, listener: std::net
         let state = state.clone();
         tokio::spawn(async move {
             let Some(tls) = state.tls() else { return };
-            let Ok(tls_stream) = tls.accept_raft(stream).await else { return };
+            let cluster = state.ha();
+            let peer_tls = cluster.as_ref().and_then(|cluster| cluster.peers.peer_tls.as_deref());
+            let Ok(Ok(tls_stream)) = tokio::time::timeout(Duration::from_secs(10), tls.accept_peer_raft(stream, peer_tls)).await else { return };
+            let Ok(conn) = super::authn::Conn::from_tls(tls_stream.get_ref().1) else { return };
+            let conn = Arc::new(conn);
             let service = service_fn(move |req| {
                 let state = state.clone();
-                async move { Ok::<_, Infallible>(super::ha::serve(&state, req).await) }
+                let conn = conn.clone();
+                async move { Ok::<_, Infallible>(super::ha::serve_peer(&state, req, &conn, true).await) }
             });
             let _ = http1::Builder::new().serve_connection(TokioIo::new(tls_stream), service).await;
         });
     }
 }
 
-/// A kubeconfig for `system:admin` (client certificate, group
-/// `system:masters`) at `https://<addr>`, readable by its owner only.
+/// An owner-only kubeconfig for the routine administrator at `https://<addr>`.
 pub(crate) fn write_admin_kubeconfig(path: &Path, tls: &tls::ServerTls, addr: SocketAddr) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1428,26 +1553,35 @@ pub(crate) fn write_admin_kubeconfig(path: &Path, tls: &tls::ServerTls, addr: So
         ip => ip.to_string(),
     };
     let config = tls.admin_kubeconfig(&format!("https://{host}:{}", addr.port()), name)?;
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, config).with_context(|| format!("failed to write {}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::fs::rename(&tmp, path).with_context(|| format!("failed to write {}", path.display()))
+    write_private(path, config.as_bytes())
 }
 
-/// Write `data` to `path`, readable by its owner only.
-fn write_private(path: &Path, data: &str) -> Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, data).with_context(|| format!("failed to write {}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+/// Restrict existing key files before accepting them after an upgrade.
+pub(super) fn read_private(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "expected a regular key file"));
     }
-    std::fs::rename(&tmp, path).with_context(|| format!("failed to write {}", path.display()))
+    if file.metadata()?.permissions().mode() & 0o777 != 0o600 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)?;
+    Ok(data)
+}
+
+/// Replace a private file atomically with a fresh owner-only inode.
+pub(crate) fn write_private(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("create a private file for {}", path.display()))?;
+    temp.write_all(data).with_context(|| format!("write {}", path.display()))?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).with_context(|| format!("replace {}", path.display()))?;
+    Ok(())
 }
 
 pub fn write_kubeconfig(path: &Path, server: &str) -> Result<()> {
@@ -1482,6 +1616,7 @@ pub(crate) struct Req {
     pub(crate) user: Option<super::rbac::UserInfo>,
     impersonator: Option<super::rbac::UserInfo>,
     etcd_forwarded: bool,
+    peer: Option<IpAddr>,
 }
 
 pub(crate) struct PendingUpgrade {
@@ -1514,6 +1649,7 @@ impl Req {
             user: None,
             impersonator: None,
             etcd_forwarded: false,
+            peer: None,
         }
     }
 
@@ -1600,6 +1736,7 @@ impl Req {
             user: self.user.clone(),
             impersonator: self.impersonator.clone(),
             etcd_forwarded: self.etcd_forwarded,
+            peer: self.peer,
         }
     }
 
@@ -1874,6 +2011,7 @@ fn percent_decode(s: &str) -> Option<String> {
 
 tokio::task_local! {
     static REQUEST_WARNINGS: std::cell::RefCell<Vec<String>>;
+    static REQUEST_AUDIT_CAPTURE: Option<audit::CaptureRequest>;
 }
 
 pub(super) fn add_warning(warning: String) {
@@ -1885,8 +2023,24 @@ pub(super) fn add_warning(warning: String) {
     });
 }
 
+pub(super) fn add_audit_annotation(key: &'static str, value: String) {
+    let _ = REQUEST_AUDIT_CAPTURE.try_with(|capture| {
+        if let Some(capture) = capture {
+            capture.annotation(key, value);
+        }
+    });
+}
+
 async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::authn::Conn, peer: IpAddr) -> Response<Body> {
+    let path = req.uri().path();
+    let peer_rpc = path.starts_with(super::ha::net::PREFIX)
+        && !(req.method() == Method::GET && path == "/apis/server.litek8s.dev/v1/servers");
+    if !conn.encrypted && (peer_rpc || super::authn::is_agent_rpc(req.method(), path))
+    {
+        return ApiError::bad_request("verified TLS is required for agent and peer requests").into_response();
+    }
     let started = Instant::now();
+    req.extensions_mut().insert(peer);
     if state.etcd_multi().is_some() && req.method() == Method::POST && req.uri().path() == "/apis/server.litek8s.dev/v1/tunnel" {
         let presented = req.headers().get(hyper::header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or_default();
         if !state.trusts_etcd_peer(presented, conn) {
@@ -1901,7 +2055,13 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
         return super::ha::serve_tunnel(&state, req.uri().query(), Some(upgrade)).await;
     }
     if req.uri().path().starts_with(super::ha::net::PREFIX) {
-        return super::ha::serve(&state, req).await;
+        return super::ha::serve_peer(&state, req, conn, false).await;
+    }
+    if conn.peer.is_some() && !state.trusts_raft_forward(req.headers(), conn) {
+        return ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized", "forwarding requires a current peer").into_response();
+    }
+    if !state.trusts_raft_forward(req.headers(), conn) {
+        req.headers_mut().remove(super::ha::net::FORWARDED_HEADER);
     }
     let path = req.uri().path();
     // Internal readiness credentials never enter the bearer authenticator.
@@ -1922,7 +2082,7 @@ async fn handle(state: Arc<ApiState>, mut req: Request<Incoming>, conn: &super::
     {
         return Box::pin(handle_audited(audit.clone(), state, req, conn, peer, started)).await;
     }
-    handle_http(state, req, conn, started, None).await
+    Box::pin(handle_http(state, req, conn, started, None)).await
 }
 
 async fn handle_audited(
@@ -1981,10 +2141,27 @@ async fn handle_http(
     };
     let mut etcd_writer = None;
     let access = async {
+        let has_bearer = headers.get(hyper::header::AUTHORIZATION).and_then(|value| value.to_str().ok())
+            .and_then(super::authn::bearer_token).is_some();
+        // Storage-independent probes can be answered anonymously even when
+        // a probe's TLS connection happens to carry a client certificate.
+        let probe = ["/healthz", "/livez"].iter().any(|prefix| {
+            path == *prefix || path.strip_prefix(*prefix).is_some_and(|subpath| subpath.starts_with('/'))
+        });
+        let public_path = path.trim_end_matches('/');
+        let anonymous_probe = matches!(*method, Method::GET | Method::HEAD)
+            && conn.peer.is_none()
+            && (probe || matches!(public_path, "/version" | "/cacerts"))
+            && (public_path == "/cacerts" || state.authz.tokens.anonymous_allowed(path))
+            && !headers.contains_key(hyper::header::AUTHORIZATION) && !headers.contains_key("impersonate-user");
+        let anonymous = super::authn::Conn { encrypted: conn.encrypted, ..Default::default() };
+        let conn = if anonymous_probe { &anonymous } else { conn };
         // Authentication and authorization look up persisted RBAC objects,
         // so they need the same current view as the ensuing handler.
         if let Some(backend) = &state.etcd
-            && !matches!(path, "/healthz" | "/livez" | "/version" | "/cacerts" | "/litek8s/v1/integrations")
+            && !anonymous_probe
+            && (has_bearer || conn.cert_user.is_some()
+                || !matches!(path, "/healthz" | "/livez" | "/version" | "/cacerts" | "/litek8s/v1/integrations"))
         {
             let minimum = query.get("resourceVersion").and_then(|rv| rv.parse().ok());
             let current = async {
@@ -2007,6 +2184,17 @@ async fn handle_http(
                 }
                 return Err(error);
             }
+        }
+        let uses_rbac = path == super::security::PATH || (state.authz.mode != super::rbac::Mode::AlwaysAllow
+            && !super::authn::is_agent_rpc(method, path)
+            && (!super::authn::is_public(method, path) || headers.contains_key("impersonate-user")));
+        if let Some(cluster) = state.ha() && (uses_rbac || has_bearer || conn.cert_user.is_some() || conn.peer.is_some() || super::authn::is_agent_rpc(method, path)) {
+            cluster.read_barrier().await.map_err(|error| ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", format!("cannot confirm authorization state: {error}"),
+            ))?;
+        }
+        if conn.peer.is_some() && !state.trusts_raft_forward(headers, conn) {
+            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized", "forwarding requires a current peer"));
         }
         super::authn::check(&state, method, path, &query, headers, conn, audit.as_deref_mut()).await
     };
@@ -2121,6 +2309,7 @@ async fn handle_http(
         user: identity.user,
         impersonator: identity.impersonator,
         etcd_forwarded: forwarded_term.is_some(),
+        peer: parts.extensions.get::<IpAddr>().copied(),
     };
     let mut seat = seat;
     let routed = async {
@@ -2145,7 +2334,7 @@ async fn handle_http(
         }
     };
     let mut resp = REQUEST_WARNINGS.scope(Default::default(), async {
-        let mut resp = match before_deadline(deadline, routed).await {
+        let mut resp = match REQUEST_AUDIT_CAPTURE.scope(req.audit.clone(), Box::pin(before_deadline(deadline, routed))).await {
             Ok(resp) => resp,
             Err(error) => error.into_response(),
         };
@@ -2418,7 +2607,7 @@ fn forwarded_request(req: &Req, addr: &str, path: &str, peer_secret: &str, term:
     if let Some(term) = term {
         builder = builder.header(super::etcd::multi::TERM_HEADER, term);
     }
-    if term.is_some() || peer_user.is_some() {
+    if !peer_secret.is_empty() && (term.is_some() || peer_user.is_some()) {
         builder = builder.header(FORWARDED_AUTH_HEADER, peer_secret);
     }
     Ok(builder.header(hyper::header::HOST, addr).body(super::ha::net::body(req.body.clone()))?)
@@ -2929,6 +3118,16 @@ async fn ha_route(state: &Arc<ApiState>, cluster: &super::ha::Cluster, path: &st
 }
 
 pub(crate) async fn route(state: &Arc<ApiState>, path: &str, req: &Req, seat: Option<apf::Seat>) -> Result<Response<Body>, ApiError> {
+    if path == super::security::PATH && matches!(req.method, Method::GET | Method::HEAD) {
+        if req.user.as_ref().is_none_or(super::rbac::UserInfo::is_anonymous) {
+            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized", "security status requires authentication"));
+        }
+        let attrs = super::rbac::attributes_of(req.method.as_str(), path, &HashMap::new());
+        if !state.rbac.policy(state).authorize(req.user.as_ref().unwrap(), &attrs).allowed {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden", "security status is forbidden"));
+        }
+        return Ok(json_response(StatusCode::OK, &Box::pin(super::security::report(state)).await));
+    }
     if let Some(cluster) = state.ha() {
         if let Some(resp) = ha_route(state, &cluster, path, req).await? {
             return Ok(resp);
@@ -3013,6 +3212,15 @@ pub(crate) async fn route(state: &Arc<ApiState>, path: &str, req: &Req, seat: Op
         ["apis", "agent.litek8s.dev", "v1", "join"] if req.method == Method::POST => {
             join::handle_join(state, req.header("authorization"), req.header(join::PASSWORD_HEADER), &req.body)
                 .map(|v| json_response(StatusCode::OK, &v))
+        }
+        ["apis", "agent.litek8s.dev", "v1", "renew"] if req.method == Method::POST => {
+            join::renew_worker_password(
+                state, req.header("authorization"), req.header(join::NODE_HEADER),
+                req.header(join::PASSWORD_HEADER), req.header(join::NEXT_PASSWORD_HEADER),
+            )?;
+            let mut response = Response::new(full(Vec::new()));
+            *response.status_mut() = StatusCode::NO_CONTENT;
+            Ok(response)
         }
         // The cluster CA, public, so joining nodes can check it against the
         // hash in their token (as k3s serves it).
@@ -3189,9 +3397,9 @@ async fn resource_request(
         if let Some(name) = target.name {
             let mut query = req.query.clone();
             query.insert("fieldSelector".into(), format!("metadata.name={name}"));
-            return state.watch(&target.rt, ns, &req.clone_with_query(query), seat).await;
+            return Box::pin(state.watch(&target.rt, ns, &req.clone_with_query(query), seat)).await;
         }
-        return state.watch(&target.rt, ns, req, seat).await;
+        return Box::pin(state.watch(&target.rt, ns, req, seat)).await;
     }
     if group.is_empty() {
         // `.../pods/<name>[:port]/proxy/<path>`: the rest of the URL is the
@@ -3232,9 +3440,9 @@ async fn resource_request(
     match (&req.method, target.name.as_deref(), target.sub.as_deref()) {
         (&Method::GET, None, None) => {
             if req.watching {
-                state.watch(rt, ns, req, seat).await
+                Box::pin(state.watch(rt, ns, req, seat)).await
             } else {
-                state.list(rt, ns, req).await
+                Box::pin(state.list(rt, ns, req)).await
             }
         }
         (&Method::POST, None, None) if is_review(rt) => state.review(rt, ns, req).await,
@@ -3546,12 +3754,13 @@ fn agent_connect(state: &Arc<ApiState>, req: &Req) -> Result<Response<Body>, Api
         return Err(ApiError::bad_request(format!("expected Upgrade: {}", super::agent::protocol::PROTOCOL_VERSION)));
     }
     let node = req.q("node").unwrap_or_default().to_string();
-    join::authorize(state, req.header("authorization"), &node, req.header(join::PASSWORD_HEADER))?;
+    let (node_uid, credential_revision) = join::authorize_connection(state, req.header("authorization"), &node, req.header(join::PASSWORD_HEADER))?;
     let on_upgrade = req.take_upgrade().ok_or_else(|| ApiError::bad_request("connection cannot be upgraded"))?;
     let host_header = req.header("host").to_string();
     let servers = join::server_list(state);
     let state = state.clone();
     let term = super::etcd::multi::current_term();
+    let peer = req.peer;
     tokio::spawn(async move {
         let Ok((upgraded, _audit)) = on_upgrade.wait().await else { return };
         // What the agent is told (and, from it, every pod it starts: their
@@ -3559,7 +3768,7 @@ fn agent_connect(state: &Arc<ApiState>, req: &Req) -> Result<Response<Body>, Api
         // looked like before its DNS was up.
         wait_agents_welcome(&state).await;
         let (api_host, api_port) = agent_api_endpoint(&state, &host_header);
-        let serve = AgentHub::serve_agent(state, TokioIo::new(upgraded), api_host, api_port, Some(node));
+        let serve = AgentHub::serve_agent(state, TokioIo::new(upgraded), api_host, api_port, Some((node, node_uid, peer, credential_revision)));
         let result = match term {
             Some(term) => super::etcd::multi::in_term(term, serve).await,
             None => serve.await,
@@ -3572,6 +3781,7 @@ fn agent_connect(state: &Arc<ApiState>, req: &Req) -> Result<Response<Body>, Api
     *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
     resp.headers_mut().insert(hyper::header::UPGRADE, HeaderValue::from_static(super::agent::protocol::PROTOCOL_VERSION));
     resp.headers_mut().insert(hyper::header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    resp.headers_mut().insert(join::WORKER_RENEWAL_HEADER, HeaderValue::from_static("true"));
     if let Ok(v) = HeaderValue::from_str(&servers.join(",")) {
         if !servers.is_empty() {
             resp.headers_mut().insert(join::SERVERS_HEADER, v);
@@ -3933,6 +4143,20 @@ fn finish_pod_update(rt: &ResourceType, name: &str, old: &Value, new: &mut Value
 }
 
 impl ApiState {
+    fn node_collection_guard(
+        &self, rt: &ResourceType, fields: &FieldSelector, req: &Req,
+    ) -> Result<Option<super::node_authz::WatchGuard>, ApiError> {
+        if let Some(user) = req.user.as_ref().filter(|user| !user.is_master())
+            && let Some(node) = super::node_authz::node_name(user)
+            && rt.group.is_empty()
+            && (rt.plural == "nodes" && fields.exact_name() == Some(node)
+                || rt.plural == "pods" && fields.exact_pod_node() == Some(node))
+        {
+            return super::node_authz::WatchGuard::open(self, node, user.node_password.as_ref()).map(Some);
+        }
+        Ok(None)
+    }
+
     async fn list(&self, rt: &ResourceType, ns: Option<&str>, req: &Req) -> Result<Response<Body>, ApiError> {
         let labels = LabelSelector::parse(req.q("labelSelector").unwrap_or_default())
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
@@ -3948,6 +4172,13 @@ impl ApiState {
             }
             None => None,
         };
+        let guard = exact.map(|rv| {
+            let guard = self.node_collection_guard(rt, &fields, req)?;
+            if guard.as_ref().is_some_and(|guard| !guard.includes_revision(rv)) {
+                return Err(ApiError::from_store(StoreError::Gone, rt, ""));
+            }
+            Ok::<_, ApiError>(guard)
+        }).transpose()?.flatten();
         let historical = self.etcd.as_ref().zip(exact);
         let event_group = event_mirror_group(&rt.group, &rt.plural);
         // PersistentVolumeClaims project a legacy snapshot source on read, so
@@ -3974,6 +4205,9 @@ impl ApiState {
         } else {
             self.store.list(&rt.group, &rt.plural, if rt.namespaced { ns } else { None })
         };
+        if guard.as_ref().is_some_and(|guard| !guard.valid(self)) {
+            return Err(ApiError::from_store(StoreError::Gone, rt, ""));
+        }
         // Custom resources are selected as the requested version.
         let mut items = if rt.custom { self.served_as(rt, items).await? } else { items };
         items.retain(|o| labels.matches(o) && fields.matches_with_pod_defaults(o, is_pods(rt)));
@@ -4238,6 +4472,16 @@ impl ApiState {
         if !is_pods(rt) {
             return Ok(());
         }
+        if let Some(old) = old {
+            super::podsecurity::keep_annotations(pod, old);
+        }
+        if old.is_none() || sub == Some("ephemeralcontainers") {
+            let namespace = self.store.get(&ObjectKey::new("", "namespaces", "", ns));
+            if super::podsecurity::untrusted(namespace.as_ref()) {
+                super::podsecurity::harden(pod, namespace.as_ref());
+            }
+            self.check_pod_security(ns, pod)?;
+        }
         let metadata = meta(pod);
         if metadata.get("annotations").is_some_and(|annotations| !annotations.is_object() && !annotations.is_null()) {
             return Err(ApiError::bad_request("metadata.annotations must be an object"));
@@ -4260,6 +4504,12 @@ impl ApiState {
                 csi::preserve_assignment(old, pod);
                 return Ok(());
             }
+        }
+        let node = pod.pointer("/spec/nodeName").and_then(Value::as_str).unwrap_or_default();
+        if !node.is_empty() && super::podsecurity::requires_guard(pod)
+            && !self.get_object("", "nodes", "", node).is_some_and(|node| super::podsecurity::node_has_guard(&node))
+        {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden", "the target node lacks the required workload guard"));
         }
         csi::prepare_volume_assignment(self, ns, pod, !dry_run)
     }
@@ -4400,8 +4650,28 @@ impl ApiState {
 
     async fn get(&self, rt: &ResourceType, ns: Option<&str>, name: &str, req: &Req) -> Result<Response<Body>, ApiError> {
         let key = key_for(rt, ns, name);
-        let obj = self.get_logical_object(&key)
-            .ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name))?;
+        let get = || self.get_logical_object(&key).ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name));
+        let obj = if let Some(actor) = req.user.as_ref().filter(|user| super::node_authz::node_name(user).is_some())
+            && self.authz.mode == super::rbac::Mode::Rbac
+        {
+            let attrs = super::rbac::attributes_of(req.method.as_str(), &req.path, &req.query);
+            let mut selected = None;
+            for _ in 0..5 {
+                let revision = self.store.current_rv();
+                let allow = super::authn::authorization_decision(self, actor, &attrs);
+                let result = get();
+                if revision == self.store.current_rv() {
+                    if !allow.allowed {
+                        return Err(super::authn::forbidden(actor, &attrs));
+                    }
+                    selected = Some(result);
+                    break;
+                }
+            }
+            selected.ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "node read could not obtain a stable store view"))??
+        } else {
+            get()?
+        };
         let obj = project_claim(rt, self.served_as(rt, vec![obj]).await?.remove(0));
         if req.wants_table() {
             let rv = resource_version(&obj).unwrap_or(0);
@@ -4452,6 +4722,7 @@ impl ApiState {
         let mut attempt = 0;
         loop {
             let name = name_of(&obj);
+            super::node_authz::restrict_lease(req.user.as_ref(), rt, "create", ns.unwrap_or_default(), &name)?;
             let key = key_for(rt, ns, &name);
             let committed = self.commit_http_create(key, obj.clone(), precondition.clone(), None).await;
             match committed {
@@ -4539,6 +4810,8 @@ impl ApiState {
             let (new, submitted) = self.admit_write_tracked(&attrs, new, &mut allocation).await?;
             self.authorize_dra_status(&attrs, req, &new)?;
             let mut new = self.finalize_admitted_pvc(rt, Some(&old), sub, new)?;
+            super::node_authz::restrict_update(req.user.as_ref(), rt, &old, &mut new, sub)?;
+            let expected = req.user.as_ref().and_then(super::node_authz::node_name).and_then(|_| resource_version(&old)).or(expected);
             keep_claim_volume_uid(rt, &mut new, claim_volume_uid(rt, &old))?;
             let expected = validate_volume_update(rt, &old, &new, name, expected)?;
             self.check_rbac_escalation(rt, ns, &new, req)?;
@@ -4626,6 +4899,8 @@ impl ApiState {
                     quantity_json::normalize_resource(rt, sub, &mut obj);
                     if name_of(&obj).is_empty() {
                         obj["metadata"]["name"] = json!(name);
+                    } else if name_of(&obj) != name {
+                        return Err(ApiError::bad_request("the object name must match the URL"));
                     }
                     let mut allocation = self.service_allocation(req.dry_run());
                     self.prepare_create(rt, ns, &mut obj, true)?;
@@ -4749,6 +5024,7 @@ impl ApiState {
             let (new, submitted) = self.admit_write_tracked(&attrs, new, &mut allocation).await?;
             self.authorize_dra_status(&attrs, req, &new)?;
             let mut new = self.finalize_admitted_pvc(rt, Some(prior), sub, new)?;
+            super::node_authz::restrict_update(req.user.as_ref(), rt, &old, &mut new, sub)?;
             keep_claim_volume_uid(rt, &mut new, claim_volume_uid(rt, &old))?;
             let expected = validate_volume_update(rt, &old, &new, name, explicit_rv.or(stored_rv))?;
             self.check_rbac_escalation(rt, ns, &new, req)?;
@@ -4790,6 +5066,36 @@ impl ApiState {
         Err(ApiError::from_store(StoreError::Conflict, rt, name))
     }
 
+    fn pod_namespace_revision(&self, key: &ObjectKey, pod: &Value) -> Result<Option<(ObjectKey, u64)>, StoreError> {
+        let namespace_key = ObjectKey::new("", "namespaces", "", &key.namespace);
+        let namespace = self.store.get(&namespace_key).ok_or(StoreError::Conflict)?;
+        let baseline = self.baseline_for(&key.namespace);
+        if (super::podsecurity::untrusted(Some(&namespace)) && !super::podsecurity::requires_guard(pod))
+            || super::podsecurity::enforcement(Some(&namespace), baseline).check(pod).is_some()
+        {
+            return Err(StoreError::Conflict);
+        }
+        Ok(Some((namespace_key, resource_version(&namespace).ok_or(StoreError::Conflict)?)))
+    }
+
+    fn changes_namespace_isolation(&self, key: &ObjectKey, new: &Value) -> bool {
+        key.group.is_empty() && key.resource == "namespaces" && super::podsecurity::untrusted(Some(new))
+    }
+
+    fn verify_namespace_isolation(&self, key: &ObjectKey) -> Result<(), StoreError> {
+        if !self.store.get(key).is_some_and(|old| super::podsecurity::untrusted(Some(&old)))
+            && self.namespace_has_unguarded_workloads(&key.name)
+        {
+            return Err(StoreError::Conflict);
+        }
+        Ok(())
+    }
+
+    fn namespace_has_unguarded_workloads(&self, name: &str) -> bool {
+        self.store.list("", "pods", Some(name)).0.iter().any(|pod|
+            !super::controllers::util::is_terminal(pod) && !super::podsecurity::requires_guard(pod))
+    }
+
     async fn commit_http_create(
         &self,
         mut key: ObjectKey,
@@ -4797,6 +5103,13 @@ impl ApiState {
         precondition: Option<(ObjectKey, u64)>,
         term: Option<u64>,
     ) -> Result<Value, StoreError> {
+        let _isolation;
+        let precondition = if key.group.is_empty() && key.resource == "pods" {
+            _isolation = self.isolation_write.lock().await;
+            self.pod_namespace_revision(&key, &obj)?
+        } else {
+            precondition
+        };
         let group = Self::event_create_storage(&mut key, &mut obj);
         let absent = event_peer(&key);
         let mut mutation = Mutation::new(MutationKind::Create, key.clone(), Some(obj), None)?;
@@ -4849,6 +5162,7 @@ impl ApiState {
     }
 
     async fn delete(self: &Arc<Self>, rt: &ResourceType, ns: Option<&str>, name: &str, req: &Req) -> Result<Response<Body>, ApiError> {
+        super::node_authz::restrict_lease(req.user.as_ref(), rt, "delete", ns.unwrap_or_default(), name)?;
         let (key, old, view) = self.observe_api_object(key_for(rt, ns, name))
             .map_err(|e| ApiError::from_store(e, rt, name))?
             .ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name))?;
@@ -5001,6 +5315,7 @@ impl ApiState {
     }
 
     async fn delete_collection(&self, rt: &ResourceType, ns: Option<&str>, req: &Req) -> Result<Response<Body>, ApiError> {
+        super::node_authz::restrict_lease(req.user.as_ref(), rt, "deletecollection", ns.unwrap_or_default(), "")?;
         if req.audit.is_some() && !req.body.is_empty() {
             let _ = parse_body(req);
         }
@@ -5259,7 +5574,15 @@ impl ApiState {
 
     fn delete_namespace(&self, key: &ObjectKey, old: Value, expected: Option<u64>) -> Result<Value, StoreError> {
         use super::controllers::{csi, dra, local_volume, util};
-        use std::sync::TryLockError;
+        struct Cascade<'a> {
+            active: &'a std::sync::Mutex<HashSet<String>>,
+            name: &'a str,
+        }
+        impl Drop for Cascade<'_> {
+            fn drop(&mut self) {
+                self.active.lock().unwrap().remove(self.name);
+            }
+        }
         let current = self.store.resource_version_of(key).ok_or(StoreError::NotFound)?;
         if expected.or_else(|| resource_version(&old)) != Some(current) {
             return Err(StoreError::Conflict);
@@ -5276,11 +5599,10 @@ impl ApiState {
         }
         // Record the deletion before competing for the content cleanup lock.
         // The namespace controller resumes any cleanup deferred here.
-        let _cascade = match self.namespace_cleanup.try_lock() {
-            Ok(guard) => guard,
-            Err(TryLockError::WouldBlock) => return Ok(marked),
-            Err(TryLockError::Poisoned(error)) => error.into_inner(),
-        };
+        if !self.namespace_cleanup.lock().unwrap().insert(key.name.clone()) {
+            return Ok(marked);
+        }
+        let _cascade = Cascade { active: &self.namespace_cleanup, name: &key.name };
         if self.store.resource_version_of(key) != resource_version(&marked) {
             return Ok(marked);
         }
@@ -5508,8 +5830,15 @@ impl ApiState {
         self.store.update(key.clone(), marked, expected).map(Some)
     }
 
-    /// A stopped Pod can relinquish storage and devices before its object is deleted.
+    #[cfg(test)]
     pub(crate) fn finish_pod_deletion(&self, node: &str, ns: &str, name: &str, uid: &str, csi_released: bool, dra_released: bool) {
+        self.finish_pod_deletion_fenced(node, ns, name, uid, csi_released, dra_released, &Default::default());
+    }
+
+    /// A stopped Pod can relinquish storage and devices before its object is deleted.
+    pub(crate) fn finish_pod_deletion_fenced(
+        &self, node: &str, ns: &str, name: &str, uid: &str, csi_released: bool, dra_released: bool, fence: &super::store::CommitFence,
+    ) {
         use super::controllers::{csi, dra, util};
         let key = ObjectKey::new("", "pods", ns, name);
         let rt = self.builtin("", "pods");
@@ -5531,9 +5860,9 @@ impl ApiState {
                 pod["metadata"]["finalizers"].as_array_mut().unwrap().retain(|f| {
                     !(release_csi && f == csi::POD_PROTECTION || release_dra && f == dra::POD_PROTECTION)
                 });
-                self.commit_update(&rt, key.clone(), pod, expected, None)
+                self.commit_update_guarded(&rt, key.clone(), pod, expected, None, fence.clone())
             } else if deleting && !has_finalizers(&pod) {
-                self.store.delete(&key, expected)
+                self.store.delete_fenced(&key, expected, fence.clone())
             } else {
                 return;
             };
@@ -5581,6 +5910,11 @@ impl ApiState {
         peer: Option<&EventPeerView>,
         fence: super::store::CommitFence,
     ) -> Result<Value, StoreError> {
+        let _isolation;
+        if self.changes_namespace_isolation(&key, &new) {
+            _isolation = self.isolation_write.try_lock().map_err(|_| StoreError::Conflict)?;
+            self.verify_namespace_isolation(&key)?;
+        }
         if !fence_visible(&self.store, &fence) {
             return Err(StoreError::Conflict);
         }
@@ -5638,6 +5972,11 @@ impl ApiState {
         let Some(backend) = &self.etcd else {
             return self.commit_update_guarded(rt, key, new, expected, peer, fence);
         };
+        let _isolation;
+        if self.changes_namespace_isolation(&key, &new) {
+            _isolation = self.isolation_write.lock().await;
+            self.verify_namespace_isolation(&key)?;
+        }
         if !fence_visible(&self.store, &fence) {
             return Err(StoreError::Conflict);
         }
@@ -6102,11 +6441,6 @@ impl ApiState {
             defaults::containers(&mut ecs);
             if result.pointer("/spec/ephemeralContainers") != Some(&ecs) {
                 result["spec"]["ephemeralContainers"] = ecs;
-                let level = super::podsecurity::enforced(namespace.as_ref());
-                let violations = super::podsecurity::violations(level, &result);
-                if !violations.is_empty() {
-                    return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden", format!("pods \"{url_name}\" is forbidden: {}", super::podsecurity::message(level, &violations))));
-                }
                 let generation = meta(old).get("generation").and_then(Value::as_i64).unwrap_or(1);
                 result["metadata"]["generation"] = json!(generation + 1);
             }
@@ -6270,6 +6604,87 @@ impl ApiState {
         Ok(PreparedUpdate { object: new, peer })
     }
 
+    /// Projected credentials use the already authorized Pod snapshot and its
+    /// UID. A same-name replacement cannot inherit this token.
+    pub(super) fn mint_agent_token(&self, pod: &Value, sa: &str, audience: &str, lifetime: i64) -> Option<String> {
+        use super::controllers::util;
+        let ns = util::s(pod, "/metadata/namespace");
+        let node = util::s(pod, "/spec/nodeName");
+        let account = self.get_object("", "serviceaccounts", ns, sa).filter(|obj| !util::is_deleting(obj))?;
+        let node_object = self.get_object("", "nodes", "", node).filter(|obj| !util::is_deleting(obj))?;
+        let binding = super::sa_token::Binding {
+            pod: Some((util::name(pod), util::uid(pod).to_owned())),
+            node: Some((node.to_owned(), util::uid(&node_object).to_owned())),
+            ..Default::default()
+        };
+        let audiences = if audience.is_empty() {
+            super::sa_token::DEFAULT_AUDIENCES.iter().map(|audience| (*audience).to_owned()).collect()
+        } else {
+            vec![audience.to_owned()]
+        };
+        let lifetime = lifetime.clamp(600, 1_i64 << 32);
+        let claims = super::sa_token::claims(ns, sa, &util::uid(&account), &audiences, lifetime, &binding);
+        Some(self.signer.sign(&claims))
+    }
+
+    pub(super) fn kubelet_ca(&self) -> Result<tls::ClientCa> {
+        tls::ClientCa::derive_named(self.signer.seed("kubelet-serving-ca"), "litek8s-kubelet-serving-ca")
+    }
+
+    pub(super) async fn confirm_worker_reads(&self) -> Result<()> {
+        if let Some(cluster) = self.ha() {
+            cluster.read_barrier().await.map_err(anyhow::Error::msg)?;
+        }
+        if let Some(backend) = &self.etcd {
+            backend.barrier(None).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn check_kubelet_access(&self, node: &str, token: &str, endpoint: &str) -> u16 {
+        let subresource = match endpoint {
+            "/metrics/resource" => "metrics",
+            "/pods" => "pods",
+            _ => return 403,
+        };
+        if token.len() > 32 * 1024 || join::token_kind(self, token).is_some() {
+            return 401;
+        }
+        if self.confirm_worker_reads().await.is_err() {
+            return 503;
+        }
+        let identity = super::authn::authenticate_bearer(self, token, None, None).await;
+        let Ok(identity) = identity else { return 401 };
+        let mut attrs = super::rbac::Attributes::resource("get", "", "nodes", "", node);
+        attrs.subresource = subresource.into();
+        let policy = self.rbac.policy(self);
+        if policy.authorize(&identity.user, &attrs).allowed {
+            return 200;
+        }
+        if endpoint == "/pods" {
+            attrs.subresource = "proxy".into();
+            if policy.authorize(&identity.user, &attrs).allowed {
+                return 200;
+            }
+        }
+        403
+    }
+
+    pub(super) fn local_security(&self) -> Value {
+        let mut status = self.security.local(
+            self.authz.tokens.reload_failed(),
+            self.audit.as_ref().is_some_and(|audit| audit.sink_unhealthy()),
+        );
+        status["podSecurityDefault"] = json!(if self.baseline_for("default") { "baseline" } else { "privileged" });
+        status
+    }
+
+    pub(super) fn audit_agent_denial(&self, node: &str, reason: &'static str) {
+        if let Some(audit) = &self.audit {
+            audit.agent_denial(node, reason);
+        }
+    }
+
     /// A signed token for a service account, optionally bound to an object.
     pub(crate) fn mint_token(
         &self,
@@ -6366,7 +6781,7 @@ impl ApiState {
                 audiences: tr["spec"]["audiences"].as_array().map(|audiences| audiences.iter().filter_map(Value::as_str).map(str::to_owned).collect()),
                 expiration_seconds: Some(tr["spec"]["expirationSeconds"].as_i64().unwrap_or(3600).max(600)),
                 bound_object_ref: (!kind.is_empty()).then_some(BoundObjectRef {
-                    api_version: "", kind, name: reference["name"].as_str().unwrap_or_default(), uid: None,
+                    api_version: "", kind, name: reference["name"].as_str().unwrap_or_default(), uid: reference["uid"].as_str(),
                 }),
             }
         };
@@ -6379,7 +6794,36 @@ impl ApiState {
             validate_token_request(&tr, ns, sa, expiration)?;
         }
         let now = chrono::Utc::now();
-        let (token, refresh_at) = self.mint_token(ns, sa, audiences.clone(), expiration, spec.bound_object_ref)?;
+        let (token, refresh_at) = if let Some(user) = req.user.as_ref().filter(|user| !user.is_master())
+            && let Some(node) = super::node_authz::node_name(user)
+        {
+            let denied = || ApiError::new(StatusCode::FORBIDDEN, "Forbidden", "node token requests require a live assigned Pod and its declared token projection");
+            let binding = spec.bound_object_ref.filter(|binding| binding.kind == "Pod").ok_or_else(denied)?;
+            let revision = self.store.current_rv();
+            let pod = self.get_object("", "pods", ns, binding.name).filter(|pod| {
+                use super::controllers::util;
+                util::is_active(pod) && util::s(pod, "/spec/nodeName") == node
+                    && util::s(pod, "/spec/serviceAccountName") == sa
+                    && binding.uid.is_some_and(|uid| uid == util::uid(pod))
+            }).ok_or_else(denied)?;
+            let audience = if audiences.len() == super::sa_token::DEFAULT_AUDIENCES.len()
+                && super::sa_token::DEFAULT_AUDIENCES.iter().all(|default| audiences.iter().any(|audience| audience == default))
+            {
+                ""
+            } else if let [audience] = audiences.as_slice() {
+                audience
+            } else {
+                return Err(denied());
+            };
+            if !super::agent::hub::allows_token_projection(&pod, audience, expiration) {
+                return Err(denied());
+            }
+            let token = self.mint_agent_token(&pod, sa, audience, expiration)
+                .filter(|_| self.store.current_rv() == revision).ok_or_else(denied)?;
+            (token, now.timestamp() + expiration.clamp(600, 1_i64 << 32))
+        } else {
+            self.mint_token(ns, sa, audiences.clone(), expiration, spec.bound_object_ref)?
+        };
         tr["kind"] = json!("TokenRequest");
         tr["apiVersion"] = json!("authentication.k8s.io/v1");
         if !tr.get("metadata").is_some_and(Value::is_object) {
@@ -6409,7 +6853,7 @@ impl ApiState {
         let token = spec["token"].as_str().filter(|token| !token.is_empty())
             .ok_or_else(|| ApiError::bad_request("token is required for TokenReview in authentication"))?;
         let wanted = Option::<Vec<&str>>::deserialize(&spec["audiences"]).map_err(|e| ApiError::bad_request(format!("invalid TokenReview audiences: {e}")))?.unwrap_or_default();
-        let wanted = if wanted.is_empty() { &super::sa_token::DEFAULT_AUDIENCES[..] } else { wanted.as_slice() };
+        let wanted = (!wanted.is_empty()).then_some(wanted.as_slice());
         // Upstream reviews a synthetic request bearing only this credential.
         let header = format!("Bearer {token}");
         let Some(token) = super::authn::bearer_token(&header) else {
@@ -6752,6 +7196,26 @@ impl ApiState {
         Ok(())
     }
 
+    pub(super) fn network_dual_stack(&self) -> bool {
+        self.network.cluster_cidr_v6.is_some()
+    }
+
+    fn baseline_for(&self, ns: &str) -> bool {
+        !matches!(ns, "kube-system" | "kube-public" | "kube-node-lease")
+            && (self.pod_security_baseline || self.store.get(&pod_security_default_key()).is_some())
+    }
+
+    fn check_pod_security(&self, ns: &str, pod: &Value) -> Result<(), ApiError> {
+        let namespace = self.store.get(&ObjectKey::new("", "namespaces", "", ns));
+        let baseline = self.baseline_for(ns);
+        super::podsecurity::observe(namespace.as_ref(), pod);
+        if let Some(message) = super::podsecurity::enforcement(namespace.as_ref(), baseline).check(pod) {
+            let name = name_of(pod);
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden", format!("pods \"{name}\" is forbidden: {message}")));
+        }
+        Ok(())
+    }
+
     /// Admission for a new pod: RuntimeClass (must exist; adds its overhead
     /// and scheduling constraints) and LimitRanger.
     fn admit_pod(&self, rt: &ResourceType, ns: &str, pod: &mut Value) -> Result<(), ApiError> {
@@ -6818,11 +7282,6 @@ impl ApiState {
         if super::podsecurity::untrusted(namespace.as_ref()) {
             super::podsecurity::default_resources(pod);
         }
-        let level = super::podsecurity::enforced(namespace.as_ref());
-        let violations = super::podsecurity::violations(level, pod);
-        if !violations.is_empty() {
-            return Err(forbidden(super::podsecurity::message(level, &violations)));
-        }
         if let Some(spec) = pod.get("spec").and_then(Value::as_object) {
             let qos = defaults::qos_class(spec);
             pod["status"]["qosClass"] = json!(qos);
@@ -6847,6 +7306,23 @@ impl ApiState {
                 obj["metadata"]["labels"]["kubernetes.io/metadata.name"] = json!(name);
                 if let Some(msg) = super::podsecurity::invalid_namespace_label(obj) {
                     return Err(ApiError::invalid_fields(rt, &name, &[msg]));
+                }
+                if let Some(old) = old {
+                    let before = super::podsecurity::enforcement(Some(old), self.baseline_for(&name));
+                    let after = super::podsecurity::enforcement(Some(obj), self.baseline_for(&name));
+                    let becoming_untrusted = super::podsecurity::untrusted(Some(obj)) && !super::podsecurity::untrusted(Some(old));
+                    if becoming_untrusted || after != before {
+                        let (pods, _) = self.store.list("", "pods", Some(&name));
+                        if becoming_untrusted && self.namespace_has_unguarded_workloads(&name) {
+                            return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden",
+                                "stop existing workloads before enabling untrusted isolation in this namespace"));
+                        }
+                        for pod in pods.iter().filter(|pod| super::controllers::util::is_active(pod)).take(3000) {
+                            if let Some(message) = after.check(pod) {
+                                add_warning(format!("Existing pod {} {message}", name_of(pod)));
+                            }
+                        }
+                    }
                 }
                 if old.is_none() {
                     obj["spec"]["finalizers"] = json!(["kubernetes"]);
@@ -7490,9 +7966,6 @@ impl ApiState {
         stored: &Value,
         peer: Option<&EventPeerView>,
     ) -> Result<(), StoreError> {
-        if rt.group == super::rbac::GROUP {
-            self.rbac.invalidate();
-        }
         match (rt.group.as_str(), rt.plural.as_str()) {
             (CRD_GROUP, CRD_RESOURCE) if is_crd(rt) => self.sync_crd_registration(stored),
             ("", "namespaces") => {
@@ -7943,9 +8416,6 @@ impl ApiState {
     }
 
     fn after_delete(&self, rt: &ResourceType, gone: &Value) {
-        if rt.group == super::rbac::GROUP {
-            self.rbac.invalidate();
-        }
         if is_crd(rt) {
             self.sync_crd_registration(gone);
         }
@@ -7969,6 +8439,7 @@ impl ApiState {
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
         let fields = FieldSelector::parse(req.q("fieldSelector").unwrap_or_default())
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        let guard = self.node_collection_guard(rt, &fields, req)?;
         let send_initial = req.q("sendInitialEvents") == Some("true");
         let since = match req.q("resourceVersion") {
             None | Some("0") => None,
@@ -8025,7 +8496,11 @@ impl ApiState {
         };
         let mut initial: VecDeque<Value> = VecDeque::new();
         let (subscription, floor) = match since {
-            Some(rv) => match self.store.subscribe_for(Some(rv), &wanted) {
+            Some(rv) => match if guard.as_ref().is_some_and(|guard| !guard.includes_revision(rv)) {
+                Err(StoreError::Gone)
+            } else {
+                self.store.subscribe_for(Some(rv), &wanted)
+            } {
                 Ok(sub) => (sub, rv),
                 // Like kube-apiserver: a resourceVersion older than the
                 // history fails as an ERROR event on a 200 stream, not as a
@@ -8153,9 +8628,13 @@ impl ApiState {
             };
             // Live delivery, replay and lag recovery all stop at the same
             // identity transition and require a fresh list.
+            let guard_current = || guard.as_ref().is_none_or(|guard| guard.valid(&state));
             let send_change = async |e: &WatchEvent, seen: &mut std::collections::HashMap<String, bool>| {
                 if !wanted(&e.key) {
                     return true;
+                }
+                if !guard_current() {
+                    return false;
                 }
                 if e.event == super::store::EventType::Invalidated {
                     if e.object.as_array().is_some_and(|objects| {
@@ -8170,7 +8649,30 @@ impl ApiState {
                     seen.insert(format!("{}/{}", e.key.namespace, e.key.name), false);
                     return true;
                 }
+                if let Some(guard) = guard.as_ref().filter(|_| resumed && pod_defaults && e.event == super::store::EventType::Modified) {
+                    let key = format!("{}/{}", e.key.namespace, e.key.name);
+                    if !seen.contains_key(&key) {
+                        if let Some(previous) = state.store.previous_object(e) {
+                            let matched = guard.owns_pod(&previous) && sel_labels.matches(&previous)
+                                && sel_fields.matches_with_pod_defaults(&previous, true);
+                            seen.insert(key, matched);
+                        } else if guard.owns_pod(&e.object)
+                            && !(sel_labels.matches(&e.object) && sel_fields.matches_with_pod_defaults(&e.object, true))
+                        {
+                            let status = watch_expired("Previous Pod selection is unavailable. Relist to resume.".into());
+                            let _ = tx.send(encode(status)).await;
+                            return false;
+                        }
+                    }
+                }
                 if let Some(kind) = classify(e, seen) {
+                    // A scoped kubelet watch never returns the new object of
+                    // an assignment that has stopped matching its selector.
+                    if pod_defaults && guard.as_ref().is_some_and(|guard| !guard.owns_pod(&e.object)) {
+                        let status = watch_expired("Pod assignment changed. Relist to resume.".into());
+                        let _ = tx.send(encode(status)).await;
+                        return false;
+                    }
                     let event = json!({"type": kind, "object": e.object});
                     return tx.send(encode(event)).await.is_ok();
                 }
@@ -8203,6 +8705,9 @@ impl ApiState {
                 }
                 let mut work = 0;
                 for event in initial {
+                    if !guard_current() {
+                        return None;
+                    }
                     if is_event {
                         if work >= INITIAL_EVENT_BATCH_BYTES {
                             tokio::task::yield_now().await;
@@ -8265,7 +8770,7 @@ impl ApiState {
                     _ = tokio::time::sleep_until(deadline) => return,
                     _ = tx.closed() => return,
                     _ = tick.tick() => {
-                        if tx.is_closed() {
+                        if tx.is_closed() || !guard_current() {
                             return;
                         }
                         if bookmarks {
@@ -8596,6 +9101,10 @@ impl ApiState {
         self.ha.get().cloned()
     }
 
+    pub(super) fn etcd_backend(&self) -> Option<&super::etcd::Backend> {
+        self.etcd.as_deref()
+    }
+
     pub(crate) fn etcd_multi(&self) -> Option<&super::etcd::multi::Multi> {
         self.etcd.as_ref()?.multi()
     }
@@ -8615,6 +9124,23 @@ impl ApiState {
     pub(super) fn trusts_etcd_peer(&self, presented: &str, conn: &super::authn::Conn) -> bool {
         conn.encrypted && self.etcd_multi().is_some_and(|multi| {
             super::authn::constant_time_eq(presented.as_bytes(), multi.peers.secret().as_bytes())
+        })
+    }
+
+    pub(super) fn trusts_raft_forward(&self, headers: &hyper::HeaderMap, conn: &super::authn::Conn) -> bool {
+        if !conn.encrypted {
+            return false;
+        }
+        self.ha.get().is_some_and(|cluster| {
+            if let Some(peer) = &conn.peer {
+                peer.valid_now()
+                    && headers.get(super::ha::net::FORWARDED_HEADER).and_then(|value| value.to_str().ok()) == Some(peer.name.as_str())
+                    && cluster.peer_member(&peer.name).is_some()
+            } else {
+                cluster.accepts_legacy_peer() && headers.get(super::authn::FORWARDED_AUTH_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|secret| super::authn::constant_time_eq(secret.as_bytes(), cluster.peers.secret().as_bytes()))
+            }
         })
     }
 
@@ -8676,7 +9202,8 @@ impl ApiState {
         use super::ha::net::{APPLIED_HEADER, FORWARDED_HEADER};
         let cluster = self.ha().ok_or_else(|| (ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "not a cluster member"), true))?;
         let build = || {
-            let mut request = forwarded_request(req, addr, path.as_deref().unwrap_or(&req.path), cluster.peers.secret(), None)?;
+            let legacy_secret = if cluster.peers.uses_mtls() { "" } else { cluster.peers.secret() };
+            let mut request = forwarded_request(req, addr, path.as_deref().unwrap_or(&req.path), legacy_secret, None)?;
             request.headers_mut().insert(FORWARDED_HEADER, HeaderValue::from_str(&cluster.name)?);
             Ok(request)
         };
@@ -8828,6 +9355,13 @@ impl ApiState {
             self.settle_policy_write(attrs, submitted, &mut obj)?;
         }
         self.settle_admitted_write(attrs, &mut obj, allocation)?;
+        if attrs.rt.group == "coordination.k8s.io" && attrs.rt.plural == "leases" {
+            let verb = if attrs.operation == "CREATE" { "create" } else { "update" };
+            super::node_authz::restrict_lease(attrs.user, attrs.rt, verb, attrs.namespace, attrs.name)?;
+            if super::controllers::util::s(&obj, "/metadata/name") != attrs.name {
+                return Err(ApiError::bad_request("admission changed the Lease name"));
+            }
+        }
         admission::validate(self, attrs, &mut obj).await?;
         Ok((obj, submitted))
     }
@@ -8887,9 +9421,16 @@ impl ApiState {
     }
 
     /// Create an object; `metadata.generateName` is honoured.
-    pub(crate) fn create_object(&self, group: &str, plural: &str, ns: Option<&str>, mut obj: Value) -> Result<Value, ApiError> {
+    pub(crate) fn create_object(&self, group: &str, plural: &str, ns: Option<&str>, obj: Value) -> Result<Value, ApiError> {
+        self.create_object_fenced(group, plural, ns, obj, None, Default::default())
+    }
+
+    pub(crate) fn create_object_fenced(
+        &self, group: &str, plural: &str, ns: Option<&str>, mut obj: Value,
+        protects: Option<(ObjectKey, u64)>, fence: super::store::CommitFence,
+    ) -> Result<Value, ApiError> {
         let rt = self.internal_rt(group, plural)?;
-        let precondition = self.crd_create_precondition(&rt)?;
+        let precondition = self.crd_create_precondition(&rt)?.or(protects);
         let generated = name_of(&obj).is_empty();
         let mut allocation = self.service_allocation(false);
         self.prepare_create(&rt, ns, &mut obj, true)?;
@@ -8924,6 +9465,14 @@ impl ApiState {
         for _ in 0..5 {
             let name = name_of(&obj);
             let mut key = key_for(&rt, ns, &name);
+            let _isolation;
+            let precondition = if is_pods(&rt) {
+                _isolation = self.isolation_write.try_lock()
+                    .map_err(|_| ApiError::from_store(StoreError::Conflict, &rt, &name))?;
+                self.pod_namespace_revision(&key, &obj).map_err(|err| ApiError::from_store(err, &rt, &name))?
+            } else {
+                precondition.clone()
+            };
             let mut input = obj.clone();
             let group = Self::event_create_storage(&mut key, &mut input);
             if dra_api::versioned(&rt) {
@@ -8931,7 +9480,7 @@ impl ApiState {
             }
             let absent = event_peer(&key);
             let committed = self
-                .commit_guarded(MutationKind::Create, key, Some(input), None, precondition.clone(), absent.clone())
+                .commit_guarded_with_fence(MutationKind::Create, key, Some(input), None, (precondition, absent.clone()), fence.clone())
                 .map_err(|error| self.map_event_create_conflict(error, absent.as_ref()));
             match committed {
                 Ok(stored) => {
@@ -8983,6 +9532,12 @@ impl ApiState {
     /// the resourceVersion `obj` carries.
     pub(crate) fn update_object(&self, group: &str, plural: &str, obj: Value) -> Result<Value, ApiError> {
         self.internal_update(group, plural, obj, None, None, Default::default())
+    }
+
+    pub(crate) fn update_object_fenced(
+        &self, group: &str, plural: &str, obj: Value, fence: super::store::CommitFence,
+    ) -> Result<Value, ApiError> {
+        self.internal_update(group, plural, obj, None, None, fence)
     }
 
     /// Commit the bundled scheduler's assignment through Pod admission.
@@ -9166,6 +9721,33 @@ impl ApiState {
             .map_err(|e| ApiError::from_store(e, &rt, &name))
     }
 
+    pub(crate) fn delete_worker_pcr(&self, obj: &Value, fence: super::store::CommitFence) -> Result<(), ApiError> {
+        let rt = self.internal_rt(super::certificates::GROUP, "podcertificaterequests")?;
+        let ns = super::controllers::util::s(obj, "/metadata/namespace");
+        let name = name_of(obj);
+        let key = key_for(&rt, Some(ns), &name);
+        self.admit_internal(
+            &InternalAdmission { rt: &rt, operation: "DELETE", namespace: ns, name: &name, sub: None, old: Some(obj) },
+            obj.clone(),
+            &mut self.service_allocation(false),
+        )?;
+        let expected = resource_version(obj);
+        if has_finalizers(obj) {
+            if !super::controllers::util::is_deleting(obj) {
+                let mut marked = obj.clone();
+                marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+                marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+                self.store.update_fenced(key, marked, expected, fence)
+                    .map_err(|error| ApiError::from_store(error, &rt, &name))?;
+            }
+        } else {
+            let gone = self.store.delete_fenced(&key, expected, fence)
+                .map_err(|error| ApiError::from_store(error, &rt, &name))?;
+            self.after_delete(&rt, &gone);
+        }
+        Ok(())
+    }
+
     pub(crate) fn delete_named_at_version(&self, group: &str, plural: &str, ns: &str, name: &str, expected: Option<u64>) -> Result<Value, ApiError> {
         let rt = self.internal_rt(group, plural)?;
         let key = key_for(&rt, Some(ns), name);
@@ -9182,6 +9764,10 @@ impl ApiState {
 
     pub(crate) fn join_secret(&self) -> &str {
         &self.join_secret
+    }
+
+    pub(super) fn token_signer(&self) -> &super::sa_token::TokenSigner {
+        &self.signer
     }
 
     pub(crate) fn join_lock(&self) -> &std::sync::Mutex<()> {
@@ -12352,6 +12938,33 @@ mod tests {
     }
 
     #[test]
+    fn installed_pod_security_defaults_apply_only_to_new_clusters() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut fresh = ApiState::open_with(
+            Arc::new(Store::open(Some(temp.path()))?),
+            Some(temp.path()),
+            "127.0.0.1:0".into(),
+            false,
+        )?;
+        fresh.pod_security_baseline_on_install = true;
+        fresh.bootstrap()?;
+        assert!(fresh.baseline_for("default"));
+        assert!(!fresh.baseline_for("kube-system"));
+        drop(fresh);
+
+        let reopened = ApiState::open(Some(temp.path()), "127.0.0.1:0".into(), false)?;
+        assert!(reopened.baseline_for("default"));
+        assert_eq!(reopened.local_security()["podSecurityDefault"], "baseline");
+
+        let mut existing = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        existing.pod_security_baseline_on_install = true;
+        existing.bootstrap()?;
+        assert!(!existing.baseline_for("default"));
+        assert_eq!(existing.local_security()["podSecurityDefault"], "privileged");
+        Ok(())
+    }
+
+    #[test]
     fn dual_stack_bootstrap_adopts_the_legacy_network_marker() -> Result<()> {
         let mut api = ApiState::open_with(Arc::new(Store::open(None)?), None, "127.0.0.1:0".into(), false)?;
         api.network.cluster_cidr_v6 = Some("fd42:42:42::/56".into());
@@ -12440,12 +13053,12 @@ mod tests {
         api.create_object("", "namespaces", None, json!({"metadata": {"name": "work"}}))?;
         api.create_object("", "configmaps", Some("work"), json!({"metadata": {"name": "config"}}))?;
 
-        let cleanup = api.namespace_cleanup.lock().unwrap();
+        api.namespace_cleanup.lock().unwrap().insert("work".into());
         let namespace = api.delete_named("", "namespaces", "", "work")?;
         assert_eq!(namespace["status"]["phase"], "Terminating");
         assert!(namespace["metadata"]["deletionTimestamp"].is_string());
         assert!(api.get_object("", "configmaps", "work", "config").is_some());
-        drop(cleanup);
+        api.namespace_cleanup.lock().unwrap().remove("work");
 
         assert!(!api.resume_namespace_deletion(namespace)?);
         assert!(api.get_object("", "namespaces", "", "work").is_none());
@@ -12499,7 +13112,7 @@ mod tests {
             headers: hyper::HeaderMap::new(),
             upgrade: std::sync::Mutex::new(None),
             user: None,
-            impersonator: None, etcd_forwarded: false,
+            impersonator: None, etcd_forwarded: false, peer: None,
         };
         let spec = json!({"devices": {"requests": [{"name": "gpu", "deviceClassName": "gpu.example.com"}]}});
         let wanted = json!({"allocation": {"devices": {"results": [
@@ -12585,7 +13198,7 @@ mod tests {
                     headers: hyper::HeaderMap::new(),
                     upgrade: std::sync::Mutex::new(None),
                     user: None,
-                    impersonator: None, etcd_forwarded: false,
+                    impersonator: None, etcd_forwarded: false, peer: None,
                 };
                 let result = if method == Method::PUT {
                     api.update(&rt, Some("default"), "claim", None, &req).await
@@ -12647,7 +13260,7 @@ mod tests {
             method, path: String::new(), query: HashMap::new(), raw_query: String::new(),
             watching: false, deadline: None, audit: None,
             accept: String::new(), content_type: content_type.into(), body: Bytes::from(value.to_string()),
-            headers: hyper::HeaderMap::new(), upgrade: std::sync::Mutex::new(None), user: None, impersonator: None, etcd_forwarded: false,
+            headers: hyper::HeaderMap::new(), upgrade: std::sync::Mutex::new(None), user: None, impersonator: None, etcd_forwarded: false, peer: None,
         }
     }
 
@@ -12929,7 +13542,7 @@ mod tests {
         assert_eq!(secrets["kind"], "SecretList");
         let me = admin.json(Method::POST, "/apis/authentication.k8s.io/v1/selfsubjectreviews", Some(&json!({}))).await.unwrap();
         assert_eq!(me["status"]["userInfo"]["username"], "system:admin");
-        assert!(me["status"]["userInfo"]["groups"].as_array().unwrap().contains(&json!("system:masters")));
+        assert!(me["status"]["userInfo"]["groups"].as_array().unwrap().contains(&json!(tls::ADMIN_GROUP)));
         // The same server over TLS without the certificate: 401.
         let mut anonymous = doc.clone();
         anonymous["users"][0]["user"] = serde_yaml::Value::Mapping(Default::default());
@@ -12945,6 +13558,188 @@ mod tests {
         forged["users"][0]["user"]["client-key-data"] = b64.encode(other.1).into();
         let forged = crate::ui::kube_endpoint_for(&forged, "litek8s", dir.path()).unwrap();
         assert!(forged.json(Method::GET, "/api/v1/namespaces/kube-system/secrets", None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn plaintext_opt_in_preserves_rbac_and_adds_warning() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for allow_http in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut state = ApiState::open(None, addr.to_string(), false).unwrap();
+            state.set_authorization_mode(super::super::rbac::Mode::Rbac);
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("kubeconfig");
+            write_admin_kubeconfig(&path, state.tls().unwrap(), addr).unwrap();
+            let mut doc: serde_yaml::Value = serde_yaml::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            doc["users"][0]["user"] = serde_yaml::Value::Mapping(Default::default());
+            let tls = crate::ui::kube_endpoint_for(&doc, "litek8s", directory.path()).unwrap();
+            let plain = crate::ui::client::Endpoint::parse_http(&format!("http://{addr}"), None).unwrap();
+            let server = tokio::spawn(serve_listener_filtered(Arc::new(state), listener, false, allow_http));
+            let request = |endpoint: crate::ui::client::Endpoint, path| async move {
+                let mut stream = endpoint.connect().await.unwrap();
+                let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+                stream.write_all(request.as_bytes()).await.unwrap();
+                let mut response = Vec::new();
+                let _ = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut response)).await.unwrap();
+                String::from_utf8(response).unwrap()
+            };
+            for (path, code) in [("/readyz", "200"), ("/api/v1/namespaces/default/secrets", "401")] {
+                let secure = request(tls.clone(), path).await;
+                assert!(secure.starts_with(&format!("HTTP/1.1 {code} ")), "{secure}");
+                assert!(!secure.contains("plaintext HTTP"));
+                let insecure = request(plain.clone(), path).await;
+                if allow_http {
+                    assert!(insecure.starts_with(&format!("HTTP/1.1 {code} ")), "{insecure}");
+                    assert!(insecure.contains("used plaintext HTTP"), "{insecure}");
+                } else {
+                    assert!(!insecure.starts_with("HTTP/"), "{insecure}");
+                }
+            }
+            if allow_http {
+                for path in ["/apis/agent.litek8s.dev/v1/connect", "/apis//agent.litek8s.dev/v1/connect"] {
+                    let insecure = request(plain.clone(), path).await;
+                    assert!(insecure.starts_with("HTTP/1.1 400 "), "{insecure}");
+                    assert!(insecure.contains("verified TLS is required"), "{insecure}");
+                }
+            }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn kubelet_can_create_only_its_own_lease() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        api.create_object("", "nodes", None, json!({"metadata": {"name": "worker"}})).unwrap();
+        let user = super::super::rbac::UserInfo {
+            username: "system:node:worker".into(),
+            groups: vec![super::super::authn::NODES.into()], ..Default::default()
+        };
+        let resource = api.resource("coordination.k8s.io", "leases").unwrap();
+        let path = "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases";
+        let attrs = super::super::rbac::attributes_of("POST", path, &Default::default());
+        assert!(super::super::node_authz::decide(&api, &user, &attrs).is_some_and(|decision| decision.allowed));
+        for (namespace, name, expected) in [("kube-node-lease", "worker", StatusCode::CREATED),
+            ("kube-node-lease", "other", StatusCode::FORBIDDEN), ("default", "worker", StatusCode::FORBIDDEN)] {
+            let body = json!({"apiVersion": "coordination.k8s.io/v1", "kind": "Lease", "metadata": {"name": name}});
+            let mut req = Req::for_test(Method::POST, "", "application/json", body.to_string().as_bytes());
+            req.user = Some(user.clone());
+            let code = match api.create(&resource, Some(namespace), &req).await {
+                Ok(response) => response.status(),
+                Err(error) => error.code,
+            };
+            assert_eq!(code, expected);
+        }
+        let mut req = Req::for_test(Method::PATCH, "fieldManager=kubelet", "application/apply-patch+yaml",
+            br#"{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"worker"}}"#);
+        req.user = Some(user);
+        let response = api.patch(&resource, Some("kube-node-lease"), "other", None, &req).await;
+        assert!(response.is_err_and(|error| error.code == StatusCode::BAD_REQUEST));
+        assert!(api.get_object("coordination.k8s.io", "leases", "kube-node-lease", "other").is_none());
+    }
+
+    #[tokio::test]
+    async fn kubelet_lists_and_watches_only_its_assignment() -> anyhow::Result<()> {
+        use super::super::{node_authz, rbac};
+
+        let mut state = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        state.authz.mode = rbac::Mode::Rbac;
+        let api = Arc::new(state);
+        let user = rbac::UserInfo {
+            username: "system:node:worker".into(),
+            groups: vec![super::super::authn::NODES.into()], ..Default::default()
+        };
+        let worker = ObjectKey::new("", "nodes", "", "worker");
+        let pod = |name, node| json!({"metadata": {"name": name, "namespace": "default"}, "spec": {"nodeName": node}});
+        api.store().create(worker.clone(), json!({"metadata": {"name": "worker", "uid": "original"}}))
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        for (name, node) in [("own", "worker"), ("other", "another-node")] {
+            api.store().create(ObjectKey::new("", "pods", "default", name), pod(name, node))
+                .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        }
+        let before_replacement = api.store().current_rv();
+        let path = "/api/v1/pods";
+        for (query, allowed) in [("fieldSelector=spec.nodeName%3Dworker", true),
+            ("fieldSelector=spec.nodeName%3Dworker&watch=true", true),
+            ("fieldSelector=spec.nodeName%3Danother-node&watch=true", false),
+            ("fieldSelector=spec.nodeName%21%3Dother", false), ("", false)] {
+            let attrs = rbac::attributes_of("GET", path, &Req::for_test(Method::GET, query, "", b"").query);
+            assert_eq!(node_authz::decide(&api, &user, &attrs).is_some(), allowed, "{query}");
+        }
+        let named = rbac::attributes_of("GET", "/api/v1/watch/namespaces/default/pods/other",
+            &Req::for_test(Method::GET, "fieldSelector=spec.nodeName%3Dworker", "", b"").query);
+        assert!(node_authz::decide(&api, &user, &named).is_none());
+        for selector in [json!({"rawSelector":"spec.nodeName=worker"}),
+            json!({"requirements":[{"key":"spec.nodeName","operator":"In","values":["worker"]}]})] {
+            let spec = json!({"resourceAttributes":{"group":"","resource":"pods","verb":"watch","fieldSelector":selector}});
+            assert_eq!(rbac::review_access(&api, rbac::Mode::Rbac, &user, &spec, None)["allowed"], true);
+        }
+
+        for spec in [json!({"resourceAttributes": {"resource": "pods", "verb": "watch", "name": "other",
+            "fieldSelector": {"rawSelector": "spec.nodeName=worker"}}}),
+            json!({"resourceAttributes": {"resource": "pods", "verb": "watch",
+                "fieldSelector": {"requirements": [
+                    {"key": "spec.nodeName", "operator": "In", "values": ["worker"]},
+                    {"key": "metadata.name", "operator": "invalid", "values": ["other"]}
+                ]}}})] {
+            assert_eq!(rbac::review_access(&api, rbac::Mode::Rbac, &user, &spec, None)["allowed"], false);
+        }
+
+        for selector in [json!({"rawSelector": "spec.nodeName=worker", "requirements": {}}),
+            json!({"rawSelector": true, "requirements": [{"key":"spec.nodeName","operator":"In","values":["worker"]}]})] {
+            let spec = json!({"resourceAttributes":{"resource":"pods","verb":"watch","fieldSelector":selector}});
+            assert_eq!(rbac::review_access(&api, rbac::Mode::Rbac, &user, &spec, None)["allowed"], false);
+        }
+        let mut req = Req::for_test(Method::GET,
+            "fieldSelector=spec.nodeName%3Dworker&watch=true&sendInitialEvents=true", "", b"");
+        req.user = Some(user.clone());
+        let pods = api.resource("", "pods").unwrap();
+        let mut watch = api.watch(&pods, None, &req, None).await.map_err(|err| anyhow::anyhow!(err.message))?.into_body();
+        let initial = watch.frame().await.unwrap()?.into_data().unwrap();
+        let initial: Value = serde_json::from_slice(&initial)?;
+        assert_eq!(initial["object"]["metadata"]["name"], "own");
+        let bookmark = watch.frame().await.unwrap()?.into_data().unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&bookmark)?["type"], "BOOKMARK");
+
+        let own = ObjectKey::new("", "pods", "default", "own");
+        let mut owner_pod = api.store().get(&own).unwrap();
+        owner_pod["status"]["phase"] = json!("Pending");
+        api.store().update(own.clone(), owner_pod.clone(), None).map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        let mut phase = Req::for_test(Method::GET, &format!(
+            "fieldSelector=spec.nodeName%3Dworker,status.phase%3DPending&watch=true&resourceVersion={}",
+            api.store().current_rv()
+        ), "", b"");
+        phase.user = Some(user.clone());
+        let mut phase_watch = api.watch(&pods, None, &phase, None).await.map_err(|err| anyhow::anyhow!(err.message))?.into_body();
+        owner_pod["status"]["phase"] = json!("Running");
+        api.store().update(own, owner_pod, None).map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        let departed = tokio::time::timeout(Duration::from_secs(2), phase_watch.frame()).await?.unwrap()?.into_data().unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&departed)?["type"], "DELETED");
+        // Drain the earlier live Pod changes before evaluating the old watch.
+        for _ in 0..2 {
+            let _ = tokio::time::timeout(Duration::from_secs(2), watch.frame()).await?.unwrap()?;
+        }
+
+        api.store().delete(&worker, None).map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        api.store().create(worker, json!({"metadata": {"name": "worker", "uid": "replacement"}}))
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        api.store().create(ObjectKey::new("", "pods", "default", "next"), pod("next", "worker"))
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        assert!(tokio::time::timeout(Duration::from_secs(2), watch.frame()).await?.is_none());
+        let mut old = Req::for_test(Method::GET,
+            &format!("fieldSelector=spec.nodeName%3Dworker&watch=true&resourceVersion={before_replacement}"), "", b"");
+        old.user = Some(user.clone());
+        let response = api.watch(&pods, None, &old, None).await.map_err(|err| anyhow::anyhow!(err.message))?.into_body();
+        let message: Value = serde_json::from_slice(&response.collect().await?.to_bytes())?;
+        assert_eq!(message["object"]["code"], 410);
+
+        let mut list = Req::for_test(Method::GET,
+            &format!("fieldSelector=spec.nodeName%3Dworker&resourceVersionMatch=Exact&resourceVersion={before_replacement}"), "", b"");
+        list.user = Some(user);
+        assert!(api.list(&pods, None, &list).await.is_err_and(|error| error.code == StatusCode::GONE));
+
+        Ok(())
     }
 
     fn request(method: Method, query: &str, content_type: &str, body: &[u8]) -> Req {
@@ -14372,6 +15167,21 @@ mod tests {
             ).await.unwrap_err();
             assert_eq!(conflict.code, StatusCode::CONFLICT);
         }
+    }
+
+    #[test]
+    fn independent_namespace_cascades_do_not_conflict() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        for name in ["first", "second"] {
+            api.create_object("", "namespaces", None, json!({"metadata": {"name": name}})).unwrap();
+        }
+        api.namespace_cleanup.lock().unwrap().insert("first".into());
+        let first = api.delete_named("", "namespaces", "", "first").unwrap();
+        assert_eq!(first["status"]["phase"], "Terminating");
+        api.delete_named("", "namespaces", "", "second").unwrap();
+        assert!(api.get_object("", "namespaces", "", "second").is_none());
+        api.namespace_cleanup.lock().unwrap().remove("first");
+        api.delete_named("", "namespaces", "", "first").unwrap();
     }
 
     #[test]

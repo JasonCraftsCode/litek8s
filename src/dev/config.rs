@@ -69,9 +69,29 @@ impl Publish {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum SecurityProfile {
+    #[default]
+    Secure,
+    LocalCompat,
+}
+
+impl SecurityProfile {
+    pub fn is_secure(&self) -> bool {
+        *self == Self::Secure
+    }
+
+    pub fn allows_http(self) -> bool {
+        self == Self::LocalCompat
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DevConfig {
+    #[serde(skip_serializing_if = "SecurityProfile::is_secure")]
+    pub security_profile: SecurityProfile,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpus: Option<usize>,
     /// MiB.
@@ -274,7 +294,7 @@ mod tests {
         std::fs::create_dir(&share).unwrap();
         let docker = DevConfig::parse("docker:\n  projects:\n    shop: {memory: 2Gi, cpus: 1.5}\n  defaults: {memory: 1Gi}\n").unwrap().docker;
         assert_eq!(docker.projects["shop"].memory, Some(crate::docker::budget::Memory(2 << 30)));
-        let c = DevConfig { cpus: Some(1), memory: Some(2048), disk: Some(128), shares: vec![share.clone()], port: Some(7443), publish: Publish::All, docker, integrations: Default::default() };
+        let c = DevConfig { security_profile: SecurityProfile::Secure, cpus: Some(1), memory: Some(2048), disk: Some(128), shares: vec![share.clone()], port: Some(7443), publish: Publish::All, docker, integrations: Default::default() };
         let path = dir.path().join("config.yaml");
         c.save_to(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();

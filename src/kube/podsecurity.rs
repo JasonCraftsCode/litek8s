@@ -3,7 +3,7 @@
 //! A Namespace's `pod-security.kubernetes.io/enforce` label (`privileged`,
 //! `baseline`, `restricted`) is enforced on its pods as upstream's built-in
 //! admission does: the checks of the Pod Security Standards, with upstream's
-//! messages. `warn` and `audit` are accepted and ignored.
+//! messages. The warn and audit modes use the same policy checks.
 //!
 //! `litek8s.dev/isolation: untrusted` on a Namespace declares that its pods
 //! run code nobody vouches for. The pod's author then has nothing to
@@ -23,6 +23,68 @@ pub const UNTRUSTED: &str = "untrusted";
 pub const PIDS_LIMIT: &str = "litek8s.dev/pids-limit";
 pub const DEFAULT_PIDS_LIMIT: i64 = 256;
 const ENFORCE: &str = "pod-security.kubernetes.io/enforce";
+const WARN: &str = "pod-security.kubernetes.io/warn";
+const AUDIT: &str = "pod-security.kubernetes.io/audit";
+const LATEST: u8 = 33;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Policy {
+    level: Level,
+    minor: u8,
+    latest: bool,
+}
+
+impl Policy {
+    pub(super) fn check(self, pod: &Value) -> Option<String> {
+        let failed = violations_at(self.level, self.minor, pod);
+        if failed.is_empty() {
+            return None;
+        }
+        let version = if self.latest { "latest".to_owned() } else { format!("v1.{}", self.minor) };
+        Some(format!("violates PodSecurity \"{}:{version}\": {}", self.level.as_str(), failed.join(", ")))
+    }
+}
+
+fn minor(version: &str) -> Option<u8> {
+    if version == "latest" {
+        return Some(LATEST);
+    }
+    version.strip_prefix("v1.")?.parse::<u8>().ok()
+}
+
+fn policy(namespace: Option<&Value>, label_key: &str, default: Level) -> Policy {
+    let level = label(namespace, label_key).and_then(Level::parse).unwrap_or(default);
+    let version_key = format!("{label_key}-version");
+    let version = label(namespace, &version_key).unwrap_or("latest");
+    Policy { level, minor: minor(version).unwrap_or(LATEST).min(LATEST), latest: version == "latest" }
+}
+
+pub(super) fn enforcement(namespace: Option<&Value>, baseline: bool) -> Policy {
+    if untrusted(namespace) {
+        return Policy { level: Level::Restricted, minor: LATEST, latest: true };
+    }
+    policy(namespace, ENFORCE, if baseline { Level::Baseline } else { Level::Privileged })
+}
+
+pub(super) fn observe(namespace: Option<&Value>, pod: &Value) {
+    if let Some(message) = policy(namespace, WARN, Level::Privileged).check(pod) {
+        super::server::add_warning(message);
+    }
+    if let Some(message) = policy(namespace, AUDIT, Level::Privileged).check(pod) {
+        super::server::add_audit_annotation("pod-security.kubernetes.io/audit-violations", message);
+    }
+}
+
+pub(crate) const NODE_GUARD: &str = "litek8s.dev/workload-guard-ready";
+
+pub(crate) fn node_has_guard(node: &Value) -> bool {
+    node.pointer("/metadata/annotations/litek8s.dev~1workload-guard-ready").and_then(Value::as_str) == Some("true")
+}
+
+pub(crate) fn requires_guard(pod: &Value) -> bool {
+    pod.pointer("/metadata/annotations/litek8s.dev~1isolation").and_then(Value::as_str) == Some(UNTRUSTED)
+}
+
 
 /// What a container of an untrusted namespace gets when neither it nor a
 /// LimitRange says.
@@ -86,12 +148,16 @@ pub fn pids_limit(namespace: Option<&Value>) -> i64 {
 
 /// A label value an invalid Namespace would carry: `None` when fine.
 pub fn invalid_namespace_label(namespace: &Value) -> Option<String> {
-    for key in [ENFORCE, "pod-security.kubernetes.io/warn", "pod-security.kubernetes.io/audit"] {
+    for key in [ENFORCE, WARN, AUDIT] {
         if let Some(v) = label(Some(namespace), key).filter(|v| Level::parse(v).is_none()) {
             return Some(format!("metadata.labels[{key}]: Invalid value: \"{v}\": must be one of privileged, baseline, restricted"));
         }
+        let version_key = format!("{key}-version");
+        if let Some(value) = label(Some(namespace), &version_key).filter(|value| minor(value).is_none()) {
+            return Some(format!("metadata.labels[{version_key}]: Invalid value: \"{value}\": must be latest or v1.<minor>"));
+        }
     }
-    label(Some(namespace), ISOLATION).filter(|v| *v != UNTRUSTED).map(|v| format!("metadata.labels[{ISOLATION}]: Invalid value: \"{v}\": must be {UNTRUSTED}"))
+    label(Some(namespace), ISOLATION).filter(|v| !matches!(*v, UNTRUSTED | "trusted")).map(|v| format!("metadata.labels[{ISOLATION}]: Invalid value: \"{v}\": must be trusted or {UNTRUSTED}"))
 }
 
 fn entry<'a>(map: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {
@@ -214,6 +280,8 @@ const SAFE_SYSCTLS: &[&str] = &[
     "net.ipv4.tcp_fin_timeout",
     "net.ipv4.tcp_keepalive_intvl",
     "net.ipv4.tcp_keepalive_probes",
+    "net.ipv4.tcp_rmem",
+    "net.ipv4.tcp_wmem",
 ];
 
 const RESTRICTED_VOLUMES: &[&str] = &["configMap", "csi", "downwardAPI", "emptyDir", "ephemeral", "persistentVolumeClaim", "projected", "secret"];
@@ -233,6 +301,10 @@ fn quoted_list(items: &[String]) -> String {
 /// Why `pod` (an object with `metadata` and `spec`) does not meet `level`:
 /// one entry per failed check; empty when it does.
 pub fn violations(level: Level, pod: &Value) -> Vec<String> {
+    violations_at(level, LATEST, pod)
+}
+
+fn violations_at(level: Level, minor: u8, pod: &Value) -> Vec<String> {
     let mut out = Vec::new();
     if level == Level::Privileged {
         return out;
@@ -302,7 +374,7 @@ pub fn violations(level: Level, pod: &Value) -> Vec<String> {
     let selinux_bad = |sc: &Value| {
         let Some(o) = sc.get("seLinuxOptions").filter(|o| o.is_object()) else { return false };
         let s = |f: &str| o.get(f).and_then(Value::as_str).unwrap_or_default();
-        !SELINUX_TYPES.contains(&s("type")) || !s("user").is_empty() || !s("role").is_empty()
+        (!SELINUX_TYPES.contains(&s("type")) || (s("type") == "container_engine_t" && minor < 31)) || !s("user").is_empty() || !s("role").is_empty()
     };
     if selinux_bad(pod_sc) || containers.iter().any(|c| selinux_bad(&sc(c))) {
         out.push("seLinuxOptions (pod or containers set forbidden securityContext.seLinuxOptions)".into());
@@ -326,7 +398,16 @@ pub fn violations(level: Level, pod: &Value) -> Vec<String> {
         .into_iter()
         .flatten()
         .filter_map(|s| s.get("name").and_then(Value::as_str))
-        .filter(|n| !SAFE_SYSCTLS.contains(n))
+        .filter(|n| {
+            let introduced = match *n {
+                "net.ipv4.ip_local_reserved_ports" => 27,
+                "net.ipv4.tcp_keepalive_time" | "net.ipv4.tcp_fin_timeout" |
+                "net.ipv4.tcp_keepalive_intvl" | "net.ipv4.tcp_keepalive_probes" => 29,
+                "net.ipv4.tcp_rmem" | "net.ipv4.tcp_wmem" => 32,
+                _ => 0,
+            };
+            minor < introduced || !SAFE_SYSCTLS.contains(n)
+        })
         .map(str::to_string)
         .collect();
     if !sysctls.is_empty() {

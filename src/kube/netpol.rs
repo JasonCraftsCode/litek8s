@@ -96,7 +96,7 @@ impl Snapshot {
             })
             .collect();
         peers.push(Peer { namespace: "kube-system".into(), object: dns_pod(), ip: None });
-        let guard = Guard { never: vec![LINK_LOCAL.to_string()], private: PRIVATE.iter().map(|c| c.to_string()).collect() };
+        let guard = Guard { never: vec![LINK_LOCAL.to_string()], private: PRIVATE.iter().map(|c| c.to_string()).collect(), closed: false };
         Self { policies: by_ns, namespaces: ns_map, peers, guard }
     }
 
@@ -117,7 +117,7 @@ impl Snapshot {
                 }
             }
         }
-        self.guard = Guard { never: never.into_iter().collect(), private: private.into_iter().collect() };
+        self.guard = Guard { never: never.into_iter().collect(), private: private.into_iter().collect(), closed: false };
         self
     }
 
@@ -136,7 +136,7 @@ impl Snapshot {
             return None;
         }
         let ns = util::s(pod, "/metadata/namespace");
-        let guarded = self.untrusted(ns);
+        let guarded = self.untrusted(ns) || super::podsecurity::requires_guard(pod);
         let mut out = PodRules::default();
         for policy in self.policies.get(ns).into_iter().flatten() {
             let selects = LabelSelector::from_object(Some(policy.pointer("/spec/podSelector").unwrap_or(&json!({})))).is_some_and(|s| s.matches(pod));

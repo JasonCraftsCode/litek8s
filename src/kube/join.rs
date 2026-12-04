@@ -38,10 +38,15 @@ use sha2::{Digest, Sha256};
 use super::controllers::util;
 use super::ip::{Cidr, Family};
 use super::server::{ApiError, ApiState};
+use super::store::{CommitFence, Mutation, MutationKind, ObjectKey, RevisionGuard, StoreError, resource_version};
 
 const TOKEN_PREFIX: &str = "K10";
 /// Header carrying the node password on join and connect.
 pub const PASSWORD_HEADER: &str = "x-litek8s-node-password";
+pub(super) const NEXT_PASSWORD_HEADER: &str = "x-litek8s-next-node-password";
+pub(super) const WORKER_RENEWAL_HEADER: &str = "x-litek8s-worker-password-renewal";
+const WORKER_PASSWORD_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+const NEXT_PASSWORD_FILE: &str = "node-password-next";
 /// Header naming the node whose password [`PASSWORD_HEADER`] carries, on
 /// API requests made with the agent token.
 pub const NODE_HEADER: &str = "x-litek8s-node";
@@ -148,6 +153,71 @@ pub fn agent_secret(join_secret: &str) -> String {
     sha256_hex(&format!("litek8s agent token\n{join_secret}"))[..32].to_string()
 }
 
+const WORKER_ENROLLMENT: &str = "litek8s-worker-v1";
+const WORKER_PASSWORD: &str = "litek8s-worker-password-v1";
+
+#[derive(Serialize, Deserialize)]
+struct WorkerEnrollment {
+    node: String,
+    expires: i64,
+    nonce: String,
+}
+
+fn worker_mac(secret: &str) -> ring::hmac::Key {
+    let label = ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes()), WORKER_ENROLLMENT.as_bytes());
+    ring::hmac::Key::new(ring::hmac::HMAC_SHA256, label.as_ref())
+}
+
+pub(crate) fn write_worker_enrollment(data: &Path, node: &str, lifetime: std::time::Duration, output: &Path) -> Result<()> {
+    anyhow::ensure!(valid_node_name(node), "invalid worker name");
+    anyhow::ensure!((30..=3600).contains(&lifetime.as_secs()), "worker enrollment lifetime must be between 30 seconds and one hour");
+    let secret = super::server::read_private(&data.join("join-token"))?;
+    let token = Token::parse(std::str::from_utf8(&secret)?)?;
+    let ca = super::tls::stored_ca(data)?;
+    let payload = WorkerEnrollment {
+        node: node.to_owned(), expires: chrono::Utc::now().timestamp() + lifetime.as_secs() as i64, nonce: random_hex(16),
+    };
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload)?);
+    let signature = ring::hmac::sign(&worker_mac(&token.secret), encoded.as_bytes());
+    let credential = format!("{WORKER_ENROLLMENT}.{encoded}.{}", hex::encode(signature.as_ref()));
+    super::server::write_private(output, Token::format(Some(&ca), &credential).as_bytes())
+}
+
+fn worker_enrollment(api: &ApiState, presented: &str, node: &str) -> Option<WorkerEnrollment> {
+    fn verify(secret: &str, presented: &str, node: &str) -> Option<WorkerEnrollment> {
+        if presented.len() > 1250 { return None }
+        let token = Token::parse(presented).ok()?;
+        let (payload, signature) = token.secret.strip_prefix(WORKER_ENROLLMENT)?.strip_prefix('.')?.split_once('.')?;
+        let signature = hex::decode(signature).ok()?;
+        ring::hmac::verify(&worker_mac(secret), payload.as_bytes(), &signature).ok()?;
+        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload).ok()?;
+        let enrollment: WorkerEnrollment = serde_json::from_slice(&decoded).ok()?;
+        (enrollment.node == node && enrollment.expires > chrono::Utc::now().timestamp()
+            && enrollment.nonce.len() == 32 && enrollment.nonce.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then_some(enrollment)
+    }
+    verify(api.join_secret(), presented, node)
+}
+
+fn consume_worker_enrollment(api: &ApiState, enrollment: &WorkerEnrollment) -> Result<(), ApiError> {
+    use super::store::{ObjectKey, StoreError};
+    use hyper::StatusCode;
+    const GROUP: &str = "internal.litek8s.dev";
+    const RESOURCE: &str = "workerenrollments";
+    let key = ObjectKey::new(GROUP, RESOURCE, "", &enrollment.nonce);
+    let now = chrono::Utc::now().timestamp();
+    if enrollment.expires <= now {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized", "worker enrollment token has expired"));
+    }
+    // The replay marker is independent of the Node and its password record.
+    // Deleting or replacing either must not make an enrollment usable again.
+    match api.store().create(key, json!({"metadata": {}, "expires": enrollment.expires})) {
+        Ok(_) => Ok(()),
+        Err(StoreError::AlreadyExists) => Err(ApiError::new(StatusCode::CONFLICT, "Conflict", "worker enrollment token has already been used")),
+        Err(_) => Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "could not record worker enrollment")),
+    }
+}
+
 /// Which of the cluster's secrets a presented token carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenKind {
@@ -155,6 +225,8 @@ pub enum TokenKind {
     Join,
     /// The agent token: joining nodes only.
     Agent,
+    /// A securely enrolled worker presents its private per-node password.
+    WorkerPassword,
 }
 
 /// What `presented` (a token, or its bare secret) is to `api`'s cluster.
@@ -162,6 +234,9 @@ pub(crate) fn token_kind(api: &ApiState, presented: &str) -> Option<TokenKind> {
     let secret = Token::parse(presented).map(|t| t.secret).unwrap_or_default();
     if secret.is_empty() {
         return None;
+    }
+    if secret == WORKER_PASSWORD {
+        return Some(TokenKind::WorkerPassword);
     }
     if constant_time_eq(secret.as_bytes(), api.join_secret().as_bytes()) {
         return Some(TokenKind::Join);
@@ -182,22 +257,21 @@ fn random_hex(bytes: usize) -> String {
 
 /// Read a secret kept in `path`, or make one (0600).
 fn load_or_create(path: &Path, bytes: usize) -> Result<String> {
-    if let Ok(existing) = std::fs::read_to_string(path) {
-        let existing = existing.trim().to_string();
-        if !existing.is_empty() {
-            return Ok(existing);
+    match super::server::read_private(path) {
+        Ok(existing) => {
+            let existing = String::from_utf8(existing)?.trim().to_string();
+            if !existing.is_empty() {
+                return Ok(existing);
+            }
         }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
     }
     let fresh = random_hex(bytes);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, &fresh).with_context(|| format!("failed to write {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
+    super::server::write_private(path, fresh.as_bytes())?;
     Ok(fresh)
 }
 
@@ -219,13 +293,45 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn bearer(req_auth: &str) -> &str {
-    req_auth.strip_prefix("Bearer ").or_else(|| req_auth.strip_prefix("bearer ")).unwrap_or_default().trim()
+    req_auth.strip_prefix("Bearer ").or_else(|| req_auth.strip_prefix("bearer "))
+        .map(str::trim).or_else(|| super::authn::bearer_token(req_auth)).unwrap_or_default()
 }
 
-/// Check a join/connect request's credentials for `node`.
-pub(crate) fn authorize(api: &ApiState, authorization: &str, node: &str, password: &str) -> Result<(), ApiError> {
+pub(super) fn is_worker_password_authorization(api: &ApiState, authorization: &str) -> bool {
+    super::authn::bearer_token(authorization).is_some_and(|token| token_kind(api, token) == Some(TokenKind::WorkerPassword))
+}
+
+#[derive(Debug)]
+enum EnrollmentTarget {
+    Pending(String),
+    Existing(String),
+}
+
+#[derive(Debug)]
+struct NodeEnrollment {
+    target: EnrollmentTarget,
+    credential: RevisionGuard,
+}
+
+/// Check enrollment credentials for `node` and capture the write authority.
+fn authorize(api: &ApiState, authorization: &str, node: &str, password: &str) -> Result<(bool, NodeEnrollment), ApiError> {
     use hyper::StatusCode;
-    if token_kind(api, bearer(authorization)).is_none() {
+    let presented = bearer(authorization);
+    let kind = token_kind(api, presented);
+    if kind == Some(TokenKind::WorkerPassword) {
+        let invalid = || ApiError::new(StatusCode::FORBIDDEN, "Forbidden", "worker credential no longer matches its Node");
+        if !valid_node_name(node) || password.len() < 16 {
+            return Err(invalid());
+        }
+        let key = worker_credential_key(node);
+        let (current, secret) = api.store().event_pair(&ObjectKey::new("", "nodes", "", node), &key);
+        let (_, current) = current.filter(|(_, node)| !util::is_deleting(node)).ok_or_else(invalid)?;
+        let uid = util::uid(&current);
+        let (rv, _) = secret.filter(|(_, secret)| scoped_password_matches(secret, password, &uid)).ok_or_else(invalid)?;
+        return Ok((true, NodeEnrollment { target: EnrollmentTarget::Existing(uid), credential: RevisionGuard { key, rv } }));
+    }
+    let enrollment = worker_enrollment(api, presented, node);
+    if kind.is_none() && enrollment.is_none() {
         return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized", "invalid join token"));
     }
     if !valid_node_name(node) {
@@ -234,11 +340,92 @@ pub(crate) fn authorize(api: &ApiState, authorization: &str, node: &str, passwor
     if password.len() < 16 {
         return Err(ApiError::bad_request("missing node password"));
     }
-    check_node_password(api, node, password)
-        .map_err(|message| ApiError::new(StatusCode::FORBIDDEN, "Forbidden", message))
+    if let Some(enrollment) = &enrollment {
+        consume_worker_enrollment(api, enrollment)?;
+    }
+    let pending = check_node_password(api, node, password)
+        .map_err(|message| ApiError::new(StatusCode::FORBIDDEN, "Forbidden", message))?;
+    Ok((enrollment.is_some(), pending))
 }
 
-fn valid_node_name(name: &str) -> bool {
+/// Connections use the credential of an enrolled Node and retain its UID.
+pub(crate) fn authorize_connection(api: &ApiState, authorization: &str, node: &str, password: &str) -> Result<(String, u64), ApiError> {
+    use hyper::StatusCode;
+    let kind = if is_worker_password_authorization(api, authorization) {
+        Some(TokenKind::WorkerPassword)
+    } else {
+        token_kind(api, bearer(authorization))
+    };
+    if kind.is_none() {
+        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized", "invalid agent credential"));
+    }
+    if kind == Some(TokenKind::WorkerPassword) && !worker_password_matches(api, node, password) {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden", "worker credential no longer matches its Node"));
+    }
+    let unauthorized = || ApiError::new(StatusCode::FORBIDDEN, "Forbidden", "node must enroll before connecting");
+    let uid = bind_node_password(api, node, password, false).ok_or_else(unauthorized)?;
+    let node_key = super::store::ObjectKey::new("", "nodes", "", node);
+    let (current, credential) = api.store().event_pair(&node_key, &worker_credential_key(node));
+    let (_, current) = current.filter(|(_, object)| util::uid(object) == uid && !util::is_deleting(object))
+        .ok_or_else(unauthorized)?;
+    let (credential_revision, _) = credential.filter(|(_, secret)| {
+        password_matches(secret, password, &util::uid(&current))
+            && (kind != Some(TokenKind::WorkerPassword) || secret["metadata"]["annotations"][PASSWORD_AUTH] == "true")
+    }).ok_or_else(unauthorized)?;
+    Ok((uid, credential_revision))
+}
+
+/// Rotate the credential of this Node incarnation. The next credential is
+/// accepted solely as confirmation when the same rotation already committed.
+pub(super) fn renew_worker_password(
+    api: &ApiState, authorization: &str, node: &str, current: &str, next: &str,
+) -> Result<(), ApiError> {
+    use hyper::StatusCode;
+    let denied = || ApiError::new(StatusCode::FORBIDDEN, "Forbidden", "worker credential no longer matches its Node");
+    if token_kind(api, bearer(authorization)) != Some(TokenKind::WorkerPassword) || !valid_node_name(node) {
+        return Err(denied());
+    }
+    if current.len() < 16 || next.len() != 48 || !next.bytes().all(|byte| byte.is_ascii_hexdigit()) || next == current {
+        return Err(ApiError::bad_request("invalid next worker credential"));
+    }
+    let node_key = ObjectKey::new("", "nodes", "", node);
+    let credential = worker_credential_key(node);
+    for _ in 0..5 {
+        let (node_record, stored) = api.store().event_pair(&node_key, &credential);
+        let (node_rv, object) = node_record.filter(|(_, node)| !util::is_deleting(node)).ok_or_else(denied)?;
+        let (rv, mut stored) = stored.ok_or_else(denied)?;
+        let uid = util::uid(&object);
+        if scoped_password_matches(&stored, next, &uid) {
+            return Ok(());
+        }
+        if !scoped_password_matches(&stored, current, &uid) {
+            return Err(denied());
+        }
+        stored["data"]["hash"] = json!(password_hash(next));
+        match api.store().update_guarded(credential.clone(), stored, Some(rv), RevisionGuard { key: node_key.clone(), rv: node_rv }) {
+            Ok(_) => return Ok(()),
+            Err(StoreError::Conflict) => continue,
+            Err(_) => return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "could not renew worker credential")),
+        }
+    }
+    Err(ApiError::new(StatusCode::CONFLICT, "Conflict", "worker credential changed during renewal"))
+}
+
+pub(crate) fn worker_credential_key(node: &str) -> super::store::ObjectKey {
+    super::store::ObjectKey::new("", "secrets", "kube-system", &format!("{node}{PASSWORD_SUFFIX}"))
+}
+
+pub(crate) fn is_worker_credential_key(key: &super::store::ObjectKey) -> bool {
+    key.group.is_empty() && key.resource == "secrets" && key.namespace == "kube-system"
+        && key.name.ends_with(PASSWORD_SUFFIX)
+}
+
+pub(super) fn is_worker_enrollment(presented: &str) -> bool {
+    presented.starts_with(WORKER_ENROLLMENT) || presented.starts_with(TOKEN_PREFIX)
+        && Token::parse(presented).is_ok_and(|token| token.secret.starts_with(WORKER_ENROLLMENT))
+}
+
+pub(super) fn valid_node_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 253
         && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
@@ -246,47 +433,141 @@ fn valid_node_name(name: &str) -> bool {
         && !name.ends_with(['-', '.'])
 }
 
-/// Whether `password` is the one `node` joined with (and the Node exists).
-pub(crate) fn node_password_matches(api: &ApiState, node: &str, password: &str) -> bool {
-    if !valid_node_name(node) || password.len() < 16 || api.get_object("", "nodes", "", node).is_none() {
-        return false;
+const PASSWORD_NODE_UID: &str = "litek8s.dev/node-password-node-uid";
+const PASSWORD_AUTH: &str = "litek8s.dev/node-password-auth";
+const ENROLLMENT_OWNER: &str = "litek8s.dev/enrollment-owner";
+
+fn password_hash(password: &str) -> String {
+    base64::engine::general_purpose::STANDARD.encode(Sha256::digest(password.as_bytes()))
+}
+
+fn password_matches(secret: &Value, password: &str, uid: &str) -> bool {
+    secret["metadata"]["annotations"].get(PASSWORD_NODE_UID).is_none_or(|bound| bound.as_str() == Some(uid))
+        && constant_time_eq(util::s(secret, "/data/hash").as_bytes(), password_hash(password).as_bytes())
+}
+
+fn scoped_password_matches(secret: &Value, password: &str, uid: &str) -> bool {
+    password_matches(secret, password, uid) && secret["metadata"]["annotations"][PASSWORD_AUTH] == "true"
+        && secret["metadata"]["annotations"][PASSWORD_NODE_UID] == uid
+}
+
+/// Verify the node and its password at a single committed store revision.
+pub(crate) fn node_password_authority(api: &ApiState, node: &str, password: &str, scoped: bool) -> Option<(String, u64)> {
+    if !valid_node_name(node) || password.len() < 16 {
+        return None;
     }
-    let hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(password.as_bytes()));
-    api.get_object("", "secrets", "kube-system", &format!("{node}{PASSWORD_SUFFIX}"))
-        .is_some_and(|secret| constant_time_eq(util::s(&secret, "/data/hash").as_bytes(), hash.as_bytes()))
+    let node_key = ObjectKey::new("", "nodes", "", node);
+    let (current, secret) = api.store().event_pair(&node_key, &worker_credential_key(node));
+    let (_, current) = current.filter(|(_, node)| !util::is_deleting(node))?;
+    let (revision, secret) = secret?;
+    let uid = util::uid(&current);
+    let matches = if scoped {
+        scoped_password_matches(&secret, password, &uid)
+    } else {
+        password_matches(&secret, password, &uid) && enrollment_owns_node(&secret, &current)
+    };
+    matches.then_some((uid, revision))
+}
+
+pub(crate) fn worker_password_matches(api: &ApiState, node: &str, password: &str) -> bool {
+    node_password_authority(api, node, password, true).is_some()
+}
+
+fn pending_owner(credential: &Value) -> Option<String> {
+    (credential["metadata"]["annotations"][ENROLLMENT_OWNER] == "pending"
+        && credential["metadata"]["annotations"].get(PASSWORD_NODE_UID).is_none())
+        .then(|| util::uid(credential)).filter(|uid| !uid.is_empty())
+}
+
+fn enrollment_owns_node(credential: &Value, node: &Value) -> bool {
+    pending_owner(credential).is_none_or(|owner| node["metadata"]["annotations"][ENROLLMENT_OWNER] == owner)
+}
+
+/// Record the Node incarnation on first enrollment or on the first
+/// reconnect with a pre-upgrade credential. Both reads fence the write.
+fn bind_node_password(api: &ApiState, node: &str, password: &str, scoped: bool) -> Option<String> {
+    use super::store::{ObjectKey, RevisionGuard, StoreError};
+    if !valid_node_name(node) || password.len() < 16 {
+        return None;
+    }
+    let node_key = ObjectKey::new("", "nodes", "", node);
+    let credential = ObjectKey::new("", "secrets", "kube-system", &format!("{node}{PASSWORD_SUFFIX}"));
+    for _ in 0..5 {
+        let current = api.store().get(&node_key).filter(|node| !util::is_deleting(node))?;
+        let uid = util::uid(&current);
+        let mut secret = api.store().get(&credential).filter(|secret|
+            password_matches(secret, password, &uid) && enrollment_owns_node(secret, &current))?;
+        if secret["metadata"]["annotations"].get(PASSWORD_NODE_UID).is_some()
+            && (!scoped || secret["metadata"]["annotations"][PASSWORD_AUTH] == "true")
+        {
+            if api.store().get(&node_key).is_some_and(|latest| !util::is_deleting(&latest) && util::uid(&latest) == uid) {
+                return Some(uid);
+            }
+            continue;
+        }
+        let expected = util::s(&secret, "/metadata/resourceVersion").parse().ok()?;
+        let rv = util::s(&current, "/metadata/resourceVersion").parse().ok()?;
+        secret["metadata"]["annotations"][PASSWORD_NODE_UID] = json!(uid);
+        if scoped {
+            secret["metadata"]["annotations"][PASSWORD_AUTH] = json!("true");
+        }
+        match api.store().update_guarded(credential.clone(), secret, Some(expected), RevisionGuard { key: node_key.clone(), rv }) {
+            Ok(_) => return Some(uid),
+            Err(StoreError::Conflict) => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// The first join of a node records its password; later ones must match,
 /// unless the Node was deleted in between (the name is free again).
-fn check_node_password(api: &ApiState, node: &str, password: &str) -> Result<(), String> {
-    let name = format!("{node}{PASSWORD_SUFFIX}");
-    let hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(password.as_bytes()));
-    let stored = api.get_object("", "secrets", "kube-system", &name);
-    let node_exists = api.get_object("", "nodes", "", node).is_some();
-    if let Some(secret) = &stored {
-        let current = util::s(secret, "/data/hash");
-        if constant_time_eq(current.as_bytes(), hash.as_bytes()) {
-            return Ok(());
+fn check_node_password(api: &ApiState, node: &str, password: &str) -> Result<NodeEnrollment, String> {
+    let node_key = ObjectKey::new("", "nodes", "", node);
+    let key = worker_credential_key(node);
+    for _ in 0..5 {
+        let (current, stored) = api.store().event_pair(&node_key, &key);
+        if let Some((rv, secret)) = stored {
+            if let Some((_, current)) = current {
+                let uid = util::uid(&current);
+                if !util::is_deleting(&current) && password_matches(&secret, password, &uid) && enrollment_owns_node(&secret, &current) {
+                    return Ok(NodeEnrollment { target: EnrollmentTarget::Existing(uid), credential: RevisionGuard { key, rv } });
+                }
+                return Err(format!("node {node} is already enrolled or terminating"));
+            }
+            if let Some(owner) = pending_owner(&secret).filter(|_| password_matches(&secret, password, "")) {
+                return Ok(NodeEnrollment { target: EnrollmentTarget::Pending(owner), credential: RevisionGuard { key, rv } });
+            }
+            let mut remove = Mutation::new(MutationKind::Delete, key.clone(), None, Some(rv)).map_err(|error| format!("{error:?}"))?;
+            // A worker may have finished creating the Node since this read.
+            remove.absent = Some(node_key.clone());
+            match api.store().commit_mutation(remove) {
+                Ok(_) | Err(StoreError::NotFound | StoreError::Conflict) => continue,
+                Err(error) => return Err(format!("cannot replace the old node enrollment: {error:?}")),
+            }
         }
-        if node_exists {
-            return Err(format!(
-                "node {node} already joined with a different node password; delete the node (kubectl delete node {node}) to let another machine take its name"
-            ));
+        if current.is_some() {
+            return Err(format!("node {node} already exists without an enrollment credential"));
         }
-        let _ = api.delete_named("", "secrets", "kube-system", &name);
+        let secret = json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": key.name, "namespace": "kube-system", "labels": {"litek8s.dev/node-password": node},
+                "annotations": {ENROLLMENT_OWNER: "pending"}},
+            "type": "litek8s.dev/node-password",
+            "data": {"hash": password_hash(password)},
+        });
+        match api.create_object("", "secrets", Some("kube-system"), secret) {
+            Ok(secret) => {
+                let owner = pending_owner(&secret).ok_or("missing pending enrollment identity")?;
+                let rv = resource_version(&secret).ok_or("missing node password revision")?;
+                return Ok(NodeEnrollment { target: EnrollmentTarget::Pending(owner), credential: RevisionGuard { key, rv } });
+            }
+            Err(e) if e.is_already_exists() => continue,
+            Err(e) => return Err(e.to_string()),
+        }
     }
-    let secret = json!({
-        "apiVersion": "v1",
-        "kind": "Secret",
-        "metadata": {"name": name, "namespace": "kube-system", "labels": {"litek8s.dev/node-password": node}},
-        "type": "litek8s.dev/node-password",
-        "data": {"hash": hash},
-    });
-    match api.create_object("", "secrets", Some("kube-system"), secret) {
-        Ok(_) => Ok(()),
-        Err(e) if e.is_already_exists() => check_node_password(api, node, password),
-        Err(e) => Err(e.to_string()),
-    }
+    Err("node enrollment changed concurrently".into())
 }
 
 /// Allocate both node blocks together, preserving the original primary CIDR.
@@ -302,9 +583,31 @@ pub(crate) fn allocate_pod_cidrs(
     requested_v6: Option<&str>,
     provided_node_ip: Option<&str>,
 ) -> Result<Vec<String>, ApiError> {
+    allocate_pod_cidrs_for_enrollment(api, node, requested, requested_v6, provided_node_ip, None)
+}
+
+fn allocate_pod_cidrs_for_enrollment(
+    api: &ApiState, node: &str, requested: Option<&str>, requested_v6: Option<&str>, provided_node_ip: Option<&str>,
+    enrollment: Option<&NodeEnrollment>,
+) -> Result<Vec<String>, ApiError> {
     let _guard = api.join_lock().lock().unwrap();
     let net = api.cluster_network();
     let existing = api.get_object("", "nodes", "", node);
+    let fence = if let Some(enrollment) = enrollment {
+        let authorized = match (&enrollment.target, &existing) {
+            (EnrollmentTarget::Pending(_), None) => true,
+            (EnrollmentTarget::Pending(owner), Some(current)) => !util::is_deleting(current)
+                && current["metadata"]["annotations"][ENROLLMENT_OWNER] == *owner,
+            (EnrollmentTarget::Existing(uid), Some(current)) => !util::is_deleting(current) && util::uid(current) == *uid,
+            (EnrollmentTarget::Existing(_), None) => false,
+        };
+        if !authorized || api.store().resource_version_of(&enrollment.credential.key) != Some(enrollment.credential.rv) {
+            return Err(ApiError::new(hyper::StatusCode::CONFLICT, "Conflict", "node enrollment changed"));
+        }
+        CommitFence { guard: Some(enrollment.credential.clone()), ..Default::default() }
+    } else {
+        CommitFence::default()
+    };
     let external_cloud = api.integrations().cloud_provider == crate::integrations::CloudProvider::External;
     let (nodes, _) = api.store().list("", "nodes", None);
     let cidrs_of = |n: &Value| -> Vec<Cidr> {
@@ -349,17 +652,20 @@ pub(crate) fn allocate_pod_cidrs(
             let provided_changed = external_cloud && cloud_uninitialized(&obj)
                 && advertise_provided_node_ip(&mut obj, provided_node_ip);
             if cidrs_changed || provided_changed {
-                api.update_object("", "nodes", obj)?;
+                api.update_object_fenced("", "nodes", obj, fence)?;
             }
         }
         None => {
-            let obj = json!({
+            let mut obj = json!({
                 "apiVersion": "v1",
                 "kind": "Node",
                 "metadata": {"name": node, "labels": {"kubernetes.io/hostname": node}},
                 "spec": {"podCIDR": cidrs[0], "podCIDRs": pod_cidrs},
             });
-            create_agent_node(api, obj, provided_node_ip)?;
+            if let Some(NodeEnrollment { target: EnrollmentTarget::Pending(owner), .. }) = enrollment {
+                obj["metadata"]["annotations"][ENROLLMENT_OWNER] = json!(owner);
+            }
+            create_agent_node(api, obj, provided_node_ip, fence)?;
         }
     }
     Ok(cidrs)
@@ -406,7 +712,7 @@ pub(crate) fn advertise_provided_node_ip(node: &mut Value, address: Option<&str>
 }
 
 /// Apply external cloud bootstrap metadata on first registration.
-pub(crate) fn create_agent_node(api: &ApiState, mut node: Value, ip: Option<&str>) -> Result<Value, ApiError> {
+pub(crate) fn create_agent_node(api: &ApiState, mut node: Value, ip: Option<&str>, fence: CommitFence) -> Result<Value, ApiError> {
     if api.integrations().cloud_provider == crate::integrations::CloudProvider::External {
         if !cloud_uninitialized(&node) {
             if !node["spec"]["taints"].is_array() {
@@ -418,7 +724,7 @@ pub(crate) fn create_agent_node(api: &ApiState, mut node: Value, ip: Option<&str
         }
         advertise_provided_node_ip(&mut node, ip);
     }
-    api.create_object("", "nodes", None, node)
+    api.create_object_fenced("", "nodes", None, node, None, fence)
 }
 
 /// Label the API server's own node as the control plane (as k3s does), so
@@ -468,6 +774,10 @@ pub struct JoinResponse {
     pub service_dataplane: super::agent::ServiceDataplane,
     #[serde(default, skip_serializing_if = "crate::integrations::PodRoutesOwner::is_bundled")]
     pub pod_routes_owner: crate::integrations::PodRoutesOwner,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worker_password_auth: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worker_password_renewal: bool,
 }
 
 /// Header of the agent connection's answer listing the API servers.
@@ -505,7 +815,6 @@ pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, b
     if request.dual_stack != dual_stack {
         return Err(ApiError::bad_request("agent and server disagree on dual-stack mode"));
     }
-    authorize(api, authorization, &request.node, password)?;
     let network_profile = api.node_integrations.network_profile();
     let desired = request.network_profile.as_deref().unwrap_or(super::agent::DEFAULT_NETWORK_PROFILE);
     if desired != network_profile {
@@ -515,8 +824,13 @@ pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, b
     if request.service_dataplane != service_dataplane {
         return Err(ApiError::bad_request(format!("agent Service dataplane {} does not match cluster dataplane {}", request.service_dataplane.name(), service_dataplane.name())));
     }
+    let (scoped, enrollment) = authorize(api, authorization, &request.node, password)?;
     let provided_node_ip = provided_node_ip_annotation(request.provided_node_ip, request.provided_node_ip_v6);
-    let cidrs = allocate_pod_cidrs(api, &request.node, request.pod_cidr.as_deref(), request.pod_cidr_v6.as_deref(), provided_node_ip.as_deref())?;
+    let cidrs = allocate_pod_cidrs_for_enrollment(api, &request.node, request.pod_cidr.as_deref(),
+        request.pod_cidr_v6.as_deref(), provided_node_ip.as_deref(), Some(&enrollment))?;
+    if bind_node_password(api, &request.node, password, scoped).is_none() {
+        return Err(ApiError::new(hyper::StatusCode::FORBIDDEN, "Forbidden", "unable to pin the enrolled Node identity"));
+    }
     eprintln!("apiserver: node {} joined (Pod CIDRs {})", request.node, cidrs.join(", "));
     let response = JoinResponse {
         pod_cidr: cidrs[0].clone(),
@@ -529,6 +843,8 @@ pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, b
         network_profile: (network_profile != super::agent::DEFAULT_NETWORK_PROFILE).then_some(network_profile),
         service_dataplane,
         pod_routes_owner: api.integrations().pod_routes_owner,
+        worker_password_auth: scoped,
+        worker_password_renewal: scoped,
     };
     Ok(serde_json::to_value(response).unwrap_or_default())
 }
@@ -546,6 +862,8 @@ pub struct Client {
     token: Token,
     pub node: String,
     password: String,
+    worker_password_auth: bool,
+    worker_password_renewal: bool,
     tls: Option<Arc<rustls::ClientConfig>>,
     dir: PathBuf,
 }
@@ -677,8 +995,8 @@ impl Client {
         let server = server.trim_end_matches('/');
         let (https, authority) = if let Some(rest) = server.strip_prefix("https://") {
             (true, rest)
-        } else if let Some(rest) = server.strip_prefix("http://") {
-            (false, rest)
+        } else if server.starts_with("http://") {
+            bail!("agent enrollment and connection require HTTPS");
         } else {
             (true, server)
         };
@@ -691,13 +1009,20 @@ impl Client {
                 servers.push(s);
             }
         }
+        let token = Token::parse(token)?;
+        let worker_password_auth = token.secret.starts_with(WORKER_ENROLLMENT)
+            && std::fs::read_to_string(dir.join("worker-auth")).is_ok_and(|saved| saved == node);
+        let worker_password_renewal = worker_password_auth
+            && std::fs::read_to_string(dir.join("worker-renewal")).is_ok_and(|saved| saved == node);
         Ok(Self {
             https,
             authority,
             servers,
-            token: Token::parse(token)?,
+            token,
             node: node.to_string(),
             password: load_or_create(&dir.join("node-password"), 24)?,
+            worker_password_auth,
+            worker_password_renewal,
             tls: None,
             dir: dir.to_path_buf(),
         })
@@ -787,19 +1112,8 @@ impl Client {
         let pem = match saved {
             Some(pem) => pem,
             None => {
-                let any = client_config(Arc::new(AnyCert(provider())))?;
-                let io = self.dial(Some(&any)).await?;
-                let (status, body) = request(io, &self.authority, "GET", "/cacerts", &[], Vec::new()).await?;
-                if status != 200 {
-                    bail!("GET /cacerts answered {status}");
-                }
-                let pem = String::from_utf8(body).context("CA is not text")?;
-                match &self.token.ca_hash {
-                    Some(hash) if *hash != sha256_hex(&pem) => bail!("the server's CA does not match the join token (wrong server, or a man in the middle)"),
-                    Some(_) => {}
-                    None => eprintln!("node-agent: the join token pins no CA; trusting the server's CA on first use"),
-                }
-                std::fs::write(&path, &pem).with_context(|| format!("failed to write {}", path.display()))?;
+                let pem = fetch_ca(&self.authority, &self.token).await?;
+                super::server::write_private(&path, pem.as_bytes())?;
                 pem
             }
         };
@@ -808,7 +1122,85 @@ impl Client {
     }
 
     fn credentials(&self) -> Vec<(&'static str, String)> {
-        vec![("authorization", format!("Bearer {}", self.token.secret)), (PASSWORD_HEADER, self.password.clone()), (NODE_HEADER, self.node.clone())]
+        let bearer = if self.worker_password_auth { WORKER_PASSWORD } else { self.token.secret.as_str() };
+        vec![("authorization", format!("Bearer {bearer}")), (PASSWORD_HEADER, self.password.clone()), (NODE_HEADER, self.node.clone())]
+    }
+
+    pub(crate) fn worker_password_renewal(&self) -> bool {
+        self.worker_password_auth && self.worker_password_renewal
+    }
+
+    fn enable_password_renewal(&mut self) -> Result<()> {
+        if self.worker_password_auth && !self.worker_password_renewal {
+            super::server::write_private(&self.dir.join("worker-renewal"), self.node.as_bytes())?;
+            self.worker_password_renewal = true;
+        }
+        Ok(())
+    }
+
+    async fn rotate_worker_password(&mut self, scheduled: bool) -> Result<bool> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::time::Duration;
+
+        let pending = self.dir.join(NEXT_PASSWORD_FILE);
+        if !self.worker_password_auth || scheduled && !self.worker_password_renewal() {
+            return Ok(false);
+        }
+        let lock = std::fs::OpenOptions::new().create(true).read(true).write(true).mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW).open(self.dir.join("node-password.lock"))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        let current = self.dir.join("node-password");
+        let on_disk = String::from_utf8(super::server::read_private(&current)?)?;
+        let changed = self.password != on_disk.trim();
+        if changed {
+            self.password = on_disk.trim().to_owned();
+        }
+        if !pending.exists() {
+            let age = std::fs::metadata(&current)?.modified()?.elapsed().unwrap_or_default();
+            if !scheduled || age < WORKER_PASSWORD_MAX_AGE {
+                return Ok(changed);
+            }
+            let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
+            file.write_all(random_hex(24).as_bytes())?;
+            file.as_file().sync_all()?;
+            file.persist_noclobber(&pending)?;
+            std::fs::File::open(&self.dir)?.sync_all()?;
+        }
+        let next = String::from_utf8(super::server::read_private(&pending)?)?;
+        let attempt = async {
+            self.ensure_tls().await?;
+            let mut headers = self.credentials();
+            headers.push((NEXT_PASSWORD_HEADER, next.clone()));
+            let (status, _) = request(self.dial(self.tls.as_ref()).await?, &self.authority, "POST",
+                "/apis/agent.litek8s.dev/v1/renew", &headers, Vec::new()).await?;
+            anyhow::ensure!(status == 204, "worker credential renewal returned HTTP {status}");
+            Ok::<_, anyhow::Error>(())
+        };
+        let renewal = tokio::time::timeout(Duration::from_secs(8), attempt).await;
+        if !matches!(renewal, Ok(Ok(()))) {
+            // A server that predates renewal can still authenticate a
+            // committed pending password after a lost reply or rollback.
+            match tokio::time::timeout(Duration::from_secs(5), self.open_agent(Some(&next))).await {
+                Ok(Ok(connection)) => drop(connection),
+                _ => renewal??,
+            }
+        }
+        let pending_file = std::fs::File::options().write(true).open(&pending)?;
+        pending_file.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now()))?;
+        pending_file.sync_all()?;
+        std::fs::rename(&pending, &current)?;
+        self.password = next;
+        std::fs::File::open(&self.dir)?.sync_all()?;
+        Ok(true)
+    }
+
+    pub(crate) async fn renew_worker_password_if_due(&mut self) -> Result<bool> {
+        self.rotate_worker_password(true).await
     }
 
     /// Register with the server and learn the pod CIDR. Falls back to the
@@ -824,6 +1216,9 @@ impl Client {
         let saved: Option<JoinResponse> = std::fs::read(&saved_path).ok().and_then(|b| serde_json::from_slice(&b).ok());
         let profile = options.network_profile();
         let attempt = async {
+            if self.worker_password_auth && let Err(err) = self.rotate_worker_password(false).await {
+                eprintln!("node-agent: unable to finish worker credential renewal: {err:#}");
+            }
             self.ensure_tls().await?;
             let io = self.dial(self.tls.as_ref()).await?;
             let body = json!({"node": self.node, "podCidr": saved.as_ref().map(|s| s.pod_cidr.clone()),
@@ -833,8 +1228,15 @@ impl Client {
                 "providedNodeIPv6": provided_node_ip_v6,
                 "networkProfile": (profile != super::agent::DEFAULT_NETWORK_PROFILE).then_some(profile.as_str()),
                 "serviceDataplane": options.service_dataplane});
-            let headers = self.credentials();
-            let (status, body) = request(io, &self.authority, "POST", "/apis/agent.litek8s.dev/v1/join", &headers, serde_json::to_vec(&body)?).await?;
+            let mut headers = self.credentials();
+            let request_body = serde_json::to_vec(&body)?;
+            let (mut status, mut body) = request(io, &self.authority, "POST", "/apis/agent.litek8s.dev/v1/join", &headers, request_body.clone()).await?;
+            if matches!(status, 401 | 409) && !self.worker_password_auth && self.token.secret.starts_with(WORKER_ENROLLMENT) {
+                // The enrollment response may have been lost after the server committed.
+                headers[0].1 = format!("Bearer {WORKER_PASSWORD}");
+                let io = self.dial(self.tls.as_ref()).await?;
+                (status, body) = request(io, &self.authority, "POST", "/apis/agent.litek8s.dev/v1/join", &headers, request_body).await?;
+            }
             if status != 200 {
                 let message = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_string));
                 bail!("join refused ({status}): {}", message.unwrap_or_else(|| String::from_utf8_lossy(&body).to_string()));
@@ -851,6 +1253,13 @@ impl Client {
                 }
                 if response.service_dataplane != options.service_dataplane {
                     bail!("join refused (Service dataplane): server does not support the selected Service dataplane");
+                }
+                if response.worker_password_auth {
+                    super::server::write_private(&self.dir.join("worker-auth"), self.node.as_bytes())?;
+                    self.worker_password_auth = true;
+                    if response.worker_password_renewal {
+                        self.enable_password_renewal()?;
+                    }
                 }
                 std::fs::write(&saved_path, serde_json::to_vec(&response)?)?;
                 self.set_servers(&response.servers);
@@ -872,6 +1281,14 @@ impl Client {
 
     /// Open the agent connection: one HTTP request upgraded to the protocol.
     pub async fn connect(&mut self) -> Result<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>> {
+        if self.worker_password_auth && let Err(err) = self.rotate_worker_password(false).await
+        {
+            eprintln!("node-agent: unable to finish worker credential renewal: {err:#}");
+        }
+        self.open_agent(None).await
+    }
+
+    async fn open_agent(&mut self, pending: Option<&str>) -> Result<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>> {
         use hyper::body::Bytes;
         self.ensure_tls().await?;
         let io = self.dial(self.tls.as_ref()).await?;
@@ -884,8 +1301,8 @@ impl Client {
             .header(hyper::header::HOST, &self.authority)
             .header(hyper::header::CONNECTION, "Upgrade")
             .header(hyper::header::UPGRADE, super::agent::protocol::PROTOCOL_VERSION);
-        for (k, v) in self.credentials() {
-            req = req.header(k, v);
+        for (key, value) in self.credentials() {
+            req = req.header(key, if key == PASSWORD_HEADER { pending.unwrap_or(&value) } else { &value });
         }
         let resp = sender.send_request(req.body(http_body_util::Empty::<Bytes>::new())?).await?;
         if resp.status() != hyper::StatusCode::SWITCHING_PROTOCOLS {
@@ -893,6 +1310,9 @@ impl Client {
             let status = resp.status();
             let body = resp.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
             bail!("server answered {status}: {}", String::from_utf8_lossy(&body).trim());
+        }
+        if resp.headers().get(WORKER_RENEWAL_HEADER).is_some_and(|value| value == "true") {
+            self.enable_password_renewal()?;
         }
         let servers: Vec<String> = resp
             .headers()
@@ -923,6 +1343,12 @@ pub(crate) const SERVER_NAME: &str = "kubernetes.default.svc";
 /// Fetch the cluster CA from `authority` (`host:port`) and check it against
 /// the token's hash.
 pub(crate) async fn fetch_ca(authority: &str, token: &Token) -> Result<String> {
+    anyhow::ensure!(token.ca_hash.is_some(), "use the CA-pinned join token printed by the server");
+    tokio::time::timeout(std::time::Duration::from_secs(10), fetch_ca_inner(authority, token))
+        .await.with_context(|| format!("timed out reading the CA from {authority}"))?
+}
+
+async fn fetch_ca_inner(authority: &str, token: &Token) -> Result<String> {
     let any = client_config(Arc::new(AnyCert(provider())))?;
     let tcp = tokio::time::timeout(std::time::Duration::from_secs(10), tokio::net::TcpStream::connect(authority))
         .await
@@ -940,19 +1366,16 @@ pub(crate) async fn fetch_ca(authority: &str, token: &Token) -> Result<String> {
     }
 }
 
-/// The status of `GET path` over TLS without checking the certificate: only
-/// for health checks (`litek8s lb --https-check`), which trust nothing in the
-/// answer but its status.
-pub(crate) async fn unverified_status(authority: &str, path: &str, timeout: std::time::Duration) -> Result<u16> {
-    let any = client_config(Arc::new(AnyCert(provider())))?;
-    tokio::time::timeout(timeout, async {
-        let tcp = tokio::net::TcpStream::connect(authority).await?;
-        let name = rustls::pki_types::ServerName::try_from(SERVER_NAME)?;
-        let io = tokio_rustls::TlsConnector::from(any).connect(name, tcp).await?;
-        Ok(request(Box::new(io), authority, "GET", path, &[], Vec::new()).await?.0)
-    })
-    .await
-    .with_context(|| format!("timed out checking {authority}"))?
+pub(crate) async fn verified_get(
+    authority: &str,
+    path: &str,
+    tls: Arc<rustls::ClientConfig>,
+    server_name: &str,
+) -> Result<(u16, Vec<u8>)> {
+    let tcp = tokio::net::TcpStream::connect(authority).await?;
+    let name = rustls::pki_types::ServerName::try_from(server_name.to_owned())?;
+    let io = tokio_rustls::TlsConnector::from(tls).connect(name, tcp).await?;
+    request(Box::new(io), authority, "GET", path, &[], Vec::new()).await
 }
 
 /// One HTTP/1.1 request on a fresh connection.
@@ -979,6 +1402,105 @@ async fn request(io: Box<dyn Io>, authority: &str, method: &str, path: &str, hea
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_worker_enrolls_and_then_uses_its_revocable_password() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let api = ApiState::open(Some(root.path()), "127.0.0.1:0".into(), false)?;
+        let token_path = root.path().join("enrollment");
+        write_worker_enrollment(root.path(), "worker-a", std::time::Duration::from_secs(300), &token_path)?;
+        let token = std::fs::read_to_string(token_path)?;
+        assert!(Token::parse(&token)?.ca_hash.is_some());
+        assert_eq!(token_kind(&api, &token), None);
+        let auth = format!("Bearer {token}");
+        let password = "fixture-worker-password-unique";
+        let join = |auth: &str, node: &str| handle_join(
+            &api, auth, password, &serde_json::to_vec(&json!({"node": node})).unwrap(),
+        );
+        assert!(join(&auth, "worker-b").is_err());
+        api.create_object("", "nodes", None, json!({"metadata": {"name": "local-control-plane"}}))
+            .map_err(|error| anyhow::anyhow!(error.message))?;
+        let legacy = format!("Bearer {}", api.agent_token());
+        assert!(join(&legacy, "local-control-plane").is_err());
+        assert!(authorize_connection(&api, &auth, "worker-a", password).is_err());
+        let response = join(&auth, "worker-a").map_err(|error| anyhow::anyhow!(error.message))?;
+        assert_eq!(response["workerPasswordAuth"], true);
+        let worker = format!("Bearer {WORKER_PASSWORD}");
+        assert!(authorize_connection(&api, &worker, "worker-a", password).is_ok());
+        assert!(join(&worker, "worker-b").is_err());
+        api.store().delete(&worker_credential_key("worker-a"), None).map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        assert!(authorize_connection(&api, &worker, "worker-a", password).is_err());
+        assert!(join(&worker, "worker-a").is_err());
+        assert!(join(&auth, "worker-a").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scoped_worker_recovers_when_its_renewal_reply_is_lost() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let worker_dir = root.path().join("worker");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?.to_string();
+        let api = Arc::new(ApiState::open(Some(root.path()), addr.clone(), false)?);
+        let server = tokio::spawn(super::super::server::serve_listener(api.clone(), listener));
+        let token_path = root.path().join("enrollment");
+        write_worker_enrollment(root.path(), "w1", std::time::Duration::from_secs(300), &token_path)?;
+        let token = std::fs::read_to_string(token_path)?;
+        let mut client = Client::new(&addr, &token, "w1", &worker_dir)?;
+        assert!(client.join().await?.worker_password_renewal);
+        std::fs::remove_file(worker_dir.join("worker-renewal"))?;
+        let mut client = Client::new(&addr, &token, "w1", &worker_dir)?;
+        assert!(!client.worker_password_renewal());
+        drop(client.connect().await?);
+        assert!(client.worker_password_renewal());
+        let current = client.password.clone();
+        let next = random_hex(24);
+        let auth = format!("Bearer {WORKER_PASSWORD}");
+        let credential_revision = authorize_connection(&api, &auth, "w1", &current)
+            .map_err(|error| anyhow::anyhow!(error.message))?.1;
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("authorization", format!("Bearer   {WORKER_PASSWORD}").parse()?);
+        headers.insert(NODE_HEADER, "w1".parse()?);
+        headers.insert(PASSWORD_HEADER, current.parse()?);
+        let conn = super::super::authn::Conn { encrypted: true, ..Default::default() };
+        let user = super::super::authn::authenticate(&api, &headers, &conn).await
+            .map_err(anyhow::Error::msg)?.unwrap();
+        assert!(super::super::authn::authenticate(&api, &headers, &Default::default()).await.is_err());
+        let guard = super::super::node_authz::WatchGuard::open(&api, "w1", user.node_password.as_ref())
+            .map_err(|error| anyhow::anyhow!(error.message))?;
+        assert!(guard.valid(&api));
+        assert!(renew_worker_password(&api, &auth, "other-node", &current, &next).is_err());
+        let legacy = format!("Bearer {}", api.agent_token());
+        assert!(renew_worker_password(&api, &legacy, "w1", &current, &next).is_err());
+
+        // The worker has persisted its next credential and the server has
+        // committed it. Recreate the client before it receives confirmation.
+        super::super::server::write_private(&worker_dir.join(NEXT_PASSWORD_FILE), next.as_bytes())?;
+        renew_worker_password(&api, &auth, "w1", &current, &next).map_err(|error| anyhow::anyhow!(error.message))?;
+        assert!(!guard.valid(&api));
+        drop(client);
+        assert!(authorize_connection(&api, &auth, "w1", &current).is_err());
+        let mut restarted = Client::new(&addr, &token, "w1", &worker_dir)?;
+        assert_eq!(restarted.password, current);
+        assert!(restarted.worker_password_renewal());
+        restarted.join().await?;
+        assert_eq!(restarted.password, next);
+        assert_eq!(std::fs::read_to_string(worker_dir.join("node-password"))?, next);
+        assert!(!worker_dir.join(NEXT_PASSWORD_FILE).exists());
+        let renewed_revision = authorize_connection(&api, &auth, "w1", &next)
+            .map_err(|error| anyhow::anyhow!(error.message))?.1;
+        assert!(renewed_revision > credential_revision);
+        assert!(!restarted.renew_worker_password_if_due().await?);
+        let file = std::fs::File::options().write(true).open(worker_dir.join("node-password"))?;
+        let past = std::time::SystemTime::now() - WORKER_PASSWORD_MAX_AGE - std::time::Duration::from_secs(1);
+        file.set_times(std::fs::FileTimes::new().set_modified(past))?;
+        assert!(restarted.renew_worker_password_if_due().await?);
+        assert_ne!(restarted.password, next);
+        assert!(authorize_connection(&api, &auth, "w1", &next).is_err());
+        assert!(authorize_connection(&api, &auth, "w1", &restarted.password).is_ok());
+        server.abort();
+        Ok(())
+    }
 
     #[test]
     fn tokens_roundtrip() {
@@ -1030,8 +1552,7 @@ mod tests {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
         let auth = format!("Bearer {}", api.join_secret());
         assert!(authorize(&api, "Bearer wrong", "n1", "0123456789abcdef0123").is_err());
-        authorize(&api, &auth, "n1", "0123456789abcdef0123").unwrap();
-        allocate_pod_cidr(&api, "n1", None, None).unwrap();
+        handle_join(&api, &auth, "0123456789abcdef0123", br#"{"node":"n1"}"#).unwrap();
         authorize(&api, &auth, "n1", "0123456789abcdef0123").unwrap();
         let taken = authorize(&api, &auth, "n1", "another-password-0000").unwrap_err();
         assert_eq!(taken.code, hyper::StatusCode::FORBIDDEN);
@@ -1048,13 +1569,35 @@ mod tests {
         assert_eq!(token_kind(&api, &api.join_token()), Some(TokenKind::Join));
         assert_eq!(token_kind(&api, &api.agent_token()), Some(TokenKind::Agent));
         assert_eq!(token_kind(&api, "K10::node:wrong"), None);
-        authorize(&api, &agent, "n1", "0123456789abcdef0123").unwrap();
-        // A node's password is its identity only once the Node exists.
-        assert!(!node_password_matches(&api, "n1", "0123456789abcdef0123"));
-        api.create_object("", "nodes", None, json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": "n1"}})).unwrap();
-        assert!(node_password_matches(&api, "n1", "0123456789abcdef0123"));
-        assert!(!node_password_matches(&api, "n1", "another-password-0000"));
-        assert!(!node_password_matches(&api, "n2", "0123456789abcdef0123"));
+        let (_, pending) = authorize(&api, &agent, "n1", "0123456789abcdef0123").unwrap();
+        // A node's password is its identity only once its own Node exists.
+        assert!(!node_password_authority(&api, "n1", "0123456789abcdef0123", false).is_some());
+        allocate_pod_cidrs_for_enrollment(&api, "n1", None, None, None, Some(&pending)).unwrap();
+        assert!(node_password_authority(&api, "n1", "0123456789abcdef0123", false).is_some());
+        assert!(!node_password_authority(&api, "n1", "another-password-0000", false).is_some());
+        assert!(!node_password_authority(&api, "n2", "0123456789abcdef0123", false).is_some());
+    }
+
+    #[test]
+    fn node_allocation_requires_the_current_enrollment() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let agent = format!("Bearer {}", api.agent_token());
+        let password = "0123456789abcdef0123";
+        let replacement = "fedcba9876543210fedc";
+        let allocate = |enrollment| allocate_pod_cidrs_for_enrollment(&api, "n1", None, None, None, Some(enrollment));
+        let (_, stale) = authorize(&api, &agent, "n1", password).unwrap();
+        let (_, pending) = authorize(&api, &agent, "n1", replacement).unwrap();
+        assert!(allocate(&stale).unwrap_err().is_conflict());
+        assert!(api.get_object("", "nodes", "", "n1").is_none());
+        allocate(&pending).unwrap();
+        bind_node_password(&api, "n1", replacement, true).unwrap();
+
+        let (_, enrolled) = authorize(&api, &format!("Bearer {WORKER_PASSWORD}"), "n1", replacement).unwrap();
+        api.delete_named("", "nodes", "", "n1").unwrap();
+        assert!(allocate(&enrolled).unwrap_err().is_conflict());
+        assert!(api.get_object("", "nodes", "", "n1").is_none());
+        handle_join(&api, &agent, password, br#"{"node":"n1"}"#).unwrap();
+        assert!(node_password_authority(&api, "n1", password, false).is_some());
     }
 
     #[test]

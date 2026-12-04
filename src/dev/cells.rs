@@ -118,7 +118,7 @@ pub fn run(guest: bool) -> Result<()> {
                 }
                 let reply = match serde_json::from_str::<CellRequest>(&line) {
                     Ok(req) => m.handle(req, Vec::new()),
-                    Err(e) => CellReply { error: Some(format!("bad request: {e}")) },
+                    Err(e) => CellReply { error: Some(format!("bad request: {e}")), ..Default::default() },
                 };
                 let mut out = serde_json::to_vec(&reply).unwrap_or_default();
                 out.push(b'\n');
@@ -142,7 +142,7 @@ pub fn run(guest: bool) -> Result<()> {
         };
         let reply = match serde_json::from_slice::<CellRequest>(&buf[..n]) {
             Ok(req) => manager.handle(req, fds),
-            Err(e) => CellReply { error: Some(format!("bad request: {e}")) },
+            Err(e) => CellReply { error: Some(format!("bad request: {e}")), ..Default::default() },
         };
         let out = serde_json::to_vec(&reply).unwrap_or_default();
         if let Err(e) = super::broker::send_msg(sock, &out, &[]) {
@@ -271,14 +271,20 @@ impl Manager {
 
     fn handle(self: &Arc<Self>, req: CellRequest, fds: Vec<OwnedFd>) -> CellReply {
         let result = match req {
-            CellRequest::Start { name, nodes, data_dir, docker_alias, registries, integrations } => {
-                self.start(&name, nodes.max(1), &data_dir, &docker_alias, registries.as_deref(), integrations, fds)
+            CellRequest::Start { name, nodes, data_dir, docker_alias, registries, integrations, security_profile } => {
+                self.start(&name, nodes.max(1), &data_dir, &docker_alias, registries.as_deref(), integrations, security_profile, fds)
+            }
+            CellRequest::Credentials { name } => {
+                let state = self.state.lock().unwrap();
+                let spec = state.clusters.get(&name).and_then(|cluster| cluster.spec.as_ref());
+                let kubeconfig = spec.and_then(|spec| std::fs::read_to_string(spec.data_dir.join(super::ADMIN_CONFIG)).ok());
+                return CellReply { kubeconfig, error: None };
             }
             CellRequest::Stop { name } => self.stop(&name),
             CellRequest::Node { name, node, up } => self.node(&name, node, up),
             CellRequest::Purge { name } => self.purge(&name),
         };
-        CellReply { error: result.err().map(|e| format!("{e:#}")) }
+        CellReply { error: result.err().map(|e| format!("{e:#}")), ..Default::default() }
     }
 
     fn take_slot(&self) -> Result<u8> {
@@ -292,7 +298,7 @@ impl Manager {
         self.state.lock().unwrap().slots.remove(&slot);
     }
 
-    fn start(self: &Arc<Self>, name: &str, nodes: u32, data_dir: &Path, docker_alias: &str, registries: Option<&str>, integrations: crate::integrations::DevIntegrations, fds: Vec<OwnedFd>) -> Result<()> {
+    fn start(self: &Arc<Self>, name: &str, nodes: u32, data_dir: &Path, docker_alias: &str, registries: Option<&str>, integrations: crate::integrations::DevIntegrations, security_profile: super::config::SecurityProfile, fds: Vec<OwnedFd>) -> Result<()> {
         let cluster = Cluster::new(name)?;
         {
             let state = self.state.lock().unwrap();
@@ -304,6 +310,11 @@ impl Manager {
             bail!("cluster {name}: expected the API listener, Docker socket, broker and log descriptors");
         }
         std::fs::create_dir_all(data_dir).with_context(|| format!("cannot create {}", data_dir.display()))?;
+        match std::fs::remove_file(data_dir.join(super::ADMIN_CONFIG)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
         // Every node reads it (an empty one: no mirrors, no credentials).
         write_private(&registries_path(data_dir), registries.unwrap_or_default())?;
         let cg = self.cgroup(name);
@@ -311,17 +322,17 @@ impl Manager {
         std::fs::create_dir_all(&cg).with_context(|| format!("cannot create cgroup {}", cg.display()))?;
         delegate(&cg);
         let fds = Arc::new(fds);
-        let spec = Arc::new(NodeSpec { cluster, nodes, data_dir: data_dir.to_path_buf(), docker_alias: docker_alias.to_string(), integrations, fds });
+        let spec = Arc::new(NodeSpec { cluster, nodes, data_dir: data_dir.to_path_buf(), docker_alias: docker_alias.to_string(), integrations, security_profile, fds });
         self.state.lock().unwrap().clusters.insert(name.to_string(), ClusterCells { nodes: Vec::new(), stopping: false, held: Default::default(), spec: Some(spec.clone()) });
         if let Err(e) = self.start_node(&spec, 0) {
             self.cleanup(name);
             return Err(e);
         }
         if nodes > 1 {
-            // Workers join once the control plane has written its token.
+            // Workers join once the control plane has written its worker token.
             let m = self.clone();
             std::thread::spawn(move || {
-                let token = spec.data_dir.join("state").join("join-token");
+                let token = spec.data_dir.join("state").join("agent-token");
                 let deadline = Instant::now() + Duration::from_secs(60);
                 while !token.exists() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(50));
@@ -386,6 +397,9 @@ impl Manager {
         cmd.arg("dev-sandbox");
         if index == 0 {
             cmd.args(["dev", "__apiserver", "--data-dir"]).arg(&spec.data_dir);
+            if spec.security_profile.allows_http() {
+                cmd.arg("--local-compat");
+            }
             cmd.args(["--node-name", &node_name, "--docker-alias", &spec.docker_alias]);
             cmd.args(["--node-port-offset", &spec.cluster.node_port_offset().to_string()]);
             cmd.args(spec.integrations.args());
@@ -394,7 +408,7 @@ impl Manager {
                 cmd.args(["--listen-also", &format!("{ip}:{CELL_API_PORT}"), "--wireguard-port", &WIREGUARD_PORT.to_string()]);
             }
         } else {
-            let token = std::fs::read_to_string(spec.data_dir.join("state").join("join-token")).context("no join token from the control plane")?;
+            let token = std::fs::read_to_string(spec.data_dir.join("state").join("agent-token")).context("no worker enrollment token from the control plane")?;
             cmd.env("LITEK8S_TOKEN", token.trim());
             cmd.args(["agent", "--join", &format!("https://{server_ip}:{CELL_API_PORT}"), "--node-name", &node_name, "--node-ip", ip]);
             cmd.arg("--node-dir").arg(spec.data_dir.join("workers").join(index.to_string()));
@@ -628,6 +642,7 @@ struct NodeSpec {
     data_dir: PathBuf,
     docker_alias: String,
     integrations: crate::integrations::DevIntegrations,
+    security_profile: super::config::SecurityProfile,
     /// Linux: API listener, Docker listener, broker, log.
     fds: Arc<Vec<OwnedFd>>,
 }

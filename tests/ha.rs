@@ -57,13 +57,18 @@ impl Server {
         } else {
             Default::default()
         };
+        let peer_tls_config = dir.join("peer-tls.yaml");
+        let peer_tls_config = peer_tls_config.is_file().then_some(peer_tls_config);
         let config = ApiServerConfig {
+            allow_http: peer_tls_config.is_none(),
+            pod_security_baseline: false,
+            pod_security_baseline_on_install: false,
             integrations,
             node_integrations: Default::default(),
             listen: addr.parse().unwrap(),
             data_dir: Some(dir.to_path_buf()),
             encryption_provider_config: None,
-            kubeconfig_out: None,
+            kubeconfig_out: peer_tls_config.as_ref().map(|_| dir.join("admin.yaml")),
             log_requests: false,
             run_node: false,
             node_name: Some(name.to_string()),
@@ -90,9 +95,15 @@ impl Server {
             cluster_init: init,
             join_server: join.map(|(u, _)| u.to_string()),
             raft_port: None,
+            authorization_mode: if peer_tls_config.is_some() {
+                litek8s::kube::rbac::Mode::Rbac
+            } else {
+                litek8s::kube::rbac::Mode::AlwaysAllow
+            },
+            peer_tls_config,
             raft_listener: Some(raft_listener),
-            authorization_mode: litek8s::kube::rbac::Mode::AlwaysAllow,
             token_auth: Default::default(),
+            additional_client_ca_file: None,
             audit,
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -224,6 +235,192 @@ async fn create(addr: &str, base: &str, obj: &Value) {
 
 fn cm(name: &str, data: Value) -> Value {
     json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": name}, "data": data})
+}
+
+async fn peer_test_api(
+    server: &Server, method: hyper::Method, path: &str, body: Option<&Value>, admin: bool,
+    bearer: Option<&str>,
+) -> anyhow::Result<(u16, Value)> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use http_body_util::{BodyExt, Full};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
+    use hyper_util::rt::TokioIo;
+    use anyhow::Context as _;
+
+    tokio::time::timeout(T, async {
+        let config: Value = serde_yaml::from_slice(&std::fs::read(server.dir.join("admin.yaml"))?)?;
+        let decode = |pointer| {
+            let data = config.pointer(pointer).and_then(Value::as_str).context("missing kubeconfig data")?;
+            Ok::<_, anyhow::Error>(STANDARD.decode(data)?)
+        };
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from_pem_slice(&decode("/clusters/0/cluster/certificate-authority-data")?)?)?;
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()?.with_root_certificates(roots);
+        let tls = if admin {
+            let cert = CertificateDer::from_pem_slice(&decode("/users/0/user/client-certificate-data")?)?;
+            let key = PrivateKeyDer::from_pem_slice(&decode("/users/0/user/client-key-data")?)?;
+            tls.with_client_auth_cert(vec![cert], key)?
+        } else {
+            tls.with_no_client_auth()
+        };
+        let stream = tokio::net::TcpStream::connect(&server.addr).await?;
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(tls))
+            .connect(ServerName::try_from("kubernetes.default.svc")?, stream).await?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+        tokio::spawn(async move { let _ = conn.await; });
+        let mut request = hyper::Request::builder().method(method).uri(path)
+            .header("host", &server.addr).header("content-type", "application/json");
+        if let Some(token) = bearer {
+            request = request.header("authorization", format!("Bearer {}", token.trim()));
+        }
+        let bytes = body.map(serde_json::to_vec).transpose()?.unwrap_or_default();
+        let response = sender.send_request(request.body(Full::new(hyper::body::Bytes::from(bytes)))?).await?;
+        let status = response.status().as_u16();
+        let bytes = response.into_body().collect().await?.to_bytes();
+        Ok((status, serde_json::from_slice(&bytes)?))
+    }).await?
+}
+
+#[tokio::test]
+async fn rolls_peer_mtls_then_enrolls_a_replacement() -> anyhow::Result<()> {
+    use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose};
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir()?;
+    let mut all = cluster(dir.path()).await;
+    let ca_key = KeyPair::generate()?;
+    let mut ca = CertificateParams::new(Vec::<String>::new())?;
+    ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+    ca.distinguished_name.push(DnType::CommonName, "peer rollout fixture");
+    let ca = ca.self_signed(&ca_key)?;
+    let provision = |data: &Path, name: &str| -> anyhow::Result<()> {
+        std::fs::create_dir_all(data)?;
+        let key = KeyPair::generate()?;
+        let mut cert = CertificateParams::new(vec!["127.0.0.1".into()])?;
+        cert.distinguished_name.push(DnType::CommonName, format!("system:litek8s:peer:{name}"));
+        cert.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth];
+        cert.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        std::fs::write(data.join("peer-ca.crt"), ca.pem())?;
+        std::fs::write(data.join("peer.crt"), cert.signed_by(&key, &ca, &ca_key)?.pem())?;
+        std::fs::write(data.join("peer.key"), key.serialize_pem())?;
+        Ok(())
+    };
+    let configure = |data: &Path, mode: &str| -> anyhow::Result<()> {
+        std::fs::write(data.join("peer-tls.yaml"), format!(
+            "mode: {mode}\ncaFile: peer-ca.crt\ncertificateFile: peer.crt\nkeyFile: peer.key\n"
+        ))?;
+        Ok(())
+    };
+    use hyper::Method;
+    let maps = "/api/v1/namespaces/default/configmaps";
+    let membership = "/apis/server.litek8s.dev/v1/servers";
+
+    for server in &all {
+        provision(&server.dir, &server.name)?;
+    }
+    for phase in ["prepare", "prefer", "required"] {
+        for server in &mut all {
+            configure(&server.dir, phase)?;
+            let (name, dir, port, raft_port) = (server.name.clone(), server.dir.clone(), server.port(), server.raft_port);
+            server.kill();
+            *server = Server::start_with(&name, &dir, port, raft_port, false, None);
+            eventually("restarted peer can read at quorum", ELECTION, || async {
+                matches!(peer_test_api(server, Method::GET, maps, None, true, None).await, Ok((200, _)))
+            }).await;
+        }
+        let leader = peer_test_api(&all[0], Method::GET, membership, None, false, None).await?.1["servers"]
+            .as_array().unwrap().iter().find(|peer| peer["leader"] == true).unwrap()["name"].as_str().unwrap().to_owned();
+        let follower = all.iter().find(|server| server.name != leader).unwrap();
+        let object = cm(phase, json!({"phase": phase}));
+        assert_eq!(peer_test_api(follower, Method::POST, maps, Some(&object), true, None).await?.0, 201);
+        assert!(matches!(peer_test_api(follower, Method::POST, maps, Some(&object), false, None).await?.0, 401 | 403));
+    }
+
+    let leader = peer_test_api(&all[0], Method::GET, membership, None, false, None).await?.1["servers"]
+            .as_array().unwrap().iter().find(|peer| peer["leader"] == true).unwrap()["name"].as_str().unwrap().to_owned();
+    let old_leader = all.iter().position(|server| server.name == leader).unwrap();
+    let (name, state, port, raft_port) = (leader.clone(), all[old_leader].dir.clone(), all[old_leader].port(), all[old_leader].raft_port);
+    let survivor = (old_leader + 1) % all.len();
+    all[old_leader].kill();
+    eventually("a different leader is elected with peer mTLS", ELECTION, || async {
+        peer_test_api(&all[survivor], Method::GET, membership, None, false, None).await.is_ok_and(|(_, status)| {
+            status["servers"].as_array().is_some_and(|peers| peers.iter().any(|peer| peer["leader"] == true && peer["name"] != leader))
+        })
+    }).await;
+    let object = cm("peer-failover", json!({"phase": "required"}));
+    eventually("writes continue after the peer mTLS election", ELECTION, || async {
+        matches!(peer_test_api(&all[survivor], Method::POST, maps, Some(&object), true, None).await, Ok((201 | 409, _)))
+    }).await;
+    all[old_leader] = Server::start_with(&name, &state, port, raft_port, false, None);
+    eventually("the former leader catches up over mTLS", ELECTION, || async {
+        matches!(peer_test_api(&all[old_leader], Method::GET, &format!("{maps}/peer-failover"), None, true, None).await, Ok((200, _)))
+    }).await;
+
+    let (name, state, port, raft_port) = (
+        all[old_leader].name.clone(), all[old_leader].dir.clone(), all[old_leader].port(), all[old_leader].raft_port,
+    );
+    all[old_leader].kill();
+    configure(&state, "prefer")?;
+    let mut downgraded = Server::start_with(&name, &state, port, raft_port, false, None);
+    eventually("a required peer refuses to restart in compatibility mode", T, || async {
+        downgraded.thread.as_ref().unwrap().is_finished()
+    }).await;
+    downgraded.kill();
+    configure(&state, "required")?;
+    all[old_leader] = Server::start_with(&name, &state, port, raft_port, false, None);
+    eventually("the restored peer catches up", ELECTION, || async {
+        matches!(peer_test_api(&all[old_leader], Method::GET, maps, None, true, None).await, Ok((200, _)))
+    }).await;
+
+    let cli = env!("CARGO_BIN_EXE_litek8s");
+    let (_, status) = peer_test_api(&all[survivor], Method::GET, membership, None, false, None).await?;
+    let leader = status["servers"].as_array().unwrap().iter().find(|peer| peer["leader"] == true).unwrap()["name"].as_str().unwrap();
+    let admin = all.iter().find(|server| server.name == leader).unwrap().dir.join("admin.yaml");
+    let legacy_token = std::fs::read_to_string(all[0].dir.join("join-token"))?;
+    assert!(matches!(peer_test_api(&all[survivor], Method::GET, maps, None, false, Some(&legacy_token)).await?.0, 401 | 403));
+    let run = |args: &[&str]| -> anyhow::Result<()> {
+        let output = std::process::Command::new(cli).args(args)
+            .env("KUBECONFIG", &admin)
+            .env("LITEK8S_HOME", dir.path().join("cli-home"))
+            .env_remove("LITEK8S_TOKEN").output()?;
+        anyhow::ensure!(output.status.success(), "server command failed: {}", String::from_utf8_lossy(&output.stderr));
+        Ok(())
+    };
+    run(&["server", "remove", "s3"])?;
+
+    let replacement = dir.path().join("s4");
+    provision(&replacement, "s4")?;
+    configure(&replacement, "required")?;
+    let ticket = replacement.join("enrollment");
+    run(&["server", "peer-enrollment", "--node", "s4", "--certificate", replacement.join("peer.crt").to_str().unwrap(),
+        "--data-dir", all[0].dir.to_str().unwrap(), "--output", ticket.to_str().unwrap()])?;
+    all[2].kill();
+    let token = std::fs::read_to_string(ticket)?;
+    let url = format!("https://{}", all[0].addr);
+    let replacement = Server::start("s4", &replacement, 0, false, Some((&url, &token)));
+    eventually("replacement reads with the peer quorum", ELECTION, || async {
+        matches!(peer_test_api(&replacement, Method::GET, &format!("{maps}/required"), None, true, None).await, Ok((200, _)))
+    }).await;
+    let object = cm("replacement", json!({"state": "joined"}));
+    assert_eq!(peer_test_api(&replacement, Method::POST, maps, Some(&object), true, None).await?.0, 201);
+    eventually("replacement became a voter", ELECTION, || async {
+        peer_test_api(&all[0], Method::GET, membership, None, false, None).await.is_ok_and(|(_, list)| {
+            list["servers"].as_array().unwrap().iter().any(|peer| peer["name"] == "s4" && peer["voter"] == true)
+        })
+    }).await;
+
+    let retired = dir.path().join("retired-s3");
+    provision(&retired, "s3")?;
+    configure(&retired, "required")?;
+    let retired_ticket = retired.join("enrollment");
+    run(&["server", "peer-enrollment", "--node", "s3", "--certificate", retired.join("peer.crt").to_str().unwrap(),
+        "--data-dir", all[0].dir.to_str().unwrap(), "--output", retired_ticket.to_str().unwrap()])?;
+    let retired_token = std::fs::read_to_string(retired_ticket)?;
+    let attempted = Server::start("s3", &retired, 0, false, Some((&url, &retired_token)));
+    eventually("a retired peer cannot enroll again", T, || async { attempted.thread.as_ref().unwrap().is_finished() }).await;
+    assert!(!retired.join("sa.key").exists());
+    Ok(())
 }
 
 #[tokio::test]
@@ -512,15 +709,25 @@ async fn linearizable_under_leader_kills_and_partitions() {
     }));
 
     // Nemesis: partition the leader away, heal; kill the leader, restart it.
+    use rustls::pki_types::pem::PemObject;
+    let stored: Value = serde_json::from_slice(&std::fs::read(root.path().join("s1/tls.json")).unwrap()).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(rustls::pki_types::CertificateDer::from_pem_slice(stored["ca_pem"].as_str().unwrap().as_bytes()).unwrap()).unwrap();
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth(),
+    ));
     let partition = |from: String, to: Vec<String>, blocked: bool| {
         let secret = secret.clone();
+        let tls = tls.clone();
         async move {
             let body = json!({"addrs": to, "blocked": blocked}).to_string();
             let req = format!(
                 "POST /apis/server.litek8s.dev/v1/debug/partition HTTP/1.1\r\nHost: {from}\r\nAuthorization: Bearer {secret}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            if let Ok(mut s) = tokio::net::TcpStream::connect(&from).await {
+            if let Ok(stream) = tokio::net::TcpStream::connect(&from).await {
+                let mut s = tls.connect("kubernetes.default.svc".try_into().unwrap(), stream).await.unwrap();
                 let _ = s.write_all(req.as_bytes()).await;
                 let mut sink = Vec::new();
                 let _ = s.read_to_end(&mut sink).await;

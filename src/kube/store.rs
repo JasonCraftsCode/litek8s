@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::broadcast;
 
 use super::encryption::{self, Encryption};
@@ -436,6 +437,7 @@ pub struct Store {
     committed: tokio::sync::Notify,
     /// Local generation of the APF configuration snapshot.
     apf_changes: tokio::sync::watch::Sender<u64>,
+    rbac_generation: AtomicU64,
 }
 
 pub(crate) struct ApfSnapshot {
@@ -509,6 +511,7 @@ impl Store {
             replicator: OnceLock::new(),
             committed: tokio::sync::Notify::new(),
             apf_changes: tokio::sync::watch::Sender::new(0),
+            rbac_generation: AtomicU64::new(0),
         })
     }
 
@@ -558,6 +561,10 @@ impl Store {
     pub(super) fn make_wal_appender_read_only_at(&self, rv: u64) {
         let mut inner = self.inner.lock().unwrap();
         inner.wal.as_mut().unwrap().read_only_at = Some(rv);
+    }
+
+    pub(super) fn rbac_generation(&self) -> u64 {
+        self.rbac_generation.load(Ordering::Acquire)
     }
 
     pub fn current_rv(&self) -> u64 {
@@ -665,6 +672,16 @@ impl Store {
         self.inner.lock().unwrap().objects.get(key).map(|s| s.rv)
     }
 
+    /// Oldest retained revision known to belong to this key's current
+    /// incarnation. A snapshot or history eviction raises the lower bound.
+    pub(super) fn incarnation_floor(&self, key: &ObjectKey) -> Option<u64> {
+        let inner = self.inner.lock().unwrap();
+        inner.objects.get(key)?;
+        Some(inner.history.iter().rev()
+            .find(|entry| entry.key == *key && entry.event == EventType::Added)
+            .map_or(inner.history_floor, |entry| entry.rv.max(inner.history_floor)))
+    }
+
     pub(crate) fn deletion_revision(&self, key: &ObjectKey, after: u64, through: u64) -> Option<u64> {
         self.inner.lock().unwrap().history.iter()
             .rev()
@@ -697,6 +714,29 @@ impl Store {
             })
             .collect();
         ApfSnapshot { generation: self.apf_generation(), objects }
+    }
+
+    /// Read a Pod's input and the objects that authorize access at one revision.
+    pub(crate) fn pod_input_snapshot(
+        &self, input: &ObjectKey, node: &ObjectKey, pod: Option<&ObjectKey>, credential: Option<&RevisionGuard>,
+    ) -> Option<(Option<Value>, Option<Value>, Vec<Value>)> {
+        let (input, node, pods) = {
+            let inner = self.inner.lock().unwrap();
+            if credential.is_some_and(|credential| inner.objects.get(&credential.key).map(|object| object.rv) != Some(credential.rv)) {
+                return None;
+            }
+            let get = |key| inner.objects.get(key).map(|object| object.json.clone());
+            let pods: Vec<_> = if let Some(key) = pod {
+                get(key).into_iter().collect()
+            } else {
+                inner.objects.range(range_start("", "pods", Some(&input.namespace))..)
+                    .take_while(|(key, _)| key.group.is_empty() && key.resource == "pods" && key.namespace == input.namespace)
+                    .map(|(_, object)| object.json.clone()).collect()
+            };
+            (get(input), get(node), pods)
+        };
+        let parse = |bytes: Arc<[u8]>| serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        Some((input.map(parse), node.map(parse), pods.into_iter().map(parse).collect()))
     }
 
     /// All objects of one resource, optionally restricted to a namespace, in
@@ -1029,6 +1069,7 @@ impl Store {
         inner.history_bytes = 0;
         inner.events = broadcast::channel(FEED_CAPACITY).0;
         self.apf_changes.send_modify(|generation| *generation += 1);
+        self.rbac_generation.fetch_add(1, Ordering::Release);
         drop(inner);
         self.committed.notify_waiters();
     }
@@ -1172,6 +1213,9 @@ impl Store {
         };
         if key.group == super::apf::GROUP {
             self.apf_changes.send_modify(|generation| *generation += 1);
+        }
+        if key.group == super::rbac::GROUP {
+            self.rbac_generation.fetch_add(1, Ordering::Release);
         }
 
         let object_count = inner.objects.len();

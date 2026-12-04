@@ -760,20 +760,22 @@ fn update_if_changed(
 }
 
 pub(crate) fn protect(
-    api: &ApiState,
-    resource: &str,
-    mut object: Value,
-    name: &str,
-    enabled: bool,
+    api: &ApiState, resource: &str, object: Value, name: &str, enabled: bool,
+) -> Result<Value, ApiError> {
+    protect_fenced(api, resource, object, name, enabled, Default::default())
+}
+
+pub(crate) fn protect_fenced(
+    api: &ApiState, resource: &str, mut object: Value, name: &str, enabled: bool, fence: crate::kube::store::CommitFence,
 ) -> Result<Value, ApiError> {
     if set_finalizer(&mut object, name, enabled) {
-        api.update_object("", resource, object)
+        api.update_object_fenced("", resource, object, fence)
     } else {
         Ok(object)
     }
 }
 
-fn set_finalizer(object: &mut Value, name: &str, enabled: bool) -> bool {
+pub(super) fn set_finalizer(object: &mut Value, name: &str, enabled: bool) -> bool {
     let mut finalizers = object
         .pointer("/metadata/finalizers")
         .and_then(Value::as_array)

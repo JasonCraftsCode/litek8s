@@ -13,10 +13,20 @@ use super::DriverReport;
 
 const TOPOLOGY: &str = "litek8s.dev/csi-topology";
 
+fn topology_key_writable(key: &str) -> bool {
+    key.split_once('/').is_some_and(|(domain, _)| {
+        !["kubernetes.io", "k8s.io", "node-restriction.kubernetes.io", "litek8s.dev"].iter().any(|suffix| {
+            domain == *suffix || domain.strip_suffix(suffix).is_some_and(|prefix| prefix.ends_with('.'))
+        })
+    })
+}
+
 pub(in crate::kube::agent) fn update_node(
     api: &ApiState,
     node: &str,
+    uid: Option<&str>,
     drivers: &[DriverReport],
+    fence: &crate::kube::store::CommitFence,
 ) -> Result<(), ApiError> {
     if drivers.len() > super::MAX_DRIVERS {
         return Err(ApiError::bad_request("too many CSI drivers on one node"));
@@ -24,6 +34,9 @@ pub(in crate::kube::agent) fn update_node(
     let Some(current) = api.get_object("", "nodes", "", node) else {
         return Ok(());
     };
+    if uid.is_some_and(|uid| uid != util::uid(&current) || util::is_deleting(&current)) {
+        return Err(ApiError::bad_request("CSI registration requires the current Node identity"));
+    }
     let mut entries = BTreeMap::new();
     let mut topology = BTreeMap::new();
     for driver in drivers {
@@ -62,23 +75,22 @@ pub(in crate::kube::agent) fn update_node(
         .unwrap()
         .entry("labels")
         .or_insert_with(|| json!({}));
+    let mut owned = BTreeMap::new();
     for (key, old) in &previous {
-        if !topology.contains_key(key) && labels.get(key).and_then(Value::as_str) == Some(old) {
+        if topology_key_writable(key) && !topology.contains_key(key) && labels.get(key).and_then(Value::as_str) == Some(old) {
             labels.as_object_mut().unwrap().remove(key);
         }
     }
     for (key, value) in &topology {
-        if labels
-            .get(*key)
-            .and_then(Value::as_str)
-            .is_some_and(|current| current != *value)
-            && previous.get(*key).map(String::as_str) != labels.get(*key).and_then(Value::as_str)
-        {
-            return Err(ApiError::bad_request(
-                "CSI topology conflicts with a node label",
-            ));
+        let existing = labels.get(*key).and_then(Value::as_str);
+        let can_write = topology_key_writable(key)
+            && (existing.is_none() || previous.get(*key).map(String::as_str) == existing);
+        if can_write {
+            labels[*key] = json!(value);
+            owned.insert(*key, *value);
+        } else if existing != Some(*value) {
+            return Err(ApiError::bad_request("CSI topology conflicts with a protected or operator-owned node label"));
         }
-        labels[*key] = json!(value);
     }
     if !topology.is_empty() || !previous.is_empty() {
         let annotations = updated["metadata"]
@@ -86,7 +98,7 @@ pub(in crate::kube::agent) fn update_node(
             .unwrap()
             .entry("annotations")
             .or_insert_with(|| json!({}));
-        annotations[TOPOLOGY] = json!(serde_json::to_string(&topology).unwrap_or_default());
+        annotations[TOPOLOGY] = json!(serde_json::to_string(&owned).unwrap_or_default());
         annotations["csi.volume.kubernetes.io/nodeid"] = json!(
             serde_json::to_string(
                 &drivers
@@ -97,21 +109,27 @@ pub(in crate::kube::agent) fn update_node(
             .unwrap_or_default()
         );
     }
-    if current != updated {
-        api.update_object("", "nodes", updated)?;
-    }
+    let current = if current == updated { current } else { api.update_object_fenced("", "nodes", updated, fence.clone())? };
+    let node_key = crate::kube::store::ObjectKey::new("", "nodes", "", node);
+    let node_rv = crate::kube::store::resource_version(&current)
+        .ok_or_else(|| ApiError::bad_request("CSI registration requires a stored Node revision"))?;
+    let node_uid = util::uid(&current);
     let spec = json!({"drivers": entries.into_values().collect::<Vec<_>>()});
+    let owners = json!([{"apiVersion": "v1", "kind": "Node", "name": node, "uid": node_uid}]);
     if let Some(mut object) = api.get_object(csi::GROUP, "csinodes", "", node) {
-        if object["spec"] != spec {
+        if object["spec"] != spec || object["metadata"]["ownerReferences"] != owners {
             object["spec"] = spec;
-            api.update_object(csi::GROUP, "csinodes", object)?;
+            object["metadata"]["ownerReferences"] = owners;
+            let mut fence = fence.clone();
+            fence.guards.push(crate::kube::store::RevisionGuard { key: node_key, rv: node_rv });
+            api.update_object_fenced(csi::GROUP, "csinodes", object, fence)?;
         }
     } else {
-        api.create_object(csi::GROUP, "csinodes", None, json!({
+        api.create_object_fenced(csi::GROUP, "csinodes", None, json!({
             "apiVersion": "storage.k8s.io/v1", "kind": "CSINode",
-            "metadata": {"name": node, "ownerReferences": [{"apiVersion": "v1", "kind": "Node", "name": node, "uid": util::uid(&current)}]},
+            "metadata": {"name": node, "ownerReferences": owners},
             "spec": spec,
-        }))?;
+        }), Some((node_key, node_rv)), fence.clone())?;
     }
     Ok(())
 }
@@ -208,11 +226,13 @@ pub(in crate::kube::agent) fn volume_context(
     Some(result)
 }
 
-pub(in crate::kube::agent) fn inline_volume_context(
-    api: &ApiState,
-    node: &str,
-    namespace: &str,
-    query: &str,
+#[cfg(test)]
+pub(in crate::kube::agent) fn inline_volume_context(api: &ApiState, node: &str, namespace: &str, query: &str) -> Option<Value> {
+    inline_volume_context_fenced(api, node, namespace, query, &Default::default())
+}
+
+pub(in crate::kube::agent) fn inline_volume_context_fenced(
+    api: &ApiState, node: &str, namespace: &str, query: &str, fence: &crate::kube::store::CommitFence,
 ) -> Option<Value> {
     let query: Value = serde_json::from_str(query).ok()?;
     let pod = api.get_object("", "pods", namespace, s(&query, "/pod"))?;
@@ -251,7 +271,7 @@ pub(in crate::kube::agent) fn inline_volume_context(
     // There is no PV reconciler for this volume. Fence the Pod before the
     // agent can publish; the resourceVersion check makes a racing delete win
     // or observe the finalizer. The agent releases it after journal cleanup.
-    if csi::protect(api, "pods", pod.clone(), csi::POD_PROTECTION, true)
+    if csi::protect_fenced(api, "pods", pod.clone(), csi::POD_PROTECTION, true, fence.clone())
         .is_ok_and(|protected| csi::pod_protected(&protected) && protected["spec"] == pod["spec"])
     {
         Some(result)

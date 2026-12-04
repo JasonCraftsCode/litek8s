@@ -183,6 +183,7 @@ async fn standalone_wal_encrypts_api_secret_writes_and_replays_after_restart() -
                 "--no-observability",
                 "--in-cluster-port",
                 "0",
+                "--allow-http",
                 "--authorization-mode",
                 "AlwaysAllow",
             ])
@@ -1626,7 +1627,17 @@ async fn start_with_token_auth(mode: litek8s::kube::rbac::Mode, config: &TokenAu
 
 /// One request with extra headers; (status, JSON body).
 async fn call_as(addr: &str, method: &str, path: &str, headers: &[(&str, &str)], body: Option<Value>) -> Result<(u16, Value)> {
-    let mut stream = TcpStream::connect(addr).await?;
+    call_as_io(TcpStream::connect(addr).await?, addr, method, path, headers, body).await
+}
+
+async fn call_as_io(
+    mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    addr: &str,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> Result<(u16, Value)> {
     let body = body.map(|b| b.to_string()).unwrap_or_default();
     let accept = if headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("accept")) { "" } else { "Accept: application/json\r\n" };
     let content_type = if method == "PATCH" { "application/strategic-merge-patch+json" } else { "application/json" };
@@ -1668,9 +1679,20 @@ async fn agent_tokens_join_nodes_but_are_no_admin_credential() -> Result<()> {
     let password = "0123456789abcdef0123";
     // Alone, the agent token reads nothing.
     assert_eq!(call_as(&addr, "GET", "/api/v1/secrets", &[("Authorization", agent.as_str())], None).await?.0, 401);
+    let mut roots = rustls::RootCertStore::empty();
+    use rustls::pki_types::pem::PemObject;
+    let (_, ca) = get(&addr, "/cacerts").await?;
+    roots.add(rustls::pki_types::CertificateDer::from_pem_slice(ca.as_str().context("no CA")?.as_bytes())?)?;
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()?.with_root_certificates(roots).with_no_client_auth(),
+    ));
+    let connect = || async {
+        Ok::<_, anyhow::Error>(tls.connect("kubernetes.default.svc".try_into()?, TcpStream::connect(&addr).await?).await?)
+    };
     // It joins a node.
     let join = [("Authorization", agent.as_str()), ("x-litek8s-node-password", password)];
-    let (code, joined) = call_as(&addr, "POST", "/apis/agent.litek8s.dev/v1/join", &join, Some(json!({"node": "n1"}))).await?;
+    let (code, joined) = call_as_io(connect().await?, &addr, "POST", "/apis/agent.litek8s.dev/v1/join", &join, Some(json!({"node": "n1"}))).await?;
     assert_eq!(code, 200, "{joined}");
     assert!(joined["podCidr"].as_str().is_some_and(|c| c.ends_with("/24")), "{joined}");
     // Joined (the join registers its Node), the node is system:node:n1: it
@@ -1686,7 +1708,7 @@ async fn agent_tokens_join_nodes_but_are_no_admin_credential() -> Result<()> {
     assert_eq!(call_as(&addr, "GET", "/api/v1/nodes/n1", &wrong, None).await?.0, 401);
     // Another machine with the agent token cannot take the node's name.
     let other = [("Authorization", agent.as_str()), ("x-litek8s-node-password", "another-password-0000")];
-    assert_eq!(call_as(&addr, "POST", "/apis/agent.litek8s.dev/v1/join", &other, Some(json!({"node": "n1"}))).await?.0, 403);
+    assert_eq!(call_as_io(connect().await?, &addr, "POST", "/apis/agent.litek8s.dev/v1/join", &other, Some(json!({"node": "n1"}))).await?.0, 403);
     // The join token keeps working for everything.
     assert_eq!(call_as(&addr, "GET", "/api/v1/secrets", &[("Authorization", admin_h.as_str())], None).await?.0, 200);
     Ok(())

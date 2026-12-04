@@ -127,14 +127,7 @@ fn write_private(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("litek8s-{}.tmp", std::process::id()));
-    std::fs::write(&tmp, content).with_context(|| format!("failed to write {}", tmp.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, path).with_context(|| format!("failed to replace {}", path.display()))
+    crate::kube::server::write_private(path, content.as_bytes())
 }
 
 /// Add or update a dev cluster's context in the kubeconfig at `path`.

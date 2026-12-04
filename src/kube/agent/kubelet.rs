@@ -12,8 +12,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use rcgen::{CertificateParams, KeyPair};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use serde_json::json;
 use sysinfo::System;
 use tokio_rustls::TlsAcceptor;
@@ -40,41 +39,70 @@ fn node_cpu() -> &'static Mutex<NodeCpu> {
     })
 }
 
-fn acceptor(names: Vec<String>) -> anyhow::Result<TlsAcceptor> {
-    let key = KeyPair::generate()?;
-    let cert = CertificateParams::new(names)?.self_signed(&key)?;
+async fn acceptor<R: PodRuntime>(agent: &Agent<R>) -> anyhow::Result<TlsAcceptor> {
+    use anyhow::Context;
+    let link = agent.link().context("node has no API connection")?;
+    let identity = link.get("kubelet-serving-identity", "", &agent.config().node_name).await?
+        .context("the API server did not issue a kubelet serving certificate")?;
+    let cert = CertificateDer::from_pem_slice(identity["certificate"].as_str().context("no kubelet certificate")?.as_bytes())?;
+    let key = PrivateKeyDer::from_pem_slice(identity["key"].as_str().context("no kubelet key")?.as_bytes())?;
     let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(cert.der().to_vec())],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
-        )?;
+        .with_single_cert(vec![cert], key)?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
 pub(crate) async fn serve<R: PodRuntime>(agent: Arc<Agent<R>>, port: u16) {
-    let names = vec![agent.config().node_name.clone(), agent.config().node_ip.clone(), "localhost".into(), "127.0.0.1".into()];
-    let tls = match acceptor(names) {
-        Ok(t) => t,
-        Err(e) => return eprintln!("node-agent: kubelet endpoint disabled: {e:#}"),
+    use std::time::Duration;
+    let mut tls = loop {
+        match acceptor(&agent).await {
+            Ok(tls) => break tls,
+            Err(_) => tokio::time::sleep(Duration::from_secs(5)).await,
+        }
     };
     let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
-        Ok(l) => l,
-        Err(e) => return eprintln!("node-agent: kubelet endpoint disabled: cannot listen on :{port}: {e}"),
+        Ok(listener) => listener,
+        Err(error) => return eprintln!("node-agent: kubelet endpoint disabled: cannot listen on :{port}: {error}"),
     };
+    let mut renew = tokio::time::Instant::now() + Duration::from_secs(1_800);
+    let mut expiry = tokio::time::Instant::now() + Duration::from_secs(3_540);
+    let capacity = Arc::new(tokio::sync::Semaphore::new(64));
     loop {
-        let Ok((stream, _)) = listener.accept().await else { continue };
-        let (tls, agent) = (tls.clone(), agent.clone());
-        tokio::spawn(async move {
-            let Ok(stream) = tls.accept(stream).await else { return };
-            let service = service_fn(move |req| {
-                let agent = agent.clone();
-                async move { Ok::<_, Infallible>(handle(agent, req).await) }
-            });
-            let _ = http1::Builder::new().serve_connection(TokioIo::new(stream), service).await;
-        });
+        tokio::select! {
+            _ = tokio::time::sleep_until(renew) => {
+                match acceptor(&agent).await {
+                    Ok(new) => {
+                        tls = new;
+                        renew = tokio::time::Instant::now() + Duration::from_secs(1_800);
+                        expiry = tokio::time::Instant::now() + Duration::from_secs(3_540);
+                    }
+                    Err(error) => {
+                        eprintln!("node-agent: kubelet serving certificate renewal: {error}");
+                        renew = tokio::time::Instant::now() + Duration::from_secs(30);
+                    }
+                }
+            }
+            incoming = listener.accept() => {
+                let Ok((stream, _)) = incoming else { continue };
+                let Ok(permit) = capacity.clone().try_acquire_owned() else { continue };
+                if tokio::time::Instant::now() >= expiry {
+                    continue;
+                }
+                let (tls, agent) = (tls.clone(), agent.clone());
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(5), tls.accept(stream)).await else { return };
+                    let service = service_fn(move |req| {
+                        let agent = agent.clone();
+                        async move { Ok::<_, Infallible>(handle(agent, req).await) }
+                    });
+                    let _ = tokio::time::timeout(Duration::from_secs(15),
+                        http1::Builder::new().serve_connection(TokioIo::new(stream), service)).await;
+                });
+            }
+        }
     }
 }
 
@@ -86,6 +114,33 @@ fn text(code: StatusCode, content_type: &'static str, body: String) -> Response<
 }
 
 async fn handle<R: PodRuntime>(agent: Arc<Agent<R>>, req: Request<hyper::body::Incoming>) -> Response<Full<Bytes>> {
+    let path = req.uri().path();
+    if req.method() != hyper::Method::GET {
+        return text(StatusCode::METHOD_NOT_ALLOWED, "text/plain", "GET required".into());
+    }
+    if matches!(path, "/metrics/resource" | "/pods") {
+        let auth = req.headers().get(hyper::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()).unwrap_or_default();
+        let Some(token) = crate::kube::authn::bearer_token(auth).filter(|token| token.len() <= 32 * 1024) else {
+            return text(StatusCode::UNAUTHORIZED, "text/plain", "bearer authentication required".into());
+        };
+        let Some(link) = agent.link() else {
+            return text(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "authorization unavailable".into());
+        };
+        let review = json!({"token": token, "path": path}).to_string();
+        let code = match tokio::time::timeout(std::time::Duration::from_secs(4), link.get("kubelet-access-review", "", &review)).await {
+            Ok(Ok(Some(reply))) => match reply["code"].as_u64() {
+                Some(200) => StatusCode::OK,
+                Some(401) => StatusCode::UNAUTHORIZED,
+                Some(403) => StatusCode::FORBIDDEN,
+                _ => StatusCode::SERVICE_UNAVAILABLE,
+            },
+            _ => StatusCode::SERVICE_UNAVAILABLE,
+        };
+        if code != StatusCode::OK {
+            return text(code, "text/plain", code.canonical_reason().unwrap_or("request refused").into());
+        }
+    }
     match req.uri().path() {
         "/healthz" => text(StatusCode::OK, "text/plain", "ok".into()),
         "/metrics/resource" => text(StatusCode::OK, "text/plain; version=0.0.4", resource_metrics(&agent).await),

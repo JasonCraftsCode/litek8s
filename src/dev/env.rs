@@ -61,6 +61,8 @@ pub enum Request {
         registries: Option<String>,
         #[serde(default, skip_serializing_if = "crate::integrations::DevIntegrations::is_default")]
         integrations: crate::integrations::DevIntegrations,
+        #[serde(default, skip_serializing_if = "super::config::SecurityProfile::is_secure")]
+        security_profile: super::config::SecurityProfile,
     },
     Stop { name: String },
     /// Stop (`up: false`) or start again one node of a running cluster
@@ -149,14 +151,19 @@ pub enum CellRequest {
         registries: Option<String>,
         #[serde(default, skip_serializing_if = "crate::integrations::DevIntegrations::is_default")]
         integrations: crate::integrations::DevIntegrations,
+        #[serde(default, skip_serializing_if = "super::config::SecurityProfile::is_secure")]
+        security_profile: super::config::SecurityProfile,
     },
+    Credentials { name: String },
     Stop { name: String },
     Node { name: String, node: u32, up: bool },
     Purge { name: String },
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CellReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubeconfig: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -309,12 +316,12 @@ mod tests {
 
     #[test]
     fn messages_round_trip() {
-        let r = Request::Start { name: "ci".into(), port: None, nodes: 3, registries: None, integrations: Default::default() };
+        let r = Request::Start { name: "ci".into(), port: None, nodes: 3, registries: None, integrations: Default::default(), security_profile: Default::default() };
         let text = serde_json::to_string(&r).unwrap();
         assert_eq!(text, r#"{"op":"start","name":"ci","port":null,"nodes":3}"#);
         assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), r);
         assert_eq!(serde_json::from_str::<Request>(r#"{"op":"stats"}"#).unwrap(), Request::Stats);
-        let c = CellRequest::Start { name: "dev".into(), nodes: 1, data_dir: "/x".into(), docker_alias: "/s".into(), registries: Some("mirrors: {}\n".into()), integrations: Default::default() };
+        let c = CellRequest::Start { name: "dev".into(), nodes: 1, data_dir: "/x".into(), docker_alias: "/s".into(), registries: Some("mirrors: {}\n".into()), integrations: Default::default(), security_profile: Default::default() };
         assert_eq!(serde_json::from_str::<CellRequest>(&serde_json::to_string(&c).unwrap()).unwrap(), c);
     }
 
@@ -345,7 +352,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let r = request(dir.path(), &Request::Start { name: "a".into(), port: Some(7), nodes: 1, registries: None, integrations: Default::default() }, Duration::from_secs(2)).await.unwrap();
+        let r = request(dir.path(), &Request::Start { name: "a".into(), port: Some(7), nodes: 1, registries: None, integrations: Default::default(), security_profile: Default::default() }, Duration::from_secs(2)).await.unwrap();
         assert_eq!(r.port, Some(7));
         let r = request(dir.path(), &Request::Stats, Duration::from_secs(2)).await.unwrap();
         assert_eq!(r.error.as_deref(), Some("no"));

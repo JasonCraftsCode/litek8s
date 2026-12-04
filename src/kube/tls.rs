@@ -6,8 +6,7 @@
 //! first start (kept in the data directory when there is one) and serves TLS
 //! on the same port as plain HTTP, telling them apart by the first byte.
 //! Clients may present a certificate signed by the cluster's client CA
-//! ([`ClientCa`], derived from the service account key so that every HA
-//! server has the same one); its CN is the user, its O entries the
+//! ([`ClientCa`], shared across HA frontends); its CN is the user, its O entries the
 //! groups, and a single subject UID `1.3.6.1.4.1.57683.2` is `user.uid`.
 //! Presenting none is fine at the TLS level (bearer tokens,
 //! anonymous requests); `authn` decides what the request may do.
@@ -33,6 +32,8 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+pub(crate) mod client_ca_rotation;
+
 /// Names the serving certificate is valid for.
 const SERVER_NAMES: &[&str] = &[
     "localhost",
@@ -52,12 +53,15 @@ struct Stored {
     ca_der: String,
     cert_der: String,
     key_der: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_ca_seed: Option<String>,
 }
 
 pub struct ServerTls {
     config: Arc<rustls::ServerConfig>,
     /// Signs client certificates (the admin kubeconfig's).
     client_ca: ClientCa,
+    client_ca_overlap: Option<Vec<u8>>,
     metrics_proxy_ca: String,
     legacy_proxy_ca: String,
     metrics_proxy_cert: CertificateDer<'static>,
@@ -72,35 +76,60 @@ pub struct ServerTls {
 /// The ALPN protocol of HA servers' Raft connections (their own listener).
 pub const RAFT_ALPN: &[u8] = b"litek8s-raft";
 
+fn offers_peer_protocol(hello: &rustls::server::ClientHello<'_>) -> bool {
+    hello.alpn().is_some_and(|mut protocols| protocols.any(|protocol| protocol == super::ha::peer_tls::ALPN))
+}
+
+pub(crate) fn stored_ca(data_dir: &Path) -> Result<String> {
+    let stored: Stored = serde_json::from_slice(&super::server::read_private(&data_dir.join("tls.json"))?)?;
+    Ok(stored.ca_pem)
+}
+
 impl ServerTls {
     /// The serving certificate from `<data_dir>/tls.json` (created if
-    /// missing) and the client and front-proxy CAs derived from the cluster signer.
+    /// missing), the human client CA, and the front-proxy certificate.
     pub fn load_or_create(data_dir: Option<&Path>, signer: &super::sa_token::TokenSigner) -> Result<Self> {
         if let Some(dir) = data_dir {
             std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
         }
         let path = data_dir.map(|d| d.join("tls.json"));
         let existing: Option<Stored> = match path.as_ref().filter(|p| p.exists()) {
-            Some(p) => Some(serde_json::from_slice(&std::fs::read(p)?).with_context(|| format!("failed to read {}", p.display()))?),
+            Some(p) => Some(serde_json::from_slice(&super::server::read_private(p)?)
+                .with_context(|| format!("failed to read {}", p.display()))?),
             None => None,
         };
         // Certificates from before the authority key identifier was added are
         // rejected by strict verifiers (Python 3.13's ssl): make new ones.
-        let existing = existing.filter(|s| {
-            let b64 = base64::engine::general_purpose::STANDARD;
-            b64.decode(&s.cert_der).is_ok_and(|der| has_authority_key_identifier(&der))
-        });
+        let previous_client_seed = existing.as_ref().map(|stored| stored.client_ca_seed.clone());
+        let existing = match existing {
+            Some(stored) => {
+                let cert = base64::engine::general_purpose::STANDARD.decode(&stored.cert_der)
+                    .context("invalid stored serving certificate")?;
+                // Only migrate an otherwise valid legacy certificate.
+                rustls::server::ParsedCertificate::try_from(&CertificateDer::from(cert.as_slice()))
+                    .map_err(|err| anyhow::anyhow!("invalid stored serving certificate: {err}"))?;
+                has_authority_key_identifier(&cert).then_some(stored)
+            }
+            None => None,
+        };
         let stored = match existing {
             Some(s) => s,
             None => {
-                let fresh = generate()?;
+                let mut fresh = generate()?;
+                if let Some(seed) = previous_client_seed {
+                    fresh.client_ca_seed = seed;
+                }
                 if let Some(p) = &path {
-                    std::fs::write(p, serde_json::to_vec(&fresh)?).with_context(|| format!("failed to write {}", p.display()))?;
+                    super::server::write_private(p, &serde_json::to_vec(&fresh)?)?;
                 }
                 fresh
             }
         };
-        Self::from_stored(stored, data_dir, signer)
+        let tls = Self::from_stored(stored, data_dir, signer)?;
+        if let Some(dir) = data_dir {
+            tls.client_ca.write_files(dir)?;
+        }
+        Ok(tls)
     }
 
     pub(super) fn generate_identity() -> Result<Vec<u8>> {
@@ -114,20 +143,42 @@ impl ServerTls {
         Self::from_stored(stored, None, signer)
     }
 
+    pub(super) fn validate_bootstrap_identity(identity: &[u8], pinned_ca: &str) -> Result<()> {
+        use rustls::client::danger::ServerCertVerifier;
+        use rustls::pki_types::{ServerName, UnixTime};
+
+        let stored: Stored = serde_json::from_slice(identity)?;
+        anyhow::ensure!(stored.ca_pem == pinned_ca, "the returned serving identity uses a different API CA");
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let ca = CertificateDer::from(b64.decode(&stored.ca_der)?);
+        anyhow::ensure!(ca == CertificateDer::from_pem_slice(pinned_ca.as_bytes())?, "the returned API CA encodings disagree");
+        let cert = CertificateDer::from(b64.decode(&stored.cert_der)?);
+        let key = PrivatePkcs8KeyDer::from(b64.decode(&stored.key_der)?);
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.clone())?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build()?;
+        verifier.verify_server_cert(&cert, &[], &ServerName::try_from(super::join::SERVER_NAME)?, &[], UnixTime::now())?;
+        rustls::ServerConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?
+            .with_no_client_auth().with_single_cert(vec![cert, ca], key.into())?;
+        Ok(())
+    }
+
     fn from_stored(stored: Stored, data_dir: Option<&Path>, signer: &super::sa_token::TokenSigner) -> Result<Self> {
         let b64 = base64::engine::general_purpose::STANDARD;
         let cert = CertificateDer::from(b64.decode(&stored.cert_der)?);
         let ca = CertificateDer::from(b64.decode(&stored.ca_der)?);
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(b64.decode(&stored.key_der)?));
-        let client_ca_seed = signer.seed("client-ca");
-        let client_ca = ClientCa::derive(client_ca_seed)?;
+        let human = client_ca_rotation::State::load(data_dir, &stored, signer)?;
+        let client_ca = human.active()?;
+        let client_ca_overlap = human.overlap_certificate()?;
         let proxy_ca = ClientCa::derive_named(
             signer.seed("aggregation-front-proxy-ca"),
             "litek8s-aggregation-proxy-ca",
         )?;
         // Recognize the earlier managed bundle so upgrades can replace it.
         let legacy_seed = ring::hmac::sign(
-            &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &client_ca_seed),
+            &ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &signer.seed("client-ca")),
             b"litek8s metrics front proxy CA",
         );
         let legacy_proxy_ca = ClientCa::derive_named(
@@ -135,11 +186,11 @@ impl ServerTls {
             "litek8s-metrics-proxy-ca",
         )?.cert_pem();
         let (proxy_cert, proxy_key) = proxy_ca.issue(METRICS_PROXY_USER, None)?;
-        if let Some(dir) = data_dir {
-            client_ca.write_files(dir)?;
-        }
         let mut roots = rustls::RootCertStore::empty();
         roots.add(CertificateDer::from(client_ca.cert_der.clone()))?;
+        if let Some(cert) = &client_ca_overlap {
+            roots.add(CertificateDer::from(cert.clone()))?;
+        }
         let roots = Arc::new(roots);
         let build = |provider: rustls::crypto::CryptoProvider| -> Result<Arc<rustls::ServerConfig>> {
             let provider = Arc::new(provider);
@@ -161,6 +212,7 @@ impl ServerTls {
         Ok(Self {
             config,
             client_ca,
+            client_ca_overlap,
             metrics_proxy_ca: proxy_ca.cert_pem(),
             legacy_proxy_ca,
             metrics_proxy_cert: CertificateDer::from_pem_slice(proxy_cert.as_bytes())?,
@@ -180,7 +232,17 @@ impl ServerTls {
     where
         IO: AsyncRead + AsyncWrite + Unpin,
     {
+        self.accept_api(io, None).await
+    }
+
+    pub(super) async fn accept_api<IO>(&self, io: IO, peer: Option<&super::ha::peer_tls::PeerTls>) -> std::io::Result<tokio_rustls::server::TlsStream<IO>>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+    {
         let start = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io).await?;
+        if let Some(peer) = peer && offers_peer_protocol(&start.client_hello()) {
+            return start.into_stream(peer.server.clone()).await;
+        }
         let offers_x25519 = start
             .client_hello()
             .named_groups()
@@ -196,6 +258,16 @@ impl ServerTls {
         IO: AsyncRead + AsyncWrite + Unpin,
     {
         tokio_rustls::TlsAcceptor::from(self.raft.clone()).accept(io).await
+    }
+
+    pub(super) async fn accept_peer_raft<IO>(&self, io: IO, peer: Option<&super::ha::peer_tls::PeerTls>) -> std::io::Result<tokio_rustls::server::TlsStream<IO>>
+    where
+        IO: AsyncRead + AsyncWrite + Unpin,
+    {
+        let Some(peer) = peer else { return self.accept_raft(io).await };
+        let start = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), io).await?;
+        let config = if offers_peer_protocol(&start.client_hello()) { peer.server.clone() } else { self.raft.clone() };
+        start.into_stream(config).await
     }
 
     pub fn ca_pem(&self) -> &str {
@@ -218,11 +290,55 @@ impl ServerTls {
         &self.client_ca
     }
 
-    /// A kubeconfig for `server` as `system:admin` (group `system:masters`)
+    pub(super) fn read_client_trust(path: &Path) -> Result<rustls::RootCertStore> {
+        let read = || -> Result<rustls::RootCertStore> {
+            let mut roots = rustls::RootCertStore::empty();
+            for certificate in CertificateDer::pem_file_iter(path)? {
+                let certificate = certificate?;
+                anyhow::ensure!(client_ca_constraints(&certificate).is_some(),
+                    "every certificate needs CA basic constraints and must permit certificate signing if it specifies key usage");
+                roots.add(certificate)?;
+            }
+            anyhow::ensure!(!roots.is_empty(), "expected at least one PEM CA certificate");
+            Ok(roots)
+        };
+        read().with_context(|| format!("invalid additional client CA bundle {}", path.display()))
+    }
+
+    /// Install externally managed trust for Kubernetes clients on the API listener.
+    /// The Raft listener keeps its own verifier and the built-in local recovery CA stays trusted.
+    pub(super) fn add_client_trust(&mut self, mut roots: rustls::RootCertStore) -> Result<()> {
+        roots.add(CertificateDer::from(self.client_ca.cert_der.clone()))?;
+        if let Some(cert) = &self.client_ca_overlap {
+            roots.add(CertificateDer::from(cert.clone()))?;
+        }
+        let roots = Arc::new(roots);
+        for prior in [&mut self.config, &mut self.x25519] {
+            let provider = prior.crypto_provider().clone();
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone())
+                .allow_unauthenticated().build()?;
+            let mut config = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()?
+                .with_client_cert_verifier(verifier)
+                .with_cert_resolver(prior.cert_resolver.clone());
+            config.alpn_protocols = prior.alpn_protocols.clone();
+            *prior = Arc::new(config);
+        }
+        Ok(())
+    }
+
+    /// A kubeconfig for `server` as a routine administrator.
     /// with a client certificate. `tls_server_name` when `server`'s host is
     /// not one the serving certificate names.
     pub fn admin_kubeconfig(&self, server: &str, tls_server_name: Option<&str>) -> Result<String> {
-        let (cert, key) = self.client_ca.issue(ADMIN_USER, Some(crate::kube::rbac::MASTERS))?;
+        self.operator_kubeconfig(server, tls_server_name, false)
+    }
+
+    fn operator_kubeconfig(&self, server: &str, tls_server_name: Option<&str>, recovery: bool) -> Result<String> {
+        let group = if recovery { crate::kube::rbac::MASTERS } else { ADMIN_GROUP };
+        let (cert, key) = self.client_ca.issue_client(
+            ADMIN_USER, Some(group), None, if recovery { 3_600 } else { 7 * 86_400 },
+        )?;
         let b64 = base64::engine::general_purpose::STANDARD;
         let name_line = tls_server_name.map(|n| format!("    tls-server-name: {n}\n")).unwrap_or_default();
         Ok(format!(
@@ -236,16 +352,31 @@ impl ServerTls {
     }
 }
 
+/// Mint a fresh operator credential using local access to the server's
+/// persisted identity. Recovery uses a one-hour system:masters identity.
+pub(crate) fn renew_kubeconfig(data: &Path, output: &Path, server: &str, recovery: bool) -> Result<()> {
+    let uri: hyper::Uri = server.parse().context("invalid HTTPS server URL")?;
+    anyhow::ensure!(uri.scheme_str() == Some("https") && uri.authority().is_some_and(|authority| !authority.as_str().contains('@'))
+        && uri.query().is_none(), "use a verified HTTPS server URL");
+    let stored: Stored = serde_json::from_slice(&super::server::read_private(&data.join("tls.json"))?)?;
+    let signer = super::sa_token::TokenSigner::from_key(&super::server::read_private(&data.join("sa.key"))?)?;
+    let tls = ServerTls::from_stored(stored, Some(data), &signer)?;
+    if let Some(parent) = output.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let yaml = tls.operator_kubeconfig(server, Some(super::join::SERVER_NAME), recovery)?;
+    super::server::write_private(output, yaml.as_bytes())
+}
+
 /// The user of the admin kubeconfig.
 pub const ADMIN_USER: &str = "system:admin";
+pub(super) const ADMIN_GROUP: &str = "system:litek8s:administrators";
 pub(crate) const METRICS_PROXY_USER: &str = "front-proxy-client";
 
 /// The CA that signs client certificates (kube-apiserver's
-/// `--client-ca-file`). Its Ed25519 key comes from a seed (a hash of the
-/// service account key, which HA servers share), so it is the same on
-/// every server without being stored; the certificate is deterministic
-/// too. Written to `<data dir>/client-ca.{crt,key}` for operators who sign
-/// their own users' certificates.
+/// `--client-ca-file`). Its Ed25519 key and certificate are deterministic
+/// across servers with the same seed. The human CA is also exported to
+/// `<data dir>/client-ca.{crt,key}`.
 pub struct ClientCa {
     issuer: rcgen::Certificate,
     key: KeyPair,
@@ -257,7 +388,7 @@ impl ClientCa {
         Self::derive_named(seed, "litek8s-client-ca")
     }
 
-    fn derive_named(seed: [u8; 32], name: &str) -> Result<Self> {
+    pub(super) fn derive_named(seed: [u8; 32], name: &str) -> Result<Self> {
         // PKCS#8 v1 of an Ed25519 key is a fixed prefix and the seed.
         let mut pkcs8 = hex_bytes("302e020100300506032b657004220420");
         pkcs8.extend_from_slice(&seed);
@@ -287,6 +418,10 @@ impl ClientCa {
 
     /// [`issue`] plus the Kubernetes v1.33.13 certificate UID attribute.
     pub fn issue_with_uid(&self, user: &str, group: Option<&str>, uid: Option<&str>) -> Result<(String, String)> {
+        self.issue_client(user, group, uid, 3_650 * 86_400)
+    }
+
+    fn issue_client(&self, user: &str, group: Option<&str>, uid: Option<&str>, lifetime: i64) -> Result<(String, String)> {
         let key = KeyPair::generate()?;
         let mut params = CertificateParams::new(Vec::<String>::new())?;
         params.distinguished_name.push(DnType::CommonName, user);
@@ -299,11 +434,28 @@ impl ClientCa {
         params.use_authority_key_identifier_extension = true;
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyEncipherment];
-        use chrono::Datelike;
-        let ymd = |d: chrono::DateTime<chrono::Utc>| rcgen::date_time_ymd(d.year(), d.month() as u8, d.day() as u8);
-        let now = chrono::Utc::now();
-        params.not_before = ymd(now - chrono::Duration::days(1));
-        params.not_after = ymd(now + chrono::Duration::days(3650));
+        let now = chrono::Utc::now().timestamp();
+        params.not_before = time::OffsetDateTime::from_unix_timestamp(now - 60)?;
+        params.not_after = time::OffsetDateTime::from_unix_timestamp(now + lifetime)?;
+        let cert = params.signed_by(&key, &self.issuer, &self.key)?;
+        Ok((cert.pem(), key.serialize_pem()))
+    }
+
+    pub(super) fn issue_kubelet(&self, node: &str, ips: &[std::net::IpAddr]) -> Result<(String, String)> {
+        let key = KeyPair::generate()?;
+        let mut params = CertificateParams::new(Vec::<String>::new())?;
+        params.subject_alt_names.extend(ips.iter().copied().map(rcgen::SanType::IpAddress));
+        if node.parse::<std::net::IpAddr>().is_err() {
+            params.subject_alt_names.push(rcgen::SanType::DnsName(node.try_into()?));
+        }
+        anyhow::ensure!(!params.subject_alt_names.is_empty(), "the kubelet has no verified serving name");
+        params.distinguished_name.push(DnType::CommonName, node);
+        params.use_authority_key_identifier_extension = true;
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        let now = chrono::Utc::now().timestamp();
+        params.not_before = time::OffsetDateTime::from_unix_timestamp(now - 60)?;
+        params.not_after = time::OffsetDateTime::from_unix_timestamp(now + 3_600)?;
         let cert = params.signed_by(&key, &self.issuer, &self.key)?;
         Ok((cert.pem(), key.serialize_pem()))
     }
@@ -317,13 +469,13 @@ impl ClientCa {
             std::fs::write(&crt, &pem).with_context(|| format!("failed to write {}", crt.display()))?;
         }
         let key_pem = self.key.serialize_pem();
-        if std::fs::read_to_string(&key).ok().as_deref() != Some(key_pem.as_str()) {
-            std::fs::write(&key, &key_pem).with_context(|| format!("failed to write {}", key.display()))?;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600));
+        match super::server::read_private(&key) {
+            Ok(current) if current == key_pem.as_bytes() => {}
+            Ok(_) => super::server::write_private(&key, key_pem.as_bytes())?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                super::server::write_private(&key, key_pem.as_bytes())?;
+            }
+            Err(err) => return Err(err).with_context(|| format!("read {}", key.display())),
         }
         Ok(())
     }
@@ -383,27 +535,74 @@ struct SubjectAttributes {
     uids: Vec<Result<String, ()>>,
 }
 
-fn read_subject(der: &[u8]) -> Option<SubjectAttributes> {
-    // (tag, content, rest)
-    fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-        let tag = *b.first()?;
-        let first = *b.get(1)? as usize;
-        let (len, head) = if first < 0x80 {
-            (first, 2)
-        } else {
-            let n = first & 0x7f;
-            if n == 0 || n > 4 {
-                return None;
-            }
-            let mut len = 0usize;
-            for i in 0..n {
-                len = (len << 8) | *b.get(2 + i)? as usize;
-            }
-            (len, 2 + n)
-        };
-        let end = head.checked_add(len)?;
-        Some((tag, b.get(head..end)?, b.get(end..)?))
+// (tag, content, rest)
+fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let tag = *b.first()?;
+    let first = *b.get(1)? as usize;
+    let (len, head) = if first < 0x80 {
+        (first, 2)
+    } else {
+        let n = first & 0x7f;
+        if n == 0 || n > 4 {
+            return None;
+        }
+        let mut len = 0usize;
+        for i in 0..n {
+            len = (len << 8) | *b.get(2 + i)? as usize;
+        }
+        (len, 2 + n)
+    };
+    let end = head.checked_add(len)?;
+    Some((tag, b.get(head..end)?, b.get(end..)?))
+}
+
+/// TLS trust anchors bypass normal issuer certificate checks. Enforce the
+/// CA extensions so a client leaf pasted into a PEM bundle gains no trust.
+fn client_ca_constraints(der: &[u8]) -> Option<()> {
+    let (0x30, certificate, []) = tlv(der)? else { return None };
+    let (0x30, tbs, _) = tlv(certificate)? else { return None };
+    let (0xa0, [0x02, 0x01, 0x02], mut fields) = tlv(tbs)? else { return None };
+    for _ in 0..6 {
+        fields = tlv(fields)?.2;
     }
+    while matches!(fields.first(), Some(0x81 | 0x82)) {
+        fields = tlv(fields)?.2;
+    }
+    let (0xa3, extensions, []) = tlv(fields)? else { return None };
+    let (0x30, mut extensions, []) = tlv(extensions)? else { return None };
+    let mut signed_ca = false;
+    let mut key_usage = false;
+    while !extensions.is_empty() {
+        let (0x30, extension, rest) = tlv(extensions)? else { return None };
+        extensions = rest;
+        let (0x06, oid, mut value) = tlv(extension)? else { return None };
+        if value.first() == Some(&0x01) {
+            value = tlv(value)?.2;
+        }
+        let (0x04, value, []) = tlv(value)? else { return None };
+        match oid {
+            [0x55, 0x1d, 0x13] if !signed_ca => {
+                let (0x30, constraints, []) = tlv(value)? else { return None };
+                let (0x01, [0xff], path_len) = tlv(constraints)? else { return None };
+                if !path_len.is_empty() {
+                    let (0x02, [first, ..], []) = tlv(path_len)? else { return None };
+                    if first & 0x80 != 0 { return None; }
+                }
+                signed_ca = true;
+            }
+            [0x55, 0x1d, 0x0f] if !key_usage => {
+                let (0x03, [unused @ 0..=7, usage @ ..], []) = tlv(value)? else { return None };
+                if usage.first()? & 0x04 == 0 || usage.last()? & ((1u8 << unused) - 1) != 0 { return None; }
+                key_usage = true;
+            }
+            [0x55, 0x1d, 0x13 | 0x0f] => return None,
+            _ => {}
+        }
+    }
+    signed_ca.then_some(())
+}
+
+fn read_subject(der: &[u8]) -> Option<SubjectAttributes> {
     let (_, cert, _) = tlv(der)?;
     let (_, mut tbs, _) = tlv(cert)?;
     // [0] version (optional), serial, signature algorithm, issuer, validity, subject
@@ -436,6 +635,32 @@ fn read_subject(der: &[u8]) -> Option<SubjectAttributes> {
         }
     }
     Some(subject)
+}
+
+/// End of validity for a verified leaf certificate.
+pub(super) fn certificate_expiry(der: &[u8]) -> Option<i64> {
+    let (0x30, certificate, []) = tlv(der)? else { return None };
+    let (0x30, mut fields, _) = tlv(certificate)? else { return None };
+    if fields.first() == Some(&0xa0) {
+        fields = tlv(fields)?.2;
+    }
+    for _ in 0..3 {
+        fields = tlv(fields)?.2;
+    }
+    let (0x30, validity, _) = tlv(fields)? else { return None };
+    let (_, _, after) = tlv(validity)?;
+    let (tag, value, []) = tlv(after)? else { return None };
+    let value = std::str::from_utf8(value).ok()?;
+    let date = match (tag, value.len()) {
+        (0x17, 13) => {
+            let year: u32 = value.get(..2)?.parse().ok()?;
+            let century = if year < 50 { "20" } else { "19" };
+            format!("{century}{value}")
+        }
+        (0x18, 15) => value.to_owned(),
+        _ => return None,
+    };
+    Some(chrono::NaiveDateTime::parse_from_str(&date, "%Y%m%d%H%M%SZ").ok()?.and_utc().timestamp())
 }
 
 fn directory_string(tag: u8, value: &[u8]) -> Option<String> {
@@ -547,7 +772,12 @@ fn generate() -> Result<Stored> {
     let cert = params.signed_by(&server_key, &ca, &ca_key)?;
 
     let b64 = base64::engine::general_purpose::STANDARD;
+    use ring::rand::SecureRandom;
+    let mut client_ca_seed = [0; 32];
+    ring::rand::SystemRandom::new().fill(&mut client_ca_seed)
+        .map_err(|_| anyhow::anyhow!("generate the human client CA seed"))?;
     Ok(Stored {
+        client_ca_seed: Some(b64.encode(client_ca_seed)),
         ca_pem: ca.pem(),
         ca_der: b64.encode(ca.der()),
         cert_der: b64.encode(cert.der()),
@@ -694,6 +924,138 @@ fn hostname() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn accepted(server: &ServerTls, ca: &ClientCa) -> Result<bool> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from_pem_slice(server.ca_pem().as_bytes())?)?;
+        let (cert, key) = ca.issue("jane", Some("devs"))?;
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()?.with_root_certificates(roots)
+            .with_client_auth_cert(vec![CertificateDer::from_pem_slice(cert.as_bytes())?], PrivateKeyDer::from_pem_slice(key.as_bytes())?)?;
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let (client, server) = tokio::join!(connector.connect("kubernetes.default.svc".try_into()?, client_io), server.accept(server_io));
+        Ok(client.is_ok() && server.is_ok_and(|tls| tls.get_ref().1.peer_certificates().is_some()))
+    }
+
+    #[tokio::test]
+    async fn trusts_both_client_cas_during_rotation() -> Result<()> {
+        let signer = crate::kube::sa_token::TokenSigner::load_or_create(None)?;
+        let mut server = ServerTls::load_or_create(None, &signer)?;
+        let old = ClientCa::derive([5; 32])?;
+        let next = ClientCa::derive([6; 32])?;
+        let bundle = tempfile::NamedTempFile::new()?;
+        std::fs::write(bundle.path(), format!("{}{}", old.cert_pem(), next.cert_pem()))?;
+        server.add_client_trust(ServerTls::read_client_trust(bundle.path())?)?;
+
+
+        assert!(accepted(&server, &old).await?);
+        assert!(accepted(&server, &next).await?);
+        assert!(accepted(&server, server.client_ca()).await?);
+        std::fs::write(bundle.path(), next.cert_pem())?;
+        server.add_client_trust(ServerTls::read_client_trust(bundle.path())?)?;
+        assert!(!accepted(&server, &old).await?);
+        assert!(accepted(&server, &next).await?);
+        let (leaf, _) = next.issue("jane", Some("devs"))?;
+        std::fs::write(bundle.path(), format!("{leaf}{}", next.cert_pem()))?;
+        assert!(ServerTls::read_client_trust(bundle.path()).is_err());
+        let key = KeyPair::generate()?;
+        let mut cert = CertificateParams::new(Vec::<String>::new())?;
+        cert.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        cert.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        std::fs::write(bundle.path(), cert.self_signed(&key)?.pem())?;
+        assert!(ServerTls::read_client_trust(bundle.path()).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rotates_the_built_in_client_ca_without_rotating_cluster_keys() -> Result<()> {
+        use client_ca_rotation::{Action, Reconcile, install_bootstrap, read_record, reconcile, rotate, seed_shared};
+
+        let directory = tempfile::tempdir()?;
+        let data = directory.path();
+        let bundle = data.join("rotation.json");
+        let signer = crate::kube::sa_token::TokenSigner::load_or_create(Some(data))?;
+        let token = signer.sign(&serde_json::json!({"sub": "system:serviceaccount:default:default"}));
+        let initial = ServerTls::load_or_create(Some(data), &signer)?;
+        let serving = std::fs::read(data.join("tls.json"))?;
+        let original = initial.client_ca();
+        rotate(data, Action::Generate(&bundle))?;
+        let original_bundle = std::fs::read(&bundle)?;
+        assert!(rotate(data, Action::Generate(&bundle)).is_err());
+        assert_eq!(std::fs::read(&bundle)?, original_bundle);
+        assert!(rotate(data, Action::Activate(&bundle)).is_err());
+        assert!(rotate(data, Action::Retire(&bundle)).is_err());
+
+        rotate(data, Action::Stage(&bundle))?;
+        let staged = ServerTls::load_or_create(Some(data), &signer)?;
+        assert_eq!(staged.client_ca().cert_pem(), original.cert_pem());
+        let other = tempfile::tempdir()?;
+        let divergent = tempfile::tempdir()?;
+        for dest in [other.path(), divergent.path()] {
+            for name in ["tls.json", "sa.key"] {
+                std::fs::copy(data.join(name), dest.join(name))?;
+            }
+        }
+        let other_bundle = divergent.path().join("rotation.json");
+        rotate(divergent.path(), Action::Generate(&other_bundle))?;
+        rotate(divergent.path(), Action::Stage(&other_bundle))?;
+        rotate(divergent.path(), Action::Activate(&other_bundle))?;
+        rotate(divergent.path(), Action::Retire(&other_bundle))?;
+        let divergent_record = read_record(divergent.path())?.unwrap();
+        let staged_record = read_record(data)?.unwrap();
+        install_bootstrap(other.path(), Some(&staged_record), &serving, &signer)?;
+        assert!(install_bootstrap(other.path(), Some(&divergent_record), &serving, &signer).is_err());
+        assert!(matches!(reconcile(&serving, &signer, Some(&staged_record), None)?, Reconcile::Publish));
+        let other_signer = crate::kube::sa_token::TokenSigner::load_or_create(None)?;
+        assert!(reconcile(&serving, &other_signer, None, Some(&staged_record)).is_err());
+        let mut second = ServerTls::load_or_create(Some(other.path()), &signer)?;
+        let external = ClientCa::derive([31; 32])?;
+        let external_bundle = data.join("external.pem");
+        std::fs::write(&external_bundle, external.cert_pem())?;
+        second.add_client_trust(ServerTls::read_client_trust(&external_bundle)?)?;
+
+        rotate(data, Action::Activate(&bundle))?;
+        let activated = ServerTls::load_or_create(Some(data), &signer)?;
+        let next = activated.client_ca();
+        assert_ne!(next.cert_pem(), original.cert_pem());
+        for server in [&staged, &activated, &second] {
+            assert!(accepted(server, original).await?);
+            assert!(accepted(server, next).await?);
+            assert_eq!(server.ca_pem(), initial.ca_pem());
+            assert_eq!(server.metrics_proxy_ca(), initial.metrics_proxy_ca());
+        }
+        assert!(accepted(&second, &external).await?);
+        let activated_record = read_record(data)?.unwrap();
+        install_bootstrap(other.path(), Some(&activated_record), &serving, &signer)?;
+        assert!(install_bootstrap(other.path(), Some(&staged_record), &serving, &signer).is_err());
+        assert!(matches!(reconcile(&serving, &signer, Some(&activated_record), Some(&staged_record))?, Reconcile::Publish));
+
+        rotate(data, Action::Retire(&bundle))?;
+        rotate(data, Action::Retire(&bundle))?;
+        assert!(rotate(data, Action::Stage(&bundle)).is_err());
+        let retired_record = read_record(data)?.unwrap();
+        assert!(matches!(reconcile(&serving, &signer, None, Some(&retired_record))?, Reconcile::Receive));
+        assert!(matches!(reconcile(&serving, &signer, Some(&activated_record), Some(&retired_record))?, Reconcile::Receive));
+        assert!(reconcile(&serving, &signer, Some(&retired_record), None).is_err());
+        assert_eq!(seed_shared(data, &serving, &signer)?, Some(retired_record.clone()));
+        install_bootstrap(other.path(), Some(&retired_record), &serving, &signer)?;
+        let retired = ServerTls::load_or_create(Some(data), &signer)?;
+        assert!(!accepted(&retired, original).await?);
+        assert!(accepted(&retired, next).await?);
+        assert_eq!(serving, std::fs::read(data.join("tls.json"))?);
+        let after = crate::kube::sa_token::TokenSigner::load_or_create(Some(data))?;
+        assert_eq!(after.verify(&token, false).unwrap()["sub"], "system:serviceaccount:default:default");
+
+        let second_rotation = data.join("another-rotation.json");
+        rotate(data, Action::Generate(&second_rotation))?;
+        rotate(data, Action::Stage(&second_rotation))?;
+        rotate(data, Action::Activate(&second_rotation))?;
+        let later = read_record(data)?.unwrap();
+        install_bootstrap(other.path(), Some(&later), &serving, &signer)?;
+        assert_eq!(read_record(other.path())?, Some(later));
+        Ok(())
+    }
 
     fn record(kind: u8, body: &[u8]) -> Vec<u8> {
         let mut r = vec![kind, 3, 3];

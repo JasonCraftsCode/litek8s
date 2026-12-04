@@ -1,0 +1,21 @@
+base_ref=48377ee3
+base_sha=48377ee33c58d59c224f1d99e50f3f8b2242072d
+head_sha=8d986f010f2ec3814fbc333770cf3de9f1f9f098
+head_dirty=yes
+host=Darwin 27.2.0 arm64
+pairs=3
+target=
+PERF_SECS=3
+PERF_RUNS=3
+PERF_CONC=32
+PERF_OBJECTS=1000
+PERF_REPLICAS=100
+PERF_MEMORY=0
+PERF_TOLERANCE=0.20
+build_command=dev/cargo rustc --profile bench --bench api_load --message-format=json -- --remap-path-prefix=CHECKOUT=CHECKOUT
+base_command=api-load-base --bench --save-baseline
+head_command=api-load-head --bench
+base_cargo=cargo 1.99.0 (5f94df478 2026-08-27)
+base_rustc=rustc 1.99.0 (b940084d7 2026-09-28)
+head_cargo=cargo 1.99.0 (5f94df478 2026-08-27)
+head_rustc=rustc 1.99.0 (b940084d7 2026-09-28)

@@ -52,7 +52,7 @@ pub fn resolve(context: Option<&str>) -> Result<(Endpoint, String)> {
     if context.is_none()
         && let Some(state) = crate::dev::running_state()
     {
-        let ep = Endpoint::parse_http(&format!("http://127.0.0.1:{}", state.port), None)?;
+        let ep = crate::dev::endpoint(&state)?;
         return Ok((ep, default));
     }
     let cfg = auth::load()?;
@@ -83,6 +83,16 @@ fn data_or_file(entry: &serde_yaml::Value, key: &str, dir: &Path) -> Result<Opti
 }
 
 pub fn endpoint_for(cfg: &serde_yaml::Value, context: &str, dir: &Path) -> Result<Endpoint> {
+    endpoint_with_tls_policy(cfg, context, dir, false)
+}
+
+pub(crate) fn resolve_verified(context: Option<&str>) -> Result<Endpoint> {
+    let cfg = auth::load()?;
+    let name = context.map(str::to_owned).or_else(|| cfg.current()).context("kubeconfig has no current context")?;
+    endpoint_with_tls_policy(&cfg.doc, &name, Path::new("."), true)
+}
+
+fn endpoint_with_tls_policy(cfg: &serde_yaml::Value, context: &str, dir: &Path, verified: bool) -> Result<Endpoint> {
     let ctx = named(cfg, "contexts", context).with_context(|| format!("no context {context:?} in the kubeconfig"))?;
     let cluster_name = ctx["context"]["cluster"].as_str().unwrap_or_default();
     let user_name = ctx["context"]["user"].as_str().unwrap_or_default();
@@ -99,9 +109,10 @@ pub fn endpoint_for(cfg: &serde_yaml::Value, context: &str, dir: &Path) -> Resul
     }
     let (cluster, user) = (&cluster, &user);
     let server = cluster["server"].as_str().context("the cluster has no server")?;
+    let insecure = cluster["insecure-skip-tls-verify"].as_bool().unwrap_or(false);
+    anyhow::ensure!(!verified || server.starts_with("https://") && !insecure, "the kubeconfig context must use verified HTTPS");
     let creds = auth::dynamic(user_entry, dir).with_context(|| format!("context {context}"))?;
     let tls = if server.starts_with("https://") {
-        let insecure = cluster["insecure-skip-tls-verify"].as_bool().unwrap_or(false);
         let ca = data_or_file(cluster, "certificate-authority", dir)?;
         let cert = data_or_file(user, "client-certificate", dir)?;
         let key = data_or_file(user, "client-key", dir)?;
@@ -128,7 +139,7 @@ pub fn endpoint_for(cfg: &serde_yaml::Value, context: &str, dir: &Path) -> Resul
     Ok(ep)
 }
 
-fn tls_config(ca: Option<Vec<u8>>, client: Option<(Vec<u8>, Vec<u8>)>, insecure: bool) -> Result<Arc<rustls::ClientConfig>> {
+pub(crate) fn tls_config(ca: Option<Vec<u8>>, client: Option<(Vec<u8>, Vec<u8>)>, insecure: bool) -> Result<Arc<rustls::ClientConfig>> {
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     let provider = Arc::new(rustls::crypto::ring::default_provider());

@@ -23,8 +23,8 @@ mod obs;
 /// The API server a kubeconfig context (or the local dev cluster) names,
 /// for the CLI (`litek8s logs`, `alerts`, `query`).
 pub(crate) use kube::resolve as resolve_kube;
-#[cfg(test)]
-pub(crate) use kube::endpoint_for as kube_endpoint_for;
+pub(crate) use kube::resolve_verified as resolve_verified_kube;
+pub(crate) use kube::{endpoint_for as kube_endpoint_for, tls_config as kube_tls_config};
 // What `litek8s mcp` reuses of the Kubernetes view.
 pub(crate) use kube::{auth as kube_auth, gitops as kube_gitops, ops as kube_ops, resources as kube_resources, state as kube_state, yaml as kube_yaml};
 pub mod theme;
@@ -199,7 +199,7 @@ pub async fn run(args: UiArgs) -> Result<()> {
         argo_focus,
         kube: kube_ep,
         follow_dev: fixed.is_none(),
-        kube_port: None,
+        kube_revision: None,
         kube_watches,
         tx,
         refresh,
@@ -415,6 +415,14 @@ impl Input {
     }
 }
 
+#[derive(Default, PartialEq, Eq)]
+struct DevKubeRevision {
+    port: u16,
+    started: u64,
+    profile: Option<crate::dev::config::SecurityProfile>,
+    credential_modified: Option<std::time::SystemTime>,
+}
+
 struct Runtime {
     docker: Endpoint,
     docker_task: tokio::task::JoinHandle<()>,
@@ -438,7 +446,7 @@ struct Runtime {
     kube: Endpoint,
     /// The Kubernetes API is the local dev cluster's, wherever it runs.
     follow_dev: bool,
-    kube_port: Option<u16>,
+    kube_revision: Option<DevKubeRevision>,
     kube_watches: Vec<tokio::task::JoinHandle<()>>,
     tx: UnboundedSender<Msg>,
     refresh: Arc<Notify>,
@@ -626,7 +634,7 @@ impl Runtime {
             Effect::UseContext(name) => match kube::resolve(Some(&name)) {
                 Ok((ep, ctx)) => {
                     self.follow_dev = false;
-                    self.kube_port = None;
+                    self.kube_revision = None;
                     for t in self.kube_watches.drain(..) {
                         t.abort();
                     }
@@ -842,7 +850,7 @@ impl Runtime {
         }
         // The Kubernetes side follows the new cluster's port.
         self.follow_dev = true;
-        self.kube_port = Some(0);
+        self.kube_revision = Some(DevKubeRevision::default());
         app.kube_context = cluster.context();
         app.home.running = None;
         self.follow_dev_cluster(app);
@@ -854,17 +862,24 @@ impl Runtime {
         if !self.follow_dev {
             return;
         }
-        let port = app.home.running.as_ref().map(|s| s.port);
-        if port == self.kube_port {
+        let revision = app.home.running.as_ref().map(|state| DevKubeRevision {
+            port: state.port,
+            started: state.started_unix_ms,
+            profile: state.security_profile,
+            credential_modified: crate::dev::credentials_path(state).ok()
+                .and_then(|path| std::fs::metadata(path).ok())
+                .and_then(|metadata| metadata.modified().ok()),
+        });
+        if revision == self.kube_revision {
             return;
         }
-        self.kube_port = port;
+        self.kube_revision = revision;
         for t in self.kube_watches.drain(..) {
             t.abort();
         }
-        match port {
-            Some(p) => {
-                self.kube = dev_endpoint(p);
+        match app.home.running.as_ref().map(crate::dev::endpoint) {
+            Some(Ok(endpoint)) => {
+                self.kube = endpoint;
                 *self.obs_ep.lock().unwrap() = Some(self.kube.clone());
                 app.kube_endpoint = self.kube.display.clone();
                 self.kube_watches = kube::spawn_watches(self.kube.clone(), self.tx.clone());
@@ -872,6 +887,11 @@ impl Runtime {
                 let ns = app.kube.namespace.clone();
                 let ctx = app.kube_context.clone();
                 app.kube.reset(ns, ctx);
+            }
+            Some(Err(error)) => {
+                self.kube_revision = None;
+                *self.obs_ep.lock().unwrap() = None;
+                app.apply(Msg::KubeDown(error.to_string()));
             }
             None => {
                 *self.obs_ep.lock().unwrap() = None;

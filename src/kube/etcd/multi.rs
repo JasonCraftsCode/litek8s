@@ -54,12 +54,14 @@ pub(crate) struct Options {
     pub cloud_provider: CloudProvider,
     pub pod_routes_owner: PodRoutesOwner,
     pub token: Option<String>,
+    pub pod_security_baseline_on_install: bool,
 }
 
 pub(crate) struct Multi {
     pub address: String,
     pub endpoint: SocketAddr,
     pub peers: Peers,
+    pub pod_security_baseline_on_install: bool,
     pub(super) record: Vec<u8>,
     active: watch::Sender<Option<i64>>,
     bootstrapped: AtomicI64,
@@ -79,6 +81,8 @@ struct Identity {
     cloud_provider: CloudProvider,
     #[serde(default)]
     pod_routes_owner: PodRoutesOwner,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pod_security_baseline_on_install: bool,
 }
 
 fn read_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>> {
@@ -125,6 +129,7 @@ impl Identity {
             loadbalancer_owner: opts.loadbalancer_owner,
             cloud_provider: opts.cloud_provider,
             pod_routes_owner: opts.pod_routes_owner,
+            pod_security_baseline_on_install: opts.pod_security_baseline_on_install && !has_objects,
         };
         identity.check_options(opts, &serving)?;
         Ok(identity)
@@ -208,6 +213,17 @@ struct WriterRecord {
     instance: String,
 }
 
+const SECURITY_HEARTBEAT: Duration = Duration::from_secs(10);
+const SECURITY_AVAILABLE_SECONDS: i64 = 30;
+const SECURITY_RETAIN_SECONDS: i64 = 24 * 60 * 60;
+
+#[derive(Deserialize, Serialize)]
+struct FrontendSecurity {
+    address: String,
+    reported: i64,
+    status: Value,
+}
+
 pub(crate) struct Writer {
     pub address: String,
     pub term: i64,
@@ -268,23 +284,29 @@ impl Multi {
                 range_end: keys.end(),
                 ..modification(&keys.objects, upper_bound)
             };
+            let mut writes = vec![put(&keys.identity, serde_json::to_vec(&candidate)?, 0)];
+            let signer = TokenSigner::from_key(&candidate.sa_key)?;
+            if let Some(record) = super::super::tls::client_ca_rotation::seed_shared(dir, &candidate.tls, &signer)? {
+                writes.push(put(&keys.human_client_ca, record, 0));
+            }
             let result = backend
                 .client
                 .txn(
                     vec![
                         version(&keys.identity, 0),
+                        version(&keys.human_client_ca, 0),
                         version(&keys.writer, 0),
                         version(&keys.importing, 0),
                         modification(&keys.revision_base, base_revision),
                         snapshot_fence,
                     ],
-                    vec![put(&keys.identity, serde_json::to_vec(&candidate)?, 0)],
+                    writes,
                 )
                 .await;
             if let Ok(response) = &result {
                 backend.revision(response.header.clone())?;
                 if response.succeeded {
-                    return Self::install(candidate, dir, opts);
+                    return Self::install_shared(backend, candidate, dir, opts).await;
                 }
             }
             // Resolve concurrent creation or a lost reply from the CAS.
@@ -298,10 +320,45 @@ impl Multi {
                 }
             }
         };
-        Self::install(identity, dir, opts)
+        Self::install_shared(backend, identity, dir, opts).await
     }
 
-    fn install(identity: Identity, dir: &Path, opts: Options) -> Result<Self> {
+    async fn sync_human_client_ca(backend: &Backend, dir: &Path, identity: &[u8], signer: &TokenSigner) -> Result<()> {
+        use super::super::tls::client_ca_rotation as rotation;
+
+        let _lock = rotation::lock(dir)?;
+        let local = rotation::read_record(dir)?;
+        let key = &backend.keys.human_client_ca;
+        for _ in 0..5 {
+            let response = backend.client.range(point(key)).await?;
+            backend.revision(response.header)?;
+            let shared = response.kvs.into_iter().next();
+            let shared_bytes = shared.as_ref().map(|kv| kv.value.as_slice());
+            match rotation::reconcile(identity, signer, local.as_deref(), shared_bytes)? {
+                rotation::Reconcile::Unchanged => return Ok(()),
+                rotation::Reconcile::Receive => return rotation::save(dir, shared_bytes.context("missing shared human client CA state")?),
+                rotation::Reconcile::Publish => {
+                    let fence = shared.map_or_else(|| version(key, 0), |kv| modification(key, kv.mod_revision));
+                    let bytes = local.as_ref().context("missing local human client CA state")?;
+                    let response = backend.client.txn(vec![fence], vec![put(key, bytes.clone(), 0)]).await?;
+                    backend.revision(response.header)?;
+                    if response.succeeded {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        bail!("human client CA rotation changed concurrently; restart this frontend")
+    }
+
+    async fn install_shared(backend: &Backend, identity: Identity, dir: &Path, opts: Options) -> Result<Self> {
+        let installed = Self::install(&identity, dir, opts)?;
+        let signer = TokenSigner::from_key(&identity.sa_key)?;
+        Self::sync_human_client_ca(backend, dir, &identity.tls, &signer).await?;
+        Ok(installed)
+    }
+
+    fn install(identity: &Identity, dir: &Path, opts: Options) -> Result<Self> {
         let signer = TokenSigner::from_key(&identity.sa_key)?;
         let tls = ServerTls::from_identity(&identity.tls, &signer)?;
         identity.check_options(&opts, &tls)?;
@@ -315,11 +372,80 @@ impl Multi {
             address: opts.address,
             endpoint: opts.endpoint,
             peers,
+            pod_security_baseline_on_install: identity.pod_security_baseline_on_install,
             record,
             active: watch::Sender::new(None),
             bootstrapped: AtomicI64::new(0),
             election: Mutex::new(true),
         })
+    }
+
+    pub(crate) async fn publish_security(&self, api: &super::super::ApiState, backend: &Backend) {
+        let key = [&backend.keys.frontend_security[..], self.address.as_bytes()].concat();
+        let mut interval = tokio::time::interval(SECURITY_HEARTBEAT);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut failed = false;
+        loop {
+            interval.tick().await;
+            let report = FrontendSecurity {
+                address: self.address.clone(),
+                reported: chrono::Utc::now().timestamp(),
+                status: api.local_security(),
+            };
+            let bytes = serde_json::to_vec(&report).expect("JSON security report");
+            let result = backend.client.txn(Vec::new(), vec![put(&key, bytes, 0)]).await
+                .and_then(|response| backend.revision(response.header));
+            if result.is_err() && !failed {
+                eprintln!("apiserver: cannot publish the security status of this etcd frontend");
+            }
+            failed = result.is_err();
+        }
+    }
+
+    pub(crate) async fn security_reports(&self, backend: &Backend) -> Result<(Vec<Value>, bool)> {
+        let prefix = &backend.keys.frontend_security;
+        let mut range = super::object_range(prefix.clone(), 0);
+        let mut complete = true;
+        let now = chrono::Utc::now().timestamp();
+        let mut reports = Vec::new();
+        loop {
+            let (page, more) = backend.object_page(&mut range).await?;
+            let mut retired = Vec::new();
+            for kv in page {
+                let record: FrontendSecurity = serde_json::from_slice(&kv.value).context("invalid etcd frontend security status")?;
+                ensure!(kv.key.strip_prefix(prefix.as_slice()) == Some(record.address.as_bytes()), "invalid etcd frontend security address");
+                if record.address == self.address {
+                    continue;
+                }
+                let age = now.saturating_sub(record.reported);
+                if age >= SECURITY_RETAIN_SECONDS {
+                    if self.term().is_some() && retired.len() < 32 {
+                        retired.push((kv.key, kv.mod_revision));
+                    }
+                    continue;
+                }
+                let available = (-SECURITY_AVAILABLE_SECONDS..SECURITY_AVAILABLE_SECONDS).contains(&age);
+                complete &= available;
+                reports.push(serde_json::json!({
+                    "name": record.address,
+                    "available": available,
+                    "status": available.then_some(record.status)
+                }));
+            }
+            if !retired.is_empty() {
+                let compares = retired.iter().map(|(key, revision)| modification(key, *revision)).collect();
+                let deletes = retired.into_iter().map(|(key, _)| wire::Op {
+                    request: Some(wire::op::Request::Delete(wire::Delete { key })),
+                }).collect();
+                // A returning frontend refreshes mod_revision before publishing.
+                // A CAS conflict leaves the group intact for the next scan.
+                let _ = backend.client.txn(compares, deletes).await;
+            }
+            if !more {
+                break;
+            }
+        }
+        Ok((reports, complete))
     }
 
     pub(crate) fn term(&self) -> Option<i64> {
@@ -333,6 +459,7 @@ impl Multi {
             address: "localhost:6443".into(),
             endpoint: "127.0.0.1:6443".parse()?,
             peers: Peers::new(tls.ca_pem(), "fixture")?,
+            pod_security_baseline_on_install: false,
             record: b"fixture-writer".to_vec(),
             active: watch::Sender::new(Some(term)),
             bootstrapped: AtomicI64::new(term),
@@ -499,6 +626,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_etcd_identity_keeps_the_installer_policy_across_frontends() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let options = |pod_security_baseline_on_install| Options {
+            address: "127.0.0.1:6443".into(),
+            endpoint: ([192, 0, 2, 1], 6443).into(),
+            settings: json!({}),
+            loadbalancer_owner: LoadBalancerOwner::Bundled,
+            cloud_provider: CloudProvider::None,
+            pod_routes_owner: PodRoutesOwner::Bundled,
+            token: None,
+            pod_security_baseline_on_install,
+        };
+        let fresh = Identity::candidate(root.path(), &options(true), false)?;
+        let stored = serde_json::to_vec(&fresh)?;
+        let shared: Identity = serde_json::from_slice(&stored)?;
+        let frontend = root.path().join("direct-frontend");
+        let multi = Multi::install(&shared, &frontend, Options {
+            address: "127.0.0.1:7443".into(),
+            ..options(false)
+        })?;
+        assert!(multi.pod_security_baseline_on_install);
+        assert!(!Identity::candidate(&frontend, &options(true), true)?.pod_security_baseline_on_install);
+        Ok(())
+    }
+
+    #[test]
     fn multi_server_identity_agrees_on_cloud_and_network_ownership() -> Result<()> {
         let root = tempfile::tempdir()?;
         let options = |loadbalancer_owner| Options {
@@ -509,6 +662,7 @@ mod tests {
             cloud_provider: CloudProvider::None,
             pod_routes_owner: PodRoutesOwner::Bundled,
             token: None,
+            pod_security_baseline_on_install: false,
         };
         let external = options(LoadBalancerOwner::External);
         let stored = serde_json::to_value(Identity::candidate(root.path(), &external, false)?)?;
@@ -527,7 +681,7 @@ mod tests {
             assert_eq!(identity.loadbalancer_owner, owner);
             assert_eq!(identity.cloud_provider, CloudProvider::None);
             assert_eq!(identity.pod_routes_owner, PodRoutesOwner::Bundled);
-            let error = Multi::install(identity, &dir, options(mismatch))
+            let error = Multi::install(&identity, &dir, options(mismatch))
                 .err()
                 .expect("a frontend with different ownership must be rejected");
             assert!(error.to_string().contains("cluster settings differ"));
@@ -537,14 +691,14 @@ mod tests {
                 Options { pod_routes_owner: PodRoutesOwner::External, ..options(owner) },
             ] {
                 let identity = serde_json::from_value(stored.clone())?;
-                let error = Multi::install(identity, &dir, mismatch)
+                let error = Multi::install(&identity, &dir, mismatch)
                     .err()
                     .expect("a frontend with different cloud settings must be rejected");
                 assert!(error.to_string().contains("cluster settings differ"));
                 assert!(!dir.exists());
             }
 
-            Multi::install(serde_json::from_value(stored)?, &dir, options(owner))?;
+            Multi::install(&serde_json::from_value(stored)?, &dir, options(owner))?;
             assert!(dir.join("tls.json").is_file());
         }
         Ok(())

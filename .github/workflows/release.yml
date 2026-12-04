@@ -7,10 +7,11 @@ name: release
 #
 #   litek8s-<tag>-linux-x86_64.tar.gz   static (musl)
 #   litek8s-<tag>-linux-aarch64.tar.gz  static (musl)
-#   litek8s-<tag>-darwin-arm64.tar.gz   ad-hoc signed with the Virtualization
+#   litek8s-<tag>-darwin-arm64.tar.gz   signed with the Virtualization
 #                                       entitlement, plus the dev VM's guest
 #                                       (share/litek8s/vm), whose /init is the
 #                                       linux-aarch64 binary of the same run
+#   litek8s-<tag>-darwin-arm64.pkg      notarized, when Developer ID signing is configured
 #   litek8s-<tag>.cdx.json              CycloneDX SBOM of the Rust crates the
 #                                       binary is built from (Cargo.lock)
 #
@@ -153,7 +154,16 @@ jobs:
       # signature carries it (the entitlement is not restricted, so no Apple
       # developer certificate is involved), and `dev up` then runs this
       # binary directly instead of making a signed copy.
+      - name: Sign with Developer ID Application
+        if: vars.MACOS_SIGNING == 'true'
+        env:
+          MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+          MACOS_APPLICATION_IDENTITY: ${{ vars.MACOS_APPLICATION_IDENTITY }}
+        run: dev/release/sign-macos.sh sign target/release/litek8s
+
       - name: Sign (ad-hoc, with the Virtualization entitlement)
+        if: vars.MACOS_SIGNING != 'true'
         run: |
           codesign --force --sign - --entitlements dev/release/entitlements.plist target/release/litek8s
           entitlements="$(codesign -d --entitlements - target/release/litek8s 2>&1)"
@@ -178,10 +188,27 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: dev/release/package.sh "$VERSION" darwin-arm64 target/release/litek8s --vm vm
 
+      - name: Sign, notarize and staple the macOS installer
+        if: vars.MACOS_SIGNING == 'true'
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+          MACOS_APPLICATION_IDENTITY: ${{ vars.MACOS_APPLICATION_IDENTITY }}
+          MACOS_INSTALLER_IDENTITY: ${{ vars.MACOS_INSTALLER_IDENTITY }}
+          MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+          MACOS_NOTARY_KEY_ID: ${{ vars.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER: ${{ vars.MACOS_NOTARY_ISSUER }}
+        run: |
+          version=$(sed -n 's/^version = "\([0-9.]*\).*"/\1/p' Cargo.toml | head -1)
+          dev/release/sign-macos.sh notarize "dist/litek8s-$VERSION-darwin-arm64.tar.gz" "$version"
+
       - uses: actions/upload-artifact@v4
         with:
           name: dist-darwin-arm64
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/*.pkg
           if-no-files-found: error
 
   # Runs in the dry run too, so a broken SBOM shows up before tagging.
@@ -236,7 +263,8 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: |
-          sha256sum -- *.tar.gz > SHA256SUMS
+          shopt -s nullglob
+          sha256sum -- *.tar.gz *.pkg > SHA256SUMS
           cat SHA256SUMS
 
       - name: Attest build provenance
@@ -244,12 +272,15 @@ jobs:
         with:
           subject-path: |
             dist/*.tar.gz
+            dist/*.pkg
             dist/SHA256SUMS
 
       - name: Attest the SBOM
         uses: actions/attest-sbom@v2
         with:
-          subject-path: dist/*.tar.gz
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.pkg
           sbom-path: dist/litek8s-${{ needs.version.outputs.version }}.cdx.json
 
       - name: Create the draft release

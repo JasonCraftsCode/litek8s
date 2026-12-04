@@ -658,11 +658,12 @@ impl Shared {
         v
     }
 
-    fn cluster_state(&self, name: &str, port: u16, nodes: u32, socket: &Path) -> DevState {
+    fn cluster_state(&self, name: &str, port: u16, nodes: u32, socket: &Path, security_profile: super::config::SecurityProfile) -> DevState {
         let env = self.env.lock().unwrap();
         DevState {
             pid: env.pid,
             port,
+            security_profile: Some(security_profile),
             mode: "vm".into(),
             started_unix_ms: now_ms(),
             cgroup: None,
@@ -678,7 +679,7 @@ impl Shared {
         }
     }
 
-    async fn start(self: &Arc<Self>, name: &str, port: Option<u16>, nodes: u32, registries: Option<String>, integrations: crate::integrations::DevIntegrations) -> Result<u16> {
+    async fn start(self: &Arc<Self>, name: &str, port: Option<u16>, nodes: u32, registries: Option<String>, integrations: crate::integrations::DevIntegrations, security_profile: super::config::SecurityProfile) -> Result<u16> {
         let cluster = Cluster::new(name)?;
         if self.clusters.lock().unwrap().contains_key(name) {
             bail!("cluster {name} is running already");
@@ -694,10 +695,10 @@ impl Shared {
         }
         let log = std::fs::File::create(super::log_path(&chome))?;
         self.logs.lock().unwrap().insert(name.into(), log);
-        let req = CellRequest::Start { name: name.into(), nodes, data_dir: cluster.guest_data_dir(), docker_alias: socket.to_string_lossy().into(), registries, integrations };
+        let req = CellRequest::Start { name: name.into(), nodes, data_dir: cluster.guest_data_dir(), docker_alias: socket.to_string_lossy().into(), registries, integrations, security_profile };
         let reply = self.vm.cells(&req).await;
         let failure = match reply {
-            Ok(CellReply { error: Some(e) }) => Some(anyhow::anyhow!("{e}")),
+            Ok(CellReply { error: Some(e), .. }) => Some(anyhow::anyhow!("{e}")),
             Err(e) => Some(e),
             Ok(_) => None,
         };
@@ -706,16 +707,34 @@ impl Shared {
             return Err(e);
         }
         let vm = self.vm;
+        {
+            let credentials = async {
+                loop {
+                    if copy_credentials(&vm, name, &chome).await? {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            };
+            let result = tokio::time::timeout(Duration::from_secs(30), credentials).await
+                .context("waiting for the dev VM's authenticated kubeconfig").and_then(|result| result);
+            if let Err(error) = result {
+                let _ = vm.cells(&CellRequest::Stop { name: name.into() }).await;
+                self.logs.lock().unwrap().remove(name);
+                return Err(error);
+            }
+        }
         let cell: Arc<str> = Arc::from(name);
         listener.set_nonblocking(true).ok();
         let tasks = vec![
             tokio::spawn(forward_accepts(listener, vm, Some(cell.clone()), CELL_API_PORT, false)),
-            tokio::spawn(expose_services(vm, cell.clone(), port, self.publish, integrations.loadbalancer_owner)),
+            tokio::spawn(expose_services(vm, cell.clone(), chome.clone(), port, security_profile, self.publish, integrations.loadbalancer_owner)),
+            tokio::spawn(follow_credentials(vm, cell.clone(), chome.clone())),
             tokio::spawn(serve_docker_socket(socket.clone(), vm, cell.clone())),
             tokio::spawn(expose_docker_ports(vm, cell.clone(), self.publish)),
             tokio::spawn(forward_fs_events(vm, cell.clone())),
         ];
-        write_state(&chome, &self.cluster_state(name, port, nodes, &socket))?;
+        write_state(&chome, &self.cluster_state(name, port, nodes, &socket, security_profile))?;
         self.clusters.lock().unwrap().insert(name.into(), Running { tasks, socket });
         eprintln!("dev-vm: cluster {name} started, API on 127.0.0.1:{port}");
         Ok(port)
@@ -736,7 +755,7 @@ impl Shared {
         self.logs.lock().unwrap().remove(name);
         eprintln!("dev-vm: cluster {name} stopped");
         match reply? {
-            CellReply { error: Some(e) } => bail!("{e}"),
+            CellReply { error: Some(e), .. } => bail!("{e}"),
             _ => Ok(()),
         }
     }
@@ -745,11 +764,11 @@ impl Shared {
     /// goes once it is written).
     async fn handle(self: Arc<Self>, req: Request) -> (Response, bool) {
         let result = match req {
-            Request::Start { name, port, nodes, registries, integrations } => self.start(&name, port, nodes.max(1), registries, integrations).await.map(Some),
+            Request::Start { name, port, nodes, registries, integrations, security_profile } => self.start(&name, port, nodes.max(1), registries, integrations, security_profile).await.map(Some),
             Request::Stop { name } => self.stop(&name).await.map(|_| None),
             Request::Node { name, node, up } => {
                 let r = match self.vm.cells(&CellRequest::Node { name, node, up }).await {
-                    Ok(CellReply { error: Some(e) }) => Response::error(e),
+                    Ok(CellReply { error: Some(e), .. }) => Response::error(e),
                     Ok(_) => Response::default(),
                     Err(e) => Response::error(format!("{e:#}")),
                 };
@@ -757,7 +776,7 @@ impl Shared {
             }
             Request::Purge { name } => {
                 let r = match self.vm.cells(&CellRequest::Purge { name }).await {
-                    Ok(CellReply { error: Some(e) }) => Response::error(e),
+                    Ok(CellReply { error: Some(e), .. }) => Response::error(e),
                     Ok(_) => Response::default(),
                     Err(e) => Response::error(format!("{e:#}")),
                 };
@@ -1217,16 +1236,49 @@ fn wanted_ports(services: &Value, owner: crate::integrations::LoadBalancerOwner)
 
 /// Keep a localhost listener for every NodePort / LoadBalancer port,
 /// following the Services through a watch.
+async fn copy_credentials(vm: &VmHandle, name: &str, home: &Path) -> Result<bool> {
+    let reply = vm.cells(&CellRequest::Credentials { name: name.into() }).await
+        .context("read dev VM credentials, using a guest from the same release as the host")?;
+    if let Some(error) = reply.error {
+        bail!("the dev VM did not provide credentials: {error}");
+    }
+    let Some(config) = reply.kubeconfig else { return Ok(false) };
+    let destination = home.join(super::ADMIN_CONFIG);
+    if std::fs::read(&destination).ok().as_deref() != Some(config.as_bytes()) {
+        crate::kube::server::write_private(&destination, config.as_bytes())?;
+    }
+    Ok(true)
+}
+
+async fn follow_credentials(vm: VmHandle, cell: Arc<str>, home: PathBuf) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        if let Err(error) = copy_credentials(&vm, &cell, &home).await {
+            eprintln!("dev-vm: cannot refresh API credentials: {error:#}");
+        }
+    }
+}
+
 async fn expose_services(
     vm: VmHandle,
     cell: Arc<str>,
+    home: PathBuf,
     api_port: u16,
+    security_profile: super::config::SecurityProfile,
     publish: super::config::Publish,
     owner: crate::integrations::LoadBalancerOwner,
 ) {
-    let api = format!("127.0.0.1:{api_port}");
+    let path = home.join(super::ADMIN_CONFIG);
     let listeners: Arc<Mutex<HashMap<u16, Task>>> = Arc::default();
     loop {
+        let api = match super::dev_endpoint_from_path(&path, api_port, !security_profile.allows_http()) {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                eprintln!("dev-vm: cannot read API credentials for port forwarding: {error}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
         let list = get(&api, "/api/v1/services").await;
         if let Ok(list) = &list {
             let wanted = wanted_ports(list, owner);
@@ -1247,29 +1299,29 @@ async fn expose_services(
         }
         let rv = list.as_ref().ok().and_then(|l| l.pointer("/metadata/resourceVersion")).and_then(Value::as_str).unwrap_or("").to_string();
         // Block until a Service changes (or the watch ends), then re-list.
-        if wait_for_change(&api, &rv).await.is_err() {
+        if matches!(tokio::time::timeout(Duration::from_secs(60), wait_for_change(&api, &rv)).await, Ok(Err(_))) {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
 }
 
-async fn request(api: &str, path: &str) -> Result<hyper::Response<hyper::body::Incoming>> {
-    let tcp = tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(api)).await??;
+async fn request(api: &crate::ui::client::Endpoint, path: &str) -> Result<hyper::Response<hyper::body::Incoming>> {
+    let tcp = api.connect().await?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp)).await?;
     tokio::spawn(async move {
         let _ = conn.await;
     });
-    let req = hyper::Request::builder().uri(path).header(hyper::header::HOST, api).body(http_body_util::Empty::<hyper::body::Bytes>::new())?;
+    let req = hyper::Request::builder().uri(path).header(hyper::header::HOST, &api.host).body(http_body_util::Empty::<hyper::body::Bytes>::new())?;
     Ok(sender.send_request(req).await?)
 }
 
-async fn get(api: &str, path: &str) -> Result<Value> {
+async fn get(api: &crate::ui::client::Endpoint, path: &str) -> Result<Value> {
     use http_body_util::BodyExt;
     let body = request(api, path).await?.into_body().collect().await?.to_bytes();
     Ok(serde_json::from_slice(&body)?)
 }
 
-async fn wait_for_change(api: &str, rv: &str) -> Result<()> {
+async fn wait_for_change(api: &crate::ui::client::Endpoint, rv: &str) -> Result<()> {
     use http_body_util::BodyExt;
     let path = format!("/api/v1/services?watch=true&allowWatchBookmarks=false&resourceVersion={rv}");
     let mut body = request(api, &path).await?.into_body();

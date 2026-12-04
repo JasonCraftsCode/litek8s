@@ -1,10 +1,9 @@
 # Authentication and RBAC
 
-From this release, `litek8s apiserver` (and so `litek8s install server` and
-`litek8s cluster apply`) authenticates every client and enforces RBAC, as a
-Kubernetes API server does. Before, every client that reached the port was
-cluster admin, with or without a token. Dev clusters (`litek8s dev`) are
-unchanged: they stay open (`AlwaysAllow`) on 127.0.0.1.
+Servers and newly created dev clusters serve the Kubernetes API over HTTPS
+and enforce RBAC by default. Use the generated kubeconfig to verify the
+server and authenticate. Dev clusters also support an explicit local
+compatibility profile. [Dev cluster API security](dev.md#api-security)
 
 ## Modes
 
@@ -15,7 +14,7 @@ unchanged: they stay open (`AlwaysAllow`) on 127.0.0.1.
 |---|---|---|
 | `RBAC` (default on servers) | 401 / 403 | normal operation |
 | `RBAC-audit` | allowed, logged as `RBAC-audit: would reject ...` / `RBAC-audit: DENY ...` | finding the RBAC a cluster's charts lack before enforcing |
-| `AlwaysAllow` | allowed, nothing checked | the old behavior; dev clusters |
+| `AlwaysAllow` | allowed without RBAC enforcement | local compatibility |
 
 For policy-controlled Kubernetes audit events, use the
 [API request audit log](audit.md). It works with each authorization mode.
@@ -50,19 +49,23 @@ Both settings use the configured `--authorization-mode`.
 - **You (kubectl, Helm, `litek8s ui`)**: a client certificate signed by the
   cluster's client CA. `CN` is the user, each `O` a group. The kubeconfig a
   server writes (`/etc/litek8s/kubeconfig.yaml`) and the context `install
-  --ssh` and `cluster apply` add hold `system:admin` in `system:masters`
-  (allowed everything), valid ten years.
+  --ssh` and `cluster apply` add hold `system:admin` in the RBAC-bound
+  `system:litek8s:administrators` group, valid for seven days.
 - **Pods**: their service account token. The API checks its signature,
   audience, service account, and bound Pod. The Kubernetes option also
   validates Secret and Node bindings.
-- **Nodes**: the agent token (`<data-dir>/agent-token`, `K10<CA hash>::node:<secret>`)
-  joins a node and opens its agent connection; it is no admin credential.
-  As a bearer token it authenticates only a node that already joined,
-  together with the node's name and password (`x-litek8s-node`,
-  `x-litek8s-node-password`): `system:node:<name>` in `system:nodes`, which
-  may read Nodes (ClusterRole `system:litek8s:node`).
-- **HA peers**: the join token (`<data-dir>/join-token`), a `system:masters`
-  credential. It also joins nodes, as before; prefer the agent token there.
+- **Nodes**: a scoped worker enrollment token joins a named worker. The
+  worker then uses its per-node password over TLS. The legacy shared agent
+  token (`<data-dir>/agent-token`, `K10<CA hash>::node:<secret>`) remains
+  available for rolling upgrades. The API authenticates enrolled workers
+  as `system:node:<name>` in `system:nodes`. The Node authorizer scopes that
+  identity to its own Node and Lease, assigned Pods and their required
+  objects, and delegated reviews.
+- **HA peers**: the join token (`<data-dir>/join-token`) authenticates
+  server enrollment and peer requests over verified TLS. Use
+  `<data-dir>/agent-token` for workers. The join token also grants
+  `system:masters` on the Kubernetes API unless every frontend uses
+  `--disable-join-token-auth`.
 - **Your users, from elsewhere** (kube-apiserver's flags; RBAC binds them
   like any other user or group):
   - `--token-auth-file tokens.csv`: static bearer tokens, one
@@ -100,6 +103,137 @@ system:discovery, system:basic-user, system:public-info-viewer,
 system:auth-delegator, system:monitoring, …) and their bindings are created on
 new and existing clusters. `kubectl auth can-i` and `kubectl auth whoami`
 answer for real.
+
+## HTTPS migration and credentials
+
+For an upgrade with existing plaintext clients, preconfigure
+`--allow-http` on each affected API server. This keeps HTTP and HTTPS
+available on its API listener with the same RBAC policy. Plaintext
+responses include a Kubernetes Warning header. Switch each client to the
+server's kubeconfig and verified HTTPS before removing the override. Agent
+enrollment and peer traffic require verified TLS throughout.
+
+To renew a routine admin kubeconfig, run on a server with access to the
+persisted identity. Use the public API endpoint the client will reach.
+
+```bash
+sudo litek8s server credentials --data-dir /var/lib/litek8s/apiserver \
+  --server https://api.example.com:6443 --output /etc/litek8s/kubeconfig.yaml
+```
+
+Use `--recovery` to issue a one-hour `system:masters` certificate when
+ordinary administrator RBAC needs repair. The output is replaced
+atomically and is readable only by the owner. Refresh any copies or merged
+contexts used on other machines before expiry. Already-issued legacy
+credentials continue to follow their original lifetimes and trust.
+
+### Rotate the built-in client CA
+
+Generate one owner-only bundle on a current frontend. It contains the next
+CA's private key. Transfer it to each frontend over a protected channel and
+restrict access to the people who manage cluster credentials.
+
+```bash
+sudo litek8s server client-ca --data-dir /var/lib/litek8s/apiserver generate \
+  --output /root/client-ca-rotation.json
+```
+
+1. On every frontend, run `server client-ca --data-dir DIR stage --bundle FILE`
+   and restart the API servers one at a time. Check API access after each
+   restart. All frontends should trust both issuers before activation.
+2. Run `server client-ca --data-dir DIR activate --bundle FILE` and roll the
+   restarts again. Renew routine operator kubeconfigs and issue any new
+   recovery credentials using `server credentials`. Check that old and new
+   credentials work on every frontend during the overlap.
+3. When clients have switched, run `server client-ca --data-dir DIR retire
+   --bundle FILE` and restart each API server. Verify that the old
+   certificates no longer authenticate, then remove copies of the private
+   rotation bundle from staging locations.
+
+Run the rotation on frontends that support all three phases. A new embedded
+Raft frontend receives the managed CA state through scoped peer enrollment.
+A multi-server external-etcd frontend loads the established rotation phase
+from its shared etcd state on startup. Keep the private
+`client-ca-state.json` file with the identity backup for each frontend. The API
+serving CA, service account signer, kubelet serving CA and aggregation proxy
+CA stay in service across this rotation.
+
+### Rotate an external client CA
+
+To rotate an external client CA, set `--additional-client-ca-file FILE` on
+each API frontend. During a rolling restart, supply a PEM bundle containing
+both issuers. Distribute credentials from the new CA, then restart each
+frontend with a bundle containing only the new issuer. This affects client
+certificates on the Kubernetes API listener. The built-in administrator
+and recovery CA, aggregation proxy CA and ServiceAccount signer have their
+own trust and issuance paths.
+
+To revoke a client certificate, add its lowercase SHA-256 fingerprint of
+the DER-encoded leaf as a key in the `data` of the ConfigMap
+`kube-system/litek8s-revoked-client-certificates`. Set its value to `revoked`.
+Grant writes to this ConfigMap only to credential administrators. The
+shared object store distributes changes to every upgraded API frontend.
+Revocation takes effect on the next authenticated request, including over
+an existing TLS connection. TLS checks expiry and issuer trust at handshake.
+Already accepted watches and upgraded streams continue until they close.
+
+## Viewing security status
+
+Grant the `litek8s:security-viewer` ClusterRole to readers who need
+`GET /litek8s/v1/security`. The response includes active warnings and the
+Secret write policy. The TUI shows the selected cluster's warning count and
+details. Embedded Raft reports all known members. Multi-server etcd
+frontends publish their effective status every 10 seconds, become unavailable
+after 30 seconds without a report, and are omitted after 24 hours. For
+Headlamp and other Kubernetes clients, the
+`litek8s:security-events` Role in `kube-system` allows reading the standard
+Events in that namespace. Add RoleBindings for the specific readers who
+need those permissions.
+
+## Scoped worker enrollment
+
+After all API frontends have been upgraded, issue an enrollment token for
+a named worker from a server with access to the local identity files.
+
+```bash
+sudo litek8s server worker-enrollment --data-dir /var/lib/litek8s/apiserver \
+  --node worker-a --expires-in 15m --output /etc/litek8s/worker-a.token
+```
+
+Provide the file's contents as the worker's join token. Set
+`--node-name worker-a` when starting or installing the agent. The token pins
+the cluster CA and can enroll that name once during its lifetime.
+After a successful enrollment, the worker uses its own password on verified
+TLS connections. Upgraded agents renew that password after 24 hours and
+reconnect with the replacement. A worker can finish an interrupted renewal
+using the pending credential saved in its node directory. Keep that
+directory private and persistent. Deleting the Node or its password Secret
+invalidates the identity and closes existing sessions. Remove the old Node
+before provisioning a fresh token and node directory for a replacement.
+Issue a new token if enrollment was interrupted before the server committed
+the worker credential.
+
+During a rolling upgrade, keep existing workers on their original join
+credentials and retain their node directories. Upgrade the API frontends
+first, then restart workers with the new binary one at a time. Check Node
+readiness and a workload using projected credentials on each worker before
+moving on. Enable scoped enrollment after all frontends support it. A
+rollback to a release without scoped enrollment requires restoring the
+previous worker configuration and its compatible credentials or
+re-enrolling the worker on that release.
+
+## Structured JWT authentication
+
+Use `--authentication-config FILE` for a Kubernetes
+`apiserver.config.k8s.io/v1beta1` `AuthenticationConfiguration`. The file
+supports multiple HTTPS issuers with per-issuer audiences, optional custom
+certificate authorities, and CEL claim and identity rules. A valid change
+takes effect after the next reload. Invalid changes keep the last valid
+configuration active and surface a warning. Select the file or the legacy
+`--oidc-*` flags. Direct username and group claim mappings require an explicit
+prefix, which can be empty for the chosen issuer. Identity mappings that
+can read an email claim require `email_verified: true` when the claim is
+present.
 
 ## Upgrading a cluster made with an earlier litek8s
 
@@ -207,8 +341,8 @@ openssl x509 -req -in jane.csr -CA client-ca.crt -CAkey client-ca.key -CAcreates
 
 Then bind `jane` (or the group `dev-team`) to a role, for example
 `kubectl create rolebinding jane-edit -n team --clusterrole=edit --user=jane`.
-There is no revocation: to cut every certificate off, replace
-`<data-dir>/sa.key` (which also invalidates every service account token).
+Use the [leaf revocation procedure](#https-migration-and-credentials) for a
+certificate that should no longer authenticate.
 
 ## Aggregated APIs
 
@@ -218,9 +352,9 @@ servers can read the proxy CA and header configuration in the
 `kube-system/extension-apiserver-authentication` ConfigMap. Forwarding the
 identity and presenting the client certificate both require verified backend TLS.
 
-## Not there yet
+## Limitations
 
-The structured authentication configuration (`--authentication-config`:
-several OIDC issuers, CEL claim mappings); the Node and ABAC authorizers;
-and certificate revocation. See
-[limitations.md](limitations.md).
+Node authorization and NodeRestriction implement a subset of upstream
+rules. A kubelet can list or watch Pods using an exact `spec.nodeName`
+selector for its own Node. Full delegated review parity still needs
+qualification. See [limitations.md](limitations.md).

@@ -16,8 +16,7 @@
 //! writes of roles and bindings, and the access reviews.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
@@ -67,6 +66,10 @@ pub struct UserInfo {
     pub groups: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, Vec<String>>,
+    /// Local proof of node password authentication, excluded from API users,
+    /// reviews and peer-forwarded identities.
+    #[serde(skip)]
+    pub(crate) node_password: Option<(String, u64)>,
 }
 
 impl UserInfo {
@@ -110,6 +113,8 @@ pub struct Attributes {
     pub resource: String,
     pub subresource: String,
     pub name: String,
+    /// Exact Pod assignment named by a collection request.
+    pub pod_node: Option<String>,
     /// Non-resource requests: the URL path.
     pub path: String,
 }
@@ -218,8 +223,7 @@ pub fn attributes_of(method: &str, path: &str, query: &HashMap<String, String>) 
     if matches!(method, "GET" | "HEAD") && verb == "list" && watch_query_enabled(query) {
         verb = "watch".into();
     }
-    if !legacy_watch
-        && matches!(verb.as_str(), "list" | "watch")
+    if matches!(verb.as_str(), "list" | "watch")
         && a.name.is_empty()
         && let Some(selector) = query.get("fieldSelector")
     {
@@ -230,12 +234,16 @@ pub fn attributes_of(method: &str, path: &str, query: &HashMap<String, String>) 
         });
         let valid_labels = query.get("labelSelector")
             .is_none_or(|selector| super::selector::LabelSelector::parse(selector).is_ok());
-        if valid_sizes && valid_labels
-            && let Ok(fields) = super::selector::FieldSelector::parse(selector)
-            && let Some(name) = fields.exact_name()
-            && name != "." && name != ".." && !name.contains(['/', '%'])
-        {
-            a.name = name.to_owned();
+        if valid_sizes && valid_labels && let Ok(fields) = super::selector::FieldSelector::parse(selector) {
+            if !legacy_watch
+                && let Some(name) = fields.exact_name()
+                && name != "." && name != ".." && !name.contains(['/', '%'])
+            {
+                a.name = name.to_owned();
+            }
+            if a.api_group.is_empty() && a.resource == "pods" && a.subresource.is_empty() {
+                a.pod_node = fields.exact_pod_node().map(str::to_owned);
+            }
         }
     }
     if a.resource.is_empty() {
@@ -465,61 +473,25 @@ pub struct Decision {
 }
 
 /// The compiled policy, rebuilt when any RBAC object changed.
+#[derive(Default)]
 pub struct Cache {
-    generation: AtomicU64,
     built: Mutex<Option<(u64, Arc<Policy>)>>,
-    watching: Once,
-}
-
-impl Default for Cache {
-    fn default() -> Self {
-        Self { generation: AtomicU64::new(0), built: Mutex::new(None), watching: Once::new() }
-    }
 }
 
 impl Cache {
-    /// Mark the policy stale (an RBAC object was written).
-    pub fn invalidate(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-    }
-
-    pub fn policy(&self, state: &Arc<ApiState>) -> Arc<Policy> {
-        self.watching.call_once(|| {
-            if tokio::runtime::Handle::try_current().is_ok() {
-                tokio::spawn(follow_changes(state.clone()));
-            }
-        });
-        self.snapshot(state)
-    }
-
-    pub(super) fn snapshot(&self, state: &ApiState) -> Arc<Policy> {
-        let generation = self.generation.load(Ordering::SeqCst);
-        if let Some((g, p)) = self.built.lock().unwrap().as_ref()
-            && *g == generation
-        {
-            return p.clone();
-        }
-        let policy = Arc::new(Policy::load(state));
-        *self.built.lock().unwrap() = Some((generation, policy.clone()));
-        policy
-    }
-}
-
-/// Bump the cache's generation on every change of an RBAC object (also
-/// those other HA servers make, which arrive through the Raft log).
-async fn follow_changes(state: Arc<ApiState>) {
-    loop {
-        let Ok(sub) = state.store().subscribe_for(None, |k: &ObjectKey| k.group == GROUP) else { return };
-        state.rbac.invalidate();
-        let mut live = sub.live;
+    pub fn policy(&self, state: &ApiState) -> Arc<Policy> {
+        let mut built = self.built.lock().unwrap();
         loop {
-            match live.recv().await {
-                Ok(e) if e.key.group == GROUP => state.rbac.invalidate(),
-                Ok(_) => {}
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    state.rbac.invalidate();
-                }
-                Err(_) => break,
+            let generation = state.store().rbac_generation();
+            if let Some((_, policy)) = built.as_ref().filter(|(saved, _)| *saved == generation) {
+                return policy.clone();
+            }
+            let policy = Arc::new(Policy::load(state));
+            // A snapshot installation or replicated grant/revoke can land while
+            // collecting resources. Keep a policy from one store generation.
+            if generation == state.store().rbac_generation() {
+                *built = Some((generation, policy.clone()));
+                return policy;
             }
         }
     }
@@ -532,7 +504,6 @@ async fn follow_changes(state: Arc<ApiState>) {
 /// group × resource × name (or URL) `wanted` names is allowed by one of
 /// them. A `*` in `wanted` is only covered by a `*`.
 pub fn covers(held: &[&Rule], wanted: &Rule) -> bool {
-    let allowed = |a: &Attributes| held.iter().any(|r| r.allows(a));
     if !wanted.non_resource_urls.is_empty() {
         return wanted.verbs.iter().all(|v| {
             wanted.non_resource_urls.iter().all(|u| {
@@ -543,30 +514,29 @@ pub fn covers(held: &[&Rule], wanted: &Rule) -> bool {
             })
         });
     }
-    let names: Vec<&str> = if wanted.resource_names.is_empty() { vec![""] } else { wanted.resource_names.iter().map(String::as_str).collect() };
-    for v in &wanted.verbs {
-        for g in &wanted.api_groups {
-            for res in &wanted.resources {
-                for n in &names {
-                    let (resource, sub) = res.split_once('/').unwrap_or((res, ""));
-                    let a = Attributes {
-                        verb: v.clone(),
-                        resource_request: true,
-                        api_group: g.clone(),
-                        resource: resource.into(),
-                        subresource: sub.into(),
-                        name: n.to_string(),
-                        ..Default::default()
-                    };
-                    // A wanted rule without names must be held without names.
-                    let ok = if n.is_empty() {
-                        held.iter().any(|r| r.resource_names.is_empty() && r.allows(&a))
-                    } else {
-                        allowed(&a)
-                    };
-                    if !ok {
+    let name_covered = |rule: &Rule, name: Option<&String>| {
+        rule.resource_names.is_empty() || name.is_some_and(|name| rule.resource_names.contains(name))
+    };
+    let name_covered_by = |verb: &str, group: &str, resource: &str, name: Option<&String>| {
+        held.iter().any(|rule| {
+            rule.verb_matches(verb)
+                && rule.api_groups.iter().any(|held| held == "*" || held == group)
+                && rule.resources.iter().any(|held| {
+                    held == "*" || held == resource
+                        || resource.split_once('/').is_some_and(|(_, sub)| held.strip_prefix("*/") == Some(sub))
+                })
+                && name_covered(rule, name)
+        })
+    };
+    for verb in &wanted.verbs {
+        for group in &wanted.api_groups {
+            for resource in &wanted.resources {
+                if wanted.resource_names.is_empty() {
+                    if !name_covered_by(verb, group, resource, None) {
                         return false;
                     }
+                } else if !wanted.resource_names.iter().all(|name| name_covered_by(verb, group, resource, Some(name))) {
+                    return false;
                 }
             }
         }
@@ -643,6 +613,47 @@ pub fn check_escalation(state: &Arc<ApiState>, user: &UserInfo, plural: &str, na
 // ---------------------------------------------------------------------------
 // Reviews
 
+fn reviewed_pod_node(spec: &Value) -> Option<String> {
+    let selector = spec.pointer("/resourceAttributes/fieldSelector")?;
+    let raw = match selector.get("rawSelector") {
+        Some(value) => value.as_str()?,
+        None => "",
+    };
+    let requirements = match selector.get("requirements") {
+        Some(value) => value.as_array()?.as_slice(),
+        None => &[],
+    };
+    if !raw.is_empty() {
+        if !requirements.is_empty() {
+            return None;
+        }
+        return super::selector::FieldSelector::parse(raw).ok()?.exact_pod_node().map(str::to_owned);
+    }
+    let mut node = None;
+    for requirement in requirements {
+        let key = requirement.get("key")?.as_str()?;
+        let operator = requirement.get("operator")?.as_str()?;
+        let values = match requirement.get("values") {
+            Some(values) => values.as_array()?.as_slice(),
+            None => &[],
+        };
+        if key.is_empty() || key.contains(|c: char| c.is_whitespace() || matches!(c, '=' | '!' | ',' | '\\'))
+            || values.iter().any(|value| !value.is_string())
+        {
+            return None;
+        }
+        match operator {
+            "In" | "NotIn" if !values.is_empty() => {}
+            "Exists" | "DoesNotExist" if values.is_empty() => {}
+            _ => return None,
+        }
+        if key == "spec.nodeName" && operator == "In" && let [value] = values {
+            node = value.as_str().map(str::to_owned);
+        }
+    }
+    node
+}
+
 /// `status` of a SubjectAccessReview-like `spec`, for `user`.
 pub fn review_access(state: &Arc<ApiState>, mode: Mode, user: &UserInfo, spec: &Value, forced_ns: Option<&str>) -> Value {
     let s = |p: &str| spec.pointer(p).and_then(Value::as_str).unwrap_or_default().to_string();
@@ -658,13 +669,14 @@ pub fn review_access(state: &Arc<ApiState>, mode: Mode, user: &UserInfo, spec: &
             resource: s("/resourceAttributes/resource"),
             subresource: s("/resourceAttributes/subresource"),
             name: s("/resourceAttributes/name"),
+            pod_node: if s("/resourceAttributes/name").is_empty() { reviewed_pod_node(spec) } else { None },
             path: String::new(),
         }
     };
     if mode == Mode::AlwaysAllow {
         return json!({"allowed": true, "reason": "authorization mode AlwaysAllow"});
     }
-    let d = state.rbac.policy(state).authorize(user, &attrs);
+    let d = super::authn::authorization_decision(state, user, &attrs);
     if d.allowed {
         json!({"allowed": true, "reason": d.reason})
     } else {
@@ -684,6 +696,7 @@ pub fn spec_user(spec: &Value) -> UserInfo {
         uid: spec.get("uid").and_then(Value::as_str).unwrap_or_default().to_string(),
         groups: strings(spec, "groups"),
         extra,
+        ..Default::default()
     }
 }
 
@@ -743,6 +756,9 @@ pub fn bootstrap_objects() -> Vec<(&'static str, Value)> {
     let view_core = json!(["configmaps", "endpoints", "persistentvolumeclaims", "persistentvolumeclaims/status", "pods", "replicationcontrollers", "replicationcontrollers/scale", "serviceaccounts", "services", "services/status", "bindings", "events", "limitranges", "namespaces/status", "pods/log", "pods/status", "replicationcontrollers/status", "resourcequotas", "resourcequotas/status"]);
     let view_apps = json!(["controllerrevisions", "daemonsets", "daemonsets/status", "deployments", "deployments/scale", "deployments/status", "replicasets", "replicasets/scale", "replicasets/status", "statefulsets", "statefulsets/scale", "statefulsets/status"]);
     let objects = vec![
+        ("clusterroles", role("litek8s:security-viewer", json!({}), json!([
+            {"nonResourceURLs": [super::security::PATH], "verbs": ["get"]},
+        ]))),
         ("clusterroles", role("cluster-admin", json!({}), json!([
             {"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]},
             {"nonResourceURLs": ["*"], "verbs": ["*"]},
@@ -799,15 +815,13 @@ pub fn bootstrap_objects() -> Vec<(&'static str, Value)> {
         ("clusterroles", role("system:service-account-issuer-discovery", json!({}), json!([
             {"nonResourceURLs": ["/.well-known/openid-configuration", "/.well-known/openid-configuration/", "/openid/v1/jwks", "/openid/v1/jwks/"], "verbs": ["get"]},
         ]))),
-        // What a node's own identity (the agent token) may read: the Nodes,
-        // as upstream's Node authorizer lets a kubelet.
-        ("clusterroles", role("system:litek8s:node", json!({}), json!([
-            {"apiGroups": [""], "resources": ["nodes"], "verbs": ["get", "list", "watch"]},
-        ]))),
+        // The Node authorizer supplies the scope of each authenticated worker.
+        ("clusterroles", role("system:litek8s:node", json!({}), json!([]))),
         ("clusterroles", role("system:monitoring", json!({}), json!([
             {"nonResourceURLs": ["/healthz", "/healthz/*", "/livez", "/livez/*", "/metrics", "/metrics/slis", "/readyz", "/readyz/*"], "verbs": ["get"]},
         ]))),
         ("clusterrolebindings", binding("cluster-admin", "cluster-admin", json!([group(MASTERS)]))),
+        ("clusterrolebindings", binding("litek8s:administrators", "cluster-admin", json!([group(super::tls::ADMIN_GROUP)]))),
         ("clusterrolebindings", binding("system:litek8s:node", "system:litek8s:node", json!([group("system:nodes")]))),
         ("clusterrolebindings", binding("system:discovery", "system:discovery", json!([group(AUTHENTICATED)]))),
         ("clusterrolebindings", binding("system:basic-user", "system:basic-user", json!([group(AUTHENTICATED)]))),
@@ -816,6 +830,41 @@ pub fn bootstrap_objects() -> Vec<(&'static str, Value)> {
         ("clusterrolebindings", binding("system:monitoring", "system:monitoring", json!([group("system:monitoring")]))),
     ];
     objects
+}
+
+/// Update the early administrator binding while preserving operator-managed subjects.
+pub(super) fn migrate_admin_group(api: &ApiState) -> anyhow::Result<()> {
+    let Some(mut binding) = api.get_object(GROUP, "clusterrolebindings", "", "litek8s:administrators") else { return Ok(()) };
+    let legacy = json!({"kind": "Group", "apiGroup": GROUP, "name": "litek8s:administrators"});
+    if binding.pointer("/roleRef/name").and_then(Value::as_str) == Some("cluster-admin")
+        && binding.pointer("/metadata/labels/kubernetes.io~1bootstrapping").and_then(Value::as_str) == Some("rbac-defaults")
+        && binding.pointer("/metadata/annotations/rbac.authorization.kubernetes.io~1autoupdate").and_then(Value::as_str) == Some("true")
+        && let Some(subjects) = binding["subjects"].as_array_mut()
+    {
+        let mut changed = false;
+        for subject in subjects.iter_mut().filter(|subject| **subject == legacy) {
+            subject["name"] = json!(super::tls::ADMIN_GROUP);
+            changed = true;
+        }
+        if changed {
+            api.update_object(GROUP, "clusterrolebindings", binding).map_err(|err| anyhow::anyhow!(err.message))?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove the former bootstrap-wide Node read grant without changing custom roles.
+pub(super) fn remove_legacy_node_grant(api: &ApiState) -> anyhow::Result<()> {
+    let name = "system:litek8s:node";
+    let Some(mut role) = api.get_object(GROUP, "clusterroles", "", name) else { return Ok(()) };
+    let legacy_rules = json!([{"apiGroups": [""], "resources": ["nodes"], "verbs": ["get", "list", "watch"]}]);
+    if role["rules"] == legacy_rules
+        && role.pointer("/metadata/annotations/rbac.authorization.kubernetes.io~1autoupdate").and_then(Value::as_str) != Some("false")
+    {
+        role["rules"] = json!([]);
+        api.update_object(GROUP, "clusterroles", role).map_err(|err| anyhow::anyhow!(err.message))?;
+    }
+    Ok(())
 }
 
 /// The Role extension API servers read their authentication settings with
@@ -828,6 +877,14 @@ pub fn bootstrap_namespaced() -> Vec<(&'static str, &'static str, Value)> {
             "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role",
             "metadata": {"name": "extension-apiserver-authentication-reader", "namespace": "kube-system", "labels": {"kubernetes.io/bootstrapping": "rbac-defaults"}, "annotations": {"rbac.authorization.kubernetes.io/autoupdate": "true"}},
             "rules": [{"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["extension-apiserver-authentication"], "verbs": ["get", "list", "watch"]}],
+        }),
+    ), (
+        "roles",
+        "kube-system",
+        json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role",
+            "metadata": {"name": "litek8s:security-events", "namespace": "kube-system", "labels": {"kubernetes.io/bootstrapping": "rbac-defaults"}},
+            "rules": [{"apiGroups": ["", "events.k8s.io"], "resources": ["events"], "verbs": ["get", "list", "watch"]}],
         }),
     )]
 }

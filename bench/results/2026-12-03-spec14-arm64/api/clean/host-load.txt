@@ -1,0 +1,6 @@
+api_load: WARNING load average 16.3 on 16 CPUs: other work skews the numbers; don't save a baseline now
+api_load: WARNING load average 13.2 on 16 CPUs: other work skews the numbers; don't save a baseline now
+api_load: WARNING load average 12.8 on 16 CPUs: other work skews the numbers; don't save a baseline now
+api_load: WARNING load average 14.1 on 16 CPUs: other work skews the numbers; don't save a baseline now
+api_load: WARNING load average 13.0 on 16 CPUs: other work skews the numbers; don't save a baseline now
+api_load: WARNING load average 12.8 on 16 CPUs: other work skews the numbers; don't save a baseline now

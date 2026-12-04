@@ -1176,6 +1176,7 @@ mod tests {
             advertise_raft: "127.0.0.1:6444".into(),
             cluster_init: false,
             join: None,
+            peer_tls: None,
         };
         let signer = crate::kube::sa_token::TokenSigner::load_or_create(None)?;
         let tls = ServerTls::load_or_create(None, &signer)?;

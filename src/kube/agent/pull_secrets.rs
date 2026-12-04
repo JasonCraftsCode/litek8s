@@ -84,7 +84,7 @@ impl<R: PodRuntime> Agent<R> {
         let mut found = Vec::new();
         let mut missing = Vec::new();
         for name in names(pod) {
-            match self.lookup_object("secrets", namespace, &name).await {
+            match self.lookup_object(pod, "secrets", namespace, &name).await {
                 Some(secret) => found.push(secret),
                 None => missing.push(name),
             }

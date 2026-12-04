@@ -186,7 +186,7 @@ pub(super) fn authorize(api: &ApiState, a: &Attributes<'_>, object: &Value) -> R
         api_version: version.into(),
         ..rbac::Attributes::resource(verb, group, rt.as_ref().map_or("*", |rt| &rt.plural), namespace, name)
     };
-    if api.rbac.snapshot(api).authorize(user, &attributes).allowed {
+    if api.rbac.policy(api).authorize(user, &attributes).allowed {
         return Ok(());
     }
     let error = format!(

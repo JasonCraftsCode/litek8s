@@ -56,11 +56,85 @@ pub struct Settings {
     /// An already bound listener for clients (the dev supervisor binds the
     /// host socket before the sandbox starts).
     pub listener: Option<std::os::unix::net::UnixListener>,
+    /// Private or group-only access to container summaries.
+    pub read_only_listener: Option<std::os::unix::net::UnixListener>,
     /// Also serve on this TCP address (the VM).
     pub tcp: Option<std::net::SocketAddr>,
     pub publisher: Publisher,
     /// Paths that mean "the Docker socket" in bind mounts.
     pub socket_aliases: Vec<String>,
+}
+
+/// Bind inside an owner-only staging directory, then publish the socket
+/// once its inode has the selected owner and mode.
+pub(crate) fn bind_private_socket(path: &std::path::Path, group: Option<&str>) -> Result<std::os::unix::net::UnixListener> {
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+    use std::path::Path;
+    let gid = group.map(group_id).transpose()?;
+    let parent = path.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        let mut missing: Vec<_> = parent.ancestors().take_while(|dir| !dir.as_os_str().is_empty() && !dir.exists()).collect();
+        while let Some(dir) = missing.pop() {
+            std::fs::DirBuilder::new().mode(0o700).create(dir)?;
+            if let Some(gid) = gid {
+                std::os::unix::fs::chown(dir, None, Some(gid))?;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o750))?;
+            }
+        }
+    }
+    let parent = parent.canonicalize()?;
+    let metadata = std::fs::metadata(&parent)?;
+    // SAFETY: geteuid has no side effects and takes no arguments.
+    let uid = unsafe { libc::geteuid() };
+    anyhow::ensure!(metadata.is_dir() && metadata.uid() == uid,
+        "Docker socket directory {} must be owned by this process's user", parent.display());
+    let mode = metadata.mode();
+    let system_runtime_dir = cfg!(target_os = "linux") && uid == 0 && parent == Path::new("/run")
+        && mode & 0o022 == 0;
+    let private = if let Some(gid) = gid {
+        metadata.gid() == gid && mode & 0o027 == 0 && mode & 0o010 != 0
+    } else {
+        mode & 0o077 == 0 || system_runtime_dir
+    };
+    anyhow::ensure!(private, "Docker socket directory {} must use mode 0700 or the selected group with mode 0750", parent.display());
+    let target = parent.join(path.file_name().context("Docker socket path has no filename")?);
+    match std::fs::symlink_metadata(&target) {
+        Ok(metadata) if metadata.file_type().is_socket() => {
+            anyhow::ensure!(std::os::unix::net::UnixStream::connect(&target).is_err(),
+                "Docker socket {} is already in use", target.display());
+        }
+        Ok(_) => anyhow::bail!("{} is not a Docker socket", target.display()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let stage = tempfile::Builder::new().prefix(".s").rand_bytes(4).tempdir_in(&parent)?;
+    let staged = stage.path().join("s");
+    let listener = std::os::unix::net::UnixListener::bind(&staged)
+        .with_context(|| format!("bind Docker socket {}", target.display()))?;
+    if let Some(gid) = gid {
+        std::os::unix::fs::chown(&staged, None, Some(gid))?;
+    }
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(if gid.is_some() { 0o660 } else { 0o600 }))?;
+    std::fs::rename(&staged, &target).with_context(|| format!("publish Docker socket {}", target.display()))?;
+    Ok(listener)
+}
+
+fn group_id(name: &str) -> Result<u32> {
+    let group = std::ffi::CString::new(name)?;
+    let mut record = std::mem::MaybeUninit::<libc::group>::uninit();
+    let mut result = std::ptr::null_mut();
+    let mut bytes = vec![0u8; 64 * 1024];
+    // SAFETY: the name is NUL terminated and all outputs have valid storage
+    // for the duration of the reentrant lookup.
+    let status = unsafe {
+        libc::getgrnam_r(group.as_ptr(), record.as_mut_ptr(), bytes.as_mut_ptr().cast(), bytes.len(), &mut result)
+    };
+    if status != 0 {
+        return Err(std::io::Error::from_raw_os_error(status)).context("resolve Docker socket group");
+    }
+    anyhow::ensure!(!result.is_null(), "unknown Docker socket group {name:?}");
+    // SAFETY: a non-null result from getgrnam_r points at the initialized record.
+    Ok(unsafe { (*result).gr_gid })
 }
 
 /// Start the engine and serve the API; returns once listening.
@@ -78,6 +152,11 @@ pub(crate) async fn start(settings: Settings, images: Arc<crate::kube::agent::cr
         let l = tokio::net::UnixListener::from_std(l)?;
         tokio::spawn(api::serve_unix(engine.clone(), l));
     }
+    if let Some(listener) = settings.read_only_listener {
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::UnixListener::from_std(listener)?;
+        tokio::spawn(api::serve_unix_read_only(engine.clone(), listener));
+    }
     // Only the socket file is replaced: the directory (maybe created first
     // by a pod's DirectoryOrCreate hostPath) stays, so mounts of it see the
     // new socket.
@@ -92,4 +171,28 @@ pub(crate) async fn start(settings: Settings, images: Arc<crate::kube::agent::cr
         tokio::spawn(api::serve_tcp(engine.clone(), l));
     }
     Ok(engine)
+}
+
+#[cfg(test)]
+mod socket_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn explicit_socket_is_published_privately_and_can_be_restarted() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
+        let path = directory.path().join("api.sock");
+        let listener = bind_private_socket(&path, None)?;
+        assert_eq!(std::fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        let client = std::os::unix::net::UnixStream::connect(&path)?;
+        let (accepted, _) = listener.accept()?;
+        assert!(bind_private_socket(&path, None).is_err());
+        let (probe, _) = listener.accept()?;
+        drop((probe, accepted, client, listener));
+        let listener = bind_private_socket(&path, None)?;
+        let _client = std::os::unix::net::UnixStream::connect(&path)?;
+        let _ = listener.accept()?;
+        Ok(())
+    }
 }

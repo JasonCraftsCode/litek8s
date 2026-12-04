@@ -47,10 +47,14 @@ pub const FORWARDED_AUTH_HEADER: &str = "x-litek8s-forwarded-auth";
 pub const CLUSTER_TOKEN_USER: &str = "system:litek8s:cluster-token";
 /// The group of nodes (the join token's, and a node's own identity).
 pub const NODES: &str = "system:nodes";
+const CREDENTIAL_ID: &str = "authentication.kubernetes.io/credential-id";
+static REVOKED_CERTIFICATES: std::sync::LazyLock<super::store::ObjectKey> = std::sync::LazyLock::new(||
+    super::store::ObjectKey::new("", "configmaps", "kube-system", "litek8s-revoked-client-certificates"));
 
 /// What the connection says about the client (its certificate).
 #[derive(Debug, Clone, Default)]
 pub struct Conn {
+    pub(crate) peer: Option<super::ha::peer_tls::Identity>,
     pub cert_user: Option<UserInfo>,
     pub has_client_cert: bool,
     /// A presented certificate whose UID attribute is not a single non-empty string.
@@ -67,7 +71,7 @@ impl Conn {
                 Ok(Some(identity)) => {
                     let mut extra = BTreeMap::new();
                     extra.insert(
-                        "authentication.kubernetes.io/credential-id".into(),
+                        CREDENTIAL_ID.into(),
                         vec![format!("X509SHA256={}", hex::encode(Sha256::digest(c.as_ref())))],
                     );
                     (
@@ -77,6 +81,7 @@ impl Conn {
                                 uid: identity.uid,
                                 groups: identity.groups,
                                 extra,
+                                ..Default::default()
                             }
                             .authenticated(),
                         ),
@@ -88,7 +93,15 @@ impl Conn {
             },
             None => (None, None),
         };
-        Self { cert_user, has_client_cert: leaf.is_some(), cert_error, encrypted: true }
+        Self { cert_user, has_client_cert: leaf.is_some(), cert_error, encrypted: true, peer: None }
+    }
+
+    pub(super) fn from_tls(connection: &rustls::ServerConnection) -> anyhow::Result<Self> {
+        if connection.alpn_protocol() != Some(super::ha::peer_tls::ALPN) {
+            return Ok(Self::from_certificates(connection.peer_certificates()));
+        }
+        let peer = super::ha::peer_tls::Identity::from_verified_chain(connection.peer_certificates().unwrap_or_default())?;
+        Ok(Self { peer: Some(peer), encrypted: true, ..Default::default() })
     }
 }
 
@@ -125,10 +138,13 @@ pub fn is_public(method: &Method, path: &str) -> bool {
 
 /// Agent RPCs authenticate at their handlers, including first-time joins.
 pub(crate) fn is_agent_rpc(method: &Method, path: &str) -> bool {
-    matches!(
-        (method, path.trim_end_matches('/')),
-        (&Method::GET, "/apis/agent.litek8s.dev/v1/connect") | (&Method::POST, "/apis/agent.litek8s.dev/v1/join")
-    )
+    let mut parts = path.split('/').filter(|part| !part.is_empty());
+    if (parts.next(), parts.next(), parts.next()) != (Some("apis"), Some("agent.litek8s.dev"), Some("v1")) {
+        return false;
+    }
+    matches!((method, parts.next(), parts.next()),
+        (&Method::GET, Some("connect"), None)
+        | (&Method::POST, Some("join" | "renew"), None))
 }
 
 pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -139,35 +155,52 @@ fn unauthorized() -> ApiError {
     ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized", "Unauthorized")
 }
 
+fn check_certificate_revocation(state: &ApiState, user: &UserInfo) -> Result<(), String> {
+    let Some(fingerprint) = user.extra.get(CREDENTIAL_ID).and_then(|ids| ids.first())
+        .and_then(|id| id.strip_prefix("X509SHA256=")) else { return Ok(()) };
+    if state.store().get(&REVOKED_CERTIFICATES).is_some_and(|revocations| revocations["data"][fingerprint] == "revoked") {
+        return Err("client certificate is revoked".into());
+    }
+    Ok(())
+}
+
 /// Who presents `headers` on `conn`: `Ok(None)` without credentials,
 /// `Err` with invalid ones.
 pub async fn authenticate(state: &ApiState, headers: &HeaderMap, conn: &Conn) -> Result<Option<UserInfo>, String> {
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default();
     let presented = header(FORWARDED_AUTH_HEADER);
-    if !presented.is_empty() {
-        let trusted = state.ha().is_some_and(|cluster| constant_time_eq(presented.as_bytes(), cluster.peers.secret().as_bytes()))
-            || state.trusts_etcd_peer(presented, conn);
-        if trusted {
-            let user = base64::engine::general_purpose::STANDARD
-                .decode(header(FORWARDED_USER_HEADER))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<UserInfo>(&b).ok());
-            if let Some(user) = user.filter(|u| !u.username.is_empty()) {
-                return Ok(Some(user));
-            }
+    if state.trusts_raft_forward(headers, conn) || !presented.is_empty() && state.trusts_etcd_peer(presented, conn) {
+        let user = base64::engine::general_purpose::STANDARD
+            .decode(header(FORWARDED_USER_HEADER))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<UserInfo>(&b).ok());
+        if let Some(user) = user.filter(|u| !u.username.is_empty()) {
+            check_certificate_revocation(state, &user)?;
+            return Ok(Some(user));
+        }
+        if conn.peer.is_some() {
+            return Ok(None);
         }
     }
     let authorization = header("authorization");
+    let legacy_bearer = || authorization.strip_prefix("Bearer ").or_else(|| authorization.strip_prefix("bearer ")).map(str::trim);
+    let token = if state.authz.tokens.kubernetes_authentication { bearer_token(authorization) } else { legacy_bearer() };
+    if let Some(token) = token
+        && !conn.encrypted && join::token_kind(state, token) == Some(TokenKind::WorkerPassword)
+    {
+        return Err("worker authentication requires verified TLS".into());
+    }
     let node_credentials = Some((header(join::NODE_HEADER), header(join::PASSWORD_HEADER)));
     if state.authz.tokens.kubernetes_authentication {
         // A parsed certificate wins. A UID parse error continues to bearer,
         // matching the Kubernetes authenticator chain, and stays an error
         // when bearer does not succeed.
         if let Some(user) = &conn.cert_user {
+            check_certificate_revocation(state, user)?;
             return Ok(Some(user.clone()));
         }
-        if let Some(token) = bearer_token(authorization) {
-            match authenticate_bearer(state, token, &super::sa_token::DEFAULT_AUDIENCES, node_credentials).await {
+        if let Some(token) = token {
+            match authenticate_bearer(state, token, None, node_credentials).await {
                 Ok(identity) => return Ok(Some(identity.user)),
                 Err(error) => {
                     if let Some(cert_error) = &conn.cert_error {
@@ -182,8 +215,8 @@ pub async fn authenticate(state: &ApiState, headers: &HeaderMap, conn: &Conn) ->
         }
         return Ok(None);
     }
-    if let Some(token) = authorization.strip_prefix("Bearer ").or_else(|| authorization.strip_prefix("bearer ")) {
-        return authenticate_legacy_bearer(state, token.trim(), node_credentials).await.map(Some);
+    if let Some(token) = token {
+        return authenticate_legacy_bearer(state, token, node_credentials).await.map(Some);
     }
     if let Some(error) = &conn.cert_error {
         return Err(error.clone());
@@ -191,11 +224,20 @@ pub async fn authenticate(state: &ApiState, headers: &HeaderMap, conn: &Conn) ->
     if !authorization.is_empty() {
         return Err("unsupported authorization scheme (bearer tokens and client certificates only)".into());
     }
+    if let Some(user) = &conn.cert_user {
+        check_certificate_revocation(state, user)?;
+    }
     Ok(conn.cert_user.clone())
 }
 
 async fn authenticate_legacy_bearer(state: &ApiState, token: &str, node_credentials: Option<(&str, &str)>) -> Result<UserInfo, String> {
     let tokens = &state.authz.tokens;
+    if join::is_worker_enrollment(token) {
+        return Err("worker enrollment credentials are accepted only by the join endpoint".into());
+    }
+    if super::ha::enrollment::is_invitation(token) {
+        return Err("server enrollment credentials are accepted only by the bootstrap endpoint".into());
+    }
     if let Some(user) = tokens.static_user(token) {
         return Ok(user);
     }
@@ -221,11 +263,16 @@ async fn authenticate_legacy_bearer(state: &ApiState, token: &str, node_credenti
 
 fn join_identity(state: &ApiState, kind: TokenKind, node_credentials: Option<(&str, &str)>) -> Result<UserInfo, String> {
     match kind {
+        TokenKind::Join if state.authz.tokens.disable_join_token_auth => Err("server join credentials cannot authenticate to the Kubernetes API".into()),
         TokenKind::Join => Ok(UserInfo { username: CLUSTER_TOKEN_USER.into(), groups: vec![rbac::MASTERS.into(), NODES.into()], ..Default::default() }.authenticated()),
-        TokenKind::Agent => {
-            let (node, _) = node_credentials.filter(|(node, password)| join::node_password_matches(state, node, password))
-                .ok_or("the agent token authenticates only a joined node (its name and node password)")?;
-            Ok(UserInfo { username: format!("system:node:{node}"), groups: vec![NODES.into()], ..Default::default() }.authenticated())
+        TokenKind::Agent | TokenKind::WorkerPassword => {
+            let denied = "the agent token authenticates only a joined node (its name and node password)";
+            let (node, password) = node_credentials.ok_or(denied)?;
+            let authority = join::node_password_authority(state, node, password, kind == TokenKind::WorkerPassword).ok_or(denied)?;
+            Ok(UserInfo {
+                username: format!("system:node:{node}"), groups: vec![NODES.into()],
+                node_password: Some(authority), ..Default::default()
+            }.authenticated())
         }
     }
 }
@@ -242,10 +289,17 @@ pub(crate) fn bearer_token(authorization: &str) -> Option<&str> {
 pub(crate) async fn authenticate_bearer(
     state: &ApiState,
     token: &str,
-    wanted: &[&str],
+    audiences: Option<&[&str]>,
     node_credentials: Option<(&str, &str)>,
 ) -> Result<AuthenticatedToken, String> {
     let tokens = &state.authz.tokens;
+    if join::is_worker_enrollment(token) {
+        return Err("worker enrollment credentials are accepted only by the join endpoint".into());
+    }
+    if super::ha::enrollment::is_invitation(token) {
+        return Err("server enrollment credentials are accepted only by the bootstrap endpoint".into());
+    }
+    let wanted = audiences.unwrap_or(&super::sa_token::DEFAULT_AUDIENCES);
     let implicit = audience_intersection(&super::sa_token::DEFAULT_AUDIENCES, wanted);
     if !implicit.is_empty()
         && let Some(user) = tokens.static_user(token)
@@ -255,10 +309,10 @@ pub(crate) async fn authenticate_bearer(
     let mut error = None;
     // Only tokens claiming our issuer are candidates for the local signer.
     if super::token_auth::unverified_claims(token).as_ref().and_then(|claims| claims["iss"].as_str()) == Some(super::sa_token::ISSUER) {
-        match state.authenticate_service_account(token, wanted) {
-            Ok(identity) => return Ok(identity),
-            Err(err) => error = Some(err),
-        }
+        return state.authenticate_service_account(token, wanted);
+    }
+    if let Some(issuer) = tokens.structured_issuer(token) {
+        return issuer.authenticate(token, audiences).await;
     }
     if !implicit.is_empty()
         && let Some(oidc) = tokens.oidc_for(token)
@@ -306,12 +360,12 @@ pub(crate) async fn check(
     mut audit: Option<&mut super::audit::RequestAudit>,
 ) -> Result<RequestIdentity, ApiError> {
     let kubernetes = state.authz.tokens.kubernetes_authentication;
-    if kubernetes && is_agent_rpc(method, path) {
+    let agent_rpc = is_agent_rpc(method, path);
+    if kubernetes && agent_rpc {
         return Ok(RequestIdentity::default());
     }
     let mode = state.authz.mode;
-    let public = is_public(method, path)
-        || (!kubernetes && matches!(path.trim_end_matches('/'), "/apis/agent.litek8s.dev/v1/connect" | "/apis/agent.litek8s.dev/v1/join"));
+    let public = is_public(method, path) || agent_rpc;
     let user = match authenticate(state, headers, conn).await {
         Ok(user) => user,
         Err(reason) => match mode {
@@ -330,6 +384,12 @@ pub(crate) async fn check(
             _ => None,
         },
     };
+    if user.is_none() && path.trim_end_matches('/') != "/cacerts" && !state.authz.tokens.anonymous_allowed(path) {
+        if let Some(audit) = audit {
+            Box::pin(audit.begin(method.as_str(), path, query, None, Some("anonymous authentication is disabled for this path".into()))).await;
+        }
+        return Err(unauthorized());
+    }
     if let Some(audit) = &mut audit {
         let missing_credentials = user.is_none() && mode == Mode::Rbac && !public;
         let anonymous = UserInfo::anonymous();
@@ -387,7 +447,7 @@ fn authorize_with_audit(
     if mode == Mode::AlwaysAllow {
         return Ok(());
     }
-    let decision = state.rbac.policy(state).authorize(user, attrs);
+    let decision = authorization_decision(state, user, attrs);
     if let Some(audit) = audit {
         if !decision.allowed && mode == Mode::RbacAudit {
             audit.authorize("allow", "RBAC-audit: would deny");
@@ -449,7 +509,8 @@ fn authentication_attempt(headers: &HeaderMap, query: &HashMap<String, String>, 
 pub(super) fn authorization_decision(state: &ApiState, user: &UserInfo, attrs: &Attributes) -> rbac::Decision {
     match state.authz.mode {
         Mode::AlwaysAllow => rbac::Decision { allowed: true, reason: String::new() },
-        Mode::Rbac | Mode::RbacAudit => state.rbac.snapshot(state).authorize(user, attrs),
+        Mode::Rbac | Mode::RbacAudit => super::node_authz::decide(state, user, attrs)
+            .unwrap_or_else(|| state.rbac.policy(state).authorize(user, attrs)),
     }
 }
 
@@ -529,7 +590,7 @@ fn impersonate(state: &Arc<ApiState>, user: UserInfo, headers: &HeaderMap) -> Re
             }
         }
     }
-    let mut out = UserInfo { username: name.clone(), uid, groups, extra };
+    let mut out = UserInfo { username: name.clone(), uid, groups, extra, ..Default::default() };
     if let Some((ns, _)) = name.strip_prefix("system:serviceaccount:").and_then(|r| r.split_once(':')) {
         for g in ["system:serviceaccounts".to_string(), format!("system:serviceaccounts:{ns}")] {
             if !out.groups.contains(&g) {
@@ -569,6 +630,28 @@ fn percent_decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn revocation_applies_to_an_existing_certificate_connection() {
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let ca = api.tls().unwrap().client_ca();
+        let connection = || {
+            let (pem, _) = ca.issue("jane", Some("devs")).unwrap();
+            let cert = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+            let fingerprint = hex::encode(Sha256::digest(&cert));
+            (Conn::from_certificates(Some(&[cert])), fingerprint)
+        };
+        let headers = HeaderMap::new();
+        let (old, fingerprint) = connection();
+        assert_eq!(authenticate(&api, &headers, &old).await.unwrap().unwrap().username, "jane");
+        api.create_object("", "configmaps", Some("kube-system"), serde_json::json!({
+            "metadata": {"name": REVOKED_CERTIFICATES.name},
+            "data": {fingerprint: "revoked"},
+        })).unwrap();
+        assert!(authenticate(&api, &headers, &old).await.is_err());
+        assert_eq!(authenticate(&api, &headers, &connection().0).await.unwrap().unwrap().username, "jane");
+    }
 
     #[test]
     fn public_paths() {
@@ -610,7 +693,7 @@ mod tests {
             authentication_attempt(
                 &HeaderMap::new(),
                 &HashMap::new(),
-                &Conn { cert_user: None, has_client_cert: true, cert_error: None, encrypted: true },
+                &Conn { cert_user: None, has_client_cert: true, cert_error: None, encrypted: true, peer: None },
             ),
             "Authentication failed, attempted: x509"
         );
@@ -659,6 +742,7 @@ mod tests {
         };
         state.configure_token_auth(&config(true)).unwrap();
         let broken = Conn {
+            peer: None,
             cert_user: None,
             has_client_cert: true,
             encrypted: true,
@@ -678,6 +762,7 @@ mod tests {
         assert!(authenticate(&state, &bearer("Bearer not-a-token"), &broken).await.is_err());
 
         let certificate = Conn {
+            peer: None,
             cert_user: Some(UserInfo { username: "jane".into(), ..Default::default() }.authenticated()),
             has_client_cert: true,
             encrypted: true,

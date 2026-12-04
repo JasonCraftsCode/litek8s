@@ -322,6 +322,7 @@ fn settings_validate_and_flag_restarts() {
     app.apply(Msg::Config(Ok(c.clone())));
     let mut home = app.home.clone();
     home.running = Some(crate::dev::DevState {
+        security_profile: None,
         pid: 1,
         port: 6443,
         mode: "vm".into(),
@@ -1298,6 +1299,7 @@ fn the_vm_disk_shows_its_size_and_how_to_grow_it() {
     assert_eq!(c.disk, Some(128));
     app.apply(Msg::Config(Ok(c.clone())));
     home.running = Some(crate::dev::DevState {
+        security_profile: None,
         pid: 1,
         port: 6443,
         mode: "vm".into(),

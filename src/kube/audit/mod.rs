@@ -43,6 +43,10 @@ pub(super) fn unavailable() -> ApiError {
 
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct Options {
+    #[arg(long, conflicts_with_all = ["audit_policy_file", "disable_audit"], help = "Use the bounded built-in metadata audit policy")]
+    pub default_audit: bool,
+    #[arg(long, conflicts_with = "audit_policy_file", help = "Disable installation's built-in audit policy")]
+    pub disable_audit: bool,
     #[arg(
         long,
         value_name = "FILE",
@@ -112,12 +116,43 @@ struct Stats {
     dropped: AtomicU64,
     rejected: AtomicU64,
     last_error: Mutex<Option<Instant>>,
+    last_logged: Mutex<Option<Instant>>,
+    agent_denials: Mutex<AgentDenials>,
+    agent_denials_suppressed: AtomicU64,
+}
+
+#[derive(Default)]
+struct AgentDenials {
+    started: Option<Instant>,
+    total: u8,
+    by_node: HashMap<String, u8>,
+}
+
+impl AgentDenials {
+    fn admit(&mut self, node: &str) -> bool {
+        if self.started.is_none_or(|started| started.elapsed() >= Duration::from_secs(10)) {
+            self.started = Some(Instant::now());
+            self.total = 0;
+            self.by_node.clear();
+        }
+        if self.total >= 64 {
+            return false;
+        }
+        let count = self.by_node.entry(node.to_owned()).or_default();
+        if *count >= 4 {
+            return false;
+        }
+        *count += 1;
+        self.total += 1;
+        true
+    }
 }
 
 impl Stats {
     fn error(&self, error: impl std::fmt::Display) {
         self.errors.fetch_add(1, Relaxed);
-        let mut last = self.last_error.lock().unwrap();
+        *self.last_error.lock().unwrap() = Some(Instant::now());
+        let mut last = self.last_logged.lock().unwrap();
         if last.is_none_or(|time| time.elapsed() >= Duration::from_secs(60)) {
             *last = Some(Instant::now());
             eprintln!("apiserver: audit log: {error}");
@@ -132,18 +167,29 @@ struct WriteEvent {
 
 impl Audit {
     pub fn open(options: &Options) -> Result<Option<Arc<Self>>> {
+        Self::open_at(options, None)
+    }
+
+    pub(super) fn open_at(options: &Options, data_dir: Option<&std::path::Path>) -> Result<Option<Arc<Self>>> {
+        let default = options.default_audit && !options.disable_audit;
         let (policy, path) = match (&options.audit_policy_file, &options.audit_log_path) {
+            (None, None) if default => {
+                let dir = data_dir.context("--default-audit requires --data-dir")?;
+                (Policy::builtin()?, dir.join("audit.jsonl"))
+            }
             (None, None) => return Ok(None),
-            (Some(policy), Some(path)) => (Policy::load(policy)?, path),
+            (Some(policy), Some(path)) if !default && !options.disable_audit => (Policy::load(policy)?, path.clone()),
             _ => {
-                anyhow::bail!("--audit-policy-file and --audit-log-path must be supplied together")
+                anyhow::bail!("configure the built-in audit policy or supply both --audit-policy-file and --audit-log-path")
             }
         };
         ensure!(
             path != std::path::Path::new("-"),
             "--audit-log-path requires a local file path"
         );
-        let size = if options.audit_log_maxsize == 0 {
+        let size = if default && options.audit_log_maxsize == 0 {
+            16
+        } else if options.audit_log_maxsize == 0 {
             file::DEFAULT_MAX_SIZE_MIB
         } else {
             options.audit_log_maxsize
@@ -151,7 +197,10 @@ impl Audit {
         let max_record_bytes = size
             .checked_mul(1024 * 1024)
             .context("audit log size is too large")?;
-        let max_age = if options.audit_log_maxage == 0 {
+        let backup = if default && options.audit_log_maxbackup == 0 { 3 } else { options.audit_log_maxbackup };
+        let max_age = if default && options.audit_log_maxage == 0 {
+            Some(chrono::Duration::days(7))
+        } else if options.audit_log_maxage == 0 {
             None
         } else {
             Some(
@@ -161,7 +210,7 @@ impl Audit {
         };
         let stats = Arc::new(Stats::default());
         let (mut log, prune_error) =
-            LogFile::open(path, max_record_bytes, options.audit_log_maxbackup, max_age)
+            LogFile::open(&path, max_record_bytes, backup, max_age)
                 .with_context(|| format!("open audit log {}", path.display()))?;
         if let Some(error) = prune_error {
             stats.error(format!("retention: {error}"));
@@ -250,6 +299,39 @@ impl Audit {
         }
     }
 
+    pub(super) fn sink_unhealthy(&self) -> bool {
+        self.writer.is_closed() || self.stats.last_error.lock().unwrap()
+            .is_some_and(|time| time.elapsed() < Duration::from_secs(60))
+    }
+
+    pub(super) fn agent_denial(&self, node: &str, reason: &'static str) {
+        if !self.stats.agent_denials.lock().unwrap().admit(node) {
+            self.stats.agent_denials_suppressed.fetch_add(1, Relaxed);
+            return;
+        }
+        let time = timestamp(Utc::now());
+        self.emit_on_drop(Event {
+            kind: "Event",
+            api_version: "audit.k8s.io/v1",
+            id: random_uid(),
+            level: Level::Metadata,
+            stage: Stage::ResponseComplete,
+            request_uri: "/apis/agent.litek8s.dev/v1/connect".into(),
+            verb: "agent-message".into(),
+            user: UserInfo { username: format!("system:node:{node}"), ..Default::default() },
+            impersonated_user: None,
+            source_ips: Vec::new(),
+            user_agent: String::new(),
+            object_ref: None,
+            response_status: Some(json!({"code": 403, "reason": "Forbidden"})),
+            request_object: None,
+            response_object: None,
+            request_received_timestamp: time.clone(),
+            stage_timestamp: time,
+            annotations: BTreeMap::from([("litek8s.dev/agent-denial", reason.into())]),
+        });
+    }
+
     pub fn render_metrics(&self, out: &mut String) {
         use std::fmt::Write;
         for (name, value) in [
@@ -264,6 +346,10 @@ impl Audit {
             (
                 "litek8s_audit_log_queue_dropped_total",
                 self.stats.dropped.load(Relaxed),
+            ),
+            (
+                "litek8s_audit_agent_denials_suppressed_total",
+                self.stats.agent_denials_suppressed.load(Relaxed),
             ),
         ] {
             let _ = writeln!(out, "# TYPE {name} counter\n{name} {value}");
@@ -353,6 +439,7 @@ struct Record {
 
 #[derive(Default)]
 struct Capture {
+    annotations: BTreeMap<&'static str, String>,
     metadata: ObjectRef,
     request_object: Option<RequestObject>,
     skip_response_object: bool,
@@ -420,6 +507,17 @@ impl CaptureRequest {
         if capture.request_object.is_none() {
             capture.request_object = Some(RequestObject::Json(raw));
         }
+    }
+
+    pub(super) fn annotation(&self, key: &'static str, mut value: String) {
+        if value.len() > 4_096 {
+            let mut end = 4_096;
+            while !value.is_char_boundary(end) {
+                end -= 1;
+            }
+            value.truncate(end);
+        }
+        self.capture.lock().unwrap().annotations.insert(key, value);
     }
 
     pub fn skip_response(&self) {
@@ -826,6 +924,7 @@ impl Record {
             return;
         };
         let mut capture = capture.lock().unwrap();
+        self.event.annotations.append(&mut capture.annotations);
         let metadata = std::mem::take(&mut capture.metadata);
         if object_ref.name.is_empty() {
             object_ref.name = metadata.name;

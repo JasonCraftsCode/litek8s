@@ -48,12 +48,14 @@ impl TokenSigner {
     /// in memory without a data directory.
     pub fn load_or_create(data_dir: Option<&Path>) -> Result<Self> {
         let path = data_dir.map(|d| d.join("sa.key"));
-        let pkcs8 = match path.as_ref().and_then(|p| std::fs::read(p).ok()) {
-            Some(bytes) => bytes,
-            None => {
+        let stored = path.as_deref().map(super::server::read_private).transpose();
+        let pkcs8 = match stored {
+            Ok(Some(bytes)) => bytes,
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error).context("read service account signing key"),
+            _ => {
                 let doc = Self::generate_key()?;
                 if let Some(p) = &path {
-                    std::fs::write(p, &doc).with_context(|| format!("failed to write {}", p.display()))?;
+                    super::server::write_private(p, &doc)?;
                 }
                 doc
             }

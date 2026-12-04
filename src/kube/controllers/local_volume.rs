@@ -381,17 +381,19 @@ pub(crate) fn reclaim_requested(pv: &Value, node: &str) -> bool {
         && has_finalizer(pv, RECLAIM_FINALIZER)
 }
 
-pub(crate) fn complete_reclaim(
-    api: &ApiState,
-    node: &str,
-    name: &str,
-    uid: &str,
+#[cfg(test)]
+pub(crate) fn complete_reclaim(api: &ApiState, node: &str, name: &str, uid: &str) -> Result<(), ApiError> {
+    complete_reclaim_fenced(api, node, name, uid, &Default::default())
+}
+
+pub(crate) fn complete_reclaim_fenced(
+    api: &ApiState, node: &str, name: &str, uid: &str, fence: &crate::kube::store::CommitFence,
 ) -> Result<(), ApiError> {
-    if let Some(pv) = api
-        .get_object("", "persistentvolumes", "", name)
+    if let Some(mut pv) = api.get_object("", "persistentvolumes", "", name)
         .filter(|pv| s(pv, "/metadata/uid") == uid && reclaim_requested(pv, node))
+        && super::csi::set_finalizer(&mut pv, RECLAIM_FINALIZER, false)
     {
-        protect(api, "persistentvolumes", pv, RECLAIM_FINALIZER, false)?;
+        api.update_object_fenced("", "persistentvolumes", pv, fence.clone())?;
     }
     Ok(())
 }

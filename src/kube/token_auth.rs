@@ -52,8 +52,10 @@ const LEEWAY: i64 = 30;
 #[derive(Debug, Clone, Default)]
 pub struct TokenAuthConfig {
     pub kubernetes_authentication: bool,
+    pub disable_join_token_auth: bool,
     pub token_file: Option<PathBuf>,
     pub oidc: Option<OidcConfig>,
+    pub authentication_config: Option<PathBuf>,
     pub webhook: Option<WebhookConfig>,
 }
 
@@ -101,8 +103,10 @@ pub struct WebhookConfig {
 #[derive(Default)]
 pub struct TokenAuth {
     pub(super) kubernetes_authentication: bool,
+    pub(super) disable_join_token_auth: bool,
     static_tokens: HashMap<String, UserInfo>,
     oidc: Option<Oidc>,
+    structured: Option<Arc<super::authentication_config::Configuration>>,
     webhook: Option<Webhook>,
 }
 
@@ -117,9 +121,13 @@ impl TokenAuth {
             }
             None => HashMap::new(),
         };
+        anyhow::ensure!(config.oidc.is_none() || config.authentication_config.is_none(),
+            "--authentication-config conflicts with --oidc-*");
+        let structured = config.authentication_config.as_deref()
+            .map(super::authentication_config::Configuration::load).transpose()?;
         let oidc = config.oidc.clone().map(Oidc::new).transpose()?;
         let webhook = config.webhook.as_ref().map(Webhook::load).transpose()?;
-        Ok(Self { kubernetes_authentication: config.kubernetes_authentication, static_tokens, oidc, webhook })
+        Ok(Self { kubernetes_authentication: config.kubernetes_authentication || structured.is_some(), disable_join_token_auth: config.disable_join_token_auth, static_tokens, oidc, structured, webhook })
     }
 
     /// What the startup line lists.
@@ -148,6 +156,26 @@ impl TokenAuth {
         let oidc = self.oidc.as_ref()?;
         let claims = unverified_claims(token)?;
         (claims.get("iss").and_then(Value::as_str) == Some(oidc.config.issuer_url.as_str())).then_some(oidc)
+    }
+
+    pub(super) fn structured_issuer(&self, token: &str) -> Option<Arc<super::authentication_config::JwtAuthenticator>> {
+        let configuration = self.structured.as_ref()?;
+        let claims = unverified_claims(token)?;
+        configuration.snapshot().issuer(claims["iss"].as_str()?)
+    }
+
+    pub(super) fn anonymous_allowed(&self, path: &str) -> bool {
+        self.structured.as_ref().is_none_or(|configuration| configuration.snapshot().anonymous_allowed(path))
+    }
+
+    pub(super) fn start_reload(&self, options: &TokenAuthConfig) {
+        if let (Some(configuration), Some(path)) = (&self.structured, &options.authentication_config) {
+            tokio::spawn(configuration.clone().follow(path.clone()));
+        }
+    }
+
+    pub(super) fn reload_failed(&self) -> bool {
+        self.structured.as_ref().is_some_and(|configuration| configuration.failed())
     }
 
     pub fn webhook(&self) -> Option<&Webhook> {
@@ -204,7 +232,10 @@ fn b64url(s: &str) -> Option<Vec<u8>> {
 }
 
 /// A JWT's payload, signature not checked.
-pub(super) fn unverified_claims(token: &str) -> Option<Value> {
+pub(in crate::kube) fn unverified_claims(token: &str) -> Option<Value> {
+    if token.len() > 64 * 1024 {
+        return None;
+    }
     let mut parts = token.split('.');
     let (_, payload, _) = (parts.next()?, parts.next()?, parts.next()?);
     if parts.next().is_some() {
@@ -213,7 +244,7 @@ pub(super) fn unverified_claims(token: &str) -> Option<Value> {
     serde_json::from_slice(&b64url(payload)?).ok()
 }
 
-fn now() -> i64 {
+pub(super) fn now() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or_default()
 }
 
@@ -221,6 +252,8 @@ fn now() -> i64 {
 
 pub struct Oidc {
     config: OidcConfig,
+    audiences: Vec<String>,
+    discovery_url: Option<String>,
     tls: TlsSettings,
     keys: tokio::sync::Mutex<KeySet>,
 }
@@ -248,11 +281,31 @@ impl Oidc {
             Some(p) => Some(std::fs::read(p).with_context(|| format!("failed to read --oidc-ca-file {}", p.display()))?),
             None => None,
         };
-        Ok(Self { config, tls: TlsSettings { ca, ..Default::default() }, keys: Default::default() })
+        let audiences = vec![config.client_id.clone()];
+        Ok(Self { config, audiences, discovery_url: None, tls: TlsSettings { ca, ..Default::default() }, keys: Default::default() })
+    }
+
+    pub(super) fn structured(config: OidcConfig, audiences: Vec<String>, ca: Option<String>, discovery_url: Option<String>) -> Result<Self> {
+        let mut oidc = Self::new(config)?;
+        if let Some(ca) = ca.filter(|ca| !ca.is_empty()) {
+            super::join::pinned_client_config(&ca).context("invalid JWT issuer CA bundle")?;
+            oidc.tls.ca = Some(ca.into_bytes());
+        }
+        oidc.audiences = audiences;
+        oidc.discovery_url = discovery_url;
+        Ok(oidc)
     }
 
     /// The user `token` names, or why it is not valid.
     pub async fn authenticate(&self, token: &str) -> Result<UserInfo, String> {
+        let claims = self.verified_claims(token).await?;
+        self.user_of(&claims, now())
+    }
+
+    pub(super) async fn verified_claims(&self, token: &str) -> Result<Value, String> {
+        if token.len() > 64 * 1024 {
+            return Err("OIDC token is too large".into());
+        }
         let mut parts = token.split('.');
         let (Some(h), Some(p), Some(s), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
             return Err("oidc: malformed token".into());
@@ -267,7 +320,7 @@ impl Oidc {
         let kid = header.get("kid").and_then(Value::as_str);
         let message = &token[..h.len() + 1 + p.len()];
         self.verify_signature(alg, kid, message.as_bytes(), &signature).await?;
-        self.user_of(&claims, now())
+        Ok(claims)
     }
 
     async fn verify_signature(&self, alg: &str, kid: Option<&str>, message: &[u8], signature: &[u8]) -> Result<(), String> {
@@ -302,7 +355,8 @@ impl Oidc {
 
     async fn fetch_keys(&self) -> Result<Vec<Value>> {
         let issuer = self.config.issuer_url.trim_end_matches('/');
-        let discovery: Value = serde_json::from_slice(&https_request("GET", &format!("{issuer}/.well-known/openid-configuration"), None, None, &self.tls).await?)?;
+        let url = self.discovery_url.clone().unwrap_or_else(|| format!("{issuer}/.well-known/openid-configuration"));
+        let discovery: Value = serde_json::from_slice(&https_request("GET", &url, None, None, &self.tls).await?)?;
         let named = discovery.get("issuer").and_then(Value::as_str).unwrap_or_default();
         if named != self.config.issuer_url {
             bail!("the discovery document names issuer {named:?}, not {:?}", self.config.issuer_url);
@@ -315,22 +369,27 @@ impl Oidc {
         Ok(jwks.get("keys").and_then(Value::as_array).cloned().unwrap_or_default())
     }
 
-    /// The user of verified `claims` at time `now`.
-    fn user_of(&self, claims: &Value, now: i64) -> Result<UserInfo, String> {
+    pub(super) fn matched_audiences(&self, claims: &Value, wanted: Option<&[&str]>) -> Vec<String> {
+        self.audiences.iter().filter(|audience| {
+            wanted.is_none_or(|wanted| wanted.contains(&audience.as_str()))
+                && match &claims["aud"] {
+                    Value::String(value) => value == *audience,
+                    Value::Array(values) => values.iter().any(|value| value.as_str() == Some(audience.as_str())),
+                    _ => false,
+                }
+        }).cloned().collect()
+    }
+
+    pub(super) fn check_claims(&self, claims: &Value, now: i64) -> Result<(), String> {
         let c = &self.config;
         if claims.get("iss").and_then(Value::as_str) != Some(c.issuer_url.as_str()) {
             return Err("oidc: wrong issuer".into());
         }
-        let aud_ok = match claims.get("aud") {
-            Some(Value::String(a)) => *a == c.client_id,
-            Some(Value::Array(a)) => a.iter().any(|a| a.as_str() == Some(c.client_id.as_str())),
-            _ => false,
-        };
-        if !aud_ok {
+        if self.matched_audiences(claims, None).is_empty() {
             return Err(format!("oidc: token is not for client {:?}", c.client_id));
         }
         let exp = claims.get("exp").and_then(Value::as_f64).ok_or("oidc: token has no exp")? as i64;
-        if now > exp + LEEWAY {
+        if now > exp.saturating_add(LEEWAY) {
             return Err("oidc: token has expired".into());
         }
         if claims.get("nbf").and_then(Value::as_f64).is_some_and(|nbf| now + LEEWAY < nbf as i64) {
@@ -341,6 +400,13 @@ impl Oidc {
                 return Err(format!("oidc: required claim {k} is not {v:?}"));
             }
         }
+        Ok(())
+    }
+
+    /// The user of verified claims at time `now`.
+    fn user_of(&self, claims: &Value, now: i64) -> Result<UserInfo, String> {
+        self.check_claims(claims, now)?;
+        let c = &self.config;
         let name = match claims.get(&c.username_claim) {
             Some(Value::String(s)) if !s.is_empty() => s.clone(),
             _ => return Err(format!("oidc: token has no {:?} claim", c.username_claim)),
@@ -373,11 +439,14 @@ impl Oidc {
                 g.insert_str(0, &c.groups_prefix);
             }
         }
+        if groups.iter().any(|group| group.starts_with("system:")) {
+            return Err("oidc: groups starting with system: are reserved".into());
+        }
         Ok(UserInfo { username, groups, ..Default::default() }.authenticated())
     }
 }
 
-const SUPPORTED_ALGS: &[&str] = &["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "EdDSA"];
+pub(super) const SUPPORTED_ALGS: &[&str] = &["RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "EdDSA"];
 
 /// Whether `signature` over `message` checks with the JWK `key` under `alg`.
 fn verify_jws(alg: &str, key: &Value, message: &[u8], signature: &[u8]) -> bool {
@@ -719,9 +788,11 @@ mod tests {
         cfg.username_claim = "sub".into();
         cfg.username_prefix = Some("-".into());
         cfg.required_claims.clear();
-        let o = oidc(cfg);
+        let mut o = oidc(cfg);
         assert_eq!(o.user_of(&claims(json!({})), 1500).unwrap().username, "1234");
         assert!(o.user_of(&claims(json!({"sub": "system:admin"})), 1500).unwrap_err().contains("reserved"));
+        o.config.groups_prefix.clear();
+        assert!(o.user_of(&claims(json!({"groups": [crate::kube::tls::ADMIN_GROUP]})), 1500).is_err());
     }
 
     #[test]
@@ -885,6 +956,8 @@ mod tests {
             kubernetes_authentication: true,
             token_file: Some(dir.join("tokens.csv")),
             oidc: Some(oidc),
+            authentication_config: None,
+            disable_join_token_auth: false,
             webhook: Some(WebhookConfig { config_file: dir.join("webhook.yaml"), cache_ttl: Duration::from_secs(60) }),
         };
         let mut state = super::super::server::ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();

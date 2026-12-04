@@ -688,8 +688,7 @@ pub async fn apply(file: &ClusterFile, o: &ApplyOptions) -> Result<()> {
         let r = install(i, join.clone(), token.clone()).await.with_context(|| format!("server {}", label(&hosts[i])))?;
         if i == 0 {
             token = r.token.clone();
-            // Agents join with the agent token (a server before 0.2.24 has none).
-            agent_token = r.agent_token.clone().or_else(|| token.clone());
+            agent_token = r.agent_token.clone();
             if join.is_none() {
                 join = r.url.clone();
             }
@@ -712,6 +711,9 @@ pub async fn apply(file: &ClusterFile, o: &ApplyOptions) -> Result<()> {
     }
     // The agents, all at once.
     let agents: Vec<usize> = (file.servers.len()..hosts.len()).collect();
+    if !agents.is_empty() && agent_token.is_none() {
+        bail!("the server reported no worker enrollment token; upgrade the server before applying agents");
+    }
     let installs = futures_util::future::join_all(agents.iter().map(|&i| install(i, join.clone(), agent_token.clone()))).await;
     let mut failures = Vec::new();
     for (&i, r) in agents.iter().zip(installs) {

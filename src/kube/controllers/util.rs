@@ -348,6 +348,13 @@ fn counted_event_name(obj: &Value, reason: &str, message: &str) -> String {
 /// kubelet's event aggregation does: for events that recur (probe
 /// failures, back-off), so they do not fill the store.
 pub(crate) fn record_event_counted(api: &ApiState, obj: &Value, type_: &str, reason: &str, message: &str, component: &str) {
+    record_event_counted_fenced(api, obj, type_, reason, message, component, &Default::default());
+}
+
+pub(crate) fn record_event_counted_fenced(
+    api: &ApiState, obj: &Value, type_: &str, reason: &str, message: &str, component: &str,
+    fence: &crate::kube::store::CommitFence,
+) {
     let (ns, _) = ns_name(obj);
     let ns = if ns.is_empty() { "default".to_string() } else { ns };
     let event_name = counted_event_name(obj, reason, message);
@@ -357,7 +364,7 @@ pub(crate) fn record_event_counted(api: &ApiState, obj: &Value, type_: &str, rea
             Some(mut ev) => {
                 ev["count"] = json!(ev.get("count").and_then(Value::as_u64).unwrap_or(1) + 1);
                 ev["lastTimestamp"] = json!(now);
-                match api.update_object("", "events", ev) {
+                match api.update_object_fenced("", "events", ev, fence.clone()) {
                     Err(e) if e.is_conflict() => continue,
                     _ => return,
                 }
@@ -382,7 +389,7 @@ pub(crate) fn record_event_counted(api: &ApiState, obj: &Value, type_: &str, rea
                     "lastTimestamp": now,
                     "count": 1,
                 });
-                match api.create_object("", "events", Some(&ns), event) {
+                match api.create_object_fenced("", "events", Some(&ns), event, None, fence.clone()) {
                     // Created meanwhile (another server, a concurrent report): count it.
                     Err(e) if e.is_conflict() || e.is_already_exists() => continue,
                     _ => return,
