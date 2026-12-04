@@ -36,7 +36,12 @@ provenance and a CycloneDX SBOM) from v0.2.23 on:
   API warnings appear in the Kubernetes TUI and in `kube-system` Events.
 - Generated routine administrator credentials expire after seven days and
   can be renewed using local access to a server's data directory. Restrict
-  access to the kubeconfig and the server identity files.
+  access to the kubeconfig and the server identity files. Rotate the built-in
+  client CA through overlapping trust and retire the previous issuer after
+  clients have switched.
+- A scoped worker receives its own revocable credential. Upgraded workers
+  renew it automatically and recover interrupted renewals from their private
+  node directory.
 - Read the effective transport, authorization, audit and Secret write policy
   from `/litek8s/v1/security`. Limit access to the
   `litek8s:security-viewer` ClusterRole to operators who need it.
@@ -51,19 +56,20 @@ upgrade instructions and qualification evidence.
 
 ## Known security limitations
 
-- Kubernetes HTTP Node authorization covers individual assigned objects and
-  selected updates. Its access and admission rules cover a subset of upstream
-  Node authorization and NodeRestriction.
+- Kubernetes HTTP Node authorization covers assigned objects, Pod
+  collections scoped to an exact Node, and selected updates. Its
+  admission rules cover a subset of upstream NodeRestriction.
 - Embedded Raft supports a staged switch to membership-bound mutual TLS
   for peer RPCs and forwarded requests. The required mode also retires
   the shared join credentials for general Kubernetes API access. External
   etcd frontends and embedded Raft's compatibility mode still use shared
-  peer credentials. Use the dedicated agent token for worker enrollment.
-- Existing clusters retain their legacy client CA during upgrades. New
-  identities use an independent human client CA. External issuers can overlap
+  peer credentials. Use a scoped invitation for worker enrollment.
+- Existing clusters retain their legacy client CA until the operator rotates
+  it. Built-in and external human client CAs support overlapping trust
   during a rolling restart. Leaf revocation takes effect on the next
-  authenticated request. Rotation of the built-in CA and termination of
-  already accepted streams remain open.
+  authenticated request. Already accepted watches and upgraded sessions
+  generally continue until they close. Scoped kubelet watches recheck the
+  Node incarnation and node password credential while they deliver changes.
 - Untrusted workloads require the built-in IPv4 guard on crun. External
   runtime and CNI profiles and dual-stack have no qualified untrusted
   workload provider.

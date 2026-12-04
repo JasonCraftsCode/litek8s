@@ -1,7 +1,7 @@
 # Spec 14 implementation status
 
 **December 3, 2026.** Development branch `spec14/security-hardening`, based
-on `48377ee3` and updated with `main` through `04dbb394`.
+on `48377ee3` and updated with `main` through `84fa782a`.
 The main branch is awaiting completion of the remaining implementation
 and qualification gates.
 
@@ -14,9 +14,9 @@ and qualification gates.
 | 1. Private agent authorization | Worker lookups are scoped to the current Node and assigned Pod UID. Projected tokens use the declared ServiceAccount, audience and lifetime. Legacy lookups derive scope from an active workload. Denial audits are bounded metadata. | Roll a mixed-version multi-worker cluster through reconnect, replacement, storage teardown and failover. Qualify CRI, CSI and DRA workflows with real providers. |
 | 2. Configurable API transport and authenticated dev | Verified HTTPS is the default. The explicit HTTP override emits a Kubernetes Warning. Both dev profiles boot a two-node cluster and keep the data across profile switches. | Rehearse a rolling upgrade of an existing HTTP installation. Qualify forwarded and upgraded request paths against external frontends. |
 | 3. Untrusted workloads and Pod Security | Scheduler and agent require the built-in IPv4 crun guard. Pod Security supports warn, audit and version labels. Default baseline is opt-in. | Qualify enforcement loss, DNS, private traffic and NodePort behavior. Complete upstream policy parity and the external runtime, CNI and dual-stack matrix. |
-| 4. Security warnings | An authenticated status endpoint, startup logs, Kubernetes Warning Events and a TUI indication expose active settings. Embedded Raft members have status entries. | Check stock Headlamp, warning expiry and rediscovery after restart, disagreement between members, and external etcd frontend reporting. |
-| 5. Kubernetes-facing authentication and authorization | Node HTTP access covers assigned objects, its own Lease, delegated token and subject reviews, and guarded status writes. Structured JWT issuer configuration includes CEL mapping, audience checks and atomic reload. | Compare the broader Node and NodeRestriction behavior and list/watch cases against the pinned upstream reference. Rehearse aggregation during CA rotation. |
-| 6. Enrollment, peer and administrator credentials | Routine admin certificates last seven days. Local recovery lasts one hour. Fresh clusters use a separate human client CA. Operators can overlap external client CAs and revoke individual client certificates through a shared ConfigMap. Workers can enroll with a short-lived token scoped to their name and reconnect with a revocable per-node password that they renew automatically. Embedded Raft has staged mTLS, scoped certificate-bound server invitations, and authenticated membership removal. Built-in administrator CA rotation stages overlapping trust before switching issuers. | Exercise worker renewal and revocation across frontends and compare live client CA rotation on embedded Raft and external etcd. |
+| 4. Security warnings | An authenticated status endpoint, startup logs, Kubernetes Warning Events and a TUI indication expose active settings. Embedded Raft members and external-etcd frontends have status entries. | Check the rendered Headlamp view and warning expiry and rediscovery after restart. |
+| 5. Kubernetes-facing authentication and authorization | Node HTTP access covers assigned objects, Pod collections scoped to the current Node, its own Lease, delegated token and subject reviews, and guarded status writes. Structured JWT issuer configuration includes CEL mapping, audience checks and atomic reload. | Compare the broader Node and NodeRestriction behavior and list/watch cases against the pinned upstream reference. Rehearse aggregation during CA rotation. |
+| 6. Enrollment, peer and administrator credentials | Routine admin certificates last seven days. Local recovery lasts one hour. Fresh clusters use a separate human client CA. Operators can overlap external client CAs and revoke individual client certificates through a shared ConfigMap. Workers can enroll with a short-lived token scoped to their name and reconnect with a revocable per-node password that they renew automatically. Embedded Raft has staged mTLS, scoped certificate-bound server invitations, and authenticated membership removal. Built-in administrator CA rotation stages overlapping trust before switching issuers. | Exercise worker renewal and revocation across frontends, and live client CA rotation on embedded Raft. |
 | 7. Metrics and Docker socket access | Kubelet serving certificates and endpoint-specific RBAC protect metrics and pod reads. The explicit Docker socket is published with owner or trusted-group access. A distinct summary socket exposes read-only container and engine information. | Qualify automatic serving certificate renewal over its full lifetime. |
 | 8. Audit defaults and encryption status | Fresh systemd installs use bounded metadata auditing. Security status exposes sink health and the effective Secret write policy. | Exercise failure reporting, retention and mixed Secret write policy on live WAL, Raft and etcd deployments. |
 | 9. macOS signing and notarization | Release workflow supports Developer ID signing, notarizing and stapling a signed installer, then hashing and attesting the final artifacts. | Provision release credentials. Verify Gatekeeper and run `dev up` from a notarized installer. |
@@ -100,6 +100,30 @@ and qualification gates.
   leader failover, authenticated removal, replacement enrollment and
   rejection of enrollment for a retired peer. See
   `/tmp/litek8s-spec14-peer-rbac.log`.
+
+- Real etcd v3.6.5 verified staged overlap and retirement at `6401e956`.
+  The rotated standalone server converted to multi-server mode, a fresh
+  frontend rejected the retired administrator certificate, and an existing
+  ServiceAccount token worked through both frontends. See
+  `/tmp/litek8s-spec14-real-etcd-ca.log`.
+- A real etcd v3.6.5 run at `cbb1618c` exposed a plaintext HTTP override
+  only on the frontend where it was enabled. The API published a standard
+  Warning Event and showed the same frontend as unavailable after its
+  heartbeat expired. See `/tmp/litek8s-spec14-real-etcd-status-cbb.log`.
+
+- The integrated candidate at `8d986f01` passed 1,386 Rust library tests,
+  78 integration tests and the binary unit test on ARM64 macOS. Nine tests
+  were ignored. See `/tmp/litek8s-spec14-integrated-8d986f01.log`.
+- At `8d986f01`, real etcd retained the live frontend reports with 260
+  expired addresses in the shared catalog. The fixture also passed the
+  standalone-to-multi-server client CA rotation checks and Warning Event
+  checks. See `/tmp/litek8s-spec14-real-etcd-8d986f01-2.log`.
+- Stock Headlamp v0.46.0 on the ARM64 crun fixture returned the
+  `PlaintextHttpEnabled` Warning Event through its Kubernetes proxy. A
+  ServiceAccount with the `litek8s:security-events` Role could read it and a
+  ServiceAccount without the role received 403. The fixture ran the
+  unmodified container image as UID 0 with capabilities dropped and a
+  private writable temporary volume. See `/tmp/litek8s-spec14-headlamp-4.log`.
 
 ## Release gates
 
