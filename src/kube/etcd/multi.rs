@@ -459,6 +459,7 @@ impl Multi {
             address: "localhost:6443".into(),
             endpoint: "127.0.0.1:6443".parse()?,
             peers: Peers::new(tls.ca_pem(), "fixture")?,
+            pod_security_baseline_on_install: false,
             record: b"fixture-writer".to_vec(),
             active: watch::Sender::new(Some(term)),
             bootstrapped: AtomicI64::new(term),
