@@ -11,14 +11,14 @@ and qualification gates.
 
 | Piece | Candidate behavior | Work and evidence still needed |
 | --- | --- | --- |
-| 1. Private agent authorization | Worker lookups are scoped to the current Node and assigned Pod UID. Projected tokens use the declared ServiceAccount, audience and lifetime. Legacy lookups derive scope from an active workload. Denial audits are bounded metadata. | Roll a mixed-version multi-worker cluster through reconnect, replacement, storage teardown and failover. Qualify CRI, CSI and DRA workflows with real providers. |
+| 1. Private agent authorization | Worker lookups are scoped to the current Node and assigned Pod UID. Projected tokens use the declared ServiceAccount, audience and lifetime. Legacy lookups derive scope from an active workload. Denial audits are bounded metadata. | Extend mixed-version qualification to worker replacement during failover and exercise CRI, persistent CSI and DRA workflows. |
 | 2. Configurable API transport and authenticated dev | Verified HTTPS is the default. The explicit HTTP override emits a Kubernetes Warning. Both dev profiles boot a two-node cluster and keep the data across profile switches. | Rehearse a rolling upgrade of an existing HTTP installation. Qualify forwarded and upgraded request paths against external frontends. |
-| 3. Untrusted workloads and Pod Security | Scheduler and agent require the built-in IPv4 crun guard. Pod Security supports warn, audit and version labels. Default baseline is opt-in. | Qualify enforcement loss, DNS, private traffic and NodePort behavior. Complete upstream policy parity and the external runtime, CNI and dual-stack matrix. |
+| 3. Untrusted workloads and Pod Security | Scheduler and agent require the built-in IPv4 crun guard. Pod Security supports warn, audit and version labels. Default baseline is opt-in. | Qualify enforcement loss on running Pods and NodePort behavior. Complete upstream policy parity and the external runtime, CNI and dual-stack matrix. |
 | 4. Security warnings | An authenticated status endpoint, startup logs, Kubernetes Warning Events and a TUI indication expose active settings. Embedded Raft members and external-etcd frontends have status entries. | Check the rendered Headlamp view and warning expiry and rediscovery after restart. |
 | 5. Kubernetes-facing authentication and authorization | Node HTTP access covers assigned objects, Pod collections scoped to the current Node, its own Lease, delegated token and subject reviews, and guarded status writes. Structured JWT issuer configuration includes CEL mapping, audience checks and atomic reload. | Compare the broader Node and NodeRestriction behavior and list/watch cases against the pinned upstream reference. Rehearse aggregation during CA rotation. |
-| 6. Enrollment, peer and administrator credentials | Routine admin certificates last seven days. Local recovery lasts one hour. Fresh clusters use a separate human client CA. Operators can overlap external client CAs and revoke individual client certificates through a shared ConfigMap. Workers can enroll with a short-lived token scoped to their name and reconnect with a revocable per-node password that they renew automatically. Embedded Raft has staged mTLS, scoped certificate-bound server invitations, and authenticated membership removal. Built-in administrator CA rotation stages overlapping trust before switching issuers. | Exercise worker renewal and revocation across frontends, and live client CA rotation on embedded Raft. |
+| 6. Enrollment, peer and administrator credentials | Routine admin certificates last seven days. Local recovery lasts one hour. Fresh clusters use a separate human client CA. Operators can overlap external client CAs and revoke individual client certificates through a shared ConfigMap. Workers can enroll with a short-lived token scoped to their name and reconnect with a revocable per-node password that they renew automatically. Embedded Raft has staged mTLS, scoped certificate-bound server invitations, and authenticated membership removal. Built-in administrator CA rotation stages overlapping trust before switching issuers. | Exercise worker renewal and revocation across frontends. |
 | 7. Metrics and Docker socket access | Kubelet serving certificates and endpoint-specific RBAC protect metrics and pod reads. The explicit Docker socket is published with owner or trusted-group access. A distinct summary socket exposes read-only container and engine information. | Qualify automatic serving certificate renewal over its full lifetime. |
-| 8. Audit defaults and encryption status | Fresh systemd installs use bounded metadata auditing. Security status exposes sink health and the effective Secret write policy. | Exercise failure reporting, retention and mixed Secret write policy on live WAL, Raft and etcd deployments. |
+| 8. Audit defaults and encryption status | Fresh systemd installs use bounded metadata auditing. Security status exposes sink health and the effective Secret write policy. | Exercise live sink failures and retention, and different Secret write policies during a permitted HA rollout. |
 | 9. macOS signing and notarization | Release workflow supports Developer ID signing, notarizing and stapling a signed installer, then hashing and attesting the final artifacts. | Provision release credentials. Verify Gatekeeper and run `dev up` from a notarized installer. |
 
 ## Qualification evidence
@@ -154,14 +154,42 @@ and qualification gates.
   the mount failed. The matching control is recorded in
   `/tmp/litek8s-spec14-musl-rootless-baseline.log`. Full Kubernetes
   conformance uses the standard rootful three-node fixture.
+- The three-node Spec 12 bundled workflow at `8d986f01` scored 92/100
+  and passed all required cases and all 85 L0–L3 compatibility cases.
+  The profile disables HPA and omitted those eight optional points. The
+  clients were kubectl v1.33.13 and Helm v3.18.6. See
+  `/tmp/litek8s-spec14-spec12-workflow-8d986f01.log` and `coverage.md` under
+  `spec12-workflow-final/workflows` in the disposable fixture directory.
+- On the standard PGO Linux/crun VM, `8d986f01` verified opt-in baseline
+  rejection on dry-run and versioned Pod Security warnings and audit. A
+  Pod in an untrusted namespace remained unassigned until a node advertised
+  its guard. DNS and explicitly permitted Service traffic worked, and a
+  connection from a separate namespace was blocked. See
+  `/tmp/litek8s-spec14-isolation-8d986f01-5.log`.
+- The three-node inline CSI fixture at `8d986f01` used the stock hostpath
+  provider. It checked lifecycle and secret wiring, separate volumes,
+  read-only publication, recovery across a worker restart, and ordinary
+  teardown with recreation under the same Pod name. See
+  `/tmp/litek8s-spec14-csi-inline-8d986f01.log`.
+- The three-node upgrade fixture rolled an existing WAL deployment from
+  `48377ee3` to `8d986f01` and back. It deployed fresh Pods on both workers
+  after each stage, including while the API server and workers ran different
+  revisions. Node UIDs and the stored ConfigMap survived. Projected tokens,
+  DNS and Pod log streaming worked throughout. See
+  `/tmp/litek8s-spec14-rolling-8d986f01.log`.
+- A standalone WAL smoke at `8d986f01` on the PGO VM verified that the
+  default audit sink used mode `0600` and recorded only metadata for Secret
+  and token requests. The status endpoint distinguished plaintext writes,
+  encrypted writes permitting plaintext reads, and encrypted-only reads.
+  The original Secret remained readable after each restart. See
+  `/tmp/litek8s-spec14-audit-wal-8d986f01-2.log`.
 
 ## Release gates
 
 Record the final candidate and merge revisions and associate each
 verification run with its build, backing store, runtime and network
 profile. Use the repository's paired API benchmark and PGO workload
-harness for resource validation. The pinned full conformance suite,
-Spec 12 workflow matrix, rolling upgrade and rollback, and signed release
-qualification still need completion.
+harness for resource validation. The pinned full conformance suite and
+signed release qualification still need completion.
 
 [Spec 14 qualification](14-security-hardening.md#order-qualification-and-handoff)

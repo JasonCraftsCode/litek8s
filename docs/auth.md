@@ -54,12 +54,13 @@ Both settings use the configured `--authorization-mode`.
 - **Pods**: their service account token. The API checks its signature,
   audience, service account, and bound Pod. The Kubernetes option also
   validates Secret and Node bindings.
-- **Nodes**: the agent token (`<data-dir>/agent-token`, `K10<CA hash>::node:<secret>`)
-  joins a node and opens its agent connection; it is no admin credential.
-  As a bearer token it authenticates only a node that already joined,
-  together with the node's name and password (`x-litek8s-node`,
-  `x-litek8s-node-password`): `system:node:<name>` in `system:nodes`, which
-  may read Nodes (ClusterRole `system:litek8s:node`).
+- **Nodes**: a scoped worker enrollment token joins a named worker. The
+  worker then uses its per-node password over TLS. The legacy shared agent
+  token (`<data-dir>/agent-token`, `K10<CA hash>::node:<secret>`) remains
+  available for rolling upgrades. The API authenticates enrolled workers
+  as `system:node:<name>` in `system:nodes`. The Node authorizer scopes that
+  identity to its own Node and Lease, assigned Pods and their required
+  objects, and delegated reviews.
 - **HA peers**: the join token (`<data-dir>/join-token`) authenticates
   server enrollment and peer requests over verified TLS. Use
   `<data-dir>/agent-token` for workers. The join token also grants
@@ -133,7 +134,8 @@ CA's private key. Transfer it to each frontend over a protected channel and
 restrict access to the people who manage cluster credentials.
 
 ```bash
-sudo litek8s server client-ca --data-dir /var/lib/litek8s/apiserver generate   --output /root/client-ca-rotation.json
+sudo litek8s server client-ca --data-dir /var/lib/litek8s/apiserver generate \
+  --output /root/client-ca-rotation.json
 ```
 
 1. On every frontend, run `server client-ca --data-dir DIR stage --bundle FILE`
@@ -210,6 +212,15 @@ invalidates the identity and closes existing sessions. Remove the old Node
 before provisioning a fresh token and node directory for a replacement.
 Issue a new token if enrollment was interrupted before the server committed
 the worker credential.
+
+During a rolling upgrade, keep existing workers on their original join
+credentials and retain their node directories. Upgrade the API frontends
+first, then restart workers with the new binary one at a time. Check Node
+readiness and a workload using projected credentials on each worker before
+moving on. Enable scoped enrollment after all frontends support it. A
+rollback to a release without scoped enrollment requires restoring the
+previous worker configuration and its compatible credentials or
+re-enrolling the worker on that release.
 
 ## Structured JWT authentication
 
