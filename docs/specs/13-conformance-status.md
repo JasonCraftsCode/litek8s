@@ -74,6 +74,13 @@ status write reproduced the lost garbage-collection request. Revision
 `ba5fb2c5` retries the dependent using its current owner references and
 preserves it when a live owner is added concurrently. [Pod write history](../../target/spec13/arm64-merged-stock-linux.9URbE1/gc-cycle-wal.txt) · [Before](../../target/spec13/gc-conflict-before.3Xw5ll/test.log) · [After](../../target/spec13/gc-conflict-final.p8PQZH/test.log)
 
+The corrected source passed 1,498 macOS tests and 1,505 native Linux
+tests. Nine macOS cases and eleven Linux cases were skipped or ignored.
+The refreshed ARM64 PGO package contains the 44,852,016-byte executable
+with SHA-256 `4672ffdef018672e623ba38e601dc8cf2bc51cfda0288630f5d657a13849a276`.
+The companion from the same linker inputs is 66,028,608 bytes with
+symbols. [macOS tests](../../target/spec13/host-gc-final.wrm96u/nextest.log) · [Linux tests](../../target/spec13/linux-musl-gc-final.MGR8Oc/tests.log) · [Build and package sizes](../../target/spec13/merged-pgo-package.copjWw/sizes.txt) · [Release profile](../../pgo/README.md)
+
 ## Initial baseline checks
 
 - The released v1.37.3 test binary and the pinned conformance YAML have the same 462 distinct full names after normalizing whitespace. The binary lists 433 parallel and 29 serial cases. Twenty-two names carry a minimum kubelet version above the unchanged litek8s metadata. The lab-only revision `2c284193821a814a2e4063287fd022a801abfa29` changes server and node version reporting to `v1.37.3+litek8s`. [Inventory check](../../target/spec13/input/inventory-check.txt) · [Version-gated names](../../target/spec13/input/inventory-name-delta.json)

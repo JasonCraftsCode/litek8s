@@ -7,7 +7,7 @@ guest image. The binary SHA-256 records the exact executable tested for
 this qualification.
 
 The ARM64 profile was trained at
-`393af29f4daf903382a54c99e9da4d4d4765f457` with Rust 1.90.0 and LLVM
+`ba5fb2c5614ddfaffe49a532d78638f7ccb4fc39` with Rust 1.90.0 and LLVM
 20.1.8. The workloads cover the crun shim, worker, Raft follower, single
 node, and Raft leader with weights 5:4:3:2:1. The controller workloads also
 exercise stable admission policy and in-place container resize.
