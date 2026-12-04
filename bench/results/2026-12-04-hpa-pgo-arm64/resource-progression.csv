@@ -1,0 +1,6 @@
+milestone,revision,build,runs,idle_pss_mib,peak_pss_mib,idle_cgroup_mib,peak_cgroup_mib,idle_cpu_pct_one_core,pod_list_p99_ms,source
+Fork point,392bf1c7,Static musl,3,28.0078125,28.96875,6.2421875,12.19140625,0.035968973262833076,0.77138,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+Spec 12,5e3332fc,Static musl PGO,3,23.265625,25.966796875,7.1484375,14.30078125,0.04103544936016472,0.758585,bench/results/2026-12-03-spec13-arm64/pgo-final-release/results
+Spec 13,1e807359,Static musl PGO,3,24.4609375,27.2587890625,8.09765625,15.12890625,0.03764497448258066,0.633923,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+Spec 13 + 14,0489493b,Static musl PGO,3,25.56640625,28.0205078125,8.078125,15.3828125,0.039992280563209026,0.758344,bench/results/2026-12-03-spec13-arm64/pgo-final-release/results
+HPA default,bf8ac058,Static musl PGO,3,25.046875,27.6611328125,8.15625,15.57421875,0.03695363722806079,0.733363,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results

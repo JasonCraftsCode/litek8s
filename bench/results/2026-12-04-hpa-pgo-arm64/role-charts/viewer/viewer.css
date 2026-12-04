@@ -1,0 +1,248 @@
+html {
+  --surface: #fbfcfe;
+  --tag-surface: #e8edf4;
+  color-scheme: light dark;
+  background: var(--surface);
+  color: #1e2530;
+  font: 100%/1.45 system-ui, sans-serif;
+}
+body { margin: 0; }
+[hidden] { display: none !important; }
+
+#litek8s-role-resources {
+  --grid: color-mix(in srgb, currentColor 19%, transparent);
+  --quiet: color-mix(in srgb, currentColor 75%, transparent);
+  --label-width: min(36%, 17rem);
+  max-width: 72rem;
+  margin-inline: auto;
+  padding: clamp(.8rem, 3vw, 2rem);
+}
+#litek8s-role-resources .resource-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .25rem 1rem;
+  margin-bottom: 1rem;
+}
+#litek8s-role-resources h1 { margin: 0; font-size: clamp(1.55rem, 4vw, 2.25rem); }
+#litek8s-role-resources .resource-view-link { font-size: .875rem; }
+#litek8s-role-resources .text-small { font-size: .83rem; }
+#litek8s-role-resources .tabular-nums { font-variant-numeric: tabular-nums; }
+#litek8s-role-resources .resource-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  column-gap: 1rem;
+  row-gap: .45rem;
+  margin: .65rem 0;
+}
+#litek8s-role-resources .resource-controls > label { display: grid; gap: .2rem; }
+#litek8s-role-resources #lk-resource-release-label { max-width: min(100%, 20rem); min-width: 0; }
+#litek8s-role-resources .resource-controls select {
+  max-width: 100%;
+  min-height: 2.25rem;
+  padding-inline: .5rem;
+  font: inherit;
+}
+#litek8s-role-resources .resource-checks { border: 0; margin: 0; padding: 0; }
+#litek8s-role-resources .resource-checks legend { padding: 0; }
+#litek8s-role-resources .check-options {
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+  min-height: 2.25rem;
+  margin-top: .2rem;
+}
+#litek8s-role-resources .check-options label {
+  display: flex;
+  align-items: center;
+  gap: .25rem;
+}
+#litek8s-role-resources .check-options input { margin: 0; }
+#litek8s-role-resources .resource-filter {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .2rem;
+  width: min(100%, 18rem);
+  min-width: 0;
+}
+#litek8s-role-resources .filter-count {
+  color: var(--quiet);
+  font-variant-numeric: tabular-nums;
+}
+#litek8s-role-resources .filter-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .6rem;
+  width: 100%;
+  min-width: 0;
+  min-height: 2.25rem;
+  padding-inline: .5rem .7rem;
+  border: 1px solid var(--grid);
+  border-radius: .3rem;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+#litek8s-role-resources .filter-trigger::after {
+  content: "";
+  flex: 0 0 .4em;
+  height: .4em;
+  border: solid currentColor;
+  border-width: 0 1px 1px 0;
+  transform: translateY(-.1em) rotate(45deg);
+}
+#litek8s-role-resources .filter-selection {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+#litek8s-role-resources .filter-popup {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: .15rem .65rem .45rem;
+  border: 1px solid var(--grid);
+  border-radius: .35rem;
+  box-sizing: border-box;
+  background: var(--surface);
+  color: inherit;
+  box-shadow: 0 .35rem 1.1rem color-mix(in srgb, #000 22%, transparent);
+  overflow-y: auto;
+}
+#litek8s-role-resources .filter-actions {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  gap: .5rem;
+  padding: .4rem 0;
+  background: var(--surface);
+  border-bottom: 1px solid var(--grid);
+}
+#litek8s-role-resources .filter-actions button { font: inherit; padding: .2rem .55rem; }
+#litek8s-role-resources .filter-choice {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: .2rem .35rem;
+  padding: .25rem .1rem;
+}
+#litek8s-role-resources .filter-label { display: inline-flex; align-items: center; gap: .35rem; }
+#litek8s-role-resources .filter-release + .filter-release { border-top: 1px solid var(--grid); }
+#litek8s-role-resources .filter-release .filter-choice + .filter-choice { padding-inline-start: 1.3rem; }
+#litek8s-role-resources .resource-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .35rem 1rem;
+  margin: .55rem 0;
+}
+#litek8s-role-resources .resource-chart { margin: 1rem 0; }
+#litek8s-role-resources :is(.resource-chart, .resource-rows) {
+  display: grid;
+  grid-template-columns: var(--label-width) minmax(0, 1fr);
+  align-items: center;
+  column-gap: .75rem;
+}
+#litek8s-role-resources .resource-section {
+  grid-column: 1 / -1;
+  margin-top: .9rem;
+  border-top: 1px solid var(--grid);
+}
+#litek8s-role-resources .resource-scenario {
+  padding-block: .45rem .3rem;
+  cursor: pointer;
+}
+#litek8s-role-resources .resource-scenario h2 {
+  display: inline;
+  margin: 0;
+  font-size: 1rem;
+}
+#litek8s-role-resources .resource-release .resource-chart {
+  margin: .55rem 0 1rem;
+}
+#litek8s-role-resources .resource-release .resource-axis-caption {
+  color: inherit;
+  font-weight: 600;
+}
+#litek8s-role-resources .resource-axis-caption {
+  color: var(--quiet);
+  font-size: .8rem;
+}
+#litek8s-role-resources .resource-build {
+  display: grid;
+  justify-items: start;
+  gap: .16rem;
+  padding-block: .2rem;
+  font-size: .82rem;
+  overflow-wrap: anywhere;
+}
+#litek8s-role-resources :is(.resource-rows, .resource-release figure) .resource-build {
+  padding-inline-start: clamp(1.35rem, 3vw, 2.25rem);
+}
+#litek8s-role-resources .fixture-tag {
+  display: inline-block;
+  padding: .05rem .35rem;
+  border-radius: .24rem;
+  background: var(--tag-surface);
+  font-size: .73rem;
+  color: var(--quiet);
+}
+#litek8s-role-resources .resource-track { display: block; width: 100%; }
+#litek8s-role-resources .grid-five {
+  stroke: color-mix(in srgb, currentColor 29%, transparent);
+  stroke-width: 1.4px;
+}
+#litek8s-role-resources .grid-decade {
+  stroke: color-mix(in srgb, currentColor 40%, transparent);
+  stroke-width: 1.8px;
+}
+#litek8s-role-resources :is(.resource-track, .filter-symbol) {
+  --run-color: hsl(var(--run-hue, 0) 73% 38%);
+}
+#litek8s-role-resources .resource-track text {
+  fill: currentColor;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+#litek8s-role-resources .resource-track text.resource-mean { fill: var(--run-color); }
+#litek8s-role-resources .resource-track .axis-label { fill: var(--quiet); }
+#litek8s-role-resources .resource-track .resource-value {
+  paint-order: stroke;
+  stroke: var(--surface);
+  stroke-width: 3px;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+#litek8s-role-resources .resource-data { margin: 1.2rem 0 .35rem; }
+#litek8s-role-resources .resource-data summary { cursor: pointer; padding: .3rem 0; }
+#litek8s-role-resources .resource-table-measure { margin: 1rem 0 .3rem; font-size: 1rem; }
+#litek8s-role-resources .resource-data .table-responsive { overflow-x: auto; }
+#litek8s-role-resources .resource-data table { width: 100%; border-collapse: collapse; }
+#litek8s-role-resources .resource-data th,
+#litek8s-role-resources .resource-data td {
+  padding: .3rem .4rem;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--grid);
+}
+#litek8s-role-resources .resource-data th[scope="rowgroup"] { padding-top: 1rem; }
+#litek8s-role-resources .resource-data .text-end { text-align: right; }
+@media (prefers-color-scheme: dark) {
+  html {
+    --surface: #14181e;
+    --tag-surface: #252d37;
+    color: #eff3f8;
+  }
+  #litek8s-role-resources :is(.resource-track, .filter-symbol) {
+    --run-color: hsl(var(--run-hue, 0) 85% 72%);
+  }
+}
+@media (max-width: 450px) {
+  #litek8s-role-resources { --label-width: min(45%, 8.8rem); }
+  #litek8s-role-resources .resource-controls { row-gap: .6rem; }
+  #litek8s-role-resources :is(.resource-chart, .resource-rows) { column-gap: .4rem; }
+}

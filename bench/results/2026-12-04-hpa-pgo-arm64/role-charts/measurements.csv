@@ -1,0 +1,185 @@
+fixture,scenario,build,metric,unit,phase,observations,min,mean,median,max,bytes,source
+colocated,crun-shim,Upstream fork point,memory,MiB,Idle,5,1.33203125,1.3375,1.33984375,1.33984375,,bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot
+colocated,crun-shim,Upstream fork point,memory,MiB,Peak,5,1.33203125,1.3375,1.33984375,1.33984375,,bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot
+colocated,crun-shim,Upstream fork point,cpu,percent of one core,Idle,5,0.0,0.0,0.0,0.0,,bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot
+colocated,crun-shim,Upstream fork point,cpu,percent of one core,Peak,5,0.9991778814350447,1.0011331057874746,1.0004764348821025,1.0032552140367348,,bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot
+roles,crun-shim,Upstream fork point,memory,MiB,1 running shim,3,1.3359375,1.3359375,1.3359375,1.3359375,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+roles,crun-shim,Upstream fork point,memory,MiB,8 running shims,3,2.8984375,2.90234375,2.90234375,2.90625,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+roles,crun-shim,Spec 12 PGO,memory,MiB,1 running shim,3,0.890625,0.890625,0.890625,0.890625,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,crun-shim,Spec 12 PGO,memory,MiB,8 running shims,3,2.2578125,2.2604166666666665,2.26171875,2.26171875,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,crun-shim,Spec 13 PGO,memory,MiB,1 running shim,3,0.921875,0.9231770833333334,0.921875,0.92578125,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,crun-shim,Spec 13 PGO,memory,MiB,8 running shims,3,2.30859375,2.3111979166666665,2.3125,2.3125,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,crun-shim,HPA-default PGO,memory,MiB,1 running shim,3,1.046875,1.046875,1.046875,1.046875,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+roles,crun-shim,HPA-default PGO,memory,MiB,8 running shims,3,2.54296875,2.5442708333333335,2.54296875,2.546875,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+dedicated,Worker node,Public v0.2.26,memory,MiB,Idle,6,17.3984375,17.505208333333332,17.525390625,17.53515625,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Worker node,Public v0.2.26,memory,MiB,Peak,6,19.9765625,20.050130208333332,20.03515625,20.13671875,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Worker node,Public v0.2.26,cpu,percent of one core,Idle,6,0.11085466402631859,0.11830564730048129,0.11632611362951313,0.1319212615712187,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Worker node,Public v0.2.26,cpu,percent of one core,Peak,6,1.9203462854401,2.244086163760989,2.2123701270143448,2.592378142895213,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+colocated,Worker node,Upstream fork point,memory,MiB,Idle,2,18.9296875,18.98828125,18.98828125,19.046875,,bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot
+colocated,Worker node,Upstream fork point,memory,MiB,Peak,2,19.1845703125,19.2763671875,19.2763671875,19.3681640625,,bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot
+colocated,Worker node,Upstream fork point,cpu,percent of one core,Idle,2,0.13329417648059924,0.1333107252935398,0.1333107252935398,0.13332727410648035,,bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot
+colocated,Worker node,Upstream fork point,cpu,percent of one core,Peak,2,1.9961296284105492,1.996320945595507,1.996320945595507,1.9965122627804648,,bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot
+roles,Worker node,Upstream fork point,memory,MiB,Idle,3,17.75,17.803385416666668,17.76171875,17.8984375,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+roles,Worker node,Upstream fork point,memory,MiB,Peak,3,19.0439453125,19.066080729166668,19.0478515625,19.1064453125,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+roles,Worker node,Upstream fork point,cpu,percent of one core,Idle,3,0.01126944942427338,0.014087058694408336,0.01535883068819106,0.015632895970760567,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+roles,Worker node,Upstream fork point,cpu,percent of one core,Peak,,,,,,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+dedicated,Worker node,Pre-Spec 12 PGO · GNU,memory,MiB,Idle,6,14.681640625,14.78466796875,14.8271484375,14.8310546875,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Worker node,Pre-Spec 12 PGO · GNU,memory,MiB,Peak,6,14.8681640625,15.84716796875,16.017578125,16.203125,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Worker node,Pre-Spec 12 PGO · GNU,cpu,percent of one core,Idle,6,0.09729799972225414,0.14294535563092772,0.12181041291250733,0.2117853411046382,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Worker node,Pre-Spec 12 PGO · GNU,cpu,percent of one core,Peak,6,1.5246455308584117,2.2437294272955812,2.2105442342880544,3.1082374122238576,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Worker node,Spec 12 PGO · GNU,memory,MiB,Idle,6,17.1201171875,17.14599609375,17.1259765625,17.2490234375,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Worker node,Spec 12 PGO · GNU,memory,MiB,Peak,6,18.3701171875,19.046712239583332,19.205078125,19.35546875,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Worker node,Spec 12 PGO · GNU,cpu,percent of one core,Idle,6,0.09887921459021318,0.11477695368389557,0.11215324289517488,0.135824524684611,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Worker node,Spec 12 PGO · GNU,cpu,percent of one core,Peak,6,1.2575827943068345,2.0843265071546218,1.8700389146563206,3.1077815455532307,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+roles,Worker node,Spec 12 PGO,memory,MiB,Idle,3,14.2265625,14.27734375,14.234375,14.37109375,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Worker node,Spec 12 PGO,memory,MiB,Peak,3,14.8134765625,14.862955729166666,14.8564453125,14.9189453125,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Worker node,Spec 12 PGO,cpu,percent of one core,Idle,3,0.011723396455706178,0.013090405225838346,0.012363155121803745,0.015184664100005116,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Worker node,Spec 12 PGO,cpu,percent of one core,Peak,,,,,,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Worker node,Spec 13 PGO,memory,MiB,Idle,3,15.04296875,15.153645833333334,15.16796875,15.25,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Worker node,Spec 13 PGO,memory,MiB,Peak,3,15.658203125,15.6796875,15.681640625,15.69921875,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Worker node,Spec 13 PGO,cpu,percent of one core,Idle,3,0.012915606419809494,0.014022102098291845,0.014241690988220456,0.014909008886845584,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Worker node,Spec 13 PGO,cpu,percent of one core,Peak,,,,,,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Worker node,HPA-default PGO,memory,MiB,Idle,3,15.08203125,15.16796875,15.20703125,15.21484375,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+roles,Worker node,HPA-default PGO,memory,MiB,Peak,3,15.845703125,15.869140625,15.857421875,15.904296875,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+roles,Worker node,HPA-default PGO,cpu,percent of one core,Idle,3,0.010885998065357356,0.012827441731648044,0.01249908127586262,0.01509724585372416,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+roles,Worker node,HPA-default PGO,cpu,percent of one core,Peak,,,,,,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+dedicated,Control plane follower,Public v0.2.26,memory,MiB,Idle,6,22.8828125,22.945963541666668,22.951171875,22.9765625,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Control plane follower,Public v0.2.26,memory,MiB,Peak,6,23.71484375,23.797526041666668,23.814453125,23.86328125,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Control plane follower,Public v0.2.26,cpu,percent of one core,Idle,6,0.2882236163959975,0.30666663080685364,0.3053591861929836,0.32460034180176023,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Control plane follower,Public v0.2.26,cpu,percent of one core,Peak,6,4.384698300115775,4.9183147486856615,5.024470309997749,5.399235587013286,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+colocated,Control plane follower,Upstream fork point,memory,MiB,Idle,2,25.427734375,25.470703125,25.470703125,25.513671875,,bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot
+colocated,Control plane follower,Upstream fork point,memory,MiB,Peak,2,26.8251953125,26.8505859375,26.8505859375,26.8759765625,,bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot
+colocated,Control plane follower,Upstream fork point,cpu,percent of one core,Idle,2,0.26660441501564847,0.26662409775221285,0.26662409775221285,0.2666437804887773,,bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot
+colocated,Control plane follower,Upstream fork point,cpu,percent of one core,Peak,2,9.968516832030073,9.972949751175015,9.972949751175015,9.977382670319958,,bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot
+roles,Control plane follower,Upstream fork point,memory,MiB,Idle,3,25.26953125,25.27734375,25.28125,25.28125,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+roles,Control plane follower,Upstream fork point,memory,MiB,Peak,3,26.3173828125,26.369140625,26.3408203125,26.44921875,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+roles,Control plane follower,Upstream fork point,cpu,percent of one core,Idle,3,0.1667544080931228,0.19119264442832892,0.17694319447497284,0.2298803307168911,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+roles,Control plane follower,Upstream fork point,cpu,percent of one core,Peak,,,,,,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+dedicated,Control plane follower,Pre-Spec 12 PGO · GNU,memory,MiB,Idle,6,22.912109375,23.002278645833332,22.9814453125,23.130859375,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Control plane follower,Pre-Spec 12 PGO · GNU,memory,MiB,Peak,6,23.6396484375,23.783854166666668,23.78173828125,23.94921875,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Control plane follower,Pre-Spec 12 PGO · GNU,cpu,percent of one core,Idle,6,0.27244226765844726,0.29196638369888084,0.2950681600953702,0.30917459984368156,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Control plane follower,Pre-Spec 12 PGO · GNU,cpu,percent of one core,Peak,6,4.456347888302298,5.062199260514275,5.153655679745276,5.435379913905104,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Control plane follower,Spec 12 PGO · GNU,memory,MiB,Idle,6,26.068359375,26.215169270833332,26.21728515625,26.416015625,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Control plane follower,Spec 12 PGO · GNU,memory,MiB,Peak,6,27.0712890625,27.300130208333332,27.27783203125,27.693359375,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Control plane follower,Spec 12 PGO · GNU,cpu,percent of one core,Idle,6,0.2705692349557283,0.29350982397811326,0.29256439214115726,0.3149797203026239,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Control plane follower,Spec 12 PGO · GNU,cpu,percent of one core,Peak,6,4.304369658979196,4.8566000918216545,4.777610137527421,5.256708736503163,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+roles,Control plane follower,Spec 12 PGO,memory,MiB,Idle,3,20.51171875,20.729166666666668,20.64453125,21.03125,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Control plane follower,Spec 12 PGO,memory,MiB,Peak,3,23.4111328125,23.5751953125,23.5205078125,23.7939453125,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Control plane follower,Spec 12 PGO,cpu,percent of one core,Idle,3,0.19583828657052468,0.20761832617716486,0.20916755441843135,0.21784913754253854,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Control plane follower,Spec 12 PGO,cpu,percent of one core,Peak,,,,,,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Control plane follower,Spec 13 PGO,memory,MiB,Idle,3,21.0703125,21.36328125,21.28125,21.73828125,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Control plane follower,Spec 13 PGO,memory,MiB,Peak,3,24.544921875,24.664713541666668,24.701171875,24.748046875,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Control plane follower,Spec 13 PGO,cpu,percent of one core,Idle,3,0.20511632549848643,0.21884950634058092,0.21145497832357585,0.23997721519968052,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Control plane follower,Spec 13 PGO,cpu,percent of one core,Peak,,,,,,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Control plane follower,HPA-default PGO,memory,MiB,Idle,3,22.421875,22.494791666666668,22.5078125,22.5546875,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+roles,Control plane follower,HPA-default PGO,memory,MiB,Peak,3,25.017578125,25.319661458333332,25.435546875,25.505859375,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+roles,Control plane follower,HPA-default PGO,cpu,percent of one core,Idle,3,0.17057483219618055,0.19542760569030945,0.2065940039279298,0.20911398094681802,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+roles,Control plane follower,HPA-default PGO,cpu,percent of one core,Peak,,,,,,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+dedicated,Control plane leader,Public v0.2.26,memory,MiB,Idle,3,24.25390625,24.290364583333332,24.26171875,24.35546875,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Control plane leader,Public v0.2.26,memory,MiB,Peak,3,31.640625,31.696614583333332,31.67578125,31.7734375,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Control plane leader,Public v0.2.26,cpu,percent of one core,Idle,3,0.6123402501447602,0.6616411101964708,0.6819568260449872,0.6906262543996649,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Control plane leader,Public v0.2.26,cpu,percent of one core,Peak,3,10.77083929753371,12.162117672175722,12.648144531314323,13.06736918767913,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+colocated,Control plane leader,Upstream fork point,memory,MiB,Idle,1,32.53515625,32.53515625,32.53515625,32.53515625,,bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot
+colocated,Control plane leader,Upstream fork point,memory,MiB,Peak,1,35.08203125,35.08203125,35.08203125,35.08203125,,bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot
+colocated,Control plane leader,Upstream fork point,cpu,percent of one core,Idle,1,0.5332918777470055,0.5332918777470055,0.5332918777470055,0.5332918777470055,,bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot
+colocated,Control plane leader,Upstream fork point,cpu,percent of one core,Peak,1,27.98975202812069,27.98975202812069,27.98975202812069,27.98975202812069,,bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot
+roles,Control plane leader,Upstream fork point,memory,MiB,Idle,3,30.8203125,30.864583333333332,30.86328125,30.91015625,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+roles,Control plane leader,Upstream fork point,memory,MiB,Peak,3,31.9658203125,32.167643229166664,32.2509765625,32.2861328125,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+roles,Control plane leader,Upstream fork point,cpu,percent of one core,Idle,3,0.22807845856851558,0.24983784836572,0.23548742876409798,0.28594765776454645,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+roles,Control plane leader,Upstream fork point,cpu,percent of one core,Peak,,,,,,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+dedicated,Control plane leader,Pre-Spec 12 PGO · GNU,memory,MiB,Idle,3,24.943359375,24.98046875,24.9677734375,25.0302734375,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Control plane leader,Pre-Spec 12 PGO · GNU,memory,MiB,Peak,3,31.9716796875,32.109049479166664,32.03515625,32.3203125,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Control plane leader,Pre-Spec 12 PGO · GNU,cpu,percent of one core,Idle,3,0.5201146605276566,0.5645388742182077,0.5768953602718181,0.5966066018551484,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Control plane leader,Pre-Spec 12 PGO · GNU,cpu,percent of one core,Peak,3,10.340517903233712,12.086858448524183,12.726852688635482,13.193204753703355,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Control plane leader,Spec 12 PGO · GNU,memory,MiB,Idle,3,29.4912109375,29.739583333333332,29.7802734375,29.947265625,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Control plane leader,Spec 12 PGO · GNU,memory,MiB,Peak,3,37.390625,37.7197265625,37.5546875,38.2138671875,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Control plane leader,Spec 12 PGO · GNU,cpu,percent of one core,Idle,3,0.5355258384435158,0.5712387679664819,0.5534852410055701,0.6247052244503597,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Control plane leader,Spec 12 PGO · GNU,cpu,percent of one core,Peak,3,10.101070304392074,11.245900872841395,11.675023104482255,11.961609209649852,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+roles,Control plane leader,Spec 12 PGO,memory,MiB,Idle,3,28.60546875,28.7109375,28.7421875,28.78515625,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Control plane leader,Spec 12 PGO,memory,MiB,Peak,3,31.7158203125,31.870768229166668,31.8681640625,32.0283203125,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Control plane leader,Spec 12 PGO,cpu,percent of one core,Idle,3,0.20339466140420318,0.33258128057156505,0.2694995596169099,0.5248496206935821,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Control plane leader,Spec 12 PGO,cpu,percent of one core,Peak,,,,,,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Control plane leader,Spec 13 PGO,memory,MiB,Idle,3,29.9140625,29.967447916666668,29.9765625,30.01171875,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Control plane leader,Spec 13 PGO,memory,MiB,Peak,3,33.041015625,33.231119791666664,33.216796875,33.435546875,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Control plane leader,Spec 13 PGO,cpu,percent of one core,Idle,3,0.2752775520363095,0.31478048378952145,0.324812733852527,0.3442511654797279,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Control plane leader,Spec 13 PGO,cpu,percent of one core,Peak,,,,,,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+roles,Control plane leader,HPA-default PGO,memory,MiB,Idle,3,31.09375,31.1875,31.1796875,31.2890625,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+roles,Control plane leader,HPA-default PGO,memory,MiB,Peak,3,33.904296875,34.201171875,34.248046875,34.451171875,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+roles,Control plane leader,HPA-default PGO,cpu,percent of one core,Idle,3,0.21113824336836412,0.21989295736763656,0.21645242511751156,0.23208820361703403,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+roles,Control plane leader,HPA-default PGO,cpu,percent of one core,Peak,,,,,,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+dedicated,Service cgroup,Public v0.2.26,memory,MiB,Idle,15,0.94140625,11.654947916666666,18.3046875,19.48828125,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Service cgroup,Public v0.2.26,memory,MiB,Peak,15,2.109375,13.894010416666667,19.21875,25.37890625,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Service cgroup,Public v0.2.26,cpu,percent of one core,Idle,15,0.11085466402631859,0.30231713328222815,0.29450184663361123,0.6906262543996649,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Service cgroup,Public v0.2.26,cpu,percent of one core,Peak,15,1.9203462854401,5.297383899413804,4.423061712911306,13.06736918767913,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+colocated,Service cgroup,Upstream fork point,memory,MiB,Idle,5,1.693359375,14.174609375,20.34765625,26.625,,bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot
+colocated,Service cgroup,Upstream fork point,memory,MiB,Peak,5,3.046875,16.7,22.94140625,30.9375,,bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot
+colocated,Service cgroup,Upstream fork point,cpu,percent of one core,Idle,5,0.11618138665638697,0.26816304653680045,0.28304903908334933,0.508440476243995,,bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot
+colocated,Service cgroup,Upstream fork point,cpu,percent of one core,Peak,5,3.5392878894586337,12.230749605187167,11.761853010112283,30.444853134587273,,bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot
+dedicated,Service cgroup,Pre-Spec 12 PGO · GNU,memory,MiB,Idle,15,2.58984375,13.561197916666666,20.20703125,22.00390625,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Service cgroup,Pre-Spec 12 PGO · GNU,memory,MiB,Peak,15,6.859375,17.629947916666666,21.03125,28.5390625,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Service cgroup,Pre-Spec 12 PGO · GNU,cpu,percent of one core,Idle,15,0.09729799972225414,0.286872470575565,0.2787779498507776,0.5966066018551484,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Service cgroup,Pre-Spec 12 PGO · GNU,cpu,percent of one core,Peak,15,1.5246455308584117,5.3397431648287785,4.750165875416973,13.193204753703355,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Service cgroup,Spec 12 PGO · GNU,memory,MiB,Idle,15,2.8046875,14.3484375,21.0,23.921875,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Service cgroup,Spec 12 PGO · GNU,memory,MiB,Peak,15,7.31640625,18.753645833333334,21.8828125,30.90234375,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Service cgroup,Spec 12 PGO · GNU,cpu,percent of one core,Idle,15,0.09887921459021318,0.2775624646580999,0.2757543198303137,0.6247052244503597,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+dedicated,Service cgroup,Spec 12 PGO · GNU,cpu,percent of one core,Peak,15,1.2575827943068345,5.025550814158789,4.770149552164999,11.961609209649852,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations
+single,Single node,Public v0.2.26,memory,MiB,Idle,3,27.84765625,27.869791666666668,27.859375,27.90234375,,bench/results/2026-12-03-spec12-arm64/single-node/public/results
+single,Single node,Public v0.2.26,memory,MiB,Peak,3,29.3291015625,29.355794270833332,29.361328125,29.376953125,,bench/results/2026-12-03-spec12-arm64/single-node/public/results
+single,Single node,Public v0.2.26,cpu,percent of one core,Idle,3,0.11184425146765159,0.14235820974665192,0.14970367331425885,0.16552670445804532,,bench/results/2026-12-03-spec12-arm64/single-node/public/results
+single,Single node,Public v0.2.26,cpu,percent of one core,Peak,,,,,,,bench/results/2026-12-03-spec12-arm64/single-node/public/results
+single,Single node,Upstream fork point,memory,MiB,Idle,3,27.9609375,27.993489583333332,28.0078125,28.01171875,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+single,Single node,Upstream fork point,memory,MiB,Peak,3,28.9140625,28.985026041666668,28.96875,29.072265625,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+single,Single node,Upstream fork point,cpu,percent of one core,Idle,3,0.03349802299134708,0.038725302547472217,0.035968973262833076,0.0467089113882365,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+single,Single node,Upstream fork point,cpu,percent of one core,Peak,,,,,,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+single,Single node,Pre-Spec 12 PGO · GNU,memory,MiB,Idle,3,22.2919921875,22.375651041666668,22.32421875,22.5107421875,,bench/results/2026-12-03-spec12-arm64/historical-pgo/role-weighted-dec1/results
+single,Single node,Pre-Spec 12 PGO · GNU,memory,MiB,Peak,3,25.2890625,25.303385416666668,25.291015625,25.330078125,,bench/results/2026-12-03-spec12-arm64/historical-pgo/role-weighted-dec1/results
+single,Single node,Spec 12 PGO · GNU,memory,MiB,Idle,3,25.4638671875,25.8583984375,25.9599609375,26.1513671875,,bench/results/2026-12-03-spec12-arm64/single-node/pgo/results
+single,Single node,Spec 12 PGO · GNU,memory,MiB,Peak,3,29.3916015625,29.7353515625,29.78125,30.033203125,,bench/results/2026-12-03-spec12-arm64/single-node/pgo/results
+single,Single node,Spec 12 PGO · GNU,cpu,percent of one core,Idle,3,0.10082535903393534,0.11056044907392508,0.10128765934011116,0.12956832884772873,,bench/results/2026-12-03-spec12-arm64/single-node/pgo/results
+single,Single node,Spec 12 PGO · GNU,cpu,percent of one core,Peak,,,,,,,bench/results/2026-12-03-spec12-arm64/single-node/pgo/results
+single,Single node,Spec 12 PGO,memory,MiB,Idle,3,23.25,23.365885416666668,23.265625,23.58203125,,bench/results/2026-12-03-spec13-arm64/pgo-final-release/results
+single,Single node,Spec 12 PGO,memory,MiB,Peak,3,25.748046875,25.908203125,25.966796875,26.009765625,,bench/results/2026-12-03-spec13-arm64/pgo-final-release/results
+single,Single node,Spec 12 PGO,cpu,percent of one core,Idle,3,0.032098363447591316,0.039996431628865715,0.04103544936016472,0.046855482078841104,,bench/results/2026-12-03-spec13-arm64/pgo-final-release/results
+single,Single node,Spec 12 PGO,cpu,percent of one core,Peak,,,,,,,bench/results/2026-12-03-spec13-arm64/pgo-final-release/results
+single,Single node,Spec 13 PGO,memory,MiB,Idle,3,24.40234375,24.494791666666668,24.4609375,24.62109375,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+single,Single node,Spec 13 PGO,memory,MiB,Peak,3,27.1220703125,27.293619791666668,27.2587890625,27.5,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+single,Single node,Spec 13 PGO,cpu,percent of one core,Idle,3,0.034449154496706755,0.0380082864835135,0.03764497448258066,0.04193073047125309,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+single,Single node,Spec 13 PGO,cpu,percent of one core,Peak,,,,,,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+single,Single node,Spec 13 + 14 PGO,memory,MiB,Idle,3,25.24609375,25.493489583333332,25.56640625,25.66796875,,bench/results/2026-12-03-spec13-arm64/pgo-final-release/results
+single,Single node,Spec 13 + 14 PGO,memory,MiB,Peak,3,27.6611328125,27.98828125,28.0205078125,28.283203125,,bench/results/2026-12-03-spec13-arm64/pgo-final-release/results
+single,Single node,Spec 13 + 14 PGO,cpu,percent of one core,Idle,3,0.03766103438365252,0.043097286586108736,0.039992280563209026,0.051638544811464654,,bench/results/2026-12-03-spec13-arm64/pgo-final-release/results
+single,Single node,Spec 13 + 14 PGO,cpu,percent of one core,Peak,,,,,,,bench/results/2026-12-03-spec13-arm64/pgo-final-release/results
+single,Single node,HPA-default PGO,memory,MiB,Idle,3,25.03125,25.052083333333332,25.046875,25.078125,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+single,Single node,HPA-default PGO,memory,MiB,Peak,3,27.5947265625,27.650065104166668,27.6611328125,27.6943359375,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+single,Single node,HPA-default PGO,cpu,percent of one core,Idle,3,0.035506882324596326,0.03831291302319681,0.03695363722806079,0.042478219516933306,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+single,Single node,HPA-default PGO,cpu,percent of one core,Peak,,,,,,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+single,Single-node service cgroup,Public v0.2.26,memory,MiB,Idle,3,6.1328125,6.149739583333333,6.13671875,6.1796875,,bench/results/2026-12-03-spec12-arm64/single-node/public/results
+single,Single-node service cgroup,Public v0.2.26,memory,MiB,Peak,3,11.98046875,12.12890625,12.19921875,12.20703125,,bench/results/2026-12-03-spec12-arm64/single-node/public/results
+single,Single-node service cgroup,Upstream fork point,memory,MiB,Idle,3,6.18359375,6.223958333333333,6.2421875,6.24609375,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+single,Single-node service cgroup,Upstream fork point,memory,MiB,Peak,3,12.0625,12.1484375,12.19140625,12.19140625,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+single,Single-node service cgroup,Spec 12 PGO · GNU,memory,MiB,Idle,3,9.76171875,10.0078125,10.07421875,10.1875,,bench/results/2026-12-03-spec12-arm64/single-node/pgo/results
+single,Single-node service cgroup,Spec 12 PGO · GNU,memory,MiB,Peak,3,25.96875,26.322916666666668,26.3125,26.6875,,bench/results/2026-12-03-spec12-arm64/single-node/pgo/results
+single,Single-node service cgroup,Spec 12 PGO,memory,MiB,Idle,3,6.94921875,7.084635416666667,7.1484375,7.15625,,bench/results/2026-12-03-spec13-arm64/pgo-final-release/results
+single,Single-node service cgroup,Spec 12 PGO,memory,MiB,Peak,3,14.171875,14.33984375,14.30078125,14.546875,,bench/results/2026-12-03-spec13-arm64/pgo-final-release/results
+single,Single-node service cgroup,Spec 13 PGO,memory,MiB,Idle,3,8.0703125,8.092447916666666,8.09765625,8.109375,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+single,Single-node service cgroup,Spec 13 PGO,memory,MiB,Peak,3,15.00390625,15.135416666666666,15.12890625,15.2734375,,bench/results/2026-12-03-spec13-arm64/pgo-before-after/results
+single,Single-node service cgroup,Spec 13 + 14 PGO,memory,MiB,Idle,3,7.8203125,8.028645833333334,8.078125,8.1875,,bench/results/2026-12-03-spec13-arm64/pgo-final-release/results
+single,Single-node service cgroup,Spec 13 + 14 PGO,memory,MiB,Peak,3,15.28515625,15.389322916666666,15.3828125,15.5,,bench/results/2026-12-03-spec13-arm64/pgo-final-release/results
+single,Single-node service cgroup,HPA-default PGO,memory,MiB,Idle,3,8.12109375,8.1484375,8.15625,8.16796875,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+single,Single-node service cgroup,HPA-default PGO,memory,MiB,Peak,3,15.375,15.51171875,15.57421875,15.5859375,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results
+binary,litek8s executable,Public v0.2.26,size,MiB,Stripped,1,36.454444885253906,36.454444885253906,36.454444885253906,36.454444885253906,38225256,bench/results/2026-12-03-spec12-arm64/dedicated-ha/input-binaries.sha256
+binary,litek8s executable,Public v0.2.26,size,MiB,Symbols retained,,,,,,,bench/results/2026-12-03-spec12-arm64/dedicated-ha/input-binaries.sha256
+binary,litek8s executable,Upstream fork point,size,MiB,Stripped,1,36.704437255859375,36.704437255859375,36.704437255859375,36.704437255859375,38487392,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/binaries.sha256
+binary,litek8s executable,Upstream fork point,size,MiB,Symbols retained,,,,,,,bench/results/2026-12-04-hpa-pgo-arm64/real-pods/binaries.sha256
+binary,litek8s executable,Pre-Spec 12 PGO · GNU,size,MiB,Stripped,1,36.96143341064453,36.96143341064453,36.96143341064453,36.96143341064453,38756872,bench/results/2026-12-03-spec12-arm64/historical-pgo/historical-comparison.md
+binary,litek8s executable,Pre-Spec 12 PGO · GNU,size,MiB,Symbols retained,1,50.613433837890625,50.613433837890625,50.613433837890625,50.613433837890625,53072032,bench/results/2026-12-03-spec12-arm64/historical-pgo/historical-comparison.md
+binary,litek8s executable,Spec 12 PGO · GNU,size,MiB,Stripped,1,43.64954376220703,43.64954376220703,43.64954376220703,43.64954376220703,45769864,bench/results/2026-12-03-spec12-arm64/historical-pgo/historical-comparison.md
+binary,litek8s executable,Spec 12 PGO · GNU,size,MiB,Symbols retained,1,59.24786376953125,59.24786376953125,59.24786376953125,59.24786376953125,62125888,bench/results/2026-12-03-spec12-arm64/historical-pgo/historical-comparison.md
+binary,litek8s executable,Spec 12 PGO,size,MiB,Stripped,1,42.024192810058594,42.024192810058594,42.024192810058594,42.024192810058594,44065560,bench/results/2026-12-03-spec13-arm64/pgo-before-after/base-sizes.txt
+binary,litek8s executable,Spec 12 PGO,size,MiB,Symbols retained,1,62.12427520751953,62.12427520751953,62.12427520751953,62.12427520751953,65142024,bench/results/2026-12-03-spec13-arm64/pgo-before-after/base-sizes.txt
+binary,litek8s executable,Spec 13 PGO,size,MiB,Stripped,1,42.58672332763672,42.58672332763672,42.58672332763672,42.58672332763672,44655416,bench/results/2026-12-03-spec13-arm64/pgo-before-after/head-sizes.txt
+binary,litek8s executable,Spec 13 PGO,size,MiB,Symbols retained,1,62.769317626953125,62.769317626953125,62.769317626953125,62.769317626953125,65818400,bench/results/2026-12-03-spec13-arm64/pgo-before-after/head-sizes.txt
+binary,litek8s executable,Spec 13 + 14 PGO,size,MiB,Stripped,1,44.21185302734375,44.21185302734375,44.21185302734375,44.21185302734375,46359488,bench/results/2026-12-03-spec13-arm64/conformance/final-release/arm64-release-sizes.txt
+binary,litek8s executable,Spec 13 + 14 PGO,size,MiB,Symbols retained,1,64.76065826416016,64.76065826416016,64.76065826416016,64.76065826416016,67906472,bench/results/2026-12-03-spec13-arm64/conformance/final-release/arm64-release-sizes.txt
+binary,litek8s executable,HPA-default PGO,size,MiB,Stripped,1,44.46185302734375,44.46185302734375,44.46185302734375,44.46185302734375,46621632,bench/results/2026-12-04-hpa-pgo-arm64/release-provenance.txt
+binary,litek8s executable,HPA-default PGO,size,MiB,Symbols retained,,,,,,,bench/results/2026-12-04-hpa-pgo-arm64/release-provenance.txt

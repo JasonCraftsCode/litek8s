@@ -1,0 +1,5 @@
+bench   loggen-5bbc7c8c49-92ll9   1/1   Running   0     6m14s
+bench   loggen-5bbc7c8c49-qgp7p   1/1   Running   0     6m14s
+bench   web-6cff74df77-4b9c2      1/1   Running   0     6m14s
+bench   web-6cff74df77-5q27t      1/1   Running   0     6m14s
+bench   web-6cff74df77-x9bn4      1/1   Running   0     6m14s

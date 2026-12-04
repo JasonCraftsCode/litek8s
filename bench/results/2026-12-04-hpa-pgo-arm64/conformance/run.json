@@ -1,0 +1,27 @@
+{
+  "target": "hpa-pgo-arm64",
+  "mode": "qualification",
+  "suite_version": "v1.37.3",
+  "checksums": {
+    "archive": "cf465aeedf7385879e94e57f512d08502ec4f51d6b41fe8e60502382517eb8da",
+    "kubectl": "da160b41491cc5c5e575d78bb665810fb900f70fad666d834094b24ec56d304f"
+  },
+  "revision": "bf8ac05827df3c000d6aebf3bda29e7758b7438f",
+  "build_flags": "Rust 1.90.0, aarch64-unknown-linux-musl, strip=symbols, PGO SHA256 6a5cff9bbe91f3cc20c6a3e745af60537051c222dbc30457e778a4eb4c86d937",
+  "client_platform": "linux-arm64",
+  "runtime": "crun",
+  "network_profile": "bundled-wireguard",
+  "node_count": 3,
+  "seed": 137003,
+  "parallel_workers": 2,
+  "serial_workers": 1,
+  "focus": "\\[Conformance\\]",
+  "skip": "",
+  "exit_codes": {
+    "parallel": 0,
+    "serial": 0
+  },
+  "problems": [],
+  "node_platforms": "linux-arm64",
+  "seconds": 2929
+}

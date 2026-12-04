@@ -1,0 +1,1 @@
+{"disk_used_delta_kib": 43500, "pkg_installed_delta_kib": 2145, "litek8s_binary_kib": 33105, "litek8s_binary_sha256": "8599f877f74e97153d3cbd2e1287ed1b7cab2a0d81ea5ecc89931785d612d18b", "var_lib_docker_kib": 0, "runtime": "crun", "runtime_version": "1.14.1-1"}

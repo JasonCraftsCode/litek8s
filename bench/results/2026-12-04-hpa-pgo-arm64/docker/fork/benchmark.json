@@ -1,0 +1,1 @@
+{"server": "27.5.1 linux/arm64", "builder": "classic", "run_ms": 44, "nginx_ms": 49, "compose_ms": 1637, "build_cold_s": 0.03, "build_warm_s": 0.01, "build_edit_s": 0.01}

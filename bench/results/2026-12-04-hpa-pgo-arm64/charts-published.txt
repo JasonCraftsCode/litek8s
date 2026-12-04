@@ -1,0 +1,48 @@
+# Chart versions from the original 119/119 evidence.
+podinfo        oci://ghcr.io/stefanprodan/charts/podinfo                    - --version 6.15.0
+traefik        https://traefik.github.io/charts                             traefik --version 42.0.0
+cert-manager   https://charts.jetstack.io                                   cert-manager           --set crds.enabled=true --version v1.21.2
+metrics-server https://kubernetes-sigs.github.io/metrics-server/            metrics-server         --set args={--kubelet-insecure-tls} --version 3.14.0
+node-exporter  https://prometheus-community.github.io/helm-charts           prometheus-node-exporter --version 4.60.0
+ksm            https://prometheus-community.github.io/helm-charts           kube-state-metrics --version 8.6.0
+grafana        https://grafana.github.io/helm-charts                        grafana --version 10.5.15
+kyverno        https://kyverno.github.io/kyverno/                           kyverno --version 3.9.1
+ext-secrets    https://charts.external-secrets.io                           external-secrets --version 2.13.0
+reloader       https://stakater.github.io/stakater-charts                   reloader --version 2.2.18
+keda           https://kedacore.github.io/charts                            keda --version 2.21.0
+argo-cd        https://argoproj.github.io/argo-helm                         argo-cd --version 10.10.5
+cnpg           https://cloudnative-pg.github.io/charts                      cloudnative-pg --version 0.29.1
+headlamp       https://kubernetes-sigs.github.io/headlamp/                  headlamp --version 0.46.0
+nats           https://nats-io.github.io/k8s/helm/charts/                   nats --version 2.15.1
+vault          https://helm.releases.hashicorp.com                          vault                  --set server.dev.enabled=true --version 0.34.1
+minio-operator https://operator.min.io                                      operator --version 7.1.1
+external-dns   https://kubernetes-sigs.github.io/external-dns/              external-dns           --set provider.name=inmemory --set policy=upsert-only --version 1.23.0
+gitea          https://dl.gitea.com/charts/                                 gitea                  --set postgresql-ha.enabled=false --set valkey-cluster.enabled=false --set gitea.config.database.DB_TYPE=sqlite3 --set gitea.config.session.PROVIDER=memory --set gitea.config.cache.ADAPTER=memory --set gitea.config.queue.TYPE=level --version 12.7.0
+loki           https://grafana.github.io/helm-charts                        loki                   --set deploymentMode=SingleBinary --set loki.commonConfig.replication_factor=1 --set loki.storage.type=filesystem --set loki.useTestSchema=true --set singleBinary.replicas=1 --set read.replicas=0 --set write.replicas=0 --set backend.replicas=0 --set chunksCache.enabled=false --set resultsCache.enabled=false --version 7.3.0
+kps            https://prometheus-community.github.io/helm-charts           kube-prometheus-stack --version 92.10.1
+vm-single      https://victoriametrics.github.io/helm-charts/               victoria-metrics-single --version 0.49.0
+alloy          https://grafana.github.io/helm-charts                        alloy --version 1.14.0
+haproxy        https://haproxytech.github.io/helm-charts                    kubernetes-ingress --version 1.54.3
+envoy-gateway  oci://docker.io/envoyproxy/gateway-helm                      - --version 1.9.2
+nginx-ingress  oci://ghcr.io/nginx/charts/nginx-ingress                     - --version 2.8.0
+metallb        https://metallb.github.io/metallb                            metallb --version 0.16.1
+openebs-local  https://openebs.github.io/dynamic-localpv-provisioner        localpv-provisioner --version 4.6.0
+redis-operator https://ot-container-kit.github.io/helm-charts/              redis-operator --version 0.27.0
+mariadb-op     https://helm.mariadb.com/mariadb-operator                    mariadb-operator      --set crds.enabled=true --version 26.10.1
+zalando-pg     https://opensource.zalando.com/postgres-operator/charts/postgres-operator postgres-operator --version 2.0.3
+valkey         https://valkey.io/valkey-helm/                               valkey --version 0.12.0
+home-assistant http://pajikos.github.io/home-assistant-helm-chart/          home-assistant --version 0.3.87
+jellyfin       https://jellyfin.github.io/jellyfin-helm                     jellyfin --version 3.4.0
+nextcloud      https://nextcloud.github.io/helm/                            nextcloud --version 9.4.1
+uptime-kuma    https://helm.irsigler.cloud                                  uptime-kuma --version 4.2.0
+vaultwarden    https://guerzon.github.io/vaultwarden                        vaultwarden --version 0.46.3
+pihole         https://mojo2600.github.io/pihole-kubernetes/                pihole --version 2.38.0
+node-red       https://schwarzit.github.io/node-red-chart/                  node-red --version 0.40.2
+homepage       https://jameswynn.github.io/helm-charts                      homepage --version 2.1.0
+gatus          https://twin.github.io/helm-charts                           gatus --version 1.5.0
+zot            https://zotregistry.dev/helm-charts                          zot --version 0.1.128
+registry       https://twuni.github.io/docker-registry.helm                 docker-registry --version 3.0.0
+flux2          https://fluxcd-community.github.io/helm-charts               flux2 --version 2.19.1
+argo-wf        https://argoproj.github.io/argo-helm                         argo-workflows --version 2.0.13
+descheduler    https://kubernetes-sigs.github.io/descheduler/               descheduler --version 0.37.0
+trivy-operator https://aquasecurity.github.io/helm-charts/                  trivy-operator --version 0.37.0

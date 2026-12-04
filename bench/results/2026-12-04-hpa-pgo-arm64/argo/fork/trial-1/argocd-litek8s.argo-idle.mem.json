@@ -1,0 +1,153 @@
+{
+ "buckets": {
+  "os/other": {
+   "rss_kib": 156636,
+   "pss_kib": 78206,
+   "procs": 18,
+   "comms": {
+    "systemd": 2,
+    "systemd-journal": 1,
+    "multipathd": 1,
+    "systemd-udevd": 1,
+    "systemd-resolve": 1,
+    "systemd-timesyn": 1,
+    "systemd-network": 1,
+    "cron": 1,
+    "dbus-daemon": 1,
+    "polkitd": 1,
+    "systemd-logind": 1,
+    "udisksd": 1,
+    "rsyslogd": 1,
+    "ModemManager": 1,
+    "agetty": 2,
+    "(sd-pam)": 1
+   }
+  },
+  "sshd": {
+   "rss_kib": 22816,
+   "pss_kib": 6907,
+   "procs": 3,
+   "comms": {
+    "sshd": 3
+   }
+  },
+  "litek8s-serve": {
+   "rss_kib": 84736,
+   "pss_kib": 83052,
+   "procs": 1,
+   "comms": {
+    "litek8s": 1
+   }
+  },
+  "crun-shim": {
+   "rss_kib": 14272,
+   "pss_kib": 2484,
+   "procs": 7,
+   "comms": {
+    "litek8s-shim": 7
+   }
+  },
+  "argocd": {
+   "rss_kib": 633732,
+   "pss_kib": 335058,
+   "procs": 13,
+   "comms": {
+    "tini": 5,
+    "argocd-applicat": 2,
+    "argocd-notifica": 1,
+    "redis-server": 1,
+    "argocd-repo-ser": 1,
+    "gpg-agent": 1,
+    "argocd-server": 1,
+    "argocd-dex": 1
+   }
+  }
+ },
+ "pods": {
+  "/litek8s/podde7f7132_7ffc_4c33_bfed_f45a15ba357c": {
+   "kind": "argocd",
+   "pss_kib": 41887,
+   "comms": [
+    "argocd-applicat",
+    "tini"
+   ]
+  },
+  "/litek8s/pod95f8d08a_3f64_4bc2_b7e0_309823db8852": {
+   "kind": "argocd",
+   "pss_kib": 40466,
+   "comms": [
+    "argocd-applicat",
+    "tini"
+   ]
+  },
+  "/litek8s/pod35c052bf_b925_4feb_b792_f672a94b6bef": {
+   "kind": "argocd",
+   "pss_kib": 35434,
+   "comms": [
+    "argocd-notifica",
+    "tini"
+   ]
+  },
+  "/litek8s/pod4a425c4b_e15f_4076_9f4b_978065e67eab": {
+   "kind": "argocd",
+   "pss_kib": 23012,
+   "comms": [
+    "redis-server"
+   ]
+  },
+  "/litek8s/pod07d8d1bf_a018_41a7_a2ef_42f5467dd7d2": {
+   "kind": "argocd",
+   "pss_kib": 39477,
+   "comms": [
+    "argocd-repo-ser",
+    "gpg-agent",
+    "tini"
+   ]
+  },
+  "/litek8s/pode662b2a4_0c87_4df5_b8da_cafcea6703a4": {
+   "kind": "argocd",
+   "pss_kib": 61126,
+   "comms": [
+    "argocd-server",
+    "tini"
+   ]
+  },
+  "/litek8s/pod9a9f9310_c220_4bfc_83f3_1dc80654768d": {
+   "kind": "argocd",
+   "pss_kib": 93656,
+   "comms": [
+    "argocd-dex"
+   ]
+  }
+ },
+ "categories": {
+  "os/other": {
+   "rss_kib": 156636,
+   "pss_kib": 78206
+  },
+  "node-agent": {
+   "rss_kib": 22816,
+   "pss_kib": 6907
+  },
+  "control-plane": {
+   "rss_kib": 84736,
+   "pss_kib": 83052
+  },
+  "runtime": {
+   "rss_kib": 14272,
+   "pss_kib": 2484
+  },
+  "argocd": {
+   "rss_kib": 633732,
+   "pss_kib": 335058
+  }
+ },
+ "system": {
+  "mem_total_kib": 2002192,
+  "mem_available_kib": 1544608,
+  "mem_used_kib": 457584
+ },
+ "cgroup_memory_current_kib": {
+  "system.slice/litek8s.service": 927408
+ }
+}

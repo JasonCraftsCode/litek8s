@@ -1,0 +1,1 @@
+{"cloudProvider":"none","enableCsi":false,"enableDra":false,"enableRolloutPolicy":false,"hpaController":"builtin","loadBalancerOwner":"bundled","localProvisioner":"enabled","networkProfile":"builtin/builtin","podNetwork":"builtin","podRoutesOwner":"bundled","policyProvider":"builtin","scheduler":"builtin","serviceDataplane":"builtin","storageBackend":"wal","storageReady":true}

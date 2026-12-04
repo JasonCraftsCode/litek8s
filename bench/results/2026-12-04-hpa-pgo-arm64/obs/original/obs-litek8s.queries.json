@@ -1,0 +1,111 @@
+{
+ "instant": {
+  "cpu by namespace": {
+   "median_ms": 0.21,
+   "p90_ms": 0.26,
+   "runs": 20,
+   "series": 1
+  },
+  "top 5 pods by memory": {
+   "median_ms": 0.19,
+   "p90_ms": 0.23,
+   "runs": 20,
+   "series": 5
+  },
+  "pods by phase": {
+   "median_ms": 0.22,
+   "p90_ms": 0.24,
+   "runs": 20,
+   "series": 5
+  },
+  "restarts in 1h": {
+   "median_ms": 0.23,
+   "p90_ms": 0.28,
+   "runs": 20,
+   "series": 5
+  },
+  "node memory available": {
+   "median_ms": 0.17,
+   "p90_ms": 0.19,
+   "runs": 20,
+   "series": 1
+  },
+  "node cpu busy": {
+   "median_ms": 0.16,
+   "p90_ms": 0.17,
+   "runs": 20,
+   "series": 1
+  },
+  "cpu vs requests": {
+   "median_ms": 0.2,
+   "p90_ms": 0.23,
+   "runs": 20,
+   "series": 5
+  }
+ },
+ "range_1h": {
+  "cpu by namespace": {
+   "median_ms": 1.3,
+   "p90_ms": 1.36,
+   "runs": 20,
+   "series": 1,
+   "points": 241
+  },
+  "top 5 pods by memory": {
+   "median_ms": 1.8,
+   "p90_ms": 1.88,
+   "runs": 20,
+   "series": 5,
+   "points": 1205
+  },
+  "pods by phase": {
+   "median_ms": 4.69,
+   "p90_ms": 4.98,
+   "runs": 20,
+   "series": 5,
+   "points": 1205
+  },
+  "restarts in 1h": {
+   "median_ms": 3.94,
+   "p90_ms": 4.03,
+   "runs": 20,
+   "series": 5,
+   "points": 1205
+  },
+  "node memory available": {
+   "median_ms": 0.59,
+   "p90_ms": 0.62,
+   "runs": 20,
+   "series": 1,
+   "points": 241
+  },
+  "node cpu busy": {
+   "median_ms": 1.11,
+   "p90_ms": 1.22,
+   "runs": 20,
+   "series": 1,
+   "points": 241
+  },
+  "cpu vs requests": {
+   "median_ms": 3.17,
+   "p90_ms": 3.52,
+   "runs": 20,
+   "series": 5,
+   "points": 1205
+  }
+ },
+ "logs": {
+  "errors of app=loggen, 1h": {
+   "median_ms": 18.49,
+   "p90_ms": 19.88,
+   "runs": 20,
+   "lines": 1000
+  },
+  "'timeout' in every pod, 15m": {
+   "median_ms": 7.59,
+   "p90_ms": 7.92,
+   "runs": 20,
+   "lines": 1000
+  }
+ }
+}

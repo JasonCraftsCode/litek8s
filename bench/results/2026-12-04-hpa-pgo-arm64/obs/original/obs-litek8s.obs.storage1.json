@@ -1,0 +1,1 @@
+{"metrics_bytes": 610304, "metrics_parts": {"raw": 151552, "60s": 4096, "600s": 4096, "wal.log": 385024, "series.log": 61440}, "log_archive_bytes": 0, "container_log_files_bytes": 14997927}

@@ -1,0 +1,1 @@
+{"tool": "litek8s", "up_s": [0.24, 0.25, 0.29], "up_s_median": 0.25, "pod_s": [0.86, 0.86, 1.0], "pod_s_median": 0.86, "mem_mib": 49.0, "cpu_pct": 0.05, "mem5_mib": 70.4, "disk_mib": 116.0}

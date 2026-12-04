@@ -1,0 +1,7 @@
+bf8ac05827df3c000d6aebf3bda29e7758b7438f
+/Users/agent/repros/litek8s/target/hpa-pgo/artifacts/release: ELF 64-bit LSB executable, ARM aarch64, version 1 (SYSV), statically linked, BuildID[sha1]=006cefa0671b40ad0f07b841b8e4dd1d280f21be, stripped
+ 46621632
+21f79f2ad53cccbafdc69382114dd0fe20f5a1cdc451c3e1dd7fb5ff74e8f1bf  target/musl/aarch64-unknown-linux-musl/release/litek8s
+6a5cff9bbe91f3cc20c6a3e745af60537051c222dbc30457e778a4eb4c86d937  aarch64-unknown-linux-musl.profdata
+6de529534a7b5ffa90a58f4c34cabe54ba4aa4930088d6a5ff0bf5203c1de781
+e8fc88cf016153f50851dead8e71f0167b1a8181fbb0ebe21e53a6099f602b51  /Users/agent/repros/litek8s/target/hpa-pgo/training/raw.tar.gz

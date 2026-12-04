@@ -1,0 +1,31 @@
+[
+{
+ "seconds": 0.93,
+ "replicas": 2
+}
+,
+{
+ "seconds": 0.65,
+ "replicas": 1
+}
+,
+{
+ "seconds": 0.9,
+ "replicas": 2
+}
+,
+{
+ "seconds": 0.64,
+ "replicas": 1
+}
+,
+{
+ "seconds": 0.91,
+ "replicas": 2
+}
+,
+{
+ "seconds": 0.38,
+ "replicas": 1
+}
+]

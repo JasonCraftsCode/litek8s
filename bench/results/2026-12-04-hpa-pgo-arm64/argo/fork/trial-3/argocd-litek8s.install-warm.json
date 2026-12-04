@@ -1,0 +1,169 @@
+[
+{
+ "helm_install_s": 1.69,
+ "all_ready_s": 12.32,
+ "pods": {
+  "argocd-application-controller-0": {
+   "ready_s": 11.95,
+   "containers": [
+    "quay.io/argoproj/argocd:v3.5.5"
+   ],
+   "restarts": 0
+  },
+  "argocd-applicationset-controller-744798844f-krsrp": {
+   "ready_s": 1.74,
+   "containers": [
+    "quay.io/argoproj/argocd:v3.5.5"
+   ],
+   "restarts": 0
+  },
+  "argocd-dex-server-56f9c8697c-g92h7": {
+   "ready_s": 2.08,
+   "containers": [
+    "ghcr.io/dexidp/dex:v2.46.0"
+   ],
+   "restarts": 1
+  },
+  "argocd-notifications-controller-84965d4bb9-4sbds": {
+   "ready_s": 1.74,
+   "containers": [
+    "quay.io/argoproj/argocd:v3.5.5"
+   ],
+   "restarts": 0
+  },
+  "argocd-redis-66f6996d69-x6898": {
+   "ready_s": 2.08,
+   "containers": [
+    "ecr-public.aws.com/docker/library/redis:8.6.4-alpine"
+   ],
+   "restarts": 0
+  },
+  "argocd-repo-server-5f47b6d84b-x9lm4": {
+   "ready_s": 12.28,
+   "containers": [
+    "quay.io/argoproj/argocd:v3.5.5"
+   ],
+   "restarts": 0
+  },
+  "argocd-server-5c4f58b884-g95jp": {
+   "ready_s": 12.28,
+   "containers": [
+    "quay.io/argoproj/argocd:v3.5.5"
+   ],
+   "restarts": 0
+  }
+ }
+}
+,
+{
+ "helm_install_s": 1.53,
+ "all_ready_s": 12.2,
+ "pods": {
+  "argocd-application-controller-0": {
+   "ready_s": 11.83,
+   "containers": [
+    "quay.io/argoproj/argocd:v3.5.5"
+   ],
+   "restarts": 0
+  },
+  "argocd-applicationset-controller-744798844f-jv29h": {
+   "ready_s": 1.56,
+   "containers": [
+    "quay.io/argoproj/argocd:v3.5.5"
+   ],
+   "restarts": 0
+  },
+  "argocd-dex-server-56f9c8697c-qzvxz": {
+   "ready_s": 1.96,
+   "containers": [
+    "ghcr.io/dexidp/dex:v2.46.0"
+   ],
+   "restarts": 1
+  },
+  "argocd-notifications-controller-84965d4bb9-sqtf8": {
+   "ready_s": 1.96,
+   "containers": [
+    "quay.io/argoproj/argocd:v3.5.5"
+   ],
+   "restarts": 0
+  },
+  "argocd-redis-66f6996d69-hwqpc": {
+   "ready_s": 1.96,
+   "containers": [
+    "ecr-public.aws.com/docker/library/redis:8.6.4-alpine"
+   ],
+   "restarts": 0
+  },
+  "argocd-repo-server-5f47b6d84b-75z6k": {
+   "ready_s": 12.16,
+   "containers": [
+    "quay.io/argoproj/argocd:v3.5.5"
+   ],
+   "restarts": 0
+  },
+  "argocd-server-5c4f58b884-9c6sz": {
+   "ready_s": 12.16,
+   "containers": [
+    "quay.io/argoproj/argocd:v3.5.5"
+   ],
+   "restarts": 0
+  }
+ }
+}
+,
+{
+ "helm_install_s": 1.52,
+ "all_ready_s": 12.29,
+ "pods": {
+  "argocd-application-controller-0": {
+   "ready_s": 11.59,
+   "containers": [
+    "quay.io/argoproj/argocd:v3.5.5"
+   ],
+   "restarts": 0
+  },
+  "argocd-applicationset-controller-744798844f-wfhbk": {
+   "ready_s": 1.55,
+   "containers": [
+    "quay.io/argoproj/argocd:v3.5.5"
+   ],
+   "restarts": 0
+  },
+  "argocd-dex-server-56f9c8697c-2gpdz": {
+   "ready_s": 1.93,
+   "containers": [
+    "ghcr.io/dexidp/dex:v2.46.0"
+   ],
+   "restarts": 2
+  },
+  "argocd-notifications-controller-84965d4bb9-6xrwz": {
+   "ready_s": 1.55,
+   "containers": [
+    "quay.io/argoproj/argocd:v3.5.5"
+   ],
+   "restarts": 0
+  },
+  "argocd-redis-66f6996d69-hbc2v": {
+   "ready_s": 1.93,
+   "containers": [
+    "ecr-public.aws.com/docker/library/redis:8.6.4-alpine"
+   ],
+   "restarts": 0
+  },
+  "argocd-repo-server-5f47b6d84b-sxx6v": {
+   "ready_s": 11.91,
+   "containers": [
+    "quay.io/argoproj/argocd:v3.5.5"
+   ],
+   "restarts": 0
+  },
+  "argocd-server-5c4f58b884-cjb58": {
+   "ready_s": 11.91,
+   "containers": [
+    "quay.io/argoproj/argocd:v3.5.5"
+   ],
+   "restarts": 0
+  }
+ }
+}
+]

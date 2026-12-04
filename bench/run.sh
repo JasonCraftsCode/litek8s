@@ -566,7 +566,8 @@ phase_obs() {
     "$VM" scp "$vm" "$bin" /tmp/litek8s
     rroot "$vm" 'install -m 755 /tmp/litek8s /usr/local/bin/litek8s && rm /tmp/litek8s
       mkdir -p /var/lib/litek8s
-      systemd-run --unit=litek8s --quiet /usr/local/bin/litek8s apiserver --listen 127.0.0.1:6443         --data-dir /var/lib/litek8s/apiserver --kubeconfig /root/litek8s.kubeconfig --runtime crun --no-observability
+      systemd-run --unit=litek8s --quiet /usr/local/bin/litek8s apiserver --listen 127.0.0.1:6443 \
+        --data-dir /var/lib/litek8s/apiserver --kubeconfig /root/litek8s.kubeconfig --runtime crun '"${KUBE_ARGS:-}"' --no-observability
       for i in $(seq 1 100); do curl -sf '"$KUBE_URL"'/readyz >/dev/null && break; sleep 0.1; done'
   fi
   local wait_pods='sleep 5; kubectl wait --for=condition=Ready pod -A --all --field-selector=status.phase!=Succeeded --timeout=600s >/dev/null; kubectl get pods -A --no-headers'
@@ -589,7 +590,8 @@ phase_obs() {
     log "$tag: restarting the API server with observability on (pods keep running)"
     local t0; t0=$(date +%s)
     rroot "$vm" 'systemctl stop litek8s; sleep 1
-      systemd-run --unit=litek8s --quiet /usr/local/bin/litek8s apiserver --listen 127.0.0.1:6443         --data-dir /var/lib/litek8s/apiserver --kubeconfig /root/litek8s.kubeconfig --runtime crun
+      systemd-run --unit=litek8s --quiet /usr/local/bin/litek8s apiserver --listen 127.0.0.1:6443 \
+        --data-dir /var/lib/litek8s/apiserver --kubeconfig /root/litek8s.kubeconfig --runtime crun '"${KUBE_ARGS:-}"'
       for i in $(seq 1 100); do curl -sf '"$KUBE_URL"'/readyz >/dev/null && break; sleep 0.1; done'
     rroot "$vm" "$K $wait_pods" >"$OUT/$tag.obs.pods.txt"
     printf '{"install_secs": %s}\n' "$(( $(date +%s) - t0 ))" | save "$tag.install.json"

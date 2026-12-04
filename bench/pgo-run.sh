@@ -4,6 +4,8 @@ set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 vm_tool="$here/vm.sh"
+# shellcheck source=bundled-vm-defaults.sh
+source "$here/bundled-vm-defaults.sh"
 : "${BENCH_WORK:?Set BENCH_WORK to a dedicated, absolute scratch directory}"
 [[ "$BENCH_WORK" == /* ]] || { echo "BENCH_WORK must be absolute" >&2; exit 2; }
 export BENCH_LAN_PORT=${BENCH_LAN_PORT:-47851}
@@ -26,7 +28,7 @@ port_of() { echo "$((22441 + ${1#pgo}))"; }
 log() { echo "pgo: $*" >&2; }
 
 up() {
-    local vm
+    local vm data_disk=${BENCH_DATA_DISK:-$BUNDLED_VM_DATA_DISK}
     local -a guests=("${nodes[@]}")
     case "${1:-all}" in
         all) ;;
@@ -35,7 +37,13 @@ up() {
     esac
     "$vm_tool" key >/dev/null
     for vm in "${guests[@]}"; do
-        "$vm_tool" up "$vm" "$(port_of "$vm")" "${PGO_VM_MEM:-2048}" "${PGO_VM_CPUS:-2}" "$(ip_of "$vm")"
+        BENCH_DISK="${BENCH_DISK:-$BUNDLED_VM_DISK}" BENCH_DATA_DISK="$data_disk" \
+            "$vm_tool" up "$vm" "$(port_of "$vm")" "${PGO_VM_MEM:-$BUNDLED_VM_MEM_MIB}" \
+            "${PGO_VM_CPUS:-$BUNDLED_VM_CPUS}" "$(ip_of "$vm")"
+        if [[ $data_disk != none ]]; then
+            r "$vm" "sudo install -d -o bench -g bench /var/lib/litek8s/core-pgo &&
+                ln -sfnT /var/lib/litek8s/core-pgo '$guest'"
+        fi
         r "$vm" "mkdir -p '$guest' && command -v crun >/dev/null && command -v iptables >/dev/null" ||
             r "$vm" 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq crun iptables'
         r "$vm" "cd '$guest' && bash -s -- '$(ip_of "$vm")'" <<'SH'
@@ -123,7 +131,7 @@ start_node() {
     r "$vm" "bash -s -- '$case_dir' '$guest' '$unit' '$vm' '$(ip_of "$vm")' '$topology' '$stage' '$measured'" <<'SH'
 set -euo pipefail
 dir=$1 guest=$2 unit=$3 vm=$4 ip=$5 topology=$6 stage=$7 measured=$8
-if ! df -P "$dir" | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 < 80) }'; then
+if ! df -P "$dir" | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 80) }'; then
     echo "$vm needs disk headroom to keep the workload image cached" >&2
     exit 1
 fi

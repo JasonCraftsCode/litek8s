@@ -17,8 +17,8 @@ precedence. The `stock` command follows the same release build defaults.
 from `"$out/raw"` for use by the release workflow.
 
 For resource tracking, save the PGO binary from each revision and use the
-same checkout of the benchmark harness for both runs. The standard guest
-uses 2 vCPUs and 1 GiB of memory.
+same checkout of the benchmark harness for both runs. Each bundled guest has
+1 vCPU, 512 MiB of memory, an 8 GiB OS disk, and an 8 GiB data disk.
 
 ```sh
 LITEK8S_COMMIT="$base_revision" LITEK8S_BIN="$base_binary" OUT="$results/base" bench/run.sh kube-crun
@@ -57,7 +57,10 @@ bench/pgo-run.sh down
 ```
 
 The VM runner uses [vm.sh](vm.sh), three disposable Ubuntu Linux guests
-(2 vCPUs / 2 GiB each), a private LAN, and a pinned version of kubectl. Use a
+with the bundled benchmark profile, a private LAN, and a pinned version of
+kubectl. For training-only guests, `PGO_VM_CPUS` and `PGO_VM_MEM` can give the
+instrumented binary more headroom. Recreate the guests at the benchmark
+profile before measuring release binaries. Use a
 dedicated scratch directory. Outputs and raw profiles stay there after
 `down`. Each case needs a new tag. Start with a fresh output directory after
 a code, target, toolchain, or flag change. `PGO_TARGET` can select a Linux musl
@@ -106,12 +109,15 @@ upstream resolver remains configured.
 
 On Kubernetes v1.37 and later, cluster-workload training also verifies a
 stable MutatingAdmissionPolicy annotation on the Deployment and resizes
-the running web containers. The training reports record the policy and Pods.
+the running web containers. It then uses the default built-in HPA to scale
+the Deployment by one replica using Pod memory metrics. The training
+reports record the policy, resized Pods, and autoscaler status.
 
 The leader comparison runs an additional crash-recovery check after
 sampling memory. It kills the leader, verifies a committed write and a
-resumed watch, restarts the server, and checks Service traffic. Training
-uses a normal shutdown to write LLVM counters.
+resumed watch, and restarts the server. It waits for API readiness and the
+local probe's log stream to recover before checking Service traffic.
+Training uses a normal shutdown to write LLVM counters.
 
 The runner saves the measured process's profile by systemd MainPID and
 captures the detached shim profiles separately. The build merges raw

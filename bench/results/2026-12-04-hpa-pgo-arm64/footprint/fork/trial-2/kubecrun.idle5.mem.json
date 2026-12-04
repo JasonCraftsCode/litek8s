@@ -1,0 +1,126 @@
+{
+ "buckets": {
+  "os/other": {
+   "rss_kib": 156604,
+   "pss_kib": 78207,
+   "procs": 18,
+   "comms": {
+    "systemd": 2,
+    "systemd-journal": 1,
+    "multipathd": 1,
+    "systemd-udevd": 1,
+    "systemd-resolve": 1,
+    "systemd-timesyn": 1,
+    "systemd-network": 1,
+    "cron": 1,
+    "dbus-daemon": 1,
+    "polkitd": 1,
+    "systemd-logind": 1,
+    "udisksd": 1,
+    "rsyslogd": 1,
+    "agetty": 2,
+    "ModemManager": 1,
+    "(sd-pam)": 1
+   }
+  },
+  "sshd": {
+   "rss_kib": 22808,
+   "pss_kib": 6915,
+   "procs": 3,
+   "comms": {
+    "sshd": 3
+   }
+  },
+  "litek8s-serve": {
+   "rss_kib": 29540,
+   "pss_kib": 27936,
+   "procs": 1,
+   "comms": {
+    "litek8s": 1
+   }
+  },
+  "crun-shim": {
+   "rss_kib": 10204,
+   "pss_kib": 2184,
+   "procs": 5,
+   "comms": {
+    "litek8s-shim": 5
+   }
+  },
+  "workload": {
+   "rss_kib": 61400,
+   "pss_kib": 18077,
+   "procs": 15,
+   "comms": {
+    "nginx": 15
+   }
+  }
+ },
+ "pods": {
+  "/litek8s/podeb6e6359_47d5_4396_9d4f_b052a6e5fbfa": {
+   "kind": "workload",
+   "pss_kib": 3627,
+   "comms": [
+    "nginx"
+   ]
+  },
+  "/litek8s/pod1161a5c4_9a58_4582_a7da_f14461f3b6e7": {
+   "kind": "workload",
+   "pss_kib": 3594,
+   "comms": [
+    "nginx"
+   ]
+  },
+  "/litek8s/podce7504c4_8827_4a7f_a179_1658edb969eb": {
+   "kind": "workload",
+   "pss_kib": 3615,
+   "comms": [
+    "nginx"
+   ]
+  },
+  "/litek8s/podd8c099a8_d41e_4449_a0fb_c6368fc35031": {
+   "kind": "workload",
+   "pss_kib": 3634,
+   "comms": [
+    "nginx"
+   ]
+  },
+  "/litek8s/pod3304a5ab_6e43_4206_943d_e52c96f63002": {
+   "kind": "workload",
+   "pss_kib": 3607,
+   "comms": [
+    "nginx"
+   ]
+  }
+ },
+ "categories": {
+  "os/other": {
+   "rss_kib": 156604,
+   "pss_kib": 78207
+  },
+  "node-agent": {
+   "rss_kib": 22808,
+   "pss_kib": 6915
+  },
+  "control-plane": {
+   "rss_kib": 29540,
+   "pss_kib": 27936
+  },
+  "runtime": {
+   "rss_kib": 10204,
+   "pss_kib": 2184
+  },
+  "workload": {
+   "rss_kib": 61400,
+   "pss_kib": 18077
+  }
+ },
+ "system": {
+  "mem_total_kib": 974620,
+  "mem_available_kib": 711176,
+  "mem_used_kib": 263444
+ },
+ "cgroup_memory_current_kib": {
+  "system.slice/litek8s.service": 87316
+ }
+}

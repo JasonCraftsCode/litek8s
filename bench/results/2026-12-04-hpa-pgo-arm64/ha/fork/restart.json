@@ -1,0 +1,27 @@
+{
+ "writes": 1011,
+ "ok": 1010,
+ "failed": 1,
+ "p50_ms": 3.183,
+ "p90_ms": 4.708,
+ "p99_ms": 25.323,
+ "max_ms": 2330.497,
+ "windows": [
+  {
+   "seconds": 2.474,
+   "after_kill_s": 2.755,
+   "killed": "lk1"
+  },
+  {
+   "seconds": 2.316,
+   "after_kill_s": 2.615,
+   "killed": "lk1"
+  },
+  {
+   "seconds": 2.428,
+   "after_kill_s": 2.743,
+   "killed": "lk1"
+  }
+ ],
+ "kills": 3
+}

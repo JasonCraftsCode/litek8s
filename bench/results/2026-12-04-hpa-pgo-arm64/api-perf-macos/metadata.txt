@@ -1,0 +1,22 @@
+base_ref=392bf1c7
+base_sha=392bf1c7a17343338a1276dbeb75be0f9ebe7d3e
+head_sha=bf8ac05827df3c000d6aebf3bda29e7758b7438f
+head_dirty=yes
+host=Darwin 27.2.0 arm64
+pairs=3
+CARGO_TARGET_DIR=/Users/agent/repros/litek8s/target
+target=
+PERF_SECS=4
+PERF_RUNS=3
+PERF_CONC=16
+PERF_OBJECTS=1000
+PERF_REPLICAS=100
+PERF_MEMORY=0
+PERF_TOLERANCE=0.20
+build_command=dev/cargo rustc --profile bench --bench api_load --message-format=json -- --remap-path-prefix=CHECKOUT=CHECKOUT
+base_command=api-load-base --bench --save-baseline
+head_command=api-load-head --bench
+base_cargo=cargo 1.99.0 (5f94df478 2026-08-27)
+base_rustc=rustc 1.99.0 (b940084d7 2026-09-28)
+head_cargo=cargo 1.99.0 (5f94df478 2026-08-27)
+head_rustc=rustc 1.99.0 (b940084d7 2026-09-28)

@@ -1,0 +1,2214 @@
+{
+  "labels": {
+    "shim": "crun-shim",
+    "worker": "Worker node",
+    "follower": "Control plane follower",
+    "leader": "Control plane leader",
+    "cgroup": "Service cgroup",
+    "single": "Single node",
+    "single-cgroup": "Single-node service cgroup",
+    "size": "litek8s executable"
+  },
+  "rows": [
+    {
+      "fixture": "colocated",
+      "scenario": "shim",
+      "build": "Upstream fork point",
+      "metric": "memory",
+      "first": {
+        "n": 5,
+        "min": 1.33203125,
+        "mean": 1.3375,
+        "median": 1.33984375,
+        "max": 1.33984375
+      },
+      "second": {
+        "n": 5,
+        "min": 1.33203125,
+        "mean": 1.3375,
+        "median": 1.33984375,
+        "max": 1.33984375
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot"
+    },
+    {
+      "fixture": "colocated",
+      "scenario": "shim",
+      "build": "Upstream fork point",
+      "metric": "cpu",
+      "first": {
+        "n": 5,
+        "min": 0.0,
+        "mean": 0.0,
+        "median": 0.0,
+        "max": 0.0
+      },
+      "second": {
+        "n": 5,
+        "min": 0.9991778814350447,
+        "mean": 1.0011331057874746,
+        "median": 1.0004764348821025,
+        "max": 1.0032552140367348
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "shim",
+      "build": "Upstream fork point",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 1.3359375,
+        "mean": 1.3359375,
+        "median": 1.3359375,
+        "max": 1.3359375
+      },
+      "second": {
+        "n": 3,
+        "min": 2.8984375,
+        "mean": 2.90234375,
+        "median": 2.90234375,
+        "max": 2.90625
+      },
+      "phases": [
+        "1 running shim",
+        "8 running shims"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "shim",
+      "build": "Spec 12 PGO",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 0.890625,
+        "mean": 0.890625,
+        "median": 0.890625,
+        "max": 0.890625
+      },
+      "second": {
+        "n": 3,
+        "min": 2.2578125,
+        "mean": 2.2604166666666665,
+        "median": 2.26171875,
+        "max": 2.26171875
+      },
+      "phases": [
+        "1 running shim",
+        "8 running shims"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-before-after/results"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "shim",
+      "build": "Spec 13 PGO",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 0.921875,
+        "mean": 0.9231770833333334,
+        "median": 0.921875,
+        "max": 0.92578125
+      },
+      "second": {
+        "n": 3,
+        "min": 2.30859375,
+        "mean": 2.3111979166666665,
+        "median": 2.3125,
+        "max": 2.3125
+      },
+      "phases": [
+        "1 running shim",
+        "8 running shims"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-before-after/results"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "shim",
+      "build": "HPA-default PGO",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 1.046875,
+        "mean": 1.046875,
+        "median": 1.046875,
+        "max": 1.046875
+      },
+      "second": {
+        "n": 3,
+        "min": 2.54296875,
+        "mean": 2.5442708333333335,
+        "median": 2.54296875,
+        "max": 2.546875
+      },
+      "phases": [
+        "1 running shim",
+        "8 running shims"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "worker",
+      "build": "Public v0.2.26",
+      "metric": "memory",
+      "first": {
+        "n": 6,
+        "min": 17.3984375,
+        "mean": 17.505208333333332,
+        "median": 17.525390625,
+        "max": 17.53515625
+      },
+      "second": {
+        "n": 6,
+        "min": 19.9765625,
+        "mean": 20.050130208333332,
+        "median": 20.03515625,
+        "max": 20.13671875
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "worker",
+      "build": "Public v0.2.26",
+      "metric": "cpu",
+      "first": {
+        "n": 6,
+        "min": 0.11085466402631859,
+        "mean": 0.11830564730048129,
+        "median": 0.11632611362951313,
+        "max": 0.1319212615712187
+      },
+      "second": {
+        "n": 6,
+        "min": 1.9203462854401,
+        "mean": 2.244086163760989,
+        "median": 2.2123701270143448,
+        "max": 2.592378142895213
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "colocated",
+      "scenario": "worker",
+      "build": "Upstream fork point",
+      "metric": "memory",
+      "first": {
+        "n": 2,
+        "min": 18.9296875,
+        "mean": 18.98828125,
+        "median": 18.98828125,
+        "max": 19.046875
+      },
+      "second": {
+        "n": 2,
+        "min": 19.1845703125,
+        "mean": 19.2763671875,
+        "median": 19.2763671875,
+        "max": 19.3681640625
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot"
+    },
+    {
+      "fixture": "colocated",
+      "scenario": "worker",
+      "build": "Upstream fork point",
+      "metric": "cpu",
+      "first": {
+        "n": 2,
+        "min": 0.13329417648059924,
+        "mean": 0.1333107252935398,
+        "median": 0.1333107252935398,
+        "max": 0.13332727410648035
+      },
+      "second": {
+        "n": 2,
+        "min": 1.9961296284105492,
+        "mean": 1.996320945595507,
+        "median": 1.996320945595507,
+        "max": 1.9965122627804648
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "worker",
+      "build": "Upstream fork point",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 17.75,
+        "mean": 17.803385416666668,
+        "median": 17.76171875,
+        "max": 17.8984375
+      },
+      "second": {
+        "n": 3,
+        "min": 19.0439453125,
+        "mean": 19.066080729166668,
+        "median": 19.0478515625,
+        "max": 19.1064453125
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "worker",
+      "build": "Upstream fork point",
+      "metric": "cpu",
+      "first": {
+        "n": 3,
+        "min": 0.01126944942427338,
+        "mean": 0.014087058694408336,
+        "median": 0.01535883068819106,
+        "max": 0.015632895970760567
+      },
+      "second": null,
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "worker",
+      "build": "Pre-Spec 12 PGO \u00b7 GNU",
+      "metric": "memory",
+      "first": {
+        "n": 6,
+        "min": 14.681640625,
+        "mean": 14.78466796875,
+        "median": 14.8271484375,
+        "max": 14.8310546875
+      },
+      "second": {
+        "n": 6,
+        "min": 14.8681640625,
+        "mean": 15.84716796875,
+        "median": 16.017578125,
+        "max": 16.203125
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "worker",
+      "build": "Pre-Spec 12 PGO \u00b7 GNU",
+      "metric": "cpu",
+      "first": {
+        "n": 6,
+        "min": 0.09729799972225414,
+        "mean": 0.14294535563092772,
+        "median": 0.12181041291250733,
+        "max": 0.2117853411046382
+      },
+      "second": {
+        "n": 6,
+        "min": 1.5246455308584117,
+        "mean": 2.2437294272955812,
+        "median": 2.2105442342880544,
+        "max": 3.1082374122238576
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "worker",
+      "build": "Spec 12 PGO \u00b7 GNU",
+      "metric": "memory",
+      "first": {
+        "n": 6,
+        "min": 17.1201171875,
+        "mean": 17.14599609375,
+        "median": 17.1259765625,
+        "max": 17.2490234375
+      },
+      "second": {
+        "n": 6,
+        "min": 18.3701171875,
+        "mean": 19.046712239583332,
+        "median": 19.205078125,
+        "max": 19.35546875
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "worker",
+      "build": "Spec 12 PGO \u00b7 GNU",
+      "metric": "cpu",
+      "first": {
+        "n": 6,
+        "min": 0.09887921459021318,
+        "mean": 0.11477695368389557,
+        "median": 0.11215324289517488,
+        "max": 0.135824524684611
+      },
+      "second": {
+        "n": 6,
+        "min": 1.2575827943068345,
+        "mean": 2.0843265071546218,
+        "median": 1.8700389146563206,
+        "max": 3.1077815455532307
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "worker",
+      "build": "Spec 12 PGO",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 14.2265625,
+        "mean": 14.27734375,
+        "median": 14.234375,
+        "max": 14.37109375
+      },
+      "second": {
+        "n": 3,
+        "min": 14.8134765625,
+        "mean": 14.862955729166666,
+        "median": 14.8564453125,
+        "max": 14.9189453125
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-before-after/results"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "worker",
+      "build": "Spec 12 PGO",
+      "metric": "cpu",
+      "first": {
+        "n": 3,
+        "min": 0.011723396455706178,
+        "mean": 0.013090405225838346,
+        "median": 0.012363155121803745,
+        "max": 0.015184664100005116
+      },
+      "second": null,
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-before-after/results"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "worker",
+      "build": "Spec 13 PGO",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 15.04296875,
+        "mean": 15.153645833333334,
+        "median": 15.16796875,
+        "max": 15.25
+      },
+      "second": {
+        "n": 3,
+        "min": 15.658203125,
+        "mean": 15.6796875,
+        "median": 15.681640625,
+        "max": 15.69921875
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-before-after/results"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "worker",
+      "build": "Spec 13 PGO",
+      "metric": "cpu",
+      "first": {
+        "n": 3,
+        "min": 0.012915606419809494,
+        "mean": 0.014022102098291845,
+        "median": 0.014241690988220456,
+        "max": 0.014909008886845584
+      },
+      "second": null,
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-before-after/results"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "worker",
+      "build": "HPA-default PGO",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 15.08203125,
+        "mean": 15.16796875,
+        "median": 15.20703125,
+        "max": 15.21484375
+      },
+      "second": {
+        "n": 3,
+        "min": 15.845703125,
+        "mean": 15.869140625,
+        "median": 15.857421875,
+        "max": 15.904296875
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "worker",
+      "build": "HPA-default PGO",
+      "metric": "cpu",
+      "first": {
+        "n": 3,
+        "min": 0.010885998065357356,
+        "mean": 0.012827441731648044,
+        "median": 0.01249908127586262,
+        "max": 0.01509724585372416
+      },
+      "second": null,
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "follower",
+      "build": "Public v0.2.26",
+      "metric": "memory",
+      "first": {
+        "n": 6,
+        "min": 22.8828125,
+        "mean": 22.945963541666668,
+        "median": 22.951171875,
+        "max": 22.9765625
+      },
+      "second": {
+        "n": 6,
+        "min": 23.71484375,
+        "mean": 23.797526041666668,
+        "median": 23.814453125,
+        "max": 23.86328125
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "follower",
+      "build": "Public v0.2.26",
+      "metric": "cpu",
+      "first": {
+        "n": 6,
+        "min": 0.2882236163959975,
+        "mean": 0.30666663080685364,
+        "median": 0.3053591861929836,
+        "max": 0.32460034180176023
+      },
+      "second": {
+        "n": 6,
+        "min": 4.384698300115775,
+        "mean": 4.9183147486856615,
+        "median": 5.024470309997749,
+        "max": 5.399235587013286
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "colocated",
+      "scenario": "follower",
+      "build": "Upstream fork point",
+      "metric": "memory",
+      "first": {
+        "n": 2,
+        "min": 25.427734375,
+        "mean": 25.470703125,
+        "median": 25.470703125,
+        "max": 25.513671875
+      },
+      "second": {
+        "n": 2,
+        "min": 26.8251953125,
+        "mean": 26.8505859375,
+        "median": 26.8505859375,
+        "max": 26.8759765625
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot"
+    },
+    {
+      "fixture": "colocated",
+      "scenario": "follower",
+      "build": "Upstream fork point",
+      "metric": "cpu",
+      "first": {
+        "n": 2,
+        "min": 0.26660441501564847,
+        "mean": 0.26662409775221285,
+        "median": 0.26662409775221285,
+        "max": 0.2666437804887773
+      },
+      "second": {
+        "n": 2,
+        "min": 9.968516832030073,
+        "mean": 9.972949751175015,
+        "median": 9.972949751175015,
+        "max": 9.977382670319958
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "follower",
+      "build": "Upstream fork point",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 25.26953125,
+        "mean": 25.27734375,
+        "median": 25.28125,
+        "max": 25.28125
+      },
+      "second": {
+        "n": 3,
+        "min": 26.3173828125,
+        "mean": 26.369140625,
+        "median": 26.3408203125,
+        "max": 26.44921875
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "follower",
+      "build": "Upstream fork point",
+      "metric": "cpu",
+      "first": {
+        "n": 3,
+        "min": 0.1667544080931228,
+        "mean": 0.19119264442832892,
+        "median": 0.17694319447497284,
+        "max": 0.2298803307168911
+      },
+      "second": null,
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "follower",
+      "build": "Pre-Spec 12 PGO \u00b7 GNU",
+      "metric": "memory",
+      "first": {
+        "n": 6,
+        "min": 22.912109375,
+        "mean": 23.002278645833332,
+        "median": 22.9814453125,
+        "max": 23.130859375
+      },
+      "second": {
+        "n": 6,
+        "min": 23.6396484375,
+        "mean": 23.783854166666668,
+        "median": 23.78173828125,
+        "max": 23.94921875
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "follower",
+      "build": "Pre-Spec 12 PGO \u00b7 GNU",
+      "metric": "cpu",
+      "first": {
+        "n": 6,
+        "min": 0.27244226765844726,
+        "mean": 0.29196638369888084,
+        "median": 0.2950681600953702,
+        "max": 0.30917459984368156
+      },
+      "second": {
+        "n": 6,
+        "min": 4.456347888302298,
+        "mean": 5.062199260514275,
+        "median": 5.153655679745276,
+        "max": 5.435379913905104
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "follower",
+      "build": "Spec 12 PGO \u00b7 GNU",
+      "metric": "memory",
+      "first": {
+        "n": 6,
+        "min": 26.068359375,
+        "mean": 26.215169270833332,
+        "median": 26.21728515625,
+        "max": 26.416015625
+      },
+      "second": {
+        "n": 6,
+        "min": 27.0712890625,
+        "mean": 27.300130208333332,
+        "median": 27.27783203125,
+        "max": 27.693359375
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "follower",
+      "build": "Spec 12 PGO \u00b7 GNU",
+      "metric": "cpu",
+      "first": {
+        "n": 6,
+        "min": 0.2705692349557283,
+        "mean": 0.29350982397811326,
+        "median": 0.29256439214115726,
+        "max": 0.3149797203026239
+      },
+      "second": {
+        "n": 6,
+        "min": 4.304369658979196,
+        "mean": 4.8566000918216545,
+        "median": 4.777610137527421,
+        "max": 5.256708736503163
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "follower",
+      "build": "Spec 12 PGO",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 20.51171875,
+        "mean": 20.729166666666668,
+        "median": 20.64453125,
+        "max": 21.03125
+      },
+      "second": {
+        "n": 3,
+        "min": 23.4111328125,
+        "mean": 23.5751953125,
+        "median": 23.5205078125,
+        "max": 23.7939453125
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-before-after/results"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "follower",
+      "build": "Spec 12 PGO",
+      "metric": "cpu",
+      "first": {
+        "n": 3,
+        "min": 0.19583828657052468,
+        "mean": 0.20761832617716486,
+        "median": 0.20916755441843135,
+        "max": 0.21784913754253854
+      },
+      "second": null,
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-before-after/results"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "follower",
+      "build": "Spec 13 PGO",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 21.0703125,
+        "mean": 21.36328125,
+        "median": 21.28125,
+        "max": 21.73828125
+      },
+      "second": {
+        "n": 3,
+        "min": 24.544921875,
+        "mean": 24.664713541666668,
+        "median": 24.701171875,
+        "max": 24.748046875
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-before-after/results"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "follower",
+      "build": "Spec 13 PGO",
+      "metric": "cpu",
+      "first": {
+        "n": 3,
+        "min": 0.20511632549848643,
+        "mean": 0.21884950634058092,
+        "median": 0.21145497832357585,
+        "max": 0.23997721519968052
+      },
+      "second": null,
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-before-after/results"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "follower",
+      "build": "HPA-default PGO",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 22.421875,
+        "mean": 22.494791666666668,
+        "median": 22.5078125,
+        "max": 22.5546875
+      },
+      "second": {
+        "n": 3,
+        "min": 25.017578125,
+        "mean": 25.319661458333332,
+        "median": 25.435546875,
+        "max": 25.505859375
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "follower",
+      "build": "HPA-default PGO",
+      "metric": "cpu",
+      "first": {
+        "n": 3,
+        "min": 0.17057483219618055,
+        "mean": 0.19542760569030945,
+        "median": 0.2065940039279298,
+        "max": 0.20911398094681802
+      },
+      "second": null,
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "leader",
+      "build": "Public v0.2.26",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 24.25390625,
+        "mean": 24.290364583333332,
+        "median": 24.26171875,
+        "max": 24.35546875
+      },
+      "second": {
+        "n": 3,
+        "min": 31.640625,
+        "mean": 31.696614583333332,
+        "median": 31.67578125,
+        "max": 31.7734375
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "leader",
+      "build": "Public v0.2.26",
+      "metric": "cpu",
+      "first": {
+        "n": 3,
+        "min": 0.6123402501447602,
+        "mean": 0.6616411101964708,
+        "median": 0.6819568260449872,
+        "max": 0.6906262543996649
+      },
+      "second": {
+        "n": 3,
+        "min": 10.77083929753371,
+        "mean": 12.162117672175722,
+        "median": 12.648144531314323,
+        "max": 13.06736918767913
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "colocated",
+      "scenario": "leader",
+      "build": "Upstream fork point",
+      "metric": "memory",
+      "first": {
+        "n": 1,
+        "min": 32.53515625,
+        "mean": 32.53515625,
+        "median": 32.53515625,
+        "max": 32.53515625
+      },
+      "second": {
+        "n": 1,
+        "min": 35.08203125,
+        "mean": 35.08203125,
+        "median": 35.08203125,
+        "max": 35.08203125
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot"
+    },
+    {
+      "fixture": "colocated",
+      "scenario": "leader",
+      "build": "Upstream fork point",
+      "metric": "cpu",
+      "first": {
+        "n": 1,
+        "min": 0.5332918777470055,
+        "mean": 0.5332918777470055,
+        "median": 0.5332918777470055,
+        "max": 0.5332918777470055
+      },
+      "second": {
+        "n": 1,
+        "min": 27.98975202812069,
+        "mean": 27.98975202812069,
+        "median": 27.98975202812069,
+        "max": 27.98975202812069
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "leader",
+      "build": "Upstream fork point",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 30.8203125,
+        "mean": 30.864583333333332,
+        "median": 30.86328125,
+        "max": 30.91015625
+      },
+      "second": {
+        "n": 3,
+        "min": 31.9658203125,
+        "mean": 32.167643229166664,
+        "median": 32.2509765625,
+        "max": 32.2861328125
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "leader",
+      "build": "Upstream fork point",
+      "metric": "cpu",
+      "first": {
+        "n": 3,
+        "min": 0.22807845856851558,
+        "mean": 0.24983784836572,
+        "median": 0.23548742876409798,
+        "max": 0.28594765776454645
+      },
+      "second": null,
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "leader",
+      "build": "Pre-Spec 12 PGO \u00b7 GNU",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 24.943359375,
+        "mean": 24.98046875,
+        "median": 24.9677734375,
+        "max": 25.0302734375
+      },
+      "second": {
+        "n": 3,
+        "min": 31.9716796875,
+        "mean": 32.109049479166664,
+        "median": 32.03515625,
+        "max": 32.3203125
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "leader",
+      "build": "Pre-Spec 12 PGO \u00b7 GNU",
+      "metric": "cpu",
+      "first": {
+        "n": 3,
+        "min": 0.5201146605276566,
+        "mean": 0.5645388742182077,
+        "median": 0.5768953602718181,
+        "max": 0.5966066018551484
+      },
+      "second": {
+        "n": 3,
+        "min": 10.340517903233712,
+        "mean": 12.086858448524183,
+        "median": 12.726852688635482,
+        "max": 13.193204753703355
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "leader",
+      "build": "Spec 12 PGO \u00b7 GNU",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 29.4912109375,
+        "mean": 29.739583333333332,
+        "median": 29.7802734375,
+        "max": 29.947265625
+      },
+      "second": {
+        "n": 3,
+        "min": 37.390625,
+        "mean": 37.7197265625,
+        "median": 37.5546875,
+        "max": 38.2138671875
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "leader",
+      "build": "Spec 12 PGO \u00b7 GNU",
+      "metric": "cpu",
+      "first": {
+        "n": 3,
+        "min": 0.5355258384435158,
+        "mean": 0.5712387679664819,
+        "median": 0.5534852410055701,
+        "max": 0.6247052244503597
+      },
+      "second": {
+        "n": 3,
+        "min": 10.101070304392074,
+        "mean": 11.245900872841395,
+        "median": 11.675023104482255,
+        "max": 11.961609209649852
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "leader",
+      "build": "Spec 12 PGO",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 28.60546875,
+        "mean": 28.7109375,
+        "median": 28.7421875,
+        "max": 28.78515625
+      },
+      "second": {
+        "n": 3,
+        "min": 31.7158203125,
+        "mean": 31.870768229166668,
+        "median": 31.8681640625,
+        "max": 32.0283203125
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-before-after/results"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "leader",
+      "build": "Spec 12 PGO",
+      "metric": "cpu",
+      "first": {
+        "n": 3,
+        "min": 0.20339466140420318,
+        "mean": 0.33258128057156505,
+        "median": 0.2694995596169099,
+        "max": 0.5248496206935821
+      },
+      "second": null,
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-before-after/results"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "leader",
+      "build": "Spec 13 PGO",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 29.9140625,
+        "mean": 29.967447916666668,
+        "median": 29.9765625,
+        "max": 30.01171875
+      },
+      "second": {
+        "n": 3,
+        "min": 33.041015625,
+        "mean": 33.231119791666664,
+        "median": 33.216796875,
+        "max": 33.435546875
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-before-after/results"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "leader",
+      "build": "Spec 13 PGO",
+      "metric": "cpu",
+      "first": {
+        "n": 3,
+        "min": 0.2752775520363095,
+        "mean": 0.31478048378952145,
+        "median": 0.324812733852527,
+        "max": 0.3442511654797279
+      },
+      "second": null,
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-before-after/results"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "leader",
+      "build": "HPA-default PGO",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 31.09375,
+        "mean": 31.1875,
+        "median": 31.1796875,
+        "max": 31.2890625
+      },
+      "second": {
+        "n": 3,
+        "min": 33.904296875,
+        "mean": 34.201171875,
+        "median": 34.248046875,
+        "max": 34.451171875
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results"
+    },
+    {
+      "fixture": "roles",
+      "scenario": "leader",
+      "build": "HPA-default PGO",
+      "metric": "cpu",
+      "first": {
+        "n": 3,
+        "min": 0.21113824336836412,
+        "mean": 0.21989295736763656,
+        "median": 0.21645242511751156,
+        "max": 0.23208820361703403
+      },
+      "second": null,
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "cgroup",
+      "build": "Public v0.2.26",
+      "metric": "memory",
+      "first": {
+        "n": 15,
+        "min": 0.94140625,
+        "mean": 11.654947916666666,
+        "median": 18.3046875,
+        "max": 19.48828125
+      },
+      "second": {
+        "n": 15,
+        "min": 2.109375,
+        "mean": 13.894010416666667,
+        "median": 19.21875,
+        "max": 25.37890625
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "cgroup",
+      "build": "Public v0.2.26",
+      "metric": "cpu",
+      "first": {
+        "n": 15,
+        "min": 0.11085466402631859,
+        "mean": 0.30231713328222815,
+        "median": 0.29450184663361123,
+        "max": 0.6906262543996649
+      },
+      "second": {
+        "n": 15,
+        "min": 1.9203462854401,
+        "mean": 5.297383899413804,
+        "median": 4.423061712911306,
+        "max": 13.06736918767913
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "colocated",
+      "scenario": "cgroup",
+      "build": "Upstream fork point",
+      "metric": "memory",
+      "first": {
+        "n": 5,
+        "min": 1.693359375,
+        "mean": 14.174609375,
+        "median": 20.34765625,
+        "max": 26.625
+      },
+      "second": {
+        "n": 5,
+        "min": 3.046875,
+        "mean": 16.7,
+        "median": 22.94140625,
+        "max": 30.9375
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot"
+    },
+    {
+      "fixture": "colocated",
+      "scenario": "cgroup",
+      "build": "Upstream fork point",
+      "metric": "cpu",
+      "first": {
+        "n": 5,
+        "min": 0.11618138665638697,
+        "mean": 0.26816304653680045,
+        "median": 0.28304903908334933,
+        "max": 0.508440476243995
+      },
+      "second": {
+        "n": 5,
+        "min": 3.5392878894586337,
+        "mean": 12.230749605187167,
+        "median": 11.761853010112283,
+        "max": 30.444853134587273
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/role-charts/five-node-pilot"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "cgroup",
+      "build": "Pre-Spec 12 PGO \u00b7 GNU",
+      "metric": "memory",
+      "first": {
+        "n": 15,
+        "min": 2.58984375,
+        "mean": 13.561197916666666,
+        "median": 20.20703125,
+        "max": 22.00390625
+      },
+      "second": {
+        "n": 15,
+        "min": 6.859375,
+        "mean": 17.629947916666666,
+        "median": 21.03125,
+        "max": 28.5390625
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "cgroup",
+      "build": "Pre-Spec 12 PGO \u00b7 GNU",
+      "metric": "cpu",
+      "first": {
+        "n": 15,
+        "min": 0.09729799972225414,
+        "mean": 0.286872470575565,
+        "median": 0.2787779498507776,
+        "max": 0.5966066018551484
+      },
+      "second": {
+        "n": 15,
+        "min": 1.5246455308584117,
+        "mean": 5.3397431648287785,
+        "median": 4.750165875416973,
+        "max": 13.193204753703355
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "cgroup",
+      "build": "Spec 12 PGO \u00b7 GNU",
+      "metric": "memory",
+      "first": {
+        "n": 15,
+        "min": 2.8046875,
+        "mean": 14.3484375,
+        "median": 21.0,
+        "max": 23.921875
+      },
+      "second": {
+        "n": 15,
+        "min": 7.31640625,
+        "mean": 18.753645833333334,
+        "median": 21.8828125,
+        "max": 30.90234375
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "dedicated",
+      "scenario": "cgroup",
+      "build": "Spec 12 PGO \u00b7 GNU",
+      "metric": "cpu",
+      "first": {
+        "n": 15,
+        "min": 0.09887921459021318,
+        "mean": 0.2775624646580999,
+        "median": 0.2757543198303137,
+        "max": 0.6247052244503597
+      },
+      "second": {
+        "n": 15,
+        "min": 1.2575827943068345,
+        "mean": 5.025550814158789,
+        "median": 4.770149552164999,
+        "max": 11.961609209649852
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/observations"
+    },
+    {
+      "fixture": "single",
+      "scenario": "single",
+      "build": "Public v0.2.26",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 27.84765625,
+        "mean": 27.869791666666668,
+        "median": 27.859375,
+        "max": 27.90234375
+      },
+      "second": {
+        "n": 3,
+        "min": 29.3291015625,
+        "mean": 29.355794270833332,
+        "median": 29.361328125,
+        "max": 29.376953125
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/single-node/public/results"
+    },
+    {
+      "fixture": "single",
+      "scenario": "single",
+      "build": "Public v0.2.26",
+      "metric": "cpu",
+      "first": {
+        "n": 3,
+        "min": 0.11184425146765159,
+        "mean": 0.14235820974665192,
+        "median": 0.14970367331425885,
+        "max": 0.16552670445804532
+      },
+      "second": null,
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/single-node/public/results"
+    },
+    {
+      "fixture": "single",
+      "scenario": "single",
+      "build": "Upstream fork point",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 27.9609375,
+        "mean": 27.993489583333332,
+        "median": 28.0078125,
+        "max": 28.01171875
+      },
+      "second": {
+        "n": 3,
+        "min": 28.9140625,
+        "mean": 28.985026041666668,
+        "median": 28.96875,
+        "max": 29.072265625
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results"
+    },
+    {
+      "fixture": "single",
+      "scenario": "single",
+      "build": "Upstream fork point",
+      "metric": "cpu",
+      "first": {
+        "n": 3,
+        "min": 0.03349802299134708,
+        "mean": 0.038725302547472217,
+        "median": 0.035968973262833076,
+        "max": 0.0467089113882365
+      },
+      "second": null,
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results"
+    },
+    {
+      "fixture": "single",
+      "scenario": "single",
+      "build": "Pre-Spec 12 PGO \u00b7 GNU",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 22.2919921875,
+        "mean": 22.375651041666668,
+        "median": 22.32421875,
+        "max": 22.5107421875
+      },
+      "second": {
+        "n": 3,
+        "min": 25.2890625,
+        "mean": 25.303385416666668,
+        "median": 25.291015625,
+        "max": 25.330078125
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/historical-pgo/role-weighted-dec1/results"
+    },
+    {
+      "fixture": "single",
+      "scenario": "single",
+      "build": "Spec 12 PGO \u00b7 GNU",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 25.4638671875,
+        "mean": 25.8583984375,
+        "median": 25.9599609375,
+        "max": 26.1513671875
+      },
+      "second": {
+        "n": 3,
+        "min": 29.3916015625,
+        "mean": 29.7353515625,
+        "median": 29.78125,
+        "max": 30.033203125
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/single-node/pgo/results"
+    },
+    {
+      "fixture": "single",
+      "scenario": "single",
+      "build": "Spec 12 PGO \u00b7 GNU",
+      "metric": "cpu",
+      "first": {
+        "n": 3,
+        "min": 0.10082535903393534,
+        "mean": 0.11056044907392508,
+        "median": 0.10128765934011116,
+        "max": 0.12956832884772873
+      },
+      "second": null,
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/single-node/pgo/results"
+    },
+    {
+      "fixture": "single",
+      "scenario": "single",
+      "build": "Spec 12 PGO",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 23.25,
+        "mean": 23.365885416666668,
+        "median": 23.265625,
+        "max": 23.58203125
+      },
+      "second": {
+        "n": 3,
+        "min": 25.748046875,
+        "mean": 25.908203125,
+        "median": 25.966796875,
+        "max": 26.009765625
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-final-release/results"
+    },
+    {
+      "fixture": "single",
+      "scenario": "single",
+      "build": "Spec 12 PGO",
+      "metric": "cpu",
+      "first": {
+        "n": 3,
+        "min": 0.032098363447591316,
+        "mean": 0.039996431628865715,
+        "median": 0.04103544936016472,
+        "max": 0.046855482078841104
+      },
+      "second": null,
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-final-release/results"
+    },
+    {
+      "fixture": "single",
+      "scenario": "single",
+      "build": "Spec 13 PGO",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 24.40234375,
+        "mean": 24.494791666666668,
+        "median": 24.4609375,
+        "max": 24.62109375
+      },
+      "second": {
+        "n": 3,
+        "min": 27.1220703125,
+        "mean": 27.293619791666668,
+        "median": 27.2587890625,
+        "max": 27.5
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-before-after/results"
+    },
+    {
+      "fixture": "single",
+      "scenario": "single",
+      "build": "Spec 13 PGO",
+      "metric": "cpu",
+      "first": {
+        "n": 3,
+        "min": 0.034449154496706755,
+        "mean": 0.0380082864835135,
+        "median": 0.03764497448258066,
+        "max": 0.04193073047125309
+      },
+      "second": null,
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-before-after/results"
+    },
+    {
+      "fixture": "single",
+      "scenario": "single",
+      "build": "Spec 13 + 14 PGO",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 25.24609375,
+        "mean": 25.493489583333332,
+        "median": 25.56640625,
+        "max": 25.66796875
+      },
+      "second": {
+        "n": 3,
+        "min": 27.6611328125,
+        "mean": 27.98828125,
+        "median": 28.0205078125,
+        "max": 28.283203125
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-final-release/results"
+    },
+    {
+      "fixture": "single",
+      "scenario": "single",
+      "build": "Spec 13 + 14 PGO",
+      "metric": "cpu",
+      "first": {
+        "n": 3,
+        "min": 0.03766103438365252,
+        "mean": 0.043097286586108736,
+        "median": 0.039992280563209026,
+        "max": 0.051638544811464654
+      },
+      "second": null,
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-final-release/results"
+    },
+    {
+      "fixture": "single",
+      "scenario": "single",
+      "build": "HPA-default PGO",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 25.03125,
+        "mean": 25.052083333333332,
+        "median": 25.046875,
+        "max": 25.078125
+      },
+      "second": {
+        "n": 3,
+        "min": 27.5947265625,
+        "mean": 27.650065104166668,
+        "median": 27.6611328125,
+        "max": 27.6943359375
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results"
+    },
+    {
+      "fixture": "single",
+      "scenario": "single",
+      "build": "HPA-default PGO",
+      "metric": "cpu",
+      "first": {
+        "n": 3,
+        "min": 0.035506882324596326,
+        "mean": 0.03831291302319681,
+        "median": 0.03695363722806079,
+        "max": 0.042478219516933306
+      },
+      "second": null,
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results"
+    },
+    {
+      "fixture": "single",
+      "scenario": "single-cgroup",
+      "build": "Public v0.2.26",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 6.1328125,
+        "mean": 6.149739583333333,
+        "median": 6.13671875,
+        "max": 6.1796875
+      },
+      "second": {
+        "n": 3,
+        "min": 11.98046875,
+        "mean": 12.12890625,
+        "median": 12.19921875,
+        "max": 12.20703125
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/single-node/public/results"
+    },
+    {
+      "fixture": "single",
+      "scenario": "single-cgroup",
+      "build": "Upstream fork point",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 6.18359375,
+        "mean": 6.223958333333333,
+        "median": 6.2421875,
+        "max": 6.24609375
+      },
+      "second": {
+        "n": 3,
+        "min": 12.0625,
+        "mean": 12.1484375,
+        "median": 12.19140625,
+        "max": 12.19140625
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results"
+    },
+    {
+      "fixture": "single",
+      "scenario": "single-cgroup",
+      "build": "Spec 12 PGO \u00b7 GNU",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 9.76171875,
+        "mean": 10.0078125,
+        "median": 10.07421875,
+        "max": 10.1875
+      },
+      "second": {
+        "n": 3,
+        "min": 25.96875,
+        "mean": 26.322916666666668,
+        "median": 26.3125,
+        "max": 26.6875
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/single-node/pgo/results"
+    },
+    {
+      "fixture": "single",
+      "scenario": "single-cgroup",
+      "build": "Spec 12 PGO",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 6.94921875,
+        "mean": 7.084635416666667,
+        "median": 7.1484375,
+        "max": 7.15625
+      },
+      "second": {
+        "n": 3,
+        "min": 14.171875,
+        "mean": 14.33984375,
+        "median": 14.30078125,
+        "max": 14.546875
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-final-release/results"
+    },
+    {
+      "fixture": "single",
+      "scenario": "single-cgroup",
+      "build": "Spec 13 PGO",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 8.0703125,
+        "mean": 8.092447916666666,
+        "median": 8.09765625,
+        "max": 8.109375
+      },
+      "second": {
+        "n": 3,
+        "min": 15.00390625,
+        "mean": 15.135416666666666,
+        "median": 15.12890625,
+        "max": 15.2734375
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-before-after/results"
+    },
+    {
+      "fixture": "single",
+      "scenario": "single-cgroup",
+      "build": "Spec 13 + 14 PGO",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 7.8203125,
+        "mean": 8.028645833333334,
+        "median": 8.078125,
+        "max": 8.1875
+      },
+      "second": {
+        "n": 3,
+        "min": 15.28515625,
+        "mean": 15.389322916666666,
+        "median": 15.3828125,
+        "max": 15.5
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-final-release/results"
+    },
+    {
+      "fixture": "single",
+      "scenario": "single-cgroup",
+      "build": "HPA-default PGO",
+      "metric": "memory",
+      "first": {
+        "n": 3,
+        "min": 8.12109375,
+        "mean": 8.1484375,
+        "median": 8.15625,
+        "max": 8.16796875
+      },
+      "second": {
+        "n": 3,
+        "min": 15.375,
+        "mean": 15.51171875,
+        "median": 15.57421875,
+        "max": 15.5859375
+      },
+      "phases": [
+        "Idle",
+        "Peak"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/real-pods/results"
+    },
+    {
+      "fixture": "binary",
+      "scenario": "size",
+      "build": "Public v0.2.26",
+      "metric": "size",
+      "first": {
+        "n": 1,
+        "min": 36.454444885253906,
+        "mean": 36.454444885253906,
+        "median": 36.454444885253906,
+        "max": 36.454444885253906
+      },
+      "second": null,
+      "phases": [
+        "Stripped",
+        "Symbols retained"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/dedicated-ha/input-binaries.sha256",
+      "bytes": [
+        38225256,
+        null
+      ]
+    },
+    {
+      "fixture": "binary",
+      "scenario": "size",
+      "build": "Upstream fork point",
+      "metric": "size",
+      "first": {
+        "n": 1,
+        "min": 36.704437255859375,
+        "mean": 36.704437255859375,
+        "median": 36.704437255859375,
+        "max": 36.704437255859375
+      },
+      "second": null,
+      "phases": [
+        "Stripped",
+        "Symbols retained"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/real-pods/binaries.sha256",
+      "bytes": [
+        38487392,
+        null
+      ]
+    },
+    {
+      "fixture": "binary",
+      "scenario": "size",
+      "build": "Pre-Spec 12 PGO \u00b7 GNU",
+      "metric": "size",
+      "first": {
+        "n": 1,
+        "min": 36.96143341064453,
+        "mean": 36.96143341064453,
+        "median": 36.96143341064453,
+        "max": 36.96143341064453
+      },
+      "second": {
+        "n": 1,
+        "min": 50.613433837890625,
+        "mean": 50.613433837890625,
+        "median": 50.613433837890625,
+        "max": 50.613433837890625
+      },
+      "phases": [
+        "Stripped",
+        "Symbols retained"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/historical-pgo/historical-comparison.md",
+      "bytes": [
+        38756872,
+        53072032
+      ]
+    },
+    {
+      "fixture": "binary",
+      "scenario": "size",
+      "build": "Spec 12 PGO \u00b7 GNU",
+      "metric": "size",
+      "first": {
+        "n": 1,
+        "min": 43.64954376220703,
+        "mean": 43.64954376220703,
+        "median": 43.64954376220703,
+        "max": 43.64954376220703
+      },
+      "second": {
+        "n": 1,
+        "min": 59.24786376953125,
+        "mean": 59.24786376953125,
+        "median": 59.24786376953125,
+        "max": 59.24786376953125
+      },
+      "phases": [
+        "Stripped",
+        "Symbols retained"
+      ],
+      "source": "bench/results/2026-12-03-spec12-arm64/historical-pgo/historical-comparison.md",
+      "bytes": [
+        45769864,
+        62125888
+      ]
+    },
+    {
+      "fixture": "binary",
+      "scenario": "size",
+      "build": "Spec 12 PGO",
+      "metric": "size",
+      "first": {
+        "n": 1,
+        "min": 42.024192810058594,
+        "mean": 42.024192810058594,
+        "median": 42.024192810058594,
+        "max": 42.024192810058594
+      },
+      "second": {
+        "n": 1,
+        "min": 62.12427520751953,
+        "mean": 62.12427520751953,
+        "median": 62.12427520751953,
+        "max": 62.12427520751953
+      },
+      "phases": [
+        "Stripped",
+        "Symbols retained"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-before-after/base-sizes.txt",
+      "bytes": [
+        44065560,
+        65142024
+      ]
+    },
+    {
+      "fixture": "binary",
+      "scenario": "size",
+      "build": "Spec 13 PGO",
+      "metric": "size",
+      "first": {
+        "n": 1,
+        "min": 42.58672332763672,
+        "mean": 42.58672332763672,
+        "median": 42.58672332763672,
+        "max": 42.58672332763672
+      },
+      "second": {
+        "n": 1,
+        "min": 62.769317626953125,
+        "mean": 62.769317626953125,
+        "median": 62.769317626953125,
+        "max": 62.769317626953125
+      },
+      "phases": [
+        "Stripped",
+        "Symbols retained"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/pgo-before-after/head-sizes.txt",
+      "bytes": [
+        44655416,
+        65818400
+      ]
+    },
+    {
+      "fixture": "binary",
+      "scenario": "size",
+      "build": "Spec 13 + 14 PGO",
+      "metric": "size",
+      "first": {
+        "n": 1,
+        "min": 44.21185302734375,
+        "mean": 44.21185302734375,
+        "median": 44.21185302734375,
+        "max": 44.21185302734375
+      },
+      "second": {
+        "n": 1,
+        "min": 64.76065826416016,
+        "mean": 64.76065826416016,
+        "median": 64.76065826416016,
+        "max": 64.76065826416016
+      },
+      "phases": [
+        "Stripped",
+        "Symbols retained"
+      ],
+      "source": "bench/results/2026-12-03-spec13-arm64/conformance/final-release/arm64-release-sizes.txt",
+      "bytes": [
+        46359488,
+        67906472
+      ]
+    },
+    {
+      "fixture": "binary",
+      "scenario": "size",
+      "build": "HPA-default PGO",
+      "metric": "size",
+      "first": {
+        "n": 1,
+        "min": 44.46185302734375,
+        "mean": 44.46185302734375,
+        "median": 44.46185302734375,
+        "max": 44.46185302734375
+      },
+      "second": null,
+      "phases": [
+        "Stripped",
+        "Symbols retained"
+      ],
+      "source": "bench/results/2026-12-04-hpa-pgo-arm64/release-provenance.txt",
+      "bytes": [
+        46621632,
+        null
+      ]
+    }
+  ]
+}

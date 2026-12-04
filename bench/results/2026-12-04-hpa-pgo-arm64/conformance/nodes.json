@@ -1,0 +1,23 @@
+[
+  {
+    "name": "lk1",
+    "operating_system": "linux",
+    "architecture": "arm64",
+    "container_runtime_version": "crun://1.14.1",
+    "kubelet_version": "v1.37.3+litek8s"
+  },
+  {
+    "name": "lk2",
+    "operating_system": "linux",
+    "architecture": "arm64",
+    "container_runtime_version": "crun://1.14.1",
+    "kubelet_version": "v1.37.3+litek8s"
+  },
+  {
+    "name": "lk3",
+    "operating_system": "linux",
+    "architecture": "arm64",
+    "container_runtime_version": "crun://1.14.1",
+    "kubelet_version": "v1.37.3+litek8s"
+  }
+]

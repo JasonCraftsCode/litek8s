@@ -1,0 +1,84 @@
+{
+  "profile": "bundled-hpa",
+  "fixture_commit": "bf8ac05827df3c000d6aebf3bda29e7758b7438f",
+  "versions": {
+    "clientVersion": {
+      "major": "1",
+      "minor": "33",
+      "gitVersion": "v1.33.13",
+      "gitCommit": "c029d48d28322ad0369aabdcf8b656fd3195cd30",
+      "gitTreeState": "clean",
+      "buildDate": "2026-06-11T17:02:03Z",
+      "goVersion": "go1.25.11",
+      "compiler": "gc",
+      "platform": "darwin/arm64"
+    },
+    "kustomizeVersion": "v5.6.0",
+    "serverVersion": {
+      "major": "1",
+      "minor": "37",
+      "gitVersion": "v1.37.3+litek8s",
+      "gitCommit": "0.2.26",
+      "gitTreeState": "clean",
+      "buildDate": "1970-01-01T00:00:00Z",
+      "goVersion": "rust",
+      "compiler": "rustc",
+      "platform": "linux/arm64"
+    }
+  },
+  "helm": "v3.18.6",
+  "nodes": [
+    {
+      "name": "lk1",
+      "runtime": "crun://1.14.1",
+      "kubelet": "v1.37.3+litek8s",
+      "network": "builtin/builtin"
+    },
+    {
+      "name": "lk2",
+      "runtime": "crun://1.14.1",
+      "kubelet": "v1.37.3+litek8s",
+      "network": "builtin/builtin"
+    },
+    {
+      "name": "lk3",
+      "runtime": "crun://1.14.1",
+      "kubelet": "v1.37.3+litek8s",
+      "network": "builtin/builtin"
+    }
+  ],
+  "command": [
+    "/Users/agent/repros/litek8s/compat/run.sh",
+    "--tiers",
+    "L2,L3,M1,W1",
+    "--only",
+    "cronjob_schedules,deploy_ready,deploy_rollout_undo,deploy_scale,job_complete,multi_pod_to_pod,multi_service_spreads,netpol_egress_dns,netpol_ingress_pods,netpol_namespaces,restart_on_crash,svc_clusterip,svc_dns,svc_endpoints,svc_nodeport,workflow_affinity,workflow_helm,workflow_hpa_cpu,workflow_hpa_memory,workflow_placement,workflow_pod_recovery,workflow_pvc_recovery,workflow_topology",
+    "--target",
+    "bundled-hpa",
+    "--out",
+    "/Users/agent/repros/litek8s/target/hpa-pgo/tests/workflows/workflows/corpus"
+  ],
+  "restart_hook": "/Users/agent/repros/litek8s/bench/spec12-cluster.sh",
+  "catalog_sha256": "9e552951cb49475d85e01738c94e63dcecacbe8c0dbb93504922f1b09a6b1577",
+  "integrations": {
+    "cloudProvider": "none",
+    "enableCsi": false,
+    "enableDra": false,
+    "enableRolloutPolicy": false,
+    "hpaController": "builtin",
+    "loadBalancerOwner": "bundled",
+    "localProvisioner": "enabled",
+    "networkProfile": "builtin/builtin",
+    "podNetwork": "builtin",
+    "podRoutesOwner": "bundled",
+    "policyProvider": "builtin",
+    "scheduler": "builtin",
+    "serviceDataplane": "builtin",
+    "storageBackend": "wal",
+    "storageReady": true
+  },
+  "default_provisioners": [
+    "litek8s.dev/local-path"
+  ],
+  "results_sha256": "4f6f07e2374467c3408d04db71d964d76193f424594db23d37e229d23c44ad2b"
+}

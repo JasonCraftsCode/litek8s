@@ -1,0 +1,4 @@
+NAME   STATUS   ROLES           AGE   VERSION
+lk1    Ready    control-plane   45m   v1.37.3+litek8s
+lk2    Ready    <none>          45m   v1.37.3+litek8s
+lk3    Ready    <none>          45m   v1.37.3+litek8s

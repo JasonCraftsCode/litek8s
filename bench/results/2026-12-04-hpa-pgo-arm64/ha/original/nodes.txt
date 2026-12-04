@@ -1,0 +1,5 @@
+NAME   STATUS   ROLES           AGE    VERSION           INTERNAL-IP     OS-IMAGE             CONTAINER-RUNTIME
+lk1    Ready    control-plane   2m3s   v1.33.0+litek8s   192.168.77.11   Ubuntu 24.04.5 LTS   crun://1.14.1
+lk2    Ready    control-plane   2m3s   v1.33.0+litek8s   192.168.77.12   Ubuntu 24.04.5 LTS   crun://1.14.1
+lk3    Ready    control-plane   2m3s   v1.33.0+litek8s   192.168.77.13   Ubuntu 24.04.5 LTS   crun://1.14.1
+lk4    Ready    <none>          2m2s   v1.33.0+litek8s   192.168.77.14   Ubuntu 24.04.5 LTS   crun://1.14.1

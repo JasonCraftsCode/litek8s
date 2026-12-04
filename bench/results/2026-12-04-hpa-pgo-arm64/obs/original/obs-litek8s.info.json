@@ -1,0 +1,49 @@
+{
+ "server_version": "v1.33.0+litek8s",
+ "k3s_version": "",
+ "crun_version": "crun version 1.14.1",
+ "charts": "[]",
+ "pods": [
+  {
+   "ns": "bench",
+   "name": "loggen-5bbc7c8c49-92ll9",
+   "images": [
+    "busybox:1.36"
+   ],
+   "restarts": 0
+  },
+  {
+   "ns": "bench",
+   "name": "loggen-5bbc7c8c49-qgp7p",
+   "images": [
+    "busybox:1.36"
+   ],
+   "restarts": 0
+  },
+  {
+   "ns": "bench",
+   "name": "web-6cff74df77-4b9c2",
+   "images": [
+    "nginx:alpine"
+   ],
+   "restarts": 0
+  },
+  {
+   "ns": "bench",
+   "name": "web-6cff74df77-5q27t",
+   "images": [
+    "nginx:alpine"
+   ],
+   "restarts": 0
+  },
+  {
+   "ns": "bench",
+   "name": "web-6cff74df77-x9bn4",
+   "images": [
+    "nginx:alpine"
+   ],
+   "restarts": 0
+  }
+ ],
+ "mem_total_kib": 3027180
+}

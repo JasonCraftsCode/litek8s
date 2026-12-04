@@ -1,0 +1,63 @@
+{
+ "window_s": 900.0,
+ "buckets": {
+  "crun-shim": {
+   "cpu_s": 0.85,
+   "pct_one_core": 0.094
+  },
+  "litek8s-serve": {
+   "cpu_s": 0.63,
+   "pct_one_core": 0.07
+  },
+  "litek8s.service (short-lived)": {
+   "cpu_s": 0.198,
+   "pct_one_core": 0.022
+  },
+  "os/other": {
+   "cpu_s": 0.182,
+   "pct_one_core": 0.02
+  },
+  "sshd": {
+   "cpu_s": 0.0,
+   "pct_one_core": 0.0
+  },
+  "user.slice (short-lived)": {
+   "cpu_s": 0.013,
+   "pct_one_core": 0.001
+  },
+  "workload": {
+   "cpu_s": 27.107,
+   "pct_one_core": 3.012
+  }
+ },
+ "categories": {
+  "control-plane": {
+   "cpu_s": 0.828,
+   "pct_one_core": 0.092
+  },
+  "node-agent": {
+   "cpu_s": 0.013,
+   "pct_one_core": 0.001
+  },
+  "os/other": {
+   "cpu_s": 0.182,
+   "pct_one_core": 0.02
+  },
+  "runtime": {
+   "cpu_s": 0.85,
+   "pct_one_core": 0.094
+  },
+  "workload": {
+   "cpu_s": 27.107,
+   "pct_one_core": 3.012
+  }
+ },
+ "write_syscall_kib": {
+  "crun-shim": 2637,
+  "litek8s-serve": 577,
+  "workload": 2319
+ },
+ "busy_cpu_s": 28.98,
+ "system_busy_pct_of_all_cpus": 1.614,
+ "ncpu": 2
+}

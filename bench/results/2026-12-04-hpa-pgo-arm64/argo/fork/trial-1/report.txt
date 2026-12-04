@@ -1,0 +1,68 @@
+Argo CD chart 10.10.5 (defaults), 2 vCPU / 2048 MiB arm64 guests on Apple M4 Max, litek8s `bf8ac05827df3c000d6aebf3bda29e7758b7438f`; runs: raw
+
+### Time
+
+| | litek8s (crun) |
+|---|---|
+| `helm install` → all Argo CD pods Ready, images pulled | 26.1 s |
+| … again after `helm uninstall`, images cached | 12.4 s (12.4–12.5, n=3) |
+| … of which `helm install` itself (pre-install hook Job) | 1.8 s (1.7–1.9, n=3) |
+| Application `guestbook` → Synced + Healthy, first (clone, image pull) | 12.9 s |
+| … recreated (cached) | 0.6 s (0.6–0.7, n=3) |
+| Application `helm-guestbook` → Synced + Healthy, first | 1.2 s |
+| … recreated | 1.2 s (0.9–1.3, n=3) |
+| helm parameter replicaCount 1 → 2: re-synced, 2 pods Ready | 1.0 s (0.9–1.2, n=3) |
+| replicaCount 2 → 1: re-synced | 0.7 s (0.4–1.0, n=3) |
+| managed Deployment deleted → recreated by self-heal | 0.3 s (0.3–7.5, n=3) |
+| … → Available again, app Synced + Healthy | 0.4 s (0.4–7.5, n=3) |
+
+### Memory, PSS MiB (`raw`)
+
+| | litek8s (crun) |
+|---|---|
+| Orchestrator, no Argo CD (control plane + runtime + addons) | 21 |
+| Orchestrator, Argo CD + 1 app idle | 92 |
+| … control plane (k3s-server / litek8s apiserver) | 90 |
+| … container runtime (containerd, shims, pause / crun shims) | 3 |
+| … addon pods (CoreDNS) | 0 |
+| Argo CD pods, idle with 1 app | 392 |
+| Orchestrator, peak while syncing (5 s samples) | 92 |
+| Argo CD pods, peak while syncing | 458 |
+| Guest MemAvailable, no Argo CD | 1703 |
+| Guest MemAvailable, Argo CD + 1 app idle | 1363 |
+| Guest MemAvailable, lowest while syncing | 1237 |
+| Control plane after the 5 min idle window | 90 |
+| Argo CD application/applicationset controller | 157 |
+| Argo CD dex | 87 |
+| Argo CD notifications controller | 36 |
+| Argo CD redis | 23 |
+| Argo CD repo server | 49 |
+| Argo CD server | 41 |
+
+### Idle CPU with Argo CD and 1 synced app, % of one vCPU (`raw`)
+
+| | litek8s (crun) |
+|---|---|
+| whole guest busy | 0.71 |
+| control-plane | 0.21 |
+| runtime | 0.00 |
+| addons | 0.00 |
+| argocd | 0.39 |
+| workload | 0.01 |
+| os/other | 0.11 |
+
+### API requests seen by the API server (`raw`)
+
+| | litek8s (crun) |
+|---|---|
+| no Argo CD (60 s) | 0.02/s |
+| Argo CD + 1 app idle | 0.10/s |
+| during the GitOps steps (all clients) | 8.76/s |
+| … of which the benchmark driver: GETs + other kubectl runs | 179 + 24 |
+| during the GitOps steps without the driver's GETs | 7.40/s |
+| open watches, no Argo CD | 0 |
+| open watches, Argo CD + 1 app | 93 |
+
+litek8s (crun), idle window (300 s, 30 requests): WATCH secrets 13, WATCH configmaps 6, WATCH applications 4, WATCH appprojects 3, WATCH applicationsets 2, GET (discovery, openapi, ...) 1, PATCH applications 1
+
+litek8s (crun), sync window (131 s, 1150 requests): GET applications 218, GET (discovery, openapi, ...) 183, PATCH applications 150, POST events 143, GET deployments 103, GET namespaces 78, GET services 36, PUT applications 26, POST deployments 11, DELETE deployments 10, LIST pods 8, LIST deployments 8

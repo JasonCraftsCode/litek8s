@@ -1,0 +1,1 @@
+{"tool": "litek8s", "up_s": [2.43, 2.41, 2.94], "up_s_median": 2.43, "pod_s": [3.2, 3.17, 3.78], "pod_s_median": 3.2, "mem": "245.6 MiB footprint, 1148.8 MiB used in the guest", "cpu_pct": 0.23, "mem5": "269.0 MiB footprint, 1163.0 MiB used in the guest", "disk_mib": 242.0, "warm_up_s": [2.97, 3.11, 2.95]}

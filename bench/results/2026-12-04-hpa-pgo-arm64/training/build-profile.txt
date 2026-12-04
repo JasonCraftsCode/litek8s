@@ -1,0 +1,11 @@
+rustc 1.90.0 (1159e78c4 2025-09-14)
+commit-hash: 1159e78c4747b02ef996e55082b704c09b970588
+host: aarch64-unknown-linux-musl
+release: 1.90.0
+LLVM version: 20.1.8
+PGO shim: 24028 counts × 320480
+PGO worker: 2705809 counts × 2277
+PGO follower: 78716725 counts × 59
+PGO single: 100856161 counts × 31
+PGO leader: 154010026 counts × 10
+Using PGO profile for aarch64-unknown-linux-musl (6a5cff9bbe91f3cc20c6a3e745af60537051c222dbc30457e778a4eb4c86d937)

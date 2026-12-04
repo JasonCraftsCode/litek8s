@@ -1,0 +1,5 @@
+2026-12-04T06:30:00Z
+Darwin arm64
+Apple M4 Max
+16
+QEMU emulator version 11.1.1

@@ -1,0 +1,3 @@
+phase=passed
+check_exit=0
+teardown_exit=0

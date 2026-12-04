@@ -47,8 +47,8 @@ class Workload:
         self.k("apply", "-f", "-", input=json.dumps({"apiVersion": "v1", "kind": "List",
                                                       "items": resources}))
 
-    def in_namespace(self, *args):
-        return self.k(*self.ns, *args)
+    def in_namespace(self, *args, **kwargs):
+        return self.k(*self.ns, *args, **kwargs)
 
     def wait_for_nodes(self, count):
         deadline = time.monotonic() + 90
@@ -169,11 +169,13 @@ class Workload:
             while time.monotonic() < deadline:
                 try:
                     self.k("--request-timeout=2s", "get", "--raw", "/readyz", timeout=5)
+                    # The API can be ready before the local agent reconnects.
+                    self.in_namespace("--request-timeout=2s", "logs", "probe", "--tail=1", timeout=5)
                     break
                 except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
                     time.sleep(0.5)
             else:
-                raise RuntimeError("original leader did not rejoin")
+                raise RuntimeError("the original leader did not restore its API and probe log stream")
 
     def wait_for_service(self, version, replicas):
         deadline = time.monotonic() + 25
@@ -294,6 +296,40 @@ def train_resize(work, pods):
                           "--for=jsonpath={.status.containerStatuses[0].resources.requests.cpu}=25m")
         resized.append(name)
     return resized
+
+
+def train_autoscaling(work, desired_replicas):
+    integrations = json.loads(work.k("get", "--raw", "/litek8s/v1/integrations"))
+    if integrations.get("hpaController") != "builtin":
+        raise RuntimeError("PGO training requires the built-in HPA controller")
+    hpa = {
+        "apiVersion": "autoscaling/v2",
+        "kind": "HorizontalPodAutoscaler",
+        "metadata": {"name": "web", "namespace": NAMESPACE},
+        "spec": {
+            "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"},
+            "minReplicas": desired_replicas - 1,
+            "maxReplicas": desired_replicas,
+            "metrics": [{
+                "type": "Resource",
+                "resource": {
+                    "name": "memory",
+                    # Even the idle web container exceeds this working set.
+                    "target": {"type": "AverageValue", "averageValue": "1Ki"},
+                },
+            }],
+        },
+    }
+    work.apply(hpa)
+    work.in_namespace("wait", "hpa/web", "--timeout=120s",
+                      f"--for=jsonpath={{.status.desiredReplicas}}={desired_replicas}", timeout=125)
+    status = json.loads(work.in_namespace("get", "hpa/web", "-o", "json"))["status"]
+    if not status.get("lastScaleTime") or not any(
+        metric.get("resource", {}).get("name") == "memory"
+        for metric in status.get("currentMetrics", [])
+    ):
+        raise RuntimeError(f"HPA did not scale from Pod memory metrics: {status}")
+    return status
 
 
 def exercise(work, stage, topology, tag, nodes):
@@ -417,7 +453,10 @@ wait
         results["rollout_ms"] = timed(upgrade)
         results["upgraded_endpoints"] = work.wait_for_service("v2", count)
         scale_started = time.monotonic()
-        work.in_namespace("scale", "deployment/web", f"--replicas={count + 1}")
+        if train_v137:
+            results["autoscaler_status"] = train_autoscaling(work, count + 1)
+        else:
+            work.in_namespace("scale", "deployment/web", f"--replicas={count + 1}")
         wait_rollout()
         endpoints = work.wait_for_service("v2", count + 1)
         results["scale_ms"] = (time.monotonic() - scale_started) * 1000
