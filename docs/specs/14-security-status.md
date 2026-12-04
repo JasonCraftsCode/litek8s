@@ -11,8 +11,8 @@ and qualification gates.
 
 | Piece | Candidate behavior | Work and evidence still needed |
 | --- | --- | --- |
-| 1. Private agent authorization | Worker lookups are scoped to the current Node and assigned Pod UID. Projected tokens use the declared ServiceAccount, audience and lifetime. Legacy lookups derive scope from an active workload. Denial audits are bounded metadata. | Extend mixed-version qualification to worker replacement during failover and complete CRI and persistent CSI workflows. |
-| 2. Configurable API transport and authenticated dev | Verified HTTPS is the default. The explicit HTTP override emits a Kubernetes Warning. Both dev profiles boot a two-node cluster and keep the data across profile switches. | Rehearse a rolling upgrade of an existing HTTP installation. Qualify forwarded and upgraded request paths against external frontends. |
+| 1. Private agent authorization | Worker lookups are scoped to the current Node and assigned Pod UID. Projected tokens use the declared ServiceAccount, audience and lifetime. Legacy lookups derive scope from an active workload. Denial audits are bounded metadata. | Extend mixed-version qualification to worker replacement during failover and complete persistent CSI workflows. |
+| 2. Configurable API transport and authenticated dev | Verified HTTPS is the default. The explicit HTTP override emits a Kubernetes Warning. Both dev profiles boot a two-node cluster and keep the data across profile switches. | Qualify forwarded and upgraded request paths against external frontends. |
 | 3. Untrusted workloads and Pod Security | Scheduler and agent require the built-in IPv4 crun guard. Pod Security supports warn, audit and version labels. Default baseline is opt-in. | Qualify enforcement loss on running Pods and NodePort behavior. Complete upstream policy parity and the external runtime, CNI and dual-stack matrix. |
 | 4. Security warnings | An authenticated status endpoint, startup logs, Kubernetes Warning Events and a TUI indication expose active settings. Embedded Raft members and external-etcd frontends have status entries. | Check the rendered Headlamp view and warning expiry and rediscovery after restart. |
 | 5. Kubernetes-facing authentication and authorization | Node HTTP access covers assigned objects, Pod collections scoped to the current Node, its own Lease, delegated token and subject reviews, and guarded status writes. Structured JWT issuer configuration includes CEL mapping, audience checks and atomic reload. | Compare the broader Node and NodeRestriction behavior and list/watch cases against the pinned upstream reference. Rehearse aggregation during CA rotation. |
@@ -22,6 +22,8 @@ and qualification gates.
 | 9. macOS signing and notarization | Release workflow supports Developer ID signing, notarizing and stapling a signed installer, then hashing and attesting the final artifacts. | Provision release credentials. Verify Gatekeeper and run `dev up` from a notarized installer. |
 
 ## Qualification evidence
+
+[Paired ARM64 measurements and raw samples](../../bench/results/2026-12-03-spec14-arm64/README.md)
 
 - The native ARM64 macOS test suite at `0fa0a2f5` passed all 1,382 library
   unit tests, 77 integration tests, and the binary unit test. Nine
@@ -132,7 +134,8 @@ and qualification gates.
 - The API benchmark compared `48377ee3` and `8d986f01` across three pairs.
   No scenario exceeded the 20% regression threshold in all three pairs.
   Median write-to-watch p99 was 0.161 and 0.181 ms. The runner reported
-  high host load. The log is `/tmp/litek8s-spec14-api-perf-8d986f01.log`.
+  high host load and marked the checkout dirty. The log is
+  `/tmp/litek8s-spec14-api-perf-8d986f01.log`.
 - The same revisions ran three pairs of the single-node PGO workload on
   the standard 2 GiB, two-vCPU VM. Both plain-release binaries were stripped
   static musl builds. Idle PSS was 33.137 and 33.914 MiB, idle CPU was
@@ -195,6 +198,11 @@ and qualification gates.
   then served as a digest-pinned image from a verified local registry.
   See `/tmp/litek8s-spec14-dra-native-build.log` and
   `/tmp/litek8s-spec14-dra-8d986f01.log`.
+- The two-node CRI workflow at `8d986f01` passed with containerd v2.1.6,
+  runc v1.3.4 and CNI plugins v1.8.0. It verified cross-node traffic and
+  API streams, Helm install, upgrade, rollback and uninstall, and
+  containerd restart with the same Pod and container identities. Both
+  nodes released all Pod addresses. See `/tmp/litek8s-spec14-cri-8d986f01-2.log`.
 - Rust 1.99 Clippy completed for both `84fa782a` and the integrated code.
   The candidate has additional warnings about argument counts, redundant
   borrows and small collection idioms. Logs are
