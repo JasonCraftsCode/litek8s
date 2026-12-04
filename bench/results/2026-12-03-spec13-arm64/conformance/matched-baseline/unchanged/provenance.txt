@@ -1,0 +1,6 @@
+revision=5e3332fc440edd86df1f4e0ffa89d8fee2098add
+fixture_revision=1e80735971d5f102289ea84c32c147424a2802bb
+acceleration=hvf
+architecture=arm64
+fixture_image_sha256=50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e
+build_flags=Rust 1.90.0 Alpine aarch64-unknown-linux-musl, cargo build --release --locked, LITEK8S_RELEASE=1, CARGO_PROFILE_RELEASE_STRIP=symbols

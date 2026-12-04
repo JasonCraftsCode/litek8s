@@ -1,0 +1,6 @@
+revision=f81a9c5f95912fd97b7c8aa4966301aeae84a253
+fixture_revision=d97274be68719c96b3528b386ab9d16756f9fb0c
+acceleration=hvf
+architecture=arm64
+fixture_image_sha256=50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e
+build_flags=Upstream v1.37.3 package release
