@@ -1,0 +1,22 @@
+{
+  "allow_all": {
+    "keepalive_p50_ms": 0.2052915,
+    "keepalive_p99_ms": 0.330333
+  },
+  "rbac": {
+    "keepalive_p50_ms": 0.2078335,
+    "keepalive_p99_ms": 0.315209,
+    "full_tls_p50_ms": 2.216375,
+    "full_tls_p99_ms": 2.578458
+  },
+  "rbac_metadata_audit": {
+    "keepalive_p50_ms": 0.4087505,
+    "keepalive_p99_ms": 0.601417,
+    "audit_bytes_so_far": 491400
+  },
+  "allow_http": {
+    "keepalive_p50_ms": 0.20500049999999997,
+    "keepalive_p99_ms": 0.3335,
+    "warning_header_bytes": 99
+  }
+}

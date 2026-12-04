@@ -178,6 +178,10 @@ and qualification gates.
   registration, topology, attach recovery, static rebinding, Retain and
   Delete reclaim behavior, and `ReadWriteOncePod` handoff. See
   `/tmp/litek8s-spec14-csi-persistent-8d986f01.log`.
+- The real CSI expansion fixture at `8d986f01` interrupted node expansion
+  with a worker restart and retried it successfully. The PV and PVC grew
+  to 128 MiB, the mounted filesystem grew, and the writer preserved data
+  and kept progressing. See `/tmp/litek8s-spec14-csi-expansion-8d986f01.log`.
 - The three-node upgrade fixture rolled an existing WAL deployment from
   `48377ee3` to `8d986f01` and back. It deployed fresh Pods on both workers
   after each stage, including while the API server and workers ran different
