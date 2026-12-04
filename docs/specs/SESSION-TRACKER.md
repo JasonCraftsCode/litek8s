@@ -21,7 +21,7 @@
 | `docs/specs/08-ai-inference-mesh.md` | P3 | Deferred | Reabrir después de multi-VM liviano, scheduler por capacidad y conectividad privada |
 | `docs/specs/09-pod-certificates.md` | P1 | Implementado | `hostPath` type y `mountPropagation` en crun, luego instalar Substrate (`docs/substrate.md`) |
 | [`docs/specs/11-kubernetes-integrations.md`](11-kubernetes-integrations.md) | Por definir | Implementado, validación de release pendiente | Completar la validación de release después de Spec 12 |
-| [`docs/specs/12-kubernetes-workflow-coverage.md`](12-kubernetes-workflow-coverage.md) | P1 | 14 de 27 piezas integradas en `main` (`19240882`) | Continuar desde [el relevo de Spec 12](12-workflow-status.md#handoff). Las piezas 9 y 10 están integradas y pasaron las pruebas posteriores a la integración. [Estado por pieza](12-workflow-status.md#piece-progress) · [Referencia de cobertura y rendimiento](12-workflow-baseline.md) |
+| [`docs/specs/12-kubernetes-workflow-coverage.md`](12-kubernetes-workflow-coverage.md) | P1 | Completado en `main` (`5e3332f`) | La validación ARM64 pasó los 419 casos de conformidad y los 85 casos básicos. Se conservaron las mediciones con y sin PGO. [Seguimiento de Spec 12](12-workflow-status.md#handoff). [Estado por pieza](12-workflow-status.md#piece-progress) · [Referencia de cobertura y rendimiento](12-workflow-baseline.md) |
 | [`docs/specs/13-kubernetes-1.37-conformance.md`](13-kubernetes-1.37-conformance.md) | Por definir | Borrador | Reutilizar la referencia completada de Spec 12, validar el runner y medir la primera ejecución de conformidad v1.37.3. [Estado por pieza](13-conformance-status.md) |
 
 ## Sesión actual recomendada
