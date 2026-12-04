@@ -1,0 +1,27 @@
+{
+  "target": "amd64-candidate",
+  "mode": "qualification",
+  "suite_version": "v1.37.3",
+  "checksums": {
+    "archive": "57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33",
+    "kubectl": "9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c"
+  },
+  "revision": "0489493bb0c95c02f4c873862f5eea6c5361286b",
+  "build_flags": "Rust 1.90.0 Alpine x86_64-unknown-linux-musl, dev/cargo build --release --locked, LITEK8S_RELEASE=1, CARGO_PROFILE_RELEASE_STRIP=symbols",
+  "client_platform": "linux-amd64",
+  "runtime": "crun",
+  "network_profile": "bundled-wireguard",
+  "node_count": 3,
+  "seed": 137003,
+  "parallel_workers": 2,
+  "serial_workers": 1,
+  "focus": "\\[Conformance\\]",
+  "skip": "",
+  "exit_codes": {
+    "parallel": 0,
+    "serial": 0
+  },
+  "problems": [],
+  "node_platforms": "linux-amd64",
+  "seconds": 3197
+}

@@ -110,6 +110,12 @@ three nodes, direct crun, and litek8s's built-in networking, DNS, policy,
 and local storage with the default feature settings.
 [First run](../../bench/results/2026-12-03-spec13-arm64/conformance/final-release/arm64-first/summary.md) · [Repeat](../../bench/results/2026-12-03-spec13-arm64/conformance/final-release/arm64-repeat/summary.md)
 
+The Linux AMD64 release also passed **462/462** in 53m 17s with zero
+failures, skips, or missing cases. The AMD64 cluster used QEMU TCG for
+functional coverage. The historical 1-GiB footprint benchmark still
+requires native AMD64 KVM hardware.
+[Final conformance reports](../../bench/results/2026-12-03-spec13-arm64/conformance/final-release/README.md)
+
 The combined candidate passed 1,522 macOS Rust tests with nine skips,
 1,529 native Linux Rust tests with eleven ignored tests, and 48 offline
 fixture tests. The release bundle contains the 46,359,488-byte ARM64
@@ -121,10 +127,10 @@ training roles exercised live resize and mutating admission policy.
 An independent rebuild with the pinned release image and checked-in PGO
 inputs reproduced the executable checksum, including the copy extracted
 from the package. The exact PGO build passed 91 modern compatibility
-cases, 57 legacy cases, all
-required bundled workflows at 92/100, the pinned DRA driver workflow,
-CSI, CRI, CNI, and APF checks, the pre-Spec 13 live upgrade, and the
-signed macOS guest smoke test. The two optional HPA workflow cases
+cases, 57 legacy cases, all required bundled workflows at 92/100, and
+the pinned DRA driver workflow. It also passed the CSI, CRI, CNI, and
+APF checks, the pre-Spec 13 live upgrade, and the signed macOS guest
+smoke test. The two optional HPA workflow cases
 require `--hpa-controller=builtin`.
 [Release replay](../../target/spec13/final-release-replay-arm64.WWTWp4/build.log) · [Compatibility and workflows](../../target/spec13/workflow-arm64.fgtEya/diagnostics.txt) · [Qualification stages](../../target/spec13/combined-qualification-arm64.PRBX9M/stages.txt)
 
