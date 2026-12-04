@@ -1,0 +1,8 @@
+Linux 6.8.0-147-generic aarch64
+crun version 1.14.1
+commit: de537a7965bfbe9992e2cfae0baeb56a08128171
+rundir: /run/user/1000/crun
+spec: 1.0.0
++SYSTEMD +SELINUX +APPARMOR +CAP +SECCOMP +EBPF +WASM:wasmedge +YAJL
+iptables	1.8.10-3ubuntu2
+9fe8aadd5aab9421978c7ac95de6fad304a3c4c0ce9dbf4127579779e0699080  /home/bench/core-pgo/kubectl

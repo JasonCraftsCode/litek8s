@@ -1,0 +1,22 @@
+base_ref=5e3332fc440edd86df1f4e0ffa89d8fee2098add
+base_sha=5e3332fc440edd86df1f4e0ffa89d8fee2098add
+head_sha=ba5fb2c5614ddfaffe49a532d78638f7ccb4fc39
+head_dirty=no
+host=Linux 6.8.0-147-generic aarch64
+pairs=3
+CARGO_TARGET_DIR=/cache/api-musl
+target=aarch64-unknown-linux-musl
+PERF_SECS=1
+PERF_RUNS=3
+PERF_CONC=32
+PERF_OBJECTS=1000
+PERF_REPLICAS=100
+PERF_MEMORY=0
+PERF_TOLERANCE=0.20
+build_command=dev/cargo rustc --profile bench --bench api_load --message-format=json -- --remap-path-prefix=CHECKOUT=CHECKOUT
+base_command=api-load-base --bench --save-baseline
+head_command=api-load-head --bench
+base_cargo=cargo 1.90.0 (840b83a10 2025-07-30)
+base_rustc=rustc 1.90.0 (1159e78c4 2025-09-14)
+head_cargo=cargo 1.90.0 (840b83a10 2025-07-30)
+head_rustc=rustc 1.90.0 (1159e78c4 2025-09-14)

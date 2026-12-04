@@ -1,0 +1,27 @@
+{
+  "target": "arm64-merged-pgo",
+  "mode": "qualification",
+  "suite_version": "v1.37.3",
+  "checksums": {
+    "archive": "cf465aeedf7385879e94e57f512d08502ec4f51d6b41fe8e60502382517eb8da",
+    "kubectl": "da160b41491cc5c5e575d78bb665810fb900f70fad666d834094b24ec56d304f"
+  },
+  "revision": "ba5fb2c5614ddfaffe49a532d78638f7ccb4fc39",
+  "build_flags": "Rust 1.90.0 Alpine aarch64-unknown-linux-musl, dev/cargo build --release --locked, LITEK8S_RELEASE=1, CARGO_PROFILE_RELEASE_STRIP=symbols; -Cprofile-use=/work/target/musl/pgo-profiles/b082ed4d11277ba2972f4de3ae51c266eb5d2ffa5c12b5f9e2c6a72239ca88e9.profdata; five roles weighted 5:4:3:2:1",
+  "client_platform": "linux-arm64",
+  "runtime": "crun",
+  "network_profile": "bundled-wireguard",
+  "node_count": 3,
+  "seed": 137003,
+  "parallel_workers": 2,
+  "serial_workers": 1,
+  "focus": "\\[Conformance\\]",
+  "skip": "",
+  "exit_codes": {
+    "parallel": 0,
+    "serial": 0
+  },
+  "problems": [],
+  "node_platforms": "linux-arm64",
+  "seconds": 2896
+}

@@ -87,6 +87,12 @@ execution when the release gate moved to PGO. The PGO executable passed
 the garbage-collection cycle case and both scheduler preemption cases
 in a focused run on a fresh cluster. [Interrupted standard report](../../target/spec13/arm64-merged-stock-linux.WTIKcU/conformance-linux/report/summary.md) · [PGO diagnostic](../../target/spec13/arm64-pgo-focused.mGKlcm/conformance-linux/report/summary.md)
 
+Two fresh clusters at `ba5fb2c5` passed 462/462 with the packaged PGO
+executable. The same binary passed the compatibility, upgrade, macOS
+guest and integration checks. The paired real-Pod and in-process API
+benchmarks isolate the Spec 13 change before merging Spec 14.
+[Full ARM64 PGO results](../../bench/results/2026-12-03-spec13-arm64/conformance/spec13-pgo/README.md) · [Matched PGO comparisons](../../bench/results/2026-12-03-spec13-arm64/pgo-spec13-release/README.md)
+
 ## Initial baseline checks
 
 - The released v1.37.3 test binary and the pinned conformance YAML have the same 462 distinct full names after normalizing whitespace. The binary lists 433 parallel and 29 serial cases. Twenty-two names carry a minimum kubelet version above the unchanged litek8s metadata. The lab-only revision `2c284193821a814a2e4063287fd022a801abfa29` changes server and node version reporting to `v1.37.3+litek8s`. [Inventory check](../../target/spec13/input/inventory-check.txt) · [Version-gated names](../../target/spec13/input/inventory-name-delta.json)

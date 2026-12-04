@@ -1,0 +1,10 @@
+architecture=arm64
+cpus_per_guest=2
+mib_per_guest=2048
+os_image_sha256=50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e
+cache=shared warmed BusyBox
+pgo_role_weights=5:4:3:2:1
+Darwin devsetup-mac 27.2.0 Darwin Kernel Version 27.2.0: Wed Oct 14 23:44:56 PDT 2026; root:xnu-13432.41.4~25/RELEASE_ARM64_T6041 arm64
+QEMU emulator version 11.1.1
+Copyright (c) 2003-2026 Fabrice Bellard and the QEMU Project developers
+Apple M4 Max
