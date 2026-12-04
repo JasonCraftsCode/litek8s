@@ -48,6 +48,10 @@ case "$action" in
         printf '%s' "$MACOS_NOTARY_KEY" | base64 -D > "$stage/AuthKey.p8"
         mkdir "$stage/payload"
         tar -xzf "$artifact" -C "$stage/payload" --strip-components=1
+        mkdir -p "$stage/payload/share/litek8s"
+        for file in LICENSE NOTICE THIRD-PARTY.md README.md; do
+            mv "$stage/payload/$file" "$stage/payload/share/litek8s/$file"
+        done
         codesign --verify --strict --verbose "$stage/payload/bin/litek8s"
         pkg="${artifact%.tar.gz}.pkg"
         pkgbuild --root "$stage/payload" --install-location /usr/local \
