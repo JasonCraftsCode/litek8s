@@ -13,7 +13,7 @@ and qualification gates.
 | --- | --- | --- |
 | 1. Private agent authorization | Worker lookups are scoped to the current Node and assigned Pod UID. Projected tokens use the declared ServiceAccount, audience and lifetime. Legacy lookups derive scope from an active workload. Denial audits are bounded metadata. | Extend mixed-version qualification to worker replacement during failover. |
 | 2. Configurable API transport and authenticated dev | Verified HTTPS is the default. The explicit HTTP override emits a Kubernetes Warning. Both dev profiles boot a two-node cluster and keep the data across profile switches. | Qualify forwarded and upgraded request paths against external frontends. |
-| 3. Untrusted workloads and Pod Security | Scheduler and agent require the built-in IPv4 crun guard. Pod Security supports warn, audit and version labels. Default baseline is opt-in. | Finish workflow and conformance qualification with baseline enabled before changing the installer default. Qualify NodePort for guarded workloads and complete upstream policy parity and the external runtime, CNI and dual-stack matrix. |
+| 3. Untrusted workloads and Pod Security | Scheduler and agent require the built-in IPv4 crun guard. Pod Security supports warn, audit and version labels. Default baseline is opt-in. | Finish conformance qualification with baseline enabled before changing the installer default. Qualify NodePort for guarded workloads and complete upstream policy parity and the external runtime, CNI and dual-stack matrix. |
 | 4. Security warnings | An authenticated status endpoint, startup logs, Kubernetes Warning Events and a TUI indication expose active settings. Embedded Raft members and external-etcd frontends have status entries. | Check the rendered Headlamp view and warning expiry and rediscovery after restart. |
 | 5. Kubernetes-facing authentication and authorization | Node HTTP access covers assigned objects, Pod collections scoped to the current Node, its own Lease, delegated token and subject reviews, and guarded status writes. Structured JWT issuer configuration includes CEL mapping, audience checks and atomic reload. | Compare the broader Node and NodeRestriction behavior and list/watch cases against the pinned upstream reference. Rehearse aggregation during CA rotation. |
 | 6. Enrollment, peer and administrator credentials | Routine admin certificates last seven days. Local recovery lasts one hour. Fresh clusters use a separate human client CA. Operators can overlap external client CAs and revoke individual client certificates through a shared ConfigMap. Workers can enroll with a short-lived token scoped to their name and reconnect with a revocable per-node password that they renew automatically. Embedded Raft has staged mTLS, scoped certificate-bound server invitations, and authenticated membership removal. Built-in administrator CA rotation stages overlapping trust before switching issuers. | Exercise worker renewal and revocation across frontends. |
@@ -194,6 +194,10 @@ and qualification gates.
 - All 85 L0–L3 compatibility cases passed on the bundled three-node ARM64
   fixture with `--pod-security-baseline` enabled at `8d986f01`. See
   `/tmp/litek8s-spec14-baseline-policy-e7cf2b96.log`.
+- With `--pod-security-baseline` enabled, the same three-node profile
+  scored 92/100 and passed every required Spec 12 workflow. The profile
+  disabled HPA and omitted its eight optional points. See
+  `/tmp/litek8s-spec14-baseline-workflow-8d986f01.log`.
 - The three-node inline CSI fixture at `8d986f01` used the stock hostpath
   provider. It checked lifecycle and secret wiring, separate volumes,
   read-only publication, recovery across a worker restart, and ordinary
@@ -247,8 +251,9 @@ and qualification gates.
 Record the final candidate and merge revisions and associate each
 verification run with its build, backing store, runtime and network
 profile. Use the repository's paired API benchmark and PGO workload
-harness for resource validation. Signed release qualification needs the
-publisher's Developer ID and notarization credentials. Verify Gatekeeper
-and `dev up` with the resulting distribution artifact.
+harness for resource validation. Signed macOS qualification is deferred
+from the merge to the release environment, where the publisher can use
+Developer ID and notarization credentials. Verify Gatekeeper and
+`dev up` with the resulting distribution artifact.
 
 [Spec 14 qualification](14-security-hardening.md#order-qualification-and-handoff)
