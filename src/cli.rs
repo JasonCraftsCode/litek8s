@@ -439,6 +439,8 @@ enum Command {
         allow_http: bool,
         #[arg(long, help = "Enforce Pod Security Baseline in ordinary namespaces without an enforce label")]
         pod_security_baseline: bool,
+        #[arg(long, hide = true)]
+        pod_security_baseline_on_install: bool,
         #[arg(long, help = "Directory for the object log; omit to keep objects in memory only")]
         data_dir: Option<PathBuf>,
         #[arg(
@@ -990,6 +992,7 @@ pub async fn run() -> Result<()> {
             listen,
             allow_http,
             pod_security_baseline,
+            pod_security_baseline_on_install,
             data_dir,
             encryption_provider_config,
             kubeconfig,
@@ -1067,6 +1070,7 @@ pub async fn run() -> Result<()> {
                 listen,
                 allow_http,
                 pod_security_baseline,
+                pod_security_baseline_on_install,
                 data_dir,
                 encryption_provider_config,
                 kubeconfig_out: kubeconfig,

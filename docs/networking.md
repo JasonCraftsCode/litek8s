@@ -399,10 +399,15 @@ to addresses visible at its filter hook. NodePort traffic may carry
 a translated source address depending on the forwarding path. External
 CRI or CNI and dual-stack profiles still need a qualified guard provider.
 
-`--pod-security-baseline` enables the default baseline policy for ordinary
-namespaces. Before enabling it on an existing cluster, use namespace
-`pod-security.kubernetes.io/warn` and `audit` labels to find affected
-workloads. System namespaces retain their explicit policies.
+Fresh clusters created with `litek8s install server` use baseline for
+ordinary namespaces without an explicit enforcement label. That default
+is stored once for the cluster and shared by its API frontends. Existing
+clusters retain their policy when they upgrade. For a direct server start,
+`--pod-security-baseline` opts into baseline. Before enabling it on an
+existing cluster, use namespace `pod-security.kubernetes.io/warn` and
+`audit` labels to find affected workloads. Use an explicit namespace
+enforcement label for a workload exception. System namespaces retain
+their explicit policies.
 
 ## Testing it
 

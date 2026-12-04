@@ -70,12 +70,18 @@ pub(crate) const KUBERNETES_SERVICE_IP: &str = "10.43.0.1";
 /// 30000-32767.
 const NODE_PORTS: i64 = 2768;
 
+fn pod_security_default_key() -> ObjectKey {
+    ObjectKey::new(super::registry::INTERNAL_GROUP, "security-settings", "", "pod-security-default")
+}
+
 pub struct ApiServerConfig {
     pub listen: SocketAddr,
     /// Accept plaintext requests alongside TLS on the primary listener.
     pub allow_http: bool,
     /// Use Baseline enforcement for namespaces without an explicit policy.
     pub pod_security_baseline: bool,
+    /// Seed Baseline as the cluster's default on an installed cluster's first bootstrap.
+    pub pod_security_baseline_on_install: bool,
     /// Where the object WAL lives; `None` keeps everything in memory.
     pub data_dir: Option<PathBuf>,
     /// Optional Kubernetes EncryptionConfiguration for persistent object storage.
@@ -250,6 +256,7 @@ pub struct ApiState {
     audit: Option<Arc<audit::Audit>>,
     security: super::security::Status,
     pod_security_baseline: bool,
+    pod_security_baseline_on_install: bool,
     /// This state, for the admission of its own writes (`admit_internal`),
     /// which calls webhooks with an `Arc`. Set by [`ApiState::adopt`].
     me: std::sync::OnceLock<std::sync::Weak<ApiState>>,
@@ -324,6 +331,7 @@ impl ApiState {
             audit: None,
             security: super::security::Status::default(),
             pod_security_baseline: false,
+            pod_security_baseline_on_install: false,
             me: Default::default(),
             rbac: Default::default(),
         };
@@ -418,6 +426,7 @@ impl ApiState {
         } else {
             self.register_stored_crds();
         }
+        self.bootstrap_pod_security()?;
         self.verify_service_network()?;
         if self.integrations().enable_rollout_policy {
             self.ensure(
@@ -549,6 +558,24 @@ impl ApiState {
             }))?;
         }
         Ok(())
+    }
+
+    fn bootstrap_pod_security(&self) -> Result<()> {
+        // The first installed server records the choice before creating the
+        // built-in namespaces. Every frontend then uses the shared policy.
+        if !self.pod_security_baseline_on_install
+            || self.store.get(&join::service_network_profile_key()).is_some()
+            || self.store.get(&ObjectKey::new("networking.k8s.io", "servicecidrs", "", "kubernetes")).is_some()
+            || self.store.get(&ObjectKey::new("", "namespaces", "", "default")).is_some()
+            || self.store.get(&ObjectKey::new("", "namespaces", "", "kube-system")).is_some()
+        {
+            return Ok(());
+        }
+        let record = json!({"metadata": {"name": "pod-security-default", "uid": random_uid()}, "policy": "baseline"});
+        match self.store.create(pod_security_default_key(), record) {
+            Ok(_) | Err(StoreError::AlreadyExists) => Ok(()),
+            Err(error) => anyhow::bail!("could not set the installed Pod Security default: {error:?}"),
+        }
     }
 
     /// The `default/kubernetes` Endpoints and EndpointSlice: where pods reach
@@ -810,6 +837,8 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         state.registry.enable_dra();
     }
     state.etcd = etcd;
+    state.pod_security_baseline = config.pod_security_baseline;
+    state.pod_security_baseline_on_install = config.pod_security_baseline_on_install;
     if let Some(roots) = extra_client_trust {
         state.tls.as_mut().context("required API TLS is missing")?.add_client_trust(roots)?;
     }
@@ -836,7 +865,6 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     state.authz.tokens.start_reload(&config.token_auth);
     state.audit = audit;
     state.agents_welcome.send_replace(false);
-    state.pod_security_baseline = config.pod_security_baseline;
     state.security = super::security::Status::effective(
         config.allow_http, config.authorization_mode, encryption.as_deref(), state.audit.is_some(),
     );
@@ -6380,10 +6408,12 @@ impl ApiState {
     }
 
     pub(super) fn local_security(&self) -> Value {
-        self.security.local(
+        let mut status = self.security.local(
             self.authz.tokens.reload_failed(),
             self.audit.as_ref().is_some_and(|audit| audit.sink_unhealthy()),
-        )
+        );
+        status["podSecurityDefault"] = json!(if self.baseline_for("default") { "baseline" } else { "privileged" });
+        status
     }
 
     pub(super) fn audit_agent_denial(&self, node: &str, reason: &'static str) {
@@ -6907,7 +6937,8 @@ impl ApiState {
     }
 
     fn baseline_for(&self, ns: &str) -> bool {
-        self.pod_security_baseline && !matches!(ns, "kube-system" | "kube-public" | "kube-node-lease")
+        !matches!(ns, "kube-system" | "kube-public" | "kube-node-lease")
+            && (self.pod_security_baseline || self.store.get(&pod_security_default_key()).is_some())
     }
 
     fn check_pod_security(&self, ns: &str, pod: &Value) -> Result<(), ApiError> {
@@ -12481,6 +12512,33 @@ mod tests {
         assert_eq!(stored["metadata"]["resourceVersion"], secret["metadata"]["resourceVersion"]);
         connection.abort();
         server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn installed_pod_security_defaults_apply_only_to_new_clusters() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut fresh = ApiState::open_with(
+            Arc::new(Store::open(Some(temp.path()))?),
+            Some(temp.path()),
+            "127.0.0.1:0".into(),
+            false,
+        )?;
+        fresh.pod_security_baseline_on_install = true;
+        fresh.bootstrap()?;
+        assert!(fresh.baseline_for("default"));
+        assert!(!fresh.baseline_for("kube-system"));
+        drop(fresh);
+
+        let reopened = ApiState::open(Some(temp.path()), "127.0.0.1:0".into(), false)?;
+        assert!(reopened.baseline_for("default"));
+        assert_eq!(reopened.local_security()["podSecurityDefault"], "baseline");
+
+        let mut existing = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        existing.pod_security_baseline_on_install = true;
+        existing.bootstrap()?;
+        assert!(!existing.baseline_for("default"));
+        assert_eq!(existing.local_security()["podSecurityDefault"], "privileged");
         Ok(())
     }
 

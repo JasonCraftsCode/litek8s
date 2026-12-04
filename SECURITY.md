@@ -45,6 +45,10 @@ provenance and a CycloneDX SBOM) from v0.2.23 on:
 - Read the effective transport, authorization, audit and Secret write policy
   from `/litek8s/v1/security`. Limit access to the
   `litek8s:security-viewer` ClusterRole to operators who need it.
+- Fresh systemd installs enforce Pod Security Baseline in ordinary
+  namespaces without an explicit enforcement label. Existing clusters keep
+  their policy when they upgrade. The status API reports the effective
+  default through `podSecurityDefault`.
 - Anyone who can connect to the Docker API socket has control over its
   containers and host mounts. Access to an explicitly configured socket is
   owner-only unless a trusted group is configured.

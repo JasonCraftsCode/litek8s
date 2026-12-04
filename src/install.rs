@@ -498,6 +498,9 @@ pub async fn install(mut o: InstallOptions) -> Result<()> {
     {
         o.args.push("--default-audit".into());
     }
+    if role == Role::Server && !has_flag(&o.args, &["--pod-security-baseline-on-install"]) {
+        o.args.push("--pod-security-baseline-on-install".into());
+    }
     let plan = plan(role, &o.args, env.or(saved_token), || {
         let ip = crate::kube::agent::local_ip();
         (!ip.starts_with("127.")).then_some(ip)

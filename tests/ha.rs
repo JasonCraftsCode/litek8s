@@ -62,6 +62,7 @@ impl Server {
         let config = ApiServerConfig {
             allow_http: peer_tls_config.is_none(),
             pod_security_baseline: false,
+            pod_security_baseline_on_install: false,
             integrations,
             node_integrations: Default::default(),
             listen: addr.parse().unwrap(),

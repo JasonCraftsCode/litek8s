@@ -1654,6 +1654,7 @@ async fn inner_apiserver(o: InnerOptions) -> Result<()> {
         listen,
         allow_http: o.local_compat,
         pod_security_baseline: false,
+        pod_security_baseline_on_install: false,
         data_dir: Some(data_dir),
         encryption_provider_config: None,
         kubeconfig_out: Some(credentials),
