@@ -6,7 +6,7 @@ The fixed comparison revision is the final accepted Spec 12 `main` at `5e3332fc4
 
 | Piece | Status | Next evidence |
 | --- | --- | --- |
-| Runner and first baseline | With the pinned Linux client, unchanged litek8s passed 436/462 and stock Kubernetes passed 462/462 on matched arm64 VMs. | Repeat on amd64 after ARM64 qualification. |
+| Runner and first baseline | With the pinned Linux client, unchanged litek8s passed 436/462 and stock Kubernetes passed 462/462 on matched arm64 VMs. [Matched baseline](../../bench/results/2026-12-03-spec13-arm64/conformance/matched-baseline/README.md) | Qualify the bundled amd64 build after ARM64. |
 | API schemas and discovery | The v1.37.3 schemas passed focused protobuf and legacy WAL checks, both conformance runs, and compatibility checks with both kubectl releases. | Compare performance with the fixed base. |
 | Existing controllers and Pod semantics | Both full ARM64 runs passed after `1e80735` fixed concurrent namespace deletion. The same build passed all 28 concurrent deletes in the direct regression. | Repeat on amd64 after ARM64 qualification. |
 | In-place container resize | All three upstream cases passed on ARM64. The live fixture verified effective cgroup settings, deferred memory reduction, and restart continuity. | Repeat on amd64 after ARM64 qualification. |
@@ -56,6 +56,23 @@ failures, runtime skips, or missing cases.
 [macOS and upgrade results](../../target/spec13/pgo-arm64-smoke.f7GXNP/stages.txt) ·
 [External integration results](../../target/spec13/pgo-arm64-integrations.3g6N46/stages.txt) ·
 [Release qualification log](../../target/spec13/qualify-pgo-arm64.eKHOXA/stages.txt)
+
+## Integration with the musl release workflow
+
+The `393af29f` ARM64 release profile used the shared `dev/cargo` build
+and the pinned Alpine Rust 1.90 image. The native Linux test rerun found
+two mock registry tar headers without numeric owners. Setting UID and
+GID in the test helper restored the full Linux pass. Replaying the
+release workflow produced the same checksum for the executable and
+the copy extracted from its package. [Rust tests](../../target/spec13/linux-musl-merge-fixed.sOYAdI/tests.log) · [Release replay](../../target/spec13/merged-release-replay.L1kyjg/build.log)
+
+The three-node standard run for that revision exposed a race in
+`Garbage collector should not be blocked by dependency circle`. The
+write log shows that the first Pod was deleted and the other two
+survived until the test deleted the namespace. Injecting a concurrent
+status write reproduced the lost garbage-collection request. Revision
+`ba5fb2c5` retries the dependent using its current owner references and
+preserves it when a live owner is added concurrently. [Pod write history](../../target/spec13/arm64-merged-stock-linux.9URbE1/gc-cycle-wal.txt) · [Before](../../target/spec13/gc-conflict-before.3Xw5ll/test.log) · [After](../../target/spec13/gc-conflict-final.p8PQZH/test.log)
 
 ## Initial baseline checks
 
