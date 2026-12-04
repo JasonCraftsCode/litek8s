@@ -60,6 +60,14 @@ La idea es que cada sesión futura pueda arrancar desde aquí sin re-descubrir e
 
 13. [`13-kubernetes-1.37-conformance.md`](13-kubernetes-1.37-conformance.md) — conformidad v1.37 en Linux con crun, a partir de la referencia de flujos y rendimiento completada en Spec 12.
 
+### Seguridad del API y los nodos
+
+14. [`14-security-hardening.md`](14-security-hardening.md) — autorización de nodos, transporte y aislamiento seguros por defecto, opciones de desarrollo y avisos en la TUI y consolas de Kubernetes. [Estado por pieza](14-security-status.md)
+
+### Pods en microVM
+
+15. [`15-bundled-microvm-pods.md`](15-bundled-microvm-pods.md) — runtime interno con RuntimeClass, compatibilidad con Kubernetes y microVM compartidas para grupos de confianza.
+
 ### P3 — extensiones futuras
 
 8. `08-ai-inference-mesh.md` — diferido hasta tener multi-VM liviano, scheduling por capacidad y conectividad privada.

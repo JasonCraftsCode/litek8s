@@ -23,6 +23,8 @@
 | [`docs/specs/11-kubernetes-integrations.md`](11-kubernetes-integrations.md) | Por definir | Implementado, validación de release pendiente | Completar la validación de release después de Spec 12 |
 | [`docs/specs/12-kubernetes-workflow-coverage.md`](12-kubernetes-workflow-coverage.md) | P1 | Completado en `main` (`5e3332f`) | La validación ARM64 pasó los 419 casos de conformidad y los 85 casos básicos. Se conservaron las mediciones con y sin PGO. [Seguimiento de Spec 12](12-workflow-status.md#handoff). [Estado por pieza](12-workflow-status.md#piece-progress) · [Referencia de cobertura y rendimiento](12-workflow-baseline.md) |
 | [`docs/specs/13-kubernetes-1.37-conformance.md`](13-kubernetes-1.37-conformance.md) | Por definir | Borrador | Reutilizar la referencia completada de Spec 12, validar el runner y medir la primera ejecución de conformidad v1.37.3. [Estado por pieza](13-conformance-status.md) |
+| [`docs/specs/14-security-hardening.md`](14-security-hardening.md) | P0 inicial | Borrador | Empezar por la autorización de agentes, el transporte HTTP configurable y el aislamiento de namespaces no confiables. Integrar los avisos con la primera opción de compatibilidad. [Estado por pieza](14-security-status.md) |
+| [`docs/specs/15-bundled-microvm-pods.md`](15-bundled-microvm-pods.md) | Por definir | Borrador | Integrar el runtime interno y los artefactos de release en Linux con KVM. Validar recuperación, compatibilidad y consumo de memoria. |
 
 ## Sesión actual recomendada
 
