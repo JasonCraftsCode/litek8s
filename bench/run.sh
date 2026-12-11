@@ -673,6 +673,19 @@ if [[ ${BENCH_RESOURCE_TRIAL:-} == 1 ]]; then
   exec python3 "$HERE/resource-trial.py" single kubecrun "$PORT_KUBECRUN" "$(linux_binary)" "$OUT"
 fi
 
+# Check the binary once, before provisioning any VM in a release benchmark.
+if [[ $GUEST_ARCH == arm64 && -z $coverage_unit_args ]]; then
+  for phase in "${PHASES[@]}"; do
+    case "$phase" in
+      kube|kube-crun|argocd-litek8s|obs-litek8s)
+        LITEK8S_BIN="$(linux_binary)"
+        python3 "$HERE/verify_retail.py" "$LITEK8S_BIN" > "$OUT/release-binary.sha256"
+        break
+        ;;
+    esac
+  done
+fi
+
 {
   echo "{\"started\": \"$(date -u +%FT%TZ)\", \"idle_secs\": $IDLE_SECS, \"settle_secs\": $SETTLE_SECS,"
   if [[ -n $coverage_unit_args ]]; then echo ' "instrumentation": "rust-source-coverage",'; fi

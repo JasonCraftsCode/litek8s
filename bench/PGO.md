@@ -4,6 +4,41 @@ Train the Linux release binary with Kubernetes workloads on disposable VMs.
 Use the same workload to train profiles for each revision when tracking
 resource use across releases.
 
+## Verify a benchmark binary
+
+An existing qualification lets you check a candidate locally before launching a VM.
+For the full-feature Spec 14 ARM64 release, run
+
+```sh
+python3 bench/verify_retail.py target/hpa-pgo/artifacts/release \
+  --receipt bench/results/2026-12-04-feature-ablation/qualification/spec14-retail-receipt.json \
+  --revision bf8ac05827df3c000d6aebf3bda29e7758b7438f
+```
+
+Success prints the approved executable SHA-256. A failed check exits nonzero.
+The release workflow checks the qualified executable hash when its source-input
+digest matches. On changed inputs it can build with the existing profile, so
+each changed executable needs its own qualification for a release comparison.
+ARM64 litek8s release phases in `bench/run.sh` and single-node and six-node
+resource measurements run this check automatically before provisioning. They
+recognize the qualified Spec 14 binary by default. Resource trials also check
+the installed and running executable on every guest. For another PGO build,
+set `BENCH_RETAIL_PGO_RECEIPT` to its reviewed receipt and
+`BENCH_EXPECTED_SOURCE_REVISION` to the full commit, or put its receipt in
+`raw/build/<series>/retail-receipt.json` for the release matrix. For the
+upstream baseline, select the exact Public v0.2.26 revision with
+`BENCH_EXPECTED_SOURCE_REVISION` or `LITEK8S_COMMIT`. Only its pinned
+as-shipped executable qualifies for that baseline without PGO.
+
+For a new qualification, review the pinned build recipe, effective optimization
+flags, native musl toolchain, and profile digest. Capture LLVM applying nonzero
+counts to named hot application code, retain missing and mismatched lookup counts
+for both product crates, and record the resulting executable checksum. A replay
+used to qualify an existing release must reproduce its checksum. Store the
+receipt and evidence with trusted build records. Stripping and the ELF header
+alone cannot establish how the compiler optimized the binary.
+[Spec 14 compiler evidence](results/2026-12-04-feature-ablation/pgo.md)
+
 ## Build and measure releases
 
 Place the merged `kubernetes.profdata` in `pgo/<Rust target>.profdata` in

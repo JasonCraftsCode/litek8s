@@ -121,7 +121,7 @@ def exercise(nodes, starts, seconds):
         }, version="apps/v1"))
 
         def deployment_ready():
-            state = request(f"{DEPLOYMENTS}/{name}")["status"]
+            state = request(f"{DEPLOYMENTS}/{name}").get("status", {})
             return state.get("readyReplicas") == replicas
 
         wait_for(deployment_ready, seconds - 3)

@@ -13,36 +13,55 @@ import resource_summary as summary
 HERE = Path(__file__).resolve().parent
 
 
-def run_matrix(root, binaries, work):
+def run_matrix(root, binaries, work, verified=False, builds=None, topologies=None, rounds=5,
+               releases=None, comparison_baseline=None):
+    releases = summary.RELEASES if releases is None else releases
     env = {**os.environ, "BENCH_WORK": str(work), "BENCH_VM_ARCH": "arm64",
            "BENCH_RESOURCE_TRIAL": "1", "BENCH_RESOURCE_MEASUREMENT": "1",
            "BENCH_LAN_PORT": "58200", "PORT_KUBECRUN": "22680"}
-    for flag in ["BENCH_TRAIN_PROFILES", "BENCH_VERIFY_HPA", "BENCH_LAN_MCAST"]:
+    for flag in ["BENCH_TRAIN_PROFILES", "BENCH_VERIFY_HPA", "BENCH_LAN_MCAST",
+                 "BENCH_EXPECTED_BINARY_SHA256", "BENCH_TRAIN_LEADER_STOCK"]:
         env.pop(flag, None)
     for node in ["kubecrun", *(f"lk{i}" for i in range(1, 7))]:
         if env.get(f"BENCH_HOST_{node}"):
             raise RuntimeError(f"the matched fixture requires a disposable local VM for {node}")
     inputs = {}
-    for key, (_, revision) in summary.RELEASES.items():
-        provenance = summary.read(root / "raw/build" / key / "provenance.json")
+    for key, (_, revision) in releases.items():
+        if builds and key not in builds:
+            continue
+        receipt = root / "raw/build" / key / "provenance.json"
+        provenance = summary.read(receipt) if receipt.exists() else {}
+        if verified and not provenance.get("approved"):
+            continue
         binary = binaries / key / "litek8s"
-        if hashlib.sha256(binary.read_bytes()).hexdigest() != provenance["binary_sha256"]:
+        sha = provenance["binary_sha256"]
+        if verified:
+            summary.check_approval(receipt.parent, provenance)
+        if provenance["revision"] != revision or hashlib.sha256(binary.read_bytes()).hexdigest() != sha:
             raise RuntimeError(f"{key} retail binary checksum does not match provenance")
-        inputs[key] = (revision, binary)
+        inputs[key] = (revision, binary, sha)
+    if not inputs:
+        raise RuntimeError("no approved binaries selected")
 
     fixture = summary.read(root / "raw/fixture.json")
     env["BENCH_IMAGE_SHA256"] = fixture["guest_image_sha256"]
+    if verified:
+        env["BENCH_EXPECTED_WORKLOAD_IMAGE"] = fixture["workload_image"]
     for filename, field in [("resource-images.tar.gz", "image_cache_sha256"),
                             ("runtime-debs.tar.gz", "runtime_debs_sha256")]:
         if hashlib.sha256((work / filename).read_bytes()).hexdigest() != fixture[field]:
             raise RuntimeError(f"fixture checksum mismatch for {filename}")
 
-    runs = list(inputs)
-    for round_number in range(1, 6):
-        offset = round_number - 1
-        for key in runs[offset:] + runs[:offset]:
-            revision, binary = inputs[key]
-            for topology in ["single", "six"]:
+    env["LITEK8S_HOME"] = str(work / "home")
+    runs = list(releases) if verified else list(inputs)
+    failures = []
+    for round_number in range(1, rounds + 1):
+        offset = (round_number - 1) % len(runs)
+        for topology in topologies or ["single", "six"]:
+            for key in runs[offset:] + runs[:offset]:
+                if key not in inputs:
+                    continue
+                revision, binary, sha = inputs[key]
                 parent = root / "raw/trials" / topology / key / f"round-{round_number:02}"
                 if any(summary.read(path)["status"] == "completed"
                        for path in parent.glob("*/attempt.json")):
@@ -54,16 +73,24 @@ def run_matrix(root, binaries, work):
                     cmd = [HERE / "run.sh", "kube-crun"] if topology == "single" else [
                         HERE / "ha.sh", "resource-trial", "lk1", "22690", binary, attempt]
                     print(f"{tag} round {round_number} {key} {topology}", flush=True)
+                    run_env = {**env, "OUT": str(attempt), "LITEK8S_BIN": str(binary), "LITEK8S_COMMIT": revision}
+                    qualification = root / "raw/build" / key / "retail-receipt.json"
+                    if qualification.is_file():
+                        run_env["BENCH_RETAIL_PGO_RECEIPT"] = str(qualification.resolve())
+                    if verified:
+                        run_env.update(BENCH_EXPECTED_BINARY_SHA256=sha,
+                                       BENCH_RESOURCE_BUILD_RECEIPT=str(root / "raw/build" / key / "provenance.json"))
                     with (attempt / "run.log").open("wb") as log:
-                        result = subprocess.run(cmd, env={**env, "OUT": str(attempt),
-                                                "LITEK8S_BIN": str(binary), "LITEK8S_COMMIT": revision},
-                                                stdout=log, stderr=subprocess.STDOUT)
+                        result = subprocess.run(cmd, env=run_env, stdout=log, stderr=subprocess.STDOUT)
                     metadata = attempt / "attempt.json"
                     if not metadata.exists():
                         metadata.write_text(json.dumps({"status": "failed", "exit_status": result.returncode}) + "\n")
                     state = summary.read(metadata)["status"]
                     print(f"{state} {key} {topology} {round_number}", flush=True)
-                    report = summary.generate(root)
+                    report = summary.generate(root, verified=verified, releases=releases,
+                                              comparison_baseline=comparison_baseline,
+                                              report_topologies=topologies if comparison_baseline else None,
+                                              rounds=rounds if comparison_baseline else 5)
                     summary.write_files(root, report)
                     if state == "completed" and result.returncode == 0:
                         release = next(item for item in report["releases"] if item["key"] == key)
@@ -73,7 +100,9 @@ def run_matrix(root, binaries, work):
                     if state == "completed":
                         raise RuntimeError(f"VM teardown failed for {attempt}")
                 else:
-                    raise RuntimeError(f"three attempts failed for {key} {topology} round {round_number}")
+                    failures.append(f"{key} {topology} round {round_number}")
+    if failures:
+        raise RuntimeError("three attempts failed for " + ", ".join(failures))
 
 
 if __name__ == "__main__":
@@ -81,5 +110,9 @@ if __name__ == "__main__":
     parser.add_argument("results", type=lambda value: Path(value).resolve())
     parser.add_argument("binaries", type=lambda value: Path(value).resolve())
     parser.add_argument("scratch", type=lambda value: Path(value).resolve())
+    parser.add_argument("--verified", action="store_true", help="Require prior approval and guest identity receipts")
+    parser.add_argument("--build", action="append", choices=summary.RELEASES, help="Run only these builds")
+    parser.add_argument("--topology", action="append", choices=["single", "six"], help="Run only these topologies")
+    parser.add_argument("--rounds", type=int, choices=range(1, 6), default=5)
     args = parser.parse_args()
-    run_matrix(args.results, args.binaries, args.scratch)
+    run_matrix(args.results, args.binaries, args.scratch, args.verified, args.build, args.topology, args.rounds)
