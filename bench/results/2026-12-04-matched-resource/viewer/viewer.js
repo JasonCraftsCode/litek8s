@@ -1,9 +1,21 @@
 (() => {
   const root = document.getElementById("litek8s-role-resources");
   const status = root.querySelector("#lk-resource-status");
+  const datasets = window.litek8sBenchmarkDatasets;
+  const verifiedView = root.dataset.dataset === "release";
+  const releaseDataset = "2026-12-04-verified-release-resource";
+  const dataRoot = verifiedView ? `../../${releaseDataset}/` : "../";
+  const retestSources = [
+    ["public", "2026-12-05-public-pgo", "public-pgo"],
+    ["spec14", "2026-12-04-spec14-leader-pgo"],
+    ["pre", "2026-12-04-earlier-pgo-retest/pre"],
+    ["spec12", "2026-12-04-earlier-pgo-retest/spec12"],
+    ["spec13", "2026-12-04-earlier-pgo-retest/spec13"],
+  ];
   let data;
   try {
-    data = readBenchmarks(window.litek8sBenchmarks);
+    const name = verifiedView ? releaseDataset : "2026-12-04-matched-resource";
+    data = readBenchmarks(datasets?.[name], verifiedView ? retestSources : []);
   } catch (error) {
     status.setAttribute("role", "alert");
     status.textContent = error.message;
@@ -25,7 +37,7 @@
     <p>Each ARM64 Linux VM has 1 vCPU, 512 MiB RAM, an 8 GiB OS disk, and a dedicated 8 GiB data disk.
       The host is an Apple M4 Max running QEMU 11.1.1 with HVF. The guests use Ubuntu 24.04,
       Linux 6.8.0-147-generic, and crun 1.14.1.</p>
-    <p>Each release ran five trials per topology. Each trial starts with fresh cluster state and the same preseeded
+    <p>The target is five trials per build and topology. Each trial starts with fresh cluster state and the same preseeded
       BusyBox image. During the workload, the driver creates one Deployment replica per node and sends five HTTP
       requests per second to each resident Pod. The Spec 14 HPA check ran separately.</p>
     <h3>Measurements</h3>
@@ -33,18 +45,22 @@
       The crun-shim scenarios follow one resident shim per node. CPU is a percentage of one core.</p>
     <p>After a 15-second settle, idle memory is the median of the one-second samples in a 15-second window.
       Idle CPU uses the full window's counter change. Peak memory and CPU use the highest sampled memory
-      and one-second CPU rate during the 24-second workload.</p>
+      and one-second CPU rate during the 24-second workload. The MemAvailable load value is the minimum
+      available guest memory during that window. Deployment readiness is the elapsed time until all load replicas are Ready.</p>
     <h3>Reading the charts</h3>
     <p>Whiskers mark the minimum and maximum, ticks mark the median, and symbols mark the mean.
       The sample count <var>n</var> is the number of observations per phase. Each measured node contributes
       one idle and one peak observation per trial. In <strong>Exact chart data</strong>, expand a sample count
       to see its individual node and trial values.</p>
     <h3>Executable sizes</h3>
-    <p>Public v0.2.26 uses the upstream ARM64 binary as shipped. Its unstripped size is unrecorded.
-      Each fork release uses a static musl retail build with its own PGO profile.
-      The unstripped measurement covers the entire optimized executable with debug information retained.</p>
-    <p><a href="../README.md">Full methodology</a> · <a href="../raw/fixture.json">Fixture details</a> ·
-      <a href="../summary.json">Summary JSON</a> · <a href="../summary.csv">Summary CSV</a> ·
+    <p>Public v0.2.26 uses the upstream ARM64 binary as shipped. ${data.releases.some(build => build.key === "public-pgo")
+      ? "Public PGO v0.2.26 uses the same source rebuilt with a benchmark-trained profile. " : ""}${data.verified
+      ? "Each included fork executable has an approved native release build receipt." + (data.refreshed.length
+        ? " Refreshed releases use the PGO retest measurements. The linked retest reports include the controls."
+        : "")
+      : "The fork rows use diagnostic static musl rebuilds. Their unstripped sizes include the retained debug information."}</p>
+    <p><a href="${dataRoot}README.md">Full methodology</a> · <a href="${dataRoot}raw/fixture.json">Fixture details</a> ·
+      <a href="data.js">Summary data</a> · <a href="${dataRoot}summary.csv">Summary CSV</a> ·
       <a href="../../2026-12-04-hpa-pgo-arm64/role-charts/viewer/index.html">Historical results</a></p>
   </dialog>
   <div class="resource-controls" hidden>
@@ -114,14 +130,17 @@
   const releaseRows = groupBy(rows, row => row.build);
   const releaseNames = [data.defaultRelease, ...data.releases.map(build => build.label)
     .filter(label => label !== data.defaultRelease)];
-  releasePicker.append(...releaseNames.map(name => new Option(name, name)));
+  releasePicker.append(...releaseNames.map(name => new Option(buildLabel(name), name)));
   const metric = root.querySelector("#lk-resource-metric");
+  if (data.verified) metric.add(new Option("Deployment readiness", "readiness"));
   const phaseGroup = root.querySelector("#lk-resource-phase");
   const phaseInputs = [...phaseGroup.querySelectorAll("input")];
   const meanLabels = [...root.querySelectorAll(".resource-mean-labels input")];
   const plots = root.querySelector("#lk-resource-plots");
   const table = root.querySelector("#lk-resource-table");
   const legend = root.querySelector("#lk-resource-key");
+  const receipt = el("p", "text-small");
+  if (data.verified && releaseView) status.after(receipt);
   const releaseFilter = root.querySelector("#lk-release-filter");
   const scenarioFilter = root.querySelector("#lk-scenario-filter");
   root.querySelector("#lk-resource-release-label").hidden = !releaseView;
@@ -167,12 +186,52 @@
   const tracker = new ResizeObserver(() => charts.forEach(drawChart));
   tracker.observe(plots);
 
-  function readBenchmarks(data) {
+  function readBenchmarks(data, retestSources) {
     if (!data?.labels || !Array.isArray(data.summary) || !data.summary.length) {
       throw new Error("Could not load the generated benchmark summary.");
     }
+    let { releases, summary } = data;
+    const refreshed = [];
+    if (data.verified && retestSources.length) {
+      const series = groupBy(summary, entry => entry.build);
+      releases = [...releases];
+      const phaseKey = ({ fixture, scenario, metric, phase }) => JSON.stringify([fixture, scenario, metric, phase]);
+      const baseline = new Map(summary.filter(entry => entry.build === data.defaultRelease && entry.n)
+        .map(entry => [phaseKey(entry), entry.median]));
+      for (const [key, name, additional] of retestSources) {
+        const retest = datasets[name];
+        if (additional && (!retest || retest.completed_trials !== retest.planned_trials)) continue;
+        const original = releases.find(build => build.key === key);
+        const build = retest?.releases.find(item => item.key === (additional ?? `${key}-refresh`) && item.approved);
+        if (!retest?.verified || !original || !build || build.revision !== original.revision) {
+          throw new Error(`Could not verify the PGO retest for ${key}.`);
+        }
+        if (additional && (retest.releases.find(item => item.key === key)?.binary_sha256 !== original.binary_sha256 ||
+            build.binary_sha256 === original.binary_sha256)) {
+          throw new Error(`The PGO comparison for ${key} has inconsistent executable identities.`);
+        }
+        if (retest.completed_trials !== retest.planned_trials ||
+            build.completed.single !== 5 || build.completed.six !== 5) continue;
+        const reportRoot = `../../${name}/`;
+        const label = additional ? build.label : original.label;
+        const release = { ...build, label, reportRoot };
+        series.set(label, retest.summary.filter(entry => entry.build === build.label).map(entry => {
+          const reference = baseline.get(phaseKey(entry));
+          return { ...entry, build: label, reportRoot,
+            delta_public: entry.n && reference !== undefined ? entry.median - reference : null };
+        }));
+        const position = releases.indexOf(original);
+        if (additional) {
+          releases.splice(position + 1, 0, release);
+        } else {
+          releases[position] = release;
+          refreshed.push(label);
+        }
+      }
+      summary = releases.flatMap(build => series.get(build.label));
+    }
     const rows = new Map();
-    for (const entry of data.summary) {
+    for (const entry of summary) {
       const { build, fixture, scenario, metric, phase, accounting, bytes } = entry;
       const key = JSON.stringify([build, fixture, scenario, metric]);
       const size = metric === "size";
@@ -186,7 +245,7 @@
       row[index ? "second" : "first"] = entry.n ? entry : null;
       if (size) row.bytes[index] = bytes;
     }
-    return { ...data, rows: [...rows.values()] };
+    return { ...data, releases, refreshed, rows: [...rows.values()] };
   }
 
   function el(tag, className, content) {
@@ -219,9 +278,9 @@
 
   function axis(max, width, margin, what) {
     const plotWidth = width - 2 * margin;
-    const cpu = what === "cpu";
+    const fractional = what === "cpu" || what === "readiness";
     const intervals = Math.max(1, Math.floor(plotWidth / 14));
-    const raw = cpu ? Math.max(max, .02) / intervals : Math.max(1, max / intervals);
+    const raw = fractional ? Math.max(max, .02) / intervals : Math.max(1, max / intervals);
     const order = 10 ** Math.floor(Math.log10(raw));
     const step = [1, 2, 5, 10].find(n => n * order >= raw) * order;
     const count = Math.max(1, Math.ceil(max / step));
@@ -229,7 +288,7 @@
       scale: value => margin + plotWidth * (value / step) / count,
       ticks: Array.from({length: count + 1}, (_, i) => i * step),
       tickSpacing: plotWidth / count,
-      decade: cpu ? 10 ** Math.floor(Math.log10(count * step)) : 10,
+      decade: fractional ? 10 ** Math.floor(Math.log10(count * step)) : 10,
     };
   }
 
@@ -324,14 +383,20 @@
     return `(${counts.map((n, i) => `${row.phases[phases[i]]} n=${n}`).join(", ")})`;
   }
 
+  function buildLabel(name) {
+    return !data.verified && name !== "Public v0.2.26" && data.releases.some(build => build.label === name)
+      ? `${name} (diagnostic rebuild)` : name;
+  }
+
   function runLabel(row, phases, heading = row.build) {
     const label = el("div", "resource-build");
-    label.append(el("span", "", `${heading} ${sampleSize(row, phases)}`));
+    label.append(el("span", "", `${buildLabel(heading)} ${sampleSize(row, phases)}`));
     return label;
   }
 
   function axisLabel(what) {
     if (what === "cpu") return "CPU (% of one core)";
+    if (what === "readiness") return "Deployment readiness (seconds)";
     return what === "size" ? "Binary size (MiB)" : "Memory (MiB)";
   }
 
@@ -340,11 +405,18 @@
     const details = el("details", "resource-observations");
     details.append(el("summary", "", String(item.n)));
     const list = el("ul");
+    const reportRoot = item.reportRoot ?? dataRoot;
     for (const sample of item.observations) {
       const li = el("li");
       const link = el("a", "", `Trial ${sample.round} · ${sample.node} · ${sample.role}`);
-      link.href = "../" + sample.raw;
+      link.href = reportRoot + sample.raw;
       li.append(link, document.createTextNode(` · ${sample.value ?? "Unrecorded"}`));
+      if (sample.trial) {
+        const receiptLink = el("a", "", "Trial identity");
+        receiptLink.href = reportRoot + sample.trial;
+        li.append(document.createTextNode(" · "), receiptLink,
+          document.createTextNode(` · executable SHA-256 ${sample.binary_sha256}`));
+      }
       list.append(li);
     }
     details.append(list);
@@ -358,6 +430,8 @@
     const heading = el("tr");
     const columns = what === "size" ? ["Release", "Stripped executable", "Unstripped executable"]
       : ["Release", "Phase", "N", "Min", "Mean", "Median", "Max"];
+    const showDelta = data.verified && what !== "size";
+    if (showDelta) columns.push("Median Δ vs shipped Public");
     columns.forEach((column, index) => {
       const cell = el("th", index > (what === "size" ? 0 : 1) ? "text-end" : "", column);
       cell.scope = "col";
@@ -395,9 +469,14 @@
           if (item) {
             const values = ["min", "mean", "median", "max"].map(key => String(item[key]));
             entry.append(observationList(item), ...values.map(value => el("td", "text-end tabular-nums", value)));
+            if (showDelta) {
+              const delta = item.delta_public;
+              entry.append(el("td", "text-end tabular-nums", delta == null ? "—" :
+                `${delta >= 0 ? "+" : "−"}${number(Math.abs(delta), what)}`));
+            }
           } else {
             const missing = el("td", "text-muted", "Unrecorded");
-            missing.colSpan = 5;
+            missing.colSpan = showDelta ? 6 : 5;
             entry.append(missing);
           }
           body.append(entry);
@@ -511,9 +590,20 @@
     if (releaseView) {
       const selectedRelease = data.releases.find(build => build.label === releasePicker.value);
       const { single, six } = selectedRelease.completed;
-      status.textContent = `${single}/5 single-node trials · ${six}/5 six-node trials completed.`;
+      const prefix = data.refreshed.includes(selectedRelease.label) ? "Refreshed PGO · " : "";
+      status.textContent = `${prefix}${single}/5 single-node trials · ${six}/5 six-node trials completed.`;
+      if (data.verified) {
+        receipt.replaceChildren();
+        if (selectedRelease.approved) {
+          const link = el("a", "", "Build receipt");
+          link.href = `${selectedRelease.reportRoot ?? dataRoot}raw/build/${selectedRelease.key}/provenance.json`;
+          receipt.append(link, document.createTextNode(` · ${selectedRelease.binary_sha256}`));
+        } else {
+          receipt.textContent = "Executable qualification pending.";
+        }
+      }
     }
-    const measureNames = releaseView ? ["memory", "cpu", "size"] : [what];
+    const measureNames = releaseView ? ["memory", "cpu", "readiness", "size"] : [what];
     const available = availableRows();
     const showRuntime = releaseView ? available.some(row => row.metric !== "size") : what !== "size";
     phaseGroup.hidden = !showRuntime;
@@ -733,7 +823,9 @@
     });
   }
   window.addEventListener("hashchange", restoreView);
-  status.textContent = `${data.completed_trials} of ${data.planned_trials} trials completed.`;
+  status.textContent = data.refreshed.length
+    ? `${data.completed_trials} of ${data.planned_trials} original release trials completed. Refreshed PGO measurements for ${data.refreshed.join(", ")}.`
+    : `${data.completed_trials} of ${data.planned_trials} trials completed.`;
   root.querySelector(".resource-controls").hidden = false;
   restoreView();
 })();
