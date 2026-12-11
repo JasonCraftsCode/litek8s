@@ -21,6 +21,14 @@
 //! and keeps the round-trip times for metrics ([`super::rtt`]). Peers are
 //! changed in place, so a route change keeps the other sessions and the
 //! endpoints WireGuard learned from peers behind NAT.
+//!
+//! Each pair of nodes also shares a preshared key ([`NodePeer::preshared_key`]),
+//! derived by the server from the cluster's secret and both public keys and
+//! sent over the agent connection (TLS with a post-quantum key exchange).
+//! WireGuard mixes it into every handshake, so overlay traffic recorded
+//! today stays secret even if Curve25519 falls to a quantum computer.
+//! Only pairs whose agents both take it get one: a key on one side alone
+//! would break the pair's handshakes.
 
 mod host_source;
 
@@ -45,6 +53,9 @@ pub const ANNOTATION_ENDPOINT: &str = "litek8s.dev/wireguard-endpoint";
 pub(super) const ANNOTATION_HOST_SOURCE: &str = "litek8s.dev/wireguard-host-source";
 pub(super) const ANNOTATION_HOST_SOURCE_SESSION: &str = "litek8s.dev/wireguard-host-source-session";
 pub(super) const ANNOTATION_HOST_SOURCES_APPLIED: &str = "litek8s.dev/wireguard-host-sources-applied";
+/// Set by the server on Nodes whose agent takes preshared keys
+/// ([`super::WIREGUARD_PSK_FEATURE`]).
+pub const ANNOTATION_PSK: &str = "litek8s.dev/wireguard-psk";
 /// Keepalive towards peers, so NAT mappings of nodes behind a home router
 /// stay open and a peer that roamed (a laptop on another network) is found.
 /// (Only one side of a pair ends up sending them: any packet received also
@@ -100,6 +111,10 @@ pub struct NodePeer {
     /// also tried (a cloud server's own address is often private).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub server: bool,
+    /// The WireGuard preshared key of this pair (base64, 32 bytes), given
+    /// only when both nodes announce [`super::WIREGUARD_PSK_FEATURE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preshared_key: Option<String>,
 }
 
 /// The rule translating an origin's overlay address to its advertised node IP.
@@ -154,6 +169,7 @@ struct Applied {
     allowed: Vec<(Ipv4Addr, u8)>,
     /// The endpoint last given (the kernel may have roamed since).
     endpoint: Option<SocketAddrV4>,
+    preshared_key: Option<[u8; 32]>,
 }
 
 /// Watching one peer.
@@ -279,9 +295,15 @@ pub(crate) fn to_peers(peers: &[NodePeer], endpoint: impl Fn(&NodePeer) -> Optio
                 }
             }
             allowed.sort();
-            (key.as_str().to_string(), Peer { public_key: key.clone(), endpoint: endpoint(p), allowed_ips: allowed, keepalive: KEEPALIVE_SECS })
+            let preshared_key = p.preshared_key.as_deref().and_then(decode_psk);
+            (key.as_str().to_string(), Peer { public_key: key.clone(), endpoint: endpoint(p), allowed_ips: allowed, keepalive: KEEPALIVE_SECS, preshared_key })
         })
         .collect()
+}
+
+fn decode_psk(b64: &str) -> Option<[u8; 32]> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.decode(b64).ok()?.try_into().ok()
 }
 
 /// What to tell the kernel to go from `applied` to `wanted`. A peer's
@@ -294,7 +316,7 @@ fn diff(applied: &BTreeMap<String, Applied>, wanted: &BTreeMap<String, Peer>, di
             None => out.push(PeerUpdate { peer: peer.clone(), remove: false }),
             Some(a) => {
                 let new_endpoint = peer.endpoint.is_some() && a.endpoint != peer.endpoint && !direct(key);
-                if a.allowed != peer.allowed_ips || new_endpoint {
+                if a.allowed != peer.allowed_ips || a.preshared_key != peer.preshared_key || new_endpoint {
                     let mut p = peer.clone();
                     if !new_endpoint {
                         p.endpoint = None;
@@ -306,7 +328,7 @@ fn diff(applied: &BTreeMap<String, Applied>, wanted: &BTreeMap<String, Peer>, di
     }
     for key in applied.keys().filter(|k| !wanted.contains_key(*k)) {
         if let Ok(public_key) = PublicKey::parse(key) {
-            out.push(PeerUpdate { peer: Peer { public_key, endpoint: None, allowed_ips: Vec::new(), keepalive: 0 }, remove: true });
+            out.push(PeerUpdate { peer: Peer { public_key, endpoint: None, allowed_ips: Vec::new(), keepalive: 0, preshared_key: None }, remove: true });
         }
     }
     out
@@ -448,7 +470,7 @@ impl Overlay {
         tokio::task::spawn_blocking(move || wireguard::configure(IFACE, &k, port, &list)).await??;
         {
             let mut state = overlay.state.lock().await;
-            state.applied = wanted.into_iter().map(|(k, p)| (k, Applied { allowed: p.allowed_ips, endpoint: p.endpoint })).collect();
+            state.applied = wanted.into_iter().map(|(k, p)| (k, Applied { allowed: p.allowed_ips, endpoint: p.endpoint, preshared_key: p.preshared_key })).collect();
             state.host_source_rules = host_source_rules;
             state.peers = saved;
         }
@@ -521,7 +543,8 @@ impl Overlay {
         }).collect();
         let mut state = self.state.lock().await;
         if state.peers != others {
-            let _ = std::fs::write(&self.peers_file, serde_json::to_vec(&others)?);
+            // It holds the preshared keys.
+            let _ = crate::kube::server::write_private(&self.peers_file, &serde_json::to_vec(&others)?);
             state.peers = others;
         }
         self.sync(&mut state).await?;
@@ -563,7 +586,7 @@ impl Overlay {
                 continue;
             }
             let endpoint = u.peer.endpoint.or_else(|| state.applied.get(&key).and_then(|a| a.endpoint));
-            state.applied.insert(key, Applied { allowed: u.peer.allowed_ips, endpoint });
+            state.applied.insert(key, Applied { allowed: u.peer.allowed_ips, endpoint, preshared_key: u.peer.preshared_key });
         }
         Ok(())
     }
@@ -715,6 +738,7 @@ mod tests {
             endpoints: Vec::new(),
             via: via.map(str::to_string),
             server: false,
+            preshared_key: None,
         }
     }
 
@@ -774,6 +798,31 @@ mod tests {
     }
 
     #[test]
+    fn preshared_keys_are_set_and_changed_in_place() {
+        use base64::Engine;
+        let (s, b) = (key(), key());
+        let b64 = |k: [u8; 32]| base64::engine::general_purpose::STANDARD.encode(k);
+        let with = |psk: Option<String>| vec![NodePeer { preshared_key: psk, ..peer("s", &s, "10.42.0.0/24", None) }, peer("b", &b, "10.42.1.0/24", None)];
+        let wanted = to_peers(&with(Some(b64([3; 32]))), first);
+        assert_eq!(wanted[&s].preshared_key, Some([3; 32]));
+        assert_eq!(wanted[&b].preshared_key, None);
+        assert_eq!(to_peers(&with(Some("short".into())), first)[&s].preshared_key, None, "malformed: none");
+        let applied: BTreeMap<String, Applied> = wanted
+            .iter()
+            .map(|(k, p)| (k.clone(), Applied { allowed: p.allowed_ips.clone(), endpoint: p.endpoint, preshared_key: p.preshared_key }))
+            .collect();
+        assert!(diff(&applied, &wanted, |_| true).is_empty());
+        // A new key (or none) changes that peer alone, keeping its endpoint.
+        for psk in [Some(b64([4; 32])), None] {
+            let ups = diff(&applied, &to_peers(&with(psk.clone()), first), |_| true);
+            assert_eq!(ups.len(), 1);
+            assert_eq!(ups[0].peer.public_key.as_str(), s);
+            assert_eq!(ups[0].peer.preshared_key, psk.map(|_| [4; 32]));
+            assert_eq!(ups[0].peer.endpoint, None);
+        }
+    }
+
+    #[test]
     fn candidates_in_order_without_duplicates() {
         let mut p = peer("s", &key(), "10.42.0.0/24", None);
         p.endpoints = vec!["203.0.113.5:40000".into(), "192.168.77.0:51820".into(), "junk".into()];
@@ -793,8 +842,9 @@ mod tests {
         let ups = diff(&BTreeMap::new(), &wanted, |_| false);
         assert_eq!(ups.len(), 2);
         assert!(ups.iter().all(|u| !u.remove && u.peer.endpoint.is_some()));
-        let mut applied: BTreeMap<String, Applied> = wanted.iter().map(|(k, p)| (k.clone(), Applied { allowed: p.allowed_ips.clone(), endpoint: p.endpoint })).collect();
-        applied.insert(gone.clone(), Applied { allowed: vec![], endpoint: None });
+        let mut applied: BTreeMap<String, Applied> =
+            wanted.iter().map(|(k, p)| (k.clone(), Applied { allowed: p.allowed_ips.clone(), endpoint: p.endpoint, preshared_key: None })).collect();
+        applied.insert(gone.clone(), Applied { allowed: vec![], endpoint: None, preshared_key: None });
         // b now goes through s: both entries change, the endpoints stay.
         let relayed = vec![peer("s", &s, "10.42.0.0/24", None), peer("b", &b, "10.42.1.0/24", Some("s"))];
         let ups = diff(&applied, &to_peers(&relayed, first), |_| false);

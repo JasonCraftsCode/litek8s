@@ -1682,7 +1682,7 @@ async fn agent_tokens_join_nodes_but_are_no_admin_credential() -> Result<()> {
     let (_, ca) = get(&addr, "/cacerts").await?;
     roots.add(rustls::pki_types::CertificateDer::from_pem_slice(ca.as_str().context("no CA")?.as_bytes())?)?;
     let tls = tokio_rustls::TlsConnector::from(Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()?.with_root_certificates(roots).with_no_client_auth(),
     ));
     let connect = || async {

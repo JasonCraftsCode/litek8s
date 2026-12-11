@@ -474,6 +474,7 @@ impl Store {
             Some(dir) => {
                 std::fs::create_dir_all(dir)
                     .with_context(|| format!("failed to create {}", dir.display()))?;
+                super::server::restrict_private_dir(dir);
                 let path = dir.join("objects.wal");
                 let lock = OpenOptions::new()
                     .create(true)
@@ -1870,6 +1871,24 @@ mod tests {
         let st = store.stats();
         assert!(st.history_bytes <= HISTORY_MAX_BYTES, "{} bytes kept", st.history_bytes);
         assert!(st.history_entries < 40 && st.history_entries >= 15);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_data_directory_and_wal_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("state");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A WAL an earlier version left world-readable.
+        std::fs::write(data.join("objects.wal"), "").unwrap();
+        std::fs::set_permissions(data.join("objects.wal"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let store = Store::open(Some(&data)).unwrap();
+        store.create(key("a"), cm("a")).unwrap();
+        assert_eq!(mode(&data), 0o700);
+        assert_eq!(mode(&data.join("objects.wal")), 0o600);
     }
 
     #[test]

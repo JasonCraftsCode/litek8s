@@ -63,7 +63,7 @@ impl Identity {
     }
 
     pub(super) fn fingerprint(&self) -> String {
-        hex::encode(ring::digest::digest(&ring::digest::SHA256, self.chain[0].as_ref()))
+        hex::encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, self.chain[0].as_ref()))
     }
 }
 
@@ -80,7 +80,7 @@ impl PeerTls {
         let key_path = relative(&config.key_file);
         let key = PrivateKeyDer::from_pem_slice(&crate::kube::server::read_private(&key_path)
             .with_context(|| format!("read peer private key {}", key_path.display()))?)?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let clients = rustls::server::WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone()).build()?;
         clients.verify_client_cert(&chain[0], &chain[1..], UnixTime::now())
             .context("verify the local peer certificate as a client")?;

@@ -1097,6 +1097,7 @@ impl<R: PodRuntime> Agent<R> {
         let mut node = self.config.node.clone();
         if self.overlay.is_some() {
             features.push(OVERLAY_STATUS_FEATURE.into());
+            features.push(WIREGUARD_PSK_FEATURE.into());
         }
         let host_source_session = (self.overlay.is_some() && self.proxy.is_some())
             .then(|| rand_core::RngCore::next_u64(&mut rand_core::OsRng));
@@ -2488,6 +2489,9 @@ async fn a_superseded_peer_apply_finishes_before_the_latest_and_cannot_confirm()
 
 /// The `Hello` feature of agents that report their overlay peers.
 pub(crate) const OVERLAY_STATUS_FEATURE: &str = "overlay-status";
+/// The `Hello` feature of agents that set the preshared keys of
+/// [`overlay::NodePeer`]s.
+pub(crate) const WIREGUARD_PSK_FEATURE: &str = "wireguard-psk";
 
 /// Watch the overlay's peers and report changes to the server (each new
 /// connection gets the whole report again, and it is repeated now and then

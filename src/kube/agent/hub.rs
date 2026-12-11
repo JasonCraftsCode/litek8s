@@ -27,7 +27,7 @@ use super::device_plugin::{self, Resources};
 use super::netpol::{self, PodRules};
 use super::overlay::{
     ANNOTATION_ENDPOINT, ANNOTATION_HOST_SOURCE, ANNOTATION_HOST_SOURCE_SESSION,
-    ANNOTATION_HOST_SOURCES_APPLIED, ANNOTATION_PUBLIC_KEY, HostSourceMapping, NodePeer,
+    ANNOTATION_HOST_SOURCES_APPLIED, ANNOTATION_PSK, ANNOTATION_PUBLIC_KEY, HostSourceMapping, NodePeer,
 };
 use crate::kube::store::{CommitFence, RevisionGuard};
 use super::protocol::{Frame, Message, PodIdentity, read_frame, write_frame};
@@ -261,6 +261,13 @@ impl AgentHub {
         let source_session = bundled_routes.then(|| host_source_session(&node)).flatten();
         if let Some(annotations) = node["metadata"]["annotations"].as_object_mut() {
             annotations.remove(ANNOTATION_HOST_SOURCES_APPLIED);
+        }
+        // Publish the negotiated capability with the fenced registration.
+        // An older agent can replace a newer one on the same Node.
+        if bundled_routes && features.iter().any(|f| f == super::WIREGUARD_PSK_FEATURE) {
+            node["metadata"]["annotations"][ANNOTATION_PSK] = json!("true");
+        } else if let Some(annotations) = node["metadata"]["annotations"].as_object_mut() {
+            annotations.remove(ANNOTATION_PSK);
         }
         let guarded_runtime = features.iter().any(|feature| feature == netpol::REQUIRED_GUARD_FEATURE)
             && features.iter().any(|feature| feature == netpol::GUARD_FEATURE)
@@ -663,6 +670,9 @@ fn refresh_node(api: &ApiState, name: &str, node: &Value, external_cloud: bool, 
                 if node["metadata"]["annotations"].get(ANNOTATION_HOST_SOURCE).is_none() {
                     annotations.remove(ANNOTATION_HOST_SOURCE);
                 }
+                if node["metadata"]["annotations"].get(ANNOTATION_PSK).is_none() {
+                    annotations.remove(ANNOTATION_PSK);
+                }
                 if host_source_session(node).is_none() {
                     annotations.remove(ANNOTATION_HOST_SOURCE_SESSION);
                 }
@@ -892,41 +902,55 @@ fn peer_snapshot(api: &ApiState, node: &str) -> PeerSnapshot {
     PeerSnapshot { overlay: Vec::new(), relay: false, node_port_ips: node_port_ips.into_iter().collect() }
 }
 
+/// The WireGuard preshared key of the nodes with these public keys: the
+/// same whichever of them asks, and from whichever server.
+fn pair_psk(api: &ApiState, a: &str, b: &str) -> String {
+    use base64::Engine;
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+    base64::engine::general_purpose::STANDARD.encode(api.derived_secret(&format!("wireguard-psk/{lo}/{hi}")))
+}
+
 /// The overlay as `node` should set it up: every other node (key,
-/// endpoints, CIDR, and the relay to go through when there is no direct
-/// path), and whether `node` relays for others.
+/// endpoints, CIDR, the relay to go through when there is no direct path,
+/// and the pair's preshared key when both agents take one), and whether
+/// `node` relays for others.
 fn overlay_peers(api: &ApiState, node: &str) -> (Vec<NodePeer>, bool) {
     let (nodes, _) = api.store().list("", "nodes", None);
     let members: Vec<&Value> = nodes.iter().filter(|n| !util::s(n, "/spec/podCIDR").is_empty()).collect();
     let mesh: Vec<MeshNode> = members.iter().filter_map(|n| MeshNode::from_node(n)).collect();
     let routes = relay::routes_for(&mesh, node);
     let relays = mesh.iter().find(|m| m.name == node).is_some_and(|m| m.relay);
+    let annotation = |n: &Value, k: &str| n.pointer("/metadata/annotations").and_then(|a| a.get(k)).and_then(Value::as_str).map(str::to_string);
+    let takes_psk = |n: &Value| annotation(n, ANNOTATION_PSK).as_deref() == Some("true");
+    let own_key = members.iter().find(|n| util::name(n) == node).filter(|n| takes_psk(n)).and_then(|n| annotation(n, ANNOTATION_PUBLIC_KEY));
     let mut peers: Vec<_> = members
         .iter()
         .filter_map(|n| {
-            let annotation = |k: &str| n.pointer("/metadata/annotations").and_then(|a| a.get(k)).and_then(Value::as_str).map(str::to_string);
             let name = util::name(n);
             let via = match routes.get(&name) {
                 Some(Route::Via(r)) => Some(r.clone()),
                 _ => None,
             };
             let node_ips = peer_node_ips(n);
-            let host_source = annotation(ANNOTATION_HOST_SOURCE).and_then(|ip| ip.parse().ok())
+            let host_source = annotation(n, ANNOTATION_HOST_SOURCE).and_then(|ip| ip.parse().ok())
                 .filter(|ip| node_ips.contains(ip) && super::overlay::usable_node_ip(*ip));
+            let public_key = annotation(n, ANNOTATION_PUBLIC_KEY)?;
+            let preshared_key = own_key.as_deref().filter(|_| takes_psk(n)).map(|own| pair_psk(api, own, &public_key));
             Some(NodePeer {
-                public_key: annotation(ANNOTATION_PUBLIC_KEY)?,
-                endpoint: annotation(ANNOTATION_ENDPOINT)?,
+                public_key,
+                endpoint: annotation(n, ANNOTATION_ENDPOINT)?,
                 pod_cidr: util::s(n, "/spec/podCIDR").to_string(),
                 node_ips,
                 host_source,
                 host_source_session: host_source_session(n),
                 confirmed_host_source: host_source_session(n).and_then(|session| {
-                    let applied: AppliedHostSources = serde_json::from_str(&annotation(ANNOTATION_HOST_SOURCES_APPLIED)?).ok()?;
+                    let applied: AppliedHostSources = serde_json::from_str(&annotation(n, ANNOTATION_HOST_SOURCES_APPLIED)?).ok()?;
                     (applied.session == session).then(|| applied.sources.get(node).copied()).flatten()
                 }),
                 endpoints: relay::observed_endpoints(&mesh, &name),
                 via,
                 server: mesh.iter().any(|m| m.name == name && m.server),
+                preshared_key,
                 name,
             })
         })
@@ -3135,5 +3159,64 @@ mod tests {
             peer_node_ips(&node),
             [Ipv4Addr::new(192, 168, 77, 81), Ipv4Addr::new(20, 0, 0, 1)]
         );
+    }
+
+    fn mesh_node(name: &str, cidr: &str, psk: bool) -> Value {
+        let key = crate::vpn::KeyPair::generate().public().into_inner();
+        let mut annotations = json!({ANNOTATION_PUBLIC_KEY: key, ANNOTATION_ENDPOINT: format!("192.168.77.{}:51820", &cidr[6..7])});
+        if psk {
+            annotations[ANNOTATION_PSK] = json!("true");
+        }
+        json!({"metadata": {"name": name, "annotations": annotations}, "spec": {"podCIDR": cidr}, "status": {}})
+    }
+
+    fn psk_of(api: &ApiState, node: &str, peer: &str) -> Option<String> {
+        overlay_peers(api, node).0.into_iter().find(|p| p.name == peer).unwrap().preshared_key
+    }
+
+    #[tokio::test]
+    async fn pairs_of_agents_that_take_them_share_a_preshared_key() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        for n in [mesh_node("n2", "10.42.2.0/24", true), mesh_node("n3", "10.42.3.0/24", true), mesh_node("old", "10.42.4.0/24", false)] {
+            api.create_object("", "nodes", None, n).unwrap();
+        }
+        let n1 = mesh_node("n1", "10.42.1.0/24", false);
+        let connect = |features: Vec<String>| {
+            let (api, node) = (api.clone(), n1.clone());
+            async move {
+                let (agent_end, server_end) = tokio::io::duplex(1 << 20);
+                let server = tokio::spawn(AgentHub::serve_agent(api, server_end, "10.0.0.1".into(), 6443, None));
+                let (mut r, mut w) = tokio::io::split(agent_end);
+                write_frame(&mut w, &Frame::Control(Message::Hello { node, features })).await.unwrap();
+                let msgs = until(&mut r, |m| matches!(m, Message::Peers { .. })).await;
+                server.abort();
+                match msgs.last() {
+                    Some(Message::Peers { peers, .. }) => peers.clone(),
+                    _ => unreachable!(),
+                }
+            }
+        };
+
+        let peers = connect(vec![super::super::WIREGUARD_PSK_FEATURE.into()]).await;
+        let psk = |name: &str| peers.iter().find(|p| p.name == name).unwrap().preshared_key.clone();
+        let (k2, k3) = (psk("n2").expect("both take one"), psk("n3").expect("both take one"));
+        assert_eq!(psk("old"), None, "an agent without the feature would fail every handshake");
+        assert_ne!(k2, k3, "one key per pair");
+        assert_eq!(base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &k2).unwrap().len(), 32);
+        // The same key from the other side of each pair.
+        assert_eq!(psk_of(&api, "n2", "n1"), Some(k2.clone()));
+        assert_eq!(psk_of(&api, "n3", "n1"), Some(k3));
+        assert_eq!(psk_of(&api, "n2", "n3"), psk_of(&api, "n3", "n2"));
+        assert_eq!(psk_of(&api, "n2", "old"), None);
+        // Same key again after a reconnection.
+        assert_eq!(connect(vec![super::super::WIREGUARD_PSK_FEATURE.into()]).await.iter().find(|p| p.name == "n2").unwrap().preshared_key, Some(k2));
+
+        // The node's agent is replaced by one without the feature: its pairs
+        // go back to no key, on both sides.
+        let peers = connect(vec![]).await;
+        assert!(peers.iter().all(|p| p.preshared_key.is_none()));
+        let n1 = api.get_object("", "nodes", "", "n1").unwrap();
+        assert!(n1.pointer("/metadata/annotations").and_then(|a| a.get(ANNOTATION_PSK)).is_none());
+        assert_eq!(psk_of(&api, "n2", "n1"), None);
     }
 }

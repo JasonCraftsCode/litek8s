@@ -961,7 +961,7 @@ pub(crate) async fn tls_dial_with_identity(
             super::agent::probe::tls_connect_any(tcp, server_name).await?,
         ));
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?;
     let roots = match ca.filter(|c| !c.is_empty()) {
@@ -1124,7 +1124,7 @@ pub(super) mod tests {
             .unwrap()
             .signed_by(&key, &ca, &ca_key)
             .unwrap();
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()

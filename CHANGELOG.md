@@ -7,6 +7,85 @@
   server or `integrations.hpaController: disabled` in dev `config.yaml`
   to turn off built-in reconciliation. Existing multi-frontend etcd
   clusters keep their stored HPA mode.
+
+## 0.2.29
+
+- **Post-quantum key exchange in TLS**: the TLS stack moves from ring to
+  aws-lc-rs and prefers the hybrid X25519MLKEM768, so clients that list it
+  first get it: Go 1.24+ (kubectl, client-go, Helm, Argo CD) and litek8s's
+  own agents, Raft peers and clients. Recorded traffic cannot be decrypted
+  later with a quantum computer. Keys written by earlier versions load
+  unchanged, so HA servers can be upgraded one at a time.
+- **A WireGuard preshared key per pair of nodes**: the overlay mixes a key
+  derived from the cluster's secret and both nodes' public keys into each
+  handshake, so overlay traffic recorded today stays secret if Curve25519
+  is broken later. A pair gets it only when both agents support it (the
+  `litek8s.dev/wireguard-psk` Node annotation), so nodes can be upgraded
+  one at a time.
+- **`--tls-san` on `apiserver` (and so `install server`, cluster files)**:
+  more DNS names and IP addresses for the API server's serving
+  certificate, as k3s's flag, for clients that reach the API under a name
+  of their own and cannot override the TLS server name (Vault's Kubernetes
+  auth calling TokenReview through a tunnel, a load balancer's DNS name).
+  The certificate is issued again by the same CA whenever the names
+  change, so joined nodes, kubeconfigs and the join token keep working.
+  The CA's key is now kept in `tls.json`; clusters made by an earlier
+  release never stored it, and keep their certificate (the server logs
+  that `--tls-san` was not applied).
+
+## 0.2.28
+
+- **The object store is readable by its owner only**: `objects.wal` holds
+  every object, Secrets included, and was written with the default umask
+  (usually 0644) in a 0755 data directory, so any local user of a server
+  could read the cluster's Secrets. The WAL is now created 0600, and the
+  server takes group and other permissions off its data directory when it
+  starts, as etcd does; existing WALs are rewritten 0600 on start.
+- **A subPath an init container writes is used as it is**: the agent made
+  every subPath of every container a directory when the pod's sandbox
+  started, before the init containers ran, so an init container could not
+  write `config.yaml` for the app to mount with `subPath: config.yaml` (it
+  was already a directory). A missing subPath is now made when its
+  container starts, as the kubelet does.
+- **Endpoints and EndpointSlices with invalid addresses are refused**:
+  Endpoints addresses must be IP addresses and ports 1–65535, and an
+  EndpointSlice's addresses must match its `addressType`, as upstream
+  checks them (except the loopback and link-local rules). Node agents
+  already skipped them since 0.2.27.
+- A subPath through a symlink in the middle of its path now says so
+  (`goes through a symlink`) instead of "Not a directory".
+
+## 0.2.27
+
+- **A volume's subPath can no longer reach the node's files (crun)**: a
+  container could replace a directory of an emptyDir or persistent volume
+  with a symlink, and the next container mounting a subPath through it got
+  whatever the link pointed at on the node, `/` included; the `chmod 0777`
+  of fresh volumes and subPaths followed links too (CVE-2017-1002101 in
+  Kubernetes). The agent now opens a subPath one component at a time,
+  refuses symlinks and `..`, bind-mounts what it opened under the
+  container's `subpaths/` and gives crun that mount, so nothing is
+  resolved again between the check and the mount. A subPath naming a file
+  (not a directory) now works too.
+- **configMap, secret, downwardAPI and projected volumes are read-only**,
+  whatever `readOnly` says, as in Kubernetes since 1.9.4
+  (CVE-2017-1002102). Only the service account token's was: a container
+  could write into the directory the agent keeps on the node and plant
+  symlinks for the agent's next update or another container's subPath.
+- **Endpoints can no longer add rules to the node's iptables**: the
+  service proxy wrote each endpoint address into `iptables-restore` input
+  as it came, so an address with a newline in it, from anyone allowed to
+  write Endpoints, added rules of its own on every node. Addresses and the
+  ClusterIP are now parsed (IPv4 for the NAT rules), ports must be
+  1–65535, and anything else is skipped.
+- **The server's keys are readable by their owner only**: `sa.key` (signs
+  service account tokens), `tls.json` (the serving certificate and the
+  client CA seed) and `join-token` were written with the default umask,
+  usually 0644, so any local user of a server could make themselves
+  cluster-admin. They, `client-ca.key` and the copies an HA server takes
+  when it joins are now created 0600 and replaced atomically, and existing
+  files are tightened when the server starts.
+
 - **The docs and the agent skill tell the same story about building
   images**: the skill said a `docker build` on the cluster's socket makes
   the image a pod's `image:` right away, and listed `docker push` as

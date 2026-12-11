@@ -166,6 +166,8 @@ pub struct ApiServerConfig {
     pub additional_client_ca_file: Option<PathBuf>,
     /// Request audit policy and local log, disabled by default.
     pub audit: audit::Options,
+    /// `--tls-san`: more names and addresses for the serving certificate.
+    pub tls_sans: Vec<String>,
 }
 
 /// Loads an image archive into the local node (`litek8s dev load`).
@@ -288,11 +290,16 @@ impl ApiState {
     /// Open the state around `store` without writing the objects every
     /// cluster has (an HA server's leader does that, once Raft runs).
     pub fn open_with(store: Arc<Store>, data_dir: Option<&Path>, server_address: String, log_requests: bool) -> Result<Self> {
+        Self::open_with_sans(store, data_dir, server_address, log_requests, &[], false)
+    }
+
+    fn open_with_sans(store: Arc<Store>, data_dir: Option<&Path>, server_address: String, log_requests: bool, tls_sans: &[String], shared_identity: bool) -> Result<Self> {
         if let Some(dir) = data_dir {
             std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+            restrict_private_dir(dir);
         }
         let signer = super::sa_token::TokenSigner::load_or_create(data_dir)?;
-        let tls = Some(tls::ServerTls::load_or_create(data_dir, &signer)
+        let tls = Some(tls::ServerTls::load_with_sans(data_dir, &signer, tls_sans, shared_identity)
             .context("initialize required API TLS")?);
         let state = Self {
             store,
@@ -832,7 +839,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         }
         return Err(error);
     }
-    let mut state = match ApiState::open_with(store, config.data_dir.as_deref(), client_addr.to_string(), config.log_requests) {
+    let mut state = match ApiState::open_with_sans(store, config.data_dir.as_deref(), client_addr.to_string(), config.log_requests, &config.tls_sans, etcd_multi) {
         Ok(state) => state,
         Err(error) => {
             if let Some(backend) = &etcd {
@@ -1586,6 +1593,20 @@ pub(crate) fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     temp.as_file().sync_all()?;
     temp.persist(path).with_context(|| format!("replace {}", path.display()))?;
     Ok(())
+}
+
+/// Take group and other permissions off the server's data directory, as
+/// etcd does: it holds the object store (Secrets included), keys and logs.
+pub(crate) fn restrict_private_dir(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(mode) = std::fs::metadata(dir).map(|m| m.permissions().mode())
+            && mode & 0o077 != 0
+        {
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode & 0o700));
+        }
+    }
 }
 
 pub fn write_kubeconfig(path: &Path, server: &str) -> Result<()> {
@@ -6928,6 +6949,11 @@ impl ApiState {
 
     pub(crate) fn openid_jwks(&self) -> Value {
         self.signer.jwks()
+    }
+
+    /// 32 secret bytes for `purpose`, the same on every HA server.
+    pub(crate) fn derived_secret(&self, purpose: &str) -> [u8; 32] {
+        self.signer.seed(purpose)
     }
 
     /// Custom resources lose fields their schema does not declare (also
@@ -14533,7 +14559,7 @@ mod tests {
             .signed_by(&key, &ca, &ca_key)
             .unwrap();
         let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -14921,7 +14947,7 @@ mod tests {
             .signed_by(&key, &ca, &ca_key)
             .unwrap();
         let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

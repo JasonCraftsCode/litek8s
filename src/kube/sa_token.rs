@@ -6,8 +6,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use base64::Engine;
-use ring::rand::SystemRandom;
-use ring::signature::{ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair, UnparsedPublicKey};
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair, UnparsedPublicKey};
 use serde_json::{Value, json};
 
 pub const ISSUER: &str = "https://kubernetes.default.svc.cluster.local";
@@ -70,7 +70,7 @@ impl TokenSigner {
     }
 
     pub(super) fn from_key(pkcs8: &[u8]) -> Result<Self> {
-        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8, &SystemRandom::new())
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8)
             .map_err(|_| anyhow::anyhow!("invalid service account key"))?;
         use sha2::Digest;
         let kid = b64(&sha2::Sha256::digest(key.public_key().as_ref())[..16]);
@@ -205,6 +205,23 @@ pub fn user_of(claims: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_signing_key_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("sa.key");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        TokenSigner::load_or_create(Some(dir.path())).unwrap();
+        assert_eq!(mode(&key), 0o600);
+        // A key an earlier version left world-readable is tightened.
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        TokenSigner::load_or_create(Some(dir.path())).unwrap();
+        assert_eq!(mode(&key), 0o600);
+        crate::kube::server::write_private(&dir.path().join("join-token"), b"secret").unwrap();
+        assert_eq!(mode(&dir.path().join("join-token")), 0o600);
+    }
 
     #[test]
     fn sign_and_verify() {

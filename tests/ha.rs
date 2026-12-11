@@ -33,15 +33,21 @@ impl Server {
     }
 
     fn start_with_integrations(name: &str, dir: &Path, port: u16, raft_port: u16, init: bool, join: Option<(&str, &str)>, integrations: ServerIntegrations) -> Self {
-        // A killed server's sockets close as its runtime winds down.
+        // A killed server's sockets close as its runtimes wind down in the
+        // background: its Raft listener goes only once the main runtime's
+        // workers have dropped the task that owns the Raft runtime, and that
+        // runtime's workers then drop the listener. Instant on a laptop, even
+        // loaded, but over 5 s now and then on CI runners.
+        // A real server is a process: its exit frees the ports at once.
         let bind = |p: u16| {
-            for _ in 0..100 {
-                if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", p)) {
-                    return l;
+            let deadline = Instant::now() + ELECTION;
+            loop {
+                match std::net::TcpListener::bind(("127.0.0.1", p)) {
+                    Ok(l) => return l,
+                    Err(e) if Instant::now() > deadline => panic!("cannot bind 127.0.0.1:{p}: {e}"),
+                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
                 }
-                std::thread::sleep(Duration::from_millis(50));
             }
-            panic!("cannot bind 127.0.0.1:{p}")
         };
         let listener = bind(port);
         let raft_listener = bind(raft_port);
@@ -105,6 +111,7 @@ impl Server {
             token_auth: Default::default(),
             additional_client_ca_file: None,
             audit,
+            tls_sans: Vec::new(),
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let label = name.to_string();
@@ -255,7 +262,7 @@ async fn peer_test_api(
         };
         let mut roots = rustls::RootCertStore::empty();
         roots.add(CertificateDer::from_pem_slice(&decode("/clusters/0/cluster/certificate-authority-data")?)?)?;
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()?.with_root_certificates(roots);
         let tls = if admin {
             let cert = CertificateDer::from_pem_slice(&decode("/users/0/user/client-certificate-data")?)?;
@@ -714,7 +721,7 @@ async fn linearizable_under_leader_kills_and_partitions() {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(rustls::pki_types::CertificateDer::from_pem_slice(stored["ca_pem"].as_str().unwrap().as_bytes()).unwrap()).unwrap();
     let tls = tokio_rustls::TlsConnector::from(Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth(),
     ));
     let partition = |from: String, to: Vec<String>, blocked: bool| {

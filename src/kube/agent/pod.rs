@@ -49,7 +49,6 @@ const MIN_STOP_GRACE_SECONDS: u64 = 2;
 const CLEANUP_RETRY: Duration = Duration::from_secs(5);
 const TERMINAL_RELEASE_RETRY: Duration = Duration::from_secs(1);
 const EFFECTIVE_SERVICE_ENV: &str = "effective-v1:";
-const SA_MOUNT: &str = crate::kube::defaults::SA_MOUNT_PATH;
 
 fn runtime_attempt(container: &RuntimeContainer) -> u32 {
     container.labels.get(LABEL_ATTEMPT).and_then(|a| a.parse().ok()).unwrap_or(0)
@@ -1835,23 +1834,10 @@ impl<R: PodRuntime> Worker<R> {
         }
         // emptyDir volumes are world-writable in Kubernetes, and fresh
         // persistent volumes start out that way too (like local-path).
-        let mut subdirs = Vec::new();
-        // CRI prepares named subpaths from the container's mount sources.
-        if self.agent.runtime().scheme() != "containerd" {
-            for c in self.init.iter().chain(self.main.iter()) {
-                for m in c.spec.get("volumeMounts").and_then(Value::as_array).into_iter().flatten() {
-                    let sub = m.get("subPath").and_then(Value::as_str).unwrap_or_default();
-                    if sub.is_empty() || sub.contains("..") {
-                        continue;
-                    }
-                    if let Some(Prepared::Named { .. }) = self.volumes.as_ref().and_then(|v| v.get(s(m, "/name"))) {
-                        subdirs.push(format!("/.litek8s/volumes/{}/{}", s(m, "/name"), sub.trim_matches('/')));
-                    }
-                }
-            }
-        }
-        if !fresh.is_empty() || !subdirs.is_empty() {
-            let result = self.agent.runtime().prepare_sandbox_dirs(&sandbox.id, fresh, subdirs).await;
+        // Their subPaths are made when each container starts, after the
+        // init containers that may have written them (container_spec).
+        if !fresh.is_empty() {
+            let result = self.agent.runtime().prepare_sandbox_dirs(&sandbox.id, fresh, Vec::new()).await;
             if result.is_ok() && self.agent.runtime().scheme() == "containerd" {
                 for (_, prepared) in self.volumes.iter_mut().flatten() {
                     if let Prepared::Named { fresh, .. } = prepared {
@@ -2803,9 +2789,10 @@ impl<R: PodRuntime> Worker<R> {
                     MountSource::Bind(path.to_string_lossy().to_string())
                 }
                 Prepared::Named { volume, .. } => {
-                    // CRI prepares both forms when it builds the mount.
-                    // Other runtimes prepare expanded paths in the sandbox.
-                    if from_expr.is_some() && !sub.is_empty() && self.agent.runtime().scheme() != "containerd" {
+                    // A missing subPath is made now, when the container
+                    // starts (as the kubelet does): one an init container
+                    // wrote, a file included, is used as it is.
+                    if !sub.is_empty() && self.agent.runtime().scheme() != "containerd" {
                         if let Some(sb) = self.sandbox.as_ref() {
                             let _ = self.agent.runtime().prepare_sandbox_dirs(&sb.id, Vec::new(), vec![format!("/.litek8s/volumes/{vname}/{sub}")]).await;
                         }
@@ -2847,7 +2834,8 @@ impl<R: PodRuntime> Worker<R> {
                     return Err(format!("block volume {vname:?} requires volumeDevices"));
                 }
             };
-            let read_only = read_only || (matches!(prepared, Prepared::Dir(_)) && target == SA_MOUNT)
+            // API data volumes are maintained by the agent and always read-only.
+            let read_only = read_only || matches!(prepared, Prepared::Dir(_))
                 || matches!(prepared, Prepared::Image(_) | Prepared::Csi { read_only: true, .. } | Prepared::Named { read_only: true, .. })
                 || prepared.claim().is_some_and(|claim| claim.read_only);
             let propagation = if matches!(prepared, Prepared::Image(_)) {

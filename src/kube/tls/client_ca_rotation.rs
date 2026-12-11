@@ -8,7 +8,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use ring::{hmac, rand::{SecureRandom, SystemRandom}};
+use aws_lc_rs::{hmac, rand::{SecureRandom, SystemRandom}};
 use serde::{Deserialize, Serialize};
 
 use super::{ClientCa, Stored};
@@ -60,7 +60,7 @@ fn ca(seed: &str) -> Result<ClientCa> {
 }
 
 fn fingerprint(cert: &[u8]) -> String {
-    hex::encode(ring::digest::digest(&ring::digest::SHA256, cert))
+    hex::encode(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, cert))
 }
 
 impl State {

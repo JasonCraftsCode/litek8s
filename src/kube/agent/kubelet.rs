@@ -46,7 +46,7 @@ async fn acceptor<R: PodRuntime>(agent: &Agent<R>) -> anyhow::Result<TlsAcceptor
         .context("the API server did not issue a kubelet serving certificate")?;
     let cert = CertificateDer::from_pem_slice(identity["certificate"].as_str().context("no kubelet certificate")?.as_bytes())?;
     let key = PrivateKeyDer::from_pem_slice(identity["key"].as_str().context("no kubelet key")?.as_bytes())?;
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)?;

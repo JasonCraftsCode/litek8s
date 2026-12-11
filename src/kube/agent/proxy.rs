@@ -421,6 +421,12 @@ fn ipv4_network_contains(net: (u32, u8), ip: std::net::Ipv4Addr) -> bool {
     (u32::from(ip) & mask) == addr
 }
 
+impl Backend {
+    fn is_ipv4(&self) -> bool {
+        self.ip.parse::<Ipv4Addr>().is_ok()
+    }
+}
+
 fn s<'a>(v: &'a Value, ptr: &str) -> &'a str {
     v.pointer(ptr).and_then(Value::as_str).unwrap_or_default()
 }
@@ -437,7 +443,7 @@ fn backends(svc_port: &Value, endpoints: Option<&Value>, node: Option<&str>) -> 
             .and_then(|p| service::port_number(p, "/port"));
         let Some(port) = port else { continue };
         for addr in subset.get("addresses").and_then(Value::as_array).into_iter().flatten() {
-            if let Some(ip) = addr.get("ip").and_then(Value::as_str)
+            if let Some(ip) = addr.get("ip").and_then(Value::as_str).and_then(|ip| ip.parse::<IpAddr>().ok())
                 && node.is_none_or(|node| s(addr, "/nodeName") == node)
                 && seen.insert((ip, port))
             {
@@ -687,15 +693,14 @@ impl Proxy {
             if ns == "default" && name == "kubernetes" {
                 for port in svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten() {
                     let Some(svc_port) = port.get("port").and_then(Value::as_u64) else { continue };
-                    for b in backends(port, eps.as_ref(), None).into_iter().filter(|b| u64::from(b.port) != svc_port) {
+                    for b in backends(port, eps.as_ref(), None).into_iter().filter(|b| u64::from(b.port) != svc_port && b.is_ipv4()) {
                         let _ = writeln!(out, "-A {CHAIN} -d {}/32 -p tcp -m tcp --dport {svc_port} -j DNAT --to-destination {}:{}", b.ip, b.ip, b.port);
                     }
                 }
             }
+            // Only IPv4 addresses (the rules are IPv4) and parsed ones.
             let ip = s(svc, "/spec/clusterIP");
-            if ip.is_empty() || ip == "None" {
-                continue;
-            }
+            if ip.parse::<Ipv4Addr>().is_err() { continue; }
             for port in svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten() {
                 let protocol = s(port, "/protocol").to_lowercase();
                 let protocol = if protocol.is_empty() { "tcp".to_string() } else { protocol };
@@ -703,7 +708,7 @@ impl Proxy {
                     continue;
                 }
                 let Some(svc_port) = port.get("port").and_then(Value::as_u64) else { continue };
-                let backends = backends(port, eps.as_ref(), None);
+                let backends: Vec<Backend> = backends(port, eps.as_ref(), None).into_iter().filter(Backend::is_ipv4).collect();
                 let matching = format!("-d {ip}/32 -p {protocol} -m {protocol} --dport {svc_port}");
                 if backends.is_empty() {
                     let _ = writeln!(reject, "-A {CHAIN} {matching} -j REJECT");
@@ -757,7 +762,7 @@ impl Proxy {
                     }
                     let backends: Vec<_> = backends(port, endpoints.as_ref(), Some(&self.node))
                         .into_iter()
-                        .filter(|backend| backend.ip.parse::<Ipv4Addr>().is_ok())
+                        .filter(Backend::is_ipv4)
                         .collect();
                     let matching = format!("-p tcp -m tcp --dport {published}");
                     dnat_backends(out, LOCAL_EXTERNAL_CHAIN, &matching, ("external", u64::from(published)), &backends, affinity_seconds(svc));
@@ -1234,6 +1239,7 @@ mod tests {
         NodePeer {
             name: name.into(),
             public_key: String::new(),
+            preshared_key: None,
             endpoint: String::new(),
             pod_cidr: pod_cidr.into(),
             node_ips: node_ips.to_vec(),
@@ -1244,6 +1250,23 @@ mod tests {
             via: via.map(str::to_string),
             server: false,
         }
+    }
+
+    #[test]
+    fn endpoint_addresses_and_ports_are_parsed_before_they_become_rules() {
+        let proxy = Proxy::default();
+        let svc = json!({"spec": {"clusterIP": "10.43.0.21", "ports": [{"port": 80, "protocol": "TCP"}]}});
+        let eps = json!({"subsets": [
+            {"addresses": [{"ip": "10.42.0.5"}, {"ip": "10.42.0.6:1\n-A INPUT -j ACCEPT"}, {"ip": "fd00::5"}], "ports": [{"port": 8080}]},
+            {"addresses": [{"ip": "10.42.0.7"}], "ports": [{"port": 70000}]},
+        ]});
+        proxy.update("ns".into(), "web".into(), Some(svc), Some(eps));
+        let rules = proxy.rules(None);
+        assert!(rules.contains("-j DNAT --to-destination 10.42.0.5:8080\n"), "{rules}");
+        assert!(!rules.contains("INPUT") && !rules.contains("fd00") && !rules.contains("10.42.0.7"), "{rules}");
+        let bad = json!({"spec": {"clusterIP": "10.43.0.22/32 -j ACCEPT\n-A X", "ports": [{"port": 80}]}});
+        proxy.update("ns".into(), "bad".into(), Some(bad), None);
+        assert!(!proxy.rules(None).contains("10.43.0.22"));
     }
 
     #[test]

@@ -717,7 +717,7 @@ async fn projected_pod_certificates_authenticate_both_tls_peers() {
     let uri_san = [&[0x86, URI.len() as u8], URI.as_bytes()].concat();
     assert!(client_leaf.as_ref().windows(uri_san.len()).any(|bytes| bytes == uri_san));
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(server_roots), provider.clone()).build().unwrap();
     let server_tls = rustls::ServerConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions().unwrap()
         .with_client_cert_verifier(verifier).with_single_cert(server_chain, server_key).unwrap();
@@ -831,4 +831,33 @@ async fn projects_many_trust_bundles_by_name_and_signer() {
         assert_eq!(ready["message"], "containers with unready status: [mount-test]");
         assert!(mounted(&rt, "/required").is_none());
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn api_data_volumes_are_mounted_read_only() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, rt) = start_agent(root.path()).await;
+    api.create_object("", "configmaps", Some("default"), json!({"metadata": {"name": "kube-root-ca.crt"}, "data": {"ca.crt": ""}})).unwrap();
+    api.create_object("", "configmaps", Some("default"), json!({"metadata": {"name": "app"}, "data": {"app.yaml": "a: 1"}})).unwrap();
+    api.create_object("", "pods", Some("default"), json!({
+        "metadata": {"name": "app"},
+        "spec": {
+            "nodeName": "n1",
+            "containers": [{"name": "app", "image": "app", "volumeMounts": [
+                {"name": "config", "mountPath": "/etc/app"},
+                {"name": "config", "mountPath": "/etc/app.yaml", "subPath": "app.yaml", "readOnly": false},
+                {"name": "scratch", "mountPath": "/scratch"},
+            ]}],
+            "volumes": [{"name": "config", "configMap": {"name": "app"}}, {"name": "scratch", "emptyDir": {}}],
+        },
+    }))
+    .unwrap();
+    let mounts = eventually("the container", || {
+        rt.containers.lock().unwrap().values().map(|c| c.mounts.clone()).find(|m| m.iter().any(|m| m.target == "/etc/app"))
+    })
+    .await;
+    let read_only = |target: &str| mounts.iter().find(|m| m.target == target).map(|m| m.read_only);
+    assert_eq!(read_only("/etc/app"), Some(true));
+    assert_eq!(read_only("/etc/app.yaml"), Some(true), "readOnly: false does not make it writable");
+    assert_eq!(read_only("/scratch"), Some(false));
 }

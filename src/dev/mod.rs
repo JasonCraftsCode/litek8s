@@ -1695,6 +1695,7 @@ async fn inner_apiserver(o: InnerOptions) -> Result<()> {
         token_auth: crate::kube::token_auth::TokenAuthConfig { disable_join_token_auth: true, ..Default::default() },
         additional_client_ca_file: None,
         audit: Default::default(),
+        tls_sans: Vec::new(),
     })
     .await;
     renewal.abort();

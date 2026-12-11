@@ -95,7 +95,7 @@ jobs:
           fi
 
       # In an Alpine container on the native runner: a static musl binary
-      # without cross toolchains (ring and zstd build C code).
+      # without cross toolchains (aws-lc and zstd build C code).
       - name: Build (static musl, with PGO when available)
         run: |
           docker run --rm -v "$PWD:/work" -w /work \

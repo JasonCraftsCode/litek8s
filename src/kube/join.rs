@@ -163,9 +163,9 @@ struct WorkerEnrollment {
     nonce: String,
 }
 
-fn worker_mac(secret: &str) -> ring::hmac::Key {
-    let label = ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes()), WORKER_ENROLLMENT.as_bytes());
-    ring::hmac::Key::new(ring::hmac::HMAC_SHA256, label.as_ref())
+fn worker_mac(secret: &str) -> aws_lc_rs::hmac::Key {
+    let label = aws_lc_rs::hmac::sign(&aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, secret.as_bytes()), WORKER_ENROLLMENT.as_bytes());
+    aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, label.as_ref())
 }
 
 pub(crate) fn write_worker_enrollment(data: &Path, node: &str, lifetime: std::time::Duration, output: &Path) -> Result<()> {
@@ -178,7 +178,7 @@ pub(crate) fn write_worker_enrollment(data: &Path, node: &str, lifetime: std::ti
         node: node.to_owned(), expires: chrono::Utc::now().timestamp() + lifetime.as_secs() as i64, nonce: random_hex(16),
     };
     let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload)?);
-    let signature = ring::hmac::sign(&worker_mac(&token.secret), encoded.as_bytes());
+    let signature = aws_lc_rs::hmac::sign(&worker_mac(&token.secret), encoded.as_bytes());
     let credential = format!("{WORKER_ENROLLMENT}.{encoded}.{}", hex::encode(signature.as_ref()));
     super::server::write_private(output, Token::format(Some(&ca), &credential).as_bytes())
 }
@@ -189,7 +189,7 @@ fn worker_enrollment(api: &ApiState, presented: &str, node: &str) -> Option<Work
         let token = Token::parse(presented).ok()?;
         let (payload, signature) = token.secret.strip_prefix(WORKER_ENROLLMENT)?.strip_prefix('.')?.split_once('.')?;
         let signature = hex::decode(signature).ok()?;
-        ring::hmac::verify(&worker_mac(secret), payload.as_bytes(), &signature).ok()?;
+        aws_lc_rs::hmac::verify(&worker_mac(secret), payload.as_bytes(), &signature).ok()?;
         let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload).ok()?;
         let enrollment: WorkerEnrollment = serde_json::from_slice(&decoded).ok()?;
         (enrollment.node == node && enrollment.expires > chrono::Utc::now().timestamp()
@@ -955,7 +955,7 @@ impl rustls::client::danger::ServerCertVerifier for AnyCert {
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
 fn client_config(verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>) -> Result<Arc<rustls::ClientConfig>> {

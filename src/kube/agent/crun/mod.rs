@@ -20,6 +20,7 @@
 //! namespace files, console sockets); network namespaces are in /run/netns.
 
 mod apparmor;
+mod beneath;
 pub(crate) mod image;
 mod image_volume;
 pub(crate) mod logs;
@@ -731,7 +732,7 @@ impl CrunPods {
         let _ = tokio::task::spawn_blocking(move || pods.inner.images.gc(&in_use)).await;
     }
 
-    /// The image config a container runs with.
+    /// Pin named volume subPaths in the same bundle slots as hostPath and image mounts.
     fn resolve_mounts(&self, spec: &ContainerSpec, bundle: &Path) -> Result<Vec<spec::ResolvedMount>> {
         let mut out = Vec::new();
         for (index, m) in spec.mounts.iter().enumerate() {
@@ -762,15 +763,23 @@ impl CrunPods {
                     (source.to_string_lossy().into_owned(), spec::MountKind::Image)
                 }
                 MountSource::Volume { name, subpath } => {
-                    let mut dir = self.volume_dir(name);
-                    if let Some(sub) = subpath.as_deref().filter(|s| !s.is_empty()) {
-                        if sub.split('/').any(|seg| seg == "..") {
-                            bail!("invalid subPath {sub}");
+                    let volume = self.volume_dir(name);
+                    std::fs::create_dir_all(&volume)?;
+                    match subpath.as_deref().filter(|s| !s.is_empty()) {
+                        None => (volume.to_string_lossy().to_string(), spec::MountKind::Bind),
+                        Some(sub) => {
+                            let opened = beneath::open(&volume, sub, true)?;
+                            let target = subpath::target(bundle, index);
+                            std::fs::create_dir_all(target.parent().unwrap())?;
+                            if opened.is_dir {
+                                std::fs::create_dir(&target)?;
+                            } else {
+                                std::fs::File::create(&target)?;
+                            }
+                            sys::bind_fd(&opened.fd, &target).with_context(|| format!("failed to mount subPath {sub}"))?;
+                            (target.to_string_lossy().to_string(), spec::MountKind::Bind)
                         }
-                        dir = dir.join(sub);
                     }
-                    std::fs::create_dir_all(&dir)?;
-                    (dir.to_string_lossy().to_string(), spec::MountKind::Bind)
                 }
                 MountSource::Tmpfs => (String::new(), spec::MountKind::Tmpfs),
             };
@@ -1268,21 +1277,24 @@ impl PodRuntime for CrunPods {
     }
 
     async fn prepare_sandbox_dirs(&self, sandbox: &str, world_writable: Vec<(String, String)>, subdirs: Vec<String>) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         let meta = self.sandbox_meta(sandbox).context("sandbox not found")?;
-        let host_path = |target: &str| -> Option<PathBuf> {
+        let host_path = |target: &str| -> Option<(PathBuf, String)> {
             meta.volumes.iter().find_map(|(t, host)| {
                 let rest = target.strip_prefix(t.as_str())?;
-                (rest.is_empty() || rest.starts_with('/')).then(|| PathBuf::from(host).join(rest.trim_start_matches('/')))
+                (rest.is_empty() || rest.starts_with('/')).then(|| (PathBuf::from(host), rest.trim_start_matches('/').to_string()))
             })
         };
         for target in world_writable.iter().map(|(target, _)| target).chain(&subdirs) {
             if target.split('/').any(|s| s == "..") {
                 continue;
             }
-            if let Some(path) = host_path(target) {
-                std::fs::create_dir_all(&path)?;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777))?;
+            if let Some((volume, rest)) = host_path(target) {
+                // Containers may have written into the volume: no symlink
+                // is followed on the way (see `beneath`).
+                let opened = beneath::open(&volume, &rest, true)?;
+                if opened.is_dir {
+                    beneath::chmod_world_writable(&opened)?;
+                }
             }
         }
         Ok(())
