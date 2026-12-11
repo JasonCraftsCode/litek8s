@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Six-node Raft leader PSS</title>
+<style>
+:root { color-scheme: light dark; font: 14px var(--font-sans, system-ui); }
+body { margin: 0; color: var(--foreground, CanvasText); }
+h2 { font-size: 17px; margin: 0 0 4px; }
+h3 { font-size: 14px; margin: 0 0 5px; }
+p { font-size: 12px; color: var(--muted-foreground, CanvasText); margin: 0 0 13px; }
+section { margin: 0 0 14px; }
+.row { display: grid; grid-template-columns: minmax(105px, 34%) 1fr 3.2em; align-items: center; gap: 8px; padding-block: 3px; }
+.track { height: 13px; background: var(--secondary, color-mix(in srgb, CanvasText 12%, transparent)); border-radius: 2px; }
+.bar { height: 13px; border-radius: 2px; }
+.c1 { background: var(--chart-3, #63758c); }
+.c2 { background: var(--chart-1, #317ca5); }
+.c3 { background: var(--chart-2, #1e826e); }
+strong { font-variant-numeric: tabular-nums; text-align: right; }
+</style>
+<main><h2>Six-node Raft leader memory</h2>
+<p>Median MiB over five trials per build. Public is the previously verified reference.</p>
+<section><h3>Idle PSS</h3><div class="row"><span>Public v0.2.26</span><div class="track"><div class="bar c1" style="width:79.941%"></div></div><strong>26.66</strong></div><div class="row"><span>Spec 14 qualified PGO</span><div class="track"><div class="bar c2" style="width:93.242%"></div></div><strong>31.10</strong></div><div class="row"><span>Spec 14 refreshed PGO</span><div class="track"><div class="bar c3" style="width:79.678%"></div></div><strong>26.57</strong></div></section><section><h3>Peak PSS</h3><div class="row"><span>Public v0.2.26</span><div class="track"><div class="bar c1" style="width:84.102%"></div></div><strong>28.05</strong></div><div class="row"><span>Spec 14 qualified PGO</span><div class="track"><div class="bar c2" style="width:99.168%"></div></div><strong>33.07</strong></div><div class="row"><span>Spec 14 refreshed PGO</span><div class="track"><div class="bar c3" style="width:86.038%"></div></div><strong>28.69</strong></div></section></main>

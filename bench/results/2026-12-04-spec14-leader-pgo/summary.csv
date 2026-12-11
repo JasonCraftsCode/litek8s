@@ -1,0 +1,81 @@
+build,fixture,scenario,metric,phase,unit,accounting,status,min,max,median,mean,n,bytes,delta_baseline
+Spec 14 qualified PGO,six,shim,memory,idle,MiB,process PSS,recorded,1.015625,1.01953125,1.015625,1.0173177083333333,30,,0.0
+Spec 14 qualified PGO,six,shim,memory,peak,MiB,process PSS,recorded,1.015625,1.01953125,1.015625,1.0173177083333333,30,,0.0
+Spec 14 qualified PGO,six,shim,cpu,idle,% of one core,process CPU ticks,recorded,0.0,0.0,0.0,0.0,30,,0.0
+Spec 14 qualified PGO,six,shim,cpu,peak,% of one core,process CPU ticks,recorded,0.0,1.0098162245853983,0.0,0.33319735632646286,30,,0.0
+Spec 14 qualified PGO,six,worker,memory,idle,MiB,process PSS,recorded,16.296875,16.640625,16.55078125,16.52890625,15,,0.0
+Spec 14 qualified PGO,six,worker,memory,peak,MiB,process PSS,recorded,16.345703125,16.693359375,16.615234375,16.598828125,15,,0.0
+Spec 14 qualified PGO,six,worker,cpu,idle,% of one core,process CPU ticks,recorded,0.06665683478797924,0.20006060574638562,0.1333530042883371,0.14666104514681938,15,,0.0
+Spec 14 qualified PGO,six,worker,cpu,peak,% of one core,process CPU ticks,recorded,0.9994595702222703,2.0065684113991367,1.0066620694423278,1.2710068307577054,15,,0.0
+Spec 14 qualified PGO,six,follower,memory,idle,MiB,process PSS,recorded,22.43359375,23.353515625,22.826171875,22.8556640625,10,,0.0
+Spec 14 qualified PGO,six,follower,memory,peak,MiB,process PSS,recorded,23.541015625,24.279296875,23.892578125,23.891015625,10,,0.0
+Spec 14 qualified PGO,six,follower,cpu,idle,% of one core,process CPU ticks,recorded,0.33314436960485516,0.4000826294121908,0.39992958419094726,0.37330760386206363,10,,0.0
+Spec 14 qualified PGO,six,follower,cpu,peak,% of one core,process CPU ticks,recorded,2.980303353951933,4.004939171331828,3.0173132765547592,3.3042096058960104,10,,0.0
+Spec 14 qualified PGO,six,leader,memory,idle,MiB,process PSS,recorded,30.642578125,31.4609375,31.095703125,31.066796875,5,,0.0
+Spec 14 qualified PGO,six,leader,memory,peak,MiB,process PSS,recorded,32.576171875,33.349609375,33.072265625,32.948828125,5,,0.0
+Spec 14 qualified PGO,six,leader,cpu,idle,% of one core,process CPU ticks,recorded,0.7330226376323142,0.7335859912057773,0.7332741992176965,0.7333114957020993,5,,0.0
+Spec 14 qualified PGO,six,leader,cpu,peak,% of one core,process CPU ticks,recorded,6.989848475302954,8.012561324438568,7.044834474906323,7.40708969994091,5,,0.0
+Spec 14 qualified PGO,six,cgroup,memory,idle,MiB,cgroup v2 memory.current,recorded,3.83984375,38.33203125,15.224609375,17.019075520833333,30,,0.0
+Spec 14 qualified PGO,six,cgroup,memory,peak,MiB,cgroup v2 memory.current,recorded,4.61328125,39.4296875,16.462890625,18.359765625,30,,0.0
+Spec 14 qualified PGO,six,cgroup,cpu,idle,% of one core,cgroup v2 usage_usec,recorded,0.11976433315135555,0.7415723471239711,0.2708659782532121,0.32181128098609146,30,,0.0
+Spec 14 qualified PGO,six,cgroup,cpu,peak,% of one core,cgroup v2 usage_usec,recorded,0.36584662163051535,7.683946153120031,1.9096412863141579,2.6381733722934704,30,,0.0
+Spec 14 qualified PGO,six,six-available,memory,idle,MiB,guest MemAvailable (load minimum),recorded,308.673828125,319.8984375,316.701171875,315.0162760416667,30,,0.0
+Spec 14 qualified PGO,six,six-available,memory,peak,MiB,guest MemAvailable (load minimum),recorded,287.45703125,316.5,313.548828125,310.08684895833335,30,,0.0
+Spec 14 qualified PGO,six,six-readiness,readiness,peak,seconds,elapsed to all load replicas Ready,recorded,0.296008232,0.318202622,0.301094615,0.305084689,5,,0.0
+Spec 14 qualified PGO,single,single-shim,memory,idle,MiB,process PSS,recorded,1.015625,1.015625,1.015625,1.015625,5,,0.0
+Spec 14 qualified PGO,single,single-shim,memory,peak,MiB,process PSS,recorded,1.015625,1.015625,1.015625,1.015625,5,,0.0
+Spec 14 qualified PGO,single,single-shim,cpu,idle,% of one core,process CPU ticks,recorded,0.0,0.0,0.0,0.0,5,,0.0
+Spec 14 qualified PGO,single,single-shim,cpu,peak,% of one core,process CPU ticks,recorded,0.0,0.0,0.0,0.0,5,,0.0
+Spec 14 qualified PGO,single,single,memory,idle,MiB,process PSS,recorded,19.04296875,19.29296875,19.1875,19.159375,5,,0.0
+Spec 14 qualified PGO,single,single,memory,peak,MiB,process PSS,recorded,19.283203125,19.572265625,19.423828125,19.421484375,5,,0.0
+Spec 14 qualified PGO,single,single,cpu,idle,% of one core,process CPU ticks,recorded,0.06666247755213564,0.13334441197822408,0.0666885288736578,0.09333080378228903,5,,0.0
+Spec 14 qualified PGO,single,single,cpu,peak,% of one core,process CPU ticks,recorded,1.00448618093455,2.005275637564079,2.0001636933966678,1.8022223260689127,5,,0.0
+Spec 14 qualified PGO,single,single-cgroup,memory,idle,MiB,cgroup v2 memory.current,recorded,5.984375,9.44921875,6.33984375,7.0921875,5,,0.0
+Spec 14 qualified PGO,single,single-cgroup,memory,peak,MiB,cgroup v2 memory.current,recorded,7.0703125,10.734375,7.48046875,8.21171875,5,,0.0
+Spec 14 qualified PGO,single,single-cgroup,cpu,idle,% of one core,cgroup v2 usage_usec,recorded,0.08111325766902996,0.11592963177386803,0.10110697970332412,0.10189954692416965,5,,0.0
+Spec 14 qualified PGO,single,single-cgroup,cpu,peak,% of one core,cgroup v2 usage_usec,recorded,1.1879861480035085,1.8489004662962993,1.8268422830367124,1.6933160694086116,5,,0.0
+Spec 14 qualified PGO,single,single-available,memory,idle,MiB,guest MemAvailable (load minimum),recorded,314.8125,316.84375,315.6875,315.77890625,5,,0.0
+Spec 14 qualified PGO,single,single-available,memory,peak,MiB,guest MemAvailable (load minimum),recorded,300.1796875,303.47265625,300.85546875,301.59375,5,,0.0
+Spec 14 qualified PGO,single,single-readiness,readiness,peak,seconds,elapsed to all load replicas Ready,recorded,0.286071664,0.322085438,0.316834938,0.3111834278,5,,0.0
+Spec 14 qualified PGO,binary,size,size,stripped,MiB,file size,recorded,44.46185302734375,44.46185302734375,44.46185302734375,44.46185302734375,1,46621632,0.0
+Spec 14 qualified PGO,binary,size,size,unstripped,MiB,file size,unrecorded,,,,,0,,
+Spec 14 refreshed PGO,six,shim,memory,idle,MiB,process PSS,recorded,0.921875,1.021484375,0.921875,0.9265625,30,,-0.09375
+Spec 14 refreshed PGO,six,shim,memory,peak,MiB,process PSS,recorded,0.921875,1.021484375,0.921875,0.9265625,30,,-0.09375
+Spec 14 refreshed PGO,six,shim,cpu,idle,% of one core,process CPU ticks,recorded,0.0,0.0,0.0,0.0,30,,0.0
+Spec 14 refreshed PGO,six,shim,cpu,peak,% of one core,process CPU ticks,recorded,0.0,1.003662774960242,0.0,0.2996518659443307,30,,0.0
+Spec 14 refreshed PGO,six,worker,memory,idle,MiB,process PSS,recorded,15.841796875,16.04296875,15.982421875,15.973828125,15,,-0.568359375
+Spec 14 refreshed PGO,six,worker,memory,peak,MiB,process PSS,recorded,15.966796875,16.130859375,16.041015625,16.056640625,15,,-0.57421875
+Spec 14 refreshed PGO,six,worker,cpu,idle,% of one core,process CPU ticks,recorded,0.06666891352905664,0.20008780865488088,0.13335765046077813,0.1511164091890897,15,,4.646172441030716e-06
+Spec 14 refreshed PGO,six,worker,cpu,peak,% of one core,process CPU ticks,recorded,1.0004340032771317,2.005484933105556,1.0044418356545386,1.3339172615587322,15,,-0.0022202337877892386
+Spec 14 refreshed PGO,six,follower,memory,idle,MiB,process PSS,recorded,21.892578125,22.46484375,22.2744140625,22.259765625,10,,-0.5517578125
+Spec 14 refreshed PGO,six,follower,memory,peak,MiB,process PSS,recorded,23.060546875,23.505859375,23.353515625,23.294921875,10,,-0.5390625
+Spec 14 refreshed PGO,six,follower,cpu,idle,% of one core,process CPU ticks,recorded,0.33320868680548443,0.4001385104262428,0.33332488174429475,0.3533095014792703,10,,-0.06660470244665251
+Spec 14 refreshed PGO,six,follower,cpu,peak,% of one core,process CPU ticks,recorded,2.0078996696307296,4.016874653423427,3.007805672671493,3.207466717229392,10,,-0.009507603883266214
+Spec 14 refreshed PGO,six,leader,memory,idle,MiB,process PSS,recorded,26.009765625,26.7109375,26.572265625,26.455859375,5,,-4.5234375
+Spec 14 refreshed PGO,six,leader,memory,peak,MiB,process PSS,recorded,28.2626953125,28.798828125,28.693359375,28.6328125,5,,-4.37890625
+Spec 14 refreshed PGO,six,leader,cpu,idle,% of one core,process CPU ticks,recorded,0.599837324477504,0.7333254461737179,0.6666874666044914,0.6533069306541852,5,,-0.06658673261320514
+Spec 14 refreshed PGO,six,leader,cpu,peak,% of one core,process CPU ticks,recorded,6.979121636584562,8.022134706169803,7.023709676878982,7.410431604239867,5,,-0.021124798027340574
+Spec 14 refreshed PGO,six,cgroup,memory,idle,MiB,cgroup v2 memory.current,recorded,3.35546875,37.17578125,15.541015625,16.6955078125,30,,0.31640625
+Spec 14 refreshed PGO,six,cgroup,memory,peak,MiB,cgroup v2 memory.current,recorded,4.10546875,40.609375,16.74609375,18.19375,30,,0.283203125
+Spec 14 refreshed PGO,six,cgroup,cpu,idle,% of one core,cgroup v2 usage_usec,recorded,0.11251614789030796,0.7377129083357479,0.2418273118045277,0.30227036672590424,30,,-0.029038666448684414
+Spec 14 refreshed PGO,six,cgroup,cpu,peak,% of one core,cgroup v2 usage_usec,recorded,0.41346982573800606,8.157909336071727,1.8876944767040418,2.6186399885551856,30,,-0.02194680961011608
+Spec 14 refreshed PGO,six,six-available,memory,idle,MiB,guest MemAvailable (load minimum),recorded,307.580078125,319.83203125,316.025390625,315.017578125,30,,-0.67578125
+Spec 14 refreshed PGO,six,six-available,memory,peak,MiB,guest MemAvailable (load minimum),recorded,287.6328125,316.796875,312.353515625,309.82395833333334,30,,-1.1953125
+Spec 14 refreshed PGO,six,six-readiness,readiness,peak,seconds,elapsed to all load replicas Ready,recorded,0.299074738,0.302708088,0.301029497,0.30066601119999997,5,,-6.511800000003065e-05
+Spec 14 refreshed PGO,single,single-shim,memory,idle,MiB,process PSS,recorded,0.921875,0.92578125,0.92578125,0.92421875,5,,-0.08984375
+Spec 14 refreshed PGO,single,single-shim,memory,peak,MiB,process PSS,recorded,0.921875,0.92578125,0.92578125,0.92421875,5,,-0.08984375
+Spec 14 refreshed PGO,single,single-shim,cpu,idle,% of one core,process CPU ticks,recorded,0.0,0.0,0.0,0.0,5,,0.0
+Spec 14 refreshed PGO,single,single-shim,cpu,peak,% of one core,process CPU ticks,recorded,0.0,0.0,0.0,0.0,5,,0.0
+Spec 14 refreshed PGO,single,single,memory,idle,MiB,process PSS,recorded,18.421875,18.5234375,18.453125,18.4671875,5,,-0.734375
+Spec 14 refreshed PGO,single,single,memory,peak,MiB,process PSS,recorded,18.654296875,18.771484375,18.69921875,18.71796875,5,,-0.724609375
+Spec 14 refreshed PGO,single,single,cpu,idle,% of one core,process CPU ticks,recorded,0.06665248743417884,0.13326601227477458,0.06666479252824296,0.07998183748667477,5,,-2.373634541483205e-05
+Spec 14 refreshed PGO,single,single,cpu,peak,% of one core,process CPU ticks,recorded,1.0008632285207875,3.008879392647103,1.0067194800430799,1.6044686935721637,5,,-0.9934442133535879
+Spec 14 refreshed PGO,single,single-cgroup,memory,idle,MiB,cgroup v2 memory.current,recorded,7.40625,9.81640625,7.74609375,8.1703125,5,,1.40625
+Spec 14 refreshed PGO,single,single-cgroup,memory,peak,MiB,cgroup v2 memory.current,recorded,8.48828125,10.859375,8.87109375,9.2953125,5,,1.390625
+Spec 14 refreshed PGO,single,single-cgroup,cpu,idle,% of one core,cgroup v2 usage_usec,recorded,0.08918415944428343,0.13743742908927678,0.11173485438561659,0.1138041119410501,5,,0.010627874682292468
+Spec 14 refreshed PGO,single,single-cgroup,cpu,peak,% of one core,cgroup v2 usage_usec,recorded,1.7313271822048806,1.8309392717265698,1.7609968125365947,1.7767433612766463,5,,-0.06584547050011769
+Spec 14 refreshed PGO,single,single-available,memory,idle,MiB,guest MemAvailable (load minimum),recorded,312.271484375,317.3984375,315.302734375,314.867578125,5,,-0.384765625
+Spec 14 refreshed PGO,single,single-available,memory,peak,MiB,guest MemAvailable (load minimum),recorded,302.30859375,303.6875,303.50390625,303.265625,5,,2.6484375
+Spec 14 refreshed PGO,single,single-readiness,readiness,peak,seconds,elapsed to all load replicas Ready,recorded,0.314350995,0.316277465,0.315147148,0.3152722028,5,,-0.0016877900000000223
+Spec 14 refreshed PGO,binary,size,size,stripped,MiB,file size,recorded,44.52435302734375,44.52435302734375,44.52435302734375,44.52435302734375,1,46687168,0.0625
+Spec 14 refreshed PGO,binary,size,size,unstripped,MiB,file size,unrecorded,,,,,0,,
