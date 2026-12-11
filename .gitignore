@@ -1,6 +1,9 @@
 # Rust build output
 target/
 
+# Local benchmark runs and generated datasets
+/.benchmark-runs/
+
 # macOS
 .DS_Store
 

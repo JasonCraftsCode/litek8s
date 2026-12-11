@@ -665,7 +665,7 @@ should be read that way:
 
 **Rerun:** `LITEK8S_BIN=<linux binary> bench/run.sh obs-k3s obs-litek8s`
 (`OBS_WARMUP_SECS`, `OBS_WINDOW_SECS`, `OBS_QUERY_RUNS`, `OBS_VM_MEM`), then
-`python3 bench/obs_report.py bench/results/<timestamp>`.
+`python3 bench/obs_report.py .benchmark-runs/<timestamp>`.
 
 ## Footprint of the v0.2.1 release (2026-10-21, x86_64/KVM)
 
@@ -861,9 +861,9 @@ bench/run.sh                        # default phases (kube-crun k3s k3s-minimal)
 bench/run.sh kube kube-crun         # the Kubernetes path on Docker and on crun
 bench/run.sh argocd-k3s argocd-litek8s   # Argo CD on both (ARGO_VM_MEM, ARGO_RUNS)
 bench/run.sh obs-k3s obs-litek8s     # observability: k3s + kube-prometheus-stack + Loki vs built in
-python3 bench/argocd_report.py bench/results/<run1> bench/results/<run2>   # pooled
+python3 bench/argocd_report.py .benchmark-runs/<run1> .benchmark-runs/<run2>   # pooled
 IDLE_SECS=60 SETTLE_SECS=10 bench/run.sh k3s-minimal   # quick look
-python3 bench/report.py bench/results/<timestamp>      # tables from raw JSON
+python3 bench/report.py .benchmark-runs/<timestamp>      # tables from raw JSON
 ```
 
 Needs Homebrew `qemu` (aarch64 + edk2 firmware) and Docker (to cross-build the linux binary

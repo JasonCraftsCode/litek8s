@@ -10,7 +10,7 @@
 # VM from bench/vm.sh, shut down at the end of its phase unless KEEP_VMS is set.
 # kube-crun defaults to 1 vCPU, 512 MiB RAM and 8 GiB each for OS and data.
 # The generic footprint phases default to 2 vCPUs, 1 GiB RAM and a 12 GiB disk.
-# Raw JSON lands in bench/results/<timestamp>/; bench/report.py renders tables.
+# Raw JSON lands in .benchmark-runs/<timestamp>/; bench/report.py renders tables.
 # (Older result directories also hold `litek8s`/`rpc` files: those phases
 # measured the legacy daemon, removed in 0.2.0.)
 #
@@ -47,7 +47,7 @@ KUBECRUN_VM_DISK="${BENCH_DISK:-$BUNDLED_VM_DISK}"
 KUBECRUN_VM_DATA_DISK="${BENCH_DATA_DISK:-$BUNDLED_VM_DATA_DISK}"
 VM_MEM="${VM_MEM:-1024}"
 VM_CPUS="${VM_CPUS:-2}"
-OUT="${OUT:-$HERE/results/$(date -u +%Y%m%dT%H%M%SZ)}"
+OUT="${OUT:-$ROOT/.benchmark-runs/$(date -u +%Y%m%dT%H%M%SZ)}"
 IMAGE="nginx:alpine"
 PORT_K3S="${PORT_K3S:-2292}" PORT_K3SMIN="${PORT_K3SMIN:-2293}" PORT_KUBE="${PORT_KUBE:-2295}" PORT_KUBECRUN="${PORT_KUBECRUN:-2296}"
 PORT_ARGOK3S=2297 PORT_ARGOLK=2298 PORT_OBSK3S=2299 PORT_OBSLK=2300

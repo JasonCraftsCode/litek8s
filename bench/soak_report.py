@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Summarize a bench/soak.sh run: trends per process and per store metric.
 
-    bench/soak_report.py bench/results/<date>-soak [--markdown]
+    bench/soak_report.py .benchmark-runs/<date>-soak [--markdown]
 
 For each series it prints the first, last, min and max value and the
 least-squares slope per hour over the run's second half (after warm-up), so

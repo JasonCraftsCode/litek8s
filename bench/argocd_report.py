@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Render the argocd phases of a bench/run.sh results directory as Markdown.
 
-  python3 bench/argocd_report.py bench/results/<timestamp> [more dirs...]
+  python3 bench/argocd_report.py .benchmark-runs/<timestamp> [more dirs...]
 
 With several directories (repeat runs), times are pooled and memory/CPU
 numbers are shown per run.

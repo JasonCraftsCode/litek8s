@@ -24,7 +24,7 @@
 # history, agent connections, request latency per verb; plus timed GETs on
 # the server itself, the prober's success rate and pod/restart counts.
 #
-# Output: bench/results/<date>-soak/{samples.jsonl,events.log}; summarize
+# Output: .benchmark-runs/<date>-soak/{samples.jsonl,events.log}; summarize
 # with bench/soak_report.py <dir>. Stop early with Ctrl-C (the report works
 # on whatever was sampled).
 set -uo pipefail
@@ -42,7 +42,7 @@ secs() { # 90s 5m 2h 1d -> seconds
 }
 
 DURATION=$(secs 24h); SAMPLE=60; ROLLOUT=$(secs 5m); KILL=$(secs 2m); NODE=$(secs 1h)
-OUT="$HERE/results/$(date +%Y-%m-%d)-soak"
+OUT="$HERE/../.benchmark-runs/$(date +%Y-%m-%d)-soak"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --duration) DURATION=$(secs "$2"); shift 2 ;;

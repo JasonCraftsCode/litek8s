@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The HA benchmark phases (bench/HA.md) against the cluster bench/ha.sh is
-# running (litek8s or k3s). Results go to $OUT (default bench/results/ha-<kind>-<ts>).
+# running (litek8s or k3s). Results go to $OUT (default .benchmark-runs/ha-<kind>-<ts>).
 #
 #   bench/ha-run.sh latency          30 s of back-to-back writes through the LB
 #   bench/ha-run.sh failover [kills] [every]  writes at 10/s while the leader is killed every <every> s
@@ -14,7 +14,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 HA="$HERE/ha.sh"
 WORK="${BENCH_WORK:-$HERE/.work}"
 KIND="$(cat "$WORK/ha/kind" 2>/dev/null || echo litek8s)"
-OUT="${OUT:-$HERE/results/ha-$KIND-$(date +%Y%m%d-%H%M%S)}"
+OUT="${OUT:-$HERE/../.benchmark-runs/ha-$KIND-$(date +%Y%m%d-%H%M%S)}"
 mkdir -p "$OUT"
 log() { echo "[ha-run $(date +%H:%M:%S)] $*" | tee -a "$OUT/run.log" >&2; }
 

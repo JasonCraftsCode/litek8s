@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Render a bench/run.sh results directory as Markdown tables.
 
-  python3 bench/report.py bench/results/<timestamp>
+  python3 bench/report.py .benchmark-runs/<timestamp>
 """
 import json
 import os
