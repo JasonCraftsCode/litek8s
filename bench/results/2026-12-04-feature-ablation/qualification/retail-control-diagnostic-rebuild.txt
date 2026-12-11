@@ -1,0 +1,18 @@
+21f79f2ad53cccbafdc69382114dd0fe20f5a1cdc451c3e1dd7fb5ff74e8f1bf  /home/bench/retail/bin/control/litek8s
+46621632 /home/bench/retail/bin/control/litek8s
+{
+  "missing": 0,
+  "mismatched": 0,
+  "nonzero_mismatches": 0,
+  "discarded_upper_bound": 0,
+  "probe": "_ZN7litek8s4kube5agent4crun4logs6Filter6render17h1e98b4aa4cdb13e7E",
+  "probe_accepted_nonzero": true
+}
+{
+  "missing": 12832,
+  "mismatched": 2084,
+  "nonzero_mismatches": 352,
+  "discarded_upper_bound": 856934935,
+  "probe": "_ZN7litek8s4kube5agent4crun4logs6Filter6render17h1e98b4aa4cdb13e7E",
+  "probe_accepted_nonzero": false
+}

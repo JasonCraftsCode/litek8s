@@ -1,6 +1,8 @@
 # Single-node server memory attribution
 
-Four paired trials compared the original Public v0.2.26 ARM64 executable with the Spec 14 release executable from the [matched resource benchmark](../README.md). Each trial used a fresh Linux guest with one vCPU, 512 MiB RAM, an 8 GiB OS disk and an 8 GiB data disk. Both builds used the same preseeded BusyBox image and crun. All eight trials reached the additional Ready replica and completed 120 HTTP requests. The production binaries were unmodified.
+**Build identity correction.** The Spec 14 measurements below describe the diagnostic rebuild used by the matched-resource study. Its machine-code and allocator deltas apply to that executable. The actual retail binary measured lower total PSS than Public v0.2.26 on the same workload. [Release comparison and binary identities](../../2026-12-04-feature-ablation/README.md)
+
+Four paired trials compared the original Public v0.2.26 ARM64 executable with the stripped Spec 14 diagnostic executable from the [matched resource benchmark](../README.md). Each trial used a fresh Linux guest with one vCPU, 512 MiB RAM, an 8 GiB OS disk and an 8 GiB data disk. Both builds used the same preseeded BusyBox image and crun. All eight trials reached the additional Ready replica and completed 120 HTTP requests.
 
 | Resident server memory (MiB) | Public idle | Spec 14 idle | Idle increase | Increase after workload |
 |---|---:|---:|---:|---:|

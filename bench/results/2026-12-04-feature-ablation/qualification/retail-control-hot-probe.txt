@@ -1,0 +1,4 @@
+pgo-view-counts: _ZN7litek8s4kube5agent4crun4logs6Filter6render17h1e98b4aa4cdb13e7E
+ - : float = 1.0, int = 1397643437589, count = 20903
+ - : float = 184.06, int = 257249771425747, count = 3847399
+ - : float = 185.06, int = 258647414505748, count = 3868302

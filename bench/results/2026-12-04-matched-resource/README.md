@@ -1,5 +1,7 @@
 # Matched litek8s resource benchmarks
 
+**Release memory correction for Spec 14.** This report’s Spec 14 executable was a diagnostic rebuild. Its single-node PSS measures that particular binary. The qualified retail executable has a different SHA-256 and uses substantially less RAM on the same fixture. Three fresh release trials measured **18.95 MiB idle and 19.26 MiB peak** against the published Public v0.2.26 binary’s **22.35 MiB idle and 22.67 MiB peak**. Use the [release-to-release comparison](../2026-12-04-feature-ablation/README.md) for the single-node shipping footprint. [Binary and profile checks](../2026-12-04-feature-ablation/pgo.md)
+
 [Scenario viewer](viewer/index.html) · [Release viewer](viewer/release.html) · [Summary JSON](summary.json) · [Summary CSV](summary.csv) · [Raw data](raw/) · [Historical viewer](../2026-12-04-hpa-pgo-arm64/role-charts/viewer/index.html)
 
 The six-node fixture runs three voting Raft servers and three remote workers. Each of the six runs a resident crun Pod. The standalone fixture runs the bundled API server, WAL, and local crun node. Both use fresh 1 vCPU, 512 MiB ARM64 guests with an 8 GiB OS disk and a dedicated 8 GiB runtime and API data disk. [Fixture identity](raw/fixture.json)

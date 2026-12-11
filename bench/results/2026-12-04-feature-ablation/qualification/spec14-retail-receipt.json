@@ -1,0 +1,12 @@
+{
+  "source_revision": "bf8ac05827df3c000d6aebf3bda29e7758b7438f",
+  "target": "aarch64-unknown-linux-musl",
+  "cargo_profile": "release",
+  "opt_level": 3,
+  "binary_sha256": "21f79f2ad53cccbafdc69382114dd0fe20f5a1cdc451c3e1dd7fb5ff74e8f1bf",
+  "profile_sha256": "6a5cff9bbe91f3cc20c6a3e745af60537051c222dbc30457e778a4eb4c86d937",
+  "release_provenance": "../../2026-12-04-hpa-pgo-arm64/release-provenance.txt",
+  "replay_identity": "retail-control-diagnostic-rebuild.txt",
+  "hot_symbol": "_ZN7litek8s4kube5agent4crun4logs6Filter6render17h1e98b4aa4cdb13e7E",
+  "llvm_probe": "retail-control-hot-probe.txt"
+}

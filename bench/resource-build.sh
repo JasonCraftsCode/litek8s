@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build a stripped retail ELF from the same optimized link as its DWARF build.
+# Build a diagnostic ELF and a stripped copy from the same optimized link.
+# Use the checksum-verified release artifact to measure the shipping footprint.
 set -euo pipefail
 [[ $# == 4 ]] || { echo "usage: $0 SOURCE REVISION PROFILE OUTPUT" >&2; exit 2; }
 source_dir=$1 revision=$2 profile=$(realpath "$3") out=$(realpath -m "$4")
