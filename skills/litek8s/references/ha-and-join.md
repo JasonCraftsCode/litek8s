@@ -8,14 +8,15 @@ user asks, on the hosts they name.
 ## A server and nodes
 
 ```bash
-# server (runs pods too unless --no-node); prints the join token
+# server (runs pods too unless --no-node); use a scoped worker invitation
 litek8s apiserver --data-dir /var/lib/litek8s/apiserver --listen 0.0.0.0:6443 --kubeconfig ~/.kube/litek8s
 # every other machine (Linux, root, crun installed)
-litek8s agent --join https://192.168.1.10:6443 --token K10<sha256 of CA>::<secret>
+litek8s agent --join https://192.168.1.10:6443 --node-name worker-a --token "$WORKER_TOKEN"
 ```
 
-- The token is `K10<hash>::<secret>`, in `<data-dir>/join-token`. The agent
-  pins the server's CA by that hash, checks a per-node password and gets a
+- Set `WORKER_TOKEN` to the invitation for `worker-a` issued with
+  `litek8s server worker-enrollment` (see `litek8s://docs/auth.md`).
+  The agent pins the server CA, establishes its own password and gets a
   pod CIDR; pods talk across nodes over a WireGuard overlay (UDP 51820,
   `--wireguard-port`; `--no-wireguard` to skip).
 - Nodes behind NAT work as they are: pairs with no direct path are relayed
@@ -24,7 +25,7 @@ litek8s agent --join https://192.168.1.10:6443 --token K10<sha256 of CA>::<secre
   annotation `litek8s.dev/wireguard-routes` (`direct` / `via <relay>`),
   `litek8s tree`, metrics `litek8s_overlay_*` (docs/networking.md).
 - `--node-grace-period 15m` for a node that sleeps (a laptop).
-- `--runtime auto|crun|docker` (auto: crun on Linux as root when installed).
+- `--runtime auto|crun|docker|cri` (auto: crun on Linux as root when installed).
 - Node heartbeats renew Leases in `kube-node-lease`; a node silent past the
   grace period (40 s) turns NotReady, its pods are evicted after their
   tolerationSeconds.
@@ -34,9 +35,9 @@ litek8s agent --join https://192.168.1.10:6443 --token K10<sha256 of CA>::<secre
 ```bash
 litek8s apiserver --data-dir D --listen 0.0.0.0:6443 --node-ip 192.168.1.10 --cluster-init
 litek8s apiserver --data-dir D --listen 0.0.0.0:6443 --node-ip 192.168.1.11 --server https://192.168.1.10:6443 --token K10...
-litek8s server list --server http://192.168.1.10:6443
+litek8s server list --server https://192.168.1.10:6443 --ca-file ./cluster-ca.pem
 litek8s server remove lk3 --server https://192.168.1.10:6443 --token K10...
-litek8s lb --listen 127.0.0.1:6443 --server http://192.168.1.10:6443   # one address for kubectl
+litek8s lb --listen 127.0.0.1:6443 --server https://192.168.1.10:6443 --ca-file ./cluster-ca.pem   # one address for kubectl
 ```
 
 - Raft runs on the API port + 1. Writes go to the leader (forwarded);
@@ -50,9 +51,7 @@ litek8s lb --listen 127.0.0.1:6443 --server http://192.168.1.10:6443   # one add
 
 ## Security
 
-Servers authenticate API clients (service account tokens, client
-certificates from the cluster's client CA, the join token as admin) and
-enforce RBAC (`--authorization-mode RBAC`, the default; `RBAC-audit` logs
-and allows; `AlwaysAllow` is the old no-auth mode, which dev clusters
-use on 127.0.0.1). The join path (agents) is authenticated with the join
-token and the node password.
+Use the generated kubeconfig for HTTPS and RBAC. The shared server
+join token is privileged in compatibility mode. Required peer mTLS
+uses certificate-bound invitations and disables shared-token API access.
+See `litek8s://docs/ha.md` before changing membership.

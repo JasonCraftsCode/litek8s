@@ -1,45 +1,25 @@
 # How litek8s differs from upstream Kubernetes
 
-The API is upstream's (v1.33 objects, discovery, server-side apply,
-strategic merge patch, watch, Tables, CRDs with schemas and CEL, admission
-webhooks, API aggregation). Conformance: 419/419 of the v1.33 suite on
-Linux (crun; 413/419 on macOS with the Docker runtime); the compatibility corpus (kubectl, Helm with
-47 charts) passes 119/119. Assume upstream behavior unless listed here.
+`/version` reports `v1.37.3+litek8s`. The bundled Linux ARM64 profile
+with crun passed 462/462 Kubernetes v1.37.3 conformance cases.
+See `litek8s://docs/CONFORMANCE.md` for tested configurations.
 
 ## Architecture
 
-- One binary and process: API server, controllers, scheduler, cluster DNS,
-  service proxy and (by default) a node agent. No etcd: an in-memory store
-  with a write-ahead log, or Raft across 3/5 servers.
-- `/version` gitVersion `v1.33.0+litek8s`.
-- Node agent instead of kubelet: crun directly (Linux) or Docker (macOS
-  development); serves `/metrics/resource` on :10250, so `kubectl top`
-  works.
+- The API, controllers, scheduler, DNS, service proxy and local node agent
+  can run together. Persistence uses a standalone WAL, embedded Raft or
+  optional external etcd.
+- The bundled Linux runtime runs crun directly. Native macOS servers use
+  Docker for development. Linux also supports an external CRI runtime.
+- `kubectl top` reads the built-in resource metrics API unless an
+  APIService takes it over.
 
-## Missing or partial
+## Differences and limitations
 
-- **Authentication and RBAC**: servers (`litek8s apiserver`, `install
-  server`, `cluster apply`) default to `--authorization-mode RBAC`: service
-  account tokens, client certificates from the cluster's client CA (CN
-  user, O groups; the written kubeconfig is `system:admin` in
-  `system:masters`), the join token (admin), static tokens
-  (`--token-auth-file`), an OIDC issuer (`--oidc-issuer-url`,
-  `--oidc-client-id`, ...) and a token webhook
-  (`--authentication-token-webhook-config-file`) authenticate; anonymous
-  requests reach only `/healthz`, `/livez`, `/readyz`, `/version` and the
-  OIDC documents (401 elsewhere). Role/ClusterRole/bindings are enforced
-  (verbs, groups, resources, subresources such as `pods/exec`,
-  resourceNames, nonResourceURLs, `*`), with default ClusterRoles
-  (cluster-admin, admin, edit, view aggregated, system:discovery,
-  system:basic-user, system:public-info-viewer, system:auth-delegator),
-  aggregationRule, escalation checks (`escalate`, `bind`), impersonation and
-  real SubjectAccessReview/SelfSubjectAccessReview/SelfSubjectRulesReview/
-  SelfSubjectReview answers. `RBAC-audit` logs denials (`RBAC-audit: DENY`)
-  and allows anyway; `AlwaysAllow` is the old no-auth mode. **Dev clusters
-  stay AlwaysAllow** (127.0.0.1 only). Charts that relied on every pod being
-  admin need their RBAC: check the server log in RBAC-audit first. Not
-  there: `--authentication-config` (several OIDC issuers), the Node authorizer, client
-  certificate revocation. Aggregated APIs receive front-proxy identity over verified backend TLS.
+- **Authentication and RBAC**. Servers and new dev clusters use HTTPS and
+  RBAC by default. Node authorization and NodeRestriction cover a subset
+  of upstream. See `litek8s://docs/auth.md` for JWT configuration,
+  certificates, revocation and worker enrollment.
 - **Admission**: ValidatingAdmissionPolicy rules and webhook
   `matchConditions` are enforced (CEL). Writes the server makes itself
   (the controllers' pods, ReplicaSets, Jobs, ...) go through webhooks and
@@ -60,18 +40,13 @@ Linux (crun; 413/419 on macOS with the Docker runtime); the compatibility corpus
 - Metrics: no scraping of application `/metrics` endpoints, no recording
   rules, no subqueries.
 - macOS (Docker runtime) cannot serve DNS over TCP on port 53 or hostPort
-  bindings to the node address (the 5 conformance specs it fails).
+  bindings to the node address (historical v1.33 Docker run).
 - hostPorts are not exposed on the host's localhost in dev clusters
   (NodePorts and LoadBalancer ports are).
-- **NetworkPolicy**: enforced by the node agent on crun (Linux) nodes with
-  iptables, not on the Docker runtime (macOS). Traffic from the node itself
-  (probes, NodePort/LoadBalancer relays, which run on the node and not in
-  kube-proxy NAT) is always allowed; the cluster DNS is the API server, and
-  a policy peer selecting `kube-system` pods `k8s-app: kube-dns` allows it.
-  Same-node pod traffic needs `br_netfilter` (the agent loads it; without
-  it the agent logs that same-node traffic is not filtered). ipBlocks are
-  IPv4 only (the pod network is).
-- LoadBalancer Services: no external load balancer; every server and node
+- **NetworkPolicy** applies to the bundled crun and Docker backends.
+  A Docker host without bridge filtering blocks isolated pods from
+  starting. Check `litek8s://docs/networking.md` for policy exceptions.
+- With bundled LoadBalancer forwarding, each participating server and node
   listens on their ports (like k3s's servicelb), status points at a node;
   `--disable-loadbalancer-ports` keeps only the NodePorts.
 

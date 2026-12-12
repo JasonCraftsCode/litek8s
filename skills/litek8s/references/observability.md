@@ -14,7 +14,7 @@ install. Off only when started with `--no-observability`.
 | silence | `alert_silence matchers=[...] duration=2h` | `litek8s alerts silence alertname=X --for 2h` | Silence objects |
 
 The CLI takes `--context litek8s-N`. Grafana: Prometheus data source at
-`http://<server>/prometheus`.
+`https://<server>:6443/prometheus` with the cluster CA and authorized credentials.
 
 ## Metric names (what exists)
 

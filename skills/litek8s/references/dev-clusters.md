@@ -34,7 +34,7 @@ own API port, data, Docker socket and kube context.
 | | default `dev` | `--name N` |
 |---|---|---|
 | kube context | `litek8s-dev` | `litek8s-N` |
-| API | `http://127.0.0.1:6443` (free one if taken) | `http://127.0.0.1:<port>` (remembered) |
+| API | `https://127.0.0.1:6443` (free one if taken) | `https://127.0.0.1:<port>` (remembered) |
 | Docker socket | `~/.litek8s/docker.sock` | `~/.litek8s/N/docker.sock` |
 | NodePorts on localhost | from 30000 | 30100-32700, by name |
 
@@ -75,8 +75,8 @@ at the same path, default `$HOME`), `port`, `publish` (`localhost` or
 
 ## Limits
 
-- No authentication on the API (AlwaysAllow, RBAC not enforced): it
-  listens on 127.0.0.1 only. Servers (`install`, `cluster apply`) enforce
-  RBAC.
+- New clusters use HTTPS with RBAC. Run `litek8s dev up --name N --no-switch`
+  to refresh credentials. The explicit `local-compat` security profile
+  enables plaintext HTTP and permissive authorization.
 - All clusters share the VM's CPUs/memory (no per-cluster limits yet).
 - Rootless Linux cannot bind host ports below 1024.
