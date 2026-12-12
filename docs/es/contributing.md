@@ -24,12 +24,12 @@ clusters, socket de Docker, configuración, kubeconfig y contextos
 
 ```bash
 dev/lk build-vm                      # the macOS dev VM's guest from this checkout
-dev/lk dev up && dev/lk ui           # a cluster of the checkout's build, next to the release's
 eval "$(dev/lk env)"                 # its DOCKER_HOST and KUBECONFIG in this shell
+dev/lk dev up && dev/lk ui           # a cluster of the checkout's build, next to the release's
 ```
 
 Los detalles, el primer guest en un Mac nuevo y el `dev/stable.sh` fijado, en
-[docs/develop-without-docker.md](../develop-without-docker.md#usar-litek8s-vs-desarrollarlo).
+[docs/develop-without-docker.md](develop-without-docker.md#usar-litek8s-vs-desarrollarlo).
 
 ## Compilar
 
@@ -58,19 +58,19 @@ dev/lk build-vm                      # needs a Docker API for the musl build
 ```
 
 Para eso no necesitas Docker ni OrbStack: un litek8s fijado puede proveer la
-API de Docker ([docs/develop-without-docker.md](../develop-without-docker.md)).
+API de Docker ([docs/develop-without-docker.md](develop-without-docker.md)).
 
 ## Pruebas
 
 ```bash
 dev/cargo test                       # pruebas unitarias y de API
-dev/cargo nextest run                # pruebas en paralelo, como en CI
+dev/cargo nextest run --profile ci   # pruebas en paralelo, como en CI
 dev/cargo test discovery_and_default_objects    # una prueba
 dev/cargo clippy --all-targets -- -D warnings
 cargo fmt
 ```
 
-- `tests/kube_apiserver.rs`, `tests/mcp.rs`, `tests/obs_api.rs` y
+- `tests/kube_apiserver.rs`, `tests/audit.rs`, `tests/mcp.rs`, `tests/obs_api.rs` y
   `tests/ha.rs` corren el API server dentro del proceso y no necesitan Docker.
 - Las pruebas unitarias viven junto al código (`#[cfg(test)]`). La interfaz de
   terminal se prueba con el TestBackend de ratatui a 80x24 (`src/ui/tests.rs`).
@@ -84,30 +84,56 @@ La vara para medir si "se comporta como Kubernetes" es el corpus de
 L0 a L4. Un cambio en el API server, los controladores o el agente de nodo debe
 mantenerlo al 100 %:
 
+Usa un cluster desechable del checkout. Selecciona su kubeconfig antes de
+arrancar para evitar que un `KUBECONFIG` existente apunte a otro cluster.
+
 ```bash
-dev/cargo run --release -- apiserver --kubeconfig /tmp/litek8s.kubeconfig &
-KUBECONFIG=/tmp/litek8s.kubeconfig compat/run.sh --tiers L0,L1   # quick, API only
-KUBECONFIG=/tmp/litek8s.kubeconfig compat/run.sh                 # everything (needs helm, ~15 min)
-compat/baseline-k3d.sh                                           # the same cases on k3s
+eval "$(dev/lk env)"
+dev/lk dev up --name compat
+kubectl config current-context      # lkdev-compat
+compat/run.sh --tiers L0,L1
+compat/run.sh
+compat/baseline-k3d.sh
 ```
 
-Necesita kubectl, perl y python3 (y helm para L4). Un caso nuevo debe pasar en
-k3s (k3d) antes de que cuente. La suite oficial de conformidad corre con
-`compat/conformance.sh` (~30 min, ver [compat/CONFORMANCE.md](../../compat/CONFORMANCE.md)).
+Necesitas kubectl, perl, python3 y Helm para L4. Los casos nuevos deben
+pasar en k3s con k3d. Para la suite oficial, apunta `KUBECONFIG` al cluster
+desechable de prueba y ejecuta `compat/conformance.sh --target litek8s`.
+Consulta `compat/conformance.sh --help` para ver las versiones de la suite y
+las opciones de validación. [Resultados](../../compat/CONFORMANCE.md)
+
+## Nodos pequeños
+
+Para los benchmarks de Linux y las pruebas e2e de Kubernetes con los
+componentes integrados, asigna por nodo 1 vCPU, 512 MiB de RAM, un disco
+de sistema de 8 GiB y otro de datos de 8 GiB. Usa `bench/run.sh kube-crun`
+con builds de release equivalentes. Conserva los datos crudos de PSS,
+memoria de cgroups, `MemAvailable` del guest, CPU en reposo y tiempo hasta
+que los pods estén listos. [Detalles](../../bench/SPEC13-FOOTPRINT.md). Para los
+microbenchmarks locales y las pruebas de carga de la API dentro del proceso,
+consulta las [pruebas de rendimiento](../../bench/PERF.md).
 
 ## Pull requests
 
 - Limita cada PR a un solo cambio, con pruebas donde el código las tenga.
-- `cargo fmt`, `dev/cargo clippy --all-targets -- -D warnings` y `dev/cargo test`
-  pasan; CI los corre en Linux y macOS, además de los niveles L0/L1 del corpus
-  y los ejemplos de GitHub Actions en Linux
-  ([docs/ci.md](../ci.md#ci-del-propio-litek8s)).
+- Ejecuta `cargo fmt`, `dev/cargo clippy --all-targets -- -D warnings` y
+  `dev/cargo test`. [CI](ci.md#ci-del-propio-litek8s) usa nextest en Linux
+  y macOS, y prueba L0/L1 y los ejemplos de GitHub Actions en Linux.
 - Las afirmaciones sobre rendimiento vienen con números y con cómo se midieron;
   los harnesses están en [bench/](../../bench/).
 - Los comentarios y la documentación dicen qué hace el código y por qué, en
   oraciones simples.
+- Guarda las guías y especificaciones en inglés en `docs/` y sus
+  traducciones en `docs/es/` con las mismas rutas relativas. La traducción de la guía de contribución
+  está en `docs/es/contributing.md`. Actualiza a la vez los comandos,
+  valores predeterminados y enlaces. Registra las guías nuevas en
+  `web/docs.manifest.mjs` y sigue las [instrucciones para compilar el sitio
+  y comprobar los enlaces](../../web/README.md).
 
 ## Releases
+
+Con las credenciales de Apple configuradas, el workflow también genera un
+[instalador firmado y notarizado](install.md#firma-del-instalador-de-macos).
 
 Un tag `v*` que coincide con la versión de `Cargo.toml` ejecuta
 [.github/workflows/release.yml](../../.github/workflows/release.yml): binarios

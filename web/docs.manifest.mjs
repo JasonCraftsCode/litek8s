@@ -108,6 +108,7 @@ export const groups = [
   {
     label: 'Contributing', translations: { es: 'Contribuir' },
     pages: [
+      { slug: 'code-map', label: 'Code map', source: 'docs/code-map.md', translations: { es: { source: 'docs/es/code-map.md', label: 'Mapa del código' } } },
       { slug: 'contributing', label: 'Building and testing', source: 'CONTRIBUTING.md', translations: { es: { source: 'docs/es/contributing.md', label: "Compilar y probar" } } },
       { slug: 'develop-without-docker', label: 'Developing without Docker', source: 'docs/develop-without-docker.md', translations: { es: { source: 'docs/es/develop-without-docker.md', label: "Desarrollar sin Docker" } } },
     ],
