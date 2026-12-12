@@ -113,16 +113,20 @@ pub struct Authz {
     pub tokens: super::token_auth::TokenAuth,
     /// What was already logged (RBAC-audit allows, RBAC denials), so the
     /// log names each user × verb × resource once.
-    seen: Mutex<HashSet<String>>,
+    // Keep only keyed fingerprints, since paths and failure reasons vary
+    // in length. A collision only suppresses a repeated diagnostic.
+    seen: Mutex<HashSet<u64>>,
 }
 
 impl Authz {
     fn first_time(&self, key: String) -> bool {
+        use std::hash::BuildHasher;
         let mut seen = self.seen.lock().unwrap();
-        if seen.len() > 20_000 {
+        let fingerprint = seen.hasher().hash_one(key);
+        if seen.len() >= 20_000 {
             seen.clear();
         }
-        seen.insert(key)
+        seen.insert(fingerprint)
     }
 }
 

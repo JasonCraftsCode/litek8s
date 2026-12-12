@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+#[cfg(test)]
 use base64::Engine;
 use http_body_util::{BodyExt, Full, Limited, StreamBody};
 use hyper::body::{Bytes, Incoming};
@@ -118,10 +119,7 @@ async fn connect(
         .and_then(Value::as_i64)
         .unwrap_or(443);
     let backend = admission::resolve_service(state, ns, name, port)?;
-    let ca = api
-        .pointer("/spec/caBundle")
-        .and_then(Value::as_str)
-        .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok());
+    let ca = admission::ca_bundle(&api["spec"])?;
     let insecure = api
         .pointer("/spec/insecureSkipTLSVerify")
         .and_then(Value::as_bool)

@@ -715,10 +715,7 @@ async fn call(api: &ApiState, hook: &Value, a: &Attributes<'_>, obj: &Value) -> 
     let review = json!({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "request": request});
     let timeout = Duration::from_secs(hook.get("timeoutSeconds").and_then(Value::as_u64).unwrap_or(10).clamp(1, 30));
     let config = hook.get("clientConfig").cloned().unwrap_or_default();
-    let ca = config
-        .get("caBundle")
-        .and_then(Value::as_str)
-        .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok());
+    let ca = ca_bundle(&config)?;
     let (backend, server_name, path) = match config.get("url").and_then(Value::as_str) {
         Some(url) => {
             let (addr, host, path) = url_parts(url)?;
@@ -764,7 +761,7 @@ pub(crate) async fn convert_objects(api: &ApiState, crd: &Value, objects: Vec<Va
     }
     let failed = |e: anyhow::Error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", format!("conversion webhook for {} failed: {e:#}", util::name(crd)));
     let config = crd.pointer("/spec/conversion/webhook/clientConfig").cloned().unwrap_or_default();
-    let ca = config.get("caBundle").and_then(Value::as_str).and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok());
+    let ca = ca_bundle(&config).map_err(failed)?;
     let (backend, server_name, path) = match config.get("url").and_then(Value::as_str) {
         Some(url) => {
             let (addr, host, path) = url_parts(url).map_err(failed)?;
@@ -793,7 +790,7 @@ pub(crate) async fn convert_objects(api: &ApiState, crd: &Value, objects: Vec<Va
         },
     });
     let body = serde_json::to_vec(&review).map_err(|e| failed(e.into()))?;
-    let response = tokio::time::timeout(Duration::from_secs(30), post(api, &backend, &server_name, &path, body, ca))
+    let mut response = tokio::time::timeout(Duration::from_secs(30), post(api, &backend, &server_name, &path, body, ca))
         .await
         .map_err(|_| failed(anyhow::anyhow!("timed out")))?
         .map_err(failed)?;
@@ -802,20 +799,17 @@ pub(crate) async fn convert_objects(api: &ApiState, crd: &Value, objects: Vec<Va
         let msg = response.pointer("/response/result/message").and_then(Value::as_str).unwrap_or("conversion failed");
         return Err(failed(anyhow::anyhow!("{msg}")));
     }
-    let converted = response.pointer("/response/convertedObjects").and_then(Value::as_array).cloned().unwrap_or_default();
+    let converted = response.pointer_mut("/response/convertedObjects")
+        .and_then(Value::as_array_mut).map(std::mem::take).unwrap_or_default();
     if converted.len() != pending.len() {
         return Err(failed(anyhow::anyhow!("returned {} objects for {}", converted.len(), pending.len())));
     }
-    for (i, obj) in pending.into_iter().zip(converted) {
-        // The webhook may not change identity or bookkeeping metadata.
-        let meta = objects[i]["metadata"].clone();
-        let mut obj = obj;
-        obj["metadata"] = meta;
-        for k in ["labels", "annotations"] {
-            if let Some(v) = objects[i].pointer(&format!("/metadata/{k}")) {
-                obj["metadata"][k] = v.clone();
-            }
+    for (i, mut obj) in pending.into_iter().zip(converted) {
+        if !obj.is_object() || obj["apiVersion"] != desired || obj["kind"] != objects[i]["kind"] {
+            return Err(failed(anyhow::anyhow!("invalid converted object at index {i}")));
         }
+        // Retain the original identity and bookkeeping metadata.
+        obj["metadata"] = objects[i]["metadata"].take();
         objects[i] = obj;
     }
     Ok(objects)
@@ -865,7 +859,12 @@ async fn dial(api: &ApiState, backend: &Backend) -> Result<Box<dyn Io>> {
             }
             Err(_) if !tunnel => bail!("timed out connecting to {addr}"),
             _ => {
-                UNREACHABLE.lock().unwrap().get_or_insert_default().insert(addr.clone());
+                let mut cache = UNREACHABLE.lock().unwrap();
+                let addresses = cache.get_or_insert_default();
+                if addresses.len() >= 4096 {
+                    addresses.clear();
+                }
+                addresses.insert(addr.clone());
             }
         }
     }
@@ -976,13 +975,27 @@ pub(crate) async fn tls_dial_with_identity(
     ))
 }
 
-/// `https://host[:port]/path` as (dial address, TLS server name, path).
-fn url_parts(url: &str) -> Result<(String, String, String)> {
+pub(super) fn ca_bundle(config: &Value) -> Result<Option<Vec<u8>>> {
+    match config.get("caBundle") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let encoded = value.as_str().context("caBundle must be a base64 string")?;
+            Ok(Some(base64::engine::general_purpose::STANDARD.decode(encoded).context("invalid caBundle")?))
+        }
+    }
+}
+
+/// HTTPS URL as (dial address, TLS server name, request target).
+pub(super) fn url_parts(url: &str) -> Result<(String, String, String)> {
     let rest = url.strip_prefix("https://").context("webhook URL must be https")?;
-    let (authority, path) = rest.split_once('/').map(|(a, p)| (a, format!("/{p}"))).unwrap_or((rest, "/".into()));
-    let host = authority.rsplit_once(':').map(|(h, _)| h).unwrap_or(authority).trim_matches(['[', ']']).to_string();
-    let addr = if authority.contains(':') { authority.to_string() } else { format!("{authority}:443") };
-    Ok((addr, host, path))
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    anyhow::ensure!(!authority.contains('@') && !url.contains('#'), "invalid HTTPS URL");
+    let authority: hyper::http::uri::Authority = authority.parse()?;
+    let host = authority.host();
+    let port = if host == authority.as_str() { 443 } else { authority.port_u16().context("invalid HTTPS port")? };
+    let path = if path.starts_with('/') { path.to_owned() } else { format!("/{path}") };
+    Ok((format!("{host}:{port}"), host.trim_matches(['[', ']']).to_owned(), path))
 }
 
 async fn post(api: &ApiState, backend: &Backend, server_name: &str, path: &str, body: Vec<u8>, ca: Option<Vec<u8>>) -> Result<Value> {
@@ -991,6 +1004,9 @@ async fn post(api: &ApiState, backend: &Backend, server_name: &str, path: &str, 
     tokio::spawn(async move {
         let _ = conn.await;
     });
+    // Leave room for bulk ConversionReviews while bounding the reply
+    // independently of Content-Length (including chunked responses).
+    let limit = super::server::MAX_BODY_BYTES.saturating_add(body.len());
     let req = Request::post(path)
         .header(hyper::header::HOST, server_name)
         .header(hyper::header::CONTENT_TYPE, "application/json")
@@ -998,9 +1014,10 @@ async fn post(api: &ApiState, backend: &Backend, server_name: &str, path: &str, 
         .body(Full::new(Bytes::from(body)))?;
     let resp = sender.send_request(req).await?;
     let status = resp.status();
-    let bytes = resp.into_body().collect().await?.to_bytes();
+    let bytes = http_body_util::Limited::new(resp.into_body(), limit).collect().await
+        .map_err(|err| anyhow::anyhow!("reading webhook response: {err}"))?.to_bytes();
     if !status.is_success() {
-        bail!("webhook answered {status}: {}", String::from_utf8_lossy(&bytes));
+        bail!("webhook answered {status}: {}", String::from_utf8_lossy(&bytes[..bytes.len().min(300)]));
     }
     Ok(serde_json::from_slice(&bytes)?)
 }
@@ -2802,7 +2819,12 @@ pub(super) mod tests {
         assert_eq!(parts("https://hook.example.com/convert?x=1"), ("hook.example.com:443".into(), "hook.example.com".into(), "/convert?x=1".into()));
         assert_eq!(parts("https://10.0.0.1:8443"), ("10.0.0.1:8443".into(), "10.0.0.1".into(), "/".into()));
         assert_eq!(parts("https://[::1]:8443/v"), ("[::1]:8443".into(), "::1".into(), "/v".into()));
-        assert!(url_parts("http://hook/").is_err());
+        assert_eq!(parts("https://[::1]?x=1"), ("[::1]:443".into(), "::1".into(), "/?x=1".into()));
+        for bad in ["http://hook/", "https://user@host/", "https://hook:65536/", "https://hook/#fragment"] {
+            assert!(url_parts(bad).is_err());
+        }
+        assert!(ca_bundle(&json!({"caBundle":"%"})).is_err());
+        assert!(ca_bundle(&json!({"caBundle":42})).is_err());
     }
 
     #[tokio::test]
@@ -2835,6 +2857,8 @@ pub(super) mod tests {
                 "/fail" => (200, json!({"response": {"result": {"status": "Failure", "message": "cannot convert"}}})),
                 "/fail-quietly" => (200, json!({"response": {"result": {"status": "Failure"}}})),
                 "/short" => (200, json!({"response": {"convertedObjects": []}})),
+                "/invalid" => (200, json!({"response": {"convertedObjects": [false]}})),
+                "/wrong-version" => (200, json!({"response": {"convertedObjects": body["request"]["objects"]}})),
                 _ => (200, json!({"apiVersion": body["apiVersion"]})),
             }),
         )
@@ -2851,6 +2875,9 @@ pub(super) mod tests {
         let url = |p: &str| json!({"url": format!("https://localhost:{}{p}", s.port), "caBundle": s.ca});
         assert_eq!(run(url("/fail")).await, "conversion webhook for widgets.example.com failed: cannot convert");
         assert_eq!(run(url("/fail-quietly")).await, "conversion webhook for widgets.example.com failed: conversion failed");
+        for path in ["/invalid", "/wrong-version"] {
+            assert!(run(url(path)).await.contains("invalid converted object"));
+        }
         assert_eq!(run(url("/short")).await, "conversion webhook for widgets.example.com failed: returned 0 objects for 1");
         assert_eq!(run(json!({"url": "http://localhost/"})).await, "conversion webhook for widgets.example.com failed: webhook URL must be https");
         assert_eq!(run(json!({"service": {"namespace": "default", "name": "hook"}})).await, "conversion webhook for widgets.example.com failed: service \"default/hook\" not found");

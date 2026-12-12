@@ -19,6 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use http_body_util::{BodyExt, Full};
+use super::admission::url_parts;
 use hyper::body::Bytes;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
@@ -374,7 +375,8 @@ impl Oidc {
             wanted.is_none_or(|wanted| wanted.contains(&audience.as_str()))
                 && match &claims["aud"] {
                     Value::String(value) => value == *audience,
-                    Value::Array(values) => values.iter().any(|value| value.as_str() == Some(audience.as_str())),
+                    Value::Array(values) => values.iter().all(Value::is_string)
+                        && values.iter().any(|value| value.as_str() == Some(audience.as_str())),
                     _ => false,
                 }
         }).cloned().collect()
@@ -392,8 +394,11 @@ impl Oidc {
         if now > exp.saturating_add(LEEWAY) {
             return Err("oidc: token has expired".into());
         }
-        if claims.get("nbf").and_then(Value::as_f64).is_some_and(|nbf| now + LEEWAY < nbf as i64) {
-            return Err("oidc: token is not valid yet".into());
+        if let Some(nbf) = claims.get("nbf") {
+            let nbf = nbf.as_f64().ok_or("oidc: invalid nbf claim")?;
+            if nbf > now.saturating_add(LEEWAY) as f64 {
+                return Err("oidc: token is not valid yet".into());
+            }
         }
         for (k, v) in &c.required_claims {
             if claims.get(k).and_then(Value::as_str) != Some(v.as_str()) {
@@ -431,7 +436,9 @@ impl Oidc {
         if let Some(claim) = &c.groups_claim {
             match claims.get(claim) {
                 Some(Value::String(g)) => groups.push(g.clone()),
-                Some(Value::Array(gs)) => groups.extend(gs.iter().filter_map(Value::as_str).map(str::to_string)),
+                Some(Value::Array(gs)) if gs.iter().all(Value::is_string) => {
+                    groups.extend(gs.iter().filter_map(Value::as_str).map(str::to_string));
+                }
                 None => {}
                 Some(_) => return Err(format!("oidc: claim {claim} is neither a string nor an array of strings")),
             }
@@ -651,28 +658,6 @@ struct TlsSettings {
     client: Option<Arc<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)>>,
 }
 
-/// `https://host[:port]/path?query` as (dial address, TLS server name, path).
-fn url_parts(url: &str) -> Result<(String, String, String)> {
-    let rest = url.strip_prefix("https://").context("URL must be https")?;
-    let (authority, path) = match rest.find(['/', '?']) {
-        Some(i) if rest.as_bytes()[i] == b'/' => (&rest[..i], rest[i..].to_string()),
-        Some(i) => (&rest[..i], format!("/{}", &rest[i..])),
-        None => (rest, "/".into()),
-    };
-    let (host, port) = match authority.strip_prefix('[') {
-        Some(v6) => {
-            let (h, after) = v6.split_once(']').context("bad IPv6 address")?;
-            (h.to_string(), after.strip_prefix(':').unwrap_or("443").to_string())
-        }
-        None => match authority.rsplit_once(':') {
-            Some((h, p)) => (h.to_string(), p.to_string()),
-            None => (authority.to_string(), "443".into()),
-        },
-    };
-    let addr = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
-    Ok((addr, host, path))
-}
-
 /// The body of a 2xx answer to `method url`.
 async fn https_request(method: &str, url: &str, body: Option<Vec<u8>>, bearer: Option<&str>, tls: &TlsSettings) -> Result<Bytes> {
     tokio::time::timeout(TIMEOUT, async {
@@ -714,7 +699,8 @@ async fn https_request(method: &str, url: &str, body: Option<Vec<u8>>, bearer: O
         }
         let resp = sender.send_request(req.body(Full::new(Bytes::from(body.unwrap_or_default())))?).await?;
         let status = resp.status();
-        let bytes = resp.into_body().collect().await?.to_bytes();
+        let bytes = http_body_util::Limited::new(resp.into_body(), super::server::MAX_BODY_BYTES).collect().await
+            .map_err(|err| anyhow::anyhow!("reading authentication response: {err}"))?.to_bytes();
         if !status.is_success() {
             bail!("{url} answered {status}: {}", String::from_utf8_lossy(&bytes[..bytes.len().min(300)]));
         }
@@ -772,6 +758,10 @@ mod tests {
         assert!(o.user_of(&claims(json!({"iss": "https://evil.example.com"})), 1500).is_err());
         assert!(o.user_of(&claims(json!({"nbf": 1800})), 1500).unwrap_err().contains("not valid yet"));
 
+        for malformed in [json!({"nbf":"1800"}), json!({"nbf":null}), json!({"aud":["litek8s",1]})] {
+            assert!(o.user_of(&claims(malformed), 1500).is_err());
+        }
+
         cfg.username_claim = "email".into();
         cfg.groups_claim = Some("groups".into());
         cfg.groups_prefix = "oidc:".into();
@@ -785,6 +775,7 @@ mod tests {
         assert!(o.user_of(&claims(json!({"hd": "other.com"})), 1500).is_err());
         assert!(o.user_of(&claims(json!({"hd": "example.com", "groups": 3})), 1500).is_err());
 
+        assert!(o.user_of(&claims(json!({"hd":"example.com","groups":["dev",false]})), 1500).is_err());
         cfg.username_claim = "sub".into();
         cfg.username_prefix = Some("-".into());
         cfg.required_claims.clear();
