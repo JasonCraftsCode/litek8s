@@ -94,6 +94,23 @@ pub(super) struct NodeVolumes {
     enabled_by_server: AtomicBool,
 }
 
+/// Registrations finish in arbitrary order. Never choose a storage driver
+/// by response timing when two registrars advertise the same name.
+fn unique_drivers(drivers: Vec<Driver>) -> BTreeMap<String, Arc<Driver>> {
+    let mut registered = BTreeMap::new();
+    let mut duplicates = HashSet::new();
+    for driver in drivers {
+        let name = driver.report.name.clone();
+        if registered.insert(name.clone(), Arc::new(driver)).is_some() {
+            duplicates.insert(name);
+        }
+    }
+    for name in duplicates {
+        registered.remove(&name);
+    }
+    registered
+}
+
 impl NodeVolumes {
     pub fn new(agent_dir: &Path) -> Self {
         Self {
@@ -141,10 +158,7 @@ impl NodeVolumes {
             .filter_map(|driver| async { driver })
             .collect::<Vec<_>>()
             .await;
-        let drivers: BTreeMap<_, _> = drivers
-            .into_iter()
-            .map(|d| (d.report.name.clone(), Arc::new(d)))
-            .collect();
+        let drivers = unique_drivers(drivers);
         let reports = drivers.values().map(|d| d.report.clone()).collect();
         *self.drivers.write().await = drivers;
         Ok(reports)
@@ -885,6 +899,25 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
+
+    #[test]
+    fn ambiguous_driver_registrations_are_excluded() {
+        let driver = |name: &str| Driver {
+            client: GrpcClient::unix(PathBuf::from("/unused")),
+            report: DriverReport {
+                name: name.into(),
+                node_id: "node".into(),
+                max_volumes: 0,
+                topology: BTreeMap::new(),
+            },
+            stage: false,
+            expand: false,
+            single_node_modes: false,
+        };
+        let drivers = unique_drivers(vec![driver("a"), driver("b"), driver("a"), driver("a")]);
+        assert_eq!(drivers.len(), 1);
+        assert!(drivers.contains_key("b"));
+    }
 
     #[test]
     fn journal_pods_keeps_pending_mounts_until_the_file_parses() {

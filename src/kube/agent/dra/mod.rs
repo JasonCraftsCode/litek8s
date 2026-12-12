@@ -427,6 +427,7 @@ pub(super) async fn run<R: PodRuntime>(agent: Arc<Agent<R>>) {
     let Some(dra) = &agent.dra else { return };
     let mut cache: BTreeMap<PathBuf, (SocketId, Option<Arc<Plugin>>)> = BTreeMap::new();
     let mut tick = tokio::time::interval(Duration::from_secs(3));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
         if !dra.enabled.load(Ordering::Acquire) {
