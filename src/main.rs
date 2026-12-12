@@ -37,7 +37,14 @@ fn main() -> anyhow::Result<()> {
     let runtime = if args.get(1).map(String::as_str) == Some("ui") {
         tokio::runtime::Builder::new_current_thread().enable_all().build()?
     } else {
-        tokio::runtime::Builder::new_multi_thread().enable_all().build()?
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        // Deep CRD validation (e.g. Gateway API HTTPRoutes) exceeds the
+        // default worker stack with unoptimized request futures.
+        #[cfg(debug_assertions)]
+        if std::env::var_os("RUST_MIN_STACK").is_none() {
+            builder.thread_stack_size(8 * 1024 * 1024);
+        }
+        builder.enable_all().build()?
     };
     #[cfg(all(litek8s_pgo_training, target_os = "linux"))]
     if matches!(args.get(1).map(String::as_str), Some("apiserver" | "agent")) {

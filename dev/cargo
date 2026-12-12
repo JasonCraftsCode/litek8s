@@ -9,11 +9,13 @@ if [[ $(uname -s) == Linux ]]; then
     x86_64-unknown-linux-musl|aarch64-unknown-linux-musl) ;;
     *) echo "Expected a Linux musl target, got $CARGO_BUILD_TARGET" >&2; exit 2 ;;
   esac
-  # Debug API request futures can overflow the default test thread stack.
-  case "${1:-}" in
-    test|nextest|run) export RUST_MIN_STACK="${RUST_MIN_STACK:-8388608}" ;;
-  esac
 fi
+
+# Debug API request futures can overflow the default test thread stack on
+# both Linux and macOS. Preserve an explicit override.
+case "${1:-}" in
+  test|nextest|run) export RUST_MIN_STACK="${RUST_MIN_STACK:-8388608}" ;;
+esac
 
 if [[ ${1:-} == --print-target ]]; then
   printf '%s\n' "${CARGO_BUILD_TARGET:-}"
