@@ -1,62 +1,65 @@
 # Spec 08: AI Inference Mesh
 
-- Prioridad: P3
-- Estado: Deferred
-- Depende de: `03-vpn-pack`, `04-observability`, `06-scheduler-cost-aware`
-- Se beneficia de: `05-sandbox-isolation`, `07-vpc-lite`
+> Historical proposal for the pre-0.2.0 orchestrator.
+> See the [related implementation today](README.md#historical-proposals).
 
-## Contexto
+- Priority: P3
+- Status: Pending
+- Depends on: `03-vpn-pack`, `04-observability`, `06-scheduler-cost-aware`
+- Benefits from: `05-sandbox-isolation`, `07-vpc-lite`
 
-Hyperspace muestra una dirección interesante: usar varias máquinas como un pool distribuido para servir modelos de IA, con discovery de nodos, capacidades anunciadas, un gateway compatible con APIs conocidas y, en su versión más ambiciosa, paralelización de inferencia entre máquinas.
+## Context
 
-Para `litek8s`, esta idea es útil como extensión futura, pero no debe desplazar el foco actual del proyecto: orquestar varias máquinas virtuales o nodos modestos con pocos recursos, manteniendo una experiencia pequeña y entendible.
+Hyperspace presents an interesting approach: utilizing multiple machines as a distributed pool to serve AI models, incorporating node discovery, advertised capabilities, a gateway compatible with established APIs, and, in its most ambitious version, parallel inference across machines.
 
-## Veredicto
+For `litek8s`, this idea is useful as a potential future extension, but it shouldn’t overshadow the current focus of the project: orchestrating multiple virtual machines or modest nodes with limited resources, while maintaining a simple and understandable experience.
 
-El concepto es aplicable si se aterriza en fases.
+## Verdict
 
-Alta factibilidad:
+The concept applies if it’s approached in stages.
 
-- pool de nodos para inferencia local;
-- scheduling por CPU, RAM, GPU, VRAM, arquitectura y costo;
-- gateway compatible con OpenAI API;
-- enrutamiento hacia runtimes existentes como Ollama, llama.cpp server o vLLM;
-- reporting de modelos disponibles por nodo.
+High feasibility
 
-Factibilidad media:
+- Node pool for local inference.
+- Scheduling based on CPU, RAM, GPU, VRAM, architecture, and cost.
+- compatible gateway with the OpenAI API.
+- Routing to existing runtimes such as Ollama, llama.cpp server, or vLLM.
+- Reporting of models available per node.
 
-- discovery dinámico de nodos y modelos;
-- cache o distribución de pesos entre máquinas;
-- mesh privado para llamadas internas entre gateway y workers;
-- failover simple entre nodos con el mismo modelo.
+Moderate feasibility.
 
-Factibilidad baja para el core de `litek8s`:
+- Dynamic discovery of nodes and models.
+- weight caching or distribution across machines
+- Private mesh for internal calls between gateway and workers.
+- Simple failover between nodes with the same model.
 
-- partir un único modelo grande entre máquinas heterogéneas;
-- implementar tensor parallelism o pipeline parallelism propio;
-- coordinar inferencia distribuida token a token dentro del orquestador.
+Low Feasibility for `litek8s` Core:
 
-La recomendación es que `litek8s` orqueste runtimes de inferencia existentes, no que implemente el motor de inferencia.
+- distributing a single, large model across heterogeneous machines
+- implement tensor parallelism or a custom pipeline parallelism.
+- coordinate distributed inference, token by token, within the orchestrator.
 
-## Objetivos
+The recommendation is that `litek8s` should orchestrate existing inference runtimes, rather than implementing its own inference engine.
 
-- Permitir que `litek8s` modele nodos con capacidades útiles para IA.
-- Ejecutar y reconciliar runtimes de inferencia como deployments normales.
-- Ofrecer un gateway compatible con OpenAI API para enrutar solicitudes al nodo correcto.
-- Mantener bajo el consumo de control plane y workers.
-- Reutilizar el futuro mesh privado para no exponer backends de inferencia en redes públicas.
+## Objectives
 
-## No objetivos
+- Allow `litek8s` to model nodes with useful capabilities for AI.
+- Execute and reconcile inference runtimes as if they were normal deployments.
+- Providing a gateway compatible with the OpenAI API to route requests to the correct node.
+- Maintaining a low level of control over planning and personnel.
+- Reusing the private mesh network to prevent exposing inference backends in public networks.
 
-- No competir con Kubernetes completo, Ray, vLLM distributed serving o Slurm.
-- No implementar sharding de modelos dentro de `litek8s`.
-- No introducir economía, marketplace, reputación, tokens o proof-of-work.
-- No requerir GPU para el camino feliz; debe seguir funcionando con CPU en nodos modestos.
-- No hacer discovery público P2P en la primera versión.
+## Non-goals
 
-## UX propuesta
+- Don’t try to compete with Kubernetes, Ray, vLLM distributed serving, or Slurm.
+- Do not implement model sharding within `litek8s`.
+- Do not include concepts like economy, marketplace, reputation, tokens, or proof-of-work.
+- It won’t require a GPU for “Happy Path”; it should continue to function with a CPU on modest nodes.
+- Do not disclose public P2P functionality in the initial version.
 
-### Nodo con capacidades IA
+## UX proposal
+
+### Node with AI capabilities
 
 ```bash
 litek8s node add vm-a --ssh vm-a --label role=ai --label arch=amd64
@@ -67,7 +70,7 @@ litek8s node annotate-capacity vm-a \
   --cost-tier cheap
 ```
 
-Fase posterior con GPU:
+Post-processing with GPU:
 
 ```bash
 litek8s node annotate-capacity gpu-1 \
@@ -79,7 +82,7 @@ litek8s node annotate-capacity gpu-1 \
   --runtime vllm
 ```
 
-### Deployment de runtime
+### Runtime deployment
 
 ```yaml
 apiVersion: litek8s.dev/v1alpha1
@@ -111,7 +114,7 @@ spec:
               memory: "8Gi"
 ```
 
-### Recurso lógico de modelo
+### Logical resource of the model
 
 ```yaml
 apiVersion: litek8s.dev/v1alpha1
@@ -126,7 +129,7 @@ spec:
     model: llama-3.1-8b
 ```
 
-### Gateway compatible con OpenAI
+### Gateway compatible with OpenAI
 
 ```bash
 litek8s ai gateway --listen 127.0.0.1:8080
@@ -134,82 +137,82 @@ curl http://127.0.0.1:8080/v1/models
 curl http://127.0.0.1:8080/v1/chat/completions
 ```
 
-## Diseño técnico sugerido
+## Suggested technical design
 
-### Fase 0: dejarlo documentado
+### Phase 0: Documentation
 
-- Mantener esta spec como `Deferred`.
-- No cambiar el runtime ni el scheduler hasta cerrar primero el camino multi-VM liviano.
+- Keep this specification as `Deferred`.
+- Do not modify the runtime or scheduler until we first disable the lightweight multi-VM approach.
 
-### Fase 1: capacidad de nodo
+### Phase 1: Node capacity
 
-- Extender `ClusterNode` con capacidad estructurada o metadata equivalente.
-- Soportar CPU, memoria, arquitectura, costo y runtime disponible.
-- Dejar GPU/VRAM como campos opcionales.
-- Mostrar capacidad en `describe node`.
+- Extend `ClusterNode` with structured data or equivalent metadata.
+- Support for CPU, memory, architecture, cost, and available runtime.
+- Make GPU/VRAM optional fields.
+- Demonstrate ability in `describe node`.
 
-Esta fase se solapa con `06-scheduler-cost-aware` y debería implementarse allí primero.
+This phase overlaps with “`06-scheduler-cost-aware`” and should be implemented there first.
 
-### Fase 2: scheduler AI-aware mínimo
+### Phase 2: AI-aware, minimal scheduler
 
-- Agregar `resources.requests`.
-- Filtrar nodos por capacidad suficiente.
-- Soportar `placementPolicy` simple: `balanced`, `binpack`, `spread`, `cheapest-first`.
-- Permitir selección por labels como `role=ai`, `runtime=ollama`, `gpu=nvidia`.
+- Add `resources.requests`.
+- Filter nodes based on sufficient capacity.
+- Handling simple `placementPolicy`: `balanced`, `binpack`, `spread`, `cheapest-first`.
+- Allow selection based on labels such as `role=ai`, `runtime=ollama`, `gpu=nvidia`.
 
-### Fase 3: inventario de modelos
+### Phase 3: Model Inventory
 
-- Descubrir modelos disponibles por nodo mediante el agent remoto.
-- Persistir un snapshot de inventario:
-  - modelo;
-  - runtime;
-  - endpoint local;
-  - tamaño aproximado;
-  - estado: `Available`, `Loading`, `Missing`, `Error`.
-- Exponer `litek8s get models` y `litek8s describe model`.
+- Discover available models by node using the remote agent.
+- Maintaining a snapshot of inventory:
+  - model
+  - duration
+  - local endpoint
+  - Approximate size.
+  - state: `Available`, `Loading`, `Missing`, `Error`.
+- Present the `litek8s get models` and `litek8s describe model` functionalities.
 
-### Fase 4: gateway de inferencia
+### Phase 4: inference gateway
 
-- Agregar un gateway HTTP compatible con un subset de OpenAI API.
-- Endpoints mínimos:
+- Adding an HTTP gateway compatible with a subset of the OpenAI API.
+- Minimum endpoints:
   - `/v1/models`
   - `/v1/chat/completions`
-  - `/v1/embeddings` si existe backend compatible.
-- Seleccionar backend por `model`.
-- Enrutar por service/proxy existente, prefiriendo IP privada del mesh cuando `03-vpn-pack` exista.
+  - `/v1/embeddings` exists if a compatible backend is available.
+- Select backend based on `model`.
+- Route through an existing service/proxy, preferring a private IP for the mesh when `03-vpn-pack` is present.
 
-### Fase 5: distribución de pesos
+### Phase 5: weight distribution
 
-- Agregar una estrategia simple de precarga:
-  - pull por runtime;
-  - cache local por nodo;
-  - eventos de progreso;
-  - evitar scheduling a nodos donde el modelo no cabe.
-- Considerar distribución P2P solo si el pull centralizado se vuelve cuello de botella.
+- Adding a simple preloading strategy:
+  - Pull performance based on runtime.
+  - Local cache per node.
+  - moments of progress;
+  - Avoid scheduling nodes where the model won't fit.
+- Consider distributing using P2P technology only if a central server becomes a bottleneck.
 
-### Fase 6: inferencia distribuida real
+### Phase 6: Real distributed inference
 
-Solo considerar esta fase si hay una necesidad concreta.
+Consider this phase only if there is a specific need.
 
-La implementación recomendada sería delegar en un runtime externo que ya soporte inferencia distribuida. `litek8s` debería limitarse a:
+The recommended approach would be to delegate this to an external runtime that already supports distributed inference. `litek8s` should be limited to:
 
-- desplegar los procesos;
-- reservar nodos;
-- configurar endpoints;
-- observar salud;
-- reiniciar componentes caídos.
+- to implement the processes;
+- Book nodes.
+- Configure endpoints.
+- Observe health;
+- Reset fallen components.
 
-## Integración con specs existentes
+## Integration with existing specifications
 
-- `03-vpn-pack`: necesario para rutas privadas entre gateway y workers.
-- `04-observability`: necesario para latencia, tokens/segundo, errores y uso de recursos.
-- `05-sandbox-isolation`: útil si se ejecutan modelos o prompts de menor confianza.
-- `06-scheduler-cost-aware`: dependencia principal para capacidad, requests y placement.
-- `07-vpc-lite`: útil para naming interno de backends de inferencia.
+- `03-vpn-pack`: Required for private routes between gateway and workers.
+- `04-observability`: necessary for latency, tokens per second, errors, and resource usage.
+- “`05-sandbox-isolation`”: useful when running less trusted models or prompts.
+- `06-scheduler-cost-aware`: Primary dependency for capacity, requests, and placement.
+- `07-vpc-lite`: Useful for internal naming of inference backends.
 
-## Cambios técnicos esperados
+## Expected technical changes
 
-Archivos probables:
+Possible files:
 
 - `src/node.rs`
 - `src/manifest.rs`
@@ -220,56 +223,56 @@ Archivos probables:
 - `src/reconciler.rs`
 - `src/cli.rs`
 
-Nuevos módulos posibles:
+Possible new modules:
 
 - `src/ai/mod.rs`
 - `src/ai/gateway.rs`
 - `src/ai/models.rs`
 - `src/ai/runtime.rs`
 
-## Riesgos
+## Risks
 
-- GPU discovery y métricas varían mucho por host, driver y runtime.
-- Los modelos grandes pueden romper el objetivo de bajo consumo si se convierten en camino feliz.
-- Un gateway sin autenticación no debe exponerse fuera de localhost o del mesh privado.
-- La compatibilidad OpenAI API puede crecer demasiado si no se limita el subset.
-- El sharding real de modelos puede absorber el proyecto si se intenta antes de tener scheduler, mesh y observabilidad sólidos.
+- GPU discovery and metrics vary significantly by host, driver, and runtime.
+- Large models can undermine the goal of low consumption if they become a source of endless engagement.
+- A gateway without authentication should not be exposed outside of localhost or the private mesh.
+- The compatibility of the OpenAI API can become excessive if the subset is not limited.
+- True sharding of models can consume a project entirely if attempted before a solid scheduler, mesh, and observability are in place.
 
-## Decisiones abiertas
+## Open decisions
 
-- ¿El recurso `AIModel` debe existir desde el inicio o basta con labels sobre deployments?
-- ¿Gateway como comando del daemon principal o como deployment administrado por `litek8s`?
-- ¿Provider inicial de runtime: Ollama, llama.cpp server, vLLM o una abstracción genérica?
-- ¿El inventario de modelos será declarado, descubierto o híbrido?
-- ¿Autenticación del gateway: token estático, mTLS, o solo bind local en la primera fase?
+- Should the `AIModel` resource exist from the outset, or is it sufficient to simply use labels to describe deployments?
+- Is Gateway intended to be used as the primary daemon command, or as a deployment managed by `litek8s`?
+- Initial runtime provider: Ollama, llama.cpp server, vLLM, or a generic abstraction?
+- Will the model inventory be declared, disclosed, or a hybrid?
+- Gateway authentication: static token, mTLS, or local binding only in the initial phase?
 
 ## Definition of Done
 
-Para considerar esta spec activa:
+To consider this active specification:
 
-- el proyecto ya debe tener una historia usable de multi-VM liviano;
-- los nodos deben exponer capacidad útil para scheduling;
-- debe existir conectividad privada o una ruta segura equivalente;
-- debe haber métricas suficientes para depurar latencia y saturación.
+- The project should already have a viable story for a lightweight, multi-VM solution.
+- The nodes must demonstrate usable capacity for scheduling.
+- There should be private connectivity or an equivalent secure route.
+- There should be sufficient metrics to debug latency and saturation.
 
-Para un primer MVP de IA:
+For an initial AI MVP:
 
-- un deployment de runtime de inferencia corre en un nodo seleccionado por capacidad;
-- el gateway lista modelos y enruta una solicitud de chat al backend correcto;
-- `describe node` muestra capacidad relevante;
-- `events` explica decisiones de scheduling y fallos de backend;
-- no se requiere sharding ni GPU obligatoria.
+- A runtime inference deployment is running on a node selected based on its capacity.
+- The gateway lists models and routes a chat request to the appropriate backend.
+- “`describe node`” displays relevant information.
+- `events` explains scheduling decisions and backend failures.
+- Sharding is not required, and a GPU is not mandatory.
 
-## Próximo paso recomendado
+## Next recommended step
 
-No implementar todavía.
+Do not implement yet.
 
-Primero cerrar el camino de varias VMs con pocos recursos: conectividad privada básica, capacidad por nodo, requests, scheduler simple y observabilidad mínima. Después reabrir esta spec como extensión natural del scheduler.
+First, close the path of several VMs with limited resources: basic private connectivity, capacity per node, simple requests, and minimal observability. Then, reopen this configuration as a natural extension of the scheduler.
 
-## Referencias
+## References
 
 - Hyperspace: https://www.hyperspace.sh/
-- Hyperspace Docs: https://www.hyperspace.sh/docs
+- Hyperspace Documentation: https://www.hyperspace.sh/docs
 - Hyperspace Node: https://github.com/hyperspaceai/hyperspace-node
 - Hyperspace AGI: https://github.com/hyperspaceai/agi
-- Hyperspace Protocol: https://protocol.hyper.space/
+- Hyper-Space Protocol: https://protocol.hyper.space/

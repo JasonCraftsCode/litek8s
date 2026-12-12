@@ -1,47 +1,35 @@
 # Session Tracker
 
-## Estado global
+See the [specification index](README.md) to find the plan or report of a particular piece. Proposals 01–08 and their priorities correspond to the orchestrator before 0.2.0.
 
-- Proyecto: `litek8s`
-- Objetivo de esta línea de trabajo: orquestar varias máquinas virtuales o nodos modestos con pocos recursos, sumando seguridad, conectividad privada, observabilidad, aislamiento y scheduling orientado a capacidad/costo.
-- Nota: la malla de inferencia IA queda documentada para más adelante; no forma parte del foco inmediato.
-- Dueño: por definir
+## Status by spec
 
-## Estado por spec
-
-| Spec | Prioridad | Estado | Próximo paso |
+| Spec | Original priority | State | Reference |
 |------|-----------|--------|--------------|
-| `docs/specs/01-security-baseline.md` | P0 | Draft | Definir shape final de `securityProfile` y mapeo a Docker HostConfig/Config |
-| `docs/specs/02-secrets-and-config.md` | P0 | Draft | Definir modelo de cifrado en reposo y soporte inicial de `Secret` |
-| `docs/specs/03-vpn-pack.md` | P0 | Draft | Elegir provider inicial: WireGuard nativo o integración Tailscale/Headscale |
-| `docs/specs/04-observability.md` | P0 | Draft | Acordar endpoint Prometheus, formato de métricas y retención de eventos |
-| `docs/specs/05-sandbox-isolation.md` | P1 | Draft | Diseñar abstracción de runtime y capability discovery por nodo |
-| `docs/specs/06-scheduler-cost-aware.md` | P1 | Draft | Definir `requests`, capacidad por nodo y scoring policy inicial |
-| `docs/specs/07-vpc-lite.md` | P2 | Draft | Delimitar el alcance mínimo viable de red privada de servicios |
-| `docs/specs/08-ai-inference-mesh.md` | P3 | Deferred | Reabrir después de multi-VM liviano, scheduler por capacidad y conectividad privada |
-| `docs/specs/09-pod-certificates.md` | P1 | Implementado | `hostPath` type y `mountPropagation` en crun, luego instalar Substrate (`docs/substrate.md`) |
-| [`docs/specs/11-kubernetes-integrations.md`](11-kubernetes-integrations.md) | Por definir | Implementado, validación de release pendiente | Completar la validación de release después de Spec 12 |
-| [`docs/specs/12-kubernetes-workflow-coverage.md`](12-kubernetes-workflow-coverage.md) | P1 | Completado en `main` (`5e3332f`) | La validación ARM64 pasó los 419 casos de conformidad y los 85 casos básicos. Se conservaron las mediciones con y sin PGO. [Seguimiento de Spec 12](12-workflow-status.md#handoff). [Estado por pieza](12-workflow-status.md#piece-progress) · [Referencia de cobertura y rendimiento](12-workflow-baseline.md) |
-| [`docs/specs/13-kubernetes-1.37-conformance.md`](13-kubernetes-1.37-conformance.md) | Por definir | Borrador | Reutilizar la referencia completada de Spec 12, validar el runner y medir la primera ejecución de conformidad v1.37.3. [Estado por pieza](13-conformance-status.md) |
-| [`docs/specs/14-security-hardening.md`](14-security-hardening.md) | P0 inicial | Borrador | Empezar por la autorización de agentes, el transporte HTTP configurable y el aislamiento de namespaces no confiables. Integrar los avisos con la primera opción de compatibilidad. [Estado por pieza](14-security-status.md) |
-| [`docs/specs/15-bundled-microvm-pods.md`](15-bundled-microvm-pods.md) | Por definir | Borrador | Integrar el runtime interno y los artefactos de release en Linux con KVM. Validar recuperación, compatibilidad y consumo de memoria. |
+| [09 · Pod certificates](09-pod-certificates.md) | P1 | Implemented | [Substrate](../substrate.md) |
+| [10 · BuildKit facade](10-buildkit-facade.md) | P1 | Draft | [Available builders](../docker.md#builds-two-builders) |
+| [11 · Kubernetes Integrations](11-kubernetes-integrations.md) | To be defined | Implemented | [Tested profiles](../kubernetes-integrations.md#tested-combinations) |
+| [`docs/specs/12-kubernetes-workflow-coverage.md`](12-kubernetes-workflow-coverage.md) | P1 | Completed in `main` (`5e3332f`) | The ARM64 validation passed the 419 conformance cases and 85 core cases. Measurements with and without PGO were retained. [Follow-up to Spec 12](12-workflow-status.md#handoff). [Part-by-piece status](12-workflow-status.md#piece-progress) · [Coverage and performance reference](12-workflow-baseline.md) |
+| [13 · Conformance](13-kubernetes-1.37-conformance.md) | To be defined | 462/462 on Linux ARM64 with crun | [Results of v1.37.3](13-conformance-status.md#release-candidate-after-review) |
+| [14 · Security](14-security-hardening.md) | Initial P0 | Implemented, with pending validation | [Part-by-piece status](14-security-status.md) |
+| [`docs/specs/15-bundled-microvm-pods.md`](15-bundled-microvm-pods.md) | To be defined | Draft | Integrate internal runtime and release artifacts into Linux with KVM. Validate recovery, compatibility and memory consumption. |
 
-## Sesión actual recomendada
+## Historical record of proposals 01–08
 
-- Trabajar el camino de multi-VM liviano con `docs/specs/03-vpn-pack.md` y `docs/specs/06-scheduler-cost-aware.md`
-- Entregable esperado: modelo mínimo de conectividad privada entre VMs, capacidad por nodo y scheduling por requests/costo
+| Spec | Priority | State | Next step |
+|------|-----------|--------|--------------|
+| `docs/specs/01-security-baseline.md` | P0 | Draft | Define `securityProfile` final shape and map to Docker HostConfig/Config |
+| `docs/specs/02-secrets-and-config.md` | P0 | Draft | Define the encryption-at-rest model and initial `Secret` support |
+| `docs/specs/03-vpn-pack.md` | P0 | Draft | Choose initial provider: native WireGuard or Tailscale/Headscale integration |
+| `docs/specs/04-observability.md` | P0 | Draft | Agree on the Prometheus endpoint, metric format and event retention |
+| `docs/specs/05-sandbox-isolation.md` | P1 | Draft | Design runtime abstraction and capability discovery by node |
+| `docs/specs/06-scheduler-cost-aware.md` | P1 | Draft | Define `requests`, node capacity and initial scoring policy |
+| `docs/specs/07-vpc-lite.md` | P2 | Draft | Delimit the minimum feasible scope of private service network |
+| `docs/specs/08-ai-inference-mesh.md` | P3 | Deferred | Reopen after light multi-VM, scheduler by capacity and private connectivity |
 
-## Registro de decisiones
+### Open decisions in the original design
 
-### Pendientes
-
-- Decidir si el manifiesto usará un perfil propio (`securityProfile`) o un subset k8s-like de `securityContext`.
-- Decidir si el VPN pack será gestionado por `litek8s` o si primero se soportará un mesh externo con autodetección.
-- Decidir si `Secret` y `ConfigMap` salen juntos o por fases.
-- Decidir el modelo mínimo de capacidad por nodo para varias VMs pequeñas.
-
-### Notas para futuras sesiones
-
-- Actualizar este archivo primero cuando cambie la prioridad.
-- Añadir rutas de archivos tocados para cada spec cuando haya implementación.
-- Mantener una sola línea de “próximo paso” por spec para facilitar retomar contexto rápido.
+- Decide whether the manifest will use its own profile (`securityProfile`) or a Kubernetes-style subset of `securityContext`.
+- Decide whether the VPN pack will be managed by `litek8s` or whether an external self-detection mesh will be supported first.
+- Decide whether `Secret` and `ConfigMap` go out together or in phases.
+- Decide the minimum node capacity model for several small VMs.

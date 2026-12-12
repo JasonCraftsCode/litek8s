@@ -1,167 +1,124 @@
-# Spec 09: Pod certificates y ClusterTrustBundles (camino a Agent Substrate)
+# Spec 09: Pod certificates and ClusterTrustBundles (road to Agent Substrate)
 
-- Prioridad: P1
-- Estado: Implementado (fases 1-3); fase 4 es un informe
-- Depende de: ninguno
-- Se beneficia de: `05-sandbox-isolation`
+- Priority: P1
+- Status: Implemented (phases 1-3); phase 4 is a report
+- Depends on: none
+- Benefits from: `05-sandbox-isolation`
 
-## Contexto
+## Context
 
-[Agent Substrate](https://ate.dev) (repo `github.com/agent-substrate/substrate`, k8s.io/api v0.37) corre
-agentes que pasan casi todo el tiempo dormidos: los suspende y reanuda en < 500 ms dentro de sandboxes
-gVisor (o microVMs). Queremos correr las cargas de agents-generator sobre litek8s con Substrate.
+[Agent Substrate](https://ate.dev) (repo `github.com/agent-substrate/substrate`, k8s.io/api v0.37) runs
+agents that spend most of their time idle. It suspends and resumes them
+in under 500 ms inside gVisor sandboxes or microVMs. The goal was to run
+agents-generator workloads on litek8s using Substrate.
 
-Hoy la instalación falla en litek8s (API v1.33): todos sus componentes (ate-api-server, ate-controller,
-atelet, el router y egress de atenet) montan volúmenes `projected` con fuentes `podCertificate` y
-`clusterTrustBundle`, y su `podcertcontroller` firma `PodCertificateRequest`s. Upstream eso pide los
-feature gates `ClusterTrustBundle`, `ClusterTrustBundleProjection`, `PodCertificateRequest` y
-`certificates.k8s.io/v1beta1` (kind lo activa en `hack/create-kind-cluster.sh`). En litek8s un pod así
-se rechaza:
+Before this work, installation failed on litek8s (API v1.33). Its components
+(ate-api-server, ate-controller, atelet, the router and atenet egress) mount
+`projected` volumes using `podCertificate` and `clusterTrustBundle` sources.
+The `podcertcontroller` signs `PodCertificateRequest` objects. Upstream this
+requires the `ClusterTrustBundle`, `ClusterTrustBundleProjection` and
+`PodCertificateRequest` feature gates and `certificates.k8s.io/v1beta1`.
+The kind setup enables these in `hack/create-kind-cluster.sh`. The original
+litek8s error was
 
 ```
 strict decoding error: unknown field "spec.volumes[0].projected.sources[0].podCertificate"
 ```
 
-Lo que Substrate usa (verificado en su código):
+What Substrate uses (checked in its code):
 
-- `certificates.k8s.io/v1beta1` para `PodCertificateRequest` (informer + `UpdateStatus`, o v1 si está)
-  y `ClusterTrustBundle` (informer, `fieldSelector=metadata.name=...`, server-side apply desde
-  `egressmitmtrust_controller`).
-- La clave pública la lee de `spec.stubPKCS10Request` y, si falta, de `spec.pkixPublicKey`.
-- Pods con `podCertificate` `keyType: ECDSAP256`; las CAs de sus firmantes son ED25519 / ECDSAP256.
+- `certificates.k8s.io/v1beta1` for `PodCertificateRequest` (informer + `UpdateStatus`, or v1 if available) and `ClusterTrustBundle` (informer, `fieldSelector=metadata.name=...`, server-side apply from `egressmitmtrust_controller`).
+- It reads the public key from `spec.stubPKCS10Request` and, if missing, `spec.pkixPublicKey`.
+- Pods with `podCertificate` `keyType: ECDSAP256`; the CAs of its signers are ED25519 / ECDSAP256.
 
-## Objetivos
+## Objectives
 
-1. **API**: servir `ClusterTrustBundle` (cluster-scoped) y `PodCertificateRequest` (namespaced, con
-   `/status`) en `certificates.k8s.io` `v1` y `v1beta1`, con la validación de upstream 1.37 que importa
-   para la seguridad (ver abajo).
-2. **Esquema del Pod**: aceptar las fuentes `podCertificate` y `clusterTrustBundle` en volúmenes
-   `projected` (strict decoding, protobuf, OpenAPI) y validarlas como upstream.
-3. **Nodo (kubelet)**: materializarlas como el kubelet: generar la clave, crear un PCR ligado al
-   pod/nodo/service account, esperar al firmante externo, escribir los archivos, renovar antes de
-   expirar; escribir los trust bundles seleccionados como PEM normalizado.
-4. **Informe** de qué más necesita el worker gVisor de Substrate en nodos crun (sin construir device
-   plugins ni KVM).
+1. **API**: serve `ClusterTrustBundle` (cluster-scoped) and `PodCertificateRequest` (namespaced, with `/status`) on `certificates.k8s.io` `v1` and `v1beta1`, with upstream 1.37 validation that matters for security (see below).
+2. **Pod schema**: accept `podCertificate` and `clusterTrustBundle` sources in `projected` volumes (strict decoding, protobuf, OpenAPI) and validate them as upstream.
+3. **Node (kubelet)**: materialize them as the kubelet: generate the key, create a PCR linked to the pod/node/service account, wait for the external signer, write the files, renew before expiry; write the trust bundles selected as normalized PEM.
+4. **Report** of what else the gVisor Substrate worker needs on crun nodes (without building device plugins or KVM).
 
-## No objetivos
+## Non-goals
 
-- Firmantes `kubernetes.io/*` propios (upstream tampoco implementa `kube-apiserver-client-pod`).
-- La comprobación de permiso `attest` sobre el firmante al escribir un `ClusterTrustBundle` con
-  `signerName` (upstream la hace en admisión; aquí queda en RBAC normal sobre el recurso). Anotado
-  como diferencia.
-- Claves RSA y ECDSA P-521 en el nodo: `ring` no las genera. La API las acepta; el nodo responde con
-  un error claro. Substrate no las usa.
+- Own `kubernetes.io/*` signers (upstream also does not implement `kube-apiserver-client-pod`).
+- The `attest` permission check on the signer when writing a `ClusterTrustBundle` with `signerName` (upstream makes it in admission; here it is in RBAC normal on the resource). Noted as difference.
+- Keys RSA and ECDSA P-521 in the node: `ring` does not generate them. The API accepts them; the node responds with a clear error. Substrate doesn't use them.
 
-## Diseño
+## Design
 
-### Esquemas vendorizados
+### Vendored schemas
 
-- `proto/k8s.io/api/certificates/v1` y `.../v1beta1`: `generated.proto` de `kubernetes/api` v0.37.2.
-- `proto/k8s.io/api/core/v1/generated.proto`: se mantiene en 1.33 y se agrega sólo
-  `PodCertificateProjection` y `VolumeProjection.podCertificate = 6` (texto de v0.37.2). El README lo
-  documenta.
-- `openapi/swagger.json`: se agregan las definiciones `io.k8s.api.certificates.v1{,beta1}.*` de
-  ClusterTrustBundle / PodCertificateRequest y `io.k8s.api.core.v1.PodCertificateProjection`, y se
-  reemplaza `io.k8s.api.core.v1.VolumeProjection`, todas de upstream v1.37.
+- `proto/k8s.io/api/certificates/v1` and `.../v1beta1`: `generated.proto` of `kubernetes/api` v0.37.2.
+- `proto/k8s.io/api/core/v1/generated.proto`: is maintained in 1.33 and only `PodCertificateProjection` and `VolumeProjection.podCertificate = 6` are added (text of v0.37.2). README documents it.
+- `openapi/swagger.json`: `io.k8s.api.certificates.v1{,beta1}.*` definitions of ClusterTrustBundle / PodCertificateRequest and `io.k8s.api.core.v1.PodCertificateProjection` are added, and `io.k8s.api.core.v1.VolumeProjection` are replaced, all of upstream v1.37.
 
-### Registro
+### Registration
 
-`registry.rs`: `ClusterTrustBundle` y `PodCertificateRequest` en `v1` (preferida) y `v1beta1`. Un mismo
-objeto almacenado; al servirlo como `v1` se quitan los campos que v1 no tiene
-(`spec.pkixPublicKey`, `spec.proofOfPossession`).
+`registry.rs`: `ClusterTrustBundle` and `PodCertificateRequest` in `v1` (preferred) and `v1beta1`. The same stored object; when served as `v1` the fields that v1 does not have are removed (`spec.pkixPublicKey`, `spec.proofOfPossession`).
 
-### Validación (`src/kube/certificates.rs`, DER mínimo en `src/kube/x509.rs`)
+### Validation (`src/kube/certificates.rs`, minimum DER in `src/kube/x509.rs`)
 
 ClusterTrustBundle:
-- `spec.signerName` opcional, con formato `dominio/ruta`; inmutable. Si está, el nombre debe empezar
-  por el firmante con `/` → `:` más `:`; si no está, el nombre no puede tener ese prefijo.
-- `spec.trustBundle`: obligatorio, ≤ 1 MiB, sólo bloques PEM `CERTIFICATE` sin headers, cada uno un
-  X.509 válido con basicConstraints CA, sin duplicados.
+- Optional `spec.signerName` with `dominio/ruta` format; immutable. If it is, the name must start with the signer with `/` → `:` plus `:`; if it is not there, the name cannot have that prefix.
+- `spec.trustBundle`: Required, ≤ 1 MiB, only PEM `CERTIFICATE` blocks without headers, each valid X.509 with basicConstraints CA, without duplicates.
 
 PodCertificateRequest (create):
-- `signerName` cualificado; `podName`, `podUID`, `serviceAccountName`, `serviceAccountUID`,
-  `nodeName`, `nodeUID` obligatorios.
-- `maxExpirationSeconds`: default 86400; entre 3600 y 7862400 (≤ 86400 para `kubernetes.io/*`).
-- Clave: exactamente una de `stubPKCS10Request` (CSR PKCS#10 con firma verificada) o
-  `pkixPublicKey` + `proofOfPossession` (firma del `podUID`: Ed25519 sobre los bytes, ECDSA sobre su
-  SHA-256). Tipos: RSA3072/4096, ECDSA P256/P384/P521, ED25519. `ring` no verifica firmas P-521 ni
-  RSA-PSS: esos pedidos se rechazan (Substrate usa P256).
-- `unverifiedUserAnnotations`: claves con prefijo de dominio, ≤ 256 KiB en total.
-- Coherencia pod/nodo/SA: upstream sólo la exige a pedidos de un nodo (NodeRestriction); otros
-  clientes con permiso de crear PCRs pueden nombrar pods que no existen (el CLI de Substrate lo
-  hace para pedir su certificado de cliente). En litek8s los nodos piden por la conexión del agente
-  y el hub completa pod, SA y nodo desde el store, así que un nodo sólo obtiene certificados de sus
-  propios pods.
-- `spec` inmutable en updates.
+- `signerName` qualified; `podName`, `podUID`, `serviceAccountName`, `serviceAccountUID`, `nodeName`, `nodeUID` required.
+- `maxExpirationSeconds`: default 86400; 3600 to 7862400 (≤ 86400 for `kubernetes.io/*`).
+- Key: exactly one of `stubPKCS10Request` (CSR PKCS#10 with verified signature) or `pkixPublicKey` + `proofOfPossession` (signature of `podUID`: Ed25519 on bytes, ECDSA on its SHA-256). Types: RSA3072/4096, ECDSA P256/P384/P521, ED25519. `ring` does not verify P-521 or RSA-PSS signatures: these requests are rejected (Substrate uses P256).
+- `unverifiedUserAnnotations`: keys with domain prefix, ≤ 256 KiB in total.
+- Pod, node and service account consistency is checked for node requests
+  (NodeRestriction). Other authorized clients may name a nonexistent pod.
+  The Substrate CLI does this to request a client certificate. On litek8s,
+  the hub fills in the pod, service account and node from the store, so
+  agents can obtain certificates only for their own pods.
+- `spec` immutable in updates.
 
 PodCertificateRequest (`/status`):
-- Condiciones `Issued`, `Denied`, `Failed`: a lo sumo una, con `status: "True"`; una vez puesta no se
-  quita.
-- `Issued` exige `certificateChain` (PEM de certificados válidos), `notBefore`, `notAfter`,
-  `beginRefreshAt`; `notBefore`/`notAfter` iguales a los de la hoja; la clave pública de la hoja es la
-  del pedido; vida entre 3600 s y `maxExpirationSeconds`; `beginRefreshAt` entre `notBefore` y
-  `notAfter - 10min`. Todo inmutable una vez puesto.
+- Conditions `Issued`, `Denied`, `Failed`: at most one, with `status: "True"`; once set it is not removed.
+- `Issued` requires `certificateChain` (valid PEM certificate chain), `notBefore`, `notAfter`, `beginRefreshAt`; `notBefore`/`notAfter` equal to those of the leaf certificate; the public key of the leaf certificate is that of the request; life between 3600 s and `maxExpirationSeconds`; `beginRefreshAt` between `notBefore` and `notAfter - 10min`. All are immutable once set.
 
 Pod (`projected.sources[*]`):
-- `podCertificate`: `signerName` cualificado, `keyType` del enum, `maxExpirationSeconds` en rango,
-  `credentialBundlePath` o (`keyPath` y `certificateChainPath`), rutas relativas sin `..`, no
-  repetidas; `userAnnotations` como arriba.
-- `clusterTrustBundle`: `path` obligatorio; `name` o `signerName` (exclusivos); `labelSelector` sólo
-  con `signerName`.
+- `podCertificate`: Qualified `signerName`, `keyType` of the enum, `maxExpirationSeconds` in range, `credentialBundlePath` or (`keyPath` and `certificateChainPath`), relative paths without `..`, not repeated; `userAnnotations` as above.
+- `clusterTrustBundle`: `path` mandatory; `name` or `signerName` (exclusive); `labelSelector` only `signerName`.
 
-### Nodo
+### Node
 
-Conexión agente ↔ servidor (`protocol.rs`, `hub.rs`): el agente ya pide objetos con `Get`. Se agregan
-tres "recursos" de esa RPC, todos acotados a pods de ese nodo en el servidor:
+Agent connection ↔ server (`protocol.rs`, `hub.rs`): the agent already requests objects with `Get`. Three "resources" of that RPC are added, all limited to pods of that node on the server:
 
-- `clustertrustbundles`: `name` es la proyección en JSON; responde `{"bundles": [...]}`.
-- `podcertificaterequests`: get de un PCR del namespace (sólo si su `nodeName` es el del agente).
-- `podcertificaterequests/create`: el servidor completa `nodeName`/`nodeUID`, `podUID` y la SA desde
-  el pod real del nodo y crea el PCR por la ruta normal de creación (validación + watch).
+- `clustertrustbundles`: `name` is the projection in JSON; it responds `{"bundles": [...]}`.
+- `podcertificaterequests` reads a namespaced PCR only when its `nodeName` matches the agent.
+- `podcertificaterequests/create` fills in `nodeName`, `nodeUID`, `podUID` and the service account from the actual pod on the node. The server creates the PCR through the usual validation and watch path.
 
-El hub reenvía cambios de `clustertrustbundles` como `ObjectChanged`; los pods que proyectan alguno
-reescriben el volumen.
+The hub forwards changes from `clustertrustbundles` as `ObjectChanged`; pods that project some rewrite the volume.
 
-`agent/podcert.rs`: estado por (pod, volumen, fuente), persistido en
-`<root>/pods/<uid>/podcerts/<volumen>-<i>.json` (0600) para sobrevivir reinicios del agente:
+`agent/podcert.rs`: status by (pod, volume, source), persistent in `<root>/pods/<uid>/podcerts/<volumen>-<i>.json` (0600) to survive agent restarts:
 
-1. sin certificado ni pedido → genera la clave (P256/P384/ED25519, PKCS#8), crea el PCR con
-   `stubPKCS10Request` (CSR vacío; upstream exige exactamente una de las dos formas de clave y el
-   kubelet usa ésta); el volumen falla con
-   "waiting for PodCertificateRequest ... to be issued" (el pod queda en ContainerCreating y se
-   reintenta cada 2 s, como el kubelet);
-2. pedido emitido → guarda clave + cadena + tiempos; `Denied`/`Failed` → error visible, nuevo intento
-   en el siguiente ciclo;
-3. con certificado y pasado `beginRefreshAt` (o 50 % de la vida si falta) → nuevo par de claves y PCR;
-   mientras tanto sigue escribiendo el vigente;
-4. escribe `credentialBundlePath` (clave + cadena), `keyPath`, `certificateChainPath` (0600 por defecto
-   según `defaultMode`).
+1. With no certificate or pending request, generate a P256, P384 or ED25519 key in PKCS#8 and create the PCR with `stubPKCS10Request`. Like the kubelet, use the empty CSR form. Upstream requires exactly one key form. The volume reports "waiting for PodCertificateRequest ... to be issued" and the Pod remains in ContainerCreating while the node retries every 2 s.
+2. When issued, save the key, chain and timestamps. Report `Denied` or `Failed` and retry on the next cycle.
+3. After `beginRefreshAt` or halfway through the lifetime if omitted, generate a new key pair and PCR. Keep serving the current certificate during renewal.
+4. Write `credentialBundlePath` (key and chain) or `keyPath` and `certificateChainPath`. Permissions follow `defaultMode` and default to 0600.
 
-El worker del pod reprograma `prepare_volumes` para la próxima renovación (o en 5 s si hay un pedido
-de renovación pendiente). Al borrar el pod se borra su estado (los PCR tienen ownerReference al pod).
+The pod worker schedules `prepare_volumes` at the next renewal or in 5 s
+while renewal is pending. Removing the pod deletes its state. PCRs have an
+ownerReference to the pod.
 
-## Pruebas
+## Tests
 
-- Unitarias: x509/DER, validaciones de CTB/PCR/pod, generación de clave + CSR verificable, normalización
-  de PEM.
-- `tests/kube_apiserver.rs`: pod con ambas fuentes aceptado (JSON estricto); CTB/PCR por v1 y v1beta1;
-  rechazos; flujo de `/status` con un firmante de prueba.
-- Agente: `podcert` con un cliente falso que hace de firmante: archivos escritos, renovación, pedido
-  denegado.
+- Unit: x509/DER, CTB/PCR/pod validations, key generation + verifiable CSR, PEM normalization.
+- `tests/kube_apiserver.rs`: pod with both sources accepted (strict JSON); CTB/PCR by v1 and v1beta1; rejections; `/status` flow with a test signer.
+- Agent: `podcert` with a fake client who acts as a signer: written files, renewal, denied request.
 
-## Fase 4: informe del worker gVisor
+## Phase 4: gVisor worker report
 
-Ver `docs/substrate.md` (gaps de capabilities, seccomp/AppArmor `Unconfined`, cgroups anidados,
-hostPaths y device plugins en nodos crun).
+See `docs/substrate.md` (capabilities gaps, seccomp/AppArmor `Unconfined`, nested cgroups, hostPaths and device plugins in crun nodes).
 
-## Decisiones tomadas
+## Decisions taken
 
-- Servir v1 y v1beta1 sobre el mismo objeto, sin conversión salvo quitar los dos campos de v1beta1.
-- Coherencia pod/nodo/SA sólo para nodos (hub), como upstream; la API acepta otros clientes
-  (corregido tras probar Substrate: `kubectl ate proxy` pide un certificado sin pod).
-- Estado del certificado en disco por pod para no regenerar claves en cada reinicio del agente.
+- Serve v1 and v1beta1 on the same object, without conversion except to remove the two fields of v1beta1.
+- Pod/node/SA coherence only for nodes (hub), as upstream; the API accepts other clients (corrected after testing Substrate: `kubectl ate proxy` asks for a certificate without pod).
+- Status of the certificate on disk per pod to not regenerate keys in each restart of the agent.
 
-## Siguiente paso recomendado
+## Recommended next step
 
-Instalar Substrate sobre un clúster litek8s con nodos crun Linux y cerrar los gaps del informe de la
-fase 4 (device plugins `ate.dev/*`, cgroup v2 anidado).
+Install Substrate on a litek8s cluster with crun Linux nodes and resolve the outstanding issues of the phase 4 report (device plugins `ate.dev/*`, cgroup v2 nested).

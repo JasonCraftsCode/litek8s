@@ -1,50 +1,53 @@
-# Spec 07: VPC-lite
+# Spec 07: Lite VPC
 
-- Prioridad: P2
-- Estado: Draft
-- Depende de: `03-vpn-pack`
+> Historical proposal for the pre-0.2.0 orchestrator.
+> See the [related implementation today](README.md#historical-proposals).
 
-## Contexto
+- Priority: P2
+- Status: Draft
+- Depends on: `03-vpn-pack`
 
-Una de las fricciones habituales en este tipo de infraestructura es que resulta difícil tener una “VPC simple”. En realidad, una VPC útil requiere varias capas: conectividad privada, addressing, discovery y políticas. Por eso esta spec se apoya en el `VPN pack` como base.
+## Context
 
-## Problema
+One of the common challenges with this type of infrastructure is the difficulty in creating a “simple VPC.” In reality, a useful VPC requires several layers: private connectivity, addressing, discovery, and policies. Therefore, this document relies on the `VPN pack` as a foundation.
 
-Aunque exista VPN entre nodos, todavía faltaría una red privada operativa para servicios:
+## Problem
 
-- naming interno consistente;
-- exposición interna sin `hostPort` público;
-- reglas simples de acceso;
-- experiencia de red privada para apps pequeñas.
+Even if a VPN exists between nodes, there would still be a need for a fully operational private network for the following services:
 
-## Objetivos
+- Internal naming consistency.
+- Internal exposure without a public `hostPort`.
+- Simple access rules.
+- Private network experience for small apps.
 
-- Ofrecer una capa de red privada sencilla entre nodos y servicios.
-- Mantener el alcance pequeño y compatible con el enfoque minimalista de `litek8s`.
-- Dar un camino usable para startups o labs sin pedir overlay per-pod completo.
+## Objectives
 
-## No objetivos
+- Providing a simple private network layer between nodes and services.
+- Maintaining a small scope and aligning with the minimalist approach of `litek8s`.
+- Providing a usable path for startups or labs without requiring a complete, per-pod overlay.
 
-- No implementar kube-proxy completo.
-- No asignar IP por pod en la primera versión.
-- No resolver ingress L7 completo ni service mesh.
+## Non-goals
 
-## Alcance mínimo viable
+- Do not implement a full kube-proxy.
+- Do not assign IP addresses to pods in the initial version.
+- The following has not been fully resolved: neither the L7 ingress, nor the service mesh.
 
-### Componentes
+## Minimum viable scope
 
-- addressing privado a nivel nodo
-- service discovery interno
-- listeners de service sobre IP privada
-- políticas simples de acceso entre grupos de nodos/servicios
+### Components
 
-### Resultado esperado
+- addressing at a node level
+- internal service discovery
+- Listeners regarding service on a private IP.
+- Simple access policies between node/service groups
 
-Un servicio puede exponerse como interno, anunciarse en DNS simple y resolverse por la red privada del cluster, aunque por debajo siga usando forwarding a nivel nodo.
+### Expected result
 
-## UX propuesta
+A service can be presented as internal, announced using a basic DNS, and resolved through the private network of the cluster, even though it continues to use node-level forwarding underneath.
 
-### Service interno
+## UX proposal
+
+### Internal service
 
 ```yaml
 apiVersion: litek8s.dev/v1alpha1
@@ -59,38 +62,38 @@ spec:
   exposure: internal
 ```
 
-### Resolución prevista
+### Pending decision
 
 - `payments.internal`
 - `payments.service.internal`
 
-El naming exacto puede decidirse después, pero debe ser corto y predecible.
+The exact naming can be determined later, but it should be concise and easily predictable.
 
-## Diseño técnico
+## Technical design
 
-### Fase 1
+### Phase 1
 
-- servicios internos resueltos a nivel nodo
-- DNS mínimo o tabla de resolución simple
-- exposición privada sin bind público por defecto
+- Internal services resolved at the node level.
+- Minimum DNS or simple resolution table.
+- Private exhibition, not open to the public by default.
 
-### Fase 2
+### Phase 2
 
-- ACLs básicas por etiqueta o grupo
-- egress policy mínima
+- Basic ACLs by tag or group
+- Minimum exit policy
 
-### Fase 3
+### Phase 3
 
-- endpoint selection multi-backend
-- balanceo interno simple
+- endpoint selection – multi-backend
+- simple internal rocking
 
-## Integración con el estado actual
+## Integration with the current state
 
-La arquitectura actual de `service` ya hace forwarding a un único deployment. `VPC-lite` debe reutilizar esa idea, pero moviéndola a una semántica privada del cluster y no solo a `127.0.0.1` del daemon local.
+The current `service` architecture already directs all traffic to a single deployment. `VPC-lite` should adopt this approach, but by implementing it within a private semantics of the cluster, rather than just using `127.0.0.1` within the local daemon.
 
-## Cambios técnicos esperados
+## Expected technical changes
 
-Archivos probables:
+Possible files:
 
 - `src/service.rs`
 - `src/daemon.rs`
@@ -98,31 +101,31 @@ Archivos probables:
 - `src/store.rs`
 - `src/node.rs`
 
-Cambios:
+Changes:
 
-- estado de exposición `internal/public`
-- resolución por IP privada del nodo
-- naming interno y metadata de endpoints
+- Exposure state: `internal/public`
+- Resolution by private IP address of the node
+- Internal naming and metadata for endpoints
 
-## Riesgos
+## Risks
 
-- Es fácil que esta spec crezca demasiado y termine intentando reinventar un CNI completo.
-- Si el DNS interno se diseña mal, la UX empeora en vez de simplificarse.
-- La política interna de acceso puede mezclarse demasiado con `security baseline` y `vpn pack` si no se separan bien responsabilidades.
+- It’s easy for this specification to become overly ambitious and end up trying to completely reinvent a comprehensive intelligence operation.
+- If the internal DNS is poorly designed, the user experience will worsen, rather than improve.
+- Internal access policy can be mixed too much with `security baseline` and `vpn pack` if responsibilities are not properly separated.
 
-## Decisiones abiertas
+## Open decisions
 
-- ¿El DNS interno será embebido, por archivo hosts, o por integración externa opcional?
-- ¿La exposición `internal` reemplaza o convive con el modelo actual de listeners locales?
-- ¿Las ACLs se expresan por `Service`, por `Node`, o por ambos?
+- Will the internal DNS be implemented through a hosts file, or via optional external integration?
+- Does the “`internal`” exhibit replace or coexist with the current local listener model?
+- Do ACLs (Access Control Lists) apply through `Service` alone, through `Node` alone, or through both?
 
 ## Definition of Done
 
-- Un `Service` puede declararse como interno.
-- El backend se resuelve y alcanza por la red privada del cluster.
-- La semántica no requiere `hostPort` público para el camino feliz interno.
-- Existe una historia clara y pequeña de naming interno.
+- A `Service` can be declared as internal.
+- The backend is resolved and accessed through the private network of the cluster.
+- The semantics do not require a public `hostPort` for the internal happy path.
+- There’s a clear and concise internal naming history.
 
-## Próximo paso recomendado
+## Next recommended step
 
-Cerrar el alcance mínimo viable para evitar convertir esta spec en un rediseño completo de networking.
+Closing the minimum viable scope to prevent this specification from becoming a complete redesign of the network.

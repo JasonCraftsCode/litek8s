@@ -1,53 +1,56 @@
 # Spec 01: Security Baseline
 
-- Prioridad: P0
-- Estado: Draft
-- Depende de: nada
-- Bloquea: `02-secrets-and-config`, `05-sandbox-isolation`
+> Historical proposal for the pre-0.2.0 orchestrator.
+> See the [related implementation today](README.md#historical-proposals).
 
-## Contexto
+- Priority: P0
+- Status: Draft
+- Depends on: nothing.
+- Blocks: `02-secrets-and-config`, `05-sandbox-isolation`
 
-Hoy `litek8s` crea contenedores Docker con una configuración bastante mínima: imagen, `entrypoint`, `cmd`, `env`, puertos y límites de CPU/memoria. Falta una postura segura por defecto para ejecución en hosts pequeños, entornos mixtos y nodos remotos no “enterprise”.
+## Context
 
-## Problema
+Today, `litek8s` creates Docker containers with a fairly minimal configuration: image, `entrypoint`, `cmd`, `env`, ports, and CPU/memory limits. It lacks secure defaults for execution on small hosts, hybrid environments, and remote nodes that aren't “enterprise” grade.
 
-Sin un baseline de seguridad:
+## Problem
 
-- cada workload hereda defaults inseguros del runtime;
-- los futuros secrets quedarían más expuestos;
-- los nodos edge o baratos tienen mayor riesgo si un contenedor escapa o abusa de privilegios;
-- no existe una forma declarativa de pedir más aislamiento o endurecimiento.
+Without a baseline of security:
 
-## Objetivos
+- Each workload inherits insecure defaults from the runtime.
+- Future secrets would be more exposed.
+- Nodes on the edge, or those that are less secure, carry a higher risk if a container escapes or abuses its privileges.
+- There isn't a declarative way to request more isolation or stricter measures.
 
-- Introducir defaults seguros para todos los despliegues nuevos.
-- Exponer presets simples de seguridad sin hacer el manifiesto inmanejable.
-- Permitir overrides explícitos y auditables cuando un workload realmente necesite más privilegios.
-- Hacer visible la postura de seguridad en `describe`, `events` y eventualmente `top/tree`.
+## Objectives
 
-## No objetivos
+- Implement secure default settings for all new deployments.
+- Present simple security presets, without creating an overwhelming or complex manifest.
+- Allow overrides—explicit and auditable—when a workload genuinely requires more privileges.
+- Making the security posture visible in `describe`, `events`, and eventually `top/tree`.
 
-- No resolver sandboxing fuerte multi-runtime en esta fase.
-- No implementar políticas multi-tenant completas tipo PodSecurity admission.
-- No cubrir SELinux/AppArmor por distro de forma perfecta en v1.
+## Non-goals
 
-## UX propuesta
+- Strong sandboxing and multi-runtime implementation will not be addressed in this phase.
+- Do not implement comprehensive multi-tenant policies, such as PodSecurity Admission.
+- It’s not possible to implement SELinux/AppArmor perfectly for every distribution in version 1.
 
-### Manifiesto
+## UX proposal
 
-Agregar en `spec.template.spec`:
+### Manifest
+
+Add to `spec.template.spec`:
 
 ```yaml
 securityProfile: standard
 ```
 
-Valores iniciales:
+Initial values:
 
-- `standard` — default seguro y compatible.
-- `isolated` — más estricto, pensado para servicios expuestos o workloads no confiables.
-- `privileged` — opt-in explícito y ruidoso; solo para casos excepcionales.
+- `standard` — safe and compatible default.
+- “`isolated`” – used for stricter settings, intended for exposed services or untrusted workloads.
+- `privileged` — explicit and noisy opt-in; only for exceptional cases.
 
-Agregar un subset de overrides avanzados opcionales:
+Adding an optional subset of advanced overrides.
 
 ```yaml
 security:
@@ -64,14 +67,14 @@ security:
 
 ### CLI
 
-- `describe deployment` debe mostrar el perfil efectivo y overrides aplicados.
-- `events` debe registrar cuándo un workload pide `privileged` o rompe defaults seguros.
+- “`describe deployment`” should display the effective profile and any applied overrides.
+- `events` should record when a workload asks for `privileged` or breaks safe defaults.
 
-## Semántica de perfiles
+## Profile semantics
 
 ### `standard`
 
-- `runAsNonRoot=true` cuando la imagen lo soporte.
+- `runAsNonRoot=true` if the image supports it.
 - `allowPrivilegeEscalation=false`
 - `noNewPrivileges=true`
 - `dropCapabilities=["ALL"]`
@@ -80,94 +83,94 @@ security:
 
 ### `isolated`
 
-- Todo lo de `standard`
+- Everything related to “`standard`”.
 - `readOnlyRootFilesystem=true`
 - `tmpfs=["/tmp"]`
 - `pidsLimit=256`
-- `network egress` todavía sin cambios en esta fase
+- The `network egress` remains unchanged during this phase.
 
 ### `privileged`
 
-- Sin endurecimiento agresivo.
-- Requiere confirmación declarativa explícita.
-- Debe generar `Warning` event por defecto.
+- Without aggressive hardness.
+- It requires explicit, declarative confirmation.
+- It should generate a `Warning` event by default.
 
-## Cambios técnicos esperados
+## Expected technical changes
 
-### Manifiesto
+### Manifest
 
-Archivos probables:
+Possible files:
 
 - `src/manifest.rs`
 
-Cambios:
+Changes:
 
-- agregar parsing/validación de `securityProfile`
-- agregar estructura `SecurityOverrides`
-- definir defaults estables
+- add parsing/validation of `securityProfile`
+- add the `SecurityOverrides` structure.
+- To define stable defaults.
 
-### Runtime Docker
+### Docker runtime
 
-Archivos probables:
+Possible files:
 
 - `src/runtime/docker.rs`
 
-Cambios:
+Changes:
 
-- mapear perfiles a `HostConfig` y `Config`
-- configurar `cap_drop`, `cap_add`, `readonly_rootfs`, `security_opt`, `tmpfs`, `pids_limit`
-- documentar qué ocurre si el host no soporta alguna opción
+- Map profiles to `HostConfig` and `Config`.
+- configure `cap_drop`, `cap_add`, `readonly_rootfs`, `security_opt`, `tmpfs`, `pids_limit`
+- Document what happens if the host doesn’t support a particular option.
 
-### Estado y descripción
+### State and description
 
-Archivos probables:
+Possible files:
 
 - `src/protocol.rs`
 - `src/daemon.rs`
 
-Cambios:
+Changes:
 
-- exponer perfil efectivo en descripción y vistas
-- generar condiciones o warnings legibles
+- To present an effective profile in descriptions and views.
+- to create readable conditions or warnings
 
-## Fases sugeridas
+## Suggested phases
 
-### Fase 1
+### Phase 1
 
-- `securityProfile` con presets
-- `standard` como default
-- `describe` y `events`
+- `securityProfile` with presets
+- `standard` as default
+- `describe` and `events`
 
-### Fase 2
+### Phase 2
 
-- overrides controlados
-- validación de combinaciones incompatibles
+- Controlled overrides
+- validation of incompatible combinations
 
-### Fase 3
+### Phase 3
 
-- capability discovery por nodo
-- warnings si un nodo no soporta un ajuste solicitado
+- capability discovery by node
+- If a node cannot support a requested adjustment.
 
-## Riesgos
+## Risks
 
-- Algunas imágenes oficiales fallan si forzamos non-root sin más contexto.
-- `readOnlyRootFilesystem` puede romper aplicaciones que escriben en `/tmp` o rutas de trabajo.
-- El soporte de opciones concretas de Docker puede variar entre Linux, Docker Desktop y OrbStack.
+- Some official images fail when we force “non-root” without further context.
+- `readOnlyRootFilesystem` can cause applications that write to `/tmp` or working directories to malfunction.
+- The specific options support available in Docker can vary depending on whether you are using Linux, Docker Desktop, or OrbStack.
 
-## Decisiones abiertas
+## Open decisions
 
-- ¿El manifiesto debe adoptar un estilo propio (`securityProfile`) o alinearse más con `securityContext` de Kubernetes?
-- ¿`standard` debe forzar non-root o solo recomendarlo cuando la imagen lo permita?
-- ¿`privileged` se permitirá en cualquier nodo o solo en nodos etiquetados explícitamente?
+- Should the manifest adopt its own specific style (`securityProfile`) or align more closely with the `securityContext` of Kubernetes?
+- “`standard` should enforce non-root, or only recommend it when the image allows?”
+- Whether “`privileged`” access will be permitted on any node, or only on nodes that are explicitly labeled?
 
 ## Definition of Done
 
-- Existe `securityProfile` en el manifiesto.
-- Todos los despliegues sin configuración explícita reciben un baseline seguro.
-- `describe deployment` muestra el perfil efectivo.
-- Se generan eventos claros cuando se usa `privileged`.
-- Hay tests unitarios o de integración para parsing y mapeo a Docker.
+- There is a `securityProfile` defined in the manifest.
+- All deployments without explicit configuration receive a secure baseline.
+- “`describe deployment`” displays the effective profile.
+- Clear events are generated when `privileged` is used.
+- There are unit and integration tests for parsing and mapping to Docker.
 
-## Próximo paso recomendado
+## Next recommended step
 
-Definir el shape exacto del manifiesto y cerrar la discusión entre `securityProfile` vs `securityContext` subset.
+Define the precise format of the manifest and close the discussion regarding the distinction between `securityProfile` and `securityContext` subsets.

@@ -1,38 +1,41 @@
-# Spec 02: Secrets and Config
+# Spec 02: Secrets and Configuration
 
-- Prioridad: P0
-- Estado: Draft
-- Depende de: `01-security-baseline`
-- Bloquea: despliegues reales con credenciales, tokens y llaves
+> Historical proposal for the pre-0.2.0 orchestrator.
+> See the [related implementation today](README.md#historical-proposals).
 
-## Contexto
+- Priority: P0
+- Status: Draft
+- Depends on: `01-security-baseline`
+- Blocks: Real deployments with credentials, tokens, and keys.
 
-`litek8s` hoy soporta `env` con pares `name/value`, pero no tiene `Secret`, no cifra datos sensibles en reposo y tampoco distingue entre configuración regular y material secreto.
+## Context
 
-## Problema
+`litek8s` today supports `env` with `name/value` pairs, but does not have `Secret`, does not encrypt sensitive data at rest and does not distinguish between regular configuration and secret material.
 
-Sin una capa de secrets:
+## Problem
 
-- credenciales terminan en YAML, shell history o estado persistido en claro;
-- no hay rotación ni referencias por nombre;
-- el futuro `VPN pack` y cualquier integración segura necesitarán llaves que no conviene manejar como strings planas.
+Without a layer of secrets:
 
-## Objetivos
+- Credentials end in YAML, shell history, or persistent state saved in plain text.
+- There’s no turnover or references by name.
+- The future `VPN pack` and any secure integration will require keys that shouldn’t be handled as plain strings.
 
-- Introducir un recurso `Secret` usable desde `Deployment`.
-- Evitar persistir secretos en claro dentro del estado operativo general.
-- Permitir inyección por variables de entorno en la primera fase.
-- Diseñar la base para mounts y rotación sin exigirlo todo en v1.
+## Objectives
 
-## No objetivos
+- Introduce a “`Secret`” resource that can be used from “`Deployment`.”
+- Avoid dwelling on explicit secrets within the overall operational framework.
+- Allow injection via environment variables in the initial phase.
+- Design the foundation for mounts and rotations, without requiring all of it in version 1.
 
-- No integrar KMS externo en la primera fase.
-- No resolver secretos CSI ni proveedores cloud nativos.
-- No implementar un sistema de templates complejo.
+## Non-goals
 
-## UX propuesta
+- Do not integrate external KMS in the first phase.
+- Do not resolve secrets from internal investigations (CSI) or from native cloud providers.
+- Do not implement a complex template system.
 
-### Recurso `Secret`
+## UX proposal
+
+### `Secret` resource
 
 ```yaml
 apiVersion: litek8s.dev/v1alpha1
@@ -45,7 +48,7 @@ stringData:
   DB_URL: postgres://...
 ```
 
-### Referencia desde `Deployment`
+### Reference from `Deployment`
 
 ```yaml
 env:
@@ -56,55 +59,55 @@ env:
         key: API_KEY
 ```
 
-### CLI futura
+### Future CLI
 
 - `litek8s get secrets`
 - `litek8s describe secret demo-secrets`
 - `litek8s delete secret demo-secrets`
 
-En la primera fase, `describe secret` no debe imprimir valores; solo metadata y keys.
+In the first phase, `describe secret` should not print values; only metadata and keys.
 
-## Diseño de persistencia
+## Persistence design
 
-### Requisitos
+### Requirements
 
-- Los secretos no deben quedar mezclados en claro dentro de `state.json`.
-- El control plane debe poder replicar la metadata necesaria sin exponer contenido accidentalmente en vistas o eventos.
+- The secrets shouldn’t be mixed in plainly within `state.json`.
+- The control plane must be able to replicate the necessary metadata without inadvertently exposing content in views or events.
 
-### Propuesta inicial
+### Initial proposal
 
-- Persistir secrets en un almacén separado, por ejemplo `secrets.json.enc`.
-- Cifrado envelope con una clave local del cluster almacenada en disco con permisos restringidos.
-- El estado principal conserva solo referencias, checksums y metadata no sensible.
+- Maintaining secrets in a separate storage area, for example, `secrets.json.enc`.
+- Encrypted envelope with a local key from the cluster, stored on disk with restricted permissions.
+- The main state now only retains references, checksums, and non-sensitive metadata.
 
-### Fase posterior
+### Following phase
 
-- soporte para `age`, `sops` o KMS externo
-- rotación de key encryption key
+- Support for `age`, `sops`, or external KMS
+- key encryption key rotation
 
-## Cambios de manifiesto
+## Changes to the daemon and manifests
 
-### Fase 1
+### Phase 1
 
 - `kind: Secret`
 - `type: Opaque`
 - `stringData`
 - `env[].valueFrom.secretKeyRef`
 
-### Fase 2
+### Phase 2
 
-- mounts de secretos en archivos temporales
+- carries a multitude of secrets within temporary files.
 - `optional: true`
 - `envFrom`
 
-### Fase 3
+### Phase 3
 
-- `ConfigMap` como recurso complementario
-- reload o restart controlado cuando cambia un secret
+- `ConfigMap` as a supplementary resource
+- Reload or restart triggered when a secret changes.
 
-## Cambios técnicos esperados
+## Expected technical changes
 
-Archivos probables:
+Possible files:
 
 - `src/manifest.rs`
 - `src/store.rs`
@@ -112,38 +115,38 @@ Archivos probables:
 - `src/daemon.rs`
 - `src/runtime/docker.rs`
 
-Cambios:
+Changes:
 
-- parsear `Secret`
-- persistir metadata y material cifrado
-- resolver referencias antes de crear contenedor
-- evitar fugas en logs, errores y `describe`
+- To parse the word "`Secret`".
+- persist the metadata and encrypted material
+- Resolve references before creating a container.
+- Avoid log leaks, errors, and the use of `describe`.
 
-## Integración con seguridad
+## Integration with security
 
-- Los secretos en variables de entorno siguen siendo visibles para procesos con privilegios suficientes en el host; por eso esta spec depende del baseline de seguridad.
-- Los mounts de secretos deberían escribirse en `tmpfs` cuando estén disponibles.
+- Secrets stored in environment variables remain visible to processes with sufficient privileges on the host. Therefore, this specification depends on the security baseline.
+- The secrets should be stored in `tmpfs` when available.
 
-## Riesgos
+## Risks
 
-- Mala UX si el cifrado en reposo es demasiado complejo de operar.
-- Riesgo de filtrar secretos en mensajes de error o eventos si no se filtran bien.
-- La replicación de control plane necesita una decisión clara sobre si replicar ciphertext o solo metadata.
+- Poor user experience if the encryption while at rest is too complex to operate.
+- There’s a risk of leaking sensitive information in error messages or events if they aren’t properly secured.
+- The control replication process requires a clear decision regarding whether to replicate the ciphertext itself or only the metadata.
 
-## Decisiones abiertas
+## Open decisions
 
-- ¿El cifrado se hace por nodo o por cluster?
-- ¿El material cifrado forma parte del state replicado o va por un almacén separado?
-- ¿`ConfigMap` debe salir junto con `Secret` o en una fase aparte?
+- Is the encryption done on a per-node basis or on a per-cluster basis?
+- Does the encrypted material belong to the replicated state, or does it go through a separate storage area?
+- Should the `ConfigMap` be deployed alongside the `Secret`, or in a separate phase?
 
 ## Definition of Done
 
-- Existe `kind: Secret` con parsing y validación.
-- Un `Deployment` puede referenciar `secretKeyRef` en `env`.
-- Los valores de secrets no se muestran en `describe`, `events` ni errores comunes.
-- Existe persistencia cifrada en reposo para el material secreto.
-- Hay al menos una prueba de punta a punta de inyección en contenedor.
+- There exists a `kind: Secret` with parsing and validation.
+- A “`Deployment`” can reference a `secretKeyRef` within the “`env`”.
+- The values of secrets are not displayed in `describe`, `events`, or common errors.
+- There is encrypted persistence in a resting state for the secret material.
+- There is at least one end-to-end injection test performed in a container.
 
-## Próximo paso recomendado
+## Next recommended step
 
-Resolver el modelo de almacenamiento cifrado y la forma mínima de `secretKeyRef` para arrancar por la fase 1.
+Solve the encrypted storage model and the minimum `secretKeyRef` form to boot through phase 1.

@@ -1,5 +1,7 @@
 # Spec 13 Kubernetes 1.37 conformance
 
+[Qualification results and tested configurations](13-conformance-status.md#release-candidate-after-review)
+
 Qualify the bundled Linux litek8s release against the full Kubernetes v1.37.3 conformance suite. Start on Linux ARM64 with crun, bundled networking and policy, and the built-in local StorageClass with CSI disabled. The v1.37.3 inventory contains 462 `[Conformance]` specs. Use v1.37.3 for the first baseline and pin the exact patch release for each later qualification. [Kubernetes releases](https://kubernetes.io/releases/) · [v1.37.3 conformance inventory](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/conformance/testdata/conformance.yaml)
 
 The release also needs to preserve the footprint that makes the built-in Rust stack practical on small machines. The bundled target is a Linux VPS with 1 vCPU, 512 MiB RAM, an 8 GiB OS disk, and an 8 GiB data disk. Track that footprint with the existing Linux benchmark, using the embedded store and controllers, crun, and built-in networking, storage, and observability at their defaults.

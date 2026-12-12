@@ -1,77 +1,80 @@
 # Spec 05: Sandbox Isolation
 
-- Prioridad: P1
-- Estado: Draft
-- Depende de: `01-security-baseline`
-- Se beneficia de: `06-scheduler-cost-aware`
+> Historical proposal for the pre-0.2.0 orchestrator.
+> See the [related implementation today](README.md#historical-proposals).
 
-## Contexto
+- Priority: P1
+- Status: Draft
+- Depends on: `01-security-baseline`
+- Benefits from: `06-scheduler-cost-aware`
 
-Hoy `litek8s` solo tiene runtime Docker. Eso es suficiente para arrancar, pero no permite ofrecer distintos niveles de aislamiento según el tipo de workload o el tipo de nodo.
+## Context
 
-## Problema
+Today, `litek8s` only has Docker runtime. That’s enough to get it running, but it doesn’t allow for offering different levels of isolation based on the type of workload or the type of node.
 
-Sin aislamiento configurable:
+## Problem
 
-- todos los workloads comparten el mismo modelo de riesgo;
-- no hay ruta para ejecutar código menos confiable en nodos baratos o edge;
-- el usuario no puede pedir “sandbox fuerte” sin salir del producto.
+Without configurable isolation.
 
-## Objetivos
+- All workloads share the same risk model.
+- There’s no way to execute less-trustworthy code on cheap nodes or at the edge.
+- The user cannot request “strong sandbox” without leaving the product.
 
-- Introducir una abstracción de runtime/sandbox.
-- Permitir perfiles de aislamiento simples y legibles.
-- Mantener una ruta compatible con Docker clásico.
-- Preparar el terreno para gVisor/Kata/MicroVM sin implementarlo todo de golpe.
+## Objectives
 
-## No objetivos
+- Introduce a runtime/sandbox abstraction.
+- Allow for simple and easily readable profiles.
+- Maintaining a route compatible with classic Docker.
+- Prepare the groundwork for gVisor/Kata/MicroVM without implementing everything at once.
 
-- No implementar Firecracker completo en la primera fase.
-- No soportar todos los runtimes del ecosistema.
-- No ocultar las limitaciones de cada nodo; deben hacerse visibles.
+## Non-goals
 
-## UX propuesta
+- Do not implement Firecracker completely in the first phase.
+- I can't handle all the different runtimes within this ecosystem.
+- Do not hide the limitations of each node; they must be made visible.
 
-### Manifiesto
+## UX proposal
 
-Agregar en `spec.template.spec`:
+### Manifest
+
+Add to `spec.template.spec`:
 
 ```yaml
 sandboxClass: process
 ```
 
-Valores sugeridos:
+Suggested values:
 
-- `process` — runtime normal endurecido
-- `sandboxed` — aislamiento reforzado, por ejemplo gVisor/Kata cuando exista soporte
-- `microvm` — experimental, solo en nodos con capacidad explícita
+- “`process`” – established, stable runtime.
+- “`sandboxed`” – enhanced isolation, for example, with gVisor/Kata when supported.
+- `microvm` — experimental, only on nodes with explicit capacity.
 
-### Comportamiento
+### Behavior
 
-- Si el nodo no soporta la clase pedida, el scheduler no debe asignar allí.
-- `describe deployment` y `describe node` deben mostrar la clase solicitada y la capacidad real.
+- If the node cannot support the requested class, the scheduler should not assign it there.
+- “The ‘`describe deployment`’ and ‘`describe node`’ functions should display the requested class and the actual capacity.”
 
-## Diseño técnico
+## Technical design
 
-### Fase 1
+### Phase 1
 
-- convertir `src/runtime` en una abstracción real
-- capability discovery por nodo
-- `sandboxClass=process` solamente, pero ya con plomería completa
+- transform `src/runtime` into a real abstraction
+- capability discovery by node
+- `sandboxClass=process` alone, but with complete plumbing/setup.
 
-### Fase 2
+### Phase 2
 
-- soporte para un runtime más aislado si está disponible en el host
-- validaciones de compatibilidad y eventos claros
+- Support for a runtime that is more isolated, if available on the host.
+- compatibility checks and clear events
 
-### Fase 3
+### Phase 3
 
 - microVM experimental
-- afinidad/scheduling por clase de sandbox
+- Compatibility/scheduling for the sandbox class.
 
-## Cambios técnicos esperados
+## Expected technical changes
 
-Archivos probables:
+Possible files:
 
 - `src/runtime/mod.rs`
 - `src/runtime/docker.rs`
@@ -79,39 +82,39 @@ Archivos probables:
 - `src/manifest.rs`
 - `src/daemon.rs`
 
-Cambios:
+Changes:
 
-- trait común de runtime
-- discovery de capacidades por nodo
-- mapeo de `sandboxClass` a runtime efectivo
+- Common characteristic (of runtime)
+- discovery of capabilities per node
+- Mapping of the `sandboxClass` to achieve effective runtime.
 
-## Integración con scheduler
+## Integration with scheduler
 
-Esta spec se vuelve mucho más útil si los nodos pueden anunciar:
+This specification becomes much more useful if the nodes can announce:
 
 - `supportsSandboxed=true`
 - `supportsMicrovm=true`
 - `virtType`, `arch`, `memoryClass`, `costTier`
 
-## Riesgos
+## Risks
 
-- El soporte real de runtimes aislados cambia mucho entre Linux/macOS.
-- Complejidad alta si se intenta meter múltiples runtimes demasiado pronto.
-- Puede romper la simplicidad del proyecto si no se limita bien el alcance.
+- The actual support for isolated runtimes varies significantly between Linux/macOS.
+- High complexity arises when attempting to incorporate multiple runtimes too early.
+- It can ruin the simplicity of the project if the scope isn’t clearly defined.
 
-## Decisiones abiertas
+## Open decisions
 
-- ¿El nombre será `sandboxClass`, `runtimeClassName` o algo más alineado a Kubernetes?
-- ¿Cuál será el primer runtime alternativo soportado realmente?
-- ¿La capability discovery será activa o manual por labels de nodo?
+- Should the name be `sandboxClass`, `runtimeClassName`, or something more aligned with Kubernetes?
+- What will be the first alternative runtime that is truly supported?
+- Will capability discovery be active or manual, based on node labels?
 
 ## Definition of Done
 
-- Existe una abstracción de runtime preparada para más de un backend.
-- El manifiesto puede pedir una clase de sandbox.
-- El sistema informa cuándo una clase pedida no está disponible.
-- El scheduler evita nodos incompatibles.
+- There exists a runtime abstraction prepared for more than one backend.
+- The manifest may request a sandbox class.
+- The system indicates when a requested class is not available.
+- The scheduler avoids incompatible nodes.
 
-## Próximo paso recomendado
+## Next recommended step
 
-Diseñar el trait de runtime y el mecanismo de capability discovery por nodo.
+Design the runtime profile and the mechanism for capability discovery by node.

@@ -1,5 +1,8 @@
 # Spec 13 implementation status
 
+> Links under `target/` refer to local artifacts on the qualification host.
+> See [published benchmark results](../../bench/results/) for checked-in reports.
+
 The fixed comparison revision is the final accepted Spec 12 `main` at `5e3332fc440edd86df1f4e0ffa89d8fee2098add`. On Linux arm64 with crun and built-in networking, storage and observability, it passed 419/419 Kubernetes v1.33.13 conformance cases and 85/85 core compatibility cases. The bundled workflow score was 92/100 with all required workflows passing. [Spec 12 qualification](../../target/spec12/final-qualification/release/5e3332fc440edd86df1f4e0ffa89d8fee2098add/qualification.md)
 
 ## Implementation coverage

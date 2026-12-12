@@ -1,40 +1,43 @@
 # Spec 06: Scheduler Cost-Aware
 
-- Prioridad: P1
-- Estado: Draft
-- Depende de: nada estrictamente, pero se beneficia de `04-observability`
-- Se beneficia de: `05-sandbox-isolation`
+> Historical proposal for the pre-0.2.0 orchestrator.
+> See the [related implementation today](README.md#historical-proposals).
 
-## Contexto
+- Priority: P1
+- Status: Draft
+- Depends on: nothing strictly, but it benefits from `04-observability`.
+- Benefits from: `05-sandbox-isolation`
 
-El scheduler actual elige nodos de forma muy simple: respeta `nodeName`, `nodeSelector`, nodos cordoned y elige una opción schedulable. Eso es suficiente para demos, pero no para aprovechar mejor un fleet de máquinas baratas y heterogéneas.
+## Context
 
-## Problema
+The current scheduler chooses nodes in a very simple way: it respects `nodeName`, `nodeSelector`, and cordoned-off nodes, and then selects a schedulable option. This is sufficient for demos, but not for effectively utilizing a fleet of inexpensive and heterogeneous machines.
 
-Sin capacidad y costo como señales de scheduling:
+## Problem
 
-- no hay forma de exprimir nodos pequeños o económicos de manera controlada;
-- no existe noción de requests/allocatable;
-- el sistema no diferencia workloads sensibles de cargas batch o edge.
+Without capacity and cost as indicators for scheduling.
 
-## Objetivos
+- There’s no way to effectively extract value from small, or inexpensive, resources in a controlled manner.
+- There is no concept of “requests” or “allocatable.”
+- The system doesn’t differentiate between sensitive workloads and batch or edge tasks.
 
-- Introducir capacidad declarada/descubierta por nodo.
-- Introducir `requests` además de `limits`.
-- Agregar un scoring policy simple y entendible.
-- Permitir decisiones orientadas a costo, spread o binpack.
+## Objectives
 
-## No objetivos
+- Introduce the declared/discovered capacity of a node.
+- Introduce the `requests` library in addition to `limits`.
+- Add a straightforward and easily understandable scoring policy.
+- Allow decisions based on cost, spread, or binpack.
 
-- No hacer un scheduler multi-constraint de nivel Kubernetes en v1.
-- No meter preemption compleja desde el principio.
-- No hacer autoscaling de nodos en esta fase.
+## Non-goals
 
-## UX propuesta
+- Do not implement a multi-constraint scheduler at the Kubernetes level in v1.
+- Don’t start with overly complex preemptive measures.
+- Do not perform autoscaling of nodes in this phase.
 
-### Nodo
+## UX proposal
 
-Extender metadata de nodo con:
+### Node
+
+Extend node metadata with:
 
 - `capacity.cpu`
 - `capacity.memory`
@@ -45,7 +48,7 @@ Extender metadata de nodo con:
 
 ### Deployment
 
-Agregar:
+Add:
 
 ```yaml
 resources:
@@ -59,31 +62,31 @@ resources:
 placementPolicy: cheapest-first
 ```
 
-Valores iniciales de `placementPolicy`:
+Initial values for `placementPolicy`:
 
 - `balanced`
 - `binpack`
 - `spread`
 - `cheapest-first`
 
-## Diseño de scoring inicial
+## Initial scoring design
 
-### Requisitos mínimos
+### Minimum requirements
 
-- respetar `nodeName`, `nodeSelector`, cordon y capacidades requeridas
-- filtrar nodos sin capacidad suficiente para `requests`
-- luego scorear con una función pequeña y auditable
+- Respect `nodeName`, `nodeSelector`, cordon, and required capabilities.
+- Filter nodes that do not have sufficient capacity for `requests`.
+- Then, score using a small and auditable function.
 
-### Score sugerido
+### Suggested score
 
-- capacidad remanente tras requests
-- peso por `costTier`
-- afinidad por `arch` o capacidades especiales
-- penalización por nodos degradados
+- Remaining capacity after requests
+- weight by `costTier`
+- affinity for `arch` or special abilities
+- Penalty for degraded nodes
 
-## Cambios técnicos esperados
+## Expected technical changes
 
-Archivos probables:
+Possible files:
 
 - `src/node.rs`
 - `src/manifest.rs`
@@ -91,49 +94,49 @@ Archivos probables:
 - `src/daemon.rs`
 - `src/reconciler.rs`
 
-Cambios:
+Changes:
 
-- parsear `requests`
-- persistir capacidad/costo del nodo
-- reescribir selección simple por un pipeline `filter + score`
+- To parse the `requests` library.
+- persist in the capacity/cost of the node
+- Rewrite a simple selection using a “`filter + score`” pipeline.
 
-## Fases sugeridas
+## Suggested phases
 
-### Fase 1
+### Phase 1
 
-- requests en manifiesto
-- capacidad manual por nodo
-- scheduler `balanced`
+- requests within the manifest
+- manual capacity per node
+- scheduler “`balanced`”
 
-### Fase 2
+### Phase 2
 
 - `placementPolicy`
-- score por costo y consumo
+- score based on cost and consumption
 
-### Fase 3
+### Phase 3
 
-- capacidad descubierta automáticamente
-- reserva/allocatable y mejor reporting
+- Automatically discovered capacity
+- reservation/allocation and improved reporting
 
-## Riesgos
+## Risks
 
-- Si solo usamos labels manuales, el estado real del host puede divergir rápido.
-- Si se implementa capacity accounting sin cuidado, los reinicios y drift del runtime pueden desalinear la contabilidad.
-- Hardware pequeño y bursty puede hacer que un scoring demasiado rígido dé malos resultados.
+- If we rely solely on manual labels, the actual condition of the host can change very quickly.
+- If capacity accounting is implemented carelessly, restarts and runtime drift can misalign the accounting.
+- Small, intermittent hardware usage can lead to poor results when scoring is overly strict.
 
-## Decisiones abiertas
+## Open decisions
 
-- ¿La capacidad del nodo será manual, descubierta o híbrida?
-- ¿`costTier` será label libre o campo estructurado?
-- ¿`placementPolicy` vive en `Deployment` o es un default global del daemon?
+- What will be the method for determining the node’s capacity – manual, automatically discovered, or a hybrid approach?
+- Will `costTier` be a free-text label or a structured field?
+- Does the `placementPolicy` reside within the `Deployment`, or is it a global default for the daemon?
 
 ## Definition of Done
 
-- El manifiesto soporta `requests`.
-- Los nodos exponen capacidad útil para scheduling.
-- El scheduler filtra por capacidad y scorea con una policy inicial.
-- `describe node` muestra capacidad y carga aproximada.
+- The manifest supports `requests`.
+- The nodes expose useful capacity for scheduling.
+- The scheduler filters based on capacity and assigns scores using an initial policy.
+- `describe node` shows an approximate capacity and load.
 
-## Próximo paso recomendado
+## Next recommended step
 
-Definir el modelo mínimo de capacidad por nodo y el subset inicial de `requests`.
+Define the minimum capacity model per node and the initial subset of `requests`.

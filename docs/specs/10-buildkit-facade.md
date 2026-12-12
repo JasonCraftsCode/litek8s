@@ -1,103 +1,103 @@
-# Spec 10: Fachada BuildKit sobre el builder clásico
+# Spec 10: BuildKit facade over the classic builder
 
-- Prioridad: P1
-- Estado: Draft
-- Depende de: ninguno
-- Se beneficia de: `compat/docker/run.sh`
+- Priority: P1
+- Status: Draft
+- Depends on: none
+- Benefits from: `compat/docker/run.sh`
 
-## Contexto
+## Context
 
-La Docker API de litek8s (`src/docker/`) anuncia el builder clásico (`_ping` con `Builder-Version: 1`) y responde 501 a `POST /session` (`src/docker/api.rs`). Con el plugin buildx instalado (Docker Desktop, OrbStack y la mayoría de los paquetes de Linux), `docker build` es `docker buildx build`. buildx elige su driver así (buildx v0.37.2):
+The litek8s Docker API (in the `src/docker/` directory) exposes the classic builder (`_ping` with `Builder-Version: 1`) and responds with a 501 error to `POST /session` (in `src/docker/api.rs`). When the buildx plugin is installed (on Docker Desktop, OrbStack, and most Linux packages), `docker build` becomes `docker buildx build`. buildx selects its driver as follows (buildx v0.37.2):
 
-- `driver/docker/factory.go`: usa el driver `docker` solo si `DialHijack(ctx, "/grpc", "h2c")` funciona.
-- Si no, cae al driver implícito `docker-container`, que levanta un contenedor `moby/buildkit` y tiene `default-load=false` (`build/opt.go`). La imagen se construye pero no llega a `docker images` sin `--load`.
+- `driver/docker/factory.go`: Use the `docker` driver only if `DialHijack(ctx, "/grpc", "h2c")` is successful.
+- If not, it falls to the implicit driver `docker-container`, which starts a `moby/buildkit` container and has `default-load=false` (`build/opt.go`). The image is built but does not reach `docker images` without `--load`.
 
-Hoy el usuario necesita `DOCKER_BUILDKIT=0` (y `COMPOSE_BAKE=false` para compose), o crear un builder con `default-load=true` (docs/docker.md, «Builds: two builders»). El quickstart (`src/cli.rs`) y `dev/lk env` ya lo avisan.
+Today, the user needs `DOCKER_BUILDKIT=0` (and `COMPOSE_BAKE=false` for Compose), or to create a builder with `default-load=true` (as described in docs/docker.md, “Builds: two builders”). The quickstart (`src/cli.rs`) and `dev/lk env` already indicate this.
 
-## Problema
+## Problem
 
-- `docker build` contra litek8s «funciona» pero deja la imagen fuera del daemon, lo que confunde.
-- El camino BuildKit en contenedor es más lento (contenedor extra de 240 MB, export a tar y carga posterior) y no ve imágenes que solo existen en litek8s (`FROM` de una imagen local falla).
-- Herramientas que llaman a `docker build` sin control sobre el entorno (Nexus, devcontainers, scripts de terceros) caen en ese camino.
+- `docker build` works against LiteK8s, but it leaves the image outside of the daemon, which is confusing.
+- The BuildKit container is slower (due to an extra 240 MB container, exporting to a tar archive and subsequent import), and it doesn't display images that only exist in litek8s (a local image `FROM` fails).
+- Tools that invoke `docker build` without control over the environment (like Nexus, devcontainers, and third-party scripts) are heading down that path.
 
-## Objetivos
+## Objectives
 
-- `docker build`, `docker compose build` (con bake) y `docker buildx bake` dejan la imagen en litek8s sin variables de entorno ni builders creados a mano.
-- El progreso de buildx se ve normal (pasos, logs de `RUN`, cacheados).
-- Reutilizar el builder propio (`docker/build::run`): sin contenedor BuildKit, con las imágenes locales visibles para `FROM`.
+- `docker build`, `docker compose build` (with bake) and `docker buildx bake` leave the image in litek8s without environment variables or hand created builders.
+- The buildx process appears to be functioning normally (steps, `RUN` logs, cached).
+- Reusing the custom builder (`docker/build::run`): without using BuildKit, with local images visible for `FROM`.
 
-## No objetivos
+## Non-goals
 
-- Ejecutar LLB arbitrario (buildctl, Dagger, Earthly, frontends externos por `# syntax=`).
-- Multi-platform, cache export/import, export OCI: buildx los apaga solo (ver Diseño).
-- Historial de builds (`ListenBuildHistory`).
+- Executing arbitrary commands (buildctl, Dagger, Earthly, external frontends using `# syntax=`).
+- Multi-platform, cache export/import, export OCI: buildx turns it off only (see Design).
+- Build history log (`ListenBuildHistory`).
 
-## Diseño
+## Design
 
-litek8s se presenta como un BuildKit que solo entiende Dockerfiles y por debajo usa el builder clásico.
+Litek8s presents itself as a BuildKit that only understands Dockerfiles, and underneath it uses the traditional builder.
 
-### Qué pide buildx con el driver `docker`
+### What does buildx ask for when using the `docker` driver?
 
-1. `POST /grpc` con upgrade a h2c. Sobre esa conexión, dos servicios gRPC:
+1. `POST /grpc` with upgrade to HTTP/2.  Regarding this connection, two gRPC services:
    - `moby.buildkit.v1.Control`: `Info`, `ListWorkers`, `Solve`, `Status`, `DiskUsage`, `Prune`, `ListenBuildHistory`.
-   - `moby.buildkit.v1.frontend.LLBBridge` (gateway): buildx llama `c.Build(...)` (`build/build.go`), que usa `Ping` (caps), `Solve{Frontend:"dockerfile.v0"}`, `Return`, `Evaluate`, `Warn`, a veces `ResolveImageConfig`.
-2. `POST /session` con upgrade: el CLI es el servidor gRPC y el daemon el cliente.
-   - `FileSync.DiffCopy` (protocolo fsutil: stat, req, data, fin) para los dirs locales `context` y `dockerfile`.
-   - `Auth` (`Credentials`, `FetchToken`) para registries.
-   - Fase 2: `Secrets.GetSecret`, `SSH.ForwardAgent`, `FileSend` para outputs locales.
-3. Features (`driver/docker/driver.go`, `Features`): si `ListWorkers` no trae la etiqueta `org.mobyproject.buildkit.worker.snapshotter`, buildx apaga export OCI/docker, cache export, multi-platform y direct push, y deja `DefaultLoad=true`. Eso coincide con lo que el builder clásico no tiene.
+   - `moby.buildkit.v1.frontend.LLBBridge` (gateway): buildx calls `c.Build(...)` (`build/build.go`), which uses `Ping` (caps), `Solve{Frontend:"dockerfile.v0"}`, `Return`, `Evaluate`, `Warn`, sometimes `ResolveImageConfig`.
+2. `POST /session` with upgrade: the CLI is the gRPC server, and the daemon is the client.
+   - `FileSync.DiffCopy` (fsutil protocol: stat, req, data, end) for the local directories `context` and `dockerfile`.
+   - `Auth` (`Credentials`, `FetchToken`) for registries.
+   - Phase 2: `Secrets.GetSecret`, `SSH.ForwardAgent`, `FileSend` for local outputs.
+3. The features (`driver/docker/driver.go`, `Features`): if `ListWorkers` doesn't include the tag `org.mobyproject.buildkit.worker.snapshotter`, buildx shuts down OCI/docker, export cache, multi-platform, and direct push, and sets `DefaultLoad=true` to true. This aligns with what the classic builder doesn't offer.
 
-### Mapeo a litek8s
+### Mapping to litek8s
 
-| Pieza BuildKit | En litek8s |
+| BuildKit component. | In litek8s |
 |---|---|
-| `/grpc` h2c | Servidor tonic sobre el IO que entrega el upgrade de hyper, en `api.rs` (donde hoy está el 501). Necesita `http2` en hyper. |
-| `/session` | Registrada por `X-Docker-Expose-Session-Uuid`; métodos expuestos en `X-Docker-Expose-Session-Grpc-Method`. litek8s abre un cliente gRPC h2 sobre esa conexión. |
-| `Info` / `ListWorkers` | Versión de buildkit compatible; un worker con la plataforma del host, sin etiqueta de snapshotter. |
-| `Solve` de `dockerfile.v0` | Opciones del frontend (`filename`, `target`, `build-arg:*`, `label:*`, `platform`, `no-cache`, `add-hosts`) → `build::Options`. Contexto por DiffCopy a un directorio; `run()` hoy toma `context.tar` (decidir si acepta un directorio). |
-| `Status` | Cada `Step N/M` es un `Vertex` (digest del texto del paso; started, completed, cached, error); la salida de `RUN` va como `VertexLog`. |
-| Exporter `moby` / `image` | Tags desde `name=` (como `-t`); `ExporterResponse` con `containerimage.digest` y `containerimage.config.digest`. |
+| `/grpc` h2c | Tonic server over the IO that delivers hyper upgrade, in `api.rs` (where today is 501). This requires `http2` in hyper. |
+| `/session` | Registered by `X-Docker-Expose-Session-Uuid`; exposed methods in `X-Docker-Expose-Session-Grpc-Method`. litek8s opens a gRPC h2 client over that connection. |
+| `Info` / `ListWorkers` | Compatible BuildKit version; a worker using the host platform, without a snapshotter tag. |
+| `Solve` from `dockerfile.v0` | Frontend options (`filename`, `target`, `build-arg:*`, `label:*`, `platform`, `no-cache`, `add-hosts`) → `build::Options`.  Passing the context to a directory; `run()` currently uses `context.tar` (deciding whether to accept a directory). |
+| `Status` | Each “`Step N/M`” is a “`Vertex`” (representing the status of the step – started, completed, cached, or error); the output of “`RUN`” is sent as “`VertexLog`”. |
+| Export `moby` / `image` | Tags from `name=` (e.g., `-t`); `ExporterResponse` with `containerimage.digest` and `containerimage.config.digest`. |
 | `DiskUsage` / `Prune` | `build::usage` / `build::prune`. |
-| `ListenBuildHistory` | Unimplemented (buildx lo toma como «sin historial»). |
-| `ResolveImageConfig` | Resolución de imágenes de `images.rs`. |
-| LLB crudo, `--call` | Unimplemented con mensaje claro. |
-| `# syntax=` | Se ignora con un warning: el builder ya entiende la sintaxis BuildKit. |
+| `ListenBuildHistory` | “Unimplemented” (buildx treats it as “without a history”). |
+| `ResolveImageConfig` | Resolution processing of `images.rs`. |
+| Raw LLB, `--call` | Reject with a clear error message. |
+| `# syntax=` | A warning is issued: the builder already understands the BuildKit syntax. |
 
-`_ping` sigue diciendo `Builder-Version: 1`, así los CLIs sin buildx siguen usando el builder clásico.
+`_ping` keeps saying `Builder-Version: 1`, so the CLIs without buildx continue to use the classic builder.
 
-### Activación
+### Activation
 
-Cuando `/grpc` responda, buildx elegirá el driver `docker` para todos los usuarios. Hoy, sin querer, tienen BuildKit completo en contenedor (multi-platform, cache export) y lo perderían sin aviso; pueden volver con `docker buildx create --driver docker-container`. Por eso:
+When `/grpc` responds, buildx will select the `docker` driver for all users. Currently, they have BuildKit fully running in a container (multi-platform, cache export) and would lose it without notice; they can revert to it using `docker buildx create --driver docker-container`. Therefore:
 
-- Primero detrás de un setting en `~/.litek8s/config.yaml` (`docker.buildkit: true`), leído por `dev up`.
-- Por defecto cuando pase el corpus.
+- First, due to a setting in `~/.litek8s/config.yaml` (`docker.buildkit: true`), which is read by `dev up`.
+- By default, when the corpus is accessed.
 
-### Dependencias
+### Dependencies
 
-- `tonic` (+ prost ya presente), hyper con `http2`.
-- Protos de buildkit vendorizados (control, gateway, filesync, fsutil wire/stat, auth, secrets, sshforward), compilados en `build.rs` como `proto/`.
+- `tonic` (+ prost already present), hyper with `http2`.
+- Vendored BuildKit prototypes (including control, gateway, filesync, fsutil wire/stat, auth, secrets, sshforward), compiled within `build.rs` as `proto/`.
 
-## Fases
+## Phases
 
-1. **Fase 1 (4–6 días):** `/grpc`, `/session`, Control, LLBBridge mínimo, DiffCopy con los patrones de `.dockerignore` que manda el cliente, Auth, Status y exporter moby. Meta: los tres comandos de Objetivos sin variables.
-2. **Fase 2 (3–5 días):** `RUN --mount=type=secret` y `type=ssh` por la sesión, contextos con nombre (`--build-context`), `--output type=local|tar` por la sesión.
+1. Phase 1 (4–6 days): `/grpc`, `/session`, Control, minimum LLBBridge, DiffCopy using the patterns from the `.dockerignore` files provided by the client, Auth, Status, and moby exporters. Goal: the three core commands without variables.
+2. Phase 2 (3–5 days): Use `RUN --mount=type=secret` and `type=ssh` for the session, along with named contexts (`--build-context`) and `--output type=local|tar` for the session.
 
-## Pruebas
+## Tests
 
-- Unit tests: receptor fsutil (stat, req, data, fin; patrones), mapeo de pasos a vertices, mapeo de opciones del frontend.
-- `compat/docker/run.sh`: casos con buildx real (`docker build`, `-t`, `--target`, `--build-arg`, `FROM` de imagen local, `compose build`, `buildx bake`), comprobando que la imagen queda en `docker images`.
-- CI con al menos dos versiones de buildx (mínima soportada y última): los caps del gateway cambian entre versiones.
+- Unit tests: receptor fsutil (stat, req, data, fin; patterns), step mapping to vertices, frontend option mapping.
+- `compat/docker/run.sh`: scenarios involving buildx (`docker build`, `-t`, `--target`, `--build-arg`, `FROM` from a local image), `compose build`, and `buildx bake`, verifying that the image remains in `docker images`.
+- CI with at least two versions of buildx (the minimum supported version and the latest version): the gateway caps change between versions.
 
-## Riesgos
+## Risks
 
-- Protocolo poco documentado (caps del `Ping` del gateway, wire de fsutil): seguir el código de buildkit y probar contra el buildx real desde el primer día.
-- Superficie gRPC nueva en el socket de Docker: mismo modelo de acceso que el resto del socket (local, permisos de archivo).
+- Un undocumented protocol (captures of the gateway `Ping`, wire using fsutil): follow the BuildKit build code and test against the real Buildx from the very beginning.
+- New gRPC surface within the Docker socket: using the same access model as the rest of the socket (local, file permissions).
 
-## Decisiones tomadas
+## Decisions made
 
-- Corto plazo (hecho): aviso de `DOCKER_BUILDKIT=0` en el quickstart y en `dev/lk env`.
-- Descartado como default: crear y seleccionar un builder `docker-container` con `default-load=true` en `dev up` (modifica `~/.docker/buildx` del usuario, build más lento, no ve imágenes locales).
+- Short term (implemented): setting `DOCKER_BUILDKIT=0` in the quickstart and in `dev/lk env`.
+- Ruled out as a default: creating and selecting a `docker-container` builder with `default-load=true` in `dev up`. (This modifies the user’s `~/.docker/buildx` file, resulting in slower builds and preventing the viewing of local images).
 
-## Siguiente paso recomendado
+## Next recommended step
 
-Fase 1, empezando por `/grpc` + `Info`/`ListWorkers` para confirmar que buildx elige el driver `docker`, luego `/session` + DiffCopy.
+Phase 1, starting with `/grpc` + `Info`/`ListWorkers` to confirm that buildx selects the `docker` driver, followed by `/session` + DiffCopy.

@@ -1,126 +1,32 @@
-# Specs: roadmap de infraestructura
+# litek8s Specifications
 
-## Propósito
+The current project implements the Kubernetes API in Rust. To locate code and tests, see [code map](../code-map.md). The plans retain their initial assumptions. Choose only the topic of your task and check the status in the corresponding report.
 
-Este directorio reúne los specs de trabajo para llevar `litek8s` desde un orquestador demo funcional hacia una plataforma más útil para clusters pequeños, nodos heterogéneos y hardware de costo contenido.
+## Plans and implementation
 
-La idea es que cada sesión futura pueda arrancar desde aquí sin re-descubrir el contexto.
+| Item | Status and references |
+| --- | --- |
+| [09 · Pod certificates](09-pod-certificates.md) | Implementation and [Substrate tests](../substrate.md) |
+| [10 · BuildKit facade](10-buildkit-facade.md) | Proposal. [Available builders](../docker.md#builds-two-builders) |
+| [11 · Kubernetes Integrations](11-kubernetes-integrations.md) | [Current settings and values](../kubernetes-integrations.md) |
+| [12 · Kubernetes workflows](12-kubernetes-workflow-coverage.md) | [Results](12-workflow-status.md), [reference](12-workflow-baseline.md) and [HPA adapters](12-hpa-adapters.md) |
+| [13 · Conformance v1.37.3](13-kubernetes-1.37-conformance.md) | [Results on Linux ARM64](13-conformance-status.md#release-candidate-after-review) |
+| [14 · Security](14-security-hardening.md) | [Implementation and validation pending](14-security-status.md) |
+| [15 · Pods in microVM](15-bundled-microvm-pods.md) | Proposal for Linux with KVM |
 
-## Estado actual resumido
+The [session tracker](SESSION-TRACKER.md) retains the milestones. The links to `target/` in the reports point to local artifacts from the test machine. The published results are saved in
+[bench/results](../../bench/results/) and [compat](../../compat/).
 
-- `litek8s` ya resuelve despliegues simples sobre Docker, local o remoto por SSH.
-- Tiene reconciler, backoff, readiness básica, `service`, `proxy`, `events`, `top`, `tree`, `cordon` y `drain`.
-- El control plane ya usa Raft, pero todavía no cubre todos los requisitos de una operación de producción.
-- El manifiesto sigue siendo deliberadamente estrecho: una réplica, un contenedor, sin overlay network, sin secrets, sin volumes, sin rollouts complejos.
-- El foco inmediato es orquestar varias máquinas virtuales o nodos modestos con bajo consumo; la malla de inferencia IA queda documentada como extensión futura.
+## Historical proposals
 
-## Cómo usar estos specs
+Proposals 01–08 were drafted for the orchestrator prior to 0.2.0. The [history of changes](../../CHANGELOG.md) documents the removal of the daemon and its custom manifest format. Here the original designs are preserved.
 
-1. Abrir este archivo y `docs/specs/SESSION-TRACKER.md`.
-2. Elegir un spec siguiendo la prioridad y dependencias.
-3. Trabajar solo el alcance de la fase actual.
-4. Al cerrar una sesión, actualizar:
-   - `Estado`
-   - `Decisiones tomadas`
-   - `Siguiente paso recomendado`
-5. Si una sesión produce cambios relevantes, enlazar commits o archivos tocados en el tracker.
-
-## Orden recomendado
-
-### P0 — base de seguridad y operación
-
-1. `01-security-baseline.md`
-2. `02-secrets-and-config.md`
-3. `03-vpn-pack.md`
-4. `04-observability.md`
-
-### P1 — aislamiento y mejor aprovechamiento de nodos
-
-5. `05-sandbox-isolation.md`
-6. `06-scheduler-cost-aware.md`
-
-### P2 — red interna más completa
-
-7. `07-vpc-lite.md`
-
-### P1 — cargas de agentes (Agent Substrate)
-
-9. `09-pod-certificates.md` — PodCertificateRequest, ClusterTrustBundle y sus proyecciones en pods.
-
-### P1 — Docker API
-
-10. `10-buildkit-facade.md` — `docker build` con buildx deja la imagen en litek8s: fachada BuildKit sobre el builder clásico.
-
-### Integraciones opcionales de Kubernetes
-
-11. [`11-kubernetes-integrations.md`](11-kubernetes-integrations.md) — etcd, CRI, CNI, CSI, autoescalado y supervisión de despliegues con rollback.
-12. [`12-kubernetes-workflow-coverage.md`](12-kubernetes-workflow-coverage.md) — cobertura del 80% con componentes internos, integración externa, validación y revisión por pieza.
-
-### Conformidad de Kubernetes
-
-13. [`13-kubernetes-1.37-conformance.md`](13-kubernetes-1.37-conformance.md) — conformidad v1.37 en Linux con crun, a partir de la referencia de flujos y rendimiento completada en Spec 12.
-
-### Seguridad del API y los nodos
-
-14. [`14-security-hardening.md`](14-security-hardening.md) — autorización de nodos, transporte y aislamiento seguros por defecto, opciones de desarrollo y avisos en la TUI y consolas de Kubernetes. [Estado por pieza](14-security-status.md)
-
-### Pods en microVM
-
-15. [`15-bundled-microvm-pods.md`](15-bundled-microvm-pods.md) — runtime interno con RuntimeClass, compatibilidad con Kubernetes y microVM compartidas para grupos de confianza.
-
-### P3 — extensiones futuras
-
-8. `08-ai-inference-mesh.md` — diferido hasta tener multi-VM liviano, scheduling por capacidad y conectividad privada.
-
-## Dependencias entre specs
-
-- `02-secrets-and-config.md` depende parcialmente de `01-security-baseline.md`.
-- `03-vpn-pack.md` mejora y simplifica varios caminos de `control-plane join`, `service` y health checks.
-- `04-observability.md` puede iniciarse en paralelo, pero conviene después de `01` para exponer métricas de seguridad y networking desde el comienzo.
-- `05-sandbox-isolation.md` depende de `01-security-baseline.md` y se beneficia de `06-scheduler-cost-aware.md`.
-- `07-vpc-lite.md` depende de `03-vpn-pack.md`.
-- `08-ai-inference-mesh.md` depende de `03-vpn-pack`, `04-observability` y `06-scheduler-cost-aware`; por ahora no debe bloquear el trabajo de multi-VM liviano.
-
-## Criterios de diseño globales
-
-- Mantener el proyecto pequeño y entendible.
-- Preferir defaults seguros antes que knobs infinitos.
-- Diseñar para nodos baratos, ARM/x86 mezclados, edge y VPS modestos.
-- Evitar exigir infraestructura enterprise para el camino feliz.
-- Introducir complejidad en fases, sin intentar “hacer Kubernetes completo”.
-
-## Convenciones sugeridas para futuras sesiones
-
-- Si una capacidad requiere manifiesto nuevo, intentar mantener compatibilidad hacia atrás.
-- Si una capacidad afecta seguridad, incluir una ruta `default-safe` y una ruta `override-explicit`.
-- Si una capacidad necesita estado persistido, documentar migración del `state.json`.
-- Si una capacidad agrega un listener nuevo, documentar bind address, auth y cifrado.
-- Cada spec debería implementarse en vertical slices pequeñas, no en un gran merge.
-
-## Próxima sesión recomendada
-
-Arrancar por el camino de multi-VM liviano: `docs/specs/03-vpn-pack.md` y `docs/specs/06-scheduler-cost-aware.md`.
-
-Razón:
-
-- La prioridad práctica actual es coordinar varias VMs con pocos recursos.
-- `03-vpn-pack` reduce dependencia de SSH y puertos públicos.
-- `06-scheduler-cost-aware` permite decidir placement según capacidad real y costo.
-- `01-security-baseline.md` sigue siendo P0 y debe entrar antes de exponer APIs o workloads menos confiables.
-
-## Archivos de referencia
-
-- `docs/specs/SESSION-TRACKER.md`
-- `docs/specs/01-security-baseline.md`
-- `docs/specs/02-secrets-and-config.md`
-- `docs/specs/03-vpn-pack.md`
-- `docs/specs/04-observability.md`
-- `docs/specs/05-sandbox-isolation.md`
-- `docs/specs/06-scheduler-cost-aware.md`
-- `docs/specs/07-vpc-lite.md`
-- `docs/specs/08-ai-inference-mesh.md`
-- `docs/specs/09-pod-certificates.md`
-- `docs/specs/10-buildkit-facade.md`
-- `docs/specs/11-kubernetes-integrations.md`
-- `docs/specs/12-kubernetes-workflow-coverage.md`
-- `docs/specs/13-kubernetes-1.37-conformance.md`
+| Original design | Related implementation |
+| --- | --- |
+| [01 · Security](01-security-baseline.md) | [Cluster security](../../SECURITY.md) |
+| [02 · Secrets and configuration](02-secrets-and-config.md) | [Encryption in the WAL](../wal-encryption.md), [Raft](../raft-encryption.md) and [etcd](../etcd-encryption.md) |
+| [03 · VPN](03-vpn-pack.md), [07 · VPC](07-vpc-lite.md) | [WireGuard, relays and network policies](../networking.md) |
+| [04 · Observability](04-observability.md) | [Metrics, logs and alerts](../observability.md) |
+| [05 · Isolation](05-sandbox-isolation.md) | [Runtimes](../runtime-integrations.md) and [untrusted namespaces](../networking.md#untrusted-namespaces) |
+| [06 · Cost-aware scheduling](06-scheduler-cost-aware.md) | [Built-in and external schedulers](../kubernetes-integrations.md#external-scheduler) |
+| [08 · Distributed Inference](08-ai-inference-mesh.md) | [Example with llama.cpp](../llm-cluster.md) |

@@ -7,6 +7,9 @@
 
 ## Defaults and configuration
 
+This table records the original proposal. The [current settings](../kubernetes-integrations.md)
+enable the built-in HPA controller by default.
+
 Keep the current WAL and embedded Raft modes, automatic runtime choice, crun and Docker backends, built-in networking and policies, local volumes, resource metrics, and Deployment controller. Existing commands, cluster files and data directories retain their behavior. Each integration starts only when explicitly selected. The choices below are proposed CLI names. Thread applicable settings through `src/cli.rs`, `src/install.rs`, the cluster apply path, and local dev config where supported. Keep secret values in protected files. Report effective modes and readiness without exposing credentials.
 
 | Area | Default | Proposed opt-in and ownership |

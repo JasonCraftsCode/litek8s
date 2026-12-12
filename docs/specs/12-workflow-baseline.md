@@ -1,5 +1,8 @@
 # Spec 12 workflow and performance baseline
 
+> Links under `target/` refer to local artifacts on the qualification host.
+> See [published benchmark results](../../bench/results/) for checked-in reports.
+
 The workflow catalog fixes the weights, required workflows, and individual cases. Frequency and impact for local development, edge, and small production clusters guide the weights. A workflow earns its full weight only when every listed case passes. The bundled gate requires 80 points and all three required workflows. The reference gate requires every case to pass. [Workflow catalog](../../compat/workflows.json) · [Spec 12](12-kubernetes-workflow-coverage.md)
 
 ## Reproduce the coverage run

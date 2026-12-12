@@ -1,6 +1,6 @@
 # Spec 14 — Security hardening and developer overrides
 
-**Status:** Draft
+**Status** — Implemented with [remaining qualification work](14-security-status.md).
 
 **Starting point:** Post-Spec 12 `main` at `5e3332f`
 
