@@ -78,7 +78,7 @@ curl -s localhost:$PORT/v1/chat/completions -H 'Content-Type: application/json' 
 
 Los tres nodos de un cluster de desarrollo comparten una VM o sandbox, así que
 esto muestra la mecánica, no la ganancia de memoria. En máquinas reales, únelas
-primero ([Multi-node](../multi-node.md)), luego etiqueta las que deben
+primero ([Multi-node](multi-node.md)), luego etiqueta las que deben
 contener capas y define el modelo en
 [`00-config.yaml`](../../examples/llm-rpc/00-config.yaml):
 
@@ -197,7 +197,7 @@ caído se quedan esperándolo.
   pods -n llm`), y la vista Observe de `litek8s ui` (9), que lista los pods por
   CPU o memoria con sparklines de 30 minutos. La memoria de un worker es su
   porción del modelo. PromQL sobre las métricas integradas
-  ([observability.md](../observability.md)):
+  ([observability.md](observability.md)):
 
   ```bash
   litek8s query 'sum by (pod, node) (container_memory_working_set_bytes{namespace="llm"})'

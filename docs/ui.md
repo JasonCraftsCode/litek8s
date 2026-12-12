@@ -68,7 +68,7 @@ As text, 80x24 before:
  litek8s  1 Home 2 Clusters 3 Ctrs 4 Images 5 Vols 6 Space 7 Kube 8 Settings
 ┌ Cluster ui-design ───────────────────┐┌ Resources ───────────────────────────┐
 │● up  macOS VM, up 48m 12s            ││CPU    ██  24% of 1 CPU = 6% of 4     │
-│API      http://127.0.0.1:51814       ││Memory █████   644 MB / 4.1 GB        │
+│API     https://127.0.0.1:51814       ││Memory █████   644 MB / 4.1 GB        │
 │Docker   …tek8s/ui-design/docker.sock ││Disk      252 MB used, 44.4 GB free   │
 │Engine   API 27.5.1 (aarch64)         ││Ctrs   3/5 running   Pods 6/9         │
 │VM IP    192.168.64.37                ││Images 3  (93.3 MB)                   │
@@ -158,7 +158,7 @@ box under them:
 │ deleted in the VM   ▍        480 MB  disk.img gives it … ││                                                          │
 ╰──────────────────────────────────────────────────────────╯╰──────────────────────────────────────────────────────────╯
 ╭─ connections · your tools point at ──────────────────────────────────────────────────────────────────────────────────╮
-│ API     http://127.0.0.1:58913                          ✗ docker context   orbstack                                  │
+│ API    https://127.0.0.1:58913                          ✗ docker context   orbstack                                  │
 │ Docker  ~/.litek8s/docker.sock                            DOCKER_HOST      unset                                     │
 │ Engine  API 27.5.1 (aarch64)                            ✓ kubectl context  litek8s-dev                               │
 │ VM IP   192.168.64.57                                     kubeconfig       ~/.kube/config                            │
@@ -442,7 +442,7 @@ it (here on Linux, over SSH):
 ```
 ╭─ output ─────────────────────────────────────────────────────────────────────╮
 │$ litek8s dev up                                                              │
-│litek8s-dev ready in 0.10s (rootless, http://127.0.0.1:6443, kubectl context  │
+│litek8s-dev ready in 0.10s (rootless, https://127.0.0.1:6443, kubectl context │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ```
 
@@ -830,7 +830,7 @@ hotkeys cannot take it.
 A context counts as litek8s when it is one of `litek8s dev`'s clusters
 (`litek8s-<name>`, `lkdev-<name>` with `$LITEK8S_HOME`, checked against the
 clusters on disk) or its API server says so (`/version` reports
-`v1.33.0+litek8s`; asked once per context). To change another cluster from
+`v1.37.3+litek8s`; asked once per context). To change another cluster from
 here, list it in `ui.yaml`:
 
 ```yaml

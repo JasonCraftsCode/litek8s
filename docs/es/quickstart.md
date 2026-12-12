@@ -3,16 +3,17 @@
 ```bash
 litek8s dev up
 kubectl create deployment web --image=nginx
+kubectl rollout status deployment/web
 kubectl expose deployment web --type=NodePort --port 80
-curl localhost:$(kubectl get svc web -o jsonpath='{.spec.ports[0].nodePort}')
+curl --retry 5 --retry-connrefused localhost:$(kubectl get svc web -o jsonpath='{.spec.ports[0].nodePort}')
 
-litek8s ui                                   # browse it all
+litek8s ui                                   # explora el cluster
 export DOCKER_HOST=unix://$HOME/.litek8s/docker.sock
-docker run --rm hello-world                  # the same cluster speaks the Docker API
+docker run --rm hello-world                  # el mismo cluster sirve la API de Docker
 
-litek8s dev up --name ci --nodes 3           # another cluster, three nodes
-litek8s dev down                             # stop; objects and images are kept
-litek8s dev delete                           # remove everything
+litek8s dev up --name ci --nodes 3 --no-switch  # conserva el contexto actual
+litek8s dev down --name ci                      # conserva los datos de ci
+litek8s dev delete --name ci                    # borra solo el cluster ci
 ```
 
 Cada cluster, y cada nodo de un cluster multinodo, corre en una sola VM
@@ -55,4 +56,4 @@ kubectl create deployment myapp --image=myapp:dev
 `DOCKER_BUILDKIT=0` funciona con cualquier CLI `docker`. Para construir con buildx
 (Docker Desktop y OrbStack lo instalan) usa `docker build --load -t myapp:dev .`:
 sin `--load`, buildx guarda la imagen en su propio builder y el cluster nunca la
-ve. Ver [Builds](../docker.md#builds-dos-builders).
+ve. Ver [Builds](docker.md#builds-dos-builders).

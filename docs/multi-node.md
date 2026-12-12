@@ -24,9 +24,9 @@ installer:
 # the server (pods run here too); prints the join command and the kubeconfig path
 curl -fsSL https://raw.githubusercontent.com/jairoFernandez/litek8s/main/install.sh | sh -s -- server
 
-# every other machine: the command the server printed
+# On each worker, set AGENT_TOKEN to the agent token printed by the server
 curl -fsSL https://raw.githubusercontent.com/jairoFernandez/litek8s/main/install.sh | sh -s -- \
-  agent --join https://192.168.1.10:6443 --token K10<hash>::node:<secret>
+  agent --join https://192.168.1.10:6443 --token "$AGENT_TOKEN"
 ```
 
 This installs `/usr/local/bin/litek8s` (and `crun`/`iptables` from the
@@ -45,7 +45,7 @@ in a file ([clusters.md](clusters.md)):
 
 ```bash
 litek8s install server --ssh pi@192.168.1.10      # adds the kubeconfig context
-litek8s install agent --ssh me@old-laptop --join https://192.168.1.10:6443 --token K10<hash>::node:<secret>
+litek8s install agent --ssh me@old-laptop --join https://192.168.1.10:6443 --token "$AGENT_TOKEN"
 
 cat > cluster.yaml <<'EOF'
 apiVersion: litek8s.dev/v1
@@ -64,7 +64,7 @@ Without systemd, run the same processes yourself:
 
 ```bash
 litek8s apiserver --listen 0.0.0.0:6443 --data-dir /var/lib/litek8s/apiserver --node-ip 192.168.1.10
-litek8s agent --join https://192.168.1.10:6443 --token K10<hash>::node:<secret> --node-ip 192.168.1.21
+litek8s agent --join https://192.168.1.10:6443 --token "$AGENT_TOKEN" --node-ip 192.168.1.21
 ```
 
 Every node gets a `/24` of `10.42.0.0/16`; Services and DNS work

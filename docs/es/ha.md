@@ -26,12 +26,12 @@ curl -fsSL $INSTALL | sh -s -- server --server https://192.168.1.10:6443 --token
 # de agente (/var/lib/litek8s/apiserver/agent-token: une nodos, nada más).
 curl -fsSL $INSTALL | sh -s -- agent --join https://192.168.1.10:6443 --token K10...::node:...
 
-litek8s server list --server http://192.168.1.10:6443
-litek8s server remove lk3 --server https://192.168.1.10:6443 --token K10...::...
+# En el servidor, consulta los miembros con el kubeconfig generado.
+KUBECONFIG=/etc/litek8s/kubeconfig.yaml litek8s server list
 ```
 
 Desde una laptop, lo mismo por SSH con un solo archivo
-([docs/clusters.md](../clusters.md)): con tres `servers`, `cluster apply`
+([docs/clusters.md](clusters.md)): con tres `servers`, `cluster apply`
 arranca el primero con `--cluster-init` y une los otros dos a él.
 
 ```yaml
@@ -69,18 +69,19 @@ cluster. Corre el balanceador de carga integrado donde están los clientes (una
 laptop, o cada agent):
 
 ```bash
-litek8s lb --listen 127.0.0.1:6443 --server http://192.168.1.10:6443
-kubectl --server http://127.0.0.1:6443 get nodes
+litek8s lb --listen 127.0.0.1:6443 --server https://192.168.1.10:6443 --ca-file ./cluster-ca.pem
+kubectl --server https://127.0.0.1:6443 --tls-server-name kubernetes.default.svc get nodes
 ```
 
-Aprende todos los servidores a partir del que se le da, revisa el `/readyz` de
-cada uno cada segundo y pasa conexiones TCP completas (HTTP o TLS) a uno que
-esté listo, quedándose con el mismo servidor mientras siga listo.
-(`--https-check` revisa `/readyz` por TLS en su lugar, para kube-apiservers
-que permiten `/readyz` anónimo; `--tcp-check` solo se conecta.) Una IP virtual
-(keepalived) o un nombre DNS con la dirección de cada servidor también
-funcionan: cada servidor sirve la API completa, y `/readyz` indica si se puede
-usar.
+El balanceador comprueba cada segundo `/readyz` en cada destino por HTTPS
+verificado y entrega cada conexión TCP completa a un servidor listo.
+Proporciona la CA de servicio del cluster con `--ca-file`. Para servidores
+con `--allow-http`, `--http-check` comprueba el estado por HTTP sin cifrar.
+`--tcp-check` comprueba la conectividad TCP. Ambas opciones usan la lista
+configurada de servidores. El descubrimiento automático requiere HTTPS
+verificado. También puedes usar una IP virtual (keepalived) o un nombre DNS
+con las direcciones de todos los servidores. Cada uno sirve toda la API y
+`/readyz` indica si se puede usar.
 
 Los agents no necesitan nada de eso: reciben la lista de servidores al unirse
 y en cada conexión, la guardan en `<node-dir>/servers.json`, sondean el
@@ -90,6 +91,73 @@ endpoints son todos los servidores vivos (cada uno renueva un Lease
 `kube-system/litek8s-apiserver-<name>`; el líder publica los endpoints a
 partir de los que están al día, como hace el lease endpoint reconciler de
 kube-apiserver).
+
+## Credenciales entre pares de Raft integrado
+
+Configura una CA para los pares y conserva su clave de firma fuera del
+cluster. Dale a cada servidor su propio certificado y clave privada.
+Usa `system:litek8s:peer:<node-name>` como nombre común e incluye los hosts
+anunciados de API y Raft en los nombres alternativos DNS o IP del certificado.
+Autoriza el uso de TLS como cliente y servidor. Solo el propietario debe
+poder leer la clave privada local. La API sigue usando la CA de Kubernetes
+para kubectl, los agentes y otros clientes de Kubernetes.
+
+Pasa `--peer-tls-config /etc/litek8s/peer-tls.yaml` a cada servidor de Raft
+integrado. Las rutas pueden ser relativas al archivo de configuración.
+
+```yaml
+mode: prepare
+caFile: peer-ca.pem
+certificateFile: node-peer.pem
+keyFile: node-peer.key
+```
+
+Para una migración gradual, reinicia un miembro a la vez y comprueba que
+puede servir lecturas y escrituras antes de pasar al siguiente.
+
+1. Actualiza todos los miembros con `mode: prepare`. Cada uno acepta mTLS
+   entre pares y sigue usando el protocolo anterior en peticiones salientes.
+2. Cambia todos a `mode: prefer`. Las peticiones salientes a otros miembros
+   ya usan mTLS, incluidas las escrituras y flujos reenviados, propuestas,
+   instantáneas y votos de Raft. Verifica cada miembro antes de continuar.
+3. Cambia todos a `mode: required`. El token de unión compartido pierde sus
+   privilegios entre pares y en la API general de Kubernetes. El requisito
+   queda registrado en el directorio de datos. En futuros arranques ya no
+   se puede volver al modo de compatibilidad ni omitir la configuración.
+
+Un cluster nuevo puede arrancar en modo `required`. Para incorporar otro
+servidor, genera primero su certificado de par. Usa el acceso local al
+estado privado de un miembro actual para emitir una invitación.
+
+```bash
+sudo litek8s server peer-enrollment --data-dir /var/lib/litek8s/apiserver \
+  --node lk4 --certificate /path/to/lk4-peer.pem --output /path/to/lk4.enrollment
+```
+
+Usa la invitación como token de unión del nuevo servidor y configura
+`--peer-tls-config` en modo `prefer` o `required`. La invitación fija la CA
+de la API y, por defecto, es válida durante 15 minutos para el certificado
+indicado. La inscripción verifica la CA de pares y las direcciones
+anunciadas, registra el ID de miembro asignado antes de transferir el estado
+privado del cluster y permite reintentar el aprovisionamiento mientras la
+invitación sea válida. Si la inscripción se interrumpe y la invitación
+caduca antes de admitir al servidor, usa una invitación y un directorio de
+datos nuevos. Si ya se admitió, reinícialo con el mismo directorio y su
+certificado de par actual.
+
+Usa `litek8s server remove NAME --context CONTEXT` con un kubeconfig de
+administración que apunte al líder actual por HTTPS verificado. La eliminación
+retira el nombre antiguo. Para reemplazarlo usa otro nombre y certificado.
+En las conexiones existentes se comprueban la membresía y la caducidad del
+certificado en cada petición. Los watches y flujos ya aceptados continúan
+hasta que se cierran.
+
+Para renovar el certificado de un par, emite otro para el mismo nombre y
+direcciones del servidor activo y reinicia ese miembro. Para rotar la CA
+por etapas, incluye ambos emisores en `caFile`. Distribuye el paquete con
+ambos certificados a todos los miembros antes de sustituir los certificados
+emitidos. Retira el emisor anterior tras recargar todos los miembros. El
+reinicio de un servidor cierra sus conexiones existentes.
 
 ## Cómo funciona
 
@@ -128,7 +196,9 @@ kube-apiserver).
   que un follower ausente por poco tiempo se ponga al día desde el log). Al
   arrancar, un servidor carga su snapshot más reciente y reproduce el log.
   `--cluster-init` sobre un directorio de datos con el `objects.wal` de un
-  solo servidor mueve esos objetos al primer snapshot.
+  solo servidor mueve esos objetos al primer snapshot. Para proteger los
+  objetos seleccionados en ambos formatos, usa `--encryption-provider-config`
+  en cada servidor. Consulta [Cifrado de Raft y rotación](raft-encryption.md).
 - **Escrituras en un follower.** Las peticiones de escritura de los clientes
   (POST/PUT/PATCH/DELETE) se reenvían completas al líder, para que los
   asignadores en memoria (ClusterIPs, NodePorts, CIDRs de pods) y la admisión
@@ -172,7 +242,8 @@ kube-apiserver).
   llega a través de un túnel entre servidores hacia la conexión del agent de
   ese nodo.
 - **Transporte.** Los servidores hablan HTTPS anclado a la CA del cluster y
-  autenticado con el secreto de unión (el token): Raft (RPCs, propuestas,
+  autenticado con mTLS entre pares o, en modo de compatibilidad, con el
+  secreto de unión. Raft (RPCs, propuestas,
   read indexes) en un listener propio, por defecto el puerto de la API + 1
   (`--raft-port`), y las peticiones reenviadas en el puerto de la API. Raft,
   sus conexiones y su listener corren en dos hilos propios, así que una
@@ -181,10 +252,9 @@ kube-apiserver).
   en segundo plano, de modo que su conexión se reutiliza en lugar de volver a
   abrirse. Un servidor que se une obtiene la CA (verificada contra el hash del
   token), el certificado de servicio y la clave de service account del
-  servidor al que se une. Los servidores se unen con el join token
-  (`<data-dir>/join-token`), una credencial de administrador del cluster; los
-  nodos, con el token de agente (`<data-dir>/agent-token`, el mismo en todos
-  los servidores), que une nodos y nada más, como `--agent-token` en k3s.
+  servidor al que se une. En modo obligatorio, usa una
+  [invitación para el servidor](#credenciales-entre-pares-de-raft-integrado) y, para
+  los agentes, la [inscripción de workers](auth.md#inscripción-de-workers-por-nombre).
 - **Temporizadores.** Heartbeats cada 300 ms; un follower convoca una elección
   después del lease del líder (3 s) más un tiempo aleatorio de 1.5–3 s sin
   recibir uno, así que un líder muerto se reemplaza en unos 5 s (bench/HA.md:
@@ -234,9 +304,40 @@ mide ambos casos.
   agents se alejen.
 - La membresía cambia de a un servidor a la vez; 3 o 5 votantes. Los learners
   (servidores sin voto) solo se usan mientras un servidor se une.
-- Los clientes de la API se autentican y RBAC se aplica como en un solo
-  servidor; una petición que otro servidor reenvía al líder lleva el usuario
-  que autenticó (confiable gracias al secreto del cluster), así que los
-  certificados de cliente funcionan contra cualquier servidor. Todos los
-  servidores derivan la misma CA de clientes a partir de la clave de service
-  account compartida.
+- Cada servidor autentica a los clientes y aplica RBAC. Las peticiones
+  reenviadas llevan la identidad autenticada. Los clusters nuevos usan
+  una CA de clientes independiente de la clave de las cuentas de servicio.
+  Los clusters existentes pueden [rotar la CA de clientes](auth.md#rotar-la-ca-de-clientes-integrada)
+  sin cambiar la clave de firma de las cuentas de servicio.
+- Las escrituras de Scale pueden incluir condiciones adicionales al
+  resourceVersion del objeto de destino que se verifican al confirmar la
+  escritura. La generación 1 de mutaciones Raft admite una revisión de
+  objeto (`guard`). La generación 2 admite además otras revisiones (`guards`)
+  y el mandato de Raft capturado (`term`). Antes de proponer la escritura,
+  el líder comprueba que todos los votantes y learners admitan la generación
+  necesaria. Las propuestas protegidas de Scale permanecen en el líder que
+  las preparó. Cada servidor anuncia su generación al unirse. Si no hay
+  anuncio o se trata de un registro histórico de generación 1, se supone
+  generación 0 porque los líderes antiguos asignaban la generación 1 sin
+  verificar la compatibilidad. Los nuevos miembros de generación 1 registran
+  su declaración por separado. Los servidores existentes anuncian su
+  capacidad la próxima vez que asumen el liderazgo.
+- La replicación de Events y la limpieza de CRD usan una capacidad aparte
+  para comprobar `precondition` y `absent`. Cada miembro la anuncia
+  independientemente de su generación de Scale. Si una mutación usa ambos
+  formatos, todos los votantes y learners deben admitir ambos. Los seguidores
+  pueden reenviar condiciones que solo afectan a Events si los miembros de
+  destino anuncian que las admiten.
+- Antes de agregar un learner antiguo, el líder toma una instantánea y
+  elimina las entradas de Scale retenidas que aquel no pueda aplicar.
+  Una sola entrada de Event con condiciones en el historial de Raft, aunque
+  se haya rechazado, obliga a los miembros nuevos a admitir ese formato.
+  Las instantáneas conservan este requisito. El líder registra las capacidades
+  del learner antes de liberar el bloqueo de propuestas con condiciones.
+  Vuelve a comprobar el learner y el avance de la replicación antes de
+  ascenderlo a votante.
+- Para ejecutar un binario anterior, retira el miembro y vuelve a incorporarlo
+  con un directorio de datos de Raft nuevo. Reiniciar con el marcador `joined`
+  existente conserva la generación y el registro de esa membresía. La pieza
+  14a solo cifra los bytes del objeto. Las condiciones que se verifican al
+  confirmar se conservan en la envoltura de la mutación.

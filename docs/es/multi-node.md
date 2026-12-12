@@ -24,9 +24,9 @@ de k3s:
 # the server (pods run here too); prints the join command and the kubeconfig path
 curl -fsSL https://raw.githubusercontent.com/jairoFernandez/litek8s/main/install.sh | sh -s -- server
 
-# every other machine: the command the server printed
+# En cada nodo, usa el token de agente que imprime el servidor como AGENT_TOKEN
 curl -fsSL https://raw.githubusercontent.com/jairoFernandez/litek8s/main/install.sh | sh -s -- \
-  agent --join https://192.168.1.10:6443 --token K10<hash>::node:<secret>
+  agent --join https://192.168.1.10:6443 --token "$AGENT_TOKEN"
 ```
 
 Esto instala `/usr/local/bin/litek8s` (y `crun`/`iptables` desde el gestor de
@@ -41,11 +41,11 @@ después de un reinicio. Los flags adicionales van a `litek8s apiserver` /
 
 O hazlo todo desde tu laptop por SSH (tu `~/.ssh/config`, tus llaves y tu
 agente; sudo en las máquinas), para una sola máquina o para un cluster completo
-declarado en un archivo ([clusters.md](../clusters.md)):
+declarado en un archivo ([clusters.md](clusters.md)):
 
 ```bash
 litek8s install server --ssh pi@192.168.1.10      # adds the kubeconfig context
-litek8s install agent --ssh me@old-laptop --join https://192.168.1.10:6443 --token K10<hash>::node:<secret>
+litek8s install agent --ssh me@old-laptop --join https://192.168.1.10:6443 --token "$AGENT_TOKEN"
 
 cat > cluster.yaml <<'EOF'
 apiVersion: litek8s.dev/v1
@@ -64,7 +64,7 @@ Sin systemd, corre tú mismo los mismos procesos:
 
 ```bash
 litek8s apiserver --listen 0.0.0.0:6443 --data-dir /var/lib/litek8s/apiserver --node-ip 192.168.1.10
-litek8s agent --join https://192.168.1.10:6443 --token K10<hash>::node:<secret> --node-ip 192.168.1.21
+litek8s agent --join https://192.168.1.10:6443 --token "$AGENT_TOKEN" --node-ip 192.168.1.21
 ```
 
 Cada nodo recibe un `/24` de `10.42.0.0/16`; los Services y el DNS funcionan en
@@ -72,13 +72,13 @@ todo el cluster. Los nodos detrás de NAT no necesitan VPN ni redirección de
 puertos: dos casas se alcanzan directamente cuando sus routers lo permiten, y un
 par sin camino directo pasa por un relay, por defecto el servidor (una VM en la
 nube con dirección pública: `--node-external-ip`), con el camino de datos en el
-kernel ([networking.md](../networking.md)). Un nodo que se detiene pasa a
+kernel ([networking.md](networking.md)). Un nodo que se detiene pasa a
 `NotReady` después de 40 s y sus pods se reprograman después de sus
 `tolerationSeconds`; las laptops que entran en suspensión pueden unirse con un
 `--node-grace-period` más largo. Tres servidores hacen que el control plane sea
 de alta disponibilidad: `install.sh | sh -s -- server --cluster-init` en el
 primero, `... server --server https://<first>:6443 --token <token>` en otros dos
-([ha.md](../ha.md)). Cualquiera de los servidores puede caerse sin que se
+([ha.md](ha.md)). Cualquiera de los servidores puede caerse sin que se
 pierdan escrituras; `litek8s lb` le da a kubectl una sola dirección delante de
 los tres:
 

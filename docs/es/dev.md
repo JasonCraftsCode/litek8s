@@ -2,7 +2,7 @@
 
 `litek8s dev` es un cluster de Kubernetes local para tu laptop, en el papel
 que cumplen kind, k3d, minikube o el Kubernetes de Docker Desktop, sin Docker;
-tantos como quieras, cada uno con tantos nodos como quieras, todos en una
+tantos como quieras, cada uno con 1 a 10 nodos, todos en una
 pequeña VM (macOS) o un único sandbox rootless (Linux).
 Es el mismo `litek8s apiserver` (API server, controladores, scheduler,
 DNS del cluster, proxy de servicios) con un agente de nodo sobre crun,
@@ -11,8 +11,9 @@ empaquetado para que:
 ```bash
 litek8s dev up          # ~0.1 s en Linux, ~1.5 s en macOS; fusiona el contexto litek8s-dev en ~/.kube/config
 kubectl create deployment web --image=nginx
+kubectl rollout status deployment/web
 kubectl expose deployment web --type=NodePort --port 80
-curl localhost:$(kubectl get svc web -o jsonpath='{.spec.ports[0].nodePort}')
+curl --retry 5 --retry-connrefused localhost:$(kubectl get svc web -o jsonpath='{.spec.ports[0].nodePort}')
 litek8s dev load myapp:dev       # una imagen de tu Docker/Podman local, o un archivo de `docker save`
 litek8s dev status               # modo, servidor, pods, memoria, disco
 litek8s dev down                 # detener; se conservan objetos e imágenes
@@ -21,8 +22,26 @@ litek8s dev up --name ci --nodes 3   # otro cluster: contexto litek8s-ci, 3 nodo
 litek8s dev list                 # todos los clusters locales: estado, puerto de la API, nodos, memoria, antigüedad
 ```
 
-Las cifras frente a kind y k3d están en [bench/RESULTS.md](](../../bench/RESULTS.md#local-dev-cluster-litek8s-dev-vs-kind-and-k3d));
+Las cifras frente a kind y k3d están en [bench/RESULTS.md](../../bench/RESULTS.md#local-dev-cluster-litek8s-dev-vs-kind-and-k3d-2026-10-18);
 la puntuación del corpus, en [compat/RESULTS.md](../../compat/RESULTS.md).
+
+## Seguridad de la API
+
+Los clusters nuevos usan el perfil `secure`. La API en loopback usa HTTPS
+con RBAC. `dev up` escribe un kubeconfig al que solo tiene acceso el
+propietario y actualiza el contexto existente. El acceso al socket de Docker
+sigue dependiendo de los permisos del archivo local.
+
+Los clusters de versiones anteriores en ejecución conservan su perfil hasta
+que se detienen. Usa `litek8s dev down` y luego `litek8s dev up` con el mismo
+nombre para migrar sin perder datos ni imágenes. En macOS, el sistema
+invitado de la VM debe ser de la misma versión que el ejecutable del host.
+
+Para clientes locales que necesiten HTTP o autorización permisiva, usa
+`litek8s dev up --security-profile local-compat`. Cambiar de perfil requiere
+reiniciar el cluster. Durante la ejecución se renueva la credencial privada
+del cluster. Ejecuta `litek8s dev up` con el mismo nombre antes de que
+caduquen las credenciales de tu kubeconfig para actualizar esa copia.
 
 ## Linux: un sandbox rootless
 
@@ -39,7 +58,7 @@ El cluster corre en namespaces propios, como tu usuario:
 Los pods llegan a Internet a través de [pasta](https://passt.top) (o
 slirp4netns), una pila de red en espacio de usuario del lado del host, como lo
 hace Podman rootless; `LITEK8S_DEV_NETWORK=slirp4netns` elige slirp4netns donde
-ambos están instalados (lo que usa [CI](../ci.md#pasta-slirp4netns-y-los-runners-de-github)). El lado del host (`litek8s dev supervise`) enlaza el puerto de la API en
+ambos están instalados (lo que usa [CI](ci.md#pasta-slirp4netns-y-los-runners-de-github)). El lado del host (`litek8s dev supervise`) enlaza el puerto de la API en
 `127.0.0.1` antes de que exista el sandbox, y enlaza los NodePorts y los puertos
 de LoadBalancer en `127.0.0.1` cuando el cluster los pide (recibe los sockets
 en escucha como descriptores de archivo), así que `localhost:<nodePort>` funciona
@@ -93,7 +112,7 @@ imágenes y objetos. El lado del Mac:
   ven las ediciones hechas en el Mac;
 - comparte Rosetta cuando está instalado, así que las imágenes `linux/amd64`
   corren;
-- sirve la API de Docker en `~/.litek8s/docker.sock` (ver [docker.md](../docker.md));
+- sirve la API de Docker en `~/.litek8s/docker.sock` (ver [docker.md](docker.md));
 - usa la consola como canal de control (el guest informa su dirección
   y su memoria, `dev down` lo apaga limpiamente);
 - mantiene al guest con tan poca memoria como necesite, ampliándola
@@ -114,7 +133,7 @@ de release siempre arranca el guest de la misma release. Desde el código
 fuente, construye el guest una vez (necesita una API de Docker o cualquier
 máquina Linux para el build con musl; un `litek8s dev` en ejecución sirve una,
 así que litek8s puede construir su próximo guest por sí mismo, ver
-[develop-without-docker.md](../develop-without-docker.md)):
+[develop-without-docker.md](develop-without-docker.md)):
 
 ```bash
 dev/vm/build.sh   # litek8s estático, luego kernel + imagen raíz + initrd a partir de paquetes de Alpine
@@ -199,7 +218,7 @@ cada 10 s se mantuvo todo el tiempo en el cache del guest (125 ms por lectura,
 sin refaults). Como comparación, la VM de OrbStack (su propio VMM) creció
 2.3 GB para la misma escritura de 1 GiB en un contenedor y 30 s después estaba
 de vuelta donde empezó: eso, el framework no lo permite. Detalles y los
-experimentos detrás de esto: [bench/RESULTS.md](](../../bench/RESULTS.md#the-macos-vms-memory-a-ceiling-instead-of-a-ratchet-2026-10-19)).
+experimentos detrás de esto: [bench/RESULTS.md](../../bench/RESULTS.md#the-macos-vms-memory-a-ceiling-instead-of-a-ratchet-2026-10-19).
 
 ### Disco en macOS
 
@@ -286,7 +305,7 @@ en lugar de `~/.litek8s/...`, el kubeconfig es `<dir>/kubeconfig` (a menos que
 (`$LITEK8S_CONTEXT_PREFIX`). Dos litek8s con homes distintos corren dos VM que
 no saben nada la una de la otra; así es como un build desde un checkout
 (`dev/lk`) corre junto a una release instalada
-([develop-without-docker.md](../develop-without-docker.md#usar-litek8s-vs-desarrollarlo)).
+([develop-without-docker.md](develop-without-docker.md#usar-litek8s-vs-desarrollarlo)).
 
 Los builds anteriores al cambio de nombre usaban
 `~/Library/Application Support/dev.civojairo.litek8s` en macOS. litek8s sigue
@@ -305,7 +324,7 @@ litek8s dev up              # los mismos clusters, objetos e imágenes
 ## Configuración
 
 `dev up` toma sus valores por defecto de `~/.litek8s/config.yaml`
-(`$LITEK8S_CONFIG`), que edita `litek8s ui` ([ui.md](../ui.md)); los flags
+(`$LITEK8S_CONFIG`), que edita `litek8s ui` ([ui.md](ui.md)); los flags
 tienen prioridad sobre él:
 
 | ajuste | flag | macOS | Linux |
@@ -340,7 +359,7 @@ arranca.
   Otros registries por HTTP plano: `LITEK8S_INSECURE_REGISTRIES=host:port`.
 - Registries privados (una CA propia, credenciales, HTTP plano) y
   mirrors: `~/.litek8s/registries.yaml`, en el formato de k3s, que `dev up` les
-  pasa a los nodos del cluster en cada arranque ([registries.md](../registries.md)).
+  pasa a los nodos del cluster en cada arranque ([registries.md](registries.md)).
 
 ## Varios clusters
 
@@ -493,12 +512,6 @@ se queda en el footprint hasta que macOS lo pide de vuelta.
 
 ## Límites
 
-- Sin autenticación en la API (`--authorization-mode AlwaysAllow`: escucha
-  solo en 127.0.0.1; dentro de la VM o del sandbox, en la celda del cluster, y
-  en los clusters multinodo también en la dirección de su celda, que solo
-  alcanzan las otras celdas). Los objetos de RBAC se almacenan, no se aplican;
-  los servidores instalados con `litek8s install` o `cluster apply` sí los
-  aplican.
 - Los hostPorts no se exponen en el localhost del host (los NodePorts sí);
   rootless no puede enlazar puertos del host por debajo de 1024.
 - macOS: el primer arranque formatea el disco de datos (~5 s); el DHCP del NAT

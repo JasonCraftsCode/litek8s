@@ -1,11 +1,9 @@
 # CustomResourceDefinitions y server-side apply
 
-`litek8s apiserver` valida CustomResourceDefinitions y recursos personalizados
-como lo hace un API server de Kubernetes 1.33, así que un operador desarrollado
-contra litek8s ve los mismos objetos aceptados y rechazados, con los mismos
-mensajes de error, que en un cluster real. Los casos de
-`compat/cases/L1-crd.sh` lo fijan; cada uno de ellos pasa en k3s 1.33 y en
-litek8s.
+`litek8s apiserver` valida los esquemas de los CRD y los recursos
+personalizados. Las [pruebas de compatibilidad](../../compat/cases/L1-crd.sh)
+usan k3s 1.33 como referencia para los casos descritos. El servidor expone
+los esquemas de los CRD y los tipos integrados en `/openapi/v2` y `/openapi/v3`.
 
 ## Crear o actualizar un CRD
 

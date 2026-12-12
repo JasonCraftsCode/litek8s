@@ -120,6 +120,12 @@ const targets = new Map();
 for (const { page, body } of built) {
   const map = targets.get(page.source) ?? new Map();
   targets.set(page.source, map);
+  // A translation can link directly to its sibling files and localized headings.
+  for (const tr of Object.values(page.translations ?? {})) {
+    const localized = new Map([['', route(page.slug)]]);
+    for (const h of headings(read(tr.source))) localized.set(h.slug, `${route(page.slug)}#${h.slug}`);
+    targets.set(tr.source, localized);
+  }
   if (!map.has('')) map.set('', route(page.slug));
   if (page.source !== 'README.md') for (const h of headings(body)) map.set(h.slug, `${route(page.slug)}#${h.slug}`);
 }

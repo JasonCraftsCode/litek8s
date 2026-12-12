@@ -25,8 +25,8 @@ curl -fsSL $INSTALL | sh -s -- server --server https://192.168.1.10:6443 --token
 # (/var/lib/litek8s/apiserver/agent-token: it joins nodes, nothing else).
 curl -fsSL $INSTALL | sh -s -- agent --join https://192.168.1.10:6443 --token K10...::node:...
 
-litek8s server list --server http://192.168.1.10:6443
-litek8s server remove lk3 --server https://192.168.1.10:6443 --token K10...::...
+# On the server, list members with the generated kubeconfig.
+KUBECONFIG=/etc/litek8s/kubeconfig.yaml litek8s server list
 ```
 
 From a laptop, the same over SSH with one file
@@ -238,11 +238,9 @@ reloaded. Restarting a server closes its existing connections.
   openraft stopped waiting for still completes in the background so its
   connection is reused rather than dialed again. A joining server
   fetches the CA (checked against the token's hash), the serving certificate
-  and the service account key from the server it joins. Servers join with
-  the join token (`<data-dir>/join-token`), which is also an API admin
-  credential unless disabled with `--disable-join-token-auth`. Nodes use
-  the agent token (`<data-dir>/agent-token`, the same on every
-  server), which joins nodes and nothing else, as k3s's `--agent-token`.
+  and the service account key from the server it joins. Use a scoped
+  [peer invitation](#embedded-raft-peer-credentials) in required mode
+  and [worker enrollment](auth.md#scoped-worker-enrollment) for agents.
 - **Timers.** Heartbeats every 300 ms; a follower calls an election after
   the leader lease (3 s) plus a random 1.5–3 s without one, so a dead leader
   is replaced in about 5 s (bench/HA.md: 4.7–5.9 s of write unavailability
@@ -286,11 +284,10 @@ shortened (`LITEK8S_RAFT_HEARTBEAT_MS=100`); bench/HA.md measures both.
   3 s so load balancers and agents move away.
 - Membership changes one server at a time; 3 or 5 voters. Learners (non-voting
   servers) are only used while a server joins.
-- API clients authenticate and RBAC applies as on a single server; a
-  request another server forwards to the leader carries the user it
-  authenticated (trusted with the cluster secret), so client certificates
-  work against any server. Every server derives the same client CA from the
-  shared service account key.
+- Each server authenticates clients and enforces RBAC. Forwarded requests
+  carry the authenticated user. Fresh clusters use a dedicated client CA.
+  Existing clusters can [rotate their client CA](auth.md#rotate-the-built-in-client-ca)
+  without changing the service account signer.
 - Scale writes can carry a commit-time fence alongside the target's own
   resourceVersion. Raft mutation generation 1 supports a single object
   revision (`guard`). Generation 2 also supports additional revisions

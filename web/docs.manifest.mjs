@@ -76,6 +76,26 @@ export const groups = [
     ],
   },
   {
+    label: 'Reference', translations: { es: 'Referencia' },
+    pages: [
+      { slug: 'kubernetes-integrations', label: 'Kubernetes integrations', source: 'docs/kubernetes-integrations.md', translations: { es: { source: 'docs/es/kubernetes-integrations.md', label: 'Integraciones de Kubernetes' } } },
+      { slug: 'runtime-integrations', label: 'Container runtimes', source: 'docs/runtime-integrations.md', translations: { es: { source: 'docs/es/runtime-integrations.md', label: 'Runtimes de contenedores' } } },
+      { slug: 'cloud-controller-manager', label: 'Cloud controller manager', source: 'docs/cloud-controller-manager.md', translations: { es: { source: 'docs/es/cloud-controller-manager.md', label: 'Controlador de nube' } } },
+      { slug: 'kube-router', label: 'kube-router', source: 'docs/kube-router.md', translations: { es: { source: 'docs/es/kube-router.md', label: 'kube-router' } } },
+      { slug: 'local-volumes', label: 'Local volumes', source: 'docs/local-volumes.md', translations: { es: { source: 'docs/es/local-volumes.md', label: 'Volúmenes locales' } } },
+      { slug: 'gpus', label: 'GPUs and device plugins', source: 'docs/gpus.md', translations: { es: { source: 'docs/es/gpus.md', label: 'GPU y plugins de dispositivos' } } },
+      { slug: 'dra', label: 'Dynamic resource allocation', source: 'docs/dra.md', translations: { es: { source: 'docs/es/dra.md', label: 'Asignación dinámica de recursos' } } },
+      { slug: 'rollout-policy', label: 'Rollout policy', source: 'docs/rollout-policy.md', translations: { es: { source: 'docs/es/rollout-policy.md', label: 'Política de despliegue' } } },
+      { slug: 'api-priority-and-fairness', label: 'API priority and fairness', source: 'docs/api-priority-and-fairness.md', translations: { es: { source: 'docs/es/api-priority-and-fairness.md', label: 'Prioridad y equidad de la API' } } },
+      { slug: 'audit', label: 'Audit logging', source: 'docs/audit.md', translations: { es: { source: 'docs/es/audit.md', label: 'Registro de auditoría' } } },
+      { slug: 'wal-encryption', label: 'WAL encryption', source: 'docs/wal-encryption.md', translations: { es: { source: 'docs/es/wal-encryption.md', label: 'Cifrado del WAL' } } },
+      { slug: 'raft-encryption', label: 'Raft encryption', source: 'docs/raft-encryption.md', translations: { es: { source: 'docs/es/raft-encryption.md', label: 'Cifrado de Raft' } } },
+      { slug: 'etcd-encryption', label: 'etcd encryption', source: 'docs/etcd-encryption.md', translations: { es: { source: 'docs/es/etcd-encryption.md', label: 'Cifrado de etcd' } } },
+      { slug: 'integrations-performance', label: 'Integration benchmarks', source: 'docs/integrations-performance.md', translations: { es: { source: 'docs/es/integrations-performance.md', label: 'Rendimiento de las integraciones' } } },
+      { slug: 'substrate', label: 'Substrate', source: 'docs/substrate.md', translations: { es: { source: 'docs/es/substrate.md', label: 'Substrate' } } },
+    ],
+  },
+  {
     label: 'Ecosystem', translations: { es: 'Ecosistema' },
     pages: [
       {

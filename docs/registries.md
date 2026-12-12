@@ -70,7 +70,7 @@ the first with an entry for the image's registry (`ghcr.io`,
 `*.example.com` for one label) wins over this configuration for that
 registry; mirrors keep their own credentials. A missing Secret gives the
 pod a `FailedToRetrieveImagePullSecret` warning and the pull goes on
-without it. `docker push` is not supported by the Docker API yet.
+without it. For `docker push`, see [push credentials and platform limits](docker.md#pushing-images).
 
 ## Kubernetes image volumes
 

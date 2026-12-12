@@ -2,8 +2,8 @@
 
 Todo aquello para lo que el proyecto usaba Docker (OrbStack, Docker Desktop)
 en una Mac ahora corre sobre el propio litek8s: `litek8s dev` (una VM de
-Virtualization.framework con crun, [dev.md](../dev.md)) y la API de Docker
-Engine que sirve en `~/.litek8s/docker.sock` ([docker.md](../docker.md)).
+Virtualization.framework con crun, [dev.md](dev.md)) y la API de Docker
+Engine que sirve en `~/.litek8s/docker.sock` ([docker.md](docker.md)).
 
 | qué | necesita | en litek8s |
 |---|---|---|
@@ -105,7 +105,7 @@ Mantén un consumo moderado en una laptop compartida: `--cpus 4 --memory 4096`
 `cargo test` no necesita ninguna API de Docker: los tests que manejaban el
 daemon legacy a través de Docker (`tests/integration.rs`) se fueron con él en
 la 0.2.0. Los tests del API server, de HA, de MCP y de observabilidad corren
-dentro del proceso ([CONTRIBUTING.md](../../CONTRIBUTING.md#pruebas)); la
+dentro del proceso ([CONTRIBUTING.md](contributing.md#pruebas)); la
 ejecución de contenedores del runtime crun se prueba solo en Linux
 (bench/vm.sh).
 

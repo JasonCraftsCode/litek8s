@@ -14,12 +14,9 @@ litek8s de upstream. Tres piezas cubren eso:
 3. **`-o json`** en los comandos propios de litek8s: `dev status`, `dev list`,
    `query`, `alerts` (y sus subcomandos), `logs`.
 
-
-El sitio web sirve [`/llms.txt`](https://litek8s.dev/llms.txt) (cada página de
-la documentación con su descripción y un enlace a su markdown) y
-[`/llms-full.txt`](https://litek8s.dev/llms-full.txt) (todas ellas en un solo
-archivo), para agentes que buscan documentación en la web en lugar de correr el
-servidor MCP.
+Para consultar solo lo necesario, usa `litek8s skill --list` y luego
+`litek8s skill troubleshooting` u otra referencia. En la web,
+[/llms.txt](https://litek8s.dev/llms.txt) enlaza cada página por separado.
 
 ## Claude Code
 
@@ -59,14 +56,14 @@ línea), versiones de protocolo 2025-06-18, 2025-03-26 y 2024-11-05:
 | `application_refresh` | la anotación de refresh (también `hard`); responde una vez que el controlador la tomó | sí |
 | `docker_ps`, `docker_images`, `docker_logs` | la API de Docker de un cluster de desarrollo | |
 
-Toda herramienta que habla con un cluster recibe `context` (por defecto:
+Las herramientas de la API de Kubernetes aceptan `context` (por defecto:
 `--context`, si no, como `litek8s ui`: el contexto actual de `$KUBECONFIG`, y si
 no, el cluster de desarrollo por defecto en ejecución). Las herramientas de
 Docker reciben `cluster`.
 
-Recursos: `litek8s://skill/SKILL.md`, `litek8s://skill/references/*.md` y
-`litek8s://docs/*.md` (este archivo, dev, docker, observability, ha, crds, ui,
-litecd, CONFORMANCE), compilados dentro del binario.
+`resources/list` enumera los recursos incluidos en el binario. Usa
+`resources/read` con una URI, por ejemplo `litek8s://docs/auth.md` o
+`litek8s://skill/references/troubleshooting.md`.
 
 ## Salvaguardas
 
@@ -88,7 +85,7 @@ litecd, CONFORMANCE), compilados dentro del binario.
   entradas más recientes, y `_truncated` dice cómo acotar la petición.
 - **Nada se filtra a stdout.** Los comandos de clusters de desarrollo corren
   como procesos hijos con su salida capturada en el resultado.
-- El servidor nunca cambia el contexto de kubectl ni el contexto de docker.
+- Solo `cluster_up` con `switch_context: true` cambia el contexto de kubectl. El contexto de Docker se mantiene.
 
 ## Ejemplo: un pod roto
 
@@ -102,10 +99,11 @@ litecd, CONFORMANCE), compilados dentro del binario.
  "events": [...], "logs": {"web": {"previous_logs": ["Error: DATABASE_URL is not set"]}}}
 ```
 
-El agente de nodo de litek8s registra los eventos Pulled/Created/Started, pero
-no los `Unhealthy`, `BackOff` o `Failed` del kubelet, así que el diagnóstico lee
-los estados de los contenedores, las últimas terminaciones y las especificaciones
-de los probes en lugar de los eventos.
+litek8s registra los eventos de contenedor del kubelet (Pulled, Created,
+Started, `Unhealthy` con lo que comprueba la sonda, `Killing`, `BackOff` y
+`Failed` al descargar imágenes). Las repeticiones se cuentan en un mismo
+Event. El diagnóstico también consulta los estados de los contenedores,
+las últimas terminaciones y la configuración de las sondas.
 
 ## `-o json`
 

@@ -4,6 +4,10 @@ Linux nodes can advertise devices directly from CDI specs or through a
 Kubernetes v1beta1 device plugin. Direct CDI remains the default on crun.
 See [Device plugins](#device-plugins) to enable registration on a node.
 
+For ResourceClaims, see [Dynamic Resource Allocation](dra.md). The API
+serves `resource.k8s.io/v1` by default. Scheduling claims requires
+`--enable-dra` on the API servers and participating Linux nodes.
+
 ## Bundled CDI
 
 A node with GPUs (or any other device a vendor describes with the
@@ -155,7 +159,6 @@ and plugin restart, and device reuse after Pod deletion. It requires
 - Built-in time-slicing or sharing one advertised device ID across Pods.
   A vendor plugin can expose separate logical devices or MIG partitions
   as separate IDs.
-- Dynamic Resource Allocation (`resource.k8s.io` ResourceClaims), the
-  separate `plugins_registry` discovery service, and PodResources gRPC.
+- PodResources gRPC.
 - Topology Manager placement (NUMA or NVLink affinity).
 - GPU metrics: run NVIDIA's DCGM exporter and point a Prometheus at it.

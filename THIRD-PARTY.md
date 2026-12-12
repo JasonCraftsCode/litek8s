@@ -4,9 +4,9 @@ litek8s itself is Apache-2.0 (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
 
 ## Rust crates
 
-The binary statically links the crates in `Cargo.lock`. They are under
-permissive licenses (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0 and
-similar), with two exceptions, both used unmodified: `option-ext`
+`Cargo.lock` includes dependencies for multiple targets, builds and tests.
+The binary's dependencies include crates under MIT, Apache-2.0, BSD, ISC,
+Zlib and Unicode licenses, as well as `option-ext`
 (MPL-2.0, file-level copyleft; via `directories`) and `webpki-roots`
 (CDLA-Permissive-2.0, Mozilla's root certificates). To list them:
 
@@ -19,6 +19,10 @@ cargo license --avoid-build-deps
 
 - `proto/k8s.io/`: Kubernetes `generated.proto` files, Apache-2.0,
   Copyright The Kubernetes Authors ([proto/README.md](proto/README.md)).
+- `proto/cri/`: Kubernetes CRI v1 schema, Apache-2.0,
+  Copyright The Kubernetes Authors ([proto/README.md](proto/README.md)).
+- `openapi/`: Kubernetes OpenAPI definitions and the gnostic OpenAPI v2
+  test schema, Apache-2.0 ([openapi/README.md](openapi/README.md)).
 - `proto/device-plugin/`: Kubernetes kubelet device plugin schema, Apache-2.0,
   Copyright The Kubernetes Authors ([proto/README.md](proto/README.md)).
 - `src/kube/cel/cost.rs`: ported from cel-go's `checker/cost.go`,

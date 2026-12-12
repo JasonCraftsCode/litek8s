@@ -247,7 +247,7 @@ k8s-e2e:
   script:
     - apt-get update -qq && apt-get install -y -qq curl ca-certificates
     - eval "$(sh examples/ci/litek8s-ci.sh)"
-    - curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/v1.33.0/bin/linux/amd64/kubectl" && chmod +x /usr/local/bin/kubectl
+    - curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl" && chmod +x /usr/local/bin/kubectl
     - kubectl apply -f deploy/ && kubectl rollout status deployment/myapp --timeout=2m
 ```
 
@@ -287,13 +287,14 @@ litek8s dev up` picks slirp4netns there too.
 
 ## CI of litek8s itself
 
-[test.yml](../.github/workflows/test.yml) on every push and pull request:
+[test.yml](../.github/workflows/test.yml) runs on pushes and pull requests.
+Changes limited to `web/` skip the Rust jobs.
 
 | job | what |
 |---|---|
 | `cargo test (ubuntu-latest)`, `(macos-latest)` | every unit and integration test with [cargo-nextest](https://nexte.st) |
 | `build-linux` | the commit's binary for the jobs below |
-| `compat` | the compatibility corpus's API tiers (L0 discovery, L1 objects and CRDs, 50 cases) against `litek8s apiserver --no-node` on the runner: no Docker, no VM |
+| `compat` | the compatibility corpus's API tiers (L0 discovery, L1 objects and CRDs) against `litek8s apiserver --no-node` on the runner: no Docker, no VM |
 | `example (helm\|compose\|multi-node)` | the GitHub Actions examples on the commit's binary through the local action |
 
 What made it faster (several runs each, warm caches):
@@ -333,8 +334,5 @@ macOS one: `build-linux` 66 s, then `compat` 52 s and the examples 13 to
   keys. The cache is now saved from main only (branches and pull requests
   restore main's).
 
-Not done: merging the four `tests/*.rs` into one test binary (three fewer
-links of the crate). With nextest running them side by side and no debug
-info, it was not worth losing `cargo test --test ha` and the per-area files.
-
-`cargo test` still runs every test locally; `cargo nextest run` matches CI.
+Use `dev/cargo test` locally or `dev/cargo nextest run --profile ci`
+to reproduce the CI test profile.

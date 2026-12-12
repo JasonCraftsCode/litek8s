@@ -7,7 +7,7 @@
 <p align="center">
   <b>A whole Kubernetes in one binary.</b><br>
   A local cluster in about a second, your spare machines as one cluster,<br>
-  and a control plane that idles at 23 MiB.
+  and a control plane built for small hosts.
 </p>
 
 <p align="center">
@@ -20,6 +20,7 @@
 <p align="center">
   <a href="https://litek8s.dev"><b>Website</b></a> ·
   <a href="https://litek8s.dev/docs/"><b>Docs</b></a> ·
+  <a href="https://litek8s.dev/es/docs/">Spanish docs</a> ·
   <a href="https://litek8s.dev/docs/quickstart/">Quickstart</a> ·
   <a href="https://github.com/jairoFernandez/litek8s/releases">Releases</a>
 </p>
@@ -38,10 +39,10 @@ kubectl get nodes     # your kubectl, Helm and Argo CD work unchanged
 
 - **A cluster before you finish blinking.** `litek8s dev up` has a node
   Ready in 0.17 s on Linux and 1.28 s on macOS; kind takes 31.6 s and 34.3 s.
-- **Small enough to forget it's running.** The whole control plane idles at
-  23 MiB where k3s needs 567 MiB, 33.5 MiB with five nginx pods (k3s: 579);
-  with Argo CD, 90 MiB against 900 MiB. On macOS a dev cluster runs in a
-  small Linux VM and Activity Monitor shows the whole VM: about 240 MiB
+- **Small enough to forget it's running.** In the [v0.2.1 Linux benchmark](docs/numbers.md),
+  the control plane used 23 MiB at idle and 33.5 MiB with five nginx pods.
+  The same tests on k3s used 567 MiB and 579 MiB. On macOS, Activity
+  Monitor includes the Linux VM that runs a dev cluster, about 240 MiB
   fresh, more once it has pulled and run images.
 - **Real Kubernetes, not a look-alike.** It serves the Kubernetes API, so
   kubectl, Helm and Argo CD just work: 119/119 on our compatibility corpus
@@ -70,8 +71,8 @@ kubectl get nodes     # your kubectl, Helm and Argo CD work unchanged
 - **Keep the clusters you have.** litek8s only adds contexts to your
   kubeconfig, next to EKS, GKE or Civo; same manifests, same charts, and
   going back is deleting it. → [Next to your clusters](https://litek8s.dev/docs/alongside/)
-- **Develop locally.** As many clusters as you like, each with as many
-  nodes, NodePorts on `localhost` and your code mounted at the same path.
+- **Develop locally.** Run multiple clusters with 1–10 nodes each, NodePorts
+  on `localhost` and your code mounted at the same path.
   → [Dev clusters](https://litek8s.dev/docs/dev/)
 - **Drop Docker Desktop.** `docker`, `docker compose`, Dev Containers and
   Testcontainers run on the same cluster through its Docker Engine API.
@@ -93,9 +94,9 @@ kubectl get nodes     # your kubectl, Helm and Argo CD work unchanged
   one OpenAI-compatible endpoint. → [One LLM across machines](https://litek8s.dev/docs/llm-cluster/)
 - **Give pods your GPUs.** A node's CDI specs (`nvidia-ctk cdi generate`)
   turn into `nvidia.com/gpu` (or `amd.com/gpu`...) resources pods ask for in
-  their limits: no device plugin, no operator. → [GPUs](https://litek8s.dev/docs/gpus/)
+  their limits: no device plugin, no operator. → [GPUs](docs/gpus.md)
 - **Stay up when a server dies.** Three API servers share the store through
-  Raft, no etcd; any one can fail without losing a write.
+  embedded Raft. Any one can fail without losing an acknowledged write.
   → [HA control plane](https://litek8s.dev/docs/ha/)
 - **Let AI agents operate it.** `litek8s mcp` gives Claude Code and other
   MCP clients your clusters, pod diagnosis, logs and metrics, with
@@ -128,8 +129,8 @@ Other options (cargo, releases, servers and nodes):
 | | litek8s | reference |
 |---|---|---|
 | `dev up` to node Ready, Linux / macOS | **0.17 s / 1.28 s** | kind 31.6 s / 34.3 s, k3d 11.1 s / 10.4 s |
-| Whole control plane, idle | **23.2 MiB** | k3s minimal 567 MiB |
-| Whole orchestrator, 5 nginx pods | **33.5 MiB** | k3s minimal 579 MiB |
+| Whole control plane, idle (v0.2.1) | **23.2 MiB** | k3s minimal 567 MiB |
+| Whole orchestrator, 5 nginx pods (v0.2.1) | **33.5 MiB** | k3s minimal 579 MiB |
 | Dev cluster idle memory, Linux | **47 MiB** | kind 526 MiB, k3d 398 MiB |
 | Metrics, logs and alerts | **+1.8 MiB** | kube-prometheus-stack + Loki 1,371 MiB |
 | Kubernetes v1.37.3 conformance (bundled Linux ARM64) | **462/462** | Stock Kubernetes 462/462 |
@@ -141,10 +142,10 @@ in [Numbers](https://litek8s.dev/docs/numbers/).
 
 litek8s is an early preview (v0.x), built and tested by one person.
 
-- **Authentication and RBAC are simpler than upstream's** (one OIDC issuer at most, no
-  Node authorizer, no certificate revocation). Servers enforce RBAC
-  (`--authorization-mode RBAC-audit` only logs); dev clusters listen on
-  `127.0.0.1` only and every client there is admin.
+- Servers and new dev clusters use HTTPS and enforce RBAC by default.
+  Use the generated kubeconfig. Routine admin certificates last seven days.
+  Node authorization and NodeRestriction cover a subset of upstream rules.
+  See [Authentication and RBAC](docs/auth.md) for renewals and compatibility options.
 - APIs, flags and on-disk formats may change between 0.x releases.
 - Some kubelet behaviors are missing.
 
@@ -158,7 +159,7 @@ Feedback and issues are very welcome.
   [platforms](https://litek8s.dev/docs/platforms/), [multi-node and HA](https://litek8s.dev/docs/multi-node/),
   [CRDs](https://litek8s.dev/docs/crds/)
 - [Opt-in Kubernetes integrations](docs/kubernetes-integrations.md)
-- [API object encryption in the standalone WAL](docs/wal-encryption.md)
+- Encryption at rest for [standalone WAL](docs/wal-encryption.md), [Raft](docs/raft-encryption.md) and [external etcd](docs/etcd-encryption.md)
 - [Contributing](https://github.com/jairoFernandez/litek8s/blob/main/CONTRIBUTING.md) · [Security](https://github.com/jairoFernandez/litek8s/blob/main/SECURITY.md)
 
 ## History

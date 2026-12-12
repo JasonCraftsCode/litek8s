@@ -67,10 +67,19 @@ token, y WireGuard acepta de cada uno solo sus propias direcciones de pods (o,
 a través de un relay, las de los nodos que están detrás), así que el relay no
 es un reenviador abierto.
 
-El relay de un par es el mismo visto desde ambos lados (las respuestas tienen
-que volver por donde fue el tráfico, o WireGuard las descarta), elegido por
-rendezvous hashing entre los relays a los que llegan ambos lados: los pares se
-reparten entre los relays y no se mueven cuando se agrega otro relay.
+Ambos extremos eligen el mismo relay. WireGuard descarta las respuestas
+que no vuelven por la misma ruta. Entre los relays accesibles desde ambos
+lados se elige el de menor tiempo de ida y vuelta a → relay → b. Cada agente
+informa del tiempo de ida y vuelta a cada peer directo usando los pings que
+se describen más adelante, con valores suavizados en incrementos de cerca
+de un cuarto (1, 2, 3, 4, 5, 6, 8, 10, 13, 16, 20, 25, 32, 40, 50, 63, 79,
+100 ms…). Para cada enlace se promedian los datos de ambos extremos.
+
+Para evitar cambios continuos, el par conserva su relay mientras el tiempo
+no supere el de la mejor ruta en más del 25 % más 2 ms. Si deja de ser
+apto se descarta de inmediato. Solo se usan relays sin mediciones (agentes
+antiguos) cuando no hay ninguno medido. En ese caso se usa rendezvous
+hashing para repartir los pares sin cambiar las rutas al agregar otro relay.
 
 ## Cómo se entera un nodo
 
@@ -136,7 +145,7 @@ litek8s tree
 # │  ├─ Node home-a  Ready, 2 pods, pods 10.42.1.0/24, overlay: home-b via cloud
 ```
 
-Métricas, en la observabilidad integrada ([observability.md](../observability.md)),
+Métricas, en la observabilidad integrada ([observability.md](observability.md)),
 por nodo:
 
 | serie | |
@@ -146,11 +155,23 @@ por nodo:
 | `litek8s_overlay_peer_direct{peer}` | 1 directo, 0 inalcanzable |
 | `litek8s_overlay_peer_relayed{peer,via}` | 1 cuando se llega a través de `via` |
 | `litek8s_overlay_relayed_bytes_total` | en los relays: bytes reenviados para otros |
+| `litek8s_overlay_peer_rtt_seconds{peer,via}` | ida y vuelta del último ping por el overlay (con `via` si hay relay). Se omite si no hubo respuesta |
+| `litek8s_overlay_peer_pings_lost_total{peer}` | pings sin respuesta del peer |
 
 ```bash
 litek8s query 'rate(litek8s_overlay_relayed_bytes_total[5m])'
 litek8s query 'litek8s_overlay_peer_relayed == 1'
+litek8s query 'avg_over_time(litek8s_overlay_peer_rtt_seconds[5m])'
+litek8s query 'rate(litek8s_overlay_peer_pings_lost_total[5m]) * 10'   # proporción de pings perdidos
 ```
+
+Cada nodo responde a pings en su dirección del overlay (puerto UDP 7) y
+desde allí envía uno a cada nodo cada 10 s. Siguen la misma ruta que el
+tráfico de los pods, incluido el relay cuando se usa. Si la respuesta no
+llega antes de la siguiente ronda, el ping cuenta como perdido. Solo se
+responde al CIDR del cluster, con un paquete del mismo tamaño que el ping.
+Los nodos con versiones sin esta función no responden y sus peers cuentan
+todos esos pings como perdidos.
 
 ## Una VM en la nube con IP pública
 
@@ -193,32 +214,99 @@ nombres; su servidor registra en el log que `--tls-san` no se aplicó.
 
 ## Services LoadBalancer en servidores y nodos
 
-El status de un Service LoadBalancer apunta al `InternalIP` de un nodo, y cada
-servidor y nodo escucha en los propios puertos del Service (TCP), no solo en
-sus NodePorts, como el servicelb de k3s: el Service de un ingress controller en
-80 y 443 responde en el 80 y el 443 de todas las máquinas, así que un registro
-DNS o el `ExternalIP` de cualquier nodo llega a él. Abre esos puertos en el
-security group de la VM. Un puerto que la máquina ya usa (el 22 de sshd, el
-6443 de la API) se queda con su dueño y el agente de nodo lo registra en el
-log; el NodePort sigue respondiendo, y el puerto se vuelve a intentar cada vez
-que cambian los Services. Dos Services en un mismo puerto: se lo queda el
-primero por namespace y nombre. `--disable-loadbalancer-ports` en `apiserver`
-y `agent` conserva solo los NodePorts (el `--disable=servicelb` de k3s). Los
-clusters de desarrollo, en cambio, publican ambos en el loopback del host
-([dev.md](../dev.md)).
+Estos puertos forman parte del plano de datos integrado de Services. Para
+el perfil de kube-proxy, consulta el [reenvío externo de tráfico de Services](kubernetes-integrations.md#reenvío-externo-de-tráfico-de-services).
 
-Un servidor con puertos de LoadBalancer les deja el 443: su API server no abre
-ningún puerto extra dentro del cluster (`--in-cluster-port`, 443 en otro caso),
-y los pods llegan a él a través del ClusterIP del Service `kubernetes`, que
-reenvía a su propio puerto (6443). `--in-cluster-port 443` recupera el puerto
-extra; un Service LoadBalancer en el 443 responde entonces solo en los demás
-nodos.
+Por defecto, el controlador integrado gestiona los Services sin clase de
+`type: LoadBalancer`. Publica en `.status.loadBalancer` una dirección de
+nodo, preferiblemente de un nodo listo y con `ExternalIP` si existe.
+Los agentes escuchan en los puertos TCP del Service. Los clusters de
+desarrollo publican esos puertos en loopback del host. Para exponerlos
+públicamente, ábrelos en el grupo de seguridad de la VM. Si un puerto
+está ocupado, el agente registra el error y vuelve a intentarlo cuando
+cambian los Services. Si dos Services integrados piden el mismo puerto,
+lo recibe el primero por namespace y nombre. Los NodePorts y los puertos
+de comprobación de estado tienen prioridad.
+
+Para usar también un controlador externo, indica su clase en
+`spec.loadBalancerClass` con un nombre cualificado de Kubernetes como
+`example.net/frontend`. Puedes definirla al crear el Service o cambiar su
+tipo a `LoadBalancer`. Mientras siga siendo `LoadBalancer` no se puede
+añadir, cambiar ni quitar la clase. Al dejar de ser `LoadBalancer` se eliminan la
+clase heredada y el estado del balanceador. El controlador externo gestiona
+su propio frontend, estado y finalizadores de limpieza. litek8s conserva
+el estado externo aunque el controlador no esté disponible. Los puertos
+integrados del Service se cierran al iniciar el borrado. Los NodePorts y
+las comprobaciones de estado siguen disponibles hasta que termine.
+
+Para un proveedor que gestione Services sin clase, configura
+`--loadbalancer-owner=external` en todos los servidores de API. En desarrollo,
+usa `integrations.loadBalancerOwner: external` en `config.yaml` y reinicia el
+cluster. Los agentes reciben el ajuste al conectarse. Actualiza todos los
+servidores y agentes antes de combinar controladores o cambiar de responsable.
+Si un agente antiguo se conecta en modo externo, el servidor registra un
+aviso. Consulta el ajuste en `/litek8s/v1/integrations`. Los Services sin
+clase conservan su estado hasta que el nuevo responsable lo actualice.
+Para migrar con ambos frontends activos, crea un segundo Service, confirma
+su dirección y estado, cambia el tráfico y elimina el anterior. Deja que su
+controlador complete la limpieza. Antes de volver al controlador integrado,
+haz que el externo limpie sus frontends sin clase y deje de gestionarlos.
+
+En ambos modos están disponibles ClusterIP, DNS, Endpoints, EndpointSlices,
+NodePorts TCP y puertos de comprobación de estado. Por defecto, la API
+asigna NodePorts de datos. `allocateLoadBalancerNodePorts: false` impide
+nuevas asignaciones automáticas y conserva los NodePorts explícitos o ya
+asignados hasta que se quiten de `spec.ports[].nodePort`. Úsalo si el
+proveedor enruta directamente a los Pods. El frontend integrado también
+puede reenviar directamente desde el puerto del Service en ese caso.
+
+Con `externalTrafficPolicy: Local`, la API asigna `healthCheckNodePort` del
+mismo rango que los NodePorts aunque su asignación para datos esté
+desactivada. Una petición HTTP a ese puerto devuelve 200 si el nodo tiene
+un endpoint local listo y las reglas del Service están al día. Si no hay
+endpoints locales o las reglas llevan 60 segundos sin poder actualizarse,
+devuelve 503. Las conexiones externas a NodePorts Local usan endpoints
+listos del nodo receptor. Desde la red del host también se puede llegar a
+endpoints listos de otros nodos. Si el runtime gestiona las IP de los Pods,
+un cliente del host que usa su propio NodePort Local llega directamente al
+endpoint elegido. Por WireGuard, tanto en rutas directas como por relay, el
+endpoint ve la IP anunciada del nodo de origen una vez que el agente de
+destino confirma que instaló la correspondencia de origen. Hasta entonces,
+el proxy usa su conexión habitual al endpoint.
+
+En el bridge integrado de Pods de Linux, un Pod también puede llegar a
+endpoints de todo el cluster por el NodePort TCP Local de otro nodo. El
+proxy usa `TPROXY` y enrutamiento por políticas en el bridge para conservar
+el destino que ve la NetworkPolicy de salida. Para esos clientes, el
+backend ve la dirección de origen de la conexión del proxy. La dirección
+publicada por el controlador integrado puede apuntar a un nodo sin endpoint
+local. Usa la política `Cluster` si los Pods pueden estar en nodos distintos.
+Con la política Local y un frontend externo, configura el proveedor para
+comprobar el puerto de estado de cada nodo.
+
+`--disable-loadbalancer-ports` en un servidor o agente desactiva los puertos
+integrados de Service en ese nodo. Para delegar en todo el cluster usa el
+ajuste que determina el controlador responsable.
+
+Un servidor con puertos de LoadBalancer deja el 443 libre para ellos. La API
+no abre el puerto adicional interno (`--in-cluster-port`, normalmente 443).
+Los pods llegan por la ClusterIP del Service `kubernetes`, que reenvía al
+puerto de la API (6443). `--in-cluster-port 443` recupera el puerto adicional
+y el Service LoadBalancer en 443 solo responde en los demás nodos.
+
+La [prueba de aceptación de la pieza 11](../../compat/cases/S11-loadbalancer.sh)
+usa un cluster IPv4 desechable de dos nodos. Ejecuta `compat/run.sh --tiers S11`
+con `SPEC12_LB_MODE=bundled`, `external` o `reference` y el kubeconfig aislado
+correspondiente. La referencia usa Kubernetes v1.33.13 con kubeadm y
+kube-proxy. Una escritura de estado simula al controlador externo. Asigna a
+`SPEC12_RESTART_HOOK` un ejecutable que reinicie el servidor de API de prueba
+al recibir `server` para comprobar el estado y los puertos tras el reinicio.
 
 ## NetworkPolicies
 
-Los nodos que ejecutan pods sobre crun aplican las NetworkPolicies con
-iptables; no se necesita nada más (ni plugin CNI, ni controller de políticas).
-El runtime de Docker (servidores macOS) no lo hace.
+Los nodos aplican las NetworkPolicies con iptables tanto en crun como en
+Docker (servidores macOS con Docker Desktop u OrbStack). No hace falta
+un plugin CNI ni un controlador de políticas adicional.
 
 El API server hace la selección: para cada pod determina si alguna política lo
 selecciona (ingress, egress o ambos, según `policyTypes` o su valor por
@@ -251,6 +339,28 @@ En cada nodo, una cadena por cada dirección de pod aislado, detrás de
 - `INPUT -i litek8s0` salta a ella: pods que le hablan al propio nodo, que es
   donde responden el DNS del cluster y el API server en el nodo donde corren.
 
+Con el runtime Docker, las mismas cadenas se instalan en el namespace de red
+del host de Docker (la VM Linux de Docker Desktop u OrbStack o el propio host
+si Docker es local). Las carga el contenedor privilegiado `litek8s-service-proxy`
+que ya gestiona las reglas NAT de Services, o el propio agente si se ejecuta
+como root en Linux. Como un motor Docker puede ejecutar pods de varios agentes,
+cada nodo tiene su propio distribuidor `LITEK8S-NETPOL-<hash of the node name>`
+y sus cadenas de pods `LK8S-I<hash>-…` y `LK8S-E<hash>-…`. El distribuidor
+se coloca al inicio de `FORWARD` (comunicación entre pods del bridge
+`litek8s-pods` y hacia fuera, después del DNAT de Services) y de `INPUT`
+(tráfico de los pods hacia la VM). Los enlaces se verifican en cada carga
+porque Docker reconstruye `FORWARD` al reiniciarse.
+
+El tráfico del bridge llega a iptables mediante `br_netfilter`. Docker Desktop
+y OrbStack lo tienen activado y el contenedor auxiliar lo activa cuando puede.
+Si el host no puede filtrar por falta de `br_netfilter` o de un contenedor
+privilegiado con red del host, como en Docker rootless o Podman, falla la
+carga de reglas. Un pod aislado no arranca y el motivo aparece en su estado
+y en el log del agente. Para los pods en ejecución se registran y reintentan
+los cambios hasta que se aplican. Las sondas, los port-forwards y los relays
+de NodePort se ejecutan dentro del namespace de red del propio pod y quedan
+fuera del filtrado, ya que Docker puede estar en una VM inaccesible desde el nodo.
+
 Un paquete hacia un pod aislado pasa por su cadena de ingress, un paquete desde
 uno por su cadena de egress (entre dos pods de un mismo nodo, por ambas): los
 peers y puertos permitidos hacen return, todo lo demás se descarta. Las
@@ -280,6 +390,7 @@ Lo que no hace:
   del kubelet, y los puertos NodePort y LoadBalancer, que litek8s retransmite
   desde un listener en el nodo (así que el pod ve al nodo como el cliente, y
   una política no puede distinguir a los clientes de un NodePort).
+  Con Docker, el relay se conecta desde dentro del pod.
 - Los pods con hostNetwork no son seleccionados ni son peers (como upstream lo
   deja abierto).
 - Los conjuntos de peers siguen a los pods con un pequeño retraso: un pod nuevo
@@ -294,10 +405,15 @@ Lo que no hace:
 
 Las cadenas se eliminan junto con la dirección del pod (el agente las reescribe
 cuando los pods se van) y con `litek8s uninstall` junto con todas las demás
-cadenas `LITEK8S-*`. El cálculo y la generación de reglas tienen pruebas
+cadenas `LITEK8S-*`. En Docker, el distribuidor vacío y sus enlaces se quedan
+en el host hasta que se reinicia, al igual que la cadena NAT de Services.
+El cálculo y la generación de reglas tienen pruebas
 unitarias (`src/kube/netpol.rs`, `src/kube/agent/netpol.rs`, el orden de envío
 en `src/kube/agent/hub.rs`), y el nivel L3 de compat tiene cuatro casos de
 políticas (`compat/cases/L3-networkpolicy.sh`).
+
+Con Docker (2026-11-14, `apiserver --runtime docker` en OrbStack 29.8,
+macOS arm64), L3 pasó 11/11 casos, incluidos los cuatro de políticas.
 
 Última ejecución (2026-10-29, `bench/cluster.sh up 2`: dos VMs Ubuntu 24.04
 arm64 bajo qemu/HVF, crun): L3 11/11 y los casos de M1 que no son de caída con
@@ -305,6 +421,32 @@ br_netfilter activado; una verificación fijada con la base de datos en un nodo
 y clientes permitidos y denegados en ambos; ninguna conexión desde un pod
 denegado logró pasar mientras `litek8s-apiserver` (servidor y agente local) se
 reiniciaba; todas las cadenas desaparecieron después de eliminar los pods.
+
+## Namespaces no confiables
+
+Un namespace con la etiqueta `litek8s.dev/isolation=untrusted` requiere la
+protección IPv4 integrada y crun. Si ningún nodo apto anuncia esa protección,
+los Pods quedan sin asignar. Se rechaza la asignación directa a un nodo no
+apto. El worker comprueba la protección antes de iniciar la carga y la
+detiene si detecta que se ha perdido. Detén las cargas sin protección antes
+de marcar su namespace como no confiable.
+
+La protección permite el DNS del cluster, bloquea los destinos de nodo y de
+enlace local y exige una política de red explícita para los destinos privados.
+El perfil rechaza el uso de la red del host. Se filtran las direcciones
+visibles en el punto de filtrado. El tráfico NodePort puede llevar una
+dirección de origen traducida según la ruta. Los perfiles con CRI o CNI
+externos o doble pila aún necesitan un proveedor de protección validado.
+
+Los clusters nuevos creados con `litek8s install server` aplican baseline
+a los namespaces ordinarios sin etiqueta de aplicación explícita. El valor
+se guarda una vez por cluster y se comparte entre sus servidores de API.
+Los clusters existentes conservan su política al actualizarse. Si inicias
+el servidor directamente, usa `--pod-security-baseline` para activar baseline.
+Antes de activarlo en un cluster existente, usa las etiquetas de namespace
+`pod-security.kubernetes.io/warn` y `audit` para detectar cargas afectadas.
+Para una excepción, usa una etiqueta de aplicación explícita en el namespace.
+Los namespaces del sistema conservan sus políticas explícitas.
 
 ## Cómo probarlo
 
@@ -325,8 +467,18 @@ tener tráfico por el relay 45 s después de que se cortó su camino y fueron
 directas otra vez 141 s después de que volvió (el siguiente handshake en la
 entrada directa); M1 5/5 y M2 2/2.
 
+`bench/relay-rtt.sh` prueba la elección de relay por tiempo de ida y vuelta
+en un host Linux sin root ni VM. Usa un cluster de desarrollo de 5 nodos.
+El servidor no actúa como relay. Se bloquea WireGuard entre dos workers
+mediante iptables en la celda de uno de ellos. Otros dos workers sirven de
+relay. Tras comprobar que el par usa uno, la prueba le añade 30 ms de demora
+con netem en `eth0` de su celda. Ambos extremos deben cambiar al otro relay
+y mantener el tráfico del overlay. En la última ejecución (2026-11-09,
+omarchy), usaron el relay 49 s después del corte y cambiaron de relay 20 s
+después de añadir la demora.
+
 El cálculo de rutas, la observación, el diff de peers y las reglas tienen
-pruebas unitarias (`src/kube/agent/relay.rs`, `src/kube/agent/overlay.rs`).
+pruebas unitarias (`src/kube/agent/relay.rs`, `src/kube/agent/overlay.rs`, `src/kube/agent/rtt.rs`).
 
 ## Límites
 
@@ -337,6 +489,8 @@ pruebas unitarias (`src/kube/agent/relay.rs`, `src/kube/agent/overlay.rs`).
   minutos).
 - Un solo salto de relay: un par pasa por relay solo a través de un nodo al
   que ambos lados llegan directamente.
-- Solo IPv4; un puerto de WireGuard por nodo.
+- La malla integrada usa IPv4 y un puerto WireGuard por nodo. Consulta
+  el [perfil externo de doble pila](kube-router.md#perfil-externo-de-doble-pila)
+  para IPv6.
 - Todos los nodos de un cluster deben ejecutar un litek8s que reporte peers
   (0.2 y posteriores): un agente más antiguo nunca usa un relay.

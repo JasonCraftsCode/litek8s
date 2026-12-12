@@ -33,10 +33,10 @@ flowchart LR
   servidor instalado con `litek8s install server --ssh` o con
   `litek8s cluster apply` agrega su propio contexto de la misma forma. Tus
   otros contextos quedan como están.
-- **Es la API de Kubernetes.** litek8s sirve Kubernetes v1.33
-  (`kubectl version` muestra `v1.33.0+litek8s`): 119/119 en el corpus de
-  compatibilidad (flujos de kubectl, CRDs, workloads, redes, 47 charts de Helm)
-  y 419/419 en la suite oficial de conformidad (Linux), donde k3s obtiene 416/419
+- **API de Kubernetes.** `kubectl version` muestra `v1.37.3+litek8s`.
+  El perfil integrado con crun en Linux ARM64 pasó 462/462 pruebas de
+  conformidad de Kubernetes v1.37.3. El corpus de compatibilidad de
+  kubectl y Helm registró 119/119 en una prueba independiente
   ([compat/RESULTS.md](../../compat/RESULTS.md),
   [compat/CONFORMANCE.md](../../compat/CONFORMANCE.md)).
 - **Mismos manifiestos, mismos charts, en ambas direcciones.** Lo que aplicas a
@@ -59,7 +59,7 @@ brew install kubectl          # macOS, or Linux with Homebrew
 o los paquetes oficiales de pkgs.k8s.io
 ([Install tools](https://kubernetes.io/docs/tasks/tools/)). Mantenlo a no más
 de una versión menor de distancia del servidor, como recomienda Kubernetes para
-cualquier cluster: **1.32 a 1.34** para el 1.33 de litek8s. Helm, k9s, Lens,
+cualquier cluster: **1.36 a 1.38** para el 1.37 de litek8s. Helm, k9s, Lens,
 kubectx y Argo CD tampoco necesitan nada especial.
 
 ## `litek8s ui` en tus otros clusters
@@ -67,14 +67,14 @@ kubectx y Argo CD tampoco necesitan nada especial.
 La interfaz de terminal funciona en cualquier cluster conforme a través del
 mismo kubeconfig, credenciales incluidas: tokens, certificados de cliente y
 plugins exec como `gke-gcloud-auth-plugin`, `aws eks get-token` o `kubelogin`
-([ui.md](../ui.md#clusters-de-solo-lectura)).
+([ui.md](ui.md#clusters-de-solo-lectura)).
 
 - **Solo lectura por defecto** en todo contexto que no sea un cluster de
   litek8s: listar, describe, YAML, logs, el árbol de objetos y los
   port-forwards funcionan; borrar, editar, aplicar, escalar, abrir shells y
   similares se rechazan. Para permitir cambios en uno, agrégalo a `ui.yaml`
-  (`writableContexts: [staging]`); se está agregando un interruptor por
-  contexto en la propia UI.
+  (`writableContexts: [staging]`) o pulsa `W` en la vista de Kubernetes y confirma
+  el nombre del contexto.
 - **Solo en litek8s:** Observe (métricas, búsqueda de logs y alertas
   integradas) lee las métricas propias del API server de litek8s, y Home
   muestra la VM o el sandbox de desarrollo. En otros clusters tienes la vista
@@ -83,6 +83,5 @@ plugins exec como `gke-gcloud-auth-plugin`, `aws eks get-token` o `kubelogin`
 
 ## Qué cambia frente a upstream
 
-litek8s es una preview temprana con algunas carencias frente al Kubernetes de
-upstream, entre ellas una autenticación y un RBAC más simples (un solo emisor OIDC como
-mucho, sin autorizador Node): ver [Limitaciones](../limitations.md).
+Consulta las [limitaciones](limitations.md) de la autorización de nodos,
+las políticas de red y los runtimes.

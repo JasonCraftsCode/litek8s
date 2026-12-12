@@ -470,6 +470,7 @@ The route computation, observation, peer diffing and rules have unit tests
   can take up to the next WireGuard rekey (2-3 minutes).
 - One relay hop: a pair is relayed only through a node both sides reach
   directly.
-- IPv4 only; one WireGuard port per node.
+- The built-in mesh uses IPv4 and one WireGuard port per node. For IPv6,
+  see the [external dual-stack profile](kube-router.md#external-dual-stack-profile).
 - All nodes of a cluster must run a litek8s that reports peers (0.2 and
   later): an older agent never uses a relay.

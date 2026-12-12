@@ -2,9 +2,9 @@
 
 **A lightweight Kubernetes in one binary**, for local development, home
 labs and the edge. It serves the real Kubernetes API, so `kubectl`, Helm
-and Argo CD work unchanged, but the whole control plane, scheduler,
-controllers, DNS, service proxy and node agent are one Rust process that
-idles at 23 MiB on Linux (on macOS, plus the small VM it runs in).
+and Argo CD work unchanged. The control plane, scheduler, controllers,
+DNS, service proxy and node agent run in one Rust process. It used 23 MiB
+at idle in the [v0.2.1 Linux benchmark](numbers.md).
 
 ```bash
 litek8s dev up        # a local cluster: ~0.2 s on Linux, ~1.3 s on macOS
@@ -19,8 +19,8 @@ litek8s ui            # terminal UI for the cluster, containers and images
 
 ## What's in the binary
 
-- **Dev clusters** (`litek8s dev`): kind/k3d/minikube without Docker. As
-  many clusters as you like, each with as many nodes, in one rootless
+- **Dev clusters** (`litek8s dev`): kind/k3d/minikube without Docker. Run
+  multiple clusters with 1–10 nodes each in one rootless
   sandbox (Linux) or one small Virtualization.framework VM (macOS) that
   grows its memory on demand. NodePorts on `localhost`, your home directory mounted
   at the same path, `litek8s dev load` for local images. [dev.md](dev.md)
@@ -41,7 +41,9 @@ litek8s ui            # terminal UI for the cluster, containers and images
   up itself. Pods run on crun directly: no containerd, no pause containers.
   [Multi-node](multi-node.md)
 - **HA control plane**: 3 or 5 API servers share the store through Raft;
-  no etcd. [ha.md](ha.md)
+  no etcd required. [ha.md](ha.md)
+- **Optional integrations** include external etcd, CRI, CNI and CSI.
+  [Configuration](kubernetes-integrations.md)
 - **For LLM agents**: `litek8s mcp` is an MCP server (dev clusters, objects,
   pod diagnosis, logs, PromQL, alerts) with guardrails, and `litek8s skill`
   installs an agent skill: `claude mcp add litek8s -- litek8s mcp`.

@@ -19,8 +19,8 @@ installed when missing.
 # a server (it runs pods too); adds the kubeconfig context and prints the join command
 litek8s install server --ssh pi@192.168.1.10
 
-# a node
-litek8s install agent --ssh me@old-laptop --join https://192.168.1.10:6443 --token K10<hash>::<secret>
+# Set AGENT_TOKEN to the agent token printed by the server
+litek8s install agent --ssh me@old-laptop --join https://192.168.1.10:6443 --token "$AGENT_TOKEN"
 
 litek8s uninstall --ssh me@old-laptop [--purge]
 ```

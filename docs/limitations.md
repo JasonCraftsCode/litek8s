@@ -7,13 +7,14 @@ Honest list; more in [skills/litek8s/references/differences.md](../skills/litek8
   after seven days. The API supports structured JWT configuration, the
   legacy OIDC flags, static tokens and token review webhooks.
   Kubernetes HTTP Node authorization and NodeRestriction cover a subset
-  of upstream. Client certificate revocation, overlapping CA rotation
-  and membership-bound credentials for Raft peers remain pending.
+  of upstream. Revoking a client certificate blocks subsequent requests,
+  but existing watches and upgraded streams may continue. Client CA
+  rotation and [Raft peer mTLS](ha.md#embedded-raft-peer-credentials)
+  require staged rollouts.
   Aggregated API identity forwarding requires verified backend TLS.
   [Authentication and RBAC](auth.md)
 - API Priority and Fairness uses one seat per executing limited request, opportunistic seat lending and shuffle-sharded queues. See the [APF policy and compatibility notes](api-priority-and-fairness.md).
-- One person's project, weeks old: APIs, flags and on-disk formats may
-  change between 0.x releases without migration.
+- APIs, flags and on-disk formats may change between 0.x releases without migration.
 - Not every kubelet behavior: probe failure events say what was checked,
   not the probe's output; runtime CEL cost limits of CRD rules are
   not enforced (the estimate at creation is).

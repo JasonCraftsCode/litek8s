@@ -1,8 +1,8 @@
 # `litek8s dev`: a local Kubernetes cluster for development
 
 `litek8s dev` is a local Kubernetes cluster for your laptop, in the role
-kind, k3d, minikube or Docker Desktop's Kubernetes play, without Docker; as
-many as you like, each with as many nodes as you like, all in one small VM
+kind, k3d, minikube or Docker Desktop's Kubernetes play, without Docker.
+Run multiple clusters with 1–10 nodes each in one small VM
 (macOS) or one rootless sandbox (Linux).
 It is the same `litek8s apiserver` (API server, controllers, scheduler,
 cluster DNS, service proxy) with a node agent on crun, packaged so that:
@@ -10,8 +10,9 @@ cluster DNS, service proxy) with a node agent on crun, packaged so that:
 ```bash
 litek8s dev up          # ~0.1 s on Linux, ~1.5 s on macOS; merges context litek8s-dev into ~/.kube/config
 kubectl create deployment web --image=nginx
+kubectl rollout status deployment/web
 kubectl expose deployment web --type=NodePort --port 80
-curl localhost:$(kubectl get svc web -o jsonpath='{.spec.ports[0].nodePort}')
+curl --retry 5 --retry-connrefused localhost:$(kubectl get svc web -o jsonpath='{.spec.ports[0].nodePort}')
 litek8s dev load myapp:dev       # an image of your local Docker/Podman, or a `docker save` archive
 litek8s dev status               # mode, server, pods, memory, disk
 litek8s dev down                 # stop; objects and images are kept
@@ -20,7 +21,7 @@ litek8s dev up --name ci --nodes 3   # another cluster: context litek8s-ci, 3 no
 litek8s dev list                 # every local cluster: state, API port, nodes, memory, age
 ```
 
-Numbers against kind and k3d are in [bench/RESULTS.md](../bench/RESULTS.md#local-dev-cluster-litek8s-dev-vs-kind-and-k3d);
+Numbers against kind and k3d are in [bench/RESULTS.md](../bench/RESULTS.md#local-dev-cluster-litek8s-dev-vs-kind-and-k3d-2026-10-18);
 the corpus score in [compat/RESULTS.md](../compat/RESULTS.md).
 
 ## API security

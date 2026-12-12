@@ -20,7 +20,21 @@ kernel guest y la imagen raíz de la VM de desarrollo en
 [página de releases](https://github.com/jairoFernandez/litek8s/releases) y
 verifícalo contra `SHA256SUMS`.
 
-### Verificar un release
+## Firma del instalador de macOS
+
+Cuando el publicador configura Developer ID y las credenciales de Apple,
+el release incluye un paquete `.pkg` firmado y notarizado. Antes de
+instalarlo, sustituye `VERSION` por la versión descargada y verifica
+la firma y el ticket.
+
+```sh
+package=litek8s-VERSION-darwin-arm64.pkg
+pkgutil --check-signature "$package"
+spctl --assess --type install --verbose "$package"
+xcrun stapler validate "$package"
+```
+
+## Verificar un release
 
 Cada archivo de un release lleva una
 [artifact attestation](https://docs.github.com/actions/security-for-github-actions/using-artifact-attestations)
@@ -46,15 +60,15 @@ checksums.
 
 En Linux, los clusters de desarrollo corren rootless y necesitan `crun`,
 `uidmap`, `passt` (o `slirp4netns`), `iproute2` e `iptables`: `litek8s dev setup`
-lo revisa todo y dice qué falta ([dev.md](../dev.md#qué-necesita)), y
+lo revisa todo y dice qué falta ([dev.md](dev.md#qué-necesita)), y
 `sudo "$(command -v litek8s)" dev setup` instala los paquetes que faltan (la
 ruta completa porque el PATH de sudo deja fuera `~/.local/bin`).
 macOS no necesita nada más: ni Docker Desktop, ni Lima, ni sudo.
 
 Correrlo como servicio en servidores Linux (`litek8s install server|agent`,
-también por SSH) está en [clusters.md](../clusters.md); registries privados y
+también por SSH) está en [clusters.md](clusters.md); registries privados y
 mirrors para sus nodos (`--registries registries.yaml`), en
-[registries.md](../registries.md).
+[registries.md](registries.md).
 
 Autocompletado del shell: Homebrew lo instala; si no, `litek8s completion zsh`
 (o bash, fish, powershell, elvish) imprime el script, p. ej. `source <(litek8s
@@ -64,4 +78,4 @@ En Linux, clona el repositorio, instala las
 [dependencias de compilación con musl](contributing.md#compilar) y ejecuta
 `dev/cargo install --path . --locked --target "$(dev/cargo --print-target)"`.
 En macOS, `cargo install litek8s --locked` compila el binario del host. Para
-usar `litek8s dev`, prepara el guest de la VM según [dev.md](../dev.md).
+usar `litek8s dev`, prepara el guest de la VM según [dev.md](dev.md).

@@ -20,8 +20,8 @@ litek8s, crun e iptables se instalan si faltan.
 # a server (it runs pods too); adds the kubeconfig context and prints the join command
 litek8s install server --ssh pi@192.168.1.10
 
-# a node
-litek8s install agent --ssh me@old-laptop --join https://192.168.1.10:6443 --token K10<hash>::<secret>
+# Usa el token de agente que imprime el servidor como AGENT_TOKEN
+litek8s install agent --ssh me@old-laptop --join https://192.168.1.10:6443 --token "$AGENT_TOKEN"
 
 litek8s uninstall --ssh me@old-laptop [--purge]
 ```
@@ -43,7 +43,7 @@ Qué pasa, un comando `ssh` por paso, con su salida transmitida de vuelta:
 3. **Paquetes**: crun e iptables desde el gestor de paquetes de la máquina,
    cuando faltan y el nodo va a correr pods con crun.
 4. **Instalación**: `sudo litek8s install server|agent <flags>` en la máquina,
-   exactamente como lo ejecutaría [la instalación local](../multi-node.md): los
+   exactamente como lo ejecutaría [la instalación local](multi-node.md): los
    mismos valores por defecto, chequeos y unidad de systemd. El join token va
    en un archivo 0600 (luego `/etc/litek8s/<role>.env`), nunca en una línea de
    comandos.
@@ -106,7 +106,7 @@ litek8s cluster delete -f cluster.yaml --yes [--purge]
 1. sondea cada máquina (y pide las contraseñas de sudo, una a la vez);
 2. instala los servidores en orden. Si hay varios, el primero recibe
    `--cluster-init` y los demás `--server <first> --token <its token>`
-   ([docs/ha.md](../ha.md));
+   ([docs/ha.md](ha.md));
 3. agrega el contexto de kubeconfig `<metadata.name>`;
 4. instala los agents, todos a la vez, con `--join <first server>` y su token
    de agente (que solo une nodos; los servidores anteriores a 0.2.24 no
@@ -121,7 +121,7 @@ archivo se eliminan. Un agent quitado del archivo se informa; con `--prune` se
 hace cordon, se borran sus pods (salvo los de DaemonSets) y se reprograman en
 otro lado, se desinstala litek8s de él (`--purge` también borra sus datos) y se
 borra su Node. `apply` nunca quita servidores: saca uno de un control plane HA
-primero con `litek8s server remove` ([docs/ha.md](../ha.md)).
+primero con `litek8s server remove` ([docs/ha.md](ha.md)).
 
 Todos los campos:
 
@@ -133,7 +133,7 @@ Todos los campos:
 | `apiAddress` | dónde esta máquina llega a la API (`host[:port]`; por defecto: el host SSH del primer servidor) |
 | `joinUrl` | dónde se unen los agents y los demás servidores (por defecto: la IP de nodo del primer servidor, `https://<ip>:6443`) |
 | `binary`, `release` | el binario a instalar (como `--binary` / `--release`, que tienen prioridad sobre ellos) |
-| `registries` | una configuración de registries (mirrors, CAs, credenciales; relativa al cluster file) que cada máquina recibe como `/etc/litek8s/registries.yaml` ([registries.md](../registries.md)) |
+| `registries` | una configuración de registries (mirrors, CAs, credenciales; relativa al cluster file) que cada máquina recibe como `/etc/litek8s/registries.yaml` ([registries.md](registries.md)) |
 
 `args` no puede definir `--token`, `--join`, `--server`, `--cluster-init`,
 `--node-name`, `--node-ip` ni `--registries`: `apply` los define a partir de
@@ -147,8 +147,24 @@ primer servidor (detrás de NAT o de un jump host: reenvíalo y define
 `apiAddress`). Los agents necesitan el `joinUrl` del primer servidor. Los pods
 en nodos distintos se comunican por el overlay WireGuard (UDP 51820 entre
 nodos). La API autentica a los clientes y aplica RBAC
-([Autenticación y RBAC](../auth.md)); aun así, mantén el 6443 en una red de
+([Autenticación y RBAC](auth.md)); aun así, mantén el 6443 en una red de
 confianza o en una tailnet.
+
+### Trasladar un volumen a otro nodo
+
+Los volúmenes `local-path` de litek8s residen en un único nodo: la afinidad de nodo de un PersistentVolume asocia los pods que los utilizan a ese nodo, y sus datos son un directorio en ese nodo (`<node dir>/crun/volumes/litek8s-pv-<pv>`). Para retirar un nodo o equilibrar los nodos, se debe mover el volumen:
+
+```bash
+litek8s volume move db/data-postgres-0 --to node-2 --scale
+```
+
+- Actualice el servidor de API y ambos agentes antes de mover un volumen. Ambos nodos deben utilizar el entorno de ejecución crun incluido y tener una etiqueta `kubernetes.io/hostname` igual a su nombre de Nodo. litek8s verifica el destino nuevamente antes de eliminar el PVC original. El servidor de API debe completar la reconciliación de el PVC y registrar su UID de PV asociado.
+- `--scale` pausa los StatefulSets y Deployments que usan el PVC y restaura sus conteos de réplicas después de la verificación. Detén otros consumidores manualmente. Elimine cualquier Pod finalizado programado que aún haga referencia a el PVC. Pause los escaladores automáticos, GitOps y otros reconciliadores que puedan reiniciar los consumidores durante la transición.
+- Los datos viajan por SSH a través de esta máquina utilizando las anotaciones `cluster.litek8s.dev/ssh` configuradas por `cluster apply`. Utilice el directorio real de los agentes en ambos nodos con la opción `--node-dir`. El directorio del volumen de destino debe estar vacío. El usuario SSH necesita acceso a los directorios del volumen y al punto de montaje del verificador en `/proc/<pid>/root` en ambos nodos, y necesita permisos para leer y restaurar la propiedad de archivos, ACLs POSIX y atributos extendidos. Ambos nodos necesitan Bash, GNU tar con soporte para ACL y xattr, y `sha256sum`. El comando necesita permisos para crear y eliminar Pods temporales en el espacio de nombres de el PVC. Ambos nodos necesitan la imagen `busybox:1.36.1` disponible localmente o desde un registro.
+- litek8s calcula los hashes de el PVC original mediante el montaje de un Pod de solo lectura y verifica la copia. Los hashes de los archivos cubren el contenido de los archivos, los ACLs de POSIX y los atributos xattrs legibles. Si se detecta un diagnóstico de tar o una discrepancia en la verificación de la copia, la operación se detiene antes de eliminar el PVC original. litek8s establece el PV original en `Retain` y verifica el PVC original después de que el PVC antigua se vacía. Luego, recrea el PV y el PVC con los mismos nombres y calcula el hash de la nueva solicitud mediante un montaje de solo lectura en el destino. Solo después de la verificación se reanudan las cargas de trabajo. La opción `--delete-source` también verifica los datos y la metadatos retenidos antes de eliminar la fuente.
+- Si la copia falla, litek8s recupera las cargas escaladas una vez que confirma la vinculación original. Si la verificación de migración o montaje falla, las pausa y reportan dónde se guardaron los manifiestos originales. Utilice esos manifiestos y la fuente original para recuperarlos antes de reanudar los escritores.
+
+Para una pérdida permanente de nodos, consulte [Realizar copias de seguridad y restaurar volúmenes locales](local-volumes.md).
 
 ## Pruebas
 

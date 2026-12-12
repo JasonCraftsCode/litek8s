@@ -34,10 +34,10 @@ flowchart LR
   installed with `litek8s install server --ssh` or `litek8s cluster apply`
   adds its own context the same way. Your other contexts are left as they
   are.
-- **It is the Kubernetes API.** litek8s serves Kubernetes v1.33
-  (`kubectl version` shows `v1.33.0+litek8s`): 119/119 on the compatibility
-  corpus (kubectl workflows, CRDs, workloads, networking, 47 Helm charts)
-  and 419/419 on the official conformance suite (Linux), where k3s scores 416/419
+- **Kubernetes API.** `kubectl version` reports `v1.37.3+litek8s`.
+  Bundled Linux ARM64 with crun passed 462/462 Kubernetes v1.37.3
+  conformance cases. The separate kubectl and Helm compatibility
+  corpus recorded 119/119
   ([compat/RESULTS.md](../compat/RESULTS.md),
   [compat/CONFORMANCE.md](../compat/CONFORMANCE.md)).
 - **Same manifests, same charts, both ways.** What you apply to litek8s
@@ -60,7 +60,7 @@ brew install kubectl          # macOS, or Linux with Homebrew
 or the official packages from pkgs.k8s.io
 ([Install tools](https://kubernetes.io/docs/tasks/tools/)). Keep it within
 one minor version of the server, as Kubernetes recommends for any cluster:
-**1.32 to 1.34** for litek8s's 1.33. Helm, k9s, Lens, kubectx and Argo CD
+**1.36 to 1.38** for litek8s's 1.37. Helm, k9s, Lens, kubectx and Argo CD
 need nothing special either.
 
 ## `litek8s ui` on your other clusters
@@ -74,7 +74,8 @@ plugins such as `gke-gcloud-auth-plugin`, `aws eks get-token` or
   cluster: list, describe, YAML, logs, the object tree and port-forwards
   work; deletes, edits, applies, scaling, shells and the like are refused.
   To allow changes on one, list it in `ui.yaml` (`writableContexts:
-  [staging]`); a per-context switch in the UI itself is being added.
+  [staging]`) or press `W` in the Kubernetes view and confirm the
+  context name.
 - **litek8s-only:** Observe (built-in metrics, log search and alerts)
   reads the litek8s API server's own metrics, and Home shows the dev VM or
   sandbox. On other clusters you get the Kubernetes view; the Docker views
@@ -83,6 +84,5 @@ plugins such as `gke-gcloud-auth-plugin`, `aws eks get-token` or
 
 ## What's different from upstream
 
-litek8s is an early preview with a few gaps compared with upstream
-Kubernetes, among them simpler authentication and RBAC (one OIDC issuer at most, no Node
-authorizer): see [Limitations](limitations.md).
+See [Limitations](limitations.md) for differences in Node authorization,
+network policy and runtime behavior.

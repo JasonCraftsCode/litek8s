@@ -1,10 +1,9 @@
 # Autenticación y RBAC
 
-Desde esta versión, `litek8s apiserver` (y por lo tanto `litek8s install server`
-y `litek8s cluster apply`) autentica a cada cliente y aplica RBAC, como lo hace
-un API server de Kubernetes. Antes, cualquier cliente que llegara al puerto era
-administrador del cluster, con o sin token. Los clusters de desarrollo
-(`litek8s dev`) no cambian: siguen abiertos (`AlwaysAllow`) en 127.0.0.1.
+Los servidores y los clusters de desarrollo nuevos usan HTTPS y aplican
+RBAC por defecto. Usa el kubeconfig generado para verificar el servidor y
+autenticarte. En desarrollo también puedes elegir un perfil de compatibilidad
+local. Consulta [Seguridad de la API](dev.md#seguridad-de-la-api).
 
 ## Modos
 
@@ -15,7 +14,11 @@ administrador del cluster, con o sin token. Los clusters de desarrollo
 |---|---|---|
 | `RBAC` (por defecto en servidores) | 401 / 403 | operación normal |
 | `RBAC-audit` | permitidas, registradas como `RBAC-audit: would reject ...` / `RBAC-audit: DENY ...` | encontrar el RBAC que les falta a los charts de un cluster antes de aplicarlo |
-| `AlwaysAllow` | permitidas, sin chequeos | el comportamiento anterior; clusters de desarrollo |
+| `AlwaysAllow` | permitidas sin aplicar RBAC | compatibilidad local |
+
+Para registrar eventos de auditoría de Kubernetes según una política,
+usa el [registro de auditoría de la API](audit.md). Funciona con todos
+los modos de autorización.
 
 ## Activar la validación de tokens de Kubernetes v1.33
 
@@ -49,19 +52,24 @@ de service account y usa las audiencias del token si se omite
   CA de clientes del cluster. `CN` es el usuario, cada `O` un grupo. El
   kubeconfig que escribe un servidor (`/etc/litek8s/kubeconfig.yaml`) y el
   contexto que agregan `install --ssh` y `cluster apply` contienen
-  `system:admin` en `system:masters` (puede todo), válido por diez años.
-- **Pods**: el token de su service account (se verifican la firma, la cuenta,
-  el pod al que está ligado y su audiencia, como en TokenReview). Un token para
-  otra audiencia (uno emitido para Vault) se rechaza.
-- **Nodos**: el token de agente (`<data-dir>/agent-token`, `K10<hash de la CA>::node:<secreto>`)
-  une un nodo y abre su conexión de agente; no es una credencial de
-  administrador. Como bearer token solo autentica a un nodo que ya se unió,
-  junto con su nombre y su contraseña de nodo (`x-litek8s-node`,
-  `x-litek8s-node-password`): `system:node:<nombre>` en `system:nodes`, que
-  puede leer los Nodes (ClusterRole `system:litek8s:node`).
-- **Peers de HA**: el join token (`<data-dir>/join-token`), una credencial de
-  `system:masters`. También une nodos, como antes; para eso mejor el token de
-  agente.
+  `system:admin` en `system:litek8s:administrators`, válido por siete días.
+- **Pods**. La API comprueba la firma del token, su audiencia, la cuenta de
+  servicio y el Pod asociado. La opción de Kubernetes también verifica los
+  vínculos con Secrets y Nodes.
+- **Nodos**. Un token de inscripción permite incorporar un worker con un
+  nombre concreto. Después, el worker usa su propia contraseña sobre TLS.
+  El token compartido anterior (`<data-dir>/agent-token`,
+  `K10<CA hash>::node:<secret>`) sigue disponible para las actualizaciones
+  graduales. La API identifica al worker como `system:node:<name>` en el
+  grupo `system:nodes`. El autorizador Node limita el acceso a su propio
+  Node y Lease, los Pods asignados, los objetos que necesitan y las
+  revisiones delegadas.
+- **Servidores de HA**. En modo de compatibilidad comparten un token de
+  unión (`<data-dir>/join-token`). También concede `system:masters` en la
+  API salvo que se configure `--disable-join-token-auth`. El
+  [modo mTLS obligatorio de Raft](ha.md#credenciales-entre-pares-de-raft-integrado)
+  desactiva ese acceso y usa invitaciones vinculadas al certificado para
+  incorporar servidores.
 - **Tus usuarios, desde fuera** (los flags de kube-apiserver; RBAC los
   enlaza como a cualquier otro usuario o grupo):
   - `--token-auth-file tokens.csv`: tokens bearer estáticos, uno por línea
@@ -100,6 +108,145 @@ system:auth-delegator, system:monitoring, …) y sus bindings se crean en
 clusters nuevos y existentes. `kubectl auth can-i` y `kubectl auth whoami`
 responden de verdad.
 
+## Migración a HTTPS y credenciales
+
+Si todavía hay clientes que usan HTTP sin cifrar, configura `--allow-http`
+antes de la actualización en cada servidor de API afectado. El mismo puerto
+aceptará HTTP y HTTPS con la misma política RBAC. Las respuestas sin cifrar
+incluirán una cabecera Warning de Kubernetes. Antes de quitar esta opción,
+configura cada cliente para que use el kubeconfig del servidor y HTTPS
+verificado. La inscripción de agentes y el tráfico entre servidores
+requieren TLS verificado en todo momento.
+
+Para renovar el kubeconfig habitual de administración, ejecuta este comando
+en un servidor con acceso a la identidad guardada. Indica la dirección
+pública de la API a la que se conectará el cliente.
+
+```bash
+sudo litek8s server credentials --data-dir /var/lib/litek8s/apiserver \
+  --server https://api.example.com:6443 --output /etc/litek8s/kubeconfig.yaml
+```
+
+Si necesitas reparar los permisos RBAC de administración, usa `--recovery`
+para emitir un certificado de `system:masters` válido durante una hora.
+El archivo se reemplaza de forma atómica y solo el propietario puede leerlo.
+Actualiza las copias y los contextos de otras máquinas antes de que caduquen.
+Las credenciales antiguas conservan sus plazos de validez y reglas de confianza.
+
+### Rotar la CA de clientes integrada
+
+Genera un único paquete en uno de los servidores actuales de la API. Solo
+el propietario debe tener acceso, ya que contiene la clave privada de la
+próxima CA. Transfiérelo a cada servidor por un canal protegido y limita
+el acceso a quienes administran las credenciales del cluster.
+
+```bash
+sudo litek8s server client-ca --data-dir /var/lib/litek8s/apiserver generate \
+  --output /root/client-ca-rotation.json
+```
+
+1. Ejecuta `server client-ca --data-dir DIR stage --bundle FILE` en cada
+   servidor y reinícialos de uno en uno. Comprueba el acceso a la API
+   después de cada reinicio. Todos deben confiar en ambos emisores antes
+   de la activación.
+2. Ejecuta `server client-ca --data-dir DIR activate --bundle FILE` y repite
+   los reinicios graduales. Renueva los kubeconfigs de los operadores y
+   emite las nuevas credenciales de recuperación con `server credentials`.
+   Verifica en cada servidor que funcionen tanto las credenciales nuevas
+   como las anteriores durante la transición.
+3. Una vez migrados los clientes, ejecuta
+   `server client-ca --data-dir DIR retire --bundle FILE` y reinicia cada
+   servidor. Comprueba que los certificados antiguos ya no permitan
+   autenticarse y elimina las copias temporales del paquete privado.
+
+Usa servidores compatibles con las tres fases. Un miembro nuevo de Raft
+integrado recibe el estado de la CA gestionada al inscribirse mediante una
+invitación específica. Con varios servidores y etcd externo, cada servidor
+carga al arrancar la fase de rotación guardada en el estado compartido de
+etcd. Guarda el archivo privado `client-ca-state.json` junto a la copia de
+seguridad de la identidad de cada servidor. Siguen en servicio la CA de la
+API, la clave de firma de cuentas de servicio, la CA del kubelet y la CA
+del proxy de agregación.
+
+### Rotar una CA de clientes externa
+
+Configura `--additional-client-ca-file FILE` en cada servidor de API.
+Durante un reinicio gradual, proporciona un paquete PEM con ambos emisores.
+Distribuye las credenciales de la nueva CA y reinicia cada servidor con un
+paquete que solo contenga el nuevo emisor. Esto afecta a los certificados
+de cliente del puerto de la API de Kubernetes. La CA de administración y
+recuperación integrada, la CA del proxy de agregación y el firmante de
+ServiceAccount tienen mecanismos de confianza y emisión independientes.
+
+### Revocar un certificado de cliente
+
+Calcula la huella SHA-256 del certificado final codificado en DER. Añádela
+en minúsculas como clave en `data` del ConfigMap
+`kube-system/litek8s-revoked-client-certificates` con valor `revoked`.
+Solo los administradores de credenciales deben poder escribir en este
+ConfigMap. El almacén compartido distribuye los cambios entre los servidores
+actualizados. La revocación rige desde la siguiente petición autenticada,
+incluso por una conexión TLS existente. TLS comprueba la caducidad y la
+confianza en el emisor al establecer la conexión. Los watches y flujos ya
+aceptados continúan hasta que se cierran.
+
+## Consultar el estado de seguridad
+
+Asigna el ClusterRole `litek8s:security-viewer` a quienes necesiten consultar
+`GET /litek8s/v1/security`. La respuesta incluye los avisos activos y la
+política de escritura de Secrets. La TUI muestra el número y el detalle de
+los avisos del cluster seleccionado. Raft integrado informa de todos los
+miembros conocidos. Con varios servidores y etcd, los servidores publican
+su estado efectivo cada 10 segundos, figuran como no disponibles tras
+30 segundos sin informar y se omiten tras 24 horas. Para Headlamp y otros
+clientes de Kubernetes, el Role `litek8s:security-events` de `kube-system`
+permite leer los Events estándar de ese namespace. Crea RoleBindings para
+los lectores que necesiten esos permisos.
+
+## Inscripción de workers por nombre
+
+Tras actualizar todos los servidores de API, emite un token para un worker
+concreto desde un servidor con acceso a los archivos de identidad locales.
+
+```bash
+sudo litek8s server worker-enrollment --data-dir /var/lib/litek8s/apiserver \
+  --node worker-a --expires-in 15m --output /etc/litek8s/worker-a.token
+```
+
+Usa el contenido del archivo como token de unión y configura
+`--node-name worker-a` al iniciar o instalar el agente. El token fija la CA
+del cluster y permite inscribir ese nombre una sola vez antes de caducar.
+Tras la inscripción, el worker usa su propia contraseña sobre TLS verificado.
+Los agentes actualizados la renuevan al cabo de 24 horas y se reconectan
+con la nueva. El worker puede terminar una renovación interrumpida con la
+credencial pendiente guardada en su directorio. Mantén ese directorio
+privado y persistente. Eliminar el Node o el Secret de su contraseña
+invalida la identidad y cierra las sesiones activas. Elimina el Node antiguo
+antes de crear un token y un directorio para su reemplazo. Si se interrumpió
+la inscripción antes de que el servidor guardara la credencial, emite otro token.
+
+Durante una actualización gradual, conserva las credenciales de unión y los
+directorios de los workers existentes. Actualiza primero los servidores de
+API y luego reinicia los workers de uno en uno con el binario nuevo. Antes
+de pasar al siguiente, comprueba que el Node esté listo y prueba una carga
+que use credenciales proyectadas. Activa la inscripción por nombre cuando
+todos los servidores sean compatibles. Para volver a una versión que no la
+admita, restaura la configuración anterior del worker con credenciales
+compatibles o vuelve a inscribirlo en esa versión.
+
+## Autenticación JWT estructurada
+
+Usa `--authentication-config FILE` con un objeto `AuthenticationConfiguration`
+de Kubernetes `apiserver.config.k8s.io/v1beta1`. El archivo admite varios
+emisores HTTPS con audiencias por emisor, CA personalizadas opcionales y reglas
+CEL para atributos e identidades. Un cambio válido se aplica en la siguiente
+recarga. Si es inválido, se conserva la última configuración válida y aparece
+un aviso. Elige entre el archivo y los flags tradicionales `--oidc-*`.
+Las asignaciones directas de atributos de usuario y grupo requieren un
+prefijo explícito, que puede estar vacío para el emisor elegido. Si una regla
+de identidad puede leer el atributo de correo y este está presente, se
+exige `email_verified: true`.
+
 ## Actualizar un cluster creado con una versión anterior
 
 Un servidor actualizado a esta versión arranca en modo `RBAC`. Dos cosas pueden
@@ -129,22 +276,8 @@ Arréglalo de cualquiera de estas formas:
   instalación) antes de ejecutarlo. lkcloud llama al `litek8s` de tu `PATH` (o
   `LITEK8S_BIN`), así que lo mismo vale para `lkcloud up`.
 
-- **Copia el kubeconfig del propio servidor** (ya tiene el certificado; su
-  dirección es `127.0.0.1`, así que conserva la de tu contexto):
-
-  ```bash
-  ssh root@<server> cat /etc/litek8s/kubeconfig.yaml > /tmp/admin.yaml
-  user=$(kubectl config view -o jsonpath='{.contexts[?(@.name=="<name>")].context.user}')
-  KUBECONFIG=/tmp/admin.yaml kubectl config view --raw -o jsonpath='{.users[0].user.client-certificate-data}' | base64 -d > /tmp/admin.crt
-  KUBECONFIG=/tmp/admin.yaml kubectl config view --raw -o jsonpath='{.users[0].user.client-key-data}' | base64 -d > /tmp/admin.key
-  kubectl config set-credentials "$user" --client-certificate=/tmp/admin.crt --client-key=/tmp/admin.key --embed-certs=true
-  kubectl config unset "users.$user.token"
-  rm /tmp/admin.yaml /tmp/admin.crt /tmp/admin.key
-  kubectl --context <name> auth whoami          # system:admin, system:masters
-  ```
-
-- **Gana tiempo**: arranca el servidor con `--authorization-mode RBAC-audit` (o
-  `AlwaysAllow`) hasta que los contextos estén arreglados.
+- **Renueva las credenciales** con `litek8s server credentials` en el
+  servidor y actualiza la copia local. Consulta [Migración a HTTPS y credenciales](#migración-a-https-y-credenciales).
 
 ### 2. Workloads que dependían de ser admin reciben 403
 
@@ -210,14 +343,22 @@ openssl x509 -req -in jane.csr -CA client-ca.crt -CAkey client-ca.key -CAcreates
 
 Después vincula a `jane` (o al grupo `dev-team`) a un rol, por ejemplo
 `kubectl create rolebinding jane-edit -n team --clusterrole=edit --user=jane`.
-No hay revocación: para invalidar todos los certificados, reemplaza
-`<data-dir>/sa.key` (lo que también invalida todos los tokens de service
-account).
+Si un certificado ya no debe servir para autenticarse, sigue el
+[procedimiento de revocación](#revocar-un-certificado-de-cliente).
 
-## Todavía no
+## API agregadas
 
-La configuración estructurada de autenticación (`--authentication-config`:
-varios emisores OIDC, mapeos de claims con CEL); los autorizadores Node y
-ABAC y la revocación de certificados. Los servidores de API agregados
-reciben la identidad del front-proxy cuando el backend usa TLS verificado.
-Ver [limitations.md](../limitations.md).
+Un APIService con TLS verificado en el backend recibe el usuario autenticado,
+sus grupos y atributos adicionales a través de un certificado de cliente
+exclusivo del front-proxy. Los servidores de extensión pueden leer la CA del
+proxy y la configuración de cabeceras en el ConfigMap
+`kube-system/extension-apiserver-authentication`. Tanto el reenvío de la
+identidad como la presentación del certificado requieren verificar el TLS
+del backend.
+
+## Limitaciones
+
+La autorización Node y NodeRestriction cubren parte de las reglas de
+Kubernetes. Un kubelet puede listar u observar Pods con un selector exacto
+`spec.nodeName` para su propio Node. Todavía falta validar la equivalencia
+completa de las revisiones delegadas. Consulta las [limitaciones](limitations.md).

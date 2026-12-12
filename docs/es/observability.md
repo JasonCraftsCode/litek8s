@@ -47,9 +47,10 @@ litek8s top                                                # nodos y pods, en vi
 kubectl top pods -A --containers                           # sin necesidad de metrics-server
 ```
 
-Grafana: agrega un data source **Prometheus** con la URL
-`http://<api server>:6443/prometheus` (o arranca el API server con
-`--prometheus-listen 0.0.0.0:9090` y usa `http://<server>:9090`).
+En Grafana configura una fuente Prometheus con
+`https://<servidor>:6443/prometheus`, la CA del cluster y credenciales
+autorizadas. Solo para clientes locales, `--prometheus-listen 127.0.0.1:9090`
+sirve `http://127.0.0.1:9090` sin autenticación.
 Comprobado con Grafana 12.2: el health check del data source ("Successfully
 queried the Prometheus API"), las consultas de rango (GET o POST), el
 explorador de métricas y los valores de labels. Los dashboards construidos
@@ -140,7 +141,7 @@ Flags de `litek8s apiserver`:
 | `--obs-log-retention` | `7d` | cuánto tiempo guarda cada nodo los logs de contenedores eliminados |
 | `--obs-log-max-size` | `512Mi` | lo máximo que guarda cada nodo de ellos |
 | `--no-builtin-alerts` | | solo tus propias reglas |
-| `--prometheus-listen` | | sirve también la API de Prometheus en la raíz de esta dirección |
+| `--prometheus-listen` | | API HTTP sin autenticación, solo en loopback |
 
 ### Consultas: el subconjunto de PromQL
 
@@ -190,13 +191,27 @@ desde el almacén: `NodeMetrics` y `PodMetrics`, get y list, selectores de
 labels y de campos, por namespace o en todos, y una tabla para
 `kubectl get pods.metrics.k8s.io`. Así que `kubectl top nodes`, `kubectl top
 pods -A [--containers]` y otros clientes de metrics-server funcionan sin nada
-instalado. Si activas el controlador HPA, también usa estas métricas por defecto.
-Las cifras siguen las definiciones de metrics-server. [Activar HPA](../kubernetes-integrations.md#workload-controllers)
+instalado. El controlador HPA integrado está activo por defecto y usa estas métricas.
+Las cifras siguen las definiciones de metrics-server. [Configurar HPA](kubernetes-integrations.md#controladores-de-cargas-de-trabajo)
 
 | | CPU | memoria |
 |---|---|---|
 | contenedor | tasa de `container_cpu_usage_seconds_total` entre sus dos últimas muestras (la `window`, 10 s por defecto) | último `container_memory_working_set_bytes` |
 | nodo | tasa de `node_cpu_usage_seconds_total` | último `node_memory_working_set_bytes` |
+
+### Autenticación para recopilar métricas
+
+El servicio compatible con kubelet usa HTTPS en el puerto 10250. El
+ConfigMap `kube-system/litek8s-kubelet-ca` publica la CA del servidor. Usa
+un nombre de host del Node incluido en el certificado o una IP del Node
+verificada en la conexión de su agente. Para acceder a `/metrics/resource`,
+concede al recolector el permiso `get` sobre `nodes/metrics`. Para `/pods`
+se requiere `get` sobre `nodes/pods` o `nodes/proxy`. Las sondas de salud
+son independientes.
+
+Los endpoints de Prometheus del servidor de API usan el mismo TLS y la
+misma autorización que la API. `--prometheus-listen 127.0.0.1:PORT` abre un
+puerto sin cifrar solo en loopback para la recolección local.
 
 Las dos series de nodo llevan los nombres de `/metrics/resource` del kubelet
 (`job="kubelet"`, `metrics_path="/metrics/resource"`). Un agente las muestrea
@@ -225,6 +240,11 @@ metrics-server, y desinstalarlo le devuelve el grupo al almacén. (Un objeto
 APIService Local, como los que kube-apiserver mantiene para sus propios
 grupos, haría fallar `helm install metrics-server`: Helm no adopta objetos que
 no creó.)
+
+Monta el ConfigMap con la CA del kubelet y apunta
+`--kubelet-certificate-authority` a su `ca.crt`. Para verificar la agregación,
+configura un certificado de servidor para el nombre DNS del Service de
+Metrics Server y asigna su CA emisora a `spec.caBundle` en el APIService.
 
 `litek8s top` muestra los nodos (uso frente a allocatable) y los pods del
 contexto de kube actual (o de `--context`), los más ocupados primero,
@@ -375,7 +395,7 @@ La vista Observe (9) muestra las alertas activas y los pods por CPU o memoria
 los de contenedores que ya no existen), `L` busca por regex en los logs de
 todos los pods de la última hora, `a` reconoce (ack) las alertas del pod
 seleccionado, `A` todas ellas. Muestrea cada 10 s mientras está en pantalla y
-nada en absoluto en caso contrario (ver [ui.md](../ui.md#ligera-para-la-máquina)).
+nada en absoluto en caso contrario (ver [ui.md](ui.md#ligera-para-la-máquina)).
 
 ## Con varios API servers
 

@@ -19,7 +19,7 @@ VM's guest kernel and root image to `~/.local/share/litek8s/vm`). Options:
 download an archive from the [releases page](https://github.com/jairoFernandez/litek8s/releases)
 and check it against `SHA256SUMS`.
 
-### macOS installer signing
+## macOS installer signing
 
 A release built with the publisher's Developer ID and Apple notary credentials
 includes a signed, notarized `.pkg` alongside the archive. Verify the

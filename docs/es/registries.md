@@ -71,8 +71,46 @@ el primero con una entrada para el registry de la imagen (`ghcr.io`,
 `registry.example.com:5000`, `https://index.docker.io/v1/` para Docker Hub,
 `*.example.com` para una etiqueta) gana sobre esta configuración para ese
 registry; los mirrors conservan sus credenciales. Un Secret que no existe da
-al pod un aviso `FailedToRetrieveImagePullSecret` y el pull sigue sin él. La
-API de Docker todavía no soporta `docker push`.
+al pod un aviso `FailedToRetrieveImagePullSecret` y el pull sigue sin él. Para `docker push`,
+consulta [Subir imágenes](docker.md#subir-imágenes).
+
+## Volúmenes de imagen de Kubernetes
+
+En nodos Linux con el runtime crun integrado, configura `volumes[].image` y
+monta el volumen por su nombre en el contenedor.
+
+```yaml
+volumes:
+  - name: assets
+    image:
+      reference: registry.example.com/team/assets:v1
+      pullPolicy: IfNotPresent
+# En un contenedor:
+volumeMounts:
+  - name: assets
+    mountPath: /assets
+```
+
+Estos volúmenes usan la misma configuración de registries y los mismos
+Secrets de descarga que las imágenes de contenedor. `Always` resuelve la
+referencia en el registry al preparar el volumen por primera vez.
+`IfNotPresent` usa la imagen en caché si existe y `Never` exige que esté
+en disco. Las referencias sin tag ni digest y las que llevan el tag
+`:latest` usan `Always` por defecto. Las demás usan `IfNotPresent`.
+
+crun monta las imágenes de varias capas con overlayfs y las de una sola capa
+con un montaje bind, siempre en modo de solo lectura. Los montajes son
+privados e impiden la ejecución directa. `subPath` y `subPathExpr` permiten
+elegir archivos o directorios existentes. El Pod conserva la imagen aunque
+se reinicien los contenedores o el agente, cambie el tag o se fuerce la
+eliminación de la imagen de la caché. El nodo libera la imagen una vez
+eliminados los contenedores y montajes del Pod.
+
+Se admiten imágenes de contenedor con crun, incluso en el invitado Linux de
+un cluster de desarrollo de litek8s. No se admiten Docker, runtimes CRI
+externos, artefactos OCI independientes ni el reetiquetado de volúmenes de
+imagen con SELinux. Aunque el Pod configure `fsGroup`, el volumen conserva
+los propietarios y permisos de la imagen.
 
 ## Dónde va
 
@@ -91,7 +129,7 @@ litek8s install agent --ssh pi@192.168.1.20 --join https://192.168.1.10:6443 --t
 ```
 
 Con `--ssh` el archivo se lee en esta máquina (con sus archivos de CA y de
-llave) y se sube igual que el join token. En un [cluster file](../clusters.md#un-cluster-file),
+llave) y se sube igual que el join token. En un [cluster file](clusters.md#un-cluster-file),
 `registries: registries.yaml` (relativo al cluster file) va a todas las
 máquinas.
 
@@ -100,7 +138,7 @@ máquinas.
 archivos incluidos inline, a cada nodo del cluster que arranca (la VM de
 desarrollo no ve tus archivos). Ahí nada lee el `/etc/litek8s/registries.yaml`
 de la máquina. Un registry en el `localhost` de tu Mac o PC ya funciona sin
-configuración ([dev.md](../dev.md#imágenes)).
+configuración ([dev.md](dev.md#imágenes)).
 
 ## Los cambios requieren un reinicio
 

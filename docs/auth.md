@@ -61,11 +61,11 @@ Both settings use the configured `--authorization-mode`.
   as `system:node:<name>` in `system:nodes`. The Node authorizer scopes that
   identity to its own Node and Lease, assigned Pods and their required
   objects, and delegated reviews.
-- **HA peers**: the join token (`<data-dir>/join-token`) authenticates
-  server enrollment and peer requests over verified TLS. Use
-  `<data-dir>/agent-token` for workers. The join token also grants
-  `system:masters` on the Kubernetes API unless every frontend uses
-  `--disable-join-token-auth`.
+- **HA peers** use a shared join token (`<data-dir>/join-token`) in
+  compatibility mode. This token also grants `system:masters` on the
+  Kubernetes API unless `--disable-join-token-auth` is set. Embedded Raft
+  [required mTLS mode](ha.md#embedded-raft-peer-credentials) disables that
+  access and uses certificate-bound invitations for new servers.
 - **Your users, from elsewhere** (kube-apiserver's flags; RBAC binds them
   like any other user or group):
   - `--token-auth-file tokens.csv`: static bearer tokens, one
@@ -168,6 +168,8 @@ certificates on the Kubernetes API listener. The built-in administrator
 and recovery CA, aggregation proxy CA and ServiceAccount signer have their
 own trust and issuance paths.
 
+### Revoke a client certificate
+
 To revoke a client certificate, add its lowercase SHA-256 fingerprint of
 the DER-encoded leaf as a key in the `data` of the ConfigMap
 `kube-system/litek8s-revoked-client-certificates`. Set its value to `revoked`.
@@ -264,22 +266,9 @@ Fix it with any of these:
   re-running it. lkcloud calls the `litek8s` on your `PATH` (or
   `LITEK8S_BIN`), so the same applies to `lkcloud up`.
 
-- **Copy the server's own kubeconfig** (already holds the certificate; its
-  server address is `127.0.0.1`, so keep your context's address):
-
-  ```bash
-  ssh root@<server> cat /etc/litek8s/kubeconfig.yaml > /tmp/admin.yaml
-  user=$(kubectl config view -o jsonpath='{.contexts[?(@.name=="<name>")].context.user}')
-  KUBECONFIG=/tmp/admin.yaml kubectl config view --raw -o jsonpath='{.users[0].user.client-certificate-data}' | base64 -d > /tmp/admin.crt
-  KUBECONFIG=/tmp/admin.yaml kubectl config view --raw -o jsonpath='{.users[0].user.client-key-data}' | base64 -d > /tmp/admin.key
-  kubectl config set-credentials "$user" --client-certificate=/tmp/admin.crt --client-key=/tmp/admin.key --embed-certs=true
-  kubectl config unset "users.$user.token"
-  rm /tmp/admin.yaml /tmp/admin.crt /tmp/admin.key
-  kubectl --context <name> auth whoami          # system:admin, system:masters
-  ```
-
-- **Buy time**: start the server with `--authorization-mode RBAC-audit` (or
-  `AlwaysAllow`) until the contexts are fixed.
+- **Renew the credentials** on the server and update the local copy.
+  See [HTTPS migration and credentials](#https-migration-and-credentials)
+  for the command and how to select the API address.
 
 ### 2. Workloads that relied on being admin get 403
 
@@ -341,7 +330,7 @@ openssl x509 -req -in jane.csr -CA client-ca.crt -CAkey client-ca.key -CAcreates
 
 Then bind `jane` (or the group `dev-team`) to a role, for example
 `kubectl create rolebinding jane-edit -n team --clusterrole=edit --user=jane`.
-Use the [leaf revocation procedure](#https-migration-and-credentials) for a
+Use the [leaf revocation procedure](#revoke-a-client-certificate) for a
 certificate that should no longer authenticate.
 
 ## Aggregated APIs

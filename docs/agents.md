@@ -14,12 +14,9 @@ that:
 3. **`-o json`** on the litek8s-specific commands: `dev status`, `dev list`,
    `query`, `alerts` (and its subcommands), `logs`.
 
-
-The website serves [`/llms.txt`](https://litek8s.dev/llms.txt) (every
-docs page with its description and a link to its markdown) and
-[`/llms-full.txt`](https://litek8s.dev/llms-full.txt) (all of them in one
-file), for agents that look for docs on the web instead of running the MCP
-server.
+For one task, use `litek8s skill --list` and then read just the matching
+reference, such as `litek8s skill troubleshooting`. On the web,
+[/llms.txt](https://litek8s.dev/llms.txt) links to individual Markdown pages.
 
 ## Claude Code
 
@@ -59,13 +56,13 @@ per line), protocol versions 2025-06-18, 2025-03-26 and 2024-11-05:
 | `application_refresh` | the refresh annotation (`hard` too); answers once the controller has taken it | yes |
 | `docker_ps`, `docker_images`, `docker_logs` | a dev cluster's Docker API | |
 
-Every tool that talks to a cluster takes `context` (default: `--context`,
+Kubernetes API tools accept `context` (default: `--context`,
 else like `litek8s ui`: `$KUBECONFIG`'s current context, else the running
 default dev cluster). Docker tools take `cluster`.
 
-Resources: `litek8s://skill/SKILL.md`, `litek8s://skill/references/*.md`
-and `litek8s://docs/*.md` (this file, dev, docker, observability, ha, crds,
-ui, litecd, CONFORMANCE), compiled into the binary.
+Use `resources/list` to discover the documents embedded in this build.
+Fetch a single URI with `resources/read`, for example `litek8s://docs/auth.md`
+or `litek8s://skill/references/troubleshooting.md`.
 
 ## Guardrails
 
@@ -86,7 +83,7 @@ ui, litecd, CONFORMANCE), compiled into the binary.
   says how to narrow the request.
 - **No stdout leaks.** Dev cluster commands run as child processes with
   their output captured into the result.
-- The server never switches the kubectl context or the docker context.
+- Only `cluster_up` with `switch_context: true` switches the kubectl context. The Docker context stays unchanged.
 
 ## Example: a broken pod
 

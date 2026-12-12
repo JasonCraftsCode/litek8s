@@ -46,7 +46,7 @@ The counter kept counting across all of them (memory, file and rootfs
 counters). The worker's per-actor cgroups get every controller (`cpuset cpu io
 memory pids`) and the actor's `memory.max` (512 MiB here).
 
-## What litek8s needed (all in this branch)
+## What the tested configuration needed
 
 - `certificates.k8s.io` `ClusterTrustBundle` and `PodCertificateRequest` in
   `v1` and `v1beta1`, and pods' `podCertificate` / `clusterTrustBundle`
@@ -79,7 +79,9 @@ tolerations, NetworkPolicies.
 
 ## Not done
 
-- Micro-VMs: no kubelet device-plugin API (`ate.dev/kvm`), no `/dev/kvm` here.
+- This host lacked `/dev/kvm`, so the test did not cover Substrate
+  microVMs or `ate.dev/kvm`. Current Linux nodes can opt into
+  [device plugin registration](gpus.md#device-plugins).
 - Node keys for RSA and P-521 pod certificates (Substrate uses P-256).
 - The `attest` permission check on writing a signer's ClusterTrustBundle
   (plain RBAC on the resource instead).

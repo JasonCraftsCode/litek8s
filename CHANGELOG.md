@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- The API reports `v1.37.3+litek8s`. The bundled Linux ARM64 profile with
+  crun passed [462/462 conformance cases](compat/CONFORMANCE.md).
+- Servers and new dev clusters default to HTTPS and RBAC. For existing
+  plaintext clients, review [HTTPS migration](docs/auth.md#https-migration-and-credentials)
+  and [dev profiles](docs/dev.md#api-security) before upgrading.
+  Routine administrator certificates now last seven days.
+- Fresh systemd installs enable Pod Security Baseline and bounded metadata
+  auditing. See [security defaults and upgrade notes](SECURITY.md).
+- [Kubernetes integrations](docs/kubernetes-integrations.md) include external
+  etcd, CRI, CNI and CSI. The bundled configuration runs without them.
+
 - The built-in Horizontal Pod Autoscaler runs by default on API servers
   and local dev clusters. Use `--hpa-controller=disabled` on the API
   server or `integrations.hpaController: disabled` in dev `config.yaml`

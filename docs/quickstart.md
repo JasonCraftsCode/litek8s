@@ -3,16 +3,17 @@
 ```bash
 litek8s dev up
 kubectl create deployment web --image=nginx
+kubectl rollout status deployment/web
 kubectl expose deployment web --type=NodePort --port 80
-curl localhost:$(kubectl get svc web -o jsonpath='{.spec.ports[0].nodePort}')
+curl --retry 5 --retry-connrefused localhost:$(kubectl get svc web -o jsonpath='{.spec.ports[0].nodePort}')
 
 litek8s ui                                   # browse it all
 export DOCKER_HOST=unix://$HOME/.litek8s/docker.sock
 docker run --rm hello-world                  # the same cluster speaks the Docker API
 
-litek8s dev up --name ci --nodes 3           # another cluster, three nodes
-litek8s dev down                             # stop; objects and images are kept
-litek8s dev delete                           # remove everything
+litek8s dev up --name ci --nodes 3 --no-switch  # keep the current context
+litek8s dev down --name ci                      # keep ci's data
+litek8s dev delete --name ci                    # delete only the ci cluster
 ```
 
 Every cluster, and every node of a multi-node cluster, runs in one small

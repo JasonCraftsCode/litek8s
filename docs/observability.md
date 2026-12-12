@@ -45,9 +45,10 @@ litek8s top                                                # nodes and pods, liv
 kubectl top pods -A --containers                           # no metrics-server needed
 ```
 
-Grafana: add a **Prometheus** data source with URL
-`http://<api server>:6443/prometheus` (or start the API server with
-`--prometheus-listen 0.0.0.0:9090` and use `http://<server>:9090`).
+In Grafana, configure a Prometheus data source at
+`https://<api-server>:6443/prometheus` with the cluster CA and authorized
+credentials. For local clients only, `--prometheus-listen 127.0.0.1:9090`
+serves `http://127.0.0.1:9090` without authentication.
 Checked with Grafana 12.2: the data source's health check ("Successfully
 queried the Prometheus API"), range queries (GET or POST), the metric
 browser and label values. Dashboards built on the raw cAdvisor,
@@ -131,7 +132,7 @@ Flags of `litek8s apiserver`:
 | `--obs-log-retention` | `7d` | how long each node keeps logs of removed containers |
 | `--obs-log-max-size` | `512Mi` | the most each node keeps of them |
 | `--no-builtin-alerts` | | only your own rules |
-| `--prometheus-listen` | | also serve the Prometheus API at the root of this address |
+| `--prometheus-listen` | | unauthenticated HTTP API on loopback only |
 
 ### Querying: the PromQL subset
 

@@ -51,10 +51,25 @@ detiene los contenedores junto con el cluster; `dev up` vuelve a levantar los
 que tienen una restart policy (`always`, `unless-stopped`), como hace Docker
 después de un reinicio.
 
+### Socket del servidor
+
+`apiserver --docker-socket PATH` crea un socket con permisos `0600` en
+un directorio controlado por el propietario. Para compartirlo con un grupo
+local de confianza, configura `--docker-socket-group GROUP` y permite al
+grupo recorrer la ruta. El grupo tendrá acceso a toda la API de Docker.
+En Linux, root también puede usar `/run` para un socket privado.
+
+Si una automatización solo necesita el estado de los contenedores, agrega
+`--docker-read-only-socket PATH` al configurar el motor explícitamente.
+Usa `--docker-read-only-group GROUP` para compartir ese socket. Permite
+hacer ping, consultar la versión y obtener resúmenes de los contenedores
+con su nombre, imagen y estado. El acceso al socket de administración es
+independiente.
+
 ## Dónde corren los contenedores
 
 - **Linux:** en el sandbox de desarrollo rootless (con sus propios namespaces
-  de usuario, red, montaje, PID y cgroup, [dev.md](../dev.md)), sobre crun, sin
+  de usuario, red, montaje, PID y cgroup, [dev.md](dev.md)), sobre crun, sin
   daemon. No se tocan la red del host, sus reglas de iptables ni Docker.
 - **macOS:** en la VM de desarrollo (Virtualization.framework), sobre crun. El
   lado del Mac retransmite el socket por vsock, escucha en `127.0.0.1` **y**
@@ -90,7 +105,7 @@ se omite el caso `compose_budget`, exclusivo de litek8s):
 |---|---|
 | `docker run` | `-d`, `--rm`, `-it` (pty, redimensionado, teclas de detach), stdin con `-i`, `-p`/`-P`, `-v`/`--mount` (bind, volume, tmpfs), `-e`/`--env-file`, `-w`, `-u`, `--name`, `--network`, `--network-alias`, `--entrypoint`, `--restart`, `--health-*`, `--add-host` (incl. `host-gateway`), `--platform`, `--cap-add/--cap-drop`, `--privileged`, `--read-only`, `--shm-size`, `--ulimit`, `--sysctl`, `--memory`, `--cpus`, `--pid`/`--network container:` |
 | contenedores | `ps`, `logs` (`-f`, `--tail`, `--since`, `-t`), `exec` (`-it`, `-u`, `-e`, `-w`), `stop`/`start`/`restart`/`kill`/`pause`, `rm`, `inspect`, `rename`, `wait`, `cp` (en ambos sentidos, también antes de arrancar), `top`, `stats`, `port`, `prune`, `events` |
-| imágenes | `pull` (progreso, `--platform`; se pasan las credenciales de `docker login`; CAs, mirrors y credenciales para cada pull: [registries.md](../registries.md)), `push` ([más abajo](#subir-imágenes)), `images`, `tag`, `rmi`, `inspect`, `history`, `save`, `load`, `prune` |
+| imágenes | `pull` (progreso, `--platform`; se pasan las credenciales de `docker login`; CAs, mirrors y credenciales para cada pull: [registries.md](registries.md)), `push` ([más abajo](#subir-imágenes)), `images`, `tag`, `rmi`, `inspect`, `history`, `save`, `load`, `prune` |
 | build | `docker build` con la API clásica: caché del Dockerfile, multi-stage, `--target`, `--build-arg`, `.dockerignore`, `-f` fuera del contexto; además de la sintaxis de Dockerfile de BuildKit (`RUN --mount=type=cache\|bind\|tmpfs`, `COPY --chmod`/`--link`, heredocs, `TARGETARCH`, etc.) |
 | redes | `network create/ls/inspect/rm/connect/disconnect/prune`; un bridge por red; nombres, alias e IDs cortos se resuelven en redes definidas por el usuario; las redes están aisladas entre sí; `host.docker.internal` llega al host |
 | volúmenes | volúmenes con nombre y anónimos (llenados desde la imagen en el primer uso, como Docker), opciones de bind del driver `local` (`o=bind,device=`), `volume ls/inspect/rm/prune` |
@@ -176,7 +191,7 @@ Lo que ves:
 - La vista Containers de `litek8s ui` muestra en la fila de cada proyecto un
   medidor de memoria contra el presupuesto, las CPUs en uso y los OOM kills,
   marca los contenedores matados como `OOMKilled` y lo indica en la línea de
-  estado ([ui.md](../ui.md#contenedores-y-presupuestos)).
+  estado ([ui.md](ui.md#contenedores-y-presupuestos)).
 
 `compat/docker/run.sh compose_budget` lo prueba de punta a punta: un proyecto
 de 256Mi cuyo servicio `tail /dev/zero` es matado mientras su otro servicio y
@@ -275,7 +290,7 @@ hacer bind a puertos del host por debajo de 1024.
 `docker push` (y `docker push -a`, `docker compose push`) envía una imagen a
 cualquier registry OCI distribution con las credenciales que `docker login` dio
 a la CLI, o con las de la configuración de registries
-([registries.md](../registries.md): ajustes de TLS y `configs.<host>.auth`; un
+([registries.md](registries.md): ajustes de TLS y `configs.<host>.auth`; un
 endpoint `http://` del propio registry bajo `mirrors` lo deja en HTTP plano).
 Los registries en `localhost` y `127.0.0.1` hablan HTTP plano, como en Docker,
 y en macOS llegan al loopback del Mac (un registry levantado con

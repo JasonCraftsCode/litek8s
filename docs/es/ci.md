@@ -254,7 +254,7 @@ k8s-e2e:
   script:
     - apt-get update -qq && apt-get install -y -qq curl ca-certificates
     - eval "$(sh examples/ci/litek8s-ci.sh)"
-    - curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/v1.33.0/bin/linux/amd64/kubectl" && chmod +x /usr/local/bin/kubectl
+    - curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl" && chmod +x /usr/local/bin/kubectl
     - kubectl apply -f deploy/ && kubectl rollout status deployment/myapp --timeout=2m
 ```
 
@@ -296,13 +296,14 @@ litek8s dev up` elige slirp4netns ahí también.
 
 ## CI del propio litek8s
 
-[test.yml](../../.github/workflows/test.yml) en cada push y pull request:
+[test.yml](../../.github/workflows/test.yml) ejecuta las pruebas en pushes y pull requests.
+Los cambios exclusivos de `web/` omiten los trabajos de Rust.
 
 | job | qué |
 |---|---|
 | `cargo test (ubuntu-latest)`, `(macos-latest)` | todas las pruebas unitarias y de integración con [cargo-nextest](https://nexte.st) |
 | `build-linux` | el binario del commit para los jobs de abajo |
-| `compat` | los niveles de API del corpus de compatibilidad (L0 descubrimiento, L1 objetos y CRDs, 50 casos) contra `litek8s apiserver --no-node` en el runner: sin Docker, sin VM |
+| `compat` | los niveles de API del corpus de compatibilidad (L0 descubrimiento, L1 objetos y CRDs) contra `litek8s apiserver --no-node` en el runner: sin Docker, sin VM |
 | `example (helm\|compose\|multi-node)` | los ejemplos de GitHub Actions sobre el binario del commit a través de la action local |
 
 Qué lo hizo más rápido (varias ejecuciones de cada uno, cachés calientes):
@@ -344,9 +345,5 @@ y los ejemplos de 13 a 33 s cada uno.
   claves no tenían nada mal. Ahora la caché se guarda solo desde main (las
   ramas y los pull requests restauran la de main).
 
-No hecho: unir los cuatro `tests/*.rs` en un solo binario de prueba (tres
-enlazados menos del crate). Con nextest ejecutándolos en paralelo y sin debug
-info, no valía la pena perder `cargo test --test ha` y los archivos por área.
-
-`cargo test` sigue ejecutando todas las pruebas en local; `cargo nextest run`
-coincide con el CI.
+Usa `dev/cargo test` para las pruebas locales o
+`dev/cargo nextest run --profile ci` para reproducir el perfil de CI.

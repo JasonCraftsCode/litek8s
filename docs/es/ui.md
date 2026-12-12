@@ -24,7 +24,7 @@ los clusters que corren Argo CD o litecd; `?` para las teclas de cada una:
 | **6 Free space** | lo que se puede recuperar: contenedores detenidos, imágenes dangling, build cache, imágenes sin usar, volúmenes sin usar; selecciona con `space`, `p` lo libera |
 | **7 Kubernetes** | una UI de cluster para cualquier cluster o contexto (litek8s, k3s, EKS, GKE, …), al estilo de k9s: `:` cualquier recurso (CRDs también), `/` filtros y selectores, describe, YAML, edición con un dry run en el servidor y un diff, logs de pods y de workloads completos, shells, port-forwards, árboles xray; ver [Kubernetes](#kubernetes-una-ui-de-cluster) |
 | **8 Settings** | CPUs, memoria, el disco de la VM (crece en el lugar), directorios compartidos, puerto de la API, dónde escuchan los puertos publicados; cambia los contextos de docker y kubectl a litek8s y de vuelta; edita el archivo de configuración en `$EDITOR` |
-| **9 Observe** | las alertas del cluster y sus pods por CPU o memoria con sparklines de los últimos 30 minutos, a partir de las métricas integradas del API server; todos los logs de un pod (incluidos los contenedores que ya no existen), una búsqueda por regex en los logs de todos los pods, reconocer alertas; ver [Observar](#observar) y [observability.md](../observability.md) |
+| **9 Observe** | las alertas del cluster y sus pods por CPU o memoria con sparklines de los últimos 30 minutos, a partir de las métricas integradas del API server; todos los logs de un pod (incluidos los contenedores que ya no existen), una búsqueda por regex en los logs de todos los pods, reconocer alertas; ver [Observar](#observar) y [observability.md](observability.md) |
 | **0 Apps** | solo donde el cluster sirve `applications.argoproj.io`: las Applications de Argo CD (ejecutadas por Argo CD o por litecd) con sync, health, revisión, último sync y lo que dice la operación; los recursos de una app, su historial de sync y el último resultado; sync (con prune, y force en Argo CD), refresh, hard refresh, terminar un sync (Argo CD); ver [Apps](#apps-argo-cd-y-litecd) |
 
 Todo lo que borra o detiene pregunta antes, y dice qué se va: eliminar un
@@ -71,7 +71,7 @@ Como texto, en 80x24, antes:
  litek8s  1 Home 2 Clusters 3 Ctrs 4 Images 5 Vols 6 Space 7 Kube 8 Settings
 ┌ Cluster ui-design ───────────────────┐┌ Resources ───────────────────────────┐
 │● up  macOS VM, up 48m 12s            ││CPU    ██  24% of 1 CPU = 6% of 4     │
-│API      http://127.0.0.1:51814       ││Memory █████   644 MB / 4.1 GB        │
+│API     https://127.0.0.1:51814       ││Memory █████   644 MB / 4.1 GB        │
 │Docker   …tek8s/ui-design/docker.sock ││Disk      252 MB used, 44.4 GB free   │
 │Engine   API 27.5.1 (aarch64)         ││Ctrs   3/5 running   Pods 6/9         │
 │VM IP    192.168.64.37                ││Images 3  (93.3 MB)                   │
@@ -161,7 +161,7 @@ y la caja de docker debajo de ellos:
 │ deleted in the VM   ▍        480 MB  disk.img gives it … ││                                                          │
 ╰──────────────────────────────────────────────────────────╯╰──────────────────────────────────────────────────────────╯
 ╭─ connections · your tools point at ──────────────────────────────────────────────────────────────────────────────────╮
-│ API     http://127.0.0.1:58913                          ✗ docker context   orbstack                                  │
+│ API    https://127.0.0.1:58913                          ✗ docker context   orbstack                                  │
 │ Docker  ~/.litek8s/docker.sock                            DOCKER_HOST      unset                                     │
 │ Engine  API 27.5.1 (aarch64)                            ✓ kubectl context  litek8s-dev                               │
 │ VM IP   192.168.64.57                                     kubeconfig       ~/.kube/config                            │
@@ -299,7 +299,7 @@ Memoria, en la Mac (una VM recién creada corriendo el corpus de compatibilidad)
 
 El título también dice cuánta de su memoria puede usar el guest ahora, cuando
 eso es menos que toda: el techo de la VM, que crece según la demanda y se
-reduce cuando el guest está inactivo ([dev.md](../dev.md#memoria-en-macos)); lo
+reduce cuando el guest está inactivo ([dev.md](dev.md#memoria-en-macos)); lo
 que está por encima nunca se tocó, y macOS no cobra nada por ello.
 
 La cifra principal es lo que macOS le cobra al proceso de la VM (su huella
@@ -450,7 +450,7 @@ debajo (aquí en Linux, por SSH):
 ```
 ╭─ output ─────────────────────────────────────────────────────────────────────╮
 │$ litek8s dev up                                                              │
-│litek8s-dev ready in 0.10s (rootless, http://127.0.0.1:6443, kubectl context  │
+│litek8s-dev ready in 0.10s (rootless, https://127.0.0.1:6443, kubectl context │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 ```
 
@@ -502,7 +502,7 @@ confirmación:
 ### Contenedores y presupuestos
 
 En litek8s un proyecto de compose puede tener un presupuesto de recursos
-([docker.md](../docker.md#presupuestos-de-recursos-para-proyectos-de-compose)). Su fila
+([docker.md](docker.md#presupuestos-de-recursos-para-proyectos-de-compose)). Su fila
 muestra entonces la memoria del proyecto frente al presupuesto (el medidor que
 usa Home), las CPUs que usa de su presupuesto, y cuántos procesos se llevó el
 OOM killer; un contenedor que detuvo el OOM killer dice `OOMKilled` en lugar de
@@ -634,7 +634,7 @@ lo que la UI detectó sobre la terminal:
 ## Clusters
 
 `litek8s dev` corre tantos clusters como quieras en una VM o sandbox
-([dev.md](../dev.md#varios-clusters)); la vista 2 los lista, con el tamaño de
+([dev.md](dev.md#varios-clusters)); la vista 2 los lista, con el tamaño de
 la VM o del sandbox y lo que usa, y los demás contextos de tu kubeconfig (un
 cluster en casa, uno en la nube): `enter` sobre uno lo muestra en la vista
 Kubernetes, [en solo lectura](#clusters-de-solo-lectura) a menos que lo
@@ -708,7 +708,7 @@ nada: `pods –`, `ctrs – (engine not running)`, no `0/0` y `0 (0 B)`.
 ## Observar
 
 La vista 9, sobre las métricas, los logs y las alertas integrados del cluster
-([observability.md](../observability.md)):
+([observability.md](observability.md)):
 
 ```
  litek8s 1 Home 2 Clust 3 Ctrs 4 Imgs 5 Vols 6 Space 7 Kube 8 Set  9 Obs  ● dev
@@ -779,7 +779,7 @@ arrancó, así que la vista Settings (y nada más) te dice qué cambios todavía
 necesitan `d` y `u` en Home. "Config file" lo abre en `$VISUAL`/`$EDITOR` (`vi`
 si no hay) y lo verifica cuando el editor termina; una sección `docker:`
 modificada va de inmediato a la API de Docker del cluster en ejecución (sin
-reinicio, ver [docker.md](../docker.md#presupuestos-de-recursos-para-proyectos-de-compose)).
+reinicio, ver [docker.md](docker.md#presupuestos-de-recursos-para-proyectos-de-compose)).
 
 ## Contextos: apuntar tus herramientas a litek8s
 
@@ -844,7 +844,7 @@ reservada: tus hotkeys no pueden usarla.
 Un contexto cuenta como litek8s cuando es uno de los clusters de `litek8s dev`
 (`litek8s-<name>`, `lkdev-<name>` con `$LITEK8S_HOME`, comprobado contra los
 clusters en disco) o cuando su API server lo dice (`/version` reporta
-`v1.33.0+litek8s`; se pregunta una vez por contexto). Para modificar otro
+`v1.37.3+litek8s`; se pregunta una vez por contexto). Para modificar otro
 cluster desde aquí, inclúyelo en `ui.yaml`:
 
 ```yaml
@@ -1070,7 +1070,7 @@ En la fila de una app de ese árbol, `s`, `p`, `r`, `R`, `T` actúan sobre ella;
 en la fila de un recurso, `d`, `y`, `e`, `l` actúan sobre el objeto; `ctrl-r`
 lo recarga. Los syncs, refreshes y terminaciones son cambios: los clusters de
 solo lectura los rechazan como cualquier otro. Las mismas lecturas y acciones
-son herramientas de [`litek8s mcp`](../agents.md) (`applications_list`,
+son herramientas de [`litek8s mcp`](agents.md) (`applications_list`,
 `application_status`, `application_sync`, `application_refresh`).
 
 ### tree

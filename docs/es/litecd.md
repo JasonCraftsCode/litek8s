@@ -137,7 +137,7 @@ kubectl -n argocd get applications     # SYNC STATUS, HEALTH STATUS como con Arg
 ```
 
 Lo mismo sirve en un cluster de servidores de litek8s
-([Clusters por SSH](../clusters.md)) o en cualquier otro cluster conforme.
+([Clusters por SSH](clusters.md)) o en cualquier otro cluster conforme.
 Para probar un cambio en litecd mismo, construye la imagen directo en el
 almacén de imágenes de un cluster de desarrollo a través de su API de
 Docker, sin registry:
@@ -280,7 +280,7 @@ Detalles: [README de litecd](https://github.com/ideascoldigital/litecd#deprecate
 La vista **Apps** (`0`) de la interfaz de terminal lista las Applications
 que corre Argo CD o litecd, dice qué controlador las corre y su versión, y
 las sincroniza, refresca y muestra su diff solo a través de la API de
-Kubernetes: ver [Apps: Argo CD y litecd](../ui.md#apps-argo-cd-y-litecd). `D`
+Kubernetes: ver [Apps: Argo CD y litecd](ui.md#apps-argo-cd-y-litecd). `D`
 muestra el diff con git, que litecd publica para cada app fuera de sync como
 un Secret `<app>.diff` junto a ella; force y terminate son solo de Argo CD.
 
@@ -297,7 +297,7 @@ y el resultado del último sync por recurso:
 si litecd soporta cada una:
 
 ```bash
-cargo run -- check -f ruta/a/gitops      # en un checkout de litecd
+cargo run -- check -f path/to/gitops      # en un checkout de litecd
 ```
 
 ## Más
