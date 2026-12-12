@@ -355,8 +355,26 @@ impl Stored {
     }
 }
 
+// Index only labeled slices, sharing the compact object bytes with the store.
+// The slice name keeps reads in the same order as a namespace list.
+type SliceKey = (String, String, String);
+type SliceIndex = BTreeMap<SliceKey, Arc<[u8]>>;
+
+fn slice_key(key: &ObjectKey, object: &Value) -> Option<SliceKey> {
+    let service = super::service::endpoint_slice_service(object);
+    (!service.is_empty()).then(|| (key.namespace.clone(), service.to_owned(), key.name.clone()))
+}
+
+fn index_slices(objects: &BTreeMap<ObjectKey, Stored>) -> SliceIndex {
+    objects.range(range_start("discovery.k8s.io", "endpointslices", None)..)
+        .take_while(|(key, _)| key.group == "discovery.k8s.io" && key.resource == "endpointslices")
+        .filter_map(|(key, stored)| Some((slice_key(key, &stored.value())?, stored.json.clone())))
+        .collect()
+}
+
 struct Inner {
     objects: BTreeMap<ObjectKey, Stored>,
+    slices: SliceIndex,
     rv: u64,
     external_crds_rv: u64,
     history: VecDeque<HistoryEntry>,
@@ -499,6 +517,7 @@ impl Store {
         let (events, _) = broadcast::channel(FEED_CAPACITY);
         Ok(Self {
             inner: Mutex::new(Inner {
+                slices: index_slices(&objects),
                 objects,
                 rv,
                 external_crds_rv: 0,
@@ -738,6 +757,14 @@ impl Store {
         };
         let parse = |bytes: Arc<[u8]>| serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         Some((input.map(parse), node.map(parse), pods.into_iter().map(parse)))
+    }
+
+    pub(super) fn service_slices(&self, namespace: &str, service: &str) -> Vec<Value> {
+        let start = (namespace.to_owned(), service.to_owned(), String::new());
+        let slices: Vec<_> = self.inner.lock().unwrap().slices.range(start..)
+            .take_while(|((ns, svc, _), _)| ns == namespace && svc == service)
+            .map(|(_, bytes)| bytes.clone()).collect();
+        slices.into_iter().map(|bytes| serde_json::from_slice(&bytes).unwrap_or(Value::Null)).collect()
     }
 
     /// All objects of one resource, optionally restricted to a namespace, in
@@ -1078,6 +1105,7 @@ impl Store {
             let stored = Stored::new(&k, &v);
             (k, stored)
         }).collect();
+        inner.slices = index_slices(&inner.objects);
         inner.rv = rv;
         inner.external_crds_rv = rv;
         inner.history.clear();
@@ -1221,6 +1249,22 @@ impl Store {
             wal.append(rv, &key, (event != EventType::Deleted).then_some(&json[..]))?;
         }
         inner.rv = rv;
+        if key.group == "discovery.k8s.io" && key.resource == "endpointslices" {
+            let label = slice_key(&key, &stored);
+            if event == EventType::Deleted {
+                if let Some(label) = label {
+                    inner.slices.remove(&label);
+                }
+            } else {
+                // Only a label change needs the previous object's decoded value.
+                let replaced = label.is_some_and(|label| inner.slices.insert(label, json.clone()).is_some());
+                if !replaced && event == EventType::Modified
+                    && let Some(old) = inner.objects.get(&key).and_then(|old| slice_key(&key, &old.value()))
+                {
+                    inner.slices.remove(&old);
+                }
+            }
+        }
         let previous_rv = if event == EventType::Deleted {
             inner.objects.remove(&key);
             None
@@ -1780,6 +1824,39 @@ impl Drop for Wal {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn service_slice_index_tracks_labels_replay_restore_and_external_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(Some(dir.path())).unwrap();
+        let key = |ns, name| ObjectKey::new("discovery.k8s.io", "endpointslices", ns, name);
+        let slice = |name, service| json!({"metadata":{"name":name,"labels":{"kubernetes.io/service-name":service}}});
+        let a = key("ns", "a");
+        store.create(key("other", "a"), slice("a", "web")).unwrap();
+        store.create(key("ns", "b"), slice("b", "web")).unwrap();
+        store.create(a.clone(), slice("a", "web")).unwrap();
+        let mut updated = slice("a", "web");
+        updated["ports"] = json!([{"port":80}]);
+        store.update(a.clone(), updated, None).unwrap();
+        let web = store.service_slices("ns", "web");
+        assert_eq!(web.len(), 2);
+        assert_eq!(web[0]["ports"][0]["port"], 80);
+        drop(store);
+        let store = Store::open(Some(dir.path())).unwrap();
+        assert_eq!(store.service_slices("ns", "web"), web);
+        store.update(a.clone(), slice("a", "db"), None).unwrap();
+        assert_eq!(store.service_slices("ns", "web"), web[1..]);
+        assert_eq!(store.service_slices("ns", "db").len(), 1);
+        store.update(a.clone(), json!({"metadata":{"name":"a"}}), None).unwrap();
+        assert!(store.service_slices("ns", "db").is_empty());
+        let store = Store::open(None).unwrap();
+        store.apply_external(vec![(a.clone(), Some(slice("a", "old")), 1)]);
+        store.restore(vec![(a.clone(), slice("a", "web"))], 2);
+        assert!(store.service_slices("ns", "old").is_empty());
+        assert_eq!(store.service_slices("ns", "web").len(), 1);
+        store.apply_external(vec![(a, None, 3)]);
+        assert!(store.service_slices("ns", "web").is_empty());
+    }
 
     fn encryption_config(
         keys: &[(&str, u8)],

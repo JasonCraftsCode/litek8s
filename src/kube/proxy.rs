@@ -79,43 +79,15 @@ pub(crate) async fn service(state: &Arc<ApiState>, ns: &str, name_port: &str, pa
     let svc = state
         .get_object("", "services", ns, &name)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "NotFound", format!("services \"{name}\" not found")))?;
-    let ports: Vec<Value> = svc.pointer("/spec/ports").and_then(Value::as_array).cloned().unwrap_or_default();
-    let svc_port = if port.is_empty() {
-        ports.first().cloned()
-    } else {
-        ports
-            .iter()
-            .find(|p| p.get("name").and_then(Value::as_str) == Some(port.as_str()) || p.get("port").and_then(Value::as_u64).map(|n| n.to_string()) == Some(port.clone()))
-            .cloned()
-    }
-    .ok_or_else(|| unavailable(format!("no service port {port:?} found for service \"{name}\"")))?;
-    let port_name = svc_port.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-    let endpoints = state.get_object("", "endpoints", ns, &name);
-    for subset in endpoints.as_ref().and_then(|e| e.get("subsets")).and_then(Value::as_array).into_iter().flatten() {
-        let target = subset
-            .get("ports")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .find(|p| p.get("name").and_then(Value::as_str).unwrap_or_default() == port_name)
-            .and_then(|p| p.get("port"))
-            .and_then(Value::as_u64);
-        let Some(target) = target else { continue };
-        for addr in subset.get("addresses").and_then(Value::as_array).into_iter().flatten() {
-            if addr.pointer("/targetRef/kind").and_then(Value::as_str) != Some("Pod") {
-                continue;
-            }
-            let pod_name = util::s(addr, "/targetRef/name");
-            let pod_ns = match util::s(addr, "/targetRef/namespace") {
-                "" => ns,
-                other => other,
-            };
-            if let Some(pod) = state.get_object("", "pods", pod_ns, pod_name) {
-                return relay(state, &pod, target as u16, path, req, &format!("/api/v1/namespaces/{ns}/services/{name_port}/proxy"), wants_tls(name_port)).await;
-            }
-        }
-    }
-    Err(unavailable(format!("no endpoints available for service \"{name}\"")))
+    let number = port.parse::<u16>().ok();
+    let svc_port = svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten()
+        .find(|p| super::service::port_protocol(p).eq_ignore_ascii_case("TCP") &&
+            (port.is_empty() || util::s(p, "/name") == port || number.is_some() && super::service::port_number(p, "/port") == number))
+        .ok_or_else(|| unavailable(format!("no service port {port:?} found for service \"{name}\"")))?;
+    let (pod, target) = super::service::ready_backend(state, ns, &name, svc_port, |address, ip, target| {
+        super::service::endpoint_pod(state, ns, address, ip).map(|pod| (pod, target))
+    }).map_err(|_| unavailable(format!("no endpoints available for service \"{name}\"")))?;
+    relay(state, &pod, target, path, req, &format!("/api/v1/namespaces/{ns}/services/{name_port}/proxy"), wants_tls(name_port)).await
 }
 
 async fn relay(state: &Arc<ApiState>, pod: &Value, port: u16, path: &str, req: &Req, prefix: &str, tls: bool) -> Result<Response<Body>, ApiError> {

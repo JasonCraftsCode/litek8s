@@ -22,6 +22,7 @@ use tokio::net::{TcpListener, UdpSocket};
 use super::ip::{Cidr, pod_ips, service_ips};
 use super::controllers::util;
 use super::server::ApiState;
+use super::service::{endpoint_port, port_number, port_protocol};
 
 pub const DOMAIN: &str = "cluster.local";
 const TTL: u32 = 5;
@@ -101,13 +102,23 @@ async fn bind_at(
 
 pub async fn serve(api: Arc<ApiState>, socket: UdpSocket) {
     let socket = Arc::new(socket);
+    // Bound tasks and open upstream sockets even when all resolvers stall.
+    let slots = Arc::new(tokio::sync::Semaphore::new(256));
     let mut buf = vec![0u8; 1500];
     loop {
         let Ok((n, peer)) = socket.recv_from(&mut buf).await else { continue };
+        let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
         let query = buf[..n].to_vec();
         let (api, socket) = (api.clone(), socket.clone());
         tokio::spawn(async move {
-            if let Some(reply) = answer(&api, &query, peer.ip()).await {
+            let _slot = slot;
+            if let Some(mut reply) = answer(&api, &query, peer.ip()).await {
+                if reply.len() > 65_507 {
+                    let Some((_, _, end)) = parse_question(&query) else { return };
+                    reply.truncate(end);
+                    reply[2] |= 0x02;
+                    reply[6..12].fill(0);
+                }
                 let _ = socket.send_to(&reply, peer).await;
             }
         });
@@ -117,23 +128,27 @@ pub async fn serve(api: Arc<ApiState>, socket: UdpSocket) {
 /// DNS over TCP (length-prefixed messages) on the same address.
 pub async fn serve_tcp(api: Arc<ApiState>, listener: tokio::net::TcpListener) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let slots = Arc::new(tokio::sync::Semaphore::new(128));
     loop {
+        let Ok(slot) = slots.clone().acquire_owned().await else { return };
         let Ok((mut conn, peer)) = listener.accept().await else { continue };
         let api = api.clone();
         tokio::spawn(async move {
+            let _slot = slot;
+            let idle = Duration::from_secs(30);
             loop {
                 let mut len = [0u8; 2];
-                if conn.read_exact(&mut len).await.is_err() {
+                if !matches!(tokio::time::timeout(idle, conn.read_exact(&mut len)).await, Ok(Ok(_))) {
                     return;
                 }
                 let mut query = vec![0u8; u16::from_be_bytes(len) as usize];
-                if conn.read_exact(&mut query).await.is_err() {
+                if !matches!(tokio::time::timeout(idle, conn.read_exact(&mut query)).await, Ok(Ok(_))) {
                     return;
                 }
                 let Some(reply) = answer(&api, &query, peer.ip()).await else { return };
                 let mut out = (reply.len() as u16).to_be_bytes().to_vec();
                 out.extend_from_slice(&reply);
-                if conn.write_all(&out).await.is_err() {
+                if !matches!(tokio::time::timeout(idle, conn.write_all(&out)).await, Ok(Ok(_))) {
                     return;
                 }
             }
@@ -143,13 +158,15 @@ pub async fn serve_tcp(api: Arc<ApiState>, listener: tokio::net::TcpListener) {
 
 async fn answer(api: &ApiState, query: &[u8], client: std::net::IpAddr) -> Option<Vec<u8>> {
     let (name, qtype, end) = parse_question(query)?;
+    if query[2] & 0x80 != 0 { return None; }
     if let Some(answers) = EXTRA_RESOLVER.get().and_then(|r| r(client, &name)) {
         // A name known here: its addresses for A (and ANY), no records for
         // other types (AAAA), never NXDOMAIN.
         let records = if matches!(qtype, TYPE_A | TYPE_ANY) { answers.into_iter().map(Record::A).collect() } else { Vec::new() };
         return Some(build_reply(query, end, qtype, Some(records)));
     }
-    if name.ends_with(DOMAIN) || reverse_ip(&name).is_some_and(|ip| reverse_ours(api, ip)) {
+    if name.strip_suffix(DOMAIN).is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('.'))
+        || reverse_ip(&name).is_some_and(|ip| reverse_ours(api, ip)) {
         let records = resolve(api, &name, qtype);
         Some(build_reply(query, end, qtype, records))
     } else {
@@ -157,7 +174,7 @@ async fn answer(api: &ApiState, query: &[u8], client: std::net::IpAddr) -> Optio
         // VM finishes after the API server starts, VPNs).
         let conf = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
         for upstream in upstream_resolvers(&conf) {
-            if let Some(reply) = forward(query, upstream).await {
+            if let Some(reply) = forward(query, end, upstream).await {
                 return Some(reply);
             }
         }
@@ -183,14 +200,25 @@ fn upstream_resolvers(conf: &str) -> Vec<SocketAddr> {
     ips.into_iter().map(|ip| SocketAddr::new(ip, 53)).collect()
 }
 
-async fn forward(query: &[u8], upstream: SocketAddr) -> Option<Vec<u8>> {
-    let local: SocketAddr = if upstream.is_ipv6() { (std::net::Ipv6Addr::UNSPECIFIED, 0).into() } else { (std::net::Ipv4Addr::UNSPECIFIED, 0).into() };
+async fn forward(query: &[u8], end: usize, upstream: SocketAddr) -> Option<Vec<u8>> {
+    let local: SocketAddr = if upstream.is_ipv6() { (Ipv6Addr::UNSPECIFIED, 0).into() } else { (Ipv4Addr::UNSPECIFIED, 0).into() };
     let socket = UdpSocket::bind(local).await.ok()?;
-    socket.send_to(query, upstream).await.ok()?;
+    socket.connect(upstream).await.ok()?;
+    socket.send(query).await.ok()?;
     let mut buf = vec![0u8; 4096];
-    let n = tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut buf)).await.ok()?.ok()?;
-    buf.truncate(n);
-    Some(buf)
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let n = tokio::time::timeout_at(deadline, socket.recv(&mut buf)).await.ok()?.ok()?;
+        // The connected socket fixes the peer. Also bind the answer to this
+        // transaction, opcode, question name, type and class.
+        if n >= end && buf[..2] == query[..2] && buf[2] & 0xf8 == (0x80 | (query[2] & 0x78))
+            && buf[4..6] == [0, 1] && buf[12..end - 4].eq_ignore_ascii_case(&query[12..end - 4])
+            && buf[end - 4..end] == query[end - 4..end]
+        {
+            buf.truncate(n);
+            return Some(buf);
+        }
+    }
 }
 
 /// (lowercased name without the trailing dot, qtype, offset after the question)
@@ -206,17 +234,18 @@ fn parse_question(packet: &[u8]) -> Option<(String, u16, usize)> {
         if len == 0 {
             break;
         }
-        if len & 0xc0 != 0 {
+        if len & 0xc0 != 0 || pos + len - 12 >= 255 {
             return None;
         }
         labels.push(String::from_utf8_lossy(packet.get(pos..pos + len)?).to_ascii_lowercase());
         pos += len;
     }
-    let qtype = u16::from_be_bytes([*packet.get(pos)?, *packet.get(pos + 1)?]);
+    let question = packet.get(pos..pos + 4)?;
+    let qtype = u16::from_be_bytes([question[0], question[1]]);
     Some((labels.join("."), qtype, pos + 4))
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Record {
     A(Ipv4Addr),
     Aaaa(Ipv6Addr),
@@ -279,7 +308,7 @@ fn resolve(api: &ApiState, name: &str, qtype: u16) -> Option<Vec<Record>> {
     if let Some(ip) = reverse_ip(name) {
         return reverse(api, ip).map(|n| if matches!(qtype, TYPE_PTR | TYPE_ANY) { vec![Record::Ptr(n)] } else { Vec::new() });
     }
-    let all = records(api, name)?;
+    let all = records(api, name, qtype)?;
     // A CNAME answers every type; otherwise only matching records.
     if let Some(c) = all.iter().find(|r| matches!(r, Record::Cname(_))) {
         return Some(vec![c.clone()]);
@@ -304,7 +333,7 @@ fn reverse(api: &ApiState, ip: IpAddr) -> Option<String> {
     let (eps, _) = api.store().list("", "endpoints", None);
     for ep in &eps {
         let (ns, svc) = util::ns_name(ep);
-        for a in ep.get("subsets").and_then(Value::as_array).into_iter().flatten().flat_map(|s| s.get("addresses").and_then(Value::as_array).cloned().unwrap_or_default()) {
+        for a in ep.get("subsets").and_then(Value::as_array).into_iter().flatten().flat_map(|s| array(s, "/addresses")) {
             if a.get("ip").and_then(Value::as_str).and_then(|s| s.parse::<IpAddr>().ok()) == Some(ip) {
                 if let Some(h) = a.get("hostname").and_then(Value::as_str) {
                     return Some(fqdn(&[h, &svc, &ns, "svc"]));
@@ -318,47 +347,46 @@ fn reverse(api: &ApiState, ip: IpAddr) -> Option<String> {
         .map(|p| fqdn(&[&dashed_ip(ip), util::s(p, "/metadata/namespace"), "pod"]))
 }
 
-/// Every record of a cluster name.
-fn records(api: &ApiState, name: &str) -> Option<Vec<Record>> {
+/// Only look up the endpoint data needed by this question.
+fn records(api: &ApiState, name: &str, qtype: u16) -> Option<Vec<Record>> {
     let rest = name.strip_suffix(DOMAIN)?.trim_end_matches('.');
     let parts: Vec<&str> = rest.split('.').collect();
     match parts.as_slice() {
         [port, proto, svc, ns, "svc"] if port.starts_with('_') && proto.starts_with('_') => {
             let service = api.get_object("", "services", ns, svc)?;
-            let all = srv_records(api, &service);
-            let (port, proto) = (&port[1..], &proto[1..]);
-            let named: Vec<Record> = all.into_iter().filter(|(n, p, _)| n == port && p.eq_ignore_ascii_case(proto)).map(|(_, _, r)| r).collect();
-            if named.is_empty() { None } else { Some(named) }
+            let slices = headless_slices(api, &service, ns, svc);
+            let named = srv_records(api, &service, &slices, Some((&port[1..], &proto[1..])));
+            (!named.is_empty()).then_some(named)
         }
         [svc, ns, "svc"] => {
             let service = api.get_object("", "services", ns, svc)?;
             if util::s(&service, "/spec/type") == "ExternalName" {
                 return Some(vec![Record::Cname(util::s(&service, "/spec/externalName").trim_end_matches('.').to_string())]);
             }
-            let mut out: Vec<Record> = if util::s(&service, "/spec/clusterIP") == "None" {
-                endpoint_ips(api, ns, svc, None).into_iter().map(Record::from).collect()
-            } else {
-                service_ips(&service).map(Record::from).collect()
-            };
-            out.extend(srv_records(api, &service).into_iter().map(|(_, _, r)| r));
+            if !matches!(qtype, TYPE_A | TYPE_AAAA | TYPE_SRV | TYPE_ANY) {
+                return Some(Vec::new());
+            }
+            let slices = headless_slices(api, &service, ns, svc);
+            let mut out = Vec::new();
+            if qtype != TYPE_SRV {
+                if util::s(&service, "/spec/clusterIP") == "None" {
+                    out.extend(endpoint_ips(api, ns, svc, &slices, None).into_iter().map(Record::from));
+                } else {
+                    out.extend(service_ips(&service).map(Record::from));
+                }
+            }
+            if matches!(qtype, TYPE_SRV | TYPE_ANY) {
+                out.extend(srv_records(api, &service, &slices, None));
+            }
             Some(out)
         }
         [host, svc, ns, "svc"] => {
             api.get_object("", "services", ns, svc)?;
-            let ips = endpoint_ips(api, ns, svc, Some(host));
-            if ips.is_empty() {
-                // A pod with this hostname and subdomain, ready or not.
-                let (pods, _) = api.store().list("", "pods", Some(ns));
-                let ip = pods.iter().find(|p| {
-                    let hostname = match util::s(p, "/spec/hostname") {
-                        "" => util::name(p),
-                        h => h.to_string(),
-                    };
-                    hostname == *host && util::s(p, "/spec/subdomain") == *svc
-                });
-                return ip.map(|p| pod_ips(p).map(Record::from).collect());
-            }
-            Some(ips.into_iter().map(Record::from).collect())
+            let slices = api.store().service_slices(ns, svc);
+            let ips = endpoint_ips(api, ns, svc, &slices, Some(host));
+            // Endpoint readiness (including publishNotReadyAddresses) and
+            // membership are decided by the publisher, not by Pod subdomain.
+            (!ips.is_empty()).then(|| ips.into_iter().map(Record::from).collect())
         }
         [dashed, _ns, "pod"] => dashed.replace('-', ".").parse().ok().map(|ip| vec![Record::A(ip)])
             .or_else(|| dashed.replace('-', ":").parse().ok().map(|ip| vec![Record::Aaaa(ip)])),
@@ -367,64 +395,57 @@ fn records(api: &ApiState, name: &str) -> Option<Vec<Record>> {
     }
 }
 
-/// (port name, protocol, SRV record) for each named port of a Service: the
-/// service name for a ClusterIP, each endpoint's name when headless.
-fn srv_records(api: &ApiState, service: &Value) -> Vec<(String, String, Record)> {
+fn headless_slices(api: &ApiState, service: &Value, ns: &str, svc: &str) -> Vec<Value> {
+    if util::s(service, "/spec/clusterIP") == "None" {
+        api.store().service_slices(ns, svc)
+    } else {
+        Vec::new()
+    }
+}
+
+fn srv_records(api: &ApiState, service: &Value, slices: &[Value], named: Option<(&str, &str)>) -> Vec<Record> {
     let (ns, svc) = util::ns_name(service);
     let headless = util::s(service, "/spec/clusterIP") == "None";
+    let legacy = (headless && slices.is_empty()).then(|| api.get_object("", "endpoints", &ns, &svc)).flatten();
     let mut out = Vec::new();
-    for port in service.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten() {
-        let pname = util::s(port, "/name").to_string();
-        if pname.is_empty() {
+    for port in array(service, "/spec/ports") {
+        let name = util::s(port, "/name");
+        if name.is_empty() || named.is_some_and(|(n, proto)| n != name || !port_protocol(port).eq_ignore_ascii_case(proto)) {
             continue;
         }
-        let proto = match util::s(port, "/protocol") {
-            "" => "TCP".to_string(),
-            p => p.to_string(),
-        };
         if !headless {
-            let p = port.get("port").and_then(Value::as_u64).unwrap_or(0) as u16;
-            out.push((pname.clone(), proto.clone(), Record::Srv { port: p, target: fqdn(&[&svc, &ns, "svc"]) }));
-            continue;
-        }
-        let slices = service_slices(api, &ns, &svc);
-        if !slices.is_empty() {
-            for slice in &slices {
-                let Some(p) = array(slice, "/ports").iter().find(|p| util::s(p, "/name") == pname) else { continue; };
-                let p = p.get("port").and_then(Value::as_u64).unwrap_or(0) as u16;
-                for endpoint in ready_slice_endpoints(slice) {
-                    for ip in slice_ips(endpoint) {
-                        let host = endpoint["hostname"].as_str().map(str::to_string).unwrap_or_else(|| dashed_ip(ip));
-                        let record = (pname.clone(), proto.clone(), Record::Srv { port: p, target: fqdn(&[&host, &svc, &ns, "svc"]) });
-                        if !out.contains(&record) { out.push(record); }
-                    }
-                }
+            if let Some(port) = port_number(port, "/port") {
+                out.push(Record::Srv { port, target: fqdn(&[&svc, &ns, "svc"]) });
             }
             continue;
         }
-        let Some(ep) = api.get_object("", "endpoints", &ns, &svc) else { continue };
-        for subset in ep.get("subsets").and_then(Value::as_array).into_iter().flatten() {
-            let Some(p) = subset.get("ports").and_then(Value::as_array).into_iter().flatten().find(|p| util::s(p, "/name") == pname) else { continue };
-            let p = p.get("port").and_then(Value::as_u64).unwrap_or(0) as u16;
-            for a in subset.get("addresses").and_then(Value::as_array).into_iter().flatten() {
-                let host = match a.get("hostname").and_then(Value::as_str) {
-                    Some(h) => h.to_string(),
-                    None => util::s(a, "/ip").replace('.', "-"),
-                };
-                out.push((pname.clone(), proto.clone(), Record::Srv { port: p, target: fqdn(&[&host, &svc, &ns, "svc"]) }));
+        for slice in slices {
+            let Some(port) = endpoint_port(slice, port) else { continue };
+            for endpoint in ready_slice_endpoints(slice) {
+                for ip in slice_ips(endpoint) {
+                    let host = endpoint["hostname"].as_str().map(str::to_string).unwrap_or_else(|| dashed_ip(ip));
+                    out.push(Record::Srv { port, target: fqdn(&[&host, &svc, &ns, "svc"]) });
+                }
+            }
+        }
+        if let Some(ep) = &legacy {
+            for subset in array(ep, "/subsets") {
+                let Some(port) = endpoint_port(subset, port) else { continue };
+                for address in array(subset, "/addresses") {
+                    let host = address["hostname"].as_str().map(str::to_string)
+                        .unwrap_or_else(|| util::s(address, "/ip").replace(['.', ':'], "-"));
+                    out.push(Record::Srv { port, target: fqdn(&[&host, &svc, &ns, "svc"]) });
+                }
             }
         }
     }
+    out.sort_unstable();
+    out.dedup();
     out
 }
 
 fn array<'a>(obj: &'a Value, path: &str) -> &'a [Value] {
     obj.pointer(path).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default()
-}
-
-fn service_slices(api: &ApiState, ns: &str, svc: &str) -> Vec<Value> {
-    let (slices, _) = api.store().list("discovery.k8s.io", "endpointslices", Some(ns));
-    slices.into_iter().filter(|slice| super::service::endpoint_slice_service(slice) == svc).collect()
 }
 
 pub(super) fn ready_slice_endpoints(slice: &Value) -> impl Iterator<Item = &Value> {
@@ -436,8 +457,7 @@ pub(super) fn slice_ips(endpoint: &Value) -> impl Iterator<Item = IpAddr> {
 }
 
 /// Ready addresses of a Service's Endpoints, optionally for one hostname.
-fn endpoint_ips(api: &ApiState, ns: &str, svc: &str, host: Option<&str>) -> Vec<IpAddr> {
-    let slices = service_slices(api, ns, svc);
+fn endpoint_ips(api: &ApiState, ns: &str, svc: &str, slices: &[Value], host: Option<&str>) -> Vec<IpAddr> {
     if !slices.is_empty() {
         let mut ips: Vec<_> = slices.iter().flat_map(ready_slice_endpoints).flat_map(|ep| {
             slice_ips(ep).filter(move |ip| host.is_none_or(|h| {
@@ -453,7 +473,7 @@ fn endpoint_ips(api: &ApiState, ns: &str, svc: &str, host: Option<&str>) -> Vec<
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .flat_map(|s| s.get("addresses").and_then(Value::as_array).cloned().unwrap_or_default())
+        .flat_map(|s| array(s, "/addresses"))
         .filter(|a| {
             host.is_none_or(|h| {
                 a.get("hostname").and_then(Value::as_str) == Some(h)
@@ -484,7 +504,7 @@ fn build_reply(query: &[u8], question_end: usize, _qtype: u16, answers: Option<V
     out.extend_from_slice(&(records.len() as u16).to_be_bytes());
     out.extend_from_slice(&[0, 0, 0, 0]);
     out.extend_from_slice(&query[12..question_end]);
-    for r in records {
+    for (index, r) in records.into_iter().enumerate() {
         out.extend_from_slice(&[0xc0, 0x0c]);
         let (rtype, data) = match r {
             Record::A(ip) => (TYPE_A, ip.octets().to_vec()),
@@ -506,6 +526,14 @@ fn build_reply(query: &[u8], question_end: usize, _qtype: u16, answers: Option<V
                 (TYPE_SRV, d)
             }
         };
+        // Keep the TCP length prefix representable, even with thousands of
+        // addresses. Truncate only between whole resource records.
+        if out.len() + 10 + data.len() > u16::MAX as usize {
+            out.truncate(out.len() - 2);
+            out[2] |= 0x02;
+            out[6..8].copy_from_slice(&(index as u16).to_be_bytes());
+            break;
+        }
         out.extend_from_slice(&rtype.to_be_bytes());
         out.extend_from_slice(&CLASS_IN.to_be_bytes());
         out.extend_from_slice(&TTL.to_be_bytes());
@@ -600,6 +628,72 @@ mod tests {
         let reverse = format!("{:032x}", u128::from(aaaa)).chars().rev().map(|c| c.to_string()).collect::<Vec<_>>().join(".") + ".ip6.arpa";
         assert_eq!(reverse_ip(&reverse), Some(aaaa.into()));
         assert_eq!(resolve(&api, &reverse, TYPE_PTR), Some(vec![Record::Ptr("vip.default.svc.cluster.local".into())]));
+    }
+
+    #[test]
+    fn headless_records_use_published_members_and_matching_ports() {
+        use serde_json::json;
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.create_object("", "services", Some("default"), json!({
+            "metadata":{"name":"db"}, "spec":{"clusterIP":"None","ports":[{"name":"sql","port":5432}]}
+        })).unwrap();
+        for (name, port) in [
+            ("one", json!({"name":"sql","port":5433})),
+            ("two", json!({"name":"sql","protocol":"TCP","port":5433})),
+            ("udp", json!({"name":"sql","protocol":"UDP","port":53})),
+            ("absent", json!({"name":"sql"})),
+        ] {
+            api.create_object("discovery.k8s.io", "endpointslices", Some("default"), json!({
+                "metadata":{"name":name,"labels":{"kubernetes.io/service-name":"db"}},
+                "addressType":"IPv4", "ports":[port],
+                "endpoints":[{"addresses":["10.1.0.1"],"hostname":"primary"}]
+            })).unwrap();
+        }
+        let target = "primary.db.default.svc.cluster.local".to_string();
+        assert_eq!(resolve(&api, "_sql._tcp.db.default.svc.cluster.local", TYPE_SRV),
+            Some(vec![Record::Srv { port: 5433, target }]));
+        assert_eq!(resolve(&api, "_sql._udp.db.default.svc.cluster.local", TYPE_SRV), None);
+        assert_eq!(resolve(&api, "db.default.svc.cluster.local", TYPE_A),
+            Some(vec![Record::A(Ipv4Addr::new(10, 1, 0, 1))]));
+        api.store().create(super::super::store::ObjectKey::new("", "pods", "default", "other"), json!({
+            "metadata":{"name":"other"}, "spec":{"hostname":"extra","subdomain":"db"},
+            "status":{"podIP":"10.1.0.2"}
+        })).unwrap();
+        assert_eq!(resolve(&api, "extra.db.default.svc.cluster.local", TYPE_A), None);
+    }
+
+    #[tokio::test]
+    async fn forwarding_ignores_unrelated_datagrams() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream = server.local_addr().unwrap();
+        let q = query("example.org", TYPE_A);
+        let expected = build_reply(&q, q.len(), TYPE_A, Some(vec![]));
+        let respond = async {
+            let mut buf = [0; 512];
+            let (_, peer) = server.recv_from(&mut buf).await.unwrap();
+            for index in [0, 2, 13, q.len() - 3, q.len() - 1] {
+                let mut invalid = expected.clone();
+                invalid[index] ^= 0x80;
+                server.send_to(&invalid, peer).await.unwrap();
+            }
+            server.send_to(&expected, peer).await.unwrap();
+        };
+        let (_, reply) = tokio::join!(respond, forward(&q, q.len(), upstream));
+        assert_eq!(reply, Some(expected));
+    }
+
+    #[test]
+    fn rejects_incomplete_questions_and_bounds_large_responses() {
+        let q = query("db.default.svc.cluster.local", TYPE_A);
+        for end in 0..q.len() {
+            assert!(parse_question(&q[..end]).is_none());
+        }
+        let long = vec!["x".repeat(63); 4].join(".");
+        assert!(parse_question(&query(&long, TYPE_A)).is_none());
+        let reply = build_reply(&q, q.len(), TYPE_A, Some(vec![Record::A(Ipv4Addr::LOCALHOST); 5000]));
+        assert_ne!(reply[2] & 0x02, 0);
+        assert!(reply.len() <= u16::MAX as usize);
+        assert_eq!(reply.len(), q.len() + 16 * usize::from(u16::from_be_bytes([reply[6], reply[7]])));
     }
 
     #[test]

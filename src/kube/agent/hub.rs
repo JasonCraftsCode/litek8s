@@ -1627,8 +1627,8 @@ fn service_link_object(service: &Value) -> Value {
 fn service_update(api: &ApiState, ns: &str, name: &str, bundled: bool) -> Message {
     let service = api.get_object("", "services", ns, name);
     let endpoints = if bundled && service.is_some() {
-        let (slices, _) = api.store().list("discovery.k8s.io", "endpointslices", Some(ns));
-        bundled_endpoints(api, ns, name, slices.iter().filter(|slice| endpoint_slice_service(slice) == name))
+        let slices = api.store().service_slices(ns, name);
+        bundled_endpoints(api, ns, name, slices.iter())
     } else { None };
     Message::ServiceUpdate {
         namespace: ns.to_string(),

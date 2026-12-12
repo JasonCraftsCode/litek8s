@@ -834,32 +834,17 @@ pub(crate) struct Backend {
 /// A ready backend of a Service port.
 pub(crate) fn resolve_service(api: &ApiState, ns: &str, name: &str, port: i64) -> Result<Backend> {
     let svc = api.get_object("", "services", ns, name).with_context(|| format!("service \"{ns}/{name}\" not found"))?;
-    let ports = svc.pointer("/spec/ports").and_then(Value::as_array).cloned().unwrap_or_default();
-    let svc_port = ports
-        .iter()
-        .find(|p| p.get("port").and_then(Value::as_i64) == Some(port))
-        .or_else(|| ports.first())
+    let svc_port = svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten()
+        .find(|p| p["port"].as_i64() == Some(port) && super::service::port_protocol(p).eq_ignore_ascii_case("TCP"))
         .with_context(|| format!("service \"{ns}/{name}\" has no port {port}"))?;
-    let ep = api.get_object("", "endpoints", ns, name).with_context(|| format!("no endpoints for service \"{ns}/{name}\""))?;
-    let port_name = util::s(svc_port, "/name");
-    for subset in ep.get("subsets").and_then(Value::as_array).into_iter().flatten() {
-        let Some(ip) = subset.pointer("/addresses/0/ip").and_then(Value::as_str) else { continue };
-        let ports = subset.get("ports").and_then(Value::as_array).cloned().unwrap_or_default();
-        let target = ports
-            .iter()
-            .find(|p| util::s(p, "/name") == port_name)
-            .or_else(|| ports.first())
-            .and_then(|p| p.get("port").and_then(Value::as_i64));
-        if let Some(target) = target {
-            return Ok(Backend {
-                addr: format!("{ip}:{target}"),
-                node: util::s(subset, "/addresses/0/nodeName").to_string(),
-                pod_uid: util::s(subset, "/addresses/0/targetRef/uid").to_string(),
-                port: target as u16,
-            });
+    super::service::ready_backend(api, ns, name, svc_port, |address, ip, target| {
+        let mut backend = Backend { addr: std::net::SocketAddr::new(ip, target).to_string(), port: target, ..Default::default() };
+        if let Some(pod) = super::service::endpoint_pod(api, ns, address, ip) {
+            backend.node = util::s(&pod, "/spec/nodeName").to_owned();
+            backend.pod_uid = util::uid(&pod);
         }
-    }
-    bail!("no ready endpoints for service \"{ns}/{name}\"")
+        Some(backend)
+    })
 }
 
 pub(crate) trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
@@ -2695,6 +2680,34 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn service_resolution_prefers_ready_slices_and_checks_tunnel_identity() {
+        let api = api();
+        service(&api, 8443, json!([{"addresses":[{"ip":"10.0.0.1"}],"ports":[{"name":"https","port":8443}]}]));
+        let publish = |name, port, ready| put(&api, "discovery.k8s.io", "endpointslices", "default", json!({
+            "metadata":{"name":name,"labels":{"kubernetes.io/service-name":"hook"}},
+            "addressType":"IPv6","ports":[port],
+            "endpoints":[{"conditions":{"ready":ready},"addresses":["fd42::10"]}]
+        }));
+        publish("a", json!({"name":"https","port":443}), false);
+        publish("b", json!({"name":"https","port":444,"protocol":"UDP"}), true);
+        publish("c", json!({"name":"metrics","port":9090}), true);
+        assert!(resolve_service(&api, "default", "hook", 443).is_err());
+        publish("d", json!({"name":"https","port":8443}), true);
+        assert_eq!(resolve_service(&api, "default", "hook", 443).unwrap().addr, "[fd42::10]:8443");
+
+        put(&api, "", "pods", "default", json!({
+            "metadata":{"name":"server","uid":"current"},"status":{"podIP":"fd42::10"}
+        }));
+        let matches = |namespace, uid, ip: &str| super::super::service::endpoint_pod(&api, "default",
+            &json!({"targetRef":{"kind":"Pod","name":"server","namespace":namespace,"uid":uid}}),
+            ip.parse().unwrap()).is_some();
+        assert!(matches("default", "current", "fd42::10"));
+        assert!(!matches("other", "current", "fd42::10"));
+        assert!(!matches("default", "previous", "fd42::10"));
+        assert!(!matches("default", "current", "fd42::11"));
+    }
+
+    #[test]
     fn resolve_service_picks_the_named_port_of_a_ready_address() {
         let api = api();
         let err = |r: Result<Backend>| format!("{:#}", r.err().unwrap());
@@ -2710,13 +2723,14 @@ pub(super) mod tests {
         service(
             &api,
             8443,
-            json!([{"addresses": [{"ip": "10.0.0.7", "nodeName": "n1", "targetRef": {"kind": "Pod", "uid": "u-1"}}], "ports": [{"name": "metrics", "port": 9100}, {"name": "https", "port": 8443}]}]),
+            json!([{"addresses": [{"ip": "10.0.0.7", "nodeName": "n1", "targetRef": {"kind": "Pod", "name": "server", "uid": "u-1"}}], "ports": [{"name": "metrics", "port": 9100}, {"name": "https", "port": 8443}]}]),
         );
+        put(&api, "", "pods", "default", json!({
+            "metadata":{"name":"server","uid":"u-1"}, "spec":{"nodeName":"n1"}, "status":{"podIP":"10.0.0.7"}
+        }));
         let b = resolve_service(&api, "default", "hook", 443).unwrap();
         assert_eq!((b.addr.as_str(), b.node.as_str(), b.pod_uid.as_str(), b.port), ("10.0.0.7:8443", "n1", "u-1", 8443));
-        // An unknown port falls back to the first one.
-        let b = resolve_service(&api, "default", "hook", 1234).unwrap();
-        assert_eq!(b.addr, "10.0.0.7:9100");
+        assert!(resolve_service(&api, "default", "hook", 1234).is_err());
 
         let api = self::api();
         put(&api, "", "services", "default", json!({"metadata": {"name": "hook", "namespace": "default"}, "spec": {}}));

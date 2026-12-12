@@ -77,9 +77,8 @@ pub(crate) fn reconcile_service(api: &ApiState, ns: &str, name: &str) -> Result<
         return Ok(None);
     };
     let selector = LabelSelector::from_object(Some(&json!({"matchLabels": selector}))).unwrap_or_default();
-    let (pods, _) = api.store().list("", "pods", Some(ns));
-    let pods: Vec<&Value> = pods
-        .iter()
+    let (pods, _) = api.store().values("", "pods", Some(ns));
+    let pods: Vec<Value> = pods
         .filter(|p| selector.matches(p) && !util::is_terminal(p) && pod_ips(p).next().is_some())
         .collect();
     sync_endpoints(api, &svc, &pods)?;
@@ -94,18 +93,19 @@ fn target_port(port: &Value, pod: Option<&Value>) -> Option<i64> {
             if let Ok(n) = name.parse() {
                 return Some(n);
             }
-            pod?.pointer("/spec/containers")?
-                .as_array()?
-                .iter()
-                .flat_map(|c| c.get("ports").and_then(Value::as_array).cloned().unwrap_or_default())
-                .find(|p| s(p, "/name") == name)
+            let spec = pod?.get("spec")?;
+            let sidecars = spec.get("initContainers").and_then(Value::as_array).into_iter().flatten()
+                .filter(|container| container["restartPolicy"] == "Always");
+            spec.get("containers")?.as_array()?.iter().chain(sidecars)
+                .flat_map(|c| c.get("ports").and_then(Value::as_array).into_iter().flatten())
+                .find(|p| s(p, "/name") == name && crate::kube::service::same_protocol(port, p))
                 .and_then(|p| p.get("containerPort").and_then(Value::as_i64))
         }
         _ => port.get("port").and_then(Value::as_i64),
     }
 }
 
-fn sync_endpoints(api: &ApiState, svc: &Value, pods: &[&Value]) -> Result<(), ApiError> {
+fn sync_endpoints(api: &ApiState, svc: &Value, pods: &[Value]) -> Result<(), ApiError> {
     let (ns, name) = util::ns_name(svc);
     let ports: Vec<&Value> = svc.pointer("/spec/ports").and_then(Value::as_array).map(|p| p.iter().collect()).unwrap_or_default();
     // Named target ports resolve per pod, so pods are grouped by the ports
@@ -170,19 +170,17 @@ fn sync_endpoints(api: &ApiState, svc: &Value, pods: &[&Value]) -> Result<(), Ap
             return None;
         }
         let mut subset = json!({"ports": ps});
-        if !addresses.is_empty() { subset["addresses"] = json!(addresses); }
-        if !not_ready.is_empty() { subset["notReadyAddresses"] = json!(not_ready); }
+        if !addresses.is_empty() { subset["addresses"] = Value::Array(addresses); }
+        if !not_ready.is_empty() { subset["notReadyAddresses"] = Value::Array(not_ready); }
         Some(subset)
     }).collect();
-    let subsets = json!(subsets);
-    let mut labels = svc.pointer("/metadata/labels").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
-    labels[MANAGED_BY] = json!(ENDPOINTS_MANAGER);
     match api.get_object("", "endpoints", &ns, &name) {
         Some(existing) => {
-            let labeled = util::labels_of(&existing).get(MANAGED_BY).is_some();
-            if existing.get("subsets").cloned().unwrap_or_else(|| json!([])) != subsets || !labeled {
-                let mut updated = existing.clone();
-                updated["subsets"] = subsets;
+            let labeled = existing["metadata"]["labels"][MANAGED_BY] == ENDPOINTS_MANAGER;
+            let current = existing.get("subsets").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+            if current != subsets || !labeled {
+                let mut updated = existing;
+                updated["subsets"] = Value::Array(subsets);
                 if !updated["metadata"].get("labels").is_some_and(Value::is_object) {
                     updated["metadata"]["labels"] = json!({});
                 }
@@ -191,7 +189,10 @@ fn sync_endpoints(api: &ApiState, svc: &Value, pods: &[&Value]) -> Result<(), Ap
             }
         }
         None => {
-            let ep = json!({"apiVersion": "v1", "kind": "Endpoints", "metadata": {"name": name, "labels": labels}, "subsets": subsets});
+            let mut labels = svc.pointer("/metadata/labels").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
+            labels[MANAGED_BY] = json!(ENDPOINTS_MANAGER);
+            let mut ep = json!({"apiVersion": "v1", "kind": "Endpoints", "metadata": {"name": name, "labels": labels}});
+            ep["subsets"] = Value::Array(subsets);
             api.create_object("", "endpoints", Some(&ns), ep)?;
         }
     }
@@ -216,7 +217,7 @@ fn sync_endpoints(api: &ApiState, svc: &Value, pods: &[&Value]) -> Result<(), Ap
                 if p.get("name").is_none() { p["name"] = json!(""); }
                 p
             }).collect();
-            wanted.push((family, json!(endpoints), json!(ports)));
+            wanted.push((family, Value::Array(endpoints), Value::Array(ports)));
         }
         if wanted.len() == start {
             wanted.push((family, json!([]), json!([])));
@@ -231,10 +232,9 @@ fn sync_slices(
 ) -> Result<(), ApiError> {
     let (ns, name) = util::ns_name(svc);
     let uid = util::uid(svc);
-    let (slices, _) = api.store().list("discovery.k8s.io", "endpointslices", Some(&ns));
+    let slices = api.store().service_slices(&ns, &name);
     let mut mine: Vec<Value> = slices.into_iter().filter(|sl| {
-        s(sl, "/metadata/labels/kubernetes.io~1service-name") == name
-            && matches!(s(sl, SLICE_MANAGER_PATH), SLICE_MANAGER | MIRROR_MANAGER)
+        matches!(s(sl, SLICE_MANAGER_PATH), SLICE_MANAGER | MIRROR_MANAGER)
             && util::controlled_by(sl, &uid)
     }).collect();
     for (family, endpoints, ports) in wanted {
@@ -645,6 +645,21 @@ mod tests {
         let sl = slices(&api, "web");
         assert_eq!(sl.len(), 1);
         assert_eq!(sl[0]["ports"][0]["port"], 8080);
+    }
+
+    #[test]
+    fn named_ports_match_protocol_and_include_only_restartable_init_containers() {
+        let pod = json!({"spec":{
+            "containers":[{"ports":[{"name":"dns","containerPort":8053}]}],
+            "initContainers":[
+                {"ports":[{"name":"dns","protocol":"UDP","containerPort":1053}]},
+                {"restartPolicy":"Always","ports":[{"name":"dns","protocol":"UDP","containerPort":5353}]}
+            ]
+        }});
+        let resolve = |protocol| target_port(&json!({"targetPort":"dns","protocol":protocol}), Some(&pod));
+        assert_eq!(resolve("TCP"), Some(8053));
+        assert_eq!(resolve("UDP"), Some(5353));
+        assert_eq!(resolve("SCTP"), None);
     }
 
     #[test]
