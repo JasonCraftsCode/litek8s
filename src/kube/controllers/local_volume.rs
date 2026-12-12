@@ -434,10 +434,7 @@ fn has_reverse_binding(api: &ApiState, pv: &Value) -> bool {
     !uid.is_empty()
         && api
             .store()
-            .list("", "persistentvolumeclaims", None)
-            .0
-            .iter()
-            .any(|claim| s(claim, "/spec/volumeName") == name && recorded_volume_uid(claim) == uid)
+            .any("", "persistentvolumeclaims", None, |claim| s(claim, "/spec/volumeName") == name && recorded_volume_uid(claim) == uid)
 }
 
 fn claim_is_lost(claim: &Value) -> bool {
@@ -469,10 +466,7 @@ fn legacy_completed_claim(api: &ApiState, pv: &Value) -> bool {
         && !uid.is_empty()
         && api
             .store()
-            .list("", "persistentvolumeclaims", None)
-            .0
-            .iter()
-            .any(|claim| legacy_active_holder(claim, name))
+            .any("", "persistentvolumeclaims", None, |claim| legacy_active_holder(claim, name))
 }
 
 /// A scheduled Pod can still hold a volume after its claim is marked Lost
@@ -492,10 +486,7 @@ fn pod_still_mounted(
     }
     let name = s(pv, "/metadata/name");
     api.store()
-        .list("", "persistentvolumeclaims", None)
-        .0
-        .iter()
-        .any(|claim| {
+        .any("", "persistentvolumeclaims", None, |claim| {
             s(claim, "/spec/volumeName") == name
                 && same_volume(pv, claim)
                 && claim_in_use(
@@ -596,10 +587,7 @@ pub(super) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), A
         && !binding_completed(claim)
         && api
             .store()
-            .list("", "persistentvolumeclaims", None)
-            .0
-            .iter()
-            .any(|other| {
+            .any("", "persistentvolumeclaims", None, |other| {
                 s(other, "/spec/volumeName") == pv_name
                     && binding_completed(other)
                     && same_volume(&pv, other)
@@ -802,7 +790,7 @@ pub(crate) fn is_managed_claim(claim: &Value) -> bool {
 }
 
 fn claim_in_use(api: &ApiState, ns: &str, name: &str) -> bool {
-    api.store().list("", "pods", Some(ns)).0.iter().any(|pod| {
+    api.store().any("", "pods", Some(ns), |pod| {
         !s(pod, "/spec/nodeName").is_empty() && super::csi::claims(pod).any(|claim| claim == name)
     })
 }

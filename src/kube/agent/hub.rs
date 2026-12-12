@@ -1531,7 +1531,7 @@ async fn feed_pods(
                     // upserts are held by Service replay. Use the current
                     // assignment to deliver claim events to those workers.
                     let has_held_consumer = !owns_namespace && links_pending && resource == "persistentvolumeclaims"
-                        && api.store().list("", "pods", Some(ns)).0.iter().any(|pod| {
+                        && api.store().any("", "pods", Some(ns), |pod| {
                             util::s(pod, "/spec/nodeName") == node && util::is_active(pod)
                                 && crate::kube::controllers::csi::claims(pod).any(|claim| claim == event.key.name)
                         });
@@ -1783,12 +1783,12 @@ fn pod_input_lookup(
     let input = ObjectKey::new("", resource, namespace, name);
     let node_key = ObjectKey::new("", "nodes", "", node);
     let pod_key = identity.map(|identity| ObjectKey::new("", "pods", namespace, &identity.name));
-    let Some((object, current_node, pods)) = api.store().pod_input_snapshot(&input, &node_key, pod_key.as_ref(), credential)
+    let Some((object, current_node, mut pods)) = api.store().pod_input_snapshot(&input, &node_key, pod_key.as_ref(), credential)
     else { return Some((None, true)) };
     if uid.is_some_and(|uid| !current_node.as_ref().is_some_and(|node| util::uid(node) == uid && !util::is_deleting(node))) {
         return Some((None, true));
     }
-    let allowed = pods.iter().any(|pod|
+    let allowed = pods.any(|ref pod|
         util::is_active(pod) && util::s(pod, "/spec/nodeName") == node && !util::uid(pod).is_empty()
             && identity.is_none_or(|identity| identity.uid == util::uid(pod))
             && match resource {
@@ -1838,7 +1838,7 @@ fn lookup_fenced(
         if let Some(pod) = &scoped {
             return namespace.is_none_or(|ns| util::s(pod, "/metadata/namespace") == ns) && matches(pod);
         }
-        api.store().list("", "pods", namespace).0.iter().any(|pod| assigned(pod) && matches(pod))
+        api.store().any("", "pods", namespace, |pod| assigned(pod) && matches(pod))
     };
     let object = (|| match resource {
         "dra-claim-context" if api.integrations().enable_dra => {

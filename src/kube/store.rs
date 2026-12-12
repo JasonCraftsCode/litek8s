@@ -720,7 +720,7 @@ impl Store {
     /// Read a Pod's input and the objects that authorize access at one revision.
     pub(crate) fn pod_input_snapshot(
         &self, input: &ObjectKey, node: &ObjectKey, pod: Option<&ObjectKey>, credential: Option<&RevisionGuard>,
-    ) -> Option<(Option<Value>, Option<Value>, Vec<Value>)> {
+    ) -> Option<(Option<Value>, Option<Value>, impl Iterator<Item = Value>)> {
         let (input, node, pods) = {
             let inner = self.inner.lock().unwrap();
             if credential.is_some_and(|credential| inner.objects.get(&credential.key).map(|object| object.rv) != Some(credential.rv)) {
@@ -737,27 +737,25 @@ impl Store {
             (get(input), get(node), pods)
         };
         let parse = |bytes: Arc<[u8]>| serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        Some((input.map(parse), node.map(parse), pods.into_iter().map(parse).collect()))
+        Some((input.map(parse), node.map(parse), pods.into_iter().map(parse)))
     }
 
     /// All objects of one resource, optionally restricted to a namespace, in
     /// key order, plus the resourceVersion the snapshot was taken at.
     pub fn list(&self, group: &str, resource: &str, namespace: Option<&str>) -> (Vec<Value>, u64) {
-        let (jsons, rv): (Vec<Arc<[u8]>>, u64) = {
-            let inner = self.inner.lock().unwrap();
-            let jsons = inner
-                .objects
-                .range(range_start(group, resource, namespace)..)
-                .take_while(|(k, _)| {
-                    k.group == group
-                        && k.resource == resource
-                        && namespace.is_none_or(|ns| k.namespace == ns)
-                })
-                .map(|(_, v)| v.json.clone())
-                .collect();
-            (jsons, inner.rv)
-        };
-        (jsons.iter().map(|j| serde_json::from_slice(j).unwrap_or(Value::Null)).collect(), rv)
+        let (values, rv) = self.values(group, resource, namespace);
+        (values.collect(), rv)
+    }
+
+    /// Snapshot shared bytes under the lock. Decode one object at a time so
+    /// searches can stop early and filters only retain matching objects.
+    pub(super) fn values(&self, group: &str, resource: &str, namespace: Option<&str>) -> (impl Iterator<Item = Value> + use<>, u64) {
+        let (items, rv) = self.list_serialized(group, resource, namespace, |(_, stored)| stored.json.clone());
+        (items.into_iter().map(|bytes| serde_json::from_slice(&bytes).unwrap_or(Value::Null)), rv)
+    }
+
+    pub(super) fn any(&self, group: &str, resource: &str, namespace: Option<&str>, mut matches: impl FnMut(&Value) -> bool) -> bool {
+        self.values(group, resource, namespace).0.any(|object| matches(&object))
     }
 
     pub(super) fn has_resource_in_namespace(&self, group: &str, resource: &str, namespace: &str) -> bool {

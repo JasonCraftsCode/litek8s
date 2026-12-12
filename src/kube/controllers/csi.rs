@@ -38,21 +38,12 @@ const BOUND_BY_CONTROLLER: &str = "pv.kubernetes.io/bound-by-controller";
 pub(crate) fn verify_disabled(store: &Store) -> anyhow::Result<()> {
     use super::local_volume::has_finalizer;
     let live = store
-        .list("", "persistentvolumes", None)
-        .0
-        .iter()
-        .any(|pv| !driver(pv).is_empty() && has_finalizer(pv, VOLUME_PROTECTION))
+        .any("", "persistentvolumes", None, |pv| !driver(pv).is_empty() && has_finalizer(pv, VOLUME_PROTECTION))
         || store
-            .list("", "persistentvolumeclaims", None)
-            .0
-            .iter()
-            .any(|claim| has_finalizer(claim, CLAIM_PROTECTION) && claim_uses_csi(store, claim))
+            .any("", "persistentvolumeclaims", None, |claim| has_finalizer(claim, CLAIM_PROTECTION) && claim_uses_csi(store, claim))
         || store
-            .list("", "namespaces", None)
-            .0
-            .iter()
-            .any(|namespace| has_finalizer(namespace, NAMESPACE_PROTECTION))
-        || store.list("", "pods", None).0.iter().any(pod_protected);
+            .any("", "namespaces", None, |namespace| has_finalizer(namespace, NAMESPACE_PROTECTION))
+        || store.any("", "pods", None, pod_protected);
     anyhow::ensure!(
         !live,
         "the cluster still has CSI claims or finalizers; finish CSI cleanup before disabling it"
@@ -926,7 +917,7 @@ fn attachment_has_protected_holder(api: &ApiState, attachment: &Value) -> bool {
     }
     let Some((ns, claim_name, claim_uid)) = recorded_claim(attachment) else {
         let volume = s(attachment, "/spec/source/persistentVolumeName");
-        return api.store().list("", "pods", None).0.iter().any(|pod| {
+        return api.store().any("", "pods", None, |pod| {
             s(pod, "/spec/nodeName") == node && pod_protected(pod) && claims(pod).any(|name| {
                 api.get_object("", "persistentvolumeclaims", s(pod, "/metadata/namespace"), name)
                     .is_some_and(|claim| s(&claim, "/spec/volumeName") == volume)
@@ -934,7 +925,7 @@ fn attachment_has_protected_holder(api: &ApiState, attachment: &Value) -> bool {
         });
     };
     let recorded = recorded_pod_uids(attachment);
-    api.store().list("", "pods", Some(ns)).0.iter().any(|pod| {
+    api.store().any("", "pods", Some(ns), |pod| {
         if s(pod, "/spec/nodeName") != node || !pod_protected(pod)
             || assignment_conflicts(pod, claim_name, claim_uid)
         {
@@ -953,7 +944,7 @@ fn attachment_has_protected_holder(api: &ApiState, attachment: &Value) -> bool {
 /// claim, so consult those reverse references before release or publication.
 fn legacy_publication_holder(api: &ApiState, pv: &Value) -> bool {
     let volume = s(pv, "/metadata/name");
-    api.store().list("", "pods", None).0.iter().any(|pod| {
+    api.store().any("", "pods", None, |pod| {
         pod_protected(pod) && !s(pod, "/spec/nodeName").is_empty() && claims(pod).any(|claim| {
             api.get_object("", "persistentvolumeclaims", s(pod, "/metadata/namespace"), claim)
                 .is_some_and(|claim| {
