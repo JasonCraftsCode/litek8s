@@ -9,7 +9,7 @@ use super::{
     rbac::{Attributes, Decision, UserInfo},
     registry::ResourceType,
     server::{ApiError, ApiState},
-    store::ObjectKey,
+    store::{ObjectKey, RevisionGuard},
 };
 
 const LEASE_NAMESPACE: &str = "kube-node-lease";
@@ -28,7 +28,14 @@ pub(super) fn decide(api: &ApiState, user: &UserInfo, attrs: &Attributes) -> Opt
     let resource = attrs.resource.as_str();
     let verb = attrs.verb.as_str();
     let sub = attrs.subresource.as_str();
-    let exists = api.get_object("", "nodes", "", node).is_some_and(|node| !util::is_deleting(&node));
+    let exists = if user.node_password.is_some() {
+        if !credential_current(api, user) {
+            return Some(Decision { allowed: false, reason: "Node credential is no longer active".into() });
+        }
+        true
+    } else {
+        api.get_object("", "nodes", "", node).is_some_and(|node| !util::is_deleting(&node))
+    };
     let owned_pod = || api.get_object("", "pods", &attrs.namespace, &attrs.name)
         .is_some_and(|pod| s(&pod, "/spec/nodeName") == node);
     let allowed = match (group, resource, sub, verb) {
@@ -54,13 +61,21 @@ pub(super) fn decide(api: &ApiState, user: &UserInfo, attrs: &Attributes) -> Opt
     allowed.then(|| Decision { allowed: true, reason: "Node authorizer: assigned object".into() })
 }
 
+pub(super) fn credential_current(api: &ApiState, user: &UserInfo) -> bool {
+    let Some((uid, rv)) = &user.node_password else { return true };
+    let Some(name) = node_name(user) else { return false };
+    let guard = RevisionGuard { key: join::worker_credential_key(name), rv: *rv };
+    api.store().get_guarded(&ObjectKey::new("", "nodes", "", name), &guard)
+        .is_some_and(|node| !util::is_deleting(&node) && s(&node, "/metadata/uid") == uid)
+}
+
 /// Keep a scoped watch tied to the Node incarnation and, for worker
 /// passwords, the exact credential it authenticated with.
 pub(super) struct WatchGuard {
     key: ObjectKey,
     uid: String,
     floor: u64,
-    credential: Option<(ObjectKey, u64)>,
+    credential: Option<RevisionGuard>,
 }
 
 impl WatchGuard {
@@ -73,12 +88,12 @@ impl WatchGuard {
             if *authenticated != uid {
                 return Err(inactive());
             }
-            Some((join::worker_credential_key(node), *rev))
+            Some(RevisionGuard { key: join::worker_credential_key(node), rv: *rev })
         } else {
             None
         };
         let floor = api.store().incarnation_floor(&key).ok_or_else(inactive)?;
-        let floor = credential.as_ref().map_or(floor, |(_, rev)| (*rev).max(floor));
+        let floor = credential.as_ref().map_or(floor, |guard| guard.rv.max(floor));
         let guard = Self { key, uid, floor, credential };
         guard.valid(api).then_some(guard).ok_or_else(inactive)
     }
@@ -93,10 +108,8 @@ impl WatchGuard {
 
     pub(super) fn valid(&self, api: &ApiState) -> bool {
         let same_node = |node: &Value| !util::is_deleting(node) && s(node, "/metadata/uid") == self.uid;
-        if let Some((key, revision)) = &self.credential {
-            let (node, credential) = api.store().event_pair(&self.key, key);
-            return node.is_some_and(|(_, node)| same_node(&node))
-                && credential.is_some_and(|(rv, _)| *revision == rv);
+        if let Some(guard) = &self.credential {
+            return api.store().get_guarded(&self.key, guard).as_ref().is_some_and(same_node);
         }
         api.store().get(&self.key).as_ref().is_some_and(same_node)
     }

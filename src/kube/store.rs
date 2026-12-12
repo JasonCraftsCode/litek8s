@@ -794,8 +794,25 @@ impl Store {
         self.inner.lock().unwrap().objects.get(key).map(|s| s.json.clone())
     }
 
-    pub(super) fn get_raw_for_api(&self, key: &ObjectKey) -> Option<Arc<[u8]>> {
-        self.inner.lock().unwrap().objects.get(key).map(|stored| stored.api_json().clone())
+    /// A name-filtered LIST must pair its result (including absence) with
+    /// the very same revision, or a subsequent WATCH can miss a write.
+    pub(super) fn list_one(&self, key: &ObjectKey, api_view: bool) -> (Option<Arc<[u8]>>, u64) {
+        let inner = self.inner.lock().unwrap();
+        let bytes = inner.objects.get(key).map(|stored| {
+            if api_view { stored.api_json().clone() } else { stored.json.clone() }
+        });
+        (bytes, inner.rv)
+    }
+
+    pub(super) fn get_guarded(&self, key: &ObjectKey, guard: &RevisionGuard) -> Option<Value> {
+        let bytes = {
+            let inner = self.inner.lock().unwrap();
+            if inner.objects.get(&guard.key)?.rv != guard.rv {
+                return None;
+            }
+            inner.objects.get(key)?.json.clone()
+        };
+        serde_json::from_slice(&bytes).ok()
     }
 
     /// Every key in a namespace, across all resources (namespace deletion).

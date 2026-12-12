@@ -2338,6 +2338,11 @@ async fn handle_http(
     };
     let mut seat = seat;
     let routed = async {
+        // Authorization precedes APF queueing and reading the request body.
+        // A worker may have been replaced or had its password rotated since.
+        if req.user.iter().chain(req.impersonator.iter()).any(|user| !super::node_authz::credential_current(&state, user)) {
+            return Err(ApiError::new(StatusCode::UNAUTHORIZED, "Unauthorized", "the worker credential is no longer active"));
+        }
         let machine = is_machine_report(&req.method, &req.path);
         let live_logs = follows_live_log_writer(&req);
         let forward_machine = machine && machine_report_follows_writer(req.q("node"), &super::agent::default_node_name());
@@ -4208,19 +4213,20 @@ impl ApiState {
             }
             None => None,
         };
-        let guard = exact.map(|rv| {
-            let guard = self.node_collection_guard(rt, &fields, req)?;
-            if guard.as_ref().is_some_and(|guard| !guard.includes_revision(rv)) {
-                return Err(ApiError::from_store(StoreError::Gone, rt, ""));
-            }
-            Ok::<_, ApiError>(guard)
-        }).transpose()?.flatten();
+        let guard = self.node_collection_guard(rt, &fields, req)?;
+        if let Some(rv) = exact && guard.as_ref().is_some_and(|guard| !guard.includes_revision(rv)) {
+            return Err(ApiError::from_store(StoreError::Gone, rt, ""));
+        }
         let historical = self.etcd.as_ref().zip(exact);
         let event_group = event_mirror_group(&rt.group, &rt.plural);
         // PersistentVolumeClaims project a legacy snapshot source on read, so
         // they cannot be copied out of the store as raw bytes.
         if event_group.is_none() && historical.is_none() && !rt.custom && !versioned_builtin(rt) && !is_persistent_volume_claim(rt) && !req.wants_table() && !req.wants_partial() {
-            return self.list_stored(rt, ns, req, &labels, &fields, continuation).await;
+            let response = self.list_stored(rt, ns, req, &labels, &fields, continuation).await?;
+            if guard.as_ref().is_some_and(|guard| !guard.valid(self)) {
+                return Err(ApiError::from_store(StoreError::Gone, rt, ""));
+            }
+            return Ok(response);
         }
         let (items, rv) = if let Some((backend, rv)) = historical {
             let namespace = if rt.namespaced { ns } else { Some("") };
@@ -4236,8 +4242,8 @@ impl ApiState {
         } else if event_group.is_some() {
             self.store.list_events(&rt.group, ns)
         } else if let Some(name) = fields.exact_name().filter(|_| ns.is_some() || !rt.namespaced) {
-            let found = self.store.get(&key_for(rt, ns, name));
-            (found.into_iter().collect(), self.store.current_rv())
+            let (found, rv) = self.store.list_one(&key_for(rt, ns, name), false);
+            (found.into_iter().map(|bytes| serde_json::from_slice(&bytes).unwrap_or(Value::Null)).collect(), rv)
         } else {
             self.store.list(&rt.group, &rt.plural, if rt.namespaced { ns } else { None })
         };
@@ -4286,11 +4292,12 @@ impl ApiState {
         let (mut items, rv) = match fields.exact_name() {
             Some(name) if ns.is_some() || !rt.namespaced => {
                 let key = key_for(rt, ns, name);
-                let found = self.store.get_raw_for_api(&key).map(|json| ApiListItem {
+                let (found, rv) = self.store.list_one(&key, true);
+                let found = found.map(|json| ApiListItem {
                     cursor: with_cursors.then_some((key.namespace, key.name)),
                     json,
                 });
-                (found.into_iter().collect(), self.store.current_rv())
+                (found.into_iter().collect(), rv)
             }
             _ => self.store.list_raw_for_api(&rt.group, &rt.plural, if rt.namespaced { ns } else { None }, with_cursors),
         };
@@ -10678,7 +10685,7 @@ mod tests {
             let pod = serve_builtin(&rt, stored.clone());
             let expected = if name == "alternate" { "alternate" } else { defaults::DEFAULT_SCHEDULER };
             assert_eq!(pod["spec"]["schedulerName"], expected);
-            let raw = api.store.get_raw_for_api(&key).unwrap();
+            let raw = api.store.list_one(&key, true).0.unwrap();
             assert_eq!(serde_json::from_slice::<Value>(&raw)?, pod);
             let (listed, _) = api.store.list_raw_for_api("", "pods", Some("default"), false);
             assert!(listed.iter().any(|item| item.cursor.is_none() && Arc::ptr_eq(&raw, &item.json)));
@@ -13682,6 +13689,34 @@ mod tests {
         let response = api.patch(&resource, Some("kube-node-lease"), "other", None, &req).await;
         assert!(response.is_err_and(|error| error.code == StatusCode::BAD_REQUEST));
         assert!(api.get_object("coordination.k8s.io", "leases", "kube-node-lease", "other").is_none());
+    }
+
+    #[tokio::test]
+    async fn queued_worker_reads_recheck_the_authenticated_credential() {
+        use super::super::{authn, join, rbac};
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.authz.mode = rbac::Mode::Rbac;
+        let worker = ObjectKey::new("", "nodes", "", "worker");
+        api.store().create(worker, json!({"metadata":{"name":"worker","uid":"original"}})).unwrap();
+        let secret = join::worker_credential_key("worker");
+        api.store().create(secret.clone(), json!({"metadata":{}})).unwrap();
+        let rv = api.store().resource_version_of(&secret).unwrap();
+        let mut req = Req::for_test(Method::GET, "fieldSelector=spec.nodeName%3Dworker", "", b"");
+        req.user = Some(rbac::UserInfo {
+            username: "system:node:worker".into(), groups: vec![authn::NODES.into()],
+            node_password: Some(("original".into(), rv)), ..Default::default()
+        });
+        let pods = api.resource("", "pods").unwrap();
+        let attrs = rbac::attributes_of("GET", "/api/v1/nodes/worker", &req.query);
+        assert!(authn::authorization_decision(&api, req.user.as_ref().unwrap(), &attrs).allowed);
+        assert!(api.list(&pods, None, &req).await.is_ok());
+        api.store().update(secret, json!({"metadata":{}}), Some(rv)).unwrap();
+        assert!(!authn::authorization_decision(&api, req.user.as_ref().unwrap(), &attrs).allowed);
+        for accept in ["application/json", "application/json;as=Table;g=meta.k8s.io;v=v1",
+            "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1"] {
+            req.accept = accept.into();
+            assert_eq!(api.list(&pods, None, &req).await.err().unwrap().code, StatusCode::FORBIDDEN);
+        }
     }
 
     #[tokio::test]
