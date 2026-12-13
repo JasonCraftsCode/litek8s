@@ -73,7 +73,7 @@ stop_api() {
 
 wait_api() {
     for _ in $(seq 1 90); do
-        if curl -fsS --max-time 1 "http://127.0.0.1:$api_port/readyz" >/dev/null 2>&1; then return; fi
+        if kubectl --request-timeout=1s get --raw /readyz >/dev/null 2>&1; then return; fi
         kill -0 "$api_pid" 2>/dev/null || return 1
         sleep 0.25
     done
@@ -264,6 +264,9 @@ metadata:
 data: {result: committed}
 YAML
 grep 'confirmed committed transaction after losing its response' "$WORK/api.log"
+# Dropping the response can also interrupt the writer lease keepalive.
+# Require recovery before reading the result, without retrying the create.
+wait_api
 [[ $(kubectl get cm lost-response -o jsonpath='{.data.result}') == committed ]]
 kubectl delete validatingwebhookconfiguration etcd-lost-response
 
@@ -377,7 +380,7 @@ grep -q '"name":"watch-fixture"' "$WORK/watch.jsonl"
 rv=$(list_rv)
 touch "$WORK/partition"
 for _ in $(seq 1 30); do
-    if ! curl -fsS --max-time 1 "http://127.0.0.1:$api_port/readyz" >/dev/null 2>&1; then break; fi
+    if ! kubectl --request-timeout=1s get --raw /readyz >/dev/null 2>&1; then break; fi
     sleep 0.1
 done
 ctl put /another-application/write compacted >/dev/null
@@ -401,7 +404,7 @@ fallback_opts[1]="${fallback_opts[1]},$endpoint"
 start_api "$WORK/state" --storage-backend=etcd "${fallback_opts[@]}"
 touch "$WORK/stall"
 ctl put /another-application/write stale-watch >/dev/null
-curl -sS --max-time 12 "http://127.0.0.1:$api_port/readyz" >/dev/null || true
+kubectl --request-timeout=12s get --raw /readyz >/dev/null || true
 wait_api
 grep 'watch did not catch up to a confirmed revision' "$WORK/api.log"
 kubectl get configmap migrate >/dev/null
@@ -416,7 +419,9 @@ kubectl patch cm migrate --type=merge -p '{"data":{"revision":"after"}}'
 kill "$etcd_pid"
 wait "$etcd_pid" 2>/dev/null || true
 etcd_pid=
-[[ $(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "http://127.0.0.1:$api_port/readyz") == 503 ]]
+[[ $(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 \
+    --cacert "$WORK/api-ca.pem" --cert "$WORK/api-cert.pem" --key "$WORK/api-key.pem" \
+    "https://127.0.0.1:$api_port/readyz") == 503 ]]
 start_etcd
 wait_api
 [[ $(kubectl get cm migrate -o jsonpath='{.data.revision}') == after ]]

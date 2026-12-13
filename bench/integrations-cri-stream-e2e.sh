@@ -53,13 +53,25 @@ expect {
     eof { exit 1 }
 }
 send -- "probe\r"
-expect { "echoed probe" {} timeout { exit 1 } eof { exit 1 } }
+expect {
+    -re {echoed probe\r*\n} {}
+    timeout { puts stderr "timed out waiting for echoed probe"; exit 1 }
+    eof { exit 1 }
+}
 send -- "size\r"
-expect { "observed 31 101" {} timeout { exit 1 } eof { exit 1 } }
+expect {
+    -re {observed 31 101\r*\n} {}
+    timeout { puts stderr "timed out waiting for observed 31 101"; exit 1 }
+    eof { exit 1 }
+}
 stty rows 43 columns 123 < $spawn_out(slave,name)
 after 750
 send -- "size\r"
-expect { "observed 43 123" {} timeout { exit 1 } eof { exit 1 } }
+expect {
+    -re {observed 43 123\r*\n} {}
+    timeout { puts stderr "timed out waiting for observed 43 123"; exit 1 }
+    eof { exit 1 }
+}
 send -- "quit\r"
 set finished 0
 expect {

@@ -282,10 +282,17 @@ impl Coster<'_> {
             }
             // cel-go's own estimates.
             ("format", true) => ts().factor(STRING_TRAVERSAL),
-            ("string", false) if matches!(args.first().map(|a| self.ty(a)), Some(Ty::Bytes)) => {
+            ("string", false) if matches!(args.first().map(|a| self.ty(a)), Some(Ty::Bytes | Ty::Dyn)) => {
                 let sz = a0();
                 result_size = Some(Est { min: sz.min / 4, max: sz.max });
-                sz.factor(STRING_TRAVERSAL)
+                let bytes_cost = sz.factor(STRING_TRAVERSAL);
+                // For dyn, cel-go considers every possible overload. Only
+                // bytes supplies a result size, and scalar conversions cost 1.
+                if matches!(self.ty(&args[0]), Ty::Dyn) {
+                    bytes_cost.union(Est::ONE)
+                } else {
+                    bytes_cost
+                }
             }
             ("bytes", false) if matches!(args.first().map(|a| self.ty(a)), Some(Ty::Str)) => {
                 let sz = a0();

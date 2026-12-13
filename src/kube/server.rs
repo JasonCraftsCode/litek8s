@@ -11057,7 +11057,25 @@ mod tests {
             serve.await??;
         }
 
-        let events = std::fs::read_to_string(log)?.lines().map(serde_json::from_str::<Value>).collect::<Result<Vec<_>, _>>()?;
+        // Dropping a proxied response queues its completion without waiting
+        // for the audit writer. Only parse complete JSON Lines records.
+        let events = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let contents = std::fs::read_to_string(&log)?;
+                if contents.ends_with('\n') {
+                    let events = contents
+                        .lines()
+                        .map(serde_json::from_str::<Value>)
+                        .collect::<Result<Vec<_>, _>>()?;
+                    if events.iter().any(|e| e["auditID"] == "aggregate" && e["stage"] == "ResponseComplete") {
+                        return Ok::<_, anyhow::Error>(events);
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("waiting for the final metrics audit event")??;
         let completed = |id: &str| events.iter().find(|event| event["auditID"] == id && event["stage"] == "ResponseComplete").unwrap();
         assert_eq!(completed("builtin")["responseObject"]["kind"], "NodeMetricsList");
         assert!(completed("builtin").get("requestObject").is_none());

@@ -212,13 +212,21 @@ boot() {
     # The cloud image boots with SeaBIOS too.
     machine=(qemu-system-x86_64 -machine "q35,accel=kvm" -cpu host)
   fi
+  local root_disk="format=qcow2,file=$dir/disk.qcow2${BENCH_DISK_CACHE:+,cache=$BENCH_DISK_CACHE}"
+  local root_drive=(-drive "if=virtio,$root_disk")
   if [[ -f "$dir/data.qcow2" ]]; then
+    # SeaBIOS can select the explicit data device before an implicit
+    # virtio drive. Give the OS disk first boot priority on x86.
+    if [[ "$VM_ARCH" == amd64 ]]; then
+      root_drive=(-drive "if=none,id=lkroot,$root_disk"
+                  -device "virtio-blk-pci,drive=lkroot,bootindex=1")
+    fi
     data_drive=(-drive "if=none,id=lkdata,format=qcow2,file=$dir/data.qcow2${BENCH_DISK_CACHE:+,cache=$BENCH_DISK_CACHE}"
                 -device "virtio-blk-pci,drive=lkdata,serial=litek8s-data")
   fi
   "${machine[@]}" \
     -name "$name" -smp "$cpus" -m "$mem" \
-    -drive if=virtio,format=qcow2,file="$dir/disk.qcow2"${BENCH_DISK_CACHE:+,cache=$BENCH_DISK_CACHE} \
+    "${root_drive[@]}" \
     -drive if=virtio,format=raw,readonly=on,file="$dir/seed.iso" \
     -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:22" -device virtio-net-pci,netdev=n0,mac=52:54:00:12:34:56 \
     ${lan[@]+"${lan[@]}"} \

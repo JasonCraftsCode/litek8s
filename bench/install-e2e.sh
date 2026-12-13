@@ -11,8 +11,10 @@
 #
 # Env: LITEK8S_BIN (a linux binary; default: bench/build-linux.sh), E2E_KEEP=1
 # keeps the VMs after a pass, E2E_HTTP_PORT (18471), E2E_KUBE_PORT (16471).
+# E2E_NGINX_IMAGE can point to a mirror of nginx:1.27-alpine.
 # kubectl always runs with this script's own kubeconfig.
 set -euo pipefail
+umask 077
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
@@ -76,7 +78,10 @@ tunnel() {
     done
   ) >/dev/null 2>&1 &
   echo $! >"$STATE/tunnel.pid"
-  r "$SERVER" 'sudo cat /etc/litek8s/kubeconfig.yaml' | sed "s#http://127.0.0.1:6443#http://127.0.0.1:$KPORT#" >"$KCFG"
+  r "$SERVER" 'sudo cat /etc/litek8s/kubeconfig.yaml' |
+    sed -E "s#server: https://[^/[:space:]]+:6443#server: https://127.0.0.1:$KPORT#" >"$KCFG"
+  [[ "$(k config view --minify -o jsonpath='{.clusters[0].cluster.server}')" == "https://127.0.0.1:$KPORT" ]] ||
+    fail "the installed kubeconfig does not point at the test tunnel"
 }
 
 wait_for() { # seconds description command...
@@ -134,12 +139,12 @@ cmd_run() {
   log "command 1 on $SERVER: install.sh server"
   # The VMs' default route is qemu's NAT (10.0.2.15 on both); their LAN is
   # the second NIC, hence --node-ip.
-  one_liner "$SERVER" "server --node-ip $SERVER_IP" | tee "$STATE/server-install.log"
+  one_liner "$SERVER" "server --node-ip $SERVER_IP" >"$STATE/server-install.log"
   grep -q "litek8s server is ready" "$STATE/server-install.log" || fail "server install did not finish"
   local join; join="$(grep -o 'sudo sh -s -- agent --join [^ ]* --token [^ ]*' "$STATE/server-install.log" | head -1 | sed 's/^sudo sh -s -- //')"
   [[ -n "$join" ]] || fail "the server printed no join command"
 
-  log "command 2 on $AGENT: install.sh $join --node-ip $AGENT_IP"
+  log "command 2 on $AGENT: install.sh agent --node-ip $AGENT_IP"
   one_liner "$AGENT" "$join --node-ip $AGENT_IP" | tee "$STATE/agent-install.log"
   grep -q "is Ready" "$STATE/agent-install.log" || fail "agent install did not finish"
 
@@ -158,7 +163,7 @@ cmd_run() {
   k get nodes -o wide
 
   log "a deployment over both nodes"
-  k apply -f - <<'EOF'
+  k apply -f - <<EOF
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: web}
@@ -170,7 +175,7 @@ spec:
     spec:
       containers:
       - name: nginx
-        image: nginx:1.27-alpine
+        image: ${E2E_NGINX_IMAGE:-nginx:1.27-alpine}
         ports: [{containerPort: 80}]
 EOF
   wait_for 300 "the deployment" deploy_available

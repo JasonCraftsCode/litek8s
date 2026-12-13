@@ -3,7 +3,7 @@
 # machine: three fresh Ubuntu 24.04 VMs (bench/vm.sh) become 1 server + 2
 # agents over SSH. The first apply has the VMs download the binary as a
 # release (a local HTTP server stands in for GitHub); then a re-apply with
-# --binary changes nothing (no service restarted), pods run on all three
+# --binary renews only admin credentials, pods run on all three
 # nodes, an agent taken out of the file is drained, uninstalled and deleted
 # with --prune, and `cluster delete --yes --purge` leaves the VMs clean.
 #
@@ -13,8 +13,10 @@
 # Env: LITEK8S_BIN (a linux binary for the VMs; default: bench/build-linux.sh),
 # LITEK8S_LOCAL (the litek8s that runs here; defaults to the dev/cargo debug build),
 # E2E_KEEP=1 keeps the VMs after a pass, E2E_HTTP_PORT (18481), E2E_KUBE_PORT
-# (16481). Everything uses this script's own kubeconfig (KUBECONFIG).
+# (16481), E2E_NGINX_IMAGE (a mirror of nginx:1.27-alpine).
+# Everything uses this script's own kubeconfig (KUBECONFIG).
 set -euo pipefail
+umask 077
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
@@ -31,7 +33,7 @@ VERSION=v0.0.0-e2e
 TRIPLE="$("$ROOT/dev/cargo" --print-target)"
 LOCAL="${LITEK8S_LOCAL:-${CARGO_TARGET_DIR:-$ROOT/target}/${TRIPLE:+$TRIPLE/}debug/litek8s}"
 export KUBECONFIG="$STATE/kubeconfig"
-unset LITEK8S_HOME
+export LITEK8S_HOME="$STATE/home"
 mkdir -p "$STATE"
 
 log() { echo "[cluster-e2e] $*" >&2; }
@@ -131,6 +133,24 @@ pod_nodes() { k get pods -l app=web -o jsonpath='{range .items[*]}{.spec.nodeNam
 label() { k get node "$1" -o jsonpath="{.metadata.labels.$2}"; }
 gone() { ! k get node "$1" >/dev/null 2>&1; }
 
+# An unchanged server renews the operator certificate on install. Check the
+# client identity separately so renewal cannot hide a CA or endpoint change.
+reapply() {
+  local file=$1 log=$2 before cert
+  before="$(k config view --raw --minify -o jsonpath='{.clusters}')"
+  cert="$(k config view --raw --minify -o jsonpath='{.users[0].user.client-certificate-data}')"
+  [[ -n "$before" && -n "$cert" ]] || fail "missing cluster or client certificate"
+  lk cluster apply -f "$file" --binary "$BIN" | tee "$log"
+  grep -Fxq 'cluster e2e: 1 change(s)' "$log" && grep -Fq '  kubeconfig context e2e (' "$log" ||
+    fail "expected only kubeconfig renewal"
+  grep -q uploading "$log" && fail "re-apply uploaded the binary again"
+  [[ "$(k config view --raw --minify -o jsonpath='{.clusters}')" == "$before" ]] || fail "cluster configuration changed"
+  local renewed
+  renewed="$(k config view --raw --minify -o jsonpath='{.users[0].user.client-certificate-data}')"
+  [[ -n "$renewed" && "$renewed" != "$cert" ]] || fail "client certificate was not renewed"
+  k get nodes >/dev/null
+}
+
 cmd_run() {
   command -v kubectl >/dev/null || fail "needs kubectl"
   [[ -x "$LOCAL" ]] || fail "no $LOCAL (dev/cargo build)"
@@ -163,17 +183,15 @@ cmd_run() {
   r lkc2 'sudo test "$(stat -c %a /etc/litek8s/agent.env)" = 600' || fail "agent.env is not 0600"
   r lkc2 "! ls -d ~/.litek8s-install.* 2>/dev/null" || fail "the staging directory was left behind"
 
-  log "apply 2 (--binary, the same build): nothing changes, nothing restarts"
+  log "apply 2 (--binary, the same build): renew credentials without restarting services"
   local before after
   before="$(services)"
-  lk cluster apply -f "$STATE/cluster.yaml" --binary "$BIN" | tee "$STATE/apply2.log"
-  grep -q "is up to date: nothing changed" "$STATE/apply2.log" || fail "re-apply was not a no-op"
-  grep -q uploading "$STATE/apply2.log" && fail "re-apply uploaded the binary again"
+  reapply "$STATE/cluster.yaml" "$STATE/apply2.log"
   after="$(services)"
   [[ "$before" == "$after" ]] || fail "re-apply restarted services:\n$before\n$after"
 
   log "pods on all three nodes"
-  k apply -f - <<'EOF'
+  k apply -f - <<EOF
 apiVersion: apps/v1
 kind: Deployment
 metadata: {name: web}
@@ -186,7 +204,7 @@ spec:
       tolerations: [{key: dedicated, operator: Equal, value: batch, effect: NoSchedule}]
       containers:
       - name: nginx
-        image: nginx:1.27-alpine
+        image: ${E2E_NGINX_IMAGE:-nginx:1.27-alpine}
         ports: [{containerPort: 80}]
 EOF
   wait_for 300 "the deployment" deploy_available 3
@@ -213,8 +231,7 @@ EOF
   r lkc3 'test ! -e /etc/systemd/system/litek8s-agent.service && ! pgrep -x litek8s' || fail "lkc3 still runs litek8s"
   wait_for 180 "the deployment back on two nodes" deploy_available 3
   pod_nodes | grep -q lkc3 && fail "pods still on lkc3"
-  lk cluster apply -f "$STATE/cluster-two.yaml" --binary "$BIN" | tee "$STATE/apply5.log"
-  grep -q "is up to date: nothing changed" "$STATE/apply5.log" || fail "apply after the prune was not a no-op"
+  reapply "$STATE/cluster-two.yaml" "$STATE/apply5.log"
 
   log "delete"
   lk cluster delete -f "$STATE/cluster-two.yaml" >/dev/null 2>&1 && fail "delete went ahead without --yes"

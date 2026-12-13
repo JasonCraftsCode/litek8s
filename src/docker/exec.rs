@@ -183,15 +183,6 @@ fn pty_output(fd: Arc<tokio::io::unix::AsyncFd<OwnedFd>>) -> BoxStream<'static, 
     .boxed()
 }
 
-fn set_nonblocking(fd: &OwnedFd) {
-    use std::os::fd::AsRawFd;
-    // SAFETY: fcntl on an fd we own.
-    unsafe {
-        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
-        libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
-    }
-}
-
 impl Engine {
     pub fn create_exec(&self, key: &str, body: &Value) -> ApiResult<String> {
         let ctr = self.get(key)?;
@@ -309,8 +300,7 @@ impl Engine {
                     }
                 };
                 let _ = std::fs::remove_file(&console);
-                set_nonblocking(&fd);
-                let afd = Arc::new(tokio::io::unix::AsyncFd::new(fd)?);
+                let afd = Arc::new(sys::register_pty(fd)?);
                 if let Some((rows, cols)) = *inst.size.lock().unwrap() {
                     use std::os::fd::AsRawFd;
                     let ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };

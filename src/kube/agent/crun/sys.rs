@@ -2,9 +2,50 @@
 //! pidfds, bridge ports). On other platforms they fail: the backend is
 //! never selected there, but the rest of it compiles and is unit-tested.
 
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
+
+/// Keep the descriptor private to AsyncFd until it deregisters on drop.
+pub(crate) fn register_pty(fd: OwnedFd) -> std::io::Result<tokio::io::unix::AsyncFd<OwnedFd>> {
+    // SAFETY: both fcntl calls use a live, owned descriptor. Moving the
+    // OwnedFd into AsyncFd preserves its identity for the registration.
+    unsafe {
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+        if flags < 0 || libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(tokio::io::unix::AsyncFd::register(fd)?)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn watch_pid(pid: i32) -> std::io::Result<tokio::io::unix::AsyncFd<OwnedFd>> {
+    let fd = pidfd_open(pid)?;
+    // SAFETY: the new pidfd is exclusively owned by the registration.
+    unsafe {
+        Ok(tokio::io::unix::AsyncFd::register_with_interest(
+            fd,
+            tokio::io::Interest::READABLE,
+        )?)
+    }
+}
+
+#[tokio::test]
+async fn registered_console_is_nonblocking_and_reports_readiness() {
+    use std::io::Write;
+    let (socket, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let registered = register_pty(socket.into()).unwrap();
+    // SAFETY: the registration owns the descriptor throughout this call.
+    let flags = unsafe { libc::fcntl(registered.as_raw_fd(), libc::F_GETFL) };
+    assert!(flags >= 0 && flags & libc::O_NONBLOCK != 0);
+    peer.write_all(b"x").unwrap();
+    let _ready = tokio::time::timeout(std::time::Duration::from_secs(2), registered.readable())
+        .await
+        .unwrap()
+        .unwrap();
+}
 
 /// The overlayfs mount data for `lowers` (top layer first). Mount data is
 /// limited to one page, which bounds how many layers an image may have.

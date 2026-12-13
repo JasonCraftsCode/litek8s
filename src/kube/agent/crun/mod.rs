@@ -534,8 +534,7 @@ impl CrunPods {
         tokio::spawn(async move {
             #[cfg(target_os = "linux")]
             if let Some(pid) = pid
-                && let Ok(fd) = sys::pidfd_open(pid)
-                && let Ok(fd) = tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE)
+                && let Ok(fd) = sys::watch_pid(pid)
             {
                 let _ = fd.readable().await;
             }
@@ -1043,15 +1042,6 @@ fn pty_output(fd: Arc<tokio::io::unix::AsyncFd<OwnedFd>>) -> ByteStream {
         }
     })
     .boxed()
-}
-
-fn set_nonblocking(fd: &OwnedFd) {
-    use std::os::fd::AsRawFd;
-    // SAFETY: fcntl on an fd we own.
-    unsafe {
-        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
-        libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
-    }
 }
 
 impl PodRuntime for CrunPods {
@@ -1584,8 +1574,7 @@ impl PodRuntime for CrunPods {
                     }
                 };
                 let _ = std::fs::remove_file(&console);
-                set_nonblocking(&fd);
-                let afd = Arc::new(tokio::io::unix::AsyncFd::new(fd)?);
+                let afd = Arc::new(sys::register_pty(fd)?);
                 let stderr = child.stderr.take().map(|e| read_stream(e, 2));
                 let mut out = pty_output(afd.clone());
                 if let Some(e) = stderr {

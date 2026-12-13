@@ -6,7 +6,6 @@
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use rand_core::OsRng;
 use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret};
 
@@ -49,7 +48,7 @@ impl KeyPair {
     /// Generate a fresh key pair using OS randomness.
     pub fn generate() -> Self {
         Self {
-            secret: StaticSecret::random_from_rng(OsRng),
+            secret: StaticSecret::random(),
         }
     }
 

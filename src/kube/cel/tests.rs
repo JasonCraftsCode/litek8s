@@ -265,3 +265,23 @@ fn costs() {
     assert!(cost("'min ' + string(self.min)", obj.clone()) > 1_000_000_000);
     assert!(cost("'mode ' + self.mode + ' wrong'", obj) < 100);
 }
+
+#[test]
+fn dynamic_string_conversion_preserves_the_cel_size_estimate() {
+    let field = json!({"x-kubernetes-int-or-string": true});
+    let schema = json!({"type": "object", "properties": {"a": field, "b": field}});
+    let cost = |src: &str| {
+        let checked = check_rule(src, schema.clone()).unwrap();
+        cost::estimate(&parse::parse(src).unwrap(), &checked).max
+    };
+    // Kubernetes v1.37.3 accepts up to 344827 items for the first rule
+    // and 104166 for the nested duration check (a 10-million unit budget).
+    assert_eq!(cost("[self.a, self.b].all(t, string(t).matches('^[0-9]+$'))"), 29);
+    let rule = "!has(self.a) || !has(self.b) || \
+        [[self.a, self.b].map(t, string(t).matches('^[0-9]+$') ? \
+        duration(string(t) + 's') : duration(string(t)))].all(d, \
+        d[0] == duration('0s') || d[1] == duration('0s') || d[0] <= d[1])";
+    assert_eq!(cost(rule), 96);
+    // A field read directly from the input still carries its full size.
+    assert!(cost("string(self.a).matches('^[0-9]+$')") > 900_000);
+}

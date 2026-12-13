@@ -815,6 +815,9 @@ pub fn bootstrap_objects() -> Vec<(&'static str, Value)> {
         ("clusterroles", role("system:service-account-issuer-discovery", json!({}), json!([
             {"nonResourceURLs": ["/.well-known/openid-configuration", "/.well-known/openid-configuration/", "/openid/v1/jwks", "/openid/v1/jwks/"], "verbs": ["get"]},
         ]))),
+        ("clusterroles", role("system:cluster-trust-bundle-discovery", json!({}), json!([
+            {"apiGroups": ["certificates.k8s.io"], "resources": ["clustertrustbundles"], "verbs": ["get", "list", "watch"]},
+        ]))),
         // The Node authorizer supplies the scope of each authenticated worker.
         ("clusterroles", role("system:litek8s:node", json!({}), json!([]))),
         ("clusterroles", role("system:monitoring", json!({}), json!([
@@ -827,6 +830,7 @@ pub fn bootstrap_objects() -> Vec<(&'static str, Value)> {
         ("clusterrolebindings", binding("system:basic-user", "system:basic-user", json!([group(AUTHENTICATED)]))),
         ("clusterrolebindings", binding("system:public-info-viewer", "system:public-info-viewer", json!([group(AUTHENTICATED), group(UNAUTHENTICATED)]))),
         ("clusterrolebindings", binding("system:service-account-issuer-discovery", "system:service-account-issuer-discovery", json!([group("system:serviceaccounts")]))),
+        ("clusterrolebindings", binding("system:cluster-trust-bundle-discovery", "system:cluster-trust-bundle-discovery", json!([group("system:serviceaccounts")]))),
         ("clusterrolebindings", binding("system:monitoring", "system:monitoring", json!([group("system:monitoring")]))),
     ];
     objects
@@ -1056,6 +1060,33 @@ mod tests {
         assert!(!p.authorize(&ana, &Attributes::resource("get", "", "secrets", "kube-system", "s")).allowed);
         let root = UserInfo { username: "x".into(), groups: vec![MASTERS.into()], ..Default::default() };
         assert!(p.authorize(&root, &Attributes::resource("delete", "", "nodes", "", "n")).allowed);
+    }
+
+    #[test]
+    fn bootstrap_trust_bundle_discovery_is_read_only_for_service_accounts() {
+        let (roles, bindings): (Vec<_>, Vec<_>) = bootstrap_objects()
+            .into_iter()
+            .partition(|(kind, _)| *kind == "clusterroles");
+        let roles: Vec<_> = roles.into_iter().map(|(_, obj)| obj).collect();
+        let bindings: Vec<_> = bindings.into_iter().map(|(_, obj)| obj).collect();
+        let policy = Policy::from_objects(&roles, &[], &bindings, &[]);
+        let account = UserInfo {
+            username: "system:serviceaccount:default:controller".into(),
+            groups: vec!["system:serviceaccounts".into()],
+            ..Default::default()
+        }.authenticated();
+        let user = UserInfo { username: "reader".into(), ..Default::default() }.authenticated();
+        let attr = |verb, resource| Attributes::resource(verb, "certificates.k8s.io", resource, "", "");
+        for verb in ["get", "list", "watch"] {
+            let read = attr(verb, "clustertrustbundles");
+            assert!(policy.authorize(&account, &read).allowed);
+            assert!(!policy.authorize(&user, &read).allowed);
+            assert!(!policy.authorize(&UserInfo::anonymous(), &read).allowed);
+            assert!(!policy.authorize(&account, &attr(verb, "certificatesigningrequests")).allowed);
+        }
+        for verb in ["create", "update", "patch", "delete", "deletecollection"] {
+            assert!(!policy.authorize(&account, &attr(verb, "clustertrustbundles")).allowed);
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! DaemonSet: one pod targeted at every eligible node.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -89,13 +89,18 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
         .collect();
 
     let mut by_node: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    let mut terminating = BTreeSet::new();
     for pod in util::owned(api, "", "pods", ns, &ds) {
         if util::is_terminal(&pod) {
             // Failed daemon pods are replaced.
             let _ = api.delete_named("", "pods", ns, &util::name(&pod));
             continue;
         }
-        if util::is_active(&pod) {
+        if util::is_deleting(&pod) {
+            // A terminating daemon still occupies its node until the agent
+            // stops it. It counts as unavailable, but cannot be replaced yet.
+            terminating.insert(target_node(&pod).to_owned());
+        } else {
             by_node.entry(target_node(&pod).to_string()).or_default().push(pod);
         }
     }
@@ -107,7 +112,7 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
         }
     }
     for node in &eligible {
-        if by_node.get(node).is_none_or(|p| p.is_empty()) {
+        if !by_node.contains_key(node) && !terminating.contains(node) {
             let mut pod = util::pod_from_template(
                 &template,
                 &ds,
@@ -569,6 +574,47 @@ mod tests {
         assert!(api.get_object("", "pods", "default", &util::name(&pod)).is_none());
     }
 
+    fn finish_terminating_pods(api: &ApiState) {
+        for pod in api.store().list("", "pods", Some("default")).0 {
+            if util::is_deleting(&pod) {
+                api.finish_pod_deletion(target_node(&pod), "default", &util::name(&pod), &util::uid(&pod), true, true);
+            }
+        }
+    }
+
+    #[test]
+    fn rollback_waits_for_termination_and_preserves_unaffected_pods() {
+        let api = api();
+        for node in ["a", "b", "c"] {
+            add_node(&api, node, json!({}), json!([]));
+        }
+        create_ds(&api, json!({}));
+        reconcile(&api, "default", "agent").unwrap();
+        mark_all_ready(&api);
+        set_spec(&api, |s| s["template"]["spec"]["containers"][0]["image"] = json!("agent:bad"));
+        reconcile(&api, "default", "agent").unwrap();
+        let survivors = live_pods(&api);
+        assert_eq!(survivors.len(), 2);
+        // A slow agent has not yet stopped the old Pod. Repeated syncs
+        // must not start a second daemon on the same node.
+        reconcile(&api, "default", "agent").unwrap();
+        assert_eq!(api.store().list("", "pods", Some("default")).0.len(), 3);
+        assert_eq!(status(&api)["numberUnavailable"], 1);
+        finish_terminating_pods(&api);
+        reconcile(&api, "default", "agent").unwrap();
+        schedule_pods(&api);
+        assert_eq!(live_pods(&api).len(), 3);
+        set_spec(&api, |s| s["template"]["spec"]["containers"][0]["image"] = json!("agent:1"));
+        reconcile(&api, "default", "agent").unwrap();
+        finish_terminating_pods(&api);
+        reconcile(&api, "default", "agent").unwrap();
+        mark_all_ready(&api);
+        assert_eq!(placement(&api), ["a", "b", "c"]);
+        for pod in survivors {
+            assert!(live_pods(&api).iter().any(|p| util::uid(p) == util::uid(&pod)));
+        }
+    }
+
     #[test]
     fn rolling_update_within_max_unavailable() {
         let api = api();
@@ -584,6 +630,7 @@ mod tests {
         reconcile(&api, "default", "agent").unwrap();
         // Two old pods are being replaced, two stay.
         assert_eq!(image_count("agent:1"), 2);
+        finish_terminating_pods(&api);
         reconcile(&api, "default", "agent").unwrap();
         assert_eq!(image_count("agent:2"), 2);
         // The new pods are not ready: nothing else may go.
@@ -592,6 +639,7 @@ mod tests {
 
         mark_all_ready(&api);
         reconcile(&api, "default", "agent").unwrap();
+        finish_terminating_pods(&api);
         reconcile(&api, "default", "agent").unwrap();
         mark_all_ready(&api);
         reconcile(&api, "default", "agent").unwrap();

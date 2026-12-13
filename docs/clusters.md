@@ -92,7 +92,7 @@ agents:
 ```
 
 ```bash
-litek8s cluster apply -f cluster.yaml           # install / update, idempotent
+litek8s cluster apply -f cluster.yaml           # install or update the cluster
 litek8s cluster status -f cluster.yaml          # service, version, node, readiness, pods per machine
 litek8s cluster apply -f cluster.yaml --prune   # also remove agents taken out of the file
 litek8s cluster delete -f cluster.yaml --yes [--purge]
@@ -104,7 +104,7 @@ litek8s cluster delete -f cluster.yaml --yes [--purge]
 2. installs the servers in order. With several, the first gets
    `--cluster-init` and the others `--server <first> --token <its token>`
    ([docs/ha.md](ha.md));
-3. adds the kubeconfig context `<metadata.name>`;
+3. adds or updates the kubeconfig context `<metadata.name>`;
 4. installs the agents, all at once, with `--join <first server>` and its
    agent token (which joins nodes only; servers before 0.2.24 have none, and
    then it is the join token);
@@ -112,6 +112,10 @@ litek8s cluster delete -f cluster.yaml --yes [--purge]
    Node with the cluster, its role and its SSH destination
    (`cluster.litek8s.dev/*`);
 6. reports what changed, or `cluster home is up to date: nothing changed`.
+
+Reapplying the same file with the same binary renews the administrator's
+client certificate. You may see the kubeconfig context listed as the only
+change. Renewal alone does not restart the services or upload the binary.
 
 Labels and taints that `apply` did not set (by hand, by the node lifecycle
 controller) are left alone; ones it set and that left the file are removed.

@@ -1820,11 +1820,9 @@ impl Engine {
         let engine = self.clone();
         tokio::spawn(async move {
             #[cfg(target_os = "linux")]
-            match sys::pidfd_open(pid) {
+            match sys::watch_pid(pid) {
                 Ok(fd) => {
-                    if let Ok(afd) = tokio::io::unix::AsyncFd::with_interest(fd, tokio::io::Interest::READABLE) {
-                        let _ = afd.readable().await;
-                    }
+                    let _ = fd.readable().await;
                 }
                 Err(_) => {
                     while pid_alive(pid, &ctr.id) {

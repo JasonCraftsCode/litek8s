@@ -2701,17 +2701,20 @@ mod tests {
             let rv_a = crate::kube::store::resource_version(&created).unwrap();
 
             // Guarded mutations (precondition or absent) are refused before proposing.
-            let log_before = cluster.raft.metrics().borrow().last_log_index;
+            // Read the log directly from the Raft core. Published metrics
+            // may still show the index before the successful create above.
+            let log_ids = || cluster.raft.with_raft_state(|state| state.log_ids.clone());
+            let log_before = log_ids().await?;
             let mut with_precond = Mutation::new(MutationKind::Create, key_b.clone(), Some(cm("b")), None).unwrap();
             with_precond.precondition = Some((key_a.clone(), rv_a));
             assert!(matches!(store.commit_mutation(with_precond), Err(StoreError::Unavailable(_))));
-            assert_eq!(cluster.raft.metrics().borrow().last_log_index, log_before);
+            assert_eq!(log_ids().await?, log_before);
             assert!(store.get(&key_b).is_none());
 
             let mut with_absent = Mutation::new(MutationKind::Create, key_b.clone(), Some(cm("b")), None).unwrap();
             with_absent.absent = Some(ObjectKey::new("", "configmaps", "default", "missing"));
             assert!(matches!(store.commit_mutation(with_absent), Err(StoreError::Unavailable(_))));
-            assert_eq!(cluster.raft.metrics().borrow().last_log_index, log_before);
+            assert_eq!(log_ids().await?, log_before);
             assert!(store.get(&key_b).is_none());
 
             // Once the remaining member publishes capability, guarded mutations are applied.
@@ -2721,7 +2724,7 @@ mod tests {
             assert_eq!(store.commit_mutation(with_precond), Err(StoreError::Conflict));
             assert!(store.get(&key_b).is_none());
 
-            let log_before = cluster.raft.metrics().borrow().last_log_index;
+            let log_before = log_ids().await?;
             let error = cluster.add_member(MemberRequest {
                 id: 3, name: "old-after-guard".into(),
                 addr: "127.0.0.1:5".into(), raft: "127.0.0.1:6".into(),
@@ -2729,7 +2732,7 @@ mod tests {
                 enforces_precondition: false,
             }).await.unwrap_err();
             assert!(error.to_string().contains("Raft history requires Event guard generation 1"));
-            assert_eq!(cluster.raft.metrics().borrow().last_log_index, log_before);
+            assert_eq!(log_ids().await?, log_before);
             assert!(cluster.raft.metrics().borrow().membership_config.membership().get_node(&3).is_none());
 
             // Simulate a membership entry written by a leader that omits
@@ -2738,14 +2741,17 @@ mod tests {
             let mut metrics = cluster.raft.metrics();
             let mut node = metrics.borrow().membership_config.membership().get_node(&cluster.id).unwrap().clone();
             node.enforces_precondition = false;
-            cluster.raft.change_membership(ChangeMembers::SetNodes(BTreeMap::from([(cluster.id, node)])), false).await?;
+            let reset = cluster.raft.change_membership(ChangeMembers::SetNodes(BTreeMap::from([(cluster.id, node)])), false).await?;
             tokio::time::timeout(Duration::from_secs(5), metrics.wait_for(|m| {
-                m.membership_config.membership().get_node(&cluster.id).is_some_and(|node| node.enforces_precondition)
+                // Ignore the original advertisement still visible before
+                // the reset reaches the metrics channel.
+                m.membership_config.log_id().is_some_and(|id| id.index > reset.log_id.index)
+                    && m.membership_config.membership().get_node(&cluster.id).is_some_and(|node| node.enforces_precondition)
             })).await??;
 
             let mut with_precond = Mutation::new(MutationKind::Create, key_b.clone(), Some(cm("b")), None).unwrap();
             with_precond.precondition = Some((key_a, rv_a));
-            assert!(store.commit_mutation(with_precond).is_ok());
+            store.commit_mutation(with_precond).unwrap();
             assert!(store.get(&key_b).is_some());
             Ok(())
         });

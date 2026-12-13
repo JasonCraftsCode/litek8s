@@ -337,18 +337,8 @@ struct Inner {
 pub struct Db {
     inner: Mutex<Inner>,
     dir: PathBuf,
-    temp: Option<tempfile_dir::TempDir>,
+    temp: Option<tempfile::TempDir>,
     config: Config,
-}
-
-/// A temporary directory (no dev-dependency at runtime).
-mod tempfile_dir {
-    pub struct TempDir(pub std::path::PathBuf);
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 }
 
 fn hash_labels(labels: &[(u32, u32)]) -> u64 {
@@ -485,13 +475,20 @@ pub fn downsample(samples: &[(i64, f64)], res: i64, counter: bool) -> Vec<(i64, 
 impl Db {
     pub fn open(config: Config) -> Result<Self> {
         let (dir, temp) = match &config.dir {
-            Some(d) => (d.clone(), None),
+            Some(d) => {
+                std::fs::create_dir_all(d).with_context(|| format!("failed to create {}", d.display()))?;
+                (d.clone(), None)
+            }
             None => {
-                let d = std::env::temp_dir().join(format!("litek8s-obs-{}-{:x}", std::process::id(), now_ms()));
-                (d.clone(), Some(tempfile_dir::TempDir(d)))
+                use std::os::unix::fs::PermissionsExt;
+                let temp = tempfile::Builder::new()
+                    .prefix("litek8s-obs-")
+                    .permissions(std::fs::Permissions::from_mode(0o700))
+                    .tempdir()
+                    .context("create temporary metrics directory")?;
+                (temp.path().to_owned(), Some(temp))
             }
         };
-        std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
         let state: State = std::fs::read(dir.join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let mut tiers = Vec::new();
         let mut prev_window = 0i64;
@@ -1324,6 +1321,19 @@ mod tests {
             ],
             ..Config::default()
         }
+    }
+
+    #[test]
+    fn temporary_databases_have_private_independent_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let first = Db::open(Config::default()).unwrap();
+        let second = Db::open(Config::default()).unwrap();
+        let path = first.dir().to_owned();
+        assert_ne!(path, second.dir());
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+        drop(first);
+        assert!(!path.exists());
+        assert!(second.dir().is_dir());
     }
 
     #[test]
