@@ -208,6 +208,7 @@ pub(crate) async fn exec(state: &Arc<ApiState>, ns: &str, name: &str, req: &Req,
         return Err(ApiError::bad_request("you must specify at least 1 command"));
     }
     let (stdin, tty) = (want.stdin, want.tty);
+    let cancel_on_disconnect = attach && microvm_container(&pod, &container);
     let on_upgrade = req.take_upgrade().ok_or_else(|| ApiError::bad_request("connection cannot be upgraded"))?;
     let uid = util::uid(&pod);
     let command = if attach { Vec::new() } else { command };
@@ -220,7 +221,7 @@ pub(crate) async fn exec(state: &Arc<ApiState>, ns: &str, name: &str, req: &Req,
     let v1 = protocol == "channel.k8s.io";
     tokio::spawn(async move {
         let Ok((upgraded, _audit)) = on_upgrade.wait().await else { return };
-        bridge(TokioIo::new(upgraded), handle, v5, v1).await;
+        bridge(TokioIo::new(upgraded), handle, v5, v1, cancel_on_disconnect).await;
     });
     let mut resp = Response::new(super::server::full(Bytes::new()));
     *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
@@ -247,6 +248,7 @@ async fn exec_spdy(state: &Arc<ApiState>, (pod, node, container): (Value, String
     }
     let on_upgrade = req.take_upgrade().ok_or_else(|| ApiError::bad_request("connection cannot be upgraded"))?;
     let uid = util::uid(&pod);
+    let cancel_on_disconnect = attach && microvm_container(&pod, &container);
     let command = if attach { Vec::new() } else { command };
     let (stdin, tty) = (want.stdin, want.tty);
     let handle = state
@@ -257,7 +259,7 @@ async fn exec_spdy(state: &Arc<ApiState>, (pod, node, container): (Value, String
     let json_status = protocol == "v4.channel.k8s.io";
     tokio::spawn(async move {
         let Ok((upgraded, _audit)) = on_upgrade.wait().await else { return };
-        let _ = super::spdy::serve_exec(TokioIo::new(upgraded), handle, want, json_status).await;
+        let _ = super::spdy::serve_exec(TokioIo::new(upgraded), handle, want, json_status, cancel_on_disconnect).await;
     });
     let mut resp = Response::new(super::server::full(Bytes::new()));
     *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
@@ -268,15 +270,21 @@ async fn exec_spdy(state: &Arc<ApiState>, (pod, node, container): (Value, String
     Ok(resp)
 }
 
+fn microvm_container(pod: &Value, name: &str) -> bool {
+    ["containerStatuses", "initContainerStatuses", "ephemeralContainerStatuses"].into_iter()
+        .flat_map(|field| pod["status"][field].as_array().into_iter().flatten())
+        .any(|status| status["name"] == name && status["containerID"].as_str().is_some_and(|id| id.starts_with("microvm://")))
+}
+
 /// Shuttle bytes between the WebSocket (channel-prefixed messages) and the
 /// node's exec stream.
-async fn bridge<S>(socket: S, mut handle: StreamHandle, v5: bool, v1: bool)
+async fn bridge<S>(socket: S, mut handle: StreamHandle, v5: bool, v1: bool, cancel_on_disconnect: bool)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
 {
     let (mut reader, mut writer) = ws::split(socket);
     let input = handle.input();
-    let reader_task = tokio::spawn(async move {
+    let mut reader_task = tokio::spawn(async move {
         loop {
             match reader.next().await {
                 Ok(ws::Incoming::Binary(msg)) | Ok(ws::Incoming::Text(msg)) => {
@@ -305,9 +313,16 @@ where
                 Ok(ws::Incoming::Close) | Err(_) => break,
             }
         }
-        input.close().await;
+        if !cancel_on_disconnect {
+            input.close().await;
+        }
     });
-    while let Some(event) = handle.events.recv().await {
+    loop {
+        let event = tokio::select! {
+            event = handle.events.recv() => event,
+            _ = &mut reader_task, if cancel_on_disconnect => None,
+        };
+        let Some(event) = event else { break };
         match event {
             StreamEvent::Data { channel, bytes } => {
                 let mut msg = Vec::with_capacity(bytes.len() + 1);
@@ -345,8 +360,20 @@ where
             }
         }
     }
+    if cancel_on_disconnect {
+        drop(handle);
+    }
     let _ = writer.close().await;
     reader_task.abort();
+}
+
+#[tokio::test]
+async fn microvm_attach_disconnect_cancels_a_quiet_websocket_stream() {
+    let (server, client) = tokio::io::duplex(64);
+    let handle = StreamHandle::echo_upper_for_tests();
+    drop(client);
+    tokio::time::timeout(std::time::Duration::from_secs(1), bridge(server, handle, true, false, true))
+        .await.expect("quiet attach retained the relay after the WebSocket disconnected");
 }
 
 /// `kubectl port-forward`: SPDY, tunneled through a WebSocket or over a

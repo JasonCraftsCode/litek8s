@@ -20,10 +20,15 @@
 //! namespace files, console sockets); network namespaces are in /run/netns.
 
 mod apparmor;
-mod beneath;
+pub(super) mod beneath;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod guest;
 pub(crate) mod image;
 mod image_volume;
 pub(crate) mod logs;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod microvm_host;
 pub(crate) mod net;
 pub(crate) mod shim;
 pub(crate) mod spec;
@@ -49,11 +54,12 @@ use tokio::sync::{mpsc, watch};
 use super::cni;
 use super::runtime::{
     ByteStream, ContainerInfo, ContainerSpec, ExecSession, LABEL_HASH, LABEL_POD_UID, LABEL_TMPFS, LogOptions, MachineInfo, MountSource, PodRuntime, RuntimeContainer, RuntimeContainerState,
-    SandboxInfo, SandboxSpec,
+    RuntimeHandlers, SandboxInfo, SandboxSpec,
 };
 
 const RUN_DIR: &str = "/run/litek8s";
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+const GUEST_ATTACH_SOCKET: &str = "attach.sock";
 const CREATING_PREFIX: &str = ".creating-";
 const CREATING_MARKER: &str = ".creating";
 
@@ -85,6 +91,9 @@ struct SandboxMeta {
     ip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ip_v6: Option<String>,
+    /// Persisted before attaching a shared guest link, including during interrupted setup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_guest_ip: Option<std::net::Ipv4Addr>,
     host_network: bool,
     netns: Option<String>,
     ipc: String,
@@ -121,6 +130,16 @@ impl ExitRecord {
     }
 }
 
+struct ContainerBundle<'a> {
+    id: &'a str,
+    dir: &'a Path,
+    sandbox: &'a SandboxMeta,
+    spec: &'a ContainerSpec,
+    pid: spec::PidNamespace,
+    image: &'a spec::ImageConfig,
+    image_id: &'a str,
+}
+
 struct Exec {
     code: watch::Receiver<Option<i64>>,
     pty: Option<Arc<tokio::io::unix::AsyncFd<OwnedFd>>>,
@@ -128,14 +147,18 @@ struct Exec {
 
 struct Inner {
     root: PathBuf,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    node_dir: Option<PathBuf>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    vm_image_lifecycle: Arc<tokio::sync::Mutex<()>>,
     cgroup_root: PathBuf,
     inventory: Mutex<()>,
     crun: PathBuf,
     state_root: PathBuf,
-    images: Arc<image::ImageStore>,
+    images: Option<Arc<image::ImageStore>>,
     ipam: Option<Mutex<net::Ipam>>,
     cni: Option<cni::Network>,
-    subnet: net::Subnet,
+    subnet: Option<net::Subnet>,
     /// MTU of pod interfaces (lower on the WireGuard overlay).
     mtu: u32,
     node_oom: std::sync::atomic::AtomicBool,
@@ -155,6 +178,126 @@ struct Inner {
 #[derive(Clone)]
 pub struct CrunPods {
     inner: Arc<Inner>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    microvm: Option<Arc<super::microvm::host::Host>>,
+}
+
+fn microvm_id(id: &str) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    return super::microvm::host::owns_id(id);
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    id.starts_with("vm-")
+}
+
+macro_rules! dispatch_microvm {
+    ($runtime:ident, $id:expr, $host:ident => $operation:expr) => {
+        if microvm_id($id) {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            {
+                let $host = $runtime.microvm.as_ref().context("microVM runtime is unavailable on this node")?;
+                return $operation;
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            bail!("microVM runtime is unavailable on this node");
+        }
+    };
+}
+
+fn validate_microvm_pod(pod: &Value) -> Result<()> {
+    let spec = &pod["spec"];
+    for field in ["hostNetwork", "hostPID", "hostIPC"] {
+        anyhow::ensure!(spec[field] != true, "microVM runtime does not support spec.{field}");
+    }
+    anyhow::ensure!(spec["hostUsers"] != false, "microVM runtime does not support spec.hostUsers=false");
+    anyhow::ensure!(spec["resourceClaims"].as_array().is_none_or(Vec::is_empty),
+        "microVM runtime does not support spec.resourceClaims");
+    anyhow::ensure!(spec["securityContext"]["sysctls"].as_array().is_none_or(Vec::is_empty),
+        "microVM runtime does not support spec.securityContext.sysctls");
+    let group = &spec["securityContext"]["fsGroup"];
+    anyhow::ensure!(group.is_null() || group.as_u64().is_some_and(|gid| gid < u64::from(u32::MAX)),
+        "microVM runtime requires a Linux GID in spec.securityContext.fsGroup");
+    validate_microvm_security_context(&spec["securityContext"], "spec.securityContext")?;
+    for (index, volume) in spec["volumes"].as_array().into_iter().flatten().enumerate() {
+        super::volumes::validate_microvm_volume(index, volume)?;
+    }
+    // Debug containers are checked individually before start. A rejected
+    // debug edit must not block app recovery after a guest crash.
+    for field in ["initContainers", "containers"] {
+        for (index, container) in spec[field].as_array().into_iter().flatten().enumerate() {
+            let path = format!("spec.{field}[{index}]");
+            validate_microvm_container(container, &path)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_microvm_container(container: &Value, path: &str) -> Result<()> {
+    validate_microvm_security_context(&container["securityContext"], &format!("{path}.securityContext"))?;
+    anyhow::ensure!(container["volumeDevices"].as_array().is_none_or(Vec::is_empty),
+        "microVM runtime does not support {path}.volumeDevices");
+    for (index, mount) in container["volumeMounts"].as_array().into_iter().flatten().enumerate() {
+        anyhow::ensure!(mount["mountPropagation"].as_str().is_none_or(|value| value == "None"),
+            "microVM runtime does not support {path}.volumeMounts[{index}].mountPropagation");
+    }
+    for kind in ["requests", "limits"] {
+        if let Some(resources) = container["resources"][kind].as_object() {
+            for name in resources.keys() {
+                anyhow::ensure!(matches!(name.as_str(), "cpu" | "memory" | "ephemeral-storage"),
+                    "microVM runtime does not support {path}.resources.{kind}[{name:?}]");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_microvm_security_context(context: &Value, path: &str) -> Result<()> {
+    anyhow::ensure!(context["privileged"] != true, "microVM runtime does not support {path}.privileged");
+    for field in ["appArmorProfile", "seLinuxOptions", "windowsOptions"] {
+        anyhow::ensure!(context[field].is_null(), "microVM runtime does not support {path}.{field}");
+    }
+    anyhow::ensure!(context["seccompProfile"]["type"] != "Localhost",
+        "microVM runtime does not support {path}.seccompProfile.type=Localhost");
+    Ok(())
+}
+
+#[test]
+fn rejected_debug_edits_do_not_block_microvm_recovery() -> Result<()> {
+    for (container, field) in [
+        (json!({"securityContext":{"seccompProfile":{"type":"Localhost"}}}), "seccompProfile.type=Localhost"),
+        (json!({"volumeDevices": [{"name":"disk"}]}), "volumeDevices"),
+    ] {
+        validate_microvm_pod(&json!({"spec":{"ephemeralContainers":[container]}}))?;
+        let error = validate_microvm_container(&container, "ephemeral container debug").unwrap_err();
+        assert!(error.to_string().contains(field), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn dedicated_microvm_rejects_unqualified_pod_fields() -> Result<()> {
+    validate_microvm_pod(&json!({"spec": {
+        "volumes": [
+            {"name": "data", "persistentVolumeClaim": {"claimName": "local"}},
+            {"name": "scratch", "emptyDir": {"medium": "Memory", "sizeLimit": "4Mi"}},
+        ],
+        "containers": [{"name": "app", "resources": {"limits": {"cpu": "1", "memory": "64Mi"}}}]
+    }}))?;
+    for (spec, field) in [
+        (json!({"hostNetwork": true}), "spec.hostNetwork"),
+        (json!({"hostIPC": true}), "spec.hostIPC"),
+        (json!({"volumes": [{"name": "data", "nfs": {"server": "files", "path": "/data"}}]}), "spec.volumes[0].nfs"),
+        (json!({"volumes": [{"name": "data", "emptyDir": {"medium": "HugePages"}}]}), "spec.volumes[0].emptyDir.medium"),
+        (json!({"volumes": [{"name": "data", "emptyDir": {}, "secret": {"secretName": "token"}}]}), "spec.volumes[0]"),
+        (json!({"volumes": [{"name": "../data", "emptyDir": {}}]}), "spec.volumes[0].name"),
+        (json!({"volumes": [{"hostPath": {"path": "/var/lib"}}]}), "spec.volumes[0].hostPath"),
+        (json!({"initContainers": [{"securityContext": {"privileged": true}}]}), "spec.initContainers[0].securityContext.privileged"),
+        (json!({"containers": [{"volumeMounts": [{"mountPropagation": "Bidirectional"}]}]}), "spec.containers[0].volumeMounts[0].mountPropagation"),
+        (json!({"containers": [{"resources": {"requests": {"example.com/device": "1"}}}]}), "spec.containers[0].resources.requests"),
+    ] {
+        let error = validate_microvm_pod(&json!({"spec": spec})).unwrap_err();
+        assert!(error.to_string().contains(field), "{error}");
+    }
+    Ok(())
 }
 
 pub(crate) fn find_crun() -> Option<PathBuf> {
@@ -273,15 +416,8 @@ impl CrunPods {
     pub(super) async fn new(node_dir: &Path, pod_cidr: &str, cluster_cidr: &str, mtu: u32, cni: Option<cni::Network>) -> Result<Self> {
         available().map_err(anyhow::Error::msg)?;
         let root = node_dir.join("crun");
-        for d in ["containers", "sandboxes", "volumes"] {
-            std::fs::create_dir_all(root.join(d))?;
-        }
-        let run = PathBuf::from(RUN_DIR);
-        for d in ["crun", "console"] {
-            std::fs::create_dir_all(run.join(d))?;
-        }
-        sys::ensure_shared_dir(Path::new(net::NETNS_DIR))?;
-        sys::ensure_shared_dir(&run.join("ipc"))?;
+        std::fs::create_dir_all(root.join("volumes"))?;
+        let state_root = Self::prepare_execution_dirs(&root)?;
         let subnet = net::Subnet::parse(pod_cidr)?;
         let ipam = if cni.is_some() {
             None
@@ -306,11 +442,11 @@ impl CrunPods {
                 inventory: Mutex::new(()),
                 crun: find_crun().context("crun not found")?,
                 cgroup_root: PathBuf::from(CGROUP_ROOT),
-                state_root: run.join("crun"),
-                images: Arc::new(image::ImageStore::open(&root.join("images"))?),
+                state_root,
+                images: Some(Arc::new(image::ImageStore::open(&root.join("images"))?)),
                 ipam,
                 cni,
-                subnet,
+                subnet: Some(subnet),
                 mtu,
                 node_oom: Default::default(),
                 exits_tx,
@@ -319,20 +455,30 @@ impl CrunPods {
                 hostports: tokio::sync::Mutex::new(()),
                 apparmor,
                 root,
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                node_dir: Some(node_dir.to_owned()),
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                vm_image_lifecycle: Default::default(),
                 #[cfg(test)]
                 cni_delete_failures: Mutex::new(0),
             }),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            microvm: None,
         };
         let sandboxes = pods.sandboxes()?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let vm_owners = if pods.inner.ipam.is_some() {
+            super::microvm::ipam_owners(node_dir).context("read microVM address ownership before IPAM recovery")?
+        } else {
+            HashSet::new()
+        };
         if let Some(ipam) = &pods.inner.ipam {
             let live: HashSet<String> = sandboxes.into_iter().map(|s| s.id).collect();
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let live: HashSet<String> = live.into_iter().chain(vm_owners.iter().cloned()).collect();
             ipam.lock().unwrap().release_unless(&live);
         }
-        for meta in pods.containers()? {
-            if !matches!(pods.container_running(&meta), Ok(false)) {
-                pods.watch_exit(meta.id.clone(), pods.shim_pid(&meta.id), pods.workload_cgroup(&meta)?);
-            }
-        }
+        pods.watch_existing_containers()?;
         if pods.inner.cni.is_none() {
             let _ = pods.sync_hostports().await;
         }
@@ -346,20 +492,53 @@ impl CrunPods {
         Ok(pods)
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) async fn with_microvm(mut self, host: Arc<super::microvm::host::Host>) -> Result<Self> {
+        self.microvm = Some(host);
+        self.sync_hostports().await?;
+        Ok(self)
+    }
+
+    fn prepare_execution_dirs(root: &Path) -> Result<PathBuf> {
+        for dir in ["containers", "sandboxes"] {
+            std::fs::create_dir_all(root.join(dir))?;
+        }
+        let run = Path::new(RUN_DIR);
+        for dir in ["crun", "console"] {
+            std::fs::create_dir_all(run.join(dir))?;
+        }
+        sys::ensure_shared_dir(Path::new(net::NETNS_DIR))?;
+        sys::ensure_shared_dir(&run.join("ipc"))?;
+        Ok(run.join("crun"))
+    }
+
+    fn watch_existing_containers(&self) -> Result<()> {
+        for meta in self.containers()? {
+            if !matches!(self.container_running(&meta), Ok(false)) {
+                self.watch_exit(meta.id.clone(), self.shim_pid(&meta.id), self.workload_cgroup(&meta)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn node_image_store(&self) -> Result<&Arc<image::ImageStore>> {
+        self.inner.images.as_ref().context("the guest crun runtime receives images from the node")
+    }
+
     /// The node's image store (shared with the Docker API, see `crate::docker`).
     pub(crate) fn image_store(&self) -> Arc<image::ImageStore> {
-        self.inner.images.clone()
+        self.node_image_store().expect("host crun image store").clone()
     }
 
     /// Where image archives are staged before [`Self::import_images`].
     pub fn image_staging_dir(&self) -> PathBuf {
-        self.inner.images.staging_dir()
+        self.image_store().staging_dir()
     }
 
     /// Import the images of a `docker save`/OCI archive into the store.
     pub async fn import_images(&self, archive: PathBuf) -> Result<Vec<String>> {
-        let pods = self.clone();
-        tokio::task::spawn_blocking(move || pods.inner.images.import_archive(&archive)).await?
+        let images = self.node_image_store()?.clone();
+        tokio::task::spawn_blocking(move || images.import_archive(&archive)).await?
     }
 
     fn container_dir(&self, id: &str) -> PathBuf {
@@ -467,6 +646,7 @@ impl CrunPods {
         }
         let rootfs = dir.join("rootfs");
         subpath::cleanup(dir)?;
+        sys::unmount_image_volume(&dir.join(logs::RETAINED))?;
         sys::unmount(&rootfs);
         anyhow::ensure!(!sys::is_mount_point(&rootfs), "cannot unmount {}", rootfs.display());
         match std::fs::remove_dir_all(dir) {
@@ -512,6 +692,13 @@ impl CrunPods {
             && meta.pause_pid.is_none_or(|p| pid_alive(p, "crun-pause"))
     }
 
+    // A shared guest caps /litek8s at its workload budget. The shims and
+    // namespace holders must still run when that budget is exhausted.
+    fn shim_cgroup(&self, sandbox: Option<&SandboxMeta>) -> PathBuf {
+        let shared = sandbox.is_some_and(|meta| meta.shared_guest_ip.is_some());
+        self.cgroup_dir(if shared { "/litek8s-shims" } else { "/litek8s/shims" })
+    }
+
     /// The pod's shared PID namespace, holding it with a `crun-pause`
     /// process the first time a container asks for it.
     async fn shared_pid_namespace(&self, meta: &mut SandboxMeta) -> Result<String> {
@@ -522,7 +709,7 @@ impl CrunPods {
             .arg0("litek8s")
             .arg("crun-pause")
             .arg("--shim-cgroup")
-            .arg(self.cgroup_dir("/litek8s/shims"))
+            .arg(self.shim_cgroup(Some(meta)))
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .output()
@@ -612,7 +799,7 @@ impl CrunPods {
     }
 
     /// Reload the hostPort chain from the running sandboxes.
-    async fn sync_hostports(&self) -> Result<()> {
+    pub(in crate::kube::agent) async fn sync_hostports(&self) -> Result<()> {
         let _held = self.inner.hostports.lock().await;
         let mut ports = Vec::new();
         for s in self.sandboxes()?.iter().filter(|s| Self::sandbox_running(s)) {
@@ -622,6 +809,10 @@ impl CrunPods {
                     ports.push((*host_port, proto.clone(), ip.clone(), *container_port, host_ip));
                 }
             }
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(node_dir) = &self.inner.node_dir {
+            ports.extend(super::microvm::host::host_ports_at(node_dir)?);
         }
         run_quiet("iptables-restore", &["--noflush"], Some(&net::hostport_rules(&ports))).await
     }
@@ -672,15 +863,14 @@ impl CrunPods {
         Ok(())
     }
 
-    fn gateway_ip(&self) -> String {
+    fn gateway_ip(&self) -> Option<String> {
         match &self.inner.cni {
-            Some(network) => network.host_ip().to_owned(),
-            None => self.inner.subnet.gateway().to_string(),
+            Some(network) => Some(network.host_ip().to_owned()),
+            None => self.inner.subnet.map(|subnet| subnet.gateway().to_string()),
         }
     }
 
-    fn pod_files(&self, spec: &SandboxSpec, dir: &Path, ip: Option<&str>) -> Result<()> {
-        let gateway = self.gateway_ip();
+    fn pod_files(spec: &SandboxSpec, dir: &Path, ip: Option<&str>, gateway: &str) -> Result<()> {
         let mut hosts = String::new();
         if spec.host_network {
             hosts.push_str(&std::fs::read_to_string("/etc/hosts").unwrap_or_default());
@@ -699,7 +889,7 @@ impl CrunPods {
         }
         for entry in &spec.extra_hosts {
             if let Some((name, addr)) = entry.rsplit_once(':') {
-                let addr = if addr == "host-gateway" { gateway.as_str() } else { addr };
+                let addr = if addr == "host-gateway" { gateway } else { addr };
                 hosts.push_str(&format!("{addr}\t{name}\n"));
             }
         }
@@ -741,13 +931,26 @@ impl CrunPods {
     }
 
     pub(super) async fn gc(&self, disk_floor: Option<u64>) {
+        let Some(images) = self.inner.images.clone() else { return };
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let lifecycle = self.vm_image_guard().await;
         let Ok(containers) = self.containers() else { return };
         let in_use: HashSet<String> = containers
             .into_iter()
             .filter_map(|m| m.image_id.split_once('@').map(|(_, d)| d.to_string()))
             .collect();
-        let pods = self.clone();
-        let _ = tokio::task::spawn_blocking(move || pods.inner.images.gc(&in_use, disk_floor)).await;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let in_use = if let Some(node_dir) = &self.inner.node_dir {
+            let Ok(vm_images) = super::microvm::host::image_ids(node_dir) else { return };
+            in_use.into_iter().chain(vm_images).collect()
+        } else {
+            in_use
+        };
+        let _ = tokio::task::spawn_blocking(move || {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let _lifecycle = lifecycle;
+            images.gc(&in_use, disk_floor)
+        }).await;
     }
 
     /// Pin named volume subPaths in the same bundle slots as hostPath and image mounts.
@@ -800,6 +1003,7 @@ impl CrunPods {
                     }
                 }
                 MountSource::Tmpfs => (String::new(), spec::MountKind::Tmpfs),
+                MountSource::GuestMemory { .. } => bail!("guest memory volumes require the microVM runtime"),
             };
             out.push(spec::ResolvedMount { source, target: m.target.clone(), kind, read_only: m.read_only, propagation: m.propagation });
         }
@@ -808,26 +1012,44 @@ impl CrunPods {
 
     fn create_container(&self, id: &str, dir: &Path, sandbox: &SandboxMeta, spec: &ContainerSpec, pid: spec::PidNamespace) -> Result<ContainerMeta> {
         // If GC removed the image, the worker retries with the Pod's pull policy.
-        let image = self.inner.images.get(&spec.image).context("image is no longer in the local store")?;
-        for d in ["upper", "work", "rootfs"] {
-            std::fs::create_dir_all(dir.join(d))?;
+        let image = self.node_image_store()?.get(&spec.image).context("image is no longer in the local store")?;
+        Self::mount_rootfs(&image, dir, &dir.join("rootfs"))?;
+        self.configure_container(ContainerBundle {
+            id, dir, sandbox, spec, pid, image: &image.config, image_id: &image.id,
+        }, || self.resolve_mounts(spec, dir))
+    }
+
+    fn mount_rootfs(image: &image::Image, scratch: &Path, rootfs: &Path) -> Result<()> {
+        let upper = scratch.join("upper");
+        let work = scratch.join("work");
+        for directory in [&upper, &work, rootfs] {
+            std::fs::create_dir_all(directory)?;
         }
         let lowers: Vec<PathBuf> = image.layers.iter().rev().cloned().collect();
-        let mut options = sys::overlay_options(&lowers, &dir.join("upper"), &dir.join("work"))?;
+        let mut options = sys::overlay_options(&lowers, &upper, &work)?;
         if sys::in_user_namespace() {
             options.push_str(",userxattr");
         }
-        sys::mount_overlay(&dir.join("rootfs"), &options)?;
-        // Users resolve against the image's own files (never through a
-        // symlink, which would point at the node's).
+        sys::mount_overlay(rootfs, &options)
+    }
+
+    fn configure_container(
+        &self, bundle: ContainerBundle<'_>, mounts: impl FnOnce() -> Result<Vec<spec::ResolvedMount>>,
+    ) -> Result<ContainerMeta> {
+        let ContainerBundle { id, dir, sandbox, spec, pid, image, image_id } = bundle;
+        // Only consult regular files inside the image's own etc directory.
         let etc = |name: &str| {
-            let p = dir.join("rootfs/etc").join(name);
+            let directory = dir.join("rootfs/etc");
+            if !std::fs::symlink_metadata(&directory).is_ok_and(|metadata| metadata.is_dir()) {
+                return String::new();
+            }
+            let p = directory.join(name);
             match std::fs::symlink_metadata(&p) {
                 Ok(m) if m.is_file() => std::fs::read_to_string(&p).unwrap_or_default(),
                 _ => String::new(),
             }
         };
-        let user_str = spec.user.clone().or_else(|| image.config.user.clone()).unwrap_or_default();
+        let user_str = spec.user.clone().or_else(|| image.user.clone()).unwrap_or_default();
         let user = spec::resolve_user(&user_str, &etc("passwd"), &etc("group"))?;
         // The image's passwd file names the uid here, so a named user is
         // checked too (the kubelet can only refuse those).
@@ -843,7 +1065,7 @@ impl CrunPods {
             .collect();
         let params = spec::BundleParams {
             spec,
-            image: &image.config,
+            image,
             user,
             hostname: &sandbox.hostname,
             netns: sandbox.netns.clone(),
@@ -852,7 +1074,7 @@ impl CrunPods {
             pid,
             etc_files,
             shm: Some(sandbox_dir.join("shm").to_string_lossy().to_string()),
-            mounts: self.resolve_mounts(spec, &self.container_dir(id))?,
+            mounts: mounts()?,
             cgroups_path: cgroup.clone(),
         };
         let mut config = spec::config(&params)?;
@@ -881,13 +1103,85 @@ impl CrunPods {
             name: spec.name.clone(),
             labels: spec.labels.clone(),
             sandbox: sandbox.id.clone(),
-            image_id: image.id,
+            image_id: image_id.to_owned(),
             cgroup,
             process: config["process"].clone(),
             pod_resources: spec.pod_resources.clone(),
             restarting_for_resize: false,
             resource_update_fields: Vec::new(),
         })
+    }
+
+    async fn launch_container(
+        &self, id: &str, spec: &ContainerSpec, guest_sandbox: Option<&SandboxMeta>,
+        prepare: impl FnOnce(&Path) -> Result<ContainerMeta> + Send,
+        prepare_mounts: impl FnOnce(&Path) -> Result<()> + Send,
+    ) -> Result<String> {
+        let dir = self.container_dir(id);
+        let staging = self.inner.root.join("containers").join(format!("{CREATING_PREFIX}{id}"));
+        let meta = {
+            // A relist can run on another task during synchronous setup.
+            let _inventory = self.inner.inventory.lock().unwrap();
+            let prepared = (|| -> Result<ContainerMeta> {
+                std::fs::create_dir_all(&staging)?;
+                File::create_new(staging.join(CREATING_MARKER))?.sync_all()?;
+                File::open(&staging)?.sync_all()?;
+                std::fs::rename(&staging, &dir)?;
+                File::open(dir.parent().unwrap())?.sync_all()?;
+                let meta = prepare(&dir)?;
+                write_json(&dir.join("meta.json"), &meta)?;
+                prepare_mounts(&dir)?;
+                // Publish committed metadata before spawning crun-shim.
+                std::fs::remove_file(dir.join(CREATING_MARKER))?;
+                File::open(&dir)?.sync_all()?;
+                Ok(meta)
+            })();
+            if prepared.is_err() {
+                let _ = self.recover_prelaunch_container(&dir);
+                let _ = self.recover_prelaunch_container(&staging);
+            }
+            prepared?
+        };
+        let mut cmd = tokio::process::Command::new(if cfg!(target_os = "linux") { "/proc/self/exe" } else { "litek8s" });
+        cmd.arg0("litek8s")
+            .arg("crun-shim")
+            .args(["--id", id, "--bundle"])
+            .arg(&dir)
+            .arg("--crun")
+            .arg(&self.inner.crun)
+            .arg("--root")
+            .arg(&self.inner.state_root)
+            .arg("--shim-cgroup")
+            .arg(self.shim_cgroup(guest_sandbox))
+            .arg("--cgroup")
+            .arg(self.cgroup_dir(&meta.cgroup));
+        if spec.tty {
+            cmd.arg("--tty").arg("--console").arg(Self::console_path(&id[..16]));
+        }
+        if spec.stdin {
+            cmd.arg("--stdin");
+        }
+        if guest_sandbox.is_some() {
+            cmd.arg("--attach").arg(dir.join(GUEST_ATTACH_SOCKET));
+            if spec.stdin_once {
+                cmd.arg("--stdin-once");
+            }
+        }
+        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
+        let out = match cmd.output().await.context("failed to start the container shim") {
+            Ok(out) => out,
+            Err(error) => {
+                self.remove(id).await?;
+                return Err(error);
+            }
+        };
+        if !out.status.success() {
+            // A failed launch can still leave descendants and logs behind.
+            self.remove(id).await?;
+            bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        self.watch_exit(id.to_owned(), self.shim_pid(id), self.workload_cgroup(&meta)?);
+        Ok(id.to_owned())
     }
 
     fn console_path(name: &str) -> PathBuf {
@@ -1064,8 +1358,29 @@ fn pty_output(fd: Arc<tokio::io::unix::AsyncFd<OwnedFd>>) -> ByteStream {
 }
 
 impl PodRuntime for CrunPods {
+    fn runtime_handlers(&self) -> RuntimeHandlers {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if self.microvm.is_some() {
+            return RuntimeHandlers::CrunWithMicrovm;
+        }
+        RuntimeHandlers::Builtin("crun")
+    }
+
     fn scheme(&self) -> &'static str {
         "crun"
+    }
+
+    fn container_scheme(&self, id: &str) -> &'static str {
+        if microvm_id(id) { "microvm" } else { "crun" }
+    }
+
+    fn validate_runtime_pod(&self, pod: &Value, handler: &str) -> Result<()> {
+        anyhow::ensure!(crate::kube::microvm_shared::dedicated(pod) == (handler == "microvm"),
+            "the dedicated microVM RuntimeClass handler has changed since Pod admission");
+        if matches!(handler, "microvm" | "microvm-shared") {
+            validate_microvm_pod(pod)?;
+        }
+        Ok(())
     }
 
     fn validate_pod(&self, pod: &Value) -> Result<()> {
@@ -1083,11 +1398,27 @@ impl PodRuntime for CrunPods {
     }
 
     fn network_policy(&self, _node: &str) -> Option<crate::kube::agent::netpol::Target> {
-        self.inner.cni.is_none().then_some(crate::kube::agent::netpol::Target::Node)
+        (self.inner.subnet.is_some() && self.inner.cni.is_none()).then_some(crate::kube::agent::netpol::Target::Node)
     }
 
     fn reports_runtime_health(&self) -> bool {
         self.inner.cni.is_some()
+    }
+
+    fn microvm_health(&self) -> Option<Result<()>> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(host) = &self.microvm {
+            return Some(host.health());
+        }
+        None
+    }
+
+    fn shared_reservations(&self) -> Result<crate::kube::microvm_shared::Reservations> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(host) = &self.microvm {
+            return host.shared_reservations();
+        }
+        Ok(Default::default())
     }
 
     async fn runtime_health(&self) -> Result<()> {
@@ -1110,43 +1441,62 @@ impl PodRuntime for CrunPods {
     }
 
     async fn has_image(&self, image: &str) -> Result<bool> {
-        Ok(self.inner.images.get(image).is_some())
+        Ok(self.node_image_store()?.get(image).is_some())
     }
 
     async fn pull_image(&self, image: &str, always: bool, auth: Option<(String, String)>) -> Result<()> {
         // Make room first (a no-op below the GC threshold), and again after:
         // a pull that failed for lack of space must not wait 10 minutes.
         self.gc(None).await;
-        let result = self.inner.images.pull_with(image, &image::PullOptions { always, auth, ..Default::default() }).await;
+        let result = self.node_image_store()?.pull_with(image, &image::PullOptions { always, auth, ..Default::default() }).await;
         let pods = self.clone();
         tokio::spawn(async move { pods.gc(None).await });
         result.map(|_| ())
     }
 
     async fn prepare_image_volume(&self, uid: &str, name: &str, image: &str, policy: super::ImagePullPolicy, auth: Option<(String, String)>) -> Result<PathBuf> {
-        image_volume::prepare(&self.inner.images, uid, name, image, policy, auth).await
+        image_volume::prepare(self.node_image_store()?, uid, name, image, policy, auth).await
     }
 
     fn remove_pod_image_volumes(&self, uid: &str) -> Result<()> {
-        image_volume::remove_pod(&self.inner.images.volume_dir(), uid)
+        image_volume::remove_pod(&self.node_image_store()?.volume_dir(), uid)
     }
 
     fn prune_pod_files(&self, keep: impl Fn(&str) -> bool) {
-        if let Err(error) = image_volume::prune_pods(&self.inner.images.volume_dir(), keep) {
+        if let Some(images) = &self.inner.images
+            && let Err(error) = image_volume::prune_pods(&images.volume_dir(), keep)
+        {
             eprintln!("node-agent: scanning orphaned image volumes: {error:#}");
         }
     }
 
     async fn ensure_volume(&self, name: &str, labels: HashMap<String, String>) -> Result<bool> {
         let dir = self.volume_dir(name);
-        let fresh = !dir.is_dir();
-        if fresh {
-            std::fs::create_dir_all(&dir).with_context(|| format!("failed to create volume {name}"))?;
-            write_json(&self.inner.root.join("volumes").join(format!("{name}.labels")), &labels)?;
-        }
+        let label_path = self.inner.root.join("volumes").join(format!("{name}.labels"));
+        // Only the creator publishes labels. In particular, a process Pod
+        // must not reuse a legacy short-name emptyDir owned by a VM Pod.
+        let fresh = match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                if let Err(error) = write_json(&label_path, &labels) {
+                    let _ = std::fs::remove_dir(&dir);
+                    return Err(error);
+                }
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                anyhow::ensure!(dir.symlink_metadata()?.is_dir(), "invalid volume directory {name}");
+                if let Some(uid) = labels.get(LABEL_POD_UID) {
+                    let existing: HashMap<String, String> = read_json(&label_path)
+                        .with_context(|| format!("cannot verify ownership of scratch volume {name}"))?;
+                    anyhow::ensure!(existing.get(LABEL_POD_UID) == Some(uid), "scratch volume {name} belongs to another Pod");
+                }
+                false
+            }
+            Err(error) => return Err(error).with_context(|| format!("failed to create volume {name}")),
+        };
         // `medium: Memory`: a tmpfs, mounted again if it went (a reboot).
         if labels.get(LABEL_TMPFS).is_some_and(|v| v == "true") && !sys::is_mount_point(&dir) {
-            sys::mount_tmpfs_volume(&dir).with_context(|| format!("volume {name}"))?;
+            sys::mount_tmpfs_volume(&dir, "mode=0777").with_context(|| format!("volume {name}"))?;
         }
         Ok(fresh)
     }
@@ -1156,6 +1506,13 @@ impl PodRuntime for CrunPods {
             return Ok(());
         }
         let dir = self.volume_dir(name);
+        // Serialize PV reclaim with guest launch, export publication and
+        // teardown, including recovery after the Pod has left the API.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let _vm_guard = match &self.microvm {
+            Some(host) if name.starts_with("litek8s-pv-") => Some(host.volume_reclaim_guard(name).await?),
+            _ => None,
+        };
         if name.starts_with("litek8s-pv-") && self.sandboxes()?.iter().any(|sandbox| {
             !sandbox.stopped && sandbox.volumes.iter().any(|(_, path)| Path::new(path) == dir)
         }) {
@@ -1190,6 +1547,20 @@ impl PodRuntime for CrunPods {
     }
 
     async fn run_sandbox(&self, spec: &SandboxSpec) -> Result<SandboxInfo> {
+        if matches!(spec.runtime_handler.as_str(), "microvm" | "microvm-shared") {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            {
+                let host = self.microvm.as_ref().context("microVM runtime is unavailable on this node")?;
+                let sandbox = host.run_sandbox(spec).await?;
+                self.sync_hostports().await?;
+                return Ok(sandbox);
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            bail!("microVM runtime is unavailable on this node");
+        }
+        anyhow::ensure!(matches!(spec.runtime_handler.as_str(), "" | "crun"), "unknown crun handler {:?}", spec.runtime_handler);
+        anyhow::ensure!(spec.guest_memory_volumes.is_empty(), "guest memory volumes require the microVM runtime");
+        let subnet = self.inner.subnet.context("the guest crun runtime needs a supplied sandbox network")?;
         for old in self.sandboxes()?.into_iter().filter(|s| s.name == spec.name) {
             let removed = self.remove(&old.id).await;
             if self.inner.cni.is_some() {
@@ -1206,6 +1577,7 @@ impl PodRuntime for CrunPods {
             hostname: spec.hostname.clone(),
             ip: None,
             ip_v6: None,
+            shared_guest_ip: None,
             host_network: spec.host_network,
             netns: (!spec.host_network).then(|| format!("{}/litek8s-{short}", net::NETNS_DIR)),
             ipc: format!("{RUN_DIR}/ipc/{short}"),
@@ -1240,7 +1612,7 @@ impl PodRuntime for CrunPods {
                 _ => None,
             };
             let host_if = format!("lk{short}");
-            let batch = if meta.cni.is_some() { Some("link set lo up\n".into()) } else { ip.map(|ip| net::pod_link_commands(&host_if, ip, &self.inner.subnet, self.inner.mtu)) };
+            let batch = if meta.cni.is_some() { Some("link set lo up\n".into()) } else { ip.map(|ip| net::pod_link_commands(&host_if, ip, &subnet, self.inner.mtu)) };
             let mut defaults = if spec.host_network { Vec::new() } else { net::default_pod_sysctls(&spec.sysctls) };
             if self.inner.cni.as_ref().is_some_and(cni::Network::dual_stack) {
                 defaults.retain(|(key, _)| key != "net.ipv6.conf.default.disable_ipv6");
@@ -1258,7 +1630,8 @@ impl PodRuntime for CrunPods {
                 meta.ip_v6 = v6.map(|ip| ip.to_string());
             }
             meta.ip = ip.map(|i| i.to_string());
-            self.pod_files(spec, &dir, meta.ip.as_deref())?;
+            let gateway = self.gateway_ip().context("no Pod gateway is configured")?;
+            Self::pod_files(spec, &dir, meta.ip.as_deref(), &gateway)?;
             write_json(&dir.join("meta.json"), &meta)?;
             Ok::<_, anyhow::Error>(())
         }
@@ -1278,6 +1651,7 @@ impl PodRuntime for CrunPods {
     }
 
     async fn sandbox_ips(&self, id: &str) -> Result<(Option<String>, Option<String>)> {
+        dispatch_microvm!(self, id, host => Ok((host.sandbox_ip(id).await?, None)));
         let Some(meta) = self.sandbox_meta(id) else { return Ok((None, None)) };
         if let Some(attachment) = &meta.cni {
             attachment.check().await?;
@@ -1286,6 +1660,7 @@ impl PodRuntime for CrunPods {
     }
 
     async fn prepare_sandbox_dirs(&self, sandbox: &str, world_writable: Vec<(String, String)>, subdirs: Vec<String>) -> Result<()> {
+        dispatch_microvm!(self, sandbox, host => host.prepare_sandbox_dirs(sandbox, world_writable, subdirs).await);
         let meta = self.sandbox_meta(sandbox).context("sandbox not found")?;
         let host_path = |target: &str| -> Option<(PathBuf, String)> {
             meta.volumes.iter().find_map(|(t, host)| {
@@ -1310,6 +1685,7 @@ impl PodRuntime for CrunPods {
     }
 
     async fn run_container(&self, sandbox: &str, spec: &ContainerSpec) -> Result<String> {
+        dispatch_microvm!(self, sandbox, host => host.run_container(sandbox, spec).await);
         let mut sandbox = self.sandbox_meta(sandbox).context("pod sandbox not found")?;
         let pid = if spec.host_pid {
             spec::PidNamespace::Host
@@ -1322,68 +1698,13 @@ impl PodRuntime for CrunPods {
             self.remove(&old.id).await?;
         }
         let id = image::random_hex(16);
-        let dir = self.container_dir(&id);
-        let staging = self.inner.root.join("containers").join(format!("{CREATING_PREFIX}{id}"));
-        let meta = {
-            // A relist can run on another task during synchronous setup.
-            let _inventory = self.inner.inventory.lock().unwrap();
-            let prepared = (|| -> Result<ContainerMeta> {
-                std::fs::create_dir_all(&staging)?;
-                File::create_new(staging.join(CREATING_MARKER))?.sync_all()?;
-                File::open(&staging)?.sync_all()?;
-                std::fs::rename(&staging, &dir)?;
-                File::open(dir.parent().unwrap())?.sync_all()?;
-                let meta = self.create_container(&id, &dir, &sandbox, spec, pid)?;
-                write_json(&dir.join("meta.json"), &meta)?;
-                subpath::prepare(&dir, &spec.mounts)?;
-                // Publish committed metadata before spawning crun-shim.
-                std::fs::remove_file(dir.join(CREATING_MARKER))?;
-                File::open(&dir)?.sync_all()?;
-                Ok(meta)
-            })();
-            if prepared.is_err() {
-                let _ = self.recover_prelaunch_container(&dir);
-                let _ = self.recover_prelaunch_container(&staging);
-            }
-            prepared?
-        };
-        let mut cmd = tokio::process::Command::new(if cfg!(target_os = "linux") { "/proc/self/exe" } else { "litek8s" });
-        cmd.arg0("litek8s")
-            .arg("crun-shim")
-            .args(["--id", &id, "--bundle"])
-            .arg(&dir)
-            .arg("--crun")
-            .arg(&self.inner.crun)
-            .arg("--root")
-            .arg(&self.inner.state_root)
-            .arg("--shim-cgroup")
-            .arg(self.cgroup_dir("/litek8s/shims"))
-            .arg("--cgroup")
-            .arg(self.cgroup_dir(&meta.cgroup));
-        if spec.tty {
-            cmd.arg("--tty").arg("--console").arg(Self::console_path(&id[..16]));
-        }
-        if spec.stdin {
-            cmd.arg("--stdin");
-        }
-        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
-        let out = match cmd.output().await.context("failed to start the container shim") {
-            Ok(out) => out,
-            Err(error) => {
-                self.remove(&id).await?;
-                return Err(error);
-            }
-        };
-        if !out.status.success() {
-            // A failed launch can still leave descendants and logs behind.
-            self.remove(&id).await?;
-            bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
-        }
-        self.watch_exit(id.clone(), self.shim_pid(&id), self.workload_cgroup(&meta)?);
-        Ok(id)
+        self.launch_container(&id, spec, None, |dir| self.create_container(&id, dir, &sandbox, spec, pid), |dir| {
+            subpath::prepare(dir, &spec.mounts)
+        }).await
     }
 
     async fn inspect(&self, id: &str) -> Result<Option<ContainerInfo>> {
+        dispatch_microvm!(self, id, host => host.inspect(id).await);
         if id.is_empty() || id.contains('/') {
             return Ok(None);
         }
@@ -1425,7 +1746,12 @@ impl PodRuntime for CrunPods {
         true
     }
 
+    fn supports_resize_for(&self, id: &str) -> bool {
+        !microvm_id(id)
+    }
+
     async fn update_resources(&self, id: &str, actual: &Value, desired: &Value, spec_hash: &str) -> Result<()> {
+        anyhow::ensure!(!microvm_id(id), "microVM containers do not support in-place resize");
         let Some(mut meta) = self.read_container_meta_strict(id)? else { bail!("container {id} not found") };
         anyhow::ensure!(self.container_running(&meta)?, "container {id} exited before resize");
         let limits = resize_settings(actual, desired, &meta.resource_update_fields);
@@ -1454,6 +1780,7 @@ impl PodRuntime for CrunPods {
     }
 
     fn mark_resize_restart(&self, id: &str) -> Result<()> {
+        anyhow::ensure!(!microvm_id(id), "microVM containers do not support in-place resize");
         let Some(mut meta) = self.read_container_meta_strict(id)? else { bail!("container {id} not found") };
         if !meta.restarting_for_resize {
             meta.restarting_for_resize = true;
@@ -1463,6 +1790,7 @@ impl PodRuntime for CrunPods {
     }
 
     async fn stop(&self, id: &str, grace: Duration) -> Result<()> {
+        dispatch_microvm!(self, id, host => host.stop(id, grace).await);
         if id.is_empty() || id.contains('/') {
             return Ok(());
         }
@@ -1493,6 +1821,7 @@ impl PodRuntime for CrunPods {
     }
 
     async fn remove(&self, id: &str) -> Result<()> {
+        dispatch_microvm!(self, id, host => host.remove(id).await);
         if id.is_empty() || id.contains('/') {
             return Ok(());
         }
@@ -1518,12 +1847,16 @@ impl PodRuntime for CrunPods {
             anyhow::ensure!(self.wait_stopped(&meta, Duration::from_secs(1)).await?, "container {id} still has live processes");
         }
         subpath::cleanup(&dir)?;
-        sys::unmount(&dir.join("rootfs"));
+        let rootfs = dir.join("rootfs");
+        sys::unmount(&rootfs);
+        anyhow::ensure!(!sys::is_mount_point(&rootfs), "cannot unmount {}", rootfs.display());
         let _ = std::fs::remove_dir(cgroup);
         // Its logs outlive it, in the node's log archive (crate::obs::logs).
-        if let Err(e) = crate::obs::logs::archive(&self.log_archive(), &meta.labels, &[dir.join("log.1"), dir.join("log")]) {
+        let log_dir = logs::directory(&dir);
+        if log_dir == dir && let Err(e) = crate::obs::logs::archive(&self.log_archive(), &meta.labels, &[log_dir.join("log.1"), log_dir.join("log")]) {
             eprintln!("node-agent: cannot archive the logs of container {id}: {e:#}");
         }
+        sys::unmount_image_volume(&dir.join(logs::RETAINED))?;
         std::fs::remove_dir_all(&dir).with_context(|| format!("failed to remove container {id}"))?;
         Ok(())
     }
@@ -1542,10 +1875,15 @@ impl PodRuntime for CrunPods {
             let state = if self.container_running(&c)? { RuntimeContainerState::Running } else { RuntimeContainerState::Exited };
             out.push(RuntimeContainer { state, id: c.id, labels: c.labels });
         }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(host) = &self.microvm {
+            out.extend(host.list().await?);
+        }
         Ok(out)
     }
 
     async fn exec(&self, id: &str, command: Vec<String>, tty: bool, stdin: bool) -> Result<ExecSession> {
+        dispatch_microvm!(self, id, host => host.exec(id, command, tty, stdin).await);
         let meta = self.container_meta(id).context("container not found")?;
         if command.is_empty() {
             // `kubectl attach` / `run -i`: the shim owns the container's
@@ -1626,6 +1964,7 @@ impl PodRuntime for CrunPods {
     }
 
     async fn exec_exit_code(&self, exec_id: &str) -> Result<Option<i64>> {
+        dispatch_microvm!(self, exec_id, host => host.exec_exit_code(exec_id).await);
         let rx = self.inner.execs.lock().unwrap().get(exec_id).map(|e| e.code.clone());
         let Some(mut rx) = rx else { return Ok(None) };
         let _ = tokio::time::timeout(Duration::from_secs(1), rx.wait_for(|c| c.is_some())).await;
@@ -1633,6 +1972,7 @@ impl PodRuntime for CrunPods {
     }
 
     async fn resize_exec(&self, exec_id: &str, width: u16, height: u16) -> Result<()> {
+        dispatch_microvm!(self, exec_id, host => host.resize_exec(exec_id, width, height).await);
         use std::os::fd::AsRawFd;
         let pty = self.inner.execs.lock().unwrap().get(exec_id).and_then(|e| e.pty.clone());
         if let Some(pty) = pty {
@@ -1643,9 +1983,23 @@ impl PodRuntime for CrunPods {
         Ok(())
     }
 
+    async fn forward(&self, sandbox: &str, port: u16) -> Result<Option<ExecSession>> {
+        dispatch_microvm!(self, sandbox, host => host.forward(sandbox, port).await);
+        let _ = port;
+        Ok(None)
+    }
+
     fn logs(&self, id: &str, options: LogOptions) -> ByteStream {
+        if microvm_id(id) {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if let Some(host) = &self.microvm {
+                return host.logs(id, options);
+            }
+            return futures_util::stream::once(async { bail!("microVM runtime is unavailable on this node") }).boxed();
+        }
         struct State {
             dir: PathBuf,
+            log_dir: PathBuf,
             filter: logs::Filter,
             follow: bool,
             tail: Option<usize>,
@@ -1653,8 +2007,10 @@ impl PodRuntime for CrunPods {
             pending: VecDeque<(u8, Bytes)>,
             done: bool,
         }
+        let dir = self.container_dir(id);
         let state = State {
-            dir: self.container_dir(id),
+            log_dir: logs::directory(&dir),
+            dir,
             filter: logs::Filter {
                 timestamps: options.timestamps,
                 since: options.since_seconds.map(|s| chrono::Utc::now() - chrono::Duration::seconds(s)),
@@ -1684,9 +2040,9 @@ impl PodRuntime for CrunPods {
                             st.done = true;
                             return Some((Err(anyhow::anyhow!("container not found")), st));
                         }
-                        let mut data = std::fs::read(st.dir.join("log.1")).unwrap_or_default();
+                        let mut data = std::fs::read(st.log_dir.join("log.1")).unwrap_or_default();
                         let old = data.len();
-                        data.extend(std::fs::read(st.dir.join("log")).unwrap_or_default());
+                        data.extend(std::fs::read(st.log_dir.join("log")).unwrap_or_default());
                         let complete = data.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
                         let start = st.tail.map_or(0, |n| logs::tail_offset(&data[..complete], n));
                         render(&st.filter, &data[start..complete], &mut st.pending);
@@ -1695,7 +2051,7 @@ impl PodRuntime for CrunPods {
                     }
                     Some(offset) => {
                         let exited = st.dir.join("exit.json").exists() || !st.dir.exists();
-                        let data = std::fs::read(st.dir.join("log")).unwrap_or_default();
+                        let data = std::fs::read(st.log_dir.join("log")).unwrap_or_default();
                         // Rotated: start over on the new file.
                         let offset = if (data.len() as u64) < offset { 0 } else { offset as usize };
                         let fresh = &data[offset..];
@@ -1716,6 +2072,7 @@ impl PodRuntime for CrunPods {
     }
 
     async fn stats(&self, id: &str) -> Result<Option<(u64, u64)>> {
+        dispatch_microvm!(self, id, host => host.stats(id).await);
         let Some(meta) = self.container_meta(id) else { return Ok(None) };
         let dir = self.cgroup_dir(&meta.cgroup);
         let Ok(cpu) = std::fs::read_to_string(dir.join("cpu.stat")) else { return Ok(None) };
@@ -1730,36 +2087,62 @@ impl PodRuntime for CrunPods {
     }
 
     async fn apply_service_rules(&self, update: super::runtime::RuleUpdate<'_>) -> Result<()> {
-        super::runtime::apply_rules_on_host(update, self.inner.cni.as_ref().map(|_| self.inner.subnet)).await
+        let subnet = self.inner.subnet.context("the guest crun runtime does not own Service rules")?;
+        super::runtime::apply_rules_on_host(update, self.inner.cni.as_ref().map(|_| subnet)).await
     }
 
     fn bundled_pod_cidr(&self) -> Option<String> {
-        self.inner.cni.is_none().then(|| self.inner.subnet.cidr())
+        self.inner.subnet.filter(|_| self.inner.cni.is_none()).map(|subnet| subnet.cidr())
     }
 
     async fn host_gateway_ip(&self) -> Result<String> {
-        Ok(self.gateway_ip())
+        self.gateway_ip().context("the guest crun runtime uses a supplied Pod gateway")
     }
 
     fn exits(&self) -> BoxStream<'static, String> {
-        match self.inner.exits_rx.lock().unwrap().take() {
+        let native = match self.inner.exits_rx.lock().unwrap().take() {
             Some(rx) => futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|id| (id, rx)) }).boxed(),
             None => futures_util::stream::empty().boxed(),
+        };
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(host) = &self.microvm {
+            return futures_util::stream::select(native, host.exits()).boxed();
         }
+        native
     }
 
     fn container_cgroup(&self, id: &str) -> Option<PathBuf> {
+        if microvm_id(id) {
+            return None;
+        }
         Some(self.cgroup_dir(&self.container_meta(id)?.cgroup))
     }
 
     fn sandbox_netdev(&self, sandbox: &str) -> Option<String> {
+        if microvm_id(sandbox) {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            return self.microvm.as_ref()?.sandbox_netdev(sandbox);
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            return None;
+        }
         let meta = self.sandbox_meta(sandbox)?;
         (!meta.host_network && !meta.stopped && meta.cni.is_none() && sandbox.len() >= 12).then(|| format!("lk{}", &sandbox[..12]))
     }
 
     fn log_files(&self, id: &str) -> Vec<PathBuf> {
+        if microvm_id(id) {
+            return Vec::new();
+        }
         let dir = self.container_dir(id);
         vec![dir.join("log.1"), dir.join("log")]
+    }
+
+    fn microvm_cgroups(&self) -> Vec<(String, PathBuf)> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(host) = &self.microvm {
+            return host.cgroups();
+        }
+        Vec::new()
     }
 
     fn volume_path(&self, name: &str) -> Option<PathBuf> {
@@ -1767,6 +2150,9 @@ impl PodRuntime for CrunPods {
     }
 
     async fn connect(&self, sandbox: &str, port: u16) -> std::io::Result<Option<tokio::net::TcpStream>> {
+        if microvm_id(sandbox) {
+            return Ok(None);
+        }
         let meta = self.read_sandbox_meta_strict(sandbox).map_err(std::io::Error::other)?;
         let Some(meta) = meta.filter(Self::sandbox_running) else {
             return Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "crun sandbox is no longer active"));
@@ -1810,15 +2196,19 @@ mod device_plugin_teardown_tests {
         let runtime = CrunPods {
             inner: Arc::new(Inner {
                 root: root.path().into(),
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                node_dir: None,
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                vm_image_lifecycle: Default::default(),
                 inventory: Mutex::new(()),
                 cni_delete_failures: Mutex::new(0),
                 cgroup_root: root.path().join("cgroups"),
                 crun: "/bin/sh".into(), // Rejects both kill and forced delete.
                 state_root: root.path().join("state"),
-                images: Arc::new(image::ImageStore::open(&root.path().join("images"))?),
+                images: Some(Arc::new(image::ImageStore::open(&root.path().join("images"))?)),
                 ipam: None,
                 cni: None,
-                subnet: net::Subnet::parse("10.42.0.0/24")?,
+                subnet: Some(net::Subnet::parse("10.42.0.0/24")?),
                 mtu: 1500,
                 node_oom: Default::default(),
                 exits_tx,
@@ -1827,6 +2217,8 @@ mod device_plugin_teardown_tests {
                 hostports: tokio::sync::Mutex::default(),
                 apparmor: false,
             }),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            microvm: None,
         };
         std::fs::create_dir_all(root.path().join("sandboxes"))?;
         let id = "live";
@@ -1893,15 +2285,19 @@ mod device_plugin_teardown_tests {
         let runtime = CrunPods {
             inner: Arc::new(Inner {
                 root: root.path().into(),
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                node_dir: None,
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                vm_image_lifecycle: Default::default(),
                 inventory: Mutex::new(()),
                 cni_delete_failures: Mutex::new(0),
                 cgroup_root: root.path().join("cgroups"),
                 crun: "/bin/sh".into(),
                 state_root: root.path().join("state"),
-                images: Arc::new(image::ImageStore::open(&root.path().join("images"))?),
+                images: Some(Arc::new(image::ImageStore::open(&root.path().join("images"))?)),
                 ipam: None,
                 cni: None,
-                subnet: net::Subnet::parse("10.42.0.0/24")?,
+                subnet: Some(net::Subnet::parse("10.42.0.0/24")?),
                 mtu: 1500,
                 node_oom: Default::default(),
                 exits_tx,
@@ -1910,6 +2306,8 @@ mod device_plugin_teardown_tests {
                 hostports: tokio::sync::Mutex::default(),
                 apparmor: false,
             }),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            microvm: None,
         };
         let id = "adopted";
         let cgroup = runtime.cgroup_dir("/litek8s/pod/adopted");
@@ -1932,15 +2330,19 @@ mod device_plugin_teardown_tests {
         let runtime = CrunPods {
             inner: Arc::new(Inner {
                 root: root.path().into(),
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                node_dir: None,
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                vm_image_lifecycle: Default::default(),
                 inventory: Mutex::new(()),
                 cni_delete_failures: Mutex::new(0),
                 cgroup_root: root.path().join("cgroups"),
                 crun: "/bin/sh".into(),
                 state_root: root.path().join("state"),
-                images: Arc::new(image::ImageStore::open(&root.path().join("images"))?),
+                images: Some(Arc::new(image::ImageStore::open(&root.path().join("images"))?)),
                 ipam: None,
                 cni: None,
-                subnet: net::Subnet::parse("10.42.0.0/24")?,
+                subnet: Some(net::Subnet::parse("10.42.0.0/24")?),
                 mtu: 1500,
                 node_oom: Default::default(),
                 exits_tx,
@@ -1949,6 +2351,8 @@ mod device_plugin_teardown_tests {
                 hostports: tokio::sync::Mutex::default(),
                 apparmor: false,
             }),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            microvm: None,
         };
         let id = "shim-dead";
         let bundle = runtime.container_dir(id);
@@ -1985,15 +2389,19 @@ mod device_plugin_teardown_tests {
         let runtime = CrunPods {
             inner: Arc::new(Inner {
                 root: root.path().into(),
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                node_dir: None,
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                vm_image_lifecycle: Default::default(),
                 inventory: Mutex::new(()),
                 cni_delete_failures: Mutex::new(0),
                 cgroup_root: root.path().join("cgroups"),
                 crun: "/bin/sh".into(),
                 state_root: root.path().join("state"),
-                images: Arc::new(image::ImageStore::open(&root.path().join("images"))?),
+                images: Some(Arc::new(image::ImageStore::open(&root.path().join("images"))?)),
                 ipam: None,
                 cni: None,
-                subnet: net::Subnet::parse("10.42.0.0/24")?,
+                subnet: Some(net::Subnet::parse("10.42.0.0/24")?),
                 mtu: 1500,
                 node_oom: Default::default(),
                 exits_tx,
@@ -2002,6 +2410,8 @@ mod device_plugin_teardown_tests {
                 hostports: tokio::sync::Mutex::default(),
                 apparmor: false,
             }),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            microvm: None,
         };
         let id = "unread";
         let cgroup = runtime.cgroup_dir("/litek8s/pod/unread");
@@ -2027,6 +2437,24 @@ mod tests {
     use super::*;
     use futures_util::FutureExt;
 
+    #[tokio::test]
+    async fn scratch_volume_ownership_is_checked_before_reusing_legacy_storage() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let runtime = open(root.path());
+        let volumes = root.path().join("volumes");
+        std::fs::create_dir_all(&volumes)?;
+        let name = "litek8s-ed-81136c6b-data";
+        let labels = |suffix: &str| HashMap::from([(LABEL_POD_UID.into(), format!("81136c6b-{suffix}"))]);
+        assert!(runtime.ensure_volume(name, labels("a")).await?);
+        assert!(!runtime.ensure_volume(name, labels("a")).await?);
+        assert!(runtime.ensure_volume(name, labels("b")).await.is_err());
+        assert_eq!(runtime.list_volumes(&format!("{LABEL_POD_UID}=81136c6b-a")).await?, [name]);
+        assert!(runtime.list_volumes(&format!("{LABEL_POD_UID}=81136c6b-b")).await?.is_empty());
+        std::fs::remove_file(volumes.join(format!("{name}.labels")))?;
+        assert!(runtime.ensure_volume(name, labels("a")).await.is_err());
+        Ok(())
+    }
+
     fn open(root: &std::path::Path) -> CrunPods {
         std::fs::create_dir_all(root.join("sandboxes")).unwrap();
         let subnet = net::Subnet::parse("10.42.0.0/24").unwrap();
@@ -2034,16 +2462,20 @@ mod tests {
         CrunPods {
             inner: Arc::new(Inner {
                 root: root.to_path_buf(),
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                node_dir: None,
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                vm_image_lifecycle: Default::default(),
                 cgroup_root: root.join("cgroups"),
                 inventory: Mutex::new(()),
                 crun: PathBuf::from("crun"),
                 state_root: root.join("state"),
-                images: Arc::new(image::ImageStore::open(&root.join("images")).unwrap()),
+                images: Some(Arc::new(image::ImageStore::open(&root.join("images")).unwrap())),
                 ipam: Some(Mutex::new(
                     net::Ipam::open(&root.join("ipam"), subnet).unwrap(),
                 )),
                 cni: None,
-                subnet,
+                subnet: Some(subnet),
                 mtu: 1500,
                 node_oom: Default::default(),
                 exits_tx,
@@ -2053,6 +2485,8 @@ mod tests {
                 apparmor: false,
                 cni_delete_failures: Mutex::new(0),
             }),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            microvm: None,
         }
     }
 

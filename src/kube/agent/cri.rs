@@ -497,6 +497,7 @@ impl CriPods {
                 subpath: Some(_), ..
             } => bail!(runtime::DAEMON_HOST_SUBPATH_LIMIT),
             MountSource::Image { .. } => bail!("image volumes require the crun runtime"),
+            MountSource::GuestMemory { .. } => bail!("guest memory volumes require the microVM runtime"),
             MountSource::Volume { name, subpath } => {
                 let path = self.volume_dir(name)?;
                 let root = volumes::open_root(&path)?;
@@ -653,6 +654,10 @@ fn profile(
 }
 
 impl PodRuntime for CriPods {
+    fn runtime_handlers(&self) -> runtime::RuntimeHandlers {
+        runtime::RuntimeHandlers::External
+    }
+
     fn scheme(&self) -> &'static str {
         "containerd"
     }
@@ -816,7 +821,7 @@ impl PodRuntime for CriPods {
         if labels.get(LABEL_TMPFS).is_some_and(|value| value == "true")
             && !sys::is_mount_point(&dir)
         {
-            sys::mount_tmpfs_volume(&dir)?;
+            sys::mount_tmpfs_volume(&dir, "mode=0777")?;
         }
         Ok(fresh)
     }

@@ -95,6 +95,412 @@ fn cm(name: &str, data: Value) -> Value {
 }
 
 #[tokio::test]
+async fn runtime_class_overhead_admission_validates_fixed_quantities() -> Result<()> {
+    let addr = start().await?;
+    const CLASSES: &str = "/apis/node.k8s.io/v1/runtimeclasses";
+    const PODS: &str = "/api/v1/namespaces/default/pods";
+    let fixed = json!({"cpu": "100m", "memory": "20Mi"});
+    let (code, class) = post(&addr, CLASSES, json!({
+        "apiVersion": "node.k8s.io/v1", "kind": "RuntimeClass", "metadata": {"name": "fixed"},
+        "handler": "test-runtime", "overhead": {"podFixed": fixed}
+    })).await?;
+    assert_eq!(code, 201, "{class}");
+    let (code, class) = post(&addr, CLASSES, json!({
+        "apiVersion": "node.k8s.io/v1", "kind": "RuntimeClass", "metadata": {"name": "no-overhead"},
+        "handler": "test-runtime"
+    })).await?;
+    assert_eq!(code, 201, "{class}");
+    let (code, invalid) = post(&addr, CLASSES, json!({
+        "apiVersion": "node.k8s.io/v1", "kind": "RuntimeClass", "metadata": {"name": "invalid"},
+        "handler": "test-runtime", "overhead": {"podFixed": {"cpu": "-100m"}}
+    })).await?;
+    assert_eq!(code, 422, "{invalid}");
+    assert!(invalid["message"].as_str().unwrap().contains("overhead.podFixed[cpu]"), "{invalid}");
+    let pod = |name: &str, class: &str, overhead: Value| json!({
+        "apiVersion": "v1", "kind": "Pod", "metadata": {"name": name},
+        "spec": {"runtimeClassName": class, "overhead": overhead, "containers": [{"name": "app", "image": "busybox"}]}
+    });
+    for (name, overhead) in [("empty", json!({})), ("equivalent", json!({"cpu": "0.1", "memory": "20480Ki"}))] {
+        let (code, response) = post(&addr, PODS, pod(name, "fixed", overhead)).await?;
+        assert_eq!(code, 201, "{response}");
+        assert_eq!(response["spec"]["overhead"], fixed);
+    }
+    for (name, bound) in [("waiting", false), ("assigned", true)] {
+        let mut candidate = pod(name, "fixed", fixed.clone());
+        if bound {
+            candidate["spec"]["nodeName"] = json!("worker");
+        }
+        let (code, response) = post(&addr, PODS, candidate).await?;
+        assert_eq!(code, 201, "{response}");
+        let path = format!("{PODS}/{name}");
+        let (code, response) = call(&addr, "PATCH", &path, "application/merge-patch+json",
+            &json!({"spec":{"overhead":{"cpu":"0.1","memory":"20480Ki"}}}).to_string()).await?;
+        assert_eq!(code, 200, "{response}");
+        for overhead in [Value::Null, json!({"memory":"1Mi"}), json!({"example.com/device":"1"})] {
+            let (code, response) = call(&addr, "PATCH", &path, "application/merge-patch+json",
+                &json!({"spec":{"overhead":overhead}}).to_string()).await?;
+            assert_eq!(code, 422, "{response}");
+            assert!(response["message"].as_str().unwrap().contains("spec.overhead"), "{response}");
+        }
+        if bound {
+            let (code, response) = call(&addr, "PATCH", &path, "application/merge-patch+json",
+                &json!({"spec":{"resources":{"requests":{"cpu":"2"}}}}).to_string()).await?;
+            assert_eq!(code, 422, "{response}");
+        }
+    }
+    let mut without_class = pod("without-class", "", fixed.clone());
+    without_class["spec"].as_object_mut().unwrap().remove("runtimeClassName");
+    for (candidate, message) in [
+        (pod("mismatched", "fixed", json!({"cpu": "99m", "memory": "20Mi"})), "doesn't match RuntimeClass"),
+        (pod("without-fixed", "no-overhead", fixed.clone()), "without corresponding RuntimeClass"),
+        (without_class, "without corresponding RuntimeClass"),
+    ] {
+        let (code, response) = post(&addr, PODS, candidate).await?;
+        assert_eq!(code, 403, "{response}");
+        assert!(response["message"].as_str().unwrap().contains(message), "{response}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_class_admission_merges_selectors_and_toleration_supersets() -> Result<()> {
+    let addr = start().await?;
+    let class_toleration = json!({"key": "dedicated", "operator": "Exists", "effect": "NoExecute"});
+    let (code, response) = post(&addr, "/apis/node.k8s.io/v1/runtimeclasses", json!({
+        "apiVersion": "node.k8s.io/v1", "kind": "RuntimeClass", "metadata": {"name": "placed"}, "handler": "test-runtime",
+        "scheduling": {"nodeSelector": {"eligible": "true"}, "tolerations": [class_toleration]}
+    })).await?;
+    assert_eq!(code, 201, "{response}");
+
+    let unrelated = json!({"key": "spot", "operator": "Exists", "effect": "NoSchedule"});
+    let mut pod = json!({
+        "apiVersion": "v1", "kind": "Pod", "metadata": {"name": "placed"},
+        "spec": {"runtimeClassName": "placed", "containers": [{"name": "app", "image": "busybox"}],
+            "nodeSelector": {"zone": "east"}, "tolerations": [
+                {"key": "dedicated", "operator": "Equal", "value": "isolated", "effect": "NoExecute", "tolerationSeconds": 5},
+                unrelated
+            ]}
+    });
+    let pods = "/api/v1/namespaces/default/pods";
+    let (code, response) = post(&addr, pods, pod.clone()).await?;
+    assert_eq!(code, 201, "{response}");
+    assert_eq!(response["spec"]["nodeSelector"], json!({"zone": "east", "eligible": "true"}));
+    let tolerations = response["spec"]["tolerations"].as_array().unwrap();
+    assert!(tolerations.contains(&unrelated), "{response}");
+    assert_eq!(tolerations.iter().filter(|t| t["key"] == "dedicated").collect::<Vec<_>>(), [&class_toleration]);
+
+    pod["metadata"]["name"] = json!("conflicting");
+    pod["spec"]["nodeSelector"]["eligible"] = json!("false");
+    let (code, response) = post(&addr, pods, pod).await?;
+    assert_eq!(code, 403, "{response}");
+    assert!(response["message"].as_str().unwrap().contains("runtimeClass.scheduling.nodeSelector[eligible]"), "{response}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_class_shared_grant_requires_the_live_trusted_namespace_uid() -> Result<()> {
+    let addr = start().await?;
+    const NAMESPACES: &str = "/api/v1/namespaces";
+    const CLASSES: &str = "/apis/node.k8s.io/v1/runtimeclasses";
+    const STAMP: &str = "litek8s.dev/microvm-shared-class-uid";
+    const BUDGET: &str = "litek8s.dev/microvm-shared-host-budget";
+    const GRANT: &str = "litek8s.dev/microvm-shared-namespace-uid";
+    let namespace = |name| json!({"metadata": {"name": name}});
+    let (code, trusted) = post(&addr, NAMESPACES, namespace("trusted")).await?;
+    assert_eq!(code, 201, "{trusted}");
+    let (code, untrusted) = post(&addr, NAMESPACES, json!({
+        "metadata": {"name": "untrusted", "labels": {"litek8s.dev/isolation": "untrusted"}},
+    })).await?;
+    assert_eq!(code, 201, "{untrusted}");
+
+    let shared = |name, ns: &Value| json!({
+        "apiVersion": "node.k8s.io/v1", "kind": "RuntimeClass", "handler": "microvm-shared",
+        "metadata": {"name": name, "annotations": {
+            (GRANT): ns["metadata"]["uid"], "litek8s.dev/microvm-shared-cpu": "1.5",
+            "litek8s.dev/microvm-shared-memory": "512Mi", "litek8s.dev/microvm-shared-idle-seconds": "60",
+        }},
+    });
+    for (annotation, value) in [
+        (GRANT, Value::Null),
+        ("litek8s.dev/microvm-shared-cpu", json!("100u")),
+        ("litek8s.dev/microvm-shared-memory", json!("0")),
+        ("litek8s.dev/microvm-shared-idle-seconds", json!("-1")),
+    ] {
+        let mut invalid = shared("invalid", &trusted);
+        invalid["metadata"]["annotations"][annotation] = value;
+        let (code, body) = post(&addr, CLASSES, invalid).await?;
+        assert_eq!(code, 422, "{body}");
+        assert!(body["message"].as_str().unwrap().contains(annotation), "{body}");
+    }
+    let definition = shared("warm", &trusted);
+    let (code, class) = post(&addr, CLASSES, definition.clone()).await?;
+    assert_eq!(code, 201, "{class}");
+    let (code, body) = post(&addr, CLASSES, shared("bad-grant", &untrusted)).await?;
+    assert_eq!(code, 201, "{body}");
+
+    let pods = |ns| format!("{NAMESPACES}/{ns}/pods");
+    let pod = |name, class| json!({
+        "apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "annotations": {(STAMP): "forged", (BUDGET): "forged"}},
+        "spec": {"runtimeClassName": class, "containers": [{"name": "app", "image": "busybox"}]},
+    });
+    let (code, accepted) = post(&addr, &pods("trusted"), pod("accepted", "warm")).await?;
+    assert_eq!(code, 201, "{accepted}");
+    assert_eq!(accepted["metadata"]["annotations"][STAMP], class["metadata"]["uid"]);
+    assert_eq!(serde_json::from_str::<Value>(accepted["metadata"]["annotations"][BUDGET].as_str().unwrap())?,
+        json!({"cpu_milli": 1500, "memory_bytes": 640 * 1024 * 1024}));
+    let mut direct = pod("direct", "warm");
+    direct["spec"]["nodeName"] = json!("worker");
+    let (code, denied) = post(&addr, &pods("default"), direct).await?;
+    assert_eq!(code, 403, "{denied}");
+    assert!(denied["message"].as_str().unwrap().contains("Namespace UID"), "{denied}");
+    let (code, denied) = post(&addr, &pods("untrusted"), pod("denied", "bad-grant")).await?;
+    assert_eq!(code, 403, "{denied}");
+    assert!(denied["message"].as_str().unwrap().contains("untrusted namespaces"), "{denied}");
+
+    let mut ordinary = pod("ordinary", "warm");
+    ordinary["spec"].as_object_mut().unwrap().remove("runtimeClassName");
+    let (code, stored) = post(&addr, &pods("default"), ordinary).await?;
+    assert_eq!(code, 201, "{stored}");
+    assert!(stored["metadata"]["annotations"][STAMP].is_null(), "{stored}");
+    assert!(stored["metadata"]["annotations"][BUDGET].is_null(), "{stored}");
+
+    let class_path = format!("{CLASSES}/warm");
+    let accepted_path = format!("{}/accepted", pods("trusted"));
+    let binding = json!({"apiVersion": "v1", "kind": "Binding", "metadata": {
+        "name": "accepted", "annotations": {(STAMP): "forged"}}, "target": {"kind": "Node", "name": "worker"}});
+    let (code, body) = post(&addr, &format!("{accepted_path}/binding"), binding).await?;
+    assert_eq!(code, 422, "{body}");
+    assert!(body["message"].as_str().unwrap().contains(STAMP), "{body}");
+    for (path, patch, field) in [
+        (&class_path, json!({"metadata": {"annotations": {(GRANT): "new-namespace"}}}), GRANT),
+        (&accepted_path, json!({"metadata": {"annotations": {(STAMP): "new-runtime-class"}}}), STAMP),
+        (&accepted_path, json!({"metadata": {"annotations": {(BUDGET): "forged"}}}), BUDGET),
+        (&accepted_path, json!({"spec": {"runtimeClassName": null}}), "spec.runtimeClassName"),
+    ] {
+        let (code, denied) = call(&addr, "PATCH", path, "application/merge-patch+json", &patch.to_string()).await?;
+        assert_eq!(code, 422, "{denied}");
+        assert!(denied["message"].as_str().unwrap().contains(field), "{denied}");
+    }
+
+    let (code, body) = call(&addr, "DELETE", &format!("{NAMESPACES}/trusted"), "application/json", "").await?;
+    assert_eq!(code, 200, "{body}");
+    let (code, recreated) = post(&addr, NAMESPACES, namespace("trusted")).await?;
+    assert_eq!(code, 201, "{recreated}");
+    assert_ne!(trusted["metadata"]["uid"], recreated["metadata"]["uid"]);
+    let (code, denied) = post(&addr, &pods("trusted"), pod("recreated", "warm")).await?;
+    assert_eq!(code, 403, "{denied}");
+    assert!(denied["message"].as_str().unwrap().contains("Namespace UID"), "{denied}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_class_shared_reservations_are_agent_owned() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?.to_string();
+    let state = Arc::new(ApiState::open(None, addr.clone(), false)?);
+    tokio::spawn(serve_listener(state.clone(), listener));
+    const KEY: &str = "litek8s.dev/microvm-shared-reservations";
+    const PATH: &str = "/api/v1/nodes/worker";
+    let report = json!({"warm": {"cpu_milli": 350, "memory_bytes": 234881024}}).to_string();
+    let node = json!({"metadata": {"name": "worker", "annotations": {(KEY): report}}});
+    let (code, denied) = post(&addr, "/api/v1/nodes", node.clone()).await?;
+    assert_eq!(code, 403, "{denied}");
+    state.store().create(ObjectKey::new("", "nodes", "", "worker"), node).unwrap();
+    let (code, mut stored) = get(&addr, PATH).await?;
+    assert_eq!(code, 200, "{stored}");
+    stored["metadata"]["annotations"] = json!({});
+    let (code, denied) = call(&addr, "PUT", PATH, "application/json", &stored.to_string()).await?;
+    assert_eq!(code, 403, "{denied}");
+    for value in [Value::Null, json!("{}"), json!("malformed")] {
+        let patch = json!({"metadata": {"annotations": {(KEY): value}}});
+        let (code, denied) = call(&addr, "PATCH", PATH, "application/merge-patch+json", &patch.to_string()).await?;
+        assert_eq!(code, 403, "{denied}");
+    }
+    let (code, updated) = call(&addr, "PATCH", PATH, "application/merge-patch+json",
+        r#"{"metadata":{"labels":{"rack":"one"}}}"#).await?;
+    assert_eq!(code, 200, "{updated}");
+    assert_eq!(updated["metadata"]["annotations"][KEY], report);
+    Ok(())
+}
+
+#[tokio::test]
+async fn bound_pod_preserves_container_membership_and_init_overlap() -> Result<()> {
+    let addr = start().await?;
+    let path = "/api/v1/namespaces/default/pods";
+    let spec = json!({
+        "nodeName":"worker",
+        "initContainers":[{"name":"sidecar","image":"busybox","restartPolicy":"Always"}],
+        "containers":[{"name":"app","image":"busybox"},{"name":"peer","image":"busybox"}]
+    });
+    let (code, result) = post(&addr, path, json!({"metadata":{"name":"resident"},"spec":spec})).await?;
+    assert_eq!(code, 201, "{result}");
+    let path = format!("{path}/resident");
+    for patch in [
+        json!({"containers":[{"name":"app","image":"busybox"}]}),
+        json!({"containers":[{"name":"app","image":"busybox"},{"name":"renamed","image":"busybox"}]}),
+        json!({"initContainers":[{"name":"sidecar","image":"busybox"}]}),
+        json!({"initContainers":null}),
+    ] {
+        let (code, result) = call(&addr, "PATCH", &path, "application/merge-patch+json",
+            &json!({"spec":patch}).to_string()).await?;
+        assert_eq!(code, 422, "{result}");
+    }
+    let (code, result) = call(&addr, "PATCH", &path, "application/json-patch+json",
+        &json!([{"op":"replace","path":"/spec/containers/0/image","value":"busybox:1.36"}]).to_string()).await?;
+    assert_eq!(code, 200, "{result}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn dedicated_microvm_binding_protects_admitted_host_reservation() -> Result<()> {
+    let addr = start().await?;
+    const PODS: &str = "/api/v1/namespaces/default/pods";
+    const STAMP: &str = "litek8s.dev/microvm-dedicated";
+    let (code, class) = post(&addr, "/apis/node.k8s.io/v1/runtimeclasses",
+        json!({"metadata": {"name": "isolated"}, "handler": "microvm"})).await?;
+    assert_eq!(code, 201, "{class}");
+    let (code, node) = post(&addr, "/api/v1/nodes", json!({"metadata":{"name":"worker"}})).await?;
+    assert_eq!(code, 201, "{node}");
+    let (code, body) = call(&addr, "PATCH", "/api/v1/nodes/worker/status", "application/merge-patch+json",
+        &json!({"status": {"nodeInfo":{"containerRuntimeVersion":"crun://1"}, "allocatable":{"cpu":"1","memory":"430Mi"}}}).to_string()).await?;
+    assert_eq!(code, 200, "{body}");
+    let pod = |name| json!({"metadata":{"name":name,"annotations":{(STAMP):"false"}}, "spec":{
+        "runtimeClassName":"isolated","containers":[{"name":"app","image":"busybox","resources":{"requests":{"memory":"12Mi"}}}],
+    }});
+    let mut early = pod("early");
+    early["spec"]["nodeName"] = json!("absent");
+    let (code, denied) = post(&addr, PODS, early).await?;
+    assert_eq!(code, 403, "{denied}");
+    assert!(denied["message"].as_str().unwrap().contains("has not registered"), "{denied}");
+    let mut first = pod("first");
+    first["spec"]["nodeName"] = json!("worker");
+    let (code, stored) = post(&addr, PODS, first).await?;
+    assert_eq!(code, 201, "{stored}");
+    assert_eq!(stored["metadata"]["annotations"][STAMP], "true");
+    let (code, body) = call(&addr, "PATCH", &format!("{PODS}/first"), "application/merge-patch+json",
+        &json!({"metadata":{"annotations":{(STAMP):null}}}).to_string()).await?;
+    assert_eq!(code, 422, "{body}");
+
+    let (code, body) = call(&addr, "PATCH", &format!("{PODS}/first/resize"), "application/merge-patch+json",
+        &json!({"spec":{"containers":[{"name":"app","resources":{"requests":{"memory":"8Mi"}}}]}}).to_string()).await?;
+    assert_eq!(code, 422, "{body}");
+    assert!(body["message"].as_str().unwrap().contains("fixed host budget"), "{body}");
+
+    let (code, body) = call(&addr, "PATCH", &format!("{PODS}/first"), "application/merge-patch+json",
+        &json!({"spec":{"resources":{"limits":{"memory":"200Mi"}}}}).to_string()).await?;
+    assert_eq!(code, 422, "{body}");
+    assert!(body["message"].as_str().unwrap().contains("reservation cannot be changed"), "{body}");
+
+    let mut direct = pod("direct");
+    direct["spec"]["nodeName"] = json!("worker");
+    let (code, denied) = post(&addr, PODS, direct).await?;
+    assert_eq!(code, 403, "{denied}");
+    assert!(denied["message"].as_str().unwrap().contains("Insufficient memory"), "{denied}");
+
+    let (code, pending) = post(&addr, PODS, pod("pending")).await?;
+    assert_eq!(code, 201, "{pending}");
+    let binding = json!({"metadata":{"name":"pending"}, "target":{"kind":"Node","name":"worker"}});
+    let (code, denied) = post(&addr, &format!("{PODS}/pending/binding"), binding).await?;
+    assert_eq!(code, 403, "{denied}");
+    assert!(denied["message"].as_str().unwrap().contains("Insufficient memory"), "{denied}");
+
+    let mut plain = pod("plain");
+    plain["spec"].as_object_mut().unwrap().remove("runtimeClassName");
+    plain["metadata"]["annotations"][STAMP] = json!("true");
+    let (code, stored) = post(&addr, PODS, plain).await?;
+    assert_eq!(code, 201, "{stored}");
+    assert!(stored["metadata"]["annotations"][STAMP].is_null(), "{stored}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_class_shared_bindings_recheck_eligibility_and_group_capacity() -> Result<()> {
+    let addr = start().await?;
+    const PODS: &str = "/api/v1/namespaces/default/pods";
+    let (code, namespace) = get(&addr, "/api/v1/namespaces/default").await?;
+    assert_eq!(code, 200, "{namespace}");
+    let (code, class) = post(&addr, "/apis/node.k8s.io/v1/runtimeclasses", json!({
+        "metadata": {"name": "shared", "annotations": {
+            "litek8s.dev/microvm-shared-namespace-uid": namespace["metadata"]["uid"],
+            "litek8s.dev/microvm-shared-cpu": "25m", "litek8s.dev/microvm-shared-memory": "32Mi",
+            "litek8s.dev/microvm-shared-idle-seconds": "0",
+        }}, "handler": "microvm-shared",
+    })).await?;
+    assert_eq!(code, 201, "{class}");
+    for node in [
+        json!({"metadata": {"name": "plain"}}),
+        json!({"metadata": {"name": "worker", "labels": {"litek8s.dev.node-restriction.kubernetes.io/microvm": "true"}}}),
+    ] {
+        let (code, stored) = post(&addr, "/api/v1/nodes", node).await?;
+        assert_eq!(code, 201, "{stored}");
+    }
+    let (code, body) = call(&addr, "PATCH", "/api/v1/nodes/worker/status", "application/merge-patch+json",
+        &json!({"status": {"allocatable": {"cpu": "250m", "memory": "320Mi"}}}).to_string()).await?;
+    assert_eq!(code, 200, "{body}");
+    let pod = |name| json!({"metadata": {"name": name}, "spec": {
+        "runtimeClassName": "shared", "containers": [{"name": "app", "image": "busybox"}],
+    }});
+    for (node, reason) in [("absent", "has not registered"), ("plain", "eligibility label")] {
+        let mut direct = pod("direct");
+        direct["spec"]["nodeName"] = json!(node);
+        let (code, denied) = post(&addr, PODS, direct).await?;
+        assert_eq!(code, 403, "{denied}");
+        assert!(denied["message"].as_str().unwrap().contains(reason), "{denied}");
+    }
+
+    for (name, expected) in [("first", 201), ("second", 403)] {
+        let (code, pending) = post(&addr, PODS, pod(name)).await?;
+        assert_eq!(code, 201, "{pending}");
+        let binding = json!({"metadata": {"name": name}, "target": {"kind": "Node", "name": "worker"}});
+        let (code, status) = post(&addr, &format!("{PODS}/{name}/binding"), binding).await?;
+        assert_eq!(code, expected, "{status}");
+        let (_, stored) = get(&addr, &format!("{PODS}/{name}")).await?;
+        if expected == 201 {
+            assert_eq!(stored["spec"]["nodeName"], "worker");
+        } else {
+            assert!(status["message"].as_str().unwrap().contains("group has insufficient CPU"), "{status}");
+            assert!(stored["spec"]["nodeName"].is_null(), "{stored}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn runtime_class_overhead_and_sidecars_count_in_resource_quota() -> Result<()> {
+    let addr = start().await?;
+    let (code, response) = post(&addr, "/apis/node.k8s.io/v1/runtimeclasses", json!({
+        "apiVersion": "node.k8s.io/v1", "kind": "RuntimeClass", "metadata": {"name": "fixed"},
+        "handler": "test-runtime", "overhead": {"podFixed": {"cpu": "100m", "memory": "20Mi"}}
+    })).await?;
+    assert_eq!(code, 201, "{response}");
+    let (code, response) = post(&addr, "/api/v1/namespaces/default/resourcequotas", json!({
+        "apiVersion": "v1", "kind": "ResourceQuota", "metadata": {"name": "compute"},
+        "spec": {"hard": {"requests.cpu": "1300m", "requests.memory": "160Mi"}}
+    })).await?;
+    assert_eq!(code, 201, "{response}");
+
+    let container = |name: &str, cpu: &str, memory: &str| json!({
+        "name": name, "image": "busybox", "resources": {"requests": {"cpu": cpu, "memory": memory}}
+    });
+    let mut sidecar = container("sidecar", "200m", "10Mi");
+    sidecar["restartPolicy"] = json!("Always");
+    let pod = |name: &str| json!({
+        "apiVersion": "v1", "kind": "Pod", "metadata": {"name": name},
+        "spec": {"runtimeClassName": "fixed", "containers": [container("app", "300m", "55Mi")],
+            "initContainers": [sidecar, container("setup", "400m", "50Mi")]}
+    });
+    let pods = "/api/v1/namespaces/default/pods";
+    let (code, response) = post(&addr, pods, pod("resident")).await?;
+    assert_eq!(code, 201, "{response}");
+    let (code, response) = post(&addr, pods, pod("incoming")).await?;
+    assert_eq!(code, 403, "{response}");
+    let resources = "requests.cpu=700m,requests.memory=85Mi";
+    let message = response["message"].as_str().unwrap();
+    assert!(message.contains(&format!("requested: {resources}, used: {resources}")), "{message}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn discovery_and_default_objects() -> Result<()> {
     let addr = start().await?;
     let (code, version) = get(&addr, "/version").await?;

@@ -35,14 +35,37 @@ fn components(rel: &str) -> Result<Vec<CString>> {
     Ok(out)
 }
 
-fn open_dir_at(dir: &OwnedFd, name: &CString) -> std::io::Result<OwnedFd> {
+fn open_at(dir: &OwnedFd, name: &CString, flags: libc::c_int, same_mount: bool) -> std::io::Result<OwnedFd> {
+    let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    #[cfg(target_os = "linux")]
+    if same_mount {
+        return open_same_mount(dir, name, flags, libc::RESOLVE_NO_SYMLINKS);
+    }
+    #[cfg(not(target_os = "linux"))]
+    if same_mount {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
     // SAFETY: valid descriptor and NUL-terminated name.
-    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: openat returned a new descriptor we own.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "linux")]
+fn open_same_mount(dir: &OwnedFd, name: &CString, flags: libc::c_int, symlinks: u64) -> std::io::Result<OwnedFd> {
+    #[repr(C)]
+    struct OpenHow { flags: u64, mode: u64, resolve: u64 }
+    let how = OpenHow { flags: flags as u64, mode: 0, resolve: libc::RESOLVE_NO_XDEV | libc::RESOLVE_BENEATH | symlinks };
+    // SAFETY: dir pins the parent and both pointers remain valid through openat2.
+    let fd = unsafe { libc::syscall(libc::SYS_openat2, dir.as_raw_fd(), name.as_ptr(), &raw const how, size_of::<OpenHow>()) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: openat2 returned a new descriptor we own.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
 }
 
 fn is_symlink_at(dir: &OwnedFd, name: &CString) -> bool {
@@ -57,10 +80,34 @@ fn is_symlink_at(dir: &OwnedFd, name: &CString) -> bool {
 /// missing directories are created on the way, the last one included.
 /// The result is never a symlink, and nothing on the way was one.
 pub(crate) fn open(base: &Path, rel: &str, create: bool) -> Result<Opened> {
+    open_inner(base, rel, create, None, false)
+}
+
+/// A microVM can export one managed volume, with no traversal into nested mounts.
+#[cfg(any(target_os = "linux", test))]
+pub(in crate::kube::agent) fn open_scoped(base: &Path, rel: &str, staging: Option<&Path>, gid: Option<u32>) -> Result<Opened> {
+    open_inner(base, rel, staging.is_some(), staging.map(|root| (root, gid)), true)
+}
+
+/// Kubelet-style projections use relative `..data` symlinks inside the Pod root.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(in crate::kube::agent) fn open_projection(base: &Path, rel: &str) -> Result<Opened> {
+    components(rel)?;
+    let root = open_scoped(base, "", None, None)?;
+    let name = CString::new(if rel.is_empty() { "." } else { rel })?;
+    let fd = open_same_mount(&root.fd, &name, libc::O_PATH | libc::O_CLOEXEC, libc::RESOLVE_NO_MAGICLINKS)
+        .with_context(|| format!("open scoped microVM projection {rel:?}"))?;
+    let file = std::fs::File::from(fd);
+    let is_dir = file.metadata()?.is_dir();
+    Ok(Opened { fd: file.into(), is_dir })
+}
+
+fn open_inner(base: &Path, rel: &str, create: bool, staging: Option<(&Path, Option<u32>)>, same_mount: bool) -> Result<Opened> {
     let names = components(rel)?;
     let base_c = CString::new(base.as_os_str().as_encoded_bytes())?;
     // SAFETY: valid NUL-terminated path.
-    let fd = unsafe { libc::open(base_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    let base_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | if same_mount { libc::O_NOFOLLOW } else { 0 };
+    let fd = unsafe { libc::open(base_c.as_ptr(), base_flags) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error()).with_context(|| format!("failed to open {}", base.display()));
     }
@@ -69,18 +116,26 @@ pub(crate) fn open(base: &Path, rel: &str, create: bool) -> Result<Opened> {
     let symlink = || anyhow::anyhow!("subPath {rel} goes through a symlink, which is not allowed");
     for (i, name) in names.iter().enumerate() {
         let last = i + 1 == names.len();
-        match open_dir_at(&dir, name) {
+        let directory_flags = libc::O_RDONLY | libc::O_DIRECTORY;
+        match open_at(&dir, name, directory_flags, same_mount) {
             Ok(next) => dir = next,
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) && create => {
-                // SAFETY: valid descriptor and name.
-                let rc = unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o777) };
-                if rc != 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.raw_os_error() != Some(libc::EEXIST) {
-                        return Err(err).with_context(|| format!("failed to create subPath {rel}"));
+                #[cfg(target_os = "linux")]
+                if let Some((root, gid)) = staging {
+                    publish_directory(&dir, name, root, gid)
+                        .with_context(|| format!("failed to publish scoped subPath {rel}"))?;
+                }
+                if staging.is_none() {
+                    // SAFETY: valid descriptor and name.
+                    if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o777) } != 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.raw_os_error() != Some(libc::EEXIST) {
+                            return Err(err).with_context(|| format!("failed to create subPath {rel}"));
+                        }
                     }
                 }
-                dir = open_dir_at(&dir, name).map_err(|e| if e.raw_os_error() == Some(libc::ELOOP) { symlink() } else { anyhow::Error::from(e) })?;
+                dir = open_at(&dir, name, directory_flags, same_mount)
+                    .map_err(|e| if e.raw_os_error() == Some(libc::ELOOP) { symlink() } else { anyhow::Error::from(e) })?;
             }
             Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(symlink()),
             // Linux checks O_DIRECTORY before O_NOFOLLOW: a symlink fails
@@ -88,13 +143,7 @@ pub(crate) fn open(base: &Path, rel: &str, create: bool) -> Result<Opened> {
             Err(_) if is_symlink_at(&dir, name) => return Err(symlink()),
             Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) && last => {
                 // A file (or a symlink, which O_NOFOLLOW opens as itself).
-                // SAFETY: valid descriptor and name.
-                let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), LEAF_FLAGS | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-                if fd < 0 {
-                    return Err(std::io::Error::last_os_error()).with_context(|| format!("failed to open subPath {rel}"));
-                }
-                // SAFETY: openat returned a new descriptor we own.
-                let leaf = unsafe { OwnedFd::from_raw_fd(fd) };
+                let leaf = open_at(&dir, name, LEAF_FLAGS, same_mount).with_context(|| format!("failed to open subPath {rel}"))?;
                 let file = std::fs::File::from(leaf);
                 if file.metadata()?.file_type().is_symlink() {
                     return Err(symlink());
@@ -105,6 +154,42 @@ pub(crate) fn open(base: &Path, rel: &str, create: bool) -> Result<Opened> {
         }
     }
     Ok(Opened { fd: dir, is_dir: true })
+}
+
+#[cfg(target_os = "linux")]
+fn publish_directory(parent: &OwnedFd, name: &CString, staging: &Path, gid: Option<u32>) -> Result<()> {
+    use std::fs::{self, File, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    // Staging is on the same mount as the destination and outside the area
+    // writable by the workload. Set ownership and mode before publishing.
+    let staging = tempfile::Builder::new().prefix(".subpath-").tempdir_in(staging)?;
+    let source = staging.path().join("directory");
+    fs::create_dir(&source)?;
+    let directory = File::open(&source)?;
+    let mode = if let Some(gid) = gid {
+        // SAFETY: the private directory is pinned; -1 preserves the UID.
+        if unsafe { libc::fchown(directory.as_raw_fd(), libc::uid_t::MAX, gid) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("set the new subPath group");
+        }
+        0o2770
+    } else {
+        0o777
+    };
+    directory.set_permissions(Permissions::from_mode(mode))?;
+    let source = CString::new(source.as_os_str().as_encoded_bytes())?;
+    // SAFETY: source is private and parent pins the confined destination.
+    let rc = unsafe {
+        libc::syscall(libc::SYS_renameat2, libc::AT_FDCWD, source.as_ptr(),
+            parent.as_raw_fd(), name.as_ptr(), libc::RENAME_NOREPLACE)
+    };
+    if rc != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(error.into());
+        }
+    }
+    Ok(())
 }
 
 /// Make the directory `opened` world-writable, as emptyDir volumes are.
@@ -159,5 +244,51 @@ mod tests {
         let o = open(tmp.path(), "d", true).unwrap();
         chmod_world_writable(&o).unwrap();
         assert_eq!(std::fs::metadata(tmp.path().join("d")).unwrap().permissions().mode() & 0o777, 0o777);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scoped_subpaths_preserve_existing_modes_and_set_the_new_directory_group() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let tmp = tempfile::tempdir()?;
+        let volume = tmp.path().join("volume");
+        let existing = volume.join("existing");
+        std::fs::create_dir_all(&existing)?;
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o2750))?;
+        let gid = std::fs::metadata(&existing)?.gid();
+
+        assert!(open_scoped(&volume, "existing/new/child", Some(tmp.path()), Some(gid))?.is_dir);
+        assert_eq!(std::fs::metadata(&existing)?.mode() & 0o7777, 0o2750);
+        for path in ["new", "new/child"] {
+            let metadata = std::fs::metadata(existing.join(path))?;
+            assert_eq!(metadata.gid(), gid);
+            assert_eq!(metadata.mode() & 0o7777, 0o2770);
+        }
+        let root = open_scoped(&volume, "", None, None)?;
+        publish_directory(&root.fd, &CString::new("existing")?, tmp.path(), None)?;
+        assert_eq!(std::fs::metadata(&existing)?.mode() & 0o7777, 0o2750);
+        std::os::unix::fs::symlink("existing", volume.join("link"))?;
+        assert!(open_scoped(&volume, "link", None, Some(gid)).is_err());
+        assert!(open_scoped(&volume, "link/escape", Some(tmp.path()), Some(gid)).is_err());
+        assert!(!existing.join("escape").exists());
+        assert_eq!(std::fs::read_dir(tmp.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn scoped_projections_follow_relative_links_inside_the_pod_root() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let projection = tmp.path().join("projection");
+        std::fs::create_dir_all(projection.join("version"))?;
+        std::fs::write(projection.join("version/key"), "data")?;
+        std::os::unix::fs::symlink("version", projection.join("..data"))?;
+        std::os::unix::fs::symlink("..data/key", projection.join("key"))?;
+        std::os::unix::fs::symlink("../..", projection.join("external"))?;
+
+        assert!(!open_projection(tmp.path(), "projection/key")?.is_dir);
+        assert!(open_projection(tmp.path(), "projection/external").is_err());
+        Ok(())
     }
 }

@@ -366,12 +366,15 @@ pub(super) struct Workload {
 }
 
 impl Workload {
-    pub(super) fn of(pod: &Value) -> Self {
+    pub(super) fn of(pod: &Value, prepared: Option<&std::collections::HashMap<String, super::volumes::Prepared>>) -> Self {
         let spec = &pod["spec"];
         let bytes = |resource| (crate::kube::resources::resident(pod, resource, true) / 1000).clamp(0, u64::MAX as i128) as u64;
         let scratch = spec["volumes"].as_array().into_iter().flatten()
             .filter(|v| v["emptyDir"].is_object() && v["emptyDir"]["medium"] != "Memory")
-            .filter_map(|v| Some(super::volumes::empty_dir_volume(&util::uid(pod), v["name"].as_str()?)))
+            .filter_map(|v| match prepared?.get(v["name"].as_str()?)? {
+                super::volumes::Prepared::Named { volume, .. } => Some(volume.clone()),
+                _ => None,
+            })
             .collect();
         Self { priority: spec["priority"].as_i64().unwrap_or_default(), memory: bytes("memory"), storage: bytes("ephemeral-storage"), scratch }
     }
@@ -628,7 +631,7 @@ mod tests {
         let pod = json!({"spec":{"priority":10, "containers":[{"resources":{"requests":{"memory":"64Mi","ephemeral-storage":"8Mi"}}}],
             "initContainers":[{"restartPolicy":"Always","resources":{"requests":{"memory":"16Mi"}}},
                               {"resources":{"requests":{"memory":"96Mi"}}}],"overhead":{"memory":"8Mi"}}});
-        let high = Workload::of(&pod);
+        let high = Workload::of(&pod, None);
         assert_eq!(high.memory, 120 << 20);
         assert_eq!(high.storage, 8 << 20);
         let low = Workload { priority: 0, ..high.clone() };

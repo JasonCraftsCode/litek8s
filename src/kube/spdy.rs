@@ -372,7 +372,7 @@ impl ExecStreams {
 /// there, the node's output goes to stdout/stderr, stdin and resizes go to
 /// the node, and the end is a Status on the error stream (JSON with
 /// `v4.channel.k8s.io`, the error text before it: `json_status` false).
-pub async fn serve_exec<S>(io: S, mut handle: StreamHandle, want: ExecStreams, json_status: bool) -> Result<()>
+pub async fn serve_exec<S>(io: S, mut handle: StreamHandle, want: ExecStreams, json_status: bool, cancel_on_disconnect: bool) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
@@ -393,7 +393,7 @@ where
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<HashMap<String, u32>>();
     let input = handle.input();
     let replies = out_tx.clone();
-    let reader_task = tokio::spawn(async move {
+    let mut reader_task = tokio::spawn(async move {
         let mut headers_out = HeaderWriter { started: false };
         let mut headers_in = HeaderReader::new();
         let mut by_type: HashMap<String, u32> = HashMap::new();
@@ -463,7 +463,9 @@ where
             }
         }
         .await;
-        input.close().await;
+        if !cancel_on_disconnect {
+            input.close().await;
+        }
         result
     });
     // The kubelet waits as long for the client's streams.
@@ -479,7 +481,16 @@ where
     let stderr = ids.get("stderr").copied().or(if want.tty { stdout } else { None });
     let error = ids["error"];
     let mut status = None;
-    while let Some(event) = handle.events.recv().await {
+    loop {
+        let event = tokio::select! {
+            event = handle.events.recv() => event,
+            _ = &mut reader_task, if cancel_on_disconnect => {
+                drop(handle);
+                writer_task.abort();
+                return Ok(());
+            }
+        };
+        let Some(event) = event else { break };
         match event {
             StreamEvent::Data { channel, bytes } => {
                 let target = if channel == 2 { stderr } else { stdout };
@@ -706,7 +717,7 @@ mod tests {
         use crate::kube::agent::hub::StreamHandle;
         let (client, server) = tokio::io::duplex(64 * 1024);
         let want = ExecStreams { stdin: true, stdout: true, stderr: true, tty: false };
-        let server = tokio::spawn(serve_exec(server, StreamHandle::echo_upper_for_tests(), want, true));
+        let server = tokio::spawn(serve_exec(server, StreamHandle::echo_upper_for_tests(), want, true, false));
         let (mut rd, mut wr) = tokio::io::split(client);
         let mut headers = HeaderWriter { started: false };
         for (sid, kind) in [(1u32, "error"), (3, "stdin"), (5, "stdout"), (7, "stderr")] {

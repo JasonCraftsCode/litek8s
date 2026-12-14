@@ -169,11 +169,44 @@ src="$tmp/litek8s-$version-$target"
 [ -x "$src/bin/litek8s" ] || die "unexpected archive layout"
 
 $SUDO mkdir -p "$BIN_DIR"
+microvm="$src/share/litek8s/microvm"
+helper="$src/bin/litek8s-microvm-vmm"
+microvm_changed=0
+if [ -d "$microvm" ] || [ -f "$helper" ]; then
+  [ -x "$helper" ] || die "missing microVM VMM helper"
+  share="$(cd "$BIN_DIR/.." && pwd)/share/litek8s"
+  microvm_files='vmlinux root.img initrd.gz PACKAGES.txt manifest.json'
+  if ! $SUDO cmp -s "$helper" "$BIN_DIR/litek8s-microvm-vmm" || [ ! -x "$BIN_DIR/litek8s-microvm-vmm" ]; then
+    microvm_changed=1
+  fi
+  for file in $microvm_files; do
+    [ -s "$microvm/$file" ] || die "missing microVM asset $file"
+    if ! $SUDO cmp -s "$microvm/$file" "$share/microvm/$file"; then
+      microvm_changed=1
+    fi
+  done
+  if [ "$microvm_changed" = 1 ]; then
+    $SUDO mkdir -p "$share"
+    asset_stage="$($SUDO mktemp -d "$share/.microvm.XXXXXXXX")"
+    for file in $microvm_files; do
+      $SUDO install -m 644 "$microvm/$file" "$asset_stage/$file"
+    done
+    $SUDO chmod 755 "$asset_stage"
+    $SUDO install -m 755 "$helper" "$BIN_DIR/.litek8s-microvm-vmm.new"
+    $SUDO rm -rf "$share/microvm"
+    $SUDO mv "$asset_stage" "$share/microvm"
+    $SUDO mv -f "$BIN_DIR/.litek8s-microvm-vmm.new" "$BIN_DIR/litek8s-microvm-vmm"
+    say "Installed the bundled microVM assets in $share/microvm"
+  fi
+fi
 # Replace, not overwrite in place: a running litek8s (a dev VM, a server)
-# keeps its old inode, and macOS keeps the new code signature valid.
-$SUDO cp "$src/bin/litek8s" "$BIN_DIR/.litek8s.new"
-$SUDO chmod 755 "$BIN_DIR/.litek8s.new"
-$SUDO mv -f "$BIN_DIR/.litek8s.new" "$BIN_DIR/litek8s"
+# keeps its old inode. The service installer detects that inode change even
+# when only the guest assets or helper changed.
+if [ "$microvm_changed" = 1 ] || ! $SUDO cmp -s "$src/bin/litek8s" "$BIN_DIR/litek8s" || [ ! -x "$BIN_DIR/litek8s" ]; then
+  $SUDO cp "$src/bin/litek8s" "$BIN_DIR/.litek8s.new"
+  $SUDO chmod 755 "$BIN_DIR/.litek8s.new"
+  $SUDO mv -f "$BIN_DIR/.litek8s.new" "$BIN_DIR/litek8s"
+fi
 say "Installed $BIN_DIR/litek8s"
 
 if [ -d "$src/share/litek8s/vm" ]; then

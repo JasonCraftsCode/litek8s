@@ -1143,7 +1143,7 @@ pub async fn run() -> Result<()> {
             }
             crate::install::install(crate::install::InstallOptions { role, args, skip_checks, timeout }).await
         }
-        Command::Uninstall { purge, ssh: None, .. } => crate::install::uninstall(purge),
+        Command::Uninstall { purge, ssh: None, .. } => crate::install::uninstall(purge).await,
         Command::Uninstall { purge, ssh: Some(dest), identity_file, ssh_port, ssh_option } => {
             let ssh = crate::remote::Ssh { dest, port: ssh_port, identity_file, options: ssh_option };
             crate::remote::uninstall_cmd(ssh, purge).await

@@ -27,6 +27,7 @@ mod isolation;
 mod service_ips;
 pub mod managed;
 pub mod metrics;
+mod microvm_shared;
 pub mod netpol;
 mod security;
 mod authentication_config;

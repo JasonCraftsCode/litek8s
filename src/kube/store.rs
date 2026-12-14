@@ -868,6 +868,20 @@ impl Store {
         serde_json::from_slice(&bytes).ok()
     }
 
+    /// Snapshot the requested keys and check the guards at one store revision.
+    pub(crate) fn guarded_snapshot<'a, const N: usize>(
+        &self, keys: [ObjectKey; N], guards: impl Iterator<Item = &'a RevisionGuard>,
+    ) -> Option<[Option<Value>; N]> {
+        let objects = {
+            let inner = self.inner.lock().unwrap();
+            if !guards_hold(&inner, guards) {
+                return None;
+            }
+            keys.map(|key| inner.objects.get(&key).map(|stored| stored.json.clone()))
+        };
+        Some(objects.map(|object| object.and_then(|bytes| serde_json::from_slice(&bytes).ok())))
+    }
+
     /// Every key in a namespace, across all resources (namespace deletion).
     pub fn keys_in_namespace(&self, namespace: &str) -> Vec<ObjectKey> {
         let inner = self.inner.lock().unwrap();

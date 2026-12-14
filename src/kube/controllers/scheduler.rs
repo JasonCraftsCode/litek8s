@@ -19,8 +19,9 @@ use serde_json::{Value, json};
 use super::local_volume;
 use super::util::{self, s};
 use crate::integrations::Scheduler;
-use crate::kube::{defaults::DEFAULT_SCHEDULER, quantity, resources};
+use crate::kube::{agent::MICROVM_NODE_LABEL, defaults::DEFAULT_SCHEDULER, microvm_shared, quantity, resources};
 use crate::kube::server::{ApiError, ApiState};
+use crate::kube::store::ObjectKey;
 
 pub(super) const UNSCHEDULABLE_TAINT: &str = "node.kubernetes.io/unschedulable";
 
@@ -86,25 +87,61 @@ pub(crate) fn extended_requests(spec: &Value) -> Vec<(String, i128)> {
         add(name);
     }
     names.into_iter().filter_map(|name| {
-        let amount = resources::request(spec, &name);
+        let amount = extra_request(spec, &name);
         (amount > 0).then_some((name, amount))
     }).collect()
 }
 
-fn bytes(milli: i128) -> i128 {
-    milli.saturating_add(999).div_euclid(1000)
+fn extra_request(spec: &Value, resource: &str) -> i128 {
+    let nanos = resources::request_nanos(spec, resource);
+    if resource == "ephemeral-storage" {
+        resources::milli_units(nanos)
+    } else {
+        resources::units(nanos).saturating_mul(1000)
+    }
 }
 
 pub(crate) fn pod_requests(spec: &Value) -> (i128, i128) {
-    (resources::request(spec, "cpu"), bytes(resources::request(spec, "memory")))
+    let cpu = resources::milli_units(resources::request_nanos(spec, "cpu"));
+    let memory = resources::units(resources::request_nanos(spec, "memory"));
+    (cpu, memory)
 }
 
 fn accounted_pod_requests(pod: &Value, include_desired: bool) -> (i128, i128) {
-    (resources::resident(pod, "cpu", include_desired), bytes(resources::resident(pod, "memory", include_desired)))
+    let cpu = resources::resident(pod, "cpu", include_desired);
+    let memory = resources::units(resources::resident_nanos(pod, "memory", include_desired));
+    (cpu, memory)
 }
 
 pub(crate) fn allocated_pod_requests(pod: &Value) -> (i128, i128) {
     accounted_pod_requests(pod, false)
+}
+
+/// In-place growth of a process Pod must leave fixed VM cgroups intact.
+/// Include idle groups and charge each live group only once, even before its
+/// first heartbeat reports the VM to the server.
+pub(crate) fn allocated_host_requests<'a>(node: &Value, peers: impl Iterator<Item = &'a Value>) -> Result<(i128, i128), String> {
+    let bundled = bundled_node(node);
+    let mut groups = microvm_shared::reservations(node)?;
+    let (mut cpu, mut memory) = (0i128, 0i128);
+    for pod in peers {
+        if let Some(uid) = microvm_shared::class_uid(pod).as_str() {
+            reserve_group(&mut groups, uid, microvm_shared::pod_budget(pod)?)?;
+            continue;
+        }
+        let (c, m) = host_requests(bundled, pod, allocated_pod_requests(pod))?;
+        cpu = cpu.saturating_add(c);
+        memory = memory.saturating_add(m);
+    }
+    Ok(with_group_reservations(cpu, memory, &groups))
+}
+
+fn with_group_reservations(mut cpu: i128, mut memory: i128, groups: &microvm_shared::Reservations) -> (i128, i128) {
+    for budget in groups.values() {
+        cpu = cpu.saturating_add(i128::from(budget.cpu_milli));
+        memory = memory.saturating_add(i128::from(budget.memory_bytes));
+    }
+    (cpu, memory)
 }
 
 pub(super) fn released_resources(old: &Value, new: &Value) -> bool {
@@ -117,19 +154,39 @@ pub(crate) fn pressure(node: &Value) -> Option<&'static str> {
     ["MemoryPressure", "DiskPressure", "PIDPressure"].into_iter().find(|kind| util::condition_true(node, kind))
 }
 
+// External CRI installations can use the same handler name for a different
+// runtime. Keep their ordinary Kubernetes requests and overhead unchanged.
+pub(crate) fn bundled_node(node: &Value) -> bool {
+    let runtime = s(node, "/status/nodeInfo/containerRuntimeVersion");
+    runtime.starts_with("crun://") || (runtime.is_empty() && node["metadata"]["labels"][MICROVM_NODE_LABEL] == "true")
+}
+
+fn host_requests(bundled: bool, pod: &Value, requests: (i128, i128)) -> Result<(i128, i128), String> {
+    if !bundled || !microvm_shared::dedicated(pod) {
+        return Ok(requests);
+    }
+    let budget = crate::kube::agent::runtime::VmBudget::dedicated(&pod["spec"])
+        .map_err(|_| "dedicated microVM budget exceeds supported size")?;
+    Ok((requests.0.max(budget.host_cpu_milli.into()), requests.1.max(budget.host_memory_bytes.into())))
+}
+
 /// Fit the incoming Pod against the same set of resources during ranking,
 /// victim simulation and assignment. Only score CPU from actual residents.
-struct Demand {
+struct Demand<'p> {
+    pod: &'p Value,
     cpu: i128,
     memory: i128,
     storage: i128,
     extended: Vec<(String, i128)>,
+    shared: Option<SharedDemand>,
 }
 
-impl Demand {
-    fn new(spec: &Value) -> Self {
+impl<'p> Demand<'p> {
+    fn new(api: &ApiState, pod: &'p Value) -> Result<Self, String> {
+        let spec = &pod["spec"];
         let (cpu, memory) = pod_requests(spec);
-        Self { cpu, memory, storage: resources::request(spec, "ephemeral-storage"), extended: extended_requests(spec) }
+        Ok(Self { pod, cpu, memory, storage: extra_request(spec, "ephemeral-storage"), extended: extended_requests(spec),
+            shared: SharedDemand::load(api, pod)? })
     }
 
     fn fit<'a>(
@@ -137,21 +194,69 @@ impl Demand {
         node: &Value,
         active: impl Iterator<Item = &'a Value> + Clone,
         draining: impl Iterator<Item = &'a Value> + Clone,
+        binding_nominations: impl Iterator<Item = &'a Value> + Clone,
     ) -> Result<f64, String> {
+        let mut groups = microvm_shared::reservations(node)?;
+        if let Some(shared) = &self.shared {
+            shared.fit(node, active.clone().chain(draining.clone()).chain(binding_nominations.clone()))?;
+            reserve_group(&mut groups, &shared.class_uid, shared.host_budget)?;
+        }
         let alloc = |name: &str| node["status"]["allocatable"].get(name).and_then(quantity::milli_of);
-        let mut cpu = self.cpu;
-        let mut memory = self.memory;
+        // A member uses its group's workload pool. Do not charge its requests
+        // again on top of the group's host cgroup reservation.
+        let bundled = bundled_node(node);
+        let (mut cpu, mut memory) = if self.shared.is_some() {
+            (0, 0)
+        } else {
+            host_requests(bundled, self.pod, (self.cpu, self.memory))?
+        };
         let mut count = 1;
-        let mut score_cpu = self.cpu;
+        let mut score_cpu = cpu;
+        let mut nominated_groups = microvm_shared::Reservations::new();
         for pod in active.clone() {
-            let (c, m) = accounted_pod_requests(pod, true);
+            count += 1;
+            if let Some(uid) = microvm_shared::class_uid(pod).as_str() {
+                let reservations = if s(pod, "/spec/nodeName").is_empty() { &mut nominated_groups } else { &mut groups };
+                reserve_group(reservations, uid, microvm_shared::pod_budget(pod)?)?;
+                continue;
+            }
+            let (c, m) = host_requests(bundled, pod, accounted_pod_requests(pod, true))?;
             cpu = cpu.saturating_add(c);
             memory = memory.saturating_add(m);
             if !s(pod, "/spec/nodeName").is_empty() {
                 score_cpu = score_cpu.saturating_add(c);
             }
-            count += 1;
         }
+        for pod in draining.clone() {
+            if let Some(uid) = microvm_shared::class_uid(pod).as_str() {
+                reserve_group(&mut groups, uid, microvm_shared::pod_budget(pod)?)?;
+            } else if bundled && microvm_shared::dedicated(pod) {
+                // A terminating guest retains its host cgroup until teardown.
+                let (c, m) = host_requests(bundled, pod, accounted_pod_requests(pod, true))?;
+                cpu = cpu.saturating_add(c);
+                memory = memory.saturating_add(m);
+            }
+        }
+        for budget in groups.values() {
+            score_cpu = score_cpu.saturating_add(i128::from(budget.cpu_milli));
+        }
+        // Nominations reserve space but do not influence CPU scoring.
+        for (uid, budget) in nominated_groups {
+            reserve_group(&mut groups, &uid, budget)?;
+        }
+        for pod in binding_nominations {
+            if let Some(uid) = microvm_shared::class_uid(pod).as_str() {
+                reserve_group(&mut groups, uid, microvm_shared::pod_budget(pod)?)?;
+            } else {
+                let (c, m) = host_requests(bundled, pod, accounted_pod_requests(pod, true))?;
+                cpu = cpu.saturating_add(c);
+                memory = memory.saturating_add(m);
+            }
+        }
+        if groups.len() > microvm_shared::MAX_GROUPS {
+            return Err("shared microVM group limit reached on this node".into());
+        }
+        let (cpu, memory) = with_group_reservations(cpu, memory, &groups);
         if alloc("pods").is_some_and(|max| count * 1000 > max) {
             return Err("Too many pods".into());
         }
@@ -167,7 +272,7 @@ impl Demand {
             .chain(self.extended.iter().map(|(name, amount)| (name.as_str(), *amount)));
         for (resource, want) in extra.filter(|(_, want)| *want > 0) {
             let total = active.clone().chain(draining.clone()).fold(want, |sum, p| {
-                sum.saturating_add(resources::request(&p["spec"], resource))
+                sum.saturating_add(extra_request(&p["spec"], resource))
             });
             if total > alloc(resource).unwrap_or(0) {
                 return Err(format!("Insufficient {resource}"));
@@ -177,25 +282,115 @@ impl Demand {
     }
 }
 
+fn reserve_group(groups: &mut microvm_shared::Reservations, uid: &str, budget: microvm_shared::HostBudget) -> Result<(), String> {
+    if groups.insert(uid.to_owned(), budget).is_some_and(|existing| existing != budget) {
+        return Err("inconsistent shared microVM host reservations".into());
+    }
+    Ok(())
+}
+
+struct SharedDemand {
+    host_budget: microvm_shared::HostBudget,
+    class_name: String,
+    class_uid: String,
+    namespace: String,
+    selector: serde_json::Map<String, Value>,
+    cpu_limit: u64,
+    memory_limit: u64,
+    requests: (u64, u64),
+}
+
+impl SharedDemand {
+    fn load(api: &ApiState, pod: &Value) -> Result<Option<Self>, String> {
+        let class_name = s(pod, "/spec/runtimeClassName");
+        let namespace = s(pod, "/metadata/namespace");
+        if class_name.is_empty() && microvm_shared::class_uid(pod).is_null() {
+            return Ok(None);
+        }
+        let keys = [ObjectKey::new("node.k8s.io", "runtimeclasses", "", class_name),
+            ObjectKey::new("", "namespaces", "", namespace)];
+        let [class, current_namespace] = api.store().guarded_snapshot(keys, std::iter::empty())
+            .ok_or("could not read the shared microVM group grant")?;
+        let Some(group) = microvm_shared::for_pod(pod, class.as_ref(), current_namespace.as_ref())? else {
+            return Ok(None);
+        };
+        let selector = class.as_ref().and_then(|class| class.pointer("/scheduling/nodeSelector"))
+            .and_then(Value::as_object).cloned().unwrap_or_default();
+        Ok(Some(Self {
+            host_budget: group.config.host_budget(),
+            class_name: class_name.into(), class_uid: group.class_uid.into(), namespace: namespace.into(), selector,
+            cpu_limit: group.config.cpu_milli.try_into().map_err(|_| "invalid shared microVM CPU budget")?,
+            memory_limit: group.config.memory_bytes.try_into().map_err(|_| "invalid shared microVM memory budget")?,
+            requests: microvm_shared::requests(&pod["spec"]),
+        }))
+    }
+
+    fn eligible(&self, node: &Value) -> Result<(), String> {
+        let labels = &node["metadata"]["labels"];
+        if labels[MICROVM_NODE_LABEL] != "true" {
+            return Err(format!("node lacks shared microVM eligibility label {MICROVM_NODE_LABEL}=true"));
+        }
+        if self.selector.iter().any(|(key, expected)| labels.get(key) != Some(expected)) {
+            return Err(format!("node does not match shared microVM RuntimeClass {:?} selector", self.class_name));
+        }
+        Ok(())
+    }
+
+    fn has_member(&self, pod: &Value) -> bool {
+        // The live grant binds this class UID to the current Namespace UID.
+        // A peer with this admission stamp and Namespace belongs to that group.
+        s(pod, "/metadata/namespace") == self.namespace && s(pod, "/spec/runtimeClassName") == self.class_name
+            && microvm_shared::class_uid(pod) == self.class_uid.as_str()
+    }
+
+    fn fit<'a>(&self, node: &Value, peers: impl Iterator<Item = &'a Value>) -> Result<(), String> {
+        self.eligible(node)?;
+        let (cpu, memory) = peers.filter(|pod| self.has_member(pod)).fold(self.requests, |(cpu, memory), pod| {
+            let (requested_cpu, requested_memory) = microvm_shared::requests(&pod["spec"]);
+            let (held_cpu, held_memory) = accounted_pod_requests(pod, true);
+            let reserved_cpu = requested_cpu.max(u64::try_from(held_cpu).unwrap_or(u64::MAX));
+            let reserved_memory = requested_memory.max(u64::try_from(held_memory).unwrap_or(u64::MAX));
+            (cpu.saturating_add(reserved_cpu), memory.saturating_add(reserved_memory))
+        });
+        if cpu > self.cpu_limit {
+            return Err(format!("shared microVM group capacity exhausted for RuntimeClass {:?} because the group has insufficient CPU ({cpu}m requested, {}m limit)", self.class_name, self.cpu_limit));
+        }
+        if memory > self.memory_limit {
+            return Err(format!("shared microVM group capacity exhausted for RuntimeClass {:?} because the group has insufficient memory ({memory} bytes requested, {} bytes limit)", self.class_name, self.memory_limit));
+        }
+        Ok(())
+    }
+}
+
 /// A manual binding bypasses scheduler preferences, never node capacity.
-/// Kubernetes also permits preassigning a Pod before the node registers.
+/// Ordinary Pods can be preassigned before registration. VM placement
+/// needs the registered runtime and capacity to price the sandbox.
 pub(crate) fn check_assignment(api: &ApiState, pod: &Value) -> Result<(), String> {
     let name = s(pod, "/spec/nodeName");
     if name.is_empty() {
         return Ok(());
     }
+    let demand = Demand::new(api, pod)?;
     let Some(node) = api.get_object("", "nodes", "", name) else {
+        if demand.shared.is_some() || microvm_shared::dedicated(pod) {
+            return Err(format!("node {name} has not registered for microVM placement"));
+        }
         return Ok(());
     };
     if let Some(reason) = pressure(&node) {
         return Err(format!("node {name} has {reason}"));
     }
-    let pods: Vec<_> = api.store().values("", "pods", None).0
-        .filter(|p| s(p, "/spec/nodeName") == name && !util::is_terminal(p))
-        .collect();
-    let resident = pods.iter();
-    Demand::new(&pod["spec"]).fit(
-        &node, resident.clone().filter(|p| !util::is_deleting(p)), resident.filter(|p| util::is_deleting(p))
+    let assigned = |p: &Value| s(p, "/spec/nodeName") == name && !util::is_terminal(p);
+    let bundled = bundled_node(&node);
+    let dedicated = bundled && microvm_shared::dedicated(pod);
+    let nominate = |p: &Value| (dedicated || (bundled && microvm_shared::dedicated(p)) || !microvm_shared::class_uid(p).is_null())
+        && nominated_node(api, p) == Some(name)
+        && s(p, "/metadata/uid") != s(pod, "/metadata/uid") && priority(p) >= priority(pod);
+    let pods: Vec<_> = api.store().values("", "pods", None).0.filter(|p| assigned(p) || nominate(p)).collect();
+    let resident = pods.iter().filter(|p| assigned(p));
+    demand.fit(
+        &node, resident.clone().filter(|p| !util::is_deleting(p)), resident.filter(|p| util::is_deleting(p)),
+        pods.iter().filter(|p| !assigned(p)),
     ).map(|_| ())
 }
 
@@ -446,6 +641,10 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     } else {
         (pod, None)
     };
+    let demand = match Demand::new(api, &pod) {
+        Ok(demand) => demand,
+        Err(reason) => return blocked_by_prerequisite(api, &pod, &reason),
+    };
     let spec = pod.get("spec").cloned().unwrap_or_else(|| json!({}));
     let daemon = is_daemon_pod(&pod);
 
@@ -586,7 +785,6 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     let mut affinity_blocked = false;
     let has_affinity_scores = affinity.has_scores();
     let score_preferences = soft_spread.is_some() || has_affinity_scores;
-    let demand = Demand::new(&spec);
     let mut reasons: Vec<String> = Vec::new();
     let owner = controller_uid(&pod);
     struct Placement<'a> {
@@ -649,7 +847,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             .filter(|p| util::is_active(p))
             .collect();
         let draining = assigned().filter(|p| util::is_deleting(p) && !util::is_terminal(p));
-        let load = match demand.fit(node, on_node.iter().copied().chain(nominations()), draining) {
+        let load = match demand.fit(node, on_node.iter().copied().chain(nominations()), draining, std::iter::empty()) {
             Ok(load) => load,
             Err(reason) => {
                 reasons.push(reason);
@@ -793,6 +991,7 @@ fn preempt<'a>(
     if s(pod, "/spec/preemptionPolicy") == "Never" {
         return set_nomination(api, pod, "");
     }
+    let Ok(demand) = Demand::new(api, pod) else { return set_nomination(api, pod, "") };
     let spec = pod.get("spec").cloned().unwrap_or_else(|| json!({}));
     let daemon = is_daemon_pod(pod);
     let mine = priority(pod);
@@ -800,6 +999,7 @@ fn preempt<'a>(
         (!crate::kube::podsecurity::requires_guard(pod) || crate::kube::podsecurity::node_has_guard(node))
             && volume_fits(node)
             && node_fits_constraints(&spec, node, daemon).is_ok()
+            && demand.shared.as_ref().is_none_or(|shared| shared.eligible(node).is_ok())
             && spread.is_none_or(|spread| spread.has_hard_labels(node))
     };
     let nominated = s(pod, "/status/nominatedNodeName");
@@ -817,8 +1017,6 @@ fn preempt<'a>(
     {
         return Ok(None);
     }
-    let demand = Demand::new(&spec);
-
     let check_affinity = affinity.as_ref().is_some_and(|cycle| cycle.has_hard_rules());
     let mut best: Option<(String, Vec<&Value>)> = None;
     for node in nodes {
@@ -842,7 +1040,7 @@ fn preempt<'a>(
             .filter(|p| util::is_deleting(p) && !util::is_terminal(p));
         let fits = |on: &[&'a Value], victims: &[&Value]| {
             let active = || on.iter().copied().filter(|p| util::is_active(p)).chain(nominations());
-            demand.fit(node, active(), draining.clone()).is_ok()
+            demand.fit(node, active(), draining.clone(), std::iter::empty()).is_ok()
                 && spread.is_none_or(|spread| spread.filter(node, victims).is_ok())
         };
         on_node.sort_by_key(|p| priority(p));
@@ -883,8 +1081,10 @@ fn preempt<'a>(
             if !fits(&kept, &victims) {
                 continue;
             }
-            if spread.is_some() {
-                // Keep any Pod whose removal can be undone without violating skew.
+            if spread.is_some() || demand.shared.is_some() || microvm_shared::dedicated(pod)
+                || victims.iter().any(|p| !microvm_shared::class_uid(p).is_null() || microvm_shared::dedicated(p))
+            {
+                // Reprieve Pods whose removal did not help spread or group fit.
                 for index in (0..victims.len()).rev() {
                     let peer = victims.remove(index);
                     kept.push(peer);
@@ -1099,6 +1299,272 @@ mod tests {
 
     fn add_pod(api: &ApiState, name: &str, spec: Value) {
         api.create_object("", "pods", Some("default"), json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name}, "spec": spec})).unwrap();
+    }
+
+    fn shared_node(name: &str) -> Value {
+        let mut node = node(name);
+        node["metadata"]["labels"][MICROVM_NODE_LABEL] = json!("true");
+        node
+    }
+
+    fn shared_class(api: &ApiState, name: &str, cpu: &str, memory: &str) -> Value {
+        let namespace = api.get_object("", "namespaces", "", "default").unwrap();
+        api.create_object("node.k8s.io", "runtimeclasses", None, json!({
+            "handler": "microvm-shared", "metadata": {"name": name, "annotations": {
+                "litek8s.dev/microvm-shared-namespace-uid": namespace["metadata"]["uid"],
+                "litek8s.dev/microvm-shared-cpu": cpu, "litek8s.dev/microvm-shared-memory": memory,
+                "litek8s.dev/microvm-shared-idle-seconds": "0",
+            }},
+        })).unwrap()
+    }
+
+    fn dedicated_worker(api: &ApiState, memory: &str, cpu: &str, runtime: &str) {
+        let mut worker = shared_node("worker");
+        worker["status"]["allocatable"]["memory"] = json!(memory);
+        worker["status"]["allocatable"]["cpu"] = json!(cpu);
+        worker["status"]["nodeInfo"]["containerRuntimeVersion"] = json!(runtime);
+        add_node(api, worker);
+        api.create_object("node.k8s.io", "runtimeclasses", None, json!({
+            "handler": "microvm", "metadata": {"name": "isolated"},
+            "overhead": {"podFixed": {"cpu": "20m", "memory": "8Mi"}},
+        })).unwrap();
+    }
+
+    #[test]
+    fn dedicated_microvm_reserves_host_memory_in_either_placement_order() {
+        for dedicated_first in [false, true] {
+            let api = new_api();
+            dedicated_worker(&api, "430Mi", "1", "crun://1");
+            let dedicated = json!({"runtimeClassName": "isolated", "containers": [container("20m", "12Mi")]});
+            let ordinary = json!({"containers": [container("50m", "300Mi")]});
+            let (first, next) = if dedicated_first { (dedicated, ordinary) } else { (ordinary, dedicated) };
+            add_pod(&api, "first", first);
+            assert!(matches!(schedule(&api, "default", "first").unwrap(), Outcome::Done));
+            if dedicated_first {
+                let resident = get_pod(&api, "first").unwrap();
+                let worker = api.get_object("", "nodes", "", "worker").unwrap();
+                assert_eq!(allocated_host_requests(&worker, std::iter::once(&resident)).unwrap(), (250, 320 << 20));
+                api.store().delete(&ObjectKey::new("node.k8s.io", "runtimeclasses", "", "isolated"), None).unwrap();
+            }
+            add_pod(&api, "next", next);
+            assert!(matches!(schedule(&api, "default", "next").unwrap(), Outcome::Unschedulable));
+            assert!(scheduled_message(&api, "next").contains("Insufficient memory"));
+            let mut direct = get_pod(&api, "next").unwrap();
+            direct["spec"]["nodeName"] = json!("worker");
+            assert!(check_assignment(&api, &direct).unwrap_err().contains("Insufficient memory"));
+            api.store().delete(&ObjectKey::new("", "pods", "default", "first"), None).unwrap();
+            assert!(matches!(schedule(&api, "default", "next").unwrap(), Outcome::Done));
+        }
+    }
+
+    #[test]
+    fn dedicated_microvm_charges_limit_sidecar_and_overhead_once_only_on_bundled_nodes() {
+        for (runtime, cpu, memory) in [("crun://1", "840m", "640Mi"), ("containerd://2", "230m", "40Mi")] {
+            let api = new_api();
+            dedicated_worker(&api, memory, cpu, runtime);
+            for name in ["a", "b"] {
+                add_pod(&api, name, json!({"runtimeClassName": "isolated",
+                    "initContainers": [{"name":"helper", "image":"x", "restartPolicy":"Always",
+                        "resources":{"requests":{"cpu":"10m","memory":"4Mi"}, "limits":{"cpu":"50m","memory":"12Mi"}}}],
+                    "containers": [{"name":"app","image":"x",
+                        "resources":{"requests":{"cpu":"85m","memory":"8Mi"}, "limits":{"cpu":"350m","memory":"20Mi"}}}],
+                }));
+                assert!(matches!(schedule(&api, "default", name).unwrap(), Outcome::Done));
+                assert_eq!(node_of(&api, name), "worker");
+            }
+            add_pod(&api, "extra", json!({"containers": [container("1m", "0")]}));
+            assert!(matches!(schedule(&api, "default", "extra").unwrap(), Outcome::Unschedulable));
+            assert!(scheduled_message(&api, "extra").contains("Insufficient cpu"));
+        }
+    }
+
+    #[test]
+    fn microvm_resize_reserves_dedicated_live_and_idle_guests() {
+        let api = new_api();
+        dedicated_worker(&api, "1Gi", "2", "crun://1");
+        let class = shared_class(&api, "live", "350m", "96Mi");
+        let mut worker = api.get_object("", "nodes", "", "worker").unwrap();
+        let budget = microvm_shared::HostBudget::new(350, 96 << 20);
+        for (name, class) in [("a", "live"), ("b", "live"), ("c", "isolated")] {
+            add_pod(&api, name, json!({"nodeName":"worker","runtimeClassName":class,"containers":[container("50m", "8Mi")]}));
+        }
+        let (pods, _) = api.store().list("", "pods", None);
+        assert_eq!(allocated_host_requests(&worker, pods.iter()).unwrap(), (600, 640 << 20));
+        worker["metadata"]["annotations"][microvm_shared::NODE_GROUPS] = json!(json!({
+            (util::uid(&class)): budget, "idle": budget,
+        }).to_string());
+        assert_eq!(allocated_host_requests(&worker, pods.iter()).unwrap(), (950, 960 << 20));
+    }
+
+    #[test]
+    fn dedicated_microvm_preemption_respects_draining_and_nominations() {
+        let api = new_api();
+        dedicated_worker(&api, "430Mi", "1", "crun://1");
+        let dedicated = json!({"runtimeClassName": "isolated", "containers": [container("20m", "12Mi")]});
+        let mut victim = dedicated.clone();
+        victim["nodeName"] = json!("worker");
+        api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "victim", "finalizers": ["example.com/drain"]}, "spec": victim,
+        })).unwrap();
+        let mut high = dedicated;
+        high["priority"] = json!(10);
+        add_pod(&api, "high", high);
+        assert!(matches!(schedule(&api, "default", "high").unwrap(), Outcome::Unschedulable));
+        assert!(evicted(&api, "victim"));
+        assert_eq!(s(&get_pod(&api, "high").unwrap(), "/status/nominatedNodeName"), "worker");
+        assert!(matches!(schedule(&api, "default", "high").unwrap(), Outcome::Unschedulable));
+        api.store().delete(&ObjectKey::new("", "pods", "default", "victim"), None).unwrap();
+        add_pod(&api, "ordinary", json!({"containers": [container("50m", "200Mi")]}));
+        assert!(matches!(schedule(&api, "default", "ordinary").unwrap(), Outcome::Unschedulable));
+        let mut direct = get_pod(&api, "ordinary").unwrap();
+        direct["spec"]["nodeName"] = json!("worker");
+        assert!(check_assignment(&api, &direct).unwrap_err().contains("Insufficient memory"));
+        assert!(matches!(schedule(&api, "default", "high").unwrap(), Outcome::Done));
+    }
+
+    #[test]
+    fn shared_microvm_host_pool_is_charged_once_in_both_placement_orders() {
+        for shared_first in [false, true] {
+            let api = new_api();
+            let mut worker = shared_node("worker");
+            worker["status"]["allocatable"]["memory"] = json!("512Mi");
+            add_node(&api, worker);
+            shared_class(&api, "warm", "350m", "96Mi");
+            let member = json!({"runtimeClassName": "warm", "containers": [container("100m", "16Mi")]});
+            let ordinary = json!({"containers": [container("1", "400Mi")]});
+            let (first, next) = if shared_first { (member.clone(), ordinary) } else { (ordinary, member.clone()) };
+            add_pod(&api, "first", first);
+            assert!(matches!(schedule(&api, "default", "first").unwrap(), Outcome::Done));
+            add_pod(&api, "blocked", next);
+            assert!(matches!(schedule(&api, "default", "blocked").unwrap(), Outcome::Unschedulable));
+            assert!(scheduled_message(&api, "blocked").contains("Insufficient memory"));
+            let mut direct = get_pod(&api, "blocked").unwrap();
+            direct["spec"]["nodeName"] = json!("worker");
+            assert!(check_assignment(&api, &direct).unwrap_err().contains("Insufficient memory"));
+            if shared_first {
+                // 192 MiB + a 320 MiB group fits exactly, even with two members.
+                add_pod(&api, "ordinary", json!({"nodeName": "worker", "containers": [container("1", "192Mi")]}));
+                add_pod(&api, "second", member);
+                assert!(matches!(schedule(&api, "default", "second").unwrap(), Outcome::Done));
+            }
+        }
+    }
+
+    #[test]
+    fn shared_microvm_idle_pool_survives_preemption_and_accepts_a_new_member() {
+        let api = new_api();
+        let class = shared_class(&api, "warm", "350m", "96Mi");
+        let mut worker = shared_node("worker");
+        worker["status"]["allocatable"]["cpu"] = json!("500m");
+        let budget = microvm_shared::HostBudget::new(350, 96 * 1024 * 1024);
+        let uid = util::uid(&class);
+        worker["metadata"]["annotations"][microvm_shared::NODE_GROUPS] = json!(json!({(uid): budget}).to_string());
+        add_node(&api, worker);
+        add_pod(&api, "ordinary", json!({"priority": 10, "containers": [container("151m", "16Mi")]}));
+        assert!(matches!(schedule(&api, "default", "ordinary").unwrap(), Outcome::Unschedulable));
+        assert!(scheduled_message(&api, "ordinary").contains("Insufficient cpu"));
+        add_pod(&api, "member", json!({"runtimeClassName": "warm", "containers": [container("100m", "16Mi")]}));
+        assert!(matches!(schedule(&api, "default", "member").unwrap(), Outcome::Done));
+        assert!(matches!(schedule(&api, "default", "ordinary").unwrap(), Outcome::Unschedulable));
+        assert!(!evicted(&api, "member"), "evicting a member cannot release the warm host pool");
+    }
+
+    #[test]
+    fn shared_microvm_group_fit_is_per_class_uid_and_node() {
+        let api = new_api();
+        add_node(&api, node("ineligible"));
+        add_node(&api, shared_node("one"));
+        add_node(&api, shared_node("two"));
+        shared_class(&api, "shared", "50m", "24Mi");
+        shared_class(&api, "other", "50m", "24Mi");
+
+        add_pod(&api, "existing", json!({"runtimeClassName": "shared", "nodeName": "one", "containers": [{"name": "app", "image": "x"}]}));
+        add_pod(&api, "other-group", json!({"runtimeClassName": "other", "nodeName": "two", "containers": [{"name": "app", "image": "x"}]}));
+        let waiting = json!({"runtimeClassName": "shared", "containers": [{"name": "app", "image": "x"}]});
+        add_pod(&api, "fits", waiting.clone());
+        assert!(matches!(schedule(&api, "default", "fits").unwrap(), Outcome::Done));
+        assert_eq!(node_of(&api, "fits"), "two");
+
+        add_pod(&api, "over-limit", waiting);
+        assert!(matches!(schedule(&api, "default", "over-limit").unwrap(), Outcome::Unschedulable));
+        assert_eq!(node_of(&api, "over-limit"), "");
+        let message = scheduled_message(&api, "over-limit");
+        assert!(message.contains("group has insufficient memory"), "{message}");
+        assert!(message.contains(MICROVM_NODE_LABEL), "{message}");
+    }
+
+    #[test]
+    fn shared_microvm_group_fit_reserves_nominations_at_binding() {
+        let api = new_api();
+        add_node(&api, shared_node("worker"));
+        shared_class(&api, "shared", "50m", "128Mi");
+        add_pod(&api, "assigned", json!({"runtimeClassName": "shared", "nodeName": "worker", "priority": 20,
+            "containers": [{"name": "app", "image": "x"}]}));
+        let spec = json!({"runtimeClassName": "shared", "priority": 10, "containers": [{"name": "app", "image": "x"}]});
+        add_pod(&api, "nominated", spec.clone());
+        let nominated = get_pod(&api, "nominated").unwrap();
+        util::write_status(&api, "", "pods", &nominated, json!({"nominatedNodeName": "worker"})).unwrap();
+        add_pod(&api, "incoming", spec);
+        assert!(matches!(schedule(&api, "default", "incoming").unwrap(), Outcome::Unschedulable));
+        assert!(scheduled_message(&api, "incoming").contains("group has insufficient CPU"));
+        let mut direct = get_pod(&api, "incoming").unwrap();
+        direct["spec"]["nodeName"] = json!("worker");
+        assert!(check_assignment(&api, &direct).unwrap_err().contains("group has insufficient CPU"));
+
+        let nominated = get_pod(&api, "nominated").unwrap();
+        util::write_status(&api, "", "pods", &nominated, json!({"nominatedNodeName": ""})).unwrap();
+        assert!(check_assignment(&api, &direct).is_ok());
+        assert!(matches!(schedule(&api, "default", "incoming").unwrap(), Outcome::Done));
+    }
+
+    #[test]
+    fn shared_microvm_group_fit_preempts_only_a_needed_member_and_waits_for_teardown() {
+        let api = new_api();
+        add_node(&api, shared_node("worker"));
+        shared_class(&api, "shared", "50m", "128Mi");
+        add_pod(&api, "ordinary", json!({"nodeName": "worker", "priority": 0, "containers": [{"name": "app", "image": "x"}]}));
+        api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "shared-victim", "finalizers": ["example.com/drain"]},
+            "spec": {"nodeName": "worker", "runtimeClassName": "shared", "priority": 1, "containers": [container("50m", "32Mi")]},
+        })).unwrap();
+        add_pod(&api, "preemptor", json!({"runtimeClassName": "shared", "priority": 2, "containers": [{"name": "app", "image": "x"}]}));
+
+        assert!(matches!(schedule(&api, "default", "preemptor").unwrap(), Outcome::Unschedulable));
+        assert!(evicted(&api, "shared-victim"));
+        assert!(!evicted(&api, "ordinary"));
+        assert_eq!(s(&get_pod(&api, "preemptor").unwrap(), "/status/nominatedNodeName"), "worker");
+        assert!(matches!(schedule(&api, "default", "preemptor").unwrap(), Outcome::Unschedulable));
+        assert_eq!(node_of(&api, "preemptor"), "");
+
+        api.store().delete(&ObjectKey::new("", "pods", "default", "shared-victim"), None).unwrap();
+        assert!(matches!(schedule(&api, "default", "preemptor").unwrap(), Outcome::Done));
+        assert_eq!(node_of(&api, "preemptor"), "worker");
+        assert!(!evicted(&api, "ordinary"));
+    }
+
+    #[tokio::test]
+    async fn shared_microvm_group_fit_verifies_the_live_selector_and_grant() {
+        let api = Arc::new(new_api());
+        let mut manager = Manager::new(api.clone());
+        let key = WorkKey::new(Kind::Schedule, "default", "waiting");
+        add_node(&api, shared_node("worker"));
+        let mut class = shared_class(&api, "shared", "50m", "64Mi");
+        add_pod(&api, "waiting", json!({"runtimeClassName": "shared", "containers": [{"name": "app", "image": "x"}]}));
+        class["scheduling"]["nodeSelector"] = json!({"pool": "selected"});
+        api.update_object("node.k8s.io", "runtimeclasses", class).unwrap();
+        assert!(manager.reconcile(&key).await.is_none());
+        assert!(scheduled_message(&api, "waiting").contains("does not match shared microVM RuntimeClass"));
+
+        let since = api.store().current_rv();
+        api.store().delete(&ObjectKey::new("node.k8s.io", "runtimeclasses", "", "shared"), None).unwrap();
+        shared_class(&api, "shared", "50m", "64Mi");
+        for event in api.store().subscribe(Some(since)).unwrap().backlog {
+            manager.observe(&event);
+        }
+        assert!(manager.queue.contains(&key));
+        manager.process().await;
+        assert!(scheduled_message(&api, "waiting").contains("was not admitted for this shared microVM RuntimeClass UID"));
+        assert_eq!(node_of(&api, "waiting"), "");
     }
 
     fn zoned_node(name: &str, zone: &str) -> Value {
@@ -1320,20 +1786,25 @@ mod tests {
             let bytes = mib * 1024 * 1024;
             assert_eq!(pod_requests(&spec).1, bytes);
             assert_eq!(accounted_pod_requests(&pod, true).1, bytes);
-            assert_eq!(quota::usage_of(&Value::Null, "", "pods", &pod, "requests.memory"), bytes * 1000);
-            assert_eq!(quota::usage_of(&Value::Null, "", "pods", &pod, "limits.memory"), 24 * 1024 * 1024 * 1000);
 
             let api = new_api();
+            let overhead = spec.as_object_mut().unwrap().remove("overhead").unwrap();
+            api.create_object("node.k8s.io", "runtimeclasses", None, json!({
+                "metadata":{"name":"accounted"}, "handler":"test-runtime", "overhead":{"podFixed":overhead}
+            })).unwrap();
+            spec["runtimeClassName"] = json!("accounted");
             let mut worker = node("a");
             worker["status"]["allocatable"]["memory"] = json!(format!("{mib}Mi"));
             add_node(&api, worker);
             let budget = api.create_object("", "resourcequotas", Some("default"), json!({
-                "metadata":{"name":"budget"}, "spec":{"hard":{"requests.memory":format!("{mib}Mi")}}
+                "metadata":{"name":"budget"}, "spec":{"hard":{"requests.memory":format!("{mib}Mi"),"limits.memory":"32Mi"}}
             })).unwrap();
             add_pod(&api, "first", spec.clone());
             schedule(&api, "default", "first").unwrap();
             assert_eq!(node_of(&api, "first"), "a");
-            assert_eq!(quota::used(api.store(), &budget)["requests.memory"], format!("{mib}Mi"));
+            let used = quota::used(api.store(), &budget);
+            assert_eq!(used["requests.memory"], format!("{mib}Mi"));
+            assert_eq!(used["limits.memory"], "24Mi");
             let err = api.create_object("", "pods", Some("default"), json!({
                 "metadata":{"name":"second"}, "spec":{"containers":[container("1m", "1Mi")]}
             })).unwrap_err();
@@ -1409,6 +1880,96 @@ mod tests {
             "initContainers": [container("1", "1Mi"), container("500m", "1Mi")]});
         assert_eq!(pod_requests(&spec), (1000, 64 * 1024 * 1024));
         assert_eq!(pod_requests(&json!({})), (0, 0));
+    }
+
+    #[test]
+    fn runtime_class_overhead_counts_for_incoming_pods_and_preemption_victims() {
+        for (resource, allocatable, app, incoming) in [
+            ("cpu", "1", container("350m", "1Mi"), container("450m", "1Mi")),
+            ("memory", "100Mi", container("10m", "35Mi"), container("10m", "45Mi")),
+        ] {
+            let api = new_api();
+            let mut candidate = node("a");
+            candidate["status"]["allocatable"][resource] = json!(allocatable);
+            add_node(&api, candidate);
+            for (class, cpu, memory) in [("resident", "150m", "15Mi"), ("incoming", "100m", "10Mi")] {
+                api.create_object("node.k8s.io", "runtimeclasses", None, json!({
+                    "metadata": {"name": class}, "handler": "test-runtime", "overhead": {"podFixed": {"cpu": cpu, "memory": memory}},
+                })).unwrap();
+            }
+            add_pod(&api, "low", json!({"nodeName": "a", "runtimeClassName": "resident", "containers": [app]}));
+            add_pod(&api, "high", json!({"priority": 10, "runtimeClassName": "incoming", "containers": [incoming]}));
+
+            // Both overheads are needed to exceed the node's allocatable resource.
+            assert!(matches!(schedule(&api, "default", "high").unwrap(), Outcome::Unschedulable));
+            assert!(scheduled_message(&api, "high").contains(&format!("Insufficient {resource}")));
+            assert!(evicted(&api, "low"));
+            assert_eq!(s(&get_pod(&api, "high").unwrap(), "/status/nominatedNodeName"), "a");
+            schedule(&api, "default", "high").unwrap();
+            assert_eq!(node_of(&api, "high"), "a");
+        }
+    }
+
+    #[test]
+    fn runtime_class_overhead_reserves_extended_resources_for_nominations_and_victims() {
+        let api = new_api();
+        let mut candidate = node("a");
+        candidate["status"]["allocatable"]["example.com/device"] = json!("1");
+        add_node(&api, candidate);
+        api.create_object("node.k8s.io", "runtimeclasses", None, json!({
+            "metadata": {"name": "isolated"}, "handler": "test-runtime",
+            "overhead": {"podFixed": {"example.com/device": "1"}}
+        })).unwrap();
+        let spec = |priority| json!({
+            "runtimeClassName": "isolated", "priority": priority, "containers": [container("1m", "1Mi")]
+        });
+        add_pod(&api, "resident", spec(0));
+        schedule(&api, "default", "resident").unwrap();
+        assert_eq!(node_of(&api, "resident"), "a");
+        add_pod(&api, "preemptor", spec(10));
+        schedule(&api, "default", "preemptor").unwrap();
+        assert!(scheduled_message(&api, "preemptor").contains("Insufficient example.com/device"));
+        assert!(evicted(&api, "resident"));
+        assert_eq!(s(&get_pod(&api, "preemptor").unwrap(), "/status/nominatedNodeName"), "a");
+        api.store().delete(&crate::kube::store::ObjectKey::new("", "pods", "default", "resident"), None).unwrap();
+
+        add_pod(&api, "replacement", spec(0));
+        schedule(&api, "default", "replacement").unwrap();
+        assert!(scheduled_message(&api, "replacement").contains("Insufficient example.com/device"));
+        schedule(&api, "default", "preemptor").unwrap();
+        assert_eq!(node_of(&api, "preemptor"), "a");
+    }
+
+    #[test]
+    fn runtime_class_overhead_respects_pod_budgets_and_container_resize_grants() {
+        let spec = json!({
+            "containers": [container("100m", "8Mi")], "overhead": {"cpu": "100u", "memory": "1Mi"},
+            "resources": {"requests": {"cpu": "500m"}, "limits": {"memory": "64Mi"}},
+        });
+        assert_eq!(pod_requests(&spec), (501, 9 * 1024 * 1024));
+        let pod = json!({"spec": spec, "status": {"containerStatuses": [{
+            "name": "c", "allocatedResources": {"cpu": "700m", "memory": "8Mi"},
+            "resources": {"requests": {"cpu": "650m", "memory": "8Mi"}}, "state": {"running": {}}
+        }]}});
+        assert_eq!(accounted_pod_requests(&pod, true), (701, 9 * 1024 * 1024));
+        assert_eq!(allocated_pod_requests(&pod), (701, 9 * 1024 * 1024));
+
+        let limits_only = json!({"containers": [{"name": "c", "image": "x"}], "overhead": {"cpu": "100u"},
+            "resources": {"limits": {"cpu": "500m", "memory": "64Mi"}}});
+        assert_eq!(pod_requests(&limits_only), (501, 64 * 1024 * 1024));
+    }
+
+    #[test]
+    fn runtime_class_overhead_rounds_the_combined_cpu_request_and_handles_large_legacy_values() {
+        let spec = json!({"containers": [container("400u", "1Mi"), container("400u", "1Mi")], "overhead": {"cpu": "100u"}});
+        assert_eq!(pod_requests(&spec), (1, 2 * 1024 * 1024));
+        let huge = json!({
+            "containers": [container("1e100", "1e100"), container("1e100", "1e100")],
+            "overhead": {"cpu": "1e100", "memory": "1e100", "example.com/device": "1e100"}
+        });
+        let max = i128::from(i64::MAX);
+        assert_eq!(pod_requests(&huge), (3 * max * 1000, 3 * max));
+        assert_eq!(extended_requests(&huge), vec![("example.com/device".into(), max * 1000)]);
     }
 
     #[test]

@@ -7,6 +7,14 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
+
+pub(in crate::kube::agent) const RETAINED: &str = "retained-logs";
+
+pub(super) fn directory(bundle: &Path) -> PathBuf {
+    let retained = bundle.join(RETAINED);
+    if retained.is_dir() { retained } else { bundle.to_owned() }
+}
 
 /// Longest partial line kept before it is written out as a `P` record.
 pub(crate) const MAX_LINE: usize = 16 * 1024;

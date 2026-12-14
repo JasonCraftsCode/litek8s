@@ -5,7 +5,8 @@ name: release
 # Running it by hand (workflow_dispatch) builds the same archives as workflow
 # artifacts, without a release: a dry run before tagging.
 #
-#   litek8s-<tag>-linux-x86_64.tar.gz   static (musl)
+#   litek8s-<tag>-linux-x86_64.tar.gz   static (musl), with the bundled microVM
+#                                       launcher and Linux amd64 guest assets
 #   litek8s-<tag>-linux-aarch64.tar.gz  static (musl)
 #   litek8s-<tag>-darwin-arm64.tar.gz   signed with the Virtualization
 #                                       entitlement, plus the dev VM's guest
@@ -128,7 +129,22 @@ jobs:
         env:
           VERSION: ${{ needs.version.outputs.version }}
           TARGET: linux-${{ matrix.arch }}
-        run: dev/release/package.sh "$VERSION" "$TARGET" target/musl/${{ matrix.arch }}-unknown-linux-musl/release/litek8s
+        run: |
+          binary=target/musl/${{ matrix.arch }}-unknown-linux-musl/release/litek8s
+          assets=()
+          if [[ "$TARGET" == linux-x86_64 ]]; then
+            release=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+            python3 dev/microvm/guest-assets.py build target/microvm-assets --release "$release" --litek8s "$binary"
+            docker run --rm -v "$PWD:/work" -w /work "$RUST_MUSL_IMAGE" sh -ec '
+              apk add -q bash ca-certificates cmake gcc g++ git make musl-dev perl pkgconf >/dev/null
+              rustup toolchain install 1.97.1-x86_64-unknown-linux-musl --profile minimal
+              export RUSTUP_TOOLCHAIN=1.97.1-x86_64-unknown-linux-musl
+              CARGO_TARGET_DIR=/work/target/dragonball dev/microvm/build-vmm.sh /work/target/litek8s-microvm-vmm
+            '
+            file target/litek8s-microvm-vmm | grep -Eq 'static(ally|-pie) linked'
+            assets=(--microvm target/microvm-assets target/litek8s-microvm-vmm)
+          fi
+          dev/release/package.sh "$VERSION" "$TARGET" "$binary" "${assets[@]}"
 
       - uses: actions/upload-artifact@v4
         with:

@@ -374,6 +374,49 @@ pub fn choose_binary(local: &LocalBinary, probe: &Probe, arch: Arch) -> Result<B
     Ok(if probe.version.as_deref() == Some(local.version.as_str()) { BinarySource::Installed } else { BinarySource::Download(format!("v{}", local.version)) })
 }
 
+const MICROVM_FILES: [&str; 6] = [
+    "bin/litek8s-microvm-vmm",
+    "share/litek8s/microvm/manifest.json",
+    "share/litek8s/microvm/vmlinux",
+    "share/litek8s/microvm/initrd.gz",
+    "share/litek8s/microvm/root.img",
+    "share/litek8s/microvm/PACKAGES.txt",
+];
+
+/// An executable match says nothing about the installed guest and helper.
+/// Restage the package on opt-in provisionings. The remote installer compares
+/// each file and leaves a matching running service alone.
+fn installation_source(local: &LocalBinary, probe: &Probe, arch: Arch, args: &[String]) -> Result<(BinarySource, Option<PathBuf>)> {
+    let source = choose_binary(local, probe, arch)?;
+    let flag = |name: &str| args.iter().any(|arg| arg == name || arg.strip_prefix(name).is_some_and(|v| v.starts_with('=')));
+    if arch != Arch::X86_64 || !flag("--enable-microvm") || (flag("--microvm-assets") && flag("--microvm-helper")) {
+        return Ok((source, None));
+    }
+    if local.path.is_none() && let Some(tag) = &local.release {
+        return Ok((BinarySource::Download(tag.clone()), None));
+    }
+    let upload = local.path.as_ref().or_else(|| local.exe.as_ref().filter(|(_, a, _)| *a == arch).map(|(path, _, _)| path));
+    if let Some(path) = upload {
+        let executable = path.canonicalize().with_context(|| format!("locate {}", path.display()))?;
+        if let Some(prefix) = crate::install::package_prefix(&executable)
+            && prefix.join("share/litek8s/microvm").try_exists()? {
+            for name in MICROVM_FILES {
+                let file = prefix.join(name);
+                if !file.symlink_metadata().is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0) {
+                    bail!("missing or invalid microVM package file {}", file.display());
+                }
+            }
+            return Ok((BinarySource::Upload(path.clone()), Some(prefix.to_owned())));
+        }
+        // An explicitly supplied standalone executable can use assets already
+        // provisioned on the node. Its installer verifies them before starting.
+        if local.path.is_some() || local.version.contains(" DEV ") {
+            return Ok((source, None));
+        }
+    }
+    Ok((BinarySource::Download(format!("v{}", local.version)), None))
+}
+
 /// Where the archives of release `tag` are.
 pub fn download_base(tag: &str) -> String {
     match std::env::var(DOWNLOAD_URL_VAR).ok().filter(|v| !v.is_empty()) {
@@ -392,9 +435,8 @@ expected="$(awk -v f="$archive" '$2 == f || $2 == "*" f { print $1 }' SHA256SUMS
 actual="$( (sha256sum "$archive" 2>/dev/null || shasum -a 256 "$archive") | cut -d ' ' -f 1)"
 [ "$expected" = "$actual" ] || { echo "checksum mismatch for $archive" >&2; exit 1; }
 tar -xzf "$archive"
-mv "${archive%.tar.gz}/bin/litek8s" litek8s
-chmod 755 litek8s
-rm -rf "$archive" SHA256SUMS "${archive%.tar.gz}"
+chmod 755 "${archive%.tar.gz}/bin/litek8s"
+rm -f "$archive" SHA256SUMS
 "#;
 
 /// crun and iptables from the package manager (install.sh's install_deps).
@@ -700,12 +742,11 @@ pub async fn install_on(remote: &Remote, o: &RemoteInstall, local: &LocalBinary)
     if other {
         bail!("{} already runs litek8s as {}; `litek8s uninstall --ssh {}` it first", remote.display(), if role == Role::Server { "an agent" } else { "a server" }, remote.ssh.dest);
     }
-    let source = choose_binary(local, probe, arch)?;
+    let (source, package) = installation_source(local, probe, arch, &o.args)?;
     let dir = remote.capture(r#"umask 077; mktemp -d "${HOME:-/tmp}/.litek8s-install.XXXXXX""#, &[], None).await?.trim().to_string();
     if dir.is_empty() {
         bail!("mktemp on {} printed nothing", remote.display());
     }
-    let staged = format!("{dir}/litek8s");
     let bin = match &source {
         BinarySource::Installed => {
             remote.say(&format!("litek8s {} is already installed", probe.version.as_deref().unwrap_or("?")));
@@ -714,6 +755,16 @@ pub async fn install_on(remote: &Remote, o: &RemoteInstall, local: &LocalBinary)
         BinarySource::Upload(path) => {
             let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
             remote.say(&format!("uploading {} ({} MiB)", path.display(), size / (1 << 20)));
+            let staged = if let Some(prefix) = package {
+                remote.capture(r#"mkdir -p "$1/bin" "$1/share/litek8s/microvm""#, std::slice::from_ref(&dir), None).await?;
+                for name in MICROVM_FILES {
+                    let cmd = sh_command(r#"cat > "$1""#, &[format!("{dir}/{name}")]);
+                    remote.stream_cmd(&cmd, None, Some(&prefix.join(name))).await?;
+                }
+                format!("{dir}/bin/litek8s")
+            } else {
+                format!("{dir}/litek8s")
+            };
             let cmd = sh_command(r#"cat > "$1" && chmod 755 "$1""#, std::slice::from_ref(&staged));
             remote.stream_cmd(&cmd, None, Some(path)).await?;
             staged
@@ -727,8 +778,9 @@ pub async fn install_on(remote: &Remote, o: &RemoteInstall, local: &LocalBinary)
             let archive = format!("litek8s-{tag}-{}.tar.gz", arch.target());
             let base = download_base(tag);
             remote.say(&format!("downloading {base}/{archive}"));
+            let bin = format!("{dir}/{}/bin/litek8s", archive.trim_end_matches(".tar.gz"));
             remote.stream_cmd(&sh_command(DOWNLOAD, &[dir.clone(), base, archive]), None, None).await?;
-            staged
+            bin
         }
     };
     if let Some(token) = &o.token {
@@ -1013,6 +1065,43 @@ mod tests {
         let musl = LocalBinary { exe: Some(("/me".into(), Arch::Aarch64, "c".repeat(64))), ..dev.clone() };
         assert_eq!(choose_binary(&musl, &probe, Arch::Aarch64).unwrap(), BinarySource::Upload("/me".into()));
         assert!(choose_binary(&musl, &probe, Arch::X86_64).is_err());
+    }
+
+    #[test]
+    fn ssh_microvm_reinstalls_the_package_even_when_the_binary_matches() -> Result<()> {
+        let probe = parse_probe(&PROBE_OUT.replace("aarch64", "x86_64"));
+        let enabled = s(&["--enable-microvm"]);
+        let release = LocalBinary { version: "0.2.0".into(), ..Default::default() };
+        let select = |local: &LocalBinary, args: &[String]| installation_source(local, &probe, Arch::X86_64, args);
+        let download = (BinarySource::Download("v0.2.0".into()), None);
+        assert_eq!(select(&release, &enabled)?, download);
+        assert_eq!(select(&LocalBinary { release: Some("v0.2.0".into()), ..Default::default() }, &enabled)?, download);
+        assert_eq!(select(&release, &[])?, (BinarySource::Installed, None));
+        let overrides = s(&["--enable-microvm", "--microvm-assets=/guest", "--microvm-helper", "/vmm"]);
+        assert_eq!(select(&release, &overrides)?, (BinarySource::Installed, None));
+
+        let root = tempfile::tempdir()?;
+        let prefix = root.path().canonicalize()?;
+        let binary = prefix.join("bin/litek8s");
+        std::fs::create_dir_all(prefix.join("bin"))?;
+        std::fs::create_dir_all(prefix.join("share/litek8s/microvm"))?;
+        std::fs::write(&binary, b"litek8s")?;
+        let sha = probe.sha256.clone().unwrap();
+        let given = LocalBinary {
+            path: Some(binary.clone()), path_arch: Some(Arch::X86_64), path_sha256: Some(sha.clone()),
+            ..Default::default()
+        };
+        assert!(select(&given, &enabled).is_err());
+        for name in MICROVM_FILES {
+            std::fs::write(prefix.join(name), b"package")?;
+        }
+        let package = (BinarySource::Upload(binary.clone()), Some(prefix.clone()));
+        assert_eq!(select(&given, &enabled)?, package);
+        let musl = LocalBinary { exe: Some((binary, Arch::X86_64, sha)), ..release };
+        assert_eq!(select(&musl, &enabled)?, package);
+        assert_eq!(select(&musl, &[])?, (BinarySource::Installed, None));
+        assert!(crate::install::package_prefix(&prefix.join(".litek8s-install.abc/litek8s")).is_none());
+        Ok(())
     }
 
     #[test]

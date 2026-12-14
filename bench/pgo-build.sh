@@ -2,7 +2,7 @@
 # Build a stock, instrumented, or PGO binary on Linux.
 set -euo pipefail
 
-[[ $# -eq 2 ]] || { echo "usage: $0 stock|coverage|train|merge|optimize|optimize-core|optimize-shim OUTPUT_DIR" >&2; exit 2; }
+[[ $# -eq 2 ]] || { echo "usage: $0 stock|coverage|train|merge|merge-microvm|optimize|optimize-core|optimize-shim|optimize-microvm OUTPUT_DIR" >&2; exit 2; }
 [[ $(uname -s) == Linux ]] || { echo "Build and train on the Linux release target under test." >&2; exit 2; }
 mode=$1
 mkdir -p "$2"
@@ -25,7 +25,7 @@ case "$mode" in
         mkdir -p "$out/raw"
         flags+=" --cfg litek8s_pgo_training -Cprofile-generate=$out/raw"
         ;;
-    merge|optimize|optimize-core|optimize-shim)
+    merge|merge-microvm|optimize|optimize-core|optimize-shim|optimize-microvm)
         profdata="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-profdata"
         [[ -x "$profdata" ]] || { echo "Install the matching llvm-tools-preview component." >&2; exit 2; }
         workloads=(shim worker follower single leader)
@@ -37,6 +37,11 @@ case "$mode" in
             profile=kubernetes-core.profdata
         elif [[ "$mode" == optimize-shim ]]; then
             profile=kubernetes-shim.profdata
+        elif [[ "$mode" == *-microvm ]]; then
+            [[ $target == x86_64-unknown-linux-musl ]] || { echo "MicroVM guest PGO requires the Linux amd64 musl target." >&2; exit 2; }
+            workloads=(shim microvm worker follower single leader)
+            priorities=(10 9 8 6 4 2)
+            profile=kubernetes-microvm.profdata
         fi
         counts=()
         shopt -s nullglob
@@ -67,8 +72,21 @@ PY
             inputs+=("--weighted-input=${weights[$i]},$out/$workload.profdata")
         done
         "$profdata" merge -o "$out/$profile" "${inputs[@]}"
-        if [[ "$mode" == merge ]]; then exit 0; fi
-        flags+=" -Cprofile-use=$out/$profile"
+        if [[ "$mode" == merge || "$mode" == merge-microvm ]]; then exit 0; fi
+        # Cargo fingerprints the profile path in RUSTFLAGS, not the merged
+        # file's contents. Use the digest as an input so a retrain recompiles.
+        digest=$(sha256sum "$out/$profile")
+        mkdir -p "$out/profile-use"
+        selected="$out/profile-use/${digest%% *}.profdata"
+        if [[ ! -f "$selected" ]]; then
+            temporary=$(mktemp "$out/profile-use/.profile.XXXXXXXX")
+            trap 'rm -f "$temporary"' EXIT
+            cp "$out/$profile" "$temporary"
+            mv "$temporary" "$selected"
+            trap - EXIT
+        fi
+        echo "PGO input ${digest%% *} for $mode"
+        flags+=" -Cprofile-use=$selected"
         ;;
     *) echo "unknown build mode: $mode" >&2; exit 2 ;;
 esac

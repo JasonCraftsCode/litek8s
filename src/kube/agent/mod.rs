@@ -28,12 +28,15 @@ mod dra;
 pub mod hub;
 mod kube_router;
 mod kubelet;
+#[cfg(any(target_os = "linux", test))]
+pub mod microvm;
 pub mod netpol;
 mod obs;
 pub mod overlay;
 mod pod;
 mod podcert;
 mod pressure;
+mod shared_starts;
 #[cfg(test)]
 mod podcert_e2e;
 pub(crate) mod probe;
@@ -213,6 +216,15 @@ pub struct NodeIntegrationOptions {
     /// Enable the Kubernetes v1beta1 Dynamic Resource Allocation profile.
     #[arg(long)]
     pub enable_dra: bool,
+    /// Enable bundled dedicated microVM Pods alongside crun on Linux amd64.
+    #[arg(long)]
+    pub enable_microvm: bool,
+    /// Override the installed microVM guest asset directory.
+    #[arg(long, requires = "enable_microvm")]
+    pub microvm_assets: Option<PathBuf>,
+    /// Override the installed Dragonball VMM helper.
+    #[arg(long, requires = "enable_microvm")]
+    pub microvm_helper: Option<PathBuf>,
     /// OS reservations, e.g. cpu=50m,memory=64Mi,ephemeral-storage=1Gi.
     #[arg(long)]
     pub system_reserved: Option<String>,
@@ -227,6 +239,9 @@ pub struct NodeIntegrationOptions {
     pub required_node_limits: Vec<String>,
 }
 
+pub(super) const MICROVM_NODE_LABEL: &str = "litek8s.dev.node-restriction.kubernetes.io/microvm";
+const MICROVM_HEALTH_FEATURE: &str = "microvm-health-v1";
+
 impl NodeIntegrationOptions {
     pub fn network_profile(&self) -> String {
         let policy = match self.policy_provider {
@@ -240,6 +255,20 @@ impl NodeIntegrationOptions {
     pub fn validate(&self, runtime: RuntimeChoice) -> Result<()> {
         self.validate_network_profile()?;
         pressure::Reservations::parse(self)?;
+        if self.enable_microvm {
+            anyhow::ensure!(cfg!(all(target_os = "linux", target_arch = "x86_64")),
+                "--enable-microvm requires Linux amd64");
+            anyhow::ensure!(matches!(runtime, RuntimeChoice::Auto | RuntimeChoice::Crun)
+                    && self.pod_network == PodNetworkMode::Builtin
+                    && self.policy_provider == PolicyProvider::Builtin && self.service_dataplane.is_builtin(),
+                "--enable-microvm requires crun with built-in Pod networking, NetworkPolicy and Service forwarding");
+            anyhow::ensure!(self.microvm_assets.as_ref().is_none_or(|path| path.is_absolute())
+                    && self.microvm_helper.as_ref().is_none_or(|path| path.is_absolute()),
+                "--microvm-assets and --microvm-helper require absolute paths");
+        } else {
+            anyhow::ensure!(self.microvm_assets.is_none() && self.microvm_helper.is_none(),
+                "microVM asset overrides require --enable-microvm");
+        }
         for control in &self.required_node_limits {
             anyhow::ensure!(control == "pids" && matches!(runtime, RuntimeChoice::Crun | RuntimeChoice::Auto),
                 "{runtime:?} cannot guarantee {control} enforcement");
@@ -303,6 +332,9 @@ impl NodeIntegrationOptions {
     /// Check host prerequisites before installing or starting a selected node.
     pub fn check_node_host(&self, runtime: RuntimeChoice) -> Result<()> {
         use std::os::unix::fs::FileTypeExt;
+        if self.enable_microvm {
+            crun::available().map_err(anyhow::Error::msg).context("--enable-microvm requires the built-in crun runtime")?;
+        }
         if !self.required_node_limits.is_empty() {
             anyhow::ensure!(crun::available().is_ok() && std::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers")
                 .is_ok_and(|controllers| controllers.split_whitespace().any(|name| name == "pids")),
@@ -359,6 +391,8 @@ pub(crate) struct ApiEndpoint {
 
 /// The live connection to the server, while there is one.
 pub(crate) struct Link {
+    /// Ask this session's single heartbeat writer to publish before a VM launch.
+    publish_groups: Option<mpsc::Sender<oneshot::Sender<()>>>,
     tx: mpsc::Sender<Frame>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Option<Value>>>>,
     next_id: AtomicU64,
@@ -383,6 +417,7 @@ impl Link {
     fn new(tx: mpsc::Sender<Frame>) -> Self {
         Self {
             tx,
+            publish_groups: None,
             pending: Mutex::default(),
             next_id: AtomicU64::new(1),
             host_source_session: None,
@@ -449,6 +484,39 @@ struct OverlayUpdate {
     link: Arc<Link>,
 }
 
+/// A boot can block the worker before it drains its mailbox. Signal teardown
+/// immediately, keeping the original message for grace and deletion handling.
+/// This belongs to the Pod UID for the worker's lifetime, across HA sessions.
+#[derive(Clone)]
+struct WorkerMailbox {
+    tx: mpsc::UnboundedSender<pod::PodMsg>,
+    cancel_boot: Option<watch::Sender<bool>>,
+    // Force deletion must interrupt even a long-running replacement hook.
+    force_delete: watch::Sender<bool>,
+}
+
+impl WorkerMailbox {
+    fn send(&self, msg: pod::PodMsg) -> Result<(), mpsc::error::SendError<pod::PodMsg>> {
+        if matches!(&msg, pod::PodMsg::Delete { force: true })
+            || matches!(&msg, pod::PodMsg::Update(p) if crate::kube::controllers::util::is_deleting(p)
+                && p.pointer("/metadata/deletionGracePeriodSeconds").and_then(Value::as_i64) == Some(0))
+        {
+            self.force_delete.send_replace(true);
+        }
+        if let Some(cancel) = &self.cancel_boot {
+            let stopping = match &msg {
+                pod::PodMsg::Delete { .. } | pod::PodMsg::Evict(_) => true,
+                pod::PodMsg::Update(pod) => crate::kube::controllers::util::is_deleting(pod),
+                _ => false,
+            };
+            if stopping {
+                cancel.send_replace(true);
+            }
+        }
+        self.tx.send(msg)
+    }
+}
+
 pub struct Agent<R: PodRuntime> {
     rt: Arc<R>,
     config: AgentConfig,
@@ -457,7 +525,7 @@ pub struct Agent<R: PodRuntime> {
     dra: Option<dra::NodeResources>,
     link: watch::Sender<Option<Arc<Link>>>,
     api: Mutex<Option<ApiEndpoint>>,
-    workers: Mutex<HashMap<String, mpsc::UnboundedSender<pod::PodMsg>>>,
+    workers: Mutex<HashMap<String, WorkerMailbox>>,
     views: Mutex<HashMap<String, PodView>>,
     resources: Mutex<Option<pressure::Report>>,
     /// container id → pod uid, to route exits.
@@ -481,6 +549,7 @@ pub struct Agent<R: PodRuntime> {
     /// pod uid → its persistent volume claims (volume metrics).
     claims: Mutex<HashMap<String, Vec<crate::obs::node::ClaimRef>>>,
     volume_reclaim: tokio::sync::Mutex<()>,
+    shared_starts: shared_starts::Starts,
     /// Observability settings from the server, and the sampler task.
     obs: Mutex<(Option<crate::obs::ObsSettings>, Option<JoinHandle<()>>)>,
 }
@@ -652,6 +721,55 @@ fn overlapping_worker_dir_stays_after_failed_removal_without_mounts() {
 }
 
 #[tokio::test]
+async fn microvm_boot_cancellation_follows_the_worker_across_sessions() {
+    use futures_util::FutureExt;
+    use pod::PodMsg;
+    use runtime::BootCancellation;
+
+    let root = tempfile::tempdir().unwrap();
+    let agent = Agent::new(podcert_e2e::FakeRuntime::default(), AgentConfig {
+        node_name: "node".into(), root_dir: root.path().into(),
+        node: json!({"metadata": {"name": "node"}}), node_ip: "10.0.0.1".into(),
+        devices: Default::default(), enable_csi: false, enable_dra: false, service_dataplane: Default::default(),
+    });
+    for kind in ["terminating", "deleted", "evicted"] {
+        let (tx, mut mailbox) = mpsc::unbounded_channel();
+        let (cancel, rx) = watch::channel(false);
+        let signal = BootCancellation(Some(rx));
+        agent.workers.lock().unwrap().insert("uid".into(), WorkerMailbox { tx, force_delete: watch::channel(false).0, cancel_boot: Some(cancel.clone()) });
+        let mut pod = json!({"metadata": {"uid": "uid"}});
+        agent.upsert(pod.clone());
+        let handshake = signal.wait(std::future::pending::<()>());
+        tokio::pin!(handshake);
+        assert!(handshake.as_mut().now_or_never().is_none());
+        let _old = agent.install_test_link();
+        agent.link.send_replace(None);
+        let _new = agent.install_test_link();
+        agent.tell("other", PodMsg::Delete { force: true });
+        assert!(handshake.as_mut().now_or_never().is_none());
+        match kind {
+            "terminating" => {
+                pod["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+                agent.upsert(pod);
+            }
+            "deleted" => agent.tell("uid", PodMsg::Delete { force: true }),
+            _ => agent.tell("uid", PodMsg::Evict("MemoryPressure")),
+        }
+        assert!(handshake.now_or_never().unwrap().is_err());
+        // Even a launch queued after the delete sees cancellation before
+        // it can acquire a free lock and start side effects.
+        let late = BootCancellation(Some(cancel.subscribe()));
+        assert!(late.wait(async { panic!("unexpected launch") }).await.is_err());
+        assert!(matches!(mailbox.try_recv(), Ok(PodMsg::Update(_))));
+        match kind {
+            "terminating" => assert!(matches!(mailbox.try_recv(), Ok(PodMsg::Update(p)) if crate::kube::controllers::util::is_deleting(&p))),
+            "deleted" => assert!(matches!(mailbox.try_recv(), Ok(PodMsg::Delete { force: true }))),
+            _ => assert!(matches!(mailbox.try_recv(), Ok(PodMsg::Evict("MemoryPressure")))),
+        }
+    }
+}
+
+#[tokio::test]
 async fn csi_expansion_resync_wakes_existing_workers() {
     let root = tempfile::tempdir().unwrap();
     let agent = Agent::new(
@@ -668,7 +786,7 @@ async fn csi_expansion_resync_wakes_existing_workers() {
         },
     );
     let (wake, mut messages) = mpsc::unbounded_channel();
-    agent.workers.lock().unwrap().insert("mounted-pod".into(), wake);
+    agent.workers.lock().unwrap().insert("mounted-pod".into(), WorkerMailbox { tx: wake, force_delete: watch::channel(false).0, cancel_boot: None });
     let (tx, _reply) = mpsc::channel(1);
     let link = Arc::new(Link::new(tx));
     agent.handle(&link, Message::SyncDone).await;
@@ -726,6 +844,7 @@ impl<R: PodRuntime> Agent<R> {
             pod_events: Default::default(),
             claims: Mutex::default(),
             volume_reclaim: Default::default(),
+            shared_starts: Default::default(),
             obs: Mutex::default(),
         });
         if let Some(proxy) = &agent.proxy {
@@ -993,7 +1112,13 @@ impl<R: PodRuntime> Agent<R> {
             return;
         }
         let (tx, rx) = mpsc::unbounded_channel();
-        workers.insert(uid.clone(), tx.clone());
+        let vm_class = pod_obj["spec"]["runtimeClassName"].is_string()
+            && matches!(self.rt.runtime_handlers(), runtime::RuntimeHandlers::CrunWithMicrovm);
+        workers.insert(uid.clone(), WorkerMailbox {
+            tx: tx.clone(),
+            force_delete: watch::channel(false).0,
+            cancel_boot: vm_class.then(|| watch::channel(false).0),
+        });
         drop(workers);
         let agent = self.clone();
         tokio::spawn(async move {
@@ -1084,7 +1209,14 @@ impl<R: PodRuntime> Agent<R> {
         }
         if let Ok(volumes) = self.rt.list_volumes(&format!("{}={node}", runtime::LABEL_NODE)).await {
             for v in volumes {
-                if !known.iter().any(|uid| v.contains(&uid[..8.min(uid.len())])) {
+                // Workers may have started since the container listing.
+                // Only collect our own scratch names, including the legacy
+                // short-UID form still used by process Pods.
+                let retained = {
+                    let workers = self.workers.lock().unwrap();
+                    volumes::retain_scratch(&v, live.iter().chain(workers.keys()))
+                };
+                if !retained {
                     let _ = self.rt.remove_volume(&v).await;
                 }
             }
@@ -1164,6 +1296,9 @@ impl<R: PodRuntime> Agent<R> {
                 features.push(netpol::ISOLATION_FEATURE.into());
             }
         }
+        if self.rt.microvm_health().is_some() {
+            features.push(MICROVM_HEALTH_FEATURE.into());
+        }
         tx.send(Frame::Control(Message::Hello { node, features }))
             .await
             .ok()
@@ -1179,7 +1314,8 @@ impl<R: PodRuntime> Agent<R> {
                 }
             }
         });
-        let link = Arc::new(Link { host_source_session, ..Link::new(tx.clone()) });
+        let (publish_groups, mut publications) = mpsc::channel::<oneshot::Sender<()>>(32);
+        let link = Arc::new(Link { host_source_session, publish_groups: Some(publish_groups), ..Link::new(tx.clone()) });
         let heartbeat_tx = tx.clone();
         let agent = self.clone();
         let heartbeat = tokio::spawn(async move {
@@ -1189,9 +1325,25 @@ impl<R: PodRuntime> Agent<R> {
             let external_policy = agent.external_policy_ready.as_ref();
             let dual_stack = agent.config.node.pointer("/spec/podCIDRs/1").is_some();
             let mut was_ready = true;
+            let mut vm_was_ready = true;
             loop {
-                tick.tick().await;
-                let message = if monitor_runtime || external_policy.is_some() {
+                let publication = tokio::select! {
+                    _ = tick.tick() => None,
+                    Some(request) = publications.recv() => Some(request),
+                };
+                let microvm_ready = agent.rt.microvm_health().map(|health| {
+                    let ready = health.is_ok();
+                    if vm_was_ready != ready {
+                        if let Err(error) = health {
+                            eprintln!("node-agent: microVM eligibility withdrawn: {error:#}");
+                        } else {
+                            eprintln!("node-agent: microVM preflight recovered");
+                        }
+                        vm_was_ready = ready;
+                    }
+                    ready
+                });
+                let message = if monitor_runtime || external_policy.is_some() || microvm_ready.is_some() {
                     let health = async {
                         if let Some(policy_ready) = external_policy {
                             let health = kube_router::health(dual_stack).await;
@@ -1209,12 +1361,27 @@ impl<R: PodRuntime> Agent<R> {
                         }
                         was_ready = ready;
                     }
-                    Message::RuntimeHeartbeat { ready }
+                    let shared_reservations = microvm_ready.and_then(|_| match agent.shared_starts.snapshot(|| agent.rt.shared_reservations()) {
+                        Ok(groups) => Some(groups),
+                        Err(error) => {
+                            eprintln!("node-agent: cannot report shared microVM reservations: {error:#}");
+                            None
+                        }
+                    });
+                    Message::RuntimeHeartbeat { ready, microvm_ready, shared_reservations }
                 } else {
                     Message::Heartbeat
                 };
+                let reported = matches!(&message, Message::RuntimeHeartbeat {
+                    ready: true, microvm_ready: Some(true), shared_reservations: Some(_),
+                });
                 if heartbeat_tx.send(Frame::Control(message)).await.is_err() {
                     return;
+                }
+                // The worker queues its authoritative grant lookup behind
+                // this report on the same ordered connection.
+                if reported && let Some(sent) = publication {
+                    let _ = sent.send(());
                 }
             }
         });
@@ -2248,6 +2415,26 @@ pub async fn node_agent_with_integrations(
         RuntimeChoice::Docker | RuntimeChoice::Cri => false,
         RuntimeChoice::Auto => crun::available().is_ok(),
     };
+    anyhow::ensure!(!options.enable_microvm || use_crun && network.pod_routes_owner.is_bundled()
+            && network.pod_cidr_v6.is_none(),
+        "--enable-microvm requires crun with built-in IPv4 Pod routing");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let vm_ownership = if options.enable_microvm || root_dir.join("microvm").try_exists()? {
+        let ownership = microvm::host::Ownership::lock(&root_dir)?;
+        if !options.enable_microvm {
+            anyhow::ensure!(microvm::ipam_owners(&root_dir)?.is_empty() && !microvm::has_shared_vms(&root_dir)?,
+                "this node still owns microVM sandboxes; drain them before disabling --enable-microvm");
+        }
+        Some(ownership)
+    } else {
+        None
+    };
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let vm_assets = if options.enable_microvm {
+        Some(microvm::assets::preflight(choice, &options, options.microvm_assets.as_deref(), options.microvm_helper.as_deref()).await?)
+    } else {
+        None
+    };
     anyhow::ensure!(!options.enable_csi || use_crun || choice == RuntimeChoice::Cri, "CSI requires the crun or CRI runtime");
     if !options.service_dataplane.is_builtin() {
         anyhow::ensure!(use_crun || choice == RuntimeChoice::Cri, "external Service forwarding requires the crun or CRI runtime");
@@ -2343,6 +2530,21 @@ pub async fn node_agent_with_integrations(
     monitor.discover_storage(&rt).await;
     let report = monitor.sample();
     let mut node = node_description(info, &node_name, &network, &report);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let rt = match (rt, vm_assets) {
+        (NodeRuntime::Crun(crun), Some(assets)) => {
+            let allocatable = &node["status"]["allocatable"];
+            let cpu_milli = crate::kube::quantity::milli_of(&allocatable["cpu"]).and_then(|value| u64::try_from(value).ok())
+                .context("microVM runtime needs allocatable node CPU")?;
+            let memory_bytes = crate::kube::quantity::milli_of(&allocatable["memory"]).and_then(|value| u64::try_from(value / 1000).ok())
+                .context("microVM runtime needs allocatable node memory")?;
+            let ownership = vm_ownership.context("microVM journal lock is unavailable")?;
+            let host = microvm::host::Host::open(&root_dir, crun.clone(), assets, ownership, memory_bytes, cpu_milli).await?;
+            NodeRuntime::Crun(crun.with_microvm(host).await?)
+        }
+        (runtime, None) => runtime,
+        (_, Some(_)) => bail!("microVM runtime requires crun"),
+    };
     if profile != DEFAULT_NETWORK_PROFILE {
         node["metadata"]["annotations"][ANNOTATION_NETWORK_PROFILE] = json!(profile);
     }
@@ -2479,6 +2681,7 @@ async fn a_superseded_peer_apply_finishes_before_the_latest_and_cannot_confirm()
     let (tx, mut reports) = mpsc::channel(4);
     let link = Arc::new(Link {
         tx,
+        publish_groups: None,
         pending: Mutex::new(HashMap::new()),
         next_id: AtomicU64::new(1),
         host_source_session: None,

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::super::runtime::{ContainerSpec, block_device_metadata};
 
 /// What the image's config says about how to run it.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct ImageConfig {
     pub env: Vec<String>,
     pub entrypoint: Option<Vec<String>>,
@@ -53,6 +53,8 @@ pub(crate) struct User {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum MountKind {
     Bind,
+    #[cfg(any(target_os = "linux", test))]
+    GuestMemory,
     Image,
     Tmpfs,
 }
@@ -589,6 +591,14 @@ fn mounts(p: &BundleParams) -> Vec<Value> {
             MountKind::Image => {
                 json!({"destination": target, "type": "bind", "source": m.source,
                     "options": ["bind", "private", "ro", "nodev", "nosuid", "noexec"]})
+            }
+            #[cfg(any(target_os = "linux", test))]
+            MountKind::GuestMemory => {
+                let mut options = vec!["bind", "private", "nosuid", "nodev"];
+                if m.read_only {
+                    options.push("ro");
+                }
+                json!({"destination": target, "type": "bind", "source": m.source, "options": options})
             }
             MountKind::Tmpfs => {
                 let mut options = vec!["nosuid", "nodev", "mode=1777"];
