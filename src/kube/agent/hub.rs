@@ -32,9 +32,11 @@ use super::overlay::{
 use crate::kube::store::{CommitFence, RevisionGuard};
 use super::protocol::{Frame, Message, PodIdentity, read_frame, write_frame};
 use super::relay::{self, MeshNode, Route};
+use super::runtime::SharedVmSpec;
 use crate::integrations::CloudProvider;
 use crate::kube::certificates;
 use crate::kube::controllers::{local_volume, util};
+use crate::kube::microvm_shared;
 use crate::kube::server::{ApiError, ApiState};
 use crate::kube::service::endpoint_slice_service;
 use crate::kube::store::EventType;
@@ -210,6 +212,7 @@ impl AgentHub {
             _ => bail!("agent did not say hello"),
         };
         let (mut node, features) = node;
+        let microvm_health = features.iter().any(|feature| feature == super::MICROVM_HEALTH_FEATURE);
         let local_backing = features.iter().any(|feature| feature == super::protocol::LOCAL_BACKING_FEATURE);
         let node_name = util::name(&node);
         if node_name.is_empty() {
@@ -261,6 +264,7 @@ impl AgentHub {
         let source_session = bundled_routes.then(|| host_source_session(&node)).flatten();
         if let Some(annotations) = node["metadata"]["annotations"].as_object_mut() {
             annotations.remove(ANNOTATION_HOST_SOURCES_APPLIED);
+            annotations.remove(microvm_shared::NODE_GROUPS);
         }
         // Publish the negotiated capability with the fenced registration.
         // An older agent can replace a newer one on the same Node.
@@ -293,6 +297,10 @@ impl AgentHub {
         let node_uid = authenticated.map(|(_, uid, _, _)| uid).or_else(|| {
             api.get_object("", "nodes", "", &node_name).map(|node| util::uid(&node).to_owned())
         }).context("Node disappeared during agent registration")?;
+        if !microvm_health {
+            record_shared_reservations(&api, &node_name, &node_uid, &Default::default(), &credential_fence);
+            withdraw_microvm_eligibility(&api, &node_name, &node_uid, &credential_fence);
+        }
         let mut changes = api.store().subscribe(None).map_err(|err| anyhow::anyhow!("Node change feed: {err:?}"))?.live;
         let authorized = || {
             current_node(&api, &node_name, &node_uid).is_some()
@@ -414,8 +422,14 @@ impl AgentHub {
                         }
                         let _ = tx.send(Frame::Control(Message::HeartbeatAck)).await;
                     }
-                    Frame::Control(Message::RuntimeHeartbeat { ready }) => {
+                    Frame::Control(Message::RuntimeHeartbeat { ready, microvm_ready, shared_reservations }) => {
                         renew_agent_lease(&api, &node_name, &node_uid, &credential_fence);
+                        if microvm_health && let Some(groups) = shared_reservations {
+                            record_shared_reservations(&api, &node_name, &node_uid, &groups, &credential_fence);
+                        }
+                        if microvm_health && microvm_ready == Some(false) {
+                            withdraw_microvm_eligibility(&api, &node_name, &node_uid, &credential_fence);
+                        }
                         if ready && ensure_ready(&api, &node_name, &node_uid, &status, &credential_fence) {
                             let _ = tx.send(Frame::Control(Message::Resync)).await;
                         } else if !ready {
@@ -596,6 +610,53 @@ fn session_fence(api: &ApiState, node: &str, uid: Option<&str>, credential: &Com
 
 fn current_node(api: &ApiState, name: &str, uid: &str) -> Option<Value> {
     api.get_object("", "nodes", "", name).filter(|node| util::uid(node) == uid && !util::is_deleting(node))
+}
+
+/// Keep the reservation visible to every scheduler until guest teardown
+/// completes, including when no Pod references the group during a rollout.
+fn record_shared_reservations(api: &ApiState, name: &str, uid: &str, groups: &microvm_shared::Reservations, credential: &CommitFence) {
+    if !microvm_shared::valid_reservations(groups) {
+        eprintln!("apiserver: invalid shared microVM reservations from node {name}");
+        return;
+    }
+    let key = microvm_shared::NODE_GROUPS;
+    let value = (!groups.is_empty()).then(|| serde_json::to_string(groups).unwrap());
+    for _ in 0..3 {
+        let Some(mut node) = current_node(api, name, uid) else { return };
+        if node["metadata"]["annotations"][key].as_str() == value.as_deref() {
+            return;
+        }
+        if let Some(value) = &value {
+            node["metadata"]["annotations"][key] = json!(value);
+        } else if let Some(annotations) = node["metadata"]["annotations"].as_object_mut() {
+            annotations.remove(key);
+        }
+        let Some(fence) = session_fence(api, name, Some(uid), credential) else { return };
+        match api.update_object_fenced("", "nodes", node, fence) {
+            Ok(_) => return,
+            Err(error) if error.is_conflict() => continue,
+            Err(error) => return eprintln!("apiserver: cannot record shared microVM reservations on {name}: {error}"),
+        }
+    }
+}
+
+fn withdraw_microvm_eligibility(api: &ApiState, name: &str, uid: &str, credential: &CommitFence) {
+    for _ in 0..3 {
+        let Some(mut node) = current_node(api, name, uid) else { return };
+        let Some(labels) = node.pointer_mut("/metadata/labels").and_then(Value::as_object_mut) else { return };
+        if labels.remove(super::MICROVM_NODE_LABEL).is_none() {
+            return;
+        }
+        let Some(fence) = session_fence(api, name, Some(uid), credential) else { return };
+        match api.update_object_fenced("", "nodes", node, fence) {
+            Ok(_) => return,
+            Err(error) if error.is_conflict() => continue,
+            Err(error) => {
+                eprintln!("apiserver: cannot withdraw microVM eligibility for node {name}: {error}");
+                return;
+            }
+        }
+    }
 }
 
 fn restrict_hello(node: &mut Value) {
@@ -1718,13 +1779,18 @@ async fn handle_message(
             let _ = tx.send(Frame::Control(Message::GetResult { id, object })).await;
         }
         Message::Get { id, resource, namespace, name, pod } => {
-            // An agent needs current Node labels for mount affinity. A reclaim
-            // lookup also needs current state before the agent can remove data.
+            // Placement needs current RuntimeClasses and Node labels. Reclaim
+            // also needs current state before the agent can remove data.
             let needs_fresh = (resource == "nodes" && namespace.is_empty() && name == node)
+                || (resource == "runtimeclasses" && namespace.is_empty())
                 || matches!(resource.as_str(), "local-volume-reclaim" | "persistentvolumes");
-            let (mut object, denied) = if needs_fresh && let Some(cluster) = api.ha()
-                && cluster.read_barrier().await.is_err()
-            {
+            let stale_shared_group = resource == microvm_shared::RESOURCE && api.confirm_worker_reads().await.is_err();
+            let stale_object = needs_fresh && if let Some(cluster) = api.ha() {
+                cluster.read_barrier().await.is_err()
+            } else {
+                false
+            };
+            let (mut object, denied) = if stale_shared_group || stale_object {
                 (None, false)
             } else {
                 lookup_for_session(api, node, uid, &resource, &namespace, &name, pod.as_ref(), credential_fence)
@@ -1769,6 +1835,12 @@ fn lookup_for_session(
     pod: Option<&PodIdentity>,
     credential_fence: &CommitFence,
 ) -> (Option<Value>, bool) {
+    if resource == microvm_shared::RESOURCE {
+        if !namespace.is_empty() {
+            return (None, true);
+        }
+        return lookup_shared_group(api, node, uid, name, pod, credential_fence);
+    }
     if let Some(result) = pod_input_lookup(api, node, uid, resource, namespace, name, pod, credential_fence.guard.as_ref()) {
         return result;
     }
@@ -1787,6 +1859,56 @@ fn lookup_for_session(
     }
     // Contention is transient and carries no authorization verdict.
     (None, false)
+}
+
+fn lookup_shared_group(
+    api: &ApiState, node: &str, uid: Option<&str>, name: &str, identity: Option<&PodIdentity>, credential: &CommitFence,
+) -> (Option<Value>, bool) {
+    use crate::kube::store::ObjectKey;
+
+    let (Some(uid), Some(identity)) = (uid, identity) else { return (None, true) };
+    if identity.uid.is_empty() || identity.namespace.is_empty() || identity.name.is_empty() || name.is_empty() {
+        return (None, true);
+    }
+    let keys = [
+        ObjectKey::new("", "nodes", "", node),
+        ObjectKey::new("", "pods", &identity.namespace, &identity.name),
+        ObjectKey::new("node.k8s.io", "runtimeclasses", "", name),
+        ObjectKey::new("", "namespaces", "", &identity.namespace),
+    ];
+    let Some([Some(current_node), Some(pod), class, namespace]) = api.store().guarded_snapshot(keys, credential.revisions())
+    else { return (None, true) };
+    if util::uid(&current_node) != uid || util::is_deleting(&current_node)
+        || !util::is_active(&pod) || util::uid(&pod) != identity.uid || util::s(&pod, "/spec/nodeName") != node
+        || util::s(&pod, "/spec/runtimeClassName") != name
+    {
+        return (None, true);
+    }
+    let descriptor = microvm_shared::for_pod(&pod, class.as_ref(), namespace.as_ref()).and_then(|group| {
+        let group = group.ok_or("Pod has no shared microVM group grant")?;
+        let config = group.config;
+        Ok(SharedVmSpec {
+            class_uid: group.class_uid.to_owned(),
+            namespace_uid: config.namespace_uid.to_owned(),
+            cpu_milli: config.cpu_milli.try_into().map_err(|_| "invalid shared microVM CPU budget")?,
+            memory_bytes: config.memory_bytes.try_into().map_err(|_| "invalid shared microVM memory budget")?,
+            idle_seconds: config.idle.as_secs(),
+        })
+    });
+    let object = match descriptor {
+        Ok(spec) => {
+            // Check the assignment, grant and published budget at the same
+            // revision. A stale or rejected heartbeat cannot authorize boot.
+            let budget = microvm_shared::HostBudget::new(spec.cpu_milli, spec.memory_bytes);
+            let reserved = microvm_shared::reservations(&current_node)
+                .is_ok_and(|groups| groups.get(&spec.class_uid) == Some(&budget));
+            let mut reply = json!(spec);
+            reply["reserved"] = json!(reserved);
+            reply
+        }
+        Err(error) => json!({"error": error}),
+    };
+    (Some(object), false)
 }
 
 fn pod_input_lookup(
@@ -2268,6 +2390,146 @@ mod tests {
         assert_eq!(advertised["metadata"]["labels"]["storage.example.com/disk"], Value::Null);
         assert!(lookup(&api, "worker", "nodes", "", "other", None).0.is_none());
         assert!(lookup(&api, "worker", "nodes", "default", "worker", None).0.is_none());
+    }
+
+    #[tokio::test]
+    async fn shared_microvm_group_lookup_uses_the_pods_live_grant() -> Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let worker = api.create_object("", "nodes", None, json!({"metadata": {"name": "worker", "labels": {
+            (super::super::MICROVM_NODE_LABEL): "true",
+        }}}))?;
+        util::write_status(&api, "", "nodes", &worker, json!({"allocatable": {"cpu": "750m", "memory": "640Mi"}}))?;
+        let other_worker = api.create_object("", "nodes", None, json!({"metadata": {"name": "other"}}))?;
+        let node_uid = util::uid(&worker);
+        let other_uid = util::uid(&other_worker);
+        let namespace = api.create_object("", "namespaces", None, json!({"metadata": {"name": "trusted"}}))?;
+        let definition = json!({"handler": "microvm-shared", "metadata": {"name": "shared", "annotations": {
+            "litek8s.dev/microvm-shared-namespace-uid": namespace["metadata"]["uid"],
+            "litek8s.dev/microvm-shared-cpu": "750m", "litek8s.dev/microvm-shared-memory": "512Mi",
+            "litek8s.dev/microvm-shared-idle-seconds": "90",
+        }}});
+        let class = api.create_object("node.k8s.io", "runtimeclasses", None, definition.clone())?;
+        let pod = api.create_object("", "pods", Some("trusted"), json!({
+            "metadata": {"name": "app"}, "spec": {"runtimeClassName": "shared", "nodeName": "worker",
+                "containers": [{"name": "app", "image": "busybox"}]},
+        }))?;
+        let identity = PodIdentity::of(&pod);
+        let mut stale_pod = identity.clone();
+        stale_pod.uid = "previous-incarnation".into();
+        let fence = CommitFence::default();
+        for (node, uid, name, identity) in [
+            ("worker", node_uid.as_str(), "shared", None),
+            ("worker", node_uid.as_str(), "shared", Some(&stale_pod)),
+            ("worker", "previous-node", "shared", Some(&identity)),
+            ("worker", node_uid.as_str(), "unrelated-class", Some(&identity)),
+            ("other", other_uid.as_str(), "shared", Some(&identity)),
+        ] {
+            assert_eq!(lookup_for_session(&api, node, Some(uid), microvm_shared::RESOURCE, "", name, identity, &fence), (None, true));
+        }
+        let stale_session = CommitFence {
+            guard: Some(RevisionGuard { key: ObjectKey::new("", "nodes", "", "worker"), rv: 0 }), ..Default::default()
+        };
+        assert_eq!(lookup_for_session(&api, "worker", Some(&node_uid), microvm_shared::RESOURCE, "", "shared", Some(&identity), &stale_session), (None, true));
+
+        let read_group = || async {
+            let (tx, mut rx) = mpsc::channel(1);
+            let streams = Arc::new(Mutex::new(HashMap::new()));
+            let request = Message::Get { id: 1, resource: microvm_shared::RESOURCE.into(), namespace: String::new(),
+                name: "shared".into(), pod: Some(identity.clone()) };
+            handle_message(&api, "worker", Some(&node_uid), &tx, &streams, true, request, &fence).await;
+            match rx.try_recv().expect("the hub should reply to the assigned Worker") {
+                Frame::Control(Message::GetResult { id: 1, object: Some(object) }) => object,
+                _ => panic!("expected a shared microVM descriptor or grant error"),
+            }
+        };
+        let grant = read_group().await;
+        assert_eq!(grant["reserved"], false);
+        let spec: SharedVmSpec = serde_json::from_value(grant)?;
+        let budget = microvm_shared::HostBudget::new(spec.cpu_milli, spec.memory_bytes);
+        let report = |budget| record_shared_reservations(&api, "worker", &node_uid,
+            &microvm_shared::Reservations::from([(spec.class_uid.clone(), budget)]), &fence);
+        report(microvm_shared::HostBudget::new(250, 1));
+        assert_eq!(read_group().await["reserved"], false);
+        report(budget);
+        assert_eq!(read_group().await["reserved"], true);
+        assert_eq!(spec, SharedVmSpec { class_uid: util::uid(&class), namespace_uid: util::uid(&namespace),
+            cpu_milli: 750, memory_bytes: 512 * 1024 * 1024, idle_seconds: 90 });
+
+        let ns_key = ObjectKey::new("", "namespaces", "", "trusted");
+        let mut untrusted = namespace.clone();
+        untrusted["metadata"]["labels"]["litek8s.dev/isolation"] = json!("untrusted");
+        api.store().update(ns_key.clone(), untrusted, None).expect("simulate a revoked grant");
+        assert!(read_group().await["error"].as_str().unwrap().contains("untrusted namespaces"));
+        api.store().update(ns_key, namespace, None).expect("restore the trusted Namespace");
+
+        let class_key = ObjectKey::new("node.k8s.io", "runtimeclasses", "", "shared");
+        api.store().delete(&class_key, None).expect("remove the granted RuntimeClass");
+        assert!(read_group().await["error"].as_str().unwrap().contains("unavailable"));
+        let replacement = api.create_object("node.k8s.io", "runtimeclasses", None, definition)?;
+        assert_ne!(util::uid(&replacement), spec.class_uid);
+        assert!(read_group().await["error"].as_str().unwrap().contains("was not admitted"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn runtime_class_lookup_requires_a_current_ha_read() -> Result<()> {
+        use crate::kube::{ha, sa_token::TokenSigner, tls::ServerTls};
+
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let worker = api.create_object("", "nodes", None, json!({"metadata": {"name": "worker"}}))?;
+        let uid = util::uid(&worker);
+        api.create_object("node.k8s.io", "runtimeclasses", None, json!({
+            "metadata": {"name": "class"}, "handler": "crun",
+        }))?;
+        let pod = api.store().create(ObjectKey::new("", "pods", "default", "app"), json!({
+            "metadata": {"namespace": "default", "name": "app", "uid": "pod"},
+            "spec": {"nodeName": "worker", "runtimeClassName": "class"},
+        })).expect("seed the assigned Pod");
+        let request = |id, resource: &str| Message::Get {
+            id,
+            resource: resource.into(),
+            namespace: String::new(),
+            name: "class".into(),
+            pod: Some(PodIdentity::of(&pod)),
+        };
+        let (tx, mut rx) = mpsc::channel(2);
+        let streams = Arc::new(Mutex::new(HashMap::new()));
+        let fence = CommitFence::default();
+        handle_message(&api, "worker", Some(&uid), &tx, &streams, true, request(1, "runtimeclasses"), &fence).await;
+        let Some(Frame::Control(Message::GetResult { object: Some(object), .. })) = rx.recv().await else {
+            panic!("the assigned worker could not read its RuntimeClass");
+        };
+        assert_eq!(object["handler"], "crun");
+
+        // A learner with cached objects and no leader cannot prove freshness.
+        let dir = tempfile::tempdir()?;
+        let tls = ServerTls::load_or_create(None, &TokenSigner::load_or_create(None)?)?;
+        let options = ha::Options {
+            data_dir: dir.path().into(),
+            name: "learner".into(),
+            advertise: "127.0.0.1:0".into(),
+            advertise_raft: "127.0.0.1:0".into(),
+            cluster_init: false,
+            join: None,
+            peer_tls: None,
+        };
+        api.attach_ha(ha::Cluster::start(&options, api.store_arc(), tls.ca_pem(), "test", None).await?);
+        assert!(api.get_object("node.k8s.io", "runtimeclasses", "", "class").is_some());
+        tokio::time::timeout(std::time::Duration::from_secs(12), async {
+            tokio::join!(
+                handle_message(&api, "worker", Some(&uid), &tx, &streams, true, request(1, "runtimeclasses"), &fence),
+                handle_message(&api, "worker", Some(&uid), &tx, &streams, true, request(2, microvm_shared::RESOURCE), &fence),
+            );
+            let mut ids = BTreeSet::new();
+            for _ in 0..2 {
+                let Some(Frame::Control(Message::GetResult { id, object: None })) = rx.recv().await else {
+                    panic!("a lookup without a fresh read must return no grant or revocation verdict");
+                };
+                ids.insert(id);
+            }
+            assert_eq!(ids, BTreeSet::from([1, 2]));
+        }).await?;
+        Ok(())
     }
 
     #[test]
@@ -3017,7 +3279,7 @@ mod tests {
                 "conditions": [{"type": "Ready", "status": "True"}]
             }
         });
-        let hello = Message::Hello { node, features: vec![device_plugin::FEATURE.into()] };
+        let hello = Message::Hello { node, features: vec![device_plugin::FEATURE.into(), super::super::MICROVM_HEALTH_FEATURE.into()] };
         write_frame(&mut w, &Frame::Control(hello)).await.unwrap();
         let msgs = until(&mut r, |m| matches!(m, Message::Welcome { .. })).await;
         assert!(matches!(msgs.last().unwrap(), Message::Welcome { device_plugin_reports: true, .. }));
@@ -3036,15 +3298,41 @@ mod tests {
             }).await.unwrap();
         };
         write_frame(&mut w, &Frame::Control(report)).await.unwrap();
-        write_frame(&mut w, &Frame::Control(Message::RuntimeHeartbeat { ready: false })).await.unwrap();
+        write_frame(&mut w, &Frame::Control(Message::RuntimeHeartbeat { ready: false, microvm_ready: None, shared_reservations: None })).await.unwrap();
         ack(&mut r).await;
-        write_frame(&mut w, &Frame::Control(Message::RuntimeHeartbeat { ready: true })).await.unwrap();
+        write_frame(&mut w, &Frame::Control(Message::RuntimeHeartbeat { ready: true, microvm_ready: None, shared_reservations: None })).await.unwrap();
         ack(&mut r).await;
 
         let current = || api.get_object("", "nodes", "", "n1").unwrap();
         assert!(util::condition_true(&current(), "Ready"));
         assert_eq!(current()["status"]["capacity"], json!({"cpu": "4", "example.com/bundled": "3", "example.com/device": "2"}));
         assert_eq!(current()["status"]["allocatable"], json!({"cpu": "4", "example.com/bundled": "3", "example.com/device": "1"}));
+
+        let groups = microvm_shared::Reservations::from([("class-uid".into(), microvm_shared::HostBudget::new(350, 96 * 1024 * 1024))]);
+        let mut invalid = groups.clone();
+        invalid.get_mut("class-uid").unwrap().cpu_milli = 0;
+        for (report, expected) in [
+            (Some(groups.clone()), groups.clone()), (None, groups.clone()), (Some(invalid), groups),
+            (Some(Default::default()), Default::default()),
+        ] {
+            write_frame(&mut w, &Frame::Control(Message::RuntimeHeartbeat {
+                ready: true, microvm_ready: Some(true), shared_reservations: report,
+            })).await.unwrap();
+            ack(&mut r).await;
+            assert_eq!(microvm_shared::reservations(&current()).unwrap(), expected);
+        }
+
+        let label = super::super::MICROVM_NODE_LABEL;
+        let mut granted = current();
+        granted["metadata"]["labels"][label] = json!("true");
+        api.update_object_fenced("", "nodes", granted, CommitFence::default()).unwrap();
+        write_frame(&mut w, &Frame::Control(Message::RuntimeHeartbeat { ready: true, microvm_ready: Some(false), shared_reservations: None })).await.unwrap();
+        ack(&mut r).await;
+        assert!(util::condition_true(&current(), "Ready"));
+        assert!(current()["metadata"]["labels"].get(label).is_none());
+        write_frame(&mut w, &Frame::Control(Message::RuntimeHeartbeat { ready: true, microvm_ready: Some(true), shared_reservations: None })).await.unwrap();
+        ack(&mut r).await;
+        assert!(current()["metadata"]["labels"].get(label).is_none());
 
         write_frame(&mut w, &Frame::Control(Message::DevicePluginResources { resources: Resources::new() })).await.unwrap();
         write_frame(&mut w, &Frame::Control(Message::Heartbeat)).await.unwrap();

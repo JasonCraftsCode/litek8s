@@ -2,6 +2,7 @@
 """Summarize a completed pgo-run.sh comparison."""
 
 import argparse
+import hashlib
 import json
 import pathlib
 import statistics
@@ -12,6 +13,7 @@ parser.add_argument("tag", help="tag passed to the comparison runner")
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument("--paired", action="store_true", help="report pgo-run.sh pair or pair-all")
 mode.add_argument("--shim", action="store_true", help="report pgo-run.sh compare-shim")
+mode.add_argument("--microvm", choices=("crun", "dedicated", "shared"), help="report pgo-run.sh compare-microvm")
 parser.add_argument("--unstripped-bytes", type=int, nargs=2, metavar=("BEFORE", "AFTER"),
                     help="sizes of matching builds with symbols retained, in bytes")
 args = parser.parse_args()
@@ -25,6 +27,9 @@ if args.shim:
     if first_result.is_file() and first_result.stat().st_size and json.loads(first_result.read_text())["stage"] == "optimize":
         baseline, candidate = "optimize", "optimize-shim"
     before_label, after_label = "Core PGO", "Core and shim PGO"
+elif args.microvm:
+    baseline, candidate = "optimize", "optimize-microvm"
+    before_label, after_label = "Existing PGO", "PGO with microVM guest"
 
 def measurements(rows, *keys):
     values = []
@@ -41,7 +46,7 @@ def median(rows, *keys):
 def metric(label, unit, scale, *keys):
     before, after = (median(rows, *keys) * scale for rows in (stock, pgo))
     bands = ""
-    if args.paired or args.shim:
+    if args.paired or args.shim or args.microvm:
         for rows in stock, pgo:
             values = measurements(rows, *keys)
             bands += f" {min(values)*scale:.3f}–{max(values)*scale:.3f} |"
@@ -51,6 +56,8 @@ all_roles = ("shim", "worker", "follower", "single", "leader")
 available = {role for role in all_roles if any(results_dir.glob(f"{args.tag}-{role}-*.json"))}
 if args.shim:
     roles = ("shim",)
+elif args.microvm:
+    roles = ({"crun": "microvm-crun", "dedicated": "microvm", "shared": "microvm-shared"}[args.microvm],)
 elif available & {"shim", "follower"}:
     roles = all_roles
 elif args.paired:
@@ -70,13 +77,169 @@ for topology in roles:
     if len(stock) != 3 or len(pgo) != 3 or any(row["topology"] != topology for row in rows):
         parser.error(f"expected three {baseline} and three {candidate} results for {topology}")
     print(f"\n### {topology}\n")
+    if args.microvm and not any("rollout" in row for row in rows):
+        print("Steady-state samples only. Rollout and surge qualification remain unmeasured.\n")
     header = f"| Median of three runs | {before_label} | {after_label} | Change |"
     separator = "|---|---:|---:|---:|"
-    if args.paired or args.shim:
+    if args.paired or args.shim or args.microvm:
         header += f" {before_label} min–max | {after_label} min–max |"
         separator += "---:|---:|"
     print(header)
     print(separator)
+    if args.microvm:
+        configs = {(row["cache"], row["replicas"], row["provenance"]["memory_limit"], row["provenance"]["image"],
+                    row["provenance"]["linux_release"], row["provenance"]["node_cpus"], row["provenance"]["node_mem_total_kib"],
+                    tuple(row["provenance"]["image_ids"]), row["vm_count"]) for row in rows}
+        if len(configs) != 1:
+            parser.error("microVM measurements have differing workload or host configurations")
+        if not all(row["provenance"]["image_ids"] and all(row["provenance"]["image_ids"]) for row in rows):
+            parser.error("microVM measurement is missing the workload image identity")
+        for build, group in ((baseline, stock), (candidate, pgo)):
+            digest = hashlib.sha256()
+            with (args.build_dir / build).open("rb") as executable:
+                for chunk in iter(lambda: executable.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            if {row["provenance"]["binary_sha256"] for row in group} != {digest.hexdigest()}:
+                parser.error(f"microVM measurements do not match the {build} executable")
+        if stock[0]["provenance"]["binary_sha256"] == pgo[0]["provenance"]["binary_sha256"]:
+            parser.error("the two PGO arms ran the same binary")
+        if args.microvm == "shared":
+            templates = {row["provenance"].get("shared_class_sha256") for row in rows}
+            if len(templates) != 1 or not all(templates):
+                parser.error("shared PGO trials require one matching RuntimeClass template")
+        if args.microvm != "crun":
+            assets = set()
+            for row in rows:
+                provenance = row["provenance"]
+                manifest = provenance["guest_manifest"]
+                if manifest["litek8sSha256"] != provenance["binary_sha256"]:
+                    parser.error("the guest manifest does not match its measured executable")
+                assets.add((provenance["helper_sha256"], manifest["kernelRelease"], manifest["guestProtocolVersion"],
+                            *(manifest["sha256"][name] for name in ("vmlinux", "initrd.gz", "PACKAGES.txt"))))
+                initial = {entry["vm_id"] for entry in row["evidence"]}
+                if not row["loaded"] or any(set(sample["vms"]) != initial
+                        for sample in (row["idle_start"], row["idle"], *row["loaded"])):
+                    parser.error("missing or unexpected microVM in memory samples")
+                cohorts = [row["evidence"]]
+                if "rollout" in row:
+                    cohorts.append(row["rollout"]["evidence"])
+                expected_vms = 1 if args.microvm == "shared" else row["replicas"]
+                for cohort in cohorts:
+                    if (len(cohort) != row["replicas"] or row["vm_count"] != expected_vms
+                            or not all(entry.get("kvm_vm_fd") is True for entry in cohort)
+                            or len({entry["sandbox_id"] for entry in cohort}) != row["replicas"]
+                            or len({entry["vm_id"] for entry in cohort}) != expected_vms
+                            or len({entry["boot_id"] for entry in cohort}) != expected_vms):
+                        parser.error("invalid initial or replacement microVM runtime evidence")
+                generations = {entry["vm_id"] for cohort in cohorts for entry in cohort}
+                if len(cohorts) == 2:
+                    old, new = cohorts
+                    for key in ("pod_uid", "sandbox_id"):
+                        if {entry[key] for entry in old} & {entry[key] for entry in new}:
+                            parser.error(f"microVM rollout reused {key}")
+                    for key in ("vm_id", "boot_id"):
+                        before, after = ({entry[key] for entry in cohort} for cohort in cohorts)
+                        if (before != after if args.microvm == "shared" else before & after):
+                            parser.error(f"unexpected microVM rollout {key}")
+                statuses = row.get("helper_wait_status", {})
+                if not generations or statuses.keys() != generations or any(
+                        type(status) is not int or status != 0 for status in statuses.values()):
+                    parser.error("missing or unclean microVM helper exit status")
+            if len(assets) != 1:
+                parser.error("microVM measurements have differing KVM helper/kernel inputs")
+
+        def working_set(sample):
+            return sample["host_agent_cgroup"]["working_set_bytes"] + sample["host_runtime_cgroup"]["working_set_bytes"]
+
+        def cpu(sample):
+            return sample["host_agent_cgroup"]["cpu_usec"] + sample["host_runtime_cgroup"]["cpu_usec"]
+
+        def cpu_rate(start, end, counter):
+            elapsed_usec = (end["monotonic_ns"] - start["monotonic_ns"]) / 1000
+            delta = counter(end) - counter(start)
+            if elapsed_usec <= 0 or delta < 0:
+                parser.error("microVM CPU samples have a non-monotonic timestamp or counter")
+            return 100 * delta / elapsed_usec
+
+        rollout_present = ["rollout" in row for row in rows]
+        if any(rollout_present) and not all(rollout_present):
+            parser.error("microVM comparison mixes measurements with and without rollout samples")
+        if all(rollout_present):
+            strategies = {(row["rollout"]["strategy"]["maxSurge"], row["rollout"]["strategy"]["maxUnavailable"],
+                           row["rollout"]["min_ready_seconds"]) for row in rows}
+            if len(strategies) != 1 or next(iter(strategies))[:2] != (1, 0):
+                parser.error("microVM measurements have different surge or availability settings")
+
+        for row in rows:
+            idle, start = row["idle"], row["idle_start"]
+            row["idle_cpu_core_pct"] = cpu_rate(start, idle, cpu)
+            row["peak"] = max(row["loaded"], key=working_set)
+            for phase in ("idle", "peak"):
+                sample = row[phase]
+                sample["incremental_host_working_set_bytes"] = working_set(sample) - working_set(row["baseline"])
+                if args.microvm != "crun":
+                    for key in ("pss_kib", "pss_anon_kib", "pss_file_kib"):
+                        sample[f"guest_{key}"] = sum(
+                            vm["guest_pss_kib"][role][key] for vm in sample["vms"].values()
+                            for role in ("supervisor", "service"))
+                    sample["host_vmm_pss_kib"] = sum(vm["host_vmm_pss_kib"]["Pss"] for vm in sample["vms"].values())
+            if "rollout" in row:
+                rollout = row["rollout"]
+                samples = rollout["samples"]
+                if len(samples) < 2 or rollout["min_ready_pods"] < row["replicas"] or not rollout["service"]["surge_successes"]:
+                    parser.error("microVM measurement has no verified Ready surge with Service traffic")
+                start, end = samples[0], samples[-1]
+                peak_host = max(working_set(sample) for sample in samples)
+                peak_vmm = max(sample["host_vmm_cgroup"]["working_set_bytes"] for sample in samples)
+                rollout["host_working_set_from_baseline"] = peak_host - working_set(row["baseline"])
+                rollout["host_working_set_from_steady"] = peak_host - working_set(start)
+                rollout["vmm_working_set_from_baseline"] = peak_vmm - row["baseline"]["host_vmm_cgroup"]["working_set_bytes"]
+                rollout["vmm_working_set_from_steady"] = peak_vmm - start["host_vmm_cgroup"]["working_set_bytes"]
+                rollout["host_cpu_core_pct"] = cpu_rate(start, end, cpu)
+                rollout["host_cpu_above_idle_core_pct"] = rollout["host_cpu_core_pct"] - row["idle_cpu_core_pct"]
+                rollout["vmm_cpu_core_pct"] = cpu_rate(start, end, lambda sample: sample["host_vmm_cgroup"]["cpu_usec"])
+        metric("P50 Pod Ready", "ms", 1, "ready_p50_ms")
+        metric("P95 Pod Ready", "ms", 1, "ready_p95_ms")
+        metric("Idle host CPU", "% of one core", 1, "idle_cpu_core_pct")
+        metric("VM count", "VMs", 1, "vm_count")
+        if args.microvm != "crun":
+            metric("Boot asset size", "MiB", 1/1024**2, "provenance", "boot_asset_bytes")
+        for phase, label in (("idle", "Idle"), ("peak", "Loaded")):
+            metric(f"{label} incremental host working set", "MiB", 1/1024**2, phase, "incremental_host_working_set_bytes")
+            for key, suffix in (("Pss", "PSS"), ("Pss_Anon", "anonymous PSS"), ("Pss_File", "file-backed PSS")):
+                metric(f"{label} host agent {suffix}", "MiB", 1/1024, phase, "host_agent_pss_kib", key)
+            if args.microvm != "crun":
+                metric(f"{label} host VMM PSS", "MiB", 1/1024, phase, "host_vmm_pss_kib")
+                for key, suffix in (("pss_kib", "PSS"), ("pss_anon_kib", "anonymous PSS"), ("pss_file_kib", "file-backed PSS")):
+                    metric(f"{label} guest litek8s {suffix}", "MiB", 1/1024, phase, f"guest_{key}")
+        if all(rollout_present):
+            metric("Rollout time", "ms", 1, "rollout", "elapsed_ms")
+            metric("Rollout p50 replacement Pod Ready", "ms", 1, "rollout", "ready_p50_ms")
+            metric("Rollout p95 replacement Pod Ready", "ms", 1, "rollout", "ready_p95_ms")
+            metric("Rollout peak active Pods", "Pods", 1, "rollout", "max_active_pods")
+            metric("Rollout peak VM count", "VMs", 1, "rollout", "peak_vm_count")
+            metric("Rollout peak host working set above empty baseline", "MiB", 1/1024**2,
+                   "rollout", "host_working_set_from_baseline")
+            metric("Rollout peak host working set above steady state", "MiB", 1/1024**2,
+                   "rollout", "host_working_set_from_steady")
+            metric("Rollout host CPU", "% of one core", 1, "rollout", "host_cpu_core_pct")
+            metric("Rollout host CPU above idle", "percentage points of one core", 1,
+                   "rollout", "host_cpu_above_idle_core_pct")
+            if args.microvm != "crun":
+                metric("Rollout peak VMM working set above empty baseline", "MiB", 1/1024**2,
+                       "rollout", "vmm_working_set_from_baseline")
+                metric("Rollout peak VMM working set above steady state", "MiB", 1/1024**2,
+                       "rollout", "vmm_working_set_from_steady")
+                metric("Rollout VMM CPU", "% of one core", 1, "rollout", "vmm_cpu_core_pct")
+            for name, series in ((before_label, stock), (after_label, pgo)):
+                service = [row["rollout"]["service"] for row in series]
+                requests = sum(row["requests"] for row in service)
+                successes = sum(row["successes"] for row in service)
+                surge = sum(row["surge_successes"] for row in service)
+                errors = sum(row["errors"] for row in service)
+                print(f"\n{name} rollout Service traffic ran {requests} requests with {successes} successes, "
+                      f"including {surge} successes during a Ready surge, and {errors} errors.")
+        continue
     if topology == "shim":
         for scenario, count in (("one", 1), ("eight", 8)):
             if any(row["shims"][scenario]["count"] != count for row in rows):

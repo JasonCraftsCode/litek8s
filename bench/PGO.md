@@ -211,3 +211,135 @@ shows file-backed and anonymous PSS in KiB. PSS divides resident shared
 pages among the processes mapping them, so the eight-shim result measures
 the live group directly. Compare both container counts before drawing
 conclusions about the cost of adding another container.
+
+## Bundled microVM guest
+
+The guest PGO stage requires a disposable Linux amd64 outer VM with working
+nested KVM. The fixture opens `/dev/kvm`, creates a VM, and checks the running
+Pod's `microvm://` identity, the VMM's KVM descriptor, and the guest boot ID
+before recording results. Training runs exec and log streams, then deletes the
+Pods. The node saves the guest service's profile after guest workload teardown
+and before stopping the VMM. The guest profiles are isolated from the host
+agent and crun shim profiles.
+
+On the matching Linux build host, build the instrumented executable, the
+pinned VMM, and the guest assets from the exact instrumented executable. The
+outer VM uses that same executable for its node agent. Use a fresh `BENCH_WORK`
+for the fixture.
+
+```sh
+export BENCH_WORK="$(mktemp -d)"
+export CARGO_PROFILE_RELEASE_STRIP=symbols
+out="$BENCH_WORK/pgo"
+bench/pgo-build.sh stock "$out"
+bench/pgo-build.sh train "$out"
+dev/microvm/build-vmm.sh "$out/litek8s-microvm-vmm"
+release=$("$out/train" --version | awk '{print $2}')
+python3 dev/microvm/guest-assets.py build "$out/microvm-assets/train" --release "$release" --litek8s "$out/train"
+PGO_VM_MEM=2048 bench/pgo-run.sh up
+bench/pgo-run.sh warm "$out" warm-images
+PGO_MICROVM_MEMORY_LIMIT=512Mi bench/pgo-run.sh train-with-microvm "$out" training
+bench/pgo-build.sh optimize "$out"
+bench/pgo-build.sh optimize-microvm "$out"
+```
+
+For release evidence, use the pinned native musl image and release environment
+from the [release workflow](../.github/workflows/release.yml). Extract the
+six-role release archive into an empty directory. Compare its executable,
+helper and guest manifest byte for byte with the measured six-role files.
+A binary built with different strip settings changes both the package size
+and the guest root disk.
+
+Each measured VM generation must have a zero helper wait status in
+`helper_wait_status`. The runner rejects missing receipts, unexpected VM
+generations, nonzero exits and forced kills, even if a guest profile was
+collected and all cgroups have emptied.
+
+The six-role run inserts the guest after crun shim. `merge-microvm` and
+`optimize-microvm` use approximate normalized priorities **10:9:8:6:4:2**
+for shim, guest, worker, follower, single node, and leader, preserving the old
+role ratios. The default `merge` and `optimize` still use the five original
+roles from the same raw profiles. Use `bench/pgo-run.sh run "$out" train
+microvm guest-training` to add the guest role to an existing matching training
+run. The six-role profile is `$out/kubernetes-microvm.profdata`. The guest
+training workload defaults to a 512 MiB memory limit. Comparison workloads
+default to 128 MiB. Set `PGO_MICROVM_MEMORY_LIMIT` to use a different limit.
+
+Build assets for both comparison executables. Recreate the outer guests at a
+single documented size of at least 2 GiB for both series. For warm trials,
+preload the same registry manifest used by the cold trial. An image imported
+from an archive can have a different manifest even when its layers match. Choose resource requests and replica counts that fit the outer node
+and retain the same settings across the compared roles and builds.
+
+```sh
+for build in optimize optimize-microvm; do
+  python3 dev/microvm/guest-assets.py build "$out/microvm-assets/$build" \
+    --release "$release" --litek8s "$out/$build"
+done
+bench/pgo-run.sh down
+PGO_VM_CPUS=2 PGO_VM_MEM=2048 bench/pgo-run.sh up single
+bench/pgo-run.sh run "$out" warm single compare-warm-images
+export PGO_MICROVM_SHARED_CLASS=/path/to/shared-runtimeclass.yaml
+for cache in warm cold; do
+  for replicas in 1 3; do
+    for runtime in crun dedicated shared; do
+      tag="$runtime-$cache-$replicas"
+      PGO_MICROVM_CACHE="$cache" PGO_MICROVM_REPLICAS="$replicas" \
+        bench/pgo-run.sh compare-microvm "$out" "$tag" "$runtime"
+      python3 bench/pgo-report.py --microvm "$runtime" "$out" "$tag"
+    done
+  done
+done
+bench/pgo-run.sh down
+```
+
+Each comparison uses three runs per executable in alternating order. The
+benchmark creates a Deployment and ClusterIP Service. After the initial
+Pods reach Ready and the idle and exec/log samples finish, it changes the
+Deployment template with `maxSurge: 1` and `maxUnavailable: 0`. The three-second
+`minReadySeconds` gives the sampler time to observe the old and replacement
+Pods Ready together. A cold trial starts with an empty image store for the
+initial deployment. The runner rejects pre-existing layers and verifies
+the downloaded registry manifest against the running Pods’ image IDs.
+It records Kubernetes pull events separately, since the bundled agent
+can complete a registry transfer without emitting a Pulling event.
+The rollout reuses the image from the initial deployment.
+
+The report gives p50 and p95 times from the initial apply or rollout update to
+Pod Ready. It records host agent, host VMM, and guest litek8s PSS separately
+during idle and exec/log load, including file-backed and anonymous breakdowns
+for both litek8s processes. During rollout, it reports peak sampled host and
+VMM working set above the empty baseline and above the pre-rollout steady
+workload. The VMM figures use the parent cgroup, whose cumulative CPU counter
+includes CPU use by VMMs that have already exited. The raw JSON keeps the
+sample timestamps, Ready and VM counts, initial and replacement Pod UIDs,
+guest boot evidence, executable and boot asset sizes, and a timestamped
+ClusterIP request trace with successes and errors. A valid trial records a
+successful Service request during an observed Ready surge and verifies
+Service routing to a replacement Pod after the rollout.
+
+Set `PGO_MICROVM_SHARED_CLASS` to a `microvm-shared` RuntimeClass template with
+a group sized for the requested replica count plus one surge Pod. The fixture
+stamps the disposable namespace UID, sets idle retention to zero between
+trials, and adds the protected microVM node selector. At one replica it still
+exercises two simultaneous Pod sandboxes during the surge. The benchmark
+verifies the shared guest generation and boot ID persist through replacement.
+
+### Shared guest density check
+
+After collecting the matrix above, compare the six-role builds across
+runtimes. Set the budget to the memory available to the agent and its
+runtime after reserving room for the OS and other node services. For
+example, with a 1,536 MiB budget on the 2 GiB fixture, run
+
+```sh
+python3 bench/spec15-density.py "$out" --replicas 3 --budget-mib 1536
+```
+
+The check requires the paired reports to pass, matching workloads and
+kernel inputs, and zero rollout Service errors. It compares the combined
+agent and runtime working set before subtracting any baseline. For both
+cache states, shared mode must reduce median idle and loaded working set
+at the multi-Pod count. Every sampled shared rollout must fit the stated
+budget. The table reports the largest rollout sample across three trials.
+Guest PSS is already represented in the host working set.

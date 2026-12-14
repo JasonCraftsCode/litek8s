@@ -3,7 +3,7 @@
 //! format of the real API server (`spec.x: Invalid value: "y": reason`) so
 //! clients matching on the message behave the same.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
@@ -33,6 +33,7 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
         ("", "Service") => service(obj, old, &mut errs),
         ("", "PersistentVolumeClaim") => pvc_snapshot_source(obj, old, &mut errs),
         ("storage.k8s.io", "VolumeAttributesClass") => volume_attributes_class(obj, old, &mut errs),
+        ("node.k8s.io", "RuntimeClass") => runtime_class(obj, old, &mut errs),
         ("storagemigration.k8s.io", "StorageVersionMigration") => storage_version_migration(obj, old, &mut errs),
         ("autoscaling", "HorizontalPodAutoscaler") => errs.extend(super::controllers::hpa::api::validate(obj)),
         (super::apf::GROUP, kind) => errs.extend(super::apf::validate(kind, obj).err()),
@@ -148,6 +149,50 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
         _ => {}
     }
     errs
+}
+
+fn runtime_class_overhead(obj: &Value, errs: &mut Vec<String>) {
+    let Some(fixed) = obj.pointer("/overhead/podFixed").filter(|value| !value.is_null()) else { return };
+    let Some(resources) = fixed.as_object() else {
+        errs.push("overhead.podFixed: Invalid value: must be a resource map".into());
+        return;
+    };
+    let max = Value::from(i64::MAX);
+    let zero = Value::from(0);
+    for (name, value) in resources {
+        let path = format!("overhead.podFixed[{name}]");
+        for message in is_qualified_name(name) {
+            errs.push(format!("{path}: Invalid value: {}: {message}", quote(name)));
+        }
+        let extended = name.split_once('/').is_some_and(|(prefix, _)| prefix != "kubernetes.io" && !prefix.ends_with(".kubernetes.io"));
+        if !name.contains('/') && !matches!(name.as_str(), "cpu" | "memory" | "ephemeral-storage") && !name.starts_with("hugepages-") {
+            errs.push(format!("{path}: Invalid value: {}: must be a standard resource for containers", quote(name)));
+        } else if extended && (name.starts_with("requests.") || !is_qualified_name(&format!("requests.{name}")).is_empty()) {
+            errs.push(format!("{path}: Invalid value: {}: does not follow the extended resource name standard", quote(name)));
+        }
+        let sign = quantity::cmp_exact(value, &zero);
+        if !sign.is_some_and(|order| order.is_ge())
+            || !quantity::cmp_exact(value, &max).is_some_and(|order| order.is_le())
+        {
+            errs.push(format!("{path}: Invalid value: {value}: must be a nonnegative resource quantity within range"));
+        } else if extended && sign.is_some_and(|order| order.is_gt())
+            && !quantity::positive_units(value).is_some_and(|units| quantity::cmp_exact(value, &Value::from(units)).is_some_and(|order| order.is_eq()))
+        {
+            errs.push(format!("{path}: Invalid value: {value}: must be an integer"));
+        }
+        if let Some(size) = name.strip_prefix("hugepages-") {
+            let size = Value::String(size.to_owned());
+            let bytes = quantity::positive_units(&size).filter(|bytes| quantity::cmp_exact(&size, &Value::from(*bytes)).is_some_and(|order| order.is_eq()));
+            if let Some(bytes) = bytes {
+                let page_nanos = i128::from(bytes) * 1_000_000_000;
+                if quantity::nonnegative_nano_value(value).is_some_and(|nanos| nanos % page_nanos != 0) {
+                    errs.push(format!("{path}: Invalid value: {value}: must be a multiple of the huge page size"));
+                }
+            } else {
+                errs.push(format!("{path}: Invalid value: {size}: invalid huge page size"));
+            }
+        }
+    }
 }
 
 fn volume_attributes_class(obj: &Value, old: Option<&Value>, errs: &mut Vec<String>) {
@@ -411,6 +456,64 @@ fn labels(labels: Option<&Value>, path: &str, errs: &mut Vec<String>) {
         let value = value.as_str().unwrap_or_default();
         for msg in is_label_value(value) {
             errs.push(format!("{path}: Invalid value: {}: {msg}", quote(value)));
+        }
+    }
+}
+
+fn runtime_class(obj: &Value, old: Option<&Value>, errs: &mut Vec<String>) {
+    let handler = obj["handler"].as_str().unwrap_or_default();
+    if handler.is_empty() {
+        errs.push("handler: Required value".into());
+    } else {
+        for message in is_dns1123_label(handler) {
+            errs.push(format!("handler: Invalid value: {}: {message}", quote(handler)));
+        }
+    }
+    if old.is_some_and(|old| old["handler"] != obj["handler"]) {
+        errs.push(format!("handler: Invalid value: {}: field is immutable", quote(handler)));
+    }
+
+    labels(obj.pointer("/scheduling/nodeSelector"), "scheduling.nodeSelector", errs);
+    runtime_class_tolerations(obj, errs);
+    runtime_class_overhead(obj, errs);
+    super::microvm_shared::validate_class(obj, old, errs);
+}
+
+fn runtime_class_tolerations(obj: &Value, errs: &mut Vec<String>) {
+    let mut seen = BTreeSet::new();
+    for (index, toleration) in obj.pointer("/scheduling/tolerations").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        let path = format!("scheduling.tolerations[{index}]");
+        let text = |field| toleration[field].as_str().unwrap_or_default();
+        let (key, operator, value, effect) = (text("key"), text("operator"), text("value"), text("effect"));
+        if !key.is_empty() {
+            for message in is_qualified_name(key) {
+                errs.push(format!("{path}.key: Invalid value: {}: {message}", quote(key)));
+            }
+        } else if operator != "Exists" {
+            errs.push(format!("{path}.operator: Invalid value: {}: must be Exists when key is empty", quote(operator)));
+        }
+        match operator {
+            "" | "Equal" => {
+                for message in is_label_value(value) {
+                    errs.push(format!("{path}.value: Invalid value: {}: {message}", quote(value)));
+                }
+            }
+            "Exists" if !value.is_empty() => errs.push(format!("{path}.value: Invalid value: {}: must be empty for Exists", quote(value))),
+            "Exists" => {}
+            _ => errs.push(format!("{path}.operator: Invalid value: {}: must be Equal or Exists", quote(operator))),
+        }
+        if !matches!(effect, "" | "NoSchedule" | "PreferNoSchedule" | "NoExecute") {
+            errs.push(format!("{path}.effect: Invalid value: {}: unknown taint effect", quote(effect)));
+        } else if effect != "NoExecute" && !toleration["tolerationSeconds"].is_null() {
+            errs.push(format!("{path}.effect: Invalid value: {}: must be NoExecute when tolerationSeconds is set", quote(effect)));
+        }
+        let seconds = &toleration["tolerationSeconds"];
+        if !seconds.is_null() && seconds.as_i64().is_none() {
+            errs.push(format!("{path}.tolerationSeconds: Invalid value: {seconds}: must be a signed integer"));
+        }
+        let operator = if operator.is_empty() { "Equal" } else { operator };
+        if !seen.insert((key, operator, value, effect)) {
+            errs.push(format!("{path}: Duplicate value: {toleration}"));
         }
     }
 }
@@ -1255,6 +1358,50 @@ mod tests {
         assert!(errs[2].starts_with("metadata.annotations: Invalid value: \"A_b/c\": prefix part a lowercase RFC 1123 subdomain"));
         let big = json!({"metadata": {"name": "a", "annotations": {"k": "x".repeat(TOTAL_ANNOTATION_SIZE)}}});
         assert_eq!(validate("", "ConfigMap", &big, None), vec!["metadata.annotations: Too long: may not be more than 262144 bytes"]);
+    }
+
+    #[test]
+    fn runtime_class_validates_handler_and_fixed_overhead() {
+        let valid = json!({"metadata": {"name": "isolated"}, "handler": "custom-isolated",
+            "overhead": {"podFixed": {"cpu": "100m", "memory": "32Mi"}}});
+        let check = |class: &Value, old| validate("node.k8s.io", "RuntimeClass", class, old);
+        assert!(check(&valid, None).is_empty());
+        let mut invalid = valid.clone();
+        invalid["handler"] = json!("Some.runtime");
+        invalid["overhead"]["podFixed"]["cpu"] = json!("-1n");
+        invalid["overhead"]["podFixed"]["memory"] = json!("invalid");
+        let errors = check(&invalid, None);
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(errors[0].starts_with("handler: Invalid value:"));
+        assert!(errors[1].contains("overhead.podFixed[cpu]"));
+        assert!(errors[2].contains("overhead.podFixed[memory]"));
+
+        let mut updated = valid.clone();
+        updated["handler"] = json!("crun");
+        assert_eq!(check(&updated, Some(&valid)), ["handler: Invalid value: \"crun\": field is immutable"]);
+
+        let mut invalid = valid.clone();
+        invalid["overhead"]["podFixed"] = json!({"memroy": "1Gi", "example.com/device": "500m"});
+        invalid["scheduling"] = json!({"tolerations": [
+            {"key": "dedicated", "operator": "Exists", "value": "gpu", "effect": "NoSchedule", "tolerationSeconds": 30},
+            {"key": "not-ready", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 10},
+            {"key": "not-ready", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 20}
+        ]});
+        let errors = check(&invalid, None);
+        assert_eq!(errors.len(), 5, "{errors:?}");
+        for field in ["tolerations[0].value", "tolerations[0].effect", "tolerations[2]", "podFixed[example.com/device]", "podFixed[memroy]"] {
+            assert!(errors.iter().any(|error| error.contains(field)), "{field}: {errors:?}");
+        }
+
+        invalid["overhead"]["podFixed"] = json!({"memory": "32Mi", "hugepages-bogus": "1Mi", "hugepages-2Mi": "3Mi"});
+        invalid["scheduling"]["tolerations"] = json!([
+            {"key": "not-ready", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": "30"}
+        ]);
+        let errors = check(&invalid, None);
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        for field in ["tolerations[0].tolerationSeconds", "podFixed[hugepages-bogus]", "podFixed[hugepages-2Mi]"] {
+            assert!(errors.iter().any(|error| error.contains(field)), "{field}: {errors:?}");
+        }
     }
 
     fn deployment(selector: Value) -> Value {

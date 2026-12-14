@@ -1,0 +1,94 @@
+diff --git a/src/dragonball/src/vcpu/vcpu_impl.rs b/src/dragonball/src/vcpu/vcpu_impl.rs
+--- a/src/dragonball/src/vcpu/vcpu_impl.rs
++++ b/src/dragonball/src/vcpu/vcpu_impl.rs
+@@ -12,7 +12,7 @@
+ use std::result;
+ use std::sync::atomic::{fence, Ordering};
+ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+-use std::sync::{Arc, Barrier};
++use std::sync::{Arc, Barrier, Mutex};
+ use std::thread;
+
+ #[cfg(target_arch = "x86_64")]
+@@ -27,7 +27,7 @@
+ use log::{error, info};
+ use seccompiler::{apply_filter, BpfProgram, Error as SecError};
+ use vmm_sys_util::eventfd::EventFd;
+-use vmm_sys_util::signal::{register_signal_handler, Killable};
++use vmm_sys_util::signal::register_signal_handler;
+
+ use super::sm::StateMachine;
+ use crate::metric::{VcpuMetrics, METRICS};
+@@ -266,11 +266,22 @@
+     Hotplug((VcpuResizeResult, u32)),
+ }
+
++// Keep the registered Linux TID valid while a sender holds the lock. Clear
++// it before the vCPU thread exits, including when it unwinds.
++struct VcpuThreadRegistration(Arc<Mutex<Option<u32>>>);
++
++impl Drop for VcpuThreadRegistration {
++    fn drop(&mut self) {
++        *self.0.lock().unwrap() = None;
++    }
++}
++
+ /// Wrapper over vCPU that hides the underlying interactions with the vCPU thread.
+ pub struct VcpuHandle {
+     event_sender: Sender<VcpuEvent>,
+     response_receiver: Receiver<VcpuResponse>,
+     vcpu_thread: thread::JoinHandle<()>,
++    thread_id: Arc<Mutex<Option<u32>>>,
+ }
+
+ impl VcpuHandle {
+@@ -280,10 +291,24 @@
+         self.event_sender
+             .send(event)
+             .expect("event sender channel closed on vcpu end.");
+-        // Kick the vCPU so it picks up the message.
+-        self.vcpu_thread
+-            .kill(sigrtmin() + VCPU_RTSIG_OFFSET)
+-            .map_err(VcpuError::SignalVcpu)?;
++        // musl's pthread_kill uses tkill, which cannot restrict the target to
++        // the VMM's thread group. Use tgkill for the jailed launcher.
++        let registration = self.thread_id.lock().unwrap();
++        if let Some(thread_id) = *registration {
++            // SAFETY: registration pins the live vCPU TID and the kernel
++            // verifies that it belongs to this process before delivering it.
++            let rc = unsafe {
++                libc::syscall(
++                    libc::SYS_tgkill,
++                    libc::getpid(),
++                    thread_id,
++                    sigrtmin() + VCPU_RTSIG_OFFSET,
++                )
++            };
++            if rc != 0 {
++                return Err(VcpuError::SignalVcpu(vmm_sys_util::errno::Error::last()));
++            }
++        }
+         Ok(())
+     }
+
+@@ -459,9 +484,13 @@
+         let event_sender = self.event_sender.take().unwrap();
+         let response_receiver = self.response_receiver.take().unwrap();
+
++        let thread_id = Arc::new(Mutex::new(None));
++        let registration = VcpuThreadRegistration(Arc::clone(&thread_id));
+         let vcpu_thread = thread::Builder::new()
+             .name(format!("db_vcpu{}", self.cpu_index()))
+             .spawn(move || {
++                let registration = registration;
++                *registration.0.lock().unwrap() = Some(Self::gettid());
+                 self.init_thread_local_data()
+                     .expect("Cannot cleanly initialize vcpu TLS.");
+                 barrier.wait();
+@@ -473,5 +502,6 @@
+             event_sender,
+             response_receiver,
+             vcpu_thread,
++            thread_id,
+         })
+     }

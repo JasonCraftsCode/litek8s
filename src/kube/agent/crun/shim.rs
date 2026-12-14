@@ -325,7 +325,16 @@ mod linux {
         }
         if let Some(l) = listener {
             match super::super::sys::receive_fd(&l, 10_000) {
-                Ok(master) => outputs.push((master, "stdout")),
+                Ok(master) => {
+                    if o.attach.is_some() {
+                        // SAFETY: fcntl on the owned pty. A client must not block the shim's output and exit handling.
+                        unsafe {
+                            let flags = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
+                            libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+                        }
+                    }
+                    outputs.push((master, "stdout"));
+                }
                 Err(e) => {
                     let _ = crun(o).arg("delete").arg("-f").arg(&o.id).status();
                     return Err(format!("no terminal from crun: {e}"));
@@ -415,7 +424,11 @@ mod linux {
         }
 
         fn accept(&mut self) {
-            while let Ok((stream, _)) = self.listener.accept() {
+            for _ in 0..64 {
+                let Ok((stream, _)) = self.listener.accept() else { break };
+                if self.clients.len() == 64 {
+                    continue;
+                }
                 let _ = stream.set_nonblocking(true);
                 self.clients.push(Client { stream, inbuf: Vec::new(), outbuf: Vec::new(), wrote_stdin: false, read_closed: false, closed: false });
             }
@@ -433,6 +446,7 @@ mod linux {
                 c.outbuf.extend_from_slice(data);
                 c.flush();
             }
+            self.clients.retain(|c| !c.closed);
         }
 
         fn flush_all(&mut self, timeout: std::time::Duration) {
@@ -481,6 +495,10 @@ mod linux {
                     }
                     while c.inbuf.len() >= 5 {
                         let len = u32::from_be_bytes([c.inbuf[1], c.inbuf[2], c.inbuf[3], c.inbuf[4]]) as usize;
+                        if len > crate::docker::attach::MAX_PAYLOAD {
+                            c.closed = true;
+                            break;
+                        }
                         if c.inbuf.len() < 5 + len {
                             break;
                         }
@@ -503,10 +521,15 @@ mod linux {
                             _ => {}
                         }
                     }
-                    if (c.closed || c.read_closed) && c.wrote_stdin && stdin_once {
-                        c.wrote_stdin = false;
-                        inputs.push(Input::Close);
-                    }
+                }
+                // POLLHUP is a full disconnect; a write-half close is read as EOF
+                // above and the client can still receive output.
+                if p.revents & libc::POLLHUP != 0 {
+                    c.closed = true;
+                }
+                if (c.closed || c.read_closed) && c.wrote_stdin && stdin_once {
+                    c.wrote_stdin = false;
+                    inputs.push(Input::Close);
                 }
             }
             if self.clients.iter().any(|c| c.wrote_stdin) {
@@ -582,7 +605,7 @@ mod linux {
     ) -> Option<i32> {
         // With a terminal, input goes to the pty master (the only output).
         let pty = if o.tty { outputs.first().map(|(fd, _)| fd.as_raw_fd()) } else { None };
-        let mut log = match LogFile::open(o.bundle.join("log")) {
+        let mut log = match LogFile::open(logs::directory(&o.bundle).join("log")) {
             Ok(l) => Some(l),
             Err(_) => None,
         };
@@ -678,7 +701,7 @@ mod linux {
                     if let Some(a) = attach.as_mut() {
                         a.broadcast(if *name == "stderr" { 2 } else { 1 }, &buf[..r as usize]);
                     }
-                } else if r == 0 || (r < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted) {
+                } else if r == 0 || (r < 0 && !matches!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock)) {
                     // EOF (or EIO from a pty whose other side closed).
                     let mut out = Vec::new();
                     let _ = splitter.finish(name, &logs::now(), &mut out);

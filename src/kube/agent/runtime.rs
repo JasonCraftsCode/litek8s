@@ -33,12 +33,14 @@ use bollard::system::EventsOptions;
 use bollard::volume::{CreateVolumeOptions, RemoveVolumeOptions};
 use futures_util::stream::{BoxStream, StreamExt};
 use hyper::body::Bytes;
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 pub const LABEL_POD_UID: &str = "litek8s.pod.uid";
 pub const LABEL_POD_NAME: &str = "litek8s.pod.name";
 pub const LABEL_POD_NAMESPACE: &str = "litek8s.pod.namespace";
 pub const LABEL_CONTAINER: &str = "litek8s.container.name";
+pub(super) const LABEL_RUNTIME_HANDLER: &str = "litek8s.runtime.handler";
 pub const LABEL_ROLE: &str = "litek8s.role";
 pub const LABEL_ATTEMPT: &str = "litek8s.container.attempt";
 pub const LABEL_HASH: &str = "litek8s.container.hash";
@@ -84,7 +86,7 @@ pub fn connect_docker() -> Result<Docker> {
     bail!("failed to locate a usable Docker socket; set DOCKER_HOST or ensure Docker is running")
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub enum MountSource {
     /// A directory or file on the node.
     Bind(String),
@@ -96,10 +98,12 @@ pub enum MountSource {
     Image { path: std::path::PathBuf, subpath: Option<String> },
     /// A named runtime volume (emptyDir, persistent volumes).
     Volume { name: String, subpath: Option<String> },
+    /// A memory-backed emptyDir owned by the guest sandbox.
+    GuestMemory { name: String, subpath: Option<String> },
     Tmpfs,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MountSpec {
     pub source: MountSource,
     pub target: String,
@@ -108,7 +112,7 @@ pub struct MountSpec {
 }
 
 /// A CSI block device published for one of the container's volumeDevices.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct BlockDeviceSpec {
     pub source: std::path::PathBuf,
     pub target: String,
@@ -135,7 +139,7 @@ pub(super) fn block_device_metadata(path: &std::path::Path) -> Result<std::fs::M
 }
 
 /// A volume mount's `mountPropagation`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Propagation {
     /// `None`: private.
     #[default]
@@ -156,8 +160,61 @@ impl Propagation {
     }
 }
 
-#[derive(Debug, Clone)]
+/// Local boot cancellation never crosses the guest boundary. Only race waits
+/// which can safely be dropped. VM launch and journaled teardown must finish.
+#[derive(Clone, Debug, Default)]
+pub(super) struct BootCancellation(pub(super) Option<tokio::sync::watch::Receiver<bool>>);
+
+impl BootCancellation {
+    pub(super) fn cancelled(&self) -> bool {
+        self.0.as_ref().is_some_and(|rx| *rx.borrow())
+    }
+
+    #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
+    pub(super) async fn launch<T>(
+        &self, start: impl Future<Output = Result<()>>, handshake: impl Future<Output = T>,
+    ) -> Result<T> {
+        anyhow::ensure!(!self.cancelled(), "microVM boot cancelled during Pod teardown");
+        // Starting a process creates owned host resources. Settle the
+        // launch before allowing the caller to unwind through cleanup.
+        start.await?;
+        self.wait(handshake).await
+    }
+
+    #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
+    pub(super) async fn wait<T>(&self, work: impl Future<Output = T>) -> Result<T> {
+        let Some(mut rx) = self.0.clone() else { return Ok(work.await) };
+        tokio::select! {
+            biased;
+            _ = rx.wait_for(|stop| *stop) => bail!("microVM boot cancelled during Pod teardown"),
+            result = work => Ok(result),
+        }
+    }
+}
+
+#[tokio::test]
+async fn microvm_cancel_during_process_start_settles_before_cleanup() {
+    use futures_util::FutureExt;
+    let (cancel, rx) = tokio::sync::watch::channel(false);
+    let (finish, started) = tokio::sync::oneshot::channel();
+    let boot = BootCancellation(Some(rx));
+    let start = async {
+        cancel.send_replace(true);
+        started.await?;
+        Ok(())
+    };
+    let launch = boot.launch(start, async { panic!("cancelled launch entered the handshake") });
+    tokio::pin!(launch);
+    assert!(launch.as_mut().now_or_never().is_none());
+    assert!(boot.cancelled());
+    finish.send(()).unwrap();
+    assert!(launch.now_or_never().unwrap().is_err());
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SandboxSpec {
+    #[serde(skip)]
+    pub(super) boot_cancel: BootCancellation,
     pub name: String,
     pub hostname: String,
     /// `<hostname>.<subdomain>.<ns>.svc.<domain>` when the pod has a
@@ -170,6 +227,12 @@ pub struct SandboxSpec {
     pub share_process_namespace: bool,
     pub privileged: bool,
     pub runtime_handler: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_budget: Option<VmBudget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_vm: Option<SharedVmSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_vm_requests: Option<(u64, u64)>,
     /// `name:ip` entries for `/etc/hosts` (`ip` may be `host-gateway`).
     pub extra_hosts: Vec<String>,
     /// (container port, host port, protocol)
@@ -181,26 +244,107 @@ pub struct SandboxSpec {
     pub dns_options: Vec<String>,
     /// Volumes mounted into the sandbox too, so the agent can prepare them.
     pub mounts: Vec<MountSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filesystem_group: Option<FilesystemGroup>,
+    /// Shared tmpfs mounts created before the guest starts its first container.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guest_memory_volumes: Vec<GuestMemoryVolume>,
     /// Pod sysctls (`spec.securityContext.sysctls`), set in the pod's
     /// network and IPC namespaces.
     pub sysctls: Vec<(String, String)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+pub struct FilesystemGroup {
+    pub gid: u32,
+    pub only_on_mismatch: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct GuestMemoryVolume {
+    pub name: String,
+    pub size_bytes: u64,
+    pub fs_group: Option<u32>,
+}
+
+/// Dedicated guest limits and the resources reserved by its host process.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+pub struct VmBudget {
+    pub memory_mib: usize,
+    pub vcpus: u8,
+    pub host_memory_bytes: u64,
+    pub host_cpu_milli: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SharedVmSpec {
+    pub class_uid: String,
+    pub namespace_uid: String,
+    pub cpu_milli: u64,
+    pub memory_bytes: u64,
+    pub idle_seconds: u64,
+}
+
+impl VmBudget {
+    pub(super) const GUEST_SYSTEM_MIB: usize = 64;
+
+    /// The scheduler must reserve the same host cgroup that crun will launch.
+    /// Both resource aggregations already include RuntimeClass overhead.
+    pub(crate) fn dedicated(spec: &serde_json::Value) -> Result<Self> {
+        use crate::kube::resources::{limit_nanos, request_nanos, units};
+
+        const MIB: i128 = 1024 * 1024;
+        const GUEST_SYSTEM_BYTES: i128 = VmBudget::GUEST_SYSTEM_MIB as i128 * MIB;
+        const HOST_HELPER_BYTES: i128 = 64 * MIB;
+        let round_up = |value: i128, unit: i128| value / unit + i128::from(value % unit != 0);
+        let memory = units(request_nanos(spec, "memory").max(limit_nanos(spec, "memory")));
+        let memory_mib = round_up(memory + GUEST_SYSTEM_BYTES, MIB).max(crate::kube::microvm_shared::MIN_GUEST_MIB.into());
+        let milli = |nanos: i128| round_up(nanos, 1_000_000);
+        let cpu_request = milli(request_nanos(spec, "cpu"));
+        let cpu_limit = milli(limit_nanos(spec, "cpu"));
+        let host_cpu_milli = cpu_request.max(cpu_limit).max(250);
+        Ok(Self {
+            memory_mib: usize::try_from(memory_mib)?,
+            vcpus: u8::try_from(round_up(host_cpu_milli, 1000).max(1))?,
+            host_memory_bytes: u64::try_from(memory_mib * MIB + HOST_HELPER_BYTES)?,
+            host_cpu_milli: u64::try_from(host_cpu_milli)?,
+        })
+    }
+
+    pub(super) fn workload_memory_bytes(self, shared: Option<&SharedVmSpec>) -> u64 {
+        let available = (self.memory_mib.saturating_sub(Self::GUEST_SYSTEM_MIB) as u64).saturating_mul(1_048_576);
+        shared.map_or(available, |group| available.min(group.memory_bytes))
+    }
+}
+
+#[test]
+fn microvm_memory_volumes_respect_the_shared_workload_pool() {
+    let budget = VmBudget { memory_mib: 256, vcpus: 1, host_memory_bytes: 320 << 20, host_cpu_milli: 350 };
+    let mut group = SharedVmSpec {
+        class_uid: "class".into(), namespace_uid: "namespace".into(), cpu_milli: 350,
+        memory_bytes: 32 << 20, idle_seconds: 0,
+    };
+    assert_eq!(budget.workload_memory_bytes(None), 192 << 20);
+    assert_eq!(budget.workload_memory_bytes(Some(&group)), 32 << 20);
+    group.memory_bytes = 512 << 20;
+    assert_eq!(budget.workload_memory_bytes(Some(&group)), 192 << 20);
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SandboxInfo {
     pub id: String,
     pub ip: Option<String>,
     pub ip_v6: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DeviceMapping {
     pub host_path: String,
     pub container_path: String,
     pub permissions: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ContainerSpec {
     pub name: String,
     pub image: String,
@@ -302,7 +446,7 @@ pub(crate) fn linux_machine_info(runtime_version: String) -> MachineInfo {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub enum RuntimeContainerState {
     Created,
     Running,
@@ -321,7 +465,7 @@ impl RuntimeContainerState {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ContainerInfo {
     pub state: RuntimeContainerState,
     pub exit_code: Option<i64>,
@@ -341,14 +485,14 @@ pub struct ContainerInfo {
     pub resource_update_pending: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RuntimeContainer {
     pub id: String,
     pub labels: HashMap<String, String>,
     pub state: RuntimeContainerState,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct LogOptions {
     pub follow: bool,
     pub tail_lines: Option<i64>,
@@ -365,17 +509,56 @@ pub struct ExecSession {
     pub input: Pin<Box<dyn AsyncWrite + Send>>,
 }
 
+/// Built-in handlers are checked locally. CRI resolves non-reserved handlers.
+#[derive(Clone, Copy)]
+pub enum RuntimeHandlers {
+    Builtin(&'static str),
+    CrunWithMicrovm,
+    External,
+}
+
+impl RuntimeHandlers {
+    pub(super) fn supports(self, handler: &str) -> bool {
+        match self {
+            Self::Builtin(name) => handler.is_empty() || handler == name,
+            Self::CrunWithMicrovm => matches!(handler, "" | "crun" | "microvm" | "microvm-shared"),
+            Self::External => handler != crate::kube::microvm_shared::HANDLER,
+        }
+    }
+
+    pub(super) fn legacy_process_handler(self) -> Option<&'static str> {
+        match self {
+            Self::Builtin(name) => Some(name),
+            Self::CrunWithMicrovm => Some("crun"),
+            Self::External => None,
+        }
+    }
+}
+
 pub trait PodRuntime: Send + Sync + 'static {
+    fn runtime_handlers(&self) -> RuntimeHandlers;
     /// The prefix of container IDs in pod status (`docker://<id>`).
     fn scheme(&self) -> &'static str {
         "docker"
+    }
+    fn container_scheme(&self, _id: &str) -> &'static str {
+        self.scheme()
     }
     fn machine(&self) -> impl Future<Output = Result<MachineInfo>> + Send;
     fn validate_pod(&self, _pod: &serde_json::Value) -> Result<()> {
         Ok(())
     }
+    fn validate_runtime_pod(&self, _pod: &serde_json::Value, _handler: &str) -> Result<()> {
+        Ok(())
+    }
     fn reports_runtime_health(&self) -> bool {
         false
+    }
+    fn microvm_health(&self) -> Option<Result<()>> {
+        None
+    }
+    fn shared_reservations(&self) -> Result<crate::kube::microvm_shared::Reservations> {
+        Ok(Default::default())
     }
     fn runtime_health(&self) -> impl Future<Output = Result<()>> + Send {
         async { Ok(()) }
@@ -418,6 +601,9 @@ pub trait PodRuntime: Send + Sync + 'static {
     }
     fn supports_resize(&self) -> bool {
         false
+    }
+    fn supports_resize_for(&self, _id: &str) -> bool {
+        self.supports_resize()
     }
     fn update_resources(
         &self, _id: &str, _actual: &serde_json::Value, _desired: &serde_json::Value, _spec_hash: &str,
@@ -518,6 +704,9 @@ pub trait PodRuntime: Send + Sync + 'static {
     fn sandbox_netdev(&self, sandbox: &str) -> Option<String> {
         let _ = sandbox;
         None
+    }
+    fn microvm_cgroups(&self) -> Vec<(String, std::path::PathBuf)> {
+        Vec::new()
     }
     /// A container's CRI log files, oldest first; empty: read them with
     /// [`PodRuntime::logs`].
@@ -820,6 +1009,7 @@ fn docker_mount(m: &MountSpec) -> Result<Mount> {
         }
         MountSource::ExistingBind(path) => (MountTypeEnum::BIND, Some(path.clone()), None),
         MountSource::Image { .. } => bail!("image volumes require the crun runtime"),
+        MountSource::GuestMemory { .. } => bail!("guest memory volumes require the microVM runtime"),
         MountSource::Volume { name, subpath } => (
             MountTypeEnum::VOLUME,
             Some(name.clone()),
@@ -852,6 +1042,10 @@ fn log_chunk(out: LogOutput) -> (u8, Bytes) {
 }
 
 impl PodRuntime for DockerPods {
+    fn runtime_handlers(&self) -> RuntimeHandlers {
+        RuntimeHandlers::Builtin("docker")
+    }
+
     async fn has_image(&self, image: &str) -> Result<bool> {
         match self.docker.inspect_image(image).await {
             Ok(_) => Ok(true),
@@ -1483,8 +1677,15 @@ macro_rules! each {
 }
 
 impl PodRuntime for NodeRuntime {
+    fn runtime_handlers(&self) -> RuntimeHandlers {
+        each!(self, rt => rt.runtime_handlers())
+    }
+
     fn scheme(&self) -> &'static str {
         each!(self, rt => rt.scheme())
+    }
+    fn container_scheme(&self, id: &str) -> &'static str {
+        each!(self, rt => rt.container_scheme(id))
     }
     async fn machine(&self) -> Result<MachineInfo> {
         each!(self, rt => rt.machine().await)
@@ -1498,8 +1699,17 @@ impl PodRuntime for NodeRuntime {
             "this node does not support Pod user namespaces");
         each!(self, rt => rt.validate_pod(pod))
     }
+    fn validate_runtime_pod(&self, pod: &serde_json::Value, handler: &str) -> Result<()> {
+        each!(self, rt => rt.validate_runtime_pod(pod, handler))
+    }
     fn reports_runtime_health(&self) -> bool {
         each!(self, rt => rt.reports_runtime_health())
+    }
+    fn microvm_health(&self) -> Option<Result<()>> {
+        each!(self, rt => rt.microvm_health())
+    }
+    fn shared_reservations(&self) -> Result<crate::kube::microvm_shared::Reservations> {
+        each!(self, rt => rt.shared_reservations())
     }
     async fn runtime_health(&self) -> Result<()> {
         each!(self, rt => rt.runtime_health().await)
@@ -1553,6 +1763,9 @@ impl PodRuntime for NodeRuntime {
     }
     fn supports_resize(&self) -> bool {
         each!(self, rt => rt.supports_resize())
+    }
+    fn supports_resize_for(&self, id: &str) -> bool {
+        each!(self, rt => rt.supports_resize_for(id))
     }
     async fn update_resources(&self, id: &str, actual: &serde_json::Value, desired: &serde_json::Value, spec_hash: &str) -> Result<()> {
         each!(self, rt => rt.update_resources(id, actual, desired, spec_hash).await)
@@ -1625,6 +1838,9 @@ impl PodRuntime for NodeRuntime {
     }
     fn sandbox_netdev(&self, sandbox: &str) -> Option<String> {
         each!(self, rt => rt.sandbox_netdev(sandbox))
+    }
+    fn microvm_cgroups(&self) -> Vec<(String, std::path::PathBuf)> {
+        each!(self, rt => rt.microvm_cgroups())
     }
     fn log_files(&self, id: &str) -> Vec<std::path::PathBuf> {
         each!(self, rt => rt.log_files(id))

@@ -17,3 +17,12 @@ For a new qualification, update the compressed profile and its three
 SHA-256 files together. Run `bash dev/release/qualification-inputs.sh
 <revision>` to record the source digest for the tested revision.
 [Qualification status](../docs/specs/13-conformance-status.md)
+
+The AMD64 profile uses the native Alpine Rust 1.90.0 toolchain and LLVM
+20.1.8. Training and release builds used source inputs
+`799d421be59f100bbc12b0bbba5f817fd07ca1a18db001ba47b59545dd7ad1b6`.
+The 13 raw profiles cover the crun shim, microVM guest, worker, follower,
+single node and leader with normalized priorities 10:9:8:6:4:2. The guest
+ran on KVM and the helper exited cleanly. The release workflow decompresses
+the profile before building and checks the binary on matching inputs.
+[AMD64 measurements and compiler diagnostics](../bench/results/2026-12-14-spec15-amd64/README.md#exact-source-amd64-release)

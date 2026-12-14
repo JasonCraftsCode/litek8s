@@ -82,6 +82,22 @@ impl Collector {
         Collector { node: node.to_string(), root: root.to_path_buf(), disk: None, volumes: HashMap::new() }
     }
 
+    pub fn microvm_metrics(&self, vms: &[(String, PathBuf)], out: &mut Vec<(Labels, f64)>) {
+        for (id, dir) in vms {
+            let mut push = |metric, value| out.push((l(&[("__name__", metric), ("node", &self.node), ("vm_id", id)]), value));
+            if let Some(cpu) = read(&dir.join("cpu.stat")).and_then(|data| kv(&data, "usage_usec")) {
+                push("litek8s_microvm_cpu_usage_seconds_total", cpu as f64 / 1e6);
+            }
+            if let Some(memory) = read_u64(&dir.join("memory.current")) {
+                let inactive = read(&dir.join("memory.stat")).and_then(|data| kv(&data, "inactive_file")).unwrap_or_default();
+                push("litek8s_microvm_memory_working_set_bytes", memory.saturating_sub(inactive) as f64);
+            }
+            if let Some(oom) = read(&dir.join("memory.events")).and_then(|data| kv(&data, "oom_kill")) {
+                push("litek8s_microvm_oom_kills_total", oom as f64);
+            }
+        }
+    }
+
     /// One sample of everything (blocking: reads files; run it off the
     /// async workers).
     pub fn sample(&mut self, pods: &[PodRef], claims: &[ClaimRef]) -> Vec<(Labels, f64)> {
@@ -459,6 +475,32 @@ mod tests {
         assert!(find("machine_cpu_cores").unwrap() >= 1.0);
         #[cfg(target_os = "linux")]
         assert!(find("node_memory_MemTotal_bytes").unwrap() > 0.0);
+    }
+
+    #[test]
+    fn host_vm_samples_do_not_add_to_guest_container_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut collector = Collector::new("worker", dir.path());
+        std::fs::write(dir.path().join("cpu.stat"), "usage_usec 3200000\n").unwrap();
+        std::fs::write(dir.path().join("memory.current"), "10240\n").unwrap();
+        std::fs::write(dir.path().join("memory.stat"), "inactive_file 2048\n").unwrap();
+        std::fs::write(dir.path().join("memory.events"), "oom_kill 1\n").unwrap();
+        let mut samples = Vec::new();
+        collector.microvm_metrics(&[("vm".into(), dir.path().into())], &mut samples);
+        assert_eq!(samples.len(), 3);
+        for (name, value) in [("cpu_usage_seconds_total", 3.2), ("memory_working_set_bytes", 8192.0), ("oom_kills_total", 1.0)] {
+            let metric = format!("litek8s_microvm_{name}");
+            assert!(samples.contains(&(l(&[("__name__", &metric), ("node", "worker"), ("vm_id", "vm")]), value)));
+        }
+        let pods = [PodRef {
+            namespace: "default".into(), name: "web".into(),
+            containers: vec![ContainerRef { name: "app".into(), runtime_stats: Some((1_000_000_000, 512)), ..Default::default() }],
+            ..Default::default()
+        }];
+        samples.extend(collector.sample(&pods, &[]));
+        let usage: Vec<_> = samples.iter().filter(|(labels, _)| labels.iter().any(|(key, value)|
+            key == "__name__" && value == "container_memory_working_set_bytes")).map(|(_, value)| *value).collect();
+        assert_eq!(usage, [512.0]);
     }
 
     #[test]

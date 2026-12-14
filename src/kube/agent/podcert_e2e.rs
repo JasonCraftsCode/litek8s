@@ -27,11 +27,13 @@ type ImageVolumeRequest = (String, String, String, ImagePullPolicy, Option<(Stri
 #[derive(Default)]
 pub(super) struct FakeRuntime {
     pub(super) cri: bool,
+    pub(super) microvm: bool,
     resize: bool,
     pub(super) resize_failures: Mutex<usize>,
     pub(super) blocked_resize: Mutex<Option<String>>,
     resize_restarts: Mutex<Vec<String>>,
     pub(super) prepared_volume_roots: Mutex<Vec<(String, String)>>,
+    pub(super) sandboxes: Mutex<Vec<SandboxSpec>>,
     pub(super) containers: Mutex<HashMap<String, ContainerSpec>>,
     pub(super) image_pulls: Mutex<Vec<bool>>,
     pub(super) image_volume_gate: Option<Arc<tokio::sync::Semaphore>>,
@@ -164,8 +166,21 @@ impl FakeIptables {
 }
 
 impl PodRuntime for FakeRuntime {
+    fn runtime_handlers(&self) -> RuntimeHandlers {
+        if self.cri {
+            RuntimeHandlers::External
+        } else if self.microvm {
+            RuntimeHandlers::CrunWithMicrovm
+        } else {
+            RuntimeHandlers::Builtin(if self.resize { "crun" } else { "docker" })
+        }
+    }
+
     fn scheme(&self) -> &'static str {
         if self.cri { "containerd" } else if self.resize { "crun" } else { "docker" }
+    }
+    fn container_scheme(&self, id: &str) -> &'static str {
+        if self.microvm && id.starts_with("vm-") { "microvm" } else { self.scheme() }
     }
     async fn machine(&self) -> Result<MachineInfo> {
         Ok(MachineInfo { cpus: 2, memory: 4 << 30, arch: "amd64".into(), os: "linux".into(), ..Default::default() })
@@ -212,6 +227,7 @@ impl PodRuntime for FakeRuntime {
         Ok(self.volumes.lock().unwrap().clone())
     }
     async fn run_sandbox(&self, spec: &SandboxSpec) -> Result<SandboxInfo> {
+        self.sandboxes.lock().unwrap().push(spec.clone());
         Ok(SandboxInfo { id: format!("sb-{}", spec.name), ip: Some("10.42.0.2".into()), ip_v6: None })
     }
     async fn sandbox_ip(&self, _: &str) -> Result<Option<String>> {

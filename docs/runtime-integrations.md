@@ -4,6 +4,83 @@ The built-in runtime, networking and policy remain the default. Privileged Linux
 
 The API server and its agents must use the same Pod network and policy profile. Litek8s assigns each node its Pod CIDR. Configure the selected network to allocate only from that CIDR and route between nodes. Litek8s continues to serve Kubernetes DNS and manage its Service proxy. Keep external Service proxies disabled with these profiles.
 
+## RuntimeClass
+
+A Pod without `runtimeClassName` uses the node's configured default runtime. A named `RuntimeClass` passes its `handler` to a CRI node, where that handler must be configured in the external runtime. Nodes running crun or Docker accept `crun` or `docker`, respectively. If the handler is unavailable on the assigned node, sandbox creation fails and the agent emits `FailedCreatePodSandBox`. Set `scheduling.nodeSelector` on the class to select nodes that offer its handler. The agent checks the selectors before creating a sandbox, including for directly bound Pods.
+
+The scheduler includes CPU, memory, and extended-resource overhead in fit checks. ResourceQuota charges fixed overhead for the Pod resources the quota tracks.
+
+### Dedicated microVM test profile
+
+On privileged Linux amd64, install the matching guest assets and Dragonball helper, then start the agent with `--enable-microvm` and the built-in crun network, policy, and Service dataplane. The agent verifies the installed assets and checks KVM, TAP, and cgroup v2 before it enables the `microvm` handler. For development artifacts, `--microvm-assets` and `--microvm-helper` accept absolute paths.
+
+After preflight succeeds, an administrator can set the protected Node label `litek8s.dev.node-restriction.kubernetes.io/microvm=true`. Use that label in the `scheduling.nodeSelector` of the RuntimeClass whose handler is `microvm`. The agent checks the live label before launching a new sandbox, including on directly bound Pods. The control plane removes the label when the agent disables microVM support or reports that preflight is no longer valid. After the node recovers, an administrator can grant eligibility again.
+
+On a fresh server with the Linux amd64 package installed, enable the local agent.
+
+```sh
+sudo litek8s install server --enable-microvm
+```
+
+In the test cluster’s admin context, set `NODE` to the name of the node that passed preflight. Create the class and add `runtimeClassName: microvm` to the Pod spec or a Deployment’s `spec.template.spec`.
+
+```sh
+kubectl label node "$NODE" litek8s.dev.node-restriction.kubernetes.io/microvm=true
+kubectl apply -f - <<'YAML'
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: microvm
+handler: microvm
+scheduling:
+  nodeSelector:
+    litek8s.dev.node-restriction.kubernetes.io/microvm: "true"
+YAML
+```
+
+Check that the container ID starts with `microvm://` and the boot ID differs from the host’s. For an image with `cat`, use `kubectl exec "$POD" -- cat /proc/sys/kernel/random/boot_id`. If the class is unavailable, check the Pod events and node label. The agent never substitutes a process container for the VM.
+
+The test profile uses one VM per Pod. It accepts disk-backed and memory-backed `emptyDir`, projected Pod files, and filesystem claims with built-in local storage. Memory-backed volumes are guest tmpfs mounts shared by the Pod's containers across container restarts. Their size is capped by the guest memory budget, the effective Pod memory limit, and the volume's `sizeLimit` when set. The profile rejects host namespaces, privileged containers, host devices, custom sysctls, AppArmor and SELinux settings, `Localhost` seccomp profiles, mount propagation, `hostPath`, CSI, image volumes, and generic ephemeral volumes. In-place resize is outside this test profile. Drain the microVM Pods before disabling the backend or replacing its release assets.
+
+### Shared microVM test profile
+
+The `microvm-shared` handler assigns separate Pod sandboxes to one guest per eligible node and group. Shared mode is for trusted services. Use the protected microVM node label in the class selector, and pin both revisions of a Deployment to the same node for a rollout in the existing guest.
+
+An administrator defines a group by creating a RuntimeClass with `handler: microvm-shared` and these annotations.
+
+| Annotation | Value |
+| --- | --- |
+| `litek8s.dev/microvm-shared-namespace-uid` | The UID from the authorized Namespace's `metadata.uid`. |
+| `litek8s.dev/microvm-shared-cpu` | A positive CPU quantity in whole millicores up to 255 CPUs, such as `1500m`. |
+| `litek8s.dev/microvm-shared-memory` | A positive memory quantity in whole bytes, such as `512Mi`. |
+| `litek8s.dev/microvm-shared-idle-seconds` | The idle retention period in seconds. Use `0` to reap a guest as soon as it is empty. |
+
+The guest enforces the group’s CPU and memory limits on all member containers together. The guest supervisor and shims run outside that pool. A member can consume unused capacity up to its own limits, so set per-container limits to protect neighboring workloads.
+
+The RuntimeClass UID and Namespace UID identify the group. The grant and limits are immutable. Changing them requires a new RuntimeClass. Recreating the Namespace requires a new grant, even when its name stays the same. Admission denies shared microVM Pods in namespaces labeled `litek8s.dev/isolation: untrusted` or `litek8s.dev/isolation: isolated`.
+
+The shared guest network uses one IPv4 VEPA macvlan per Pod. It requires MAC learning and hairpin forwarding on the host TAP bridge port, delivery for member MAC addresses through virtio-net, and host NetworkPolicy enforcement for bridged traffic between Pods on the same TAP.
+
+Size the group for active replicas plus the Deployment's surge. If a Pod has no effective workload request for CPU or memory, it reserves 25m CPU or 16 MiB memory for the omitted resource, plus any fixed overhead. The scheduler charges the group once per node, including while the guest stays warm. The host CPU reservation is the group capacity with a minimum of 250m. Round the memory capacity up to a whole MiB, add 64 MiB for the guest system with a minimum guest size of 256 MiB, then add 64 MiB for the host helper. For example, a 96 MiB group reserves 320 MiB on the node. The node agent reports live reservations in the Node annotation `litek8s.dev/microvm-shared-reservations`. After guest teardown, allow one heartbeat for the scheduler to see released capacity. A VM failure affects every Pod in that group on the node.
+
+### Inspect and maintain microVM nodes
+
+For a dedicated VM, the agent sizes guest memory from the higher of the effective Pod request and limit, rounded up to MiB, plus 64 MiB for the guest system. The guest minimum is 256 MiB. If neither value is set the guest gets 256 MiB. The VMM cgroup adds another 64 MiB. Steady CPU capacity is at least 250m. These are allocation rules for the test profile. Set RuntimeClass overhead from measurements on your node before planning workload density.
+
+Each dedicated VM reserves at least 320 MiB on the host. Use nodes with at least 2 GiB of RAM for microVM testing. On a fresh disposable KVM node, use [the capacity check](../bench/spec15-dedicated.sh) with `SPEC15_CAPACITY_ONLY=1` to reserve all but 480 MiB of allocatable memory and verify that a second Pod waits until the first VM is removed. Run the two-guest workflow on a fresh node without that reservation. Run shared-mode checks separately with `SPEC15_SHARED_ONLY=1`.
+
+The bundled scheduler reserves the dedicated VM’s host CPU and memory budget before binding. Direct assignment requires a registered node. To change a bound VM’s budget, replace the Pod. RuntimeClass overhead is fixed when the Pod is admitted.
+
+For a cross-node check, run [the overlay test](../bench/spec15-overlay.sh) from an isolated driver with a dedicated kubeconfig, the expected kube-system UID, a private SSH configuration, two eligible node names and a new results directory. It checks guest identity, WireGuard transfers, Service DNS, NetworkPolicy and cleanup.
+
+Check `kubectl describe pod` for sandbox errors and `kubectl top pod --containers` for guest container usage. The host reports `litek8s_microvm_cpu_usage_seconds_total`, `litek8s_microvm_memory_working_set_bytes`, and `litek8s_microvm_oom_kills_total` by node and VM ID. The host working set already includes resident guest memory. Adding container working sets to that value would count memory twice.
+
+The Linux amd64 release archive places the helper in `bin/litek8s-microvm-vmm` and the guest in `share/litek8s/microvm`. The packager checks the executable inside the read-only guest image. The agent checks the installed files and its own executable against the package manifest. A failed startup reports `FailedCreatePodSandBox`. Check the node-agent logs for the KVM, cgroup, TAP, asset, or guest startup error. To upgrade or roll back, cordon the node, drain its microVM Pods, and let idle shared guests exit. Install the binary, helper, and guest from the same archive, restart the agent with `--enable-microvm`, verify preflight, and restore the eligibility label before uncordoning. Keep the node data directory and local PV data across this procedure.
+
+The bundled Linux amd64 test profile uses Alpine kernel `6.18.67-0-virt`. In the 2026-12-14 upstream comparison, Kubernetes v1.37.3 with containerd v2.3.8 and Kata 4.4.0 Dragonball ran kernel `6.18.62`. Ten of twelve reference cases passed. The two failures involved a memory-backed subPath and port forwarding to guest loopback. These results apply only to the reference fixture.
+
+The upstream Kubernetes and Kata comparison uses a disposable KVM fixture and verifies Kata sandbox, KVM process, and guest boot identity. [Pinned comparison procedure](../bench/SPEC15-KATA.md)
+
 ## Containerd
 
 Use a dedicated containerd 2.x instance with CRI v1, a local Unix socket, cgroup v2 and a configured CNI network. The reference configuration uses containerd 2.1.6, runc 1.3.4 and CNI plugins 1.8.0. Run the containerd HTTP streaming server on a fixed loopback address. The default litek8s streaming address is `127.0.0.1:10010`. Set `--cri-stream-address` to the address you configured on containerd if it differs. [Containerd CRI configuration](https://github.com/containerd/containerd/blob/v2.1.6/docs/cri/config.md)

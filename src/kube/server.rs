@@ -4178,6 +4178,21 @@ fn finish_pod_update(rt: &ResourceType, name: &str, old: &Value, new: &mut Value
     if new.pointer("/spec/schedulerName") != old.pointer("/spec/schedulerName") {
         errs.push("spec.schedulerName: Forbidden: field is immutable".into());
     }
+    if new.pointer("/spec/runtimeClassName").and_then(Value::as_str) != old.pointer("/spec/runtimeClassName").and_then(Value::as_str) {
+        errs.push("spec.runtimeClassName: Forbidden: field is immutable".into());
+    }
+    // Compare against the admitted quantities even if the class has since
+    // disappeared. A VM's minimum reservation can mask a change in quota.
+    let before = &old["spec"]["overhead"];
+    let after = &new["spec"]["overhead"];
+    if before != after && !(before.is_object() && after.is_object() && super::resize::lists_equal(before, after)) {
+        errs.push("spec.overhead: Forbidden: field is immutable".into());
+    }
+    for stamp in super::microvm_shared::POD_STAMPS {
+        if new["metadata"]["annotations"][stamp] != old["metadata"]["annotations"][stamp] {
+            errs.push(format!("metadata.annotations[{stamp}]: Forbidden: field is immutable"));
+        }
+    }
     let old_gates = pod_scheduling_gates(old);
     for (i, gate) in pod_scheduling_gates(new).iter().enumerate() {
         if !old_gates.iter().any(|old_gate| old_gate.get("name") == gate.get("name")) {
@@ -4599,6 +4614,11 @@ impl ApiState {
             return Err(ApiError::bad_request("binding target kind must be Node"));
         }
         let annotations = binding.pointer("/metadata/annotations").and_then(Value::as_object);
+        if let Some(stamp) = super::microvm_shared::POD_STAMPS.into_iter().find(|key| annotations.is_some_and(|map| map.contains_key(*key))) {
+            return Err(ApiError::invalid_fields(&binding_type, name, &[
+                format!("metadata.annotations[{stamp}]: Forbidden: field is immutable"),
+            ]));
+        }
         let uid = s(&binding, "/metadata/uid");
         let requested_rv = s(&binding, "/metadata/resourceVersion");
         let key = key_for(rt, Some(ns), name);
@@ -5140,6 +5160,8 @@ impl ApiState {
         }
         let namespace_key = ObjectKey::new("", "namespaces", "", &key.namespace);
         let namespace = self.store.get(&namespace_key).ok_or(StoreError::Conflict)?;
+        let runtime_class = self.pod_runtime_class(pod).map_err(|_| StoreError::Conflict)?;
+        super::microvm_shared::for_pod(pod, runtime_class.as_ref(), Some(&namespace)).map_err(|_| StoreError::Conflict)?;
         let baseline = self.baseline_for(&key.namespace);
         if (super::isolation::isolated(&namespace) != super::isolation::owned(pod))
             || (super::isolation::isolated(&namespace) && !super::isolation::same_owner(&namespace, pod))
@@ -6478,6 +6500,13 @@ impl ApiState {
         self.prepare_update_with_peer(rt, old, new, sub, url_name, peer)
     }
 
+    fn bound_microvm(&self, pod: &Value) -> bool {
+        let Some(name) = pod_node_assignment(pod).and_then(Value::as_str) else { return false };
+        !super::microvm_shared::class_uid(pod).is_null()
+            || (super::microvm_shared::dedicated(pod)
+                && self.get_object("", "nodes", "", name).as_ref().is_none_or(super::controllers::scheduler::bundled_node))
+    }
+
     fn prepare_update_with_peer(
         &self,
         rt: &ResourceType,
@@ -6510,6 +6539,11 @@ impl ApiState {
                 && meta(old).get("namespace").and_then(Value::as_str) != Some(namespace)
             {
                 return Err(ApiError::bad_request("the namespace of the object does not match the namespace on the URL"));
+            }
+            if self.bound_microvm(old) {
+                return Err(ApiError::invalid_fields(rt, url_name, &[
+                    "spec: Forbidden: bundled microVMs have a fixed host budget and cannot be resized in place".into(),
+                ]));
             }
             let object = super::resize::prepare(old, &new)
                 .map_err(|err| ApiError::invalid_fields(rt, url_name, &[err]))?;
@@ -7314,21 +7348,79 @@ impl ApiState {
         Ok(())
     }
 
+    fn pod_runtime_class(&self, pod: &Value) -> Result<Option<Value>, ApiError> {
+        let Some(class) = pod.pointer("/spec/runtimeClassName").and_then(Value::as_str).filter(|name| !name.is_empty()) else {
+            return Ok(None);
+        };
+        self.store.get(&ObjectKey::new("node.k8s.io", "runtimeclasses", "", class)).map(Some).ok_or_else(|| {
+            ApiError::new(StatusCode::FORBIDDEN, "Forbidden", format!(
+                "pods \"{}\" is forbidden: pod rejected: RuntimeClass \"{class}\" not found", name_of(pod)
+            ))
+        })
+    }
+
+    fn check_pod_overhead(pod: &Value, fixed: Option<&Value>, defaulting: bool) -> Result<(), ApiError> {
+        let submitted = pod.pointer("/spec/overhead").filter(|value| !value.is_null());
+        let mismatch = match (fixed, submitted) {
+            (None, None) => return Ok(()),
+            (None, Some(_)) => "Pod Overhead set without corresponding RuntimeClass defined Overhead",
+            (Some(_), None) if defaulting => return Ok(()),
+            (Some(Value::Object(_)), Some(Value::Object(submitted))) if defaulting && submitted.is_empty() => return Ok(()),
+            (Some(Value::Object(fixed)), Some(Value::Object(submitted)))
+                if fixed.len() == submitted.len() && fixed.iter().all(|(name, expected)| {
+                    submitted.get(name).is_some_and(|actual| super::quantity::cmp_exact(expected, actual) == Some(std::cmp::Ordering::Equal))
+                }) => return Ok(()),
+            _ => "Pod's Overhead doesn't match RuntimeClass's defined Overhead",
+        };
+        Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden", format!(
+            "pods \"{}\" is forbidden: pod rejected: {mismatch}", name_of(pod)
+        )))
+    }
+
+    fn merge_runtime_class_tolerations(pod: &mut Vec<Value>, class: &[Value]) {
+        let mut all = std::mem::take(pod);
+        all.extend_from_slice(class);
+        for (i, toleration) in all.iter().enumerate() {
+            if pod.iter().any(|other| Self::toleration_covers(other, toleration))
+                || all[i + 1..].iter().any(|other| {
+                    Self::toleration_covers(other, toleration) && !Self::toleration_covers(toleration, other)
+                })
+            {
+                continue;
+            }
+            pod.push(toleration.clone());
+        }
+    }
+
+    fn toleration_covers(broader: &Value, narrower: &Value) -> bool {
+        if broader == narrower {
+            return true;
+        }
+        let both_equal = [broader, narrower].iter().all(|value| {
+            matches!(value["operator"].as_str().unwrap_or_default(), "" | "Equal")
+        });
+        if broader["operator"] != "Exists" && !both_equal {
+            return false;
+        }
+        if broader["effect"] == "NoExecute"
+            && let Some(seconds) = broader["tolerationSeconds"].as_i64()
+            && narrower["tolerationSeconds"].as_i64().is_none_or(|other| other > seconds)
+        {
+            return false;
+        }
+        super::controllers::scheduler::toleration_matches(broader, narrower)
+    }
+
     /// Resolve RuntimeClass and PriorityClass and default the submitted Pod's resources.
     fn admit_pod(&self, ns: &str, pod: &mut Value, untrusted: bool) -> Result<(), ApiError> {
         let name = name_of(pod);
         let forbidden = |msg: String| {
             ApiError::new(StatusCode::FORBIDDEN, "Forbidden", format!("pods \"{name}\" is forbidden: {msg}"))
         };
-        let class = pod.pointer("/spec/runtimeClassName").and_then(Value::as_str).unwrap_or_default().to_string();
-        if !class.is_empty() {
-            let Some(rc) = self.store.get(&ObjectKey::new("node.k8s.io", "runtimeclasses", "", &class)) else {
-                return Err(forbidden(format!("pod rejected: RuntimeClass \"{class}\" not found")));
-            };
-            if let Some(fixed) = rc.pointer("/overhead/podFixed") {
-                if pod.pointer("/spec/overhead").is_some_and(|o| o != fixed) {
-                    return Err(forbidden("pod rejected: Pod's Overhead doesn't match RuntimeClass's defined Overhead".into()));
-                }
+        let runtime_class = self.pod_runtime_class(pod)?;
+        if let Some(rc) = runtime_class {
+            if let Some(fixed) = rc.pointer("/overhead/podFixed").filter(|value| !value.is_null()) {
+                Self::check_pod_overhead(pod, Some(fixed), true)?;
                 pod["spec"]["overhead"] = fixed.clone();
             }
             if let Some(sel) = rc.pointer("/scheduling/nodeSelector").and_then(Value::as_object) {
@@ -7344,11 +7436,7 @@ impl ApiState {
             if let Some(tols) = rc.pointer("/scheduling/tolerations").and_then(Value::as_array) {
                 let list = pod["spec"].as_object_mut().unwrap().entry("tolerations").or_insert_with(|| json!([]));
                 if let Some(list) = list.as_array_mut() {
-                    for t in tols {
-                        if !list.contains(t) {
-                            list.push(t.clone());
-                        }
-                    }
+                    Self::merge_runtime_class_tolerations(list, tols);
                 }
             }
         }
@@ -9153,6 +9241,13 @@ fn enforce_effective_pod_affinity(attrs: &admission::Attributes<'_>, obj: &mut V
     }
     // Keep the pre-binding resource edits supported by earlier litek8s
     // releases. A bound Pod needs the resize strategy and node admission.
+    if attrs.old.is_some_and(|old| pod_node_assignment(old).is_some()
+        && !super::resize::resources_equal(&old["spec"]["resources"], &obj["spec"]["resources"]))
+    {
+        return Err(ApiError::invalid_fields(attrs.rt, attrs.name, &[
+            "spec.resources: Forbidden: a bound Pod's resource reservation cannot be changed".into(),
+        ]));
+    }
     if attrs.old.is_some_and(|old| pod_node_assignment(old).is_some() && super::resize::resources_changed(old, obj)) {
         return Err(ApiError::invalid_fields(attrs.rt, attrs.name, &["spec: Forbidden: pod container resources can only be changed through pods/resize".into()]));
     }
@@ -9398,10 +9493,49 @@ impl ApiState {
     ) -> Result<(), ApiError> {
         enforce_effective_pod_affinity(attrs, obj)?;
         super::isolation::admit(self, attrs, obj)?;
+        // Bound VMs keep their original cgroup even when a normal Pod update
+        // changes a Pod-level resource or an init container's overlap rules.
+        if is_pods(attrs.rt) && attrs.sub.is_none() && let Some(old) = attrs.old
+            && old["spec"] != obj["spec"] && self.bound_microvm(old)
+        {
+            let changed = if super::microvm_shared::dedicated(old) {
+                let budget = |pod: &Value| super::agent::runtime::VmBudget::dedicated(&pod["spec"])
+                    .map(|vm| (vm.host_cpu_milli, vm.host_memory_bytes)).ok();
+                budget(old) != budget(obj)
+            } else {
+                super::microvm_shared::requests(&old["spec"]) != super::microvm_shared::requests(&obj["spec"])
+            };
+            if changed {
+                return Err(ApiError::invalid_fields(attrs.rt, attrs.name, &[
+                    "spec: Forbidden: a bound microVM Pod's reservation cannot be changed".into(),
+                ]));
+            }
+        }
         if is_pods(attrs.rt) && attrs.operation == "CREATE" && attrs.sub.is_none() {
+            let runtime_class = self.pod_runtime_class(obj)?;
+            let namespace = self.store.get(&ObjectKey::new("", "namespaces", "", attrs.namespace));
+            if let Some(annotations) = obj.pointer_mut("/metadata/annotations").and_then(Value::as_object_mut) {
+                for stamp in super::microvm_shared::POD_STAMPS {
+                    annotations.remove(stamp);
+                }
+            }
+            if let Some(class) = runtime_class.as_ref().filter(|class| super::microvm_shared::is_shared(class)) {
+                let group = super::microvm_shared::authorize(obj, class, namespace.as_ref()).map_err(|reason| {
+                    ApiError::new(StatusCode::FORBIDDEN, "Forbidden", format!("pods \"{}\" is forbidden: {reason}", name_of(obj)))
+                })?;
+                patch::merge_patch(obj, &json!({"metadata": {"annotations": {
+                    (super::microvm_shared::CLASS_UID): group.class_uid,
+                    (super::microvm_shared::HOST_BUDGET): serde_json::to_string(&group.config.host_budget()).unwrap(),
+                }}}));
+            } else if runtime_class.as_ref().is_some_and(|class| class["handler"] == "microvm") {
+                patch::merge_patch(obj, &json!({"metadata": {"annotations": {
+                    (super::microvm_shared::DEDICATED): "true",
+                }}}));
+            }
+            let fixed = runtime_class.as_ref().and_then(|class| class.pointer("/overhead/podFixed")).filter(|value| !value.is_null());
+            Self::check_pod_overhead(obj, fixed, false)?;
             let (ranges, _) = self.store.list("", "limitranges", Some(attrs.namespace));
             if mutated {
-                let namespace = self.store.get(&ObjectKey::new("", "namespaces", "", attrs.namespace));
                 default_pod_resources(obj, &ranges, super::podsecurity::untrusted(namespace.as_ref()));
                 validate_builtin(attrs.rt, obj, None, &name_of(obj))?;
             }
@@ -9458,9 +9592,19 @@ impl ApiState {
     async fn admit_write_tracked(
         &self, attrs: &admission::Attributes<'_>, mut obj: Value, allocation: &mut ServiceAllocation<'_>,
     ) -> Result<(Value, Option<Value>), ApiError> {
+        let runtime_class = attrs.rt.group == "node.k8s.io" && attrs.rt.plural == "runtimeclasses";
+        let class_uid = runtime_class.then(|| meta(&obj).get("uid").cloned()).flatten();
         let admission::Mutation { mutated, submitted } = admission::mutate(self, attrs, &mut obj).await?;
         if let Some(submitted) = &submitted {
             self.settle_policy_write(attrs, submitted, &mut obj)?;
+        }
+        if runtime_class && mutated {
+            if meta(&obj).get("uid") != class_uid.as_ref() {
+                return Err(ApiError::invalid(attrs.rt, attrs.name, "metadata.uid: field is immutable"));
+            }
+            if submitted.is_none() {
+                validate_builtin(attrs.rt, &obj, attrs.old, &name_of(&obj))?;
+            }
         }
         self.settle_admitted_write(attrs, &mut obj, allocation, mutated)?;
         if attrs.rt.group == "coordination.k8s.io" && attrs.rt.plural == "leases" {

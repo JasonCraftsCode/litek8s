@@ -1,85 +1,119 @@
-//! Effective Pod resource quantities. Keep milli-units through the entire
-//! calculation, including for byte quantities and extended resources.
+//! Effective Pod resource quantities. Keep nano-units through overlap and
+//! overhead accounting, rounding at the scheduling or eviction boundary.
 
 use serde_json::Value;
 
 use super::{quantity, resize};
 
-fn milli(map: &Value, name: &str) -> i128 {
-    map.get(name).and_then(quantity::milli_of).unwrap_or(0)
+const NANOS_PER_UNIT: i128 = 1_000_000_000;
+pub(super) const NANOS_PER_MILLI: i128 = 1_000_000;
+
+/// ResourceList quantities are bounded to i64 base units. Handle older
+/// stored objects that bypassed validation without overflowing during sums.
+pub(super) fn nanos_of(value: &Value) -> Option<i128> {
+    quantity::nonnegative_nano_value(value).map(|nanos| nanos.min(i128::from(i64::MAX) * NANOS_PER_UNIT))
 }
 
-fn desired(container: &Value, name: &str) -> i128 {
-    let resources = &container["resources"];
-    resources["requests"]
-        .get(name)
-        .or_else(|| resources["limits"].get(name))
-        .and_then(quantity::milli_of)
-        .unwrap_or(0)
+pub(super) fn milli_units(nanos: i128) -> i128 {
+    nanos / NANOS_PER_MILLI + i128::from(nanos % NANOS_PER_MILLI != 0)
 }
 
-/// Each init overlaps the preceding restartable inits. All restartable
-/// inits overlap the apps. Overhead is charged once at the peak.
-fn effective(spec: &Value, name: &str, limit: bool, amount: impl Fn(&str, &Value) -> i128) -> i128 {
-    let mut sidecars: i128 = 0;
-    let mut peak = 0;
-    for c in spec["initContainers"].as_array().into_iter().flatten() {
-        let value = amount("initContainerStatuses", c);
-        peak = peak.max(sidecars.saturating_add(value));
-        if c["restartPolicy"] == "Always" {
-            sidecars = sidecars.saturating_add(value);
+pub(super) fn units(nanos: i128) -> i128 {
+    nanos / NANOS_PER_UNIT + i128::from(nanos % NANOS_PER_UNIT != 0)
+}
+
+/// Peak resource use while init containers start and while the app runs.
+/// Restartable init containers remain active for every subsequent phase.
+fn container_peak(spec: &Value, amount: impl Fn(&str, &Value) -> Option<i128>) -> Option<i128> {
+    let mut sidecars = 0i128;
+    let mut init_peak = None;
+    for container in spec["initContainers"].as_array().into_iter().flatten() {
+        let Some(requested) = amount("initContainerStatuses", container) else { continue };
+        init_peak = init_peak.max(Some(sidecars.saturating_add(requested)));
+        if container["restartPolicy"] == "Always" {
+            sidecars = sidecars.saturating_add(requested);
         }
     }
-    let steady = spec["containers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .fold(sidecars, |sum, c| {
-            sum.saturating_add(amount("containerStatuses", c))
-        });
-    let peak = peak.max(steady);
-    // Overhead alone does not introduce a limit on an unlimited Pod.
-    if limit && peak == 0 {
-        return 0;
+    let apps = spec["containers"].as_array().into_iter().flatten()
+        .filter_map(|container| amount("containerStatuses", container))
+        .reduce(i128::saturating_add);
+    init_peak.max(apps.map(|apps| apps.saturating_add(sidecars)))
+}
+
+/// Honor the limits-to-requests default for older stored Pods too.
+fn container_request(container: &Value, resource: &str) -> Option<i128> {
+    let resources = &container["resources"];
+    resources["requests"].get(resource).or_else(|| resources["limits"].get(resource))
+        .and_then(nanos_of)
+}
+
+fn overhead(spec: &Value, resource: &str) -> i128 {
+    spec["overhead"].get(resource).and_then(nanos_of).unwrap_or(0)
+}
+
+fn pod_level(spec: &Value, kind: &str, resource: &str) -> Option<i128> {
+    if matches!(resource, "cpu" | "memory") || resource.starts_with("hugepages-") {
+        spec["resources"][kind].get(resource).and_then(nanos_of)
+    } else {
+        None
     }
-    peak.saturating_add(milli(&spec["overhead"], name))
 }
 
-pub(crate) fn request(spec: &Value, name: &str) -> i128 {
-    effective(spec, name, false, |_, c| desired(c, name))
+fn effective_request(spec: &Value, resource: &str, amount: impl Fn(&str, &Value) -> Option<i128>) -> i128 {
+    let containers = container_peak(spec, amount).unwrap_or(0);
+    let pod = pod_level(spec, "requests", resource).or_else(|| {
+        let limit = pod_level(spec, "limits", resource)?;
+        if resource.starts_with("hugepages-") {
+            return Some(limit);
+        }
+        // A limit-only Pod defaults its requests from the desired containers
+        // when they supply this resource, otherwise from the Pod limit.
+        Some(container_peak(spec, |_, container| container_request(container, resource)).unwrap_or(limit))
+    }).unwrap_or(0);
+    // A valid Pod budget covers its containers' declared requests. A stored
+    // legacy spec or a not-yet-actuated resize can still leave a larger peak.
+    pod.max(containers).saturating_add(overhead(spec, resource))
 }
 
-pub(super) fn limit(spec: &Value, name: &str) -> i128 {
-    effective(spec, name, true, |_, c| {
-        milli(&c["resources"]["limits"], name)
-    })
+pub(super) fn request_nanos(spec: &Value, resource: &str) -> i128 {
+    effective_request(spec, resource, |_, container| container_request(container, resource))
 }
 
-/// Scheduling and ResourceQuota retain the larger of desired, granted
-/// and actuated requests per container. Resize grants compare against
-/// held resources only, so two pending increases can still make progress.
-pub(super) fn resident(pod: &Value, name: &str, include_desired: bool) -> i128 {
-    if !matches!(name, "cpu" | "memory") {
-        return request(&pod["spec"], name);
+pub(super) fn limit_nanos(spec: &Value, resource: &str) -> i128 {
+    let limit = pod_level(spec, "limits", resource).unwrap_or_else(|| {
+        container_peak(spec, |_, container| {
+            container["resources"]["limits"].get(resource).and_then(nanos_of)
+        }).unwrap_or(0)
+    });
+    if limit == 0 { 0 } else { limit.saturating_add(overhead(spec, resource)) }
+}
+
+/// Keep desired, granted and running requests reserved during resize. A
+/// resize grant compares with held resources only, so two pending increases
+/// do not block each other.
+pub(super) fn resident_nanos(pod: &Value, resource: &str, include_desired: bool) -> i128 {
+    let spec = &pod["spec"];
+    if !matches!(resource, "cpu" | "memory") {
+        return request_nanos(spec, resource);
     }
-    effective(&pod["spec"], name, false, |statuses, c| {
-        let desired = desired(c, name);
-        let Some(status) = resize::status_for(pod, statuses, &c["name"]) else {
+    effective_request(spec, resource, |statuses, container| {
+        let desired = container_request(container, resource);
+        let Some(status) = resize::status_for(pod, statuses, &container["name"]) else {
             return desired;
         };
-        let granted = status
-            .get("allocatedResources")
-            .map_or(desired, |r| milli(r, name));
+        let granted = status.get("allocatedResources").map_or(desired, |requests| {
+            requests.get(resource).and_then(nanos_of)
+        });
         let running = if status.pointer("/state/running").is_some() {
-            milli(&status["resources"]["requests"], name)
+            status["resources"]["requests"].get(resource).and_then(nanos_of)
         } else {
-            0
+            None
         };
         let held = granted.max(running);
-        if include_desired {
-            held.max(desired)
-        } else {
-            held
-        }
+        if include_desired { held.max(desired) } else { held }
     })
+}
+
+pub(super) fn resident(pod: &Value, resource: &str, include_desired: bool) -> i128 {
+    milli_units(resident_nanos(pod, resource, include_desired))
 }

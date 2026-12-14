@@ -8,6 +8,8 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
+pub(crate) const MAX_PAYLOAD: usize = 64 * 1024;
+
 pub async fn connect(sock: &Path, wait: Duration) -> std::io::Result<UnixStream> {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
@@ -29,12 +31,22 @@ pub fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
 
 /// Read one frame; `None` at the end of the stream.
 pub async fn read_frame(r: &mut (impl AsyncReadExt + Unpin)) -> Option<(u8, Vec<u8>)> {
+    read_frame_checked(r).await.ok().flatten()
+}
+
+pub(crate) async fn read_frame_checked(r: &mut (impl AsyncReadExt + Unpin)) -> std::io::Result<Option<(u8, Vec<u8>)>> {
     let mut head = [0u8; 5];
-    r.read_exact(&mut head).await.ok()?;
+    if r.read(&mut head[..1]).await? == 0 {
+        return Ok(None);
+    }
+    r.read_exact(&mut head[1..]).await?;
     let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+    if len > MAX_PAYLOAD {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "oversized shim attach frame"));
+    }
     let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).await.ok()?;
-    Some((head[0], buf))
+    r.read_exact(&mut buf).await?;
+    Ok(Some((head[0], buf)))
 }
 
 pub async fn send_resize(sock: &Path, rows: u16, cols: u16) {
@@ -122,5 +134,18 @@ mod tests {
         assert!(d.feed(b"x\x10\x11", &mut out));
         assert_eq!(out, b"x");
         assert_eq!(mux_header(2, 258), [2, 0, 0, 0, 0, 0, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn checked_attach_frames_reject_oversized_and_truncated_input() -> std::io::Result<()> {
+        let (mut writer, mut reader) = tokio::io::duplex(16);
+        let oversized = u32::try_from(MAX_PAYLOAD + 1).unwrap();
+        writer.write_u8(1).await?;
+        writer.write_u32(oversized).await?;
+        assert_eq!(read_frame_checked(&mut reader).await.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        writer.write_u8(1).await?;
+        writer.shutdown().await?;
+        assert_eq!(read_frame_checked(&mut reader).await.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        Ok(())
     }
 }

@@ -15,6 +15,8 @@ fn main() -> anyhow::Result<()> {
         Some("crun-pause") => litek8s::kube::agent::crun_pause(&args[2..]),
         Some("docker-fs") => litek8s::docker::fs::main(&args[2..]),
         #[cfg(target_os = "linux")]
+        Some("microvm-guest") => return litek8s::kube::agent::microvm::guest_main(&args[2..]),
+        #[cfg(target_os = "linux")]
         Some("dev-sandbox") => litek8s::dev::sandbox::main(&args[2..]),
         #[cfg(target_os = "macos")]
         Some("dev-vm") => litek8s::dev::vm::vm_main(&args[2..]),

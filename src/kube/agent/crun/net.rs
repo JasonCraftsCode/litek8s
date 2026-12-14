@@ -85,6 +85,25 @@ impl Ipam {
             .collect()
     }
 
+    /// Look up a journaled owner before allocating another address for it.
+    /// The caller holds the same lock used to allocate and release leases.
+    #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
+    pub(super) fn reservation(&self, owner: &str) -> Result<Option<Ipv4Addr>> {
+        let mut reservation = None;
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let Ok(ip) = entry.file_name().to_string_lossy().parse::<Ipv4Addr>() else { continue };
+            let held = std::fs::read_to_string(entry.path())?;
+            if held != owner {
+                continue;
+            }
+            let offset = u32::from(ip).wrapping_sub(self.subnet.base);
+            anyhow::ensure!((2..self.subnet.size() - 1).contains(&offset), "invalid address {ip} reserved by {owner}");
+            anyhow::ensure!(reservation.replace(ip).is_none(), "multiple Pod addresses reserved by {owner}");
+        }
+        Ok(reservation)
+    }
+
     /// Reserve an address for `owner`. Callers serialize allocations.
     pub fn allocate(&self, owner: &str) -> Result<Ipv4Addr> {
         let last = std::fs::read_to_string(self.dir.join("last"))
@@ -316,6 +335,26 @@ mod tests {
         assert!(reopened.allocate("pod-g").is_err());
         reopened.release_unless(&HashSet::from(["pod-b".to_string()]));
         assert_eq!(reopened.used(), HashSet::from([3]));
+    }
+
+    #[test]
+    fn ipam_recovers_one_address_per_microvm_owner() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let subnet = Subnet::parse("10.42.0.0/29")?;
+        let owner = "microvm-0123456789abcdef0123456789abcdef";
+        let ipam = Ipam::open(root.path(), subnet)?;
+        let address = ipam.allocate(owner)?;
+        ipam.allocate("crun-pod")?;
+        let reopened = Ipam::open(root.path(), subnet)?;
+        assert_eq!(reopened.reservation(owner)?, Some(address));
+        assert_eq!(reopened.reservation("absent")?, None);
+
+        reopened.allocate(owner)?;
+        assert!(reopened.reservation(owner).unwrap_err().to_string().contains("multiple Pod addresses"));
+        reopened.release(owner)?;
+        assert_eq!(reopened.reservation(owner)?, None);
+        assert!(reopened.reservation("crun-pod")?.is_some());
+        Ok(())
     }
 
     #[test]

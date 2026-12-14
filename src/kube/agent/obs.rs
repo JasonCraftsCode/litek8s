@@ -77,9 +77,11 @@ async fn sample_loop<R: PodRuntime>(agent: Arc<Agent<R>>) {
         }
         let pods = pods(&agent).await;
         let claims: Vec<ClaimRef> = agent.claims.lock().unwrap().values().flatten().cloned().collect();
+        let runtime = agent.clone();
         let Some(mut c) = collector.take() else { return };
         let Ok((c, samples)) = tokio::task::spawn_blocking(move || {
-            let samples = c.sample(&pods, &claims);
+            let mut samples = c.sample(&pods, &claims);
+            c.microvm_metrics(&runtime.rt.microvm_cgroups(), &mut samples);
             (c, samples)
         })
         .await

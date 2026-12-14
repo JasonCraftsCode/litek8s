@@ -38,11 +38,17 @@ fn pod_counts(pod: &Value) -> bool {
 }
 
 fn best_effort(pod: &Value) -> bool {
-    ["containers", "initContainers"].into_iter()
-        .flat_map(|field| pod["spec"][field].as_array().into_iter().flatten())
-        .all(|c| ["requests", "limits"].into_iter().all(|kind| {
-            ["cpu", "memory"].into_iter().all(|name| !c["resources"][kind].get(name).is_some_and(quantity::is_positive_quantity))
-        }))
+    let spec = &pod["spec"];
+    let has_compute_budget = |resources: &Value| {
+        ["requests", "limits"].into_iter().any(|kind| {
+            ["cpu", "memory"].into_iter().any(|resource| {
+                resources[kind].get(resource).is_some_and(quantity::is_positive_quantity)
+            })
+        })
+    };
+    !has_compute_budget(&spec["resources"]) && ["containers", "initContainers"].into_iter()
+        .flat_map(|field| spec[field].as_array().into_iter().flatten())
+        .all(|c| !has_compute_budget(&c["resources"]))
 }
 
 /// Whether `pod` falls in the quota's scopes (`spec.scopes`, `scopeSelector`).
@@ -86,9 +92,27 @@ fn scoped(quota: &Value) -> bool {
         || quota.pointer("/spec/scopeSelector/matchExpressions").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
 }
 
-/// What one object uses of quota resource `resource`, in milli-units
-/// (counts are 1000 per object).
-pub fn usage_of(quota: &Value, group: &str, plural: &str, obj: &Value, resource: &str) -> i128 {
+/// A Pod's peak requests or limits, with RuntimeClass overhead, in nano-units.
+fn pod_resource_nanos(pod: &Value, kind: &str, res: &str) -> i128 {
+    if kind == "requests" {
+        resources::resident_nanos(pod, res, true)
+    } else {
+        resources::limit_nanos(&pod["spec"], res)
+    }
+}
+
+fn pod_resource_key(resource: &str) -> Option<(&'static str, &str)> {
+    match resource {
+        "cpu" | "memory" | "ephemeral-storage" => Some(("requests", resource)),
+        "requests.storage" => None,
+        name if name.contains(".storageclass.storage.k8s.io/") => None,
+        name => name.strip_prefix("requests.").map(|name| ("requests", name))
+            .or_else(|| name.strip_prefix("limits.").map(|name| ("limits", name))),
+    }
+}
+
+/// Use nano-units for Pod resources and milli-units for counts and PVC storage.
+fn usage_amount(quota: &Value, group: &str, plural: &str, obj: &Value, resource: &str) -> i128 {
     let is_pod = group.is_empty() && plural == "pods";
     // Terminal Pods release compute quota, but are still stored objects.
     if is_pod && ((!pod_counts(obj) && resource != "count/pods") || !pod_in_scope(quota, obj)) {
@@ -100,11 +124,10 @@ pub fn usage_of(quota: &Value, group: &str, plural: &str, obj: &Value, resource:
     if let Some((g, p)) = counted(resource) {
         return if g == group && p == plural { 1000 } else { 0 };
     }
+    if is_pod && let Some((kind, name)) = pod_resource_key(resource) {
+        return pod_resource_nanos(obj, kind, name);
+    }
     match (group, plural, resource) {
-        ("", "pods", "cpu" | "memory" | "ephemeral-storage") => resources::resident(obj, resource, true),
-        // requests.cpu, limits.memory, requests.example.com/dongle, ...
-        ("", "pods", r) if r.starts_with("requests.") && r != "requests.storage" => resources::resident(obj, &r["requests.".len()..], true),
-        ("", "pods", r) if r.starts_with("limits.") => resources::limit(&obj["spec"], &r["limits.".len()..]),
         ("", "services", "services.nodeports") => {
             let ports = obj.pointer("/spec/ports").and_then(Value::as_array).map_or(0, Vec::len);
             let count = match s(obj, "/spec/type") {
@@ -153,8 +176,12 @@ fn sources(resource: &str) -> Vec<(String, String)> {
 
 /// Format milli-units like the API server would for this resource.
 pub fn format(resource: &str, milli: i128) -> String {
-    if resource == "cpu" || resource.ends_with(".cpu") || milli % 1000 != 0 {
-        if milli % 1000 == 0 { (milli / 1000).to_string() } else { format!("{milli}m") }
+    if milli % 1000 != 0 {
+        return format!("{milli}m");
+    }
+    let cpu = resource == "cpu" || resource.ends_with(".cpu");
+    if cpu {
+        (milli / 1000).to_string()
     } else {
         let units = milli / 1000;
         if units != 0 && units % (1024 * 1024 * 1024) == 0 {
@@ -169,20 +196,39 @@ pub fn format(resource: &str, milli: i128) -> String {
     }
 }
 
+fn format_usage(resource: &str, amount: i128) -> String {
+    if pod_resource_key(resource).is_none() {
+        return format(resource, amount);
+    }
+    if amount % resources::NANOS_PER_MILLI == 0 {
+        format(resource, amount / resources::NANOS_PER_MILLI)
+    } else if amount % 1000 == 0 {
+        format!("{}u", amount / 1000)
+    } else {
+        format!("{amount}n")
+    }
+}
+
 /// `status.used` for a quota: the namespace's current usage of every
 /// resource in `spec.hard`.
 pub fn used(store: &Store, quota: &Value) -> Map<String, Value> {
     let ns = s(quota, "/metadata/namespace");
     let mut out = Map::new();
     for resource in quota.pointer("/spec/hard").and_then(Value::as_object).into_iter().flatten().map(|(k, _)| k) {
-        let mut total = 0;
-        for (group, plural) in sources(resource) {
-            let (items, _) = store.list(&group, &plural, Some(ns));
-            total += items.iter().map(|o| usage_of(quota, &group, &plural, o, resource)).sum::<i128>();
-        }
-        out.insert(resource.clone(), json!(format(resource, total)));
+        out.insert(resource.clone(), json!(format_usage(resource, namespace_usage(store, quota, ns, resource))));
     }
     out
+}
+
+fn namespace_usage(store: &Store, quota: &Value, ns: &str, resource: &str) -> i128 {
+    let mut total = 0i128;
+    for (group, plural) in sources(resource) {
+        let (items, _) = store.list(&group, &plural, Some(ns));
+        for item in &items {
+            total = total.saturating_add(usage_amount(quota, &group, &plural, item, resource));
+        }
+    }
+    total
 }
 
 /// Admission: the message when creating `obj` would exceed a quota.
@@ -197,21 +243,20 @@ pub(super) fn resize_exceeded(store: &Store, ns: &str, old: &Value, obj: &Value)
 fn exceeded_by(store: &Store, group: &str, plural: &str, ns: &str, obj: &Value, old: Option<&Value>) -> Option<String> {
     let (quotas, _) = store.list("", "resourcequotas", Some(ns));
     for quota in &quotas {
-        let used_now = used(store, quota);
         let mut requested = Vec::new();
         let mut used_list = Vec::new();
         let mut limited = Vec::new();
         for (resource, hard) in quota.pointer("/spec/hard").and_then(Value::as_object).into_iter().flatten() {
-            let previous = old.map_or(0, |old| usage_of(quota, group, plural, old, resource));
-            let delta = usage_of(quota, group, plural, obj, resource) - previous;
+            let previous = old.map_or(0, |old| usage_amount(quota, group, plural, old, resource));
+            let delta = usage_amount(quota, group, plural, obj, resource).saturating_sub(previous);
             if delta <= 0 {
                 continue;
             }
-            let cur = used_now.get(resource).and_then(quantity::milli_of).unwrap_or(0);
-            let max = quantity::milli_of(hard).unwrap_or(0);
-            if cur + delta > max {
-                requested.push(format!("{resource}={}", format(resource, delta)));
-                used_list.push(format!("{resource}={}", format(resource, cur)));
+            let cur = namespace_usage(store, quota, ns, resource);
+            let max = if pod_resource_key(resource).is_some() { resources::nanos_of(hard) } else { quantity::milli_of(hard) }.unwrap_or(0);
+            if cur.saturating_add(delta) > max {
+                requested.push(format!("{resource}={}", format_usage(resource, delta)));
+                used_list.push(format!("{resource}={}", format_usage(resource, cur)));
                 limited.push(format!("{resource}={}", hard.as_str().map(str::to_string).unwrap_or_else(|| hard.to_string())));
             }
         }
@@ -231,6 +276,99 @@ fn exceeded_by(store: &Store, group: &str, plural: &str, ns: &str, obj: &Value, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kube::resources::NANOS_PER_MILLI;
+    use crate::kube::store::ObjectKey;
+
+    #[test]
+    fn runtime_class_overhead_follows_pod_request_and_limit_rules() {
+        let pod = json!({"spec": {
+            "containers": [{"resources": {"requests": {"cpu": "300m"}, "limits": {"cpu": "400m"}}}],
+            "initContainers": [
+                {"restartPolicy": "Always", "resources": {"limits": {"cpu": "200m"}}},
+                {"resources": {"requests": {"cpu": "400m"}, "limits": {"cpu": "700m"}}}
+            ],
+            "overhead": {"cpu": "100m", "memory": "16Mi"}
+        }});
+        let quota = json!({});
+        assert_eq!(usage_amount(&quota, "", "pods", &pod, "cpu"), 700 * NANOS_PER_MILLI);
+        assert_eq!(usage_amount(&quota, "", "pods", &pod, "requests.cpu"), 700 * NANOS_PER_MILLI);
+        assert_eq!(usage_amount(&quota, "", "pods", &pod, "limits.cpu"), 1000 * NANOS_PER_MILLI);
+        assert_eq!(usage_amount(&quota, "", "pods", &pod, "requests.memory"), 16 * 1024 * 1024 * 1000 * NANOS_PER_MILLI);
+        assert_eq!(usage_amount(&quota, "", "pods", &pod, "limits.memory"), 0);
+    }
+
+    #[test]
+    fn runtime_class_overhead_applies_to_pod_level_requests_and_limits() {
+        let pod = json!({"spec": {
+            "containers": [
+                {"resources": {"requests": {"cpu": "100m"}, "limits": {"cpu": "400m"}}},
+                {"resources": {"requests": {"cpu": "200m"}, "limits": {"cpu": "450m"}}}
+            ],
+            "resources": {"requests": {"cpu": "500m"}, "limits": {"cpu": "600m", "memory": "64Mi"}},
+            "overhead": {"cpu": "100u", "memory": "1Mi", "example.com/device": "1"}
+        }});
+        let quota = json!({});
+        assert_eq!(usage_amount(&quota, "", "pods", &pod, "requests.cpu"), 500 * NANOS_PER_MILLI + 100_000);
+        assert_eq!(usage_amount(&quota, "", "pods", &pod, "limits.cpu"), 600 * NANOS_PER_MILLI + 100_000);
+        assert_eq!(usage_amount(&quota, "", "pods", &pod, "requests.memory"), 65 * 1024 * 1024 * 1000 * NANOS_PER_MILLI);
+        assert_eq!(usage_amount(&quota, "", "pods", &pod, "limits.memory"), 65 * 1024 * 1024 * 1000 * NANOS_PER_MILLI);
+        assert_eq!(usage_amount(&quota, "", "pods", &pod, "requests.example.com/device"), 1000 * NANOS_PER_MILLI);
+
+        let mut budget_only = pod;
+        budget_only["spec"]["containers"] = json!([{"name": "app", "image": "x"}]);
+        let scoped = json!({"spec": {"scopes": ["NotBestEffort"]}});
+        assert_eq!(usage_amount(&scoped, "", "pods", &budget_only, "requests.cpu"), 500 * NANOS_PER_MILLI + 100_000);
+    }
+
+    #[test]
+    fn runtime_class_overhead_retains_sub_millicore_quota_usage_across_pods() {
+        let store = Store::open(None).unwrap();
+        let quota = json!({"metadata": {"name": "compute", "namespace": "default"},
+            "spec": {"hard": {"requests.cpu": "250u", "pods": "4", "requests.storage": "2Gi"}}});
+        store.create(ObjectKey::new("", "resourcequotas", "default", "compute"), quota.clone()).unwrap();
+        for name in ["first", "second"] {
+            let pod = json!({"metadata": {"name": name}, "spec": {"overhead": {"cpu": "100u"}}});
+            assert!(exceeded(&store, "", "pods", "default", &pod).is_none());
+            store.create(ObjectKey::new("", "pods", "default", name), pod).unwrap();
+        }
+        let claim = json!({"metadata": {"name": "data"}, "spec": {"resources": {"requests": {"storage": "1Gi"}}}});
+        store.create(ObjectKey::new("", "persistentvolumeclaims", "default", "data"), claim.clone()).unwrap();
+        assert!(exceeded(&store, "", "persistentvolumeclaims", "default", &claim).is_none());
+
+        assert_eq!(json!(used(&store, &quota)), json!({"requests.cpu": "200u", "pods": "2", "requests.storage": "1Gi"}));
+        let pod = json!({"metadata": {"name": "third"}, "spec": {"overhead": {"cpu": "100u"}}});
+        assert_eq!(exceeded(&store, "", "pods", "default", &pod).as_deref(), Some(
+            "exceeded quota: compute, requested: requests.cpu=100u, used: requests.cpu=200u, limited: requests.cpu=250u"
+        ));
+    }
+
+    #[test]
+    fn best_effort_quota_counts_pods_with_storage_only_resources() {
+        let store = Store::open(None).unwrap();
+        let quota = json!({"metadata": {"name": "best-effort", "namespace": "default"},
+            "spec": {"scopes": ["BestEffort"], "hard": {"pods": "1"}}});
+        store.create(ObjectKey::new("", "resourcequotas", "default", "best-effort"), quota.clone()).unwrap();
+        let pod = json!({"metadata": {"name": "storage-only"}, "spec": {
+            "initContainers": [{"resources": {"requests": {"ephemeral-storage": "16Mi"}}}],
+            "containers": [{"resources": {"limits": {"ephemeral-storage": "32Mi", "cpu": "0"}}}],
+            "overhead": {"cpu": "100u", "memory": "1Mi"}
+        }});
+        assert!(exceeded(&store, "", "pods", "default", &pod).is_none());
+        store.create(ObjectKey::new("", "pods", "default", "storage-only"), pod.clone()).unwrap();
+        assert_eq!(json!(used(&store, &quota)), json!({"pods": "1"}));
+        let mut next = pod;
+        next["metadata"]["name"] = json!("next");
+        assert_eq!(exceeded(&store, "", "pods", "default", &next).as_deref(), Some(
+            "exceeded quota: best-effort, requested: pods=1, used: pods=1, limited: pods=1"
+        ));
+
+        let mut compute_pod = next.clone();
+        compute_pod["spec"]["initContainers"][0]["resources"]["requests"]["cpu"] = json!("1u");
+        assert!(exceeded(&store, "", "pods", "default", &compute_pod).is_none());
+        let mut compute_pod = next;
+        compute_pod["spec"]["containers"][0]["resources"]["limits"]["memory"] = json!("1Mi");
+        assert!(exceeded(&store, "", "pods", "default", &compute_pod).is_none());
+    }
 
     #[test]
     fn object_quota_survives_completion_and_sidecars_determine_scope() {
@@ -238,8 +376,8 @@ mod tests {
         let mut pod = json!({"spec":{"containers":[{}],"initContainers":[{
             "restartPolicy":"Always", "resources":{"limits":{"cpu":"50m"}}
         }]}});
-        let used = |pod: &Value, name: &str| usage_of(&quota, "", "pods", pod, name);
-        assert_eq!(used(&pod, "requests.cpu"), 50);
+        let used = |pod: &Value, name: &str| usage_amount(&quota, "", "pods", pod, name);
+        assert_eq!(used(&pod, "requests.cpu"), 50 * NANOS_PER_MILLI);
         assert_eq!(used(&pod, "pods"), 1000);
         pod["status"]["phase"] = json!("Failed");
         assert_eq!(used(&pod, "pods"), 0);
@@ -248,24 +386,40 @@ mod tests {
     }
 
     #[test]
+    fn compute_quota_keeps_held_resize_resources_and_exact_overhead() {
+        let mut pod = json!({
+            "spec": {"containers": [{"name": "app", "resources": {"requests": {"cpu": "100m"}}}],
+                "overhead": {"cpu": "100u"}},
+            "status": {"containerStatuses": [{"name": "app", "state": {"running": {}},
+                "allocatedResources": {"cpu": "500m"}, "resources": {"requests": {"cpu": "400m"}}}]}
+        });
+        let used = |pod: &Value| usage_amount(&Value::Null, "", "pods", pod, "requests.cpu");
+        assert_eq!(used(&pod), 500 * NANOS_PER_MILLI + 100_000);
+        pod["status"]["containerStatuses"][0]["allocatedResources"]["cpu"] = json!("100m");
+        assert_eq!(used(&pod), 400 * NANOS_PER_MILLI + 100_000);
+        pod["status"]["containerStatuses"][0]["resources"]["requests"]["cpu"] = json!("100m");
+        assert_eq!(used(&pod), 100 * NANOS_PER_MILLI + 100_000);
+    }
+
+    #[test]
     fn usage_and_formatting() {
         let quota = json!({"spec": {"hard": {"pods": "2", "requests.cpu": "1", "services.nodeports": "1"}}});
         let pod = json!({"spec": {"containers": [{"resources": {"requests": {"cpu": "500m"}}}]}, "status": {"phase": "Running"}});
-        assert_eq!(usage_of(&quota, "", "pods", &pod, "pods"), 1000);
-        assert_eq!(usage_of(&quota, "", "pods", &pod, "requests.cpu"), 500);
+        assert_eq!(usage_amount(&quota, "", "pods", &pod, "pods"), 1000);
+        assert_eq!(usage_amount(&quota, "", "pods", &pod, "requests.cpu"), 500 * NANOS_PER_MILLI);
         let dongle = json!({"spec": {"containers": [{"resources": {"requests": {"example.com/dongle": "2"}}}]}});
-        assert_eq!(usage_of(&quota, "", "pods", &dongle, "requests.example.com/dongle"), 2000);
+        assert_eq!(usage_amount(&quota, "", "pods", &dongle, "requests.example.com/dongle"), 2000 * NANOS_PER_MILLI);
         let done = json!({"spec": {}, "status": {"phase": "Succeeded"}});
-        assert_eq!(usage_of(&quota, "", "pods", &done, "pods"), 0);
+        assert_eq!(usage_amount(&quota, "", "pods", &done, "pods"), 0);
         let svc = json!({"spec": {"type": "NodePort", "ports": [{"port": 80}]}});
-        assert_eq!(usage_of(&quota, "", "services", &svc, "services.nodeports"), 1000);
+        assert_eq!(usage_amount(&quota, "", "services", &svc, "services.nodeports"), 1000);
         assert_eq!(format("requests.cpu", 500), "500m");
         assert_eq!(format("requests.memory", 1024 * 1024 * 1000), "1Mi");
         assert_eq!(format("pods", 2000), "2");
         let terminating = json!({"spec": {"scopes": ["Terminating"], "hard": {"pods": "1"}}});
-        assert_eq!(usage_of(&terminating, "", "pods", &pod, "pods"), 0);
+        assert_eq!(usage_amount(&terminating, "", "pods", &pod, "pods"), 0);
         let mut deadline = pod.clone();
         deadline["spec"]["activeDeadlineSeconds"] = json!(3600);
-        assert_eq!(usage_of(&terminating, "", "pods", &deadline, "pods"), 1000);
+        assert_eq!(usage_amount(&terminating, "", "pods", &deadline, "pods"), 1000);
     }
 }

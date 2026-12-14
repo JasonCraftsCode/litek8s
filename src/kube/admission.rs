@@ -3395,6 +3395,64 @@ pub(super) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_microvm_grants_apply_after_mutating_admission() {
+        let api = api();
+        api.adopt();
+        let owner = api.create_object("", "namespaces", None, json!({"metadata": {"name": "shared-owner"}})).unwrap();
+        let class = api.create_object("node.k8s.io", "runtimeclasses", None, json!({
+            "handler": "microvm-shared", "metadata": {"name": "shared", "annotations": {
+                "litek8s.dev/microvm-shared-namespace-uid": owner["metadata"]["uid"],
+                "litek8s.dev/microvm-shared-cpu": "2", "litek8s.dev/microvm-shared-memory": "1Gi",
+                "litek8s.dev/microvm-shared-idle-seconds": "0",
+            }},
+        })).unwrap();
+        let s = server(Duration::ZERO, Box::new(|_, body| {
+            let resource = body["request"]["resource"]["resource"].as_str();
+            let ops = if resource == Some("runtimeclasses") {
+                let name = body["request"]["object"]["metadata"]["name"].as_str();
+                if name == Some("shared") {
+                    json!([{"op": "replace", "path": "/metadata/annotations/litek8s.dev~1microvm-shared-memory", "value": "512Mi"}])
+                } else {
+                    json!([{"op": "replace", "path": "/metadata/uid", "value": "forged"}])
+                }
+            } else {
+                let mut ops = vec![json!({"op": "add", "path": "/spec/runtimeClassName", "value": "shared"})];
+                if body["request"]["object"]["metadata"]["name"] == "wrong-namespace" {
+                    ops.push(json!({"op": "replace", "path": "/metadata/namespace", "value": "default"}));
+                }
+                json!(ops)
+            };
+            review(body, json!({"allowed": true, "patchType": "JSONPatch", "patch": b64_patch(ops)}))
+        })).await;
+        webhook_config(&api, true, "shared-class", json!([url_hook("shared.example.com", &s, "/", json!({
+            "rules": [
+                {"operations": ["CREATE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["pods"]},
+                {"operations": ["CREATE", "UPDATE"], "apiGroups": ["node.k8s.io"], "apiVersions": ["v1"], "resources": ["runtimeclasses"]},
+            ],
+        }))]));
+
+        let requested = json!({"metadata": {"name": "app"}, "spec": {"containers": [{"name": "app", "image": "pause"}]}});
+        let denied = api.create_object("", "pods", Some("default"), requested.clone()).unwrap_err();
+        assert_eq!(denied.code, StatusCode::FORBIDDEN);
+        assert!(denied.message.contains("Namespace UID"), "{denied}");
+        let admitted = api.create_object("", "pods", Some("shared-owner"), requested).unwrap();
+        assert_eq!(admitted["spec"]["runtimeClassName"], "shared");
+        assert_eq!(admitted["metadata"]["annotations"]["litek8s.dev/microvm-shared-class-uid"], class["metadata"]["uid"]);
+        let denied = api.create_object("", "pods", Some("shared-owner"), json!({
+            "metadata": {"name": "wrong-namespace"}, "spec": {"containers": [{"name": "app", "image": "pause"}]},
+        })).unwrap_err();
+        assert_eq!(denied.code, StatusCode::FORBIDDEN);
+        assert!(denied.message.contains("Namespace UID"), "{denied}");
+
+        let denied = api.update_object("node.k8s.io", "runtimeclasses", class.clone()).unwrap_err();
+        assert!(denied.message.contains("microvm-shared-memory"), "{denied}");
+        let mut replacement = class;
+        replacement["metadata"]["name"] = json!("another-group");
+        let denied = api.create_object("node.k8s.io", "runtimeclasses", None, replacement).unwrap_err();
+        assert!(denied.message.contains("metadata.uid"), "{denied}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn effective_pod_affinity_is_checked_after_mutating_webhooks() {
         let api = api();
         api.adopt();

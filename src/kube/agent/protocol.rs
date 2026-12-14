@@ -106,7 +106,14 @@ pub enum Message {
     /// each with `HeartbeatAck`, so both ends notice a dead connection.
     Heartbeat,
     /// Selected runtimes report dependency health independently of the Lease.
-    RuntimeHeartbeat { ready: bool },
+    RuntimeHeartbeat {
+        ready: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        microvm_ready: Option<bool>,
+        /// None retains the previous report. An empty map releases all groups.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shared_reservations: Option<crate::kube::microvm_shared::Reservations>,
+    },
     /// A batch of samples (see `crate::obs::node`): series not sent on this
     /// connection before come with their labels, then only by id.
     Metrics {
@@ -363,29 +370,26 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, frame: &Frame) -> Res
         }
         Frame::CloseInput { stream } => (2, *stream, Vec::new()),
     };
+    write_wire_frame(w, kind, stream, &payload).await
+}
+
+async fn write_wire_frame<W: AsyncWrite + Unpin>(w: &mut W, kind: u8, stream: u32, payload: &[u8]) -> Result<()> {
     let len = (payload.len() + 5) as u32;
     let mut header = [0u8; 9];
     header[..4].copy_from_slice(&len.to_be_bytes());
     header[4] = kind;
     header[5..9].copy_from_slice(&stream.to_be_bytes());
     w.write_all(&header).await?;
-    w.write_all(&payload).await?;
+    w.write_all(payload).await?;
     Ok(())
 }
 
 pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Frame>> {
-    let mut len = [0u8; 4];
-    match r.read_exact(&mut len).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e.into()),
-    }
-    let len = u32::from_be_bytes(len) as usize;
-    if !(5..=MAX_FRAME).contains(&len) {
-        bail!("invalid frame length {len}");
-    }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).await.context("truncated frame")?;
+    read_frame_limited(r, MAX_FRAME).await
+}
+
+pub(super) async fn read_frame_limited<R: AsyncRead + Unpin>(r: &mut R, max_frame: usize) -> Result<Option<Frame>> {
+    let Some(buf) = read_wire_frame(r, max_frame).await? else { return Ok(None) };
     let kind = buf[0];
     let stream = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
     let payload = &buf[5..];
@@ -398,6 +402,38 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Frame>
         2 => Frame::CloseInput { stream },
         other => bail!("unknown frame kind {other}"),
     }))
+}
+
+async fn read_wire_frame<R: AsyncRead + Unpin>(r: &mut R, max_frame: usize) -> Result<Option<Vec<u8>>> {
+    let mut len = [0u8; 4];
+    match r.read_exact(&mut len).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let len = u32::from_be_bytes(len) as usize;
+    if !(5..=max_frame).contains(&len) {
+        bail!("invalid frame length {len}");
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf).await.context("truncated frame")?;
+    Ok(Some(buf))
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) async fn read_control<R, M>(r: &mut R, max_frame: usize) -> Result<M>
+where
+    R: AsyncRead + Unpin,
+    M: serde::de::DeserializeOwned,
+{
+    let buf = read_wire_frame(r, max_frame).await?.context("missing control frame")?;
+    anyhow::ensure!(buf.starts_with(&[0; 5]), "expected a control frame on stream 0");
+    serde_json::from_slice(&buf[5..]).context("invalid control message")
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) async fn write_control<W: AsyncWrite + Unpin>(w: &mut W, msg: &impl Serialize) -> Result<()> {
+    write_wire_frame(w, 0, 0, &serde_json::to_vec(msg)?).await
 }
 
 #[cfg(test)]

@@ -158,11 +158,16 @@ fn identity(api: &ApiState, namespace: &Value) -> Result<String, ApiError> {
 /// The negotiation happens on the authenticated agent connection. Even
 /// a caller with Node PATCH cannot make an older agent eligible over HTTP.
 pub(super) fn protect_node(rt: &super::registry::ResourceType, old: Option<&Value>, obj: &Value) -> Result<(), ApiError> {
-    if rt.group.is_empty() && rt.plural == "nodes"
-        && [NODE_READY, podsecurity::NODE_GUARD].iter().any(|key| {
-            obj["metadata"]["annotations"][*key] != old.unwrap_or(&Value::Null)["metadata"]["annotations"][*key]
-        })
-    {
+    if !rt.group.is_empty() || rt.plural != "nodes" {
+        return Ok(());
+    }
+    let changed = |key: &str| {
+        obj["metadata"]["annotations"][key] != old.unwrap_or(&Value::Null)["metadata"]["annotations"][key]
+    };
+    if changed(super::microvm_shared::NODE_GROUPS) {
+        return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden", "shared microVM reservations are reported by the node agent"));
+    }
+    if changed(NODE_READY) || changed(podsecurity::NODE_GUARD) {
         return Err(forbidden("workload guard capabilities are reported by the node agent"));
     }
     Ok(())

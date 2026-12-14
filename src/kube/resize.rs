@@ -335,14 +335,14 @@ pub(super) fn apply_config(config: &Value) -> Value {
 pub(super) fn resources_changed(old: &Value, new: &Value) -> bool {
     CONTAINERS.iter().any(|(field, _)| {
         let prior = list(&old["spec"][*field]);
-        list(&new["spec"][*field]).iter().any(|c| {
-            prior
-                .iter()
-                .find(|old| old["name"] == c["name"])
-                .is_some_and(|old| {
-                    !resources_equal(&requirements(old), &requirements(c))
-                        || list(&old["resizePolicy"]) != list(&c["resizePolicy"])
-                })
+        let next = list(&new["spec"][*field]);
+        // Membership and init ordering determine peak resource usage, even
+        // when each surviving container keeps the same requirements.
+        prior.len() != next.len() || prior.iter().zip(next).any(|(before, after)| {
+            before["name"] != after["name"]
+                || (*field == "initContainers" && before["restartPolicy"] != after["restartPolicy"])
+                || !resources_equal(&requirements(before), &requirements(after))
+                || list(&before["resizePolicy"]) != list(&after["resizePolicy"])
         })
     })
 }
@@ -510,8 +510,8 @@ pub(crate) fn allocate(
             let alloc = &node_obj["status"]["allocatable"];
             let cpu_limit = alloc.get("cpu").and_then(quantity::milli_of);
             let mem_limit = alloc.get("memory").and_then(quantity::milli_of);
-            let exceeds = |cpu, mem| {
-                cpu > cpu_limit.unwrap_or(0) || mem * 1000 > mem_limit.unwrap_or(0)
+            let exceeds = |cpu: i128, mem: i128| {
+                cpu > cpu_limit.unwrap_or(0) || mem.saturating_mul(1000) > mem_limit.unwrap_or(0)
             };
             if exceeds(cpu, mem) {
                 return Some(
@@ -519,16 +519,16 @@ pub(crate) fn allocate(
                 );
             }
             let (pods, _) = api.store().list("", "pods", None);
-            let (used_cpu, used_mem) = pods
-                .iter()
-                .filter(|p| {
-                    p["metadata"]["uid"] != pod["metadata"]["uid"]
-                        && util::s(p, "/spec/nodeName") == node
-                        && !util::is_terminal(p)
-                })
-                .map(scheduler::allocated_pod_requests)
-                .fold((0, 0), |(a, b), (c, d)| (a + c, b + d));
-            if exceeds(cpu + used_cpu, mem + used_mem) {
+            let peers = pods.iter().filter(|p| {
+                p["metadata"]["uid"] != pod["metadata"]["uid"]
+                    && util::s(p, "/spec/nodeName") == node
+                    && !util::is_terminal(p)
+            });
+            let (used_cpu, used_mem) = match scheduler::allocated_host_requests(&node_obj, peers) {
+                Ok(used) => used,
+                Err(message) => return Some(json!({"reason": "Deferred", "message": message})),
+            };
+            if exceeds(cpu.saturating_add(used_cpu), mem.saturating_add(used_mem)) {
                 return Some(
                     json!({"reason": "Deferred", "message": "Insufficient CPU or memory available on the node for Pod resize"}),
                 );

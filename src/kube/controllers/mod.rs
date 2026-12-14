@@ -691,6 +691,17 @@ impl Manager {
                     self.retry_affinity_blocked();
                 }
             }
+            ("node.k8s.io", "runtimeclasses") if super::microvm_shared::is_shared(obj)
+                && (event.event != EventType::Modified || self.changed(event, &["/scheduling/nodeSelector", "/metadata/deletionTimestamp"])) =>
+            {
+                for (namespace, pod) in self.unschedulable.iter().chain(&self.topology_blocked).chain(&self.affinity_blocked) {
+                    if self.api.get_object("", "pods", namespace, pod).is_some_and(|pod| {
+                        util::s(&pod, "/spec/runtimeClassName") == name && scheduler::needs_scheduling(&self.api, &pod)
+                    }) {
+                        self.queue.insert(WorkKey::new(Kind::Schedule, namespace, pod));
+                    }
+                }
+            }
             // Deleted or edited: put the CA bundle back.
             ("", "configmaps") if name == super::defaults::ROOT_CA_CONFIGMAP => self.enqueue(Kind::Namespace, "", ns),
             ("", "persistentvolumeclaims") => {
