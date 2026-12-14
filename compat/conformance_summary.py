@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 import xml.etree.ElementTree as ET
 
+import nonconformance
+
 DATA = Path(__file__).with_name("conformance-data")
 PHASES = ("parallel", "serial")
 CONFORMANCE = "[Conformance]"
@@ -24,12 +26,13 @@ def inventory(version):
     return names
 
 
-def check_inventory(version, path):
+def check_inventory(version, path, *, non_conformance=False):
     """Remove the list's source-location prefix and compare complete names."""
     lines = path.read_text().splitlines()
     if not lines or lines[0] != LIST_HEADER:
         raise ValueError("missing --list-tests header")
     listed = Counter()
+    others = []
     for line in lines[1:]:
         if not line:
             continue
@@ -39,6 +42,10 @@ def check_inventory(version, path):
         name = match[1]
         if CONFORMANCE in name:
             listed[name] += 1
+        else:
+            others.append(name)
+    if non_conformance:
+        nonconformance.check_inventory(others)
     check_names(inventory(version), listed, "--list-tests")
 
 
@@ -52,8 +59,8 @@ def check_names(expected, actual, context):
                          + "".join(f"\n  unexpected/duplicate: {name}" for name in extra))
 
 
-def check_split(version, selection):
-    names = inventory(version)
+def check_split(version, selection, suite=None):
+    names = nonconformance.suite(version, suite)["specs"] if suite else inventory(version)
     expected = {
         "parallel": [name for name in names if SERIAL not in name],
         "serial": [name for name in names if SERIAL in name],
@@ -157,9 +164,11 @@ def summarize(root, run, selection):
     rows = []
     if not any(selection.values()) and not problems:
         problems.append("no specs selected")
-    if run["mode"] == "qualification":
+    suite = run.get("non_conformance")
+    strict = run["mode"] == "qualification" or bool(suite)
+    if strict:
         try:
-            check_split(run["suite_version"], selection)
+            check_split(run["suite_version"], selection, suite)
         except (OSError, ValueError) as err:
             problems.append(str(err))
 
@@ -200,7 +209,7 @@ def summarize(root, run, selection):
 
     counts = Counter(case.status for _, case in rows)
     failed = bool(problems or counts["failed"] or counts["missing"]
-                  or (run["mode"] == "qualification" and counts["skipped"]))
+                  or (strict and counts["skipped"]))
     return rows, problems, failed
 
 
@@ -218,14 +227,16 @@ def print_sig_table(cases):
 
 def print_summary(run, selection, rows, problems, failed):
     counts = Counter(case.status for _, case in rows)
-    print(f"# Conformance: {run['target']}\n")
+    suite = run.get("non_conformance")
+    title = f"Non-conformance {suite}" if suite else "Conformance"
+    print(f"# {title}: {run['target']}\n")
     if run["mode"] == "list-only":
         print(f"**Inventory preflight {'failed' if failed else 'passed'}**\n")
     else:
         print(f"**{counts['passed']}/{len(rows)} passed** ({counts['failed']} failed, "
               f"{counts['skipped']} skipped, {counts['missing']} missing)\n")
-        verdict = {"qualification": "Qualification", "diagnostic": "Diagnostic"}[run["mode"]]
-        success = "passed" if verdict == "Qualification" else "completed"
+        verdict = "Compatibility" if suite else {"qualification": "Qualification", "diagnostic": "Diagnostic"}[run["mode"]]
+        success = "passed" if verdict != "Diagnostic" else "completed"
         print(f"**{verdict} {'failed' if failed else success}**\n")
     for key in ("suite_version", "revision", "build_flags", "client_platform", "runtime",
                 "network_profile", "node_count", "node_platforms", "seed", "parallel_workers",
@@ -234,6 +245,8 @@ def print_summary(run, selection, rows, problems, failed):
         print(f"- {key.replace('_', ' ').capitalize()}: {value if value is not None else 'unrecorded'}")
     for key in ("focus", "skip", "seconds", "node_metadata_warning"):
         value = run.get(key)
+        if suite and key == "focus":
+            continue
         if value is not None and value != "":
             print(f"- {key.replace('_', ' ').capitalize()}: {value}")
     for phase, names in selection.items():

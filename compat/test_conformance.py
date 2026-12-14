@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 
 import conformance_runner as runner
 import conformance_summary as reporter
+import nonconformance
 
 PARALLEL = "[sig-network] Services should serve traffic [Conformance]"
 SERIAL = "[sig-node] Nodes [Serial] should restart one pod [Conformance]"
@@ -107,6 +108,16 @@ class ReportTests(unittest.TestCase):
         self.assertIn("1 skipped", result)
         self.assertIn(f"(serial) {SERIAL}", result)
 
+    def test_named_non_conformance_suite_fails_on_skip_or_missing_selection(self):
+        run = {**RUN, "mode": "diagnostic", "non_conformance": "dra"}
+        selection = {"parallel": [FOCUSED], "serial": []}
+        with patch.object(nonconformance, "suite", return_value={"specs": [FOCUSED]}):
+            self.write_junit("parallel", (FOCUSED, "passed"))
+            self.assertFalse(self.report(run, selection)[0])
+            self.write_junit("parallel", (FOCUSED, "skipped"))
+            self.assertTrue(self.report(run, selection)[0])
+            self.assertTrue(self.report(run, {"parallel": [], "serial": []})[0])
+
     def test_incomplete_report_fails_even_with_successful_exit_and_consistent_counts(self):
         self.write_junit("parallel", (SERIAL, "skipped"))
         failed, result = self.report()
@@ -183,6 +194,82 @@ class ReportTests(unittest.TestCase):
         self.assertIn("Node count: 2", report)
         self.assertEqual("serial log\n", (out / "serial" / "e2e.log").read_text())
         self.assertEqual({"parallel": 4, "serial": 0}, json.loads((out / "run.json").read_text())["exit_codes"])
+
+
+class ProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.settings = {
+            "storageReady": True, "storageBackend": "wal", "scheduler": "builtin",
+            "networkProfile": "builtin/builtin", "serviceDataplane": "builtin",
+            "hpaController": "builtin", "enableCsi": False, "enableDra": False,
+        }
+        self.node = {"status": {
+            "nodeInfo": {"operatingSystem": "linux", "containerRuntimeVersion": "crun://1.14"},
+            "conditions": [{"type": "Ready", "status": "True"}],
+        }}
+        self.nodes = [self.node] * 3
+        self.sc = {"metadata": {"annotations": {"storageclass.kubernetes.io/is-default-class": "true"}},
+                   "provisioner": "litek8s.dev/local-path"}
+        self.registrations = []
+
+    def get(self, resource, *args):
+        return {"--raw": self.settings, "storageclass": {"items": [self.sc]},
+                "csinode": {"items": self.registrations}}[resource]
+
+    def test_bundled_requires_ready_linux_nodes_and_builtin_networking(self):
+        nonconformance.check_fixture("bundled", self.nodes, self.get)
+        with self.assertRaisesRegex(ValueError, "three Linux nodes"):
+            nonconformance.check_fixture("bundled", self.nodes[:1], self.get)
+        self.settings["networkProfile"] = "runtime/none"
+        with self.assertRaisesRegex(ValueError, "networkProfile"):
+            nonconformance.check_fixture("bundled", self.nodes, self.get)
+        with self.assertRaisesRegex(ValueError, "containerd"):
+            nonconformance.check_fixture("containerd", self.nodes, self.get)
+        self.node["status"]["nodeInfo"]["containerRuntimeVersion"] = "containerd://2"
+        nonconformance.check_fixture("containerd", self.nodes, self.get)
+        self.node["status"]["conditions"][0]["status"] = "False"
+        with self.assertRaisesRegex(ValueError, "Ready"):
+            nonconformance.check_fixture("containerd", self.nodes, self.get)
+
+    def test_plugins_must_be_provisioned(self):
+        for profile in ["dra", "csi"]:
+            with self.assertRaisesRegex(ValueError, "enable"):
+                nonconformance.check_fixture(profile, self.nodes, self.get)
+        self.settings["enableDra"] = True
+        nonconformance.check_fixture("dra", self.nodes, self.get)
+        self.settings.update(enableDra=False, enableCsi=True)
+        with self.assertRaisesRegex(ValueError, "default provisioner"):
+            nonconformance.check_fixture("csi", self.nodes, self.get)
+        self.sc["provisioner"] = "hostpath.csi.k8s.io"
+        with self.assertRaisesRegex(ValueError, "CSINode"):
+            nonconformance.check_fixture("csi", self.nodes, self.get)
+        self.registrations.append({"spec": {"drivers": [{"name": self.sc["provisioner"]}]}})
+        nonconformance.check_fixture("csi", self.nodes, self.get)
+
+    def test_requires_explicit_cluster_and_immutable_selection(self):
+        base = ["runner", "--non-conformance", "bundled-regressions"]
+        for options in ([], ["--list-only", "--focus", "anything"], ["--list-only", "--skip", "one"],
+                        ["--list-only", "--qualify"], ["--list-only", "--no-serial"],
+                        ["--list-only", "--version", "v1.33.13"]):
+            with self.subTest(options=options), patch("sys.argv", base + options), \
+                    patch.dict("os.environ", {}, clear=True), patch("sys.stderr", io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    runner.arguments()
+        with patch("sys.argv", base + ["--list-only"]):
+            self.assertEqual(1, runner.arguments().nodes)
+
+    def test_manifest_detects_name_and_phase_drift(self):
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            nonconformance.check_inventory([FOCUSED])
+        for key, suite in nonconformance.suites().items():
+            selection = {"parallel": [], "serial": []}
+            for name in suite["specs"]:
+                selection["serial" if "[Serial]" in name else "parallel"].append(name)
+            reporter.check_split(nonconformance.VERSION, selection, key)
+            phase = "parallel" if selection["parallel"] else "serial"
+            selection[phase].pop()
+            with self.assertRaisesRegex(ValueError, "missing 1"):
+                reporter.check_split(nonconformance.VERSION, selection, key)
 
 
 class RunnerTests(unittest.TestCase):

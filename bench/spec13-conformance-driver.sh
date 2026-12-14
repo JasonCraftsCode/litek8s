@@ -73,7 +73,7 @@ kubectl --kubeconfig "$scratch/kubeconfig" config set-cluster "$cluster" \
     --server="https://$api_name:6443" --tls-server-name="$api_name" >/dev/null
 printf '%s\0' "${runner_defaults[@]}" "$@" --out "$guest/report" >"$scratch/arguments"
 tar --no-xattrs -C "$root" -czf "$scratch/runner.tar.gz" compat/conformance.sh compat/conformance_runner.py \
-    compat/conformance_summary.py compat/conformance-data
+    compat/conformance_summary.py compat/nonconformance.py compat/conformance-data
 
 driver_started=1
 BENCH_DATA_DISK=none "$vm" up "$driver" "$driver_ssh" 3072 2 192.168.77.99 >"$output/driver.log" 2>&1

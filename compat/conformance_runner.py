@@ -14,6 +14,7 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 
+import nonconformance
 from conformance_summary import (
     DATA, PHASES, check_inventory, check_split, print_summary, read_junit, summarize,
 )
@@ -31,9 +32,11 @@ def arguments():
     parser.add_argument("--version", default=os.environ.get("CONFORMANCE_VERSION") or DEFAULT_VERSION,
                         choices=RELEASES, help=f"pinned suite version (default {DEFAULT_VERSION})")
     parser.add_argument("--target", default="cluster", help="label for the results")
-    parser.add_argument("--nodes", type=int, default=8, help="parallel Ginkgo workers (default 8)")
+    parser.add_argument("--nodes", type=int, help="parallel Ginkgo workers (1 for named non-conformance suites, otherwise 8)")
     parser.add_argument("--seed", type=int, default=int(time.time()), help="Ginkgo random seed")
-    parser.add_argument("--focus", default=DEFAULT_FOCUS, help="Ginkgo focus regex")
+    parser.add_argument("--non-conformance", choices=nonconformance.suites(),
+                        help="require every spec in this profile-specific suite to pass")
+    parser.add_argument("--focus", help="Ginkgo focus regex")
     parser.add_argument("--skip", default="", help="Ginkgo skip regex")
     parser.add_argument("--no-serial", action="store_true", help="omit the serial phase")
     parser.add_argument("--qualify", action="store_true", help="require every pinned spec to pass")
@@ -47,10 +50,22 @@ def arguments():
         parser.error(f"no pinned release for {args.version}")
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", args.target):
         parser.error("--target must be a name containing only letters, digits, dots, '_' or '-'")
+    if args.nodes is None:
+        args.nodes = 1 if args.non_conformance else 8
     if args.nodes < 1:
         parser.error("--nodes must be positive")
     if not 0 < args.seed < 2**63:
         parser.error("--seed must be a positive 64-bit signed integer")
+    if args.non_conformance:
+        if args.version != nonconformance.VERSION or args.qualify or args.focus is not None or args.skip or args.no_serial:
+            parser.error("--non-conformance requires v1.37.3 without --qualify or selection overrides")
+        if not args.list_only and not os.environ.get("KUBECONFIG"):
+            parser.error("--non-conformance requires an explicit fixture KUBECONFIG")
+        names = nonconformance.suite(args.version, args.non_conformance)["specs"]
+        # Ginkgo matches the suite description, one space, then the spec text.
+        args.focus = " (" + "|".join(map(re.escape, names)) + ")$"
+    elif args.focus is None:
+        args.focus = DEFAULT_FOCUS
     args.full = args.focus == DEFAULT_FOCUS and not args.skip and not args.no_serial
     if args.qualify and not args.full:
         parser.error("--qualify requires the full suite, including the serial phase")
@@ -137,7 +152,7 @@ def preflight(binary, args, out):
     list_path = out / "list-tests.txt"
     if capture([binary / "e2e.test", "--list-tests"], list_path):
         raise ValueError("e2e.test --list-tests failed. See list-tests.txt")
-    check_inventory(args.version, list_path)
+    check_inventory(args.version, list_path, non_conformance=bool(args.non_conformance))
 
     selection = {}
     for phase in PHASES[:1] if args.no_serial else PHASES:
@@ -151,17 +166,20 @@ def preflight(binary, args, out):
         selection[phase] = [case.name for case in cases if case.is_spec and case.status == "passed"]
     if not any(selection.values()):
         raise ValueError("no specs selected")
-    if args.full:
-        check_split(args.version, selection)
+    if args.full or args.non_conformance:
+        check_split(args.version, selection, args.non_conformance)
     return selection
 
 
-def cluster_metadata(kubectl, kubeconfig, out):
+def cluster_metadata(kubectl, kubeconfig, out, profile=None):
     command = [kubectl, f"--kubeconfig={kubeconfig}", "--request-timeout=20s", "get", "nodes", "-o", "json"]
     with (out / "nodes.stderr").open("wb") as err:
         data = subprocess.check_output(command, stderr=err)
+    items = json.loads(data)["items"]
+    if profile:
+        nonconformance.verify_fixture(profile, items, kubectl, kubeconfig, out)
     nodes = []
-    for item in json.loads(data)["items"]:
+    for item in items:
         info = item["status"].get("nodeInfo", {})
         nodes.append({
             "name": item["metadata"]["name"],
@@ -202,6 +220,7 @@ def main():
         "target": args.target,
         "mode": "list-only" if args.list_only else "qualification" if args.qualify else "diagnostic",
         "suite_version": args.version,
+        "non_conformance": args.non_conformance,
         "checksums": RELEASES[args.version][client],
         "revision": args.revision,
         "build_flags": args.build_flags,
@@ -228,12 +247,16 @@ def main():
             write_json(out / "selection.json", selection)
             if not args.list_only:
                 kubeconfig = Path(os.environ.get("KUBECONFIG") or Path.home() / ".kube/config").absolute()
+                profile = (nonconformance.suite(args.version, args.non_conformance)["profile"]
+                           if args.non_conformance else None)
                 try:
                     run["node_count"], run["node_platforms"] = cluster_metadata(
-                        binary / "kubectl", kubeconfig, out)
+                        binary / "kubectl", kubeconfig, out, profile)
                     if args.qualify and not run["node_count"]:
                         raise ValueError("qualification requires at least one registered Node")
                 except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as err:
+                    if args.non_conformance:
+                        raise
                     if args.qualify:
                         raise ValueError("could not record cluster node metadata. See nodes.stderr") from err
                     # Focused callers still get a report from the test binary if
@@ -250,7 +273,7 @@ def main():
                         write_json(metadata, run)
     except KeyboardInterrupt:
         run["problems"].append("runner interrupted")
-    except (OSError, ValueError, ET.ParseError, subprocess.CalledProcessError) as err:
+    except (KeyError, OSError, ValueError, ET.ParseError, subprocess.CalledProcessError) as err:
         run["problems"].append(str(err))
     run["seconds"] = int(time.monotonic() - start)
     write_json(metadata, run)

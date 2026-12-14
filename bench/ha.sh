@@ -143,7 +143,7 @@ runner_tools() {
   rroot lk5 'command -v jq >/dev/null || { apt-get update -qq >/dev/null; DEBIAN_FRONTEND=noninteractive apt-get install -y -qq jq >/dev/null; }'
   # The corpus and the benchmark drivers.
   tar -C "$ROOT" -czf "$STATE/compat.tgz" compat/run.sh compat/lib.sh compat/cases compat/charts.txt \
-    compat/conformance.sh compat/conformance_runner.py compat/conformance_summary.py compat/conformance-data \
+    compat/conformance.sh compat/conformance_runner.py compat/conformance_summary.py compat/nonconformance.py compat/conformance-data \
     compat/summary.py bench/node 2>/dev/null
   "$VM" scp lk5 "$STATE/compat.tgz" /tmp/compat.tgz
   r lk5 'mkdir -p ~/lk && tar -xzf /tmp/compat.tgz -C ~/lk'
