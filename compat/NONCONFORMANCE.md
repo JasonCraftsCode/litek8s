@@ -43,9 +43,10 @@ case/profile combinations. Sixteen repeat bundled scenarios against a
 different runtime or storage provider, giving **181 distinct names**
 and **197 profile-specific checks**. A CSI result needs the hostpath
 provisioner to be the default. A local-path pass cannot establish CSI
-coverage. The upstream DRA tests deploy their own test driver on an
-enabled cluster. A working device-plugin example alone cannot establish
-DRA compatibility.
+coverage. The seven DRA control-plane tests use synthetic devices and
+intentionally omit the node plugin. They wait for scheduling, allocation
+and release. Use [the example driver](../docs/dra.md) separately to
+exercise device preparation, CDI injection, restart and cleanup.
 
 The other 2,563 names remain outside these suites. These include driver
 matrices for cloud disks, iSCSI, NFS and local devices, mock CSI drivers,

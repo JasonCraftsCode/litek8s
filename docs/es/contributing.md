@@ -145,7 +145,7 @@ antes de empezar. Este ejemplo de Bash ejecuta la suite de acceso.
 | `bundled-*` | `SPEC12_PROFILE=bundled`, nodos pequeños, crun, red y almacenamiento local integrados |
 | `containerd` | `SPEC12_PROFILE=containerd`, CRI y CNI externos, sin pruebas del proveedor de políticas |
 | `csi`, `csi-lifecycle` | `SPEC12_PROFILE=csi SPEC12_CSI_DEFAULT=1`, controlador hostpath registrado como único aprovisionador predeterminado |
-| `dra` | `SPEC12_PROFILE=bundled SPEC12_ENABLE_DRA=1`, controlador de prueba de Kubernetes y casos de solicitudes de recursos |
+| `dra` | `SPEC12_PROFILE=bundled SPEC12_ENABLE_DRA=1`, asignación y liberación en el plano de control con dispositivos simulados y sin plugin de nodo |
 
 Las ejecuciones reales requieren el `KUBECONFIG` explícito del cluster de
 prueba. Comprueban la configuración de integración, el estado de los nodos,
