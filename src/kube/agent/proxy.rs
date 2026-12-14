@@ -683,7 +683,7 @@ impl Proxy {
     fn service_rules(&self, services: &Services, external_ports: Option<&BTreeMap<u16, PortKind>>) -> String {
         // Flush the external rules as well when a runtime stops using them.
         let mut out = format!("*nat\n:{CHAIN} - [0:0]\n:{LOCAL_EXTERNAL_CHAIN} - [0:0]\n");
-        let mut reject = String::new();
+        let mut filter = String::new();
         for ((ns, name), (svc, eps)) in &services.entries {
             // Pods reach the API server at its own address (what
             // kubernetes.default.svc resolves to) on the Service's port
@@ -701,6 +701,7 @@ impl Proxy {
             // Only IPv4 addresses (the rules are IPv4) and parsed ones.
             let ip = s(svc, "/spec/clusterIP");
             if ip.parse::<Ipv4Addr>().is_err() { continue; }
+            let local = (s(svc, "/spec/internalTrafficPolicy") == "Local").then_some(self.node.as_str());
             for port in svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten() {
                 let protocol = s(port, "/protocol").to_lowercase();
                 let protocol = if protocol.is_empty() { "tcp".to_string() } else { protocol };
@@ -708,19 +709,22 @@ impl Proxy {
                     continue;
                 }
                 let Some(svc_port) = port.get("port").and_then(Value::as_u64) else { continue };
-                let backends: Vec<Backend> = backends(port, eps.as_ref(), None).into_iter().filter(Backend::is_ipv4).collect();
+                let targets: Vec<_> = backends(port, eps.as_ref(), local).into_iter().filter(Backend::is_ipv4).collect();
                 let matching = format!("-d {ip}/32 -p {protocol} -m {protocol} --dport {svc_port}");
-                if backends.is_empty() {
-                    let _ = writeln!(reject, "-A {CHAIN} {matching} -j REJECT");
+                if targets.is_empty() {
+                    // Like kube-proxy, drop traffic excluded by Local and reject a port with no endpoints anywhere.
+                    let remote_only = local.is_some() && backends(port, eps.as_ref(), None).iter().any(Backend::is_ipv4);
+                    let action = if remote_only { "DROP" } else { "REJECT" };
+                    let _ = writeln!(filter, "-A {CHAIN} {matching} -j {action}");
                 }
-                dnat_backends(&mut out, CHAIN, &matching, (ip, svc_port), &backends, affinity_seconds(svc));
+                dnat_backends(&mut out, CHAIN, &matching, (ip, svc_port), &targets, affinity_seconds(svc));
             }
         }
         if let Some(bound) = external_ports {
             self.local_external_rules(&mut out, services, bound);
         }
         out.push_str("COMMIT\n");
-        let _ = write!(out, "*filter\n:{CHAIN} - [0:0]\n{reject}COMMIT\n");
+        let _ = write!(out, "*filter\n:{CHAIN} - [0:0]\n{filter}COMMIT\n");
         out
     }
 
@@ -1284,6 +1288,50 @@ mod tests {
         assert_eq!(proxy.port_target(30080, PortKind::NodePort, [192, 0, 2, 1].into(), None).backends.len(), 2);
         proxy.update("ns".into(), "web".into(), None, None);
         assert!(!proxy.rules(None).contains("DNAT"));
+    }
+
+    #[test]
+    fn internal_traffic_policy_local_limits_cluster_ip_but_not_node_port() {
+        let proxy = Proxy::new("local".into(), "192.0.2.10", None);
+        let svc = json!({"spec": {
+            "clusterIP": "10.43.0.20", "type": "NodePort", "internalTrafficPolicy": "Local", "sessionAffinity": "ClientIP",
+            "ports": [{"name": "http", "port": 80, "nodePort": 30080}]
+        }});
+        let eps = json!({"subsets": [{"addresses": [
+            {"ip": "10.42.1.8", "nodeName": "local"},
+            {"ip": "10.42.2.8", "nodeName": "remote"},
+            {"ip": "10.42.3.8"}
+        ], "ports": [{"name": "http", "port": 8080}]}]});
+        proxy.update("ns".into(), "web".into(), Some(svc), Some(eps));
+        let rules = proxy.rules(None);
+        assert!(rules.contains("-j DNAT --to-destination 10.42.1.8:8080"), "{rules}");
+        assert!(!rules.contains("10.42.2.8") && !rules.contains("10.42.3.8"), "{rules}");
+        assert_eq!(proxy.port_target(30080, PortKind::NodePort, [192, 0, 2, 1].into(), None).backends.len(), 3);
+    }
+
+    #[test]
+    fn internal_traffic_policy_local_drops_only_ports_with_remote_backends() {
+        let proxy = Proxy::new("local".into(), "192.0.2.10", None);
+        let mut svc = json!({"spec": {"clusterIP": "10.43.0.20", "internalTrafficPolicy": "Local", "ports": [
+            {"name": "dns", "port": 53, "protocol": "UDP"}, {"name": "http", "port": 80}
+        ]}});
+        let mut eps = json!({"subsets": [{"addresses": [{"ip": "10.42.1.8", "nodeName": "local"}],
+            "ports": [{"name": "dns", "port": 5353, "protocol": "UDP"}]}]});
+        proxy.update("ns".into(), "dns".into(), Some(svc.clone()), Some(eps.clone()));
+        assert!(proxy.rules(None).contains("-j DNAT --to-destination 10.42.1.8:5353"));
+
+        eps["subsets"][0]["addresses"][0] = json!({"ip": "10.42.2.8", "nodeName": "remote"});
+        proxy.update("ns".into(), "dns".into(), Some(svc.clone()), Some(eps.clone()));
+        let rules = proxy.rules(None);
+        assert!(rules.contains("-p udp -m udp --dport 53 -j DROP"), "{rules}");
+        assert!(rules.contains("-p tcp -m tcp --dport 80 -j REJECT"), "{rules}");
+        assert!(!rules.contains("DNAT"), "{rules}");
+
+        svc["spec"]["internalTrafficPolicy"] = json!("Cluster");
+        proxy.update("ns".into(), "dns".into(), Some(svc), Some(eps));
+        let rules = proxy.rules(None);
+        assert!(rules.contains("-j DNAT --to-destination 10.42.2.8:5353"), "{rules}");
+        assert!(!rules.contains("DROP"), "{rules}");
     }
 
     #[test]

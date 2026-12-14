@@ -252,6 +252,13 @@ they are removed from `spec.ports[].nodePort`. Use it for a provider
 that routes directly to Pods. The bundled frontend can relay directly
 from the Service port when automatic NodePorts are disabled.
 
+By default, ClusterIP traffic can reach ready endpoints on any node.
+With `internalTrafficPolicy: Local`, the bundled proxy uses only ready
+endpoints on the client's node. If a port has ready endpoints only on
+other nodes, the proxy drops packets to that ClusterIP port. If the port
+has no ready endpoints anywhere, it rejects connections. NodePort and
+LoadBalancer routing remain independent of this setting.
+
 For a LoadBalancer with `externalTrafficPolicy: Local`, the API allocates
 `healthCheckNodePort` from the same range as NodePorts even when data
 NodePort allocation is off. An HTTP request to that port on each node

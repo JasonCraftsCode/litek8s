@@ -260,6 +260,14 @@ asignados hasta que se quiten de `spec.ports[].nodePort`. Úsalo si el
 proveedor enruta directamente a los Pods. El frontend integrado también
 puede reenviar directamente desde el puerto del Service en ese caso.
 
+Por defecto, el tráfico a la ClusterIP puede llegar a endpoints listos de
+cualquier nodo. Con `internalTrafficPolicy: Local`, el proxy integrado usa
+solo los endpoints listos del nodo del cliente. Si un puerto solo tiene
+endpoints listos en otros nodos, el proxy descarta los paquetes dirigidos
+a ese puerto de la ClusterIP. Si no hay endpoints listos para el puerto
+en ningún nodo, rechaza las conexiones. Este ajuste no afecta al
+enrutamiento de NodePort ni de LoadBalancer.
+
 Con `externalTrafficPolicy: Local`, la API asigna `healthCheckNodePort` del
 mismo rango que los NodePorts aunque su asignación para datos esté
 desactivada. Una petición HTTP a ese puerto devuelve 200 si el nodo tiene
