@@ -13,6 +13,7 @@ import xml.etree.ElementTree as ET
 import conformance_summary as reports
 from conformance_runner import RELEASES
 import nonconformance as nc
+import nonconformance_setup as setup
 
 CATALOG = Path(__file__).with_name(f"nonconformance-catalog-{nc.VERSION}.csv")
 PROFILES = ("bundled", "containerd", "csi", "csi-mock", "dra", "capacity",
@@ -99,6 +100,9 @@ def check_report(root, rows, *, live):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=PROFILES)
+    parser.add_argument("--bundled-pass", action="store_true", help="require a recorded pass without cluster extensions")
+    parser.add_argument("--setup", choices=setup.SETUPS, help="filter by deployment requirement")
+    parser.add_argument("--extension", type=str.strip, help="match part of the extension name, case-insensitive")
     parser.add_argument("--priority", choices=PRIORITIES)
     parser.add_argument("--status", choices=OUTCOMES)
     parser.add_argument("--sig", help="SIG without the sig- prefix, e.g. storage")
@@ -114,8 +118,12 @@ def main():
     with CATALOG.open(newline="") as f:
         rows = list(csv.DictReader(f))
     validate(rows)
+    if args.extension == "":
+        parser.error("extension name must not be empty")
+    filters = (args.profile, args.priority, args.status, args.sig, args.setup, args.extension)
+    filtered = args.bundled_pass or any(v is not None for v in filters)
     if args.check_inventory:
-        if any(v is not None for v in (args.profile, args.priority, args.status, args.sig, args.ids)):
+        if filtered or args.ids is not None:
             parser.error("--check-inventory needs the full inventory")
         check_report(args.check_inventory, rows, live=False)
         print(f"Verified {len(rows)} names and both Ginkgo phases. No live tests.")
@@ -126,7 +134,7 @@ def main():
             parser.error("unknown or duplicate ID")
         rows = [r for r in rows if r["id"] in ids]
     if args.check_live or args.focus:
-        if not args.ids or any((args.profile, args.priority, args.status, args.sig)):
+        if not args.ids or filtered:
             parser.error("use explicit --ids without other filters")
         if len({r["profile"] for r in rows}) != 1:
             parser.error("select one fixture per run")
@@ -140,7 +148,13 @@ def main():
             check_report(args.check_live, rows, live=True)
             print(f"Verified {len(rows)} live passes.")
         return
-    for key, value in (("profile", args.profile), ("priority", args.priority), ("x86_64", args.status)):
+    rows = [setup.annotate(r) for r in rows]
+    if args.bundled_pass:
+        rows = [r for r in rows if r["bundled_pass"] == "yes"]
+    if args.extension:
+        rows = [r for r in rows if args.extension.casefold() in r["extensions"].casefold()]
+    for key, value in (("setup", args.setup), ("profile", args.profile),
+                       ("priority", args.priority), ("x86_64", args.status)):
         if value:
             rows = [r for r in rows if r[key] == value]
     if args.sig:

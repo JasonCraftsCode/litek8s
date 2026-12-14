@@ -183,8 +183,28 @@ explica los requisitos y distingue los diagnósticos de las suites
 periódicas. Consulta el catálogo localmente o compruébalo con un inventario
 nuevo sin usar un cluster.
 
+Usa `--bundled-pass` para consultar los éxitos registrados en Linux x86_64
+con crun, la red integrada y el almacenamiento local. Incluye nodos más
+grandes y zonas adicionales. `--profile bundled` selecciona el entorno
+original con cualquier resultado. Usa `--setup` para agrupar por despliegue y
+`--extension` para buscar la integración usada o propuesta. Consulta
+`setup_note` y `requirement` antes de ejecutar las pruebas. Una extensión
+puede formar parte del entorno sin ser imprescindible para el comportamiento.
+Un fallo puede requerir una corrección en litek8s.
+
+El CSV marca `bundled_pass` como `yes` o `unproven`. El grupo `opt-in`
+separa las opciones integradas como DRA con inventario sintético de las
+pruebas que cargan un complemento de nodo. `--status` y el resumen conservan
+el resultado original de `x86_64`. Usa `assessed_outcome` al exportar para
+excluir el éxito local sin verificar del caso de aprovisionamiento 1534.
+Los filtros solo se aplican a consultas del catálogo. Usa identificadores
+explícitos para seleccionar pruebas en vivo y comprobar los informes.
+
 ```bash
 python3 compat/nonconformance_catalog.py
+python3 compat/nonconformance_catalog.py --bundled-pass --priority P0 --csv
+python3 compat/nonconformance_catalog.py --setup opt-in --csv
+python3 compat/nonconformance_catalog.py --extension 'CSI hostpath' --csv
 python3 compat/nonconformance_catalog.py --profile bundled --priority P0 --status failed --csv
 python3 compat/nonconformance_catalog.py --sig storage --csv
 (

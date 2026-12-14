@@ -66,6 +66,38 @@ live result there. No ARM64 run fills a gap in the Fedora column.
 | upstream | 69 | 0 | 0 | 0 | 52 | 0 | 0 | 0 | 17 |
 | Total | 2,744 | 862 | 635 | 3 | 144 | 7 | 87 | 37 | 969 |
 
+### Which tests passed with just litek8s?
+
+Run `python3 compat/nonconformance_catalog.py --csv` for the annotated
+inventory. The source CSV retains the historical verdicts. The export
+adds `bundled_pass`, `setup`, `extensions`, `setup_note` and `assessed_outcome`.
+A blank extension means no extra cluster plugin has been identified.
+Always check the setup and prerequisites. No deployment label promises
+that a failed test will pass after installing a plugin.
+
+| Setup | Cases | Credited passes | What the run establishes |
+| --- | ---: | ---: | --- |
+| bundled | 1,189 | 705 | 701 passes on the bundled profile, 732–733 on larger nodes and 1087–1088 across three zones |
+| opt-in | 43 | 16 | DRA API and control-plane checks without a registered node plugin account for all 16 passes |
+| extension | 397 | 124 | 73 hostpath CSI, 30 dual-stack, 12 CSI mock, 5 DRA driver and 4 containerd runtime checks passed |
+| fixture | 148 | 16 | Larger HPA tests passed using containerd and external CNI. Their dependency on those extensions is unproven |
+| feature | 284 | 0 | Missing functionality, including native volume sources that a CSI driver cannot replace in these tests |
+| provider | 527 | 0 | Provider-specific checks, including private platforms and the parameterized provisioning case |
+| windows | 42 | 0 | Windows workers, including three node log queries outside sig-windows |
+| excluded | 114 | 0 | Upstream exclusions, unsupported driver combinations or mutually exclusive provider checks |
+
+The 705 passes used crun, built-in networking and local storage with no
+additional cluster plugin. They still require Linux host tools, images,
+test workloads and the indicated hardware or node topology. They span
+multiple revisions. Use `--bundled-pass --csv` for the exact names.
+`unproven` includes tests never attempted on this stack. Test-supplied
+workloads such as an admission webhook do not count as installed plugins.
+
+The [parameterized provisioning loop](https://github.com/kubernetes/kubernetes/blob/f81a9c5f95912fd97b7c8aa4966301aeae84a253/test/e2e/storage/volume_provisioning.go#L239-L266)
+in 1534 bypasses every storage class on local and skeleton. The export
+therefore credits 861 of 862 recorded passes. Require a supported provider
+and evidence of actual provisioning before promoting that result.
+
 ### How to use the results
 
 Read a row as evidence for that test, revision and configuration. The

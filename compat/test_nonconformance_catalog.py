@@ -13,6 +13,69 @@ import nonconformance_catalog as catalog
 import test_conformance as fixtures
 
 
+class DeploymentTests(unittest.TestCase):
+    def query(self, *args):
+        out = io.StringIO()
+        with patch("sys.argv", ["catalog", "--csv", *args]), contextlib.redirect_stdout(out):
+            catalog.main()
+        return {int(r["id"]): r for r in csv.DictReader(io.StringIO(out.getvalue()))}
+
+    def test_full_inventory_and_bundled_evidence(self):
+        rows = self.query()
+        self.assertEqual(set(rows), set(range(2744)))
+        self.assertEqual({r["setup"] for r in rows.values()}, set(catalog.setup.SETUPS))
+        for i, row in rows.items():
+            self.assertTrue(row["setup_note"], i)
+            if row["setup"] == "extension":
+                self.assertTrue(row["extensions"], i)
+            native = row["profile"] in ("bundled", "zones") or i in (732, 733)
+            expected = native and row["x86_64"] == "passed"
+            self.assertEqual(row["bundled_pass"], "yes" if expected else "unproven", i)
+            if expected:
+                self.assertEqual((row["setup"], row["extensions"]), ("bundled", ""), i)
+        self.assertEqual(set(self.query("--bundled-pass")),
+                         {i for i, r in rows.items() if r["bundled_pass"] == "yes"})
+
+    def test_pinned_requirements_fail_closed(self):
+        rows = self.query()
+        self.assertEqual(catalog.setup.HOSTPATH_EXCLUSIONS,
+                         {i for i, r in rows.items() if r["requirement"].startswith("Upstream csi-hostpath skips")})
+        with patch.object(catalog.nc, "INVENTORY_SHA256", "another version"):
+            with self.assertRaisesRegex(ValueError, "review deployment requirements"):
+                catalog.setup.annotate(rows[0])
+
+    def test_setup_and_outcome_are_independent(self):
+        rows = self.query("--ids", "59,198,732,980,1039,1087,1121,1299,1534,1543,1773,2085,2709")
+        self.assertEqual(rows[198]["setup"], "fixture")
+        self.assertEqual(rows[198]["bundled_pass"], "unproven")
+        for i in (732, 1087, 1543):
+            self.assertEqual(rows[i]["bundled_pass"], "yes")
+        self.assertIn("containerd", rows[1543]["prior_other"])
+        for i in (59, 980, 1121):
+            self.assertEqual(rows[i]["setup"], "opt-in")
+            self.assertFalse(rows[i]["extensions"])
+        self.assertIn("DRA test driver", rows[1039]["extensions"])
+        self.assertIn("CSI hostpath", rows[1299]["extensions"])
+        self.assertEqual(rows[1534]["x86_64"], "passed")
+        self.assertEqual(rows[1534]["assessed_outcome"], "unverified")
+        self.assertEqual(rows[1773]["setup"], "excluded")
+        self.assertEqual(rows[2085]["bundled_pass"], "unproven")
+        self.assertEqual(rows[2709]["setup"], "windows")
+
+    def test_filter_intersection_and_explicit_report_selection(self):
+        rows = self.query("--extension", "cSi HOSTPATH", "--setup", "extension",
+                          "--status", "passed", "--ids", "1299,1300,980")
+        self.assertEqual(list(rows), [1299])
+        for args in (["--ids", "1299", "--focus", "--bundled-pass"],
+                     ["--check-inventory", "report", "--setup", "bundled"],
+                     ["--ids", "980", "--check-live", "report", "--extension", "DRA"],
+                     ["--extension", "  "], ["--setup", "windows", "--bundled-pass"]):
+            with self.subTest(args=args), patch("sys.argv", ["catalog", *args]), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
+                catalog.main()
+            self.assertEqual(stop.exception.code, 2)
+
+
 class CatalogTests(unittest.TestCase):
     def test_checked_in_inventory(self):
         with catalog.CATALOG.open(newline="") as source:

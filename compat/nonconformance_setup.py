@@ -1,0 +1,184 @@
+"""Deployment requirements for the digest-checked v1.37.3 catalog.
+
+Keep the original run, the setup for a meaningful check and the evidence
+for a bundled pass separate. A tested combination is not a minimum dependency.
+"""
+
+import re
+
+import nonconformance as nc
+
+SETUPS = ("bundled", "opt-in", "extension", "fixture", "feature", "provider",
+          "windows", "excluded")
+# ID ranges below are only valid for this exact sorted upstream inventory.
+INVENTORY = "239fa63b35ff8f5c64475ec04cebabc025f5e050c7de5df331d7e3acba1bb258"
+# These driver/pattern pairs are excluded by the pinned hostpath suite.
+HOSTPATH_EXCLUSIONS = {
+    1247, 1256, 1258, 1261, 1265, 1266, 1267, 1268, 1270, 1272, 1291, 1293,
+    1295, 1297, 1336, 1337, 1338, 1341, 1344, 1351, 1354, 1356, 1358, 1360,
+    1368, 1376, 1378,
+}
+
+
+def platform(i, spec):
+    clauses = [set(names.split(",")) for names in re.findall(r"\[Provider:([^\]]+)\]", spec)]
+    if clauses:
+        allowed = set.intersection(*clauses)
+        if not allowed:
+            return "excluded", "", "Driver and disruption suite provider lists have no common provider."
+        if "local" not in allowed:
+            providers = " or ".join(sorted(allowed))
+            driver = re.search(r"\[Driver: ([^\]]+)\]", spec)
+            extra = driver[1] if driver else {
+                37: "Standalone etcd", 38: "Standalone etcd", 104: "Cloud LoadBalancer controller",
+                140: "GCE private registry", 142: "GCE private registry", 568: "Node Problem Detector",
+                1071: "crictl", 1530: "Default dynamic provisioner", 1531: "Default dynamic provisioner",
+                1532: "Default dynamic provisioner", 1535: "AWS EBS and KMS", 2703: "GCE PD",
+            }.get(i, "")
+            if i in (1065, 1066, 1067):
+                extra = "NVIDIA device plugin and CUDA"
+            return "provider", extra, f"Requires {providers}. Check the provider-specific prerequisite."
+    if i == 1534:
+        # volume_provisioning.go filters subcases inside the test, after selection.
+        return ("provider", "Cloud storage provisioner",
+                "On local or skeleton all subcases are bypassed. Require real provisioning on a listed provider.")
+    if i in (1075, 1076, 1082) or spec.startswith("[sig-windows]"):
+        extra = ""
+        if i == 2709:
+            extra = "Windows device plugin"
+        elif 2723 <= i <= 2725:
+            extra = "gMSA admission and domain integration"
+        return "windows", extra, "Use compatible Windows workers and images."
+    if "gce-localssd-scsi-fs" in spec:
+        return "fixture", "", "Requires the GCE local SSD layout. Local emulation cannot qualify GCE."
+
+
+def storage(i, row):
+    spec = row["spec"]
+    mock = row["profile"] == "csi-mock"
+    if 1120 <= i <= 1122:
+        return "opt-in", "", "The --enable-csi fixture tests scheduling with a deliberately absent driver."
+    if i == 1533:
+        return "extension", "External NFS provisioner", "Also needs provisioner RBAC and in-tree NFS support."
+    if 2681 <= i <= 2699:
+        return ("fixture", "CSI hostpath in the recorded fixture",
+                "Requires volume metrics from the specified component. A storage driver alone is insufficient.")
+    if not mock and i in HOSTPATH_EXCLUSIONS:
+        return "excluded", "", "Upstream excludes this exact hostpath pattern. Use a supported variant separately."
+    parts = ["Upstream CSI mock" if mock else "CSI hostpath"]
+    details = ["Enable --enable-csi on the server and nodes."]
+    if mock:
+        details.append("Use the upstream mock fixture for its RPC checks.")
+        if row["x86_64"] == "blocked":
+            details.append("Verify node-visible publication before retrying.")
+    elif "CSI Ephemeral-volume" not in spec:
+        parts.append("external provisioner")
+        details.append("Use the hostpath StorageClass as default.")
+    if mock and ("Dynamic provisioning" in spec or 1182 <= i <= 1196):
+        parts.append("external provisioner")
+    if "snapshot" in spec.lower() or 1221 <= i <= 1224:
+        parts.append("snapshot CRDs, controller and CSI snapshotter")
+    if "volume-expand" in spec or "volume-modify" in spec or 1182 <= i <= 1196:
+        parts.append("external resizer")
+    if i == 1306:
+        details.append("Needs crictl and a CRI runtime for the upstream disruption helper.")
+    if "volume-modify" in spec:
+        details.append("Enable VolumeAttributesClass support in both sidecars.")
+    if "any volume data source" in spec:
+        parts.append("volume populator CRD and controller")
+    if "Generic Ephemeral-volume" in spec or "Ephemeral Snapshot" in spec:
+        details.append("Verify a Pod-owned PVC and its backing volume.")
+    if "SELinux" in spec or 1135 <= i <= 1175:
+        details.append("Requires SELinux-enabled nodes.")
+    return "extension", ", ".join(parts), " ".join(details)
+
+
+def devices(i):
+    if i in (59, 934, 935) or 955 <= i <= 988 or 999 <= i <= 1001:
+        return ("opt-in", "", "Recorded with --enable-dra. API or synthetic control-plane test without "
+                "a registered node driver. This does not prove device preparation.")
+    driver = "Upstream DRA test driver"
+    note = "Enable --enable-dra and provide plugin registration and CDI support."
+    if i in (941, 953, 954, 1028):
+        driver += ", sample device plugin"
+        note += " Also enable --enable-device-plugins and provide the device paths."
+    if i == 950:
+        note += "Zero-request control, no allocation expected."
+    if 1047 <= i <= 1049:
+        note += "Match the driver RPC versions in the test name."
+    return "extension", driver, note
+
+
+def requirements(row):
+    i = int(row["id"])
+    p = row["profile"]
+    gate = platform(i, row["spec"])
+    if gate:
+        return gate
+    if p == "upstream" or i in (9, 10):
+        return "excluded", "", "Upstream or driver excludes this combination. See requirement and note."
+    if p in ("csi", "csi-mock"):
+        return storage(i, row)
+    if p == "dra":
+        return devices(i)
+    if p == "dual-stack":
+        return ("extension", "Dual-stack CNI, kube-router, kube-proxy",
+                "Recorded external network stack. Verify IPv4 and IPv6 routing, including egress where tested.")
+    if p == "containerd":
+        return ("extension", "containerd CRI, runc, CNI",
+                "Configure RuntimeClass test-handler and an unknown handler control.")
+    if p == "zones":
+        return "bundled", "", "Six nodes in three zones with built-in networking. Requires topology labels."
+    if p == "capacity":
+        if i in (732, 733):
+            return "bundled", "", "2 GiB bundled nodes to reach quota validation."
+        return ("fixture", "containerd CRI, runc, CNI in the recorded run",
+                "Built-in HPA on 2 vCPU, 2.5 GiB nodes. Retest at equal capacity with crun to establish a bundled pass.")
+    if p == "infrastructure":
+        if i == 2679:
+            return "fixture", "Kind and CSI", "Requires static Pod manifests and control over kubelet shutdown."
+        extra = "NFS server and client" if 2564 <= i <= 2566 else ""
+        return ("fixture", extra,
+                "Needs a separately restartable kubelet and SSH. The native node agent is integrated.")
+    if p == "unsupported":
+        if 1934 <= i <= 2012:
+            return "feature", "iSCSI target and node initiator", "Requires in-tree iSCSI support. CSI uses another source."
+        if 2328 <= i <= 2453 or 2573 <= i <= 2584:
+            return "feature", "NFS server and node clients", "Requires in-tree NFS support. NFS CSI cannot substitute."
+        if "FlexVolume" in row["requirement"]:
+            return "feature", "FlexVolume executable", "Requires legacy node plugin discovery and lifecycle support."
+        return "feature", "", "Requires the named product feature or storage mode. No plugin-only solution established."
+    if p != "bundled":
+        raise ValueError(f"no deployment classification for {p} at {i}")
+    if i in (190, 223):
+        return "extension", "External metrics APIService", "The test supplies the adapter. Verify aggregation and HPA support."
+    if i in (224, 225):
+        return "extension", "DNS Deployment and DNS autoscaler", "Case 225 also needs automatic node scaling."
+    if 312 <= i <= 314:
+        return "extension", "CoreDNS or kube-dns", "Requires a configurable, restartable DNS Deployment."
+    if i in (334, 336, 337, 340):
+        return "extension", "External LoadBalancer controller", "Verify UDP or cleanup finalizers as specified by the test."
+    if i == 549:
+        return "extension", "Image credential provider", "Configure the node credential executable and a private registry."
+    if i in (1073, 1074):
+        return "feature", "NFS server and node clients", "Requires NFS mount support and a controlled server outage."
+    if i in (99, 468):
+        return "fixture", "kube-proxy", "Requires an independently managed proxy with the specified restart controls."
+    if i in (100, 294, 296, 467):
+        return "fixture", "", "Requires a separately deployed upstream component. See the test prerequisite."
+    return "bundled", "", "Built-in path. Check the outcome and any workload, host or feature prerequisites."
+
+
+def annotate(row):
+    if nc.INVENTORY_SHA256 != INVENTORY:
+        raise ValueError("review deployment requirements for the new inventory")
+    setup, extensions, note = requirements(row)
+    outcome = row["x86_64"]
+    if row["id"] == "1534" and outcome == "passed":
+        outcome = "unverified"
+    # Never infer a native pass from a delegated run, even for built-in APIs.
+    native = (row["profile"] in ("bundled", "zones") or
+              (row["profile"] == "capacity" and row["id"] in ("732", "733")))
+    verified = native and setup == "bundled" and outcome == "passed"
+    return dict(row, bundled_pass="yes" if verified else "unproven", setup=setup,
+                extensions=extensions, setup_note=note, assessed_outcome=outcome)

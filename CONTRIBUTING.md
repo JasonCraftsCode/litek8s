@@ -171,8 +171,26 @@ explains prerequisites and distinguishes diagnostic results from the
 smaller recurring suites. Query the catalog locally or verify it against a
 fresh inventory without a cluster.
 
+Use `--bundled-pass` for recorded Linux x86_64 passes with crun, built-in
+networking and local storage. This includes larger nodes and extra zones.
+`--profile bundled` selects the original fixture regardless of outcome.
+Use `--setup` to group by deployment and `--extension` to search the recorded
+or proposed integration. Read `setup_note` and `requirement` before running.
+An extension can be part of the fixture without being necessary for the
+behavior. A failure can still require a product fix.
+
+The CSV marks `bundled_pass` as `yes` or `unproven`. The `opt-in` group
+separates built-in options such as DRA with synthetic inventory from
+tests that load a node plugin. `--status` and the summary retain the original
+`x86_64` result. Use `assessed_outcome` in exports to exclude the unverified
+local provisioning pass at ID 1534. The filters apply only to catalog
+queries. Keep live selection and report checks on explicit IDs.
+
 ```bash
 python3 compat/nonconformance_catalog.py
+python3 compat/nonconformance_catalog.py --bundled-pass --priority P0 --csv
+python3 compat/nonconformance_catalog.py --setup opt-in --csv
+python3 compat/nonconformance_catalog.py --extension 'CSI hostpath' --csv
 python3 compat/nonconformance_catalog.py --profile bundled --priority P0 --status failed --csv
 python3 compat/nonconformance_catalog.py --sig storage --csv
 (
