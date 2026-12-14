@@ -6,6 +6,7 @@ use std::sync::RwLock;
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrinterColumn {
@@ -36,6 +37,8 @@ pub struct ResourceType {
     pub printer_columns: Vec<PrinterColumn>,
     /// Defined by a CustomResourceDefinition (no strategic merge patch).
     pub custom: bool,
+    /// Kubernetes StorageVersionHash, shared by all served versions of a CRD.
+    pub storage_version_hash: Option<[u8; 8]>,
     /// Served by an extension API server behind an APIService; listed in
     /// discovery here, every request proxied (see `aggregator.rs`).
     pub aggregated: bool,
@@ -194,6 +197,7 @@ fn builtin_type(&(group, version, kind, plural, short, namespaced, has_status, h
         has_scale,
         printer_columns: Vec::new(),
         custom: false,
+        storage_version_hash: None,
         aggregated: false,
         legacy_discovery: None,
     }
@@ -507,6 +511,13 @@ pub fn crd_types(crd: &Value) -> Result<Vec<ResourceType>> {
         .get("versions")
         .and_then(Value::as_array)
         .context("CRD spec.versions is required")?;
+    let storage_version_hash = versions.iter()
+        .find(|v| v["served"] == true && v["storage"] == true)
+        .and_then(|v| v["name"].as_str())
+        .map(|name| {
+            let digest = Sha256::digest(format!("{group}/{name}/{kind}"));
+            digest[..8].try_into().unwrap()
+        });
     let mut types = Vec::new();
     for version in versions {
         // A path stored by an older server must not hide the resource or
@@ -547,6 +558,7 @@ pub fn crd_types(crd: &Value) -> Result<Vec<ResourceType>> {
             has_scale: scale.is_some(),
             printer_columns,
             custom: true,
+            storage_version_hash,
             aggregated: false,
             legacy_discovery: None,
         });

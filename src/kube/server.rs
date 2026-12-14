@@ -2429,7 +2429,7 @@ fn ordinary_request_deadline(started: Instant, timeout: Option<&str>) -> Result<
     let limit = match timeout.filter(|timeout| !timeout.is_empty()) {
         Some(timeout) => {
             let nanos = super::cel::eval::parse_go_duration(timeout)
-                .map_err(|error| ApiError::bad_request(format!("invalid timeout: {error}")))?;
+                .map_err(|error| ApiError::bad_request(format!("invalid timeout specified in the request URL - {error}")))?;
             if nanos > 0 {
                 DEFAULT_REQUEST_TIMEOUT.min(Duration::from_nanos(nanos as u64))
             } else {
@@ -3699,7 +3699,7 @@ fn versioned_builtin(rt: &ResourceType) -> bool {
 
 fn serve_builtin(rt: &ResourceType, mut object: Value) -> Value {
     if is_pods(rt) {
-        default_pod_scheduler(&mut object);
+        default_pod_fields(&mut object);
         object
     } else if super::controllers::hpa::api::versioned(rt) {
         super::controllers::hpa::api::serve_as(rt, object)
@@ -3710,9 +3710,9 @@ fn serve_builtin(rt: &ResourceType, mut object: Value) -> Value {
     }
 }
 
-fn default_pod_scheduler(pod: &mut Value) {
+fn default_pod_fields(pod: &mut Value) {
     if let Some(spec) = pod.get_mut("spec").and_then(Value::as_object_mut) {
-        defaults::default_scheduler(spec);
+        defaults::pod_object_fields(spec);
     }
 }
 
@@ -4078,7 +4078,7 @@ fn finish_pod_create(rt: &ResourceType, name: &str, pod: &mut Value) -> Result<(
     if !is_pods(rt) {
         return Ok(());
     }
-    default_pod_scheduler(pod);
+    default_pod_fields(pod);
     if pod_node_assignment(pod).is_some() && !pod_scheduling_gates(pod).is_empty() {
         return Err(ApiError::invalid_fields(rt, name, &[
             "spec.nodeName: Forbidden: cannot be set until all schedulingGates have been cleared".into(),
@@ -4207,7 +4207,7 @@ fn finish_pod_update(rt: &ResourceType, name: &str, old: &Value, new: &mut Value
     // Compare the admitted object with the version used to prepare the write.
     // Only the bundled scheduler may supply its selected node here. The
     // Binding endpoint checks its own preconditions and commits separately.
-    default_pod_scheduler(new);
+    default_pod_fields(new);
     let mut errs = Vec::new();
     let node_matches = match scheduled_node {
         Some(node) => pod_node_assignment(new).and_then(Value::as_str) == Some(node),
@@ -6606,7 +6606,7 @@ impl ApiState {
         new["kind"] = json!(rt.kind);
         new["apiVersion"] = json!(rt.api_version());
         if is_pods(rt) {
-            default_pod_scheduler(&mut new);
+            default_pod_fields(&mut new);
         }
         if !new.get("metadata").is_some_and(Value::is_object) {
             new["metadata"] = json!({});
@@ -10687,7 +10687,13 @@ mod tests {
         let regular = Full::new(Bytes::from_static(b"{}"));
         let deadline = ordinary_request_deadline(Instant::now(), Some("1s")).unwrap();
         assert_eq!(read_request_body(regular, deadline).await.unwrap(), "{}");
-        assert!(ordinary_request_deadline(received, Some("invalid")).is_err());
+        let invalid = ordinary_request_deadline(received, Some("invalid")).unwrap_err();
+        assert_eq!(invalid.code, StatusCode::BAD_REQUEST);
+        assert!(invalid.message.contains("invalid timeout specified in the request URL"));
+        for timeout in ["0s", "3m"] {
+            let deadline = ordinary_request_deadline(received, Some(timeout)).unwrap();
+            assert_eq!(deadline.into_std(), received + DEFAULT_REQUEST_TIMEOUT);
+        }
     }
 
     #[tokio::test]
@@ -10700,6 +10706,40 @@ mod tests {
         let mut checkpoint = std::pin::pin!(list_work_checkpoint(None, &mut started));
         assert!(futures_util::poll!(&mut checkpoint).is_pending());
         checkpoint.await.unwrap();
+    }
+
+    #[test]
+    fn negative_pod_grace_period_defaults_on_create_and_update() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        for (name, seconds, expected) in [("negative", -1, 1), ("zero", 0, 0), ("positive", 5, 5)] {
+            let mut pod = api.create_object("", "pods", Some("default"), json!({
+                "metadata": {"name": name},
+                "spec": {"containers": [{"name": "app", "image": "busybox"}], "terminationGracePeriodSeconds": seconds}
+            }))?;
+            assert_eq!(pod["spec"]["terminationGracePeriodSeconds"], expected);
+            let generation = pod["metadata"]["generation"].clone();
+            pod["spec"]["terminationGracePeriodSeconds"] = json!(seconds);
+            let updated = api.update_object("", "pods", pod)?;
+            assert_eq!(updated["spec"]["terminationGracePeriodSeconds"], expected);
+            assert_eq!(updated["metadata"]["generation"], generation);
+        }
+        let mut template = json!({"spec": {"terminationGracePeriodSeconds": -8}});
+        defaults::pod_template(&mut template, "");
+        assert_eq!(template["spec"]["terminationGracePeriodSeconds"], -8);
+
+        // Older snapshots may contain negative values. GET and LIST must
+        // agree without rewriting the stored Pod.
+        let key = ObjectKey::new("", "pods", "default", "legacy");
+        let stored = api.store.create(key.clone(), json!({
+            "metadata": {"name": "legacy"},
+            "spec": {"schedulerName": "alternate", "terminationGracePeriodSeconds": -8}
+        })).unwrap();
+        let served = serve_builtin(&api.builtin("", "pods"), stored.clone());
+        assert_eq!(served["spec"]["terminationGracePeriodSeconds"], 1);
+        let listed = api.store.list_one(&key, true).0.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&listed)?, served);
+        assert_eq!(api.store.get(&key), Some(stored));
+        Ok(())
     }
 
     #[test]

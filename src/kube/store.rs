@@ -334,11 +334,11 @@ impl Stored {
     }
 
     fn with_json(key: &ObjectKey, obj: &Value, rv: u64, json: Arc<[u8]>) -> Self {
-        let api_json = if key.group.is_empty() && key.resource == "pods" && obj["spec"].is_object()
-            && super::defaults::scheduler_name_is_unset(obj.pointer("/spec/schedulerName"))
+        let api_json = if key.group.is_empty() && key.resource == "pods" && let Some(spec) = obj["spec"].as_object()
+            && (super::defaults::scheduler_name_is_unset(spec.get("schedulerName")) || super::defaults::negative_grace_period(spec))
         {
             let mut defaulted = obj.clone();
-            super::defaults::default_scheduler(defaulted["spec"].as_object_mut().unwrap());
+            super::defaults::pod_object_fields(defaulted["spec"].as_object_mut().unwrap());
             serde_json::to_vec(&defaulted).ok().map(Arc::from)
         } else {
             None

@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
 use super::aggregator::{self, CUSTOM_METRICS, EXTERNAL_METRICS};
@@ -153,7 +154,7 @@ pub fn resource_list(registry: &Registry, group: &str, version: &str) -> Value {
             resources.push(entry);
             continue;
         }
-        resources.push(json!({
+        let mut resource = json!({
             "name": rt.plural,
             "singularName": rt.singular,
             "namespaced": rt.namespaced,
@@ -161,7 +162,11 @@ pub fn resource_list(registry: &Registry, group: &str, version: &str) -> Value {
             "verbs": rt.verbs(),
             "shortNames": rt.short_names,
             "categories": rt.categories,
-        }));
+        });
+        if let Some(hash) = rt.storage_version_hash {
+            resource["storageVersionHash"] = json!(STANDARD.encode(hash));
+        }
+        resources.push(resource);
         for sub in subresources(&rt) {
             let (sub_group, sub_version, kind) = sub_kind(&rt, sub);
             resources.push(json!({
@@ -325,5 +330,42 @@ pub(crate) fn gv_path(group: &str, version: &str) -> String {
         format!("api/{version}")
     } else {
         format!("apis/{group}/{version}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crd_discovery_hash_tracks_the_served_storage_version() -> anyhow::Result<()> {
+        let registry = Registry::with_builtins();
+        let group = "order.example.test";
+        let mut crd = json!({"spec": {
+            "group": group, "names": {"kind": "Pool", "plural": "pools"},
+            "versions": [
+                {"name": "v2beta1", "served": true, "storage": false, "subresources": {"status": {}}},
+                {"name": "v1", "served": true, "storage": true, "subresources": {"status": {}}}
+            ]
+        }});
+        // Kubernetes StorageVersionHash(group, storageVersion, "Pool").
+        for (beta, expected) in [(false, "SSkbGylULRA="), (true, "t2fHVPBACtc=")] {
+            crd["spec"]["versions"][0]["storage"] = json!(beta);
+            crd["spec"]["versions"][1]["storage"] = json!(!beta);
+            registry.register_crd(&crd)?;
+            for version in ["v1", "v2beta1"] {
+                let list = resource_list(&registry, group, version);
+                let resources = &list["resources"];
+                assert_eq!(resources[0]["storageVersionHash"], expected);
+                assert_eq!(resources[1]["name"], "pools/status");
+                assert!(resources[1].get("storageVersionHash").is_none());
+            }
+        }
+        crd["spec"]["versions"][0]["served"] = json!(false);
+        registry.register_crd(&crd)?;
+        let list = resource_list(&registry, group, "v1");
+        assert_eq!(list["resources"][0]["name"], "pools");
+        assert!(list["resources"][0].get("storageVersionHash").is_none());
+        Ok(())
     }
 }

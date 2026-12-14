@@ -29,9 +29,22 @@ pub(crate) fn scheduler_name_is_unset(name: Option<&Value>) -> bool {
     name.is_none_or(|name| name.is_null() || name == "")
 }
 
-pub(crate) fn default_scheduler(spec: &mut Map<String, Value>) {
+fn default_scheduler(spec: &mut Map<String, Value>) {
     if scheduler_name_is_unset(spec.get("schedulerName")) {
         spec.insert("schedulerName".into(), json!(DEFAULT_SCHEDULER));
+    }
+}
+
+pub(super) fn negative_grace_period(spec: &Map<String, Value>) -> bool {
+    spec.get("terminationGracePeriodSeconds").and_then(Value::as_i64).is_some_and(|n| n < 0)
+}
+
+/// Apply on Pod create, update and legacy reads. Kubernetes leaves negative
+/// grace periods alone in Pod templates until a controller creates a Pod.
+pub(super) fn pod_object_fields(spec: &mut Map<String, Value>) {
+    default_scheduler(spec);
+    if negative_grace_period(spec) {
+        spec.insert("terminationGracePeriodSeconds".into(), json!(1));
     }
 }
 
@@ -315,7 +328,7 @@ pub fn pod_on_create(pod: &mut Value, service_account: Option<&Value>, suffix: &
     let spec = obj_entry(pod, "spec");
     set_default(spec, "restartPolicy", json!("Always"));
     set_default(spec, "dnsPolicy", json!("ClusterFirst"));
-    default_scheduler(spec);
+    pod_object_fields(spec);
     set_default(spec, "terminationGracePeriodSeconds", json!(30));
     set_default(spec, "securityContext", json!({}));
     set_default(spec, "enableServiceLinks", json!(true));

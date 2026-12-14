@@ -486,6 +486,7 @@ fn types_of(list: &Value, group: &str, version: &str) -> Vec<ResourceType> {
                 printer_columns: Vec::new(),
                 custom: false,
                 aggregated: true,
+                storage_version_hash: None,
                 legacy_discovery: Some(r.clone()),
                 kind,
                 plural,

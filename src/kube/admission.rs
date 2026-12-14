@@ -1050,6 +1050,7 @@ pub(super) mod tests {
             printer_columns: vec![],
             custom: true,
             aggregated: false,
+            storage_version_hash: None,
             legacy_discovery: None,
         }
     }
