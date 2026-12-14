@@ -33,6 +33,57 @@ fn expressions() {
 }
 
 #[test]
+fn dra_admission_node_name_uses_optional_list_index() {
+    // Kubernetes v1.37.3 test/e2e/dra/test-driver/deploy/example/plugin-permissions.yaml
+    let source = "request.userInfo.extra[?'authentication.kubernetes.io/node-name'][0].orValue('')";
+    let declarations = AdmissionEnv { params: false, variables: None };
+    let (program, ty) = compile_admission(source, check::SemverLib::Strict, AdmissionResult::Any, declarations).unwrap();
+    assert_eq!(ty.name(), "string");
+    for (extra, expected) in [
+        (json!({}), ""),
+        (json!({"authentication.kubernetes.io/node-name": []}), ""),
+        (json!({"authentication.kubernetes.io/node-name": ["worker-1", "worker-2"]}), "worker-1"),
+    ] {
+        let mut env = Env::default();
+        env.vars.insert("request".into(), Val::from_json(&json!({"userInfo": {"extra": extra}})));
+        assert_eq!(program.eval(&env), Ok(Val::Str(expected.into())));
+    }
+    for invalid in [
+        "request.userInfo.extra[?'k']['wrong']",
+        "request.userInfo.extra[?'k'][?false]",
+        "request.userInfo.extra[?'k'][0].orValue(1)",
+        "optional.of({'n': 1})[0]",
+        "optional.of(1)[0]",
+    ] {
+        let err = compile_admission(invalid, check::SemverLib::Strict, AdmissionResult::Any, declarations)
+            .err().expect("invalid optional overload");
+        assert!(err.contains("no matching overload"), "{invalid}: {err}");
+    }
+}
+
+#[test]
+fn optional_qualifiers_propagate_through_indices_and_fields() {
+    let declarations = AdmissionEnv { params: false, variables: None };
+    for (source, expected) in [
+        ("optional.of({'key': [5]})['key'][0]", Some(5)),
+        ("optional.of({'key': [5]})[?'key'][?0]", Some(5)),
+        ("optional.of({'key': [5]})['missing'][0]", None),
+        ("optional.of({'key': [5]}).missing[0]", None),
+        ("optional.of([5])[-1]", None),
+        ("optional.of([5])[1]", None),
+        ("{'key': [5]}[?'missing'][1 / 0]", None),
+    ] {
+        let (program, ty) = compile_admission(source, check::SemverLib::Strict, AdmissionResult::Any, declarations).unwrap();
+        assert_eq!(ty.name(), "optional_type(int)", "{source}");
+        let value = Val::Optional(expected.map(|n| Box::new(Val::Int(n))));
+        assert_eq!(program.eval(&Env::default()), Ok(value), "{source}");
+    }
+    for source in ["[5][1]", "{'key': [5]}['missing'][0]", "optional.of([5])[1 / 0]"] {
+        assert!(run(source, Json::Null).is_err(), "{source}");
+    }
+}
+
+#[test]
 fn bindings_are_lazy_memoized_and_lexically_scoped() {
     let env = Env::default();
     let eval = |source| parse::parse_bindings(source, true).unwrap().eval(&env);

@@ -504,19 +504,21 @@ impl Checker<'_> {
                 let base = self.check(operand);
                 let idx = self.check(index);
                 let base_decl = self.decls.get(&operand.id).cloned();
-                let base = match (base, optional) {
-                    (Ty::Opt(inner), true) => *inner,
-                    (b, _) => b,
+                // Both [k] and [?k] propagate an optional receiver. Check
+                // the actual key against the underlying list or map.
+                let (container, opt) = match &base {
+                    Ty::Opt(inner) => (inner.as_ref(), true),
+                    b => (b, *optional),
                 };
-                let r = match &base {
+                let r = match container {
                     Ty::List(el) if fits(&idx, &Ty::Int) && !matches!(idx, Ty::Uint) => {
-                        if !optional {
+                        if !opt {
                             self.set_decl(e, base_decl.as_ref().and_then(|d| d.elem().cloned()));
                         }
                         (**el).clone()
                     }
                     Ty::Map(k, v) if fits(&idx, k) => {
-                        if !optional {
+                        if !opt {
                             self.set_decl(e, base_decl.as_ref().and_then(|d| d.elem().cloned()));
                         }
                         (**v).clone()
@@ -527,7 +529,7 @@ impl Checker<'_> {
                         return self.err(e.pos, format!("found no matching overload for '{name}' applied to '({}, {})'", base.name(), idx.name()));
                     }
                 };
-                if *optional { Ty::Opt(Box::new(r)) } else { r }
+                if opt { Ty::Opt(Box::new(r)) } else { r }
             }
             Kind::List(items) => {
                 let mut elem: Option<Ty> = None;

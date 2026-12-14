@@ -223,6 +223,15 @@ fn opt(v: Option<Val>) -> Val {
     Val::Optional(v.map(Box::new))
 }
 
+/// Once a qualifier is optional, all following field and index lookups
+/// are presence checks. An absent value ends the chain immediately.
+fn qualifier_base(value: Val, optional: bool) -> Option<(Val, bool)> {
+    match value {
+        Val::Optional(inner) => inner.map(|v| (*v, true)),
+        v => Some((v, optional)),
+    }
+}
+
 fn list_index(l: &[Val], idx: &Val) -> Result<Option<Val>, String> {
     let i = match idx {
         Val::Int(i) => *i,
@@ -258,41 +267,29 @@ fn eval<'a>(e: &'a Expr, env: &Env<'_>, scope: &mut Scope<'a>) -> Result<Val, St
             Val::Null => false,
             other => return Err(format!("invalid type for field selection: {}", other.type_name())),
         })),
-        Kind::Select { operand, field, optional: true, .. } => match {
+        Kind::Select { operand, field, optional, .. } => {
             env.charge(1)?;
-            eval(operand, env, scope)?
-        } {
-            Val::Map(mut m) | Val::Object(_, mut m) => Ok(opt(m.remove(field))),
-            Val::Variables => Ok(opt(env.variable(field)?)),
-            Val::DefaultMap(mut m, def) => Ok(opt(Some(m.remove(field).unwrap_or(*def)))),
-            Val::Optional(None) => Ok(Val::Optional(None)),
-            Val::Optional(Some(inner)) => match *inner {
+            let Some((base, optional)) = qualifier_base(eval(operand, env, scope)?, *optional) else {
+                return Ok(Val::Optional(None));
+            };
+            if !optional {
+                return select(env, base, field);
+            }
+            match base {
                 Val::Map(mut m) | Val::Object(_, mut m) => Ok(opt(m.remove(field))),
                 Val::Variables => Ok(opt(env.variable(field)?)),
                 Val::DefaultMap(mut m, def) => Ok(opt(Some(m.remove(field).unwrap_or(*def)))),
+                Val::Null => Ok(Val::Optional(None)),
                 other => Err(format!("type '{}' does not support field selection", other.type_name())),
-            },
-            Val::Null => Ok(Val::Optional(None)),
-            other => Err(format!("type '{}' does not support field selection", other.type_name())),
-        },
-        Kind::Select { operand, field, .. } => match {
-            env.charge(1)?;
-            eval(operand, env, scope)?
-        } {
-            Val::Optional(None) => Ok(Val::Optional(None)),
-            Val::Optional(Some(inner)) => Ok(opt(Some(select(env, *inner, field)?))),
-            base => select(env, base, field),
-        },
+            }
+        }
         Kind::Index { operand, index, optional } => {
             env.charge(1)?;
-            let base = eval(operand, env, scope)?;
-            let idx = eval(index, env, scope)?;
-            let base = match (base, optional) {
-                (Val::Optional(None), true) => return Ok(Val::Optional(None)),
-                (Val::Optional(Some(b)), true) => *b,
-                (b, _) => b,
+            let Some((base, optional)) = qualifier_base(eval(operand, env, scope)?, *optional) else {
+                return Ok(Val::Optional(None));
             };
-            match (base, *optional) {
+            let idx = eval(index, env, scope)?;
+            match (base, optional) {
                 (Val::List(l), false) => list_index(&l, &idx)?.ok_or_else(|| {
                     format!("index '{}' out of range in list size '{}'", idx, l.len())
                 }),
