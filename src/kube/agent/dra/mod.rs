@@ -225,6 +225,17 @@ impl NodeResources {
             }
         }
         if changed {
+            // Resolve every uncached driver before creating a durable
+            // obligation. No Prepare can have run for this request yet.
+            // A lookup failure leaves earlier claims and uncertain RPCs
+            // intact on disk. Recheck the socket at dispatch below.
+            for ctx in &contexts {
+                for (name, devices) in &journal[&ctx.claim.uid].drivers {
+                    if devices.is_none() {
+                        self.plugin(name).await?;
+                    }
+                }
+            }
             self.save(&journal)?;
         }
         let mut prepared = Prepared::default();
@@ -939,6 +950,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn missing_dra_driver_leaves_no_unattempted_prepare_to_clean_up() {
+        let root = tempfile::tempdir().unwrap();
+        let manager = NodeResources::new(root.path());
+        manager.welcomed(true);
+        let error = manager.prepare("pod-a", vec![context("gpu")]).await.err().unwrap();
+        assert!(error.to_string().contains("is not registered"));
+        assert!(!manager.has_claims("pod-a"));
+        assert!(!manager.journal.exists());
+
+        // The first driver is available, but the second is not. No
+        // preparation should start until the whole request is possible.
+        let path = root.path().join("gpu.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let plugin = Plugin {
+            name: "gpu.example.com".into(),
+            endpoint_id: SocketId::of(&path).unwrap(),
+            client: GrpcClient::unix(path.clone()),
+            endpoint: path,
+        };
+        manager.registered.write().await.insert(plugin.name.clone(), Arc::new(plugin));
+        let mut mixed = context("gpu");
+        mixed.drivers.insert("missing.example.com".into());
+        let error = manager.prepare("pod-b", vec![mixed]).await.err().unwrap();
+        assert!(error.to_string().contains("missing.example.com"));
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert!(!manager.has_claims("pod-b"));
+        manager.cleanup("pod-b", || false).await.unwrap();
+        NodeResources::verify_disabled(root.path()).unwrap();
+    }
+
+    #[tokio::test]
     async fn dra_prepare_and_unprepare_resume_with_shared_claim_and_request_scoped_cdi() {
         let root = tempfile::tempdir().unwrap();
         let kubelet = root.path().join("kubelet");
@@ -1061,6 +1104,15 @@ mod tests {
         assert!(first.prepare("pod-a", vec![context("gpu")]).await.is_err());
         assert!(first.load().unwrap()["claim-uid"].drivers["gpu.example.com"].is_none());
         drop(first);
+
+        // A failed RPC may already have changed the device. Losing
+        // registration cannot erase that obligation, even after a restart.
+        let offline = NodeResources::new(root.path());
+        offline.welcomed(true);
+        assert!(offline.prepare("pod-a", vec![context("gpu")]).await.is_err());
+        assert!(offline.cleanup("pod-a", || false).await.is_err());
+        assert!(offline.has_claims("pod-a"));
+        assert!(offline.load().unwrap()["claim-uid"].unpreparing);
 
         let restarted = open().await;
         let result = restarted
