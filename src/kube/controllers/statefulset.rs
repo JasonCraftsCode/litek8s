@@ -143,14 +143,13 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
     // Rolling update: once everything is in place and healthy, replace the
     // highest outdated pod at or above the partition.
     let all_present = desired.clone().all(|o| pods.get(&o).is_some_and(healthy));
-    if !on_delete && extra.is_empty() && all_present {
-        if let Some((_, pod)) = pods
+    if !on_delete && extra.is_empty() && all_present
+        && let Some((_, pod)) = pods
             .range(partition.min(desired.end)..desired.end)
             .rev()
             .find(|(_, p)| revision_of(p) != update_revision)
-        {
-            let _ = api.delete_named("", "pods", ns, &util::name(pod));
-        }
+    {
+        api.delete_current_guarded("", "pods", pod, owner_fence(&sts, None).guard)?;
     }
 
     let live: Vec<&Value> = pods.values().filter(|p| util::is_active(p)).collect();

@@ -56,7 +56,7 @@ fn dra_admission_node_name_uses_optional_list_index() {
         "optional.of(1)[0]",
     ] {
         let err = compile_admission(invalid, check::SemverLib::Strict, AdmissionResult::Any, declarations)
-            .err().expect("invalid optional overload");
+            .expect_err("invalid optional overload");
         assert!(err.contains("no matching overload"), "{invalid}: {err}");
     }
 }
