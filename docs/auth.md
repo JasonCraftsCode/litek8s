@@ -53,7 +53,11 @@ Both settings use the configured `--authorization-mode`.
   `system:litek8s:administrators` group, valid for seven days.
 - **Pods**: their service account token. The API checks its signature,
   audience, service account, and bound Pod. The Kubernetes option also
-  validates Secret and Node bindings.
+  validates Secret and Node bindings. On crun and containerd, if every
+  container has the same effective `runAsUser`, projected tokens belong to
+  that UID with mode `0600`. A Pod `fsGroup` grants group read access
+  (`0640`), even without a common UID. Otherwise the projection uses its
+  configured default mode.
 - **Nodes**: a scoped worker enrollment token joins a named worker. The
   worker then uses its per-node password over TLS. The legacy shared agent
   token (`<data-dir>/agent-token`, `K10<CA hash>::node:<secret>`) remains

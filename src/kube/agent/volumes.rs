@@ -248,6 +248,36 @@ pub(crate) fn resource_ref(pod: &Value, container_name: &str, resource: &str, di
     ((value + divisor - 1) / divisor).to_string()
 }
 
+/// Kubelet's FsUserFrom uses a private token only when every container has
+/// the same explicit effective UID. An image's default user is not enough.
+fn token_owner(pod: &Value) -> Option<u32> {
+    let pod_user = pod.pointer("/spec/securityContext/runAsUser").and_then(Value::as_u64);
+    let mut owner = None;
+    for container in ["/spec/containers", "/spec/initContainers", "/spec/ephemeralContainers"]
+        .into_iter().filter_map(|key| pod.pointer(key)?.as_array()).flatten()
+    {
+        let uid = container.pointer("/securityContext/runAsUser").and_then(Value::as_u64).or(pod_user)?;
+        if owner.is_some_and(|previous| previous != uid) {
+            return None;
+        }
+        owner = Some(uid);
+    }
+    owner.and_then(|uid| uid.try_into().ok())
+}
+
+fn write_token(dir: &Path, path: &str, token: &[u8], mode: u32, pod: &Value) -> Result<(), String> {
+    let uid = token_owner(pod);
+    let gid = pod.pointer("/spec/securityContext/fsGroup").and_then(Value::as_u64).map(|g| g as u32);
+    if uid.is_none() && gid.is_none() {
+        return write_file(dir, path, token, mode);
+    }
+    // publish() adds group read for fsGroup. Require ownership before
+    // publication so a failed chown cannot expose a token to other users.
+    write_file(dir, path, token, 0o600)?;
+    let file = dir.join(path.trim_start_matches('/'));
+    std::os::unix::fs::chown(&file, uid, gid).map_err(|e| format!("setting service account token owner: {e}"))
+}
+
 fn write_file(dir: &Path, rel: &str, data: &[u8], mode: u32) -> Result<(), String> {
     let rel = rel.trim_start_matches('/');
     if rel.split('/').any(|seg| seg == "..") {
@@ -257,9 +287,12 @@ fn write_file(dir: &Path, rel: &str, data: &[u8], mode: u32) -> Result<(), Strin
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&path, data).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode & 0o777));
-    Ok(())
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600)
+        .open(&path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777)).map_err(|e| e.to_string())?;
+    file.write_all(data).map_err(|e| format!("failed to write {}: {e}", path.display()))
 }
 
 /// The key → bytes of a ConfigMap or Secret.
@@ -745,7 +778,12 @@ impl<R: PodRuntime> Agent<R> {
                     .and_then(|t| t.get("token").and_then(Value::as_str).map(str::to_string))
                     .ok_or("failed to get a service account token")?;
                 let path = tok.get("path").and_then(Value::as_str).unwrap_or("token");
-                write_file(&stage, path, token.as_bytes(), mode)?;
+                if matches!(self.runtime().scheme(), "crun" | "containerd") {
+                    write_token(&stage, path, token.as_bytes(), mode, pod)?;
+                } else {
+                    // Docker Desktop owns the mapping between host and VM users.
+                    write_file(&stage, path, token.as_bytes(), mode)?;
+                }
                 let due = projected_token_due(&token).unwrap_or_else(|| chrono::Utc::now().timestamp() + 300);
                 renew_at = Some(renew_at.map_or(due, |previous: i64| previous.min(due)));
 
@@ -883,7 +921,7 @@ fn apply_fs_group(dir: &Path, gid: u32) {
         let mask = if meta.is_dir() { 0o2550 } else { 0o440 };
         let mode = (meta.permissions().mode() & 0o7777) | mask;
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
-        if std::os::unix::fs::chown(&path, None, Some(gid)).is_err() {
+        if std::os::unix::fs::MetadataExt::gid(&meta) != gid && std::os::unix::fs::chown(&path, None, Some(gid)).is_err() {
             // Owner too: VM-backed Docker shows bind-mounted files as
             // owned by whoever reads them (so there, owner bits suffice).
             let group = (mode >> 3) & 0o7;
@@ -1048,6 +1086,51 @@ mod tests {
             ]}))
             .is_err()
         );
+    }
+
+    #[test]
+    fn token_owner_requires_a_single_effective_user_across_all_containers() {
+        use serde_json::json;
+        let app = json!({"securityContext":{"runAsUser":1000}});
+        let mut pod = json!({"spec":{"containers":[app, {}]}});
+        assert_eq!(token_owner(&pod), None);
+        pod["spec"]["securityContext"] = json!({"runAsUser":1000});
+        assert_eq!(token_owner(&pod), Some(1000));
+        pod["spec"]["initContainers"] = json!([{"securityContext":{"runAsUser":0}}]);
+        assert_eq!(token_owner(&pod), None);
+        pod["spec"]["initContainers"] = json!([app]);
+        assert_eq!(token_owner(&pod), Some(1000));
+        pod["spec"]["ephemeralContainers"] = json!([{"securityContext":{"runAsUser":1001}}]);
+        assert_eq!(token_owner(&pod), None);
+    }
+
+    #[test]
+    fn service_account_token_permissions_survive_reprojection() {
+        use serde_json::json;
+        use std::os::unix::fs::MetadataExt;
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        let dir = tempfile::tempdir().unwrap();
+        for (user, group, mode) in [
+            (None, None, 0o644), (Some(uid), None, 0o600),
+            (None, Some(gid), 0o640), (Some(uid), Some(gid), 0o640),
+        ] {
+            let pod = json!({"spec": {
+                "securityContext": {"runAsUser": user, "fsGroup": group},
+                "containers": [{"name": "app"}]
+            }});
+            let stage = begin_write(dir.path()).unwrap();
+            write_token(&stage, "sa/token", b"sample", 0o644, &pod).unwrap();
+            write_file(&stage, "namespace", b"ns", 0o644).unwrap();
+            publish(dir.path(), &stage, group).unwrap();
+            let file = std::fs::metadata(dir.path().join("sa/token")).unwrap();
+            assert_eq!(file.mode() & 0o777, mode);
+            assert_eq!(file.uid(), uid);
+            if let Some(gid) = group {
+                assert_eq!(file.gid(), gid);
+            }
+            assert_eq!(std::fs::metadata(dir.path().join("namespace")).unwrap().mode() & 0o777, 0o644);
+        }
     }
 
     #[test]

@@ -55,7 +55,11 @@ de service account y usa las audiencias del token si se omite
   `system:admin` en `system:litek8s:administrators`, válido por siete días.
 - **Pods**. La API comprueba la firma del token, su audiencia, la cuenta de
   servicio y el Pod asociado. La opción de Kubernetes también verifica los
-  vínculos con Secrets y Nodes.
+  vínculos con Secrets y Nodes. Con crun y containerd, si todos los
+  contenedores tienen el mismo `runAsUser` efectivo, los tokens proyectados
+  pertenecen a ese UID con modo `0600`. El `fsGroup` del Pod permite la
+  lectura al grupo (`0640`), incluso sin un UID común. Si no se cumple
+  ninguna de estas condiciones, se aplica el modo predeterminado de la proyección.
 - **Nodos**. Un token de inscripción permite incorporar un worker con un
   nombre concreto. Después, el worker usa su propia contraseña sobre TLS.
   El token compartido anterior (`<data-dir>/agent-token`,
