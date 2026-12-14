@@ -3151,7 +3151,9 @@ impl<R: PodRuntime> Worker<R> {
         }
         if let Some(resources) = &c.effective_resources {
             status["resources"] = resources.clone();
-            status["allocatedResources"] = resize::request_map(resources);
+            if let Some(requests) = resources["requests"].as_object().filter(|map| !map.is_empty()) {
+                status["allocatedResources"] = Value::Object(requests.clone());
+            }
         }
         status
     }
@@ -6184,6 +6186,29 @@ mod tests {
 
     fn resize_test_ready(status: &Value) -> bool {
         status["containerStatuses"].as_array().is_some_and(|entries| entries.iter().all(|entry| entry["ready"] == true))
+    }
+
+    #[tokio::test]
+    async fn pod_resize_omits_empty_allocations_for_best_effort_containers() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = resize_test_agent(dir.path());
+        let mut frames = agent.install_test_link();
+        agent.upsert(json!({
+            "metadata": {"uid":"best-effort","name":"best-effort","namespace":"demo","generation":1},
+            "spec": {"containers": [
+                {"name":"main","image":"cached:test"},
+                {"name":"helper","image":"cached:test","resources":{"requests":{}}}
+            ]}
+        }));
+        let status = wait_for_pod_status(&mut frames, "BestEffort containers to run", |status| {
+            status["phase"] == "Running" && resize_test_ready(status)
+        }).await;
+        let containers = status["containerStatuses"].as_array().unwrap();
+        assert_eq!(containers.len(), 2);
+        for entry in containers {
+            assert!(entry["resources"].is_object());
+            assert!(entry.get("allocatedResources").is_none());
+        }
     }
 
     #[tokio::test]
