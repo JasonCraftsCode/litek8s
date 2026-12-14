@@ -101,6 +101,7 @@ pub enum Message {
     CsiNode { drivers: Vec<super::csi::DriverReport> },
     /// The complete set of extended resources supplied by device plugins.
     DevicePluginResources { resources: super::device_plugin::Resources },
+    NodeResources { report: Box<super::pressure::Report> },
     /// Sent every few seconds: renews the node's Lease. The server answers
     /// each with `HeartbeatAck`, so both ends notice a dead connection.
     Heartbeat,
@@ -179,6 +180,8 @@ pub enum Message {
         service_snapshot: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         device_plugin_reports: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resource_reports: bool,
         /// Cluster-wide owner of classless LoadBalancers. Absent on older servers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         loadbalancer_owner: Option<crate::integrations::LoadBalancerOwner>,

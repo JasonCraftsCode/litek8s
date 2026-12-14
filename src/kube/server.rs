@@ -4554,6 +4554,8 @@ impl ApiState {
         {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden", "the target node lacks the required workload guard"));
         }
+        super::controllers::scheduler::check_assignment(self, pod)
+            .map_err(|reason| ApiError::new(StatusCode::FORBIDDEN, "Forbidden", reason))?;
         csi::prepare_volume_assignment(self, ns, pod, !dry_run)
     }
 
@@ -4612,6 +4614,8 @@ impl ApiState {
             if let Some(annotations) = annotations.filter(|map| !map.is_empty()) {
                 patch::merge_patch(&mut pod["metadata"]["annotations"], &Value::Object(annotations.clone()));
             }
+            // Serialize external bindings with pinned creates and scheduler commits.
+            let _placement = self.isolation_write.lock().await;
             self.finish_volume_assignment(rt, ns, None, &mut pod, None, req.dry_run())?;
             mark_pod_scheduled(&mut pod);
             if !req.dry_run() {
@@ -5110,6 +5114,13 @@ impl ApiState {
     }
 
     fn pod_namespace_revision(&self, key: &ObjectKey, pod: &Value) -> Result<Option<(ObjectKey, u64)>, StoreError> {
+        // Admission ran before acquiring isolation_write. Another create or
+        // binding may since have consumed this quota or node's last slot.
+        if super::quota::exceeded(&self.store, "", "pods", &key.namespace, pod).is_some()
+            || super::controllers::scheduler::check_assignment(self, pod).is_err()
+        {
+            return Err(StoreError::Conflict);
+        }
         let namespace_key = ObjectKey::new("", "namespaces", "", &key.namespace);
         let namespace = self.store.get(&namespace_key).ok_or(StoreError::Conflict)?;
         let baseline = self.baseline_for(&key.namespace);
@@ -9714,6 +9725,11 @@ impl ApiState {
         if let Some(reservations) = reservations {
             finish_claim_update(&rt, &old, &mut new, &reservations)?;
         }
+        let _placement;
+        if scheduled_node.is_some() {
+            _placement = self.isolation_write.try_lock()
+                .map_err(|_| ApiError::from_store(StoreError::Conflict, &rt, &name))?;
+        }
         self.finish_volume_assignment(&rt, ns.as_deref().unwrap_or_default(), Some(&old), &mut new, sub, false)?;
         self.track_fields_as(&rt, Some(&old), &mut new, ManagedWrite { submitted, incoming: None }, CONTROLLER_MANAGER, sub);
         if dra {
@@ -14216,6 +14232,36 @@ mod tests {
         assert!(api.get_object("", "events", "default", "old").is_none());
         assert!(api.get_object("events.k8s.io", "events", "default", "old").is_none());
         assert!(api.get_object("", "events", "default", "new").is_some());
+    }
+
+    #[tokio::test]
+    async fn binding_rechecks_capacity_and_pressure_even_on_dry_run() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let mut node = api.create_object("", "nodes", None, json!({"metadata":{"name":"worker"}})).unwrap();
+        node["status"] = json!({"allocatable":{"ephemeral-storage":"1Mi"}});
+        let mut node = api.update_status("", "nodes", node).unwrap();
+        let original = api.create_object("", "pods", Some("default"), json!({
+            "metadata":{"name":"pending"}, "spec":{"containers":[{"name":"c", "image":"x",
+                "resources":{"requests":{"ephemeral-storage":"2Mi"}}}]}
+        })).unwrap();
+        let binding = json!({"apiVersion":"v1", "kind":"Binding", "metadata":{"name":"pending"},
+            "target":{"kind":"Node", "name":"worker"}}).to_string();
+        let rt = api.builtin("", "pods");
+        for expected in ["Insufficient ephemeral-storage", "DiskPressure"] {
+            for query in ["dryRun=All", ""] {
+                let req = Req::for_test(Method::POST, query, "application/json", binding.as_bytes());
+                let err = api.bind(&rt, "default", "pending", &req).await.unwrap_err();
+                assert!(err.message.contains(expected), "{err}");
+                assert_eq!(api.get_object("", "pods", "default", "pending").unwrap(), original);
+            }
+            node["status"]["allocatable"]["ephemeral-storage"] = json!("2Mi");
+            node["status"]["conditions"] = json!([{"type":"DiskPressure","status":"True"}]);
+            node = api.update_status("", "nodes", node).unwrap();
+        }
+        node["status"]["conditions"][0]["status"] = json!("False");
+        api.update_status("", "nodes", node).unwrap();
+        let req = Req::for_test(Method::POST, "", "application/json", binding.as_bytes());
+        api.bind(&rt, "default", "pending", &req).await.unwrap();
     }
 
     #[tokio::test]

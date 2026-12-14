@@ -111,6 +111,14 @@ struct ExitRecord {
     finished_at: String,
     #[serde(default)]
     oom_killed: bool,
+    // Older shims did not distinguish a container limit from a node OOM.
+    oom_local: Option<bool>,
+}
+
+impl ExitRecord {
+    fn node_oom(&self) -> bool {
+        self.oom_killed && self.oom_local == Some(false)
+    }
 }
 
 struct Exec {
@@ -130,6 +138,7 @@ struct Inner {
     subnet: net::Subnet,
     /// MTU of pod interfaces (lower on the WireGuard overlay).
     mtu: u32,
+    node_oom: std::sync::atomic::AtomicBool,
     exits_tx: mpsc::UnboundedSender<String>,
     exits_rx: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
     execs: Mutex<HashMap<String, Exec>>,
@@ -303,6 +312,7 @@ impl CrunPods {
                 cni,
                 subnet,
                 mtu,
+                node_oom: Default::default(),
                 exits_tx,
                 exits_rx: Mutex::new(Some(exits_rx)),
                 execs: Mutex::new(HashMap::new()),
@@ -330,7 +340,7 @@ impl CrunPods {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(600)).await;
-                gc.gc().await;
+                gc.gc(None).await;
             }
         });
         Ok(pods)
@@ -559,8 +569,17 @@ impl CrunPods {
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            // The kernel may have freed enough memory by the next sample
+            // to hide this pressure spike. Only collect new exit events.
+            if read_json::<ExitRecord>(&exit_record).is_some_and(|exit| exit.node_oom()) {
+                pods.inner.node_oom.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             let _ = pods.inner.exits_tx.send(id);
         });
+    }
+
+    pub(super) fn take_node_oom(&self) -> bool {
+        self.inner.node_oom.swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 
     async fn crun(&self, args: &[&str]) -> Result<()> {
@@ -721,14 +740,14 @@ impl CrunPods {
         Ok(())
     }
 
-    async fn gc(&self) {
+    pub(super) async fn gc(&self, disk_floor: Option<u64>) {
         let Ok(containers) = self.containers() else { return };
         let in_use: HashSet<String> = containers
             .into_iter()
             .filter_map(|m| m.image_id.split_once('@').map(|(_, d)| d.to_string()))
             .collect();
         let pods = self.clone();
-        let _ = tokio::task::spawn_blocking(move || pods.inner.images.gc(&in_use)).await;
+        let _ = tokio::task::spawn_blocking(move || pods.inner.images.gc(&in_use, disk_floor)).await;
     }
 
     /// Pin named volume subPaths in the same bundle slots as hostPath and image mounts.
@@ -1097,10 +1116,10 @@ impl PodRuntime for CrunPods {
     async fn pull_image(&self, image: &str, always: bool, auth: Option<(String, String)>) -> Result<()> {
         // Make room first (a no-op below the GC threshold), and again after:
         // a pull that failed for lack of space must not wait 10 minutes.
-        self.gc().await;
+        self.gc(None).await;
         let result = self.inner.images.pull_with(image, &image::PullOptions { always, auth, ..Default::default() }).await;
         let pods = self.clone();
-        tokio::spawn(async move { pods.gc().await });
+        tokio::spawn(async move { pods.gc(None).await });
         result.map(|_| ())
     }
 
@@ -1801,6 +1820,7 @@ mod device_plugin_teardown_tests {
                 cni: None,
                 subnet: net::Subnet::parse("10.42.0.0/24")?,
                 mtu: 1500,
+                node_oom: Default::default(),
                 exits_tx,
                 exits_rx: Mutex::new(Some(exits_rx)),
                 execs: Mutex::default(),
@@ -1853,6 +1873,19 @@ mod device_plugin_teardown_tests {
         Ok(())
     }
 
+    #[test]
+    fn only_nonlocal_oom_kills_signal_node_pressure() {
+        let mut record = json!({"exitCode":137, "finishedAt":"now", "oomKilled":true});
+        let node_oom = |r: &Value| serde_json::from_value::<ExitRecord>(r.clone()).unwrap().node_oom();
+        assert!(!node_oom(&record));
+        record["oomLocal"] = json!(true);
+        assert!(!node_oom(&record));
+        record["oomLocal"] = json!(false);
+        assert!(node_oom(&record));
+        record["oomKilled"] = json!(false);
+        assert!(!node_oom(&record));
+    }
+
     #[tokio::test]
     async fn device_plugin_crun_watches_an_adopted_workload_without_its_shim() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -1870,6 +1903,7 @@ mod device_plugin_teardown_tests {
                 cni: None,
                 subnet: net::Subnet::parse("10.42.0.0/24")?,
                 mtu: 1500,
+                node_oom: Default::default(),
                 exits_tx,
                 exits_rx: Mutex::new(Some(exits_rx)),
                 execs: Mutex::default(),
@@ -1908,6 +1942,7 @@ mod device_plugin_teardown_tests {
                 cni: None,
                 subnet: net::Subnet::parse("10.42.0.0/24")?,
                 mtu: 1500,
+                node_oom: Default::default(),
                 exits_tx,
                 exits_rx: Mutex::new(Some(exits_rx)),
                 execs: Mutex::default(),
@@ -1960,6 +1995,7 @@ mod device_plugin_teardown_tests {
                 cni: None,
                 subnet: net::Subnet::parse("10.42.0.0/24")?,
                 mtu: 1500,
+                node_oom: Default::default(),
                 exits_tx,
                 exits_rx: Mutex::new(Some(exits_rx)),
                 execs: Mutex::default(),
@@ -2009,6 +2045,7 @@ mod tests {
                 cni: None,
                 subnet,
                 mtu: 1500,
+                node_oom: Default::default(),
                 exits_tx,
                 exits_rx: Mutex::new(Some(exits_rx)),
                 execs: Mutex::new(HashMap::new()),

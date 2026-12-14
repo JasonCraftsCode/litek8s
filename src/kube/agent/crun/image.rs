@@ -770,9 +770,12 @@ impl ImageStore {
     /// Drop layers no image uses and, when the disk is above 85 % full,
     /// images no container uses (least recently used first) until it is
     /// below 80 %, like the kubelet's image GC thresholds.
-    pub fn gc(&self, in_use: &HashSet<String>) -> Result<()> {
+    pub fn gc(&self, in_use: &HashSet<String>, disk_floor: Option<u64>) -> Result<()> {
+        // Hard byte and inode pressure may precede the usual high water
+        // mark. Check the image filesystem itself before removing images.
+        let low = || disk_floor.is_some_and(|floor| super::super::pressure::image_pressure(&self.root, floor));
         let mut removed = Vec::new();
-        if disk_usage(&self.root).is_some_and(|u| u > 0.85) {
+        if low() || disk_usage(&self.root).is_some_and(|u| u > 0.85) {
             let volume_images = self.volume_image_configs()?;
             let index = self.load_index();
             let mut candidates: Vec<(&String, &IndexEntry)> = index
@@ -788,7 +791,7 @@ impl ImageStore {
                 }
                 removed.push(key.clone());
                 self.sweep()?;
-                if disk_usage(&self.root).is_none_or(|u| u < 0.80) {
+                if !low() && disk_usage(&self.root).is_none_or(|u| u < 0.80) {
                     break;
                 }
             }
@@ -1811,6 +1814,26 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Write;
+
+    #[test]
+    fn pressure_reclaims_only_unused_unpinned_images() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = ImageStore::open(root.path())?;
+        store.update_index(|index| {
+            for name in ["active", "pinned", "unused"] {
+                index.images.insert(name.into(), IndexEntry {
+                    manifest: format!("sha256:{name}"), config: format!("sha256:{name}-config"),
+                    pinned: name == "pinned", ..Default::default()
+                });
+            }
+        })?;
+        store.gc(&HashSet::from(["sha256:active".into()]), Some(u64::MAX))?;
+        let retained = store.load_index().images;
+        assert!(retained.contains_key("active"));
+        assert!(retained.contains_key("pinned"));
+        assert!(!retained.contains_key("unused"));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn rate_limited_requests_are_retried() {

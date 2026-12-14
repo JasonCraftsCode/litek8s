@@ -33,6 +33,7 @@ mod obs;
 pub mod overlay;
 mod pod;
 mod podcert;
+mod pressure;
 #[cfg(test)]
 mod podcert_e2e;
 pub(crate) mod probe;
@@ -212,6 +213,18 @@ pub struct NodeIntegrationOptions {
     /// Enable the Kubernetes v1beta1 Dynamic Resource Allocation profile.
     #[arg(long)]
     pub enable_dra: bool,
+    /// OS reservations, e.g. cpu=50m,memory=64Mi,ephemeral-storage=1Gi.
+    #[arg(long)]
+    pub system_reserved: Option<String>,
+    /// Orchestrator reservations, using the same format as --system-reserved.
+    #[arg(long)]
+    pub kube_reserved: Option<String>,
+    /// Hard eviction reserves (default memory=32Mi,ephemeral-storage=64Mi).
+    #[arg(long)]
+    pub eviction_reserved: Option<String>,
+    /// Reject runtimes without the requested per-container enforcement.
+    #[arg(long = "require-node-limit", value_delimiter = ',', value_parser = ["scratch", "pids", "io"])]
+    pub required_node_limits: Vec<String>,
 }
 
 impl NodeIntegrationOptions {
@@ -226,6 +239,11 @@ impl NodeIntegrationOptions {
 
     pub fn validate(&self, runtime: RuntimeChoice) -> Result<()> {
         self.validate_network_profile()?;
+        pressure::Reservations::parse(self)?;
+        for control in &self.required_node_limits {
+            anyhow::ensure!(control == "pids" && matches!(runtime, RuntimeChoice::Crun | RuntimeChoice::Auto),
+                "{runtime:?} cannot guarantee {control} enforcement");
+        }
         match (runtime, self.pod_network) {
             (RuntimeChoice::Cri, PodNetworkMode::Runtime) => {
                 let endpoint = self.cri_endpoint.as_deref().context("--runtime=cri requires --cri-endpoint")?;
@@ -285,6 +303,11 @@ impl NodeIntegrationOptions {
     /// Check host prerequisites before installing or starting a selected node.
     pub fn check_node_host(&self, runtime: RuntimeChoice) -> Result<()> {
         use std::os::unix::fs::FileTypeExt;
+        if !self.required_node_limits.is_empty() {
+            anyhow::ensure!(crun::available().is_ok() && std::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers")
+                .is_ok_and(|controllers| controllers.split_whitespace().any(|name| name == "pids")),
+                "--require-node-limit=pids requires crun and the cgroup v2 pids controller");
+        }
         if self.enable_csi || self.enable_device_plugins || self.enable_dra || self.pod_network != PodNetworkMode::Builtin {
             anyhow::ensure!(cfg!(target_os = "linux") && unsafe { libc::geteuid() } == 0, "external node integrations require privileged Linux");
             anyhow::ensure!(std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").is_file(), "external node integrations require cgroup v2");
@@ -342,6 +365,7 @@ pub(crate) struct Link {
     /// The nonce sent in this connection's Hello, before any server reply.
     host_source_session: Option<u64>,
     host_source_ack: std::sync::atomic::AtomicBool,
+    resource_reports: std::sync::atomic::AtomicBool,
 }
 
 struct PendingLookup<'a> {
@@ -363,6 +387,7 @@ impl Link {
             next_id: AtomicU64::new(1),
             host_source_session: None,
             host_source_ack: Default::default(),
+            resource_reports: Default::default(),
         }
     }
 
@@ -400,6 +425,7 @@ pub(crate) struct PodView {
     pub namespace: String,
     pub name: String,
     pub terminal: bool,
+    workload: pressure::Workload,
     pub ip: Option<String>,
     /// The pod sandbox's runtime id; it owns the pod's network namespace.
     pub sandbox: Option<String>,
@@ -433,6 +459,7 @@ pub struct Agent<R: PodRuntime> {
     api: Mutex<Option<ApiEndpoint>>,
     workers: Mutex<HashMap<String, mpsc::UnboundedSender<pod::PodMsg>>>,
     views: Mutex<HashMap<String, PodView>>,
+    resources: Mutex<Option<pressure::Report>>,
     /// container id → pod uid, to route exits.
     containers: Mutex<HashMap<String, String>>,
     streams: Mutex<HashMap<u32, (mpsc::UnboundedSender<StreamInput>, JoinHandle<()>)>>,
@@ -684,6 +711,7 @@ impl<R: PodRuntime> Agent<R> {
             api: Mutex::new(None),
             workers: Mutex::new(HashMap::new()),
             views: Mutex::new(HashMap::new()),
+            resources: Mutex::default(),
             containers: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             images: Mutex::new(HashMap::new()),
@@ -1095,6 +1123,10 @@ impl<R: PodRuntime> Agent<R> {
         let (tx, mut rx) = mpsc::channel::<Frame>(1024);
         let mut features: Vec<String> = crate::obs::AGENT_FEATURES.iter().map(|f| f.to_string()).collect();
         let mut node = self.config.node.clone();
+        if let Some(report) = self.resources.lock().unwrap().as_ref() {
+            features.push(pressure::FEATURE.into());
+            report.apply(&mut node["status"]);
+        }
         if self.overlay.is_some() {
             features.push(OVERLAY_STATUS_FEATURE.into());
             features.push(WIREGUARD_PSK_FEATURE.into());
@@ -1269,7 +1301,7 @@ impl<R: PodRuntime> Agent<R> {
 
     async fn handle(self: &Arc<Self>, link: &Arc<Link>, msg: Message) {
         match msg {
-            Message::Welcome { api_host, api_port, cluster_dns, cluster_dns_ip, obs, overlay_status, host_source_ack, network_policy, pod_events, csi_enabled, dra_enabled, service_snapshot, loadbalancer_owner, .. } => {
+            Message::Welcome { api_host, api_port, resource_reports, cluster_dns, cluster_dns_ip, obs, overlay_status, host_source_ack, network_policy, pod_events, csi_enabled, dra_enabled, service_snapshot, loadbalancer_owner, .. } => {
                 if let Some(proxy) = &self.proxy {
                     proxy.welcome(loadbalancer_owner);
                     if loadbalancer_owner.is_some() {
@@ -1302,6 +1334,7 @@ impl<R: PodRuntime> Agent<R> {
                 *self.api.lock().unwrap() = Some(ApiEndpoint { host: api_host, port: api_port, dns_host });
                 self.overlay_reports.store(overlay_status, Ordering::Relaxed);
                 link.host_source_ack.store(host_source_ack, Ordering::Relaxed);
+                link.resource_reports.store(resource_reports, Ordering::Release);
                 self.pod_events.store(pod_events, Ordering::Relaxed);
                 if let Some(csi) = &self.csi {
                     csi.welcomed(csi_enabled);
@@ -1534,6 +1567,7 @@ fn service_welcome(
         dra_enabled: false,
         service_snapshot,
         device_plugin_reports: false,
+        resource_reports: false,
     }
 }
 
@@ -2012,8 +2046,14 @@ pub(super) fn local_ipv4_addresses() -> std::collections::BTreeSet<std::net::Ipv
 }
 
 pub async fn describe_node<R: PodRuntime>(rt: &R, node_name: &str, network: &NodeNetwork) -> Result<Value> {
-    let runtime::MachineInfo { cpus, memory, arch, kernel, os, runtime_version } = rt.machine().await?;
-    let mem_ki = memory / 1024;
+    let info = rt.machine().await?;
+    let reserves = pressure::Reservations::parse(&Default::default())?;
+    let mut monitor = pressure::Monitor::new(&info, &default_root_dir(), rt.scheme(), reserves);
+    Ok(node_description(info, node_name, network, &monitor.sample()))
+}
+
+fn node_description(info: runtime::MachineInfo, node_name: &str, network: &NodeNetwork, report: &pressure::Report) -> Value {
+    let runtime::MachineInfo { arch, kernel, os, runtime_version, .. } = info;
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let condition = |t: &str, status: &str, reason: &str, message: &str| {
         json!({"type": t, "status": status, "reason": reason, "message": message, "lastHeartbeatTime": now, "lastTransitionTime": now})
@@ -2039,12 +2079,9 @@ pub async fn describe_node<R: PodRuntime>(rt: &R, node_name: &str, network: &Nod
         },
         "spec": {"podCIDR": network.pod_cidr, "podCIDRs": pod_cidrs},
         "status": {
-            "capacity": {"cpu": cpus.to_string(), "memory": format!("{mem_ki}Ki"), "pods": "110", "ephemeral-storage": "100Gi"},
-            "allocatable": {"cpu": cpus.to_string(), "memory": format!("{mem_ki}Ki"), "pods": "110", "ephemeral-storage": "100Gi"},
+            "capacity": {"pods": "110"},
+            "allocatable": {"pods": "110"},
             "conditions": [
-                condition("MemoryPressure", "False", "KubeletHasSufficientMemory", "kubelet has sufficient memory available"),
-                condition("DiskPressure", "False", "KubeletHasNoDiskPressure", "kubelet has no disk pressure"),
-                condition("PIDPressure", "False", "KubeletHasSufficientPID", "kubelet has sufficient PID available"),
                 condition("Ready", "True", "KubeletReady", "litek8s node agent is ready"),
             ],
             "addresses": addresses,
@@ -2065,7 +2102,8 @@ pub async fn describe_node<R: PodRuntime>(rt: &R, node_name: &str, network: &Nod
     });
     let annotation = crate::kube::join::provided_node_ip_annotation(network.provided_node_ip, network.node_ip_v6);
     crate::kube::join::advertise_provided_node_ip(&mut node, annotation.as_deref());
-    Ok(node)
+    report.apply(&mut node["status"]);
+    node
 }
 
 #[tokio::test]
@@ -2299,7 +2337,11 @@ pub async fn node_agent_with_integrations(
         },
         None => None,
     };
-    let mut node = describe_node(&rt, &node_name, &network).await?;
+    let info = rt.machine().await?;
+    let mut monitor = pressure::Monitor::new(&info, &root_dir, rt.scheme(), pressure::Reservations::parse(&options)?);
+    monitor.discover_storage(&rt).await;
+    let report = monitor.sample();
+    let mut node = node_description(info, &node_name, &network, &report);
     if profile != DEFAULT_NETWORK_PROFILE {
         node["metadata"]["annotations"][ANNOTATION_NETWORK_PROFILE] = json!(profile);
     }
@@ -2362,6 +2404,10 @@ pub async fn node_agent_with_integrations(
     if let Some(proxy) = &agent.proxy {
         proxy.recognize_pod_networks([&network.pod_cidr, &network.cluster_cidr]);
         proxy.publish_lb.store(network.loadbalancer_ports, Ordering::Relaxed);
+    }
+    if !matches!(&*agent.rt, NodeRuntime::Docker(_)) {
+        agent.resources.lock().unwrap().replace(report);
+        tokio::spawn(pressure::run(agent.clone(), monitor));
     }
     tokio::spawn(kubelet::serve(agent.clone(), kubelet::PORT));
     Ok(agent)
@@ -2436,6 +2482,7 @@ async fn a_superseded_peer_apply_finishes_before_the_latest_and_cannot_confirm()
         next_id: AtomicU64::new(1),
         host_source_session: None,
         host_source_ack: true.into(),
+        resource_reports: false.into(),
     });
     let update = |session: u64| Arc::new(OverlayUpdate {
         peers: vec![serde_json::from_value(json!({

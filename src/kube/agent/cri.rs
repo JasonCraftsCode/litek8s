@@ -223,6 +223,17 @@ impl CriPods {
         rpc(&self.inner.client, "ImageService", method, request, timeout).await
     }
 
+    /// Containerd may keep writable layers and images on separate filesystems.
+    pub(super) async fn storage_paths(&self) -> Result<Vec<PathBuf>> {
+        let info: api::ImageFsInfoResponse = self.image("ImageFsInfo", api::ImageFsInfoRequest {}, RPC_TIMEOUT).await?;
+        ensure!(!info.image_filesystems.is_empty(), "CRI omitted image filesystems");
+        info.image_filesystems.into_iter().chain(info.container_filesystems).map(|usage| {
+            let path = PathBuf::from(usage.fs_id.context("CRI omitted filesystem ID")?.mountpoint);
+            ensure!(path.is_absolute(), "CRI filesystem mountpoint must be absolute");
+            Ok(path)
+        }).collect()
+    }
+
     fn selector(&self) -> HashMap<String, String> {
         HashMap::from([
             (LABEL_NODE.into(), self.inner.node.clone()),

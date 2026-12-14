@@ -285,6 +285,20 @@ async fn wait_resources(reg: &Registration, capacity: usize, allocatable: usize)
     .unwrap();
 }
 
+// A pinned Pod is checked against the inventory published by the node,
+// which arrives separately from the plugin's local registration.
+async fn wait_for_node_devices(api: &crate::kube::ApiState) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !api.get_object("", "nodes", "", "n1").is_some_and(|node| {
+            crate::kube::quantity::milli_of(&node["status"]["allocatable"][RESOURCE]) == Some(2000)
+        }) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .context("node did not publish both devices")
+}
+
 async fn prepare(
     reg: &Registration,
     uid: &str,
@@ -571,6 +585,7 @@ async fn device_plugin_environment_reaches_subpath_and_yields_to_explicit_pod_va
     );
     let rt = agent.runtime().clone();
     let task = tokio::spawn(crate::kube::agent::run_local(api.clone(), agent, 6443));
+    wait_for_node_devices(&api).await?;
     let container = |name: &str, env: serde_json::Value| {
         json!({
             "name": name, "image": "cached:test", "env": env, "command": ["echo", "$(DEVICE_ID)"],
@@ -987,6 +1002,7 @@ async fn device_plugin_admission_blocks_init_until_allocation_succeeds() -> Resu
     );
     let rt = agent.runtime().clone();
     let task = tokio::spawn(crate::kube::agent::run_local(api.clone(), agent, 6443));
+    wait_for_node_devices(&api).await?;
     api.create_object("", "pods", Some("default"), json!({
         "metadata": {"name": "early"},
         "spec": {

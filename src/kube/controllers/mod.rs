@@ -611,9 +611,10 @@ impl Manager {
                     || (event.event == EventType::Modified
                         && !(self.unschedulable.is_empty() && self.topology_blocked.is_empty() && self.affinity_blocked.is_empty())
                         && self.api.store().previous_object(event).is_none_or(|old| {
-                            scheduler::nominated_node(&self.api, &old).is_some_and(|node| {
-                                Some(node) != scheduler::nominated_node(&self.api, obj)
-                            })
+                            (!node.is_empty() && scheduler::released_resources(&old, obj))
+                                || scheduler::nominated_node(&self.api, &old).is_some_and(|node| {
+                                    Some(node) != scheduler::nominated_node(&self.api, obj)
+                                })
                         }));
                 if freed {
                     self.retry_unschedulable();

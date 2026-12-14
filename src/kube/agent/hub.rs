@@ -325,6 +325,7 @@ impl AgentHub {
         let service_snapshot = !service_dataplane.is_builtin()
             && features.iter().any(|f| f == super::protocol::SERVICE_SNAPSHOT_BATCHES_FEATURE);
         let dns_ip = api.cluster_dns.get().copied();
+        let resource_reports = features.iter().any(|f| f == super::pressure::FEATURE);
         let device_plugin_reports = features.iter().any(|f| f == device_plugin::FEATURE);
         let _ = tx
             .send(Frame::Control(Message::Welcome {
@@ -342,6 +343,7 @@ impl AgentHub {
                 csi_enabled: api.integrations().enable_csi && features.iter().any(|f| f == super::csi::FEATURE),
                 service_snapshot,
                 device_plugin_reports,
+                resource_reports,
                 loadbalancer_owner: Some(api.integrations().loadbalancer_owner),
                 dra_enabled,
             }))
@@ -379,6 +381,18 @@ impl AgentHub {
                     bail!("agent Node identity has changed");
                 }
                 match frame {
+                    Frame::Control(Message::NodeResources { report }) if resource_reports => {
+                        for attempt in 0..5 {
+                            let Some(current) = current_node(&api, &node_name, &node_uid) else { break };
+                            let mut next = current["status"].clone();
+                            report.apply(&mut next);
+                            match write_node_status(&api, current, next, &credential_fence) {
+                                Err(e) if e.is_conflict() && attempt < 4 => continue,
+                                Err(e) => bail!("node resources for {node_name}: {e}"),
+                                Ok(()) => { report.apply(&mut status); break }
+                            }
+                        }
+                    }
                     Frame::Control(Message::DevicePluginResources { resources }) if device_plugin_reports => {
                         if hub.nodes.lock().unwrap().get(&node_name).is_some_and(|c| c.id == conn_id) {
                             let resources = resources.into_iter().filter(|(name, r)| {

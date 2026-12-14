@@ -503,13 +503,15 @@ pub(crate) fn allocate(
         // even if node capacity was reduced after the Pod was admitted.
         if growing {
             let node_obj = api.get_object("", "nodes", "", node)?;
+            if let Some(reason) = scheduler::pressure(&node_obj) {
+                return Some(json!({"reason": "Deferred", "message": format!("node has {reason}")}));
+            }
             let (cpu, mem) = scheduler::pod_requests(&pod["spec"]);
             let alloc = &node_obj["status"]["allocatable"];
             let cpu_limit = alloc.get("cpu").and_then(quantity::milli_of);
             let mem_limit = alloc.get("memory").and_then(quantity::milli_of);
             let exceeds = |cpu, mem| {
-                cpu_limit.is_some_and(|max| cpu > max)
-                    || mem_limit.is_some_and(|max| mem * 1000 > max)
+                cpu > cpu_limit.unwrap_or(0) || mem * 1000 > mem_limit.unwrap_or(0)
             };
             if exceeds(cpu, mem) {
                 return Some(
@@ -619,6 +621,9 @@ mod tests {
         }).to_string()
         };
         assert_eq!(scheduler::allocated_pod_requests(&releasing), (400, 0));
+        let quota = json!({"metadata":{"namespace":"default"},"spec":{"hard":{"requests.cpu":"2"}}});
+        let used = || crate::kube::quota::used(api.store(), &quota)["requests.cpu"].clone();
+        assert_eq!(used(), "1200m");
         let key = request(&resizing);
         let fence = CommitFence::default();
         assert!(allocate(&api, "other-node", "default", &key, &fence).is_none());
@@ -630,6 +635,7 @@ mod tests {
         let mut status = releasing["status"].clone();
         status["containerStatuses"][0]["resources"]["requests"]["cpu"] = json!("100m");
         util::write_status(&api, "", "pods", &releasing, status)?;
+        assert_eq!(used(), "900m");
         assert_eq!(allocate(&api, "worker", "default", &key, &fence), Some(json!({})));
         let granted = api.get_object("", "pods", "default", "resizing").unwrap();
         let entry = &granted["status"]["containerStatuses"][0];
@@ -639,7 +645,17 @@ mod tests {
         preserve_allocations(&granted, &mut stale_worker_status);
         assert_eq!(stale_worker_status["containerStatuses"][0], *entry);
 
-        let oversized = pod("oversized", "2", "100m", "100m")?;
+        // Admit at the last free 100m, then request a resize that cannot
+        // fit even on an empty node. A 2-core direct binding is forbidden.
+        let small = pod("oversized", "100m", "100m", "100m")?;
+        let mut desired = small.clone();
+        desired["spec"]["containers"][0]["resources"]["requests"]["cpu"] = json!("2");
+        let resized = prepare(&small, &desired).map_err(anyhow::Error::msg)?;
+        let oversized = api.store().update(
+            crate::kube::store::ObjectKey::new("", "pods", "default", "oversized"),
+            resized,
+            crate::kube::store::resource_version(&small),
+        ).unwrap();
         assert_eq!(
             allocate(&api, "worker", "default", &request(&oversized), &fence).unwrap()["reason"],
             "Infeasible"

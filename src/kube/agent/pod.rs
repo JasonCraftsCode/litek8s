@@ -34,6 +34,7 @@ use crate::kube::{quantity, resize};
 pub(crate) enum PodMsg {
     Update(Value),
     Delete { force: bool },
+    Evict(&'static str),
     Died(String),
     Probe(ProbeResult),
     /// Something the worker waits for happened (an image pull finished).
@@ -377,6 +378,13 @@ pub(crate) async fn run<R: PodRuntime>(
             msg = rx.recv() => match msg {
                 None => break (false, false),
                 Some(PodMsg::Delete { force }) => break (true, force),
+                Some(PodMsg::Evict(condition)) => {
+                    if !w.terminal && !deleting(&w.pod) {
+                        let message = format!("Node reported {condition} after reclamation");
+                        w.failed = Some(("Evicted".into(), message.clone()));
+                        agent.pod_event(&w.ns, &w.name, &w.uid, "Warning", "Evicted", message).await;
+                    }
+                }
                 Some(PodMsg::Update(pod)) => w.update(pod).await,
                 Some(PodMsg::Died(id)) => w.on_exit(&id).await,
                 Some(PodMsg::Probe(result)) if !w.terminal => w.on_probe(result).await,
@@ -870,6 +878,18 @@ impl<R: PodRuntime> Worker<R> {
             !remaining.iter().filter(ours).any(|c| c.state.is_active()),
             "Pod sandbox teardown is still pending"
         );
+        // Unlike normal completion, eviction must return writable layers
+        // and scratch space even if the user retains the failed Pod object.
+        if self.failed.as_ref().is_some_and(|(reason, _)| reason == "Evicted") || self.pod["status"]["reason"] == "Evicted" {
+            for container in remaining.iter().filter(ours).filter(|c| !is_sandbox(c)) {
+                runtime.remove(&container.id).await?;
+            }
+            for (_, prepared) in self.volumes.iter().flatten() {
+                if let Prepared::Named { volume, claim: None, .. } = prepared {
+                    runtime.remove_volume(volume).await?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -3302,6 +3322,7 @@ impl<R: PodRuntime> Worker<R> {
             namespace: self.ns.clone(),
             name: self.name.clone(),
             terminal: self.terminal,
+            workload: super::pressure::Workload::of(&self.pod),
             labels: self
                 .pod
                 .pointer("/metadata/labels")

@@ -1,7 +1,7 @@
 //! The scheduler: bind each pending pod to a Node (`spec.nodeName`).
 //!
 //! Filters: node Ready and schedulable, taints tolerated, `nodeSelector` and
-//! required node affinity, cpu/memory/pod-count requests fitting allocatable,
+//! required node affinity, cpu/memory/storage/pod-count requests fitting allocatable,
 //! bound volume placement, required inter-pod affinity and anti-affinity, and
 //! hard topology spread. Rank candidates by their combined preference score,
 //! then by owner replica count, requested CPU load, and total Pod count.
@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use super::local_volume;
 use super::util::{self, s};
 use crate::integrations::Scheduler;
-use crate::kube::{defaults::DEFAULT_SCHEDULER, quantity};
+use crate::kube::{defaults::DEFAULT_SCHEDULER, quantity, resources};
 use crate::kube::server::{ApiError, ApiState};
 
 pub(super) const UNSCHEDULABLE_TAINT: &str = "node.kubernetes.io/unschedulable";
@@ -63,109 +63,140 @@ fn is_daemon_pod(pod: &Value) -> bool {
             && s(owner, "/apiVersion").split_once('/').is_some_and(|(group, _)| group == "apps"))
 }
 
-/// Requests of extended resources (anything but cpu, memory, storage and
-/// hugepages), in milli-units: (name, amount).
+/// Device plugin resources share the same overlap and overhead rules as CPU.
 pub(crate) fn extended_requests(spec: &Value) -> Vec<(String, i128)> {
-    fn requests(container: &Value) -> impl Iterator<Item = (&str, i128)> {
-        let requests = container.pointer("/resources/requests").and_then(Value::as_object);
-        let limits = container.pointer("/resources/limits").and_then(Value::as_object);
-        requests.into_iter().flatten()
-            .chain(limits.into_iter().flatten().filter(move |(name, _)| requests.is_none_or(|r| !r.contains_key(*name))))
-            .filter(|(name, _)| !matches!(name.as_str(), "cpu" | "memory" | "ephemeral-storage") && !name.starts_with("hugepages-"))
-            .map(|(name, value)| (name.as_str(), quantity::milli_of(value).unwrap_or(0)))
-            .filter(|(_, amount)| *amount > 0)
-    }
-
-    let mut out: Vec<(String, i128)> = Vec::new();
-    for c in spec.get("containers").and_then(Value::as_array).into_iter().flatten() {
-        for (k, q) in requests(c) {
-            match out.iter_mut().find(|(n, _)| n == k) {
-                Some((_, total)) => *total += q,
-                None => out.push((k.to_string(), q)),
-            }
+    let mut names = Vec::new();
+    let mut add = |name: &String| {
+        if !matches!(name.as_str(), "cpu" | "memory" | "ephemeral-storage")
+            && !name.starts_with("hugepages-") && !names.contains(name)
+        {
+            names.push(name.clone());
         }
-    }
-    let mut init = std::collections::BTreeMap::<&str, (i128, i128)>::new();
-    for c in spec.get("initContainers").and_then(Value::as_array).into_iter().flatten() {
-        let sidecar = c["restartPolicy"] == "Always";
-        for (name, amount) in requests(c) {
-            let (ongoing, peak) = init.entry(name).or_default();
-            *peak = (*peak).max(*ongoing + amount);
-            if sidecar {
-                *ongoing += amount;
-            }
-        }
-    }
-    for (name, (ongoing, peak)) in init {
-        match out.iter_mut().find(|(n, _)| n == name) {
-            Some((_, app)) => *app = (*app + ongoing).max(peak),
-            None => out.push((name.to_string(), peak)),
-        }
-    }
-    out
-}
-
-fn extended_resource_used<'a>(pods: impl Iterator<Item = &'a Value>, resource: &str) -> i128 {
-    pods.flat_map(|p| extended_requests(p.get("spec").unwrap_or(&Value::Null)))
-        .filter(|(name, _)| name == resource)
-        .map(|(_, amount)| amount)
-        .sum()
-}
-
-/// Requested (milli-cpu, memory bytes), with restartable init containers
-/// continuing to use resources after the next init container starts.
-pub(crate) fn pod_requests(spec: &Value) -> (i128, i128) {
-    pod_requests_with(spec, |_, container, res| spec_request(container, res))
-}
-
-fn spec_request(container: &Value, res: &str) -> i128 {
-    let resources = &container["resources"];
-    resources["requests"].get(res).or_else(|| resources["limits"].get(res))
-        .and_then(quantity::milli_of).unwrap_or(0)
-}
-
-fn pod_requests_with(spec: &Value, req: impl Fn(&str, &Value, &str) -> i128) -> (i128, i128) {
-    let peak = |res| {
-        let mut sidecars = 0;
-        let mut init_peak = 0;
-        for c in spec["initContainers"].as_array().into_iter().flatten() {
-            let amount = req("initContainerStatuses", c, res);
-            init_peak = init_peak.max(sidecars + amount);
-            if c["restartPolicy"] == "Always" {
-                sidecars += amount;
-            }
-        }
-        let apps: i128 = spec["containers"].as_array().into_iter().flatten()
-            .map(|c| req("containerStatuses", c, res)).sum();
-        init_peak.max(apps + sidecars) + spec["overhead"].get(res).and_then(quantity::milli_of).unwrap_or(0)
     };
-    (peak("cpu"), (peak("memory") + 999).div_euclid(1000))
+    for field in ["containers", "initContainers"] {
+        for c in spec[field].as_array().into_iter().flatten() {
+            for kind in ["requests", "limits"] {
+                for (name, _) in c["resources"][kind].as_object().into_iter().flatten() {
+                    add(name);
+                }
+            }
+        }
+    }
+    for (name, _) in spec["overhead"].as_object().into_iter().flatten() {
+        add(name);
+    }
+    names.into_iter().filter_map(|name| {
+        let amount = resources::request(spec, &name);
+        (amount > 0).then_some((name, amount))
+    }).collect()
 }
 
-/// The scheduler reserves the greatest of desired, granted and actuated
-/// requests per container. The resize allocator compares against other Pods'
-/// grants and cgroups so two pending increases don't block each other forever.
+fn bytes(milli: i128) -> i128 {
+    milli.saturating_add(999).div_euclid(1000)
+}
+
+pub(crate) fn pod_requests(spec: &Value) -> (i128, i128) {
+    (resources::request(spec, "cpu"), bytes(resources::request(spec, "memory")))
+}
+
 fn accounted_pod_requests(pod: &Value, include_desired: bool) -> (i128, i128) {
-    pod_requests_with(&pod["spec"], |statuses, c, res| {
-        let desired = spec_request(c, res);
-        let Some(status) = crate::kube::resize::status_for(pod, statuses, &c["name"]) else {
-            return desired;
-        };
-        let allocated = status.get("allocatedResources").map(|requests| {
-            requests.get(res).and_then(quantity::milli_of).unwrap_or(0)
-        }).unwrap_or(desired);
-        let actual = if status.pointer("/state/running").is_some() {
-            status["resources"]["requests"].get(res).and_then(quantity::milli_of).unwrap_or(0)
-        } else {
-            0
-        };
-        let held = allocated.max(actual);
-        if include_desired { held.max(desired) } else { held }
-    })
+    (resources::resident(pod, "cpu", include_desired), bytes(resources::resident(pod, "memory", include_desired)))
 }
 
 pub(crate) fn allocated_pod_requests(pod: &Value) -> (i128, i128) {
     accounted_pod_requests(pod, false)
+}
+
+pub(super) fn released_resources(old: &Value, new: &Value) -> bool {
+    let (cpu, mem) = accounted_pod_requests(old, true);
+    let (now_cpu, now_mem) = accounted_pod_requests(new, true);
+    now_cpu < cpu || now_mem < mem
+}
+
+pub(crate) fn pressure(node: &Value) -> Option<&'static str> {
+    ["MemoryPressure", "DiskPressure", "PIDPressure"].into_iter().find(|kind| util::condition_true(node, kind))
+}
+
+/// Fit the incoming Pod against the same set of resources during ranking,
+/// victim simulation and assignment. Only score CPU from actual residents.
+struct Demand {
+    cpu: i128,
+    memory: i128,
+    storage: i128,
+    extended: Vec<(String, i128)>,
+}
+
+impl Demand {
+    fn new(spec: &Value) -> Self {
+        let (cpu, memory) = pod_requests(spec);
+        Self { cpu, memory, storage: resources::request(spec, "ephemeral-storage"), extended: extended_requests(spec) }
+    }
+
+    fn fit<'a>(
+        &self,
+        node: &Value,
+        active: impl Iterator<Item = &'a Value> + Clone,
+        draining: impl Iterator<Item = &'a Value> + Clone,
+    ) -> Result<f64, String> {
+        let alloc = |name: &str| node["status"]["allocatable"].get(name).and_then(quantity::milli_of);
+        let mut cpu = self.cpu;
+        let mut memory = self.memory;
+        let mut count = 1;
+        let mut score_cpu = self.cpu;
+        for pod in active.clone() {
+            let (c, m) = accounted_pod_requests(pod, true);
+            cpu = cpu.saturating_add(c);
+            memory = memory.saturating_add(m);
+            if !s(pod, "/spec/nodeName").is_empty() {
+                score_cpu = score_cpu.saturating_add(c);
+            }
+            count += 1;
+        }
+        if alloc("pods").is_some_and(|max| count * 1000 > max) {
+            return Err("Too many pods".into());
+        }
+        let cpu_cap = alloc("cpu").unwrap_or(0);
+        if cpu > cpu_cap {
+            return Err("Insufficient cpu".into());
+        }
+        if memory.saturating_mul(1000) > alloc("memory").unwrap_or(0) {
+            return Err("Insufficient memory".into());
+        }
+        // Device assignments and scratch space remain occupied until teardown.
+        let extra = std::iter::once(("ephemeral-storage", self.storage))
+            .chain(self.extended.iter().map(|(name, amount)| (name.as_str(), *amount)));
+        for (resource, want) in extra.filter(|(_, want)| *want > 0) {
+            let total = active.clone().chain(draining.clone()).fold(want, |sum, p| {
+                sum.saturating_add(resources::request(&p["spec"], resource))
+            });
+            if total > alloc(resource).unwrap_or(0) {
+                return Err(format!("Insufficient {resource}"));
+            }
+        }
+        Ok(score_cpu as f64 / cpu_cap.max(1) as f64)
+    }
+}
+
+/// A manual binding bypasses scheduler preferences, never node capacity.
+/// Kubernetes also permits preassigning a Pod before the node registers.
+pub(crate) fn check_assignment(api: &ApiState, pod: &Value) -> Result<(), String> {
+    let name = s(pod, "/spec/nodeName");
+    if name.is_empty() {
+        return Ok(());
+    }
+    let Some(node) = api.get_object("", "nodes", "", name) else {
+        return Ok(());
+    };
+    if let Some(reason) = pressure(&node) {
+        return Err(format!("node {name} has {reason}"));
+    }
+    let pods: Vec<_> = api.store().values("", "pods", None).0
+        .filter(|p| s(p, "/spec/nodeName") == name && !util::is_terminal(p))
+        .collect();
+    let resident = pods.iter();
+    Demand::new(&pod["spec"]).fit(
+        &node, resident.clone().filter(|p| !util::is_deleting(p)), resident.filter(|p| util::is_deleting(p))
+    ).map(|_| ())
 }
 
 /// Whether toleration `t` tolerates `taint`.
@@ -314,6 +345,9 @@ fn untolerated_taint<'a>(spec: &Value, node: &'a Value, effects: &[&str]) -> Opt
 /// Whether a pod spec may run on `node`, ignoring resources. With
 /// `daemon`, readiness is expressed through taints (DaemonSet semantics).
 pub(crate) fn node_fits_constraints(spec: &Value, node: &Value, daemon: bool) -> Result<(), String> {
+    if let Some(reason) = pressure(node) {
+        return Err(format!("node has {reason}"));
+    }
     fits(spec, node, daemon, SCHEDULING_TAINTS)
 }
 
@@ -545,8 +579,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     let mut affinity_blocked = false;
     let has_affinity_scores = affinity.has_scores();
     let score_preferences = soft_spread.is_some() || has_affinity_scores;
-    let (want_cpu, want_mem) = pod_requests(&spec);
-    let want_ext = extended_requests(&spec);
+    let demand = Demand::new(&spec);
     let mut reasons: Vec<String> = Vec::new();
     let owner = controller_uid(&pod);
     struct Placement<'a> {
@@ -603,48 +636,19 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         if spread_result.is_err() || affinity_result.is_err() {
             continue;
         }
-        let alloc = |res: &str| node.pointer("/status/allocatable").and_then(|m| m.get(res)).and_then(quantity::milli_of);
         let assigned = || placements.assigned.get(node_name).into_iter().flatten().copied();
         let nominations = || placements.nominations.get(node_name).into_iter().flatten().copied();
         let on_node: Vec<&Value> = assigned()
             .filter(|p| util::is_active(p))
             .collect();
-        let (used_cpu, used_mem) = on_node.iter()
-            .map(|p| accounted_pod_requests(p, true))
-            .fold((0, 0), |(a, b), (c, d)| (a + c, b + d));
-        let (reserved_cpu, reserved_mem, reserved_pods) = nominations()
-            .map(|p| pod_requests(p.get("spec").unwrap_or(&Value::Null)))
-            .fold((0, 0, 0), |(cpu, mem, count), (c, m)| (cpu + c, mem + m, count + 1));
-        if let Some(max_pods) = alloc("pods") {
-            if (on_node.len() as i128 + reserved_pods + 1) * 1000 > max_pods {
-                reasons.push("Too many pods".into());
+        let draining = assigned().filter(|p| util::is_deleting(p) && !util::is_terminal(p));
+        let load = match demand.fit(node, on_node.iter().copied().chain(nominations()), draining) {
+            Ok(load) => load,
+            Err(reason) => {
+                reasons.push(reason);
                 continue;
             }
-        }
-        let cpu_cap = alloc("cpu");
-        if cpu_cap.is_some_and(|cap| used_cpu + reserved_cpu + want_cpu > cap) {
-            reasons.push("Insufficient cpu".into());
-            continue;
-        }
-        if alloc("memory").is_some_and(|cap| (used_mem + reserved_mem + want_mem) * 1000 > cap) {
-            reasons.push("Insufficient memory".into());
-            continue;
-        }
-        // Extended resources (device plugins, fake test resources): what the
-        // node advertises, absent meaning none. A terminating container can
-        // keep its devices until the agent acknowledges teardown.
-        let short = want_ext.iter().find(|(res, want)| {
-            let used = extended_resource_used(
-                assigned().filter(|p| !util::is_terminal(p)).chain(nominations()),
-                res,
-            );
-            used + want > alloc(res).unwrap_or(0)
-        });
-        if let Some((res, _)) = short {
-            reasons.push(format!("Insufficient {res}"));
-            continue;
-        }
-        let load = cpu_cap.map(|cap| (used_cpu + want_cpu) as f64 / cap.max(1) as f64).unwrap_or(0.0);
+        };
         let siblings = owner.as_ref().map_or(0, |o| on_node.iter().filter(|p| controller_uid(p).as_ref() == Some(o)).count());
         let score = (siblings, load, on_node.len());
         // Every feasible node is checked. A selector conversion or evaluation
@@ -806,9 +810,8 @@ fn preempt<'a>(
     {
         return Ok(None);
     }
-    let (want_cpu, want_mem) = pod_requests(&spec);
+    let demand = Demand::new(&spec);
 
-    let want_ext = extended_requests(&spec);
     let check_affinity = affinity.as_ref().is_some_and(|cycle| cycle.has_hard_rules());
     let mut best: Option<(String, Vec<&Value>)> = None;
     for node in nodes {
@@ -819,7 +822,6 @@ fn preempt<'a>(
             continue;
         }
         let node_name = util::name(node);
-        let alloc = |res: &str| node.pointer("/status/allocatable").and_then(|m| m.get(res)).and_then(quantity::milli_of);
         // Succeeded and Failed Pods are not victims. Hard affinity still
         // considers a nonterminal Pod that is already deleting, because that
         // Pod remains an affinity peer.
@@ -833,15 +835,7 @@ fn preempt<'a>(
             .filter(|p| util::is_deleting(p) && !util::is_terminal(p));
         let fits = |on: &[&'a Value], victims: &[&Value]| {
             let active = || on.iter().copied().filter(|p| util::is_active(p)).chain(nominations());
-            let (cpu, mem, count) = active().map(|p| accounted_pod_requests(p, true))
-                .fold((0, 0, 0), |(a, b, n), (c, d)| (a + c, b + d, n + 1));
-            alloc("pods").is_none_or(|m| (count + 1) * 1000 <= m)
-                && alloc("cpu").is_none_or(|c| cpu + want_cpu <= c)
-                && alloc("memory").is_none_or(|m| (mem + want_mem) * 1000 <= m)
-                && want_ext.iter().all(|(res, want)| {
-                    let used = extended_resource_used(active(), res) + extended_resource_used(draining.clone(), res);
-                    used + want <= alloc(res).unwrap_or(0)
-                })
+            demand.fit(node, active(), draining.clone()).is_ok()
                 && spread.is_none_or(|spread| spread.filter(node, victims).is_ok())
         };
         on_node.sort_by_key(|p| priority(p));
@@ -1298,6 +1292,106 @@ mod tests {
 
     fn evicted(api: &ApiState, name: &str) -> bool {
         get_pod(api, name).is_none_or(|p| util::is_deleting(&p))
+    }
+
+    #[test]
+    fn effective_requests_agree_on_quota_placement_and_preemption() {
+        use crate::kube::quota;
+        for (init, mib) in [(false, 88), (true, 120)] {
+            let mut spec = json!({
+                "containers": [container("50m", "64Mi")],
+                "initContainers": [{"name":"sidecar", "image":"x", "restartPolicy":"Always",
+                    "resources":{"limits":{"memory":"16Mi"}}}],
+                "overhead": {"memory":"8Mi"}
+            });
+            if init {
+                spec["initContainers"].as_array_mut().unwrap().push(json!({
+                    "name":"install", "image":"x", "resources":{"requests":{"memory":"96Mi"}}
+                }));
+            }
+            let pod = json!({"spec":spec});
+            let bytes = mib * 1024 * 1024;
+            assert_eq!(pod_requests(&spec).1, bytes);
+            assert_eq!(accounted_pod_requests(&pod, true).1, bytes);
+            assert_eq!(quota::usage_of(&Value::Null, "", "pods", &pod, "requests.memory"), bytes * 1000);
+            assert_eq!(quota::usage_of(&Value::Null, "", "pods", &pod, "limits.memory"), 24 * 1024 * 1024 * 1000);
+
+            let api = new_api();
+            let mut worker = node("a");
+            worker["status"]["allocatable"]["memory"] = json!(format!("{mib}Mi"));
+            add_node(&api, worker);
+            let budget = api.create_object("", "resourcequotas", Some("default"), json!({
+                "metadata":{"name":"budget"}, "spec":{"hard":{"requests.memory":format!("{mib}Mi")}}
+            })).unwrap();
+            add_pod(&api, "first", spec.clone());
+            schedule(&api, "default", "first").unwrap();
+            assert_eq!(node_of(&api, "first"), "a");
+            assert_eq!(quota::used(api.store(), &budget)["requests.memory"], format!("{mib}Mi"));
+            let err = api.create_object("", "pods", Some("default"), json!({
+                "metadata":{"name":"second"}, "spec":{"containers":[container("1m", "1Mi")]}
+            })).unwrap_err();
+            assert!(err.message.contains("exceeded quota"), "{err}");
+            util::write_status(&api, "", "pods", &get_pod(&api, "first").unwrap(), json!({"phase":"Succeeded"})).unwrap();
+            assert_eq!(quota::used(api.store(), &budget)["requests.memory"], "0");
+            api.delete_named("", "resourcequotas", "default", "budget").unwrap();
+            add_pod(&api, "small", json!({"nodeName":"a", "containers":[container("1m", "1Mi")]}));
+            spec["nodeName"] = json!("a");
+            let err = api.create_object("", "pods", Some("default"), json!({
+                "metadata":{"name":"pinned"}, "spec":spec
+            })).unwrap_err();
+            assert!(err.message.contains("Insufficient memory"), "{err}");
+            spec.as_object_mut().unwrap().remove("nodeName");
+            spec["priority"] = json!(10);
+            add_pod(&api, "large", spec);
+            schedule(&api, "default", "large").unwrap();
+            assert!(evicted(&api, "small"));
+            assert_eq!(s(&get_pod(&api, "large").unwrap(), "/status/nominatedNodeName"), "a");
+        }
+    }
+
+    #[test]
+    fn ephemeral_storage_checks_unknown_capacity_init_peaks_and_draining_pods() {
+        let api = new_api();
+        add_node(&api, node("unknown"));
+        let mut worker = node("worker");
+        worker["status"]["allocatable"]["ephemeral-storage"] = json!("100Mi");
+        add_node(&api, worker);
+        add_pod(&api, "resident", json!({"nodeName":"worker", "containers":[{
+            "name":"app", "image":"x", "resources":{"requests":{"ephemeral-storage":"25Mi"}}
+        }]}));
+        add_pod(&api, "incoming", json!({"priority":10,
+            "initContainers":[{"name":"init", "image":"x", "resources":{"limits":{"ephemeral-storage":"80Mi"}}}],
+            "containers":[container("10m", "1Mi")]
+        }));
+        schedule(&api, "default", "incoming").unwrap();
+        assert!(scheduled_message(&api, "incoming").contains("Insufficient ephemeral-storage"));
+        let victim = get_pod(&api, "resident").unwrap();
+        assert!(util::is_deleting(&victim));
+        schedule(&api, "default", "incoming").unwrap();
+        assert_eq!(node_of(&api, "incoming"), "");
+        api.finish_pod_deletion("worker", "default", "resident", &util::uid(&victim), false, false);
+        schedule(&api, "default", "incoming").unwrap();
+        assert_eq!(node_of(&api, "incoming"), "worker");
+    }
+
+    #[test]
+    fn active_pressure_stops_placement_and_preemption_but_keeps_daemons() {
+        for kind in ["MemoryPressure", "DiskPressure", "PIDPressure"] {
+            let api = new_api();
+            let mut worker = node("a");
+            worker["status"]["conditions"].as_array_mut().unwrap().push(json!({"type":kind,"status":"True"}));
+            add_node(&api, worker.clone());
+            assert!(node_keeps_daemon_pod(&json!({}), &worker));
+            add_pod(&api, "waiting", json!({"priority":10, "containers":[container("1m", "1Mi")]}));
+            schedule(&api, "default", "waiting").unwrap();
+            assert!(scheduled_message(&api, "waiting").contains(kind));
+            assert!(events(&api, "Preempted").is_empty());
+            let mut worker = api.get_object("", "nodes", "", "a").unwrap();
+            worker["status"]["conditions"][1]["status"] = json!("False");
+            api.update_status("", "nodes", worker).unwrap();
+            schedule(&api, "default", "waiting").unwrap();
+            assert_eq!(node_of(&api, "waiting"), "a");
+        }
     }
 
     #[test]

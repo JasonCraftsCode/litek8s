@@ -4,7 +4,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::quantity;
+use super::{quantity, resources};
 use super::store::Store;
 
 fn s<'a>(v: &'a Value, ptr: &str) -> &'a str {
@@ -38,10 +38,11 @@ fn pod_counts(pod: &Value) -> bool {
 }
 
 fn best_effort(pod: &Value) -> bool {
-    pod.pointer("/spec/containers").and_then(Value::as_array).into_iter().flatten().all(|c| {
-        c.pointer("/resources/requests").and_then(Value::as_object).is_none_or(|m| m.is_empty())
-            && c.pointer("/resources/limits").and_then(Value::as_object).is_none_or(|m| m.is_empty())
-    })
+    ["containers", "initContainers"].into_iter()
+        .flat_map(|field| pod["spec"][field].as_array().into_iter().flatten())
+        .all(|c| ["requests", "limits"].into_iter().all(|kind| {
+            ["cpu", "memory"].into_iter().all(|name| !c["resources"][kind].get(name).is_some_and(quantity::is_positive_quantity))
+        }))
 }
 
 /// Whether `pod` falls in the quota's scopes (`spec.scopes`, `scopeSelector`).
@@ -85,33 +86,12 @@ fn scoped(quota: &Value) -> bool {
         || quota.pointer("/spec/scopeSelector/matchExpressions").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
 }
 
-/// Sum of a pod's container requests (or limits) of `res`, in milli-units.
-fn pod_resource(pod: &Value, kind: &str, res: &str) -> i128 {
-    // Not a JSON pointer: extended resource names contain '/'.
-    let get = |c: &Value, kind: &str| c.get("resources").and_then(|r| r.get(kind)).and_then(|m| m.get(res)).and_then(quantity::milli_of);
-    let sum: i128 = pod
-        .pointer("/spec/containers")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|c| get(c, kind).or_else(|| if kind == "requests" { get(c, "limits") } else { None }))
-        .sum();
-    let init_max = pod
-        .pointer("/spec/initContainers")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|c| get(c, kind))
-        .max()
-        .unwrap_or(0);
-    sum.max(init_max)
-}
-
 /// What one object uses of quota resource `resource`, in milli-units
 /// (counts are 1000 per object).
 pub fn usage_of(quota: &Value, group: &str, plural: &str, obj: &Value, resource: &str) -> i128 {
     let is_pod = group.is_empty() && plural == "pods";
-    if is_pod && (!pod_counts(obj) || !pod_in_scope(quota, obj)) {
+    // Terminal Pods release compute quota, but are still stored objects.
+    if is_pod && ((!pod_counts(obj) && resource != "count/pods") || !pod_in_scope(quota, obj)) {
         return 0;
     }
     if !is_pod && scoped(quota) {
@@ -121,10 +101,10 @@ pub fn usage_of(quota: &Value, group: &str, plural: &str, obj: &Value, resource:
         return if g == group && p == plural { 1000 } else { 0 };
     }
     match (group, plural, resource) {
-        ("", "pods", "cpu" | "memory" | "ephemeral-storage") => pod_resource(obj, "requests", resource),
+        ("", "pods", "cpu" | "memory" | "ephemeral-storage") => resources::resident(obj, resource, true),
         // requests.cpu, limits.memory, requests.example.com/dongle, ...
-        ("", "pods", r) if r.starts_with("requests.") && r != "requests.storage" => pod_resource(obj, "requests", &r["requests.".len()..]),
-        ("", "pods", r) if r.starts_with("limits.") => pod_resource(obj, "limits", &r["limits.".len()..]),
+        ("", "pods", r) if r.starts_with("requests.") && r != "requests.storage" => resources::resident(obj, &r["requests.".len()..], true),
+        ("", "pods", r) if r.starts_with("limits.") => resources::limit(&obj["spec"], &r["limits.".len()..]),
         ("", "services", "services.nodeports") => {
             let ports = obj.pointer("/spec/ports").and_then(Value::as_array).map_or(0, Vec::len);
             let count = match s(obj, "/spec/type") {
@@ -173,8 +153,7 @@ fn sources(resource: &str) -> Vec<(String, String)> {
 
 /// Format milli-units like the API server would for this resource.
 pub fn format(resource: &str, milli: i128) -> String {
-    let cpu = resource == "cpu" || resource.ends_with(".cpu");
-    if cpu {
+    if resource == "cpu" || resource.ends_with(".cpu") || milli % 1000 != 0 {
         if milli % 1000 == 0 { (milli / 1000).to_string() } else { format!("{milli}m") }
     } else {
         let units = milli / 1000;
@@ -252,6 +231,21 @@ fn exceeded_by(store: &Store, group: &str, plural: &str, ns: &str, obj: &Value, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn object_quota_survives_completion_and_sidecars_determine_scope() {
+        let quota = json!({"spec":{"scopes":["NotBestEffort"]}});
+        let mut pod = json!({"spec":{"containers":[{}],"initContainers":[{
+            "restartPolicy":"Always", "resources":{"limits":{"cpu":"50m"}}
+        }]}});
+        let used = |pod: &Value, name: &str| usage_of(&quota, "", "pods", pod, name);
+        assert_eq!(used(&pod, "requests.cpu"), 50);
+        assert_eq!(used(&pod, "pods"), 1000);
+        pod["status"]["phase"] = json!("Failed");
+        assert_eq!(used(&pod, "pods"), 0);
+        assert_eq!(used(&pod, "requests.cpu"), 0);
+        assert_eq!(used(&pod, "count/pods"), 1000);
+    }
 
     #[test]
     fn usage_and_formatting() {

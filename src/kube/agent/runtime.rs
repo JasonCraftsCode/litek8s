@@ -293,7 +293,7 @@ pub(crate) fn linux_machine_info(runtime_version: String) -> MachineInfo {
         .find_map(|l| l.strip_prefix("PRETTY_NAME=").map(|v| v.trim_matches('"').to_string()))
         .unwrap_or_else(|| "Linux".into());
     MachineInfo {
-        cpus: std::thread::available_parallelism().map(|n| n.get() as i64).unwrap_or(1),
+        cpus: std::thread::available_parallelism().map(|n| n.get() as i64).unwrap_or(0),
         memory: mem_kb * 1024,
         arch: super::crun::image::host_platform().0.to_string(),
         kernel: std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim().to_string(),
@@ -870,7 +870,7 @@ impl PodRuntime for DockerPods {
         }
         .to_string();
         Ok(MachineInfo {
-            cpus: info.ncpu.unwrap_or(1),
+            cpus: info.ncpu.unwrap_or(0),
             memory: info.mem_total.unwrap_or(0),
             arch,
             kernel: info.kernel_version.unwrap_or_default(),
