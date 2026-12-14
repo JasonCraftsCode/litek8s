@@ -77,6 +77,22 @@ cargo fmt
 - El código del runtime crun y del sandbox rootless solo corre en Linux;
   `bench/vm.sh` arranca una VM de Ubuntu para probarlo desde un Mac.
 
+Mantén las pruebas activas salvo que se pida explícitamente ignorarlas. Si una
+prueba requiere un entorno específico, inclúyela solo en el entorno adecuado.
+La ejecución debe fallar con un mensaje claro si falta la preparación necesaria
+o se ejecutan menos pruebas de las previstas.
+
+El [flujo manual de integración en Linux](../../.github/workflows/kubernetes-integrations.yml)
+ejecuta dos grupos adicionales fuera de las pruebas predeterminadas de Cargo y nextest.
+
+- En un sistema Linux desechable, `bench/fixture-tests.sh mounts` ejecuta las
+  pruebas de volúmenes de imagen y montajes bind de CSI. Requiere jq y util-linux.
+  Compila con el usuario actual y usa `sudo -n` cuando hace falta para ejecutar
+  el binario de pruebas en un espacio de nombres de montaje privado con `CAP_SYS_ADMIN`.
+- El [entorno de cifrado de etcd](etcd-encryption.md) ejecuta tres pruebas de
+  reescritura tras preparar un servidor mTLS desechable e importar los datos de
+  prueba. Ejecuta `bench/etcd-encryption-e2e.sh encrypted /ruta/absoluta/a/litek8s`.
+
 ## Corpus de compatibilidad
 
 La vara para medir si "se comporta como Kubernetes" es el corpus de

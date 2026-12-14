@@ -74,6 +74,21 @@ cargo fmt
 - crun runtime and rootless sandbox code only runs on Linux; `bench/vm.sh`
   starts an Ubuntu VM to try it from a Mac.
 
+Keep tests enabled unless explicitly asked to ignore them. If a test needs a
+specific environment, include it only in the matching fixture. Fail clearly
+if setup is missing or the fixture runs fewer tests than expected.
+
+The [manual Linux integration workflow](.github/workflows/kubernetes-integrations.yml)
+runs two additional groups outside the default Cargo and nextest suites.
+
+- On a disposable Linux host, `bench/fixture-tests.sh mounts` runs the image
+  volume and CSI bind tests. It needs jq and util-linux. It builds as the
+  caller and uses `sudo -n` when needed to run the test binary in a private
+  mount namespace with `CAP_SYS_ADMIN`.
+- The [encrypted etcd fixture](docs/etcd-encryption.md) runs three rewrite
+  tests after preparing a disposable mTLS server and importing the test data.
+  Run `bench/etcd-encryption-e2e.sh encrypted /absolute/path/to/litek8s`.
+
 ## Compatibility corpus
 
 The yardstick for "does it behave like Kubernetes" is the corpus in
