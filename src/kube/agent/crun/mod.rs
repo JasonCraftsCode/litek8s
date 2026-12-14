@@ -48,7 +48,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::cni;
 use super::runtime::{
-    ByteStream, ContainerInfo, ContainerSpec, ExecSession, LABEL_HASH, LABEL_POD_UID, LABEL_TMPFS, LogOptions, MachineInfo, MountSource, PodRuntime, RuntimeContainer, RuntimeContainerState,
+    ByteStream, ContainerInfo, ContainerSpec, ExecSession, LABEL_HASH, LABEL_POD_UID, LogOptions, MachineInfo, MountSource, PodRuntime, RuntimeContainer, RuntimeContainerState,
     SandboxInfo, SandboxSpec,
 };
 
@@ -1126,9 +1126,7 @@ impl PodRuntime for CrunPods {
             write_json(&self.inner.root.join("volumes").join(format!("{name}.labels")), &labels)?;
         }
         // `medium: Memory`: a tmpfs, mounted again if it went (a reboot).
-        if labels.get(LABEL_TMPFS).is_some_and(|v| v == "true") && !sys::is_mount_point(&dir) {
-            sys::mount_tmpfs_volume(&dir).with_context(|| format!("volume {name}"))?;
-        }
+        super::runtime::prepare_native_volume(&dir, &labels).with_context(|| format!("volume {name}"))?;
         Ok(fresh)
     }
 

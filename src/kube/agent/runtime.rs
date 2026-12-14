@@ -49,6 +49,35 @@ pub(super) const LABEL_SERVICE_ENV_HASH: &str = "litek8s.container.service-env-h
 pub const LABEL_NODE: &str = "litek8s.node";
 /// A volume backed by memory (`emptyDir.medium: Memory`).
 pub const LABEL_TMPFS: &str = "litek8s.tmpfs";
+pub(super) const LABEL_TMPFS_BYTES: &str = "litek8s.tmpfs-bytes";
+pub(super) const LABEL_EMPTY_DIR_GROUP: &str = "litek8s.empty-dir-group";
+
+fn tmpfs_options(labels: &HashMap<String, String>) -> Result<String> {
+    let mut options = "mode=1777".to_string();
+    if let Some(bytes) = labels.get(LABEL_TMPFS_BYTES) {
+        let bytes: u64 = bytes.parse().context("invalid emptyDir size")?;
+        options.push_str(&format!(",size={bytes}"));
+    }
+    Ok(options)
+}
+
+/// Native runtimes own the volume root. Set the group before any container
+/// starts so the kernel assigns it to new files and subdirectories.
+pub(super) fn prepare_native_volume(dir: &std::path::Path, labels: &HashMap<String, String>) -> Result<()> {
+    use super::crun::sys;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, fchown};
+    let memory = labels.get(LABEL_TMPFS).is_some_and(|v| v == "true");
+    if memory && !sys::is_mount_point(dir) {
+        sys::mount_tmpfs_volume(dir, &tmpfs_options(labels)?)?;
+    }
+    if let Some(group) = labels.get(LABEL_EMPTY_DIR_GROUP) {
+        let root = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(dir)?;
+        fchown(&root, None, Some(group.parse()?))?;
+        root.set_permissions(std::fs::Permissions::from_mode(if memory { 0o3777 } else { 0o2777 }))?;
+    }
+    Ok(())
+}
+
 /// The AppArmor profile of `appArmorProfile: RuntimeDefault`.
 pub const APPARMOR_DEFAULT: &str = "litek8s-default";
 
@@ -927,7 +956,7 @@ impl PodRuntime for DockerPods {
         // `medium: Memory` emptyDirs: a tmpfs-backed volume, so every
         // container of the pod (and each restart) sees the same files.
         let driver_opts = if labels.get(LABEL_TMPFS).is_some_and(|v| v == "true") {
-            HashMap::from([("type".to_string(), "tmpfs".to_string()), ("device".to_string(), "tmpfs".to_string()), ("o".to_string(), "mode=1777".to_string())])
+            HashMap::from([("type".to_string(), "tmpfs".to_string()), ("device".to_string(), "tmpfs".to_string()), ("o".to_string(), tmpfs_options(&labels)?)])
         } else {
             HashMap::new()
         };
@@ -1671,6 +1700,29 @@ mod tests {
         assert_eq!(refused, DAEMON_HOST_SUBPATH_LIMIT);
         assert!(!refused.contains(&volume_path));
         assert_eq!(std::fs::read(&file).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn empty_dir_mount_options_use_only_numeric_sizes() {
+        let mut labels = HashMap::new();
+        assert_eq!(tmpfs_options(&labels).unwrap(), "mode=1777");
+        labels.insert(LABEL_TMPFS_BYTES.to_string(), "10485760".to_string());
+        assert_eq!(tmpfs_options(&labels).unwrap(), "mode=1777,size=10485760");
+        labels.insert(LABEL_TMPFS_BYTES.to_string(), "123,exec".to_string());
+        assert!(tmpfs_options(&labels).is_err());
+    }
+
+    #[test]
+    fn native_empty_dir_sets_group_inheritance_before_start() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir()?;
+        let gid = unsafe { libc::getegid() };
+        let labels = HashMap::from([(LABEL_EMPTY_DIR_GROUP.to_string(), gid.to_string())]);
+        prepare_native_volume(dir.path(), &labels)?;
+        let metadata = dir.path().metadata()?;
+        assert_eq!(metadata.gid(), gid);
+        assert_eq!(metadata.mode() & 0o7777, 0o2777);
+        Ok(())
     }
 
     #[test]

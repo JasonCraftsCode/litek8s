@@ -21,7 +21,7 @@ use super::crun::{image, net::Subnet, sys};
 use super::runtime::{
     self, ByteStream, ContainerInfo, ContainerSpec, ExecSession, LABEL_ATTEMPT, LABEL_CONTAINER,
     LABEL_HASH, LABEL_NODE, LABEL_POD_NAME, LABEL_POD_NAMESPACE, LABEL_POD_UID, LABEL_ROLE,
-    LABEL_SERVICE_ENV_HASH, LABEL_TMPFS, LABEL_VOLUME_SOURCES_HASH, LogOptions, MachineInfo, MountSource,
+    LABEL_SERVICE_ENV_HASH, LABEL_VOLUME_SOURCES_HASH, LogOptions, MachineInfo, MountSource,
     MountSpec, PodRuntime, Propagation, RuntimeContainer, RuntimeContainerState, SandboxInfo, SandboxSpec,
 };
 use crate::kube::grpc::{GrpcClient, GrpcStatus};
@@ -802,11 +802,7 @@ impl PodRuntime for CriPods {
         if fresh || !metadata.exists() {
             write_atomic(&metadata, &serde_json::to_vec(&labels)?)?;
         }
-        if labels.get(LABEL_TMPFS).is_some_and(|value| value == "true")
-            && !sys::is_mount_point(&dir)
-        {
-            sys::mount_tmpfs_volume(&dir)?;
-        }
+        runtime::prepare_native_volume(&dir, &labels)?;
         Ok(fresh)
     }
 

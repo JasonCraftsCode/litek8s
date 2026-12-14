@@ -33,7 +33,9 @@ pub(super) fn prepare_subpath(root: &File, relative: &Path) -> Result<()> {
         let flags = if last { 0 } else { libc::O_DIRECTORY };
         let opened = match open_at(&parent, &part, flags) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                make_dir(&parent, &part, last)?;
+                use std::os::unix::fs::PermissionsExt;
+                let sticky = root.metadata()?.permissions().mode() & 0o1000;
+                make_dir(&parent, &part, last, sticky)?;
                 open_at(&parent, &part, flags)?
             }
             result => result?,
@@ -68,10 +70,10 @@ fn open_at(parent: &File, part: &CStr, flags: libc::c_int) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-fn make_dir(parent: &File, part: &CStr, world_writable: bool) -> io::Result<()> {
+fn make_dir(parent: &File, part: &CStr, world_writable: bool, sticky: u32) -> io::Result<()> {
     let create = || {
         // SAFETY: parent is open and part is a single component.
-        if unsafe { libc::mkdirat(parent.as_raw_fd(), part.as_ptr(), 0o777) } == 0 {
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), part.as_ptr(), (0o777 | sticky) as libc::mode_t) } == 0 {
             return Ok(());
         }
         let error = io::Error::last_os_error();

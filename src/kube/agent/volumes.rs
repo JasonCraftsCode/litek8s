@@ -119,6 +119,24 @@ pub(crate) fn empty_dir_volume(uid: &str, name: &str) -> String {
     format!("litek8s-ed-{}-{name}", &uid[..8.min(uid.len())])
 }
 
+fn empty_dir_labels(labels: &mut HashMap<String, String>, source: &Value, group: Option<u32>) -> Result<(), String> {
+    use super::runtime::{LABEL_EMPTY_DIR_GROUP, LABEL_TMPFS, LABEL_TMPFS_BYTES};
+    if let Some(group) = group {
+        labels.insert(LABEL_EMPTY_DIR_GROUP.into(), group.to_string());
+    }
+    if s(source, "/medium") == "Memory" {
+        labels.insert(LABEL_TMPFS.into(), "true".into());
+        if let Some(limit) = source.get("sizeLimit").filter(|v| !v.is_null()) {
+            let milli = quantity::milli_of(limit).filter(|m| *m >= 0).ok_or("invalid memory emptyDir sizeLimit")?;
+            if milli > 0 {
+                let bytes = u64::try_from(1 + (milli - 1) / 1000).map_err(|_| "memory emptyDir sizeLimit too large")?;
+                labels.insert(LABEL_TMPFS_BYTES.into(), bytes.to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Filesystems and block devices requested by init, app, or ephemeral containers.
 pub(crate) fn mounted_volume_names(pod: &Value) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
@@ -603,9 +621,7 @@ impl<R: PodRuntime> Agent<R> {
                 {
                     let v = empty_dir_volume(uid, &name);
                     let mut labels = HashMap::from([(LABEL_POD_UID.to_string(), uid.to_string()), (super::runtime::LABEL_NODE.to_string(), self.config().node_name.clone())]);
-                    if s(ed, "/medium") == "Memory" {
-                        labels.insert(super::runtime::LABEL_TMPFS.to_string(), "true".to_string());
-                    }
+                    empty_dir_labels(&mut labels, ed, fs_group)?;
                     let fresh = self
                         .runtime()
                         .ensure_volume(&v, labels)
@@ -1086,6 +1102,26 @@ mod tests {
             ]}))
             .is_err()
         );
+    }
+
+    #[test]
+    fn memory_empty_dir_carries_a_byte_limit_and_group() {
+        use super::super::runtime::{LABEL_EMPTY_DIR_GROUP, LABEL_TMPFS, LABEL_TMPFS_BYTES};
+        use serde_json::json;
+        for (limit, expected) in [(json!("10Mi"), Some("10485760")), (json!("1.5"), Some("2")),
+                                  (json!(10), Some("10")), (json!(0), None), (Value::Null, None)] {
+            let mut labels = HashMap::new();
+            empty_dir_labels(&mut labels, &json!({"medium":"Memory", "sizeLimit":limit}), Some(123)).unwrap();
+            assert_eq!(labels[LABEL_TMPFS], "true");
+            assert_eq!(labels[LABEL_EMPTY_DIR_GROUP], "123");
+            assert_eq!(labels.get(LABEL_TMPFS_BYTES).map(String::as_str), expected);
+        }
+        let mut labels = HashMap::new();
+        empty_dir_labels(&mut labels, &json!({"sizeLimit":"10Mi"}), None).unwrap();
+        assert!(labels.is_empty());
+        for value in ["-1", "10Mi,exec"] {
+            assert!(empty_dir_labels(&mut labels, &json!({"medium":"Memory","sizeLimit":value}), None).is_err());
+        }
     }
 
     #[test]

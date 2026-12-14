@@ -593,7 +593,9 @@ wait on the driver. After `NodeUnpublishVolume` is recorded in
 `csi-mounts.json`, local inline path removal does not need the driver
 to be registered. A pending unpublish or unstage still does.
 
-Pod `fsGroup` still changes ownership of projected files only. Inline
+On crun and containerd, Pod `fsGroup` sets the group on projected files
+and enables group inheritance on `emptyDir` directories. Memory-backed
+`emptyDir` volumes honor a positive `sizeLimit` at mount time. Inline
 and persistent CSI mounts do not apply `CSIDriver.spec.fsGroupPolicy`
 or pass a mount group to the driver. That ownership limit belongs to
 the persistent mounter. At terminal phase, the agent removes a Docker

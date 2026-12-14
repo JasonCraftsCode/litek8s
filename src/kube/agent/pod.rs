@@ -1774,7 +1774,12 @@ impl<R: PodRuntime> Worker<R> {
             if let Prepared::Named { volume, fresh: is_fresh, claim, .. } = prepared {
                 let target = format!("/.litek8s/volumes/{name}");
                 mounts.push(MountSpec { source: MountSource::Volume { name: volume.clone(), subpath: None }, target: target.clone(), read_only: false, propagation: Propagation::Private });
-                if *is_fresh || claim.is_none() {
+                // Native emptyDirs with fsGroup already have their setgid
+                // mode. A second chmod to 0777 would undo group inheritance.
+                let grouped = matches!(self.agent.runtime().scheme(), "crun" | "containerd")
+                    && volume.starts_with("litek8s-ed-")
+                    && self.pod.pointer("/spec/securityContext/fsGroup").and_then(Value::as_u64).is_some();
+                if !grouped && (*is_fresh || claim.is_none()) {
                     fresh.push((target, volume.clone()));
                 }
             }

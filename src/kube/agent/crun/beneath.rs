@@ -66,6 +66,11 @@ pub(crate) fn open(base: &Path, rel: &str, create: bool) -> Result<Opened> {
     }
     // SAFETY: open returned a new descriptor we own.
     let mut dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut mkdir_mode = 0o777;
+    if create && !names.is_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        mkdir_mode |= std::fs::File::from(dir.try_clone()?).metadata()?.permissions().mode() & 0o1000;
+    }
     let symlink = || anyhow::anyhow!("subPath {rel} goes through a symlink, which is not allowed");
     for (i, name) in names.iter().enumerate() {
         let last = i + 1 == names.len();
@@ -73,7 +78,7 @@ pub(crate) fn open(base: &Path, rel: &str, create: bool) -> Result<Opened> {
             Ok(next) => dir = next,
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) && create => {
                 // SAFETY: valid descriptor and name.
-                let rc = unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o777) };
+                let rc = unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), mkdir_mode as libc::mode_t) };
                 if rc != 0 {
                     let err = std::io::Error::last_os_error();
                     if err.raw_os_error() != Some(libc::EEXIST) {
@@ -109,8 +114,12 @@ pub(crate) fn open(base: &Path, rel: &str, create: bool) -> Result<Opened> {
 
 /// Make the directory `opened` world-writable, as emptyDir volumes are.
 pub(crate) fn chmod_world_writable(opened: &Opened) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    // A newly created subPath inherits setgid from the volume root.
+    let dir = std::fs::File::from(opened.fd.try_clone()?);
+    let flags = dir.metadata()?.permissions().mode() & 0o3000;
     // SAFETY: valid descriptor of a directory opened for reading.
-    let rc = unsafe { libc::fchmod(opened.fd.as_raw_fd(), 0o777) };
+    let rc = unsafe { libc::fchmod(opened.fd.as_raw_fd(), (flags | 0o777) as libc::mode_t) };
     if rc != 0 {
         return Err(std::io::Error::last_os_error()).context("failed to chmod a volume directory");
     }
@@ -150,6 +159,22 @@ mod tests {
             }
         }
         assert!(!outside.path().join("sub").exists(), "nothing created through the symlink");
+    }
+
+    #[test]
+    fn grouped_subpath_keeps_sticky_and_setgid_bits() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, MetadataExt};
+        let tmp = tempfile::tempdir()?;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o3777))?;
+        let sub = tmp.path().join("nested");
+        let opened = open(tmp.path(), "nested", true)?;
+        // macOS does not inherit setgid on mkdir. Exercise the chmod path
+        // with the same starting mode as a newly created Linux subPath.
+        #[cfg(not(target_os = "linux"))]
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o3777))?;
+        chmod_world_writable(&opened)?;
+        assert_eq!(sub.metadata()?.mode() & 0o7777, 0o3777);
+        Ok(())
     }
 
     #[test]

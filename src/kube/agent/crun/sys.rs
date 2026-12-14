@@ -216,13 +216,12 @@ mod linux {
         check(rc, || format!("failed to mount tmpfs at {}", target.display()))
     }
 
-    /// A `medium: Memory` emptyDir: a tmpfs as upstream mounts it (world
-    /// writable, executables allowed), sized by the kernel's default (half
-    /// the memory) since the pod's memory limit caps what it can hold.
-    pub(crate) fn mount_tmpfs_volume(target: &Path) -> Result<()> {
+    /// Memory emptyDirs allow executables and can have an explicit byte limit.
+    pub(crate) fn mount_tmpfs_volume(target: &Path, options: &str) -> Result<()> {
         let t = cstr(target)?;
+        let data = CString::new(options)?;
         // SAFETY: valid strings.
-        let rc = unsafe { libc::mount(c"tmpfs".as_ptr(), t.as_ptr(), c"tmpfs".as_ptr(), libc::MS_NOSUID | libc::MS_NODEV, c"mode=0777".as_ptr().cast()) };
+        let rc = unsafe { libc::mount(c"tmpfs".as_ptr(), t.as_ptr(), c"tmpfs".as_ptr(), libc::MS_NOSUID | libc::MS_NODEV, data.as_ptr().cast()) };
         check(rc, || format!("failed to mount tmpfs at {}", target.display()))
     }
 
@@ -473,7 +472,7 @@ mod other {
     pub(crate) fn mount_tmpfs(_: &Path, _: &str) -> Result<()> {
         bail!("the crun runtime needs Linux")
     }
-    pub(crate) fn mount_tmpfs_volume(_: &Path) -> Result<()> {
+    pub(crate) fn mount_tmpfs_volume(_: &Path, _: &str) -> Result<()> {
         bail!("the crun runtime needs Linux")
     }
     pub(crate) fn unmount(_: &Path) {}
