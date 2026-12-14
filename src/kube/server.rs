@@ -5419,11 +5419,10 @@ impl ApiState {
         if dra_api::versioned(rt) { dra_api::serve_as(rt, object) } else { self.event_api_version(rt, object) }
     }
 
-    async fn delete_collection(&self, rt: &ResourceType, ns: Option<&str>, req: &Req) -> Result<Response<Body>, ApiError> {
+    async fn delete_collection(self: &Arc<Self>, rt: &ResourceType, ns: Option<&str>, req: &Req) -> Result<Response<Body>, ApiError> {
         super::node_authz::restrict_lease(req.user.as_ref(), rt, "deletecollection", ns.unwrap_or_default(), "")?;
-        if req.audit.is_some() && !req.body.is_empty() {
-            let _ = parse_body(req);
-        }
+        let opts = if req.body.is_empty() { Value::Null } else { parse_body(req)? };
+        let dry_run = req.dry_run() || opts.get("dryRun").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
         let labels = LabelSelector::parse(req.q("labelSelector").unwrap_or_default())
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
         let fields = FieldSelector::parse(req.q("fieldSelector").unwrap_or_default())
@@ -5437,6 +5436,24 @@ impl ApiState {
         // Custom resources are selected as the requested version.
         let items = if rt.custom { self.served_as(rt, items).await? } else { items };
         let items: Vec<_> = items.into_iter().filter(|o| labels.matches(o) && fields.matches(o)).collect();
+        // Collection authorization covers the request, but admission rules can
+        // depend on an individual object's name, namespace and old value.
+        // Check the selected snapshots before taking the Service lock. Writes
+        // below still compare the observed revision in case a webhook raced us.
+        for obj in &items {
+            let old = self.delete_response_object(rt, obj.clone());
+            let attrs = admission::Attributes {
+                rt,
+                operation: "DELETE",
+                namespace: meta(&old).get("namespace").and_then(Value::as_str).unwrap_or_default(),
+                name: &name_of(&old),
+                sub: None,
+                old: Some(&old),
+                dry_run,
+                user: req.user.as_ref(),
+            };
+            admission::admit(self, &attrs, old.clone()).await?;
+        }
         let _service_ips = if items.iter().any(|obj| is_default_service_cidr(rt, &name_of(obj))) {
             let lock = self.service_write.lock().await;
             self.check_default_service_cidr_delete(rt, "kubernetes")?;
@@ -5446,7 +5463,7 @@ impl ApiState {
         };
         let mut deleted = Vec::new();
         for obj in items {
-            if req.dry_run() {
+            if dry_run {
                 deleted.push(self.delete_response_object(rt, obj));
                 continue;
             }
@@ -14079,6 +14096,51 @@ mod tests {
         pod["spec"]["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"][0]
             ["labelSelector"]["matchExpressions"]
             .clone()
+    }
+
+    #[tokio::test]
+    async fn collection_delete_obeys_each_selected_objects_admission_policy() -> anyhow::Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let group = "admissionregistration.k8s.io";
+        api.store.create(ObjectKey::new(group, "validatingadmissionpolicies", "", "protect"), json!({
+            "apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicy",
+            "metadata": {"name": "protect"},
+            "spec": {
+                "matchConstraints": {"resourceRules": [{
+                    "operations": ["DELETE"], "apiGroups": [""], "apiVersions": ["v1"], "resources": ["configmaps"]
+                }]},
+                "validations": [{
+                    "expression": "request.name == oldObject.metadata.name && request.namespace == 'default' && request.name == 'allowed'",
+                    "message": "protected ConfigMap"
+                }]
+            }
+        })).unwrap();
+        api.store.create(ObjectKey::new(group, "validatingadmissionpolicybindings", "", "protect"), json!({
+            "apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicyBinding",
+            "metadata": {"name": "protect"},
+            "spec": {"policyName": "protect", "validationActions": ["Deny"]}
+        })).unwrap();
+        let key = |name| ObjectKey::new("", "configmaps", "default", name);
+        for name in ["allowed", "protected"] {
+            api.store.create(key(name), json!({
+                "apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": name, "namespace": "default", "labels": {"batch": "yes"}}
+            })).unwrap();
+        }
+        let rt = api.builtin("", "configmaps");
+        let delete = |query: &str, body: &[u8]| Req::for_test(Method::DELETE, query, "application/json", body);
+        for query in ["labelSelector=batch=yes&dryRun=All", "labelSelector=batch=yes"] {
+            let error = api.delete_collection(&rt, Some("default"), &delete(query, b"")).await.unwrap_err();
+            assert!(error.message.contains("protected ConfigMap"), "{}", error.message);
+            assert!(api.store.get(&key("protected")).is_some());
+        }
+        let selected = "fieldSelector=metadata.name=allowed";
+        api.delete_collection(&rt, Some("default"), &delete(selected, br#"{"dryRun":["All"]}"#)).await?;
+        assert!(api.store.get(&key("allowed")).is_some());
+        api.delete_collection(&rt, Some("default"), &delete(selected, b"")).await?;
+        assert!(api.store.get(&key("allowed")).is_none());
+        assert!(api.store.get(&key("protected")).is_some());
+        Ok(())
     }
 
     #[tokio::test]
