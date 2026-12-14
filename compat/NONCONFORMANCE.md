@@ -7,6 +7,168 @@ have SHA-256 `239fa63b35ff8f5c64475ec04cebabc025f5e050c7de5df331d7e3acba1bb258`.
 The [runner](../CONTRIBUTING.md#upstream-cases-outside-conformance) checks
 that digest against the pinned binary on every named run.
 
+## Complete inventory and Fedora coverage
+
+The [catalog](nonconformance-catalog-v1.37.3.csv) has one row per
+upstream name. [Query it or verify a run](../CONTRIBUTING.md#all-2744-non-conformance-tests)
+by zero-based ID. Review `requirement` before selecting a case. Use the
+`suites` column for recurring checks, including checks repeated on other
+profiles. A case can have high impact even when its driver is unavailable.
+
+- **P0** covers data loss, access control, isolation, availability and
+  confirmed production-facing regressions.
+- **P1** covers operation of common workloads, APIs, controllers and
+  integrations. **P2** covers narrower features and exploratory stress,
+  timing or provider diagnostics.
+- `profile` identifies the primary test environment or the reason for
+  exclusion. `x86_64`, `revision` and `batch` describe the evidence on
+  that environment. Rows from the [earlier ledger](nonconformance-results-v1.37.3.csv)
+  use `prior` and its last completed matching revision. `prior_other`
+  retains observations on different fixtures as profile, revision and
+  verdict. The three ARM64 columns preserve the historical Mac runs.
+- `source` is the upstream file and line. `spec` is the literal
+  `--list-tests` name. For 28 names the JUnit reporter appends a kubelet
+  minimum version label. The checker verifies each observed suffix and
+  both phases against the pinned dry run.
+- `passed` and `failed` are live outcomes. A setup failure or a timeout
+  can prevent the intended assertion from running. `mixed` preserves
+  conflicting results on the same build. A later build can supersede an
+  older verdict. Repeated runs of a case count once in the table.
+- `skipped` means upstream skipped the selected spec. `interrupted`
+  means execution started without a final verdict. `unverified` records
+  evidence insufficient for a functional verdict. `blocked` means a
+  prerequisite failed on the designated fixture. `unrun` means no
+  verified live report was available for the selected fixture.
+- `incompatible` records an unmet platform, feature, provider or
+  upstream driver requirement without claiming a live attempt. Windows
+  nodes, public cloud disks and unsupported volume sources are examples.
+  No skip, interruption or absent result counts as success.
+
+**1,500 distinct names have a pass, fail or mixed verdict on the
+selected x86_64 fixture**, up from 398 in the earlier exploration.
+Including upstream skips, interruptions and inconclusive checks, 1,688
+names have live evidence on that fixture. The remaining 1,056 lack a
+live result there. No ARM64 run fills a gap in the Fedora column.
+
+| Fixture or exclusion | Total | Passed | Failed | Mixed | Skipped | Interrupted | Blocked | Unverified | Incompatible |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| bundled | 1,216 | 701 | 444 | 3 | 33 | 5 | 0 | 30 | 0 |
+| containerd | 4 | 4 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| csi | 160 | 74 | 25 | 0 | 54 | 0 | 0 | 7 | 0 |
+| csi-mock | 138 | 12 | 50 | 0 | 3 | 1 | 72 | 0 | 0 |
+| dra | 146 | 21 | 107 | 0 | 2 | 1 | 15 | 0 | 0 |
+| capacity | 19 | 18 | 1 | 0 | 0 | 0 | 0 | 0 | 0 |
+| zones | 9 | 2 | 7 | 0 | 0 | 0 | 0 | 0 | 0 |
+| dual-stack | 31 | 30 | 1 | 0 | 0 | 0 | 0 | 0 | 0 |
+| infrastructure | 631 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 631 |
+| unsupported | 282 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 282 |
+| windows | 39 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 39 |
+| upstream | 69 | 0 | 0 | 0 | 52 | 0 | 0 | 0 | 17 |
+| Total | 2,744 | 862 | 635 | 3 | 144 | 7 | 87 | 37 | 969 |
+
+### How to use the results
+
+Read a row as evidence for that test, revision and configuration. The
+table combines multiple releases, debug builds and targeted reruns.
+It cannot measure the pass rate of a single release or compare processor
+architectures. A group of failures can share one cause. For example,
+181 filesystem cases initially waited for static claim binding before
+reaching their main assertions.
+
+The expanded Fedora runs used the stock Linux amd64 test executable
+(`8cc673218a2768e651d477de460ecb10cf3eed5ac645d64de610f47076075671`)
+and seed 137003. The baseline for the expansion was the native musl
+build at `25422ea4`, SHA-256
+`bfb51510155b4fad140d5d70219a3d9db9e28b687d0118182cd1b4d7f4f938f5`.
+The final product build `57478eb5` has SHA-256
+`2c526f922c1dc26972b5f49e4a11b666e383aac241bb4fc393d950b393a4780d`.
+The Fedora evidence directory is `~/.cache/litek8s-2744/<batch>/`
+for the new runs. Raw JUnit and driver logs stay private. The prior
+ledger uses separate archives. VM memory pressure caused intermittent
+connectivity loss. Treat timing failures and failed image pulls with care.
+
+The standard bundled fixture uses 1 vCPU, 512 MiB and separate 8 GiB
+system and data disks per node. The driver runs separately. Use the
+following results to choose the next checks.
+
+1. **Bundled isolation and data integrity.** Rerun access, ownership,
+   storage and availability first. Case 1070 got HTTP 200 for
+   `/healthz` where the test expected 403 for a caller granted
+   `nodes/configz` on two fixtures. In 345, a client excluded by
+   LoadBalancer source ranges still received HTTP 200. Prioritize both
+   access checks. Keep alpha credential ownership
+   cases 172, 179 and 189 separate from ordinary ServiceAccount tests.
+2. **Static disks.** Case 2568 passed after the binder learned to select
+   a compatible classless volume at `77cf94eb`. The nine pinned storage
+   cases passed together. The subsequent changes support static pools
+   and node-aware delayed binding. On `e6a3b3da`, 95 of 192 previously
+   failing cases produced passing JUnit. The table credits 65 of those.
+   Thirty negative tests could succeed through blanket subPath rejection.
+   Of the 97 failures, 66 hit that rejection, 18 had group ownership
+   mismatches, seven required a loop device and six failed block prebinding.
+   The stress workload completed all 40 Pods.
+3. **Mounts.** At `8aa65196` the agent stopped substituting scratch
+   space for an unsupported mounted volume source. Live probes on that
+   revision rejected mounted NFS, iSCSI, generic ephemeral and FlexVolume
+   sources. The emptyDir and unused-volume controls succeeded. At `be393417` it
+   started passing inline hostPath and static local subpaths separately
+   to the runtime for resolution on the mount host. Docker and CRI
+   reject those subpaths when they cannot pin the source. The Rust
+   suite passed on Fedora. The live rerun was stopped before it could
+   supply evidence. The older failures and unverified cases remain.
+4. **Resources and controllers.** The 255 resize and restart cases
+   initially recorded 81 passes and 174 failures. At `e6a3b3da`, 25 of
+   29 selected admission cases passed. At `57478eb5` the agent omitted
+   empty allocations on BestEffort containers. Both BestEffort tests
+   (738–739) and controls 737 and 743 passed on 512 MiB nodes. Two
+   750 MiB requests (732–733) reached the intended quota check and
+   passed on 2 GiB nodes. Keep those two outside the small-node suite.
+   Check cgroup settings, OOM adjustment and deferred resizing
+   separately from admission.
+   The 300-Pod cases 550 and 552 exhausted control-plane guest memory.
+   Case 831 retained 1,000 Pods after the garbage collection deadline.
+   DRA quota counted the claim in 59 but missed its device consumption.
+5. **Storage plugins.** Use the hostpath CSI fixture for actual I/O and
+   the CSI mock for call ordering and error injection. All nine CSI
+   checks on `e6a3b3da` passed, including the required FailedMount
+   event for a competing ReadWriteOncePod consumer (1299). The ten mock
+   reclaim-policy cases passed. Both mock driver variants could report
+   successful publication without a mount visible on the node. This
+   blocked 72 cases, including 39 also requiring active SELinux. Check
+   capacity enforcement (1230) and final staging error handling (1211).
+   The separate 153-case hostpath CSI run had 74 JUnit passes,
+   25 failures and 54 skips. Seven generic ephemeral passes lacked
+   evidence of a Pod-owned claim, leaving 67 credited passes. Five
+   retries passed with warm images and four needed 48 GiB OS disks
+   after the 8 GiB disks filled. Check volume limits (1346), RWOP
+   preemption (1300) and VolumeAttributesClass protection (1276, 1321).
+6. **Topology and network plugins.** Six nodes in three zones placed
+   15 Pods across the zones in a 6/5/4 split in both scheduling checks.
+   All seven traffic-locality checks failed. Check EndpointSlice hints
+   and routing preferences together. The separate dual-stack fixture
+   used crun 1.14.1, CNI 1.8.0, kube-router 2.10.0 and kube-proxy
+   1.33.13 on two nodes. Of 28 cases, 26 passed initially. Case 426
+   lacked a public IPv6 route and 488 stalled with only one address.
+   At `f84baf6f`, 486–490 all passed. Four diagnostic Pods confirmed
+   the ordered IPv4 and IPv6 values in both `status.hostIPs` and
+   `status.podIPs`, including host-network Pods.
+7. **Device allocation.** Keep the seven recurring DRA allocation
+   tests separate from tests of registered node plugins. The expansion
+   added 123 live cases, with 15 passes, 105 failures, two hugepage
+   skips and an interrupted validation loop (983). Fifteen more need
+   at least 500 MiB per Pod and alpha device resource mappings. Test
+   selector-only ResourceSlices (965–966) and device status updates
+   (967) separately. Registration succeeded in 1039. Several v1beta1
+   drivers completed preparation before failing environment checks.
+   The v1-only driver in 1048 could not register.
+8. **Capacity and runtime configuration.** On three 2-vCPU, 2.5 GiB
+   nodes with containerd 2.1.6, runc 1.3.4 and CNI 1.8.0, all four
+   RuntimeClass checks passed with a configured test-handler. The
+   built-in HPA passed 16 of 17 larger scenarios. Case 208 still
+   reported FailedGetResourceMetric with a 500m Pod-level request
+   and stayed at one replica for 15 minutes. The capacity results
+   mix two setups. Only 732 and 733 used 2 GiB bundled nodes.
+
 ## What to run first
 
 Start with P0 for the profiles the installation uses. These scenarios
@@ -19,15 +181,18 @@ the same fixture. Retain them as regression tests after they pass.
 | Priority | Suite | Cases | What a failure can mean |
 | --- | --- | ---: | --- |
 | P0 | `bundled-regressions` | 8 | Incorrect discovery, request handling, Pod deletion, readiness or traffic routing |
-| P0 | `bundled-access` | 16 | Node access to Secrets, workload identity or container security restrictions |
+| P0 | `bundled-access` | 17 | Collection deletion admission, node access to Secrets, workload identity or container security restrictions |
 | P0 | `bundled-ownership` | 14 | Projected files inaccessible to a non-root user, incorrect volume ownership or missing memory limits |
 | P0 | `bundled-policy` | 8 | Invalid port ranges admitted or connectivity persists after a policy change |
 | P0 | `bundled-availability` | 19 | Rollout, adoption, eviction or disruption budgets fail to protect a workload |
 | P0 | `bundled-storage` | 9 | Incorrect claim retention, deletion protection or binding |
+| P0 | `bundled-static` | 8 | Local PVs bind on the wrong node or fail to satisfy StatefulSet placement |
+| P0 | `bundled-resize` | 27 | Admission accepts invalid resource changes or corrupts running container allocations |
 | P0 | `bundled-crd` | 15 | Schema changes block valid operator updates or admit invalid custom resources |
 | P0 | `bundled-ordinals` | 4 | Moving the start ordinal leaves the wrong stateful replicas running |
 | P0 | `containerd` | 14 | Runtime or CNI changes alter access, permissions, readiness or connectivity |
 | P0 | `bundled-drain` | 2 | Terminating but still serving backends cannot drain traffic during replacement |
+| P0 | `csi-conflict` | 1 | A competing Pod takes an exclusive volume or waits without a mount failure event |
 | P0 | `csi-lifecycle` | 5 | Subpaths, persistence, I/O or dynamic volume cleanup fail with the upstream hostpath driver |
 | P0 | `csi` | 3 | Claims disappear while in use or a workload cannot remount several volumes |
 | P1 | `bundled-api` | 20 | Operators lose field ownership, quota tracking or garbage collection |
@@ -38,20 +203,29 @@ the same fixture. Retain them as regression tests after they pass.
 | P1 | `bundled-hpa` | 2 | Small ReplicaSets cannot scale up or back down in response to CPU usage |
 | P1 | `dra` | 7 | Device claims cannot be allocated, shared or released |
 
-The bundled profile selects 168 names. The other profiles add 29
+The bundled profile selects 204 names. The other profiles add 30
 case/profile combinations. Sixteen repeat bundled scenarios against a
-different runtime or storage provider, giving **181 distinct names**
-and **197 profile-specific checks**. A CSI result needs the hostpath
+different runtime or storage provider, giving **218 distinct names**
+and **234 profile-specific checks**. A CSI result needs the hostpath
 provisioner to be the default. A local-path pass cannot establish CSI
 coverage. The seven DRA control-plane tests use synthetic devices and
 intentionally omit the node plugin. They wait for scheduling, allocation
 and release. Use [the example driver](../docs/dra.md) separately to
 exercise device preparation, CDI injection, restart and cleanup.
 
-The other 2,563 names remain outside these suites. These include driver
+The runner verified all 22 suite selections in a dry run. The catalog
+has 209 passes, eight failures (40, 64, 227, 231, 266, 267, 315 and
+982) and one mixed result (112) among the 218 distinct names on their
+primary fixtures. Of the 16 checks repeated on other profiles, 15
+passed and one failed. Case 1543 passed with crun and failed under
+delegated CRI. The live results come from several revisions and
+individual case runs.
+
+The other 2,526 names remain outside these suites. These include driver
 matrices for cloud disks, iSCSI, NFS and local devices, mock CSI drivers,
-Windows workloads, disabled features and disruptive operations. Other
-cases still need impact and fixture review. Promote cases by checking
+Windows workloads, disabled features and disruptive operations. The
+[catalog](nonconformance-catalog-v1.37.3.csv) records priorities and
+prerequisites for all of them. Promote cases by checking
 the upstream source, identifying prerequisites, pinning the exact name
 and running the matching profile. Keep incompatible scenarios out of the
 selection. Never turn a runtime skip or absent report into a pass.
@@ -73,7 +247,7 @@ The Mac archives are identified by the SHA-256 of their summary files.
 | `combined-bundled.csv` | `9d0dd767dc2cf38af11018a200f4a30b59fa281d677e6a9c9b0d866655a82269` |
 | `retry-results.csv` | `2446a3356ef6185260619d5373f6e4f1a84e1515ac6c372596096cd2992c4881` |
 
-## Fedora Linux x86_64
+## Earlier Fedora Linux x86_64 runs
 
 The release baseline is litek8s 0.2.29 at `a444c19e`, SHA-256
 `3879bfc16cff1b24ed42a65d678e2394599f3c1e865f582d433752cdc0b91e66`.
@@ -114,7 +288,7 @@ outside the stock inventory. Those checks yielded 16 passes and two
 failures on crun with CSI, and one pass and nine failures with the
 delegated stack. They are excluded from all stock inventory counts.
 
-The selected 197 checks all have release evidence, collected in several
+The original 197 checks all have release evidence, collected in several
 batches. Each bundled and DRA node had 1 vCPU and 512 MiB. The pinned
 containerd and CSI baseline used 2 vCPUs and 4 GiB per node. The Linux
 e2e client ran separately. The named runs used seed 137003 and one
@@ -216,14 +390,13 @@ before starting deletion and honors dry runs. **The exact upstream case
 and all 16 bundled access tests passed** with no skips on Fedora.
 The deployed binary had SHA-256
 `bfb51510155b4fad140d5d70219a3d9db9e28b687d0118182cd1b4d7f4f938f5`.
-Prioritize 181 for the next revision of `bundled-access`. It remains a
-separate diagnostic in this comparison to preserve the original selection.
+Case 181 now runs in `bundled-access`. The release and same-revision
+tables above retain their original 197 checks for reproducibility.
 
-### Next fixes by impact
+### Priorities from the earlier runs
 
-1. **Storage and availability (P0).** Reproduce the waiting PVC and
-   available PV in 2568 before drawing conclusions about PV protection.
-   Trace eligibility and binding. Investigate 112 under controlled load.
+1. **Storage and availability (P0).** The follow-up for 2568 passed.
+   Investigate 112 under controlled load.
    The main run allowed an eviction after CPU saturation. A separate
    attempt stalled in cleanup, then passed on retry. API timeouts and
    host-port rejections make that retry insufficient to clear the case.

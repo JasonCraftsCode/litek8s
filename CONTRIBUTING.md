@@ -136,7 +136,7 @@ The driver checks the cluster UID before running. The following Bash example run
 | --- | --- |
 | `bundled-*` | `SPEC12_PROFILE=bundled`, small nodes, crun, built-in networking and local storage |
 | `containerd` | `SPEC12_PROFILE=containerd`, external CRI and CNI, no policy-provider tests |
-| `csi`, `csi-lifecycle` | `SPEC12_PROFILE=csi SPEC12_CSI_DEFAULT=1`, registered hostpath driver as the only default provisioner |
+| `csi`, `csi-lifecycle`, `csi-conflict` | `SPEC12_PROFILE=csi SPEC12_CSI_DEFAULT=1`, registered hostpath driver as the only default provisioner |
 | `dra` | `SPEC12_PROFILE=bundled SPEC12_ENABLE_DRA=1`, control-plane allocation and release with synthetic devices and no node plugin |
 
 Live runs need the fixture's explicit `KUBECONFIG`. They verify the
@@ -146,6 +146,52 @@ spec or failed process fails the suite. Keep `report/cases.csv`,
 `report/run.json`, `report/selection.json` and JUnit for each attempt.
 Use a fresh output path on retry. Keep raw logs private because upstream
 tests can print credentials. See [the case report](compat/NONCONFORMANCE.md).
+
+### All 2,744 non-conformance tests
+
+The [case catalog](compat/nonconformance-catalog-v1.37.3.csv) covers every
+stock v1.37.3 non-conformance name. IDs start at zero in sorted order and
+are specific to this release. The [coverage report](compat/NONCONFORMANCE.md)
+explains prerequisites and distinguishes diagnostic results from the
+smaller recurring suites. Query the catalog locally or verify it against a
+fresh inventory without a cluster.
+
+```bash
+python3 compat/nonconformance_catalog.py
+python3 compat/nonconformance_catalog.py --profile bundled --priority P0 --status failed --csv
+python3 compat/nonconformance_catalog.py --sig storage --csv
+(
+  set -eu
+  out=$(mktemp -d)
+  compat/conformance.sh --list-only --focus '.*' --skip '\[Conformance\]' \
+    --seed 137003 --nodes 1 --out "$out/all"
+  python3 compat/nonconformance_catalog.py --check-inventory "$out/all"
+)
+```
+
+For a diagnostic, inspect the requirements with `--ids 181 --csv` and use
+the appropriate disposable fixture. With the binary and image settings
+from the previous example, these commands check per-node admission.
+Keep the last command in the run. It checks live
+JUnit and exit codes against the requested IDs and fails on a skip, a
+missing case or a different selection. The diagnostic checker verifies
+the test report. The operator must verify the fixture and binary.
+
+```bash
+(
+  set -eu
+  export BENCH_WORK="$(mktemp -d)" BENCH_LAN_PORT=47860
+  export SPEC12_PROFILE=bundled KUBECONFIG="$BENCH_WORK/spec12.kubeconfig"
+  bench/spec12-cluster.sh up
+  trap 'bench/spec12-cluster.sh down' EXIT
+  ids=181
+  focus=$(python3 compat/nonconformance_catalog.py --ids "$ids" --focus)
+  bench/spec13-conformance-driver.sh "$BENCH_WORK/admission" \
+    --focus "$focus" --seed 137003 --nodes 1
+  python3 compat/nonconformance_catalog.py --ids "$ids" \
+    --check-live "$BENCH_WORK/admission/report"
+)
+```
 
 ## Small-host fixture
 

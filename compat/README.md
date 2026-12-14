@@ -9,6 +9,9 @@ fails there is a bug in the case, not a compatibility gap.
 
 For the separate upstream suites, see [Kubernetes conformance](CONFORMANCE.md)
 and [the non-conformance selections and results](NONCONFORMANCE.md).
+The [full catalog](nonconformance-catalog-v1.37.3.csv) includes all 2,744
+non-conformance cases with their prerequisites. [Filter by fixture, SIG,
+priority or result](../CONTRIBUTING.md#all-2744-non-conformance-tests).
 
 ## Tiers
 

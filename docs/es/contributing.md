@@ -144,7 +144,7 @@ antes de empezar. Este ejemplo de Bash ejecuta la suite de acceso.
 | --- | --- |
 | `bundled-*` | `SPEC12_PROFILE=bundled`, nodos pequeños, crun, red y almacenamiento local integrados |
 | `containerd` | `SPEC12_PROFILE=containerd`, CRI y CNI externos, sin pruebas del proveedor de políticas |
-| `csi`, `csi-lifecycle` | `SPEC12_PROFILE=csi SPEC12_CSI_DEFAULT=1`, controlador hostpath registrado como único aprovisionador predeterminado |
+| `csi`, `csi-lifecycle`, `csi-conflict` | `SPEC12_PROFILE=csi SPEC12_CSI_DEFAULT=1`, controlador hostpath registrado como único aprovisionador predeterminado |
 | `dra` | `SPEC12_PROFILE=bundled SPEC12_ENABLE_DRA=1`, asignación y liberación en el plano de control con dispositivos simulados y sin plugin de nodo |
 
 Las ejecuciones reales requieren el `KUBECONFIG` explícito del cluster de
@@ -156,6 +156,53 @@ un resultado o falla una prueba o proceso. Guarda `report/cases.csv`,
 intento. Usa una ruta de salida nueva para cada repetición. Conserva los
 registros originales en privado porque las pruebas pueden imprimir
 credenciales. Consulta el [informe de casos](../../compat/NONCONFORMANCE.md).
+
+### Las 2744 pruebas fuera de conformidad
+
+El [catálogo de casos](../../compat/nonconformance-catalog-v1.37.3.csv)
+incluye todos los nombres de la versión oficial v1.37.3 fuera de
+conformidad. Los identificadores empiezan en cero según el orden de los
+nombres y solo sirven para esta versión. El [informe de cobertura](../../compat/NONCONFORMANCE.md)
+explica los requisitos y distingue los diagnósticos de las suites
+periódicas. Consulta el catálogo localmente o compruébalo con un inventario
+nuevo sin usar un cluster.
+
+```bash
+python3 compat/nonconformance_catalog.py
+python3 compat/nonconformance_catalog.py --profile bundled --priority P0 --status failed --csv
+python3 compat/nonconformance_catalog.py --sig storage --csv
+(
+  set -eu
+  out=$(mktemp -d)
+  compat/conformance.sh --list-only --focus '.*' --skip '\[Conformance\]' \
+    --seed 137003 --nodes 1 --out "$out/all"
+  python3 compat/nonconformance_catalog.py --check-inventory "$out/all"
+)
+```
+
+Para un diagnóstico, consulta los requisitos con `--ids 181 --csv` y
+usa el entorno desechable indicado. Con la configuración del binario y de
+la imagen del ejemplo anterior, estos comandos comprueban la admisión por nodo.
+Conserva el último comando. Compara JUnit y los códigos
+de salida con los identificadores solicitados y falla si se omite o falta
+un caso o cambia la selección. El verificador comprueba el informe.
+El operador debe verificar el entorno y el binario.
+
+```bash
+(
+  set -eu
+  export BENCH_WORK="$(mktemp -d)" BENCH_LAN_PORT=47860
+  export SPEC12_PROFILE=bundled KUBECONFIG="$BENCH_WORK/spec12.kubeconfig"
+  bench/spec12-cluster.sh up
+  trap 'bench/spec12-cluster.sh down' EXIT
+  ids=181
+  focus=$(python3 compat/nonconformance_catalog.py --ids "$ids" --focus)
+  bench/spec13-conformance-driver.sh "$BENCH_WORK/admission" \
+    --focus "$focus" --seed 137003 --nodes 1
+  python3 compat/nonconformance_catalog.py --ids "$ids" \
+    --check-live "$BENCH_WORK/admission/report"
+)
+```
 
 ## Nodos pequeños
 

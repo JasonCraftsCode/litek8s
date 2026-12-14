@@ -1,0 +1,138 @@
+"""Offline coverage and false-positive checks for the entire pinned inventory."""
+
+import contextlib
+import csv
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import nonconformance_catalog as catalog
+import test_conformance as fixtures
+
+
+class CatalogTests(unittest.TestCase):
+    def test_checked_in_inventory(self):
+        with catalog.CATALOG.open(newline="") as source:
+            rows = list(csv.DictReader(source))
+        catalog.validate(rows)
+        self.assertEqual(len(rows), 2744)
+        self.assertEqual(sum(row["phase"] == "serial" for row in rows), 364)
+        self.assertEqual(sum(bool(row["junit_suffix"]) for row in rows), 28)
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            catalog.validate(rows[1:])
+
+    def test_recurring_checks_have_results_for_the_requested_fixture(self):
+        groups = catalog.nc.suites()
+        with catalog.CATALOG.open(newline="") as source:
+            for row in csv.DictReader(source):
+                evidence = {row["profile"]: row["x86_64"]}
+                for item in row["prior_other"].split():
+                    profile, _, verdict = item.split(":")
+                    self.assertNotIn(profile, evidence)
+                    evidence[profile] = verdict
+                for key in row["suites"].split():
+                    with self.subTest(suite=key, case=row["id"]):
+                        profile = groups[key]["profile"]
+                        self.assertIn(evidence.get(profile), {"passed", "failed", "mixed"})
+
+    def test_focus_is_explicit_and_requires_one_compatible_fixture(self):
+        for ids in ("", "181,181", "2744", "181,1299", "316"):
+            err = io.StringIO()
+            with self.subTest(ids=ids), patch("sys.argv", ["catalog", "--focus", "--ids", ids]), \
+                    contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as stop:
+                    catalog.main()
+                self.assertEqual(stop.exception.code, 2)
+                self.assertIn("error:", err.getvalue())
+
+    def test_prior_results_match_the_same_fixture_and_revision(self):
+        ledger = catalog.CATALOG.with_name(f"nonconformance-results-{catalog.nc.VERSION}.csv")
+        with ledger.open(newline="") as source:
+            by_name = {(r["spec"], r["profile"]): r for r in csv.DictReader(source)}
+        with catalog.CATALOG.open(newline="") as source:
+            for row in csv.DictReader(source):
+                if row["batch"] != "prior":
+                    continue
+                previous = by_name[row["spec"], row["profile"]][row["revision"]]
+                outcomes = {v.split(":")[-1] for v in previous.split()} & {"passed", "failed"}
+                expected = {"passed", "failed"} if row["x86_64"] == "mixed" else {row["x86_64"]}
+                self.assertEqual(outcomes, expected, row["id"])
+
+    def test_no_blanket_success_or_unexplained_skip(self):
+        row = dict(id="0", priority="P0", profile="bundled", spec="[sig-test] fixture",
+                   phase="parallel", source="test/e2e/example.go:1", requirement="A fixture",
+                   arm64="passed", arm64_hpa="builtin", arm64_retry="",
+                   junit_suffix="", suites="", x86_64="passed", revision="123abcde", batch="test", note="")
+        with patch.object(catalog.nc, "check_inventory"):
+            catalog.validate([row])
+            for edit in (dict(id="5"), dict(phase="serial"), dict(requirement=""),
+                         dict(junit_suffix=" [new]"), dict(profile=""), dict(priority=""),
+                         dict(suites="wrong"), dict(x86_64="pending"), dict(x86_64="skipped"), dict(batch=""),
+                         dict(x86_64="incompatible"), dict(revision="")):
+                with self.subTest(edit=edit), self.assertRaises(ValueError):
+                    catalog.validate([{**row, **edit}])
+
+
+class CatalogReportTests(unittest.TestCase):
+    write_junit = fixtures.ReportTests.write_junit
+
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        (self.root / "preflight").mkdir()
+        self.row = dict(source="test/e2e/example.go:1", spec="[sig-node] example [KubeletMinVersion:1.35]", phase="parallel",
+                        junit_suffix="[kubelet: [>=1.35]]")
+        self.name = catalog.junit_name(self.row)
+        (self.root / "list-tests.txt").write_text(f"header\n    k8s.io/kubernetes/{self.row['source']}: {self.row['spec']}\n")
+        run = {**fixtures.RUN, "mode": "diagnostic", "parallel_workers": 1,
+               "client_platform": "linux-amd64",
+               "checksums": catalog.RELEASES[catalog.nc.VERSION]["linux-amd64"]}
+        (self.root / "run.json").write_text(json.dumps(run))
+        (self.root / "selection.json").write_text(json.dumps({"parallel": [self.name], "serial": []}))
+        pins = patch.object(catalog.reports, "check_inventory")
+        pins.start()
+        self.addCleanup(pins.stop)
+        for phase, state in (("parallel", "passed"), ("serial", "skipped")):
+            self.write_junit(f"preflight/{phase}", (self.name, state), dry_run=True)
+
+    def test_live_requires_exact_names_and_a_completed_pass(self):
+        # Fixture helper records two parallel workers on live reports.
+        run_path = self.root / "run.json"
+        run = json.loads(run_path.read_text())
+        run_path.write_text(json.dumps({**run, "parallel_workers": 2}))
+        def check():
+            catalog.check_report(self.root, [self.row], live=True)
+
+        with self.assertRaises(ValueError):
+            check()
+        self.write_junit("parallel", (self.name, "passed"))
+        check()
+        for cases in ([(self.name, "skipped")], [(self.name, "failed")],
+                      [(self.row["spec"], "passed")], [(self.name, "passed")] * 2):
+            self.write_junit("parallel", *cases)
+            with self.assertRaises(ValueError):
+                check()
+        with self.assertRaises(ValueError):
+            catalog.check_report(self.root, [self.row], live=False)
+
+    def test_mismatched_client_or_nonzero_process_fails_with_green_junit(self):
+        path = self.root / "run.json"
+        run = {**json.loads(path.read_text()), "parallel_workers": 2}
+        self.write_junit("parallel", (self.name, "passed"))
+        for change in ({"mode": "unknown"}, {"checksums": {}}, {"exit_codes": {}}, {"exit_codes": {"parallel": 1}}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                path.write_text(json.dumps({**run, **change}))
+                catalog.check_report(self.root, [self.row], live=True)
+
+    def test_dry_run_never_counts_as_a_live_pass(self):
+        run_path = self.root / "run.json"
+        run_path.write_text(json.dumps({**json.loads(run_path.read_text()), "mode": "list-only"}))
+        catalog.check_report(self.root, [self.row], live=False)
+        with self.assertRaises(ValueError):
+            catalog.check_report(self.root, [self.row], live=True)
+        with self.assertRaises(ValueError):
+            catalog.check_report(self.root, [{**self.row, "junit_suffix": ""}], live=False)

@@ -21,6 +21,7 @@
       "[sig-auth] SelfSubjectReview testing SSR in different API groups authentication/v1",
       "[sig-auth] ServiceAccounts no secret-based service account token should be auto-generated",
       "[sig-auth] ServiceAccounts should set ownership and permission when RunAsUser or FsGroup is present [LinuxOnly]",
+      "[sig-auth] ValidatingAdmissionPolicy can restrict access by-node",
       "[sig-auth] [Feature:NodeAuthorizer] A node shouldn't be able to create another node",
       "[sig-auth] [Feature:NodeAuthorizer] A node shouldn't be able to delete another node",
       "[sig-auth] [Feature:NodeAuthorizer] Getting a non-existent configmap should exit with the Forbidden error, not a NotFound error",
@@ -308,6 +309,60 @@
       "[sig-node] Security Context When creating a pod with readOnlyRootFilesystem should run the container with readonly rootfs when readOnlyRootFilesystem=true [LinuxOnly] [NodeConformance]",
       "[sig-storage] ConfigMap should be consumable from pods in volume as non-root with FSGroup [LinuxOnly] [NodeConformance]",
       "[sig-storage] EmptyDir volumes when FSGroup is specified [LinuxOnly] nonexistent volume subPath should have the correct mode and owner using FSGroup [NodeConformance]"
+    ]
+  },
+  "bundled-resize": {
+    "profile": "bundled",
+    "priority": "P0",
+    "specs": [
+      "[sig-node] Pod InPlace Resize Container (limit-ranger) [FeatureGate:InPlacePodVerticalScaling] pod-resize-limit-ranger-test exceed maximum CPU",
+      "[sig-node] Pod InPlace Resize Container (limit-ranger) [FeatureGate:InPlacePodVerticalScaling] pod-resize-limit-ranger-test exceed maximum Memory",
+      "[sig-node] Pod InPlace Resize Container (limit-ranger) [FeatureGate:InPlacePodVerticalScaling] pod-resize-limit-ranger-test exceed maximum Memory and CPU",
+      "[sig-node] Pod InPlace Resize Container (limit-ranger) [FeatureGate:InPlacePodVerticalScaling] pod-resize-limit-ranger-test request below min CPU",
+      "[sig-node] Pod InPlace Resize Container (limit-ranger) [FeatureGate:InPlacePodVerticalScaling] pod-resize-limit-ranger-test request below min CPU and min Memory",
+      "[sig-node] Pod InPlace Resize Container (limit-ranger) [FeatureGate:InPlacePodVerticalScaling] pod-resize-limit-ranger-test request below min Memory",
+      "[sig-node] Pod InPlace Resize Container (limit-ranger) [FeatureGate:InPlacePodVerticalScaling] pod-resize-limit-ranger-test valid decrease of CPU",
+      "[sig-node] Pod InPlace Resize Container (limit-ranger) [FeatureGate:InPlacePodVerticalScaling] pod-resize-limit-ranger-test valid decrease of CPU and Memory",
+      "[sig-node] Pod InPlace Resize Container (limit-ranger) [FeatureGate:InPlacePodVerticalScaling] pod-resize-limit-ranger-test valid decrease of Memory",
+      "[sig-node] Pod InPlace Resize Container (limit-ranger) [FeatureGate:InPlacePodVerticalScaling] pod-resize-limit-ranger-test valid increase of CPU",
+      "[sig-node] Pod InPlace Resize Container (limit-ranger) [FeatureGate:InPlacePodVerticalScaling] pod-resize-limit-ranger-test valid increase of CPU and Memory",
+      "[sig-node] Pod InPlace Resize Container (limit-ranger) [FeatureGate:InPlacePodVerticalScaling] pod-resize-limit-ranger-test valid increase of Memory",
+      "[sig-node] Pod InPlace Resize Container (resource-quota) [FeatureGate:InPlacePodVerticalScaling] pod-resize-resource-quota-test exceed maximum CPU",
+      "[sig-node] Pod InPlace Resize Container (resource-quota) [FeatureGate:InPlacePodVerticalScaling] pod-resize-resource-quota-test valid increase for both CPU and Memory",
+      "[sig-node] Pod InPlace Resize Container (resource-quota) [FeatureGate:InPlacePodVerticalScaling] pod-resize-resource-quota-test valid increase of CPU",
+      "[sig-node] Pod InPlace Resize Container (resource-quota) [FeatureGate:InPlacePodVerticalScaling] pod-resize-resource-quota-test valid increase of Memory",
+      "[sig-node] Pod InPlace Resize Container (scheduler-focused) [FeatureGate:InPlacePodVerticalScaling] pod-resize-scheduler-tests [Serial]",
+      "[sig-node] Pod InPlace Resize Container apply invalid resize patch requests [Feature:InPlacePodVerticalScaling] BestEffort pod - request cpu",
+      "[sig-node] Pod InPlace Resize Container apply invalid resize patch requests [Feature:InPlacePodVerticalScaling] BestEffort pod - request memory",
+      "[sig-node] Pod InPlace Resize Container apply invalid resize patch requests [Feature:InPlacePodVerticalScaling] Burstable pod - remove cpu & memory limits + increase requests",
+      "[sig-node] Pod InPlace Resize Container apply invalid resize patch requests [Feature:InPlacePodVerticalScaling] Burstable pod - remove cpu requests",
+      "[sig-node] Pod InPlace Resize Container apply invalid resize patch requests [Feature:InPlacePodVerticalScaling] Burstable pod - remove memory requests",
+      "[sig-node] Pod InPlace Resize Container apply invalid resize patch requests [Feature:InPlacePodVerticalScaling] Burstable pod - reorder containers",
+      "[sig-node] Pod InPlace Resize Container apply invalid resize patch requests [Feature:InPlacePodVerticalScaling] Burstable pod - resize ephemeral storage",
+      "[sig-node] Pod InPlace Resize Container apply invalid resize patch requests [Feature:InPlacePodVerticalScaling] Burstable pod - set requests == limits",
+      "[sig-node] Pod InPlace Resize Container apply invalid resize patch requests [Feature:InPlacePodVerticalScaling] Guaranteed pod - remove cpu & memory limits",
+      "[sig-node] Pod InPlace Resize Container apply invalid resize patch requests [Feature:InPlacePodVerticalScaling] Guaranteed pod - rename containers"
+    ]
+  },
+  "bundled-static": {
+    "profile": "bundled",
+    "priority": "P0",
+    "specs": [
+      "[sig-storage] PersistentVolumes-local Local volume that cannot be mounted should fail due to non-existent path [Slow]",
+      "[sig-storage] PersistentVolumes-local Local volume that cannot be mounted should fail due to wrong node [Slow]",
+      "[sig-storage] PersistentVolumes-local Pod with node different from PV's NodeAffinity should fail scheduling due to different NodeAffinity",
+      "[sig-storage] PersistentVolumes-local Pod with node different from PV's NodeAffinity should fail scheduling due to different NodeSelector",
+      "[sig-storage] PersistentVolumes-local StatefulSet with pod affinity should use volumes on one node when pod has affinity [Slow]",
+      "[sig-storage] PersistentVolumes-local StatefulSet with pod affinity should use volumes on one node when pod management is parallel and pod has affinity [Slow]",
+      "[sig-storage] PersistentVolumes-local StatefulSet with pod affinity should use volumes spread across nodes when pod has anti-affinity [Slow]",
+      "[sig-storage] PersistentVolumes-local StatefulSet with pod affinity should use volumes spread across nodes when pod management is parallel and pod has anti-affinity [Slow]"
+    ]
+  },
+  "csi-conflict": {
+    "profile": "csi",
+    "priority": "P0",
+    "specs": [
+      "[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Dynamic PV (default fs)] read-write-once-pod should block a second pod from using an in-use ReadWriteOncePod volume on the same node"
     ]
   }
 }
