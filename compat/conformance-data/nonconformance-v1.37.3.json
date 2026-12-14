@@ -249,6 +249,25 @@
       "[sig-autoscaling] [Feature:HPA] Horizontal pod autoscaling (scale resource: CPU) ReplicaSet light Should scale from 2 pods to 1 pod"
     ]
   },
+  "bundled-drain": {
+    "profile": "bundled",
+    "priority": "P0",
+    "specs": [
+      "[sig-network] Services should fallback to local terminating endpoints when there are no ready endpoints with internalTrafficPolicy=Local",
+      "[sig-network] Services should fallback to terminating endpoints when there are no ready endpoints with internalTrafficPolicy=Cluster"
+    ]
+  },
+  "csi-lifecycle": {
+    "profile": "csi",
+    "priority": "P0",
+    "specs": [
+      "[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Dynamic PV (default fs)] subPath should support existing directory",
+      "[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Dynamic PV (default fs)] subPath should support file as subpath [LinuxOnly]",
+      "[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Dynamic PV (default fs)] volumeIO should write files of various sizes, verify size, validate content [Slow]",
+      "[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Dynamic PV (default fs)] volumes should store data",
+      "[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Dynamic PV (filesystem volmode)] multiVolume should access to two volumes with the same volume mode and retain data across pod recreation on the same node [Slow]"
+    ]
+  },
   "csi": {
     "profile": "csi",
     "priority": "P0",

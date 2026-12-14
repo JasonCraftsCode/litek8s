@@ -136,7 +136,7 @@ The driver checks the cluster UID before running. The following Bash example run
 | --- | --- |
 | `bundled-*` | `SPEC12_PROFILE=bundled`, small nodes, crun, built-in networking and local storage |
 | `containerd` | `SPEC12_PROFILE=containerd`, external CRI and CNI, no policy-provider tests |
-| `csi` | `SPEC12_PROFILE=csi SPEC12_CSI_DEFAULT=1`, registered hostpath driver as the only default provisioner |
+| `csi`, `csi-lifecycle` | `SPEC12_PROFILE=csi SPEC12_CSI_DEFAULT=1`, registered hostpath driver as the only default provisioner |
 | `dra` | `SPEC12_PROFILE=bundled SPEC12_ENABLE_DRA=1`, upstream test driver and claim scenarios |
 
 Live runs need the fixture's explicit `KUBECONFIG`. They verify the

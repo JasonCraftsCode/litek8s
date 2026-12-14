@@ -27,6 +27,8 @@ the same fixture. Retain them as regression tests after they pass.
 | P0 | `bundled-crd` | 15 | Schema changes block valid operator updates or admit invalid custom resources |
 | P0 | `bundled-ordinals` | 4 | Moving the start ordinal leaves the wrong stateful replicas running |
 | P0 | `containerd` | 14 | Runtime or CNI changes alter access, permissions, readiness or connectivity |
+| P0 | `bundled-drain` | 2 | Terminating but still serving backends cannot drain traffic during replacement |
+| P0 | `csi-lifecycle` | 5 | Subpaths, persistence, I/O or dynamic volume cleanup fail with the upstream hostpath driver |
 | P0 | `csi` | 3 | Claims disappear while in use or a workload cannot remount several volumes |
 | P1 | `bundled-api` | 20 | Operators lose field ownership, quota tracking or garbage collection |
 | P1 | `bundled-cli` | 22 | Apply, validation, exec, attach, port forwarding, logs or rollback fail |
@@ -36,16 +38,16 @@ the same fixture. Retain them as regression tests after they pass.
 | P1 | `bundled-hpa` | 2 | Small ReplicaSets cannot scale up or back down in response to CPU usage |
 | P1 | `dra` | 7 | Device claims cannot be allocated, shared or released |
 
-The bundled profile selects 166 names. The other profiles add 24
+The bundled profile selects 168 names. The other profiles add 29
 case/profile combinations. Sixteen repeat bundled scenarios against a
-different runtime or storage provider, giving **174 distinct names**
-and **190 profile-specific checks**. A CSI result needs the hostpath
+different runtime or storage provider, giving **181 distinct names**
+and **197 profile-specific checks**. A CSI result needs the hostpath
 provisioner to be the default. A local-path pass cannot establish CSI
 coverage. The upstream DRA tests deploy their own test driver on an
 enabled cluster. A working device-plugin example alone cannot establish
 DRA compatibility.
 
-The other 2,570 names remain outside these suites. These include driver
+The other 2,563 names remain outside these suites. These include driver
 matrices for cloud disks, iSCSI, NFS and local devices, mock CSI drivers,
 Windows workloads, disabled features and disruptive operations. Other
 cases still need impact and fixture review. Promote cases by checking
