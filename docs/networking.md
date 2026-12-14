@@ -252,21 +252,27 @@ they are removed from `spec.ports[].nodePort`. Use it for a provider
 that routes directly to Pods. The bundled frontend can relay directly
 from the Service port when automatic NodePorts are disabled.
 
-By default, ClusterIP traffic can reach ready endpoints on any node.
-With `internalTrafficPolicy: Local`, the bundled proxy uses only ready
-endpoints on the client's node. If a port has ready endpoints only on
-other nodes, the proxy drops packets to that ClusterIP port. If the port
-has no ready endpoints anywhere, it rejects connections. NodePort and
-LoadBalancer routing remain independent of this setting.
+By default, ClusterIP traffic can reach endpoints on any node. With
+`internalTrafficPolicy: Local`, the bundled proxy uses only endpoints on
+the client's node. NodePort and LoadBalancer routing remain independent
+of this setting.
+
+For each Service port, the proxy first selects ready endpoints within the
+traffic policy. If none are ready there, it can use EndpointSlice entries
+with `terminating: true` that are still serving. Like kube-proxy, it treats
+an omitted `serving` condition as true. These fallback
+endpoints do not count toward health checks. A Local ClusterIP port drops
+packets when only remote endpoints are usable. If no endpoints are usable
+anywhere, the proxy rejects connections.
 
 For a LoadBalancer with `externalTrafficPolicy: Local`, the API allocates
 `healthCheckNodePort` from the same range as NodePorts even when data
 NodePort allocation is off. An HTTP request to that port on each node
 returns 200 when the node has a ready local endpoint and its Service
 rules are current. A rule update that has been failing for 60 seconds or
-an empty local endpoint set returns 503. External connections to Local
-NodePorts use ready endpoints on the receiving node. Connections made
-from that node's host network can also reach ready endpoints on other
+an empty local ready endpoint set returns 503. External connections to Local
+NodePorts use endpoints on the receiving node. Connections made
+from that node's host network can also reach endpoints on other
 nodes. For runtime-owned Pod addresses, a host client using its own Local
 NodePort reaches the selected Service endpoint directly. Across WireGuard,
 the endpoint sees the originating node's advertised IP on direct and

@@ -1640,20 +1640,40 @@ fn service_update(api: &ApiState, ns: &str, name: &str, bundled: bool) -> Messag
 
 /// Keep the Endpoints-shaped agent payload usable by older nodes. Each slice
 /// becomes one subset, so its ports are associated only with its own addresses.
-fn bundled_endpoints<'a>(api: &ApiState, ns: &str, name: &str, slices: impl Iterator<Item = &'a Value>) -> Option<Value> {
+/// Keep fallback candidates separate from ready addresses for health checks
+/// and agents that do not know about terminating endpoints.
+pub(super) fn bundled_endpoints<'a>(api: &ApiState, ns: &str, name: &str, slices: impl Iterator<Item = &'a Value>) -> Option<Value> {
+    let mut fallback = Vec::new();
     let subsets: Vec<_> = slices.filter(|slice| slice["addressType"] == "IPv4").map(|slice| {
-        let addresses: Vec<_> = crate::kube::dns::ready_slice_endpoints(slice).flat_map(|endpoint| {
-            crate::kube::dns::slice_ips(endpoint).filter(|ip| ip.is_ipv4()).map(|ip| {
+        let mut ready = Vec::new();
+        let mut draining = Vec::new();
+        for endpoint in slice["endpoints"].as_array().into_iter().flatten() {
+            let conditions = &endpoint["conditions"];
+            let addresses = if conditions["ready"].as_bool().unwrap_or(true) {
+                &mut ready
+            } else if conditions["terminating"] == true && conditions["serving"].as_bool().unwrap_or(true) {
+                &mut draining
+            } else {
+                continue;
+            };
+            addresses.extend(crate::kube::dns::slice_ips(endpoint).filter(|ip| ip.is_ipv4()).map(|ip| {
                 json!({"ip": ip.to_string(), "nodeName": endpoint["nodeName"]})
-            })
-        }).collect();
-        json!({"addresses": addresses, "ports": slice["ports"]})
+            }));
+        }
+        if !draining.is_empty() {
+            fallback.push(json!({"addresses": draining, "ports": slice["ports"]}));
+        }
+        json!({"addresses": ready, "ports": slice["ports"]})
     }).collect();
     if subsets.is_empty() {
-        api.get_object("", "endpoints", ns, name)
-    } else {
-        Some(json!({"subsets": subsets}))
+        // Legacy Endpoints do not carry serving or terminating conditions.
+        return api.get_object("", "endpoints", ns, name).map(|ep| json!({"subsets": ep["subsets"]}));
     }
+    let mut endpoints = json!({"subsets": subsets});
+    if !fallback.is_empty() {
+        endpoints["servingTerminatingSubsets"] = Value::Array(fallback);
+    }
+    Some(endpoints)
 }
 
 async fn handle_message(

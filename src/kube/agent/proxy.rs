@@ -431,13 +431,24 @@ fn s<'a>(v: &'a Value, ptr: &str) -> &'a str {
     v.pointer(ptr).and_then(Value::as_str).unwrap_or_default()
 }
 
-/// Ready backends for one Service port, matched by name and protocol.
+/// Prefer ready endpoints across all matching slices. Evaluate fallback
+/// within the selected policy so remote readiness never blocks local draining.
 fn backends(svc_port: &Value, endpoints: Option<&Value>, node: Option<&str>) -> Vec<Backend> {
+    let Some(endpoints) = endpoints else { return Vec::new() };
+    let ready = matching_backends(svc_port, &endpoints["subsets"], node);
+    if ready.is_empty() {
+        matching_backends(svc_port, &endpoints["servingTerminatingSubsets"], node)
+    } else {
+        ready
+    }
+}
+
+fn matching_backends(svc_port: &Value, subsets: &Value, node: Option<&str>) -> Vec<Backend> {
     let name = s(svc_port, "/name");
     let protocol = crate::kube::store::service_port_protocol(svc_port);
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for subset in endpoints.and_then(|e| e.get("subsets")).and_then(Value::as_array).into_iter().flatten() {
+    for subset in subsets.as_array().into_iter().flatten() {
         let port = subset.get("ports").and_then(Value::as_array).into_iter().flatten()
             .find(|p| s(p, "/name") == name && crate::kube::store::service_port_protocol(p) == protocol)
             .and_then(|p| service::port_number(p, "/port"));
@@ -1332,6 +1343,53 @@ mod tests {
         let rules = proxy.rules(None);
         assert!(rules.contains("-j DNAT --to-destination 10.42.2.8:5353"), "{rules}");
         assert!(!rules.contains("DROP"), "{rules}");
+    }
+
+    #[test]
+    fn terminating_endpoints_require_serving_and_stay_within_traffic_policy() {
+        let api = crate::kube::ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let proxy = Proxy::new("local".into(), "192.0.2.10", None);
+        let update = |policy: &str, slices: &[Value]| {
+            let svc = json!({"spec": {"type": "LoadBalancer", "clusterIP": "10.43.0.20",
+                "internalTrafficPolicy": policy, "externalTrafficPolicy": "Local", "healthCheckNodePort": 32001,
+                "ports": [{"name": "http", "port": 80, "nodePort": 32000}]}});
+            let eps = super::super::hub::bundled_endpoints(&api, "ns", "web", slices.iter());
+            proxy.update("ns".into(), "web".into(), Some(svc), eps);
+            proxy.rules(None)
+        };
+        let mut draining = json!({"addressType": "IPv4", "ports": [{"name": "http", "port": 8080}], "endpoints": [
+            {"addresses": ["10.42.1.1"], "nodeName": "local", "conditions": {"ready": false, "serving": true, "terminating": true}},
+            {"addresses": ["10.42.1.2"], "nodeName": "local", "conditions": {"ready": false, "serving": false, "terminating": true}},
+            {"addresses": ["10.42.1.4"], "nodeName": "local", "conditions": {"ready": false, "serving": true}}
+        ]});
+        for policy in ["Cluster", "Local"] {
+            let rules = update(policy, std::slice::from_ref(&draining));
+            assert!(rules.contains("-j DNAT --to-destination 10.42.1.1:8080"), "{rules}");
+            assert_eq!(rules.matches("DNAT").count(), 1, "{rules}");
+        }
+        // Serving during shutdown does not make the node healthy again.
+        assert_eq!(proxy.health_check(32001).0, 0);
+        let external = proxy.port_target(32000, PortKind::NodePort, [192, 0, 2, 1].into(), None);
+        assert_eq!(external.backends.len(), 1);
+        assert_eq!(external.backends[0].ip, "10.42.1.1");
+
+        let ready = json!({"addressType": "IPv4", "ports": [{"name": "http", "port": 8081}], "endpoints": [
+            {"addresses": ["10.42.2.1"], "nodeName": "remote", "conditions": {"ready": true}}
+        ]});
+        let rules = update("Cluster", &[draining.clone(), ready.clone()]);
+        assert!(rules.contains("10.42.2.1:8081") && !rules.contains("10.42.1.1"), "{rules}");
+        let rules = update("Local", &[draining.clone(), ready]);
+        assert!(rules.contains("10.42.1.1:8080") && !rules.contains("10.42.2.1"), "{rules}");
+
+        // kube-proxy defaults an omitted serving condition to true.
+        draining["endpoints"][0]["conditions"].as_object_mut().unwrap().remove("serving");
+        assert!(update("Local", std::slice::from_ref(&draining)).contains("10.42.1.1:8080"));
+        draining["endpoints"][0]["nodeName"] = json!("remote");
+        let rules = update("Local", std::slice::from_ref(&draining));
+        assert!(rules.contains("-j DROP") && !rules.contains("DNAT"), "{rules}");
+        draining["endpoints"][0]["conditions"]["serving"] = json!(false);
+        let rules = update("Cluster", &[draining]);
+        assert!(rules.contains("-j REJECT") && !rules.contains("DNAT"), "{rules}");
     }
 
     #[test]

@@ -260,22 +260,28 @@ asignados hasta que se quiten de `spec.ports[].nodePort`. Úsalo si el
 proveedor enruta directamente a los Pods. El frontend integrado también
 puede reenviar directamente desde el puerto del Service en ese caso.
 
-Por defecto, el tráfico a la ClusterIP puede llegar a endpoints listos de
+Por defecto, el tráfico a la ClusterIP puede llegar a endpoints de
 cualquier nodo. Con `internalTrafficPolicy: Local`, el proxy integrado usa
-solo los endpoints listos del nodo del cliente. Si un puerto solo tiene
-endpoints listos en otros nodos, el proxy descarta los paquetes dirigidos
-a ese puerto de la ClusterIP. Si no hay endpoints listos para el puerto
-en ningún nodo, rechaza las conexiones. Este ajuste no afecta al
+solo los endpoints del nodo del cliente. Este ajuste no afecta al
 enrutamiento de NodePort ni de LoadBalancer.
+
+Para cada puerto del Service, el proxy elige primero los endpoints listos
+permitidos por la política de tráfico. Si ninguno está listo en ese ámbito,
+puede usar entradas de EndpointSlice con `terminating: true` que aún
+acepten tráfico. Al igual que kube-proxy, interpreta la ausencia de
+`serving` como verdadera. Estos endpoints no cuentan para las comprobaciones de
+estado. Con la política Local, el proxy descarta los paquetes dirigidos al
+puerto de la ClusterIP si solo hay endpoints disponibles en otros nodos.
+Si no hay ninguno disponible en el cluster, rechaza las conexiones.
 
 Con `externalTrafficPolicy: Local`, la API asigna `healthCheckNodePort` del
 mismo rango que los NodePorts aunque su asignación para datos esté
 desactivada. Una petición HTTP a ese puerto devuelve 200 si el nodo tiene
 un endpoint local listo y las reglas del Service están al día. Si no hay
-endpoints locales o las reglas llevan 60 segundos sin poder actualizarse,
+endpoints locales listos o las reglas llevan 60 segundos sin poder actualizarse,
 devuelve 503. Las conexiones externas a NodePorts Local usan endpoints
-listos del nodo receptor. Desde la red del host también se puede llegar a
-endpoints listos de otros nodos. Si el runtime gestiona las IP de los Pods,
+del nodo receptor. Desde la red del host también se puede llegar a
+endpoints de otros nodos. Si el runtime gestiona las IP de los Pods,
 un cliente del host que usa su propio NodePort Local llega directamente al
 endpoint elegido. Por WireGuard, tanto en rutas directas como por relay, el
 endpoint ve la IP anunciada del nodo de origen una vez que el agente de
