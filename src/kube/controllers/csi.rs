@@ -1213,6 +1213,20 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
             set_annotation(&mut pv, EXCLUSIVE_CONSUMER, &owner);
             pv = api.update_object("", "persistentvolumes", pv)?;
         }
+        // A directly assigned Pod bypasses the scheduler. It cannot reach
+        // NodePublishVolume while the current owner holds the reservation.
+        for (pod, eligible) in &consumers {
+            if *eligible && util::uid(pod) != owner {
+                util::record_event_counted(
+                    api,
+                    pod,
+                    "Warning",
+                    "FailedMount",
+                    &format!("Cannot mount claim {claim_name:?}: volume uses the ReadWriteOncePod access mode and is already in use by another pod"),
+                    "persistentvolume-controller",
+                );
+            }
+        }
         consumers.retain(|(pod, _)| util::uid(pod) == owner);
     }
     let mut desired = BTreeSet::new();
@@ -2105,6 +2119,42 @@ mod tests {
             api.get_object("", "persistentvolumeclaims", "default", "data")
                 .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn exclusive_volume_warns_the_conflicting_assigned_pod_without_granting_a_mount() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let (claim, pv) = claim_and_volume(&api, "ReadWriteOncePod")?;
+        bind(&api, &claim, pv)?;
+        for name in ["owner", "contender"] {
+            api.create_object("", "pods", Some("default"), json!({
+                "metadata": {"name": name},
+                "spec": {
+                    "nodeName": "node-a",
+                    "containers": [{"name": "app", "image": "busybox",
+                                    "volumeMounts": [{"name": "data", "mountPath": "/data"}]}],
+                    "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data"}}]
+                }
+            }))?;
+            reconcile_volume(&api, "disk")?;
+        }
+        reconcile_volume(&api, "disk")?;
+        let owner = api.get_object("", "pods", "default", "owner").unwrap();
+        let contender = api.get_object("", "pods", "default", "contender").unwrap();
+        assert!(pod_protected(&owner));
+        assert!(!pod_protected(&contender));
+        let (events, _) = api.store().list("", "events", Some("default"));
+        let mut warnings = events.iter().filter(|event| event["reason"] == "FailedMount");
+        let warning = warnings.next().expect("a warning for the blocked Pod");
+        assert!(warnings.next().is_none());
+        let selector = crate::kube::selector::FieldSelector::parse(
+            "involvedObject.kind=Pod,involvedObject.name=contender,involvedObject.namespace=default,reason=FailedMount",
+        )?;
+        assert!(selector.matches(warning));
+        assert_eq!(warning["type"], "Warning");
+        assert_eq!(warning["involvedObject"]["uid"], util::uid(&contender));
+        assert!(s(warning, "/message").contains("volume uses the ReadWriteOncePod access mode and is already in use by another pod"));
         Ok(())
     }
 

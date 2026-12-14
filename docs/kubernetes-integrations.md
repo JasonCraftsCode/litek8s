@@ -426,6 +426,7 @@ holds a deletion until its node confirms mount removal. Completed Pods
 release their mounts and attachments while their objects remain available.
 A `ReadWriteOncePod` volume stays with its current consumer until that
 cleanup completes, even if another Pod is assigned directly to the node.
+The waiting Pod receives a `FailedMount` warning identifying the busy claim.
 Drain a node and finish CSI cleanup before disabling CSI on it. Clear
 the cluster's CSI finalizers and attachments before disabling CSI on the
 server. Keep the node's CSI journal through restarts.
