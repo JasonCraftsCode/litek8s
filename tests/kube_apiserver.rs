@@ -1122,6 +1122,43 @@ async fn concurrent_service_creates_get_distinct_addresses() -> Result<()> {
 }
 
 #[tokio::test]
+async fn network_policy_end_port_on_create_and_update() -> Result<()> {
+    const PATH: &str = "/apis/networking.k8s.io/v1/namespaces/default/networkpolicies";
+    let addr = start().await?;
+    for direction in ["ingress", "egress"] {
+        let path = format!("{PATH}/{direction}");
+        let mut policy = json!({"metadata": {"name": direction}, "spec": {"podSelector": {}}});
+        policy["spec"][direction] = json!([{}, {"ports": [
+            {"port": "serve-80"}, {"protocol": "UDP"}, {"port": 20000, "endPort": 20000}
+        ]}]);
+        for (method, url, expected) in [("POST", PATH, 201), ("PUT", path.as_str(), 200)] {
+            for (port, field) in [
+                (json!({"endPort": 20000}), "endPort"),
+                (json!({"port": null, "endPort": 20000}), "endPort"),
+                (json!({"port": "serve-80", "endPort": 20000}), "endPort"),
+                (json!({"port": 30000, "endPort": 20000}), "endPort"),
+                (json!({"port": 0, "endPort": 65535}), "port"),
+                (json!({"port": 1, "endPort": 65536}), "endPort"),
+                (json!({"port": 1, "endPort": "20000"}), "endPort"),
+            ] {
+                let mut invalid = policy.clone();
+                invalid["spec"][direction][1]["ports"][2] = port;
+                let (code, response) = call(&addr, method, url, "application/json", &invalid.to_string()).await?;
+                assert_eq!(code, 422, "{method} {invalid}: {response}");
+                let key = format!("spec.{direction}[1].ports[2].{field}");
+                assert_eq!(response["details"]["causes"][0]["field"], key, "{response}");
+            }
+            let (code, stored) = call(&addr, method, url, "application/json", &policy.to_string()).await?;
+            assert_eq!(code, expected, "{stored}");
+            assert_eq!(stored["spec"][direction][1]["ports"][2]["endPort"], policy["spec"][direction][1]["ports"][2]["endPort"]);
+            policy = stored;
+            policy["spec"][direction][1]["ports"][2] = json!({"port": 1, "endPort": 65535});
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn dry_run_and_rejected_services_release_their_allocations() -> Result<()> {
     const PATH: &str = "/api/v1/namespaces/default/services";
     let addr = start().await?;

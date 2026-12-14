@@ -31,6 +31,7 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
         ("", "ReplicationController") => pod_template(obj.pointer("/spec/template"), "spec.template", &mut errs),
         ("", "Pod") => pod_spec(obj.get("spec"), "spec", &mut errs),
         ("", "Service") => service(obj, old, &mut errs),
+        (super::netpol::GROUP, "NetworkPolicy") => network_policy_port_ranges(obj, &mut errs),
         ("", "PersistentVolumeClaim") => pvc_snapshot_source(obj, old, &mut errs),
         ("storage.k8s.io", "VolumeAttributesClass") => volume_attributes_class(obj, old, &mut errs),
         ("storagemigration.k8s.io", "StorageVersionMigration") => storage_version_migration(obj, old, &mut errs),
@@ -818,6 +819,34 @@ fn affinity_preference_weights(spec: Option<&Value>, path: &str, errs: &mut Vec<
             errs.push(format!(
                 "{path}.affinity.{field}.preferredDuringSchedulingIgnoredDuringExecution[{index}].weight: Invalid value: {shown}: must be in the range 1-100"
             ));
+        }
+    }
+}
+
+/// A missing port normally matches every port. Never admit that wildcard
+/// (or a named port) as the start of a numeric NetworkPolicy range.
+fn network_policy_port_ranges(obj: &Value, errs: &mut Vec<String>) {
+    for direction in ["ingress", "egress"] {
+        for (i, rule) in obj["spec"][direction].as_array().into_iter().flatten().enumerate() {
+            for (j, entry) in rule["ports"].as_array().into_iter().flatten().enumerate() {
+                let end = &entry["endPort"];
+                if end.is_null() {
+                    continue;
+                }
+                let path = format!("spec.{direction}[{i}].ports[{j}]");
+                let start = &entry["port"];
+                if start.is_null() {
+                    errs.push(format!("{path}.endPort: Invalid value: {end}: may not be specified when `port` is not specified"));
+                } else if start.is_string() {
+                    errs.push(format!("{path}.endPort: Invalid value: {end}: may not be specified when `port` is non-numeric"));
+                } else {
+                    endpoint_port(&format!("{path}.port"), Some(start), errs);
+                    if let (Some(first), Some(last)) = (start.as_i64(), end.as_i64()) && last < first {
+                        errs.push(format!("{path}.endPort: Invalid value: {end}: must be greater than or equal to `port`"));
+                    }
+                    endpoint_port(&format!("{path}.endPort"), Some(end), errs);
+                }
+            }
         }
     }
 }
