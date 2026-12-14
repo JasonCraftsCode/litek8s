@@ -18,6 +18,12 @@ Binding records the claim UID on the PV. An existing bound claim repairs
 a cleared reservation on its PV. A missing PV or a conflicting identity
 sets the claim phase to `Lost` and keeps its `spec.volumeName`.
 
+A claim with `storageClassName: ""`, a nonempty label selector and no
+reservation can bind an available classless static volume. The controller
+prefers the closest access mode match, then the smallest adequate capacity.
+It checks again when a volume becomes available or its labels change.
+Clones, restores and externally provisioned volumes stay out of this search.
+
 - Bundled PVs use the generated `/var/lib/litek8s/volumes/<pv-name>` source
   and a single hostname affinity. This declaration maps to the runtime
   volume, including for existing bundled PVs and manually restored copies

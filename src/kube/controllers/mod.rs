@@ -665,6 +665,15 @@ impl Manager {
                 if !claim_name.is_empty() {
                     self.enqueue(Kind::LocalClaim, util::s(obj, "/spec/claimRef/namespace"), claim_name);
                 }
+                if event.event != EventType::Deleted && local_volume::available_static_volume(obj) {
+                    // The claim may have arrived before the PV or its matching labels.
+                    for claim in self.api.store().list("", "persistentvolumeclaims", None).0 {
+                        if local_volume::selects_static_volume(&claim) {
+                            let (ns, name) = util::ns_name(&claim);
+                            self.enqueue(Kind::LocalClaim, &ns, &name);
+                        }
+                    }
+                }
                 // The PV can vanish or its reservation can be cleared or moved.
                 if let Some(claims) = self.bound_claims.claims_by_volume.get(name) {
                     self.queue.extend(claims.iter().cloned());

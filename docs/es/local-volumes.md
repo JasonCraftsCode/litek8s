@@ -13,6 +13,14 @@ del nodo.
 
 Una solicitud con `spec.volumeName` solicita un PV específico. Un PV también puede reservarse para una solicitud configurando `spec.claimRef.namespace` y `spec.claimRef.name` y dejando el UID sin establecer. Una reserva compatible tiene prioridad sobre la provisión, incluyendo para `WaitForFirstConsumer`. Una reserva incompatible mantiene la solicitud pendiente para el administrador. La vinculación registra el UID de la solicitud en el PV. Una solicitud vinculada existente restaura una reserva eliminada en su PV. La ausencia de un PV o una identidad conflictiva establece la fase de la solicitud a `Lost` y mantiene su `spec.volumeName`.
 
+Una solicitud sin reserva con `storageClassName: ""` y un selector de
+etiquetas no vacío puede vincularse a un volumen estático disponible sin
+clase. El controlador prefiere la combinación más ajustada de modos de
+acceso y luego la menor capacidad suficiente. Vuelve a comprobar las
+solicitudes cuando un volumen queda disponible o cambian sus etiquetas.
+Esta búsqueda excluye los clones, las restauraciones y los volúmenes
+aprovisionados por un proveedor externo.
+
 - Las PVs agrupadas utilizan la fuente `/var/lib/litek8s/volumes/<pv-name>` y una afinidad basada en una sola hostname. Esta declaración se mapea al volumen de ejecución, incluyendo para PVs agrupadas existentes y copias restauradas manualmente que utilizan la misma convención. La ubicación y los puntos de montaje requieren tanto el nombre del nodo propietario como su etiqueta de hostname actual para que coincidan.
 - Una conexión `local` estática vincula un directorio existente en la ruta `spec.local.path`. Establece la afinidad de nodo para identificar los nodos donde esa ruta contiene los datos. Durante el montaje, el agente verifica el nombre y las etiquetas del objeto de nodo actual.
 - Un `hostPath` PV estático asocia `spec.hostPath.path`. Los tipos admitidos son `Directory`, `DirectoryOrCreate`, `File` y `FileOrCreate`. Un tipo vacío acepta un directorio o un archivo existente. Se puede establecer la afinidad del nodo cuando la ruta solo está disponible en nodos específicos. Un provisionador externo puede gestionar el ciclo de vida de un `hostPath` PV vinculado, mientras que litek8s lo monta utilizando el UID de la solicitud existente y la ruta declarada.

@@ -532,6 +532,70 @@ pub(super) fn reserved_volume(api: &ApiState, claim: &Value) -> Option<Value> {
         .min_by_key(|pv| backing(pv).is_none() || !fits_claim(pv, claim))
 }
 
+/// A nonempty selector on an explicitly classless claim requests existing
+/// storage. Never satisfy a clone, restore or delayed provision with a free PV.
+pub(super) fn selects_static_volume(claim: &Value) -> bool {
+    claim
+        .pointer("/spec/storageClassName")
+        .and_then(Value::as_str)
+        == Some("")
+        && s(
+            claim,
+            "/metadata/annotations/volume.beta.kubernetes.io~1storage-class",
+        )
+        .is_empty()
+        && s(claim, "/spec/volumeName").is_empty()
+        && claim
+            .pointer("/spec/selector")
+            .is_some_and(Value::is_object)
+        && claim["spec"]["dataSource"].is_null()
+        && claim["spec"]["dataSourceRef"].is_null()
+        && claim["spec"]["volumeAttributesClassName"].is_null()
+        && filesystem(claim)
+        && !binding_completed(claim)
+        && !util::is_deleting(claim)
+}
+
+pub(super) fn available_static_volume(pv: &Value) -> bool {
+    s(pv, "/status/phase") == "Available"
+        && pv["spec"]["claimRef"].is_null()
+        && s(pv, "/spec/storageClassName").is_empty()
+        && s(
+            pv,
+            "/metadata/annotations/volume.beta.kubernetes.io~1storage-class",
+        )
+        .is_empty()
+        && pv["spec"]["volumeAttributesClassName"].is_null()
+        && provisioner(pv).is_empty()
+        && is_local(pv)
+        && !util::is_deleting(pv)
+        && matches!(backing(pv), Some(Backing::Path { .. }))
+}
+
+fn selected_volume(api: &ApiState, claim: &Value) -> Option<Value> {
+    if !selects_static_volume(claim) {
+        return None;
+    }
+    let selector = &claim["spec"]["selector"];
+    let mut errors = Vec::new();
+    crate::kube::validation::validate_label_selector(selector, "spec.selector", &mut errors);
+    let labels = crate::kube::selector::LabelSelector::from_object(Some(selector))?;
+    if !errors.is_empty() || labels.is_empty() {
+        return None;
+    }
+    api.store()
+        .list("", "persistentvolumes", None)
+        .0
+        .into_iter()
+        .filter(|pv| available_static_volume(pv) && labels.matches(pv) && fits_claim(pv, claim))
+        .min_by_key(|pv| {
+            (
+                pv["spec"]["accessModes"].as_array().map(Vec::len),
+                quantity::milli_of(&pv["spec"]["capacity"]["storage"]),
+            )
+        })
+}
+
 fn fits_claim(pv: &Value, claim: &Value) -> bool {
     let want = claim
         .pointer("/spec/resources/requests/storage")
@@ -772,7 +836,7 @@ pub(crate) fn reconcile_claim(
         && let Some(pv) = pv.or_else(|| {
             requested
                 .is_empty()
-                .then(|| reserved_volume(api, &claim))
+                .then(|| reserved_volume(api, &claim).or_else(|| selected_volume(api, &claim)))
                 .flatten()
         })
     {
@@ -953,6 +1017,131 @@ mod tests {
         })).unwrap();
         pod["status"]["phase"] = json!(phase);
         api.update_status("", "pods", pod).unwrap()
+    }
+
+    fn selected_claim(api: &ApiState) -> Value {
+        api.create_object("", "persistentvolumeclaims", Some("default"), json!({
+            "metadata": {"name": "data"},
+            "spec": {"storageClassName": "", "selector": {"matchLabels": {"pool": "test"}},
+                     "accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "2Gi"}}}
+        })).unwrap()
+    }
+
+    fn static_volume(name: &str, pool: &str, size: &str) -> Value {
+        json!({
+            "metadata": {"name": name, "labels": {"pool": pool}},
+            "spec": {"hostPath": {"path": "/tmp/data"}, "capacity": {"storage": size},
+                     "accessModes": ["ReadWriteOnce"], "persistentVolumeReclaimPolicy": "Retain"}
+        })
+    }
+
+    #[test]
+    fn selector_binding_protects_the_smallest_suitable_static_volume_until_release() {
+        let api = open(None);
+        let mut reserved = static_volume("reserved", "test", "2Gi");
+        reserved["spec"]["claimRef"] = json!({"namespace": "default", "name": "other"});
+        let mut wrong_class = static_volume("other-class", "test", "2Gi");
+        wrong_class["spec"]["storageClassName"] = json!("other");
+        for pv in [
+            reserved,
+            wrong_class,
+            static_volume("small", "test", "1Gi"),
+            static_volume("wrong-label", "different", "2Gi"),
+        ] {
+            let name = util::name(&pv);
+            api.create_object("", "persistentvolumes", None, pv)
+                .unwrap();
+            reconcile_volume(&api, &name).unwrap();
+        }
+        selected_claim(&api);
+        reconcile_claim(&api, "default", "data").unwrap();
+        assert!(!binding_completed(&get_claim(&api)));
+        for (name, size) in [("large", "3Gi"), ("exact", "2Gi")] {
+            api.create_object(
+                "",
+                "persistentvolumes",
+                None,
+                static_volume(name, "test", size),
+            )
+            .unwrap();
+            reconcile_volume(&api, name).unwrap();
+        }
+        reconcile_claim(&api, "default", "data").unwrap();
+        assert!(bound_to(&get_pv(&api, "exact"), &get_claim(&api)));
+        api.delete_named("", "persistentvolumes", "", "exact")
+            .unwrap();
+        reconcile_volume(&api, "exact").unwrap();
+        assert!(util::is_deleting(&get_pv(&api, "exact")));
+        api.delete_named("", "persistentvolumeclaims", "default", "data")
+            .unwrap();
+        reconcile_claim(&api, "default", "data").unwrap();
+        reconcile_volume(&api, "exact").unwrap();
+        assert!(
+            api.get_object("", "persistentvolumes", "", "exact")
+                .is_none()
+        );
+        assert!(get_pv(&api, "large")["spec"]["claimRef"].is_null());
+    }
+
+    #[test]
+    fn selector_binding_never_substitutes_a_free_volume_for_a_clone_or_invalid_request() {
+        let api = open(None);
+        let claim = selected_claim(&api);
+        api.create_object(
+            "",
+            "persistentvolumes",
+            None,
+            static_volume("disk", "test", "2Gi"),
+        )
+        .unwrap();
+        reconcile_volume(&api, "disk").unwrap();
+        assert!(selected_volume(&api, &claim).is_some());
+        for (field, value) in [
+            (
+                "dataSource",
+                json!({"kind": "PersistentVolumeClaim", "name": "source"}),
+            ),
+            (
+                "dataSourceRef",
+                json!({"kind": "VolumeSnapshot", "name": "source"}),
+            ),
+            ("volumeAttributesClassName", json!("fast")),
+            ("volumeMode", json!("Block")),
+            ("storageClassName", json!("local-path")),
+            ("selector", json!({})),
+            (
+                "selector",
+                json!({"matchExpressions": [{"key": "pool", "operator": "NotIn", "values": []}]}),
+            ),
+        ] {
+            let mut other = claim.clone();
+            other["spec"][field] = value;
+            assert!(selected_volume(&api, &other).is_none(), "{field}");
+        }
+    }
+
+    #[tokio::test]
+    async fn selector_binding_retries_when_a_new_volume_becomes_available() {
+        let api = std::sync::Arc::new(open(None));
+        selected_claim(&api);
+        reconcile_claim(&api, "default", "data").unwrap();
+        let controller = tokio::spawn(super::super::run(api.clone()));
+        tokio::task::yield_now().await;
+        api.create_object(
+            "",
+            "persistentvolumes",
+            None,
+            static_volume("late", "test", "2Gi"),
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !bound_to(&get_pv(&api, "late"), &get_claim(&api)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        controller.abort();
     }
 
     #[test]
