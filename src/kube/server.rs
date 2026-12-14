@@ -7037,12 +7037,13 @@ impl ApiState {
         }
     }
 
-    /// Eviction: refuse when a PodDisruptionBudget covering the pod allows
-    /// no more disruptions; otherwise use one of its allowed disruptions.
+    /// Only evictions that count against the budget reserve a disruption.
     fn check_disruption_budgets(&self, ns: &str, pod: &Value) -> Result<(), ApiError> {
-        if matches!(pod.pointer("/status/phase").and_then(Value::as_str), Some("Succeeded" | "Failed")) {
+        use super::controllers::util;
+        if util::is_terminal(pod) {
             return Ok(());
         }
+        let ready = util::condition_true(pod, "Ready");
         let (pdbs, _) = self.store.list("policy", "poddisruptionbudgets", Some(ns));
         let too_many = |msg: String| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests", msg);
         for pdb in pdbs {
@@ -7050,24 +7051,25 @@ impl ApiState {
             if sel.is_empty() || !sel.matches(pod) {
                 continue;
             }
-            let observed = pdb.pointer("/status/observedGeneration").and_then(Value::as_i64);
-            let generation = pdb.pointer("/metadata/generation").and_then(Value::as_i64).unwrap_or(1);
+            let current = util::i(&pdb, "/status/currentHealthy").unwrap_or(0);
+            let desired = util::i(&pdb, "/status/desiredHealthy").unwrap_or(0);
+            // An unready Pod contributes nothing to currentHealthy. The
+            // default IfHealthyBudget exception needs a positive target.
+            if !ready && (util::s(&pdb, "/spec/unhealthyPodEvictionPolicy") == "AlwaysAllow"
+                || (desired > 0 && current >= desired))
+            {
+                continue;
+            }
+            let observed = util::i(&pdb, "/status/observedGeneration");
+            let generation = util::i(&pdb, "/metadata/generation").unwrap_or(1);
             if observed.is_none_or(|o| o < generation) {
                 return Err(too_many("Cannot evict pod as it would violate the pod's disruption budget. The disruption budget is still being processed by the server.".into()));
             }
-            let allowed = pdb.pointer("/status/disruptionsAllowed").and_then(Value::as_i64).unwrap_or(0);
-            let ready = pod.pointer("/status/conditions").and_then(Value::as_array).is_some_and(|cs| cs.iter().any(|c| c["type"] == "Ready" && c["status"] == "True"));
-            let healthy_enough = pdb.pointer("/status/currentHealthy").and_then(Value::as_i64).unwrap_or(0)
-                >= pdb.pointer("/status/desiredHealthy").and_then(Value::as_i64).unwrap_or(0);
-            if !ready && healthy_enough {
-                continue;
-            }
+            let allowed = util::i(&pdb, "/status/disruptionsAllowed").unwrap_or(0);
             if allowed <= 0 {
                 return Err(disruption_error(format!(
-                    "Cannot evict pod as it would violate the pod's disruption budget. The disruption budget {} needs {} healthy pods and has {} currently",
-                    name_of(&pdb),
-                    pdb.pointer("/status/desiredHealthy").and_then(Value::as_i64).unwrap_or(0),
-                    pdb.pointer("/status/currentHealthy").and_then(Value::as_i64).unwrap_or(0)
+                    "Cannot evict pod as it would violate the pod's disruption budget. The disruption budget {} needs {desired} healthy pods and has {current} currently",
+                    name_of(&pdb)
                 )));
             }
             let mut updated = pdb.clone();
@@ -11887,6 +11889,74 @@ mod tests {
                 assert!(error.is_already_exists());
                 assert!(api.store.get(&core).is_none());
                 assert_eq!(api.store.get(&alternate).unwrap()["metadata"]["uid"], "older");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pod_eviction_applies_unhealthy_policy_only_to_unready_pods() -> anyhow::Result<()> {
+        for policy in [Some("AlwaysAllow"), None, Some("IfHealthyBudget")] {
+            for (healthy, desired, expected) in [
+                (3, 2, 1), // Ready Pods must spend the single available disruption.
+                (0, 2, if policy == Some("AlwaysAllow") { 3 } else { 0 }),
+                (2, 2, 1), // Only the unready Pod can leave a healthy application.
+                (0, 0, if policy == Some("AlwaysAllow") { 3 } else { 0 }),
+            ] {
+                let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+                let mut budget = json!({
+                    "metadata": {"name": "guard"},
+                    "spec": {"selector": {"matchLabels": {"app": "web"}}, "maxUnavailable": 3 - desired}
+                });
+                if let Some(policy) = policy {
+                    budget["spec"]["unhealthyPodEvictionPolicy"] = json!(policy);
+                }
+                let mut pdb = api.create_object("policy", "poddisruptionbudgets", Some("default"), budget)?;
+                let allowed = (healthy - desired).max(0);
+                pdb["status"] = json!({
+                    "observedGeneration": pdb["metadata"]["generation"], "expectedPods": 3,
+                    "currentHealthy": healthy, "desiredHealthy": desired, "disruptionsAllowed": allowed
+                });
+                let original = api.update_status("policy", "poddisruptionbudgets", pdb)?;
+                let pods = ["web-0", "web-1", "web-2"];
+                for (n, name) in pods.iter().enumerate() {
+                    let mut pod = api.create_object("", "pods", Some("default"), json!({
+                        "metadata": {"name": name, "labels": {"app": "web"}},
+                        "spec": {"containers": [{"name": "web", "image": "nginx"}]}
+                    }))?;
+                    pod["status"] = json!({"phase": "Running", "conditions": [
+                        {"type": "Ready", "status": if n < healthy as usize { "True" } else { "False" }}
+                    ]});
+                    api.update_status("", "pods", pod)?;
+                }
+                let mut evicted = 0;
+                for name in pods {
+                    let body = json!({"apiVersion": "policy/v1", "kind": "Eviction", "metadata": {"name": name, "namespace": "default"}});
+                    let req = Req::for_test(Method::POST, "", "application/json", &serde_json::to_vec(&body)?);
+                    let path = ["namespaces", "default", "pods", name, "eviction"];
+                    let response = Box::pin(resource_request(&api, &req, "", "v1", &path, None)).await;
+                    let remaining = api.get_object("", "pods", "default", name);
+                    match response {
+                        Ok(response) => {
+                            assert_eq!(response.status(), StatusCode::CREATED);
+                            assert!(remaining.is_none());
+                            evicted += 1;
+                        }
+                        Err(error) => {
+                            assert_eq!(error.code, StatusCode::TOO_MANY_REQUESTS);
+                            assert_eq!(error.details.unwrap()["causes"][0]["reason"], "DisruptionBudget");
+                            assert!(remaining.is_some());
+                        }
+                    }
+                }
+                assert_eq!(evicted, expected, "{policy:?}, healthy={healthy}, desired={desired}");
+                let final_pdb = api.get_object("policy", "poddisruptionbudgets", "default", "guard").unwrap();
+                if allowed == 0 {
+                    assert_eq!(final_pdb, original);
+                } else {
+                    assert_eq!(final_pdb["status"]["disruptionsAllowed"], 0);
+                    assert!(final_pdb["status"]["disruptedPods"]["web-0"].is_string());
+                }
             }
         }
         Ok(())
