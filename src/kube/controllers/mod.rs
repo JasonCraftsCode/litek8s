@@ -667,12 +667,7 @@ impl Manager {
                 }
                 if event.event != EventType::Deleted && local_volume::available_static_volume(obj) {
                     // The claim may have arrived before the PV or its matching labels.
-                    for claim in self.api.store().list("", "persistentvolumeclaims", None).0 {
-                        if local_volume::selects_static_volume(&claim) {
-                            let (ns, name) = util::ns_name(&claim);
-                            self.enqueue(Kind::LocalClaim, &ns, &name);
-                        }
-                    }
+                    self.retry_static_claims(util::s(obj, "/spec/storageClassName"));
                 }
                 // The PV can vanish or its reservation can be cleared or moved.
                 if let Some(claims) = self.bound_claims.claims_by_volume.get(name) {
@@ -695,6 +690,9 @@ impl Manager {
                 self.retry_unschedulable();
             }
             (csi::GROUP, "storageclasses") if event.event != EventType::Deleted => {
+                if util::s(obj, "/provisioner") == local_volume::NO_PROVISIONER {
+                    self.retry_static_claims(name);
+                }
                 self.retry_storage_class(name);
             }
             (dra::GROUP, plural) if self.api.integrations().enable_dra => {
@@ -776,6 +774,21 @@ impl Manager {
     fn changed(&self, event: &WatchEvent, fields: &[&str]) -> bool {
         self.api.store().previous_object(event)
             .is_none_or(|old| fields.iter().any(|field| old.pointer(field) != event.object.pointer(field)))
+    }
+
+    fn retry_static_claims(&mut self, class: &str) {
+        // Delayed claims are considered together by the Pod scheduler.
+        if self.api.get_object(csi::GROUP, "storageclasses", "", class)
+            .as_ref().is_some_and(local_volume::delayed_class)
+        {
+            return;
+        }
+        for claim in self.api.store().values("", "persistentvolumeclaims", None).0 {
+            if util::s(&claim, "/spec/storageClassName") == class && local_volume::selects_static_volume(&claim) {
+                let (ns, name) = util::ns_name(&claim);
+                self.enqueue(Kind::LocalClaim, &ns, &name);
+            }
+        }
     }
 
     fn retry_storage_class(&mut self, class: &str) {

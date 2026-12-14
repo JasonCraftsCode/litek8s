@@ -18,11 +18,19 @@ Binding records the claim UID on the PV. An existing bound claim repairs
 a cleared reservation on its PV. A missing PV or a conflicting identity
 sets the claim phase to `Lost` and keeps its `spec.volumeName`.
 
-A claim with `storageClassName: ""`, a nonempty label selector and no
-reservation can bind an available classless static volume. The controller
-prefers the closest access mode match, then the smallest adequate capacity.
-It checks again when a volume becomes available or its labels change.
-Clones, restores and externally provisioned volumes stay out of this search.
+For an unreserved static volume, use the same `storageClassName` on the
+volume and claim. A named pool can use a `kubernetes.io/no-provisioner`
+StorageClass or have no StorageClass object. A claim with
+`storageClassName: ""` also needs a nonempty label selector. The controller
+checks access modes, requested capacity and labels against available
+filesystem volumes. It prefers the closest mode match and then the smallest
+adequate capacity. Clones, restores and externally provisioned volumes
+stay out of this search.
+
+With `WaitForFirstConsumer` on a `kubernetes.io/no-provisioner` class,
+the scheduler waits for a Pod. It checks that each distinct claim can
+use a different available volume on the same eligible node before making
+any reservations. Multiple mounts of one claim use one volume.
 
 - Bundled PVs use the generated `/var/lib/litek8s/volumes/<pv-name>` source
   and a single hostname affinity. This declaration maps to the runtime

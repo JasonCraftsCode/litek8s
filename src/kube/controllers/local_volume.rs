@@ -11,6 +11,7 @@ use super::util::{self, s};
 use crate::kube::quantity;
 use crate::kube::server::{ApiError, ApiState};
 
+pub(super) const NO_PROVISIONER: &str = "kubernetes.io/no-provisioner";
 pub(crate) const PROVISIONER: &str = "litek8s.dev/local-path";
 pub(crate) const PV_PROVISIONER: &str = "pv.kubernetes.io/provisioned-by";
 pub(crate) const NAMESPACE_PROTECTION: &str = "storage.litek8s.dev/local-volume-namespace-cleanup";
@@ -532,22 +533,25 @@ pub(super) fn reserved_volume(api: &ApiState, claim: &Value) -> Option<Value> {
         .min_by_key(|pv| backing(pv).is_none() || !fits_claim(pv, claim))
 }
 
-/// A nonempty selector on an explicitly classless claim requests existing
-/// storage. Never satisfy a clone, restore or delayed provision with a free PV.
+/// A named class can be a static pool even when no StorageClass exists.
+/// For a classless PV, keep requiring an explicit selector. A claim handed
+/// off for provisioning, cloning or restoring must never adopt unrelated data.
 pub(super) fn selects_static_volume(claim: &Value) -> bool {
-    claim
-        .pointer("/spec/storageClassName")
-        .and_then(Value::as_str)
-        == Some("")
+    claim["spec"]["storageClassName"]
+        .as_str()
+        .is_some_and(|class| !class.is_empty() || claim["spec"]["selector"].is_object())
         && s(
             claim,
             "/metadata/annotations/volume.beta.kubernetes.io~1storage-class",
         )
         .is_empty()
+        && s(
+            claim,
+            "/metadata/annotations/volume.kubernetes.io~1storage-provisioner",
+        )
+        .is_empty()
+        && super::csi::selected_node(claim).is_empty()
         && s(claim, "/spec/volumeName").is_empty()
-        && claim
-            .pointer("/spec/selector")
-            .is_some_and(Value::is_object)
         && claim["spec"]["dataSource"].is_null()
         && claim["spec"]["dataSourceRef"].is_null()
         && claim["spec"]["volumeAttributesClassName"].is_null()
@@ -559,7 +563,6 @@ pub(super) fn selects_static_volume(claim: &Value) -> bool {
 pub(super) fn available_static_volume(pv: &Value) -> bool {
     s(pv, "/status/phase") == "Available"
         && pv["spec"]["claimRef"].is_null()
-        && s(pv, "/spec/storageClassName").is_empty()
         && s(
             pv,
             "/metadata/annotations/volume.beta.kubernetes.io~1storage-class",
@@ -572,28 +575,203 @@ pub(super) fn available_static_volume(pv: &Value) -> bool {
         && matches!(backing(pv), Some(Backing::Path { .. }))
 }
 
-fn selected_volume(api: &ApiState, claim: &Value) -> Option<Value> {
+fn static_selector(claim: &Value) -> Option<crate::kube::selector::LabelSelector> {
     if !selects_static_volume(claim) {
         return None;
     }
     let selector = &claim["spec"]["selector"];
+    if selector.is_null() {
+        return Some(Default::default());
+    }
     let mut errors = Vec::new();
     crate::kube::validation::validate_label_selector(selector, "spec.selector", &mut errors);
     let labels = crate::kube::selector::LabelSelector::from_object(Some(selector))?;
-    if !errors.is_empty() || labels.is_empty() {
+    if !errors.is_empty() || labels.is_empty() && s(claim, "/spec/storageClassName").is_empty() {
         return None;
     }
-    api.store()
-        .list("", "persistentvolumes", None)
+    Some(labels)
+}
+
+fn free_static_volumes(api: &ApiState, claims: &[Value]) -> Vec<Value> {
+    if claims.is_empty() {
+        return Vec::new();
+    }
+    let mut candidates: std::collections::BTreeMap<_, _> = api
+        .store()
+        .values("", "persistentvolumes", None)
         .0
-        .into_iter()
-        .filter(|pv| available_static_volume(pv) && labels.matches(pv) && fits_claim(pv, claim))
-        .min_by_key(|pv| {
-            (
-                pv["spec"]["accessModes"].as_array().map(Vec::len),
-                quantity::milli_of(&pv["spec"]["capacity"]["storage"]),
-            )
+        .filter(|pv| {
+            available_static_volume(pv) && claims.iter().any(|claim| fits_claim(pv, claim))
         })
+        .map(|pv| (util::name(&pv), pv))
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    // A volume may be temporarily missing its claimRef during repair.
+    // Check reverse bindings once for the pool instead of scanning all PVCs per disk.
+    for other in api.store().values("", "persistentvolumeclaims", None).0 {
+        let name = s(&other, "/spec/volumeName");
+        if let Some(pv) = candidates.get(name)
+            && binding_completed(&other)
+            && same_volume(pv, &other)
+        {
+            candidates.remove(name);
+        }
+    }
+    let mut available: Vec<_> = candidates.into_values().collect();
+    available.sort_by_key(|pv| {
+        (
+            pv["spec"]["accessModes"].as_array().map(Vec::len),
+            quantity::milli_of(&pv["spec"]["capacity"]["storage"]),
+        )
+    });
+    available
+}
+
+fn selected_volume(api: &ApiState, claim: &Value) -> Option<Value> {
+    let labels = static_selector(claim)?;
+    if let Some(class) = super::csi::class(api, claim)
+        && (s(&class, "/provisioner") != NO_PROVISIONER
+            || !matches!(s(&class, "/volumeBindingMode"), "" | "Immediate"))
+    {
+        return None;
+    }
+    free_static_volumes(api, std::slice::from_ref(claim))
+        .into_iter()
+        .find(|pv| labels.matches(pv))
+}
+
+pub(super) fn delayed_class(class: &Value) -> bool {
+    s(class, "/provisioner") == NO_PROVISIONER
+        && s(class, "/volumeBindingMode") == "WaitForFirstConsumer"
+}
+
+/// One snapshot per scheduling cycle. A node is feasible only when all
+/// distinct delayed claims can use different available volumes on that node.
+pub(super) struct DelayedVolumes {
+    claims: Vec<Value>,
+    volumes: Vec<Value>,
+    candidates: Vec<Vec<usize>>,
+}
+
+impl DelayedVolumes {
+    pub(super) fn new(api: &ApiState, claims: Vec<Value>) -> Self {
+        let volumes = free_static_volumes(api, &claims);
+        let candidates = claims
+            .iter()
+            .map(|claim| {
+                let Some(labels) = static_selector(claim) else {
+                    return Vec::new();
+                };
+                volumes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, pv)| labels.matches(pv) && fits_claim(pv, claim))
+                    .map(|(i, _)| i)
+                    .collect()
+            })
+            .collect();
+        Self {
+            claims,
+            volumes,
+            candidates,
+        }
+    }
+
+    pub(super) fn plan(&self, node: &Value) -> Option<Vec<usize>> {
+        if self.claims.is_empty() {
+            return Some(Vec::new());
+        }
+        let fits: Vec<_> = self
+            .volumes
+            .iter()
+            .map(|pv| super::scheduler::volume_fits_node(pv, node))
+            .collect();
+        if fits.iter().filter(|f| **f).count() < self.claims.len() {
+            return None;
+        }
+        // Find an augmenting path for each claim. A flexible claim may
+        // have to move to leave the only matching disk for a narrower one.
+        let mut owner = vec![None; self.volumes.len()];
+        let mut selected = vec![None; self.claims.len()];
+        for start in 0..self.claims.len() {
+            let mut search = std::collections::VecDeque::from([start]);
+            let mut parent = vec![None; self.volumes.len()];
+            let mut free = 'search: loop {
+                let index = search.pop_front()?;
+                for &disk in &self.candidates[index] {
+                    if !fits[disk] || parent[disk].is_some() {
+                        continue;
+                    }
+                    parent[disk] = Some(index);
+                    if let Some(previous) = owner[disk] {
+                        search.push_back(previous);
+                    } else {
+                        break 'search disk;
+                    }
+                }
+            };
+            loop {
+                let claim = parent[free]?;
+                owner[free] = Some(claim);
+                let Some(previous) = selected[claim].replace(free) else {
+                    break;
+                };
+                free = previous;
+            }
+        }
+        selected.into_iter().collect()
+    }
+
+    pub(super) fn bind_on_node(&self, api: &ApiState, node: &Value) -> Result<bool, ApiError> {
+        let Some(plan) = self.plan(node) else {
+            return Ok(false);
+        };
+        // Recheck the entire plan before the first write. In particular a PV
+        // can acquire an explicit claimRef after the node was scored.
+        for (claim, &disk) in self.claims.iter().zip(&plan) {
+            let pv = &self.volumes[disk];
+            let (ns, name) = util::ns_name(claim);
+            if api
+                .get_object("", "persistentvolumeclaims", &ns, &name)
+                .as_ref()
+                != Some(claim)
+                || api
+                    .get_object("", "persistentvolumes", "", &util::name(pv))
+                    .as_ref()
+                    != Some(pv)
+                || !super::csi::class(api, claim)
+                    .as_ref()
+                    .is_some_and(delayed_class)
+                || reserved_volume(api, claim).is_some()
+            {
+                return Ok(false);
+            }
+        }
+        for (claim, disk) in self.claims.iter().zip(plan) {
+            let pv = &self.volumes[disk];
+            let (ns, name) = util::ns_name(claim);
+            // bind writes the versioned PV reservation before the PVC.
+            // A racing replacement or competing reservation forces a retry.
+            bind(api, claim, pv.clone())?;
+            let bound = api
+                .get_object("", "persistentvolumeclaims", &ns, &name)
+                .zip(api.get_object("", "persistentvolumes", "", &util::name(pv)))
+                .is_some_and(|(current, volume)| {
+                    bound_to(&volume, &current)
+                        && util::uid(&current) == util::uid(claim)
+                        && util::uid(&volume) == util::uid(pv)
+                        && !util::is_deleting(&current)
+                        && !util::is_deleting(&volume)
+                        && super::scheduler::volume_fits_node(&volume, node)
+                });
+            if !bound {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 fn fits_claim(pv: &Value, claim: &Value) -> bool {
