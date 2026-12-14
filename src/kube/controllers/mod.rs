@@ -519,6 +519,20 @@ impl Manager {
         {
             self.enqueue(Kind::Foreground, ns, &format!("{}|{}|{}", key.group, key.resource, name));
         }
+        // A policy change can unblock placement without changing the Pod.
+        if !self.unschedulable.is_empty() && key.group.is_empty()
+            && matches!(key.resource.as_str(), "namespaces" | "resourcequotas" | "secrets" | "configmaps")
+        {
+            let scope = if key.resource == "namespaces" { name } else { ns };
+            if self.api.store().isolated(Some(scope)) {
+                for (namespace, pod) in self.unschedulable.range((scope.to_owned(), String::new())..) {
+                    if namespace != scope {
+                        break;
+                    }
+                    self.queue.insert(WorkKey::new(Kind::Schedule, namespace, pod));
+                }
+            }
+        }
         if !ns.is_empty() && key.resource != "events" {
             if key.group.is_empty() && key.resource == "resourcequotas" {
                 if event.event != EventType::Deleted {

@@ -419,6 +419,13 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     if !needs_scheduling(api, &pod) {
         return Ok(Outcome::Done);
     }
+    // Check before reserving resources or evicting lower-priority Pods.
+    // Assignment repeats this check after admission and at direct binding.
+    if api.store().isolated(Some(ns))
+        && let Err(error) = crate::kube::isolation::assignment(api, ns, &pod)
+    {
+        return blocked_by_prerequisite(api, &pod, &error.message);
+    }
     use super::dra;
     let (pod, dra_claims) = if dra::has_claims(&pod) {
         if !api.integrations().enable_dra {

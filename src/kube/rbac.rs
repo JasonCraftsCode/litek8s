@@ -451,6 +451,16 @@ impl Policy {
         out
     }
 
+    /// Scoped identities require an explicit grant in this incarnation
+    /// of the namespace. Cluster-wide grants alone cannot enroll them.
+    pub(super) fn authorize_local(&self, user: &UserInfo, a: &Attributes) -> Decision {
+        let allowed = self.bindings.get(&a.namespace).into_iter().flatten().any(|binding| {
+            binding.subjects.iter().any(|subject| subject.matches(user, &binding.namespace))
+                && self.role_rules(binding).iter().any(|rule| rule.allows(a))
+        });
+        Decision { allowed, reason: "isolated namespace RoleBinding".into() }
+    }
+
     /// Whether `user` may do `a`, and why.
     pub fn authorize(&self, user: &UserInfo, a: &Attributes) -> Decision {
         if user.is_master() {

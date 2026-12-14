@@ -274,6 +274,9 @@ impl AgentHub {
             && expected == super::DEFAULT_NETWORK_PROFILE
             && !api.network_dual_stack();
         node["metadata"]["annotations"][crate::kube::podsecurity::NODE_GUARD] = json!(guarded_runtime.to_string());
+        let isolated_runtime = guarded_runtime && service_dataplane.is_builtin()
+            && features.iter().any(|feature| feature == netpol::ISOLATION_FEATURE);
+        node["metadata"]["annotations"][crate::kube::isolation::NODE_READY] = json!(isolated_runtime.to_string());
         let dra_enabled = api.integrations().enable_dra && features.iter().any(|feature| feature == super::dra::FEATURE);
         if api.integrations().enable_dra {
             node["metadata"]["annotations"][crate::kube::controllers::dra::NODE_ENABLED] = json!(if dra_enabled { "true" } else { "false" });
@@ -354,7 +357,7 @@ impl AgentHub {
         let volume_reclaim = features.iter().any(|f| f == super::protocol::VOLUME_RECLAIM_FEATURE);
         let snapshot_frame_limit = service_snapshot.then_some(super::protocol::MAX_FRAME);
         let feed_task = tokio::spawn(feed_pods(
-            api.clone(), node_name.clone(), tx.clone(), policies.then_some(guards), volume_reclaim, snapshot_frame_limit, csi, guarded_runtime,
+            api.clone(), node_name.clone(), tx.clone(), policies.then_some(guards), volume_reclaim, snapshot_frame_limit, csi, guarded_runtime, isolated_runtime,
         ));
 
         let mut status = node.get("status").cloned().unwrap_or_else(|| json!({}));
@@ -1248,7 +1251,12 @@ async fn feed_pods(
     snapshot_frame_limit: Option<usize>,
     csi: bool,
     guarded_runtime: bool,
+    isolated_runtime: bool,
 ) {
+    let blocked = |pod: &Value| {
+        !util::is_deleting(pod) && (!guarded_runtime && crate::kube::podsecurity::requires_guard(pod)
+            || !crate::kube::isolation::can_dispatch(&api, pod, isolated_runtime))
+    };
     let mut sent: HashMap<String, Value> = HashMap::new();
     let bundled_services = api.node_integrations.service_dataplane.is_builtin();
     let track_services = bundled_services || api.integrations().storage_backend == crate::integrations::StorageBackend::Etcd;
@@ -1347,7 +1355,7 @@ async fn feed_pods(
         let (pods, listed_rv) = api.store().list("", "pods", None);
         for pod in pods.iter().filter(|p| util::s(p, "/spec/nodeName") == node) {
             let uid = util::uid(pod);
-            if !guarded_runtime && crate::kube::podsecurity::requires_guard(pod) && !util::is_deleting(pod) {
+            if blocked(pod) {
                 previous_pods.remove(&uid);
                 if tx.send(Frame::Control(Message::PodDelete { uid, force: true })).await.is_err() {
                     return;
@@ -1449,8 +1457,7 @@ async fn feed_pods(
                 ("", "pods") if util::s(&event.object, "/spec/nodeName") == node => {
                     let uid = util::uid(&event.object);
                     let ns = event.key.namespace.clone();
-                    let blocked = !guarded_runtime && crate::kube::podsecurity::requires_guard(&event.object)
-                        && !util::is_deleting(&event.object);
+                    let blocked = blocked(&event.object);
                     if event.event == EventType::Deleted || blocked {
                         if sent.remove(&uid).is_some() {
                             if let Some(n) = namespaces.get_mut(&ns) {
@@ -1806,7 +1813,8 @@ fn pod_input_lookup(
         util::is_active(pod) && util::s(pod, "/spec/nodeName") == node && !util::uid(pod).is_empty()
             && identity.is_none_or(|identity| identity.uid == util::uid(pod))
             && match resource {
-                "configmaps" | "secrets" => references_object(pod, resource, name),
+                "configmaps" | "secrets" => references_object(pod, resource, name)
+                    && crate::kube::isolation::approved_input(pod, object.as_ref()),
                 "persistentvolumeclaims" => references_claim(pod, name),
                 "serviceaccounts" => service_account(pod) == name,
                 _ => false,
@@ -2465,7 +2473,7 @@ mod tests {
             "spec": {"nodeName": "n1"},
         })).unwrap();
         let (tx, mut rx) = mpsc::channel(16);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, true, Some(512), false, true));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, true, Some(512), false, true, false));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if matches!(rx.recv().await.unwrap(), Frame::Control(Message::SyncDone)) {
@@ -2570,7 +2578,7 @@ mod tests {
             "status": {"phase": "Running"},
         })).unwrap();
         let (tx, mut rx) = mpsc::channel(16);
-        let mut feed = std::pin::pin!(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512), true, true));
+        let mut feed = std::pin::pin!(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512), true, true, false));
         assert!(futures_util::poll!(&mut feed).is_pending());
         assert!(matches!(rx.try_recv().unwrap(), Frame::Control(Message::Peers { .. })));
         assert!(matches!(rx.try_recv().unwrap(), Frame::Control(Message::ServiceSnapshot { more: true, .. })));
@@ -2611,7 +2619,7 @@ mod tests {
             "spec": {"nodeName": "n1"},
         })).unwrap();
         let (tx, mut rx) = mpsc::channel(16);
-        let mut feed = std::pin::pin!(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512), false, true));
+        let mut feed = std::pin::pin!(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512), false, true, false));
         assert!(futures_util::poll!(&mut feed).is_pending());
         let mut initial = Vec::new();
         while let Ok(frame) = rx.try_recv() {
@@ -2706,7 +2714,7 @@ mod tests {
         };
         let api = Arc::new(ApiState::open(Some(data.path()), "127.0.0.1:0".into(), false).unwrap());
         let (tx, mut rx) = mpsc::channel(32);
-        let feed = tokio::spawn(feed_pods(api.clone(), "worker".into(), tx, None, false, None, false, false));
+        let feed = tokio::spawn(feed_pods(api.clone(), "worker".into(), tx, None, false, None, false, false, false));
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             let expected = json!([{"ip": "10.42.1.4", "nodeName": "worker"}]);
             let mut synced = false;
@@ -2739,7 +2747,7 @@ mod tests {
         let old_pod = put_pod(&api, pod("web", "n1", "web", "10.42.0.5"));
         let uid = util::uid(&old_pod);
         let (tx, mut rx) = mpsc::channel(32);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, None, false, true));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, None, false, true, false));
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while let Some(frame) = rx.recv().await {
                 if matches!(frame, Frame::Control(Message::SyncDone)) {
@@ -2762,7 +2770,7 @@ mod tests {
     async fn an_empty_service_resync_is_bracketed_by_the_feed() {
         let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
         let (tx, mut rx) = mpsc::channel(32);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, None, false, true));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, None, false, true, false));
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             // Finish the first sync, then install a store snapshot without
             // Services. The same connection sends a new full sync.
@@ -2858,7 +2866,7 @@ mod tests {
         let mut pod = put_pod(&api, pod("web", "n1", "web", "10.42.0.5"));
         let uid = util::uid(&pod);
         let (tx, mut rx) = mpsc::channel(1);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512), false, true));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512), false, true, false));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if let Frame::Control(Message::PodUpsert { .. }) = rx.recv().await.unwrap() {
@@ -2904,7 +2912,7 @@ mod tests {
         let finished = put_pod(&api, finished);
         let cascaded = put_pod(&api, pod("cascaded", "n1", "web", "10.42.0.6"));
         let (tx, mut rx) = mpsc::channel(32);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, None, false, true));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, None, false, true, false));
         let server = tokio::spawn(crate::kube::serve_listener(api, listener));
         tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(frame) = rx.recv().await {

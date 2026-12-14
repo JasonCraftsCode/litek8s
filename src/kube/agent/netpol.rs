@@ -66,6 +66,7 @@ use tokio::sync::Notify;
 pub(crate) const FEATURE: &str = "network-policy";
 /// The agent renders [`Guard`]s; the server sends them to no other.
 pub(crate) const GUARD_FEATURE: &str = "network-policy-guard";
+pub(super) const ISOLATION_FEATURE: &str = "namespace-isolation-v1";
 pub(super) const REQUIRED_GUARD_FEATURE: &str = "required-network-guard-v1";
 const TABLE: &str = "mangle";
 pub(crate) const CHAIN: &str = "LITEK8S-NETPOL";
@@ -129,6 +130,10 @@ pub struct Guard {
     pub private: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed: bool,
+    /// Recheck original-direction packets against current grants. Only
+    /// reply traffic can bypass the policy after an allow is revoked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recheck: bool,
 }
 
 impl PodRules {
@@ -215,12 +220,13 @@ fn render_allows<'a>(out: &mut String, chain: &str, allows: impl Iterator<Item =
     }
 }
 
-fn render_chain(out: &mut String, chain: &str, allows: &[Allow], peer_flag: &str, dns: &[Ipv4Addr], guard: Option<&Guard>) {
+fn render_chain(out: &mut String, chain: &str, allows: &[Allow], peer_flag: &str, dns: &[Ipv4Addr], guard: Option<&Guard>, recheck: bool) {
     if guard.is_some_and(|guard| guard.closed) {
         let _ = writeln!(out, "-A {chain} -j DROP");
         return;
     }
-    let _ = writeln!(out, "-A {chain} -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN");
+    let direction = if recheck { " --ctdir REPLY" } else { "" };
+    let _ = writeln!(out, "-A {chain} -m conntrack --ctstate RELATED,ESTABLISHED{direction} -j RETURN");
     match guard {
         None => render_allows(out, chain, allows.iter(), peer_flag, dns, false),
         Some(guard) => {
@@ -257,7 +263,8 @@ pub(crate) fn render(names: &Names, pods: &BTreeMap<Ipv4Addr, PodRules>, dns: &[
             let _ = writeln!(decl, ":{chain} - [0:0]");
             let _ = writeln!(rules, "-A {dispatcher} {dir} {ip}/32 -j {chain}");
             // The guard is about where the pod connects to.
-            render_chain(&mut rules, &chain, allows, flag, dns, r.guard.as_ref().filter(|guard| guard.closed || dir == "-s"));
+            render_chain(&mut rules, &chain, allows, flag, dns, r.guard.as_ref().filter(|guard| guard.closed || dir == "-s"),
+                r.guard.as_ref().is_some_and(|guard| guard.recheck));
             wanted.push(chain);
         }
     }
@@ -802,7 +809,7 @@ COMMIT
     #[test]
     fn guard_drops_before_the_allow_rules() {
         let dns53 = vec![PortRange { protocol: "udp".into(), port: Some((53, 53)) }, tcp(53)];
-        let guard = Guard { never: vec!["169.254.0.0/16".into(), "2.31.142.12/32".into()], private: vec!["10.0.0.0/8".into(), "100.64.0.0/10".into()], closed: false };
+        let guard = Guard { never: vec!["169.254.0.0/16".into(), "2.31.142.12/32".into()], private: vec!["10.0.0.0/8".into(), "100.64.0.0/10".into()], closed: false, recheck: false };
         let rules = PodRules {
             ingress: Some(vec![]),
             egress: Some(vec![
@@ -834,6 +841,18 @@ COMMIT
         // The ingress chain has no guard rules.
         let ingress: Vec<&str> = out.lines().filter(|l| l.starts_with("-A LITEK8S-NPI-")).collect();
         assert_eq!(ingress.len(), 2, "{ingress:?}");
+    }
+
+    #[test]
+    fn isolated_flows_recheck_original_direction_on_both_chains() {
+        let rules = PodRules {
+            ingress: Some(Vec::new()), egress: Some(Vec::new()),
+            guard: Some(Guard { recheck: true, ..Default::default() }),
+        };
+        let pods = BTreeMap::from([("10.42.1.82".parse().unwrap(), rules)]);
+        let out = render(&Names::node(), &pods, &[], &[]);
+        assert_eq!(out.matches("--ctdir REPLY -j RETURN").count(), 2);
+        assert!(!out.contains("ESTABLISHED -j RETURN"));
     }
 
     #[test]

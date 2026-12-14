@@ -96,7 +96,7 @@ impl Snapshot {
             })
             .collect();
         peers.push(Peer { namespace: "kube-system".into(), object: dns_pod(), ip: None });
-        let guard = Guard { never: vec![LINK_LOCAL.to_string()], private: PRIVATE.iter().map(|c| c.to_string()).collect(), closed: false };
+        let guard = Guard { never: vec![LINK_LOCAL.to_string()], private: PRIVATE.iter().map(|c| c.to_string()).collect(), closed: false, recheck: false };
         Self { policies: by_ns, namespaces: ns_map, peers, guard }
     }
 
@@ -117,7 +117,7 @@ impl Snapshot {
                 }
             }
         }
-        self.guard = Guard { never: never.into_iter().collect(), private: private.into_iter().collect(), closed: false };
+        self.guard = Guard { never: never.into_iter().collect(), private: private.into_iter().collect(), closed: false, recheck: false };
         self
     }
 
@@ -136,9 +136,14 @@ impl Snapshot {
             return None;
         }
         let ns = util::s(pod, "/metadata/namespace");
-        let guarded = self.untrusted(ns) || super::podsecurity::requires_guard(pod);
+        let isolated = self.namespaces.get(ns).is_some_and(super::isolation::isolated)
+            || super::isolation::owned(pod);
+        let guarded = isolated || self.untrusted(ns) || super::podsecurity::requires_guard(pod);
         let mut out = PodRules::default();
         for policy in self.policies.get(ns).into_iter().flatten() {
+            if isolated && !super::isolation::same_owner(pod, policy) {
+                continue;
+            }
             let selects = LabelSelector::from_object(Some(policy.pointer("/spec/podSelector").unwrap_or(&json!({})))).is_some_and(|s| s.matches(pod));
             if !selects {
                 continue;
@@ -159,11 +164,14 @@ impl Snapshot {
         }
         if guarded {
             out.ingress.get_or_insert_with(Vec::new);
+            if isolated {
+                out.egress.get_or_insert_with(Vec::new);
+            }
             out.egress.get_or_insert_with(|| {
                 let dns = ["udp", "tcp"].map(|p| PortRange { protocol: p.into(), port: Some((53, 53)) }).to_vec();
                 vec![Allow { peers: Some(Vec::new()), dns: true, ports: dns, exact: true }, Allow { peers: None, dns: false, ports: Vec::new(), exact: false }]
             });
-            out.guard = Some(self.guard.clone());
+            out.guard = Some(Guard { recheck: isolated, ..self.guard.clone() });
         }
         if out.ingress.is_none() && out.egress.is_none() {
             return None;

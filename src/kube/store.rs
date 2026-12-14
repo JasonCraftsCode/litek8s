@@ -379,7 +379,15 @@ fn index_slices(objects: &BTreeMap<ObjectKey, Stored>) -> SliceIndex {
         .collect()
 }
 
+fn index_isolation(objects: &BTreeMap<ObjectKey, Stored>) -> HashSet<String> {
+    objects.range(range_start("", "namespaces", None)..)
+        .take_while(|(key, _)| key.group.is_empty() && key.resource == "namespaces")
+        .filter(|(_, stored)| super::isolation::isolated(&stored.value()))
+        .map(|(key, _)| key.name.clone()).collect()
+}
+
 struct Inner {
+    isolated: HashSet<String>,
     object_bytes: usize,
     objects: BTreeMap<ObjectKey, Stored>,
     slices: SliceIndex,
@@ -526,6 +534,7 @@ impl Store {
         Ok(Self {
             inner: Mutex::new(Inner {
                 object_bytes: objects.values().map(Stored::bytes).sum(),
+                isolated: index_isolation(&objects),
                 slices: index_slices(&objects),
                 objects,
                 rv,
@@ -793,6 +802,13 @@ impl Store {
 
     pub(super) fn any(&self, group: &str, resource: &str, namespace: Option<&str>, mut matches: impl FnMut(&Value) -> bool) -> bool {
         self.values(group, resource, namespace).0.any(|object| matches(&object))
+    }
+
+    /// None checks a cluster-wide request. Never scan or decode every
+    /// Namespace to authorize a list or deliver a watch event.
+    pub(super) fn isolated(&self, namespace: Option<&str>) -> bool {
+        let inner = self.inner.lock().unwrap();
+        namespace.map_or_else(|| !inner.isolated.is_empty(), |ns| inner.isolated.contains(ns))
     }
 
     pub(super) fn has_resource_in_namespace(&self, group: &str, resource: &str, namespace: &str) -> bool {
@@ -1116,6 +1132,7 @@ impl Store {
             (k, stored)
         }).collect();
         inner.object_bytes = inner.objects.values().map(Stored::bytes).sum();
+        inner.isolated = index_isolation(&inner.objects);
         inner.slices = index_slices(&inner.objects);
         inner.rv = rv;
         inner.external_crds_rv = rv;
@@ -1287,6 +1304,13 @@ impl Store {
             inner.object_bytes -= old.bytes();
             (event != EventType::Deleted).then_some(old.rv)
         });
+        if key.group.is_empty() && key.resource == "namespaces" {
+            if event != EventType::Deleted && super::isolation::isolated(&stored) {
+                inner.isolated.insert(key.name.clone());
+            } else {
+                inner.isolated.remove(&key.name);
+            }
+        }
         if key.group == super::apf::GROUP {
             self.apf_changes.send_modify(|generation| *generation += 1);
         }

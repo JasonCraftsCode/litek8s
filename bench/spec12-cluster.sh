@@ -85,9 +85,11 @@ start_node() {
     kubeconfig="$guest/kubeconfig"
     if [[ $profile == etcd || $profile == delegated ]]; then token_file=agent-token; fi
     token_path="$guest/api/$token_file"
-    if [[ "$i" == 1 ]]; then
+    if [[ $i == 1 || ( $profile == bundled && ${SPEC12_BUNDLED_HA:-0} == 1 ) ]]; then
         args="apiserver --listen=0.0.0.0:6443 --cluster-dns=$ip:53 --data-dir=$guest/api --kubeconfig=$kubeconfig ${SPEC12_BUNDLED_OPTIONS:-}"
-        if [[ $profile == etcd || $profile == delegated ]]; then
+        if [[ $profile == bundled && ${SPEC12_BUNDLED_HA:-0} == 1 ]]; then
+            if [[ $i == 1 ]]; then args+=" --cluster-init"; else args+=" --server=https://$server_ip:6443"; fi
+        elif [[ $profile == etcd || $profile == delegated ]]; then
             args+=" --storage-backend=etcd --etcd-prefix=/spec12 --etcd-endpoints=https://$(node_ip 1):2379,https://$(node_ip 2):2379,https://$(node_ip 3):2379"
             args+=" --etcd-ca-file=$guest/etcd/ca.crt --etcd-cert-file=$guest/etcd/client.crt --etcd-key-file=$guest/etcd/client.key"
         fi

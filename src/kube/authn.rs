@@ -370,6 +370,10 @@ pub(crate) async fn check(
     }
     let mode = state.authz.mode;
     let public = is_public(method, path) || agent_rpc;
+    if !public && mode != Mode::Rbac && state.store().isolated(None) {
+        return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable",
+            "isolated namespaces require enforcing RBAC"));
+    }
     let user = match authenticate(state, headers, conn).await {
         Ok(user) => user,
         Err(reason) => match mode {
@@ -514,6 +518,7 @@ pub(super) fn authorization_decision(state: &ApiState, user: &UserInfo, attrs: &
     match state.authz.mode {
         Mode::AlwaysAllow => rbac::Decision { allowed: true, reason: String::new() },
         Mode::Rbac | Mode::RbacAudit => super::node_authz::decide(state, user, attrs)
+            .or_else(|| super::isolation::decide(state, user, attrs))
             .unwrap_or_else(|| state.rbac.policy(state).authorize(user, attrs)),
     }
 }
@@ -583,9 +588,8 @@ fn impersonate(state: &Arc<ApiState>, user: UserInfo, headers: &HeaderMap) -> Re
                 wanted.push(Attributes::resource("impersonate", "authentication.k8s.io", &format!("userextras/{k}"), "", v));
             }
         }
-        let policy = state.rbac.policy(state);
         for a in &wanted {
-            if !policy.authorize(&user, a).allowed {
+            if !authorization_decision(state, &user, a).allowed {
                 if mode == Mode::RbacAudit {
                     eprintln!("apiserver: RBAC-audit: DENY user={:?} {}", user.username, a.describe());
                     continue;

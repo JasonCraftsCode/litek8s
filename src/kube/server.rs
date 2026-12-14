@@ -882,6 +882,12 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         .filter(|n| state.disk_root.as_ref().is_none_or(|root| !n.starts_with(root)));
     state.lifecycle = config.lifecycle.clone();
     state.set_authorization_mode(config.authorization_mode);
+    if !ha_mode && let Err(error) = super::isolation::verify_restore(&state) {
+        if let Some(backend) = &state.etcd {
+            backend.revoke().await;
+        }
+        return Err(error);
+    }
     state.configure_token_auth(&config.token_auth)?;
     state.authz.tokens.start_reload(&config.token_auth);
     state.audit = audit;
@@ -988,7 +994,9 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
                 }
             }
         }
-        if let Err(error) = verify_disabled_integrations(&state.integrations, state.store()) {
+        if let Err(error) = verify_disabled_integrations(&state.integrations, state.store())
+            .and_then(|()| super::isolation::verify_restore(&state))
+        {
             if let Some(serving) = serving.take() {
                 serving.abort();
             }
@@ -4214,7 +4222,10 @@ impl ApiState {
             None => None,
         };
         let guard = self.node_collection_guard(rt, &fields, req)?;
-        if let Some(rv) = exact && guard.as_ref().is_some_and(|guard| !guard.includes_revision(rv)) {
+        let scope = super::isolation::Collection::open(self, req.user.as_ref(),
+            super::rbac::attributes_of(req.method.as_str(), &req.path, &req.query))?;
+        if let Some(rv) = exact && (guard.as_ref().is_some_and(|guard| !guard.includes_revision(rv))
+            || scope.as_ref().is_some_and(|scope| !scope.includes_revision(rv))) {
             return Err(ApiError::from_store(StoreError::Gone, rt, ""));
         }
         let historical = self.etcd.as_ref().zip(exact);
@@ -4223,7 +4234,7 @@ impl ApiState {
         // they cannot be copied out of the store as raw bytes.
         if event_group.is_none() && historical.is_none() && !rt.custom && !versioned_builtin(rt) && !is_persistent_volume_claim(rt) && !req.wants_table() && !req.wants_partial() {
             let response = self.list_stored(rt, ns, req, &labels, &fields, continuation).await?;
-            if guard.as_ref().is_some_and(|guard| !guard.valid(self)) {
+            if guard.as_ref().is_some_and(|guard| !guard.valid(self)) || scope.as_ref().is_some_and(|scope| !scope.valid(self)) {
                 return Err(ApiError::from_store(StoreError::Gone, rt, ""));
             }
             return Ok(response);
@@ -4247,7 +4258,7 @@ impl ApiState {
         } else {
             self.store.list(&rt.group, &rt.plural, if rt.namespaced { ns } else { None })
         };
-        if guard.as_ref().is_some_and(|guard| !guard.valid(self)) {
+        if guard.as_ref().is_some_and(|guard| !guard.valid(self)) || scope.as_ref().is_some_and(|scope| !scope.valid(self)) {
             return Err(ApiError::from_store(StoreError::Gone, rt, ""));
         }
         // Custom resources are selected as the requested version.
@@ -4554,6 +4565,7 @@ impl ApiState {
         {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden", "the target node lacks the required workload guard"));
         }
+        super::isolation::assignment(self, ns, pod)?;
         super::controllers::scheduler::check_assignment(self, pod)
             .map_err(|reason| ApiError::new(StatusCode::FORBIDDEN, "Forbidden", reason))?;
         csi::prepare_volume_assignment(self, ns, pod, !dry_run)
@@ -4698,7 +4710,8 @@ impl ApiState {
     async fn get(&self, rt: &ResourceType, ns: Option<&str>, name: &str, req: &Req) -> Result<Response<Body>, ApiError> {
         let key = key_for(rt, ns, name);
         let get = || self.get_logical_object(&key).ok_or_else(|| ApiError::from_store(StoreError::NotFound, rt, name));
-        let obj = if let Some(actor) = req.user.as_ref().filter(|user| super::node_authz::node_name(user).is_some())
+        let obj = if let Some(actor) = req.user.as_ref().filter(|user| super::node_authz::node_name(user).is_some()
+            || !user.is_master() && ns.is_some_and(|ns| self.store.isolated(Some(ns))))
             && self.authz.mode == super::rbac::Mode::Rbac
         {
             let attrs = super::rbac::attributes_of(req.method.as_str(), &req.path, &req.query);
@@ -4715,7 +4728,7 @@ impl ApiState {
                     break;
                 }
             }
-            selected.ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "node read could not obtain a stable store view"))??
+            selected.ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "authorized read could not obtain a stable store view"))??
         } else {
             get()?
         };
@@ -4752,6 +4765,7 @@ impl ApiState {
         let (mut obj, submitted) = self.admit_write_tracked(&attrs, obj, &mut allocation).await?;
         obj = self.finalize_admitted_pvc(rt, None, None, obj)?;
         prepare_volume_create(rt, &mut obj)?;
+        super::isolation::protect_node(rt, None, &obj)?;
         self.check_rbac_escalation(rt, ns, &obj, req)?;
         finish_pod_create(rt, &name, &mut obj)?;
         self.track_fields(rt, None, &mut obj, ManagedWrite { submitted, incoming }, req, None);
@@ -4861,6 +4875,7 @@ impl ApiState {
             let expected = req.user.as_ref().and_then(super::node_authz::node_name).and_then(|_| resource_version(&old)).or(expected);
             keep_claim_volume_uid(rt, &mut new, claim_volume_uid(rt, &old))?;
             let expected = validate_volume_update(rt, &old, &new, name, expected)?;
+            super::isolation::protect_node(rt, Some(&old), &new)?;
             self.check_rbac_escalation(rt, ns, &new, req)?;
             finish_pod_update(rt, name, &old, &mut new, None)?;
             if is_persistent_volume_claim(rt) {
@@ -4970,6 +4985,7 @@ impl ApiState {
                     let mut obj = self.admit_write(&attrs, obj, &mut allocation).await?;
                     obj = self.finalize_admitted_pvc(rt, None, None, obj)?;
                     prepare_volume_create(rt, &mut obj)?;
+                    super::isolation::protect_node(rt, None, &obj)?;
                     self.check_rbac_escalation(rt, ns, &obj, req)?;
                     finish_pod_create(rt, name, &mut obj)?;
                     if let Some(entries) = entries {
@@ -5074,6 +5090,7 @@ impl ApiState {
             super::node_authz::restrict_update(req.user.as_ref(), rt, &old, &mut new, sub)?;
             keep_claim_volume_uid(rt, &mut new, claim_volume_uid(rt, &old))?;
             let expected = validate_volume_update(rt, &old, &new, name, explicit_rv.or(stored_rv))?;
+            super::isolation::protect_node(rt, Some(&old), &new)?;
             self.check_rbac_escalation(rt, ns, &new, req)?;
             finish_pod_update(rt, name, &old, &mut new, None)?;
             if is_persistent_volume_claim(rt) {
@@ -5124,12 +5141,25 @@ impl ApiState {
         let namespace_key = ObjectKey::new("", "namespaces", "", &key.namespace);
         let namespace = self.store.get(&namespace_key).ok_or(StoreError::Conflict)?;
         let baseline = self.baseline_for(&key.namespace);
-        if (super::podsecurity::untrusted(Some(&namespace)) && !super::podsecurity::requires_guard(pod))
+        if (super::isolation::isolated(&namespace) != super::isolation::owned(pod))
+            || (super::isolation::isolated(&namespace) && !super::isolation::same_owner(&namespace, pod))
+            || (super::podsecurity::untrusted(Some(&namespace)) && !super::podsecurity::requires_guard(pod))
             || super::podsecurity::enforcement(Some(&namespace), baseline).check(pod).is_some()
         {
             return Err(StoreError::Conflict);
         }
         Ok(Some((namespace_key, resource_version(&namespace).ok_or(StoreError::Conflict)?)))
+    }
+
+    /// A slow webhook or controller must not publish an old RoleBinding,
+    /// Secret or network grant into a newly created namespace of the same name.
+    fn isolated_create_revision(&self, key: &ObjectKey, obj: &Value) -> Result<(ObjectKey, u64), StoreError> {
+        let ns_key = ObjectKey::new("", "namespaces", "", &key.namespace);
+        let ns = self.store.get(&ns_key).ok_or(StoreError::Conflict)?;
+        if !super::isolation::isolated(&ns) || !super::isolation::same_owner(&ns, obj) || super::controllers::util::is_deleting(&ns) {
+            return Err(StoreError::Conflict);
+        }
+        Ok((ns_key, resource_version(&ns).ok_or(StoreError::Conflict)?))
     }
 
     fn changes_namespace_isolation(&self, key: &ObjectKey, new: &Value) -> bool {
@@ -5161,6 +5191,8 @@ impl ApiState {
         let precondition = if key.group.is_empty() && key.resource == "pods" {
             _isolation = self.isolation_write.lock().await;
             self.pod_namespace_revision(&key, &obj)?
+        } else if !key.namespace.is_empty() && super::isolation::owned(&obj) && precondition.is_none() {
+            Some(self.isolated_create_revision(&key, &obj)?)
         } else {
             precondition
         };
@@ -6712,12 +6744,14 @@ impl ApiState {
         let mut attrs = super::rbac::Attributes::resource("get", "", "nodes", "", node);
         attrs.subresource = subresource.into();
         let policy = self.rbac.policy(self);
-        if policy.authorize(&identity.user, &attrs).allowed {
+        let allowed = |attrs: &super::rbac::Attributes| super::isolation::decide(self, &identity.user, attrs)
+            .unwrap_or_else(|| policy.authorize(&identity.user, attrs)).allowed;
+        if allowed(&attrs) {
             return 200;
         }
         if endpoint == "/pods" {
             attrs.subresource = "proxy".into();
-            if policy.authorize(&identity.user, &attrs).allowed {
+            if allowed(&attrs) {
                 return 200;
             }
         }
@@ -6749,6 +6783,12 @@ impl ApiState {
         bound: Option<BoundObjectRef<'_>>,
     ) -> Result<(String, i64), ApiError> {
         let kubernetes = self.authz.tokens.kubernetes_authentication;
+        if self.store.isolated(Some(ns)) && (bound.is_some() || expiration > 3600
+            || audiences.iter().any(|aud| !super::sa_token::DEFAULT_AUDIENCES.contains(&aud.as_str())))
+        {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden",
+                "isolated namespaces only issue unbound API credentials for up to one hour"));
+        }
         let rt = self.builtin("", "serviceaccounts");
         let account = self
             .store
@@ -8486,6 +8526,8 @@ impl ApiState {
         let fields = FieldSelector::parse(req.q("fieldSelector").unwrap_or_default())
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
         let guard = self.node_collection_guard(rt, &fields, req)?;
+        let scope = super::isolation::Collection::open(self, req.user.as_ref(),
+            super::rbac::attributes_of(req.method.as_str(), &req.path, &req.query))?;
         let send_initial = req.q("sendInitialEvents") == Some("true");
         let since = match req.q("resourceVersion") {
             None | Some("0") => None,
@@ -8542,7 +8584,8 @@ impl ApiState {
         };
         let mut initial: VecDeque<Value> = VecDeque::new();
         let (subscription, floor) = match since {
-            Some(rv) => match if guard.as_ref().is_some_and(|guard| !guard.includes_revision(rv)) {
+            Some(rv) => match if guard.as_ref().is_some_and(|guard| !guard.includes_revision(rv))
+                || scope.as_ref().is_some_and(|scope| !scope.includes_revision(rv)) {
                 Err(StoreError::Gone)
             } else {
                 self.store.subscribe_for(Some(rv), &wanted)
@@ -8674,7 +8717,8 @@ impl ApiState {
             };
             // Live delivery, replay and lag recovery all stop at the same
             // identity transition and require a fresh list.
-            let guard_current = || guard.as_ref().is_none_or(|guard| guard.valid(&state));
+            let guard_current = || guard.as_ref().is_none_or(|guard| guard.valid(&state))
+                && scope.as_ref().is_none_or(|scope| scope.valid(&state));
             let send_change = async |e: &WatchEvent, seen: &mut std::collections::HashMap<String, bool>| {
                 if !wanted(&e.key) {
                     return true;
@@ -9353,6 +9397,7 @@ impl ApiState {
         &self, attrs: &admission::Attributes<'_>, obj: &mut Value, allocation: &mut ServiceAllocation<'_>, mutated: bool,
     ) -> Result<(), ApiError> {
         enforce_effective_pod_affinity(attrs, obj)?;
+        super::isolation::admit(self, attrs, obj)?;
         if is_pods(attrs.rt) && attrs.operation == "CREATE" && attrs.sub.is_none() {
             let (ranges, _) = self.store.list("", "limitranges", Some(attrs.namespace));
             if mutated {
@@ -9533,6 +9578,8 @@ impl ApiState {
                 _isolation = self.isolation_write.try_lock()
                     .map_err(|_| ApiError::from_store(StoreError::Conflict, &rt, &name))?;
                 self.pod_namespace_revision(&key, &obj).map_err(|err| ApiError::from_store(err, &rt, &name))?
+            } else if !key.namespace.is_empty() && super::isolation::owned(&obj) && precondition.is_none() {
+                Some(self.isolated_create_revision(&key, &obj).map_err(|err| ApiError::from_store(err, &rt, &name))?)
             } else {
                 precondition.clone()
             };

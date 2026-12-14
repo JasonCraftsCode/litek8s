@@ -23,6 +23,7 @@ pub(crate) mod grpc;
 pub mod ha;
 pub mod join;
 mod ip;
+mod isolation;
 mod service_ips;
 pub mod managed;
 pub mod metrics;

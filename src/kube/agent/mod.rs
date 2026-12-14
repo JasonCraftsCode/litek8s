@@ -1161,6 +1161,7 @@ impl<R: PodRuntime> Agent<R> {
                 .and_then(Value::as_array).is_none_or(|cidrs| cidrs.len() <= 1)
             {
                 features.push(netpol::REQUIRED_GUARD_FEATURE.into());
+                features.push(netpol::ISOLATION_FEATURE.into());
             }
         }
         tx.send(Frame::Control(Message::Hello { node, features }))

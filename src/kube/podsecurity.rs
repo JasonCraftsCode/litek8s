@@ -123,7 +123,7 @@ fn label<'a>(namespace: Option<&'a Value>, key: &str) -> Option<&'a str> {
 
 /// Whether the Namespace is declared untrusted.
 pub fn untrusted(namespace: Option<&Value>) -> bool {
-    label(namespace, ISOLATION) == Some(UNTRUSTED)
+    matches!(label(namespace, ISOLATION), Some(UNTRUSTED | super::isolation::ISOLATED))
 }
 
 /// The level enforced on the Namespace's pods: its label, and at least
@@ -157,7 +157,7 @@ pub fn invalid_namespace_label(namespace: &Value) -> Option<String> {
             return Some(format!("metadata.labels[{version_key}]: Invalid value: \"{value}\": must be latest or v1.<minor>"));
         }
     }
-    label(Some(namespace), ISOLATION).filter(|v| !matches!(*v, UNTRUSTED | "trusted")).map(|v| format!("metadata.labels[{ISOLATION}]: Invalid value: \"{v}\": must be trusted or {UNTRUSTED}"))
+    label(Some(namespace), ISOLATION).filter(|v| !matches!(*v, UNTRUSTED | "trusted" | super::isolation::ISOLATED)).map(|v| format!("metadata.labels[{ISOLATION}]: Invalid value: \"{v}\": must be trusted, {UNTRUSTED} or isolated"))
 }
 
 fn entry<'a>(map: &'a mut Map<String, Value>, key: &str) -> &'a mut Map<String, Value> {

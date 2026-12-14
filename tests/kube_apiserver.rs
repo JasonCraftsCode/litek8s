@@ -3846,3 +3846,131 @@ async fn dra_v1_status_requires_binding_permission_in_rbac_mode() -> Result<()> 
     assert!(allocated["status"]["allocation"].is_object());
     Ok(())
 }
+
+#[tokio::test]
+async fn isolated_namespaces_pair_identities_and_revoke_watches() -> Result<()> {
+    let (addr, token, api) = start_authorized(litek8s::kube::rbac::Mode::Rbac).await?;
+    let auth = bearer(&token);
+    let root = [("Authorization", auth.as_str())];
+    let enroll = |name: &str| json!({"metadata":{"name":name,"labels":{"litek8s.dev/isolation":"isolated"},
+        "annotations":{"litek8s.dev/allowed-images":"busybox:1.36.1"}}});
+    let create = |path, body| call_as(&addr, "POST", path, &root, Some(body));
+    let (code, err) = create("/api/v1/namespaces", enroll("blue")).await?;
+    assert_eq!(code, 403, "{err}");
+    let node_key = ObjectKey::new("", "nodes", "", "worker");
+    let mut node = json!({"metadata":{"name":"worker","uid":"worker-uid","annotations":{
+        "litek8s.dev/workload-guard-ready":"true","litek8s.dev/namespace-isolation-ready":"true"}},
+        "status":{"conditions":[{"type":"Ready","status":"True"}],"allocatable":{"cpu":"2","memory":"2Gi","pods":"50"}}});
+    api.store().create(node_key.clone(), node.clone()).unwrap();
+    let mut identities = Vec::new();
+    let pod = json!({"metadata":{"name":"app"},"spec":{"containers":[{"name":"app","image":"busybox:1.36.1"}]}});
+    let mut blue_uid = Value::Null;
+    for ns in ["blue", "green"] {
+        let (code, namespace) = create("/api/v1/namespaces", enroll(ns)).await?;
+        assert_eq!(code, 201, "{namespace}");
+        assert_eq!(namespace["metadata"]["labels"]["litek8s.dev/namespace-uid"], namespace["metadata"]["uid"]);
+        if ns == "blue" {
+            blue_uid = namespace["metadata"]["uid"].clone();
+        }
+        identities.push(bearer(&sa_token(&addr, &token, ns, "client", &[]).await?));
+        let prefix = format!("/api/v1/namespaces/{ns}");
+        let role = format!("/apis/rbac.authorization.k8s.io/v1/namespaces/{ns}");
+        let (code, error) = call_as(&addr, "POST", &format!("{prefix}/pods"), &root, Some(pod.clone())).await?;
+        assert_eq!(code, 403, "{error}");
+        for (path, body) in [
+            (format!("{role}/roles"), json!({"metadata":{"name":"client"},"rules":[{"apiGroups":["*"],"resources":["*"],"verbs":["*"]}]})),
+            (format!("{role}/rolebindings"), json!({"metadata":{"name":"client"},"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"client"},
+                "subjects":[{"kind":"ServiceAccount","name":"client","namespace":ns}]})),
+            (format!("{prefix}/resourcequotas"), json!({"metadata":{"name":"budget"},"spec":{"hard":{
+                "pods":"4","requests.cpu":"2","requests.memory":"1Gi","limits.cpu":"4","limits.memory":"2Gi","count/deployments.apps":"2"}}})),
+            (format!("{prefix}/secrets"), json!({"metadata":{"name":"sentinel"},"stringData":{"value":ns}})),
+        ] {
+            let (code, obj) = call_as(&addr, "POST", &path, &root, Some(body)).await?;
+            assert_eq!(code, 201, "{path} {obj}");
+        }
+        let actor = [("Authorization", identities.last().unwrap().as_str())];
+        let (code, made) = call_as(&addr, "POST", &format!("{prefix}/pods"), &actor, Some(pod.clone())).await?;
+        assert_eq!(code, 201, "{made}");
+        assert_eq!(made["spec"]["automountServiceAccountToken"], false);
+        assert_eq!(made["metadata"]["annotations"]["litek8s.dev/isolated-owner"], namespace["metadata"]["annotations"]["litek8s.dev/isolated-owner"]);
+        assert_eq!(call_as(&addr, "GET", &format!("{prefix}/secrets/sentinel"), &actor, None).await?.0, 200);
+        let (code, err) = call_as(&addr, "POST", &format!("{prefix}/serviceaccounts/client/token"), &root,
+            Some(json!({"spec":{"audiences":["vault"]}}))).await?;
+        assert_eq!(code, 403, "{err}");
+    }
+    let blue = [("Authorization", identities[0].as_str())];
+    let green = [("Authorization", identities[1].as_str())];
+    for (actor, peer) in [(&blue, "green"), (&green, "blue")] {
+        for path in ["secrets", "secrets/sentinel", "pods?watch=true&timeoutSeconds=1", "pods/app/log", "pods/app/exec"] {
+            let (code, msg) = call_as(&addr, "GET", &format!("/api/v1/namespaces/{peer}/{path}"), actor, None).await?;
+            assert_eq!(code, 403, "{path} {msg}");
+        }
+    }
+    for (method, path) in [
+        ("GET", "/api/v1/secrets"), ("GET", "/api/v1/namespaces/blue/pods/app/log"),
+        ("GET", "/apis/metrics.k8s.io/v1beta1/namespaces/blue/pods"), ("GET", "/metrics"),
+        ("POST", "/api/v1/namespaces/blue/serviceaccounts/client/token"),
+        ("POST", "/api/v1/namespaces/blue/pods/app/binding"),
+        ("PATCH", "/api/v1/namespaces/blue/pods/app/ephemeralcontainers"),
+        ("PATCH", "/api/v1/namespaces/blue"), ("DELETE", "/api/v1/namespaces/blue/resourcequotas/budget"),
+        ("POST", "/apis/rbac.authorization.k8s.io/v1/namespaces/blue/rolebindings"),
+        ("POST", "/apis/networking.k8s.io/v1/namespaces/blue/networkpolicies"),
+    ] {
+        let (code, obj) = call_as(&addr, method, path, &blue, None).await?;
+        assert_eq!(code, 403, "{path} {obj}");
+    }
+    for change in [
+        json!({"serviceAccountName":"client"}), json!({"automountServiceAccountToken":true}),
+        json!({"nodeName":"worker"}), json!({"imagePullSecrets":[{"name":"sentinel"}]}),
+        json!({"volumes":[{"name":"input","secret":{"secretName":"sentinel"}}]}),
+        json!({"volumes":[{"name":"input","persistentVolumeClaim":{"claimName":"data"}}]}),
+        json!({"containers":[{"name":"app","image":"private:cached","imagePullPolicy":"Never"}]}),
+    ] {
+        let mut candidate = pod.clone();
+        candidate["metadata"]["name"] = json!("candidate");
+        candidate["spec"].as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+        let (code, obj) = call_as(&addr, "POST", "/api/v1/namespaces/blue/pods", &blue, Some(candidate)).await?;
+        assert_eq!(code, 403, "{change} {obj}");
+    }
+    let (code, err) = call_as(&addr, "PATCH", "/api/v1/namespaces/blue/pods/app", &blue,
+        Some(json!({"spec":{"containers":[{"name":"app","image":"private:cached"}]}}))).await?;
+    assert_eq!(code, 403, "{err}");
+    // Even the operator cannot place unguarded Pods or remove the policy.
+    node["metadata"]["annotations"]["litek8s.dev/namespace-isolation-ready"] = json!("false");
+    api.store().update(node_key.clone(), node.clone(), None).unwrap();
+    let (code, err) = call_as(&addr, "POST", "/api/v1/namespaces/blue/pods/app/binding", &root,
+        Some(json!({"metadata":{"name":"app"},"target":{"kind":"Node","name":"worker"}}))).await?;
+    assert_eq!(code, 403, "{err}");
+    node["metadata"]["annotations"]["litek8s.dev/namespace-isolation-ready"] = json!("true");
+    api.store().update(node_key, node, None).unwrap();
+    let (code, err) = call_as(&addr, "PATCH", "/api/v1/namespaces/blue", &root,
+        Some(json!({"metadata":{"labels":{"litek8s.dev/isolation":"trusted"}}}))).await?;
+    assert_eq!(code, 403, "{err}");
+    let mut watch = BufReader::new(TcpStream::connect(&addr).await?);
+    let rv = api.store().current_rv();
+    watch.get_mut().write_all(format!("GET /api/v1/namespaces/blue/secrets?watch=true&resourceVersion={rv}&timeoutSeconds=20 HTTP/1.1\r\nHost: {addr}\r\nAuthorization: {}\r\nConnection: close\r\n\r\n", identities[0]).as_bytes()).await?;
+    let mut line = String::new();
+    watch.read_line(&mut line).await?;
+    assert!(line.contains("200"), "{line}");
+    loop {
+        line.clear();
+        assert!(watch.read_line(&mut line).await? > 0);
+        if line == "\r\n" { break; }
+    }
+    assert_eq!(call_as(&addr, "DELETE", "/apis/rbac.authorization.k8s.io/v1/namespaces/blue/rolebindings/client", &root, None).await?.0, 200);
+    assert_eq!(create("/api/v1/namespaces/blue/secrets", json!({"metadata":{"name":"after-revocation"}})).await?.0, 201);
+    let mut rest = String::new();
+    tokio::time::timeout(Duration::from_secs(3), watch.read_to_string(&mut rest)).await??;
+    assert!(!rest.contains("after-revocation"), "{rest}");
+    assert_eq!(call_as(&addr, "GET", "/api/v1/namespaces/blue/secrets", &blue, None).await?.0, 403);
+    assert_eq!(call_as(&addr, "GET", "/api/v1/namespaces/green/secrets", &green, None).await?.0, 200);
+    let (code, _) = call_as(&addr, "DELETE", "/api/v1/namespaces/blue", &root, None).await?;
+    assert!((200..300).contains(&code));
+    let (code, ns) = create("/api/v1/namespaces", enroll("blue")).await?;
+    assert_eq!(code, 201, "{ns}");
+    assert_ne!(ns["metadata"]["uid"], blue_uid);
+    let _new = sa_token(&addr, &token, "blue", "client", &[]).await?;
+    assert_eq!(call_as(&addr, "GET", "/api/v1/namespaces/blue/secrets", &blue, None).await?.0, 401);
+    assert_eq!(call_as(&addr, "GET", "/api/v1/namespaces/blue/secrets/sentinel", &root, None).await?.0, 404);
+    Ok(())
+}
