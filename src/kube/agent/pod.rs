@@ -2664,8 +2664,12 @@ impl<R: PodRuntime> Worker<R> {
                 None => return Err(format!("{} \"{name}\" not found", &resource[..resource.len() - 1])),
             }
         }
-        let pod_ip = self.pod_ip();
-        let host_ip = self.agent.config().node_ip.clone();
+        let host_ips = self.agent.host_ips();
+        let pod_ips = if self.host_network() {
+            host_ips.clone()
+        } else {
+            self.sandbox.iter().flat_map(|s| s.ip.iter().chain(&s.ip_v6)).map(String::as_str).collect()
+        };
         for e in spec.get("env").and_then(Value::as_array).into_iter().flatten() {
             let name = s(e, "/name").to_string();
             let mut uses_service = false;
@@ -2676,7 +2680,7 @@ impl<R: PodRuntime> Worker<R> {
                 })
             } else if let Some(from) = e.get("valueFrom") {
                 if let Some(f) = from.pointer("/fieldRef/fieldPath").and_then(Value::as_str) {
-                    volumes::field_ref(&self.pod, f, &pod_ip, &host_ip).unwrap_or_default()
+                    volumes::field_ref(&self.pod, f, &pod_ips, &host_ips).unwrap_or_default()
                 } else if let Some(r) = from.get("resourceFieldRef") {
                     let cname = match s(r, "/containerName") {
                         "" => s(spec, "/name"),
@@ -3228,10 +3232,7 @@ impl<R: PodRuntime> Worker<R> {
         }
         let pod_ip = self.pod_ip();
         let host_ip = self.agent.config().node_ip.clone();
-        let host_ips: Vec<_> = self.agent.config().node.pointer("/status/addresses")
-            .and_then(Value::as_array).into_iter().flatten()
-            .filter(|a| a["type"] == "InternalIP").map(|a| json!({"ip": a["address"]})).collect();
-        let host_ips = if host_ips.is_empty() { vec![json!({"ip": host_ip})] } else { host_ips };
+        let host_ips: Vec<_> = self.agent.host_ips().into_iter().map(|ip| json!({"ip": ip})).collect();
         let observed_generation = self.pod.pointer("/metadata/generation").and_then(Value::as_i64).filter(|&generation| generation > 0);
         if let Some(generation) = observed_generation {
             for condition in &mut conditions {
@@ -3670,6 +3671,38 @@ pub(crate) fn pod_dns(pod: &Value, ns: &str, host_network: bool, cluster: &Clust
 mod tests {
     use super::*;
     use crate::kube::agent::{AgentConfig, Link, podcert_e2e::FakeRuntime};
+
+    #[tokio::test]
+    async fn host_network_downward_api_exposes_both_address_families() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = Agent::new(FakeRuntime::default(), AgentConfig {
+            node_name: "node".into(), root_dir: root.path().into(),
+            node: json!({"metadata": {"name": "node"}, "status": {"addresses": [
+                {"type": "InternalIP", "address": "10.0.0.1"},
+                {"type": "Hostname", "address": "node"},
+                {"type": "InternalIP", "address": "2001:db8::1"}
+            ]}}), node_ip: "10.0.0.1".into(),
+            devices: Default::default(), enable_csi: false, enable_dra: false,
+            service_dataplane: Default::default(),
+        });
+        let _frames = agent.install_test_link();
+        let env: Vec<_> = ["podIP", "podIPs", "hostIP", "hostIPs"].iter().map(|field| {
+            json!({"name": field, "valueFrom": {"fieldRef": {"fieldPath": format!("status.{field}")}}})
+        }).collect();
+        agent.upsert(json!({
+            "metadata": {"name": "app", "namespace": "default", "uid": "uid"},
+            "spec": {"hostNetwork": true, "containers": [{
+                "name": "app", "image": "cached:test", "imagePullPolicy": "Never", "env": env
+            }]}
+        }));
+        until("host network container", || !agent.runtime().containers.lock().unwrap().is_empty()).await;
+        let containers = agent.runtime().containers.lock().unwrap();
+        let env = &containers.values().next().unwrap().env;
+        for name in ["podIP", "hostIP"] {
+            assert!(env.contains(&format!("{name}=10.0.0.1")));
+            assert!(env.contains(&format!("{name}s=10.0.0.1,2001:db8::1")));
+        }
+    }
 
     #[tokio::test]
     async fn probe_nonlocal_redirect_warns_without_following_or_restarting() -> anyhow::Result<()> {

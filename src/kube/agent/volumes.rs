@@ -206,7 +206,7 @@ fn prepare_static_mount(runtime: &str, path: &str, host_path_type: Option<&str>)
 }
 
 /// A downward API `fieldRef` value.
-pub(crate) fn field_ref(pod: &Value, path: &str, pod_ip: &str, host_ip: &str) -> Option<String> {
+pub(crate) fn field_ref(pod: &Value, path: &str, pod_ips: &[&str], host_ips: &[&str]) -> Option<String> {
     let map_lines = |ptr: &str| {
         let mut lines: Vec<String> = pod
             .pointer(ptr)
@@ -238,8 +238,10 @@ pub(crate) fn field_ref(pod: &Value, path: &str, pod_ip: &str, host_ip: &str) ->
         "metadata.annotations" => map_lines("/metadata/annotations"),
         "spec.nodeName" => s(pod, "/spec/nodeName").to_string(),
         "spec.serviceAccountName" => s(pod, "/spec/serviceAccountName").to_string(),
-        "status.podIP" | "status.podIPs" => pod_ip.to_string(),
-        "status.hostIP" | "status.hostIPs" => host_ip.to_string(),
+        "status.podIP" => pod_ips.first().copied().unwrap_or_default().to_string(),
+        "status.hostIP" => host_ips.first().copied().unwrap_or_default().to_string(),
+        "status.podIPs" => pod_ips.join(","),
+        "status.hostIPs" => host_ips.join(","),
         p if p.starts_with("metadata.labels['") => keyed("metadata.labels['", "/metadata/labels")?,
         p if p.starts_with("metadata.annotations['") => keyed("metadata.annotations['", "/metadata/annotations")?,
         _ => return None,
@@ -845,12 +847,23 @@ impl<R: PodRuntime> Agent<R> {
         Ok(renew_at)
     }
 
+    /// Keep the primary address first for singular fieldRefs and Pod status.
+    pub(super) fn host_ips(&self) -> Vec<&str> {
+        let primary = self.config().node_ip.as_str();
+        let addresses = self.config().node.pointer("/status/addresses")
+            .and_then(Value::as_array).into_iter().flatten()
+            .filter(|a| a["type"] == "InternalIP")
+            .filter_map(|a| a["address"].as_str())
+            .filter(|ip| !ip.is_empty() && *ip != primary);
+        std::iter::once(primary).chain(addresses).collect()
+    }
+
     fn write_downward(&self, dir: &Path, pod: &Value, items: Option<&Value>, mode: u32, node: &Value) -> Result<(), String> {
-        let host_ip = &self.config().node_ip;
+        let host_ips = self.host_ips();
         for item in items.and_then(Value::as_array).into_iter().flatten() {
             let path = s(item, "/path");
             let value = if let Some(f) = item.pointer("/fieldRef/fieldPath").and_then(Value::as_str) {
-                field_ref(pod, f, "", host_ip).unwrap_or_default()
+                field_ref(pod, f, &[], &host_ips).unwrap_or_default()
             } else if let Some(r) = item.get("resourceFieldRef") {
                 resource_ref(pod, s(r, "/containerName"), s(r, "/resource"), r.get("divisor"), node)
             } else {
@@ -1293,11 +1306,11 @@ mod tests {
     #[test]
     fn downward_fields() {
         let pod = json!({"metadata": {"name": "p", "namespace": "n", "labels": {"b": "2", "a": "1"}}, "spec": {"nodeName": "x"}});
-        assert_eq!(field_ref(&pod, "metadata.name", "", "").as_deref(), Some("p"));
-        assert_eq!(field_ref(&pod, "metadata.labels", "", "").as_deref(), Some("a=\"1\"\nb=\"2\""));
-        assert_eq!(field_ref(&pod, "metadata.labels['b']", "", "").as_deref(), Some("2"));
-        assert_eq!(field_ref(&pod, "status.podIP", "10.0.0.1", "").as_deref(), Some("10.0.0.1"));
-        assert_eq!(field_ref(&pod, "spec.bogus", "", ""), None);
+        assert_eq!(field_ref(&pod, "metadata.name", &[], &[]).as_deref(), Some("p"));
+        assert_eq!(field_ref(&pod, "metadata.labels", &[], &[]).as_deref(), Some("a=\"1\"\nb=\"2\""));
+        assert_eq!(field_ref(&pod, "metadata.labels['b']", &[], &[]).as_deref(), Some("2"));
+        assert_eq!(field_ref(&pod, "status.podIP", &["10.0.0.1"], &[]).as_deref(), Some("10.0.0.1"));
+        assert_eq!(field_ref(&pod, "spec.bogus", &[], &[]), None);
     }
 
     #[test]
