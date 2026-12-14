@@ -62,7 +62,8 @@ upgrade instructions and qualification evidence.
 
 - Kubernetes HTTP Node authorization covers assigned objects, Pod
   collections scoped to an exact Node, and selected updates. Its
-  admission rules cover a subset of upstream NodeRestriction.
+  admission rules cover a subset of upstream NodeRestriction. A kubelet
+  cannot add arbitrary custom labels to its own Node.
 - Embedded Raft supports a staged switch to membership-bound mutual TLS
   for peer RPCs and forwarded requests. The required mode also retires
   the shared join credentials for general Kubernetes API access. External
@@ -76,6 +77,8 @@ upgrade instructions and qualification evidence.
   Node incarnation and node password credential while they deliver changes.
 - Untrusted workloads require the built-in IPv4 guard on crun. External
   runtime and CNI profiles and dual-stack have no qualified untrusted
-  workload provider.
+  workload provider. In the [bundled NodePort test](docs/networking.md#untrusted-namespaces),
+  traffic through the endpoint node remained reachable even when ingress
+  through another node was blocked. Check both paths before exposing a Pod.
 - Developer ID signing and notarization depend on the publisher configuring
   credentials in the release environment.

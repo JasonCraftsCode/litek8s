@@ -1490,6 +1490,12 @@ impl PodRuntime for NodeRuntime {
         each!(self, rt => rt.machine().await)
     }
     fn validate_pod(&self, pod: &serde_json::Value) -> Result<()> {
+        // PSA allows different security settings for Windows and user namespaces.
+        // Never fall back to an ordinary Linux sandbox for either request.
+        anyhow::ensure!(pod.pointer("/spec/os/name").and_then(serde_json::Value::as_str) != Some("windows"),
+            "this Linux node cannot run Windows Pods");
+        anyhow::ensure!(pod.pointer("/spec/hostUsers").and_then(serde_json::Value::as_bool) != Some(false),
+            "this node does not support Pod user namespaces");
         each!(self, rt => rt.validate_pod(pod))
     }
     fn reports_runtime_health(&self) -> bool {

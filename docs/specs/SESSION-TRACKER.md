@@ -11,7 +11,7 @@ See the [specification index](README.md) to find the plan or report of a particu
 | [11 · Kubernetes Integrations](11-kubernetes-integrations.md) | To be defined | Implemented | [Tested profiles](../kubernetes-integrations.md#tested-combinations) |
 | [`docs/specs/12-kubernetes-workflow-coverage.md`](12-kubernetes-workflow-coverage.md) | P1 | Completed in `main` (`5e3332f`) | The ARM64 validation passed the 419 conformance cases and 85 core cases. Measurements with and without PGO were retained. [Follow-up to Spec 12](12-workflow-status.md#handoff). [Part-by-piece status](12-workflow-status.md#piece-progress) · [Coverage and performance reference](12-workflow-baseline.md) |
 | [13 · Conformance](13-kubernetes-1.37-conformance.md) | To be defined | 462/462 on Linux ARM64 with crun | [Results of v1.37.3](13-conformance-status.md#release-candidate-after-review) |
-| [14 · Security](14-security-hardening.md) | Initial P0 | Implemented, with pending validation | [Part-by-piece status](14-security-status.md) |
+| [14 · Security](14-security-hardening.md) | Initial P0 | Completed and validated | [Part-by-piece status](14-security-status.md) |
 | [`docs/specs/15-bundled-microvm-pods.md`](15-bundled-microvm-pods.md) | To be defined | Draft | Integrate internal runtime and release artifacts into Linux with KVM. Validate recovery, compatibility and memory consumption. |
 
 ## Historical record of proposals 01–08

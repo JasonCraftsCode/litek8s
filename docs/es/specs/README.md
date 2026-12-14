@@ -14,7 +14,7 @@ tarea y comprueba el estado en el informe correspondiente.
 | [11 · Integraciones de Kubernetes](11-kubernetes-integrations.md) | [Configuración y valores actuales](../kubernetes-integrations.md) |
 | [12 · Flujos de Kubernetes](12-kubernetes-workflow-coverage.md) | [Resultados](12-workflow-status.md), [referencia](12-workflow-baseline.md) y [adaptadores HPA](12-hpa-adapters.md) |
 | [13 · Conformidad v1.37.3](13-kubernetes-1.37-conformance.md) | [Resultados en Linux ARM64](13-conformance-status.md#versión-candidata-tras-la-revisión) |
-| [14 · Seguridad](14-security-hardening.md) | [Implementación y validación pendiente](14-security-status.md) |
+| [14 · Seguridad](14-security-hardening.md) | [Completada y validada](14-security-status.md) |
 | [15 · Pods en microVM](15-bundled-microvm-pods.md) | Propuesta para Linux con KVM |
 | [16 · Gestión de flotas, servicios y cargas aisladas](16-production-and-agents.md) | [Límites entre proyectos](16-production-and-agents.md#límites-propuestos-entre-proyectos) y [21 borradores de implementación y dependencias](16-production-and-agents.md#especificaciones-de-implementación). Empezar por [capacidad](16a-capacity-benchmarks.md), [compatibilidad entre versiones](16d-release-compatibility.md) e [inventario de flotas](16t-multiple-fleets.md). Ver el [ejemplo de autoservicio](16u-application-maintenance.md). |
 

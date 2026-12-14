@@ -360,5 +360,9 @@ del backend.
 
 La autorización Node y NodeRestriction cubren parte de las reglas de
 Kubernetes. Un kubelet puede listar u observar Pods con un selector exacto
-`spec.nodeName` para su propio Node. Todavía falta validar la equivalencia
-completa de las revisiones delegadas. Consulta las [limitaciones](limitations.md).
+`spec.nodeName` para su propio Node. En la [comparación con v1.37.3](specs/14-security-status.md),
+ambos servidores devolvieron solo los Pods de ese Node cuando se modificaron
+Pods en dos nodos. litek8s rechazó que el kubelet añadiera una etiqueta
+arbitraria como `example.com/qualification` a su propio Node. Kubernetes
+permitió la escritura. Usa una identidad de administrador para las etiquetas
+personalizadas de Node. Consulta las [limitaciones](limitations.md).

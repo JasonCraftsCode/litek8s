@@ -345,5 +345,9 @@ identity and presenting the client certificate both require verified backend TLS
 
 Node authorization and NodeRestriction implement a subset of upstream
 rules. A kubelet can list or watch Pods using an exact `spec.nodeName`
-selector for its own Node. Full delegated review parity still needs
-qualification. See [limitations.md](limitations.md).
+selector for its own Node. In the [v1.37.3 comparison](specs/14-security-status.md),
+both servers returned only that Node’s Pods when Pods on two nodes
+changed. litek8s also rejected a kubelet setting an arbitrary label such as
+`example.com/qualification` on its own Node. Stock Kubernetes allowed that
+write. Use an administrator identity for custom Node labels. See
+[limitations.md](limitations.md).

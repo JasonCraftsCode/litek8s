@@ -25,7 +25,7 @@ pub const DEFAULT_PIDS_LIMIT: i64 = 256;
 const ENFORCE: &str = "pod-security.kubernetes.io/enforce";
 const WARN: &str = "pod-security.kubernetes.io/warn";
 const AUDIT: &str = "pod-security.kubernetes.io/audit";
-const LATEST: u8 = 33;
+const LATEST: u8 = 37;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Policy {
@@ -282,9 +282,11 @@ const SAFE_SYSCTLS: &[&str] = &[
     "net.ipv4.tcp_keepalive_probes",
     "net.ipv4.tcp_rmem",
     "net.ipv4.tcp_wmem",
+    "net.ipv4.tcp_slow_start_after_idle",
+    "net.ipv4.tcp_notsent_lowat",
 ];
 
-const RESTRICTED_VOLUMES: &[&str] = &["configMap", "csi", "downwardAPI", "emptyDir", "ephemeral", "persistentVolumeClaim", "projected", "secret"];
+const RESTRICTED_VOLUMES: &[&str] = &["configMap", "csi", "downwardAPI", "emptyDir", "ephemeral", "image", "persistentVolumeClaim", "projected", "secret"];
 
 const SELINUX_TYPES: &[&str] = &["", "container_t", "container_init_t", "container_kvm_t", "container_engine_t"];
 
@@ -321,6 +323,11 @@ fn violations_at(level: Level, minor: u8, pod: &Value) -> Vec<String> {
     // The containers a predicate holds for.
     let failing = |bad: &dyn Fn(&Value, &Value) -> bool| -> Vec<String> { containers.iter().filter(|c| bad(c, &sc(c))).map(|c| name(c)).collect() };
 
+    // These exceptions rely on the runtime honoring the requested isolation.
+    // A guarded workload always has to meet the Linux restrictions.
+    let windows = minor >= 25 && spec.pointer("/os/name").and_then(Value::as_str) == Some("windows") && !requires_guard(pod);
+    let user_namespace = minor >= 35 && spec["hostUsers"] == false && !requires_guard(pod);
+
     // ---- baseline ----
     let host: Vec<String> = ["hostNetwork", "hostPID", "hostIPC"].iter().filter(|f| spec.get(**f) == Some(&json!(true))).map(|f| format!("{f}=true")).collect();
     if !host.is_empty() {
@@ -331,9 +338,9 @@ fn violations_at(level: Level, minor: u8, pod: &Value) -> Vec<String> {
         out.push(format!("privileged ({} must not set securityContext.privileged=true)", containers_phrase(&privileged)));
     }
     let added = |sc: &Value| -> Vec<String> {
-        sc.pointer("/capabilities/add").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(|c| c.trim_start_matches("CAP_").to_uppercase()).collect()
+        sc.pointer("/capabilities/add").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
     };
-    if level == Level::Baseline {
+    if level == Level::Baseline || minor < 22 {
         for c in &containers {
             let extra: Vec<String> = added(&sc(c)).into_iter().filter(|a| !BASELINE_CAPS.contains(&a.as_str())).collect();
             if !extra.is_empty() {
@@ -361,13 +368,24 @@ fn violations_at(level: Level, minor: u8, pod: &Value) -> Vec<String> {
             out.push(format!("hostPort (container \"{}\" uses hostPort{} {})", name(c), if ports.len() == 1 { "" } else { "s" }, ports.join(", ")));
         }
     }
+    if minor >= 34 {
+        let hosts = failing(&|c, _| {
+            ["/livenessProbe", "/readinessProbe", "/startupProbe", "/lifecycle/postStart", "/lifecycle/preStop"]
+                .iter().filter_map(|path| c.pointer(path)).any(|handler| {
+                    ["httpGet", "tcpSocket"].iter().any(|kind| handler[*kind]["host"].as_str().is_some_and(|s| !s.is_empty()))
+                })
+        });
+        if !hosts.is_empty() {
+            out.push(format!("probe or lifecycle host ({} must not set host)", containers_phrase(&hosts)));
+        }
+    }
     let unconfined_apparmor = |sc: &Value| sc.pointer("/appArmorProfile/type").and_then(Value::as_str) == Some("Unconfined");
     let apparmor_annotations = pod
         .pointer("/metadata/annotations")
         .and_then(Value::as_object)
         .into_iter()
         .flatten()
-        .any(|(k, v)| k.starts_with("container.apparmor.security.beta.kubernetes.io/") && v.as_str().is_some_and(|v| v != "runtime/default" && !v.starts_with("localhost/")));
+        .any(|(k, v)| k.starts_with("container.apparmor.security.beta.kubernetes.io/") && v.as_str().is_some_and(|v| !v.is_empty() && v != "runtime/default" && !v.starts_with("localhost/")));
     if unconfined_apparmor(pod_sc) || containers.iter().any(|c| unconfined_apparmor(&sc(c))) || apparmor_annotations {
         out.push("forbidden AppArmor profile (pod or containers must not set appArmorProfile.type to \"Unconfined\")".into());
     }
@@ -380,12 +398,22 @@ fn violations_at(level: Level, minor: u8, pod: &Value) -> Vec<String> {
         out.push("seLinuxOptions (pod or containers set forbidden securityContext.seLinuxOptions)".into());
     }
     let proc_mount = failing(&|_, sc| sc.get("procMount").and_then(Value::as_str).is_some_and(|p| p != "Default"));
-    if !proc_mount.is_empty() {
+    if !proc_mount.is_empty() && !(level == Level::Baseline && user_namespace) {
         out.push(format!("procMount ({} must not set securityContext.procMount to \"Unmasked\")", containers_phrase(&proc_mount)));
     }
     let seccomp = |sc: &Value| sc.pointer("/seccompProfile/type").and_then(Value::as_str).map(str::to_string);
     let pod_seccomp = seccomp(pod_sc);
-    if level == Level::Baseline {
+    if minor < 19 {
+        let annotations = &pod["metadata"]["annotations"];
+        let invalid = |v: &Value| v.as_str().is_some_and(|v| {
+            !matches!(v, "runtime/default" | "docker/default") && !v.starts_with("localhost/")
+        });
+        if invalid(&annotations["seccomp.security.alpha.kubernetes.io/pod"])
+            || containers.iter().any(|c| invalid(&annotations[format!("container.seccomp.security.alpha.kubernetes.io/{}", name(c))]))
+        {
+            out.push("seccompProfile (forbidden seccomp annotation)".into());
+        }
+    } else if level == Level::Baseline {
         let unconfined = failing(&|_, sc| seccomp(sc).as_deref() == Some("Unconfined"));
         if pod_seccomp.as_deref() == Some("Unconfined") || !unconfined.is_empty() {
             let who = if unconfined.is_empty() { "pod".to_string() } else { containers_phrase(&unconfined) };
@@ -404,6 +432,7 @@ fn violations_at(level: Level, minor: u8, pod: &Value) -> Vec<String> {
                 "net.ipv4.tcp_keepalive_time" | "net.ipv4.tcp_fin_timeout" |
                 "net.ipv4.tcp_keepalive_intvl" | "net.ipv4.tcp_keepalive_probes" => 29,
                 "net.ipv4.tcp_rmem" | "net.ipv4.tcp_wmem" => 32,
+                "net.ipv4.tcp_slow_start_after_idle" | "net.ipv4.tcp_notsent_lowat" => 37,
                 _ => 0,
             };
             minor < introduced || !SAFE_SYSCTLS.contains(n)
@@ -429,38 +458,44 @@ fn violations_at(level: Level, minor: u8, pod: &Value) -> Vec<String> {
         }
     }
     let escalation = failing(&|_, sc| sc.get("allowPrivilegeEscalation") != Some(&json!(false)));
-    if !escalation.is_empty() {
+    if minor >= 8 && !windows && !escalation.is_empty() {
         out.push(format!("allowPrivilegeEscalation != false ({} must set securityContext.allowPrivilegeEscalation=false)", containers_phrase(&escalation)));
     }
-    let no_drop = failing(&|_, sc| !sc.pointer("/capabilities/drop").and_then(Value::as_array).is_some_and(|d| d.iter().any(|c| c.as_str().is_some_and(|c| c.eq_ignore_ascii_case("ALL")))));
-    if !no_drop.is_empty() {
-        out.push(format!("unrestricted capabilities ({} must set securityContext.capabilities.drop=[\"ALL\"])", containers_phrase(&no_drop)));
-    }
-    for c in &containers {
-        let extra: Vec<String> = added(&sc(c)).into_iter().filter(|a| a != "NET_BIND_SERVICE").collect();
-        if !extra.is_empty() {
-            out.push(format!("unrestricted capabilities (container \"{}\" must not include {} in securityContext.capabilities.add)", name(c), quoted_list(&extra)));
+    if minor >= 22 && !windows {
+        let no_drop = failing(&|_, sc| !sc.pointer("/capabilities/drop").and_then(Value::as_array).is_some_and(|d| d.iter().any(|c| c == "ALL")));
+        if !no_drop.is_empty() {
+            out.push(format!("unrestricted capabilities ({} must set securityContext.capabilities.drop=[\"ALL\"])", containers_phrase(&no_drop)));
+        }
+        for c in &containers {
+            let extra: Vec<String> = added(&sc(c)).into_iter().filter(|a| a != "NET_BIND_SERVICE").collect();
+            if !extra.is_empty() {
+                out.push(format!("unrestricted capabilities (container \"{}\" must not include {} in securityContext.capabilities.add)", name(c), quoted_list(&extra)));
+            }
         }
     }
-    let pod_non_root = pod_sc.get("runAsNonRoot").and_then(Value::as_bool);
-    let explicit_root = failing(&|_, sc| sc.get("runAsNonRoot") == Some(&json!(false)));
-    let unset_non_root = failing(&|_, sc| sc.get("runAsNonRoot").and_then(Value::as_bool).is_none());
-    if !explicit_root.is_empty() {
-        out.push(format!("runAsNonRoot != true ({} must not set securityContext.runAsNonRoot=false)", containers_phrase(&explicit_root)));
-    } else if pod_non_root != Some(true) && !unset_non_root.is_empty() {
-        out.push(format!("runAsNonRoot != true (pod or {} must set securityContext.runAsNonRoot=true)", containers_phrase(&unset_non_root)));
-    }
-    let root_user = failing(&|_, sc| sc.get("runAsUser").and_then(Value::as_i64) == Some(0));
-    if pod_sc.get("runAsUser").and_then(Value::as_i64) == Some(0) || !root_user.is_empty() {
-        let who = if root_user.is_empty() { "pod".to_string() } else { containers_phrase(&root_user) };
-        out.push(format!("runAsUser=0 ({who} must not set runAsUser=0)"));
+    if !user_namespace {
+        let pod_non_root = pod_sc.get("runAsNonRoot").and_then(Value::as_bool);
+        let explicit_root = failing(&|_, sc| sc.get("runAsNonRoot") == Some(&json!(false)));
+        let unset_non_root = failing(&|_, sc| sc.get("runAsNonRoot").and_then(Value::as_bool).is_none());
+        if pod_non_root == Some(false) {
+            out.push("runAsNonRoot != true (pod must not set securityContext.runAsNonRoot=false)".into());
+        } else if !explicit_root.is_empty() {
+            out.push(format!("runAsNonRoot != true ({} must not set securityContext.runAsNonRoot=false)", containers_phrase(&explicit_root)));
+        } else if pod_non_root != Some(true) && !unset_non_root.is_empty() {
+            out.push(format!("runAsNonRoot != true (pod or {} must set securityContext.runAsNonRoot=true)", containers_phrase(&unset_non_root)));
+        }
+        let root_user = failing(&|_, sc| sc.get("runAsUser").and_then(Value::as_i64) == Some(0));
+        if minor >= 23 && (pod_sc.get("runAsUser").and_then(Value::as_i64) == Some(0) || !root_user.is_empty()) {
+            let who = if root_user.is_empty() { "pod".to_string() } else { containers_phrase(&root_user) };
+            out.push(format!("runAsUser=0 ({who} must not set runAsUser=0)"));
+        }
     }
     let allowed = |t: Option<&str>| matches!(t, Some("RuntimeDefault" | "Localhost"));
     let bad_seccomp = failing(&|_, sc| match seccomp(sc) {
         Some(t) => !allowed(Some(&t)),
         None => !allowed(pod_seccomp.as_deref()),
     });
-    if !bad_seccomp.is_empty() || (containers.is_empty() && !allowed(pod_seccomp.as_deref())) {
+    if minor >= 19 && !windows && (!bad_seccomp.is_empty() || (pod_seccomp.is_some() || containers.is_empty()) && !allowed(pod_seccomp.as_deref())) {
         out.push(format!("seccompProfile (pod or {} must set securityContext.seccompProfile.type to \"RuntimeDefault\" or \"Localhost\")", containers_phrase(&bad_seccomp)));
     }
     out
@@ -481,6 +516,65 @@ mod tests {
 
     fn bare() -> Value {
         json!({"metadata": {"name": "p"}, "spec": {"containers": [{"name": "c", "image": "busybox"}]}})
+    }
+
+    #[test]
+    fn policy_versions_cover_host_probes_and_new_safe_sysctls() {
+        for field in ["containers", "initContainers", "ephemeralContainers"] {
+            for handler in ["/readinessProbe", "/livenessProbe", "/startupProbe", "/lifecycle/preStop", "/lifecycle/postStart"] {
+                let mut pod = bare();
+                let mut c = json!({"name": "check"});
+                let mut target = &mut c;
+                for key in handler.split('/').skip(1) {
+                    target = &mut target[key];
+                }
+                target["httpGet"] = json!({"host": "example.test", "port": 80});
+                pod["spec"][field] = json!([c]);
+                assert!(violations_at(Level::Baseline, 33, &pod).is_empty());
+                assert!(violations_at(Level::Baseline, 34, &pod)[0].contains("probe or lifecycle host"));
+            }
+        }
+        for key in ["net.ipv4.tcp_slow_start_after_idle", "net.ipv4.tcp_notsent_lowat"] {
+            let mut pod = bare();
+            pod["spec"]["securityContext"]["sysctls"] = json!([{"name": key, "value": "1"}]);
+            assert!(!violations_at(Level::Baseline, 36, &pod).is_empty());
+            assert!(violations(Level::Baseline, &pod).is_empty());
+        }
+    }
+
+    #[test]
+    fn versioned_exceptions_do_not_relax_guarded_pods() {
+        let mut pod = bare();
+        pod["spec"]["os"]["name"] = json!("windows");
+        pod["spec"]["securityContext"]["runAsNonRoot"] = json!(true);
+        assert!(!violations_at(Level::Restricted, 24, &pod).is_empty());
+        assert!(violations_at(Level::Restricted, 25, &pod).is_empty());
+        pod["metadata"]["annotations"][ISOLATION] = json!(UNTRUSTED);
+        assert!(!violations(Level::Restricted, &pod).is_empty());
+
+        let mut pod = bare();
+        pod["spec"]["hostUsers"] = json!(false);
+        pod["spec"]["containers"][0]["securityContext"]["procMount"] = json!("Unmasked");
+        assert!(!violations_at(Level::Baseline, 34, &pod).is_empty());
+        assert!(violations_at(Level::Baseline, 35, &pod).is_empty());
+        harden(&mut pod, None);
+        assert!(violations(Level::Restricted, &pod)[0].contains("procMount"));
+        pod["spec"]["containers"][0]["securityContext"]["procMount"] = json!("Default");
+        pod["spec"]["securityContext"]["runAsUser"] = json!(0);
+        assert!(!violations(Level::Restricted, &pod).is_empty());
+    }
+
+    #[test]
+    fn capability_names_are_literal() {
+        let mut pod = bare();
+        for cap in ["CAP_CHOWN", "chown"] {
+            pod["spec"]["containers"][0]["securityContext"]["capabilities"]["add"] = json!([cap]);
+            assert!(!violations(Level::Baseline, &pod).is_empty());
+        }
+        let mut pod = bare();
+        harden(&mut pod, None);
+        pod["spec"]["containers"][0]["securityContext"]["capabilities"]["drop"] = json!(["all"]);
+        assert!(violations(Level::Restricted, &pod)[0].contains("unrestricted capabilities"));
     }
 
     #[test]
@@ -542,7 +636,7 @@ mod tests {
             "securityContext": {"runAsNonRoot": true, "seccompProfile": {"type": "RuntimeDefault"}},
             "volumes": [{"name": "job", "secret": {"secretName": "s"}}, {"name": "tmp", "emptyDir": {}}],
             "initContainers": [{"name": "i", "securityContext": {"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}}}],
-            "containers": [{"name": "c", "securityContext": {"allowPrivilegeEscalation": false, "capabilities": {"drop": ["all"], "add": ["NET_BIND_SERVICE"]}}}],
+            "containers": [{"name": "c", "securityContext": {"allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"], "add": ["NET_BIND_SERVICE"]}}}],
         }});
         assert!(violations(Level::Restricted, &ok).is_empty());
         let mut bad = ok.clone();

@@ -419,8 +419,15 @@ The guard permits cluster DNS, blocks node and link-local destinations,
 and requires explicit network policy for private destinations. Host
 networking is rejected under the untrusted profile. The guard applies
 to addresses visible at its filter hook. NodePort traffic may carry
-a translated source address depending on the forwarding path. External
-CRI or CNI and dual-stack profiles still need a qualified guard provider.
+a translated source address depending on the forwarding path. In the bundled
+IPv4 test, the NodePort on the node hosting the Pod stayed reachable from
+another node. A relay through a different node needed an ingress rule for
+the Pod port. Removing that rule blocked new connections through the relay.
+Account for both paths before exposing an untrusted Pod through a NodePort.
+
+External CRI, external CNI and dual-stack profiles lack a qualified guard.
+Their nodes can be Ready for ordinary workloads while untrusted Pods remain
+Pending. Direct binding of an untrusted Pod to those nodes returns HTTP 403.
 
 Fresh clusters created with `litek8s install server` use baseline for
 ordinary namespaces without an explicit enforcement label. That default
@@ -431,6 +438,13 @@ existing cluster, use namespace `pod-security.kubernetes.io/warn` and
 `audit` labels to find affected workloads. Use an explicit namespace
 enforcement label for a workload exception. System namespaces retain
 their explicit policies.
+
+Pod Security `latest` uses v1.37. Pin a namespace with
+`pod-security.kubernetes.io/enforce-version` to keep an earlier policy.
+For example, Baseline v1.34 and later reject explicit hosts in HTTP and TCP
+probes and lifecycle handlers. Admission can allow Windows or user-namespace
+Pods under version-specific rules. The Linux worker reports
+`CreateContainerConfigError` if asked to run either unsupported sandbox.
 
 ## Testing it
 

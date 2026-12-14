@@ -1,0 +1,15 @@
+[["192.168.77.81:6741",true,"aesgcm",true],["192.168.77.82:6742",true,"identity",true]]
+[["192.168.77.81:6741",true,"aesgcm",true],["192.168.77.82:6742",true,"identity",true]]
+PASS standby write and upgrades
+http GET pods/probe-lk2 200 299 litek8s "This API request used plaintext HTTP. Switch the client to verified HTTPS."
+http GET secrets/marker-lk2 403 299 litek8s "This API request used plaintext HTTP. Switch the client to verified HTTPS."
+http POST configmaps 403 299 litek8s "This API request used plaintext HTTP. Switch the client to verified HTTPS."
+https GET pods/probe-lk2 200
+https GET secrets/marker-lk2 403
+https POST configmaps 403
+writer HTTPS-only confirmed
+PASS standby RBAC and forwarding
+rewrote 4 objects in etcd
+rewrote 0 objects in etcd
+compacted revision 389
+PASS encrypted-only reads and preserved all three writes on both frontends

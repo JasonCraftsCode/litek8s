@@ -1,0 +1,26 @@
+true
+namespace/spec14-guard created
+namespace/spec14-guard labeled
+pod/windows created
+pod/userns created
+pod/windows condition met
+true
+pod/userns condition met
+true
+pod "windows" deleted from spec14-guard namespace
+pod "userns" deleted from spec14-guard namespace
+namespace/spec14-guard labeled
+pod/web created
+service/web created
+pod/web condition met
+curl: (56) Recv failure: Connection reset by peer
+networkpolicy.networking.k8s.io/allow-web created
+networkpolicy.networking.k8s.io "allow-web" deleted from spec14-guard namespace
+curl: (56) Recv failure: Connection reset by peer
+NodePort on the endpoint node stayed reachable. Remote ingress followed deny, allow, deny.
+Address: 10.43.0.1
+pod/web patched
+pod/web condition met
+true
+Guarded DNS, init, app and ephemeral containers passed.
+namespace "spec14-guard" deleted

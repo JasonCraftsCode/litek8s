@@ -1028,7 +1028,9 @@ async fn serve_port(proxy: Arc<Proxy>, listener: TcpListener, port: u16, host: b
         if target.affinity.is_some() {
             sticky.insert(peer.ip(), (b.clone(), std::time::Instant::now()));
         }
-        let direct = proxy.direct.load(std::sync::atomic::Ordering::Relaxed);
+        // A bundled route may time out while NetworkPolicy denies ingress.
+        // Retry it on the next connection, even after a cached Docker miss.
+        let direct = bundled || proxy.direct.load(std::sync::atomic::Ordering::Relaxed);
         let source_bound = if bundled && !host && kind == PortKind::NodePort && target.external_local {
             b.ip.parse::<Ipv4Addr>().ok().and_then(|ip| {
                 proxy.endpoint_source(peer.ip(), &b, ip).map(|source| (source, SocketAddrV4::new(ip, b.port)))

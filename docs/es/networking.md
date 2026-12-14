@@ -435,8 +435,17 @@ La protección permite el DNS del cluster, bloquea los destinos de nodo y de
 enlace local y exige una política de red explícita para los destinos privados.
 El perfil rechaza el uso de la red del host. Se filtran las direcciones
 visibles en el punto de filtrado. El tráfico NodePort puede llevar una
-dirección de origen traducida según la ruta. Los perfiles con CRI o CNI
-externos o doble pila aún necesitan un proveedor de protección validado.
+dirección de origen traducida según la ruta. En la prueba IPv4 integrada,
+el NodePort del nodo que alojaba el Pod siguió accesible desde otro nodo.
+El reenvío a través de un nodo distinto requirió una regla de entrada para
+el puerto del Pod. Al eliminarla se bloquearon las conexiones nuevas por
+esa ruta. Ten en cuenta ambas rutas antes de exponer un Pod no confiable
+mediante NodePort.
+
+Los perfiles con CRI externo, CNI externo o doble pila carecen de una
+protección validada. Sus nodos pueden estar Ready para cargas ordinarias
+mientras los Pods no confiables siguen Pending. Asignar directamente uno
+de estos Pods a esos nodos devuelve HTTP 403.
 
 Los clusters nuevos creados con `litek8s install server` aplican baseline
 a los namespaces ordinarios sin etiqueta de aplicación explícita. El valor
@@ -447,6 +456,13 @@ Antes de activarlo en un cluster existente, usa las etiquetas de namespace
 `pod-security.kubernetes.io/warn` y `audit` para detectar cargas afectadas.
 Para una excepción, usa una etiqueta de aplicación explícita en el namespace.
 Los namespaces del sistema conservan sus políticas explícitas.
+
+Pod Security usa v1.37 para `latest`. Fija una versión anterior con
+`pod-security.kubernetes.io/enforce-version` en el namespace. Por ejemplo,
+Baseline desde v1.34 rechaza hosts explícitos en sondas y acciones de ciclo
+de vida HTTP y TCP. Las reglas de algunas versiones permiten admitir Pods
+de Windows o con namespaces de usuario. El agente de Linux indica
+`CreateContainerConfigError` si se solicita alguno de esos entornos sin soporte.
 
 ## Cómo probarlo
 
