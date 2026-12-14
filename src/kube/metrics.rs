@@ -35,6 +35,10 @@ struct Histogram {
 pub struct Metrics {
     requests: [Histogram; VERBS.len()],
     watches: Arc<AtomicI64>,
+    relists: AtomicU64,
+    queue_depth: AtomicU64,
+    queue_age: Histogram,
+    reconcile: Histogram,
 }
 
 /// Counts one open watch while alive.
@@ -46,7 +50,44 @@ impl Drop for WatchGuard {
     }
 }
 
+impl Histogram {
+    fn observe(&self, elapsed: Duration) {
+        let secs = elapsed.as_secs_f64();
+        for (b, bound) in self.buckets.iter().zip(BUCKETS) {
+            if secs <= bound {
+                b.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    }
+
+    fn render(&self, out: &mut String, name: &str) {
+        let _ = writeln!(out, "# TYPE {name} histogram");
+        for (b, bound) in self.buckets.iter().zip(BUCKETS) {
+            let _ = writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {}", b.load(Ordering::Relaxed));
+        }
+        let count = self.count.load(Ordering::Relaxed);
+        let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {count}");
+        let _ = writeln!(out, "{name}_sum {}", self.sum.load(Ordering::Relaxed) as f64 / 1e6);
+        let _ = writeln!(out, "{name}_count {count}");
+    }
+}
+
 impl Metrics {
+    pub(super) fn controller_relist(&self) {
+        self.relists.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn controller_depth(&self, depth: usize) {
+        self.queue_depth.store(depth as u64, Ordering::Relaxed);
+    }
+
+    pub(super) fn controller_reconciled(&self, queued: Duration, elapsed: Duration) {
+        self.queue_age.observe(queued);
+        self.reconcile.observe(elapsed);
+    }
+
     /// The verb class of a request, as Kubernetes names them.
     pub fn verb(method: &hyper::Method, watch: bool, named: bool) -> &'static str {
         match *method {
@@ -64,15 +105,7 @@ impl Metrics {
     /// Record a finished request (watches are counted when they end).
     pub fn observe(&self, verb: &str, elapsed: Duration) {
         let i = VERBS.iter().position(|v| *v == verb).unwrap_or(VERBS.len() - 1);
-        let h = &self.requests[i];
-        let secs = elapsed.as_secs_f64();
-        for (b, bound) in h.buckets.iter().zip(BUCKETS) {
-            if secs <= bound {
-                b.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        h.count.fetch_add(1, Ordering::Relaxed);
-        h.sum.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+        self.requests[i].observe(elapsed);
     }
 
     pub fn watch_started(&self) -> WatchGuard {
@@ -85,6 +118,10 @@ impl Metrics {
     }
 
     pub fn render(&self, out: &mut String) {
+        let _ = writeln!(out, "# TYPE litek8s_controller_relists_total counter\nlitek8s_controller_relists_total {}", self.relists.load(Ordering::Relaxed));
+        gauge(out, "litek8s_controller_queue_depth", self.queue_depth.load(Ordering::Relaxed));
+        self.queue_age.render(out, "litek8s_controller_queue_age_seconds");
+        self.reconcile.render(out, "litek8s_controller_reconcile_seconds");
         out.push_str("# TYPE litek8s_apiserver_request_duration_seconds histogram\n");
         for (verb, h) in VERBS.iter().zip(&self.requests) {
             let count = h.count.load(Ordering::Relaxed);

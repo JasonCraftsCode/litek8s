@@ -9854,6 +9854,7 @@ impl ApiState {
         }
         let st = self.store.stats();
         metrics::gauge(&mut out, "litek8s_store_objects", st.objects);
+        metrics::gauge(&mut out, "litek8s_store_object_bytes", st.object_bytes);
         metrics::gauge(&mut out, "litek8s_store_resource_version", st.resource_version);
         metrics::gauge(&mut out, "litek8s_store_wal_records", st.wal_records);
         metrics::gauge(&mut out, "litek8s_store_wal_bytes", st.wal_bytes);

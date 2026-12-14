@@ -131,9 +131,45 @@ impl BoundClaims {
     }
 }
 
+/// Preserve the first enqueue time across duplicate notifications. Retain
+/// deterministic kind ordering (e.g. owners before their dependents).
+#[derive(Default)]
+struct WorkQueue(BTreeMap<WorkKey, Instant>);
+
+impl WorkQueue {
+    fn insert(&mut self, key: WorkKey) {
+        self.0.entry(key).or_insert_with(Instant::now);
+    }
+
+    fn extend(&mut self, keys: impl IntoIterator<Item = WorkKey>) {
+        for key in keys {
+            self.insert(key);
+        }
+    }
+
+    #[cfg(test)]
+    fn contains(&self, key: &WorkKey) -> bool {
+        self.0.contains_key(key)
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
 pub(crate) struct Manager {
     pub(crate) api: Arc<ApiState>,
-    queue: BTreeSet<WorkKey>,
+    queue: WorkQueue,
     timers: BTreeMap<Instant, Vec<WorkKey>>,
     /// uids of objects deleted since the last garbage collection pass, by
     /// the namespace they lived in.
@@ -180,12 +216,14 @@ pub async fn run(api: Arc<ApiState>) {
         };
         manager.resync();
         'feed: loop {
-            let next_timer = if manager.api.storage_ready() {
-                manager.process().await;
-                manager.timers.keys().next().copied()
-            } else {
-                Some(Instant::now() + Duration::from_secs(1))
-            };
+            // While fenced, let the bounded feed buffer changes. Unbounded
+            // observation here would accumulate distinct keys we can't run.
+            if !manager.api.storage_ready() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            manager.process().await;
+            let next_timer = manager.timers.keys().next().copied();
             let mut scanned = None;
             let received = tokio::select! {
                 r = live.recv() => Some(r),
@@ -209,7 +247,12 @@ pub async fn run(api: Arc<ApiState>) {
             // An empty channel does not close the open revision: its sibling
             // may not have been broadcast yet. Only a quiescent receiver,
             // checked under the store lock, has consumed that revision.
-            while !lagged {
+            // A continuously writable namespace must not prevent us from
+            // ever reaching process(). Leave the revision open at the cap.
+            for _ in 1..256 {
+                if lagged {
+                    break;
+                }
                 match live.try_recv() {
                     Ok(event) => manager.observe_at(&event, skip_through, &mut completed_rv, &mut pending_rv),
                     Err(TryRecvError::Empty) => {
@@ -275,7 +318,7 @@ impl Manager {
     fn new(api: Arc<ApiState>) -> Self {
         Self {
             api,
-            queue: BTreeSet::new(),
+            queue: WorkQueue::default(),
             timers: BTreeMap::new(),
             deleted: BTreeMap::new(),
             unschedulable: BTreeSet::new(),
@@ -331,6 +374,7 @@ impl Manager {
     /// Queue every object a controller owns, and garbage-collect anything
     /// whose owners vanished while we were not looking.
     fn resync(&mut self) {
+        self.api.metrics.controller_relist();
         self.unschedulable.clear();
         self.affinity_blocked.clear();
         let api = self.api.clone();
@@ -844,8 +888,18 @@ impl Manager {
             let deleted = std::mem::take(&mut self.deleted);
             self.queue.extend(gc::collect(&self.api, &deleted));
         }
-        while let Some(key) = self.queue.pop_first() {
+        self.api.metrics.controller_depth(self.queue.len());
+        let mut processed = 0;
+        while let Some((key, queued)) = self.queue.0.pop_first() {
+            self.api.metrics.controller_depth(self.queue.len());
+            let started = Instant::now();
             let requeue = self.reconcile(&key).await;
+            self.api.metrics.controller_reconciled(started - queued, started.elapsed());
+            processed += 1;
+            if processed == 64 {
+                tokio::task::yield_now().await;
+                processed = 0;
+            }
             if let Some(delay) = requeue {
                 self.after(delay, key);
             }
@@ -945,6 +999,62 @@ mod tests {
 
     use super::*;
     use crate::kube::store::ObjectKey;
+
+    #[tokio::test]
+    async fn noisy_namespace_overflows_history_but_both_namespaces_converge() {
+        use crate::kube::defaults::ROOT_CA_CONFIGMAP;
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let ca = api.tls().unwrap().ca_pem().to_string();
+        let controllers = tokio::spawn(run(api.clone()));
+        let key = |ns| ObjectKey::new("", "configmaps", ns, ROOT_CA_CONFIGMAP);
+        let wait = |ns: &'static str| {
+            let api = api.clone();
+            let ca = ca.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !api.store().get(&key(ns)).is_some_and(|cm| cm["data"]["ca.crt"] == ca) {
+                        tokio::task::yield_now().await;
+                    }
+                }).await.expect("namespace bootstrap stalled");
+            }
+        };
+        for ns in ["busy", "quiet"] {
+            api.create_object("", "namespaces", None, json!({"metadata":{"name":ns}})).unwrap();
+            wait(ns).await;
+        }
+        // One runtime thread makes this burst deterministic: the controller
+        // cannot drain its channel until both the feed and history overflow.
+        api.store().delete(&key("quiet"), None).unwrap();
+        let mut cm = api.store().get(&key("busy")).unwrap();
+        for i in 0..4200 {
+            cm["data"] = json!({"n": i.to_string()});
+            api.store().update(key("busy"), cm.clone(), None).unwrap();
+        }
+        let writer = tokio::spawn({
+            let api = api.clone();
+            async move {
+                loop {
+                    api.store().update(key("busy"), cm.clone(), None).unwrap();
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        wait("quiet").await;
+        assert!(!writer.is_finished());
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+        wait("busy").await;
+        for ns in ["busy", "quiet"] {
+            let (fresh, _) = api.store().list("", "configmaps", Some(ns));
+            assert_eq!(fresh, [api.store().get(&key(ns)).unwrap()]);
+            assert_eq!(fresh[0]["data"], json!({"ca.crt":ca}));
+        }
+        let metrics = api.render_metrics();
+        assert!(metrics.contains("litek8s_controller_relists_total 2\n"), "{metrics}");
+        assert!(metrics.contains("litek8s_controller_queue_age_seconds_count "));
+        assert!(metrics.contains("litek8s_controller_reconcile_seconds_count "));
+        controllers.abort();
+    }
 
     #[test]
     fn pvc_volume_index_removes_only_the_departed_claim() {

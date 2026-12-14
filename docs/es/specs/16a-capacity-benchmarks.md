@@ -35,3 +35,23 @@ El almacén mantiene objetos compactos en memoria y el bucle de control consume 
 ## Código y pruebas
 
 [`bench/perf-compare.sh`](../../../bench/perf-compare.sh) · [`bench/soak.sh`](../../../bench/soak.sh) · [`src/kube/store.rs`](../../../src/kube/store.rs) · [`src/kube/controllers/mod.rs`](../../../src/kube/controllers/mod.rs)
+
+## Ejecución de las pruebas de publicación
+
+[El programa de capacidad](../../../bench/capacity.py) usa máquinas virtuales nuevas de Ubuntu en Apple silicon con HVF o Linux amd64 con KVM. Ejecutarlo en cada arquitectura con binarios de publicación optimizados equivalentes para Linux, QEMU, las herramientas de imágenes de [vm.sh](../../../bench/vm.sh), acceso a Internet para crun, iptables y la imagen fija de BusyBox, y un directorio de salida nuevo. Asignar a `BENCH_IMAGE_SHA256` el SHA-256 verificado de la imagen de nube de Ubuntu 24.04 para esa arquitectura. Los límites siguientes son ejemplos.
+
+```bash
+python3 bench/test-capacity.py
+python3 bench/capacity.py run target/capacity PREVIOUS CANDIDATE \
+  --feature=--pod-security-baseline --seed 16 \
+  --ready-ms 10000 --api-ms 100 --floor-mib 64
+python3 bench/capacity.py report target/capacity
+```
+
+Ejecutar una vez por opción de servidor que se desee activar y luego repetir `--feature` en una misma ejecución para probar la combinación. Usar opciones sin secretos. RBAC, TLS y la observabilidad permanecen activados. Tres rondas alternan la versión anterior, la candidata con los valores predeterminados y la candidata con las opciones. Cada una usa un solo nodo y después tres votantes con 1, 2 o 4 nodos de trabajo. Cada VM dispone de una vCPU, 512 MiB y dos discos de 8 GiB. La serie completa tarda horas y reserva los puertos SSH 22550–22556 y la LAN privada de pruebas. Nunca se lee el kubeconfig del host.
+
+Cada prueba en frío crea un Deployment y lo actualiza hasta alcanzar sucesivamente 1, 2, 4, 5 y 20 Pods. La prueba en caliente sigue al reinicio del servicio con las imágenes en caché. Se mide desde el envío hasta observar cada Pod en estado Ready. La prueba de cambios continuos sobrescribe 32 ConfigMaps mientras otro espacio debe conseguir un Pod Ready y compara las últimas escrituras con un listado nuevo. Otras etapas duplican espacios vacíos (8), Deployments sin réplicas (8, cada uno aporta ocho series), bytes de registro por segundo por Pod (512) y luego los tres a la vez con el número de Pods. Las series incluyen el coste de los objetos de origen. La prueba de registros configura 30 s de retención y espera el intervalo de limpieza de 10 min. La comprobación final abarca objetos eliminados, procesos y registros archivados. El historial de la TSDB y la caché de imágenes mantienen sus propios plazos.
+
+`report.md` muestra la mayor carga probada que cumple todos los límites en cada ronda en frío y en caliente. `summary.json` incluye diferencias pareadas, costes adicionales por paso, tiempos de cola y reconciliación, nuevos listados, bytes retenidos, CPU por solicitud completada de la carga, tasa de transmisión de la malla y resúmenes de cada ensayo. La versión anterior puede carecer de los contadores de controladores. Son obligatorios en la candidata. Los archivos de cada fase conservan por separado latencias individuales, memoria y CPU del cgroup del servicio, PSS del núcleo y de toda la orquestación incluidos los monitores de crun, MemAvailable del invitado y mediciones de memoria del host. Nunca sumar las cifras de la VM y del invitado. Los servicios externos opcionales y sus dependencias requieren mediciones separadas por réplica.
+
+La falta de datos, los fallos de convergencia y las ventanas incompletas hacen fallar la prueba. Un informe con código de salida distinto de cero requiere revisar los límites en reposo, aumentos con las opciones desactivadas que superan el rango anterior en todas las rondas o dos duplicaciones seguidas con un crecimiento superior a 2,1×. Los resultados solo califican las opciones, compilaciones, equipos y cargas probados. Este procedimiento no aporta nuevas mediciones de publicación.

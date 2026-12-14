@@ -35,3 +35,23 @@ The store retains compact objects in memory and the controller loop consumes a s
 ## Code and tests
 
 [`bench/perf-compare.sh`](../../bench/perf-compare.sh) · [`bench/soak.sh`](../../bench/soak.sh) · [`src/kube/store.rs`](../../src/kube/store.rs) · [`src/kube/controllers/mod.rs`](../../src/kube/controllers/mod.rs)
+
+## Running the release fixture
+
+[The capacity runner](../../bench/capacity.py) uses fresh Ubuntu guests on Apple silicon with HVF or Linux amd64 with KVM. Run on each architecture with matching optimized Linux release binaries, QEMU, the image tools from [vm.sh](../../bench/vm.sh), Internet access for crun, iptables and the pinned BusyBox digest, and a new output directory. Set `BENCH_IMAGE_SHA256` to the verified SHA-256 of the Ubuntu 24.04 cloud image for that architecture. The numbers below are example limits.
+
+```bash
+python3 bench/test-capacity.py
+python3 bench/capacity.py run target/capacity PREVIOUS CANDIDATE \
+  --feature=--pod-security-baseline --seed 16 \
+  --ready-ms 10000 --api-ms 100 --floor-mib 64
+python3 bench/capacity.py report target/capacity
+```
+
+Run once per opt-in server flag, then repeat `--feature` in one run for the combination. Use flags without secrets. The runner keeps RBAC, TLS and observability enabled. Three rounds rotate previous, candidate at defaults and candidate with flags. Each uses a single node, then three voters plus 1, 2 or 4 workers. Each VM has one vCPU, 512 MiB and two 8 GiB disks. The full matrix takes hours and reserves SSH ports 22550–22556 and the private benchmark LAN. It never reads a host kubeconfig.
+
+Each cold ramp creates a Deployment and rolls it through 1, 2, 4, 5 and 20 Pods. The warm ramp follows a service restart with cached images. Readiness measures the interval from submission to each observed Ready Pod. The churn probe overwrites 32 ConfigMaps while another namespace must get a Ready Pod, then compares final writes against a fresh list. Additional steps double empty namespaces (8), zero-replica Deployments (8, each producing eight deployment series), log bytes per second per Pod (512), and then all three together with Pod count. These series include the cost of the source objects. The log test sets 30 s retention and allows the 10 min sweep interval. The final check covers deleted objects, processes and archived logs. TSDB history and the image cache retain their own lifetimes.
+
+`report.md` shows the largest tested size within all declared limits in every cold and warm round. `summary.json` includes paired differences, marginal costs per step, controller queue and reconcile times, relists, retained bytes, CPU per completed workload request, mesh transmit rate and the raw trial summaries. The oldest release may lack the controller counters. The candidate must supply them. The per-phase files keep individual latencies, service cgroup memory and CPU, core and total orchestration PSS including crun monitors, guest MemAvailable and host memory snapshots separately. Never add the VM and guest figures. Optional external services and their dependencies require separate per-replica measurements.
+
+Missing evidence, failed convergence and incomplete windows fail the run. Review a nonzero report for idle budget misses, disabled increases exceeding the previous range in all rounds or two consecutive doublings with over 2.1× growth. Results qualify only the tested flags, builds, hardware and workload. No new release measurements are implied by this procedure.

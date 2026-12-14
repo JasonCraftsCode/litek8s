@@ -303,6 +303,9 @@ struct Compaction {
 #[derive(Debug, Clone, Default)]
 pub struct StoreStats {
     pub objects: usize,
+    /// Current compact JSON and any separate API projections. History can
+    /// share these buffers, so the two gauges must not be added together.
+    pub object_bytes: usize,
     pub resource_version: u64,
     pub wal_records: usize,
     pub wal_bytes: u64,
@@ -329,6 +332,10 @@ struct Stored {
 }
 
 impl Stored {
+    fn bytes(&self) -> usize {
+        self.json.len() + self.api_json.as_ref().map_or(0, |json| json.len())
+    }
+
     fn new(key: &ObjectKey, obj: &Value) -> Self {
         Self::with_json(key, obj, resource_version(obj).unwrap_or(0), serde_json::to_vec(obj).unwrap_or_default().into())
     }
@@ -373,6 +380,7 @@ fn index_slices(objects: &BTreeMap<ObjectKey, Stored>) -> SliceIndex {
 }
 
 struct Inner {
+    object_bytes: usize,
     objects: BTreeMap<ObjectKey, Stored>,
     slices: SliceIndex,
     rv: u64,
@@ -517,6 +525,7 @@ impl Store {
         let (events, _) = broadcast::channel(FEED_CAPACITY);
         Ok(Self {
             inner: Mutex::new(Inner {
+                object_bytes: objects.values().map(Stored::bytes).sum(),
                 slices: index_slices(&objects),
                 objects,
                 rv,
@@ -557,6 +566,7 @@ impl Store {
         let inner = self.inner.lock().unwrap();
         StoreStats {
             objects: inner.objects.len(),
+            object_bytes: inner.object_bytes,
             resource_version: inner.rv,
             wal_records: inner.wal.as_ref().map_or(0, |w| w.records),
             wal_bytes: inner.wal.as_ref().map_or(0, |w| w.bytes),
@@ -1105,6 +1115,7 @@ impl Store {
             let stored = Stored::new(&k, &v);
             (k, stored)
         }).collect();
+        inner.object_bytes = inner.objects.values().map(Stored::bytes).sum();
         inner.slices = index_slices(&inner.objects);
         inner.rv = rv;
         inner.external_crds_rv = rv;
@@ -1265,12 +1276,17 @@ impl Store {
                 }
             }
         }
-        let previous_rv = if event == EventType::Deleted {
-            inner.objects.remove(&key);
-            None
+        let previous = if event == EventType::Deleted {
+            inner.objects.remove(&key)
         } else {
-            inner.objects.insert(key.clone(), Stored::with_json(&key, &stored, rv, json.clone())).map(|old| old.rv)
+            let current = Stored::with_json(&key, &stored, rv, json.clone());
+            inner.object_bytes += current.bytes();
+            inner.objects.insert(key.clone(), current)
         };
+        let previous_rv = previous.and_then(|old| {
+            inner.object_bytes -= old.bytes();
+            (event != EventType::Deleted).then_some(old.rv)
+        });
         if key.group == super::apf::GROUP {
             self.apf_changes.send_modify(|generation| *generation += 1);
         }
@@ -1903,6 +1919,27 @@ mod tests {
 
     fn key(name: &str) -> ObjectKey {
         ObjectKey::new("", "configmaps", "default", name)
+    }
+
+    #[test]
+    fn compact_bytes_follow_replacement_replay_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(Some(dir.path())).unwrap();
+        store.create(key("a"), cm("a")).unwrap();
+        let mut changed = cm("a");
+        changed["data"] = json!({"message": "a longer payload"});
+        let updated = store.update(key("a"), changed, None).unwrap();
+        let size = serde_json::to_vec(&updated).unwrap().len();
+        assert_eq!(store.stats().object_bytes, size);
+        drop(store);
+        let store = Store::open(Some(dir.path())).unwrap();
+        assert_eq!(store.stats().object_bytes, size);
+        store.delete(&key("a"), None).unwrap();
+        assert_eq!(store.stats().object_bytes, 0);
+        assert_ne!(store.stats().history_bytes, 0);
+        store.restore(vec![(key("a"), updated)], 5);
+        assert_eq!(store.stats().object_bytes, size);
+        assert_eq!(store.stats().history_bytes, 0);
     }
 
     #[test]
