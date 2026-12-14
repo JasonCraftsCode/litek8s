@@ -10,12 +10,18 @@ use serde_json::{Value, json};
 
 use super::Requeue;
 use super::util::{self, i, s};
+use crate::kube::selector::LabelSelector;
 use crate::kube::server::{ApiError, ApiState};
+use crate::kube::store::{CommitFence, ObjectKey, RevisionGuard, resource_version};
 
 const REVISION_LABEL: &str = "controller-revision-hash";
 
 fn ordinal_of(set: &str, pod: &Value) -> Option<i64> {
-    util::name(pod).strip_prefix(&format!("{set}-"))?.parse().ok()
+    let suffix = s(pod, "/metadata/name").strip_prefix(set)?.strip_prefix('-')?;
+    if suffix.starts_with('0') && suffix.len() > 1 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse().ok()
 }
 
 fn revision_of(pod: &Value) -> String {
@@ -34,13 +40,15 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
         return Ok(None);
     }
     let replicas = i(&sts, "/spec/replicas").unwrap_or(1).max(0);
+    let start = i(&sts, "/spec/ordinals/start").unwrap_or(0).max(0);
+    let desired = start..start.saturating_add(replicas);
     let parallel = s(&sts, "/spec/podManagementPolicy") == "Parallel";
     let on_delete = s(&sts, "/spec/updateStrategy/type") == "OnDelete";
-    let partition = i(&sts, "/spec/updateStrategy/rollingUpdate/partition").unwrap_or(0).max(0);
+    let partition = start.saturating_add(i(&sts, "/spec/updateStrategy/rollingUpdate/partition").unwrap_or(0).max(0));
     let min_ready = i(&sts, "/spec/minReadySeconds").unwrap_or(0);
     let template = sts.pointer("/spec/template").cloned().unwrap_or_else(|| json!({}));
     let hash = util::hash_of(&template);
-    let owned_pods = util::owned(api, "", "pods", ns, &sts);
+    let owned_pods = member_pods(api, &sts)?;
     let mut in_use: Vec<String> = owned_pods.iter().map(revision_of).collect();
     in_use.push(s(&sts, "/status/currentRevision").to_string());
     let update_revision = super::history::sync(api, &sts, &template, &hash, &in_use)?.name;
@@ -71,20 +79,37 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
 
     let healthy = |p: &Value| util::phase(p) == "Running" && util::is_ready(p) && !util::is_deleting(p);
     let mut requeue = None;
+    // Transfer claims before removing any Pod. A policy change or a scale
+    // reversal can also restore a live replica's normal ownership.
+    if templates(&sts).next().is_some() {
+        for (&ord, pod) in &pods {
+            if !util::is_deleting(pod) {
+                sync_claims(api, &sts, pod, ord, !desired.contains(&ord))?;
+            }
+        }
+    }
     // OrderedReady: nothing moves while a pod is terminating.
     let terminating = pods.values().any(util::is_deleting);
     // Create missing and replace failed pods, in order.
     let mut blocked = !parallel && terminating;
-    for ord in 0..replicas {
+    for ord in desired.clone() {
         match pods.get(&ord) {
             None => {
                 if blocked {
                     break;
                 }
-                ensure_claims(api, &sts, ord)?;
                 let (revision, tmpl) = if ord < partition { (&current_revision, &current_template) } else { (&update_revision, &template) };
                 let pod = pod_for(&sts, tmpl, ord, revision);
-                api.create_object("", "pods", Some(ns), pod)?;
+                // A previous replica's PVC can still be in the GC queue.
+                // PVC deletion does not enqueue the StatefulSet.
+                if api.get_object("", "pods", ns, &util::name(&pod)).is_some()
+                    || !sync_claims(api, &sts, &pod, ord, false)?
+                {
+                    requeue = Some(Duration::from_secs(1));
+                    blocked = !parallel;
+                    continue;
+                }
+                api.create_object_fenced("", "pods", Some(ns), pod, None, owner_fence(&sts, None))?;
                 if !parallel {
                     blocked = true;
                 }
@@ -104,21 +129,23 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
     }
     // Scale down from the highest ordinal; OrderedReady only while every
     // pod is healthy and none is terminating.
-    let extra: Vec<i64> = pods.keys().copied().filter(|o| *o >= replicas).collect();
+    let extra: Vec<i64> = pods.keys().copied().filter(|o| !desired.contains(o)).collect();
     let may_scale_down = parallel || (!terminating && pods.values().all(healthy));
     for ord in extra.iter().rev().filter(|_| may_scale_down) {
         let pod = &pods[ord];
-        let _ = api.delete_named("", "pods", ns, &util::name(pod));
+        if !util::is_deleting(pod) {
+            api.delete_current_guarded("", "pods", pod, owner_fence(&sts, None).guard)?;
+        }
         if !parallel {
             break;
         }
     }
     // Rolling update: once everything is in place and healthy, replace the
     // highest outdated pod at or above the partition.
-    let all_present = (0..replicas).all(|o| pods.get(&o).is_some_and(healthy));
+    let all_present = desired.clone().all(|o| pods.get(&o).is_some_and(healthy));
     if !on_delete && extra.is_empty() && all_present {
         if let Some((_, pod)) = pods
-            .range(partition..replicas)
+            .range(partition.min(desired.end)..desired.end)
             .rev()
             .find(|(_, p)| revision_of(p) != update_revision)
         {
@@ -167,12 +194,102 @@ fn claim_name(template: &Value, set: &str, ord: i64) -> String {
     format!("{}-{set}-{ord}", util::name(template))
 }
 
-fn ensure_claims(api: &ApiState, sts: &Value, ord: i64) -> Result<(), ApiError> {
+// An ownership write must not race a newer policy or a replacement Pod.
+fn owner_fence(sts: &Value, pod: Option<&Value>) -> CommitFence {
+    let guard = |group, plural, obj: &Value| RevisionGuard {
+        key: ObjectKey::new(group, plural, s(obj, "/metadata/namespace"), s(obj, "/metadata/name")),
+        rv: resource_version(obj).expect("stored owner has a resource version"),
+    };
+    CommitFence {
+        guard: Some(guard("apps", "statefulsets", sts)),
+        guards: pod.map(|p| guard("", "pods", p)).into_iter().collect(),
+        ..Default::default()
+    }
+}
+
+fn templates(sts: &Value) -> impl Iterator<Item = &Value> {
+    sts.pointer("/spec/volumeClaimTemplates").and_then(Value::as_array).into_iter().flatten()
+}
+
+fn uses_claim(pod: &Value, template: &Value, claim: &str) -> bool {
+    pod.pointer("/spec/volumes").and_then(Value::as_array).into_iter().flatten().any(|v| {
+        v["name"] == template["metadata"]["name"] && s(v, "/persistentVolumeClaim/claimName") == claim
+    })
+}
+
+/// An orphan must belong to this set by identity and selector. Never claim
+/// a similarly labelled Pod with unrelated storage just to scale it down.
+fn member_pods(api: &ApiState, sts: &Value) -> Result<Vec<Value>, ApiError> {
+    let (ns, name) = util::ns_name(sts);
+    let uid = util::uid(sts);
+    let selector = LabelSelector::from_object(sts.pointer("/spec/selector"));
+    let mut members = Vec::new();
+    for mut pod in api.store().list("", "pods", Some(&ns)).0 {
+        if util::controlled_by(&pod, &uid) {
+            members.push(pod);
+            continue;
+        }
+        let Some(ord) = ordinal_of(&name, &pod) else { continue };
+        if !util::is_active(&pod) || util::controller_of(&pod).is_some()
+            || !selector.as_ref().is_some_and(|sel| !sel.is_empty() && sel.matches(&pod))
+            || !templates(sts).all(|t| uses_claim(&pod, t, &claim_name(t, &name, ord)))
+        {
+            continue;
+        }
+        let mut refs = pod["metadata"]["ownerReferences"].as_array().cloned().unwrap_or_default();
+        if refs.iter().any(|r| r["kind"] == "StatefulSet" && r["name"] == name && r["uid"] != uid) {
+            continue;
+        }
+        refs.retain(|r| r["uid"] != uid);
+        refs.push(util::owner_ref(sts));
+        pod["metadata"]["ownerReferences"] = Value::Array(refs);
+        members.push(api.update_object_fenced("", "pods", pod, owner_fence(sts, None))?);
+    }
+    Ok(members)
+}
+
+/// A scaled-down Pod owns its claims only for whenScaled=Delete. In all
+/// other cases whenDeleted decides whether the set owns them. GC removes
+/// dependents after the owner actually disappears, respecting other owners.
+fn sync_claims(api: &ApiState, sts: &Value, pod: &Value, ord: i64, scaled_down: bool) -> Result<bool, ApiError> {
     let (ns, set) = util::ns_name(sts);
-    let delete_with_set = s(sts, "/spec/persistentVolumeClaimRetentionPolicy/whenDeleted") == "Delete";
-    for template in sts.pointer("/spec/volumeClaimTemplates").and_then(Value::as_array).into_iter().flatten() {
+    let creating = s(pod, "/metadata/uid").is_empty();
+    let owner = if scaled_down && s(sts, "/spec/persistentVolumeClaimRetentionPolicy/whenScaled") == "Delete" {
+        Some(pod)
+    } else if s(sts, "/spec/persistentVolumeClaimRetentionPolicy/whenDeleted") == "Delete" {
+        Some(sts)
+    } else {
+        None
+    };
+    for template in templates(sts) {
         let claim = claim_name(template, &set, ord);
-        if api.get_object("", "persistentvolumeclaims", &ns, &claim).is_some() {
+        if !uses_claim(pod, template, &claim) {
+            continue;
+        }
+        if let Some(mut pvc) = api.get_object("", "persistentvolumeclaims", &ns, &claim) {
+            let refs = pvc["metadata"]["ownerReferences"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let matches = |r: &Value, obj: &Value| {
+                r["kind"] == obj["kind"] && r["apiVersion"] == obj["apiVersion"] && r["name"] == obj["metadata"]["name"]
+            };
+            if util::is_deleting(&pvc) || refs.iter().any(|r| {
+                [sts, pod].iter().any(|o| matches(r, o) && r["uid"] != o["metadata"]["uid"])
+            }) {
+                // An old UID is still responsible for this claim. Do not
+                // rescue it from GC or mount it in the replacement Pod.
+                if creating { return Ok(false); }
+                continue;
+            }
+            let mut wanted: Vec<_> = refs.iter().filter(|r| !matches(r, sts) && !matches(r, pod)).cloned().collect();
+            if let Some(owner) = owner && !wanted.iter().any(|r| r["controller"] == true) {
+                wanted.push(util::owner_ref(owner));
+            }
+            if wanted != refs {
+                pvc["metadata"]["ownerReferences"] = Value::Array(wanted);
+                api.update_object_fenced("", "persistentvolumeclaims", pvc, owner_fence(sts, (!creating).then_some(pod)))?;
+            }
+            continue;
+        }
+        if !creating && (scaled_down || util::phase(pod) != "Pending") {
             continue;
         }
         let mut labels = template.pointer("/metadata/labels").cloned().unwrap_or_else(|| json!({}));
@@ -185,8 +302,8 @@ fn ensure_claims(api: &ApiState, sts: &Value, ord: i64) -> Result<(), ApiError> 
         if let Some(annotations) = template.pointer("/metadata/annotations") {
             meta["annotations"] = annotations.clone();
         }
-        if delete_with_set {
-            meta["ownerReferences"] = json!([util::owner_ref(sts)]);
+        if let Some(owner) = owner {
+            meta["ownerReferences"] = json!([util::owner_ref(owner)]);
         }
         let pvc = json!({
             "apiVersion": "v1",
@@ -194,13 +311,13 @@ fn ensure_claims(api: &ApiState, sts: &Value, ord: i64) -> Result<(), ApiError> 
             "metadata": meta,
             "spec": template.get("spec").cloned().unwrap_or_else(|| json!({})),
         });
-        match api.create_object("", "persistentvolumeclaims", Some(&ns), pvc) {
+        match api.create_object_fenced("", "persistentvolumeclaims", Some(&ns), pvc, None, owner_fence(sts, None)) {
             Ok(_) => {}
-            Err(e) if e.is_already_exists() => {}
+            Err(e) if e.is_already_exists() => return Ok(false),
             Err(e) => return Err(e),
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn pod_for(sts: &Value, template: &Value, ord: i64, revision: &str) -> Value {
@@ -222,11 +339,7 @@ fn pod_for(sts: &Value, template: &Value, ord: i64, revision: &str) -> Value {
         pod["spec"]["subdomain"] = json!(service);
     }
     // Each claim template becomes a volume backed by this pod's own claim.
-    let claims: Vec<(String, String)> = sts
-        .pointer("/spec/volumeClaimTemplates")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    let claims: Vec<(String, String)> = templates(sts)
         .map(|t| (util::name(t), claim_name(t, &set, ord)))
         .collect();
     if !claims.is_empty() {
@@ -303,6 +416,8 @@ mod tests {
         let named = |n: &str| json!({"metadata": {"name": n}});
         assert_eq!(ordinal_of("web", &named("web-3")), Some(3));
         assert_eq!(ordinal_of("web", &named("web-x")), None);
+        assert_eq!(ordinal_of("web", &named("web-03")), None);
+        assert_eq!(ordinal_of("web", &named("web--1")), None);
         assert_eq!(ordinal_of("web", &named("db-1")), None);
         assert_eq!(ordinal_of("web", &named("web-a-1")), None);
     }
@@ -370,6 +485,146 @@ mod tests {
         reconcile(&api, "default", "web").unwrap();
         let pvc = api.get_object("", "persistentvolumeclaims", "default", "data-web-0").unwrap();
         assert!(pvc.pointer("/metadata/ownerReferences").is_none());
+    }
+
+    fn with_claims(api: &ApiState, policy: Value) -> Value {
+        let set = sts(json!({
+            "replicas": 3,
+            "persistentVolumeClaimRetentionPolicy": policy,
+            "volumeClaimTemplates": [{"metadata": {"name": "data"}, "spec": {}}]
+        }));
+        let created = api.create_object("apps", "statefulsets", Some("default"), set).unwrap();
+        settle(api);
+        created
+    }
+
+    fn claim(api: &ApiState, ord: i64) -> Option<Value> {
+        api.get_object("", "persistentvolumeclaims", "default", &format!("data-web-{ord}"))
+    }
+
+    fn collect(api: &ApiState, owner: &Value) {
+        let deleted = BTreeMap::from([("default".into(), [util::uid(owner)].into_iter().collect())]);
+        assert!(super::super::gc::collect(api, &deleted).is_empty());
+        // Run the actual storage protection controller after GC issues its
+        // delete. A claim in use must remain protected.
+        for pvc in api.store().list("", "persistentvolumeclaims", Some("default")).0 {
+            if util::is_deleting(&pvc) {
+                super::super::local_volume::reconcile_claim(api, "default", &util::name(&pvc)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn claim_retention_distinguishes_scale_down_from_set_deletion() {
+        for scaled in ["Delete", "Retain"] {
+            for deleted in ["Delete", "Retain"] {
+                let api = api();
+                let set = with_claims(&api, json!({"whenScaled": scaled, "whenDeleted": deleted}));
+                let removed = pod(&api, "web-2");
+                set_spec(&api, |s| s["replicas"] = json!(2));
+                reconcile(&api, "default", "web").unwrap();
+                let pvc = claim(&api, 2).unwrap();
+                assert!(!util::is_deleting(&pvc));
+                assert_eq!(util::controlled_by(&pvc, &util::uid(&removed)), scaled == "Delete");
+                assert_eq!(util::controlled_by(&pvc, &util::uid(&set)), scaled == "Retain" && deleted == "Delete");
+                collect(&api, &removed);
+                assert_eq!(claim(&api, 2).is_none(), scaled == "Delete");
+                assert!(claim(&api, 1).is_some());
+                api.delete_named("apps", "statefulsets", "default", "web").unwrap();
+                collect(&api, &set);
+                assert_eq!(claim(&api, 1).is_none(), deleted == "Delete");
+                assert_eq!(claim(&api, 2).is_none(), scaled == "Delete" || deleted == "Delete");
+            }
+        }
+    }
+
+    #[test]
+    fn adopted_pod_claim_waits_for_gc_on_rapid_scale_up() {
+        let api = api();
+        with_claims(&api, json!({"whenScaled": "Delete"}));
+        let mut orphan = pod(&api, "web-2");
+        orphan["metadata"]["ownerReferences"] = json!([]);
+        let removed = api.update_object("", "pods", orphan).unwrap();
+        let old = claim(&api, 2).unwrap();
+        set_spec(&api, |s| s["replicas"] = json!(1));
+        reconcile(&api, "default", "web").unwrap();
+        assert_eq!(pod_names(&api), ["web-0", "web-1"]);
+        assert!(util::controlled_by(&claim(&api, 2).unwrap(), &util::uid(&removed)));
+        set_spec(&api, |s| s["replicas"] = json!(3));
+        assert!(reconcile(&api, "default", "web").unwrap().is_some());
+        assert_eq!(pod_names(&api), ["web-0", "web-1"]);
+        assert!(util::controller_of(&claim(&api, 1).unwrap()).is_none());
+        collect(&api, &removed);
+        settle(&api);
+        assert_ne!(util::uid(&claim(&api, 2).unwrap()), util::uid(&old));
+        assert_ne!(util::uid(&pod(&api, "web-2")), util::uid(&removed));
+    }
+
+    #[test]
+    fn policy_changes_preserve_external_and_stale_owners() {
+        let api = api();
+        let set = with_claims(&api, json!({}));
+        let foreign = json!({"apiVersion": "v1", "kind": "ConfigMap", "name": "other", "uid": "other", "controller": true});
+        let mut shared = foreign.clone();
+        shared.as_object_mut().unwrap().remove("controller");
+        let mut stale = util::owner_ref(&set);
+        stale["uid"] = json!("old-set");
+        for (ord, owner) in [(0, &stale), (1, &shared), (2, &foreign)] {
+            let mut pvc = claim(&api, ord).unwrap();
+            pvc["metadata"]["ownerReferences"] = json!([owner]);
+            api.update_object("", "persistentvolumeclaims", pvc).unwrap();
+        }
+        set_spec(&api, |s| s["persistentVolumeClaimRetentionPolicy"] = json!({"whenDeleted": "Delete", "whenScaled": "Delete"}));
+        reconcile(&api, "default", "web").unwrap();
+        assert_eq!(claim(&api, 0).unwrap()["metadata"]["ownerReferences"], json!([stale]));
+        assert_eq!(claim(&api, 1).unwrap()["metadata"]["ownerReferences"], json!([shared, util::owner_ref(&set)]));
+        let removed = pod(&api, "web-2");
+        set_spec(&api, |s| s["replicas"] = json!(2));
+        reconcile(&api, "default", "web").unwrap();
+        collect(&api, &removed);
+        assert_eq!(claim(&api, 2).unwrap()["metadata"]["ownerReferences"], json!([foreign]));
+        set_spec(&api, |s| s["persistentVolumeClaimRetentionPolicy"] = json!({}));
+        reconcile(&api, "default", "web").unwrap();
+        assert_eq!(claim(&api, 1).unwrap()["metadata"]["ownerReferences"], json!([shared]));
+    }
+
+    #[test]
+    fn claim_transfer_rejects_outdated_scale_and_pod_revisions() {
+        let api = api();
+        with_claims(&api, json!({"whenScaled": "Delete"}));
+        let pod = pod(&api, "web-2");
+        let set = || api.get_object("apps", "statefulsets", "default", "web").unwrap();
+        set_spec(&api, |s| s["replicas"] = json!(2));
+        let old = set();
+        set_spec(&api, |s| s["replicas"] = json!(3));
+        assert!(sync_claims(&api, &old, &pod, 2, true).unwrap_err().is_conflict());
+        assert!(api.delete_current_guarded("", "pods", &pod, owner_fence(&old, None).guard).unwrap_err().is_conflict());
+        set_spec(&api, |s| s["replicas"] = json!(2));
+        api.delete_named("", "pods", "default", "web-2").unwrap();
+        assert!(sync_claims(&api, &set(), &pod, 2, true).unwrap_err().is_conflict());
+        assert!(util::controller_of(&claim(&api, 2).unwrap()).is_none());
+    }
+
+    #[test]
+    fn stale_scale_down_cannot_mark_an_assigned_pod_for_deletion() -> anyhow::Result<()> {
+        for grace in [0, 30] {
+            let api = api();
+            let node = api.create_object("", "nodes", None, json!({"metadata": {"name": "worker"}}))?;
+            util::write_status(&api, "", "nodes", &node, json!({"conditions": [{"type": "Ready", "status": "True"}]}))?;
+            let mut set = sts(json!({"replicas": 1, "ordinals": {"start": 3}}));
+            set["spec"]["template"]["spec"]["nodeName"] = json!("worker");
+            set["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] = json!(grace);
+            api.create_object("apps", "statefulsets", Some("default"), set)?;
+            settle(&api);
+            let current = pod(&api, "web-3");
+            set_spec(&api, |s| s["replicas"] = json!(0));
+            let stale = api.get_object("apps", "statefulsets", "default", "web").unwrap();
+            set_spec(&api, |s| s["replicas"] = json!(1));
+            let deletion = api.delete_current_guarded("", "pods", &current, owner_fence(&stale, None).guard);
+            assert!(deletion.unwrap_err().is_conflict());
+            assert_eq!(pod(&api, "web-3"), current);
+        }
+        Ok(())
     }
 
     #[test]

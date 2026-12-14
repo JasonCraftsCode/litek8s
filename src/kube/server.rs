@@ -5514,7 +5514,7 @@ impl ApiState {
         mut old: Value,
         mut expected: Option<u64>,
         grace: Option<i64>,
-        precondition: Option<(ObjectKey, u64)>,
+        mut precondition: Option<(ObjectKey, u64)>,
         peer: Option<&EventPeerView>,
     ) -> Result<Value, StoreError> {
         let mut marked_force = false;
@@ -5529,7 +5529,7 @@ impl ApiState {
                     None => 30,
                 }
             };
-            if let Some(marked) = self.graceful_pod_delete(key, &old, expected, node, grace)? {
+            if let Some(marked) = self.graceful_pod_delete(key, &old, expected, node, grace, precondition.clone())? {
                 return Ok(marked);
             }
             if grace == 0 && !node.is_empty()
@@ -5539,7 +5539,9 @@ impl ApiState {
                 // see the same intent whether they process the update or the deletion.
                 old["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
                 old["metadata"]["deletionGracePeriodSeconds"] = json!(0);
-                old = self.store.update(key.clone(), old, expected)?;
+                // The first write commits the deletion decision. After it
+                // succeeds, finishing deletion no longer depends on the owner.
+                old = self.store.mutate(MutationKind::Update, key.clone(), Some(old), expected, precondition.take())?;
                 expected = resource_version(&old);
                 marked_force = true;
             }
@@ -5894,6 +5896,7 @@ impl ApiState {
         expected: Option<u64>,
         node: &str,
         grace: i64,
+        precondition: Option<(ObjectKey, u64)>,
     ) -> Result<Option<Value>, StoreError> {
         if grace == 0 {
             return Ok(None);
@@ -5919,7 +5922,7 @@ impl ApiState {
         {
             marked["metadata"]["generation"] = json!(generation.saturating_add(1));
         }
-        self.store.update(key.clone(), marked, expected).map(Some)
+        self.store.mutate(MutationKind::Update, key.clone(), Some(marked), expected, precondition).map(Some)
     }
 
     #[cfg(test)]
@@ -9809,6 +9812,14 @@ impl ApiState {
 
     /// Delete only the resource version on which a controller made its decision.
     pub(crate) fn delete_current(&self, group: &str, plural: &str, obj: &Value) -> Result<Value, ApiError> {
+        self.delete_current_guarded(group, plural, obj, None)
+    }
+
+    /// A controller can also require the owner's revision to match at the
+    /// first deletion write, including a Pod's graceful termination mark.
+    pub(crate) fn delete_current_guarded(
+        &self, group: &str, plural: &str, obj: &Value, guard: Option<super::store::RevisionGuard>,
+    ) -> Result<Value, ApiError> {
         let rt = self.internal_rt(group, plural)?;
         let ns = meta(obj).get("namespace").and_then(Value::as_str).unwrap_or_default();
         let name = name_of(obj);
@@ -9819,7 +9830,8 @@ impl ApiState {
             &mut self.service_allocation(false),
         )?;
         self.check_default_service_cidr_delete(&rt, &name)?;
-        self.delete_object(&rt, &key, obj.clone(), resource_version(obj))
+        let precondition = guard.map(|g| (g.key, g.rv));
+        self.delete_object_grace(&rt, &key, obj.clone(), resource_version(obj), None, precondition)
             .map_err(|e| ApiError::from_store(e, &rt, &name))
     }
 
