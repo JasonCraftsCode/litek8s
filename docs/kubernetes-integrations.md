@@ -402,6 +402,11 @@ use the crun image store.
 
 ## CSI and local StorageClasses
 
+New StorageClasses default to `reclaimPolicy: Delete` and
+`volumeBindingMode: Immediate`. Specify `Retain` at creation if the
+provisioner must preserve data after a claim is deleted. Create a new
+class to change either setting. Existing PVs keep their own policy.
+
 Enable CSI on the server and on the privileged Linux nodes that run
 the driver and volume consumers. Install driver sidecars with their
 published RBAC. Use the registrar socket directory

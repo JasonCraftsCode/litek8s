@@ -7496,6 +7496,22 @@ impl ApiState {
                     super::podsecurity::keep_annotations(obj, old);
                 }
             }
+            ("storage.k8s.io", "StorageClass") => {
+                // The CSI sidecar copies the class policy onto each dynamically
+                // provisioned PV. Static PVs have a separate retention policy.
+                for (key, default) in [("reclaimPolicy", "Delete"), ("volumeBindingMode", "Immediate")] {
+                    if obj[key].is_null() {
+                        obj[key] = json!(default);
+                    }
+                    if let Some(previous) = old {
+                        let before = previous.get(key).filter(|v| !v.is_null());
+                        let changed = before.map_or_else(|| obj[key] != default, |v| obj[key] != *v);
+                        if changed {
+                            return Err(ApiError::invalid_fields(rt, &name, &[format!("{key}: field is immutable")]));
+                        }
+                    }
+                }
+            }
             ("", "PersistentVolumeClaim") => {
                 defaults::pvc(obj, old);
                 if old.is_none() && obj.pointer("/spec/storageClassName").is_none_or(Value::is_null) {
@@ -13472,6 +13488,36 @@ mod tests {
                 assert_eq!(api.get_object(GROUP, "resourceclaims", "default", "claim").unwrap(), expected);
             }
         }
+    }
+
+    #[test]
+    fn dynamic_storage_classes_default_before_provisioning_and_keep_retention_explicit() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let group = "storage.k8s.io";
+        for name in ["omitted", "null", "retain"] {
+            let mut request = json!({"metadata":{"name":name}, "provisioner":"test.csi"});
+            if name == "null" {
+                request["reclaimPolicy"] = Value::Null;
+                request["volumeBindingMode"] = Value::Null;
+            } else if name == "retain" {
+                request["reclaimPolicy"] = json!("Retain");
+                request["volumeBindingMode"] = json!("WaitForFirstConsumer");
+            }
+            api.create_object(group, "storageclasses", None, request)?;
+            let mut stored = api.get_object(group, "storageclasses", "", name).unwrap();
+            let (policy, binding) = if name == "retain" { ("Retain", "WaitForFirstConsumer") } else { ("Delete", "Immediate") };
+            assert_eq!(stored["reclaimPolicy"], policy);
+            assert_eq!(stored["volumeBindingMode"], binding);
+            stored["metadata"]["labels"] = json!({"verified":"true"});
+            let mut updated = api.update_object(group, "storageclasses", stored)?;
+            assert_eq!(updated["reclaimPolicy"], policy);
+            if name == "retain" {
+                updated.as_object_mut().unwrap().remove("reclaimPolicy");
+                assert!(api.update_object(group, "storageclasses", updated).is_err());
+                assert_eq!(api.get_object(group, "storageclasses", "", name).unwrap()["reclaimPolicy"], "Retain");
+            }
+        }
+        Ok(())
     }
 
     #[test]
