@@ -1,6 +1,7 @@
 """Offline runner fixtures. Run with python3 -m unittest discover -s compat -p test_conformance.py."""
 
 from contextlib import redirect_stdout
+import csv
 import io
 import json
 from pathlib import Path
@@ -257,6 +258,33 @@ class ProfileTests(unittest.TestCase):
                     runner.arguments()
         with patch("sys.argv", base + ["--list-only"]):
             self.assertEqual(1, runner.arguments().nodes)
+
+    def test_inventory_preserves_unselected_names_and_cross_profile_coverage(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "inventory.csv"
+            names = [FOCUSED, "[sig-storage] something else [Serial]"]
+            with patch.object(nonconformance, "suites", return_value={
+                "bundled": {"priority": "P0", "specs": [FOCUSED]},
+                "plugin": {"priority": "P1", "specs": [FOCUSED]},
+            }):
+                nonconformance.write_inventory(path, names)
+            with path.open() as out:
+                rows = list(csv.DictReader(out))
+            self.assertEqual([r["spec"] for r in rows], names)
+            self.assertEqual((rows[0]["P0"], rows[0]["P1"]), ("bundled", "plugin"))
+            self.assertEqual((rows[1]["phase"], rows[1]["P1"]), ("serial", ""))
+
+    def test_case_export_preserves_process_failure_and_skips(self):
+        run = {**RUN, "non_conformance": "csi", "revision": "abc123"}
+        cases = [("parallel", reporter.Case(name, state, "", True)) for name, state in
+                 zip(nonconformance.suites()["csi"]["specs"], ("passed", "skipped", "missing"))]
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "cases.csv"
+            nonconformance.write_results(path, run, cases, True)
+            with path.open() as out:
+                rows = list(csv.DictReader(out))
+            self.assertEqual([r["status"] for r in rows], ["passed", "skipped", "missing"])
+            self.assertEqual({r["suite_verdict"] for r in rows}, {"failed"})
 
     def test_manifest_detects_name_and_phase_drift(self):
         with self.assertRaisesRegex(ValueError, "SHA-256"):

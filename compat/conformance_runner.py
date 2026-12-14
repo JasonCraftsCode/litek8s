@@ -152,7 +152,9 @@ def preflight(binary, args, out):
     list_path = out / "list-tests.txt"
     if capture([binary / "e2e.test", "--list-tests"], list_path):
         raise ValueError("e2e.test --list-tests failed. See list-tests.txt")
-    check_inventory(args.version, list_path, non_conformance=bool(args.non_conformance))
+    others = check_inventory(args.version, list_path, non_conformance=bool(args.non_conformance))
+    if args.non_conformance:
+        nonconformance.write_inventory(out / "inventory.csv", others)
 
     selection = {}
     for phase in PHASES[:1] if args.no_serial else PHASES:
@@ -280,6 +282,8 @@ def main():
     (out / "exit-codes").write_text("".join(f"{p} exit {code}\n" for p, code in run["exit_codes"].items()))
     (out / "seconds").write_text(f"{run['seconds']}\n")
     rows, problems, failed = summarize(out, run, selection)
+    if args.non_conformance and not args.list_only:
+        nonconformance.write_results(out / "cases.csv", run, rows, failed)
     with (out / "summary.md").open("w") as summary, redirect_stdout(summary):
         print_summary(run, selection, rows, problems, failed)
     print("\n".join((out / "summary.md").read_text().splitlines()[:30]))

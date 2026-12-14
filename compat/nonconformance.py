@@ -1,5 +1,6 @@
 """Exact, profile-specific upstream e2e selections outside Kubernetes conformance."""
 
+import csv
 import hashlib
 import json
 from pathlib import Path
@@ -88,3 +89,31 @@ def verify_fixture(profile, nodes, kubectl, kubeconfig, out):
         return json.loads(result)
 
     check_fixture(profile, nodes, get)
+
+
+def write_inventory(path, names):
+    """Include the backlog once, even if several profiles cover the same spec."""
+    groups = suites()
+    with path.open("w", newline="") as out:
+        rows = csv.writer(out, lineterminator="\n")
+        rows.writerow(["spec", "phase", "P0", "P1"])
+        for name in sorted(names):
+            selected = [key for key, group in groups.items() if name in group["specs"]]
+            rows.writerow([name, "serial" if "[Serial]" in name else "parallel", *(
+                " ".join(key for key in selected if groups[key]["priority"] == priority)
+                for priority in ("P0", "P1")
+            )])
+
+
+def write_results(path, run, rows, failed):
+    """Keep the case result separate from the verdict on the whole run."""
+    key = run["non_conformance"]
+    group = suite(run["suite_version"], key)
+    with path.open("w", newline="") as out:
+        writer = csv.writer(out, lineterminator="\n")
+        writer.writerow(["spec", "phase", "profile", "suite", "priority", "revision",
+                         "node_platforms", "status", "suite_verdict"])
+        for phase, case in rows:
+            writer.writerow([case.name, phase, group["profile"], key, group["priority"],
+                             run.get("revision"), run.get("node_platforms"), case.status,
+                             "failed" if failed else "passed"])

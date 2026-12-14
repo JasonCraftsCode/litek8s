@@ -47,6 +47,7 @@ def check_inventory(version, path, *, non_conformance=False):
     if non_conformance:
         nonconformance.check_inventory(others)
     check_names(inventory(version), listed, "--list-tests")
+    return others
 
 
 def check_names(expected, actual, context):
