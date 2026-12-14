@@ -183,7 +183,11 @@ pub(crate) fn reconcile(api: &ApiState, name: &str, health: Option<&Health>) -> 
 /// Set Ready=False on the node's pods, so Endpoints drop them.
 fn mark_pods_not_ready(api: &ApiState, node: &str) -> Result<(), ApiError> {
     for pod in pods_on(api, node) {
-        if !util::condition_true(&pod, "Ready") {
+        // A gate might open before this node comes back. Keep the pod
+        // unavailable until a new node report confirms container readiness.
+        if !util::condition(&pod, "Ready").is_some_and(|c| {
+            c["status"] == "True" || c["reason"] == "ReadinessGatesNotReady"
+        }) {
             continue;
         }
         let mut status = pod.get("status").cloned().unwrap_or_else(|| json!({}));
@@ -206,6 +210,30 @@ fn mark_pods_not_ready(api: &ApiState, node: &str) -> Result<(), ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_a_readiness_gate_cannot_revive_a_pod_on_a_lost_node() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "web"}, "spec": {
+                "containers": [{"name": "app", "image": "busybox"}],
+                "readinessGates": [{"conditionType": "example.org/serve"}]
+            }
+        }))?;
+        let mut pod = api.bind_scheduled_pod(pod, "node")?;
+        pod["status"] = json!({"phase": "Running", "conditions": [
+            {"type": "Ready", "status": "True"}, {"type": "ContainersReady", "status": "True"}
+        ]});
+        let pod = api.update_status("", "pods", pod)?;
+        assert!(!util::is_ready(&pod));
+        mark_pods_not_ready(&api, "node")?;
+        let mut pod = api.get_object("", "pods", "default", "web").unwrap();
+        pod["status"]["conditions"].as_array_mut().unwrap().push(json!({"type": "example.org/serve", "status": "True"}));
+        let pod = api.update_status("", "pods", pod)?;
+        assert!(!util::is_ready(&pod));
+        assert_eq!(util::condition(&pod, "Ready").unwrap()["reason"], "NodeNotReady");
+        Ok(())
+    }
 
     #[test]
     fn taints_follow_ready() {

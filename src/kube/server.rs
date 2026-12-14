@@ -4119,6 +4119,55 @@ fn mark_pod_scheduled(pod: &mut Value) {
     patch::merge_patch(pod, &json!({"status": {"conditions": conditions}}));
 }
 
+/// Node reports and controller patches both pass through the status strategy.
+/// Recompute Ready here so gate-only changes take effect without waiting for
+/// a container change, and a fresh node report cannot bypass a closed gate.
+fn apply_pod_readiness_gates(old: &Value, status: &mut Value) {
+    use super::controllers::util;
+    let Some(gates) = old.pointer("/spec/readinessGates").and_then(Value::as_array).filter(|g| !g.is_empty()) else { return };
+    let Some(conditions) = status.get_mut("conditions").and_then(Value::as_array_mut) else { return };
+    let Some(index) = conditions.iter().position(|c| c["type"] == "Ready") else { return };
+    // Never undo a failed probe, a terminal phase, or a node controller's
+    // NodeNotReady condition just because a gate opened.
+    if conditions[index]["status"] == "True" || conditions[index]["reason"] == "ReadinessGatesNotReady" {
+        let mut messages = Vec::new();
+        for gate in gates {
+            let kind = util::s(gate, "/conditionType");
+            match conditions.iter().find(|c| c["type"] == kind) {
+                None => messages.push(format!("corresponding condition of pod readiness gate {kind:?} does not exist.")),
+                Some(c) if c["status"] != "True" => messages.push(format!(
+                    "the status of pod readiness gate {kind:?} is not \"True\", but {}", util::s(c, "/status")
+                )),
+                _ => {}
+            }
+        }
+        let containers_ready = conditions.iter().any(|c| c["type"] == "ContainersReady" && c["status"] == "True");
+        let ready = &mut conditions[index];
+        if !containers_ready {
+            ready["status"] = json!("False");
+            ready["reason"] = json!("ContainersNotReady");
+            ready.as_object_mut().unwrap().remove("message");
+        } else if messages.is_empty() {
+            ready["status"] = json!("True");
+            let fields = ready.as_object_mut().unwrap();
+            fields.remove("reason");
+            fields.remove("message");
+        } else {
+            ready["status"] = json!("False");
+            ready["reason"] = json!("ReadinessGatesNotReady");
+            ready["message"] = json!(messages.join(", "));
+        }
+    }
+    // The node timestamps container readiness. Pod readiness may transition
+    // earlier or later, depending on the controller's gate updates.
+    let ready = &mut conditions[index];
+    ready["lastTransitionTime"] = util::condition(old, "Ready")
+        .filter(|c| c["status"] == ready["status"])
+        .and_then(|c| c.get("lastTransitionTime"))
+        .cloned()
+        .unwrap_or_else(|| json!(now_rfc3339()));
+}
+
 fn preserve_pod_observed_generation(old: &Value, status: &mut Value) {
     if status.is_null() && old.pointer("/status/observedGeneration").is_some() {
         *status = json!({});
@@ -6503,6 +6552,7 @@ impl ApiState {
             if is_pods(rt) {
                 if let Some(status) = result_fields.get_mut("status") {
                     preserve_pod_observed_generation(old, status);
+                    apply_pod_readiness_gates(old, status);
                 } else if let Some(generation) = old.pointer("/status/observedGeneration") {
                     result_fields.insert("status".into(), json!({"observedGeneration": generation}));
                 }

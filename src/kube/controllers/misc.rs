@@ -496,6 +496,37 @@ mod tests {
     }
 
     #[test]
+    fn readiness_gate_switches_service_endpoints_without_a_container_change() {
+        let api = api();
+        web_service(&api, json!(8080));
+        let mut pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "blue", "labels": {"app": "web"}},
+            "spec": {"containers": [{"name": "c", "image": "nginx:1"}],
+                     "readinessGates": [{"conditionType": "example.org/serve"}]}
+        })).unwrap();
+        pod["status"] = json!({"phase": "Running", "podIP": "10.42.0.1", "conditions": [
+            {"type": "Ready", "status": "True"}, {"type": "ContainersReady", "status": "True"}
+        ]});
+        for gate in [None, Some("True"), Some("False")] {
+            if let Some(status) = gate {
+                crate::kube::patch::strategic_merge_patch(&mut pod, &json!({
+                    "status": {"conditions": [{"type": "example.org/serve", "status": status}]}
+                }));
+            }
+            pod = api.update_status("", "pods", pod).unwrap();
+            assert!(util::condition_true(&pod, "ContainersReady"));
+            reconcile_service(&api, "default", "web").unwrap();
+            let ready = gate == Some("True");
+            let subset = &endpoints(&api, "web").unwrap()["subsets"][0];
+            assert_eq!(ips(&subset[if ready { "addresses" } else { "notReadyAddresses" }]), ["10.42.0.1"]);
+            let slice = &slices(&api, "web")[0];
+            assert_eq!(slice["endpoints"][0]["conditions"], json!({
+                "ready": ready, "serving": ready, "terminating": false
+            }));
+        }
+    }
+
+    #[test]
     fn endpoints_list_matching_pods_split_by_readiness() {
         let api = api();
         web_service(&api, json!(8080));

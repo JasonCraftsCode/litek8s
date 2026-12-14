@@ -2127,8 +2127,8 @@ fn waiting_events(pod: &Value, status: &Value) -> Vec<(&'static str, &'static st
     out
 }
 
-/// Store a pod status reported by its node, keeping conditions owned by the
-/// control plane (PodScheduled, DisruptionTarget).
+/// Replace only node-owned conditions. Controllers can update readiness
+/// gates independently, even while this report is in flight.
 fn apply_pod_status(api: &ApiState, node: &str, ns: &str, name: &str, uid: &str, reported: Value, fence: &CommitFence) {
     for _ in 0..8 {
         let Some(pod) = api.get_object("", "pods", ns, name) else { return };
@@ -2143,7 +2143,9 @@ fn apply_pod_status(api: &ApiState, node: &str, ns: &str, name: &str, uid: &str,
         }
         let mut conditions: Vec<Value> = util::conditions_of(&pod)
             .into_iter()
-            .filter(|c| matches!(util::s(c, "/type"), "PodScheduled" | "DisruptionTarget"))
+            .filter(|c| !matches!(util::s(c, "/type"),
+                "PodReadyToStartContainers" | "Initialized" | "Ready" | "ContainersReady"
+                | "PodResizePending" | "PodResizeInProgress"))
             .collect();
         if let Some(generation) = observed
             && let Some(scheduled) = conditions.iter_mut().find(|condition| condition["type"] == "PodScheduled")
@@ -2196,6 +2198,58 @@ fn apply_pod_status(api: &ApiState, node: &str, ns: &str, name: &str, uid: &str,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readiness_gates_survive_node_reports_and_follow_status_patches() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "app"}, "spec": {
+                "containers": [{"name": "app", "image": "busybox"}],
+                "readinessGates": [{"conditionType": "example.org/a"}, {"conditionType": "example.org/b"}]
+            }
+        }))?;
+        let uid = util::uid(&api.bind_scheduled_pod(pod, "worker")?);
+        let current = || api.get_object("", "pods", "default", "app").unwrap();
+        let report = |ready: bool| {
+            let status = if ready { "True" } else { "False" };
+            apply_pod_status(&api, "worker", "default", "app", &uid, json!({
+                "phase": "Running", "conditions": [
+                    {"type": "Ready", "status": status, "lastTransitionTime": "2020-01-01T00:00:00Z"},
+                    {"type": "ContainersReady", "status": status}
+                ],
+            }), &CommitFence::default());
+            current()
+        };
+        let patch = |kind: &str, status: &str| {
+            let mut pod = current();
+            crate::kube::patch::strategic_merge_patch(&mut pod, &json!({
+                "status": {"conditions": [{"type": kind, "status": status}]}
+            }));
+            api.update_status("", "pods", pod)
+        };
+
+        let initial = report(true);
+        assert!(util::condition_true(&initial, "ContainersReady"));
+        let ready = util::condition(&initial, "Ready").unwrap();
+        assert_eq!(ready["status"], "False");
+        assert_eq!(ready["reason"], "ReadinessGatesNotReady");
+        assert!(util::s(ready, "/message").contains("example.org/a"));
+        assert!(!util::is_ready(&patch("example.org/a", "True")?));
+        let refreshed = report(true);
+        assert!(util::condition_true(&refreshed, "example.org/a"));
+        assert_eq!(util::condition(&refreshed, "Ready").unwrap()["lastTransitionTime"], ready["lastTransitionTime"]);
+        assert!(util::is_ready(&patch("example.org/b", "True")?));
+        let open = report(true);
+        assert!(util::is_ready(&open));
+        assert!(util::condition(&open, "Ready").unwrap().get("reason").is_none());
+        assert!(!util::is_ready(&patch("example.org/a", "False")?));
+        assert!(!util::is_ready(&report(true)));
+        assert!(!util::is_ready(&patch("example.org/a", "Unknown")?));
+        assert!(!util::is_ready(&report(false)));
+        assert!(!util::is_ready(&patch("example.org/a", "True")?));
+        assert!(util::is_ready(&report(true)));
+        Ok(())
+    }
 
     #[test]
     fn pod_observed_generation_keeps_the_newest_report() -> anyhow::Result<()> {
