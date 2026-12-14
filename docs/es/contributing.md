@@ -102,6 +102,61 @@ desechable de prueba y ejecuta `compat/conformance.sh --target litek8s`.
 Consulta `compat/conformance.sh --help` para ver las versiones de la suite y
 las opciones de validación. [Resultados](../../compat/CONFORMANCE.md)
 
+### Pruebas de Kubernetes fuera de la suite de conformidad
+
+Las [selecciones de v1.37.3](../../compat/conformance-data/nonconformance-v1.37.3.json)
+fijan los nombres exactos de las pruebas originales. P0 cubre el control de
+acceso, el aislamiento, la retención de datos, la disponibilidad y las
+regresiones confirmadas. P1 cubre el uso habitual de la API y la CLI, las
+sondas, el tráfico de Services, la planificación y la asignación opcional
+de dispositivos. Los casos que fallan siguen en la selección mientras se
+investigan. Mantén los resultados de cada perfil separados de los
+[462 casos de conformidad](../../compat/CONFORMANCE.md) y del corpus de Helm.
+
+Consulta las opciones con `compat/conformance.sh --help`. Para obtener un
+inventario sin cluster, ejecuta
+`compat/conformance.sh --non-conformance bundled-access --list-only`.
+El ejecutor verifica el inventario completo, incluidos los 2744 nombres
+fuera de la suite de conformidad, y comprueba la selección paralela y en
+serie mediante una simulación. Cada caso figura una vez en `inventory.csv`.
+Una columna de prioridad vacía indica que ninguna suite con esa prioridad
+seleccionó el caso.
+
+Usa un cluster nuevo de tres nodos por perfil. Define `LITEK8S_BIN` con
+la ruta absoluta del binario de Linux y `BENCH_IMAGE_SHA256` con el hash
+de la imagen de Ubuntu según la [guía de VM](../../bench/SPEC13-FOOTPRINT.md).
+Reserva un puerto de LAN exclusivo. El ejecutor comprueba el UID del cluster
+antes de empezar. Este ejemplo de Bash ejecuta la suite de acceso.
+
+```bash
+(
+  set -eu
+  export BENCH_WORK="$(mktemp -d)" BENCH_LAN_PORT=47860
+  export SPEC12_PROFILE=bundled KUBECONFIG="$BENCH_WORK/spec12.kubeconfig"
+  bench/spec12-cluster.sh up
+  trap 'bench/spec12-cluster.sh down' EXIT
+  bench/spec13-conformance-driver.sh "$BENCH_WORK/access" \
+    --non-conformance bundled-access --seed 137003 --nodes 1
+)
+```
+
+| Suite | Configuración antes de crear el cluster |
+| --- | --- |
+| `bundled-*` | `SPEC12_PROFILE=bundled`, nodos pequeños, crun, red y almacenamiento local integrados |
+| `containerd` | `SPEC12_PROFILE=containerd`, CRI y CNI externos, sin pruebas del proveedor de políticas |
+| `csi` | `SPEC12_PROFILE=csi SPEC12_CSI_DEFAULT=1`, controlador hostpath registrado como único aprovisionador predeterminado |
+| `dra` | `SPEC12_PROFILE=bundled SPEC12_ENABLE_DRA=1`, controlador de prueba de Kubernetes y casos de solicitudes de recursos |
+
+Las ejecuciones reales requieren el `KUBECONFIG` explícito del cluster de
+prueba. Comprueban la configuración de integración, el estado de los nodos,
+el runtime y la clase de almacenamiento predeterminada. La suite falla
+si falta un requisito, se omite un caso, falta un resultado, se duplica
+un resultado o falla una prueba o proceso. Guarda `report/cases.csv`,
+`report/run.json`, `report/selection.json` y los archivos JUnit de cada
+intento. Usa una ruta de salida nueva para cada repetición. Conserva los
+registros originales en privado porque las pruebas pueden imprimir
+credenciales. Consulta el [informe de casos](../../compat/NONCONFORMANCE.md).
+
 ## Nodos pequeños
 
 Para los benchmarks de Linux y las pruebas e2e de Kubernetes con los

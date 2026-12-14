@@ -99,6 +99,54 @@ test cluster and run `compat/conformance.sh --target litek8s`. Check
 `compat/conformance.sh --help` for suite versions and qualification options.
 See [conformance results](compat/CONFORMANCE.md).
 
+### Upstream cases outside conformance
+
+The [v1.37.3 selections](compat/conformance-data/nonconformance-v1.37.3.json)
+pin exact upstream names. P0 covers access control, isolation, data retention,
+availability and confirmed regressions. P1 covers everyday API and CLI use,
+probes, service routing, scheduling and opt-in device allocation. A failure
+stays selected while it is investigated. Keep each profile's result separate
+from the [462 conformance cases](compat/CONFORMANCE.md) and the Helm corpus.
+
+List all choices with `compat/conformance.sh --help`. For a cluster-free
+inventory, run `compat/conformance.sh --non-conformance bundled-access --list-only`.
+The runner checks the complete inventory, including the 2,744 names outside
+conformance, then verifies the parallel and serial selections by dry run.
+`inventory.csv` lists every non-conformance case once. An empty priority
+column means no suite at that priority selected the case.
+
+Use a fresh three-node fixture per profile. Set `LITEK8S_BIN` to an absolute
+Linux binary path and `BENCH_IMAGE_SHA256` to the matching Ubuntu image digest
+as in [the VM guide](bench/SPEC13-FOOTPRINT.md). Use a dedicated LAN port.
+The driver checks the cluster UID before running. The following Bash example runs the access suite.
+
+```bash
+(
+  set -eu
+  export BENCH_WORK="$(mktemp -d)" BENCH_LAN_PORT=47860
+  export SPEC12_PROFILE=bundled KUBECONFIG="$BENCH_WORK/spec12.kubeconfig"
+  bench/spec12-cluster.sh up
+  trap 'bench/spec12-cluster.sh down' EXIT
+  bench/spec13-conformance-driver.sh "$BENCH_WORK/access" \
+    --non-conformance bundled-access --seed 137003 --nodes 1
+)
+```
+
+| Suite | Settings before cluster creation |
+| --- | --- |
+| `bundled-*` | `SPEC12_PROFILE=bundled`, small nodes, crun, built-in networking and local storage |
+| `containerd` | `SPEC12_PROFILE=containerd`, external CRI and CNI, no policy-provider tests |
+| `csi` | `SPEC12_PROFILE=csi SPEC12_CSI_DEFAULT=1`, registered hostpath driver as the only default provisioner |
+| `dra` | `SPEC12_PROFILE=bundled SPEC12_ENABLE_DRA=1`, upstream test driver and claim scenarios |
+
+Live runs need the fixture's explicit `KUBECONFIG`. They verify the
+integration settings, node readiness, runtime and default storage class.
+A missing prerequisite, runtime skip, missing or duplicate result, failed
+spec or failed process fails the suite. Keep `report/cases.csv`,
+`report/run.json`, `report/selection.json` and JUnit for each attempt.
+Use a fresh output path on retry. Keep raw logs private because upstream
+tests can print credentials. See [the case report](compat/NONCONFORMANCE.md).
+
 ## Small-host fixture
 
 For bundled Linux benchmarks and bundled Kubernetes conformance and

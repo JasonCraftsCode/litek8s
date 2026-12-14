@@ -7,6 +7,9 @@ depends on. The score is the share of cases that pass against a cluster.
 Every case must pass on a reference cluster (k3s through k3d). A case that
 fails there is a bug in the case, not a compatibility gap.
 
+For the separate upstream suites, see [Kubernetes conformance](CONFORMANCE.md)
+and [the non-conformance selections and results](NONCONFORMANCE.md).
+
 ## Tiers
 
 | tier | what it covers | needs |
