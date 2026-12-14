@@ -176,8 +176,8 @@ fn merges_as_set(field: &str) -> bool {
 
 /// A strategic merge patch: like a merge patch, but lists with a merge key are
 /// merged element by element, and `$patch` / `$deleteFromPrimitiveList`
-/// directives are honoured. `$setElementOrder` and `$retainKeys` are accepted
-/// and ignored (order is kept from the target, then appended).
+/// directives are honoured. `$setElementOrder` controls keyed list ordering,
+/// including a reorder with no item changes. `$retainKeys` is ignored.
 pub fn strategic_merge_patch(target: &mut Value, patch: &Value) {
     let Value::Object(patch_map) = patch else {
         *target = patch.clone();
@@ -193,6 +193,7 @@ pub fn strategic_merge_patch(target: &mut Value, patch: &Value) {
         *target = Value::Object(Map::new());
     }
     let target_map = target.as_object_mut().unwrap();
+    let empty = Value::Array(Vec::new());
     for (key, value) in patch_map {
         if let Some(field) = key.strip_prefix("$deleteFromPrimitiveList/") {
             if let (Some(Value::Array(items)), Some(remove)) =
@@ -202,9 +203,21 @@ pub fn strategic_merge_patch(target: &mut Value, patch: &Value) {
             }
             continue;
         }
-        if key.starts_with('$') {
+        // A pure reorder has no sibling list patch. Merge zero changes
+        // into the live list, using the same order logic as a normal patch.
+        let (key, value) = if let Some(field) = key.strip_prefix("$setElementOrder/") {
+            if patch_map.contains_key(field)
+                || !target_map.get(field).is_some_and(Value::is_array)
+                || value.as_array().and_then(|order| merge_key(field, order)).is_none()
+            {
+                continue;
+            }
+            (field, &empty)
+        } else if key.starts_with('$') {
             continue;
-        }
+        } else {
+            (key.as_str(), value)
+        };
         if value.is_null() {
             target_map.remove(key);
             continue;
@@ -215,22 +228,20 @@ pub fn strategic_merge_patch(target: &mut Value, patch: &Value) {
             && let Some(addresses) = value.as_array().filter(|addresses| addresses.iter().any(|a| a["$patch"] == "replace"))
         {
             let replacement = addresses.iter().filter(|a| a["$patch"] != "replace").cloned().collect();
-            target_map.insert(key.clone(), Value::Array(replacement));
+            target_map.insert(key.to_owned(), Value::Array(replacement));
             continue;
         }
-        let existing = target_map.entry(key.clone()).or_insert(Value::Null);
+        let existing = target_map.entry(key.to_owned()).or_insert(Value::Null);
         match (existing, value) {
             (Value::Array(current), Value::Array(incoming)) => {
-                if let Some(mkey) = merge_key(key, incoming) {
+                let order = patch_map.get(&format!("$setElementOrder/{key}")).and_then(Value::as_array);
+                if let Some(mkey) = merge_key(key, order.unwrap_or(incoming)) {
                     let server_order: Vec<Value> = current.iter().filter_map(|e| e.get(mkey).cloned()).collect();
                     merge_keyed_list(current, incoming, mkey);
                     // Element order as the API server computes it: the patch's
                     // items in `$setElementOrder/<key>` (or patch) order, with
                     // server-only items merged in by their live positions.
-                    let order: Vec<Value> = match patch_map.get(&format!("$setElementOrder/{key}")).and_then(Value::as_array) {
-                        Some(o) => o.iter().filter_map(|e| e.get(mkey).cloned()).collect(),
-                        None => incoming.iter().filter_map(|e| e.get(mkey).cloned()).collect(),
-                    };
+                    let order: Vec<Value> = order.unwrap_or(incoming).iter().filter_map(|e| e.get(mkey).cloned()).collect();
                     let rank = |v: &Value| v.get(mkey).and_then(|id| order.iter().position(|o| o == id));
                     let mut patched: Vec<(usize, Value)> = Vec::new();
                     let mut server_only = Vec::new();
@@ -375,6 +386,22 @@ mod tests {
                 {"name": "app", "image": "a:2", "env": [{"name": "Y", "value": "2"}, {"name": "X", "value": "1"}]}
             ], "tolerations": [{"key": "b"}]}})
         );
+    }
+
+    #[test]
+    fn strategic_order_only_preserves_live_items_and_omitted_fields() {
+        let mut doc = json!({"containers": [
+            {"name": "one", "image": "first"},
+            {"name": "two", "image": "second"}
+        ]});
+        strategic_merge_patch(&mut doc, &json!({
+            "$setElementOrder/containers": [{"name":"two"}, {"name":"one"}],
+            "$setElementOrder/initContainers": [{"name":"absent"}]
+        }));
+        assert_eq!(doc, json!({"containers": [
+            {"name": "two", "image": "second"},
+            {"name": "one", "image": "first"}
+        ]}));
     }
 
     #[test]

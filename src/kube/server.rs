@@ -6551,7 +6551,7 @@ impl ApiState {
                 return Err(ApiError::bad_request("the namespace of the object does not match the namespace on the URL"));
             }
             let object = super::resize::prepare(old, &new)
-                .map_err(|err| ApiError::invalid_fields(rt, url_name, &[err]))?;
+                .map_err(|errors| ApiError::invalid_fields(rt, url_name, &errors))?;
             return Ok(PreparedUpdate { object, peer: None });
         }
         if sub == Some("ephemeralcontainers") {
@@ -9177,7 +9177,7 @@ fn enforce_effective_pod_affinity(attrs: &admission::Attributes<'_>, obj: &mut V
     }
     if attrs.sub == Some("resize") && let Some(old) = attrs.old {
         *obj = super::resize::prepare(old, obj)
-            .map_err(|err| ApiError::invalid_fields(attrs.rt, attrs.name, &[err]))?;
+            .map_err(|errors| ApiError::invalid_fields(attrs.rt, attrs.name, &errors))?;
         return Ok(());
     }
     if let Some(sub) = attrs.sub {
@@ -9478,8 +9478,13 @@ impl ApiState {
             let mut candidate = obj.clone();
             let errors = super::validation::apply_limit_ranges(&mut candidate, &ranges);
             if !errors.is_empty() {
-                return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden", super::validation::join(&errors)));
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "Forbidden",
+                    format!(r#"pods "{}" is forbidden: {}"#, name_of(obj), super::validation::join(&errors)),
+                ));
             }
+            super::resize::validate_node(self, old, obj)?;
             if let Some(message) = super::quota::resize_exceeded(&self.store, attrs.namespace, old, obj) {
                 return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden", message));
             }

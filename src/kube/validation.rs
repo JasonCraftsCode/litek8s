@@ -1100,6 +1100,8 @@ pub(super) fn limit_range_errors(pod: &Value, ranges: &[Value]) -> Vec<String> {
                                     if kind == "requests" { "request" } else { "limit" },
                                     resource(c, kind, res).and_then(Value::as_str).unwrap_or_default()
                                 ));
+                                // LimitRanger reports the request first, even when both are below the minimum.
+                                break;
                             }
                         }
                     }

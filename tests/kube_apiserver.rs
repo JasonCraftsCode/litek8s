@@ -3543,9 +3543,110 @@ async fn pod_resize_discovery_and_authorization_use_the_subresource() -> Result<
     Ok(())
 }
 
+async fn resize_worker(addr: &str) -> Result<()> {
+    let (code, node) = post(addr, "/api/v1/nodes", json!({"metadata":{"name":"worker"}})).await?;
+    assert_eq!(code, 201, "{node}");
+    let status = json!({"status":{"allocatable":{"cpu":"1","memory":"512Mi"}}});
+    let (code, node) = call(addr, "PATCH", "/api/v1/nodes/worker/status",
+        "application/merge-patch+json", &status.to_string()).await?;
+    assert_eq!(code, 200, "{node}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn pod_resize_rejects_order_only_strategic_patch_and_reports_each_position() -> Result<()> {
+    let addr = start().await?;
+    let pods = "/api/v1/namespaces/default/pods";
+    let pod = json!({"metadata":{"name":"app"}, "spec":{"containers":[
+        {"name":"one","image":"nginx","resources":{"requests":{"cpu":"20m"}}},
+        {"name":"two","image":"nginx","resources":{"requests":{"cpu":"20m"}}}
+    ]}});
+    let (code, original) = post(&addr, pods, pod).await?;
+    assert_eq!(code, 201, "{original}");
+    let patch = json!({"spec":{"$setElementOrder/containers":[{"name":"two"},{"name":"one"}]}});
+    let (code, denied) = call(&addr, "PATCH", &format!("{pods}/app/resize"),
+        "application/strategic-merge-patch+json", &patch.to_string()).await?;
+    assert_eq!(code, 422, "{denied}");
+    let error = "Forbidden: containers may not be renamed or reordered on resize";
+    assert!(denied["message"].as_str().unwrap().contains(&format!(
+        "spec.containers[0].name: {error}, spec.containers[1].name: {error}"
+    )), "{denied}");
+    for i in 0..2 {
+        assert_eq!(denied["details"]["causes"][i]["field"], format!("spec.containers[{i}].name"));
+    }
+    assert_eq!(get(&addr, &format!("{pods}/app")).await?.1, original);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pod_resize_checks_node_capacity_without_charging_other_pods() -> Result<()> {
+    let addr = start().await?;
+    resize_worker(&addr).await?;
+    let pods = "/api/v1/namespaces/default/pods";
+    let resize = format!("{pods}/app/resize");
+    let media = "application/strategic-merge-patch+json";
+    for name in ["other", "app"] {
+        let pod = json!({"metadata":{"name":name}, "spec":{"nodeName":"worker","containers":[
+            {"name":"c1","image":"nginx","resources":{"requests":{"cpu":"200m","memory":"64Mi"}}},
+            {"name":"c2","image":"nginx","resources":{"requests":{"cpu":"200m","memory":"64Mi"}}}
+        ]}});
+        assert_eq!(post(&addr, pods, pod).await?.0, 201);
+    }
+    let patch = |cpu, memory| json!({"spec":{"containers":[
+        {"name":"c1","resources":{"requests":{"cpu":cpu,"memory":memory}}}
+    ]}}).to_string();
+    let original = get(&addr, &resize).await?.1;
+    for (cpu, memory, resource) in [("801m", "448Mi", "cpu"), ("800m", "449Mi", "memory")] {
+        let (code, denied) = call(&addr, "PATCH", &resize, media, &patch(cpu, memory)).await?;
+        assert_eq!(code, 403, "{denied}");
+        assert_eq!(denied["reason"], "Forbidden");
+        assert_eq!(denied["details"]["causes"][0]["reason"], "NodeCapacity");
+        assert!(denied["message"].as_str().unwrap().contains(
+            &format!("node didn't have enough allocatable resources: {resource},")), "{denied}");
+        assert_eq!(get(&addr, &resize).await?.1, original);
+    }
+    // Fits the node alone. Other Pods can defer actuation but cannot bar admission.
+    let (code, accepted) = call(&addr, "PATCH", &resize, media, &patch("800m", "448Mi")).await?;
+    assert_eq!(code, 200, "{accepted}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn pod_resize_reports_single_limit_range_error_for_equal_request_and_limit() -> Result<()> {
+    let addr = start().await?;
+    let range = json!({"metadata":{"name":"bounds"},"spec":{"limits":[{"type":"Container",
+        "min":{"cpu":"50m","memory":"50Mi"}, "max":{"cpu":"500m","memory":"500Mi"}
+    }]}});
+    assert_eq!(post(&addr, "/api/v1/namespaces/default/limitranges", range).await?.0, 201);
+    let pod = json!({"metadata":{"name":"app"},"spec":{"containers":[
+        {"name":"c1","image":"nginx","resources":{
+            "requests":{"cpu":"100m","memory":"100Mi"},"limits":{"cpu":"100m","memory":"100Mi"}
+        }}
+    ]}});
+    let (code, original) = post(&addr, "/api/v1/namespaces/default/pods", pod).await?;
+    assert_eq!(code, 201, "{original}");
+    let resize = "/api/v1/namespaces/default/pods/app/resize";
+    for (resource, amount, detail) in [
+        ("cpu", "600m", "maximum cpu usage per Container is 500m, but limit is 600m"),
+        ("memory", "750Mi", "maximum memory usage per Container is 500Mi, but limit is 750Mi"),
+        ("cpu", "10m", "minimum cpu usage per Container is 50m, but request is 10m"),
+        ("memory", "10Mi", "minimum memory usage per Container is 50Mi, but request is 10Mi"),
+    ] {
+        let body = json!({"spec":{"containers":[{"name":"c1","resources":{
+            "requests":{(resource):amount},"limits":{(resource):amount}
+        }}]}});
+        let (code, denied) = call(&addr, "PATCH", resize, "application/strategic-merge-patch+json", &body.to_string()).await?;
+        assert_eq!(code, 403, "{denied}");
+        assert_eq!(denied["message"], format!(r#"pods "app" is forbidden: {detail}"#));
+        assert_eq!(get(&addr, resize).await?.1, original);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn pod_resize_strategic_patch_updates_only_container_cpu_and_memory() -> Result<()> {
     let addr = start().await?;
+    resize_worker(&addr).await?;
     let pods = "/api/v1/namespaces/default/pods";
     let resize = "/api/v1/namespaces/default/pods/app/resize";
     let parent = "/api/v1/namespaces/default/pods/app";

@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use super::{
     controllers::{scheduler, util},
     quantity,
-    server::ApiState,
+    server::{ApiError, ApiState},
     store::CommitFence,
     validation,
 };
@@ -102,18 +102,18 @@ fn qos(spec: &Value) -> &'static str {
 
 /// The resize strategy retains the stored Pod outside container resources.
 /// Matching by position rejects strategic patches that reorder, add or remove containers.
-pub(super) fn prepare(old: &Value, submitted: &Value) -> Result<Value, String> {
+pub(super) fn prepare(old: &Value, submitted: &Value) -> Result<Value, Vec<String>> {
     if old
         .pointer("/metadata/annotations/kubernetes.io~1config.mirror")
         .is_some()
     {
-        return Err("spec: Forbidden: static pods cannot be resized".into());
+        return Err(vec!["spec: Forbidden: static pods cannot be resized".into()]);
     }
     if old
         .pointer("/spec/os/name")
         .is_some_and(|name| name == "windows")
     {
-        return Err("spec: Forbidden: windows pods cannot be resized".into());
+        return Err(vec!["spec: Forbidden: windows pods cannot be resized".into()]);
     }
     if ["requests", "limits"].iter().any(|field| {
         fields(&old["spec"]["resources"][*field]).next().is_some()
@@ -121,7 +121,7 @@ pub(super) fn prepare(old: &Value, submitted: &Value) -> Result<Value, String> {
                 .next()
                 .is_some()
     }) {
-        return Err("spec.resources: Forbidden: Pod-level resources during container resize are unsupported".into());
+        return Err(vec!["spec.resources: Forbidden: Pod-level resources during container resize are unsupported".into()]);
     }
     if list(&old["status"]["containerStatuses"])
         .iter()
@@ -129,7 +129,7 @@ pub(super) fn prepare(old: &Value, submitted: &Value) -> Result<Value, String> {
             status.pointer("/state/running").is_some() && !status["resources"].is_object()
         })
     {
-        return Err("spec: Forbidden: Pod running on node without support for resize".into());
+        return Err(vec!["spec: Forbidden: Pod running on node without support for resize".into()]);
     }
 
     let mut result = old.clone();
@@ -140,39 +140,45 @@ pub(super) fn prepare(old: &Value, submitted: &Value) -> Result<Value, String> {
             .get(field)
             .is_some_and(|cs| !cs.is_null() && !cs.is_array())
         {
-            return Err(format!(
+            return Err(vec![format!(
                 "spec.{field}: Invalid value: expected a container list"
-            ));
+            )]);
         }
         let incoming = list(&submitted["spec"][field]);
-        if current.len() != incoming.len()
-            || current
-                .iter()
-                .zip(incoming)
-                .any(|(a, b)| a["name"] != b["name"])
-        {
-            return Err(format!(
+        if current.len() != incoming.len() {
+            return Err(vec![format!(
                 "spec.{field}: Forbidden: containers may not be added, removed, reordered, or renamed"
-            ));
+            )]);
+        }
+        let mut renamed = Vec::new();
+        for (i, (a, b)) in current.iter().zip(incoming).enumerate() {
+            if a["name"] != b["name"] {
+                renamed.push(format!(
+                    "spec.{field}[{i}].name: Forbidden: {field} may not be renamed or reordered on resize"
+                ));
+            }
+        }
+        if !renamed.is_empty() {
+            return Err(renamed);
         }
         for (i, (old_container, new_container)) in current.iter().zip(incoming).enumerate() {
             let path = format!("spec.{field}[{i}]");
             if list(&old_container["resizePolicy"]) != list(&new_container["resizePolicy"]) {
-                return Err(format!(
+                return Err(vec![format!(
                     "{path}.resizePolicy: Forbidden: resizePolicy is immutable"
-                ));
+                )]);
             }
             if new_container
                 .get("resources")
                 .is_some_and(|r| !r.is_object() && !r.is_null())
             {
-                return Err(format!(
+                return Err(vec![format!(
                     "{path}.resources: Invalid value: expected resource requirements"
-                ));
+                )]);
             }
             let actual = requirements(old_container);
             let desired = requirements(new_container);
-            validate_resources(&path, &actual, &desired)?;
+            validate_resources(&path, &actual, &desired).map_err(|error| vec![error])?;
             if resources_equal(&actual, &desired) {
                 continue;
             }
@@ -181,14 +187,14 @@ pub(super) fn prepare(old: &Value, submitted: &Value) -> Result<Value, String> {
                 .any(|p| p["restartPolicy"] == "RestartContainer")
             {
                 if field == "initContainers" && old_container["restartPolicy"] != "Always" {
-                    return Err(format!(
+                    return Err(vec![format!(
                         "{path}: Forbidden: non-sidecar init containers with a resize policy of RestartContainer cannot be resized"
-                    ));
+                    )]);
                 }
                 if old["spec"]["restartPolicy"] == "Never" {
-                    return Err(format!(
+                    return Err(vec![format!(
                         "{path}.resizePolicy: Invalid value: must be 'NotRequired' when pod restartPolicy is 'Never'"
-                    ));
+                    )]);
                 }
             }
 
@@ -200,9 +206,9 @@ pub(super) fn prepare(old: &Value, submitted: &Value) -> Result<Value, String> {
         }
     }
     if qos(&old["spec"]) != qos(&result["spec"]) {
-        return Err(
+        return Err(vec![
             "spec: Invalid value: Pod QOS Class may not change as a result of resizing".into(),
-        );
+        ]);
     }
     if changed {
         let generation = old
@@ -212,6 +218,56 @@ pub(super) fn prepare(old: &Value, submitted: &Value) -> Result<Value, String> {
         result["metadata"]["generation"] = json!(generation + 1);
     }
     Ok(result)
+}
+
+/// Admission compares the whole Pod with the Node's capacity. Competition
+/// with other Pods only defers the allocation and is handled by the agent.
+pub(super) fn validate_node(api: &ApiState, old: &Value, pod: &Value) -> Result<(), ApiError> {
+    let node_name = util::s(pod, "/spec/nodeName");
+    if node_name.is_empty() || old["metadata"]["generation"] == pod["metadata"]["generation"] {
+        return Ok(());
+    }
+    let name = util::name(pod);
+    let forbidden = |message: String| {
+        ApiError::new(
+            hyper::StatusCode::FORBIDDEN,
+            "Forbidden",
+            format!(r#"pods "{name}" is forbidden: {message}"#),
+        )
+    };
+    let node = api
+        .get_object("", "nodes", "", node_name)
+        .ok_or_else(|| forbidden(format!("node {node_name:?} not found")))?;
+    let denied = |reason: &str, message: String| {
+        forbidden(message).with_details(json!({
+            "name": name, "kind": "pods", "causes": [{"reason": reason}]
+        }))
+    };
+    if let Some(os) = node["metadata"]["labels"]["kubernetes.io/os"].as_str()
+        && os != "linux"
+    {
+        return Err(denied(
+            "UnsupportedPlatform",
+            format!("pod resize is only supported on linux nodes, node {node_name:?} is {os:?}"),
+        ));
+    }
+
+    let (cpu, memory) = scheduler::pod_requests(&pod["spec"]);
+    let mut excess = Vec::new();
+    for (resource, requested, scale) in [("cpu", cpu, 1), ("memory", memory, 1000)] {
+        let available = quantity::milli_of(&node["status"]["allocatable"][resource]).unwrap_or(0);
+        let allocatable = available / scale;
+        if requested > allocatable {
+            excess.push(format!("{resource}, requested: {requested}, allocatable: {allocatable}"));
+        }
+    }
+    if !excess.is_empty() {
+        return Err(denied(
+            "NodeCapacity",
+            format!("node didn't have enough allocatable resources: {}", excess.join("; ")),
+        ));
+    }
+    Ok(())
 }
 
 /// A bound Pod may already be starting when its first resize is submitted.
@@ -563,7 +619,7 @@ mod tests {
         });
         let mut requested = old.clone();
         requested["spec"]["containers"][0]["resources"]["limits"]["memory"] = json!("32Mi");
-        let pending = prepare(&old, &requested).map_err(anyhow::Error::msg)?;
+        let pending = prepare(&old, &requested).map_err(|errors| anyhow::anyhow!(validation::join(&errors)))?;
         let mut stale = json!({"containerStatuses": [{"name": "app", "state": {"waiting": {}}}]});
         preserve_allocations(&pending, &mut stale);
         let baseline = &stale["containerStatuses"][0];
