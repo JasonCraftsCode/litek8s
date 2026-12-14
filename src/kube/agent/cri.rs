@@ -1935,7 +1935,7 @@ mod tests {
             else {
                 panic!("missing probe result for {command}");
             };
-            assert_eq!(result.ok, expected, "{command}");
+            assert_eq!(result.outcome.ok(), expected, "{command}");
             assert_eq!(attempts.lock().unwrap()[command], calls);
             task.abort();
         }

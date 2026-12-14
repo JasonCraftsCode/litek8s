@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use http_body_util::{BodyExt, Empty};
+use hyper::body::Bytes;
+use url::Url;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
@@ -25,7 +27,26 @@ pub(crate) struct ProbeResult {
     /// Which container instance this was for (stale results are ignored).
     pub container_id: String,
     pub kind: ProbeKind,
-    pub ok: bool,
+    pub outcome: Outcome,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Success,
+    Warning(String),
+    Failure,
+}
+
+impl Outcome {
+    pub(super) fn ok(&self) -> bool {
+        !matches!(self, Self::Failure)
+    }
+}
+
+impl From<bool> for Outcome {
+    fn from(ok: bool) -> Self {
+        if ok { Self::Success } else { Self::Failure }
+    }
 }
 
 pub(crate) struct ProbeTarget {
@@ -141,29 +162,29 @@ pub(crate) async fn run<R: PodRuntime>(
         if tx.is_closed() {
             return;
         }
-        let Some(ok) = sample(&*rt, &probe, &target, timeout).await else {
+        let Some(outcome) = sample(&*rt, &probe, &target, timeout).await else {
             // A runtime error tells us nothing about the container's health.
             continue;
         };
-        let result = ProbeResult { container: target.container.clone(), container_id: target.container_id.clone(), kind, ok };
-        if ok {
+        if outcome.ok() {
             fast = false;
         }
+        let result = ProbeResult { container: target.container.clone(), container_id: target.container_id.clone(), kind, outcome };
         if tx.send(PodMsg::Probe(result)).is_err() {
             return;
         }
     }
 }
 
-async fn sample<R: PodRuntime>(rt: &R, probe: &Value, target: &ProbeTarget, timeout: Duration) -> Option<bool> {
+async fn sample<R: PodRuntime>(rt: &R, probe: &Value, target: &ProbeTarget, timeout: Duration) -> Option<Outcome> {
     let Some(command) = exec_command(probe) else {
-        return Some(tokio::time::timeout(timeout, check_network(rt, probe, target, timeout)).await.unwrap_or(false));
+        return Some(tokio::time::timeout(timeout, check_network(rt, probe, target, timeout)).await.unwrap_or(Outcome::Failure));
     };
     // Let the runtime enforce the command deadline. CRI needs additional
     // time for process setup and to deliver the result after command exit.
     for _ in 0..3 {
         if let Ok(ok) = rt.exec_check(&target.container_id, command.clone(), timeout).await {
-            return Some(ok);
+            return Some(ok.into());
         }
     }
     None
@@ -184,13 +205,13 @@ pub(crate) async fn run_handler<R: PodRuntime>(rt: &R, handler: &Value, target: 
             tokio::time::sleep(Duration::from_secs(seconds)).await;
             return true;
         }
-        check_network(rt, handler, target, timeout).await
+        check_network(rt, handler, target, timeout).await.ok()
     }).await.unwrap_or(false)
 }
 
-async fn check_network<R: PodRuntime>(rt: &R, probe: &Value, target: &ProbeTarget, timeout: Duration) -> bool {
+async fn check_network<R: PodRuntime>(rt: &R, probe: &Value, target: &ProbeTarget, timeout: Duration) -> Outcome {
     if let Some(http) = probe.get("httpGet") {
-        let Some(port) = resolve_port(http.get("port"), target) else { return false };
+        let Some(port) = resolve_port(http.get("port"), target) else { return Outcome::Failure };
         let host = http.get("host").and_then(Value::as_str).filter(|h| !h.is_empty()).unwrap_or(&target.host);
         let path = http.get("path").and_then(Value::as_str).unwrap_or("/");
         let headers: Vec<(String, String)> = http
@@ -209,8 +230,8 @@ async fn check_network<R: PodRuntime>(rt: &R, probe: &Value, target: &ProbeTarge
             .unwrap_or_default();
         let https = http.get("scheme").and_then(Value::as_str) == Some("HTTPS");
         return match dial(host, port, target).await {
-            Dial::Direct(tcp) => http_get(tcp, host, port, path, &headers, https).await,
-            Dial::Refused => false,
+            Dial::Direct(tcp) => http_get(tcp, host, port, path, &headers, https).await.unwrap_or(Outcome::Failure),
+            Dial::Refused => Outcome::Failure,
             Dial::InPod(sandbox, remember) => {
                 let scheme = if https { "https" } else { "http" };
                 let mut command = vec!["wget".to_string(), "-q".into(), "-O".into(), "/dev/null".into(), "-T".into(), "1".into()];
@@ -226,7 +247,7 @@ async fn check_network<R: PodRuntime>(rt: &R, probe: &Value, target: &ProbeTarge
                     command.push("--no-check-certificate".into());
                 }
                 command.push(format!("{scheme}://{}{path}", host_port(host, port)));
-                in_pod_ok(rt, &sandbox, command, timeout, remember).await
+                in_pod_ok(rt, &sandbox, command, timeout, remember).await.into()
             }
         };
     }
@@ -236,15 +257,15 @@ async fn check_network<R: PodRuntime>(rt: &R, probe: &Value, target: &ProbeTarge
     if let Some(port) = resolve_port(port, target) {
         let host = probe.pointer("/tcpSocket/host").and_then(Value::as_str).filter(|h| !h.is_empty()).unwrap_or(&target.host);
         return match dial(host, port, target).await {
-            Dial::Direct(_) => true,
-            Dial::Refused => false,
+            Dial::Direct(_) => Outcome::Success,
+            Dial::Refused => Outcome::Failure,
             // `-e true`: connect, then exit at once with success.
             Dial::InPod(sandbox, remember) => {
-                in_pod_ok(rt, &sandbox, vec!["nc".into(), host.into(), port.to_string(), "-e".into(), "true".into()], timeout, remember).await
+                in_pod_ok(rt, &sandbox, vec!["nc".into(), host.into(), port.to_string(), "-e".into(), "true".into()], timeout, remember).await.into()
             }
         };
     }
-    false
+    Outcome::Failure
 }
 
 enum Dial {
@@ -311,56 +332,95 @@ fn host_port(host: &str, port: u16) -> String {
     if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
 }
 
-/// A probe-style GET: success is any 2xx/3xx status.
-async fn http_get(tcp: TcpStream, host: &str, port: u16, path: &str, headers: &[(String, String)], https: bool) -> bool {
-    // Probe headers replace the defaults of the same name, as the kubelet's do.
-    let mut all: Vec<(String, String)> = vec![
-        ("Host".into(), host_port(host, port)),
-        ("User-Agent".into(), "kube-probe/1.33".into()),
-        ("Accept".into(), "*/*".into()),
-    ];
-    all.retain(|(k, _)| !headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(k)));
-    all.extend(headers.iter().cloned());
-    let mut request = format!("GET {path} HTTP/1.1\r\n");
-    for (k, v) in &all {
-        request.push_str(&format!("{k}: {v}\r\n"));
+enum HttpStep {
+    Follow(Url),
+    Done(Outcome),
+}
+
+/// The caller times out the entire probe, including every connect, TLS
+/// handshake and response. Never resolve or connect to a redirect's host.
+async fn http_get(tcp: TcpStream, host: &str, port: u16, path: &str, headers: &[(String, String)], https: bool) -> anyhow::Result<Outcome> {
+    let scheme = if https { "https" } else { "http" };
+    let mut url = Url::parse(&format!("{scheme}://{}/{}", host_port(host, port), path.strip_prefix('/').unwrap_or(path)))?;
+    let mut peer = tcp.peer_addr()?;
+    let mut tcp = tcp;
+    for attempt in 1..=10 {
+        let mut req = hyper::Request::get(&url[url::Position::BeforePath..url::Position::AfterQuery]);
+        let defaults = [
+            ("Host", host_port(host, peer.port())),
+            ("User-Agent", "kube-probe/1.33".into()),
+            ("Accept", "*/*".into()),
+        ];
+        for (name, value) in defaults {
+            if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name)) {
+                req = req.header(name, value);
+            }
+        }
+        for (name, value) in headers {
+            req = req.header(name, value);
+        }
+        let req = req.header("Connection", "close").body(Empty::<Bytes>::new())?;
+        let step = match url.scheme() {
+            "https" => http_step(tls_connect_any(tcp, host).await?, req, &url).await?,
+            "http" => http_step(tcp, req, &url).await?,
+            _ => return Ok(Outcome::Failure),
+        };
+        match step {
+            HttpStep::Done(result) => return Ok(result),
+            HttpStep::Follow(next) => url = next,
+        }
+        // The kubelet rejects the tenth same-host redirect.
+        if attempt == 10 {
+            break;
+        }
+        let Some(port) = url.port_or_known_default() else { return Ok(Outcome::Failure) };
+        peer.set_port(port);
+        tcp = TcpStream::connect(peer).await?;
     }
-    request.push_str("Connection: close\r\n");
-    request.push_str("\r\n");
-    let mut head = vec![0u8; 64];
-    let read = if https {
-        let Ok(mut tls) = tls_connect(tcp, host).await else { return false };
-        if tls.write_all(request.as_bytes()).await.is_err() {
-            return false;
+    Ok(Outcome::Failure)
+}
+
+async fn http_step<S>(stream: S, req: hyper::Request<Empty<Bytes>>, url: &Url) -> anyhow::Result<HttpStep>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await?;
+    let exchange = async {
+        let mut response = sender.send_request(req).await?;
+        let status = response.status();
+        if !status.is_success() && !status.is_redirection() {
+            return Ok(HttpStep::Done(Outcome::Failure));
         }
-        read_status_line(&mut tls, &mut head).await
-    } else {
-        let mut tcp = tcp;
-        if tcp.write_all(request.as_bytes()).await.is_err() {
-            return false;
+        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308)
+            && let Some(location) = response.headers().get(hyper::header::LOCATION).filter(|v| !v.is_empty())
+        {
+            let next = url.join(location.to_str()?)?;
+            if url.host() == next.host() {
+                anyhow::ensure!(matches!(next.scheme(), "http" | "https"), "unsupported probe scheme");
+                return Ok(HttpStep::Follow(next));
+            }
         }
-        read_status_line(&mut tcp, &mut head).await
+        // Like kubelet, read at most 10 KiB and include the body only for
+        // a terminated redirect. Never expose a failure body in an event.
+        let mut body = Vec::new();
+        while body.len() < 10 * 1024 {
+            let Some(frame) = response.body_mut().frame().await else { break };
+            if let Ok(data) = frame?.into_data() {
+                body.extend_from_slice(&data[..data.len().min(10 * 1024 - body.len())]);
+            }
+        }
+        Ok(HttpStep::Done(if status.is_redirection() {
+            Outcome::Warning(format!("Probe terminated redirects, Response body: {}", String::from_utf8_lossy(&body)))
+        } else {
+            Outcome::Success
+        }))
     };
-    let Some(n) = read else { return false };
-    let line = String::from_utf8_lossy(&head[..n]);
-    let code: u16 = line.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
-    (200..400).contains(&code)
-}
-
-async fn read_status_line<S: AsyncReadExt + Unpin>(s: &mut S, buf: &mut [u8]) -> Option<usize> {
-    let mut n = 0;
-    while n < 12 {
-        match s.read(&mut buf[n..]).await {
-            Ok(0) | Err(_) => break,
-            Ok(m) => n += m,
-        }
+    // Poll the connection in this task so a timeout drops the socket too.
+    tokio::pin!(exchange);
+    tokio::select! {
+        result = &mut exchange => result,
+        result = conn => { result?; exchange.await }
     }
-    (n >= 12).then_some(n)
-}
-
-/// Kubernetes does not verify certificates of HTTPS probes; neither do we.
-async fn tls_connect(tcp: TcpStream, host: &str) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    tls_connect_any(tcp, host).await
 }
 
 /// TLS over any stream without verifying the peer (probes, the API
@@ -411,6 +471,88 @@ where
 mod tests {
     use super::*;
     use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    async fn probe_listener(listener: &TcpListener, timeout: Duration) -> Outcome {
+        let addr = listener.local_addr().unwrap();
+        let rt = super::super::podcert_e2e::FakeRuntime::default();
+        let target = ProbeTarget {
+            container: "app".into(), container_id: "id".into(), sandbox_id: None,
+            host_network: false, host: addr.ip().to_string(), ports: vec![],
+        };
+        let probe = json!({"httpGet": {
+            "port": addr.port(), "path": "/start/probe?first",
+            "httpHeaders": [{"name": "X-Probe", "value": "test"}]
+        }});
+        sample(&rt, &probe, &target, timeout).await.unwrap()
+    }
+
+    async fn reply(listener: &TcpListener, path: &str, status: &str, delay: Duration) {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut lines = BufReader::new(&mut tcp).lines();
+        assert_eq!(lines.next_line().await.unwrap().unwrap(), format!("GET {path} HTTP/1.1"));
+        let mut headers = Vec::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line.is_empty() {
+                break;
+            }
+            headers.push(line);
+        }
+        assert!(headers.iter().any(|h| h.eq_ignore_ascii_case("x-probe: test")));
+        tokio::time::sleep(delay).await;
+        tcp.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n").as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn same_host_redirects_follow_relative_paths_and_final_status() {
+        for (ip, status, expected) in [
+            ("127.0.0.1", "500 Unhealthy", Outcome::Failure),
+            ("::1", "200 OK", Outcome::Success),
+        ] {
+            let listener = TcpListener::bind((ip, 0)).await.unwrap();
+            let other_port = TcpListener::bind((ip, 0)).await.unwrap();
+            let serve = async {
+                reply(&listener, "/start/probe?first", "302 Found\r\nLocation: ../healthz?a=b#ignored", Duration::ZERO).await;
+                let redirect = format!("307 Temporary Redirect\r\nLocation: http://{}/final", other_port.local_addr().unwrap());
+                reply(&listener, "/healthz?a=b", &redirect, Duration::ZERO).await;
+                reply(&other_port, "/final", status, Duration::ZERO).await;
+            };
+            let run = async { tokio::join!(probe_listener(&listener, Duration::from_secs(3)), serve) };
+            let (got, ()) = tokio::time::timeout(Duration::from_secs(4), run).await.unwrap();
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_loops_stop_after_ten_requests() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let serve = async {
+            for _ in 0..10 {
+                reply(&listener, "/start/probe?first", "301 Moved\r\nLocation: ?first", Duration::ZERO).await;
+            }
+        };
+        let run = async { tokio::join!(probe_listener(&listener, Duration::from_secs(3)), serve) };
+        let (got, ()) = tokio::time::timeout(Duration::from_secs(4), run).await.unwrap();
+        assert_eq!(got, Outcome::Failure);
+        assert!(tokio::time::timeout(Duration::from_millis(50), listener.accept()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn redirect_chain_shares_one_timeout() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let serve = async {
+            reply(&listener, "/start/probe?first", "308 Moved\r\nLocation: /ready", Duration::from_millis(300)).await;
+            let (_tcp, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        };
+        let start = tokio::time::Instant::now();
+        tokio::select! {
+            got = probe_listener(&listener, Duration::from_millis(600)) => assert_eq!(got, Outcome::Failure),
+            _ = serve => panic!("the second request received a fresh timeout"),
+        }
+        assert!(start.elapsed() >= Duration::from_millis(600));
+    }
 
     #[test]
     fn failures_described_by_what_the_probe_checks() {

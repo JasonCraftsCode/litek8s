@@ -2374,7 +2374,7 @@ impl<R: PodRuntime> Worker<R> {
         let success_threshold = probe.get("successThreshold").and_then(Value::as_u64).unwrap_or(1).max(1) as u32;
         let failure_threshold = probe.get("failureThreshold").and_then(Value::as_u64).unwrap_or(3).max(1) as u32;
         let counter = c.counters.entry(r.kind).or_insert((0, 0));
-        if r.ok {
+        if r.outcome.ok() {
             *counter = (counter.0 + 1, 0);
         } else {
             *counter = (0, counter.1 + 1);
@@ -2382,7 +2382,14 @@ impl<R: PodRuntime> Worker<R> {
         let (succ, fail) = *counter;
         // (type, reason, message), sent once the container is no longer borrowed.
         let mut events: Vec<(&str, &str, String)> = Vec::new();
-        if !r.ok {
+        if let probe::Outcome::Warning(message) = &r.outcome {
+            let mut message = format!("{} probe warning: {message}", r.kind.title());
+            // The hub rejects events larger than 1024 bytes.
+            while message.len() > 1024 {
+                message.pop();
+            }
+            events.push(("Warning", "ProbeWarning", message));
+        } else if !r.outcome.ok() {
             let running_for = c.running_since.map(|t| t.elapsed()).unwrap_or_default();
             if probe::report_failure(r.kind, c.ready, failure_threshold, running_for, &probe) {
                 events.push(("Warning", "Unhealthy", format!("{} probe failed: {}", r.kind.title(), probe::describe(&probe))));
@@ -2397,7 +2404,7 @@ impl<R: PodRuntime> Worker<R> {
                 }
             }
             ProbeKind::Startup => {
-                if r.ok && !c.started {
+                if r.outcome.ok() && !c.started {
                     c.started = true;
                     if let Some(tx) = &c.started_tx {
                         let _ = tx.send(true);
@@ -3659,6 +3666,60 @@ pub(crate) fn pod_dns(pod: &Value, ns: &str, host_network: bool, cluster: &Clust
 mod tests {
     use super::*;
     use crate::kube::agent::{AgentConfig, Link, podcert_e2e::FakeRuntime};
+
+    #[tokio::test]
+    async fn probe_nonlocal_redirect_warns_without_following_or_restarting() -> anyhow::Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let root = tempfile::tempdir()?;
+        let agent = Agent::new(FakeRuntime::default(), AgentConfig {
+            node_name: "node".into(), root_dir: root.path().into(),
+            node: json!({"metadata": {"name": "node"}}), node_ip: "10.0.0.1".into(),
+            devices: Default::default(), enable_csi: false, enable_dra: false,
+            service_dataplane: Default::default(),
+        });
+        let mut frames = agent.install_test_link();
+        agent.pod_events.store(true, std::sync::atomic::Ordering::Relaxed);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        agent.upsert(json!({
+            "metadata": {"name": "app", "namespace": "default", "uid": "uid"},
+            "spec": {"containers": [{
+                "name": "app", "image": "cached:test", "imagePullPolicy": "Never",
+                "livenessProbe": {"httpGet": {"host": "127.0.0.1", "port": port, "path": "/redirect"}, "failureThreshold": 1}
+            }]}
+        }));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut tcp).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            let body = format!(r#"<a href="http://0.0.0.0/">Found</a>.{}"#, "é".repeat(1024));
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: //localhost:{port}/other\r\nContent-Length: {}\r\n\r\n{body}", body.len()
+            );
+            tcp.write_all(response.as_bytes()).await.unwrap();
+            loop {
+                let frame = tokio::select! {
+                    _ = listener.accept() => panic!("probe followed a non-local redirect"),
+                    frame = frames.recv() => frame.expect("agent disconnected"),
+                };
+                if let Frame::Control(Message::PodEvent { namespace, name, uid, event_type, reason, message }) = frame {
+                    assert_eq!((namespace.as_str(), name.as_str(), uid.as_str()), ("default", "app", "uid"));
+                    assert_eq!((event_type.as_str(), reason.as_str()), ("Warning", "ProbeWarning"));
+                    assert!(message.starts_with(r#"Liveness probe warning: Probe terminated redirects, Response body: <a href="http://0.0.0.0/">Found</a>."#));
+                    assert!((1023..=1024).contains(&message.len()));
+                    break;
+                }
+            }
+        }).await?;
+        assert!(agent.runtime().stops.lock().unwrap().is_empty());
+        agent.tell("uid", PodMsg::Delete { force: true });
+        until("probe worker to stop", || !agent.has_worker("uid")).await;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn image_volume_uses_pull_secrets_and_cancels_inflight_setup() -> anyhow::Result<()> {

@@ -1537,6 +1537,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "url",
  "webpki-roots",
  "x25519-dalek",
 ]
