@@ -8,7 +8,8 @@
 
 ## Build and run
 
-- Use `dev/cargo build` and `dev/cargo test <filter>`. Run `dev/cargo test` for the full suite or `dev/cargo nextest run --profile ci` as in CI.
+- Use `dev/cargo build` and `dev/cargo test <filter>`. Run `dev/cargo test` for the default suite or `dev/cargo nextest run --profile ci` as in CI. See [fixture tests](CONTRIBUTING.md#test) for privileged mounts and encrypted etcd.
+- Do not add ignored tests or disable existing tests unless explicitly requested. Select tests that require special setup only in compatible runs. Fail the run if the required setup or expected tests are missing. Never return success to skip a test.
 - Run checkout builds with `dev/lk` (defaults to `~/.litek8s-dev`) or an isolated `LITEK8S_HOME`. Never target the user's clusters.
 - Check the context and Docker socket before using clients. `eval "$(dev/lk env)"` selects the checkout's kubeconfig and socket.
 - For bundled Linux benchmarks and Kubernetes e2e runs, follow the [small-host fixture](CONTRIBUTING.md#small-host-fixture).

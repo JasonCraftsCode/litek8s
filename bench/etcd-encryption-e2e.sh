@@ -426,8 +426,7 @@ if [[ "$mode" == encrypted ]]; then
     # Run the offline rewrite with a test callback that revokes its real lease
     # immediately after the first committed replacement. Retry with the CLI.
     LITEK8S_REWRITE_FIXTURE_DIR="$work" LITEK8S_REWRITE_FIXTURE_PORT="$client_port" \
-        "$(dirname "$0")/../dev/cargo" test --locked --manifest-path "$(dirname "$0")/../Cargo.toml" --lib \
-        kube::etcd::migration::tests::rewrite_ -- --ignored
+        "$(dirname "$0")/fixture-tests.sh" etcd
     format_is new old
     a_rewritten=$(secret_mod_revision a)
     [[ $a_rewritten -gt $a_before && $(secret_mod_revision c) -eq $c_before ]]

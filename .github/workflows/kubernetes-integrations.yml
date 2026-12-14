@@ -64,9 +64,17 @@ jobs:
         run: |
           bench/etcd-integration-e2e.sh "$PWD/target/x86_64-unknown-linux-musl/debug/litek8s"
 
+      - name: Test etcd encryption and offline rewrites
+        if: matrix.profile == 'etcd'
+        run: bench/etcd-encryption-e2e.sh encrypted "$PWD/target/x86_64-unknown-linux-musl/debug/litek8s"
+
       - name: Test multi-server etcd writer failover
         if: matrix.profile == 'etcd'
         run: bench/etcd-integration-e2e.sh "$PWD/target/x86_64-unknown-linux-musl/debug/litek8s" --multi-server-only
+
+      - name: Test image volumes and CSI bind mounts in a private mount namespace
+        if: matrix.profile == 'workloads'
+        run: bench/fixture-tests.sh mounts
 
       - name: Start isolated crun cluster
         if: matrix.profile == 'workloads'

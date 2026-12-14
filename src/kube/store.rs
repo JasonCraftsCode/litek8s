@@ -2825,7 +2825,7 @@ mod tests {
 #[test]
 #[ignore]
 fn store_memory() {
-    let Ok(path) = std::env::var("LITEK8S_STORE_FIXTURE") else { return };
+    let path = std::env::var_os("LITEK8S_STORE_FIXTURE").expect("set LITEK8S_STORE_FIXTURE to a JSON lines file of objects");
     let copies: usize = std::env::var("LITEK8S_STORE_COPIES").ok().and_then(|c| c.parse().ok()).unwrap_or(1);
     let rss = || {
         let out = std::process::Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output().unwrap();

@@ -619,6 +619,7 @@ mod tests {
         assert!(!root.exists());
     }
 
+    #[cfg(litek8s_fixture = "mounts")]
     fn check_created_directory_mode(root: &Path) {
         let parent = root.join("existing");
         fs::create_dir(&parent).unwrap();
@@ -648,8 +649,8 @@ mod tests {
         );
     }
 
+    #[cfg(litek8s_fixture = "mounts")]
     #[test]
-    #[ignore = "requires CAP_SYS_ADMIN and a Linux mount namespace"]
     fn csi_subpath_bind_pins_inode_and_cleans_up() {
         // SAFETY: isolate the calling test thread's mounts from the rest of the system.
         assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNS) }, 0);
