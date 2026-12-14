@@ -523,10 +523,10 @@ after Pod deletion. The fixture also waits for attachment deletion and
 Delete reclaim. It leaves the shared driver fixture available for later
 cases.
 
-Run `cargo test csi_subpath` on Linux for the focused tests. Run
-`sudo cargo test csi_subpath_bind_pins_inode_and_cleans_up -- --ignored`
-on a disposable Linux test host for the bind test in a private mount
-namespace. It checks that replacing a pathname after resolution leaves
+Run `dev/cargo test csi_subpath` on Linux for the focused tests. Run
+`bench/fixture-tests.sh mounts` on a disposable Linux host for the image
+volume and CSI bind tests in a private mount namespace. The CSI test
+checks that replacing a pathname after resolution leaves
 the bind on the opened inode. Kubernetes v1.33.13 likewise passes a bind
 of the opened subpath to the runtime. Its resolver permits absolute
 symlinks that resolve inside the volume and can cross nested mounts.

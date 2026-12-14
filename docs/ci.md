@@ -292,7 +292,7 @@ Changes limited to `web/` skip the Rust jobs.
 
 | job | what |
 |---|---|
-| `cargo test (ubuntu-latest)`, `(macos-latest)` | every unit and integration test with [cargo-nextest](https://nexte.st) |
+| `cargo test (ubuntu-latest)`, `(macos-latest)` | default unit and integration tests with [cargo-nextest](https://nexte.st) |
 | `build-linux` | the commit's binary for the jobs below |
 | `compat` | the compatibility corpus's API tiers (L0 discovery, L1 objects and CRDs) against `litek8s apiserver --no-node` on the runner: no Docker, no VM |
 | `example (helm\|compose\|multi-node)` | the GitHub Actions examples on the commit's binary through the local action |
@@ -335,4 +335,6 @@ macOS one: `build-linux` 66 s, then `compat` 52 s and the examples 13 to
   restore main's).
 
 Use `dev/cargo test` locally or `dev/cargo nextest run --profile ci`
-to reproduce the CI test profile.
+to reproduce the CI test profile. The [manual Linux integration workflow](../.github/workflows/kubernetes-integrations.yml)
+runs privileged mount tests in the workloads job and offline rewrite tests in
+the encrypted etcd fixture. See the [local test instructions](../CONTRIBUTING.md#test).

@@ -272,9 +272,8 @@ mod tests {
         assert!(store.get(IMAGE).is_some());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", litek8s_fixture = "mounts"))]
     #[tokio::test]
-    #[ignore = "requires CAP_SYS_ADMIN in a private Linux mount namespace"]
     async fn image_volume_linux_mount_lifecycle() -> Result<()> {
         for files in [
             &[("data.json", "kitten.jpg")][..],

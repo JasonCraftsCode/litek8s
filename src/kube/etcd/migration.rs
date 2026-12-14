@@ -1065,6 +1065,7 @@ fn write_new(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<()>
 mod tests {
     use super::*;
 
+    #[cfg(litek8s_fixture = "etcd")]
     fn rewrite_fixture(prefix: &str) -> Result<(PathBuf, ServerIntegrations)> {
         let work = PathBuf::from(
             std::env::var_os("LITEK8S_REWRITE_FIXTURE_DIR")
@@ -1083,6 +1084,7 @@ mod tests {
         Ok((work, config))
     }
 
+    #[cfg(litek8s_fixture = "etcd")]
     async fn revoke_writer(backend: &Backend) -> Result<()> {
         // Keep the backend's local state intact to exercise the txn compare.
         let id = backend.lease.load(std::sync::atomic::Ordering::Acquire);
@@ -1093,8 +1095,8 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(litek8s_fixture = "etcd")]
     #[tokio::test]
-    #[ignore = "requires the disposable mTLS etcd from bench/etcd-encryption-e2e.sh"]
     async fn rewrite_is_fenced_after_first_replacement() -> Result<()> {
         let (work, config) = rewrite_fixture("/litek8s-spec12-14c-import")?;
         let (_store, backend) = offline(
@@ -1120,8 +1122,8 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(litek8s_fixture = "etcd")]
     #[tokio::test]
-    #[ignore = "requires the disposable mTLS etcd from bench/etcd-encryption-e2e.sh"]
     async fn rewrite_preserves_event_authority_during_fencing_and_archive_import() -> Result<()> {
         use serde_json::json;
 
@@ -1368,8 +1370,8 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(litek8s_fixture = "etcd")]
     #[tokio::test]
-    #[ignore = "requires the disposable mTLS etcd from bench/etcd-encryption-e2e.sh"]
     async fn rewrite_reports_an_oversized_event_pair_without_changing_either_row() -> Result<()> {
         use serde_json::json;
 

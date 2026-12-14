@@ -301,7 +301,7 @@ Los cambios exclusivos de `web/` omiten los trabajos de Rust.
 
 | job | qué |
 |---|---|
-| `cargo test (ubuntu-latest)`, `(macos-latest)` | todas las pruebas unitarias y de integración con [cargo-nextest](https://nexte.st) |
+| `cargo test (ubuntu-latest)`, `(macos-latest)` | pruebas unitarias y de integración predeterminadas con [cargo-nextest](https://nexte.st) |
 | `build-linux` | el binario del commit para los jobs de abajo |
 | `compat` | los niveles de API del corpus de compatibilidad (L0 descubrimiento, L1 objetos y CRDs) contra `litek8s apiserver --no-node` en el runner: sin Docker, sin VM |
 | `example (helm\|compose\|multi-node)` | los ejemplos de GitHub Actions sobre el binario del commit a través de la action local |
@@ -347,3 +347,7 @@ y los ejemplos de 13 a 33 s cada uno.
 
 Usa `dev/cargo test` para las pruebas locales o
 `dev/cargo nextest run --profile ci` para reproducir el perfil de CI.
+El [flujo manual de integración en Linux](../../.github/workflows/kubernetes-integrations.yml)
+ejecuta las pruebas de montaje con privilegios en el perfil `workloads`
+y las pruebas de reescritura sin conexión en el entorno de cifrado de etcd.
+Consulta las [instrucciones para las pruebas locales](contributing.md#pruebas).

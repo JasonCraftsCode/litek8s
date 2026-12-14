@@ -84,6 +84,7 @@ fn openapi(out_dir: &Path) {
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(litek8s_pgo_training)");
+    println!("cargo:rustc-check-cfg=cfg(litek8s_fixture, values(\"mounts\", \"etcd\"))");
     version();
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     openapi(&out_dir);

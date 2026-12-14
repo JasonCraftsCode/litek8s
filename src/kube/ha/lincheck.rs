@@ -458,7 +458,7 @@ mod tests {
     #[test]
     #[ignore]
     fn analyze_history() {
-        let Ok(path) = std::env::var("LITEK8S_HISTORY") else { return };
+        let path = std::env::var_os("LITEK8S_HISTORY").expect("set LITEK8S_HISTORY to a recorded operation history");
         let ops: Vec<Op> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         let keys: std::collections::BTreeSet<u32> = ops.iter().map(|o| o.key).collect();
         for key in keys {
