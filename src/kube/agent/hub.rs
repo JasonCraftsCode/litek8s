@@ -2091,8 +2091,8 @@ fn newly_started(pod: &Value, status: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The kubelet's warnings for containers that just went into a back-off or
-/// failed to pull, from the change between `pod`'s status and `status`:
+/// The kubelet's warnings for container back-off, pull and creation
+/// failures, from the change between `pod`'s status and `status`:
 /// (type, reason, message). A container already waiting for the same reason
 /// is only reported again after another restart.
 fn waiting_events(pod: &Value, status: &Value) -> Vec<(&'static str, &'static str, String)> {
@@ -2113,6 +2113,10 @@ fn waiting_events(pod: &Value, status: &Value) -> Vec<(&'static str, &'static st
         let message = util::s(&c, "/state/waiting/message");
         match reason {
             "CrashLoopBackOff" => out.push(("Warning", "BackOff", format!("Back-off restarting failed container {cname} in pod {name}_{ns}({uid})"))),
+            "CreateContainerError" | "CreateContainerConfigError" => {
+                let detail = if message.is_empty() { reason } else { message };
+                out.push(("Warning", "Failed", format!("Error: {detail}")));
+            }
             "ErrImagePull" => {
                 out.push(("Warning", "Failed", format!("Failed to pull image \"{image}\": {message}")));
                 out.push(("Warning", "Failed", "Error: ErrImagePull".to_string()));
@@ -2375,6 +2379,43 @@ mod tests {
     }
 
     #[test]
+    fn run_as_non_root_failures_emit_a_searchable_pod_event() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        for (name, user) in [("explicit-root", "0"), ("implicit-root", "")] {
+            let mut security = json!({"runAsNonRoot": true});
+            if user == "0" {
+                security["runAsUser"] = json!(0);
+            }
+            let pod = api.create_object("", "pods", Some("default"), json!({
+                "metadata": {"name": name}, "spec": {"restartPolicy": "Never",
+                    "containers": [{"name": "app", "image": "busybox", "securityContext": security}]}
+            }))?;
+            let uid = util::uid(&api.bind_scheduled_pod(pod, "worker")?);
+            let message = crate::kube::agent::runtime::non_root_violation(user).unwrap();
+            let status = json!({"phase": "Pending", "containerStatuses": [{
+                "name": "app", "restartCount": 0,
+                "state": {"waiting": {"reason": "CreateContainerError", "message": message}}
+            }]});
+            for _ in 0..2 {
+                apply_pod_status(&api, "worker", "default", name, &uid, status.clone(), &CommitFence::default());
+            }
+            // client-go Events.Search uses all four fields, including the Pod UID.
+            let selector = crate::kube::selector::FieldSelector::parse(&format!(
+                "involvedObject.kind=Pod,involvedObject.namespace=default,involvedObject.name={name},involvedObject.uid={uid}"
+            ))?;
+            let (events, _) = api.store().list("", "events", Some("default"));
+            let mut matches = events.iter().filter(|event| selector.matches(event) && event["reason"] == "Failed");
+            let failed = matches.next().expect("Failed event for denied container creation");
+            assert_eq!(failed["type"], "Warning");
+            assert_eq!(failed["source"]["component"], "kubelet");
+            assert_eq!(failed["message"], format!("Error: {message}"));
+            assert_eq!(failed["count"], 1);
+            assert!(matches.next().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn back_off_and_pull_failures_become_events_once_per_restart() {
         let pod = |reason: &str, restarts: u64| {
             json!({"metadata": {"namespace": "ns", "name": "p", "uid": "u1"}, "status": {"containerStatuses": [
@@ -2382,6 +2423,8 @@ mod tests {
             ]}})
         };
         let st = |reason: &str, restarts: u64| pod(reason, restarts)["status"].clone();
+        let ev = waiting_events(&pod("ContainerCreating", 0), &st("CreateContainerConfigError", 0));
+        assert_eq!(ev, vec![("Warning", "Failed", "Error: boom".to_string())]);
         let ev = waiting_events(&pod("ContainerCreating", 0), &st("CrashLoopBackOff", 1));
         assert_eq!(ev, vec![("Warning", "BackOff", "Back-off restarting failed container app in pod p_ns(u1)".to_string())]);
         // Still in back-off, same restart: nothing new. Another restart: again.
