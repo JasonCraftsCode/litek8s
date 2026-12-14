@@ -9,6 +9,17 @@ use super::super::runtime::{MountSource, MountSpec};
 
 const DIR: &str = "volume-subpaths";
 
+/// Tag preparation failures so the Pod worker can distinguish invalid
+/// volume configuration from an error starting the container process.
+#[derive(Debug)]
+pub(crate) struct SetupError;
+
+impl std::fmt::Display for SetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("failed to prepare volume subPath")
+    }
+}
+
 /// Linux `mount(2)` flags for a hostPath subPath staging bind.
 /// A directory uses `MS_BIND|MS_REC` so a filesystem already mounted inside
 /// the selection stays visible. Older crun mounts bound that directory

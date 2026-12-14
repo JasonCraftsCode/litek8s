@@ -117,7 +117,7 @@ pub fn connect_docker() -> Result<Docker> {
 pub enum MountSource {
     /// A directory or file on the node.
     Bind(String),
-    /// The declared path of a bound hostPath PV.
+    /// A node path with an optional subPath that must be pinned before launch.
     HostPath { path: String, subpath: Option<String>, create_dir: bool },
     /// A bind source provided by a device plugin, which must already exist.
     ExistingBind(String),

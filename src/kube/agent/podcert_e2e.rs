@@ -834,6 +834,31 @@ async fn projects_many_trust_bundles_by_name_and_signer() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_hostpath_keeps_subpath_separate_until_the_runtime_pins_it() {
+    let root = tempfile::tempdir().unwrap();
+    let (api, rt) = start_agent(root.path()).await;
+    api.create_object("", "pods", Some("default"), json!({
+        "metadata": {"name": "app"},
+        "spec": {
+            "nodeName": "n1", "automountServiceAccountToken": false,
+            "containers": [{"name": "app", "image": "app", "volumeMounts": [
+                {"name": "data", "mountPath": "/child", "subPath": "nested", "readOnly": true},
+                {"name": "data", "mountPath": "/full"}
+            ]}],
+            "volumes": [{"name": "data", "hostPath": {"path": "/srv/vol"}}]
+        }
+    })).unwrap();
+    let mounts = eventually("the volume consumer", || {
+        rt.containers.lock().unwrap().values().map(|c| c.mounts.clone()).find(|m| m.iter().any(|m| m.target == "/child"))
+    }).await;
+    let child = mounts.iter().find(|m| m.target == "/child").unwrap();
+    assert!(child.read_only);
+    assert!(matches!(&child.source, MountSource::HostPath { path, subpath: Some(sub), .. }
+        if path == "/srv/vol" && sub == "nested"));
+    assert_eq!(mounted(&rt, "/full").unwrap(), Path::new("/srv/vol"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_data_volumes_are_mounted_read_only() {
     let root = tempfile::tempdir().unwrap();
     let (api, rt) = start_agent(root.path()).await;

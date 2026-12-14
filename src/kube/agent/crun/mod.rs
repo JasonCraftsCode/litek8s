@@ -767,7 +767,7 @@ impl CrunPods {
                     match subpath.as_deref().filter(|s| !s.is_empty()) {
                         None => (volume.to_string_lossy().to_string(), spec::MountKind::Bind),
                         Some(sub) => {
-                            let opened = beneath::open(&volume, sub, true)?;
+                            let opened = beneath::open(&volume, sub, true).context(subpath::SetupError)?;
                             let target = subpath::target(bundle, index);
                             std::fs::create_dir_all(target.parent().unwrap())?;
                             if opened.is_dir {
@@ -1314,7 +1314,7 @@ impl PodRuntime for CrunPods {
                 File::open(dir.parent().unwrap())?.sync_all()?;
                 let meta = self.create_container(&id, &dir, &sandbox, spec, pid)?;
                 write_json(&dir.join("meta.json"), &meta)?;
-                subpath::prepare(&dir, &spec.mounts)?;
+                subpath::prepare(&dir, &spec.mounts).context(subpath::SetupError)?;
                 // Publish committed metadata before spawning crun-shim.
                 std::fs::remove_file(dir.join(CREATING_MARKER))?;
                 File::open(&dir)?.sync_all()?;

@@ -1966,7 +1966,12 @@ impl<R: PodRuntime> Worker<R> {
                 true
             }
             Err(e) => {
-                c.state = State::Waiting { reason: "CreateContainerError".into(), message: Some(format!("{e:#}")) };
+                let reason = if e.is::<super::crun::subpath::SetupError>() {
+                    "CreateContainerConfigError"
+                } else {
+                    "CreateContainerError"
+                };
+                c.state = State::Waiting { reason: reason.into(), message: Some(format!("{e:#}")) };
                 c.next_start = Some(Instant::now() + Duration::from_secs(5));
                 self.wake_in(Duration::from_secs(5));
                 false
@@ -2811,9 +2816,14 @@ impl<R: PodRuntime> Worker<R> {
                     }
                     MountSource::Volume { name: volume.clone(), subpath: (!sub.is_empty()).then_some(sub.clone()) }
                 }
-                Prepared::HostPath(path) => {
-                    let p = if sub.is_empty() { path.clone() } else { format!("{}/{sub}", path.trim_end_matches('/')) };
-                    MountSource::Bind(p)
+                // Keep the base and relative path separate. Only the runtime
+                // on the mount host can resolve and pin the selected object.
+                Prepared::HostPath(path) | Prepared::Static { path, host_path_type: None, .. } => {
+                    if sub.is_empty() {
+                        MountSource::Bind(path.clone())
+                    } else {
+                        MountSource::HostPath { path: path.clone(), subpath: Some(sub), create_dir: false }
+                    }
                 }
                 Prepared::Static { path, host_path_type: Some(ty), .. } => {
                     MountSource::HostPath {
@@ -2821,12 +2831,6 @@ impl<R: PodRuntime> Worker<R> {
                         subpath: (!sub.is_empty()).then_some(sub),
                         create_dir: ty == "DirectoryOrCreate",
                     }
-                }
-                Prepared::Static { path, host_path_type: None, .. } => {
-                    if !sub.is_empty() {
-                        return Err("static persistent volume subPath mounts are unsupported".into());
-                    }
-                    MountSource::Bind(path.clone())
                 }
                 Prepared::Csi { path, read_only: source_read_only, .. } => {
                     let bound;

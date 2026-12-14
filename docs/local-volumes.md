@@ -48,14 +48,13 @@ any reservations. Multiple mounts of one claim use one volume.
   litek8s mounts it using the existing claim UID and declared path.
 
 Static path mounts use a single source with an absolute path below the
-host root, no `..` components, and `Filesystem` volume mode. A static
-`hostPath` source can select an existing ordinary file or directory with
-`subPath` on bundled crun. The runtime pins the selected object in its own
+host root, no `..` components, and `Filesystem` volume mode. Bundled crun
+can select an ordinary file or directory with `subPath` on an inline
+`hostPath` volume or a static `local` or `hostPath` volume. The runtime pins the selected object in its own
 mount namespace. Docker and CRI daemons resolve bind paths in their own
-mount environment, so these runtimes reject static `hostPath` `subPath`
+mount environment, so these runtimes reject these `subPath` requests
 before submitting a mount. crun also creates a missing directory
 `subPath` and preserves filesystems already mounted inside the selection.
-A static `local` source (`spec.local.path`) does not accept `subPath`.
 Static mount options, filesystem formatting, and block devices are
 unsupported. Use `Retain`
 for static backing. litek8s manages cleanup of bundled runtime volumes.
