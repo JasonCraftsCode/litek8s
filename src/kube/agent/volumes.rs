@@ -617,7 +617,7 @@ impl<R: PodRuntime> Agent<R> {
             }
             let dir = pod_dir.join("volumes").join(&name);
             let default_mode = |src: &Value| src.get("defaultMode").and_then(Value::as_u64).map(|m| m as u32).unwrap_or(0o644);
-            let prepared = if let Some(ed) = volume.get("emptyDir") {
+            let prepared = if let Some(ed) = volume.get("emptyDir").filter(|v| !v.is_null()) {
                 {
                     let v = empty_dir_volume(uid, &name);
                     let mut labels = HashMap::from([(LABEL_POD_UID.to_string(), uid.to_string()), (super::runtime::LABEL_NODE.to_string(), self.config().node_name.clone())]);
@@ -659,7 +659,7 @@ impl<R: PodRuntime> Agent<R> {
                     host_path_type(Path::new(path), s(volume, "/hostPath/type"))?;
                 }
                 Prepared::HostPath(path.to_string())
-            } else if let Some(src) = volume.get("configMap") {
+            } else if let Some(src) = volume.get("configMap").filter(|v| !v.is_null()) {
                 let stage = begin_write(&dir)?;
                 let cm_name = s(src, "/name");
                 let optional = src.get("optional").and_then(Value::as_bool) == Some(true);
@@ -670,7 +670,7 @@ impl<R: PodRuntime> Agent<R> {
                 }
                 publish(&dir, &stage, fs_group)?;
                 Prepared::Dir(dir)
-            } else if let Some(src) = volume.get("secret") {
+            } else if let Some(src) = volume.get("secret").filter(|v| !v.is_null()) {
                 let stage = begin_write(&dir)?;
                 let secret_name = s(src, "/secretName");
                 let optional = src.get("optional").and_then(Value::as_bool) == Some(true);
@@ -681,16 +681,25 @@ impl<R: PodRuntime> Agent<R> {
                 }
                 publish(&dir, &stage, fs_group)?;
                 Prepared::Dir(dir)
-            } else if let Some(src) = volume.get("downwardAPI") {
+            } else if let Some(src) = volume.get("downwardAPI").filter(|v| !v.is_null()) {
                 let stage = begin_write(&dir)?;
                 self.write_downward(&stage, pod, src.get("items"), default_mode(src), node)?;
                 publish(&dir, &stage, fs_group)?;
                 Prepared::Dir(dir)
-            } else if let Some(src) = volume.get("projected") {
+            } else if let Some(src) = volume.get("projected").filter(|v| !v.is_null()) {
                 self.prepare_projected(pod, pod_dir, &name, src, node, fs_group).await?;
                 Prepared::Dir(dir)
             } else {
-                // Generic ephemeral and the remaining sources use scratch space.
+                // Only a volume with no source defaults to emptyDir. Never let
+                // a successful local write stand in for a requested backend.
+                if let Some((source, _)) = volume.as_object().and_then(|fields| {
+                    fields.iter().find(|(key, value)| key.as_str() != "name" && !value.is_null())
+                }) {
+                    if !mounted.contains(&name) {
+                        continue;
+                    }
+                    return Err(format!("volume {name:?} has unsupported source {source:?}"));
+                }
                 let v = empty_dir_volume(uid, &name);
                 let fresh = self
                     .runtime()
@@ -1310,6 +1319,37 @@ mod tests {
             "volumes": [{"name": "unused", "csi": {"driver": "inline.test.csi"}}],
         }});
         assert_eq!(mounted_volume_names(&pod), BTreeSet::from(["debug".into(), "inline".into(), "raw".into()]));
+    }
+
+    #[tokio::test]
+    async fn unsupported_volume_sources_never_substitute_scratch_storage() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = agent_with(super::super::podcert_e2e::FakeRuntime::default(), &root);
+        let mut pod = json!({
+            "metadata": {"uid": "pod-uid", "name": "consumer", "namespace": "demo"},
+            "spec": {"containers": [{"name": "app", "volumeMounts": [{"name": "data", "mountPath": "/data"}]}]}
+        });
+        for (source, spec) in [
+            ("nfs", json!({"server": "storage", "path": "/share"})),
+            ("iscsi", json!({"targetPortal": "storage", "iqn": "target", "lun": 0})),
+            ("ephemeral", json!({"volumeClaimTemplate": {"spec": {"accessModes": ["ReadWriteOnce"]}}})),
+            ("flexVolume", json!({"driver": "example.com/storage"})),
+        ] {
+            pod["spec"]["volumes"] = json!([{"name": "data", "emptyDir": null, (source): spec}]);
+            let err = agent.prepare_volumes(&pod, root.path(), &json!({})).await.unwrap_err();
+            assert!(err.contains("data") && err.contains(source), "{err}");
+        }
+        pod["spec"]["volumes"] = json!([{"name": "spare", "nfs": {"server": "storage", "path": "/share"}}]);
+        pod["spec"]["containers"][0]["volumeMounts"] = json!([]);
+        assert!(agent.prepare_volumes(&pod, root.path(), &json!({})).await.unwrap().is_empty());
+        assert!(agent.runtime().ensured.lock().unwrap().is_empty());
+
+        pod["spec"]["containers"][0]["volumeMounts"] = json!([{"name": "data", "mountPath": "/data"}]);
+        for volume in [json!({"name": "data"}), json!({"name": "data", "emptyDir": {}})] {
+            pod["spec"]["volumes"] = json!([volume]);
+            let prepared = agent.prepare_volumes(&pod, root.path(), &json!({})).await.unwrap();
+            assert!(matches!(prepared.get("data"), Some(Prepared::Named { claim: None, .. })));
+        }
     }
 
     #[tokio::test]

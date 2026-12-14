@@ -572,6 +572,16 @@ driver's loop device. The worker needs `losetup` from util-linux,
 loop device to pin each publication across agent restarts and releases it
 before unpublishing.
 
+### Unsupported volume sources
+
+A mounted volume needs a backing the node understands. An in-tree NFS,
+iSCSI or FlexVolume source, or a generic ephemeral claim template, now
+blocks volume preparation with an explicit error. Earlier builds could
+write to local scratch space for those sources. Before upgrading affected
+Pods, copy out data you need and verify storage on the intended backend.
+A volume with no source still defaults to `emptyDir`. Use a supported
+PVC or an inline CSI driver for provisioned storage.
+
 ### Inline ephemeral CSI
 
 For a Pod's `volumes[].csi` source, the registered driver must declare

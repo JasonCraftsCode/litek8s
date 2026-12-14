@@ -277,6 +277,17 @@ bench/csi-block-e2e.sh "$KUBECONFIG" bench/spec12-csi-hook.sh --reference
 
 La prueba utiliza un bloque PVC de una clase `WaitForFirstConsumer`. Verifica la integridad de los bytes después del reinicio del agente y del contenedor, la visibilidad del dispositivo por contenedor, la entrada/salida de solo lectura, dos consumidores compartiendo un volumen estadiado, desconexión y reconexión, y la limpieza de las rutas de publicación y el dispositivo de bucle del controlador. El trabajador necesita `losetup` de util-linux, `/dev/loop-control` y dispositivos de bucle de Linux. litek8s utiliza un dispositivo de bucle de solo lectura para fijar cada publicación durante los reinicios del agente y lo libera antes de dejar de publicar.
 
+### Orígenes de volumen no admitidos
+
+El nodo necesita reconocer el origen del volumen que va a montar. Los
+orígenes integrados NFS, iSCSI y FlexVolume, así como las plantillas de
+solicitudes efímeras genéricas, ahora bloquean la preparación del volumen
+con un error explícito. Las versiones anteriores podían escribir en
+almacenamiento local temporal. Antes de actualizar los Pods afectados,
+copia los datos que necesites y comprueba el almacenamiento de destino.
+Un volumen sin origen sigue usando `emptyDir`. Para el almacenamiento
+aprovisionado, usa una PVC admitida o un controlador CSI en línea.
+
 ### Volúmenes CSI efímeros en línea
 
 Para la fuente `volumes[].csi` de un Pod, el controlador registrado debe declarar `Ephemeral` en `CSIDriver.spec.volumeLifecycleModes`. El agente de Linux publica el sistema de archivos directamente a un destino para el UID del Pod y el nombre del volumen. Transmite el tipo de sistema de archivos de la fuente, la bandera de solo lectura, los atributos del volumen y la referencia opcional `nodePublishSecretRef` del espacio de nombres del Pod. Establezca `podInfoOnMount: true` para los controladores que utilizan la identidad del Pod o la clave de contexto `csi.storage.k8s.io/ephemeral`.
