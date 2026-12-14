@@ -940,12 +940,15 @@ fn set_scheduled(api: &ApiState, mut pod: Value, status: &str, reason: &str, mes
     for _ in 0..5 {
         let mut conditions = util::conditions_of(&pod);
         let existing = util::condition(&pod, "PodScheduled");
-        if existing.is_some_and(|c| s(c, "/status") == status && s(c, "/message") == message) {
+        if existing.is_some_and(|c| s(c, "/status") == status && s(c, "/reason") == reason && s(c, "/message") == message) {
             return Ok(());
         }
-        let now = util::rfc3339(util::now());
+        let transition = existing.filter(|c| s(c, "/status") == status)
+            .and_then(|c| c["lastTransitionTime"].as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| util::rfc3339(util::now()));
         conditions.retain(|c| c["type"] != "PodScheduled");
-        let mut condition = json!({"type": "PodScheduled", "status": status, "lastProbeTime": null, "lastTransitionTime": now});
+        let mut condition = json!({"type": "PodScheduled", "status": status, "lastProbeTime": null, "lastTransitionTime": transition});
         if !reason.is_empty() {
             condition["reason"] = json!(reason);
             condition["message"] = json!(message);
@@ -1477,6 +1480,48 @@ mod tests {
         assert_eq!(get_pod(&api, "alternate").unwrap(), before);
         assert!(events(&api, "Scheduled").is_empty());
         assert!(events(&api, "FailedScheduling").is_empty());
+    }
+
+    #[test]
+    fn scheduling_gates_block_until_removed_then_report_the_scheduling_result() {
+        let api = new_api();
+        add_pod(&api, "gated", json!({
+            "containers": [{"name": "c", "image": "x"}],
+            "schedulingGates": [{"name": "foo"}, {"name": "bar"}]
+        }));
+        let mut pod = get_pod(&api, "gated").unwrap();
+        let gated = util::condition(&pod, "PodScheduled").unwrap().clone();
+        assert_eq!(gated["status"], "False");
+        assert_eq!(gated["reason"], "SchedulingGated");
+        pod["spec"]["schedulingGates"] = json!([{"name": "bar"}]);
+        let mut pod = api.update_object("", "pods", pod).unwrap();
+        schedule(&api, "default", "gated").unwrap();
+        assert_eq!(get_pod(&api, "gated").unwrap(), pod);
+        assert_eq!(util::condition(&pod, "PodScheduled"), Some(&gated));
+        assert!(events(&api, "FailedScheduling").is_empty());
+
+        // The last gate opens, but no node is ready. The reason changes
+        // while PodScheduled remains False.
+        let earlier = "2020-01-01T00:00:00Z";
+        pod["status"]["conditions"][0]["lastTransitionTime"] = json!(earlier);
+        let mut pod = api.update_status("", "pods", pod).unwrap();
+        pod["spec"].as_object_mut().unwrap().remove("schedulingGates");
+        api.update_object("", "pods", pod).unwrap();
+        schedule(&api, "default", "gated").unwrap();
+        let pending = get_pod(&api, "gated").unwrap();
+        let condition = util::condition(&pending, "PodScheduled").unwrap();
+        assert_eq!(condition["status"], "False");
+        assert_eq!(condition["reason"], "Unschedulable");
+        assert_eq!(condition["lastTransitionTime"], earlier);
+
+        add_node(&api, node("worker"));
+        schedule(&api, "default", "gated").unwrap();
+        let bound = get_pod(&api, "gated").unwrap();
+        assert_eq!(bound["spec"]["nodeName"], "worker");
+        assert!(util::condition_true(&bound, "PodScheduled"));
+        let scheduled = util::condition(&bound, "PodScheduled").unwrap();
+        assert!(scheduled.get("reason").is_none());
+        assert_ne!(scheduled["lastTransitionTime"], earlier);
     }
 
     #[test]

@@ -4079,10 +4079,23 @@ fn finish_pod_create(rt: &ResourceType, name: &str, pod: &mut Value) -> Result<(
         return Ok(());
     }
     default_pod_fields(pod);
-    if pod_node_assignment(pod).is_some() && !pod_scheduling_gates(pod).is_empty() {
-        return Err(ApiError::invalid_fields(rt, name, &[
-            "spec.nodeName: Forbidden: cannot be set until all schedulingGates have been cleared".into(),
-        ]));
+    if !pod_scheduling_gates(pod).is_empty() {
+        if pod_node_assignment(pod).is_some() {
+            return Err(ApiError::invalid_fields(rt, name, &[
+                "spec.nodeName: Forbidden: cannot be set until all schedulingGates have been cleared".into(),
+            ]));
+        }
+        // Gated Pods never enter the scheduler queue. Set the initial
+        // condition here, after admission has decided the final gate list.
+        let mut conditions = super::controllers::util::conditions_of(pod);
+        if !conditions.iter().any(|c| c["type"] == "PodScheduled") {
+            conditions.push(json!({
+                "type": "PodScheduled", "status": "False", "reason": "SchedulingGated",
+                "message": "Scheduling is blocked due to non-empty scheduling gates",
+                "lastProbeTime": null, "lastTransitionTime": now_rfc3339(),
+            }));
+            pod["status"]["conditions"] = Value::Array(conditions);
+        }
     }
     // Mutating webhooks may add containers: default them too.
     if let Some(spec) = pod.get_mut("spec") {

@@ -709,7 +709,7 @@ async fn pods_with_scheduling_gates_must_start_unassigned() -> Result<()> {
     let path = format!("{pods}/gated");
     let mut pod = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "gated"},
         "spec": {"nodeName": "n", "containers": [{"name": "c", "image": "busybox"}],
-            "schedulingGates": [{"name": "example.com/ready"}]}});
+            "schedulingGates": [{"name": "foo"}, {"name": "bar"}]}});
     let (code, response) = post(&addr, pods, pod.clone()).await?;
     assert_eq!(code, 422, "{response}");
     assert_eq!(response["details"]["causes"][0]["field"], "spec.nodeName");
@@ -719,12 +719,32 @@ async fn pods_with_scheduling_gates_must_start_unassigned() -> Result<()> {
     pod["spec"].as_object_mut().unwrap().remove("nodeName");
     let (code, response) = post(&addr, pods, pod).await?;
     assert_eq!(code, 201, "{response}");
+    assert_eq!(response["status"]["phase"], "Pending");
+    let condition = &response["status"]["conditions"][0];
+    assert_eq!(condition["type"], "PodScheduled");
+    assert_eq!(condition["status"], "False");
+    assert_eq!(condition["reason"], "SchedulingGated");
+    assert_eq!(condition["message"], "Scheduling is blocked due to non-empty scheduling gates");
+    assert!(condition["lastTransitionTime"].is_string());
+    // The upstream scheduling test uses a strategic two-way patch, deleting by name.
+    let strategic = "application/strategic-merge-patch+json";
+    let delete_foo = r#"{"spec":{"$setElementOrder/schedulingGates":[{"name":"bar"}],"schedulingGates":[{"$patch":"delete","name":"foo"}]}}"#;
+    let (code, partial) = call(&addr, "PATCH", &path, strategic, delete_foo).await?;
+    assert_eq!(code, 200, "{partial}");
+    assert_eq!(partial["spec"]["schedulingGates"], json!([{"name": "bar"}]));
+    assert_eq!(partial["status"], response["status"]);
     let (code, response) = call(&addr, "PATCH", &path, "application/merge-patch+json", r#"{"spec":{"schedulingGates":[{"name":"example.com/new"}]}}"#).await?;
     assert_eq!(code, 422, "{response}");
     let (code, response) = call(&addr, "PATCH", &path, "application/merge-patch+json", r#"{"spec":{"schedulingGates":[]}}"#).await?;
     assert_eq!(code, 200, "{response}");
     let (code, response) = post(&addr, &format!("{path}/binding"), json!({"metadata": {"name": "gated"}, "target": {"name": "n"}})).await?;
     assert_eq!(code, 201, "{response}");
+    let bound = get(&addr, &path).await?.1;
+    assert_eq!(bound["spec"]["nodeName"], "n");
+    let scheduled = &bound["status"]["conditions"][0];
+    assert_eq!(scheduled["type"], "PodScheduled");
+    assert_eq!(scheduled["status"], "True");
+    assert!(scheduled.get("reason").is_none() && scheduled.get("message").is_none());
     Ok(())
 }
 
