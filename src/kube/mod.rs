@@ -46,6 +46,7 @@ mod quantity_json;
 mod resize;
 mod resources;
 pub mod rbac;
+pub(crate) mod recovery;
 pub mod registry;
 pub mod sa_token;
 pub mod selector;

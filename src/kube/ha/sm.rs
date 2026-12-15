@@ -163,6 +163,30 @@ fn read_snapshot(
     Ok(header)
 }
 
+/// Read publication metadata without reloading the snapshot into memory.
+/// A restored seed has no log index until the bootstrap barrier commits.
+pub(super) fn snapshot_stamp(dir: &Path) -> anyhow::Result<Option<(String, Option<u64>, bool)>> {
+    let Some(path) = newest_snapshot(dir)? else { return Ok(None) };
+    let header = read_header(&mut BufReader::new(File::open(path)?))?;
+    Ok(Some((header.meta.snapshot_id, header.meta.last_log_id.map(|id| id.index), header.objects.is_some())))
+}
+
+/// Export only applied state. A seed is not a committed snapshot. The
+/// recovery set records its actual index, never the head of the local log.
+pub(in crate::kube) fn recovery_snapshot(
+    dir: &Path,
+    encryption: Option<&Encryption>,
+) -> anyhow::Result<(PathBuf, u64, crate::kube::etcd::migration::Archive)> {
+    let path = newest_snapshot(dir)?.context("no committed Raft snapshot")?;
+    let mut objects = Vec::new();
+    let header = read_snapshot(&mut File::open(&path)?, encryption, |key, _, object| objects.push((key, object)))?;
+    ensure!(header.objects.is_some(), "recovery requires a counted Raft snapshot");
+    ensure!(path.ends_with(snapshot_name(&header.meta)), "Raft snapshot filename does not match its metadata");
+    let index = header.meta.last_log_id.context("cannot export an uncommitted Raft seed")?.index;
+    objects.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok((path, index, crate::kube::etcd::migration::Archive::new(header.rv, objects)?))
+}
+
 /// Check a transferred snapshot before openraft can truncate or purge its log.
 pub(super) fn validate_snapshot(
     file: &mut File,
@@ -296,7 +320,7 @@ impl StateMachine {
     /// Seed a fresh state machine (a single server becoming the first
     /// member of a cluster): the store's current objects become the
     /// unindexed snapshot in the dir, so they survive restarts.
-    pub(super) fn seed(
+    pub(in crate::kube) fn seed(
         dir: &Path,
         store: &Store,
         membership: StoredMembership<NodeId, ServerNode>,

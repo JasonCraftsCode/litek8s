@@ -33,6 +33,7 @@ pub mod lincheck;
 pub mod log;
 pub mod net;
 pub(crate) mod peer_tls;
+mod recovery;
 pub mod sm;
 pub mod types;
 
@@ -388,27 +389,33 @@ impl Cluster {
         };
         let _ = tracing::subscriber::set_global_default(RaftLog(level));
         let raft_dir = opts.data_dir.join("raft");
-        std::fs::create_dir_all(&raft_dir)?;
         let id_path = raft_dir.join("id");
-        let existing: Option<u64> = std::fs::read_to_string(&id_path).ok().and_then(|s| s.trim().parse().ok());
+        let existing = recovery::member_id(&id_path)?;
+        let pending_path = raft_dir.join("seed-pending");
+        let pending = recovery::member_id(&pending_path)?;
+        anyhow::ensure!(pending.is_none() || existing.is_none() || pending == existing, "seed and member IDs disagree");
         let fresh = existing.is_none();
+        let wal = opts.data_dir.join("objects.wal");
+        let wal_import = if fresh && opts.cluster_init && wal.try_exists()? {
+            // Validate before even creating raft/: a failed import must not
+            // strand an encrypted standalone WAL or change its reader marker.
+            let guard = super::recovery::lock_stopped_wal(&wal)?;
+            Some((guard, Store::read_wal(&wal)?))
+        } else {
+            None
+        };
         let snap_dir = raft_dir.join("snapshots");
         // Check the snapshot before the log can repair a torn tail or an
         // interrupted WAL import can replace its seed.
         let mut state_machine = sm::StateMachine::open_with_encryption(&snap_dir, store.clone(), encryption.clone())?;
         let snapshot = state_machine.snapshot_log_id();
-        let log = log::LogStore::recover(&raft_dir.join("log"), encryption.clone(), snapshot)?;
-        let wal = opts.data_dir.join("objects.wal");
-        let mut migrated = false;
-        if fresh && opts.cluster_init && wal.exists() {
-            anyhow::ensure!(snapshot.is_none(), "cannot replace an indexed Raft snapshot with a WAL seed");
-            let (objects, rv) = Store::read_wal(&wal)?;
-            eprintln!("apiserver: moving {} objects (resourceVersion {rv}) from {} into the cluster", objects.len(), wal.display());
-            store.restore(objects, rv);
-            sm::StateMachine::seed(&snap_dir, &store, Default::default(), encryption.as_deref())?;
-            std::fs::rename(&wal, opts.data_dir.join("objects.wal.pre-ha"))?;
-            migrated = true;
-        }
+        anyhow::ensure!(wal_import.is_none() || snapshot.is_none(), "cannot replace an indexed Raft snapshot with a WAL seed");
+        let seed = wal_import.is_some() || pending.is_some() || (snapshot.is_none() && sm::snapshot_stamp(&snap_dir)?.is_some());
+        let log = log::LogStore::recover(&raft_dir.join("log"), encryption.clone(), snapshot, || {
+            anyhow::ensure!(!seed || (opts.cluster_init && opts.join.is_none()), "a restored Raft seed requires --cluster-init");
+            anyhow::ensure!(pending.is_none() || sm::snapshot_stamp(&snap_dir)?.is_some(), "missing pending Raft seed");
+            Ok(())
+        })?;
         let guard_generation = state_machine.guard_generation();
         let peer_tls = opts.peer_tls.clone();
         if let Some(tls) = &peer_tls {
@@ -426,9 +433,21 @@ impl Cluster {
         } else {
             None
         };
-        let id = existing.or_else(|| peer_bootstrap.as_ref().map(|peer| peer.id)).unwrap_or_else(|| sm::rand_u64() >> 1 | 1);
+        let id = existing.or(pending).or_else(|| peer_bootstrap.as_ref().map(|peer| peer.id)).unwrap_or_else(|| sm::rand_u64() >> 1 | 1);
         let peers = Arc::new(Peers::with_peer_tls(ca_pem, secret, peer_tls)?);
         let config = Arc::new(raft_config()?);
+        crate::compatibility::record(&opts.data_dir, crate::compatibility::Storage::Raft, false)?;
+        if let Some((_guard, (objects, rv))) = wal_import {
+            eprintln!("apiserver: moving {} objects (resourceVersion {rv}) from {} into the cluster", objects.len(), wal.display());
+            store.restore(objects, rv);
+            sm::StateMachine::seed(&snap_dir, &store, Default::default(), encryption.as_deref())?;
+            std::fs::rename(&wal, opts.data_dir.join("objects.wal.pre-ha"))?;
+            std::fs::File::open(&opts.data_dir)?.sync_all()?;
+        }
+        if seed && pending.is_none() {
+            crate::kube::server::write_private(&pending_path, id.to_string().as_bytes())?;
+            std::fs::File::open(&raft_dir)?.sync_all()?;
+        }
         sm::clean_abandoned_staging(&snap_dir).context("clean abandoned Raft snapshot staging files")?;
         let log = log.start()?;
         let raft_slot = log.raft_slot();
@@ -468,15 +487,18 @@ impl Cluster {
         // The log store pauses ticks while it saves a vote.
         let _ = raft_slot.set(raft.clone());
         let me = ServerNode { name: opts.name.clone(), addr: opts.advertise.clone(), raft: opts.advertise_raft.clone(), mutation: types::MULTI_MUTATION_GUARD, single_guard_declared: false, enforces_precondition: true };
-        if fresh && opts.cluster_init {
-            raft.initialize(BTreeMap::from([(id, me.clone())])).await.context("failed to initialize the cluster")?;
+        if (fresh && opts.cluster_init) || seed {
+            if !seed || !raft.is_initialized().await? {
+                raft.initialize(BTreeMap::from([(id, me.clone())])).await.context("failed to initialize the cluster")?;
+            }
             raft.wait(Some(Duration::from_secs(30)))
                 .current_leader(id, "new cluster elects its first server")
                 .await
                 .context("the new cluster did not elect this server")?;
         }
         if fresh {
-            std::fs::write(&id_path, id.to_string())?;
+            crate::kube::server::write_private(&id_path, id.to_string().as_bytes())?;
+            std::fs::File::open(&raft_dir)?.sync_all()?;
         }
         if required && !require_marker.exists() {
             crate::kube::server::write_private(&require_marker, b"required\n")?;
@@ -536,18 +558,12 @@ impl Cluster {
             me: me.clone(),
             elections: std::sync::atomic::AtomicBool::new(true),
         });
-        if migrated {
-            // Members that join later must get the moved objects: they only
-            // travel in a snapshot.
-            let applied = cluster.raft.metrics().borrow().last_applied;
-            cluster.raft.trigger().snapshot().await?;
-            if let Some(applied) = applied {
-                cluster.raft.wait(Some(Duration::from_secs(60))).snapshot(applied, "seed snapshot").await.ok();
-                let _ = cluster.raft.trigger().purge_log(applied.index).await;
-            }
+        if seed {
+            tokio::time::timeout(Duration::from_secs(90), cluster.finish_seed())
+                .await.context("timed out publishing restored Raft state")??;
         }
         cluster.watch_membership();
-        if !(fresh && opts.cluster_init) {
+        if !seed && !(fresh && opts.cluster_init) {
             cluster.hold_elections_until_leader_heard();
         }
         {
@@ -1627,6 +1643,9 @@ pub(crate) async fn serve_peer(
         return error(StatusCode::UNAUTHORIZED, "peer certificate has expired");
     }
     let sender = if raft_rpc { peer.and_then(|peer| cluster.raft_sender(&peer.name)) } else { None };
+    if method == Method::POST && path == "/snapshot" {
+        return cluster.snapshot_request(state, &parts, conn, raft_listener).await;
+    }
     let auth = parts.headers.get(hyper::header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or_default();
     let bearer = auth.strip_prefix("Bearer ").unwrap_or_default().trim();
     let removal = method == Method::DELETE && path.starts_with("/servers/");
@@ -2127,6 +2146,86 @@ mod tests {
             id: cluster.id, name: cluster.name.clone(), addr: cluster.addr.clone(), raft: cluster.raft_addr.clone(),
             mutation, enforces_precondition: true,
         }
+    }
+
+    #[tokio::test]
+    async fn rejected_raft_seed_does_not_stage_a_storage_conversion() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tls = crate::kube::tls::ServerTls::load_or_create(None, &crate::kube::sa_token::TokenSigner::load_or_create(None)?)?;
+        crate::compatibility::record(dir.path(), crate::compatibility::Storage::WalPolicy, true)?;
+        let marker = dir.path().join("compatibility.json");
+        let before = std::fs::read(&marker)?;
+        std::fs::write(dir.path().join("objects.wal"), b"invalid record\n")?;
+        let store = Arc::new(Store::open(None)?);
+        assert!(start_test_cluster(dir.path(), store, &tls, "127.0.0.1:0".into(), true).await.is_err());
+        assert_eq!(before, std::fs::read(marker)?);
+        assert!(!dir.path().join("raft").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn recovered_raft_seed_reaches_a_new_voter_and_retries_after_a_crash() -> Result<()> {
+        use crate::kube::{authn::Conn, rbac::UserInfo, store::ObjectKey, tls::ServerTls};
+
+        let identity = ServerTls::generate_identity()?;
+        let dir = tempfile::tempdir()?;
+        let raft = dir.path().join("raft");
+        let snapshots = raft.join("snapshots");
+        let data = Store::open(None)?;
+        let key = ObjectKey::new("", "secrets", "default", "restored");
+        let secret = data.create(key.clone(), json!({
+            "metadata":{"name":"restored", "namespace":"default", "uid":"retained"},
+            "data":{"value":"c2VlZA=="}
+        })).unwrap();
+        sm::StateMachine::seed(&snapshots, &data, Default::default(), None)?;
+        // Dropping the runtime models process loss without asking the
+        // production Raft supervisor to terminate the test process.
+        let runtime = || tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
+        let id = runtime()?.block_on(async {
+            let (leader, api, listener) = peer(dir.path(), "restored", &identity, true).await?;
+            let first_server = tokio::spawn(serve_raft_listener(api.clone(), listener));
+            let (old_id, index, counted) = sm::snapshot_stamp(&snapshots)?.unwrap();
+            assert!(counted && index.is_some());
+            assert!(leader.raft.metrics().borrow().purged.is_some_and(|p| Some(p.index) >= index));
+            assert!(!raft.join("seed-pending").exists());
+            assert_eq!(api.store().get(&key), Some(secret.clone()));
+
+            // No further application writes. A fresh counted snapshot requires
+            // admin access and leaves the Kubernetes resourceVersion unchanged.
+            let revision = api.store().current_rv();
+            let request = Request::post("/apis/server.litek8s.dev/v1/snapshot").body(())?.into_parts().0;
+            let mut conn = Conn { encrypted: true, ..Default::default() };
+            assert_eq!(leader.snapshot_request(&api, &request, &conn, false).await.status(), StatusCode::UNAUTHORIZED);
+            conn.cert_user = Some(UserInfo { username: "admin".into(), groups: vec!["system:masters".into()], ..Default::default() });
+            let response = leader.snapshot_request(&api, &request, &conn, false).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let (new_id, new_index, counted) = sm::snapshot_stamp(&snapshots)?.unwrap();
+            assert!(counted && old_id != new_id && new_index > index);
+            assert_eq!(revision, api.store().current_rv());
+
+            first_server.abort();
+            Ok::<_, anyhow::Error>(leader.id)
+        })?;
+
+        // Replay the window after the indexed snapshot has replaced the
+        // seed but the process has not yet cleared its retry marker.
+        runtime()?.block_on(async {
+            std::fs::write(raft.join("seed-pending"), id.to_string())?;
+            let (leader, api, listener) = peer(dir.path(), "restored", &identity, true).await?;
+            assert_eq!(leader.id, id);
+            assert!(!raft.join("seed-pending").exists());
+            let leader_server = tokio::spawn(serve_raft_listener(api, listener));
+            let other = tempfile::tempdir()?;
+            let (voter, api, listener) = peer(other.path(), "new", &identity, false).await?;
+            let store = api.store_arc();
+            let voter_server = tokio::spawn(serve_raft_listener(api, listener));
+            leader.add_member(member(&voter, types::MULTI_MUTATION_GUARD)).await?;
+            assert!(leader.status().servers.iter().any(|s| s.id == voter.id && s.voter));
+            assert_eq!(store.get(&key), Some(secret));
+            voter_server.abort();
+            leader_server.abort();
+            Ok(())
+        })
     }
 
     async fn elect(candidate: &Cluster, incumbent: &Cluster) -> Result<()> {

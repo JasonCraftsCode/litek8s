@@ -878,6 +878,11 @@ pub(crate) fn parse_service_args(role: crate::install::Role, args: &[String]) ->
 
 #[derive(Debug, Subcommand)]
 enum ServerCommand {
+    #[command(about = "Inventory, export, verify or restore an offline recovery set")]
+    Recovery {
+        #[command(subcommand)]
+        command: crate::kube::recovery::Command,
+    },
     #[command(about = "List the API servers, the leader and how far behind each is")]
     List {
         #[arg(long, conflicts_with = "context", value_name = "URL", help = "An HTTPS API server with trust from the system or --ca-file")]
@@ -1184,6 +1189,7 @@ pub async fn run() -> Result<()> {
         }
         Command::Dev { command } => crate::dev::run(command).await,
         Command::Server { command } => match command {
+            ServerCommand::Recovery { command } => command.run(),
             ServerCommand::List { server, context, ca_file } => {
                 let endpoint = if let Some(server) = server {
                     anyhow::ensure!(server.starts_with("https://"), "--server requires HTTPS");

@@ -342,7 +342,7 @@ impl LogStore {
     /// Open (or create) the log in `dir`, dropping a torn tail.
     /// The caller coordinates snapshot durability before purging.
     pub fn open(dir: &Path) -> anyhow::Result<Self> {
-        Self::recover(dir, None, None)?.start_flusher(false)
+        Self::recover(dir, None, None, || Ok(()))?.start_flusher(false)
     }
 
     #[cfg(test)]
@@ -351,13 +351,14 @@ impl LogStore {
         encryption: Option<Arc<Encryption>>,
         durable_snapshot: Option<LogId<NodeId>>,
     ) -> anyhow::Result<Self> {
-        Self::recover(dir, encryption, durable_snapshot)?.start()
+        Self::recover(dir, encryption, durable_snapshot, || Ok(()))?.start()
     }
 
     pub(super) fn recover(
         dir: &Path,
         encryption: Option<Arc<Encryption>>,
         durable_snapshot: Option<LogId<NodeId>>,
+        before_repair: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<RecoveredLog> {
         std::fs::create_dir_all(dir)?;
         let last_purged: Option<LogId<NodeId>> = read_json(&dir.join("purged.json"))?;
@@ -423,6 +424,9 @@ impl LogStore {
         }
         // Validate the range Raft will replay before changing any log bytes.
         validate_committed_replay(&index, committed, durable_snapshot)?;
+        // Report missing committed data even for an unindexed seed, but
+        // never repair the tail when this startup mode cannot use it.
+        before_repair()?;
         if let Some((first, end)) = torn_tail {
             let segment = &segments[&first];
             let file = segment.file.as_ref().unwrap();
