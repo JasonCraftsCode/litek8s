@@ -456,17 +456,48 @@ async fn reclaim(agent: &Agent<NodeRuntime>, disk_floor: Option<u64>) {
 pub(super) async fn run(agent: Arc<Agent<NodeRuntime>>, mut monitor: Monitor) {
     let mut last_report = Instant::now();
     let mut reclaimed = [false; 3];
+    let mut reported = BTreeMap::new();
     loop {
         tokio::time::sleep(INTERVAL).await;
         if last_report.elapsed() >= STABLE {
             monitor.discover_storage(&agent.rt).await;
         }
         let node_oom = matches!(&*agent.rt, NodeRuntime::Crun(rt) if rt.take_node_oom());
-        let Ok((next, report)) = tokio::task::spawn_blocking(move || {
+        let sample_agent = agent.clone();
+        let Ok((next, report, counts, events)) = tokio::task::spawn_blocking(move || {
             let report = monitor.sample_after_exit(node_oom);
-            (monitor, report)
+            let mut events = Vec::new();
+            let mut counts = BTreeMap::new();
+            // Piggyback on the existing node sample. Leave the shim asleep
+            // until the kernel signals a change to memory.events.
+            if let NodeRuntime::Crun(rt) = &*sample_agent.rt
+                && sample_agent.pod_events.load(std::sync::atomic::Ordering::Relaxed)
+                && sample_agent.link().is_some()
+            {
+                let views: Vec<_> = sample_agent.views.lock().unwrap().iter()
+                    .filter(|(_, v)| !v.terminal).map(|(uid, v)| (uid.clone(), v.clone())).collect();
+                for (uid, view) in views {
+                    for (name, (id, _)) in view.containers {
+                        let Some(id) = id else { continue };
+                        let previous = reported.get(&id).copied().unwrap_or(0);
+                        let count = rt.oom_kills(&id).unwrap_or(previous);
+                        if count > previous {
+                            let message = format!("Container {name} cgroup recorded {} new OOM kill(s), {count} total", count - previous);
+                            events.push((view.namespace.clone(), view.name.clone(), uid.clone(), message));
+                        }
+                        if count > 0 { counts.insert(id, count); }
+                    }
+                }
+            } else {
+                counts = reported;
+            }
+            (monitor, report, counts, events)
         }).await else { return };
         monitor = next;
+        reported = counts;
+        for (namespace, name, uid, message) in events {
+            agent.pod_event(&namespace, &name, &uid, "Warning", "OOMKill", message).await;
+        }
         let signals = report.sample.signals(report.reserves.eviction);
         let changed = agent.resources.lock().unwrap().replace(report.clone()).is_none_or(|old| {
             old.pressure != report.pressure || old.sample.capacity != report.sample.capacity

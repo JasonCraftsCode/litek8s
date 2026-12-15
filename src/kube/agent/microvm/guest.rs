@@ -91,8 +91,8 @@ impl Guest {
             Operation::RunSandbox { id, spec, network, pool } => {
                 Reply::Sandbox { sandbox: guest.run_sandbox(&id, &spec, &network, pool).await? }
             }
-            Operation::RunContainer { sandbox, id, spec, image, image_id } => {
-                Reply::Container { id: guest.run_container(&sandbox, &id, &spec, &image, &image_id).await? }
+            Operation::RunContainer { sandbox, id, spec, image, image_id, policy } => {
+                Reply::Container { id: guest.run_container(&sandbox, &id, &spec, &image, &image_id, policy).await? }
             }
             Operation::Inventory => Reply::Inventory { containers: guest.inventory().await? },
             Operation::WatchExits => {

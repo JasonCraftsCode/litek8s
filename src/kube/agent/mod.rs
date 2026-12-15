@@ -80,19 +80,9 @@ pub(crate) const ANNOTATION_NETWORK_PROFILE: &str = "litek8s.dev/pod-network-pro
 pub(crate) const ANNOTATION_SERVICE_DATAPLANE: &str = "litek8s.dev/service-dataplane";
 pub(crate) const DEFAULT_NETWORK_PROFILE: &str = "builtin/builtin";
 
-/// `litek8s crun-shim ...`: the per-container shim of the crun runtime.
-pub fn crun_shim(args: &[String]) -> ! {
-    crun::shim::main(args)
-}
-
 /// The crun binary the crun runtime would use, if installed.
 pub fn crun_binary() -> Option<PathBuf> {
     crun::find_crun()
-}
-
-/// `litek8s crun-pause`: PID 1 of a pod's shared PID namespace.
-pub fn crun_pause(args: &[String]) -> ! {
-    crun::shim::pause_main(args)
 }
 
 /// Which container runtime a node runs pods with.

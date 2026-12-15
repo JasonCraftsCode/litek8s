@@ -22,6 +22,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 WORK="${BENCH_WORK:-$HERE/.work}"
 VM="$HERE/vm.sh"
+# shellcheck source=stage-shim.sh
+source "$HERE/stage-shim.sh"
 STATE="$WORK/cluster-e2e"
 HTTP_PORT="${E2E_HTTP_PORT:-18481}"
 KPORT="${E2E_KUBE_PORT:-16481}"
@@ -53,6 +55,7 @@ package() {
   name="litek8s-$VERSION-$(target)"
   rm -rf "$dl"; mkdir -p "$dl/$name/bin"
   cp "$BIN" "$dl/$name/bin/litek8s"
+  bench_package_shim "$BIN" "$dl/$name/bin"
   COPYFILE_DISABLE=1 tar --no-xattrs -C "$dl" -czf "$dl/$name.tar.gz" "$name"
   rm -rf "${dl:?}/$name"
   (cd "$dl" && shasum -a 256 "$name.tar.gz" >SHA256SUMS)

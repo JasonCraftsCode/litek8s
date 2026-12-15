@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from microvm_pgo import IMAGE, check_cold_store, helper_exits, pulled_manifest
+from microvm_pgo import VmmProfiles, IMAGE, check_cold_store, helper_exits, pulled_manifest
 
 
 class ColdCache(unittest.TestCase):
@@ -30,6 +30,32 @@ class ColdCache(unittest.TestCase):
             index.write_text(json.dumps({"images": {IMAGE: {"manifest": manifest, "loaded": True}}}))
             with self.assertRaises(RuntimeError):
                 pulled_manifest(store, ids)
+
+
+class VmmTraining(unittest.TestCase):
+    def test_pins_counter_inode_across_cleanup_and_collects_once(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            profiles = VmmProfiles("default_123.profraw")
+            profiles.pin("abc", root)
+            profiles.pin("abc", root)
+            raw = root / profiles.name
+            raw.write_bytes(b"training")
+            raw.unlink()
+            with self.assertRaises(RuntimeError):
+                profiles.collect({"different"}, root / "bad")
+            self.assertEqual(profiles.collect({"abc"}, root / "out"),
+                             {"abc": hashlib.sha256(b"training").hexdigest()})
+            self.assertEqual((root / "out/abc.profraw").read_bytes(), b"training")
+
+    def test_rejects_escapes_and_missing_counts(self):
+        with self.assertRaises(ValueError):
+            VmmProfiles("../outside.profraw")
+        with tempfile.TemporaryDirectory() as scratch:
+            profiles = VmmProfiles("test.profraw")
+            profiles.pin("abc", Path(scratch))
+            with self.assertRaisesRegex(RuntimeError, "empty"):
+                profiles.collect({"abc"}, Path(scratch) / "out")
 
 
 class HelperExits(unittest.TestCase):

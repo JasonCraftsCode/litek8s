@@ -41,6 +41,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 WORK="${BENCH_WORK:-$HERE/.work}"
 VM="$HERE/vm.sh"
+# shellcheck source=stage-shim.sh
+source "$HERE/stage-shim.sh"
 STATE="$WORK/nat-e2e"
 KPORT="${E2E_KUBE_PORT:-16472}"
 SSH_BASE="${E2E_SSH_BASE:-2451}"
@@ -78,6 +80,7 @@ binary() {
 install_node() { # name binary
   r "$1" 'command -v crun >/dev/null || { sudo apt-get update -qq >/dev/null; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq crun iptables conntrack >/dev/null; }'
   "$VM" scp "$1" "$2" /tmp/litek8s
+  bench_stage_shim "$VM" "$1" "$2"
   r "$1" 'sudo install -m 0755 /tmp/litek8s /usr/local/bin/litek8s && rm /tmp/litek8s'
   if [[ -n ${E2E_REGISTRY_MIRROR:-} ]]; then
     printf 'mirrors:\n  docker.io:\n    endpoint: ["%s"]\n' "$E2E_REGISTRY_MIRROR" |

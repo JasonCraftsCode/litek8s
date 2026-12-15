@@ -19,6 +19,8 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WORK="${BENCH_WORK:-$HERE/.work}"
 VM="$HERE/vm.sh"
+# shellcheck source=stage-shim.sh
+source "$HERE/stage-shim.sh"
 PORT="${CLUSTER_PORT:-16443}"
 KUBECONFIG_OUT="$WORK/cluster.kubeconfig"
 STATE="$WORK/cluster"
@@ -36,6 +38,7 @@ install_node() { # name binary
   local name="$1" bin="$2"
   "$VM" ssh "$name" 'command -v crun >/dev/null || { sudo apt-get update -qq >/dev/null; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq crun iptables >/dev/null; }'
   "$VM" scp "$name" "$bin" /tmp/litek8s
+  bench_stage_shim "$VM" "$name" "$bin"
   "$VM" ssh "$name" 'sudo install -m 0755 /tmp/litek8s /usr/local/bin/litek8s && rm /tmp/litek8s'
 }
 

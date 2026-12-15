@@ -27,10 +27,21 @@ pub(crate) mod guest;
 pub(crate) mod image;
 mod image_volume;
 pub(crate) mod logs;
+pub(crate) mod log_reader;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod log_policy;
+#[cfg(test)]
+#[allow(dead_code)]
+mod log_writer;
+#[cfg(test)]
+#[allow(dead_code)]
+mod shim_io;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod microvm_host;
 pub(crate) mod net;
-pub(crate) mod shim;
+pub(crate) mod monitor;
+#[cfg(target_os = "linux")]
+mod shim_sys;
 pub(crate) mod spec;
 pub(crate) mod subpath;
 pub(crate) mod sys;
@@ -705,15 +716,9 @@ impl CrunPods {
         if let Some(pid) = meta.pause_pid.filter(|p| pid_alive(*p, "crun-pause")) {
             return Ok(format!("/proc/{pid}/ns/pid"));
         }
-        let out = tokio::process::Command::new(if cfg!(target_os = "linux") { "/proc/self/exe" } else { "litek8s" })
-            .arg0("litek8s")
-            .arg("crun-pause")
-            .arg("--shim-cgroup")
-            .arg(self.shim_cgroup(Some(meta)))
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .await
+        let mut cmd = monitor::command()?;
+        cmd.arg("crun-pause").arg("--shim-cgroup").arg(self.shim_cgroup(Some(meta)));
+        let out = monitor::spawn(&mut cmd)?.wait_with_output().await
             .context("failed to start the pod's PID namespace holder")?;
         let pid: i32 = String::from_utf8_lossy(&out.stdout)
             .trim()
@@ -763,6 +768,25 @@ impl CrunPods {
             }
             let _ = pods.inner.exits_tx.send(id);
         });
+    }
+
+    /// The guest controls its retained log files. Only read a small regular
+    /// file, never follow a link or open a blocking pipe.
+    pub(super) fn oom_kills(&self, id: &str) -> Option<u64> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = if microvm_id(id) {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            { self.microvm.as_ref()?.oom_record(id)? }
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            return None;
+        } else {
+            self.container_dir(id).join("oom.json")
+        };
+        let file = std::fs::OpenOptions::new().read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
+        if !file.metadata().ok()?.is_file() { return None; }
+        serde_json::from_reader::<_, Value>(file.take(512)).ok()?["oomKills"].as_u64()
     }
 
     pub(super) fn take_node_oom(&self) -> bool {
@@ -1113,7 +1137,7 @@ impl CrunPods {
     }
 
     async fn launch_container(
-        &self, id: &str, spec: &ContainerSpec, guest_sandbox: Option<&SandboxMeta>,
+        &self, id: &str, spec: &ContainerSpec, guest_sandbox: Option<&SandboxMeta>, policy: Option<[u64; 4]>,
         prepare: impl FnOnce(&Path) -> Result<ContainerMeta> + Send,
         prepare_mounts: impl FnOnce(&Path) -> Result<()> + Send,
     ) -> Result<String> {
@@ -1142,9 +1166,8 @@ impl CrunPods {
             }
             prepared?
         };
-        let mut cmd = tokio::process::Command::new(if cfg!(target_os = "linux") { "/proc/self/exe" } else { "litek8s" });
-        cmd.arg0("litek8s")
-            .arg("crun-shim")
+        let mut cmd = monitor::command()?;
+        cmd.arg("crun-shim")
             .args(["--id", id, "--bundle"])
             .arg(&dir)
             .arg("--crun")
@@ -1155,6 +1178,9 @@ impl CrunPods {
             .arg(self.shim_cgroup(guest_sandbox))
             .arg("--cgroup")
             .arg(self.cgroup_dir(&meta.cgroup));
+        if let Some(policy) = policy {
+            cmd.arg("--log-policy").arg(serde_json::to_string(&policy)?);
+        }
         if spec.tty {
             cmd.arg("--tty").arg("--console").arg(Self::console_path(&id[..16]));
         }
@@ -1167,8 +1193,8 @@ impl CrunPods {
                 cmd.arg("--stdin-once");
             }
         }
-        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
-        let out = match cmd.output().await.context("failed to start the container shim") {
+        let launch = async { monitor::spawn(&mut cmd)?.wait_with_output().await };
+        let out = match launch.await.context("failed to start the container shim") {
             Ok(out) => out,
             Err(error) => {
                 self.remove(id).await?;
@@ -1698,7 +1724,7 @@ impl PodRuntime for CrunPods {
             self.remove(&old.id).await?;
         }
         let id = image::random_hex(16);
-        self.launch_container(&id, spec, None, |dir| self.create_container(&id, dir, &sandbox, spec, pid), |dir| {
+        self.launch_container(&id, spec, None, None, |dir| self.create_container(&id, dir, &sandbox, spec, pid), |dir| {
             subpath::prepare(dir, &spec.mounts)
         }).await
     }
@@ -1853,7 +1879,7 @@ impl PodRuntime for CrunPods {
         let _ = std::fs::remove_dir(cgroup);
         // Its logs outlive it, in the node's log archive (crate::obs::logs).
         let log_dir = logs::directory(&dir);
-        if log_dir == dir && let Err(e) = crate::obs::logs::archive(&self.log_archive(), &meta.labels, &[log_dir.join("log.1"), log_dir.join("log")]) {
+        if log_dir == dir && let Err(e) = crate::obs::logs::archive(&self.log_archive(), &meta.labels, &log_reader::paths(&log_dir)) {
             eprintln!("node-agent: cannot archive the logs of container {id}: {e:#}");
         }
         sys::unmount_image_volume(&dir.join(logs::RETAINED))?;
@@ -2003,7 +2029,7 @@ impl PodRuntime for CrunPods {
             filter: logs::Filter,
             follow: bool,
             tail: Option<usize>,
-            offset: Option<u64>,
+            reader: Option<crate::kube::agent::crun::log_reader::Cursor>,
             pending: VecDeque<(u8, Bytes)>,
             done: bool,
         }
@@ -2017,7 +2043,7 @@ impl PodRuntime for CrunPods {
             },
             follow: options.follow,
             tail: options.tail_lines.filter(|t| *t >= 0).map(|t| t as usize),
-            offset: None,
+            reader: None,
             pending: VecDeque::new(),
             done: false,
         };
@@ -2034,30 +2060,23 @@ impl PodRuntime for CrunPods {
                 if st.done {
                     return None;
                 }
-                match st.offset {
+                match &mut st.reader {
                     None => {
                         if !st.dir.join("meta.json").exists() {
                             st.done = true;
                             return Some((Err(anyhow::anyhow!("container not found")), st));
                         }
-                        let mut data = std::fs::read(st.log_dir.join("log.1")).unwrap_or_default();
-                        let old = data.len();
-                        data.extend(std::fs::read(st.log_dir.join("log")).unwrap_or_default());
-                        let complete = data.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
-                        let start = st.tail.map_or(0, |n| logs::tail_offset(&data[..complete], n));
-                        render(&st.filter, &data[start..complete], &mut st.pending);
-                        st.offset = Some(complete.saturating_sub(old) as u64);
+                        let mut reader = crate::kube::agent::crun::log_reader::Cursor::default();
+                        let data = reader.read(&st.log_dir.join("log"));
+                        let start = st.tail.map_or(0, |n| logs::tail_offset(&data, n));
+                        render(&st.filter, &data[start..], &mut st.pending);
+                        st.reader = Some(reader);
                         st.done = !st.follow;
                     }
-                    Some(offset) => {
+                    Some(reader) => {
                         let exited = st.dir.join("exit.json").exists() || !st.dir.exists();
-                        let data = std::fs::read(st.log_dir.join("log")).unwrap_or_default();
-                        // Rotated: start over on the new file.
-                        let offset = if (data.len() as u64) < offset { 0 } else { offset as usize };
-                        let fresh = &data[offset..];
-                        let complete = fresh.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
-                        render(&st.filter, &fresh[..complete], &mut st.pending);
-                        st.offset = Some((offset + complete) as u64);
+                        let data = reader.read(&st.log_dir.join("log"));
+                        render(&st.filter, &data, &mut st.pending);
                         if st.pending.is_empty() {
                             if exited {
                                 return None;
@@ -2134,7 +2153,7 @@ impl PodRuntime for CrunPods {
             return Vec::new();
         }
         let dir = self.container_dir(id);
-        vec![dir.join("log.1"), dir.join("log")]
+        log_reader::paths(&dir)
     }
 
     fn microvm_cgroups(&self) -> Vec<(String, PathBuf)> {

@@ -5,6 +5,8 @@ set -euo pipefail
 umask 077
 here=$(cd "$(dirname "$0")" && pwd)
 vm="$here/vm.sh"
+# shellcheck source=stage-shim.sh
+source "$here/stage-shim.sh"
 # shellcheck source=spec12-vm-state.sh
 source "$here/spec12-vm-state.sh"
 # shellcheck source=bundled-vm-defaults.sh
@@ -111,6 +113,7 @@ start_node() {
 
     "$vm" scp "$name" "$LITEK8S_BIN" /tmp/spec12-kube
     r "$name" "sudo install -d -m 0700 '$guest' && sudo install -m 0755 /tmp/spec12-kube '$guest/kube' && rm /tmp/spec12-kube"
+    bench_stage_shim "$vm" "$name" "$LITEK8S_BIN" "$guest"
     local env_file=""
     if [[ "$i" != 1 ]]; then
         r lk1 "sudo awk '{print \"LITEK8S_TOKEN=\" \$0}' '$token_path'" |

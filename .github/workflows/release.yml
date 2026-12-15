@@ -95,6 +95,16 @@ jobs:
             (cd pgo && sha256sum --check "$profile.sha256")
           fi
 
+          for helper in litek8s-shim litek8s-microvm-vmm; do
+            stem="$helper-$RUST_TARGET"
+            if [[ -f "pgo/$stem.profdata.gz" ]]; then
+              gzip -dc "pgo/$stem.profdata.gz" >"pgo/$stem.profdata"
+              (cd pgo && sha256sum --check "$stem.profdata.sha256")
+              test -s "pgo/$stem.source.sha256"
+              test -s "pgo/$stem.binary.sha256"
+            fi
+          done
+
       # In an Alpine container on the native runner: a static musl binary
       # without cross toolchains (aws-lc and zstd build C code).
       - name: Build (static musl, with PGO when available)
@@ -146,6 +156,14 @@ jobs:
             file target/litek8s-microvm-vmm | grep -Eq 'static(ally|-pie) linked'
             assets=(--microvm target/microvm-assets target/litek8s-microvm-vmm)
           fi
+          "$binary-shim" --version
+          file "$binary-shim" | grep -Eq 'static(ally|-pie) linked'
+          for helper in litek8s-shim litek8s-microvm-vmm; do
+            stem="$helper-${{ matrix.arch }}-unknown-linux-musl"
+            if [[ -f "pgo/$stem.source.sha256" && $(bash dev/release/qualification-inputs.sh HEAD "$helper") == "$(cat "pgo/$stem.source.sha256")" ]]; then
+              sha256sum --check "pgo/$stem.binary.sha256"
+            fi
+          done
           dev/release/package.sh "$VERSION" "$TARGET" "$binary" "${assets[@]}"
 
       - uses: actions/upload-artifact@v4
@@ -159,7 +177,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: guest-binary
-          path: target/musl/aarch64-unknown-linux-musl/release/litek8s
+          path: |
+            target/musl/aarch64-unknown-linux-musl/release/litek8s
+            target/musl/aarch64-unknown-linux-musl/release/litek8s-shim
           if-no-files-found: error
 
   macos:
@@ -214,7 +234,7 @@ jobs:
 
       - name: Build the dev VM guest (Alpine kernel + root image + initrd)
         run: |
-          chmod +x guest/litek8s
+          chmod +x guest/litek8s guest/litek8s-shim
           python3 dev/vm/build-guest.py --litek8s guest/litek8s --out vm
           cat vm/PACKAGES.txt
 

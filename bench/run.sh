@@ -35,6 +35,8 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 VM="$HERE/vm.sh"
+# shellcheck source=stage-shim.sh
+source "$HERE/stage-shim.sh"
 # shellcheck source=bundled-vm-defaults.sh
 source "$HERE/bundled-vm-defaults.sh"
 IDLE_SECS="${IDLE_SECS:-300}"
@@ -232,6 +234,7 @@ phase_kube() {
     install_docker "$vm"
   fi
   "$VM" scp "$vm" "$bin" /tmp/litek8s
+  bench_stage_shim "$VM" "$vm" "$bin"
   prepare_coverage "$vm"
   rroot "$vm" 'install -m 755 /tmp/litek8s /usr/local/bin/litek8s && rm /tmp/litek8s
     mkdir -p /var/lib/litek8s
@@ -254,6 +257,7 @@ ver = subprocess.run(['dpkg-query','-Wf','\${Version}',pkg],capture_output=True,
 print(json.dumps({
   'disk_used_delta_kib': $disk1 - $disk0,
   'pkg_installed_delta_kib': $pkg1 - $pkg0,
+  'litek8s_shim_kib': os.path.getsize('/usr/local/bin/litek8s-shim')//1024 if os.path.isfile('/usr/local/bin/litek8s-shim') else 0,
   'litek8s_binary_kib': os.path.getsize('/usr/local/bin/litek8s')//1024,
   'litek8s_binary_sha256': '${binary_sha256%% *}',
   'var_lib_docker_kib': du('/var/lib/docker'),
@@ -431,6 +435,7 @@ phase_argocd() {
       for i in 1 2 3 4 5; do apt-get update -qq && break; sleep 10; done
       apt-get install -y -qq crun iptables >/dev/null'
     "$VM" scp "$vm" "$bin" /tmp/litek8s
+    bench_stage_shim "$VM" "$vm" "$bin"
     prepare_coverage "$vm"
     rroot "$vm" 'install -m 755 /tmp/litek8s /usr/local/bin/litek8s && rm /tmp/litek8s
       mkdir -p /var/lib/litek8s
@@ -602,6 +607,7 @@ phase_obs() {
       for i in 1 2 3 4 5; do apt-get update -qq && break; sleep 10; done
       apt-get install -y -qq crun iptables >/dev/null'
     "$VM" scp "$vm" "$bin" /tmp/litek8s
+    bench_stage_shim "$VM" "$vm" "$bin"
     rroot "$vm" 'install -m 755 /tmp/litek8s /usr/local/bin/litek8s && rm /tmp/litek8s
       mkdir -p /var/lib/litek8s
       systemd-run --unit=litek8s --quiet /usr/local/bin/litek8s apiserver --listen 127.0.0.1:6443 \

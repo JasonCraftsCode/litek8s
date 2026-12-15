@@ -449,19 +449,34 @@ fn write_file(path: &Path, contents: &str, mode: u32) -> Result<()> {
     std::fs::rename(&tmp, path).with_context(|| format!("failed to write {}", path.display()))
 }
 
-fn install_executable(source: &Path, target: &Path) -> Result<bool> {
+/// Stage beside the destination, close the writable descriptor before
+/// checking the shim, and replace the inode only when something changed.
+/// Existing monitors keep their old mappings across service upgrades.
+fn install_executable(source: &Path, target: &Path, shim: bool) -> Result<bool> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
     let mut input = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(source).with_context(|| format!("open {}", source.display()))?;
+        .open(source).with_context(|| format!("open {} (install litek8s and litek8s-shim together)", source.display()))?;
     let metadata = input.metadata()?;
     if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
         bail!("{} must be a regular executable", source.display());
     }
+    let check_version = |path: &Path| -> Result<()> {
+        if shim {
+            let output = std::process::Command::new(path).arg("--version").output()
+                .with_context(|| format!("check the litek8s-shim from {}", source.display()))?;
+            let expected = concat!("litek8s-shim ", env!("CARGO_PKG_VERSION"));
+            if !output.status.success() || output.stdout.trim_ascii() != expected.as_bytes() {
+                bail!("{} must report {expected}", source.display());
+            }
+        }
+        Ok(())
+    };
     if let Ok(installed) = target.symlink_metadata()
         && installed.is_file() && installed.uid() == unsafe { libc::geteuid() }
         && installed.mode() & 0o7777 == 0o755 && metadata.len() == installed.len()
         && ((metadata.dev(), metadata.ino()) == (installed.dev(), installed.ino()) || std::fs::read(source)? == std::fs::read(target)?) {
+        check_version(target)?;
         return Ok(false);
     }
     let dir = target.parent().expect("installation directory");
@@ -470,6 +485,7 @@ fn install_executable(source: &Path, target: &Path) -> Result<bool> {
     std::io::copy(&mut input, &mut staged)?;
     staged.as_file().set_permissions(std::fs::Permissions::from_mode(0o755))?;
     let staged = staged.into_temp_path();
+    check_version(&staged)?;
     staged.persist(target)?;
     println!("installed {} (from {})", target.display(), source.display());
     Ok(true)
@@ -489,19 +505,25 @@ pub(crate) fn check_companion_source(exe: &Path, companion: &Path) -> Result<()>
     Ok(())
 }
 
-fn ensure_binary() -> Result<bool> {
+fn ensure_binary(needs_shim: bool) -> Result<bool> {
     let exe = std::env::current_exe().context("cannot find the running binary")?.canonicalize()?;
     let target = Path::new(BIN);
+    let mut changed = false;
+    if needs_shim {
+        let shim = exe.with_file_name("litek8s-shim");
+        check_companion_source(&exe, &shim)?;
+        changed = install_executable(&shim, &target.with_file_name("litek8s-shim"), true)?;
+    }
     // A release archive may be staged temporarily by the SSH installer.
     // Install its optional UI without restarting a service for UI-only changes.
     if package_prefix(&exe).is_some() && exe != target {
         let ui = exe.with_file_name("litek8s-ui");
         if ui.try_exists()? {
             check_companion_source(&exe, &ui)?;
-            install_executable(&ui, &target.with_file_name("litek8s-ui"))?;
+            install_executable(&ui, &target.with_file_name("litek8s-ui"), false)?;
         }
     }
-    install_executable(&exe, target)
+    Ok(install_executable(&exe, target, false)? || changed)
 }
 
 /// Only a release layout has a sibling share tree. A standalone binary
@@ -603,7 +625,7 @@ pub async fn install(mut o: InstallOptions) -> Result<()> {
     let new_assets = prepare_microvm(&svc).await.context("check and stage the bundled microVM installation")?;
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     let new_assets = false;
-    let new_binary = ensure_binary()?;
+    let new_binary = ensure_binary((role == Role::Agent || svc.run_node) && svc.crun)?;
     // Nothing to do when the same binary already runs the same flags: a
     // re-run (`litek8s cluster apply`) leaves the service alone.
     // The shell installer can already have replaced BIN, leaving the active
@@ -907,7 +929,7 @@ pub async fn uninstall(purge: bool) -> Result<()> {
     } else {
         println!("kept the data in {} (`litek8s uninstall --purge` deletes it)", dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", "));
     }
-    println!("{BIN} stays; delete it to remove litek8s entirely");
+    println!("{BIN} and installed companion binaries stay; delete them to remove litek8s entirely");
     Ok(())
 }
 
@@ -1059,6 +1081,24 @@ mod tests {
 
     fn ip() -> Option<String> {
         Some("192.168.1.10".into())
+    }
+
+    #[test]
+    fn shim_install_checks_version_before_replacement_and_preserves_matching_inode() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("litek8s-shim");
+        let target = root.path().join("bin/litek8s-shim");
+        std::fs::write(&source, concat!("#!/bin/sh\necho litek8s-shim ", env!("CARGO_PKG_VERSION"), "\n"))?;
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755))?;
+        assert!(install_executable(&source, &target, true)?);
+        let inode = target.metadata()?.ino();
+        assert!(!install_executable(&source, &target, true)?);
+        std::fs::write(&source, "#!/bin/sh\necho litek8s-shim 0.0.0\n")?;
+        assert!(install_executable(&source, &target, true).is_err());
+        assert_eq!(target.metadata()?.ino(), inode);
+        assert_eq!(target.metadata()?.mode() & 0o7777, 0o755);
+        Ok(())
     }
 
     #[test]

@@ -225,7 +225,7 @@ SH
 }
 
 stage_binary() {
-    local vm=$1 source=$2 digest path
+    local vm=$1 source=$2 name=$3 digest path
     digest=$(shasum -a 256 "$source")
     digest=${digest%% *}
     path="$guest/bin/$digest"
@@ -234,18 +234,37 @@ stage_binary() {
         "$vm_tool" scp "$vm" "$source" "$path.tmp"
         r "$vm" "printf '%s  %s\n' '$digest' '$path.tmp' | sha256sum -c >/dev/null && chmod 0755 '$path.tmp' && mv '$path.tmp' '$path'"
     fi
-    r "$vm" "ln -s '$path' '$case_dir/litek8s'"
+    # current_exe() must resolve beside this trial's shim, not in the digest cache.
+    r "$vm" "ln '$path' '$case_dir/$name'"
+}
+
+stage_pair() {
+    local vm=$1 stage=$2 topology=$3 binary=$2 shim=$2
+    if [[ $stage == warm || ( $stage == train && $vm != "$measured" ) ]]; then
+        binary=stock
+        shim=stock
+    elif [[ $stage == train ]]; then
+        # The launcher inherits LLVM_PROFILE_FILE from the service. Only
+        # instrument the process whose counters this workload will consume.
+        if [[ $topology == shim ]]; then binary=stock; else shim=stock; fi
+    fi
+    stage_binary "$vm" "$build/$binary" litek8s
+    # A base/head pair may include an older, single-executable baseline.
+    if [[ $stage =~ ^(base|head)$ && ! -e $build/$shim.shim ]]; then return 0; fi
+    stage_binary "$vm" "$build/$shim.shim" litek8s-shim
 }
 
 stage_microvm_assets() {
     local vm=$1 build=$2 stage=$3 tag=$4 file prefix release digest
     local assets="$build/microvm-assets/$stage" helper="$build/litek8s-microvm-vmm"
+    local shim="$build/$stage.shim"
+    if [[ $stage == train ]]; then shim="$build/stock.shim"; fi
     [[ -x "$helper" && -f "$assets/manifest.json" ]] || {
         log "expected $helper and the matched $stage guest assets under $assets"
         return 1
     }
     release=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["release"])' "$assets/manifest.json")
-    python3 "$here/../dev/microvm/guest-assets.py" verify "$assets" --release "$release" --litek8s "$build/$stage" >&2
+    python3 "$here/../dev/microvm/guest-assets.py" verify "$assets" --release "$release" --litek8s "$build/$stage" --shim "$shim" >&2
     prefix="/opt/litek8s-pgo/$tag"
     r "$vm" "test \"\$(uname -m)\" = x86_64 && sudo test -c /dev/kvm && sudo mkdir -p /opt/litek8s-pgo && sudo mkdir '$prefix' && sudo install -d -m 0755 '$prefix/assets'"
     for file in manifest.json PACKAGES.txt vmlinux root.img initrd.gz; do
@@ -285,8 +304,8 @@ capture_shim_profiles() (
         test -s "$pending/shim-$tag-${file#shim-}"
         count=$((count + 1))
     done <<< "$profiles"
-    if (( count < 8 )); then
-        log "expected at least eight shim profiles, got $count"
+    if (( count != 8 )); then
+        log "expected exactly eight shim profiles, got $count"
         return 1
     fi
     mv "$pending"/*.profraw "$output/raw/"
@@ -295,7 +314,7 @@ capture_shim_profiles() (
 
 run_case() (
     [[ $# -eq 4 ]] || { echo "usage: $0 run BUILD_DIR STAGE TOPOLOGY TAG" >&2; exit 2; }
-    local build stage=$2 topology=$3 tag=$4 vm binary profile_pid profile rc=0
+    local build stage=$2 topology=$3 tag=$4 vm profile_pid profile rc=0
     local measured=pgo1 join_token=join-token microvm_case=0
     local cache=${PGO_MICROVM_CACHE:-warm} replicas=${PGO_MICROVM_REPLICAS:-1} limit
     local -a active=(pgo1)
@@ -337,11 +356,7 @@ run_case() (
         if (( !microvm_case )) || [[ $cache == warm ]]; then
             r "$vm" "ln -s '$guest/images' '$case_dir/node/crun/images'"
         fi
-        binary=$stage
-        if [[ $stage == warm || ( $stage == train && $vm != "$measured" ) ]]; then
-            binary=stock
-        fi
-        stage_binary "$vm" "$build/$binary"
+        stage_pair "$vm" "$stage" "$topology"
         if (( microvm_case )) && [[ $topology != microvm-crun ]]; then
             stage_microvm_assets "$vm" "$build" "$stage" "$tag"
         fi
@@ -364,6 +379,10 @@ run_case() (
             : "${PGO_MICROVM_SHARED_CLASS:?Set PGO_MICROVM_SHARED_CLASS to a RuntimeClass for an authorized group}"
             "$vm_tool" scp "$measured" "$PGO_MICROVM_SHARED_CLASS" "$case_dir/shared.yaml"
             shared="--runtime-class-file '$case_dir/shared.yaml'"
+        fi
+        if [[ -n ${PGO_VMM_PROFILE_NAME:-} ]]; then
+            [[ $PGO_VMM_PROFILE_NAME =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.profraw$ ]] || { echo "Invalid VMM profile name" >&2; exit 2; }
+            shared+=" --vmm-profile-name '$PGO_VMM_PROFILE_NAME'"
         fi
         r "$measured" "sudo -n python3 '$case_dir/workload.py' '$case_dir' '$guest/kubectl' '$unit' '$stage' '$topology' '$tag' '$cache' '$replicas' '$limit' $shared" |
             tee "$build/results/$tag.tmp" || rc=$?
@@ -400,6 +419,18 @@ run_case() (
         r "$measured" "sudo rm -rf '$case_dir/raw'"
     fi
     if (( microvm_case )) && [[ $topology != microvm-crun ]]; then
+        if [[ -n ${PGO_VMM_PROFILE_NAME:-} ]]; then
+            local generation digest receipts
+            receipts=$(python3 -c 'import json,sys; print("\n".join(k+" "+v for k,v in json.load(open(sys.argv[1]))["vmm_profiles"].items()))' "$build/results/$tag.tmp")
+            mkdir -p "$build/vmm-raw"
+            while read -r generation digest; do
+                [[ $generation =~ ^[0-9a-f]{32}$ && $digest =~ ^[0-9a-f]{64}$ ]] || exit 1
+                profile="$build/vmm-raw/$tag-$generation.profraw"
+                r "$measured" "sudo cat '$case_dir/vmm-profiles/$generation.profraw'" </dev/null > "$profile.tmp"
+                printf '%s  %s\n' "$digest" "$profile.tmp" | shasum -a 256 -c >/dev/null
+                mv "$profile.tmp" "$profile"
+            done <<< "$receipts"
+        fi
         # Each successful workload verified every VMM exit. Retire only this
         # case's files after stopping its unit so the next run fits on disk.
         r "$measured" "sudo systemctl stop '$unit' && sudo rm -rf -- '/opt/litek8s-pgo/$tag'"

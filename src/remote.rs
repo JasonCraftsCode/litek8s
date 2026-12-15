@@ -213,6 +213,7 @@ pub struct Probe {
     /// `litek8s --version` of /usr/local/bin/litek8s, without the name.
     pub version: Option<String>,
     pub sha256: Option<String>,
+    pub shim_sha256: Option<String>,
     /// Tools found: curl, crun, iptables-restore, sha256sum, tar.
     pub tools: BTreeSet<String>,
     pub server_active: bool,
@@ -235,6 +236,9 @@ if [ -x "$b" ]; then
   echo "version=$("$b" --version 2>/dev/null | head -n 1)"
   echo "sha256=$( (sha256sum "$b" 2>/dev/null || shasum -a 256 "$b" 2>/dev/null) | cut -d ' ' -f 1)"
 fi
+if [ -x "$b-shim" ] && [ ! -L "$b-shim" ]; then
+  echo "shim_sha256=$( (sha256sum "$b-shim" 2>/dev/null || shasum -a 256 "$b-shim" 2>/dev/null) | cut -d ' ' -f 1)"
+fi
 for t in curl tar sha256sum crun iptables-restore; do
   if command -v "$t" >/dev/null 2>&1 || [ -x "/usr/sbin/$t" ] || [ -x "/sbin/$t" ] || [ -x "/usr/local/bin/$t" ]; then echo "tool=$t"; fi
 done
@@ -254,6 +258,7 @@ pub fn parse_probe(out: &str) -> Probe {
         systemd: false,
         version: None,
         sha256: None,
+        shim_sha256: None,
         tools: BTreeSet::new(),
         server_active: false,
         agent_active: false,
@@ -277,6 +282,7 @@ pub fn parse_probe(out: &str) -> Probe {
             }
             "systemd" => p.systemd = true,
             "version" => p.version = Some(v.strip_prefix("litek8s ").unwrap_or(v).split(" (").next().unwrap_or_default().trim().to_string()).filter(|v| !v.is_empty()),
+            "shim_sha256" => p.shim_sha256 = Some(v.trim().to_string()).filter(|v| v.len() == 64),
             "sha256" => p.sha256 = Some(v.trim().to_string()).filter(|v| v.len() == 64),
             "tool" => {
                 p.tools.insert(v.to_string());
@@ -415,6 +421,39 @@ fn installation_source(local: &LocalBinary, probe: &Probe, arch: Arch, args: &[S
         }
     }
     Ok((BinarySource::Download(format!("v{}", local.version)), None))
+}
+
+/// An unchanged main executable can have a newly rebuilt sibling. Always
+/// give the staged installer its own companion, never a PATH lookup. A
+/// legacy --binary may still contain the monitor and need no sibling.
+fn with_shim(local: &LocalBinary, probe: &Probe, arch: Arch, source: BinarySource) -> Result<(BinarySource, Option<PathBuf>)> {
+    let upload = match &source {
+        BinarySource::Download(_) => return Ok((source, None)),
+        BinarySource::Upload(path) => Some(path),
+        BinarySource::Installed => local.path.as_ref().or_else(|| {
+            local.exe.as_ref().filter(|(_, a, _)| local.release.is_none() && *a == arch).map(|(p, _, _)| p)
+        }),
+    };
+    let Some(path) = upload else {
+        if probe.shim_sha256.is_none() {
+            return Ok((BinarySource::Download(local.release.clone().unwrap_or_else(|| format!("v{}", local.version))), None));
+        }
+        return Ok((source, None));
+    };
+    let exe = path.canonicalize()?;
+    let shim = exe.with_file_name("litek8s-shim");
+    if matches!(shim.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok((source, None));
+    }
+    crate::install::check_companion_source(&exe, &shim)?;
+    let bytes = std::fs::read(&shim)?;
+    if elf_arch(&bytes) != Some(arch) {
+        bail!("{} is not a {} executable", shim.display(), arch.target());
+    }
+    if source == BinarySource::Installed && probe.shim_sha256.as_deref() == Some(sha256_hex(&bytes).as_str()) {
+        return Ok((source, None));
+    }
+    Ok((BinarySource::Upload(path.clone()), Some(shim)))
 }
 
 /// Where the archives of release `tag` are.
@@ -743,6 +782,7 @@ pub async fn install_on(remote: &Remote, o: &RemoteInstall, local: &LocalBinary)
         bail!("{} already runs litek8s as {}; `litek8s uninstall --ssh {}` it first", remote.display(), if role == Role::Server { "an agent" } else { "a server" }, remote.ssh.dest);
     }
     let (source, package) = installation_source(local, probe, arch, &o.args)?;
+    let (source, shim) = if uses_crun(role, &o.args) { with_shim(local, probe, arch, source)? } else { (source, None) };
     let dir = remote.capture(r#"umask 077; mktemp -d "${HOME:-/tmp}/.litek8s-install.XXXXXX""#, &[], None).await?.trim().to_string();
     if dir.is_empty() {
         bail!("mktemp on {} printed nothing", remote.display());
@@ -767,6 +807,10 @@ pub async fn install_on(remote: &Remote, o: &RemoteInstall, local: &LocalBinary)
             };
             let cmd = sh_command(r#"cat > "$1" && chmod 755 "$1""#, std::slice::from_ref(&staged));
             remote.stream_cmd(&cmd, None, Some(path)).await?;
+            if let Some(shim) = shim {
+                let cmd = sh_command(r#"cat > "$1" && chmod 755 "$1""#, &[format!("{staged}-shim")]);
+                remote.stream_cmd(&cmd, None, Some(&shim)).await?;
+            }
             staged
         }
         BinarySource::Download(tag) => {
@@ -1065,6 +1109,29 @@ mod tests {
         let musl = LocalBinary { exe: Some(("/me".into(), Arch::Aarch64, "c".repeat(64))), ..dev.clone() };
         assert_eq!(choose_binary(&musl, &probe, Arch::Aarch64).unwrap(), BinarySource::Upload("/me".into()));
         assert!(choose_binary(&musl, &probe, Arch::X86_64).is_err());
+    }
+
+    #[test]
+    fn ssh_restages_a_changed_shim_and_accepts_legacy_binaries() -> Result<()> {
+        let mut probe = parse_probe(PROBE_OUT);
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("litek8s");
+        std::fs::write(&path, b"legacy")?;
+        let local = LocalBinary { path: Some(path.clone()), ..Default::default() };
+        let select = |probe: &Probe| with_shim(&local, probe, Arch::Aarch64, BinarySource::Installed);
+        assert_eq!(select(&probe)?, (BinarySource::Installed, None));
+        let shim = path.with_file_name("litek8s-shim");
+        let mut elf = [0; 20];
+        elf[..4].copy_from_slice(b"\x7fELF");
+        elf[18] = 0xb7;
+        std::fs::write(&shim, elf)?;
+        std::fs::set_permissions(&shim, <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755))?;
+        assert_eq!(select(&probe)?, (BinarySource::Upload(path), Some(shim.canonicalize()?)));
+        probe.shim_sha256 = Some(sha256_hex(&elf));
+        assert_eq!(select(&probe)?, (BinarySource::Installed, None));
+        std::fs::write(&shim, b"bogus")?;
+        assert!(select(&probe).is_err());
+        Ok(())
     }
 
     #[test]

@@ -76,6 +76,23 @@ for topology in roles:
     pgo = [row for row in rows if row["stage"] == candidate]
     if len(stock) != 3 or len(pgo) != 3 or any(row["topology"] != topology for row in rows):
         parser.error(f"expected three {baseline} and three {candidate} results for {topology}")
+    if topology == "shim" or args.microvm:
+        # Older single-executable baselines have no separate monitor.
+        digests = set()
+        for build, group in ((baseline, stock), (candidate, pgo)):
+            path = args.build_dir / f"{build}.shim"
+            samples = ([row["provenance"] for row in group] if args.microvm else
+                       [row["shims"][n] for row in group for n in ("one", "eight")])
+            observed = {sample.get("shim_sha256") for sample in samples}
+            if observed == {None} and not path.exists():
+                continue
+            if not path.is_file() or observed != {hashlib.sha256(path.read_bytes()).hexdigest()}:
+                parser.error(f"{build} monitor differs from measured executable")
+            digests.update(observed)
+        if args.microvm and len(digests) > 1:
+            parser.error("guest training comparison must use the same monitor")
+        if args.shim and digests and len(digests) != 2:
+            parser.error("shim comparison requires distinct monitor binaries")
     print(f"\n### {topology}\n")
     if args.microvm and not any("rollout" in row for row in rows):
         print("Steady-state samples only. Rollout and surge qualification remain unmeasured.\n")
@@ -246,6 +263,9 @@ for topology in roles:
                 parser.error(f"expected {count} shims in each {scenario} sample")
             for field, label in (("Pss", "PSS"), ("Pss_File", "file-backed PSS"), ("Pss_Anon", "anonymous PSS")):
                 metric(f"{count} shim{'s' if count > 1 else ''} total {label}", "KiB", 1, "shims", scenario, field)
+            # Older reports predate the embedded memfd executable.
+            if all("Pss_Shmem" in row["shims"][scenario] for row in rows):
+                metric(f"{count} shim{'s' if count > 1 else ''} total shared-memory PSS", "KiB", 1, "shims", scenario, "Pss_Shmem")
             if count > 1:
                 metric("Mean PSS per shim at eight shims", "KiB", 1 / count, "shims", scenario, "Pss")
         continue

@@ -1542,6 +1542,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "litek8s-shim"
+version = "0.2.29"
+dependencies = [
+ "chrono",
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "litemap"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

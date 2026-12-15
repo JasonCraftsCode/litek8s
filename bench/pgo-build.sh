@@ -16,6 +16,7 @@ export LITEK8S_RELEASE=1
 [[ -z ${CARGO_ENCODED_RUSTFLAGS:-} ]] || { echo "Use RUSTFLAGS consistently across the three builds." >&2; exit 2; }
 flags=${RUSTFLAGS:-}
 
+export LITEK8S_SHIM_RUSTFLAGS=$flags LITEK8S_SHIM_PROFILE=off
 case "$mode" in
     stock) ;;
     coverage)
@@ -23,13 +24,14 @@ case "$mode" in
         ;;
     train)
         mkdir -p "$out/raw"
+        LITEK8S_SHIM_RUSTFLAGS+=" -Cprofile-generate=$out/raw"
         flags+=" --cfg litek8s_pgo_training -Cprofile-generate=$out/raw"
         ;;
     merge|merge-microvm|optimize|optimize-core|optimize-shim|optimize-microvm)
         profdata="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-profdata"
         [[ -x "$profdata" ]] || { echo "Install the matching llvm-tools-preview component." >&2; exit 2; }
-        workloads=(shim worker follower single leader)
-        priorities=(5 4 3 2 1)
+        workloads=(worker follower single leader)
+        priorities=(4 3 2 1)
         profile=kubernetes.profdata
         if [[ "$mode" == optimize-core ]]; then
             workloads=(worker follower single leader)
@@ -39,12 +41,21 @@ case "$mode" in
             profile=kubernetes-shim.profdata
         elif [[ "$mode" == *-microvm ]]; then
             [[ $target == x86_64-unknown-linux-musl ]] || { echo "MicroVM guest PGO requires the Linux amd64 musl target." >&2; exit 2; }
-            workloads=(shim microvm worker follower single leader)
-            priorities=(10 9 8 6 4 2)
+            workloads=(microvm worker follower single leader)
+            priorities=(9 8 6 4 2)
             profile=kubernetes-microvm.profdata
         fi
         counts=()
         shopt -s nullglob
+        if [[ $mode != optimize-core ]]; then
+            shims=("$out"/raw/shim-*.profraw)
+            (( ${#shims[@]} )) || { echo "Missing standalone shim profiles." >&2; exit 1; }
+            "$profdata" merge -o "$out/shim.profdata" "${shims[@]}"
+            count=$("$profdata" show --counts "$out/shim.profdata" | awk '/^Total count: / {print $3}')
+            [[ $count =~ ^[1-9][0-9]*$ ]] || { echo "Missing shim execution counts." >&2; exit 1; }
+            echo "Independent shim PGO: $count counts"
+            LITEK8S_SHIM_PROFILE=$out/shim.profdata
+        fi
         for workload in "${workloads[@]}"; do
             profiles=("$out"/raw/"$workload"-*.profraw)
             (( ${#profiles[@]} > 0 )) || { echo "Missing $workload profiles in $out/raw." >&2; exit 1; }
@@ -92,3 +103,4 @@ PY
 esac
 RUSTFLAGS="$flags" dev/cargo build --release --locked --bin litek8s
 install -m 0755 "$CARGO_TARGET_DIR/$target/release/litek8s" "$out/$mode"
+install -m 0755 "$CARGO_TARGET_DIR/$target/release/litek8s-shim" "$out/$mode.shim"

@@ -18,7 +18,7 @@ inputs:
   binary:
     description: >-
       Path to a Linux litek8s binary to use instead of a release (one built
-      earlier in the job, for instance).
+      earlier in the job, for instance). Place litek8s-shim beside it for crun.
     default: ""
   cluster-name:
     description: Cluster name; the kube context is `litek8s-<name>`.
@@ -109,6 +109,10 @@ runs:
           ui="$(dirname "$INPUT_BINARY")/litek8s-ui"
           if [[ -x "$ui" ]]; then
             install -m 755 "$ui" "$dir/litek8s-ui"
+          fi
+          shim="$(dirname "$INPUT_BINARY")/litek8s-shim"
+          if [[ -f "$shim" ]]; then
+            install -m 755 "$shim" "$dir/litek8s-shim"
           fi
         else
           # install.sh (next to this action) downloads the release archive

@@ -19,6 +19,7 @@
 # installs:
 #   $LITEK8S_INSTALL_DIR/litek8s               (default ~/.local/bin)
 #   $LITEK8S_INSTALL_DIR/litek8s-ui            (terminal client)
+#   $LITEK8S_INSTALL_DIR/litek8s-shim          (Linux: crun monitor)
 #   <that dir>/../share/litek8s/vm/            (macOS: the dev VM's guest)
 #
 # Environment:
@@ -186,6 +187,20 @@ fi
 microvm="$src/share/litek8s/microvm"
 helper="$src/bin/litek8s-microvm-vmm"
 microvm_changed=0
+# Older releases include their own monitor and have no separate file.
+shim="$src/bin/litek8s-shim"
+if [ "$os" = Linux ] && { [ -e "$shim" ] || [ -L "$shim" ]; }; then
+  [ -f "$shim" ] && [ ! -L "$shim" ] && [ -x "$shim" ] || die "invalid litek8s-shim"
+  expected_version="$("$src/bin/litek8s" --version | awk 'NR == 1 { print $2 }')"
+  [ -n "$expected_version" ] && [ "$("$shim" --version)" = "litek8s-shim $expected_version" ] || die "litek8s-shim version mismatch"
+  dest="$BIN_DIR/litek8s-shim"
+  if [ -L "$dest" ] || [ ! -f "$dest" ] || [ "$($SUDO stat -c '%u:%a' "$dest")" != "$($SUDO id -u):755" ] || ! $SUDO cmp -s "$shim" "$dest"; then
+    staged="$($SUDO mktemp "$BIN_DIR/.litek8s-shim.XXXXXXXX")"
+    $SUDO install -m 755 "$shim" "$staged"
+    $SUDO mv -fT "$staged" "$dest"
+    say "Installed $dest"
+  fi
+fi
 if [ -d "$microvm" ] || [ -f "$helper" ]; then
   [ -x "$helper" ] || die "missing microVM VMM helper"
   share="$(cd "$BIN_DIR/.." && pwd)/share/litek8s"

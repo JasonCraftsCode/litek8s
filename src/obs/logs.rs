@@ -1,7 +1,7 @@
 //! Log search across every pod and node, without a log store of its own.
 //!
 //! Each node agent already writes container output to CRI-format files
-//! (`<time> <stream> <F|P> <text>`, rotated at 10 MiB, see
+//! (`<time> <stream> <F|P> <text>`, rotated at 10 MiB by default, see
 //! [`crate::kube::agent::crun::logs`]). A query goes to every node; each
 //! agent filters its own files (namespace, pod label selector, pod name
 //! regex, container, time range, a regex on the text), keeps the newest
@@ -15,7 +15,8 @@
 //! kept within a retention time and a size cap ([`sweep`]).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
+use crate::kube::agent::crun::log_reader::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -277,8 +278,8 @@ pub fn merge(parts: Vec<VecDeque<LogLine>>, limit: usize) -> Vec<LogLine> {
 /// Tails the live file of each followed source.
 #[derive(Default)]
 pub struct Follower {
-    /// live file → (offset, line joiner)
-    files: HashMap<PathBuf, (u64, Lines)>,
+    /// live file → (file cursor, line joiner)
+    files: HashMap<PathBuf, (Cursor, Lines)>,
 }
 
 impl Follower {
@@ -287,8 +288,7 @@ impl Follower {
     pub fn start(&mut self, sources: &[Source]) {
         for s in sources.iter().filter(|s| s.live) {
             if let Some(f) = s.files.last() {
-                let len = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
-                self.files.insert(f.clone(), (len, Lines::default()));
+                self.files.insert(f.clone(), (Cursor::at_end(f), Lines::default()));
             }
         }
     }
@@ -300,23 +300,9 @@ impl Follower {
         for s in sources.iter().filter(|s| s.live) {
             let Some(f) = s.files.last() else { continue };
             seen.push(f.clone());
-            let (offset, lines) = self.files.entry(f.clone()).or_insert_with(|| (0, Lines::default()));
-            let Ok(mut file) = std::fs::File::open(f) else { continue };
-            let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-            if len < *offset {
-                // Rotated: the old file became `log.1`; read the new one.
-                *offset = 0;
-            }
-            if len == *offset {
-                continue;
-            }
-            let mut data = Vec::new();
-            if file.seek(SeekFrom::Start(*offset)).is_err() || file.take(len - *offset).read_to_end(&mut data).is_err() {
-                continue;
-            }
-            let complete = data.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
-            *offset += complete as u64;
-            lines.feed(&data[..complete], |ts, stream, text| {
+            let (cursor, lines) = self.files.entry(f.clone()).or_default();
+            let data = cursor.read(f);
+            lines.feed(&data, |ts, stream, text| {
                 let Some(ts) = normalize_ts(ts) else { return };
                 if q.grep.as_ref().is_none_or(|g| g.is_match(text)) {
                     out.push(s.line(node, ts, stream, text));

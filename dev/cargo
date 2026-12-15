@@ -39,7 +39,7 @@ use_release_profile() {
   local profile=dev option='' argument
   case "${1:-}" in
     install) profile=release ;;
-    build|run) ;;
+    build|run|test|nextest) ;;
     *) return 1 ;;
   esac
   shift
@@ -58,6 +58,8 @@ use_release_profile() {
       --target=*) pgo_target=${argument#*=} ;;
     esac
   done
+  output_profile=$profile
+  [[ $profile == dev || $profile == test ]] && output_profile=debug
   [[ $profile == release ]]
 }
 
@@ -68,7 +70,7 @@ add_pgo_profile() {
     *) return 0 ;;
   esac
   root=$(cd "$(dirname "$0")/.." && pwd)
-  profile="$root/pgo/$pgo_target.profdata"
+  profile=${1:-"$root/pgo/$pgo_target.profdata"}
   [[ -f $profile ]] || return 0
 
   if [[ ${CARGO_ENCODED_RUSTFLAGS+x} ]]; then
@@ -98,12 +100,52 @@ add_pgo_profile() {
   fi
   trap - EXIT
   export CARGO_ENCODED_RUSTFLAGS="${flags:+$flags$'\037'}-Cprofile-use=$profile"
-  echo "Using PGO profile for $pgo_target (${checksum%% *})" >&2
+  echo "Using PGO profile for ${2:-litek8s} $pgo_target (${checksum%% *})" >&2
 }
 
 pgo_target=${CARGO_BUILD_TARGET:-}
-if [[ -n ${native_target:-} ]] && use_release_profile "$@"; then
+output_profile=
+release=false
+if use_release_profile "$@"; then release=true; fi
+# Build the Linux monitor with its own dependency graph, optimization level
+# and profile. Only explicit shim flags may instrument this executable.
+if [[ $pgo_target == *-linux-* && -n $output_profile && $1 != install ]]; then
+  (
+    root=$(cd "$(dirname "$0")/.." && pwd)
+    target_dir=${CARGO_TARGET_DIR:-$root/target}
+    options=()
+    for arg in "$@"; do
+      case "$arg" in
+        --) break ;;
+        --offline|--frozen) options+=("$arg") ;;
+        --target-dir=*) target_dir=${arg#*=} ;;
+        *) if [[ ${prev:-} == --target-dir ]]; then target_dir=$arg; fi ;;
+      esac
+      prev=$arg
+    done
+    if [[ ${LITEK8S_SHIM_RUSTFLAGS+x} ]]; then
+      unset CARGO_ENCODED_RUSTFLAGS
+      export RUSTFLAGS=$LITEK8S_SHIM_RUSTFLAGS
+    elif [[ ${CARGO_ENCODED_RUSTFLAGS:-}${RUSTFLAGS:-} == *profile-* ]]; then
+      unset CARGO_ENCODED_RUSTFLAGS RUSTFLAGS
+    fi
+    if $release && [[ ${LITEK8S_SHIM_PROFILE:-} != off ]]; then
+      profile=${LITEK8S_SHIM_PROFILE:-$root/pgo/litek8s-shim-$pgo_target.profdata}
+      [[ -z ${LITEK8S_SHIM_PROFILE:-} || -s $profile ]] || { echo "Missing shim profile $profile" >&2; exit 1; }
+      add_pgo_profile "$profile" litek8s-shim
+    fi
+    cargo build --manifest-path "$root/shim/Cargo.toml" --target "$pgo_target" --profile shim       --locked --target-dir "$target_dir" "${options[@]}"
+    if [[ $output_profile != shim ]]; then
+      dest="$target_dir/$pgo_target/$output_profile"
+      mkdir -p "$dest"
+      temporary=$(mktemp "$dest/.shim.XXXXXXXX")
+      trap 'rm -f "$temporary"' EXIT
+      install -m 755 "$target_dir/$pgo_target/shim/litek8s-shim" "$temporary"
+      mv -f "$temporary" "$dest/litek8s-shim"
+    fi
+  )
+fi
+if [[ -n ${native_target:-} ]] && $release; then
   add_pgo_profile
 fi
-
 exec cargo "$@"

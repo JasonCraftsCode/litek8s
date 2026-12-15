@@ -7,7 +7,7 @@
 # (DOCKER_HOST=unix://$HOME/.litek8s/docker.sock, docs/develop-without-docker.md).
 #   LITEK8S_BUILD_VOLUME=<name>  keep cargo's target dir and registry in that
 #       Docker volume instead of target/ in the bind-mounted checkout; only the
-#       binary is copied out (to the same path).
+#       agent and shim are copied out (to the same paths).
 #   CARGO_BUILD_JOBS=<n>         passed to cargo in the container.
 #   LITEK8S_RELEASE=1            a release build (`--version` without DEV <commit>).
 set -euo pipefail
@@ -35,8 +35,11 @@ docker run "${args[@]}" rust:1.90-alpine sh -ec '
   apk add -q bash musl-dev gcc g++ make perl >/dev/null
   dev/cargo build --release --bin litek8s "$@"
   release="$CARGO_TARGET_DIR/$(dev/cargo --print-target)/release"
-  cp "$release/litek8s" "$out/litek8s.tmp"
-  chown "$owner" "$out/litek8s.tmp"
+  for binary in litek8s litek8s-shim; do
+    cp "$release/$binary" "$out/$binary.tmp"
+    chown "$owner" "$out/$binary.tmp"
+  done
 ' sh "$(id -u):$(id -g)" "$OUT" "$@" >&2
+mv "$ROOT/$TARGET_DIR/release/litek8s-shim.tmp" "$ROOT/$TARGET_DIR/release/litek8s-shim"
 mv "$ROOT/$TARGET_DIR/release/litek8s.tmp" "$ROOT/$TARGET_DIR/release/litek8s"
 echo "${ROOT}/${TARGET_DIR}/release/litek8s"

@@ -35,6 +35,28 @@ else
     CARGO_TARGET_DIR=$stage/target
 fi
 export CARGO_TARGET_DIR
+# Vendored OpenSSL embeds the build date in its version information.
+export SOURCE_DATE_EPOCH=0
+# Dragonball has its own workspace and LLVM toolchain. Never reuse the
+# server or monitor counters. A digest path invalidates the Cargo cache.
+profile=${LITEK8S_VMM_PROFILE:-$here/../../pgo/litek8s-microvm-vmm-$target.profdata}
+if [[ $profile != off && ( -f $profile || -n ${LITEK8S_VMM_PROFILE:-} ) ]]; then
+    case "${CARGO_ENCODED_RUSTFLAGS:-}${RUSTFLAGS:-}" in
+        *profile-use=*|*profile-generate*|*instrument-coverage*) ;;
+        *)
+            digest=$(sha256sum "$profile")
+            selected="$CARGO_TARGET_DIR/${digest%% *}.profdata"
+            cp "$profile" "$stage/vmm.profdata"
+            mv -f "$stage/vmm.profdata" "$selected"
+            if [[ ${CARGO_ENCODED_RUSTFLAGS+x} ]]; then
+                export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS$'\037'}-Cprofile-use=$selected"
+            else
+                export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-Cprofile-use=$selected"
+            fi
+            echo "Using VMM PGO profile ${digest%% *}" >&2
+            ;;
+    esac
+fi
 export LITEK8S_DRAGONBALL_REVISION=$revision
 export CARGO_PROFILE_RELEASE_STRIP=${CARGO_PROFILE_RELEASE_STRIP:-symbols}
 (

@@ -18,11 +18,35 @@ SHA-256 files together. Run `bash dev/release/qualification-inputs.sh
 <revision>` to record the source digest for the tested revision.
 [Qualification status](../docs/specs/13-conformance-status.md)
 
-The AMD64 profile uses the native Alpine Rust 1.90.0 toolchain and LLVM
-20.1.8. Training and release builds used source inputs
-`799d421be59f100bbc12b0bbba5f817fd07ca1a18db001ba47b59545dd7ad1b6`.
-The 13 raw profiles cover the crun shim, microVM guest, worker, follower,
-single node and leader with normalized priorities 10:9:8:6:4:2. The guest
-ran on KVM and the helper exited cleanly. The release workflow decompresses
-the profile before building and checks the binary on matching inputs.
-[AMD64 measurements and compiler diagnostics](../bench/results/2026-12-14-spec15-amd64/README.md#exact-source-amd64-release)
+## Linux AMD64
+
+The server uses Alpine Rust 1.90.0 and LLVM 20.1.8. The training inputs
+were `94f514c491fb8020c36acd9e342133738e0ce1b24c473fcf8d0df8fea296afff`.
+The five server roles are the guest service, worker, follower, single node
+and leader with relative priorities 9:8:6:4:2. The measured revision still
+included the terminal UI. A changed server build can reuse the profile
+but has a different source digest and needs its own performance evidence.
+
+Dragonball uses Rust 1.97.1 and LLVM 22.1.6. Its independent profile covers
+two dedicated VMs and one shared VM. Use
+`bash dev/release/qualification-inputs.sh HEAD litek8s-microvm-vmm` for
+the helper digest. The standalone crun monitor ships without PGO because
+its trained build used more memory.
+
+For local Linux release builds, decompress and check both profiles first.
+The release workflow performs these steps automatically.
+
+```sh
+(
+  set -e
+  cd pgo
+  for profile in x86_64-unknown-linux-musl.profdata litek8s-microvm-vmm-x86_64-unknown-linux-musl.profdata; do
+    gzip -dc "$profile.gz" > "$profile"
+    sha256sum --check "$profile.sha256"
+  done
+)
+```
+
+[Server measurements](../bench/results/2026-12-15-standalone-pgo/README.md) ·
+[VMM measurements](../bench/results/2026-12-15-standalone-pgo/vmm.md) ·
+[Shim comparison](../bench/results/2026-12-15-standalone-pgo/shim.md)

@@ -42,7 +42,7 @@ pub(super) enum Operation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pool: Option<super::pool::WorkloadPool>,
     },
-    RunContainer { sandbox: String, id: String, spec: Box<ContainerSpec>, image: ImageConfig, image_id: String },
+    RunContainer { sandbox: String, id: String, spec: Box<ContainerSpec>, image: ImageConfig, image_id: String, #[serde(default)] policy: Option<[u64; 4]> },
     Inventory,
     WatchExits,
     Inspect { id: String },

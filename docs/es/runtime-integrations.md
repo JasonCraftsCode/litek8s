@@ -4,6 +4,68 @@ El entorno de ejecución integrado, la red y las políticas permanecen como pred
 
 El servidor de API y sus agentes deben utilizar la misma red Pod y el mismo perfil de políticas. litek8s asigna a cada nodo su CIDR de Pod. Configure la red seleccionada para que solo se asignen direcciones desde ese CIDR y para establecer la comunicación entre los nodos. litek8s continúa sirviendo Kubernetes DNS y gestionando su proxy de servicios. Mantenga los proxies de servicios externos desactivados con estos perfiles.
 
+## Monitor independiente de crun
+
+Los paquetes de Linux y las imágenes de invitados colocan `litek8s-shim`
+junto a `litek8s`. Instale ambos archivos de la misma versión en los nodos
+crun y en los hosts de la API Docker. Un controlador sin cargas locales
+puede funcionar por sí solo. El agente inicia un monitor por contenedor
+para los registros, las conexiones y el estado de salida. Si el monitor
+falta o no se puede ejecutar, el inicio falla. El agente nunca busca en
+`PATH` ni ejecuta el servidor completo como sustituto.
+
+Los monitores activos sobreviven a reinicios y actualizaciones del agente.
+Los contenedores nuevos usan el ejecutable instalado. Para comprobar un
+monitor, consulte `shim.pid` en el directorio del contenedor y ejecute
+`readlink /proc/<pid>/exe`. Tras una actualización atómica, un monitor
+anterior puede mostrar un inodo eliminado.
+
+### Registros de contenedores y sesiones de conexión
+
+Configure estas variables de entorno en el agente del nodo o en el servicio
+Docker integrado. Se aplican al iniciar cada contenedor, también en las
+microVM integradas. Una configuración no válida impide el inicio. Los
+monitores en ejecución conservan sus ajustes.
+
+| Variable | Valor inicial | Intervalo |
+|---|---|---|
+| `LITEK8S_CONTAINER_LOG_MAX_SIZE` | `10Mi` | De 64 KiB a 64 MiB, en bytes o con `Ki` o `Mi` |
+| `LITEK8S_CONTAINER_LOG_MAX_FILES` | `2` | De 1 a 32 incluido el archivo activo, hasta 64 MiB en total |
+| `LITEK8S_CONTAINER_LOG_PARTIAL_FLUSH_INTERVAL` | `500ms` | De 100 ms a 60 s, o `0s` para desactivarlo |
+| `LITEK8S_ATTACH_IDLE_TIMEOUT` | `4h` | De 1 s a 168 h, o `0s` para desactivarlo |
+
+Use números enteros con `ms`, `s`, `m` o `h` para las duraciones. Cada flujo de
+salida escribe un registro CRI parcial tras la pausa configurada. Los saltos
+de línea y la salida de attach siguen siendo inmediatos. Si un cliente no
+puede recibir la salida pendiente durante 60 segundos, se desconecta incluso
+si se desactiva la caducidad por inactividad. Los plazos se aplican al socket
+de attach del monitor, incluido Docker y el invitado. No cambian los de exec.
+
+El monitor rota `log` a `log.1`, después a `log.2` y así sucesivamente. Al
+terminar espera hasta cinco segundos para sincronizar el archivo activo
+antes de escribir `exit.json`. Guarda el último error en `shim.error` en
+el directorio del contenedor.
+
+Para la rotación externa en Linux, cambie el nombre del archivo activo desde
+el directorio del contenedor y conéctese al socket de uso exclusivo del
+propietario. Por ejemplo, con `socat` instalado y un nombre de archivo único,
+
+```sh
+mv log "archived-$(date +%s)" && test "$(socat -T 5 - UNIX-CONNECT:reopen.sock </dev/null)" = ok
+```
+
+Comprima o elimine el archivo únicamente después de recibir `ok`. Si falla
+la reapertura, el descriptor original sigue activo. Los archivos externos
+quedan fuera de la retención y del historial integrados. El socket del
+invitado está dentro de la VM y el nodo no puede reabrirlo directamente.
+
+Con cgroup v2, el monitor registra los incrementos de `oom_kill` en `oom.json`
+junto al registro aunque el proceso principal sobreviva. El nodo comprueba
+la presión cada diez segundos y, si los eventos están activos, informa de
+los incrementos en contenedores activos mediante avisos `OOMKill` del Pod.
+Un contenedor puede terminar entre muestras. Los contadores identifican el
+cgroup y no permiten identificar el proceso exacto.
+
 ## RuntimeClass
 
 Un Pod sin `runtimeClassName` usa el runtime predeterminado del nodo. Si el Pod indica una `RuntimeClass`, el agente pasa su `handler` al runtime CRI externo, que debe tenerlo configurado. Los nodos con crun o Docker aceptan `crun` o `docker`, respectivamente. Si el handler no está disponible en el nodo asignado, falla la creación del sandbox y el agente emite `FailedCreatePodSandBox`. Define `scheduling.nodeSelector` en la clase para seleccionar los nodos que ofrecen ese handler. El agente comprueba los selectores antes de crear el sandbox, incluso para Pods vinculados directamente a un nodo.

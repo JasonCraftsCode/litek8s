@@ -47,11 +47,17 @@ the checkout. For example, the ARM64 Linux path is
 `dev/cargo build --release`, and `bench/build-linux.sh` use that profile
 automatically. A clean CI checkout needs the profile in its `pgo/` directory
 before it builds. An explicit profile generation or usage flag takes
-precedence. The `stock` command follows the same release build defaults.
-`bench/pgo-build.sh merge "$out"` writes the merged five-role profile
-from `"$out/raw"` for use by the release workflow.
+precedence. The `stock` command uses the default server profile and an unprofiled shim.
+`bench/pgo-build.sh merge "$out"` writes `kubernetes.profdata` for the
+server and `shim.profdata` for the monitor. Release builds
+use a stock monitor because the [trained shim](results/2026-12-15-standalone-pgo/shim.md)
+increased PSS. To reproduce the trained arm set
+`LITEK8S_SHIM_PROFILE="$out/shim.profdata"` on a release build. Use
+`LITEK8S_SHIM_PROFILE=off` for the control. Each stage produces a server
+named after the stage and a companion named `<stage>.shim`. For manual
+deployment rename these to `litek8s` and `litek8s-shim` in one directory.
 
-For resource tracking, save the PGO binary from each revision and use the
+For resource tracking, save the server and sibling shim from each revision and use the
 same checkout of the benchmark harness for both runs. Each bundled guest has
 1 vCPU, 512 MiB of memory, an 8 GiB OS disk, and an 8 GiB data disk.
 
@@ -154,13 +160,12 @@ resumed watch, and restarts the server. It waits for API readiness and the
 local probe's log stream to recover before checking Service traffic.
 Training uses a normal shutdown to write LLVM counters.
 
-The runner saves the measured process's profile by systemd MainPID and
-captures the detached shim profiles separately. The build merges raw
-profiles per role, then normalizes their total counts to approximately
-**5:4:3:2:1** for **crun shim, worker, Raft follower, single node, and
-Raft leader**, respectively. The merged profile guides one binary. The
-weights prioritize code used by each scenario. The benchmark measures
-file-backed PSS to see what the resulting layout keeps resident.
+The runner collects the measured server profile by systemd MainPID.
+The server profile weights worker, Raft follower, single node and Raft
+leader counts in the ratio **4:3:2:1**. For shim training, the stock agent
+starts instrumented monitors. The eight monitor profiles merge separately
+so server and monitor counters never share a profile. Other training roles
+use a stock monitor.
 
 The two release binaries are compared in alternating order, with three
 trials per binary per topology. The report separates the shim group, the
@@ -192,9 +197,8 @@ order to `bench/pgo-report.py --paired --unstripped-bytes "$base_bytes" "$head_b
 The report includes both sizes when supplied and uses the measured executable
 size for existing runs.
 
-Use the same raw profiles to test the effect of including crun-shim
-training. Build `optimize-core` from the four non-shim profiles, then compare
-it with the normal five-profile `optimize` binary.
+To isolate monitor training, compare `optimize-core` (stock monitor)
+with `optimize` (trained monitor). Both use the same four server roles.
 
 ```sh
 bench/pgo-run.sh up single
@@ -207,10 +211,16 @@ bench/pgo-run.sh down
 ```
 
 The report sums PSS across the launched shims at each container count and
-shows file-backed and anonymous PSS in KiB. PSS divides resident shared
+shows file-backed, anonymous and shared-memory PSS in KiB. The installed
+monitor maps file-backed executable pages. All components are already
+included in total PSS. Compare like-for-like static PIE builds and verify
+the monitor executable via `/proc/<shim-pid>/exe` before comparing runs.
+PSS divides resident shared
 pages among the processes mapping them, so the eight-shim result measures
 the live group directly. Compare both container counts before drawing
-conclusions about the cost of adding another container.
+conclusions about the cost of adding another container. See the
+[standalone monitor comparison](results/2026-12-15-crun-shim/README.md)
+for direct OCI measurements against conmon and conmon-rs.
 
 ## Bundled microVM guest
 
@@ -235,7 +245,7 @@ bench/pgo-build.sh stock "$out"
 bench/pgo-build.sh train "$out"
 dev/microvm/build-vmm.sh "$out/litek8s-microvm-vmm"
 release=$("$out/train" --version | awk '{print $2}')
-python3 dev/microvm/guest-assets.py build "$out/microvm-assets/train" --release "$release" --litek8s "$out/train"
+python3 dev/microvm/guest-assets.py build "$out/microvm-assets/train" --release "$release" --litek8s "$out/train" --shim "$out/stock.shim"
 PGO_VM_MEM=2048 bench/pgo-run.sh up
 bench/pgo-run.sh warm "$out" warm-images
 PGO_MICROVM_MEMORY_LIMIT=512Mi bench/pgo-run.sh train-with-microvm "$out" training
@@ -255,13 +265,12 @@ Each measured VM generation must have a zero helper wait status in
 generations, nonzero exits and forced kills, even if a guest profile was
 collected and all cgroups have emptied.
 
-The six-role run inserts the guest after crun shim. `merge-microvm` and
-`optimize-microvm` use approximate normalized priorities **10:9:8:6:4:2**
-for shim, guest, worker, follower, single node, and leader, preserving the old
-role ratios. The default `merge` and `optimize` still use the five original
-roles from the same raw profiles. Use `bench/pgo-run.sh run "$out" train
+`merge-microvm` and `optimize-microvm` add the guest service to the server
+profile. Their priorities for guest, worker, follower, single node and leader
+are **9:8:6:4:2**. Both comparison arms use the same separately trained
+monitor. Use `bench/pgo-run.sh run "$out" train
 microvm guest-training` to add the guest role to an existing matching training
-run. The six-role profile is `$out/kubernetes-microvm.profdata`. The guest
+run. The guest-trained server profile is `$out/kubernetes-microvm.profdata`. The guest
 training workload defaults to a 512 MiB memory limit. Comparison workloads
 default to 128 MiB. Set `PGO_MICROVM_MEMORY_LIMIT` to use a different limit.
 
@@ -274,7 +283,7 @@ and retain the same settings across the compared roles and builds.
 ```sh
 for build in optimize optimize-microvm; do
   python3 dev/microvm/guest-assets.py build "$out/microvm-assets/$build" \
-    --release "$release" --litek8s "$out/$build"
+    --release "$release" --litek8s "$out/$build" --shim "$out/$build.shim"
 done
 bench/pgo-run.sh down
 PGO_VM_CPUS=2 PGO_VM_MEM=2048 bench/pgo-run.sh up single
@@ -343,3 +352,41 @@ cache states, shared mode must reduce median idle and loaded working set
 at the multi-Pod count. Every sampled shared rollout must fit the stated
 budget. The table reports the largest rollout sample across three trials.
 Guest PSS is already represented in the host working set.
+
+## Train the Dragonball launcher
+
+Use the release workflow's native Linux AMD64 Alpine environment, Rust
+1.97.1 and the matching llvm-tools component. The launcher has a different
+LLVM version from the server. Keep its raw and indexed profiles separate.
+Use a fresh output directory with a stock server, stock shim and matching
+guest assets. Supply the authorized shared RuntimeClass template for the
+shared run.
+
+```sh
+RUSTFLAGS=-Cprofile-generate=/run LITEK8S_VMM_PROFILE=off \
+  dev/microvm/build-vmm.sh "$out/litek8s-microvm-vmm"
+```
+
+LLVM writes `/run/default_%m.profraw` inside each launcher's jail.
+Set `PGO_VMM_PROFILE_NAME` to the expanded basename for that instrumented
+build. The qualification used `default_2767534203954801941_0.profraw`.
+A different module signature requires a new basename. The trainer holds
+the file open across VM cleanup and verifies a zero wait status for every
+generation before copying counters. A missing or empty profile fails the run.
+
+```sh
+export PGO_VMM_PROFILE_NAME=default_2767534203954801941_0.profraw
+bench/pgo-run.sh run "$out" stock microvm vmm-dedicated
+bench/pgo-run.sh run "$out" stock microvm-shared vmm-shared
+unset PGO_VMM_PROFILE_NAME
+target=x86_64-unknown-linux-musl
+llvm="$(rustc --print sysroot)/lib/rustlib/$target/bin/llvm-profdata"
+profile="pgo/litek8s-microvm-vmm-$target.profdata"
+"$llvm" merge -o "$profile" "$out"/vmm-raw/*.profraw
+"$llvm" show --counts "$profile"
+CARGO_TARGET_DIR=/work/target/dragonball dev/microvm/build-vmm.sh target/litek8s-microvm-vmm
+```
+
+Use `LITEK8S_VMM_PROFILE=off` to build the baseline. Keep the host,
+guest and workload fixed, and alternate the launcher between paired runs.
+[AMD64 VMM results](results/2026-12-15-standalone-pgo/vmm.md)

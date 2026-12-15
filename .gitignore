@@ -1,5 +1,6 @@
 # Rust build output
 target/
+/pgo/*.profdata
 
 # Local benchmark runs and generated datasets
 /.benchmark-runs/

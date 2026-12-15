@@ -4,6 +4,63 @@ The built-in runtime, networking and policy remain the default. Privileged Linux
 
 The API server and its agents must use the same Pod network and policy profile. Litek8s assigns each node its Pod CIDR. Configure the selected network to allocate only from that CIDR and route between nodes. Litek8s continues to serve Kubernetes DNS and manage its Service proxy. Keep external Service proxies disabled with these profiles.
 
+## Standalone crun monitor
+
+Linux release archives and guest images place `litek8s-shim` beside
+`litek8s`. Install the matching pair together on crun nodes and Docker API
+hosts. A controller without local workloads can run by itself. The agent
+starts one monitor per container for logs, attach and exit status. Missing
+or non-executable monitors cause a launch error. The agent never searches
+`PATH` or runs the full server as a substitute.
+
+Running monitors survive agent restarts and upgrades. New containers use
+the installed executable. To check a running monitor, read `shim.pid` in
+the container bundle and run `readlink /proc/<pid>/exe`. An old monitor can
+show a deleted inode after an atomic upgrade.
+
+### Container logs and attach sessions
+
+Set these environment variables on the node agent or built-in Docker service.
+They apply when a container starts, including in bundled microVM guests.
+Invalid settings fail the launch. Running monitors keep their settings.
+
+| Variable | Default | Range |
+|---|---|---|
+| `LITEK8S_CONTAINER_LOG_MAX_SIZE` | `10Mi` | 64 KiB to 64 MiB, in bytes or with `Ki` or `Mi` |
+| `LITEK8S_CONTAINER_LOG_MAX_FILES` | `2` | 1–32 including the active file, up to 64 MiB total |
+| `LITEK8S_CONTAINER_LOG_PARTIAL_FLUSH_INTERVAL` | `500ms` | 100 ms to 60 s, or `0s` to disable |
+| `LITEK8S_ATTACH_IDLE_TIMEOUT` | `4h` | 1 s to 168 h, or `0s` to disable |
+
+Use whole numbers with `ms`, `s`, `m` or `h` for durations. Each output stream
+flushes a partial CRI record after the configured pause. Newlines and live
+attach output remain immediate. A client that cannot receive queued output
+for 60 seconds is disconnected even if idle expiry is disabled. Attach
+deadlines apply to the monitor socket, including Docker and guest attach.
+They do not change exec timeouts.
+
+The monitor rotates `log` to `log.1`, then `log.2` and so on. On exit it
+waits up to five seconds to sync the active log before writing `exit.json`.
+The latest monitor error is recorded in `shim.error` in the bundle.
+
+For external rotation on a Linux node, rename the active file from the
+container bundle directory, then connect to the owner-only socket in that
+directory. For example, with `socat` installed and a unique archive name,
+
+```sh
+mv log "archived-$(date +%s)" && test "$(socat -T 5 - UNIX-CONNECT:reopen.sock </dev/null)" = ok
+```
+
+Only compress or delete the renamed file after receiving `ok`. A failed
+reopen leaves the original descriptor active. External archives are outside
+the built-in retention policy and log history. Guest sockets are inside the
+VM. A node-side rotator cannot directly reopen guest logs.
+
+On cgroup v2 the monitor records increases in `oom_kill` in `oom.json` beside
+the log, even when the main process survives. The node's ten-second pressure
+sample reports increases for active containers as `OOMKill` Pod warnings
+when events are enabled. A short-lived attempt may exit between samples.
+The counters identify a cgroup and cannot identify the exact victim.
+
 ## RuntimeClass
 
 A Pod without `runtimeClassName` uses the node's configured default runtime. A named `RuntimeClass` passes its `handler` to a CRI node, where that handler must be configured in the external runtime. Nodes running crun or Docker accept `crun` or `docker`, respectively. If the handler is unavailable on the assigned node, sandbox creation fails and the agent emits `FailedCreatePodSandBox`. Set `scheduling.nodeSelector` on the class to select nodes that offer its handler. The agent checks the selectors before creating a sandbox, including for directly bound Pods.

@@ -288,7 +288,7 @@ impl GuestCrun {
     }
 
     pub(crate) async fn run_container(
-        &self, sandbox: &str, id: &str, spec: &ContainerSpec, image: &spec::ImageConfig, image_id: &str,
+        &self, sandbox: &str, id: &str, spec: &ContainerSpec, image: &spec::ImageConfig, image_id: &str, policy: Option<[u64; 4]>,
     ) -> Result<String> {
         validate_id(sandbox)?;
         validate_id(id)?;
@@ -322,7 +322,7 @@ impl GuestCrun {
         };
         let attempt = format!("{}/{id}", sandbox.id);
         let memory_volumes = sandbox_dir.join(MEMORY_VOLUMES);
-        self.pods.launch_container(id, spec, Some(&sandbox), |dir| {
+        self.pods.launch_container(id, spec, Some(&sandbox), policy, |dir| {
             write_json(&dir.join(REQUEST_DIGEST), &digest)?;
             attachment::prepare(dir, spec)?;
             let root = beneath::open(&self.exports, &format!("{attempt}/rootfs"), false)

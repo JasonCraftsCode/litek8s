@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import hashlib
 import http.client
 import json
 import math
@@ -73,7 +74,7 @@ class Workload:
         fields = {}
         for line in raw.splitlines():
             name, _, value = line.partition(":")
-            if name in ("Pss", "Pss_Anon", "Pss_File"):
+            if name in ("Pss", "Pss_Anon", "Pss_File", "Pss_Shmem"):
                 fields[name] = int(value.split()[0])
         return fields
 
@@ -83,6 +84,10 @@ class Workload:
         if len(pids) != count:
             raise RuntimeError(f"expected {count} shims, found {len(pids)}")
         snapshots = []
+        monitor = self.directory / "litek8s-shim"
+        proof = {}
+        if monitor.is_file():
+            proof["shim_sha256"] = hashlib.sha256(monitor.read_bytes()).hexdigest()
         for pid in pids:
             args = self.command("sudo", "cat", f"/proc/{pid}/cmdline").rstrip("\0").split("\0")
             if args[1:2] != ["crun-shim"] or "--bundle" not in args:
@@ -90,9 +95,12 @@ class Workload:
             bundle = pathlib.Path(args[args.index("--bundle") + 1])
             if not bundle.is_relative_to(self.directory / "node"):
                 raise RuntimeError(f"process {pid} belongs to another workload")
+            if proof:
+                # Compare inode identity without faulting executable pages into the monitor.
+                self.command("sudo", "test", f"/proc/{pid}/exe", "-ef", str(monitor))
             snapshots.append(self.pss(pid))
-        return {"count": count, **{field: sum(row[field] for row in snapshots)
-                                  for field in ("Pss", "Pss_File", "Pss_Anon")}}
+        return {"count": count, **proof, **{field: sum(row[field] for row in snapshots)
+                                  for field in ("Pss", "Pss_File", "Pss_Anon", "Pss_Shmem")}}
 
     def unit_cgroup(self):
         group = self.command("systemctl", "show", "-p", "ControlGroup", "--value", self.unit).strip()

@@ -8,7 +8,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
-pub(crate) const MAX_PAYLOAD: usize = 64 * 1024;
+pub(crate) use crate::kube::agent::crun::logs::MAX_PAYLOAD;
 
 pub async fn connect(sock: &Path, wait: Duration) -> std::io::Result<UnixStream> {
     let deadline = tokio::time::Instant::now() + wait;

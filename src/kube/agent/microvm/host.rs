@@ -54,16 +54,16 @@ fn read_retained_logs(directory: &Path, options: LogOptions) -> Result<Vec<(u8, 
     use std::os::unix::fs::OpenOptionsExt;
     use super::super::crun::logs::{Filter, tail_offset};
 
-    const READ_LIMIT: u64 = 10 * 1024 * 1024 + 64 * 1024;
+    const READ_LIMIT: u64 = super::super::crun::log_policy::MAX_BYTES;
     let mut data = Vec::new();
-    for name in ["log.1", "log"] {
-        let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(directory.join(name)) {
+    for path in super::super::crun::log_reader::paths(directory) {
+        let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error).context("open retained microVM CRI log"),
         };
         ensure!(file.metadata()?.is_file(), "retained microVM log is not a regular file");
-        file.take(READ_LIMIT).read_to_end(&mut data)?;
+        file.take(READ_LIMIT.saturating_sub(data.len() as u64)).read_to_end(&mut data)?;
         let length = data.iter().rposition(|byte| *byte == b'\n').map_or(0, |i| i + 1);
         data.truncate(length);
     }
@@ -249,6 +249,11 @@ impl Host {
 
     fn sandbox_scratch(&self, sandbox: &str) -> PathBuf {
         self.node_dir.join("microvm").join("scratch").join(sandbox)
+    }
+
+    pub(in crate::kube::agent) fn oom_record(&self, id: &str) -> Option<PathBuf> {
+        let (sandbox, attempt) = owner_ids(id).ok()?;
+        Some(self.retained_logs(sandbox).join(attempt?).join("oom.json"))
     }
 
     fn retained_logs(&self, sandbox: &str) -> PathBuf {
@@ -581,6 +586,7 @@ impl Host {
         let reply = Self::client(&record)?.call(Operation::RunContainer {
             sandbox: record.id.clone(), id: id.clone(), spec: Box::new(launch.spec.clone()),
             image: launch.image.clone(), image_id: launch.image_id.clone(),
+            policy: Some(super::super::crun::log_policy::Policy::node().map_err(anyhow::Error::msg)?.encode()),
         }, RPC_TIMEOUT).await?;
         ensure!(matches!(reply, Reply::Container { id: actual } if actual == id),
             "guest returned an unexpected microVM container ID");

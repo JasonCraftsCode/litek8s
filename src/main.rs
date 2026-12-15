@@ -1,7 +1,5 @@
 fn main() -> anyhow::Result<()> {
-    // The crun runtime's per-container shim and the dev sandbox's first
-    // stages run from this binary too; they must start before (and without)
-    // the async runtime.
+    // Early entry points must run before starting the async runtime.
     let args: Vec<String> = std::env::args().collect();
     // iptables, ip, modprobe... live in sbin, which a user's PATH lacks on
     // Debian; preflight finds them there, so the processes we start must too.
@@ -11,8 +9,6 @@ fn main() -> anyhow::Result<()> {
         unsafe { std::env::set_var("PATH", path) };
     }
     match args.get(1).map(String::as_str) {
-        Some("crun-shim") => litek8s::kube::agent::crun_shim(&args[2..]),
-        Some("crun-pause") => litek8s::kube::agent::crun_pause(&args[2..]),
         #[cfg(feature = "docker")]
         Some("docker-fs") => litek8s::docker::fs::main(&args[2..]),
         #[cfg(target_os = "linux")]

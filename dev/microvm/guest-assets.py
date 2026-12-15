@@ -67,8 +67,7 @@ def download_apk(mirror, relative_path, expected, cache):
 
 
 def check_static_amd64_elf(data):
-    ident = data[:16]
-    if len(data) < 64 or ident[:7] != b"\x7fELF\x02\x01\x01":
+    if len(data) < 64 or data[:7] != b"\x7fELF\x02\x01\x01":
         raise ValueError("expected a 64-bit little-endian ELF executable")
     elf_type, machine = struct.unpack_from("<HH", data, 16)
     if elf_type not in (2, 3) or machine != 62:
@@ -140,6 +139,8 @@ def build(args):
         raise ValueError(f"asset directory already exists: {args.directory}")
     litek8s = args.litek8s.read_bytes()
     check_static_amd64_elf(litek8s)
+    shim = args.shim.read_bytes()
+    check_static_amd64_elf(shim)
     image_tools = runpy.run_path(str(HERE.parent / "vm" / "build-guest.py"))
     args.directory.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.directory.parent, prefix=".microvm-assets-") as scratch:
@@ -176,8 +177,10 @@ def build(args):
         (root / "etc/passwd").write_text("root:x:0:0:root:/root:/bin/sh\n")
         (root / "etc/group").write_text("root:x:0:\n")
         install_shared_module(module_dir, root)
-        (root / "sbin/litek8s").write_bytes(litek8s)
-        (root / "sbin/litek8s").chmod(0o755)
+        for name, data in (("litek8s", litek8s), ("litek8s-shim", shim)):
+            destination = root / "sbin" / name
+            destination.write_bytes(data)
+            destination.chmod(0o755)
         if not (root / "usr/bin/crun").is_file():
             raise ValueError("missing guest /usr/bin/crun")
         (out / "root.img").write_bytes(image_tools["Romfs"](str(root)).build())
@@ -216,7 +219,7 @@ def build(args):
     print(args.directory)
 
 
-def verify_guest_binary(image, expected):
+def verify_guest_binary(image, name, expected):
     """Walk the two ROMFS directories emitted by the pinned guest builder."""
     with image.open("rb") as source, mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as fs:
         def name_at(start):
@@ -236,7 +239,7 @@ def verify_guest_binary(image, expected):
             raise ValueError("invalid ROMFS header")
         _, root = name_at(16)
         current = entry(root)
-        for component in (b"sbin", b"litek8s"):
+        for component in (b"sbin", name.encode()):
             if current[2] & 7 != 1:
                 raise ValueError("expected a ROMFS directory")
             offset = current[3]
@@ -249,11 +252,14 @@ def verify_guest_binary(image, expected):
                     raise ValueError("invalid ROMFS directory chain")
                 offset = current[1]
             else:
-                raise ValueError("missing /sbin/litek8s in the guest image")
+                raise ValueError(f"missing /sbin/{name} in the guest image")
         _, _, mode, _, start, size = current
-        if (mode != 10 or not size or start + size > len(fs)
-                or hashlib.sha256(memoryview(fs)[start:start + size]).hexdigest() != expected):
-            raise ValueError("guest /sbin/litek8s does not match the release executable")
+        if mode != 10 or not size or start + size > len(fs):
+            raise ValueError(f"invalid guest executable /sbin/{name}")
+        with memoryview(fs)[start:start + size] as data:
+            check_static_amd64_elf(data)
+            if expected is not None and hashlib.sha256(data).hexdigest() != expected:
+                raise ValueError(f"guest /sbin/{name} does not match the release executable")
 
 
 def verify(args):
@@ -272,14 +278,21 @@ def verify(args):
         raise ValueError("expected Linux/amd64 microVM assets")
     if manifest.get("release") != args.release:
         raise ValueError(f"microVM asset release does not match {args.release}")
+    expected_agent = manifest.get("litek8sSha256")
+    if not isinstance(expected_agent, str):
+        raise ValueError("missing litek8sSha256")
     if args.litek8s:
-        check_file(args.litek8s, manifest.get("litek8sSha256"))
+        check_file(args.litek8s, expected_agent)
     checksums = manifest.get("sha256")
     if not isinstance(checksums, dict) or checksums.keys() != set(ASSETS):
         raise ValueError("invalid microVM asset checksum list")
     for name, expected in checksums.items():
         check_file(args.directory / name, expected)
-    verify_guest_binary(args.directory / "root.img", manifest.get("litek8sSha256"))
+    image = args.directory / "root.img"
+    verify_guest_binary(image, "litek8s", expected_agent)
+    # The manifest authenticates the entire image. Release packaging also
+    # requires the guest monitor to match the one shipped alongside the agent.
+    verify_guest_binary(image, "litek8s-shim", digest(args.shim) if args.shim else None)
     if args.manifest_sha256:
         print(f"verified {args.directory} against the supplied manifest SHA-256")
     else:
@@ -293,6 +306,7 @@ def main():
         command = commands.add_parser(name)
         command.add_argument("directory", type=Path, help="guest asset directory")
         command.add_argument("--release", required=True, help="litek8s release version")
+        command.add_argument("--shim", type=Path, help="static Linux/amd64 litek8s-shim (defaults next to --litek8s)")
         command.set_defaults(action=action)
         if name == "build":
             command.add_argument("--litek8s", type=Path, required=True, help="static Linux/amd64 release executable")
@@ -302,6 +316,8 @@ def main():
             command.add_argument("--manifest-sha256", type=str.lower, help="SHA-256 of manifest.json from trusted release metadata")
             command.epilog = "Without --manifest-sha256, this checks consistency with the local manifest."
     args = parser.parse_args()
+    if args.litek8s and not args.shim:
+        args.shim = args.litek8s.with_name("litek8s-shim")
     if not re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z.+-]*", args.release):
         parser.error("invalid release version")
     if args.command == "verify" and args.manifest_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", args.manifest_sha256):

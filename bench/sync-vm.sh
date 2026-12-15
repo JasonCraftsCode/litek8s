@@ -14,4 +14,4 @@ for arg in "$@"; do
   printf -v quoted '%q' "$arg"
   cargo_args+=("$quoted")
 done
-"$HERE/vm.sh" ssh "$VM" "cd litek8s-src && export PATH=\"\$HOME/.cargo/bin:\$PATH\" && dev/cargo build --release ${cargo_args[*]} && cp \"target/\$(dev/cargo --print-target)/release/litek8s\" ~/litek8s && ls -la ~/litek8s"
+"$HERE/vm.sh" ssh "$VM" "cd litek8s-src && export PATH=\"\$HOME/.cargo/bin:\$PATH\" && dev/cargo build --release ${cargo_args[*]} && cp \"target/\$(dev/cargo --print-target)/release/\"{litek8s,litek8s-shim} ~/ && ls -la ~/litek8s*"

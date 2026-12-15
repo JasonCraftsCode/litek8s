@@ -110,6 +110,8 @@ pub(crate) fn in_user_namespace() -> bool {
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::*;
+#[cfg(target_os = "linux")]
+pub(crate) use super::shim_sys::{receive_fd, unmount};
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) use other::*;
@@ -225,14 +227,6 @@ mod linux {
         check(rc, || format!("failed to mount tmpfs at {}", target.display()))
     }
 
-    /// Lazily unmount `target` if something is mounted there.
-    pub(crate) fn unmount(target: &Path) {
-        if let Ok(t) = cstr(target) {
-            // SAFETY: valid string; failure (not mounted) is fine.
-            unsafe { libc::umount2(t.as_ptr(), libc::MNT_DETACH) };
-        }
-    }
-
     pub(crate) fn bind(source: &Path, target: &Path) -> Result<()> {
         bind_flags(source, target, libc::MS_BIND as u64)
     }
@@ -344,7 +338,7 @@ mod linux {
 
     /// Unmount and remove a namespace file.
     pub(crate) fn remove_ns_file(path: &Path) {
-        unmount(path);
+        super::unmount(path);
         let _ = std::fs::remove_file(path);
     }
 
@@ -404,38 +398,6 @@ mod linux {
         })
         .join()
         .unwrap_or_else(|_| Err(std::io::Error::other("connect thread panicked")))
-    }
-
-    /// Accept one connection on `listener` and receive the file descriptor
-    /// sent over it (crun's console socket hands over the pty master).
-    pub(crate) fn receive_fd(listener: &std::os::unix::net::UnixListener, timeout_ms: i32) -> std::io::Result<OwnedFd> {
-        let mut pfd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        // SAFETY: one valid pollfd.
-        if unsafe { libc::poll(&mut pfd, 1, timeout_ms) } <= 0 {
-            return Err(std::io::Error::other("timed out waiting for the terminal"));
-        }
-        let (stream, _) = listener.accept()?;
-        let mut buf = [0u8; 256];
-        let mut cmsg = [0u8; 64];
-        let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
-        // SAFETY: msghdr points at buffers that outlive the call.
-        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-        msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = cmsg.as_mut_ptr().cast();
-        msg.msg_controllen = cmsg.len() as _;
-        if unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, 0) } < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: walking the control messages the kernel filled in.
-        unsafe {
-            let c = libc::CMSG_FIRSTHDR(&msg);
-            if !c.is_null() && (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
-                let fd = std::ptr::read_unaligned(libc::CMSG_DATA(c) as *const std::os::fd::RawFd);
-                return Ok(OwnedFd::from_raw_fd(fd));
-            }
-        }
-        Err(std::io::Error::other("no file descriptor received"))
     }
 
     pub(crate) fn pidfd_open(pid: i32) -> std::io::Result<OwnedFd> {

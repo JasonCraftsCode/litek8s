@@ -86,6 +86,36 @@ def control(path, command, *, vsock=False):
     return reply
 
 
+class VmmProfiles:
+    """Pin each jail's raw counter file until the helper has exited."""
+
+    def __init__(self, name):
+        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.profraw", name):
+            raise ValueError("expected one VMM profile basename")
+        self.name = name
+        self.files = {}
+
+    def pin(self, generation, sockdir):
+        if generation not in self.files:
+            # O_EXCL avoids following or truncating an existing jail entry.
+            fd = os.open(sockdir / self.name, os.O_CREAT | os.O_EXCL | os.O_RDONLY, 0o600)
+            self.files[generation] = os.fdopen(fd, "rb")
+
+    def collect(self, generations, destination):
+        if set(self.files) != generations:
+            raise RuntimeError("VMM profiles do not match verified generations")
+        destination.mkdir(mode=0o700)
+        receipts = {}
+        for generation, stream in self.files.items():
+            with stream:
+                data = stream.read()
+            if not data:
+                raise RuntimeError(f"empty VMM profile for {generation}")
+            (destination / f"{generation}.profraw").write_bytes(data)
+            receipts[generation] = hashlib.sha256(data).hexdigest()
+        return receipts
+
+
 def record_for(work, pod):
     statuses = pod["status"].get("containerStatuses", [])
     identity = re.fullmatch(r"microvm://vm-([0-9a-f]{32})\.([0-9a-f]{32})", statuses[0].get("containerID", "")) if len(statuses) == 1 else None
@@ -114,6 +144,8 @@ def record_for(work, pod):
             continue
     if not any(re.fullmatch(r"anon_inode:\[?kvm-vm\]?", handle) for handle in handles):
         raise RuntimeError(f"microVM VMM process {pid} has no KVM VM descriptor")
+    if work.vmm_profiles:
+        work.vmm_profiles.pin(generation, sockdir)
     greeting = control(sockdir / "vsock.sock", "hello", vsock=True)
     boot = boot_uuid(greeting.get("boot_id"))
     if (greeting.get("version") != VERSION or greeting.get("type") != "ready"
@@ -287,6 +319,9 @@ def provenance(work, args, pods, vms):
               "node_mem_total_kib": int(Path("/proc/meminfo").read_text().splitlines()[0].split()[1]),
               "image_ids": sorted({status["imageID"] for pod, _ in pods.values()
                                    for status in pod["status"]["containerStatuses"]})}
+    shim = work.directory / "litek8s-shim"
+    if shim.is_file():
+        result.update({"shim_sha256": sha256(shim), "shim_bytes": shim.stat().st_size})
     if args.runtime == "shared":
         result["shared_class_sha256"] = args.shared_class_sha256
     if vms:
@@ -583,6 +618,7 @@ def main():
     parser.add_argument("replicas", type=int)
     parser.add_argument("limit")
     parser.add_argument("--runtime-class-file", type=Path)
+    parser.add_argument("--vmm-profile-name", help="instrumented VMM filename inside /run")
     args = parser.parse_args()
     if args.replicas < 1:
         parser.error("replicas must be positive")
@@ -595,6 +631,9 @@ def main():
         parser.error("shared measurement requires a microvm-shared RuntimeClass template")
 
     work = Workload(args.directory, args.kubectl, args.unit, args.topology)
+    work.vmm_profiles = VmmProfiles(args.vmm_profile_name) if args.vmm_profile_name else None
+    if work.vmm_profiles and (args.runtime == "crun" or args.stage != "stock"):
+        parser.error("VMM training requires a stock server and a VM workload")
     if work.wait_for_nodes(1) != [NODE]:
         raise RuntimeError(f"expected a disposable {NODE} kubeconfig")
     exits = work.directory / "vmm-exits"
@@ -649,6 +688,8 @@ def main():
                 raise RuntimeError("microVM resources did not shut down after Pod deletion")
             time.sleep(0.2)
         result["helper_wait_status"] = helper_exits(exits, vms, deadline)
+        if work.vmm_profiles:
+            result["vmm_profiles"] = work.vmm_profiles.collect(vms, work.directory / "vmm-profiles")
     if args.stage == "train":
         result["guest_profiles"] = profile_receipts(profiles, result["evidence"])
     print(json.dumps(result, sort_keys=True), flush=True)

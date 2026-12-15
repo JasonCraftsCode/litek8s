@@ -1716,9 +1716,8 @@ impl Engine {
             // is taken fails the start (as with Docker).
             let ports = self.publish_ports(ctr)?;
             let pending = ctr.rt.lock().unwrap().pending_attach;
-            let mut cmd = tokio::process::Command::new(if cfg!(target_os = "linux") { "/proc/self/exe" } else { "litek8s" });
-            cmd.arg0("litek8s")
-                .arg("crun-shim")
+            let mut cmd = crate::kube::agent::crun::monitor::command()?;
+            cmd.arg("crun-shim")
                 .args(["--id", &rec.id, "--bundle"])
                 .arg(&dir)
                 .arg("--crun")
@@ -1743,8 +1742,7 @@ impl Engine {
                     cmd.arg("--stdin-once");
                 }
             }
-            cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped());
-            let child = cmd.spawn().context("failed to start the container shim")?;
+            let child = crate::kube::agent::crun::monitor::spawn(&mut cmd).context("failed to start the container shim")?;
             {
                 let mut rt = ctr.rt.lock().unwrap();
                 rt.pending_attach = 0;
@@ -2330,12 +2328,12 @@ impl Engine {
             dir: PathBuf,
             ctr: Arc<Ctr>,
             opts: LogOpts,
-            offset: Option<u64>,
+            reader: Option<crate::kube::agent::crun::log_reader::Cursor>,
             pending: VecDeque<(u8, Vec<u8>)>,
             done: bool,
             idle: u32,
         }
-        let st = St { dir: self.container_dir(&ctr.id), ctr, opts, offset: None, pending: VecDeque::new(), done: false, idle: 0 };
+        let st = St { dir: self.container_dir(&ctr.id), ctr, opts, reader: None, pending: VecDeque::new(), done: false, idle: 0 };
         futures_util::stream::unfold(st, |mut st| async move {
             loop {
                 if let Some(c) = st.pending.pop_front() {
@@ -2344,25 +2342,19 @@ impl Engine {
                 if st.done {
                     return None;
                 }
-                match st.offset {
+                match &mut st.reader {
                     None => {
-                        let mut data = std::fs::read(st.dir.join("log.1")).unwrap_or_default();
-                        let old = data.len();
-                        data.extend(std::fs::read(st.dir.join("log")).unwrap_or_default());
-                        let complete = data.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
-                        let start = st.opts.tail.map_or(0, |n| clogs::tail_offset(&data[..complete], n));
-                        render(&st.opts, &data[start..complete], &mut st.pending);
-                        st.offset = Some(complete.saturating_sub(old) as u64);
+                        let mut reader = crate::kube::agent::crun::log_reader::Cursor::default();
+                        let data = reader.read(&st.dir.join("log"));
+                        let start = st.opts.tail.map_or(0, |n| clogs::tail_offset(&data, n));
+                        render(&st.opts, &data[start..], &mut st.pending);
+                        st.reader = Some(reader);
                         st.done = !st.opts.follow || !st.ctr.record().state.running();
                     }
-                    Some(offset) => {
+                    Some(reader) => {
                         let running = st.ctr.record().state.running() && st.dir.exists();
-                        let data = std::fs::read(st.dir.join("log")).unwrap_or_default();
-                        let offset = if (data.len() as u64) < offset { 0 } else { offset as usize };
-                        let fresh = &data[offset..];
-                        let complete = fresh.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
-                        render(&st.opts, &fresh[..complete], &mut st.pending);
-                        st.offset = Some((offset + complete) as u64);
+                        let data = reader.read(&st.dir.join("log"));
+                        render(&st.opts, &data, &mut st.pending);
                         if st.pending.is_empty() {
                             if !running {
                                 // One last read after the shim's final flush.
