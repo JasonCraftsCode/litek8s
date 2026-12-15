@@ -97,6 +97,22 @@ impl Scope {
     }
 }
 
+/// Optional client-side check before releasing a suspended trusted Job.
+/// The worker independently verifies the live Pod assignment on each use.
+pub(crate) fn verify_run_image(
+    root: &std::path::Path,
+    cluster: &str,
+    namespace_uid: &str,
+    service_account_uid: &str,
+    image: &str,
+) -> Result<String> {
+    let verified = Verified::load(root)?;
+    let scope = Scope { cluster: cluster.into(), namespace_uid: namespace_uid.into(), service_account_uid: service_account_uid.into() };
+    let approval = Approval { image: image.into(), source_index: None, scope, preloaded: false };
+    approval.check(&verified, &approval.scope, now()?)?;
+    Ok(verified.policy.revision)
+}
+
 impl Approval {
     fn check(&self, verified: &Verified, scope: &Scope, time: u64) -> Result<()> {
         let (repo, digest) = self.image.split_once('@').context("missing immutable digest")?;

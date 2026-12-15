@@ -26,7 +26,7 @@ mod csi;
 mod device_plugin;
 mod dra;
 pub mod hub;
-mod image_trust;
+pub(crate) mod image_trust;
 mod kube_router;
 mod kubelet;
 #[cfg(any(target_os = "linux", test))]

@@ -2,6 +2,8 @@
 
 **Borrador** · [Hoja de ruta y pruebas comunes](16-production-and-agents.md)
 
+**Cliente opcional** · Las [instrucciones de CLI y MCP](../agents.md#ejecuciones-aisladas-de-agentes) cubren los Jobs OCI de confianza con límites y la simulación de aprobación, reintentos y presupuestos del proveedor. La ejecución de código sin confianza y los permisos reales de proveedor siguen desactivados.
+
 **Antes de integrar** — [16b](16b-node-resources.md), [16c](16c-namespace-isolation.md), [16h](16h-artifact-trust.md), [16i](16i-egress.md) y [VM dedicadas de la especificación 15](15-bundled-microvm-pods.md).
 
 ## Primera ejecución

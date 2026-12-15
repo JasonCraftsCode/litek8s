@@ -55,6 +55,7 @@ Observability (built into the API server):
   top            Live CPU and memory of nodes and pods (metrics.k8s.io)
 
 Agents:
+  agent-run      Manage simulated and explicitly trusted agent Jobs
 ", mcp_help!("  mcp            MCP server for LLM agents on stdin/stdout (claude mcp add litek8s -- litek8s mcp)
 "), "  skill          Print or install the litek8s agent skill (SKILL.md and references)
 
@@ -600,6 +601,8 @@ enum Command {
         after_help = MCP_AFTER_HELP
     )]
     Mcp(crate::mcp::McpArgs),
+    #[command(about = "Manage simulated and explicitly trusted agent Jobs", help_template = HELP_TEMPLATE)]
+    AgentRun(crate::agent_runs::Args),
     #[command(
         about = "Print a shell completion script (bash, zsh, fish, powershell, elvish)",
         help_template = HELP_TEMPLATE,
@@ -1304,6 +1307,7 @@ pub async fn run() -> Result<()> {
         }
         #[cfg(feature = "mcp")]
         Command::Mcp(args) => crate::mcp::run(args).await,
+        Command::AgentRun(args) => crate::agent_runs::run(args).await,
         Command::Completion { shell } => {
             let mut script = Vec::new();
             clap_complete::generate(shell, &mut Cli::command(), "litek8s", &mut script);

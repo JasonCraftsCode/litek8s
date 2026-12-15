@@ -36,6 +36,7 @@ línea), versiones de protocolo 2025-06-18, 2025-03-26 y 2024-11-05:
 
 | herramienta | qué hace | cambia cosas |
 |---|---|---|
+| `agent_run_*` | [Jobs simulados y de confianza](#ejecuciones-aisladas-de-agentes), estado, logs, informes y limpieza | start, step, retry, cancel (con `confirm`) |
 | `clusters_list`, `cluster_status` | clusters de desarrollo: en ejecución, servidor, contexto, socket de Docker, nodos, pods, memoria | |
 | `cluster_up` | arranca/crea un cluster de desarrollo (`nodes`, o un worker detenido con `node`) y espera a que esté Ready; agrega el contexto `litek8s-<name>` sin cambiar de contexto | sí |
 | `cluster_down`, `cluster_delete` | detiene / elimina un cluster de desarrollo (o detiene un worker) | sí, `confirm` |
@@ -104,6 +105,82 @@ Started, `Unhealthy` con lo que comprueba la sonda, `Killing`, `BackOff` y
 `Failed` al descargar imágenes). Las repeticiones se cuentan en un mismo
 Event. El diagnóstico también consulta los estados de los contenedores,
 las últimas terminaciones y la configuración de las sondas.
+
+## Ejecuciones aisladas de agentes
+
+Usa `litek8s agent-run` para ensayar una operación de publicación de un informe sintético. **Elige `mock` para una simulación.** El perfil `trusted-oci` ejecuta un Job real. En modo simulado el cliente envía una ServiceAccount exclusiva y un Job suspendido con `dryRun=All`. No inicia un Pod, descarga la imagen de prueba, llama a un proveedor ni crea credenciales. El worker simulado solo avanza con `step`. No se instala ningún controlador, sondeo ni servicio en segundo plano.
+
+Usa un contexto desechable. En el siguiente ejemplo de shell asigna el contexto a `CTX` y el namespace a `NS`. Usa el mismo kubeconfig, directorio de litek8s e identidad para la CLI y el servidor MCP.
+
+```sh
+agent_demo() { litek8s agent-run --context "$CTX" -n "$NS" "$@"; }
+queued=$(agent_demo start --profile mock --seconds 900)
+id=$(echo "$queued" | jq -r .run_id)
+attempt=$(echo "$queued" | jq -r .attempt_id)
+agent_demo template "$id"
+agent_demo step "$id" "$attempt"   # running
+agent_demo step "$id" "$attempt"   # waiting_for_approval
+agent_demo status "$id"
+```
+
+Revisa la identidad, acción, argumentos y caducidad. Para autorizar esa operación exacta, asigna a `DIGEST` el valor de `approval_digest` revisado y continúa en la CLI.
+
+```sh
+agent_demo approve "$id" "$DIGEST"
+agent_demo step "$id" "$attempt"   # reservar, enviar y perder la respuesta
+next=$(agent_demo retry "$id" "$attempt")
+attempt=$(echo "$next" | jq -r .attempt_id)
+agent_demo step "$id" "$attempt"   # iniciar el reemplazo
+agent_demo step "$id" "$attempt"   # conciliar por ID de operación
+agent_demo step "$id" "$attempt"   # limpiar
+agent_demo logs "$id"
+agent_demo export "$id"            # informe JSON por stdout
+```
+
+Para detener la ejecución antes de tiempo usa `agent_demo cancel "$id"`. Esto revoca de inmediato el acceso del intento. Ejecuta `step` con los ID actuales para conciliar el recibo pendiente y terminar la limpieza. Al vencer el plazo también caduca el acceso. Consulta `phase` y `cleanup_pending` por separado. Solo se registran eventos del ciclo de vida. El manifiesto incluye el hash del informe JSON compacto. Un resultado desconocido sin recibo pasa a `review` y conserva la reserva. No repitas la operación.
+
+MCP ofrece `agent_run_start` (envía `namespace` y `profile`), `agent_run_status`, `agent_run_template`, `agent_run_logs`, `agent_run_export`, `agent_run_step`, `agent_run_retry` y `agent_run_cancel`. Después del inicio envía `namespace` y `run_id`, además de `attempt_id` para avanzar o reintentar. La cancelación requiere `confirm: true`. Solo se aprueba en la CLI. Usa una terminal separada bajo control humano. La simulación presupone una cuenta local de confianza. MCP en modo de solo lectura oculta start, step, retry y cancel. Las consultas pueden actualizar el registro local con la caducidad observada, el estado del Job y el resultado guardado. Nunca cambian recursos del cluster.
+
+Cada llamada usa SelfSubjectReview y SelfSubjectAccessReview y lee los namespaces de destino y `kube-system` para obtener sus UID. Para iniciar la simulación concede create y update de Job y create de ServiceAccount en el namespace. La aprobación exige una identidad humana con update de Job. Una ServiceAccount no puede iniciar ni aprobar una simulación. Usa get de Job para consultar y exportar, get y create para avanzar la simulación activa, create para reintentar, get y delete para cancelar y limpiar, y list de Pod y get de sus logs para los registros. Usa RBAC para separar identidades. AlwaysAllow identifica a los clientes sin autenticar como el administrador de desarrollo.
+
+Ambos perfiles comparten dos plazas por registro local de namespace. Los Jobs de confianza ocupan una plaza hasta terminar la limpieza incluso al caducar. La simulación permite tres reintentos por ejecución. La plantilla solicita y limita 250m de CPU, 128 MiB de memoria y 64 MiB de almacenamiento efímero con un `emptyDir` nuevo. No se reutilizan PVC. El plazo es de 1 a 3600 segundos. Los valores predeterminados de `--cost-micros`, `--tokens`, `--requests` y `--outbound-bytes` son 100, 128, 1 y 1024. Son también la reserva mínima para la única operación. El consumo real es 42, 64, 1 y 256. Los reintentos conservan el presupuesto y el plazo originales. Conserva el registro en `agent-runs/` del directorio de datos hasta terminar y limpiar todas las ejecuciones. Para revertir el cambio deja de usar el comando y archiva el directorio. La simulación no crea estado que migrar en el cluster.
+
+**Límite de validación.** Se rechazan los perfiles Pod reforzado, gVisor, VM exclusiva y nodo exclusivo. La verificación local con `LITEK8S_HOST_TRUST` no acredita al worker. En un worker con `LITEK8S_IMAGE_TRUST`, autoriza el digest para el nuevo UID de ServiceAccount, UID de namespace y UID de cluster. Un entorno para código sin confianza requiere políticas verificadas de host e imagen, los UID vigentes de ServiceAccount y Pod y mecanismos que impongan límites de recursos y acceso temporal al almacenamiento y a la pasarela. La plantilla de simulación incluye anotaciones de ruta, ejecución e intento y una única proyección de token de 600 segundos para `litek8s.dev/egress`. La protección IPv4 de crun no cubre el tráfico TAP de las VM. Quedan sin probar el aislamiento de VM reales, los perfiles de navegador, la limpieza en nodos desconectados y la contabilidad entre hosts. Ejecuta `dev/cargo test --lib agent_runs` y `dev/cargo test --test mcp agent_runs` para comprobar la simulación y la API en proceso.
+
+### Jobs OCI de confianza
+
+**Este perfil ejecuta una imagen real.** En un namespace de confianza, el administrador puede definir la anotación de Namespace `litek8s.dev/trusted-agent-image` con una imagen inmutable aprobada, por ejemplo `registry.example/team/batch@sha256:<64 dígitos hexadecimales en minúscula>`. Indica un registro con un punto en el nombre, localhost o un puerto explícito, por ejemplo `registry:5000/team/batch`. Usa un registro de confianza y una imagen cuyo proceso predeterminado se ejecute con UID 65532, raíz de solo lectura y escritura limitada a `/workspace`. Restringe los cambios de Namespace y de admisión a administradores de confianza. Elige una imagen que pueda ejecutarse varias veces sin riesgo porque Kubernetes puede reemplazar un Pod aun sin reintentos del Job.
+
+Si se define `LITEK8S_HOST_TRUST` en el cliente, el envío requiere una versión local verificada y guarda su revisión. Para comprobar los permisos firmados de imagen antes de activar el Job, define también `LITEK8S_IMAGE_TRUST` en el cliente. El inicio devuelve `waiting_for_approval` y el nuevo `job.account_uid`. Configura un permiso firmado para ese UID, los UID de cluster y namespace de `owner`, el repositorio exacto y el digest. Usa `step` para verificarlo y activar el Job. Si el permiso falta o no es válido, el Job sigue suspendido. Mantén activa la autorización independiente de imágenes en cada worker.
+
+Con la misma función de shell y un contexto de confianza seleccionado explícitamente, usa estos comandos.
+
+```sh
+job=$(agent_demo start --profile trusted-oci --seconds 300)
+id=$(echo "$job" | jq -r .run_id)
+attempt=$(echo "$job" | jq -r .attempt_id)
+agent_demo status "$id"
+agent_demo logs "$id"
+agent_demo step "$id" "$attempt"
+agent_demo export "$id"
+```
+
+Repite `step` hasta obtener una fase terminal y `cleanup_pending: false`. Usa `cancel` para solicitar la eliminación anticipada. Un Job suspendido es el propietario de una ServiceAccount nueva. El cliente comprueba de nuevo la aprobación antes de activarlo. El Pod recibe los mismos límites de recursos, sin token, permiso de proveedor ni ruta de pasarela. Se aplica la red ordinaria del namespace. No se garantiza el aislamiento de código sin confianza. El cliente rechaza namespaces no confiables o aislados, solicitudes a proveedores, aprobaciones de acciones simuladas y reintentos en este perfil. El plazo del Job sigue activo sin el cliente.
+
+La consulta de estado guarda el resultado terminal y el manifiesto. La exportación devuelve un informe JSON con la imagen, el UID del Job, la fase y los recuentos. La imagen puede escribir al terminar con éxito un objeto JSON pequeño como `{"items":7,"errors":0}` en `/dev/termination-log`. Solo se exportan esos dos recuentos de 32 bits sin signo en `output`. El espacio de trabajo es desechable. Los logs muestran eventos del ciclo de vida y, antes de la limpieza, solo las líneas exactas `agent: started`, `agent: finished` y `agent: failed` del contenedor. Se ocultan las demás. El inicio de confianza necesita create de Job y ServiceAccount además de los permisos de step y cancel. Estos comandos requieren get, patch y delete de Job, get y delete de ServiceAccount y list de Pod. Pueden terminar la limpieza tras revocar create. La cancelación sigue en `cancelling` hasta que la API confirme la eliminación del Job, sus Pods y la ServiceAccount. Los Jobs de confianza rechazan las opciones explícitas de presupuesto del proveedor. Un finalizador conserva el Job tras su TTL hasta que el cliente guarde el informe y ejecute la limpieza. Si se interrumpe el envío, usa los ID del error con status y step. Termina la limpieza antes de retirar el cliente o registro. Si se pierde el registro, un administrador debe revisar el Job y los UID de propietario, guardar el resultado necesario y quitar el finalizador `litek8s.dev/agent-result` antes de eliminarlo.
+
+### Prueba de Job firmado
+
+En una [máquina pequeña](../../CONTRIBUTING.md#small-host-fixture) desechable
+con Linux ARM64, crun, kubectl, Python y OpenSSL, ejecuta
+`sudo python3 bench/node/agent_runs.py --disposable-vm PAIR CACHE`.
+Usa un directorio con `litek8s` y `litek8s-shim` para PAIR y el archivo de
+imágenes de BusyBox de la prueba de recursos para CACHE. Se genera una
+clave local, se verifican ambos ejecutables y se comprueba que el Job siga
+suspendido sin permiso. Se firma el permiso de la cuenta nueva y se ejecuta
+BusyBox. La prueba verifica la exportación y la eliminación del Job, del Pod
+y de la cuenta. Destruye la máquina al terminar. La clave efímera solo
+prueba los controles y no acredita la procedencia de una versión.
 
 ## `-o json`
 

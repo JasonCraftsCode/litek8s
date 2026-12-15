@@ -47,7 +47,90 @@ fn cluster_prop() -> Value {
     json!({"type": "string", "description": "dev cluster name (default dev)"})
 }
 
+fn run_schema(attempt: bool, cancel: bool) -> Value {
+    let mut props = json!({"context":ctx_prop(), "namespace":{"type":"string"}, "run_id":{"type":"string"}});
+    let mut required = vec!["namespace", "run_id"];
+    if attempt {
+        props["attempt_id"] = json!({"type":"string"});
+        required.push("attempt_id");
+    }
+    if cancel {
+        props["confirm"] = confirm_prop();
+    }
+    obj(props, &required)
+}
+
 pub const TOOLS: &[Tool] = &[
+    Tool {
+        name: "agent_run_start",
+        description: "Queue a mock run or start a live trusted-oci Job from the namespace-approved digest. No untrusted execution.",
+        schema: || obj(json!({
+            "context":ctx_prop(), "namespace":{"type":"string"},
+            "profile":{"type":"string","enum":["mock","trusted-oci","hardened-pod","gvisor","dedicated-vm","dedicated-node"]},
+            "seconds":{"type":"integer","minimum":1,"maximum":3600},
+            "cost_micros":{"type":"integer","minimum":0}, "requests":{"type":"integer","minimum":0},
+            "tokens":{"type":"integer","minimum":0}, "outbound_bytes":{"type":"integer","minimum":0}
+        }), &["namespace","profile"]),
+        mutating: true,
+        destructive: false,
+        narrow: "",
+    },
+    Tool {
+        name: "agent_run_status",
+        description: "Get the run, current attempt, approval request, budget, cleanup and result manifest.",
+        schema: || run_schema(false, false),
+        mutating: false,
+        destructive: false,
+        narrow: "",
+    },
+    Tool {
+        name: "agent_run_logs",
+        description: "Get redacted lifecycle events for an agent run.",
+        schema: || run_schema(false, false),
+        mutating: false,
+        destructive: false,
+        narrow: "",
+    },
+    Tool {
+        name: "agent_run_template",
+        description: "Show the fixed ServiceAccount and initial suspended Job template.",
+        schema: || run_schema(false, false),
+        mutating: false,
+        destructive: false,
+        narrow: "",
+    },
+    Tool {
+        name: "agent_run_export",
+        description: "Explicitly export the saved run report as JSON.",
+        schema: || run_schema(false, false),
+        mutating: false,
+        destructive: false,
+        narrow: "",
+    },
+    Tool {
+        name: "agent_run_step",
+        description: "Advance the mock attempt or reconcile a trusted Job and finish cleanup. Human approval is CLI only.",
+        schema: || run_schema(true, false),
+        mutating: true,
+        destructive: false,
+        narrow: "",
+    },
+    Tool {
+        name: "agent_run_retry",
+        description: "Revoke the current mock attempt and queue a replacement under the original deadline and budget.",
+        schema: || run_schema(true, false),
+        mutating: true,
+        destructive: false,
+        narrow: "",
+    },
+    Tool {
+        name: "agent_run_cancel",
+        description: "Revoke all attempts. Requires confirm: true. Use agent_run_step to complete cleanup.",
+        schema: || run_schema(false, true),
+        mutating: true,
+        destructive: true,
+        narrow: "",
+    },
     Tool {
         name: "clusters_list",
         description: "List the local litek8s dev clusters (name, running, API server, nodes, memory, kube context, Docker socket) and the shared VM/sandbox. Read-only.",
@@ -400,6 +483,37 @@ pub const TOOLS: &[Tool] = &[
     },
 ];
 
+async fn agent_run(ep: &Endpoint, name: &str, args: &Value) -> Result<Value> {
+    use crate::agent_runs::Operation::*;
+    let namespace = req(args, "namespace")?;
+    let run_id = || req(args, "run_id").map(str::to_owned);
+    let attempt_id = || req(args, "attempt_id").map(str::to_owned);
+    let op = match name {
+        "agent_run_start" => {
+            let mut options = args.clone();
+            let fields = options.as_object_mut().context("expected agent run options")?;
+            fields.remove("context");
+            fields.remove("namespace");
+            Start(serde_json::from_value(options)?)
+        }
+        "agent_run_status" => Status { run_id: run_id()? },
+        "agent_run_logs" => Logs { run_id: run_id()? },
+        "agent_run_template" => Template { run_id: run_id()? },
+        "agent_run_export" => Export { run_id: run_id()? },
+        "agent_run_step" => Step { run_id: run_id()?, attempt_id: attempt_id()? },
+        "agent_run_retry" => Retry { run_id: run_id()?, attempt_id: attempt_id()? },
+        "agent_run_cancel" => {
+            let run_id = run_id()?;
+            if let Err(preview) = guard::confirmed(args, json!({"would_cancel":run_id, "namespace":namespace})) {
+                return Ok(preview);
+            }
+            Cancel { run_id }
+        }
+        _ => bail!("unknown agent operation"),
+    };
+    crate::agent_runs::execute(ep, namespace, op).await
+}
+
 pub struct Server {
     args: McpArgs,
     /// API servers that passed the litek8s check, by URL, and when.
@@ -460,6 +574,7 @@ impl Server {
             _ => {
                 let k = self.kube(a).await?;
                 match name {
+                    n if n.starts_with("agent_run_") => agent_run(&k.ep, n, a).await,
                     "get" => self.get(&k, a).await,
                     "describe" => self.describe(&k, a).await,
                     "events" => events(&k, a).await,
@@ -1483,7 +1598,7 @@ mod tests {
     fn read_only_leaves_out_mutating_tools() {
         let s = Server::new(McpArgs { context: None, max_output: 1000, read_only: true });
         let names: Vec<String> = s.list().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
-        for gone in ["apply", "delete", "cluster_up", "cluster_down", "cluster_delete", "alert_silence"] {
+        for gone in ["agent_run_start", "agent_run_step", "agent_run_retry", "agent_run_cancel", "apply", "delete", "cluster_up", "cluster_down", "cluster_delete", "alert_silence"] {
             assert!(!names.contains(&gone.to_string()), "{gone}");
         }
         assert!(names.contains(&"diagnose_pod".to_string()));

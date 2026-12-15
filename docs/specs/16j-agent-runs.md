@@ -2,6 +2,8 @@
 
 **Draft** · [Roadmap and shared checks](16-production-and-agents.md)
 
+**Opt-in client** · [CLI and MCP instructions](../agents.md#isolated-agent-runs) cover bounded trusted OCI Jobs and the mock workflow for approval, retries and provider budgets. Untrusted execution and live provider grants remain disabled.
+
 **Before integration** — [16b](16b-node-resources.md), [16c](16c-namespace-isolation.md), [16h](16h-artifact-trust.md), [16i](16i-egress.md) and [Spec 15 dedicated VMs](15-bundled-microvm-pods.md).
 
 ## First run
