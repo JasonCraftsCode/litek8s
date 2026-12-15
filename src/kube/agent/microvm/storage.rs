@@ -9,7 +9,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::super::crun::{CrunPods, beneath, logs, spec::ImageConfig, sys};
+use super::super::crun::{CrunPods, beneath, image::Image, logs, spec::ImageConfig, sys};
 use super::super::runtime::{ContainerSpec, FilesystemGroup, MountSource, MountSpec, Propagation};
 
 pub(super) fn apply_filesystem_group(runtime: &CrunPods, mounts: &[MountSpec], group: FilesystemGroup) -> Result<()> {
@@ -81,7 +81,7 @@ fn set_group_within_mount(file: File, gid: u32, mask: u32, root_mount: u64) -> R
 
 pub(super) fn prepare(
     runtime: &CrunPods, pod_root: &Path, attempt: &Path, scratch: &Path, log_dir: &Path,
-    filesystem_group: Option<FilesystemGroup>, spec: &ContainerSpec,
+    filesystem_group: Option<FilesystemGroup>, spec: &ContainerSpec, image: Image,
 ) -> Result<(ContainerSpec, ImageConfig, String)> {
     ensure!(!spec.privileged && !spec.host_pid && spec.devices.is_empty() && spec.cdi_devices.is_empty()
         && spec.block_devices.is_empty(), "microVM containers cannot use host namespaces, privilege or host devices");
@@ -97,7 +97,7 @@ pub(super) fn prepare(
     publish_mount(log_directory.fd.as_fd(), &log_stage, false)?;
     let merged = scratch.join("merged");
     fs::create_dir(&merged)?;
-    let image = runtime.vm_prepare_rootfs(&spec.image, scratch, &merged)?;
+    runtime.vm_prepare_rootfs(&image, scratch, &merged)?;
     let root = beneath::open(&merged, "", false)?;
     publish_mount(root.fd.as_fd(), &attempt.join("rootfs"), false)?;
     let mut guest = spec.clone();

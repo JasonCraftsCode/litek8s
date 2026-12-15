@@ -62,11 +62,9 @@ impl CrunPods {
 
     /// Mount an OCI overlay at the scoped export. Scratch must be outside
     /// the entire export tree so the guest can see only the merged root.
-    pub(crate) fn vm_prepare_rootfs(&self, image: &str, scratch: &Path, rootfs: &Path) -> Result<image::Image> {
+    pub(crate) fn vm_prepare_rootfs(&self, image: &image::Image, scratch: &Path, rootfs: &Path) -> Result<()> {
         ensure!(!scratch.starts_with(rootfs), "microVM overlay scratch cannot be inside the exported rootfs");
-        let image = self.node_image_store()?.get(image).context("image is no longer in the local store")?;
-        Self::mount_rootfs(&image, scratch, rootfs)?;
-        Ok(image)
+        Self::mount_rootfs(image, scratch, rootfs)
     }
 }
 

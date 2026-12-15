@@ -18,6 +18,30 @@ the installed executable. To check a running monitor, read `shim.pid` in
 the container bundle and run `readlink /proc/<pid>/exe`. An old monitor can
 show a deleted inode after an atomic upgrade.
 
+For crun Pods, new sandbox and container metadata selects the standalone
+monitor with state version 1. Before creating the workload the helper
+publishes `monitor.json` in its bundle. This binds the sandbox, container
+ID and attempt to a PID, boot ID, process start time and executable device
+and inode. In a shared PID namespace the sandbox directory holds the
+corresponding record for PID 1. Keep these records with the bundles.
+The agent rejects unknown versions and mismatched attempts. Restore a
+compatible binary pair before retrying. Never delete a record to force a
+restart.
+
+While the helper publishes its owner, the attempt stays in inventory and
+blocks duplicate starts. After a lost launch reply the agent reuses the
+attempt only if its labels and resolved image digest still match. Moving
+a tag to another image invalidates the retry even if the Pod spec is unchanged.
+
+The agent can still adopt older PID-only monitors. Replacing or rolling back
+the installed pair changes future starts. Running helpers keep their original
+executable until they exit. Drain the node to replace them immediately.
+A v1 monitor owns log and exit collection. If it dies, the agent stops the
+remaining workload, waits for its cgroup to empty, removes stale crun state
+and releases the root filesystem and subPath mounts. Logs remain available.
+An attempt with no recorded status reports exit code 255. Live attach and
+TTY resize use the v1 socket. Older host monitors provide log follow only.
+
 ### Container logs and attach sessions
 
 Set these environment variables on the node agent or built-in Docker service.

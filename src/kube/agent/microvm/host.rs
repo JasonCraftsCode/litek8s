@@ -577,8 +577,12 @@ impl Host {
         ensure!(spec.labels.get(LABEL_POD_UID) == Some(&record.pod_uid), "container does not belong to the microVM sandbox");
         check_reserved_mounts(&record.volumes, &spec.mounts)?;
         Self::verify_guest(&record).await?;
+        // Resolve once for both adoption and mount setup. A tag can move
+        // without any change to the Pod spec or the attempt labels.
+        let image_guard = self.crun.vm_image_guard().await;
+        let resolved = self.crun.image_store().get(&spec.image).context("image is no longer in the local store")?;
         let id = loop {
-            match plan_launch(&record.attempts, &spec.labels)? {
+            match plan_launch(&record.attempts, &spec.labels, &resolved.id)? {
                 LaunchPlan::Retire(id) => self.remove_attempt(&mut record, &id).await?,
                 LaunchPlan::Replay(id) => break id,
                 // Guest Remove permanently tombstones IDs. A rollback to a
@@ -587,7 +591,6 @@ impl Host {
             }
         };
         if record.attempts.get(&id).is_none_or(|attempt| attempt.launch.is_none()) {
-            let _image_guard = self.crun.vm_image_guard().await;
             record.attempts.insert(id.clone(), Attempt { labels: spec.labels.clone(), launch: None, retiring: false });
             self.journal.save(&record)?;
             let process = Process::new(record.generation())?;
@@ -596,12 +599,13 @@ impl Host {
             storage::forget_attempt(&export, &scratch)?;
             let (spec, image, image_id) = storage::prepare(
                 &self.crun, &self.node_dir.join("pods").join(&record.pod_uid), &export, &scratch,
-                &self.retained_logs(&record.id).join(&id), record.filesystem_group, spec,
+                &self.retained_logs(&record.id).join(&id), record.filesystem_group, spec, resolved,
             )?;
             record.attempts.get_mut(&id).unwrap().launch = Some(Launch { spec, image, image_id });
             // A retry sends the published attempt without remounting storage.
             self.journal.save(&record)?;
         }
+        drop(image_guard);
         let launch = record.attempts.get(&id).and_then(|attempt| attempt.launch.as_ref()).unwrap();
         let reply = Self::client(&record)?.call(Operation::RunContainer {
             sandbox: record.id.clone(), id: id.clone(), spec: Box::new(launch.spec.clone()),

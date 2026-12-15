@@ -56,12 +56,15 @@ pub(super) enum LaunchPlan {
     New,
 }
 
-pub(super) fn plan_launch(attempts: &BTreeMap<String, Attempt>, labels: &HashMap<String, String>) -> Result<LaunchPlan> {
+pub(super) fn plan_launch(
+    attempts: &BTreeMap<String, Attempt>, labels: &HashMap<String, String>, image_id: &str,
+) -> Result<LaunchPlan> {
     let label = |key| labels.get(key).filter(|value| !value.is_empty())
         .with_context(|| format!("missing container attempt label {key}"));
     let name = label(LABEL_CONTAINER)?;
     let number = label(LABEL_ATTEMPT)?.parse::<u64>()?;
-    let hash = label(LABEL_HASH)?;
+    label(LABEL_HASH)?;
+    ensure!(!image_id.is_empty(), "missing resolved microVM image identity");
     let mut plan = LaunchPlan::New;
     for (id, attempt) in attempts {
         if attempt.labels.get(LABEL_CONTAINER) != Some(name) {
@@ -70,7 +73,12 @@ pub(super) fn plan_launch(attempts: &BTreeMap<String, Attempt>, labels: &HashMap
         let previous = attempt.labels.get(LABEL_ATTEMPT).context("missing recorded attempt number")?.parse::<u64>()?;
         ensure!(previous <= number, "stale microVM container attempt for {name}");
         if previous == number {
-            if attempt.retiring || attempt.labels.get(LABEL_HASH) != Some(hash) {
+            // An unpublished attempt has never been sent to the guest.
+            // Reuse its reservation only after preparing fresh storage.
+            let conflict = attempt.launch.as_ref().is_some_and(|launch| {
+                launch.image_id != image_id || &launch.spec.labels != labels
+            });
+            if attempt.retiring || &attempt.labels != labels || conflict {
                 plan = LaunchPlan::Retire(id.clone());
             } else if plan == LaunchPlan::New {
                 plan = LaunchPlan::Replay(id.clone());
@@ -459,18 +467,26 @@ mod tests {
             ("pending".into(), attempt(original.clone())),
             ("sidecar".into(), attempt(labels("sidecar", "2", "other"))),
         ]);
-        assert_eq!(plan_launch(&attempts, &original)?, LaunchPlan::Replay("pending".into()));
-        assert_eq!(plan_launch(&attempts, &replacement)?, LaunchPlan::Retire("pending".into()));
-        assert!(plan_launch(&attempts, &labels("app", "0", "old-image")).is_err());
+        let digest = "example.org/app@sha256:old";
+        assert_eq!(plan_launch(&attempts, &original, digest)?, LaunchPlan::Replay("pending".into()));
+        attempts.get_mut("pending").unwrap().launch = Some(Launch {
+            spec: ContainerSpec { labels: original.clone(), ..Default::default() },
+            image: ImageConfig::default(), image_id: digest.into(),
+        });
+        assert_eq!(plan_launch(&attempts, &original, digest)?, LaunchPlan::Replay("pending".into()));
+        assert_eq!(plan_launch(&attempts, &original, "example.org/app@sha256:new")?, LaunchPlan::Retire("pending".into()));
+        assert!(plan_launch(&attempts, &original, "").is_err());
+        assert_eq!(plan_launch(&attempts, &replacement, digest)?, LaunchPlan::Retire("pending".into()));
+        assert!(plan_launch(&attempts, &labels("app", "0", "old-image"), digest).is_err());
 
         // A lost Remove reply followed by rollback cannot replay a guest
         // tombstone, even across journal recovery.
         attempts.get_mut("pending").unwrap().retiring = true;
         let mut recovered = serde_json::from_slice(&serde_json::to_vec(&attempts)?)?;
-        assert_eq!(plan_launch(&recovered, &original)?, LaunchPlan::Retire("pending".into()));
+        assert_eq!(plan_launch(&recovered, &original, digest)?, LaunchPlan::Retire("pending".into()));
         recovered.remove("pending");
-        assert_eq!(plan_launch(&recovered, &replacement)?, LaunchPlan::New);
-        assert_eq!(plan_launch(&recovered, &original)?, LaunchPlan::New);
+        assert_eq!(plan_launch(&recovered, &replacement, digest)?, LaunchPlan::New);
+        assert_eq!(plan_launch(&recovered, &original, digest)?, LaunchPlan::New);
         assert_eq!(recovered.len(), 2);
         Ok(())
     }

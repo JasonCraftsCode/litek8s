@@ -1,6 +1,6 @@
 //! Guest-side crun execution for Linux Pod sandboxes.
 
-mod attachment;
+pub(super) mod attachment;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -136,6 +136,7 @@ impl GuestCrun {
                 vm_image_lifecycle: Default::default(),
                 cgroup_root,
                 inventory: Mutex::new(()),
+                watching: Default::default(),
                 crun,
                 state_root,
                 images: None,
@@ -238,6 +239,7 @@ impl GuestCrun {
                 }
                 write_json(&staging.join(REQUEST_DIGEST), &digest)?;
                 Ok(SandboxMeta {
+                    monitor: super::Monitor::CURRENT,
                     id: id.to_owned(),
                     name: spec.name.clone(),
                     labels: spec.labels.clone(),
@@ -310,8 +312,13 @@ impl GuestCrun {
         };
         let spec = launch_spec.as_ref();
         let dir = self.pods.container_dir(id);
-        if self.pods.read_container_meta_strict(id)?.is_some() {
+        if let Some(meta) = self.pods.read_container_meta_strict(id)? {
             check_request(&dir, &digest)?;
+            ensure!(meta.image_id == image_id && meta.labels == spec.labels, "conflicting guest container attempt {id}");
+            if !meta.monitor.legacy() {
+                let owner = super::monitor_lifecycle::container(&dir, &meta)?.context("missing guest monitor owner")?;
+                self.pods.watch_owner(meta, Some(owner))?;
+            }
             return Ok(id.to_owned());
         }
 

@@ -32,7 +32,7 @@ pub(super) fn prepare(dir: &Path, spec: &ContainerSpec) -> Result<()> {
     write_json(&dir.join(ATTACH_CONFIG), &AttachOptions { stdin: spec.stdin, tty: spec.tty })
 }
 
-fn attach_attempt(id: &str) -> Result<Option<&str>> {
+pub(in crate::kube::agent::crun) fn attach_attempt(id: &str) -> Result<Option<&str>> {
     let Some(attempt) = id.strip_prefix(ATTACH_ID_PREFIX) else { return Ok(None) };
     validate_id(attempt)?;
     Ok(Some(attempt))
@@ -81,14 +81,14 @@ impl GuestCrun {
     }
 }
 
-async fn resize(socket: &Path, rows: u16, cols: u16) -> Result<()> {
+pub(in crate::kube::agent::crun) async fn resize(socket: &Path, rows: u16, cols: u16) -> Result<()> {
     let mut client = attach::connect(socket, Duration::from_millis(500)).await?;
     client.write_all(&attach::frame(2, format!("{rows} {cols}").as_bytes())).await?;
     client.shutdown().await?;
     Ok(())
 }
 
-fn session(attempt: &str, connection: UnixStream, stdin: bool) -> ExecSession {
+pub(in crate::kube::agent::crun) fn session(attempt: &str, connection: UnixStream, stdin: bool) -> ExecSession {
     let (reader, mut writer) = connection.into_split();
     let (input, input_task): (Pin<Box<dyn AsyncWrite + Send>>, _) = if stdin {
         let (input, mut source, eof) = input_pipe();

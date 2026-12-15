@@ -27,8 +27,7 @@ use super::logs::MAX_PAYLOAD;
 /// orphans holds it. Only pods that share their PID namespace get one.
 ///
 /// It unshares a PID namespace and forks; the child (PID 1 there) detaches
-/// and stays; the parent prints the child's PID (as the node sees it) and
-/// exits.
+/// and stays; the child reports its node PID before detaching stdio.
 pub fn pause_main(args: &[String]) -> ! {
     #[cfg(target_os = "linux")]
     linux::pause(args);
@@ -65,7 +64,10 @@ mod linux {
     use super::super::log_policy::Policy;
     use super::super::shim_io::{LogFile, OomWatch, Reopen, report};
 
+    use super::super::monitor_state::{Launch, Monitor, Owner, Process};
+
     struct Opts {
+        launch: Option<String>,
         policy: Option<String>,
         id: String,
         bundle: PathBuf,
@@ -94,6 +96,7 @@ mod linux {
 
     fn parse(args: &[String]) -> Opts {
         let mut o = Opts {
+            launch: None,
             policy: None,
             id: String::new(),
             bundle: PathBuf::new(),
@@ -114,7 +117,8 @@ mod linux {
             let mut val = || it.next().cloned().unwrap_or_default();
             match a.as_str() {
                 "--log-policy" => o.policy = Some(val()),
-                "--id" => o.id = val(),
+                "--id" | "--monitor-id" => o.id = val(),
+                "--monitor-v1" => o.launch = Some(val()),
                 "--bundle" => o.bundle = val().into(),
                 "--crun" => o.crun = val(),
                 "--root" => o.root = val(),
@@ -194,10 +198,27 @@ mod linux {
         unsafe { libc::_exit(0) }
     }
 
-    extern "C" fn ignore(_: libc::c_int) {}
+    fn publish(o: &Opts, pause: bool) -> Result<i32, String> {
+        // /proc is still mounted in the agent's PID namespace, including
+        // for the child that sees itself as PID 1 after unshare.
+        let pid = std::fs::read_link("/proc/self").map_err(|e| e.to_string())?
+            .to_string_lossy().parse::<i32>().map_err(|e| e.to_string())?;
+        if let Some(raw) = &o.launch {
+            let launch: Launch = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            match &launch {
+                Launch::Container { id, .. } if !pause && id == &o.id => {}
+                Launch::Pause { .. } if pause => {}
+                _ => return Err("monitor launch identity mismatch".into()),
+            }
+            let process = Process::read(pid).map_err(|e| e.to_string())?;
+            Owner { monitor: Monitor::CURRENT, launch, process }
+                .publish(&o.bundle).map_err(|e| format!("publish monitor owner: {e}"))?;
+        }
+        Ok(pid)
+    }
 
     pub fn pause(args: &[String]) -> ! {
-        let cgroup = args.iter().position(|a| a == "--shim-cgroup").and_then(|i| args.get(i + 1)).map(PathBuf::from);
+        let opts = parse(args);
         // SAFETY: single-threaded process; plain syscalls.
         unsafe {
             libc::prctl(libc::PR_SET_NAME, c"litek8s-pause".as_ptr(), 0, 0, 0);
@@ -207,12 +228,28 @@ mod linux {
             match libc::fork() {
                 -1 => fail_early("fork failed"),
                 0 => {}
-                child => {
-                    println!("{child}");
-                    std::process::exit(0);
-                }
+                _ => std::process::exit(0),
             }
             libc::setsid();
+            libc::signal(libc::SIGTERM, exit_now as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGINT, exit_now as *const () as libc::sighandler_t);
+            // Block before reaping so a child exiting between waitpid
+            // and sigwait cannot be left as a zombie indefinitely.
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGCHLD);
+            libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            if let Some(cg) = &opts.shim_cgroup {
+                let _ = std::fs::create_dir_all(cg);
+                let _ = std::fs::write(cg.join("cgroup.procs"), "0");
+            }
+            let pid = publish(&opts, true).unwrap_or_else(|e| {
+                eprintln!("crun-pause: {e}");
+                std::process::exit(1)
+            });
+            // The agent waits for EOF on the pipes even if the launcher
+            // already exited. Losing that agent must not kill PID 1.
+            let _ = writeln!(std::io::stdout(), "{pid}");
             let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
             for fd in 0..3 {
                 libc::dup2(null, fd);
@@ -220,20 +257,10 @@ mod linux {
             if null > 2 {
                 libc::close(null);
             }
-        }
-        if let Some(cg) = cgroup {
-            let _ = std::fs::create_dir_all(&cg);
-            let _ = std::fs::write(cg.join("cgroup.procs"), "0");
-        }
-        // SAFETY: installing handlers; the loop only sleeps and reaps.
-        unsafe {
-            libc::signal(libc::SIGTERM, exit_now as libc::sighandler_t);
-            libc::signal(libc::SIGINT, exit_now as libc::sighandler_t);
-            // A handler (not SIG_IGN) so SIGCHLD wakes pause() up.
-            libc::signal(libc::SIGCHLD, ignore as libc::sighandler_t);
             loop {
                 while libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) > 0 {}
-                libc::pause();
+                let mut signal = 0;
+                libc::sigwait(&set, &mut signal);
             }
         }
     }
@@ -265,6 +292,13 @@ mod linux {
             Some(raw) => Policy::decode(serde_json::from_str(raw).map_err(|e| e.to_string())?)?,
             None => Policy::node()?,
         };
+        // Publish before creating any workload. The launcher holds the
+        // agent's inherited directory lock until it reports readiness.
+        if o.launch.is_some() {
+            let pid = publish(o, false)?;
+            std::fs::write(o.bundle.join("shim.pid"), pid.to_string())
+                .map_err(|e| format!("write shim.pid: {e}"))?;
+        }
         let log_dir = super::super::logs::directory(&o.bundle);
         let _ = std::fs::remove_file(log_dir.join("oom.json"));
         let _ = std::fs::remove_file(o.bundle.join("shim.error"));
@@ -383,7 +417,9 @@ mod linux {
             report(&o.bundle, "watch memory.events", &std::io::Error::other("cgroup counters unavailable"));
         }
         let _ = std::fs::write(o.bundle.join("started"), logs::now());
-        let _ = std::fs::write(o.bundle.join("shim.pid"), std::process::id().to_string());
+        if o.launch.is_none() {
+            let _ = std::fs::write(o.bundle.join("shim.pid"), std::process::id().to_string());
+        }
         let _ = ready.write_all(b"ok\n");
 
         let status = pump(o, &sigfd, init, outputs, keep_stdin, attach.as_mut(), policy, log, reopen, &mut oom);

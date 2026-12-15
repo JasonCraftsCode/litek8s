@@ -20,6 +20,34 @@ monitor, consulte `shim.pid` en el directorio del contenedor y ejecute
 `readlink /proc/<pid>/exe`. Tras una actualización atómica, un monitor
 anterior puede mostrar un inodo eliminado.
 
+En los Pods de crun, los metadatos nuevos del sandbox y del contenedor
+seleccionan el monitor independiente con el formato de estado de versión 1.
+Antes de crear la carga, el auxiliar publica `monitor.json` en su directorio.
+El registro vincula el sandbox, el ID de contenedor y el intento con el PID,
+el ID de arranque, la hora de inicio del proceso y el dispositivo e inodo
+del ejecutable. Si el Pod comparte el espacio de PID, el directorio del
+sandbox guarda el registro de PID 1. Conserve los registros con sus
+directorios. El agente rechaza versiones desconocidas e intentos que no
+coincidan. Restaure un par de binarios compatible antes de reintentar.
+Nunca borre un registro para forzar un reinicio.
+
+Mientras el auxiliar publica su identidad, el intento permanece en el
+inventario e impide inicios duplicados. Si se pierde la respuesta de inicio,
+el agente solo reutiliza el intento si coinciden sus etiquetas y el digest
+de la imagen resuelta. Si la etiqueta de imagen apunta a otra imagen, el
+agente no reutiliza el intento aunque la especificación del Pod siga igual.
+
+El agente sigue adoptando monitores anteriores que solo guardaban el PID.
+Actualizar o revertir el par instalado afecta a los próximos inicios.
+Los auxiliares activos conservan el ejecutable original hasta que terminan.
+Drene el nodo para sustituirlos de inmediato. El monitor v1 recoge los
+registros y el estado de salida. Si muere, el agente detiene la carga
+restante, espera a que se vacíe el cgroup, elimina el estado residual de crun
+y libera el sistema de archivos raíz y los montajes subPath. Los registros
+siguen disponibles. Sin estado de salida, el intento devuelve el código 255.
+La conexión interactiva y el cambio de tamaño del TTY usan el socket v1.
+Los monitores anteriores del host solo permiten seguir los registros.
+
 ### Registros de contenedores y sesiones de conexión
 
 Configure estas variables de entorno en el agente del nodo o en el servicio

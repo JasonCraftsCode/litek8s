@@ -15,3 +15,39 @@ Definir un contrato pequeño de arranque y adopción sobre el runtime actual. Gu
 ## Código y pruebas
 
 [`src/kube/agent/crun/mod.rs`](../../../src/kube/agent/crun/mod.rs) · [`src/kube/agent/crun/shim.rs`](../../../src/kube/agent/crun/shim.rs) · [`src/install.rs`](../../../src/install.rs)
+
+## Implementación y validación
+
+El [monitor independiente](../runtime-integrations.md#monitor-independiente-de-crun)
+distribuido es la única opción y se usa por defecto. Su contrato v1 cubre
+los Pods de crun del host y de los invitados. Docker mantiene su propio ciclo
+de reinicio. Una compilación anterior con el monitor integrado sirve como
+referencia. Ningún monitor externo ha superado la validación.
+
+En una [VM pequeña](../../../CONTRIBUTING.md#small-host-fixture) recién creada
+con crun, iproute2, iptables, kubectl y Python 3.10 o posterior, ejecute la
+[prueba de ciclo de vida](../../../bench/node/oci_monitors.py) como root.
+Cada argumento indica un directorio de versión con un agente v1 y su
+auxiliar correspondiente. Use una VM desechable con el runtime vacío y sin
+variables de entorno de clientes. Destrúyala al terminar, incluso si falla.
+
+```sh
+python3 bench/node/oci_monitors.py lifecycle --disposable-vm /opt/a/bin /opt/b/bin /opt/c/bin > trial.jsonl
+```
+
+Exija el registro final `passed`. La prueba inicia un contenedor y luego
+dos con un espacio de PID compartido. Reemplaza ambos ejecutables dos veces
+y vuelve a A. Comprueba la adopción, la rotación y los registros anteriores,
+la entrada y el tamaño del TTY, la recogida de huérfanos, la salida 37, OOM
+y la pérdida forzada del monitor. Las dieciséis muestras por etapa, una por
+segundo, incluyen PSS, ciclos acumulados de CPU, memoria del cgroup y memoria
+disponible del invitado. Los bytes de ejecutables eliminados se cuentan una
+sola vez por dispositivo e inodo en cada muestra.
+
+Para comparar monitores externos, use `sample KIND SHAPE STAGE PID...` con
+la misma carga y secuencia de reemplazos. Indique `single` o `multi` y
+todos los PID de los monitores, incluido el auxiliar del espacio de PID.
+Use `bundled` para el binario anterior, `standalone` para este par, `conmon`
+por contenedor y `conmon-rs` por Pod. El muestreo por sí solo no valida un
+backend. Faltan resultados de las comparaciones externas y de la prueba
+privilegiada de actualización.
