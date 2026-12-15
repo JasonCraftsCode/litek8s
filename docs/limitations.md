@@ -28,7 +28,7 @@ Honest list; more in [skills/litek8s/references/differences.md](../skills/litek8
   ([networking.md](networking.md#networkpolicies)).
 - An image pulled with a pod's `imagePullSecrets` is then on the node for
   every pod, as with the kubelet's default (no
-  `KubeletEnsureSecretPulledImages`).
+  `KubeletEnsureSecretPulledImages`). Enable [per-workload image grants](registries.md#authorize-pod-images) on each node to restrict cache use.
 - `docker push` sends the one platform a tag holds (no indexes), and a
   pulled image whose original blobs are out of reach is pushed with a new
   image ID ([docker.md](docker.md#pushing-images)).

@@ -1,6 +1,11 @@
 # Especificación 16h · Confianza en artefactos e imágenes
 
-**Borrador** · [Hoja de ruta y pruebas comunes](16-production-and-agents.md)
+**Implementación opcional** · Consulta la [política de host](../install.md#fijar-una-política-de-host-sin-conexión)
+y los [permisos de imagen](../registries.md#autorizar-imágenes-de-pods).
+La caché sigue compartida por defecto. Quedan pendientes las pruebas con VM
+Linux y runtimes externos reales.
+
+[Hoja de ruta y pruebas comunes](16-production-and-agents.md)
 
 **Antes de integrar** — [16c](16c-namespace-isolation.md), [16d](16d-release-compatibility.md)
 

@@ -36,6 +36,7 @@ pub(super) struct FakeRuntime {
     pub(super) sandboxes: Mutex<Vec<SandboxSpec>>,
     pub(super) containers: Mutex<HashMap<String, ContainerSpec>>,
     pub(super) image_pulls: Mutex<Vec<bool>>,
+    pub(super) image_cache: Option<Arc<super::crun::image::ImageStore>>,
     pub(super) image_volume_gate: Option<Arc<tokio::sync::Semaphore>>,
     pub(super) image_volume_requests: Mutex<Vec<ImageVolumeRequest>>,
     pub(super) removed_image_volumes: Mutex<Vec<String>>,
@@ -185,8 +186,11 @@ impl PodRuntime for FakeRuntime {
     async fn machine(&self) -> Result<MachineInfo> {
         Ok(MachineInfo { cpus: 2, memory: 4 << 30, arch: "amd64".into(), os: "linux".into(), ..Default::default() })
     }
+    fn cached_image_digests(&self, image: &str) -> Option<(String, String)> {
+        self.image_cache.as_ref()?.cached_image_digests(image)
+    }
     async fn has_image(&self, image: &str) -> Result<bool> {
-        Ok(image == "cached:test")
+        Ok(image == "cached:test" || self.image_cache.as_ref().is_some_and(|store| store.get(image).is_some()))
     }
     async fn pull_image(&self, _: &str, always: bool, _: Option<(String, String)>) -> Result<()> {
         self.image_pulls.lock().unwrap().push(always);

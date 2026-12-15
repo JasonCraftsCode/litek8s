@@ -26,6 +26,7 @@ mod csi;
 mod device_plugin;
 mod dra;
 pub mod hub;
+mod image_trust;
 mod kube_router;
 mod kubelet;
 #[cfg(any(target_os = "linux", test))]
@@ -521,6 +522,7 @@ pub struct Agent<R: PodRuntime> {
     /// container id → pod uid, to route exits.
     containers: Mutex<HashMap<String, String>>,
     streams: Mutex<HashMap<u32, (mpsc::UnboundedSender<StreamInput>, JoinHandle<()>)>>,
+    image_trust: Option<PathBuf>,
     images: Mutex<HashMap<(String, ImagePullPolicy), ImageState>>,
     /// The address `host-gateway` stands for in pods (found once).
     gateway_ip: tokio::sync::OnceCell<Option<String>>,
@@ -582,7 +584,7 @@ pub(crate) struct ImageError {
     pub message: String,
 }
 
-type ImageResult = Result<(), ImageError>;
+type ImageResult = Result<Option<image_trust::Approved>, ImageError>;
 pub(crate) type ImagePull = oneshot::Receiver<ImageResult>;
 
 struct ImageWaiter {
@@ -789,10 +791,17 @@ impl<R: PodRuntime> Agent<R> {
     }
 
     fn with_overlay(
+        rt: R, config: AgentConfig, overlay: Option<overlay::Overlay>, device_plugins: Option<device_plugin::Registration>,
+    ) -> Arc<Self> {
+        Self::with_trust(rt, config, overlay, device_plugins, std::env::var_os("LITEK8S_IMAGE_TRUST").map(PathBuf::from))
+    }
+
+    fn with_trust(
         rt: R,
         mut config: AgentConfig,
         overlay: Option<overlay::Overlay>,
         device_plugins: Option<device_plugin::Registration>,
+        image_trust: Option<PathBuf>,
     ) -> Arc<Self> {
         let (link, _) = watch::channel(None);
         let (overlay_updates, peer_updates) = watch::channel(None);
@@ -822,6 +831,7 @@ impl<R: PodRuntime> Agent<R> {
             resources: Mutex::default(),
             containers: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
+            image_trust,
             images: Mutex::new(HashMap::new()),
             gateway_ip: tokio::sync::OnceCell::new(),
             services,
@@ -1061,7 +1071,7 @@ impl<R: PodRuntime> Agent<R> {
         tokio::spawn(async move {
             let result = if policy == ImagePullPolicy::Never {
                 match agent.rt.has_image(&image).await {
-                    Ok(true) => Ok(()),
+                    Ok(true) => Ok(None),
                     Ok(false) => Err(ImageError {
                         reason: "ErrImageNeverPull",
                         message: format!("Container image {image:?} is not present with pull policy Never"),
@@ -1069,7 +1079,7 @@ impl<R: PodRuntime> Agent<R> {
                     Err(error) => Err(ImageError { reason: "ImageInspectError", message: format!("{error:#}") }),
                 }
             } else {
-                agent.rt.pull_image(&image, policy == ImagePullPolicy::Always, auth).await
+                agent.rt.pull_image(&image, policy == ImagePullPolicy::Always, auth).await.map(|_| None)
                     .map_err(|error| ImageError { reason: "ErrImagePull", message: format!("{error:#}") })
             };
             let previous = {

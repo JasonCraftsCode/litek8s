@@ -443,6 +443,8 @@ impl ObsArgs {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 enum Command {
+    #[command(hide = true)]
+    TrustInstall(crate::trust::Install),
     #[command(
         about = "Run the Kubernetes API server (kubectl and Helm talk to it)",
         help_template = HELP_TEMPLATE,
@@ -1026,7 +1028,12 @@ pub async fn run() -> Result<()> {
     let matches = command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
+    if matches!(&cli.command, Command::Apiserver { .. } | Command::Agent { .. })
+        && std::env::var_os("LITEK8S_HOST_TRUST").is_some() {
+        crate::trust::verify_host()?;
+    }
     match cli.command {
+        Command::TrustInstall(options) => options.run(),
         Command::Apiserver {
             listen,
             allow_http,

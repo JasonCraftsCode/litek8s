@@ -29,6 +29,8 @@
 #   LITEK8S_REPO         owner/name on GitHub (default: jairoFernandez/litek8s)
 #   LITEK8S_DOWNLOAD_URL where the archives and SHA256SUMS are (default: the
 #                        release's download URL on GitHub; for mirrors and tests)
+#   LITEK8S_HOST_TRUST   operator-provisioned root for a pinned signed release
+#   LITEK8S_TRUST_VERIFIER  trusted bootstrap executable (default: installed litek8s)
 #   LITEK8S_VERIFY=1     also check the archive's signed build provenance
 #                        (`gh attestation verify`: built by this repository's
 #                        release workflow from a tag). Needs the GitHub CLI,
@@ -137,6 +139,9 @@ else
   esac
 fi
 
+case "$version" in
+  *[!A-Za-z0-9.+_-]* | "") die "invalid version" ;;
+esac
 archive="litek8s-$version-$target.tar.gz"
 base="${LITEK8S_DOWNLOAD_URL:-https://github.com/$REPO/releases/download/$version}"
 tmp="$(mktemp -d)"
@@ -166,6 +171,14 @@ if [ "${LITEK8S_VERIFY:-}" = 1 ]; then
   say "Built by $REPO's release workflow from $version"
 fi
 
+if [ "${LITEK8S_HOST_TRUST+x}" = x ]; then
+  [ -n "$LITEK8S_HOST_TRUST" ] || die "missing host trust root"
+  verifier="${LITEK8S_TRUST_VERIFIER:-$BIN_DIR/litek8s}"
+  [ -x "$verifier" ] || die "set LITEK8S_TRUST_VERIFIER to an independently trusted litek8s executable"
+  $SUDO "$verifier" trust-install --root "$LITEK8S_HOST_TRUST" --archive "$tmp/$archive" --version "$version" --bin-dir "$BIN_DIR"
+  say "Activated verified $version for $target"
+else
+[ ! -L "$BIN_DIR/.litek8s-current" ] || die "managed release requires LITEK8S_HOST_TRUST"
 tar -xzf "$tmp/$archive" -C "$tmp"
 src="$tmp/litek8s-$version-$target"
 [ -x "$src/bin/litek8s" ] || die "unexpected archive layout"
@@ -253,6 +266,7 @@ if [ -d "$src/share/litek8s/vm" ]; then
   rm -rf "$share/vm"
   mv "$share/vm.new" "$share/vm"
   say "Installed the dev VM guest in $share/vm"
+fi
 fi
 
 "$BIN_DIR/litek8s" --version >/dev/null 2>&1 || say "warning: $BIN_DIR/litek8s does not run on this machine"

@@ -298,6 +298,9 @@ impl Process {
             meta.is_file() && meta.uid() == 0 && meta.mode() & 0o077 == 0,
             "microVM VMM log is not private"
         );
+        if std::env::var_os("LITEK8S_HOST_TRUST").is_some() {
+            tokio::task::spawn_blocking(crate::trust::verify_host).await??;
+        }
         assets.verify_current()?;
         let mut command = Command::new(&assets.helper);
         command

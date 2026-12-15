@@ -30,7 +30,7 @@ Lista honesta; hay más en [skills/litek8s/references/differences.md](../../skil
   ([networking.md](networking.md#networkpolicies)).
 - Una imagen descargada con los `imagePullSecrets` de un pod queda luego en el
   nodo para todos los pods, como con el default del kubelet (sin
-  `KubeletEnsureSecretPulledImages`).
+  `KubeletEnsureSecretPulledImages`). Activa los [permisos de imagen por carga](registries.md#autorizar-imágenes-de-pods) en cada nodo para restringir la caché.
 - `docker push` envía la única plataforma que guarda un tag (sin índices), y
   una imagen descargada cuyos blobs originales ya no se alcanzan se sube con
   otro ID de imagen ([docker.md](docker.md#subir-imágenes)).

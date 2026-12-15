@@ -1,6 +1,10 @@
 # Spec 16h · Artifact and image trust
 
-**Draft** · [Roadmap and shared checks](16-production-and-agents.md)
+**Opt-in implementation** · See the [host policy](../install.md#pin-an-offline-host-policy)
+and [image grants](../registries.md#authorize-pod-images). The default cache
+is still shared. Live Linux VM and external runtime qualification remains open.
+
+[Roadmap and shared checks](16-production-and-agents.md)
 
 **Before integration** — [16c](16c-namespace-isolation.md), [16d](16d-release-compatibility.md)
 

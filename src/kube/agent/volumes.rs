@@ -29,7 +29,7 @@ use crate::kube::quantity;
 pub(crate) enum Prepared {
     /// Files on the node, bind-mounted.
     Dir(PathBuf),
-    Image(PathBuf),
+    Image(PathBuf, Option<super::image_trust::Approved>),
     /// A runtime volume; `fresh` when just created (needs `chmod 0777`).
     /// `read_only` is the inline CSI source flag kept for a legacy scratch
     /// volume. The container mount honors it; the sandbox mount stays
@@ -398,9 +398,15 @@ impl<R: PodRuntime> Agent<R> {
                 }
                 pull_secrets::credentials_for(image, secrets.as_deref().unwrap_or_default())
             };
+            let grant = self.approve_image(pod, image, policy, &auth).await.map_err(|e| e.to_string())?;
+            let image = grant.as_ref().map_or(image, |g| &g.image);
             let path = self.runtime().prepare_image_volume(uid, name, image, policy, auth).await
-                .map_err(|error| format!("image volume {name:?}: {error:#}"))?;
-            prepared.insert(name.to_owned(), Prepared::Image(path));
+                .map_err(|error| if grant.is_some() {
+                    format!("could not prepare approved image volume {name:?}")
+                } else {
+                    format!("image volume {name:?}: {error:#}")
+                })?;
+            prepared.insert(name.to_owned(), Prepared::Image(path, grant));
         }
         Ok(prepared)
     }

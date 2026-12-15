@@ -1785,7 +1785,8 @@ async fn handle_message(
             let needs_fresh = (resource == "nodes" && namespace.is_empty() && name == node)
                 || (resource == "runtimeclasses" && namespace.is_empty())
                 || matches!(resource.as_str(), "local-volume-reclaim" | "persistentvolumes");
-            let stale_shared_group = resource == microvm_shared::RESOURCE && api.confirm_worker_reads().await.is_err();
+            let stale_shared_group = matches!(resource.as_str(), microvm_shared::RESOURCE | super::image_trust::RESOURCE)
+                && api.confirm_worker_reads().await.is_err();
             let stale_object = needs_fresh && if let Some(cluster) = api.ha() {
                 cluster.read_barrier().await.is_err()
             } else {
@@ -1836,6 +1837,9 @@ fn lookup_for_session(
     pod: Option<&PodIdentity>,
     credential_fence: &CommitFence,
 ) -> (Option<Value>, bool) {
+    if resource == super::image_trust::RESOURCE {
+        return super::image_trust::lookup(api, node, uid, name, pod, credential_fence);
+    }
     if resource == microvm_shared::RESOURCE {
         if !namespace.is_empty() {
             return (None, true);

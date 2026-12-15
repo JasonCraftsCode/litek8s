@@ -1514,6 +1514,10 @@ impl PodRuntime for CrunPods {
         Ok(super::runtime::linux_machine_info(format!("crun://{version}")))
     }
 
+    fn cached_image_digests(&self, image: &str) -> Option<(String, String)> {
+        self.node_image_store().ok()?.cached_image_digests(image)
+    }
+
     async fn has_image(&self, image: &str) -> Result<bool> {
         Ok(self.node_image_store()?.get(image).is_some())
     }

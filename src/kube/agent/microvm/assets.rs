@@ -60,7 +60,7 @@ pub(crate) fn install_paths(bin: &Path) -> Result<(PathBuf, PathBuf)> {
 
 /// A populated parent includes VMs with no active Pod, such as a warm
 /// shared guest. Its original agent and package must remain available.
-fn require_drained(cgroup: &Path) -> Result<()> {
+pub(crate) fn require_drained(cgroup: &Path) -> Result<()> {
     if !cgroup.try_exists()? {
         return Ok(());
     }
@@ -375,6 +375,9 @@ pub(crate) async fn preflight(
     let (default_directory, default_helper) = install_paths(bin)?;
     let directory = directory.map(Path::to_owned).unwrap_or(default_directory);
     let helper = helper.map(Path::to_owned).unwrap_or(default_helper);
+    if std::env::var_os("LITEK8S_HOST_TRUST").is_some() {
+        ensure!((directory.clone(), helper.clone()) == install_paths(bin)?, "host trust requires the verified bundled microVM assets");
+    }
     trusted_directory(&directory)?;
     ensure!(
         helper.is_absolute(),

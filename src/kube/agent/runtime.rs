@@ -563,6 +563,10 @@ pub trait PodRuntime: Send + Sync + 'static {
     fn runtime_health(&self) -> impl Future<Output = Result<()>> + Send {
         async { Ok(()) }
     }
+    /// Verified (top-level digest, selected platform manifest) of a local image.
+    fn cached_image_digests(&self, _image: &str) -> Option<(String, String)> {
+        None
+    }
     /// Check the local image store without contacting a registry.
     fn has_image(&self, image: &str) -> impl Future<Output = Result<bool>> + Send;
     /// `auth`: (user, password) for the image's registry, from the pod's
@@ -1677,6 +1681,9 @@ macro_rules! each {
 }
 
 impl PodRuntime for NodeRuntime {
+    fn cached_image_digests(&self, image: &str) -> Option<(String, String)> {
+        each!(self, rt => rt.cached_image_digests(image))
+    }
     fn runtime_handlers(&self) -> RuntimeHandlers {
         each!(self, rt => rt.runtime_handlers())
     }

@@ -168,3 +168,54 @@ Failed to pull image "...": gitea.platform.lan refused the credentials the regis
 `bench/registry-e2e.sh` corre un registry:2 con TLS de una CA privada y Basic
 auth en un cluster de desarrollo y comprueba que un pod descarga de él solo con
 la configuración.
+
+## Autorizar imágenes de Pods
+
+Por defecto cualquier Pod puede usar la caché del nodo. Para exigir permisos,
+configura `LITEK8S_IMAGE_TRUST=/etc/litek8s/images/root.json` en **todos**
+los agentes y servidores que ejecuten Pods y reinicia esos procesos. Usa
+una [raíz y política firmada](install.md#fijar-una-política-de-host-sin-conexión)
+independiente. Este ejemplo contiene marcadores solo para imágenes.
+
+```json
+{
+  "revision": "site-15",
+  "expires": 1800000000,
+  "signer": "<PUBLIC_KEY_HEX>",
+  "grants": [{
+    "cluster": "<KUBE_SYSTEM_UID>",
+    "namespace_uid": "<NAMESPACE_UID>",
+    "service_account_uid": "<SERVICE_ACCOUNT_UID>",
+    "repository": "registry.example.com/team/app",
+    "digest": "sha256:<MANIFEST_HASH>",
+    "revision": "site-15",
+    "expires": 1799999900,
+    "preloaded": true
+  }]
+}
+```
+
+Lee los UID de `metadata.uid` del Namespace kube-system, del Namespace de
+destino y de la ServiceAccount del Pod. Limita quién puede elegir esa cuenta.
+Cada inicio, incluidos los contenedores init, sidecars y efímeros de
+depuración, comprueba las identidades vigentes, el repositorio y el digest
+exactos. Los volúmenes de imagen también requieren permiso. La caché, una
+descarga compartida y las credenciales del registry no dan permiso. El agente
+vuelve a verificarlo después de descargar y antes de iniciar un contenedor
+creado. Si la API no responde, falta una identidad, la revisión está
+desactualizada o el permiso vence o se revoca, se bloquea el nuevo uso.
+Los cambios se leen bajo demanda. Los procesos ya iniciados siguen activos.
+La política cubre las cargas de Kubernetes y excluye los clientes directos
+de la API Docker y las imágenes de infraestructura del runtime.
+
+Incluso con `IfNotPresent`, el nodo resuelve los tags al manifiesto actual
+de la plataforma con la configuración integrada del registry y solo pasa
+la referencia inmutable al runtime. Las referencias con digest explícito
+requieren ese digest exacto. Sin registry, precarga las imágenes, autoriza el
+digest del manifiesto local con `preloaded: true` y usa `Never`. El almacén
+integrado también resuelve tags locales con `Never`. Docker y CRI exigen un
+digest en ese modo. La API local debe seguir accesible. El almacén integrado
+comprueba los bytes del manifiesto y la configuración y los ID de las capas
+al buscar por digest. Protege los directorios de capas extraídas contra
+escrituras del host. Los runtimes externos verifican su contenido. Omite las
+credenciales de descarga en permisos y resultados del escáner.

@@ -93,6 +93,7 @@ struct Container {
     last_state: Option<State>,
     image_id: String,
     image_pull: Option<ImagePull>,
+    approval: Option<super::image_trust::Approved>,
     ready: bool,
     started: bool,
     started_tx: Option<watch::Sender<bool>>,
@@ -144,6 +145,7 @@ impl Container {
             last_state: None,
             image_id: String::new(),
             image_pull: None,
+            approval: None,
             ready: false,
             started: false,
             started_tx: None,
@@ -2293,7 +2295,7 @@ impl<R: PodRuntime> Worker<R> {
                 super::pull_secrets::credentials_for(&image, self.pull_secrets().await)
             };
             let c = if init { &mut self.init[i] } else { &mut self.main[i] };
-            c.image_pull = Some(self.agent.request_image(&image, policy, auth, &self.tx));
+            c.image_pull = Some(self.agent.request_pod_image(&self.pod, &image, policy, auth, &self.tx));
         }
         let c = if init { &mut self.init[i] } else { &mut self.main[i] };
         let result = match c.image_pull.as_mut().unwrap().try_recv() {
@@ -2324,6 +2326,7 @@ impl<R: PodRuntime> Worker<R> {
             self.wake_in(Duration::from_secs(10));
             return false;
         }
+        let approval = result.unwrap_or_default();
         let Some((service_generation, services)) = self.agent.service_environment(&self.ns) else {
             self.wake_in(Duration::ZERO);
             return false;
@@ -2347,6 +2350,20 @@ impl<R: PodRuntime> Worker<R> {
                 return false;
             }
         };
+        if let Err(error) = self.agent.recheck_images(&self.pod, approval.as_ref(), &self.image_volumes).await {
+            let slot = if init { &mut self.init[i] } else { &mut self.main[i] };
+            slot.state = State::Waiting { reason: "ImageAuthorizationFailed".into(), message: Some(error.to_string()) };
+            self.wake_in(Duration::from_secs(5));
+            return false;
+        }
+        if self.agent.service_generation() != service_generation {
+            self.wake_in(Duration::ZERO);
+            return false;
+        }
+        let mut spec = spec;
+        if let Some(grant) = &approval {
+            spec.image.clone_from(&grant.image);
+        }
         let sandbox = self.sandbox.as_ref().map(|s| s.id.clone()).unwrap_or_default();
         let result = self.agent.runtime().run_container(&sandbox, &spec).await;
         let uid = self.uid.clone();
@@ -2370,6 +2387,7 @@ impl<R: PodRuntime> Worker<R> {
                 c.ready = false;
                 c.started = false;
                 c.pending_start = Some(PendingStart::Launched);
+                c.approval = approval;
                 self.reconcile_pending_start(init, i, StartPreparation::Prepared).await;
                 true
             }
@@ -2411,6 +2429,11 @@ impl<R: PodRuntime> Worker<R> {
             }
             let slot = if init { &self.init[index] } else { &self.main[index] };
             let stale = async {
+                // An adopted, unstarted container has no in-memory proof.
+                // Discard it and authorize a fresh attempt before starting.
+                if self.agent.image_trust.is_some() && slot.approval.is_none() {
+                    return Ok(true);
+                }
                 if runtime.supports_resize_for(&id) && !slot.ephemeral {
                     let Some(allowed) = &slot.start_resources else {
                         return Ok(true);
@@ -2462,6 +2485,10 @@ impl<R: PodRuntime> Worker<R> {
                     && let Err(error) = plugins.manager.resume(&self.uid, &slot.name, &slot.spec).await
                 {
                     self.start_waiting_for_config(init, index, &id, format!("{error:#}"));
+                    return;
+                }
+                if let Err(error) = self.agent.recheck_images(&self.pod, slot.approval.as_ref(), &self.image_volumes).await {
+                    self.start_waiting_for_config(init, index, &id, error.to_string());
                     return;
                 }
                 if self.agent.service_generation() != generation {
@@ -3230,7 +3257,7 @@ impl<R: PodRuntime> Worker<R> {
                 )
             };
             let from_expr = m.get("subPathExpr").and_then(Value::as_str).filter(|e| !e.is_empty());
-            let sub = if matches!(prepared, Prepared::Csi { .. } | Prepared::Image(_)) {
+            let sub = if matches!(prepared, Prepared::Csi { .. } | Prepared::Image(..)) {
                 csi_subpath(m, &env_pairs).map_err(|e| subpath_error(&e))?
             } else {
                 let sub = match from_expr {
@@ -3248,7 +3275,7 @@ impl<R: PodRuntime> Worker<R> {
                 sub.trim_matches('/').to_string()
             };
             let source = match prepared {
-                Prepared::Image(path) => MountSource::Image {
+                Prepared::Image(path, _) => MountSource::Image {
                     path: path.clone(),
                     subpath: (!sub.is_empty()).then_some(sub),
                 },
@@ -3310,9 +3337,9 @@ impl<R: PodRuntime> Worker<R> {
             };
             // API data volumes are maintained by the agent and always read-only.
             let read_only = read_only || matches!(prepared, Prepared::Dir(_))
-                || matches!(prepared, Prepared::Image(_) | Prepared::Csi { read_only: true, .. } | Prepared::Named { read_only: true, .. })
+                || matches!(prepared, Prepared::Image(..) | Prepared::Csi { read_only: true, .. } | Prepared::Named { read_only: true, .. })
                 || prepared.claim().is_some_and(|claim| claim.read_only);
-            let propagation = if matches!(prepared, Prepared::Image(_)) {
+            let propagation = if matches!(prepared, Prepared::Image(..)) {
                 Propagation::Private
             } else {
                 Propagation::parse(s(m, "/mountPropagation"))

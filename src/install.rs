@@ -508,6 +508,10 @@ pub(crate) fn check_companion_source(exe: &Path, companion: &Path) -> Result<()>
 fn ensure_binary(needs_shim: bool) -> Result<bool> {
     let exe = std::env::current_exe().context("cannot find the running binary")?.canonicalize()?;
     let target = Path::new(BIN);
+    if crate::trust::managed(target.parent().unwrap()) {
+        anyhow::ensure!(target.canonicalize()? == exe, "use trust-install to update a managed release");
+        return Ok(false);
+    }
     let mut changed = false;
     if needs_shim {
         let shim = exe.with_file_name("litek8s-shim");
@@ -541,7 +545,11 @@ async fn prepare_microvm(svc: &ServiceArgs) -> Result<bool> {
     use crate::kube::agent::microvm::assets;
 
     let executable = std::env::current_exe().context("locate the staged installer executable")?;
-    let install_bin = Path::new(BIN).parent().expect("installation bin directory");
+    let mut install_bin = Path::new(BIN).parent().expect("installation bin directory");
+    if crate::trust::managed(install_bin) {
+        anyhow::ensure!(Path::new(BIN).canonicalize()? == executable, "use trust-install to update a managed release");
+        install_bin = executable.parent().context("missing release directory")?;
+    }
     let (directory, helper) = assets::install_paths(install_bin)?;
     let mut changed = false;
     if let Some(prefix) = package_prefix(&executable) {
