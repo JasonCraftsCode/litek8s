@@ -17,6 +17,7 @@ pub(crate) mod apf;
 pub mod defaults;
 pub mod discovery;
 pub mod dns;
+mod egress;
 pub(crate) mod encryption;
 pub mod fields;
 pub(crate) mod grpc;

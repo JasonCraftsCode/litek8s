@@ -101,6 +101,14 @@ async fn bind_at(
 }
 
 pub async fn serve(api: Arc<ApiState>, socket: UdpSocket) {
+    serve_udp(api, socket, false).await
+}
+
+pub(super) async fn serve_restricted(api: Arc<ApiState>, socket: UdpSocket) {
+    serve_udp(api, socket, true).await
+}
+
+async fn serve_udp(api: Arc<ApiState>, socket: UdpSocket, restricted: bool) {
     let socket = Arc::new(socket);
     // Bound tasks and open upstream sockets even when all resolvers stall.
     let slots = Arc::new(tokio::sync::Semaphore::new(256));
@@ -112,7 +120,7 @@ pub async fn serve(api: Arc<ApiState>, socket: UdpSocket) {
         let (api, socket) = (api.clone(), socket.clone());
         tokio::spawn(async move {
             let _slot = slot;
-            if let Some(mut reply) = answer(&api, &query, peer.ip()).await {
+            if let Some(mut reply) = answer(&api, &query, peer.ip(), restricted).await {
                 if reply.len() > 65_507 {
                     let Some((_, _, end)) = parse_question(&query) else { return };
                     reply.truncate(end);
@@ -126,7 +134,15 @@ pub async fn serve(api: Arc<ApiState>, socket: UdpSocket) {
 }
 
 /// DNS over TCP (length-prefixed messages) on the same address.
-pub async fn serve_tcp(api: Arc<ApiState>, listener: tokio::net::TcpListener) {
+pub async fn serve_tcp(api: Arc<ApiState>, listener: TcpListener) {
+    serve_tcp_view(api, listener, false).await
+}
+
+pub(super) async fn serve_restricted_tcp(api: Arc<ApiState>, listener: TcpListener) {
+    serve_tcp_view(api, listener, true).await
+}
+
+async fn serve_tcp_view(api: Arc<ApiState>, listener: TcpListener, restricted: bool) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let slots = Arc::new(tokio::sync::Semaphore::new(128));
     loop {
@@ -145,7 +161,7 @@ pub async fn serve_tcp(api: Arc<ApiState>, listener: tokio::net::TcpListener) {
                 if !matches!(tokio::time::timeout(idle, conn.read_exact(&mut query)).await, Ok(Ok(_))) {
                     return;
                 }
-                let Some(reply) = answer(&api, &query, peer.ip()).await else { return };
+                let Some(reply) = answer(&api, &query, peer.ip(), restricted).await else { return };
                 let mut out = (reply.len() as u16).to_be_bytes().to_vec();
                 out.extend_from_slice(&reply);
                 if !matches!(tokio::time::timeout(idle, conn.write_all(&out)).await, Ok(Ok(_))) {
@@ -156,9 +172,25 @@ pub async fn serve_tcp(api: Arc<ApiState>, listener: tokio::net::TcpListener) {
     }
 }
 
-async fn answer(api: &ApiState, query: &[u8], client: std::net::IpAddr) -> Option<Vec<u8>> {
+async fn answer(api: &ApiState, query: &[u8], client: IpAddr, restricted: bool) -> Option<Vec<u8>> {
     let (name, qtype, end) = parse_question(query)?;
     if query[2] & 0x80 != 0 { return None; }
+    if restricted {
+        // This separate listener cannot fall through to Docker or the host
+        // resolver, even if the peer has no current assignment. No cache:
+        // revocation takes effect on the next query.
+        let records = if (name.ends_with(".svc.cluster.local") || name.ends_with(".pod.cluster.local"))
+            && let Some(gateway) = api.egress.get()
+            && gateway.allows_dns(api, client, &name).await
+        {
+            resolve(api, &name, qtype).filter(|records| records.iter().all(|r| matches!(r, Record::A(_))))
+        } else {
+            None
+        };
+        let mut reply = build_reply(query, end, qtype, records);
+        reply[3] &= !0x80; // No recursive service.
+        return Some(reply);
+    }
     if let Some(answers) = EXTRA_RESOLVER.get().and_then(|r| r(client, &name)) {
         // A name known here: its addresses for A (and ANY), no records for
         // other types (AAAA), never NXDOMAIN.
@@ -583,6 +615,16 @@ mod tests {
         q.extend_from_slice(&qtype.to_be_bytes());
         q.extend_from_slice(&CLASS_IN.to_be_bytes());
         q
+    }
+
+    #[tokio::test]
+    async fn restricted_egress_dns_never_recurses_or_defaults_to_the_cluster_view() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        for name in ["external.example", "kubernetes.default.svc.cluster.local", "1.0.0.127.in-addr.arpa"] {
+            let reply = answer(&api, &query(name, TYPE_A), "10.42.0.2".parse().unwrap(), true).await.unwrap();
+            assert_eq!(reply[3], 3); // NXDOMAIN, no RA
+            assert_eq!(&reply[6..8], &[0, 0]);
+        }
     }
 
     #[test]

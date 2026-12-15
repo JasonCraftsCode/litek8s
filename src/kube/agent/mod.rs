@@ -1142,6 +1142,9 @@ impl<R: PodRuntime> Agent<R> {
         // state the runtime cannot confirm. Keep its devices until a relist
         // shows it stopped.
         let Ok(remaining) = self.rt.list().await else { return };
+        // Also recovers an interrupted removal between freeing a sandbox
+        // and committing the deletion of its host firewall tables.
+        let _ = netpol::prune_egress(&*self.rt).await;
         for c in &remaining {
             if c.labels.get(runtime::LABEL_NODE).is_some_and(|n| *n != node) {
                 continue;
@@ -1284,6 +1287,11 @@ impl<R: PodRuntime> Agent<R> {
             {
                 features.push(netpol::REQUIRED_GUARD_FEATURE.into());
                 features.push(netpol::ISOLATION_FEATURE.into());
+                if std::env::var_os("LITEK8S_EGRESS_CONFIG").is_some()
+                    && netpol::egress_capable().await && netpol::prune_egress(&*self.rt).await.is_ok()
+                {
+                    features.push(crate::kube::egress::FEATURE.into());
+                }
             }
         }
         if self.rt.microvm_health().is_some() {

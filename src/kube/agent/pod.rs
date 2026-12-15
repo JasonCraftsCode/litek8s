@@ -919,12 +919,18 @@ impl<R: PodRuntime> Worker<R> {
         }
         for sandbox in confirmed.iter().filter(ours).filter(|c| is_sandbox(c)) {
             runtime.release_terminal_sandbox(&sandbox.id).await?;
+            if crate::kube::egress::selected(&self.pod) {
+                super::netpol::release_egress(&sandbox.id).await?;
+            }
         }
         // An already recorded sandbox may no longer appear in the runtime list.
         if let Some(sandbox) = &self.sandbox
             && !confirmed.iter().any(|c| c.id == sandbox.id)
         {
             runtime.release_terminal_sandbox(&sandbox.id).await?;
+            if crate::kube::egress::selected(&self.pod) {
+                super::netpol::release_egress(&sandbox.id).await?;
+            }
         }
         let remaining = runtime.list().await?;
         anyhow::ensure!(
@@ -1659,6 +1665,20 @@ impl<R: PodRuntime> Worker<R> {
                 return;
             }
         }
+        if crate::kube::egress::selected(&self.pod) {
+            if !self.untrusted() || !self.agent.netpol().is_some_and(|policy| policy.gateway_ready(&self.uid)) {
+                self.failed = Some(("WorkloadGuardUnavailable".into(), "restricted egress requires the gateway guard".into()));
+                return;
+            }
+            if let Some(sandbox) = &self.sandbox {
+                let ip = sandbox.ip.as_deref().unwrap_or_default();
+                if let Err(error) = super::netpol::protect_egress(&self.pod, &sandbox.id, self.agent.runtime().sandbox_netdev(&sandbox.id), ip).await {
+                    self.failed = Some(("WorkloadGuardUnavailable".into(), error.to_string()));
+                    return;
+                }
+            }
+            self.wake_in(Duration::from_secs(3));
+        }
         if !self.agent.external_policy_ready() {
             self.blocked = Some(("ContainerCreating".into(), "The selected kube-router NetworkPolicy provider is unready".into()));
             self.wake_in(Duration::from_secs(3));
@@ -1935,7 +1955,12 @@ impl<R: PodRuntime> Worker<R> {
                 "the untrusted workload requires the built-in IPv4 crun guard");
             let policy = policy.context("the required Pod network guard is unavailable")?;
             let ip = sandbox.ip.as_deref().context("the untrusted Pod has no IPv4 address")?;
-            return policy.register_guarded(&self.uid, ip).await;
+            policy.register_guarded(&self.uid, ip).await?;
+            if crate::kube::egress::selected(&self.pod) {
+                anyhow::ensure!(policy.gateway_ready(&self.uid), "restricted egress requires the gateway guard");
+                super::netpol::protect_egress(&self.pod, &sandbox.id, self.agent.runtime().sandbox_netdev(&sandbox.id), ip).await?;
+            }
+            return Ok(());
         }
         if let (Some(policy), Some(ip)) = (policy, sandbox.ip.as_deref()) {
             policy.register(&self.uid, ip).await?;
@@ -2083,6 +2108,10 @@ impl<R: PodRuntime> Worker<R> {
                 None => ClusterDns::Unresolved(host.to_string()),
             },
         };
+        let cluster_dns = match crate::kube::egress::endpoint(&self.pod) {
+            Some(endpoint) => ClusterDns::At(endpoint.ip().to_string()),
+            None => cluster_dns,
+        };
         let PodDns { servers: dns_servers, search: dns_search, options: dns_options, kube_dns } = pod_dns(&self.pod, &self.ns, self.host_network(), &cluster_dns)?;
         if let Some(dns) = kube_dns {
             for name in ["kube-dns.kube-system.svc.cluster.local", "kube-dns.kube-system.svc", "kube-dns.kube-system"] {
@@ -2191,7 +2220,12 @@ impl<R: PodRuntime> Worker<R> {
         }
         // The pod's NetworkPolicy chains exist before any container runs.
         if let Err(error) = self.protect_sandbox(&sandbox).await {
-            let _ = self.agent.runtime().remove(&sandbox.id).await;
+            // A timeout may have committed the nft batch. Retain it if
+            // removal fails, otherwise undo both tables before retrying.
+            self.agent.runtime().remove(&sandbox.id).await.context("rolling back a rejected sandbox")?;
+            if crate::kube::egress::selected(&self.pod) {
+                super::netpol::release_egress(&sandbox.id).await?;
+            }
             if let Some(policy) = self.agent.netpol() {
                 policy.unregister(&self.uid);
             }
@@ -3797,11 +3831,17 @@ impl<R: PodRuntime> Worker<R> {
         );
         for sandbox in confirmed.iter().filter(ours) {
             runtime.remove(&sandbox.id).await?;
+            if crate::kube::egress::selected(&self.pod) {
+                super::netpol::release_egress(&sandbox.id).await?;
+            }
         }
         if let Some(sandbox) = &self.sandbox
             && !confirmed.iter().any(|c| c.id == sandbox.id)
         {
             runtime.remove(&sandbox.id).await?;
+            if crate::kube::egress::selected(&self.pod) {
+                super::netpol::release_egress(&sandbox.id).await?;
+            }
         }
         anyhow::ensure!(
             !runtime.list().await?.iter().any(|c| ours(&c)),

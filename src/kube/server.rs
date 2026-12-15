@@ -203,6 +203,7 @@ pub struct ApiState {
     pub(crate) hub: Arc<AgentHub>,
     /// The bound cluster DNS address, when the resolver is running.
     pub(crate) cluster_dns: std::sync::OnceLock<IpAddr>,
+    pub(super) egress: std::sync::OnceLock<super::egress::Gateway>,
     /// What node agents are told when they connect (cluster DNS, where pods
     /// reach this server) is settled. `serve` starts listening before its
     /// local node and DNS are up, and agents that dial in meanwhile wait.
@@ -313,6 +314,7 @@ impl ApiState {
             log_requests,
             hub: Arc::new(AgentHub::default()),
             cluster_dns: std::sync::OnceLock::new(),
+            egress: std::sync::OnceLock::new(),
             agents_welcome: tokio::sync::watch::Sender::new(true),
             tls,
             allocated: std::sync::Mutex::default(),
@@ -1105,6 +1107,11 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         None => None,
     };
 
+    if let Err(error) = super::egress::start(&state, gateway, &node_name).await {
+        // Keep the API and normal DNS available. No selected Pod can
+        // be admitted or dispatched without both restricted listeners.
+        eprintln!("apiserver: restricted egress disabled: {error:#}");
+    }
     let dns_fallback = || {
         if config.run_node {
             return gateway;
@@ -4617,6 +4624,9 @@ impl ApiState {
         {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden", "the target node lacks the required workload guard"));
         }
+        if !node.is_empty() && !super::egress::can_dispatch(self, pod, node) {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden", "the target node lacks the required egress gateway"));
+        }
         super::isolation::assignment(self, ns, pod)?;
         super::controllers::scheduler::check_assignment(self, pod)
             .map_err(|reason| ApiError::new(StatusCode::FORBIDDEN, "Forbidden", reason))?;
@@ -4635,6 +4645,9 @@ impl ApiState {
         let mut binding = parse_body(req)?;
         normalize_binding(&mut binding)?;
         let binding = admission::admit(self, &attrs, binding).await?;
+        if [super::egress::ROUTE, super::egress::ENDPOINT].iter().any(|key| binding["metadata"]["annotations"].get(*key).is_some()) {
+            return Err(ApiError::bad_request("a binding cannot change restricted egress"));
+        }
         let binding_name = s(&binding, "/metadata/name");
         let binding_namespace = s(&binding, "/metadata/namespace");
         if binding_name != name {
@@ -6781,8 +6794,13 @@ impl ApiState {
             vec![audience.to_owned()]
         };
         let lifetime = lifetime.clamp(600, 1_i64 << 32);
-        let claims = super::sa_token::claims(ns, sa, &util::uid(&account), &audiences, lifetime, &binding);
+        let mut claims = super::sa_token::claims(ns, sa, &util::uid(&account), &audiences, lifetime, &binding);
+        super::egress::bind_claims(pod, &mut claims);
         Some(self.signer.sign(&claims))
+    }
+
+    pub(super) fn verified_service_account_claims(&self, token: &str) -> Option<Value> {
+        self.signer.verify(token, true)
     }
 
     pub(super) fn kubelet_ca(&self) -> Result<tls::ClientCa> {
@@ -9532,6 +9550,9 @@ impl ApiState {
     ) -> Result<(), ApiError> {
         enforce_effective_pod_affinity(attrs, obj)?;
         super::isolation::admit(self, attrs, obj)?;
+        if is_pods(attrs.rt) {
+            super::egress::admit(self, obj, attrs.old)?;
+        }
         // Bound VMs keep their original cgroup even when a normal Pod update
         // changes a Pod-level resource or an init container's overlap rules.
         if is_pods(attrs.rt) && attrs.sub.is_none() && let Some(old) = attrs.old
@@ -9633,6 +9654,8 @@ impl ApiState {
     async fn admit_write_tracked(
         &self, attrs: &admission::Attributes<'_>, mut obj: Value, allocation: &mut ServiceAllocation<'_>,
     ) -> Result<(Value, Option<Value>), ApiError> {
+        let egress = (is_pods(attrs.rt) && super::egress::selected(&obj))
+            .then(|| obj["metadata"]["annotations"][super::egress::ROUTE].clone());
         let runtime_class = attrs.rt.group == "node.k8s.io" && attrs.rt.plural == "runtimeclasses";
         let class_uid = runtime_class.then(|| meta(&obj).get("uid").cloned()).flatten();
         let run = (is_pods(attrs.rt) && attrs.operation == "CREATE" && attrs.sub.is_none() && super::microvm_shared::agent_run(&obj))
@@ -9653,6 +9676,9 @@ impl ApiState {
             if submitted.is_none() {
                 validate_builtin(attrs.rt, &obj, attrs.old, &name_of(&obj))?;
             }
+        }
+        if egress.is_some_and(|route| obj["metadata"]["annotations"][super::egress::ROUTE] != route) {
+            return Err(ApiError::invalid(attrs.rt, attrs.name, "admission cannot change a requested egress route"));
         }
         self.settle_admitted_write(attrs, &mut obj, allocation, mutated)?;
         if attrs.rt.group == "coordination.k8s.io" && attrs.rt.plural == "leases" {

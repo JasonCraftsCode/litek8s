@@ -96,7 +96,7 @@ impl Snapshot {
             })
             .collect();
         peers.push(Peer { namespace: "kube-system".into(), object: dns_pod(), ip: None });
-        let guard = Guard { never: vec![LINK_LOCAL.to_string()], private: PRIVATE.iter().map(|c| c.to_string()).collect(), closed: false, recheck: false };
+        let guard = Guard { never: vec![LINK_LOCAL.to_string()], private: PRIVATE.iter().map(|c| c.to_string()).collect(), ..Default::default() };
         Self { policies: by_ns, namespaces: ns_map, peers, guard }
     }
 
@@ -117,7 +117,7 @@ impl Snapshot {
                 }
             }
         }
-        self.guard = Guard { never: never.into_iter().collect(), private: private.into_iter().collect(), closed: false, recheck: false };
+        self.guard = Guard { never: never.into_iter().collect(), private: private.into_iter().collect(), ..Default::default() };
         self
     }
 
@@ -161,6 +161,34 @@ impl Snapshot {
                     rules.extend(self.egress_rule(ns, rule, guarded));
                 }
             }
+        }
+        if super::egress::selected(pod) {
+            // Intersect the additive policy with the operator ceiling. No
+            // matching egress policy means the ceiling alone applies.
+            let mut limited = Vec::new();
+            let endpoint = super::egress::endpoint(pod);
+            if let Some(endpoint) = endpoint {
+                let addr = u32::from(*endpoint.ip());
+                for (protocol, port, translated) in [("tcp", endpoint.port(), endpoint.port()),
+                    ("udp", 53, super::egress::DNS_PORT), ("tcp", 53, super::egress::DNS_PORT)]
+                {
+                    let permitted = |allow: &Allow| {
+                        let target = allow.peers.as_ref().is_none_or(|peers| peers.iter().any(|cidr|
+                            parse_cidr(cidr).is_some_and(|range| contains(range, (addr, 32)))))
+                            || (allow.dns && port == 53);
+                        target && (allow.ports.is_empty() || allow.ports.iter().any(|p| p.protocol == protocol
+                            && p.port.is_none_or(|(a, b)| (a..=b).contains(&port))))
+                    };
+                    if out.egress.as_ref().is_none_or(|rules| rules.iter().any(permitted)) {
+                        limited.push(Allow { peers: Some(vec![format!("{}/32", endpoint.ip())]), dns: false, exact: true,
+                            ports: vec![PortRange { protocol: protocol.into(), port: Some((translated, translated)) }] });
+                    }
+                }
+            }
+            // This first profile is outbound-only. An older renderer also
+            // denies the gateway, since the normal guard denies LOCAL.
+            return Some(PodRules { ingress: Some(Vec::new()), egress: Some(limited),
+                guard: Some(Guard { gateway: true, recheck: true, closed: endpoint.is_none(), ..self.guard.clone() }) });
         }
         if guarded {
             out.ingress.get_or_insert_with(Vec::new);
@@ -726,6 +754,23 @@ mod tests {
             json!({"metadata": {"name": "run-1", "annotations": {NODE_ADDRESSES: "2.31.136.189"}}, "spec": {"podCIDR": "198.18.1.0/24"}, "status": {"addresses": [{"type": "ExternalIP", "address": "203.0.113.9"}]}}),
         ];
         (namespaces, pods, nodes)
+    }
+
+    #[test]
+    fn egress_ceiling_is_intersected_after_additive_policy() {
+        let (namespaces, mut pods, nodes) = untrusted_world();
+        pods[0]["metadata"]["annotations"] = json!({"litek8s.dev/egress-route":"demo","litek8s.dev/egress-endpoint":"10.42.0.1:8443"});
+        let rules = |policies| Snapshot::new(policies, namespaces.clone(), &pods).with_nodes(&nodes).rules_for(&pods[0]).unwrap();
+        let baseline = rules(vec![]);
+        let open = policy("runs", json!({"podSelector":{},"ingress":[{}],"egress":[{}]}));
+        assert_eq!(baseline, rules(vec![open]));
+        let egress = baseline.egress.unwrap();
+        assert_eq!(egress.len(), 3);
+        assert!(egress.iter().all(|r| r.peers == Some(vec!["10.42.0.1/32".to_string()]) && r.ports.len() == 1));
+        let deny = policy("runs", json!({"podSelector":{},"policyTypes":["Egress"]}));
+        assert_eq!(rules(vec![deny]).egress, Some(vec![]));
+        let narrow = policy("runs", json!({"podSelector":{},"egress":[{"ports":[{"port":8443}]}]}));
+        assert_eq!(rules(vec![narrow]).egress.unwrap(), vec![egress[0].clone()]);
     }
 
     #[test]

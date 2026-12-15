@@ -272,10 +272,12 @@ pub fn mac_for(ip: Ipv4Addr) -> String {
 }
 
 /// The bridge, its address and forwarding; idempotent. A fixed MAC, so a
-/// new pod's veth never changes the gateway's address.
+/// new pod's veth never changes the gateway's address. Assign it on
+/// creation so udev cannot race us with its own persistent address and
+/// leave Pod ARP caches pointing to the wrong MAC on the next restart.
 pub(crate) fn bridge_commands(subnet: &Subnet) -> String {
     format!(
-        "ip link show {BRIDGE} >/dev/null 2>&1 || ip link add {BRIDGE} type bridge; \
+        "set -e; ip link show {BRIDGE} >/dev/null 2>&1 || ip link add {BRIDGE} address {mac} type bridge; \
 ip link set {BRIDGE} address {mac}; ip addr replace {gw}/{prefix} dev {BRIDGE}; ip link set {BRIDGE} up",
         mac = mac_for(subnet.gateway()),
         gw = subnet.gateway(),
@@ -298,6 +300,13 @@ mod tests {
         assert_eq!(ping_group_range("         0          0 4294967295\n"), "0 2147483647");
         assert_eq!(ping_group_range("         0       1000      65536\n"), "0 65535");
         assert_eq!(ping_group_range(""), "0 2147483647");
+    }
+
+    #[test]
+    fn bridge_has_the_final_gateway_mac_at_creation() {
+        let script = bridge_commands(&Subnet::parse("10.42.0.0/24").unwrap());
+        assert!(script.contains("ip link add litek8s0 address 02:42:0a:2a:00:01 type bridge;"));
+        assert!(script.contains("ip link set litek8s0 address 02:42:0a:2a:00:01;"));
     }
 
     #[test]

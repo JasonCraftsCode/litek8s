@@ -1316,7 +1316,8 @@ async fn feed_pods(
 ) {
     let blocked = |pod: &Value| {
         !util::is_deleting(pod) && (!guarded_runtime && crate::kube::podsecurity::requires_guard(pod)
-            || !crate::kube::isolation::can_dispatch(&api, pod, isolated_runtime))
+            || !crate::kube::isolation::can_dispatch(&api, pod, isolated_runtime)
+            || !crate::kube::egress::can_dispatch(&api, pod, &node))
     };
     let mut sent: HashMap<String, Value> = HashMap::new();
     let bundled_services = api.node_integrations.service_dataplane.is_builtin();
@@ -2065,7 +2066,7 @@ fn array_at<'a>(object: &'a Value, path: &str) -> &'a [Value] {
     object.pointer(path).and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
 
-fn projections<'a>(pod: &'a Value, field: &'a str) -> impl Iterator<Item = &'a Value> {
+pub(in crate::kube) fn projections<'a>(pod: &'a Value, field: &'a str) -> impl Iterator<Item = &'a Value> {
     array_at(pod, "/spec/volumes").iter()
         .flat_map(|volume| array_at(volume, "/projected/sources"))
         .filter_map(move |source| source.get(field))
