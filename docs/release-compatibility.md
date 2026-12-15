@@ -47,7 +47,7 @@ Generation 1 is the common envelope. Individual formats keep their own versions.
 | Kubernetes API and CRDs | Served API versions from discovery, per-CRD served and stored versions | Keep old served versions until all clients switch and stored objects are converted. Revert before retiring a reader. |
 | Worker | Agent v1, optional Hello features | Join checks both readers. Omitted offers get the legacy baseline. Only use advertised extensions. Drain before removing a required feature. |
 | OCI monitor | Legacy PID or standalone v1, new records v1 | Adopt the recorded owner. Drain before removing its reader. |
-| VM assets | Manifest, wire and state v1, exact guest release | Keep booted assets until drain. Replace the complete set together. |
+| VM assets | Manifest, state and VMM control v1. Guest wire v2, exact guest release | Before upgrade or rollback, drain with the original release and wait for idle shared guests to exit. Replace the complete set together. If v1 guests remain live, restore the v1 package to drain them. |
 | WAL | Plain JSON lines on both builds, AES-GCM v1 on the development build | Replay and rewrite under the new policy. Stop downgrade before the first encrypted write. |
 | Raft entries and snapshots | Legacy entries, mutation guards 0–2 and Event guard 1, counted snapshots on the development build | All voters and learners must advertise each required guard. Keep the pre-activation snapshot and readers. |
 | etcd | Current object JSON and optional AES-GCM v1 | Use a verified offline export and fresh prefix. No direct downgrade. |

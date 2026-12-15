@@ -17,11 +17,12 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub(super) struct Client {
     socket: PathBuf,
+    boot_id: Option<String>,
 }
 
 impl Client {
-    pub(super) fn new(socket: &Path) -> Self {
-        Self { socket: socket.to_owned() }
+    pub(super) fn new(socket: &Path, boot_id: Option<&str>) -> Self {
+        Self { socket: socket.to_owned(), boot_id: boot_id.map(str::to_owned) }
     }
 
     async fn connect(&self) -> Result<UnixStream> {
@@ -50,7 +51,7 @@ impl Client {
         let name = operation.name();
         let mut stream = self.connect().await.with_context(|| format!("connect for microVM {name}"))?;
         let reply = tokio::time::timeout(timeout, async {
-            write_control(&mut stream, &Request { version: VERSION, operation }).await?;
+            write_control(&mut stream, &Request { version: VERSION, expected_boot_id: self.boot_id.clone(), operation }).await?;
             read_control::<_, Reply>(&mut stream, MAX_CONTROL_FRAME).await
         }).await.with_context(|| format!("microVM {name} timed out after {timeout:?}"))?
             .with_context(|| format!("exchange microVM {name} request"))?

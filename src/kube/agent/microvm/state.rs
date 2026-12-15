@@ -12,7 +12,10 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::super::crun::spec::ImageConfig;
-use super::super::runtime::{ContainerSpec, FilesystemGroup, LABEL_ATTEMPT, LABEL_CONTAINER, LABEL_HASH, MountSource, MountSpec, SharedVmSpec, VmBudget};
+use super::super::runtime::{
+    ContainerSpec, FilesystemGroup, LABEL_ATTEMPT, LABEL_CONTAINER, LABEL_HASH, LABEL_POD_UID,
+    LABEL_ROLE, LABEL_RUNTIME_HANDLER, MountSource, MountSpec, SharedVmSpec, VmBudget,
+};
 
 const VERSION: u32 = 1;
 
@@ -172,6 +175,18 @@ impl Sandbox {
         }
     }
 
+    /// A crash after IPAM release but before Stopped can leave a stale
+    /// address in a Deleting journal. Never flush a successor's neighbor.
+    pub(super) fn owned_address(&self, reservation: Option<Ipv4Addr>) -> Result<Option<Ipv4Addr>> {
+        if self.phase == Phase::Ready {
+            ensure!(reservation.is_some(), "live microVM sandbox has no IPAM reservation");
+        }
+        if let Some(ip) = reservation {
+            ensure!(self.address == Some(ip), "microVM address differs from its IPAM reservation");
+        }
+        Ok(reservation)
+    }
+
     pub(super) fn tap(&self) -> String {
         format!("lkv{}", &self.generation()[..12])
     }
@@ -253,7 +268,7 @@ impl Journal {
 
     pub(super) fn read(&self, id: &str) -> Result<Option<Sandbox>> {
         let path = self.record_path(id)?;
-        let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&path) {
+        let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error).with_context(|| format!("open microVM sandbox record {}", path.display())),
@@ -261,9 +276,19 @@ impl Journal {
         ensure!(file.metadata()?.is_file(), "microVM sandbox record is not a regular file");
         let record: Sandbox = serde_json::from_reader(file)
             .with_context(|| format!("decode microVM sandbox record {}", path.display()))?;
+        let handler = if record.shared.is_some() { "microvm-shared" } else { "microvm" };
         ensure!(record.version == VERSION && record.id == id && !record.pod_uid.is_empty()
-            && record.shared.as_ref().is_none_or(|member| valid_id(&member.group) && valid_id(&member.generation))
-            && record.attempts.keys().all(|id| valid_id(id)), "invalid microVM sandbox ownership record {id}");
+            && record.pod_uid.len() <= 64 && record.pod_uid.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            && record.labels.get(LABEL_POD_UID) == Some(&record.pod_uid)
+            && record.labels.get(LABEL_ROLE).is_some_and(|role| role == "sandbox")
+            && record.labels.get(LABEL_RUNTIME_HANDLER).is_some_and(|label| label == handler)
+            && !record.asset_fingerprint.is_empty() && !record.release.is_empty()
+            && (record.phase != Phase::Ready || (record.address.is_some() && record.boot_id.as_ref().is_some_and(|id| !id.is_empty())))
+            && record.shared.as_ref().is_none_or(|member| valid_id(&member.group) && valid_id(&member.generation) && member.generation != id)
+            && record.attempts.iter().all(|(id, attempt)| valid_id(id)
+                && attempt.labels.get(LABEL_POD_UID) == Some(&record.pod_uid)
+                && attempt.launch.as_ref().is_none_or(|launch| launch.spec.labels.get(LABEL_POD_UID) == Some(&record.pod_uid))),
+            "invalid microVM sandbox ownership record {id}");
         Ok(Some(record))
     }
 
@@ -278,6 +303,33 @@ impl Journal {
             }
         }
         records.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        Ok(records)
+    }
+
+    /// Under the exclusive startup lock, check all owners before recovery
+    /// can stop a generation or unmount its exports. Historical logs can
+    /// outlive a shared group and are deliberately outside this check.
+    pub(super) fn recovery_records(&self) -> Result<Vec<Sandbox>> {
+        let records = self.list()?;
+        let mut generations = HashSet::new();
+        let mut groups = HashMap::new();
+        for group in self.groups()? {
+            ensure!(generations.insert(group.generation.clone()), "duplicate shared microVM generation");
+            groups.insert(group.id.clone(), group);
+        }
+        let mut pods = HashSet::new();
+        for record in records.iter().filter(|r| r.phase != Phase::Stopped) {
+            ensure!(pods.insert(&record.pod_uid), "multiple active microVM sandboxes for one Pod");
+            if let Some(member) = &record.shared {
+                let group = groups.get(&member.group).context("microVM sandbox has no owning group")?;
+                ensure!(group.generation == member.generation && group.fingerprint == record.asset_fingerprint
+                    && group.release == record.release
+                    && (record.boot_id.is_none() || group.boot_id == record.boot_id),
+                    "microVM sandbox {} does not match its shared generation", record.id);
+            } else {
+                ensure!(generations.insert(record.id.clone()), "dedicated microVM overlaps a shared generation");
+            }
+        }
         Ok(records)
     }
 
@@ -314,7 +366,9 @@ impl Journal {
         ensure!(file.metadata()?.is_file(), "shared microVM group record must be a regular file");
         let group: GroupVm = serde_json::from_reader(file).context("decode the shared microVM group")?;
         ensure!(group.version == VERSION && group.id == id && GroupVm::identity(&group.config) == id
-            && valid_id(&group.generation), "invalid shared microVM group ownership");
+            && valid_id(&group.generation) && !group.fingerprint.is_empty() && !group.release.is_empty()
+            && (group.phase != Phase::Ready || group.boot_id.as_ref().is_some_and(|id| !id.is_empty())),
+            "invalid shared microVM group ownership");
         Ok(Some(group))
     }
 
@@ -430,7 +484,7 @@ mod tests {
         let record_path = root.join(format!("{id}.json"));
         let record = json!({
             "version": VERSION, "id": id, "pod_uid": "pod",
-            "labels": {}, "asset_fingerprint": "digest", "release": "release",
+            "labels": {(LABEL_POD_UID):"pod", (LABEL_ROLE):"sandbox", (LABEL_RUNTIME_HANDLER):"microvm"}, "asset_fingerprint": "digest", "release": "release",
             "budget": {"memory_mib": 128, "vcpus": 1, "host_memory_bytes": 201326592, "host_cpu_milli": 1000},
             "phase": "Preparing", "address": null, "boot_id": null,
             "host_ports": [], "host_port_ips": [], "attempts": {},
@@ -440,11 +494,35 @@ mod tests {
         let name = "litek8s-pv-data";
         current.volumes.insert("/.litek8s/volumes/storage".into(), name.into());
         let attempt = "d".repeat(32);
-        current.attempts.insert(attempt.clone(), Attempt { labels: HashMap::new(), launch: None, retiring: false });
+        let labels = HashMap::from([(LABEL_POD_UID.into(), current.pod_uid.clone())]);
+        current.attempts.insert(attempt.clone(), Attempt { labels, launch: None, retiring: false });
+        let ip = "10.1.0.2".parse()?;
+        current.address = Some(ip);
+        current.phase = Phase::Ready;
+        journal.save(&current)?;
+        assert!(journal.read(id).is_err(), "Ready without a boot ID");
+        current.boot_id = Some("boot".into());
+        assert!(current.owned_address(None).is_err());
+        assert_eq!(current.owned_address(Some(ip))?, Some(ip));
+        current.phase = Phase::Deleting;
+        assert_eq!(current.owned_address(None)?, None);
+        assert!(current.owned_address(Some("10.1.0.3".parse()?)).is_err());
+        for key in [LABEL_RUNTIME_HANDLER, LABEL_POD_UID] {
+            let mut wrong = current.clone();
+            wrong.labels.insert(key.into(), "other".into());
+            journal.save(&wrong)?;
+            assert!(journal.read(id).is_err());
+        }
+        let mut wrong = current.clone();
+        wrong.attempts.get_mut(&attempt).unwrap().labels.clear();
+        journal.save(&wrong)?;
+        assert!(journal.read(id).is_err());
         for shared in [None, Some(SharedMember {
             group: "a".repeat(32), generation: "b".repeat(32), cpu_milli: 50, memory_bytes: 16777216,
         })] {
             current.shared = shared;
+            let handler = if current.shared.is_some() { "microvm-shared" } else { "microvm" };
+            current.labels.insert(LABEL_RUNTIME_HANDLER.into(), handler.into());
             for phase in [Phase::Preparing, Phase::Ready, Phase::Deleting, Phase::Stopped] {
                 current.phase = phase;
                 journal.save(&current)?;
@@ -489,11 +567,36 @@ mod tests {
         assert_eq!(read.generation, generation);
         assert_eq!(read.boot_id.as_deref(), Some("boot-id"));
         assert_eq!(read.config, config);
+        let member: Sandbox = serde_json::from_value(json!({
+            "version": VERSION, "id": "a".repeat(32), "pod_uid": "pod",
+            "labels": {(LABEL_POD_UID):"pod", (LABEL_ROLE):"sandbox", (LABEL_RUNTIME_HANDLER):"microvm-shared"},
+            "shared": {"group":group.id, "generation":generation, "cpu_milli":50, "memory_bytes":16777216},
+            "asset_fingerprint":"fingerprint", "release":"release", "budget":budget,
+            "phase":"Ready", "address":"10.1.0.2", "boot_id":"boot-id", "host_ports":[], "host_port_ips":[], "attempts":{}
+        }))?;
+        journal.save(&member)?;
+        assert_eq!(journal.recovery_records()?.len(), 1);
+        let mut stale = member.clone();
+        stale.boot_id = Some("old-boot".into());
+        journal.save(&stale)?;
+        assert!(journal.recovery_records().is_err());
+        let mut conflicting = member.clone();
+        conflicting.shared = None;
+        conflicting.id = generation.clone();
+        conflicting.labels.insert(LABEL_RUNTIME_HANDLER.into(), "microvm".into());
+        journal.forget(&member.id)?;
+        journal.save(&conflicting)?;
+        assert!(journal.recovery_records().is_err());
+        journal.forget(&conflicting.id)?;
+        journal.save(&member)?;
         let replacement = SharedVmSpec { namespace_uid: "new-namespace".into(), ..config };
         assert_ne!(GroupVm::identity(&replacement), group.id);
         assert_eq!(journal.groups()?.len(), 1);
         journal.forget_group(&group.id)?;
         assert!(journal.groups()?.is_empty());
+        assert!(journal.recovery_records().is_err());
+        journal.save(&Sandbox { phase: Phase::Stopped, ..member })?;
+        assert_eq!(journal.recovery_records()?.len(), 1);
         Ok(())
     }
 }

@@ -19,7 +19,7 @@ import zlib
 HERE = Path(__file__).resolve().parent
 ASSETS = ("vmlinux", "root.img", "initrd.gz", "PACKAGES.txt")
 MANIFEST_VERSION = 1
-GUEST_PROTOCOL_VERSION = 1
+GUEST_PROTOCOL_VERSION = 2
 MODULES = (
     "kernel/drivers/block/virtio_blk.ko.gz",
     "kernel/drivers/net/virtio_net.ko.gz",

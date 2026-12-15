@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::kube::agent::crun::spec::ImageConfig;
 use crate::kube::agent::runtime::{ContainerInfo, ContainerSpec, LogOptions, RuntimeContainer, SandboxInfo, SandboxSpec};
 
-pub(super) const VERSION: u32 = 1;
+pub(super) const VERSION: u32 = 2;
 pub(super) const MAX_CONTROL_FRAME: usize = 4 * 1024 * 1024;
 pub(super) const STREAM: u32 = 1;
 
@@ -25,8 +25,22 @@ pub(crate) struct Network {
 #[derive(Debug, Deserialize, Serialize)]
 pub(super) struct Request {
     pub version: u32,
+    // Every operation opens a new vsock connection. The previous Hello
+    // cannot guarantee that this connection still reaches the same boot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_boot_id: Option<String>,
     #[serde(flatten)]
     pub operation: Operation,
+}
+
+impl Request {
+    pub(super) fn check_boot(&self, boot_id: &str) -> Result<()> {
+        match self.expected_boot_id.as_deref() {
+            Some(expected) if !expected.is_empty() && expected == boot_id => Ok(()),
+            None if matches!(self.operation, Operation::Hello | Operation::GuestStats) => Ok(()),
+            _ => bail!("microVM request does not match the current guest boot"),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -116,6 +130,23 @@ impl Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn microvm_guest_fences_lifecycle_and_stream_requests_by_boot() -> Result<()> {
+        for operation in [Operation::Inventory, Operation::WatchExits,
+            Operation::Remove { id: "sandbox".into() }, Operation::Forward { sandbox: "sandbox".into(), port: 80 }] {
+            let mut request = Request { version: VERSION, expected_boot_id: None, operation };
+            assert!(request.check_boot("boot").is_err());
+            request.expected_boot_id = Some("boot".into());
+            let request: Request = serde_json::from_slice(&serde_json::to_vec(&request)?)?;
+            assert!(request.check_boot("replacement").is_err());
+            request.check_boot("boot")?;
+        }
+        for operation in [Operation::Hello, Operation::GuestStats] {
+            Request { version: VERSION, expected_boot_id: None, operation }.check_boot("boot")?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn operation_name_excludes_request_data() {

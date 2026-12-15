@@ -28,6 +28,12 @@ impl CrunPods {
         }
     }
 
+    /// A recovery check must never allocate a replacement address.
+    pub(crate) fn vm_reservation(&self, owner: &str) -> Result<Option<Ipv4Addr>> {
+        validate_owner(owner)?;
+        self.vm_ipam()?.lock().unwrap().reservation(owner)
+    }
+
     /// The caller removes the TAP and routes before releasing the address.
     pub(crate) fn vm_release_ip(&self, owner: &str) -> Result<()> {
         validate_owner(owner)?;

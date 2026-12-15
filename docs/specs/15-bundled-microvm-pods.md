@@ -1,10 +1,12 @@
 # Spec 15 Bundled microVM Pods
 
-**Status** — Draft
+**Status** — Bundled Linux amd64 test profiles. Release qualification pending.
 
 **Date** — December 3, 2026
 
 Add an opt-in microVM backend to the litek8s node agent. A standard Kubernetes `RuntimeClass` selects it. The litek8s release supplies the VMM and guest assets, and the node keeps its built-in image store, Pod network, DNS, Service proxy, and Pod reconciliation. Use one microVM per Pod for the Kubernetes compatibility profile. A second profile lets explicitly trusted Pods share a long-lived microVM on the same litek8s node, including during standard Deployment rollouts.
+
+See the [runtime profiles](../runtime-integrations.md) for installation and drain procedures. Protocol v2 binds operations to a guest boot. Agent runs require dedicated VMs. TAP egress qualification, KVM recovery trials with these assets and matched rollout density measurements remain open.
 
 ## Kubernetes compatibility
 

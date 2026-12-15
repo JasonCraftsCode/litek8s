@@ -28,7 +28,8 @@ CGROUPS = RUNTIME_CGROUP / "microvms"
 VMS = Path("/run/litek8s/microvm")
 LABEL = "litek8s.dev.node-restriction.kubernetes.io/microvm"
 NODE = "pgo1"
-VERSION = 1
+GUEST_PROTOCOL_VERSION = 2
+VMM_PROTOCOL_VERSION = 1
 MAX_RESPONSE = 4096
 KVM_GET_API_VERSION = 0xAE00
 KVM_CREATE_VM = 0xAE01
@@ -69,7 +70,7 @@ def control(path, command, *, vsock=False):
                 client.sendall(b"CONNECT 1025\n")
                 if not re.fullmatch(rb"OK [0-9]+\n", stream.readline(64)):
                     raise RuntimeError("Dragonball refused the guest vsock connection")
-                payload = json.dumps({"type": command, "version": VERSION}).encode()
+                payload = json.dumps({"type": command, "version": GUEST_PROTOCOL_VERSION}).encode()
                 client.sendall(struct.pack("!IBI", len(payload) + 5, 0, 0) + payload)
                 size, = struct.unpack("!I", exact(stream, 4))
                 if not 5 <= size <= MAX_RESPONSE:
@@ -131,7 +132,7 @@ def record_for(work, pod):
         raise RuntimeError(f"invalid microVM generation {generation!r}")
     sockdir = VMS / generation
     status = control(sockdir / "control.sock", "status")
-    if status.get("version") != VERSION or status.get("state") != "running":
+    if status.get("version") != VMM_PROTOCOL_VERSION or status.get("state") != "running":
         raise RuntimeError(f"microVM VMM is not running: {status}")
     pid = int(status["pid"])
     if pid <= 1:
@@ -148,7 +149,7 @@ def record_for(work, pod):
         work.vmm_profiles.pin(generation, sockdir)
     greeting = control(sockdir / "vsock.sock", "hello", vsock=True)
     boot = boot_uuid(greeting.get("boot_id"))
-    if (greeting.get("version") != VERSION or greeting.get("type") != "ready"
+    if (greeting.get("version") != GUEST_PROTOCOL_VERSION or greeting.get("type") != "ready"
             or boot != sandbox["boot_id"] or boot == Path("/proc/sys/kernel/random/boot_id").read_text().strip()):
         raise RuntimeError("microVM guest hello did not match the recorded guest boot")
     return {"boot_id": boot, "vm_id": generation, "sandbox_id": sandbox["id"], "pod_uid": pod_uid,

@@ -30,7 +30,7 @@ use super::runtime::{
 use super::volumes::{self, Prepared};
 use super::{Agent, ImageError, ImagePull, ImagePullPolicy, Link, PodView};
 use crate::kube::controllers::util::hash_of;
-use crate::kube::{quantity, resize};
+use crate::kube::{microvm_shared, quantity, resize};
 
 pub(crate) enum PodMsg {
     Update(Value),
@@ -1126,9 +1126,24 @@ impl<R: PodRuntime> Worker<R> {
         }
         let mut running_sandboxes = mine.iter().filter(|c| is_sandbox(c) && c.state == RuntimeContainerState::Running);
         let class = s(&self.pod, "/spec/runtimeClassName");
-        if !crate::kube::microvm_shared::class_uid(&self.pod).is_null()
-            && running_sandboxes.clone().any(|sandbox| runtime.container_scheme(&sandbox.id) != "microvm"
-                || sandbox.labels.get(LABEL_RUNTIME_HANDLER).is_none_or(|handler| handler != crate::kube::microvm_shared::HANDLER)) {
+        let shared = !microvm_shared::class_uid(&self.pod).is_null();
+        let dedicated = microvm_shared::dedicated(&self.pod) || microvm_shared::agent_run(&self.pod);
+        let incompatible = |sandbox: &RuntimeContainer| {
+            let vm = runtime.container_scheme(&sandbox.id) == "microvm";
+            let handler = sandbox.labels.get(LABEL_RUNTIME_HANDLER).map(String::as_str);
+            if dedicated {
+                // A CRI handler is opaque to this node. Preserve ordinary CRI
+                // forwarding, but never treat it as evidence for an agent run.
+                let external = matches!(runtime.runtime_handlers(), RuntimeHandlers::External);
+                shared || handler != Some("microvm") || (!vm && !external)
+                    || (microvm_shared::agent_run(&self.pod) && (!vm || !self.untrusted()))
+            } else if shared {
+                !vm || handler != Some(microvm_shared::HANDLER)
+            } else {
+                vm && handler == Some(microvm_shared::HANDLER)
+            }
+        };
+        if running_sandboxes.clone().any(incompatible) {
             if !self.deleting() {
                 self.remove_runtime_objects(Duration::from_secs(MIN_STOP_GRACE_SECONDS)).await?;
             }
@@ -1947,11 +1962,18 @@ impl<R: PodRuntime> Worker<R> {
     async fn resolve_runtime_handler(&self) -> anyhow::Result<(String, Option<super::runtime::SharedVmSpec>)> {
         let class = s(&self.pod, "/spec/runtimeClassName");
         if class.is_empty() {
+            microvm_shared::check_dedicated(&self.pod, None).map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(microvm_shared::class_uid(&self.pod).is_null(), "missing shared microVM RuntimeClass");
             return Ok((String::new(), None));
         }
         let link = self.agent.link().context("disconnected from the API server")?;
         let runtime_class = self.lookup_runtime_class(&link, class).await?
             .with_context(|| format!("RuntimeClass {class:?} not found"))?;
+        microvm_shared::check_dedicated(&self.pod, Some(&runtime_class)).map_err(anyhow::Error::msg)?;
+        if microvm_shared::agent_run(&self.pod) {
+            anyhow::ensure!(self.untrusted() && matches!(self.agent.runtime().runtime_handlers(), RuntimeHandlers::CrunWithMicrovm),
+                "agent runs require a dedicated bundled microVM and the untrusted workload guard");
+        }
         let handler = self.check_runtime_class_handler(class, &runtime_class)?;
         let shared = if handler == crate::kube::microvm_shared::HANDLER {
             anyhow::ensure!(crate::kube::microvm_shared::class_uid(&self.pod).is_string(),
@@ -4093,12 +4115,19 @@ mod tests {
             Cri,
             Microvm,
             MicrovmWithSharedGrant,
+            MicrovmWithDedicatedGrant,
+            AgentRunCri,
             MicrovmWithoutGrant,
         }
         use Backend::*;
 
         for (backend, class, handler, existing, expected) in [
             (Docker, None, None, Absent, Ok(Some(""))),
+            (MicrovmWithDedicatedGrant, Some("isolated"), Some("crun"), Absent, Err("dedicated microvm handler")),
+            (MicrovmWithDedicatedGrant, Some("isolated"), Some("crun"), Mixed, Err("dedicated microvm handler")),
+            (MicrovmWithDedicatedGrant, Some("isolated"), Some("microvm-shared"), Absent, Err("dedicated microvm handler")),
+            (MicrovmWithDedicatedGrant, None, None, Absent, Err("dedicated microvm handler")),
+            (AgentRunCri, Some("isolated"), Some("microvm"), Absent, Err("dedicated bundled microVM")),
             (Docker, Some("isolated"), Some("docker"), Absent, Ok(Some("docker"))),
             (Cri, Some("isolated"), Some("microvm"), Absent, Ok(Some("microvm"))),
             (Cri, Some("isolated"), Some("microvm-shared"), Absent, Err("handler \"microvm-shared\"")),
@@ -4118,8 +4147,8 @@ mod tests {
         ] {
             let root = tempfile::tempdir()?;
             let mut runtime = FakeRuntime::default();
-            runtime.cri = matches!(backend, Cri);
-            runtime.microvm = matches!(backend, Microvm | MicrovmWithSharedGrant | MicrovmWithoutGrant);
+            runtime.cri = matches!(backend, Cri | AgentRunCri);
+            runtime.microvm = matches!(backend, Microvm | MicrovmWithSharedGrant | MicrovmWithDedicatedGrant | MicrovmWithoutGrant);
             if matches!(existing, Recorded | Mixed) {
                 let mut labels = HashMap::from([(LABEL_POD_UID.into(), "uid".into()), (LABEL_ROLE.into(), "sandbox".into())]);
                 labels.insert(LABEL_RUNTIME_HANDLER.into(), "docker".into());
@@ -4182,6 +4211,12 @@ mod tests {
             });
             if let Some(class) = class {
                 pod["spec"]["runtimeClassName"] = json!(class);
+            }
+            if matches!(backend, MicrovmWithDedicatedGrant | AgentRunCri) {
+                pod["metadata"]["annotations"] = json!({(microvm_shared::DEDICATED): "true"});
+                if matches!(backend, AgentRunCri) {
+                    pod["metadata"]["annotations"][microvm_shared::RUN_KEYS[0]] = json!("run");
+                }
             }
             if matches!(backend, MicrovmWithSharedGrant) {
                 pod["metadata"]["annotations"] = json!({(crate::kube::microvm_shared::CLASS_UID): "old-class"});

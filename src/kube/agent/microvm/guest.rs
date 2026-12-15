@@ -66,6 +66,9 @@ impl Guest {
     }
 
     async fn command(&self, request: Request) -> Result<Answer> {
+        if request.version == super::wire::VERSION {
+            request.check_boot(&self.boot_id)?;
+        }
         if request.version != super::wire::VERSION || matches!(request.operation, Operation::Hello) {
             return Ok(Answer::Reply(super::hello(request.version, &self.boot_id)));
         }

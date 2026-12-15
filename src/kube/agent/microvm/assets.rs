@@ -58,6 +58,18 @@ pub(crate) fn install_paths(bin: &Path) -> Result<(PathBuf, PathBuf)> {
     Ok((prefix.join("share/litek8s/microvm"), bin.join("litek8s-microvm-vmm")))
 }
 
+/// A populated parent includes VMs with no active Pod, such as a warm
+/// shared guest. Its original agent and package must remain available.
+fn require_drained(cgroup: &Path) -> Result<()> {
+    if !cgroup.try_exists()? {
+        return Ok(());
+    }
+    let events = fs::read_to_string(cgroup.join("cgroup.events")).context("verify microVM drain before replacing assets")?;
+    ensure!(events.lines().find(|line| line.starts_with("populated ")) == Some("populated 0"),
+        "drain microVM Pods and wait for idle guests to exit before replacing their release assets");
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn stage_package(source: &Path, source_helper: &Path, directory: &Path, helper: &Path) -> Result<bool> {
     use std::io;
@@ -102,6 +114,9 @@ pub(crate) fn stage_package(source: &Path, source_helper: &Path, directory: &Pat
         Ok(file) => hash(file)? == hash(helper_stage.reopen()?)?,
         Err(_) => false,
     };
+    if !same_assets || !same_helper {
+        require_drained(Path::new("/sys/fs/cgroup/litek8s/microvms"))?;
+    }
     if !same_assets {
         if directory.try_exists()? {
             trusted_directory(directory)?;
@@ -574,6 +589,21 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn microvm_upgrade_requires_a_confirmed_drain_including_idle_guests() -> Result<()> {
+        let node = tempfile::tempdir()?;
+        let root = node.path().join("microvms");
+        require_drained(&root)?;
+        fs::create_dir(&root)?;
+        assert!(require_drained(&root).is_err());
+        for events in ["populated 1\nfrozen 0\n", "frozen 0\n", "populated unknown\n"] {
+            fs::write(root.join("cgroup.events"), events)?;
+            assert!(require_drained(&root).is_err());
+        }
+        fs::write(root.join("cgroup.events"), "populated 0\nfrozen 0\n")?;
+        require_drained(&root)
+    }
 
     fn fixture(directory: &Path) -> (Value, [u8; 32]) {
         let running = Sha256::digest(b"fixture release binary").into();

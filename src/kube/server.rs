@@ -4225,7 +4225,7 @@ fn finish_pod_update(rt: &ResourceType, name: &str, old: &Value, new: &mut Value
     if before != after && !(before.is_object() && after.is_object() && super::resize::lists_equal(before, after)) {
         errs.push("spec.overhead: Forbidden: field is immutable".into());
     }
-    for stamp in super::microvm_shared::POD_STAMPS {
+    for stamp in super::microvm_shared::POD_STAMPS.into_iter().chain(super::microvm_shared::RUN_KEYS) {
         if new["metadata"]["annotations"][stamp] != old["metadata"]["annotations"][stamp] {
             errs.push(format!("metadata.annotations[{stamp}]: Forbidden: field is immutable"));
         }
@@ -4651,7 +4651,8 @@ impl ApiState {
             return Err(ApiError::bad_request("binding target kind must be Node"));
         }
         let annotations = binding.pointer("/metadata/annotations").and_then(Value::as_object);
-        if let Some(stamp) = super::microvm_shared::POD_STAMPS.into_iter().find(|key| annotations.is_some_and(|map| map.contains_key(*key))) {
+        if let Some(stamp) = super::microvm_shared::POD_STAMPS.into_iter().chain(super::microvm_shared::RUN_KEYS)
+            .find(|key| annotations.is_some_and(|map| map.contains_key(*key))) {
             return Err(ApiError::invalid_fields(&binding_type, name, &[
                 format!("metadata.annotations[{stamp}]: Forbidden: field is immutable"),
             ]));
@@ -9557,6 +9558,8 @@ impl ApiState {
                     annotations.remove(stamp);
                 }
             }
+            super::microvm_shared::check_dedicated(obj, runtime_class.as_ref())
+                .map_err(|reason| ApiError::new(StatusCode::FORBIDDEN, "Forbidden", reason))?;
             if let Some(class) = runtime_class.as_ref().filter(|class| super::microvm_shared::is_shared(class)) {
                 let group = super::microvm_shared::authorize(obj, class, namespace.as_ref()).map_err(|reason| {
                     ApiError::new(StatusCode::FORBIDDEN, "Forbidden", format!("pods \"{}\" is forbidden: {reason}", name_of(obj)))
@@ -9632,7 +9635,14 @@ impl ApiState {
     ) -> Result<(Value, Option<Value>), ApiError> {
         let runtime_class = attrs.rt.group == "node.k8s.io" && attrs.rt.plural == "runtimeclasses";
         let class_uid = runtime_class.then(|| meta(&obj).get("uid").cloned()).flatten();
+        let run = (is_pods(attrs.rt) && attrs.operation == "CREATE" && attrs.sub.is_none() && super::microvm_shared::agent_run(&obj))
+            .then(|| super::microvm_shared::RUN_KEYS.map(|key| obj["metadata"]["annotations"][key].clone()));
         let admission::Mutation { mutated, submitted } = admission::mutate(self, attrs, &mut obj).await?;
+        if let Some(run) = run && super::microvm_shared::RUN_KEYS.into_iter().zip(run)
+            .any(|(key, before)| obj["metadata"]["annotations"][key] != before)
+        {
+            return Err(ApiError::invalid(attrs.rt, attrs.name, "admission cannot change the agent run or attempt identity"));
+        }
         if let Some(submitted) = &submitted {
             self.settle_policy_write(attrs, submitted, &mut obj)?;
         }

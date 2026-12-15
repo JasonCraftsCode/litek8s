@@ -14,6 +14,7 @@ pub(super) const RESOURCE: &str = "shared-microvm-group";
 pub(super) const CLASS_UID: &str = "litek8s.dev/microvm-shared-class-uid";
 pub(super) const HOST_BUDGET: &str = "litek8s.dev/microvm-shared-host-budget";
 pub(super) const NODE_GROUPS: &str = "litek8s.dev/microvm-shared-reservations";
+pub(super) const RUN_KEYS: [&str; 2] = ["litek8s.dev/run-id", "litek8s.dev/attempt-id"];
 pub(super) const DEDICATED: &str = "litek8s.dev/microvm-dedicated";
 pub(super) const POD_STAMPS: [&str; 3] = [CLASS_UID, HOST_BUDGET, DEDICATED];
 const NAMESPACE_UID: &str = "litek8s.dev/microvm-shared-namespace-uid";
@@ -107,6 +108,21 @@ pub(super) fn dedicated(pod: &Value) -> bool {
     annotation(pod, DEDICATED) == "true"
 }
 
+/// Run metadata conveys no authority. Even a partial identity can only
+/// restrict runtime selection, never grant access to a VM or namespace.
+pub(super) fn agent_run(pod: &Value) -> bool {
+    RUN_KEYS.iter().any(|key| !annotation(pod, key).is_null())
+}
+
+pub(super) fn check_dedicated(pod: &Value, class: Option<&Value>) -> Result<(), &'static str> {
+    if (dedicated(pod) || agent_run(pod))
+        && !class.is_some_and(|rc| rc["handler"] == "microvm" && !is_deleting(rc))
+    {
+        return Err("spec.runtimeClassName must select a live dedicated microvm handler");
+    }
+    Ok(())
+}
+
 pub(super) fn class_uid(pod: &Value) -> &Value {
     annotation(pod, CLASS_UID)
 }
@@ -162,6 +178,9 @@ pub(super) fn validate_class(class: &Value, old: Option<&Value>, errors: &mut Ve
 }
 
 pub(super) fn authorize<'a>(pod: &Value, class: &'a Value, namespace: Option<&Value>) -> Result<Group<'a>, &'static str> {
+    if agent_run(pod) || dedicated(pod) {
+        return Err("agent runs and dedicated microVM Pods cannot join a shared microVM");
+    }
     let config = parse(class).map_err(|_| "shared microVM RuntimeClass has an invalid group grant")?;
     if !class.pointer("/metadata/name").and_then(Value::as_str)
         .is_some_and(|name| !name.is_empty() && pod["spec"]["runtimeClassName"] == name)
@@ -187,6 +206,7 @@ pub(super) fn authorize<'a>(pod: &Value, class: &'a Value, namespace: Option<&Va
 /// Resolve an admitted Pod using fresh class and namespace records. The
 /// server's class stamp prevents joining a replacement class with the same name.
 pub(super) fn for_pod<'a>(pod: &Value, class: Option<&'a Value>, namespace: Option<&Value>) -> Result<Option<Group<'a>>, &'static str> {
+    check_dedicated(pod, class)?;
     if let Some(class) = class.filter(|class| is_shared(class)) {
         let group = authorize(pod, class, namespace)?;
         if class_uid(pod) != group.class_uid {
@@ -216,6 +236,47 @@ pub(crate) fn requests(spec: &Value) -> (u64, u64) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn microvm_agent_run_identity_survives_admission_and_cannot_be_removed() {
+        let api = crate::kube::server::ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        for handler in ["crun", "microvm"] {
+            api.create_object("node.k8s.io", "runtimeclasses", None, json!({
+                "metadata":{"name":handler}, "handler":handler
+            })).unwrap();
+        }
+        let mut pod = json!({
+            "metadata":{"name":"run","annotations":{(RUN_KEYS[0]):"run-1",(RUN_KEYS[1]):"attempt-1"}},
+            "spec":{"containers":[{"name":"agent","image":"test:v1"}]}
+        });
+        let create = |pod: &Value| api.create_object("", "pods", Some("default"), pod.clone());
+        assert!(create(&pod).unwrap_err().message.contains("dedicated"));
+        pod["spec"]["runtimeClassName"] = json!("crun");
+        assert!(create(&pod).unwrap_err().message.contains("dedicated"));
+        pod["spec"]["runtimeClassName"] = json!("microvm");
+        let admitted = create(&pod).unwrap();
+        assert!(dedicated(&admitted));
+        for key in RUN_KEYS {
+            let mut changed = admitted.clone();
+            changed["metadata"]["annotations"].as_object_mut().unwrap().remove(key);
+            assert!(api.update_object("", "pods", changed).unwrap_err().message.contains(key));
+        }
+    }
+
+    #[test]
+    fn dedicated_microvm_and_agent_runs_reject_runtime_class_replacement() {
+        let dedicated_class = json!({"handler": "microvm"});
+        let shared = json!({"handler": HANDLER});
+        for key in [DEDICATED, RUN_KEYS[0], RUN_KEYS[1]] {
+            let pod = json!({"metadata":{"annotations":{(key):"true"}}});
+            assert!(for_pod(&pod, Some(&dedicated_class), None).unwrap().is_none());
+            assert!(authorize(&pod, &shared, None).err().unwrap().contains("cannot join"));
+            for class in [None, Some(shared.clone()), Some(json!({"handler":"crun"})),
+                Some(json!({"handler":"microvm","metadata":{"deletionTimestamp":"now"}}))] {
+                assert!(for_pod(&pod, class.as_ref(), None).err().unwrap().contains("dedicated"));
+            }
+        }
+    }
 
     #[test]
     fn shared_microvm_host_budget_rounds_at_guest_boundaries_and_bounds_reports() {

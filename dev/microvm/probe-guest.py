@@ -8,7 +8,7 @@ import struct
 import uuid
 
 
-VERSION = 1
+VERSION = 2
 MAX_FRAME = 4096
 
 

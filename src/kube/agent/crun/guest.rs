@@ -182,11 +182,11 @@ impl GuestCrun {
         validate_id(id)?;
         validate_sandbox(spec)?;
         network.validate()?;
-        ensure!(network.shared == (spec.runtime_handler == "microvm-shared"), "guest network mode differs from the sandbox runtime handler");
+        ensure!(spec.runtime_handler == if network.shared { "microvm-shared" } else { "microvm" }, "guest network mode differs from the sandbox runtime handler");
         let digest = request_digest(json!([spec, network, pool]))?;
         let mut mode = self.operations.lock().await;
         ensure_not_retired(&self.pods.inner.root, id)?;
-        GuestMode::configure(&mut mode, &self.pods.inner.cgroup_root, network.shared, pool)?;
+        GuestMode::configure(&mut mode, &self.pods.inner.cgroup_root, id, &spec.labels[LABEL_POD_UID], network.shared, pool)?;
         let dir = self.pods.sandbox_dir(id);
         let shared_guest_ip = network.shared.then_some(network.address);
         ensure!(self.pods.read_container_meta_strict(id)?.is_none(), "guest sandbox ID {id} already belongs to a container");

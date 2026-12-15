@@ -215,6 +215,13 @@ if [ -d "$microvm" ] || [ -f "$helper" ]; then
     fi
   done
   if [ "$microvm_changed" = 1 ]; then
+    # The parent includes idle shared guests. Leave their matching agent,
+    # VMM and guest files in place until the old release finishes draining.
+    vm_cgroup=/sys/fs/cgroup/litek8s/microvms
+    if $SUDO test -d "$vm_cgroup"; then
+      $SUDO grep -qx 'populated 0' "$vm_cgroup/cgroup.events" ||
+        die "drain microVM Pods and wait for idle guests to exit before replacing their release assets"
+    fi
     $SUDO mkdir -p "$share"
     asset_stage="$($SUDO mktemp -d "$share/.microvm.XXXXXXXX")"
     for file in $microvm_files; do

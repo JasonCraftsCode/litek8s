@@ -1,10 +1,12 @@
 # Especificación 15 · Pods con microVM integradas
 
-Estado — Borrador
+Estado — Perfiles de prueba integrados en Linux amd64. Validación de la versión pendiente.
 
 3 de diciembre de 2026
 
 Agregue un backend de microVM de opt-in al agente de nodo litek8s. Una `RuntimeClass` estándar de Kubernetes lo selecciona. La versión de litek8s proporciona los activos de la microVM y los recursos de invitado, y el nodo mantiene su almacenamiento de imagen integrado, red de Pod, DNS, proxy de servicio y reconciliación de Pod. Utilice una microVM por Pod para el perfil de compatibilidad de Kubernetes. Un segundo perfil permite que Pods de confianza explícita compartan una microVM de larga duración en el mismo nodo litek8s, incluso durante las implementaciones estándar.
+
+Consulte los [perfiles de ejecución](../runtime-integrations.md) para instalar y drenar los invitados. El protocolo v2 vincula las operaciones al arranque del invitado. Las ejecuciones de agentes requieren una VM dedicada. Siguen pendientes la validación del control de salida por TAP, las pruebas de recuperación en KVM con estos recursos y la medición de densidad con una actualización gradual.
 
 ## Compatibilidad con Kubernetes
 

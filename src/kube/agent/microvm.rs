@@ -138,7 +138,7 @@ mod tests {
     async fn guest_hello_negotiates_protocol_and_reports_boot_identity() -> anyhow::Result<()> {
         for version in [VERSION, VERSION + 1] {
             let (mut host, mut guest) = tokio::io::duplex(1024);
-            write_control(&mut host, &Request { version, operation: Operation::Hello }).await?;
+            write_control(&mut host, &Request { version, expected_boot_id: None, operation: Operation::Hello }).await?;
             let request: Request = read_control(&mut guest, MAX_CONTROL_FRAME).await?;
             assert!(matches!(request.operation, Operation::Hello));
             write_control(&mut guest, &hello(request.version, "boot-id")).await?;

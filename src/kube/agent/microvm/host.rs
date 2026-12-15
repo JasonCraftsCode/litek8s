@@ -163,7 +163,24 @@ impl Host {
             node_dir: node_dir.to_owned(), crun, assets, journal: ownership.journal, _lock: ownership.lock,
             memory_budget, cpu_budget, operations: Mutex::new(()), exits,
         });
-        for mut record in host.journal.list()? {
+        let records = host.journal.recovery_records()?;
+        // A manual replacement can bypass installer checks. Never issue
+        // incompatible RPCs or retire an older, still populated generation.
+        let check_generation = |id: &str, fingerprint: &str, release: &str| -> Result<bool> {
+            let live = Process::new(id)?.populated()?;
+            ensure!(!live || (fingerprint == host.assets.identity.fingerprint && release == host.assets.identity.release),
+                "live microVM {id} requires its original release assets; restore them and drain before upgrading");
+            Ok(live)
+        };
+        for group in host.journal.groups()? {
+            check_generation(&group.generation, &group.fingerprint, &group.release)?;
+        }
+        for record in records.iter().filter(|record| record.phase != Phase::Stopped) {
+            if check_generation(record.generation(), &record.asset_fingerprint, &record.release)? && record.phase == Phase::Ready {
+                record.owned_address(host.crun.vm_reservation(&record.lease())?)?;
+            }
+        }
+        for mut record in records {
             if matches!(record.phase, Phase::Preparing | Phase::Deleting) {
                 host.cleanup(&mut record).await.context("recover microVM sandbox teardown")?;
             }
@@ -244,7 +261,8 @@ impl Host {
     }
 
     fn client(record: &Sandbox) -> Result<Client> {
-        Ok(Client::new(&Process::new(record.generation())?.socket()))
+        let boot_id = record.boot_id.as_deref().filter(|id| !id.is_empty()).context("missing microVM guest boot identity")?;
+        Ok(Client::new(&Process::new(record.generation())?.socket(), Some(boot_id)))
     }
 
     fn sandbox_scratch(&self, sandbox: &str) -> PathBuf {
@@ -274,7 +292,7 @@ impl Host {
 
     async fn verify_guest(record: &Sandbox) -> Result<()> {
         let reply = Self::client(record)?.call(Operation::Hello, Duration::from_secs(2)).await?;
-        ensure!(matches!(reply, Reply::Ready { boot_id, release, .. }
+        ensure!(matches!(reply, Reply::Ready { version: super::wire::VERSION, boot_id, release }
             if Some(&boot_id) == record.boot_id.as_ref() && release == record.release),
             "microVM guest identity changed");
         Ok(())
@@ -291,6 +309,7 @@ impl Host {
             if record.phase == Phase::Ready && Process::new(record.generation())?.populated()? {
                 ensure!(record.shared.as_ref().map(|member| member.group.clone()) == spec.shared_vm.as_ref().map(super::state::GroupVm::identity),
                     "existing microVM sandbox belongs to a different runtime group");
+                record.owned_address(self.crun.vm_reservation(&record.lease())?)?;
                 Self::verify_guest(&record).await?;
                 match Self::guest_sandbox_state(&record).await? {
                     RuntimeContainerState::Running => return Ok(SandboxInfo {
@@ -390,12 +409,12 @@ impl Host {
         // through sandbox preparation, before they can start any workload.
         let bootstrap_cpu = budget.host_cpu_milli.max(self.cpu_budget.min(1000));
         let start = process.start(&self.assets, budget.memory_mib, budget.vcpus, budget.host_memory_bytes, bootstrap_cpu);
-        let client = Client::new(&process.socket());
+        let client = Client::new(&process.socket(), None);
         // Start the timeout only after the VMM launch has settled.
         let handshake = async {
             let boot_id = loop {
                 match client.call(Operation::Hello, Duration::from_secs(2)).await {
-                    Ok(Reply::Ready { boot_id, release: guest_release, .. }) => {
+                    Ok(Reply::Ready { version: super::wire::VERSION, boot_id, release: guest_release }) => {
                         ensure!(!boot_id.is_empty() && guest_release == release, "unexpected microVM guest release or boot ID");
                         break boot_id;
                     }
@@ -413,7 +432,7 @@ impl Host {
             };
             // Hello can succeed before virtiofs and the guest's crun service
             // are ready. Initialize the service while bootstrap capacity lasts.
-            let inventory = client.call(Operation::Inventory, SANDBOX_TIMEOUT).await
+            let inventory = Client::new(&process.socket(), Some(&boot_id)).call(Operation::Inventory, SANDBOX_TIMEOUT).await
                 .context("initialize the microVM filesystem export and guest runtime")?;
             ensure!(matches!(inventory, Reply::Inventory { containers } if containers.is_empty()),
                 "new microVM guest returned a nonempty or invalid inventory");
@@ -443,7 +462,8 @@ impl Host {
                 ensure!(!process.populated()?, "shared microVM sandbox teardown failed: {error:#}");
             }
             self.release_attempt_storage(record, &process)?;
-            if let Some(address) = record.address {
+            if record.address.is_some()
+                && let Some(address) = record.owned_address(self.crun.vm_reservation(&record.lease())?)? {
                 process.remove_member_endpoint(address).await?;
             }
             self.crun.sync_hostports().await?;
@@ -526,7 +546,7 @@ impl Host {
             return Ok(None);
         }
         Self::verify_guest(&record).await?;
-        Ok(record.address.map(|ip| ip.to_string()))
+        Ok(record.owned_address(self.crun.vm_reservation(&record.lease())?)?.map(|ip| ip.to_string()))
     }
 
     pub(in crate::kube::agent) fn sandbox_netdev(&self, id: &str) -> Option<String> {
@@ -648,7 +668,7 @@ impl Host {
         if let Some(ready) = records.iter().find(|record| record.phase == Phase::Ready) {
             let process = Process::new(ready.generation())?;
             live = process.populated().unwrap_or(true);
-            if live && process.alive().await.unwrap_or(false)
+            if live && process.alive().await.unwrap_or(false) && Self::verify_guest(ready).await.is_ok()
                 && let Ok(Reply::Inventory { containers }) = Self::client(ready)?.call(Operation::Inventory, Duration::from_secs(2)).await {
                 states.extend(containers.into_iter().map(|item| (item.id, item.state)));
                 for record in records.iter().filter(|record| record.phase == Phase::Ready) {
@@ -678,7 +698,9 @@ impl Host {
         let _held = self.operations.lock().await;
         let Some((mut record, attempt)) = self.lookup(id)? else { return Ok(()) };
         if let Some(attempt) = attempt {
-            if record.phase == Phase::Ready && Process::new(record.generation())?.alive().await? {
+            if record.phase == Phase::Ready && Process::new(record.generation())?.populated()? {
+                // A lost helper socket is inconclusive while the cgroup is
+                // populated. Require a guest acknowledgement before success.
                 let timeout = grace.saturating_add(RPC_TIMEOUT);
                 // The client is bound to this generation and the immutable
                 // attempt ID. No journal mutation follows the reply.

@@ -99,6 +99,10 @@ Check that the container ID starts with `microvm://` and the boot ID differs fro
 
 The test profile uses one VM per Pod. It accepts disk-backed and memory-backed `emptyDir`, projected Pod files, and filesystem claims with built-in local storage. Memory-backed volumes are guest tmpfs mounts shared by the Pod's containers across container restarts. Their size is capped by the guest memory budget, the effective Pod memory limit, and the volume's `sizeLimit` when set. The profile rejects host namespaces, privileged containers, host devices, custom sysctls, AppArmor and SELinux settings, `Localhost` seccomp profiles, mount propagation, `hostPath`, CSI, image volumes, and generic ephemeral volumes. In-place resize is outside this test profile. Drain the microVM Pods before disabling the backend or replacing its release assets.
 
+Admission records the dedicated handler. Deleting the RuntimeClass or recreating it with another handler cannot move a replacement sandbox to that handler. A dedicated guest keeps its first sandbox ID and Pod UID for the entire boot, including after a failed setup.
+
+Either `litek8s.dev/run-id` or `litek8s.dev/attempt-id` marks a Pod as an [agent run](specs/16j-agent-runs.md). It requires a dedicated RuntimeClass with handler `microvm`. The node also requires the bundled backend and the untrusted workload guard. The annotations grant no authority. Real untrusted agent runs still require qualification of host policy and TAP egress enforcement.
+
 ### Shared microVM test profile
 
 The `microvm-shared` handler assigns separate Pod sandboxes to one guest per eligible node and group. Shared mode is for trusted services. Use the protected microVM node label in the class selector, and pin both revisions of a Deployment to the same node for a rollout in the existing guest.
@@ -121,6 +125,8 @@ The shared guest network uses one IPv4 VEPA macvlan per Pod. It requires MAC lea
 Size the group for active replicas plus the Deployment's surge. If a Pod has no effective workload request for CPU or memory, it reserves 25m CPU or 16 MiB memory for the omitted resource, plus any fixed overhead. The scheduler charges the group once per node, including while the guest stays warm. The host CPU reservation is the group capacity with a minimum of 250m. Round the memory capacity up to a whole MiB, add 64 MiB for the guest system with a minimum guest size of 256 MiB, then add 64 MiB for the host helper. For example, a 96 MiB group reserves 320 MiB on the node. The node agent reports live reservations in the Node annotation `litek8s.dev/microvm-shared-reservations`. After guest teardown, allow one heartbeat for the scheduler to see released capacity. A VM failure affects every Pod in that group on the node.
 
 ### Inspect and maintain microVM nodes
+
+Guest protocol v2 checks the guest boot ID on every sandbox operation, including streams. The VMM control protocol remains at version 1. Drain v1 guests before upgrading. If the agent refuses a live VM after an asset change, restore the original package and drain that VM. For ownership errors, preserve the journal and IPAM leases. Check the Pod UID, VM generation and reserved address before retrying. A disconnected control socket alone does not establish VM loss.
 
 For a dedicated VM, the agent sizes guest memory from the higher of the effective Pod request and limit, rounded up to MiB, plus 64 MiB for the guest system. The guest minimum is 256 MiB. If neither value is set the guest gets 256 MiB. The VMM cgroup adds another 64 MiB. Steady CPU capacity is at least 250m. These are allocation rules for the test profile. Set RuntimeClass overhead from measurements on your node before planning workload density.
 

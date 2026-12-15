@@ -51,7 +51,7 @@ La generación 1 es el formato común. Cada componente conserva su versión.
 | API Kubernetes y CRD | Versiones anunciadas y versiones servidas y almacenadas de cada CRD | Mantenga las antiguas hasta migrar clientes y objetos. Revierta antes de retirar un lector. |
 | Trabajador | Agente v1 y extensiones Hello | La incorporación comprueba ambos lectores. Sin anuncio se usa la base heredada. Use solo extensiones anunciadas y drene antes de retirarlas. |
 | Monitor OCI | PID heredado o independiente v1, registros nuevos v1 | Adopte al propietario registrado y drene antes de retirar el lector. |
-| Recursos de VM | Manifiesto, protocolo y estado v1, versión exacta del invitado | Conserve los recursos hasta el drenaje y sustituya el conjunto completo. |
+| Recursos de VM | Manifiesto, estado y control del VMM v1. Protocolo del invitado v2, versión exacta del invitado | Antes de actualizar o revertir, drene con la versión original y espere a que salgan los invitados compartidos inactivos. Sustituya el conjunto completo. Si quedan VM v1 activas, restaure el paquete v1 para drenarlas. |
 | WAL | Líneas JSON en ambas versiones y AES-GCM v1 en desarrollo | Reproduzca y reescriba con la nueva política. Detenga la reversión antes de la primera escritura cifrada. |
 | Entradas y capturas Raft | Entradas antiguas, protecciones 0–2 y de eventos 1, capturas con recuento en desarrollo | Cada votante y aprendiz debe anunciar las protecciones necesarias. Conserve la captura y los lectores previos. |
 | etcd | JSON actual y AES-GCM v1 opcional | Use una exportación verificada sin conexión y un prefijo nuevo. Sin reversión directa. |
