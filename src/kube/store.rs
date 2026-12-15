@@ -506,6 +506,8 @@ impl Store {
         let (objects, rv, wal) = match data_dir {
             None => (BTreeMap::new(), 0, None),
             Some(dir) => {
+                use crate::compatibility::{self, Storage};
+                compatibility::check_data_dir(dir)?;
                 std::fs::create_dir_all(dir)
                     .with_context(|| format!("failed to create {}", dir.display()))?;
                 super::server::restrict_private_dir(dir);
@@ -526,7 +528,10 @@ impl Store {
                             .with_context(|| format!("failed to open {}", path.display()));
                     }
                 };
+                let storage = if encryption.is_some() { Storage::WalPolicy } else { Storage::Wal };
+                compatibility::record(dir, storage, false)?;
                 let wal = write_compacted(path, &objects, rv, encryption, lock)?;
+                compatibility::record(dir, storage, true)?;
                 (objects, rv, Some(wal))
             }
         };

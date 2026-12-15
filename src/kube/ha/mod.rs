@@ -133,6 +133,8 @@ pub struct Cluster {
 /// What a joining server needs to be one of the cluster's servers.
 #[derive(Serialize, Deserialize)]
 struct BootstrapData {
+    #[serde(default)]
+    compatibility: crate::compatibility::Reader,
     tls: String,
     /// base64 of the PKCS#8 key.
     sa_key: String,
@@ -158,6 +160,26 @@ struct ProposeAnswer {
 #[derive(Serialize, Deserialize)]
 struct CapabilityRequest {
     id: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Admission<T> {
+    #[serde(default)]
+    compatibility: crate::compatibility::Reader,
+    #[serde(flatten)]
+    request: T,
+}
+
+impl<T> Admission<T> {
+    fn local(request: T) -> Self {
+        Self { compatibility: crate::compatibility::Reader::local(), request }
+    }
+}
+
+fn compatible_request<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Response<Body>> {
+    let offer: Admission<T> = parse(bytes)?;
+    offer.compatibility.negotiate().map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(offer.request)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -255,9 +277,10 @@ pub(crate) async fn fetch_bootstrap(data_dir: &Path, server: &str, token: &str, 
     let mut peers = Peers::with_peer_tls(&ca, &token.secret, peer_tls)?;
     peers.allow_enrollment_dial();
     let data: BootstrapData = peers
-        .call_json(&addr, Method::POST, "/bootstrap", &json!({}), Duration::from_secs(30))
+        .call_json(&addr, Method::POST, "/bootstrap", &Admission::local(json!({})), Duration::from_secs(30))
         .await
         .context("the server refused to bootstrap this one (wrong token?)")?;
+    data.compatibility.negotiate()?;
     let key = base64::engine::general_purpose::STANDARD.decode(&data.sa_key)?;
     if peers.uses_mtls() {
         anyhow::ensure!(token.ca_hash.is_some(), "server enrollment requires a pinned API CA");
@@ -563,7 +586,7 @@ impl Cluster {
                     .await.ok().and_then(|status| status.servers.into_iter().find(|peer| peer.leader).map(|peer| peer.addr))
                     .unwrap_or_else(|| target.to_string())
             } else { seed.clone() };
-            match self.peers.call_json::<Value>(&addr, Method::POST, "/members", &req, Duration::from_secs(900)).await {
+            match self.peers.call_json::<Value>(&addr, Method::POST, "/members", &Admission::local(&req), Duration::from_secs(900)).await {
                 Ok(_) => break,
                 Err(e) => {
                     eprintln!("apiserver: joining the cluster at {server}: {e:#}; retrying");
@@ -1743,6 +1766,13 @@ pub(crate) async fn serve_peer(
             }
         }
         (Method::POST, "/bootstrap") => {
+            let bytes = match read_body(body, 1 << 20).await {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            if let Err(response) = compatible_request::<Value>(&bytes) {
+                return response;
+            }
             let bootstrap = if let Some(peer) = peer {
                 let invite = match enrollment::Invitation::verify(state.token_signer(), bearer, peer) {
                     Ok(invite) => invite,
@@ -1782,7 +1812,7 @@ pub(crate) async fn serve_peer(
                 .map_err(std::io::Error::other)), crate::kube::server::read_private(&dir.join("sa.key"))) {
                 (Ok(tls), Ok(sa_key)) => {
                     let sa_key = base64::engine::general_purpose::STANDARD.encode(sa_key);
-                    json_reply(StatusCode::OK, &BootstrapData { tls, sa_key, token: state.join_token(), peer: bootstrap, client_ca_state })
+                    json_reply(StatusCode::OK, &BootstrapData { compatibility: crate::compatibility::Reader::local(), tls, sa_key, token: state.join_token(), peer: bootstrap, client_ca_state })
                 }
                 _ => error(StatusCode::INTERNAL_SERVER_ERROR, "this server has no TLS or service account keys to share"),
             }
@@ -1825,7 +1855,7 @@ pub(crate) async fn serve_peer(
                 Ok(b) => b,
                 Err(r) => return r,
             };
-            let req: MemberRequest = match parse(&bytes) {
+            let req: MemberRequest = match compatible_request(&bytes) {
                 Ok(r) => r,
                 Err(r) => return r,
             };
@@ -2003,7 +2033,11 @@ mod tests {
 
     #[test]
     fn an_old_join_request_has_no_guard_generation() {
-        let old: MemberRequest = serde_json::from_str(r#"{"id":1,"name":"old","addr":"10.0.0.2:6443"}"#).unwrap();
+        let old: MemberRequest = compatible_request(br#"{"id":1,"name":"old","addr":"10.0.0.2:6443"}"#).unwrap();
+        let mut offer = serde_json::to_value(Admission::local(&old)).unwrap();
+        assert!(compatible_request::<MemberRequest>(&serde_json::to_vec(&offer).unwrap()).is_ok());
+        offer["compatibility"]["min"] = json!(2);
+        assert!(compatible_request::<MemberRequest>(&serde_json::to_vec(&offer).unwrap()).is_err());
         assert_eq!(old.mutation, 0);
         let recorded = old.node();
         assert_eq!(recorded.mutation, 0);

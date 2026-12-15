@@ -2569,6 +2569,7 @@ pub async fn node_agent_with_integrations(
         node["metadata"]["annotations"][ANNOTATION_GRACE_PERIOD] = json!(grace.as_secs().to_string());
     }
     let saved = crate::kube::join::JoinResponse {
+        compatibility: crate::compatibility::Reader::local(),
         pod_cidr: network.pod_cidr.clone(),
         pod_cidr_v6: network.pod_cidr_v6.clone(),
         cluster_cidr: network.cluster_cidr.clone(),

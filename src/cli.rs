@@ -887,6 +887,13 @@ enum ServerCommand {
         #[arg(long, requires = "server", value_name = "PEM", help = "The litek8s cluster CA for --server")]
         ca_file: Option<PathBuf>,
     },
+    #[command(about = "Check server data format and target release offline without changing storage")]
+    Compatibility {
+        #[arg(long, value_name = "DIR")]
+        data_dir: PathBuf,
+        #[arg(long, default_value = env!("CARGO_PKG_VERSION"))]
+        target: String,
+    },
     #[command(about = "Renew an operator kubeconfig using local access to the server identity")]
     Credentials {
         #[arg(long, value_name = "DIR")]
@@ -1187,6 +1194,10 @@ pub async fn run() -> Result<()> {
                     crate::ui::resolve_kube(context.as_deref())?.0
                 };
                 crate::kube::ha::lb::list(&endpoint).await
+            }
+            ServerCommand::Compatibility { data_dir, target } => {
+                println!("{}", serde_json::to_string_pretty(&crate::compatibility::preflight(&data_dir, &target)?)?);
+                Ok(())
             }
             ServerCommand::Credentials { data_dir, output, server, recovery } => {
                 crate::kube::tls::renew_kubeconfig(&data_dir, &output, &server, recovery)

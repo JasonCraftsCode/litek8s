@@ -754,6 +754,8 @@ pub const CONTROL_PLANE_LABEL: &str = "node-role.kubernetes.io/control-plane";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct JoinResponse {
+    #[serde(default)]
+    pub(crate) compatibility: crate::compatibility::Reader,
     pub pod_cidr: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pod_cidr_v6: Option<String>,
@@ -782,6 +784,7 @@ pub struct JoinResponse {
 
 /// Header of the agent connection's answer listing the API servers.
 pub const SERVERS_HEADER: &str = "x-litek8s-servers";
+pub(crate) const RELEASE_HEADER: &str = "x-litek8s-release";
 
 /// The API servers agents may use (HA), as `host:port`.
 pub(crate) fn server_list(api: &ApiState) -> Vec<String> {
@@ -791,6 +794,8 @@ pub(crate) fn server_list(api: &ApiState) -> Vec<String> {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct JoinRequest {
+    #[serde(default)]
+    compatibility: crate::compatibility::Reader,
     node: String,
     #[serde(default, alias = "podCIDR")]
     pod_cidr: Option<String>,
@@ -811,6 +816,7 @@ struct JoinRequest {
 /// `POST /apis/agent.litek8s.dev/v1/join`.
 pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, body: &[u8]) -> Result<Value, ApiError> {
     let request: JoinRequest = serde_json::from_slice(body).map_err(|e| ApiError::bad_request(format!("invalid join request: {e}")))?;
+    request.compatibility.negotiate().map_err(|e| ApiError::bad_request(e.to_string()))?;
     let dual_stack = api.cluster_network().cluster_cidr_v6.is_some();
     if request.dual_stack != dual_stack {
         return Err(ApiError::bad_request("agent and server disagree on dual-stack mode"));
@@ -833,6 +839,7 @@ pub(crate) fn handle_join(api: &ApiState, authorization: &str, password: &str, b
     }
     eprintln!("apiserver: node {} joined (Pod CIDRs {})", request.node, cidrs.join(", "));
     let response = JoinResponse {
+        compatibility: crate::compatibility::Reader::local(),
         pod_cidr: cidrs[0].clone(),
         pod_cidr_v6: cidrs.get(1).cloned(),
         cluster_cidr: api.cluster_network().cluster_cidr.clone(),
@@ -1222,6 +1229,7 @@ impl Client {
             self.ensure_tls().await?;
             let io = self.dial(self.tls.as_ref()).await?;
             let body = json!({"node": self.node, "podCidr": saved.as_ref().map(|s| s.pod_cidr.clone()),
+                "compatibility": crate::compatibility::Reader::local(),
                 "podCidrV6": saved.as_ref().and_then(|s| s.pod_cidr_v6.as_deref()),
                 "dualStack": dual_stack,
                 "providedNodeIP": provided_node_ip,
@@ -1241,7 +1249,9 @@ impl Client {
                 let message = serde_json::from_slice::<Value>(&body).ok().and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_string));
                 bail!("join refused ({status}): {}", message.unwrap_or_else(|| String::from_utf8_lossy(&body).to_string()));
             }
-            Ok::<JoinResponse, anyhow::Error>(serde_json::from_slice(&body).context("invalid join response")?)
+            let response: JoinResponse = serde_json::from_slice(&body).context("join refused (invalid join response)")?;
+            response.compatibility.negotiate().context("join refused (incompatible server)")?;
+            Ok::<_, anyhow::Error>(response)
         };
         match attempt.await {
             Ok(response) => {
@@ -1268,6 +1278,7 @@ impl Client {
             Err(e) => match saved {
                 // A refusal is final; an unreachable server is not.
                 Some(saved) if !format!("{e:#}").contains("refused (")
+                    && saved.compatibility.negotiate().is_ok()
                     && saved.network_profile.as_deref().unwrap_or(super::agent::DEFAULT_NETWORK_PROFILE) == profile
                     && saved.service_dataplane == options.service_dataplane
                     && saved.pod_cidr_v6.is_some() == dual_stack => {
@@ -1300,6 +1311,7 @@ impl Client {
             .uri(format!("/apis/agent.litek8s.dev/v1/connect?node={}", self.node))
             .header(hyper::header::HOST, &self.authority)
             .header(hyper::header::CONNECTION, "Upgrade")
+            .header(RELEASE_HEADER, env!("CARGO_PKG_VERSION"))
             .header(hyper::header::UPGRADE, super::agent::protocol::PROTOCOL_VERSION);
         for (key, value) in self.credentials() {
             req = req.header(key, if key == PASSWORD_HEADER { pending.unwrap_or(&value) } else { &value });
@@ -1310,6 +1322,9 @@ impl Client {
             let status = resp.status();
             let body = resp.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
             bail!("server answered {status}: {}", String::from_utf8_lossy(&body).trim());
+        }
+        if let Some(release) = resp.headers().get(RELEASE_HEADER) {
+            crate::compatibility::check_upgrade(release.to_str()?, env!("CARGO_PKG_VERSION"), crate::compatibility::FORMAT_VERSION)?;
         }
         if resp.headers().get(WORKER_RENEWAL_HEADER).is_some_and(|value| value == "true") {
             self.enable_password_renewal()?;
@@ -1417,6 +1432,10 @@ mod tests {
         let join = |auth: &str, node: &str| handle_join(
             &api, auth, password, &serde_json::to_vec(&json!({"node": node})).unwrap(),
         );
+        let incompatible = json!({"node":"worker-a","compatibility":{"release":"0.2.29","min":2,"max":2,"writer":2}});
+        let failure = handle_join(&api, &auth, password, &serde_json::to_vec(&incompatible)?).unwrap_err();
+        assert!(failure.message.contains("unsupported storage format"));
+        assert!(api.store().get(&ObjectKey::new("", "nodes", "", "worker-a")).is_none());
         assert!(join(&auth, "worker-b").is_err());
         api.create_object("", "nodes", None, json!({"metadata": {"name": "local-control-plane"}}))
             .map_err(|error| anyhow::anyhow!(error.message))?;

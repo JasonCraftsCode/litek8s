@@ -610,6 +610,9 @@ pub async fn install(mut o: InstallOptions) -> Result<()> {
         parse_args.extend(["--token".to_string(), token.clone()]);
     }
     let svc = crate::cli::parse_service_args(role, &parse_args)?;
+    if role == Role::Server && let Some(dir) = &svc.data_dir {
+        crate::compatibility::check_data_dir(dir)?;
+    }
     if !o.skip_checks {
         let problems = preflight(role, &svc, !unit_active(role));
         if !problems.is_empty() {

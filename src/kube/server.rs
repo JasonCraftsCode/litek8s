@@ -699,6 +699,10 @@ impl ApiState {
 }
 
 pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
+    use crate::compatibility::{self, Storage};
+    if let Some(dir) = &config.data_dir {
+        compatibility::check_data_dir(dir)?;
+    }
     use crate::integrations::StorageBackend;
     let extra_client_trust = config.additional_client_ca_file.as_deref().map(tls::ServerTls::read_client_trust).transpose()?;
     let ha_mode = config.cluster_init || config.join_server.is_some() || config.data_dir.as_deref().is_some_and(super::ha::is_member);
@@ -815,6 +819,10 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
             eprintln!("apiserver: got the cluster's certificates and keys from {server}");
         }
     }
+    if (ha_mode || external) && let Some(dir) = &config.data_dir {
+        std::fs::create_dir_all(dir)?;
+        restrict_private_dir(dir);
+    }
     let store = Arc::new(if ha_mode || external {
         Store::open(None)?
     } else {
@@ -834,6 +842,9 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     } else {
         None
     };
+    if external && let Some(dir) = &config.data_dir {
+        compatibility::record(dir, Storage::Etcd, true)?;
+    }
     if !ha_mode && let Err(error) = verify_disabled_integrations(&config.integrations, &store) {
         if let Some(backend) = &etcd {
             backend.revoke().await;
@@ -961,6 +972,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
         };
         let ca = state.tls().map(|t| t.ca_pem().to_string()).context("HA needs TLS between servers, and TLS is disabled")?;
         let cluster = super::ha::Cluster::start(&opts, state.store_arc(), &ca, state.join_secret(), encryption).await?;
+        compatibility::record(&opts.data_dir, Storage::Raft, true)?;
         state.attach_ha(cluster.clone());
         raft_listener.set_nonblocking(true)?;
         cluster.runtime().spawn(serve_raft_listener(state.clone(), raft_listener));
@@ -3794,6 +3806,11 @@ fn agent_connect(state: &Arc<ApiState>, req: &Req) -> Result<Response<Body>, Api
         return Err(ApiError::bad_request(format!("expected Upgrade: {}", super::agent::protocol::PROTOCOL_VERSION)));
     }
     let node = req.q("node").unwrap_or_default().to_string();
+    let release = req.header(join::RELEASE_HEADER);
+    if !release.is_empty() {
+        crate::compatibility::check_upgrade(release, env!("CARGO_PKG_VERSION"), crate::compatibility::FORMAT_VERSION)
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    }
     let (node_uid, credential_revision) = join::authorize_connection(state, req.header("authorization"), &node, req.header(join::PASSWORD_HEADER))?;
     let on_upgrade = req.take_upgrade().ok_or_else(|| ApiError::bad_request("connection cannot be upgraded"))?;
     let host_header = req.header("host").to_string();
@@ -3821,6 +3838,7 @@ fn agent_connect(state: &Arc<ApiState>, req: &Req) -> Result<Response<Body>, Api
     *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
     resp.headers_mut().insert(hyper::header::UPGRADE, HeaderValue::from_static(super::agent::protocol::PROTOCOL_VERSION));
     resp.headers_mut().insert(hyper::header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    resp.headers_mut().insert(join::RELEASE_HEADER, HeaderValue::from_static(env!("CARGO_PKG_VERSION")));
     resp.headers_mut().insert(join::WORKER_RENEWAL_HEADER, HeaderValue::from_static("true"));
     if let Ok(v) = HeaderValue::from_str(&servers.join(",")) {
         if !servers.is_empty() {

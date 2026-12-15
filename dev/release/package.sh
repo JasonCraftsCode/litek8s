@@ -36,6 +36,7 @@ if [[ "$target" == linux-* ]]; then
   install -m 755 "$shim" "$stage/$name/bin/litek8s-shim"
 fi
 cp "$ROOT"/{LICENSE,NOTICE,THIRD-PARTY.md,README.md} "$stage/$name/"
+install -m 644 "$ROOT/docs/release-compatibility.md" "$stage/$name/COMPATIBILITY.md"
 if [[ -n "$vm" ]]; then
   mkdir -p "$stage/$name/share/litek8s/vm"
   for f in Image root.img initrd.gz PACKAGES.txt; do

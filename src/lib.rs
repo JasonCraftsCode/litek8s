@@ -1,6 +1,7 @@
 #![recursion_limit = "256"]
 pub mod cli;
 pub mod cluster;
+pub mod compatibility;
 pub mod config;
 pub mod dev;
 pub mod docker;
