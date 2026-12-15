@@ -287,6 +287,11 @@ pub struct LogReader {
 }
 
 impl LogReader {
+    pub(super) fn last_index(&self) -> Option<u64> {
+        let inner = self.inner.lock().unwrap();
+        inner.index.keys().next_back().copied().or_else(|| inner.last_purged.map(|id| id.index))
+    }
+
     /// The last retained entry an older learner cannot replay.
     pub fn last_incompatible(&self, generation: u32) -> Option<u64> {
         self.inner.lock().unwrap().index.iter().rev()

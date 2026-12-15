@@ -2247,7 +2247,7 @@ fn node_description(info: runtime::MachineInfo, node_name: &str, network: &NodeN
             "nodeInfo": {
                 "machineID": "",
                 "systemUUID": "",
-                "bootID": "",
+                "bootID": std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default().trim(),
                 "kernelVersion": kernel,
                 "osImage": os,
                 "containerRuntimeVersion": runtime_version,

@@ -494,6 +494,18 @@ elif command -v pacman >/dev/null 2>&1; then pacman -S --noconfirm --needed $mis
 else echo "no known package manager: install$missing yourself"; exit 0; fi || echo "warning: could not install$missing (the install says what is missing)"
 "#;
 
+/// Verify the actual staged executable on its target architecture before
+/// handing credentials to it or invoking the privileged installer.
+const CHECK_RELEASE: &str = r#"set -eu
+unset LITEK8S_HOME
+if [ -n "$3" ]; then
+  actual="$( (sha256sum "$1" 2>/dev/null || shasum -a 256 "$1") | cut -d ' ' -f 1)"
+  [ "$actual" = "$3" ] || { echo 'staged executable digest mismatch' >&2; exit 1; }
+fi
+version="$("$1" --version)"
+[ "$version" = "litek8s $2" ] || { echo "staged executable is not litek8s $2" >&2; exit 1; }
+"#;
+
 /// Run the staged binary's install as root, then remove the staging dir.
 const RUN_INSTALL: &str = r#"dir="$1"; bin="$2"; shift 2
 if [ -f "$dir/token" ]; then LITEK8S_TOKEN="$(cat "$dir/token")"; export LITEK8S_TOKEN; fi
@@ -615,7 +627,7 @@ impl Remote {
         self.capture_cmd(&sh_command(script, args), stdin).await
     }
 
-    async fn root_capture(&self, script: &str, args: &[String]) -> Result<String> {
+    pub(crate) async fn root_capture(&self, script: &str, args: &[String]) -> Result<String> {
         let (cmd, stdin) = self.as_root(script, args);
         self.capture_cmd(&cmd, stdin).await
     }
@@ -827,6 +839,13 @@ pub async fn install_on(remote: &Remote, o: &RemoteInstall, local: &LocalBinary)
             bin
         }
     };
+    if let Some(release) = o.release.as_deref() {
+        let args = [bin.clone(), tag_version(release).to_owned(), local.path_sha256.clone().unwrap_or_default()];
+        if let Err(error) = remote.capture(CHECK_RELEASE, &args, None).await {
+            let _ = remote.capture(r#"rm -rf -- "$1""#, std::slice::from_ref(&dir), None).await;
+            return Err(error).context("refusing to install an unexpected release");
+        }
+    }
     if let Some(token) = &o.token {
         remote.capture(r#"umask 077; cat > "$1/token""#, std::slice::from_ref(&dir), Some(token.clone())).await?;
     }
@@ -1185,6 +1204,24 @@ mod tests {
         assert_eq!(take_ssh_flags(&mut plain).unwrap(), SshFlags::default());
         assert!(take_ssh_flags(&mut s(&["--binary", "/b"])).is_err());
         assert!(take_ssh_flags(&mut s(&["--ssh"])).is_err());
+    }
+
+    #[test]
+    fn staged_release_checks_version_and_uploaded_digest() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let executable = dir.path().join("build");
+        let bytes = b"#!/bin/sh\necho litek8s 0.2.29\n";
+        std::fs::write(&executable, bytes)?;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
+        let verify = |release: &str, digest: &str| -> Result<bool> {
+            Ok(std::process::Command::new("sh").args(["-c", CHECK_RELEASE, "sh"])
+                .arg(&executable).args([release, digest]).output()?.status.success())
+        };
+        assert!(verify("0.2.29", &sha256_hex(bytes))?);
+        assert!(!verify("0.2.28", &sha256_hex(bytes))?);
+        assert!(!verify("0.2.29", &"0".repeat(64))?);
+        Ok(())
     }
 
     #[test]

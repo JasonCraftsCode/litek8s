@@ -1531,10 +1531,18 @@ async fn serve_listener_filtered(state: Arc<ApiState>, listener: TcpListener, lo
                     };
                     let Ok(conn) = super::authn::Conn::from_tls(tls_stream.get_ref().1) else { return };
                     let service = serve_with(conn);
-                    let _ = http1::Builder::new()
+                    let connection = http1::Builder::new()
                         .serve_connection(TokioIo::new(tls_stream), service)
-                        .with_upgrades()
-                        .await;
+                        .with_upgrades();
+                    tokio::pin!(connection);
+                    if let Some(cluster) = cluster {
+                        let mut drain = cluster.drain_signal();
+                        tokio::select! {
+                            _ = &mut connection => return,
+                            _ = drain.wait_for(|draining| *draining) => connection.as_mut().graceful_shutdown(),
+                        }
+                    }
+                    let _ = connection.await;
                 }
                 None if !is_tls && allow_http => {
                     let service = serve_with(super::authn::Conn::default());
@@ -3535,14 +3543,23 @@ async fn resource_request(
             state.token_request(ns.unwrap_or_default(), name, req)
         }
         (&Method::POST, Some(name), Some("eviction")) if is_pods(rt) => {
-            if req.audit.is_some() && !req.body.is_empty() {
-                let _ = parse_body(req);
-            }
+            let eviction = if req.body.is_empty() { Value::Null } else { parse_body(req)? };
             let key = key_for(rt, ns, name);
             let old = self_get(state, &key, rt, name)?;
-            state.check_disruption_budgets(ns.unwrap_or_default(), &old)?;
-            let gone = state.delete_object(rt, &key, old, None).map_err(|e| ApiError::from_store(e, rt, name))?;
-            let _ = gone;
+            // A retry after a lost response may encounter a replacement Pod
+            // with the same name. Check identity before charging its budget.
+            if let Some(pre) = eviction.pointer("/deleteOptions/preconditions") {
+                for field in ["uid", "resourceVersion"] {
+                    if pre.get(field).is_some_and(|requested| !requested.is_null() && requested != &old["metadata"][field]) {
+                        return Err(ApiError::from_store(StoreError::Conflict, rt, name));
+                    }
+                }
+            }
+            let dry_run = req.dry_run() || eviction.pointer("/deleteOptions/dryRun").and_then(Value::as_array).is_some_and(|v| !v.is_empty());
+            state.check_disruption_budgets(ns.unwrap_or_default(), &old, dry_run)?;
+            if !dry_run {
+                state.delete_object(rt, &key, old, None).map_err(|e| ApiError::from_store(e, rt, name))?;
+            }
             Ok(json_response(StatusCode::CREATED, &json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Success", "code": 201})))
         }
         (&Method::POST, None, None) => {
@@ -7078,7 +7095,7 @@ impl ApiState {
 
     /// Eviction: refuse when a PodDisruptionBudget covering the pod allows
     /// no more disruptions; otherwise use one of its allowed disruptions.
-    fn check_disruption_budgets(&self, ns: &str, pod: &Value) -> Result<(), ApiError> {
+    fn check_disruption_budgets(&self, ns: &str, pod: &Value, dry_run: bool) -> Result<(), ApiError> {
         if matches!(pod.pointer("/status/phase").and_then(Value::as_str), Some("Succeeded" | "Failed")) {
             return Ok(());
         }
@@ -7086,7 +7103,7 @@ impl ApiState {
         let too_many = |msg: String| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests", msg);
         for pdb in pdbs {
             let Some(sel) = LabelSelector::from_object(pdb.pointer("/spec/selector")) else { continue };
-            if sel.is_empty() || !sel.matches(pod) {
+            if !sel.matches(pod) {
                 continue;
             }
             let observed = pdb.pointer("/status/observedGeneration").and_then(Value::as_i64);
@@ -7109,6 +7126,7 @@ impl ApiState {
                     pdb.pointer("/status/currentHealthy").and_then(Value::as_i64).unwrap_or(0)
                 )));
             }
+            if dry_run { continue; }
             let mut updated = pdb.clone();
             updated["status"]["disruptionsAllowed"] = json!(allowed - 1);
             if !updated["status"].get("disruptedPods").is_some_and(Value::is_object) {

@@ -228,6 +228,7 @@ Examples:
   litek8s cluster apply -f cluster.yaml
   litek8s cluster apply -f cluster.yaml --prune      also remove agents taken out of the file
   litek8s cluster status -f cluster.yaml
+  litek8s cluster upgrade -f cluster.yaml --node worker --release v0.2.29 --sequence 1
   litek8s cluster delete -f cluster.yaml --yes
 
 A cluster file:
@@ -981,6 +982,8 @@ enum ClientCaCommand {
 
 #[derive(Debug, Subcommand)]
 enum ClusterCommand {
+    #[command(about = "Upgrade one managed node or drain it for a host reboot, resuming by sequence number", help_template = HELP_TEMPLATE)]
+    Upgrade(crate::cluster::upgrade::Options),
     #[command(about = "Install or update every machine of a cluster file over SSH; idempotent", help_template = HELP_TEMPLATE)]
     Apply {
         #[arg(short = 'f', long, value_name = "FILE", help = "The cluster file (kind: Cluster)")]
@@ -1349,6 +1352,7 @@ pub async fn run() -> Result<()> {
         Command::Tree { watch, interval_secs, kube } => run_kube_tree(kube, watch, Duration::from_secs(interval_secs)).await,
         Command::Volume { command: VolumeCommand::Move(args) } => crate::volume::run(args).await,
         Command::Cluster { command } => match command {
+            ClusterCommand::Upgrade(options) => crate::cluster::upgrade::run(options).await,
             ClusterCommand::Apply { file, prune, purge, binary, release, skip_checks, timeout } => {
                 let f = crate::cluster::ClusterFile::load(&file)?;
                 crate::cluster::apply(&f, &crate::cluster::ApplyOptions { prune, purge, binary, release, skip_checks, timeout: Some(timeout) }).await

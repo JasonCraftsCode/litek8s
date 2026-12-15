@@ -181,12 +181,26 @@ struct Demand<'p> {
     shared: Option<SharedDemand>,
 }
 
+/// Conservative snapshot check for the maintenance client. The live
+/// scheduler still owns placement. A shared VM requires live class state.
+pub(crate) fn replacement_fits(pod: &Value, node: &Value, residents: &[&Value]) -> bool {
+    if node["spec"]["unschedulable"] == true || !microvm_shared::class_uid(pod).is_null()
+        || node_fits_constraints(&pod["spec"], node, false).is_err()
+    {
+        return false;
+    }
+    Demand::from_spec(pod, None).fit(node, residents.iter().copied(), std::iter::empty(), std::iter::empty()).is_ok()
+}
+
 impl<'p> Demand<'p> {
     fn new(api: &ApiState, pod: &'p Value) -> Result<Self, String> {
+        Ok(Self::from_spec(pod, SharedDemand::load(api, pod)?))
+    }
+
+    fn from_spec(pod: &'p Value, shared: Option<SharedDemand>) -> Self {
         let spec = &pod["spec"];
         let (cpu, memory) = pod_requests(spec);
-        Ok(Self { pod, cpu, memory, storage: extra_request(spec, "ephemeral-storage"), extended: extended_requests(spec),
-            shared: SharedDemand::load(api, pod)? })
+        Self { pod, cpu, memory, storage: extra_request(spec, "ephemeral-storage"), extended: extended_requests(spec), shared }
     }
 
     fn fit<'a>(

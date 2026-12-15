@@ -27,6 +27,7 @@
 //! Servers talk HTTPS on the API port, pinned to the cluster CA and
 //! authenticated with the join secret (`net.rs`).
 
+mod handoff;
 pub mod lb;
 pub(crate) mod enrollment;
 pub mod lincheck;
@@ -113,6 +114,10 @@ pub struct Cluster {
     service_writes: Arc<tokio::sync::Mutex<()>>,
     reads: ReadBatcher,
     leader: watch::Receiver<bool>,
+    draining: watch::Sender<bool>,
+    /// Raw proposals and read probes hold a shared permit through the Raft
+    /// reply. Guarded proposals are serialized by membership_lock instead.
+    transfer_gate: tokio::sync::RwLock<()>,
     /// Serialize membership changes with the submission of guarded entries.
     membership_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
@@ -546,6 +551,8 @@ impl Cluster {
             service_writes: Default::default(),
             reads: ReadBatcher::default(),
             leader: leader_rx,
+            draining: watch::channel(false).0,
+            transfer_gate: Default::default(),
             membership_lock: Default::default(),
             #[cfg(test)]
             before_guarded_write: Default::default(),
@@ -763,6 +770,7 @@ impl Cluster {
     /// Ready to serve: a leader is known and this server has applied
     /// everything it has heard is committed.
     pub fn ready(&self) -> bool {
+        if *self.draining.borrow() { return false; }
         let m = self.raft.metrics().borrow().clone();
         // Twice the longest a follower waits before calling an election: a
         // slow disk flush is not being cut off.
@@ -829,6 +837,9 @@ impl Cluster {
     }
 
     async fn propose_command(&self, cmd: Command, leader_only: bool, service_write: Option<(u64, OwnedMutexGuard<()>)>) -> Result<Value, StoreError> {
+        if *self.draining.borrow() {
+            return Err(StoreError::Unavailable("leadership handoff in progress".into()));
+        }
         let expected_term = service_write.as_ref().map(|(term, _)| *term);
         let event_guarded = types::event_guard_generation(&cmd.mutation) != 0;
         let worker_guarded = Self::is_fenced_worker_write(&cmd.mutation);
@@ -870,6 +881,9 @@ impl Cluster {
             }
             let leader = self.leader_id();
             if leader == Some(self.id) {
+                if *self.draining.borrow() {
+                    return Err(StoreError::Unavailable("leadership handoff in progress".into()));
+                }
                 if event_guarded || worker_guarded {
                     let term = expected_term.unwrap_or_else(|| self.raft.metrics().borrow().current_term);
                     let guard = service_write.map(|(_, guard)| guard);
@@ -877,7 +891,11 @@ impl Cluster {
                         .await.map_err(|_| StoreError::Unavailable("timed out waiting for the write to commit".into()))??
                         .result;
                 }
-                match tokio::time::timeout(remaining, self.raft.client_write(cmd.clone().into())).await {
+                let result = {
+                    let _permit = self.transfer_permit().map_err(StoreError::Unavailable)?;
+                    tokio::time::timeout(remaining, self.raft.client_write(cmd.clone().into())).await
+                };
+                match result {
                     Err(_) => return Err(StoreError::Unavailable("timed out waiting for the write to commit".into())),
                     Ok(Ok(resp)) => return resp.data.0.unwrap_or_else(|| Err(StoreError::Unavailable("no result".into()))),
                     Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))) => {
@@ -1020,6 +1038,7 @@ impl Cluster {
     /// Every committed entry is in a leader's log, so waiting for its last
     /// one to apply covers them (at the price of waiting for writes in flight).
     async fn leader_read_index(&self) -> Result<u64, String> {
+        let _permit = self.transfer_permit()?;
         let last = self.raft.metrics().borrow().last_log_index.unwrap_or(0);
         let (read, _) = self.raft.get_read_log_id().await.map_err(|e| e.to_string())?;
         Ok(read.map(|l| l.index).unwrap_or(0).max(last))
@@ -1034,7 +1053,9 @@ impl Cluster {
         Fut: Future<Output = ()>,
     {
         let mut leader = self.leader.clone();
+        let mut draining = self.drain_signal();
         loop {
+            if draining.wait_for(|draining| !*draining).await.is_err() { return; }
             if leader.wait_for(|l| *l).await.is_err() {
                 return;
             }
@@ -1053,8 +1074,10 @@ impl Cluster {
             }
             let work = LEADER_ONLY.scope((), make());
             tokio::select! {
-                _ = work => {}
+                biased;
+                _ = draining.wait_for(|d| *d) => eprintln!("apiserver: draining leader; controllers stopped"),
                 _ = leader.wait_for(|l| !*l) => eprintln!("apiserver: no longer the leader; controllers stopped"),
+                _ = work => {}
             }
         }
     }
@@ -1655,14 +1678,15 @@ pub(crate) async fn serve_peer(
                 constant_time_eq(token.secret.as_bytes(), cluster.peers.secret().as_bytes())
             })
     };
-    if removal {
+    let transfer = method == Method::POST && path == "/handoff";
+    if removal || transfer {
         // Authenticate cluster administrators at the leader using the original
         // API credential. A peer certificate only authenticates replication.
         if !conn.encrypted || raft_listener || peer.is_some() {
-            return error(StatusCode::UNAUTHORIZED, "server removal requires an administrative API credential over TLS");
+            return error(StatusCode::UNAUTHORIZED, "server administration requires an administrative API credential over TLS");
         }
         if !cluster.is_leader() {
-            if legacy() && !cluster.peers.uses_mtls() && let Some(addr) = cluster.leader_addr() {
+            if removal && legacy() && !cluster.peers.uses_mtls() && let Some(addr) = cluster.leader_addr() {
                 return relay(&cluster, &addr, Method::DELETE, &path, Default::default(), Duration::from_secs(60)).await;
             }
             return not_leader(&cluster);
@@ -1670,14 +1694,15 @@ pub(crate) async fn serve_peer(
         if cluster.read_barrier().await.is_err() {
             return error(StatusCode::SERVICE_UNAVAILABLE, "cannot confirm server administration privileges");
         }
-        if !legacy() {
-            let attrs = crate::kube::rbac::Attributes::non_resource("delete", parts.uri.path());
+        if transfer || !legacy() {
+            let verb = if transfer { "post" } else { "delete" };
+            let attrs = crate::kube::rbac::Attributes::non_resource(verb, parts.uri.path());
             let user = crate::kube::authn::authenticate(state, &parts.headers, conn).await.ok().flatten();
             let Some(user) = user else {
                 return error(StatusCode::UNAUTHORIZED, "invalid administrative API credential");
             };
             if !state.rbac.policy(state).authorize(&user, &attrs).allowed {
-                return error(StatusCode::FORBIDDEN, "server removal requires administrative authorization");
+                return error(StatusCode::FORBIDDEN, "server administration requires authorization");
             }
         }
     } else if !public {
@@ -1703,6 +1728,27 @@ pub(crate) async fn serve_peer(
     }
     match (method, path.as_str()) {
         (Method::GET, "/security") => json_reply(StatusCode::OK, &state.local_security()),
+        (Method::POST, "/handoff") => {
+            let request = match read_body(body, 4096).await.and_then(|b| parse(&b)) {
+                Ok(request) => request,
+                Err(response) => return response,
+            };
+            match tokio::time::timeout(Duration::from_secs(30), cluster.handoff(request)).await {
+                Ok(Ok(status)) => json_reply(StatusCode::OK, &status),
+                Ok(Err(e)) => error(StatusCode::CONFLICT, format!("{e:#}")),
+                Err(_) => error(StatusCode::GATEWAY_TIMEOUT, "handoff timed out, recheck leadership"),
+            }
+        }
+        (Method::POST, "/raft/handoff") if raft_listener => {
+            let request = match read_body(body, 4096).await.and_then(|b| parse(&b)) {
+                Ok(request) => request,
+                Err(response) => return response,
+            };
+            match cluster.campaign(request, sender).await {
+                Ok(()) => json_reply(StatusCode::OK, &json!({})),
+                Err(e) => error(StatusCode::CONFLICT, e.to_string()),
+            }
+        }
         (Method::POST, "/raft/append") => {
             let bytes = match read_body(body, MAX_RPC_BYTES).await {
                 Ok(b) => b,
@@ -1757,7 +1803,7 @@ pub(crate) async fn serve_peer(
             {
                 return error(StatusCode::BAD_REQUEST, "invalid proposal fence for this endpoint");
             }
-            if !cluster.is_leader() {
+            if !cluster.is_leader() || *cluster.draining.borrow() {
                 return not_leader(&cluster);
             }
             if worker || types::event_guard_generation(&cmd.mutation) != 0 {
@@ -1766,6 +1812,9 @@ pub(crate) async fn serve_peer(
                     .unwrap_or_else(|error| ProposeAnswer { result: Err(error), index: 0 });
                 return json_reply(StatusCode::OK, &answer);
             }
+            let Ok(_permit) = cluster.transfer_permit() else {
+                return not_leader(&cluster);
+            };
             match cluster.raft.client_write(cmd.into()).await {
                 Ok(resp) => {
                     let result = resp.data.0.unwrap_or_else(|| Err(StoreError::Unavailable("no result".into())));
@@ -2099,6 +2148,36 @@ mod tests {
         let mut update = Mutation::new(MutationKind::Update, key.clone(), Some(object(2)), Some(rv)).unwrap();
         update.guard = Some(RevisionGuard { key: key.clone(), rv });
         (key, update)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handoff_barrier_includes_writes_that_were_in_flight_at_drain() -> Result<()> {
+        use crate::kube::store::ObjectKey;
+        let (_dir, store, cluster) = test_cluster(true).await?;
+        let membership = cluster.membership_lock.lock().await;
+        let permit = cluster.transfer_permit().map_err(anyhow::Error::msg)?;
+        let mut signal = cluster.drain_signal();
+        let key = ObjectKey::new("", "configmaps", "default", "draining");
+        let submit = async {
+            signal.wait_for(|d| *d).await.unwrap();
+            assert!(cluster.transfer_permit().is_err());
+            let mutation = Mutation::new(MutationKind::Create, key.clone(), Some(json!({"metadata":{"name":"draining"}})), None).unwrap();
+            let command = Command { session: 123, seq: 1, acked: 1, mutation };
+            // The caller goes away after queueing. Its write still belongs
+            // to the handoff, even if no request is waiting for the reply.
+            drop(cluster.raft.client_write_ff(command.into()).await.unwrap());
+            drop(permit);
+        };
+        let (result, ()) = tokio::time::timeout(READ_TIMEOUT, async {
+            tokio::join!(cluster.drain_barrier(&membership), submit)
+        }).await?;
+        let (drain, exclusive, index) = result?;
+        assert!(store.get(&key).is_some());
+        assert_eq!(Some(index), cluster.log.last_index());
+        assert!(cluster.transfer_permit().is_err());
+        drop((exclusive, drain));
+        assert!(cluster.transfer_permit().is_ok());
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

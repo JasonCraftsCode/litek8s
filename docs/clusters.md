@@ -120,8 +120,8 @@ change. Renewal alone does not restart the services or upload the binary.
 Labels and taints that `apply` did not set (by hand, by the node lifecycle
 controller) are left alone; ones it set and that left the file are removed.
 An agent removed from the file is reported; with `--prune` it is cordoned,
-its pods are deleted (but DaemonSets') and rescheduled elsewhere, litek8s is
-uninstalled from it (`--purge` also deletes its data) and its Node deleted.
+and its Pods are evicted through the Eviction API, except DaemonSet and mirror
+Pods. A refusal pauses removal. After draining, litek8s is uninstalled (`--purge` also deletes its data) and its Node deleted.
 `apply` never removes servers: take one out of an HA control plane with
 `litek8s server remove` first ([docs/ha.md](ha.md)).
 
@@ -196,6 +196,71 @@ litek8s volume move db/data-postgres-0 --to node-2 --scale
   manifests and the retained source to recover before resuming writers.
 
 For permanent node loss, see [Backing up and restoring local volumes](local-volumes.md).
+
+## Rolling maintenance
+
+Use one operator and one node at a time. Keep the original cluster file and
+set `joinUrl` to the installed HTTPS join endpoint. The context named by
+`metadata.name` must verify TLS. Use an administrator credential and SSH
+access to the Linux systemd hosts. Review [release compatibility](release-compatibility.md)
+and verify the target package before starting. The example uses a Linux
+release build with the new features. The existing tag alone does not
+identify that build. Keep its companion helpers alongside the binary.
+The installer checks the staged version and the supplied binary's SHA-256
+before running the installer as root. The upgrade workflow needs a managed
+Node. Dedicated servers using `--no-node` need separate maintenance.
+
+```sh
+litek8s cluster upgrade -f cluster.yaml --node worker --sequence 1 \
+  --release v0.2.29 --binary ./bin/litek8s
+litek8s cluster upgrade -f cluster.yaml --node worker --sequence 2 \
+  --release v0.2.29 --reboot
+litek8s cluster upgrade -f cluster.yaml --node server-b --sequence 3 \
+  --release v0.2.29 --binary ./bin/litek8s --backup /mnt/backup/set --key-file /secure/offline.key
+```
+
+Repeat the **same command** after a pause or interruption. Advance the
+cluster-wide sequence only after `Complete`. Read the JSON in `data.plan`
+of ConfigMap `kube-system/litek8s-maintenance` for fleet coordination.
+Restrict writes to administrators. Its resource version fences concurrent
+plan changes. It records the Node UID, machine fingerprint, boot ID,
+original cordon, release, optional binary digest and phase. A changed host
+or target stops the operation. Keep this record until recovery is complete.
+
+- In-place replacement cordons the node, runs the SSH installer when the
+  release or supplied binary digest differs and checks the active executable,
+  runtime, Node readiness and running container IDs. Avoid concurrent rollouts.
+- For a reboot, move local data first. The client checks spare placement for
+  ReplicaSets, ReplicationControllers and StatefulSets and refuses unmanaged
+  Pods, local and ephemeral data, shared VMs and unsupported placement
+  constraints. It requests one UID-bound eviction and waits for a new Ready
+  replica before continuing. A refusal, including HTTP 429, leaves the node
+  cordoned. Resolve the budget or capacity issue and retry. At
+  `AwaitingReboot`, the command exits nonzero. Have the host manager reboot
+  the drained machine into the requested version. Repeat to verify a new
+  Linux boot ID reported by both SSH and the agent and restore the original
+  scheduling state.
+- For [HA](ha.md), use a separate stable `apiAddress` and a verified
+  [Raft recovery set](recovery.md) no older than `--max-backup-age`
+  (default 24h). Roll followers first. All voters must be healthy and caught
+  up. Finish adding learners before maintenance. When the selected node
+  leads, the leader and successor must already support planned handoff.
+  The administrator needs `post` on `/apis/server.litek8s.dev/v1/handoff`
+  through the leader. The old leader stops controller work and new writes,
+  waits for in-flight proposals and the target to apply the final log entry,
+  drains TLS keep-alive connections and waits out its lease. Voter catch-up
+  is bounded by `--timeout` (default 3m) at each check. The chosen
+  follower campaigns without a membership change. Expect a write gap and
+  reconnect watches and long-lived streams. Stop on a failed probe or
+  unexpected leader. A legacy leader without the endpoint needs a separate
+  maintenance window. Single-server upgrades and HA downgrades also require
+  a separate recovery procedure.
+
+This workflow does not qualify uninterrupted availability. Before rollout
+in production, exercise the exact artifacts on spare hosts and measure
+application requests, acknowledged writes, controller effects and stream
+reconnection independently. Never delete the record or force uncordon to
+bypass a failed verification.
 
 ## Testing
 

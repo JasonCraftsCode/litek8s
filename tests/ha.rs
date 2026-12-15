@@ -347,6 +347,58 @@ async fn rolls_peer_mtls_then_enrolls_a_replacement() -> anyhow::Result<()> {
 
     let leader = peer_test_api(&all[0], Method::GET, membership, None, false, None).await?.1["servers"]
             .as_array().unwrap().iter().find(|peer| peer["leader"] == true).unwrap()["name"].as_str().unwrap().to_owned();
+    // A stale plan and an unauthenticated caller must leave leadership intact.
+    let current = all.iter().find(|s| s.name == leader).unwrap();
+    let status = peer_test_api(current, Method::GET, membership, None, true, None).await?.1;
+    let voters = status["servers"].as_array().unwrap();
+    let from = voters.iter().find(|s| s["leader"] == true).unwrap();
+    let to = voters.iter().find(|s| s["leader"] == false && s["voter"] == true).unwrap();
+    let transfer = "/apis/server.litek8s.dev/v1/handoff";
+    let mut request = json!({"leader":from["id"], "target":to["id"], "term":0});
+    assert_eq!(peer_test_api(current, Method::POST, transfer, Some(&request), false, None).await?.0, 401);
+    assert_eq!(peer_test_api(current, Method::POST, transfer, Some(&request), true, None).await?.0, 409);
+    request["term"] = status["term"].clone();
+    let observer = all.iter().find(|s| s.name != leader).unwrap();
+    let through_handoff = async {
+        let mut acknowledged = Vec::new();
+        let mut failures = 0;
+        let mut last = Instant::now();
+        let mut gap = Duration::ZERO;
+        for i in 0..8 {
+            let name = format!("handoff-{i}");
+            let object = cm(&name, json!({"sequence":i.to_string()}));
+            match peer_test_api(observer, Method::POST, maps, Some(&object), true, None).await {
+                Ok((201, result)) => {
+                    gap = gap.max(last.elapsed());
+                    last = Instant::now();
+                    acknowledged.push((name, result["metadata"]["uid"].clone()));
+                }
+                _ => failures += 1,
+            }
+            if !matches!(peer_test_api(observer, Method::GET, maps, None, true, None).await, Ok((200, _))) {
+                failures += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        (acknowledged, failures, gap)
+    };
+    let (answer, (acknowledged, failures, gap)) = tokio::join!(
+        peer_test_api(current, Method::POST, transfer, Some(&request), true, None), through_handoff);
+    let (code, handed) = answer?;
+    assert_eq!(code, 200, "{handed}");
+    assert!(!acknowledged.is_empty(), "no writes acknowledged during handoff");
+    let list = peer_test_api(current, Method::GET, maps, None, true, None).await?.1;
+    let observed = list["items"].as_array().unwrap();
+    let lost = acknowledged.iter().filter(|(name, uid)| !observed.iter()
+        .any(|cm| cm["metadata"]["name"] == *name && cm["metadata"]["uid"] == *uid)).count();
+    eprintln!("planned handoff: {lost} lost acknowledged writes, {failures} failed requests, longest write gap {gap:?}");
+    assert_eq!(lost, 0);
+    let leader = to["name"].as_str().unwrap().to_owned();
+    assert!(handed["servers"].as_array().unwrap().iter().any(|s| s["leader"] == true && s["name"] == leader));
+    // An acknowledged write from before the transfer survives and the old
+    // leader can immediately forward another write to the new leader.
+    assert_eq!(peer_test_api(current, Method::GET, &format!("{maps}/required"), None, true, None).await?.1["data"]["phase"], "required");
+    assert_eq!(peer_test_api(current, Method::POST, maps, Some(&cm("after-handoff", json!({}))), true, None).await?.0, 201);
     let old_leader = all.iter().position(|server| server.name == leader).unwrap();
     let (name, state, port, raft_port) = (leader.clone(), all[old_leader].dir.clone(), all[old_leader].port(), all[old_leader].raft_port);
     let survivor = (old_leader + 1) % all.len();

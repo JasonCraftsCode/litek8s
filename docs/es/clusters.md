@@ -123,8 +123,9 @@ servicios ni vuelve a subir el binario.
 Las labels y los taints que no definió `apply` (a mano, por el controller del
 ciclo de vida de los nodos) no se tocan; los que definió y ya no están en el
 archivo se eliminan. Un agent quitado del archivo se informa; con `--prune` se
-hace cordon, se borran sus pods (salvo los de DaemonSets) y se reprograman en
-otro lado, se desinstala litek8s de él (`--purge` también borra sus datos) y se
+bloquea la programación y se solicita el desalojo por la API de Eviction,
+salvo para Pods de DaemonSets y Pods espejo. Un rechazo pausa la retirada.
+Tras el vaciado se desinstala litek8s (`--purge` también borra sus datos) y se
 borra su Node. `apply` nunca quita servidores: saca uno de un control plane HA
 primero con `litek8s server remove` ([docs/ha.md](ha.md)).
 
@@ -170,6 +171,83 @@ litek8s volume move db/data-postgres-0 --to node-2 --scale
 - Si la copia falla, litek8s recupera las cargas escaladas una vez que confirma la vinculación original. Si la verificación de migración o montaje falla, las pausa y reportan dónde se guardaron los manifiestos originales. Utilice esos manifiestos y la fuente original para recuperarlos antes de reanudar los escritores.
 
 Para una pérdida permanente de nodos, consulte [Realizar copias de seguridad y restaurar volúmenes locales](local-volumes.md).
+
+## Mantenimiento gradual
+
+Utiliza un solo operador y un nodo a la vez. Conserva el archivo original
+del clúster y configura `joinUrl` con la dirección HTTPS de incorporación
+instalada. El contexto indicado por `metadata.name` debe verificar TLS.
+Utiliza credenciales de administrador y acceso SSH a los equipos Linux con
+systemd. Revisa la [compatibilidad de versiones](release-compatibility.md)
+y verifica el paquete de destino antes de empezar. El ejemplo usa una
+compilación de distribución para Linux con las funciones nuevas. La etiqueta
+existente por sí sola no identifica esa compilación. Conserva los auxiliares
+junto al binario. Antes de ejecutar el instalador como administrador, se
+comprueban la versión preparada y el SHA-256 del binario proporcionado.
+La actualización requiere un Node administrado. Los servidores dedicados
+con `--no-node` necesitan mantenimiento por separado.
+
+```sh
+litek8s cluster upgrade -f cluster.yaml --node worker --sequence 1 \
+  --release v0.2.29 --binary ./bin/litek8s
+litek8s cluster upgrade -f cluster.yaml --node worker --sequence 2 \
+  --release v0.2.29 --reboot
+litek8s cluster upgrade -f cluster.yaml --node server-b --sequence 3 \
+  --release v0.2.29 --binary ./bin/litek8s --backup /mnt/backup/set --key-file /secure/offline.key
+```
+
+Repite **el mismo comando** tras una pausa o interrupción. Incrementa la
+secuencia del clúster solo después de `Complete`. Para coordinar una flota,
+consulta el JSON de `data.plan` en el ConfigMap
+`kube-system/litek8s-maintenance`. Limita la escritura a los administradores.
+La versión del recurso protege los cambios concurrentes del plan. Registra
+el UID del nodo, la huella del equipo, el identificador de arranque, el bloqueo
+de programación original, la versión, el resumen opcional del binario y la
+fase. Un cambio de equipo o destino detiene la operación. Conserva el
+registro hasta terminar la recuperación.
+
+- La sustitución en el sitio bloquea la programación en el nodo, ejecuta el
+  instalador por SSH cuando cambia la versión o el resumen del binario y
+  verifica el ejecutable activo, el entorno de ejecución, el estado del nodo
+  y los identificadores de los contenedores activos. Evita despliegues simultáneos.
+- Antes de reiniciar, traslada los datos locales. El cliente comprueba la
+  capacidad disponible para ReplicaSets, ReplicationControllers y StatefulSets.
+  Rechaza Pods sin controlador, datos locales y efímeros, máquinas virtuales
+  compartidas y restricciones de ubicación incompatibles. Solicita un
+  desalojo condicionado al UID y espera una nueva réplica Ready antes de
+  continuar. Un rechazo, incluido HTTP 429, mantiene bloqueado el nodo.
+  Resuelve el problema de presupuesto o capacidad y vuelve a intentarlo.
+  En `AwaitingReboot` el comando sale con un código distinto de cero.
+  El gestor del equipo debe reiniciar la máquina vaciada con la versión
+  solicitada. Repite el comando para verificar que SSH y el agente anuncian
+  el mismo identificador de arranque nuevo de Linux y restaurar el estado
+  de programación original.
+- Para [alta disponibilidad](ha.md), utiliza una `apiAddress` estable e
+  independiente y una [copia verificada de Raft](recovery.md) cuya antigüedad
+  no supere `--max-backup-age` (24 horas por defecto). Actualiza primero los
+  seguidores. Todos los votantes deben estar sanos y al día. Termina la
+  incorporación de aprendices antes del mantenimiento. Si el nodo elegido
+  es el líder, tanto él como su sucesor deben admitir la transferencia
+  planificada. El administrador necesita `post` en
+  `/apis/server.litek8s.dev/v1/handoff` a través del líder. El líder anterior
+  detiene los controladores y las nuevas escrituras, espera a que finalicen
+  las propuestas pendientes y el sucesor aplique la última entrada, cierra de forma ordenada
+  las conexiones TLS persistentes y espera a que venza su concesión. El
+  límite de espera para sincronizar los votantes en cada comprobación es
+  `--timeout` (3 minutos por defecto). El seguidor elegido se presenta a la elección sin cambiar la composición del
+  grupo. Prevé una pausa en las escrituras y vuelve a conectar las
+  observaciones y los flujos prolongados. Detente si falla una comprobación
+  o se elige otro líder. Un líder antiguo sin esta ruta necesita una ventana
+  de mantenimiento independiente. Las actualizaciones de un servidor único
+  y las reversiones de versión en alta disponibilidad requieren un
+  procedimiento de recuperación separado.
+
+Este flujo no garantiza disponibilidad ininterrumpida. Antes de usarlo en
+producción, prueba los artefactos exactos en equipos de reserva y mide por
+separado las solicitudes de la aplicación, las escrituras confirmadas, los
+efectos de los controladores y la reconexión de los flujos. Nunca borres el
+registro ni fuerces la reanudación de la programación para eludir una
+verificación fallida.
 
 ## Pruebas
 
