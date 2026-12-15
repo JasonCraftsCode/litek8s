@@ -5,18 +5,25 @@
 //! 2) to the terminal, window sizes to channel 4; channel 3 says how it
 //! ended.
 
+#[cfg(feature = "ui-client")]
 use std::io::Write;
 
 use anyhow::{Context, Result, bail};
+#[cfg(feature = "ui-client")]
 use base64::Engine;
+#[cfg(feature = "ui-client")]
 use hyper::Method;
 use rand_core::RngCore;
 use serde_json::Value;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt};
+#[cfg(feature = "ui-client")]
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
+#[cfg(feature = "ui-client")]
 use crate::ui::client::{Endpoint, enc};
 
 /// Prefer bash, as kubectl users' muscle memory does.
+#[cfg(feature = "ui-client")]
 const SHELL: &str = "if command -v bash >/dev/null 2>&1; then exec bash; elif command -v ash >/dev/null 2>&1; then exec ash; else exec sh; fi";
 
 /// A client WebSocket frame (masked, as clients must).
@@ -102,6 +109,7 @@ pub fn exit_code(status: &[u8]) -> Result<i64> {
     bail!("{}", v["message"].as_str().unwrap_or("the exec failed"))
 }
 
+#[cfg(feature = "ui-client")]
 pub async fn shell(ep: &Endpoint, ns: &str, pod: &str, container: Option<&str>) -> Result<i64> {
     let (cols, rows) = ratatui::crossterm::terminal::size().unwrap_or((80, 24));
     let mut path = format!("/api/v1/namespaces/{ns}/pods/{pod}/exec?command=sh&command=-c&command={}&stdin=true&stdout=true&tty=true", enc(SHELL));
@@ -117,6 +125,7 @@ pub async fn shell(ep: &Endpoint, ns: &str, pod: &str, container: Option<&str>) 
     session(io, v5, cols, rows).await
 }
 
+#[cfg(feature = "ui-client")]
 async fn session<S: AsyncRead + AsyncWrite + Unpin + Send>(io: S, v5: bool, cols: u16, rows: u16) -> Result<i64> {
     let (mut from, to) = tokio::io::split(io);
     let to = std::sync::Arc::new(tokio::sync::Mutex::new(to));

@@ -1,0 +1,10 @@
+{
+  "host": "macOS-27.2.1-arm64-arm-64bit",
+  "cpu": "Apple M4 Max",
+  "base_commit": "9c8e533952ab14d00dcc09b1b6c07e1faca0de4a",
+  "snapshot_id": "7323a3b0d88ff3ec21a169d8d45ef2cec909e99dcb1d58b9f75f3b4e0ef26a73",
+  "target": "aarch64-unknown-linux-musl",
+  "profile": "release, opt-level 3, stripped symbols, no PGO",
+  "toolchain": "rustc 1.99.0 (b940084d7 2026-09-28)\nbinary: rustc\ncommit-hash: b940084d7eb6a299eb4bfeb8e34901bc051e7ac4\ncommit-date: 2026-09-28\nhost: aarch64-apple-darwin\nrelease: 1.99.0\nLLVM version: 23.1.1\n",
+  "cloud_image": "ubuntu-24.04-server-cloudimg-arm64.img"
+}

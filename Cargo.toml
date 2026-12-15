@@ -1,8 +1,9 @@
 [package]
 name = "litek8s"
 version = "0.2.29"
+default-run = "litek8s"
 edition = "2024"
-description = "A lightweight Kubernetes in one binary: the real API, dev clusters, a Docker API, a terminal UI and built-in observability"
+description = "A lightweight Kubernetes in one binary: the real API, dev clusters, a Docker API and built-in observability, with a companion terminal UI"
 license = "Apache-2.0"
 repository = "https://github.com/jairoFernandez/litek8s"
 homepage = "https://litek8s.dev"
@@ -32,6 +33,23 @@ include = [
     "/CHANGELOG.md",
     "/SECURITY.md",
 ]
+
+[features]
+default = ["ui-launcher", "docker", "mcp"]
+ui-launcher = []
+tui = ["ui-launcher", "ui-client"]
+ui-client = ["dep:ratatui", "dep:crossterm"]
+docker = []
+mcp = []
+
+[[bin]]
+name = "litek8s-ui"
+path = "src/bin/litek8s-ui.rs"
+required-features = ["ui-client"]
+
+[[test]]
+name = "mcp"
+required-features = ["mcp"]
 
 [dependencies]
 anyhow = "1.0.97"
@@ -80,8 +98,8 @@ ruzstd = "0.9.1"
 # `litek8s ui`: the terminal UI. crossterm is ratatui's (re-exported as
 # ratatui::crossterm); `event-stream` lets the UI wait for keys without a
 # thread of its own polling.
-ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
-crossterm = { version = "0.29", features = ["event-stream"] }
+ratatui = { optional = true, version = "0.30", default-features = false, features = ["crossterm"] }
+crossterm = { optional = true, version = "0.29", features = ["event-stream"] }
 
 time = "0.3"
 

@@ -13,6 +13,7 @@ fn main() -> anyhow::Result<()> {
     match args.get(1).map(String::as_str) {
         Some("crun-shim") => litek8s::kube::agent::crun_shim(&args[2..]),
         Some("crun-pause") => litek8s::kube::agent::crun_pause(&args[2..]),
+        #[cfg(feature = "docker")]
         Some("docker-fs") => litek8s::docker::fs::main(&args[2..]),
         #[cfg(target_os = "linux")]
         Some("microvm-guest") => return litek8s::kube::agent::microvm::guest_main(&args[2..]),

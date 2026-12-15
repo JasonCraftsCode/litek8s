@@ -1,0 +1,35 @@
+{
+  "merged_sha256": "269fbdca7a31a01830594f8d16e4c52560b6c6fca4a12d126b46b1dc547dd349",
+  "training": {
+    "default": {
+      "instrumented_sha256": "f7184cdc2307594ad6fbf6bbd78fb3968dc1036fe881eba07ab53b1832de880c",
+      "server_profraw_sha256": "44e836970a6f0dd1d044eb1877fa7619909525061bdfad8e42b4474cc74268bf",
+      "probe": "_RNvNtNtCs5uI70MQyp3Y_7litek8s4kube7managed12builtin_name",
+      "max_training_block_count": 61934,
+      "reported_cfg_mismatch_lines": 903,
+      "reported_nonzero_cfg_mismatch_lines": 51,
+      "optimized_binary_sha256": "ae04abe09e23a429d16a79a12a4caae70c8be8107730191b70dfe13918001c7c",
+      "observed_positive_application_block_count": true
+    },
+    "no-tui": {
+      "instrumented_sha256": "b0b71bd918dee33f7affecd24d0abc9d7d4fdd4379c6475404d59f46183d4b57",
+      "server_profraw_sha256": "5eef09dd2b609babaabe2de318508c04e62217d823d46ae564a016dd983481ef",
+      "probe": "_RNvNtNtCsaFEltLO2fKl_7litek8s4kube7managed12builtin_name",
+      "max_training_block_count": 61968,
+      "reported_cfg_mismatch_lines": 395,
+      "reported_nonzero_cfg_mismatch_lines": 21,
+      "optimized_binary_sha256": "ee03c6989152a1dbb6150aa7cac7ef3c71bd43a227e2e2c4d7ea2253a547e5ea",
+      "observed_positive_application_block_count": true
+    },
+    "minimal": {
+      "instrumented_sha256": "2b905fdb697ed1126db4e3dab2666c84bd8d9f8d91035180e4580545519f764a",
+      "server_profraw_sha256": "54bc6666cbc6ef4038bd8bf920e8acaa27212129c754f978879a03cfca87ab18",
+      "probe": "_RNvNtNtCs6cPSfifeL4U_7litek8s4kube7managed12builtin_name",
+      "max_training_block_count": 61934,
+      "reported_cfg_mismatch_lines": 660,
+      "reported_nonzero_cfg_mismatch_lines": 41,
+      "optimized_binary_sha256": "e2626d37a82dbd69fe81c14d5ee7ed626c113b94c88020ff6ca68a4af656d1bd",
+      "observed_positive_application_block_count": true
+    }
+  }
+}

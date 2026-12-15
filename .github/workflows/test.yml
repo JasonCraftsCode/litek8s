@@ -97,7 +97,7 @@ jobs:
       # keeps the HA tests one at a time. There are no doctests.
       - name: cargo nextest
         if: env.RUST_CHANGED == 'true'
-        run: dev/cargo nextest run --profile ci
+        run: dev/cargo nextest run --features ui-client --profile ci
 
   # The commit's litek8s binary for the jobs below.
   # Skipped for web/-only changes, and with it the jobs that need it.

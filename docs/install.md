@@ -13,7 +13,7 @@ curl -fsSL https://raw.githubusercontent.com/jairoFernandez/litek8s/main/install
 ```
 
 The script downloads the latest release for your OS and architecture, checks its
-SHA-256, and installs `litek8s` to `~/.local/bin` (on macOS also the dev
+SHA-256, and installs `litek8s` and `litek8s-ui` to `~/.local/bin` (on macOS also the dev
 VM's guest kernel and root image to `~/.local/share/litek8s/vm`). Options:
 `LITEK8S_VERSION=v0.1.0`, `LITEK8S_INSTALL_DIR=/usr/local/bin`. Or
 download an archive from the [releases page](https://github.com/jairoFernandez/litek8s/releases)
@@ -76,5 +76,6 @@ completion zsh)` in `~/.zshrc`.
 To install from source on Linux, clone the repository, set up the
 [musl build prerequisites](../CONTRIBUTING.md#build), and run
 `dev/cargo install --path . --locked --target "$(dev/cargo --print-target)"`.
-On macOS, `cargo install litek8s --locked` builds the host binary. Set up
+On macOS, `cargo install litek8s --locked` builds the host binary. Add
+`--features ui-client` to either install command to include the separate TUI. Set up
 the VM guest for `litek8s dev` as described in [dev.md](dev.md).

@@ -106,6 +106,10 @@ runs:
         mkdir -p "$dir"
         if [[ -n "$INPUT_BINARY" ]]; then
           install -m 755 "$INPUT_BINARY" "$dir/litek8s"
+          ui="$(dirname "$INPUT_BINARY")/litek8s-ui"
+          if [[ -x "$ui" ]]; then
+            install -m 755 "$ui" "$dir/litek8s-ui"
+          fi
         else
           # install.sh (next to this action) downloads the release archive
           # for this architecture and checks it against SHA256SUMS.

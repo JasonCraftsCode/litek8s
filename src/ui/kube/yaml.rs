@@ -2,10 +2,13 @@
 //! unless asked), syntax colors for a line, and a line diff (Myers) for
 //! edits.
 
+#[cfg(feature = "ui-client")]
 use ratatui::style::{Modifier, Style};
+#[cfg(feature = "ui-client")]
 use ratatui::text::Span;
 use serde_json::Value;
 
+#[cfg(feature = "ui-client")]
 use super::uiconfig::Theme;
 
 /// The object as YAML; without `metadata.managedFields` unless `managed`.
@@ -20,6 +23,7 @@ pub fn to_yaml(obj: &Value, managed: bool) -> String {
 }
 
 /// What colors a YAML line gets: keys, scalars by type, comments.
+#[cfg(feature = "ui-client")]
 pub fn highlight(line: &str, t: &Theme) -> Vec<Span<'static>> {
     let key_style = t.accent.remove_modifier(Modifier::BOLD);
     let mut out = Vec::new();
@@ -54,6 +58,7 @@ pub fn highlight(line: &str, t: &Theme) -> Vec<Span<'static>> {
     out
 }
 
+#[cfg(feature = "ui-client")]
 fn scalar(v: &str, t: &Theme) -> Span<'static> {
     let style = match v {
         "true" | "false" | "null" | "~" => t.info,
@@ -189,6 +194,7 @@ pub fn unified(a: &str, b: &str, context: usize) -> Vec<String> {
     out
 }
 
+#[cfg(feature = "ui-client")]
 pub fn diff_style(line: &str, t: &Theme) -> Style {
     if line.starts_with('+') {
         t.ok
@@ -215,6 +221,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "ui-client")]
     fn highlights_keys_and_scalars() {
         let t = Theme::default();
         let spans = highlight("  - name: web", &t);

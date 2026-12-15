@@ -95,6 +95,7 @@ impl Server {
             extra_listen: None,
             disk_root: None,
             node_port_offset: 0,
+            #[cfg(feature = "docker")]
             docker: None,
             obs: None,
             prometheus_listen: None,

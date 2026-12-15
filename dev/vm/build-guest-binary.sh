@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the static (musl) linux/arm64 litek8s that runs as PID 1 of the macOS
 # dev VM, in a rust:alpine container. Prints the binary's path.
-# Usage: dev/vm/build-guest-binary.sh
+# Usage: dev/vm/build-guest-binary.sh [cargo build options]
 #
 # Any Docker API does: OrbStack, Docker Desktop, or litek8s's own
 # (DOCKER_HOST=unix://$HOME/.litek8s/docker.sock, docs/develop-without-docker.md).
@@ -27,13 +27,16 @@ else
   args+=(-e "CARGO_TARGET_DIR=/work/$TARGET_DIR" -e CARGO_HOME=/work/target/guest-cargo-home)
 fi
 docker run "${args[@]}" rust:1.90-alpine sh -ec '
+  owner=$1 out=$2
+  shift 2
   if [ "$CARGO_TARGET_DIR" != /cache/target ]; then
-    trap '\''chown -R "$1" "$2/.." "$CARGO_HOME"'\'' EXIT
+    trap '\''chown -R "$owner" "$out/.." "$CARGO_HOME"'\'' EXIT
   fi
   apk add -q bash musl-dev gcc g++ make perl >/dev/null
-  dev/cargo build --release
-  cp "$CARGO_TARGET_DIR/$(dev/cargo --print-target)/release/litek8s" "$2/litek8s.tmp"
-  chown "$1" "$2/litek8s.tmp"
-' sh "$(id -u):$(id -g)" "$OUT" >&2
+  dev/cargo build --release --bin litek8s "$@"
+  release="$CARGO_TARGET_DIR/$(dev/cargo --print-target)/release"
+  cp "$release/litek8s" "$out/litek8s.tmp"
+  chown "$owner" "$out/litek8s.tmp"
+' sh "$(id -u):$(id -g)" "$OUT" "$@" >&2
 mv "$ROOT/$TARGET_DIR/release/litek8s.tmp" "$ROOT/$TARGET_DIR/release/litek8s"
 echo "${ROOT}/${TARGET_DIR}/release/litek8s"

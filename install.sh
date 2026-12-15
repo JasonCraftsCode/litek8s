@@ -18,6 +18,7 @@
 # x86_64 or aarch64), checks it against the release's SHA256SUMS, and
 # installs:
 #   $LITEK8S_INSTALL_DIR/litek8s               (default ~/.local/bin)
+#   $LITEK8S_INSTALL_DIR/litek8s-ui            (terminal client)
 #   <that dir>/../share/litek8s/vm/            (macOS: the dev VM's guest)
 #
 # Environment:
@@ -169,6 +170,19 @@ src="$tmp/litek8s-$version-$target"
 [ -x "$src/bin/litek8s" ] || die "unexpected archive layout"
 
 $SUDO mkdir -p "$BIN_DIR"
+# Releases predating the separate UI contain the embedded command.
+ui="$src/bin/litek8s-ui"
+if [ -e "$ui" ] || [ -L "$ui" ]; then
+  [ -f "$ui" ] && [ ! -L "$ui" ] && [ -x "$ui" ] || die "invalid litek8s-ui"
+  dest="$BIN_DIR/litek8s-ui"
+  [ ! -d "$dest" ] || die "cannot replace directory $dest"
+  if [ -L "$dest" ] || [ ! -x "$dest" ] || ! $SUDO cmp -s "$ui" "$dest"; then
+    staged="$($SUDO mktemp "$BIN_DIR/.litek8s-ui.XXXXXXXX")"
+    $SUDO install -m 755 "$ui" "$staged"
+    $SUDO mv -f "$staged" "$dest"
+    say "Installed $dest"
+  fi
+fi
 microvm="$src/share/litek8s/microvm"
 helper="$src/bin/litek8s-microvm-vmm"
 microvm_changed=0

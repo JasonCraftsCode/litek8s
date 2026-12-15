@@ -449,28 +449,59 @@ fn write_file(path: &Path, contents: &str, mode: u32) -> Result<()> {
     std::fs::rename(&tmp, path).with_context(|| format!("failed to write {}", path.display()))
 }
 
-/// Put the running binary at /usr/local/bin/litek8s (the units run that
-/// path), unless it is already there. Whether it changed.
-fn ensure_binary() -> Result<bool> {
-    use std::os::unix::fs::PermissionsExt;
-    let exe = std::env::current_exe().context("cannot find the running binary")?.canonicalize()?;
-    let target = Path::new(BIN);
-    if target.canonicalize().ok().as_deref() == Some(exe.as_path()) {
+fn install_executable(source: &Path, target: &Path) -> Result<bool> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let mut input = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(source).with_context(|| format!("open {}", source.display()))?;
+    let metadata = input.metadata()?;
+    if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
+        bail!("{} must be a regular executable", source.display());
+    }
+    if let Ok(installed) = target.symlink_metadata()
+        && installed.is_file() && installed.uid() == unsafe { libc::geteuid() }
+        && installed.mode() & 0o7777 == 0o755 && metadata.len() == installed.len()
+        && ((metadata.dev(), metadata.ino()) == (installed.dev(), installed.ino()) || std::fs::read(source)? == std::fs::read(target)?) {
         return Ok(false);
     }
-    if let (Ok(a), Ok(b)) = (std::fs::metadata(&exe), std::fs::metadata(target)) {
-        if a.len() == b.len() && std::fs::read(&exe)? == std::fs::read(target)? {
-            return Ok(false);
+    let dir = target.parent().expect("installation directory");
+    std::fs::create_dir_all(dir)?;
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::copy(&mut input, &mut staged)?;
+    staged.as_file().set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    let staged = staged.into_temp_path();
+    staged.persist(target)?;
+    println!("installed {} (from {})", target.display(), source.display());
+    Ok(true)
+}
+
+/// Do not discover executable code beside a loose binary in a writable
+/// directory (including for --binary uploads from another platform).
+pub(crate) fn check_companion_source(exe: &Path, companion: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = exe.parent().expect("binary directory").metadata()?;
+    let metadata = companion.symlink_metadata().with_context(|| format!("expected {} next to {}", companion.display(), exe.display()))?;
+    let owner = exe.metadata()?.uid();
+    if !metadata.is_file() || dir.mode() & 0o022 != 0 || (dir.uid() != owner && dir.uid() != 0)
+        || metadata.uid() != owner || metadata.mode() & 0o022 != 0 {
+        bail!("unsafe ownership or permissions for {}", companion.display());
+    }
+    Ok(())
+}
+
+fn ensure_binary() -> Result<bool> {
+    let exe = std::env::current_exe().context("cannot find the running binary")?.canonicalize()?;
+    let target = Path::new(BIN);
+    // A release archive may be staged temporarily by the SSH installer.
+    // Install its optional UI without restarting a service for UI-only changes.
+    if package_prefix(&exe).is_some() && exe != target {
+        let ui = exe.with_file_name("litek8s-ui");
+        if ui.try_exists()? {
+            check_companion_source(&exe, &ui)?;
+            install_executable(&ui, &target.with_file_name("litek8s-ui"))?;
         }
     }
-    std::fs::create_dir_all(target.parent().expect("has a parent"))?;
-    // A new inode: a running litek8s and its shims keep the old one.
-    let tmp = target.with_file_name(".litek8s.new");
-    std::fs::copy(&exe, &tmp).with_context(|| format!("failed to copy {} to {}", exe.display(), tmp.display()))?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
-    std::fs::rename(&tmp, target)?;
-    println!("installed {} (from {})", target.display(), exe.display());
-    Ok(true)
+    install_executable(&exe, target)
 }
 
 /// Only a release layout has a sibling share tree. A standalone binary

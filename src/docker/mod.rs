@@ -6,25 +6,40 @@
 //! macOS VM, next to the API server and the pod node agent, and shares the
 //! node's image store with pods. See docs/docker.md.
 
+#[cfg(feature = "docker")]
 pub(crate) mod api;
+#[cfg(any(target_os = "linux", feature = "docker", test))]
 pub(crate) mod attach;
 pub mod budget;
+#[cfg(feature = "docker")]
 pub(crate) mod build;
+#[cfg(feature = "docker")]
 pub(crate) mod engine;
+#[cfg(feature = "docker")]
 pub(crate) mod error;
+#[cfg(feature = "docker")]
 pub(crate) mod exec;
+#[cfg(feature = "docker")]
 pub(crate) mod filters;
+#[cfg(feature = "docker")]
 pub mod fs;
+#[cfg(feature = "docker")]
 pub(crate) mod images;
+#[cfg(feature = "docker")]
 pub(crate) mod model;
+#[cfg(feature = "docker")]
 pub mod network;
 
 use std::path::PathBuf;
+#[cfg(feature = "docker")]
 use std::sync::Arc;
 
+#[cfg(feature = "docker")]
 use anyhow::{Context, Result};
 
+#[cfg(feature = "docker")]
 pub(crate) use engine::{Engine, EngineOptions};
+#[cfg(feature = "docker")]
 pub use network::Publisher;
 
 /// The Docker socket on the developer's machine: `$LITEK8S_DOCKER_SOCKET`,
@@ -50,6 +65,7 @@ pub const LEGACY_SOCKET: &str = "/run/litek8s/docker.sock";
 pub const GUEST_PORT: u16 = 2375;
 
 /// How the engine is reached and publishes ports.
+#[cfg(feature = "docker")]
 pub struct Settings {
     /// Data directory (containers, networks, volumes).
     pub root: PathBuf,
@@ -67,6 +83,7 @@ pub struct Settings {
 
 /// Bind inside an owner-only staging directory, then publish the socket
 /// once its inode has the selected owner and mode.
+#[cfg(feature = "docker")]
 pub(crate) fn bind_private_socket(path: &std::path::Path, group: Option<&str>) -> Result<std::os::unix::net::UnixListener> {
     use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
     use std::path::Path;
@@ -119,6 +136,7 @@ pub(crate) fn bind_private_socket(path: &std::path::Path, group: Option<&str>) -
     Ok(listener)
 }
 
+#[cfg(feature = "docker")]
 fn group_id(name: &str) -> Result<u32> {
     let group = std::ffi::CString::new(name)?;
     let mut record = std::mem::MaybeUninit::<libc::group>::uninit();
@@ -138,6 +156,7 @@ fn group_id(name: &str) -> Result<u32> {
 }
 
 /// Start the engine and serve the API; returns once listening.
+#[cfg(feature = "docker")]
 pub(crate) async fn start(settings: Settings, images: Arc<crate::kube::agent::crun::image::ImageStore>) -> Result<Arc<Engine>> {
     let engine = Engine::start(EngineOptions {
         root: settings.root,
@@ -174,6 +193,7 @@ pub(crate) async fn start(settings: Settings, images: Arc<crate::kube::agent::cr
 }
 
 #[cfg(test)]
+#[cfg(feature = "docker")]
 mod socket_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

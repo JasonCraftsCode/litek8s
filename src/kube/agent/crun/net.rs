@@ -265,14 +265,19 @@ route add default via {gw} dev eth0\n",
     )
 }
 
+/// MAC address Docker derives from the IPv4 address.
+pub fn mac_for(ip: Ipv4Addr) -> String {
+    let o = ip.octets();
+    format!("02:42:{:02x}:{:02x}:{:02x}:{:02x}", o[0], o[1], o[2], o[3])
+}
+
 /// The bridge, its address and forwarding; idempotent. A fixed MAC, so a
-/// new pod's veth never changes the gateway's (see
-/// [`crate::docker::network::bridge_commands`]).
+/// new pod's veth never changes the gateway's address.
 pub(crate) fn bridge_commands(subnet: &Subnet) -> String {
     format!(
         "ip link show {BRIDGE} >/dev/null 2>&1 || ip link add {BRIDGE} type bridge; \
 ip link set {BRIDGE} address {mac}; ip addr replace {gw}/{prefix} dev {BRIDGE}; ip link set {BRIDGE} up",
-        mac = crate::docker::network::mac_for(subnet.gateway()),
+        mac = mac_for(subnet.gateway()),
         gw = subnet.gateway(),
         prefix = subnet.prefix
     )

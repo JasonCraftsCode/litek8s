@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 
+pub use super::objects::{ContainerInfo, ObjRef, Propagation, XNode};
 use super::command::{self, Cmd, History, Ns};
 use super::filter::{Filter, Mode};
 use super::gitops;
@@ -24,21 +25,6 @@ use super::uiconfig::{Plugin, Theme, UiConfig, key_matches};
 use crate::tree::Kind as TreeKind;
 use crate::kube::selector::LabelSelector;
 use crate::ui::app::Effect;
-
-/// An object the UI acts on.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ObjRef {
-    pub res: Resource,
-    pub ns: String,
-    pub name: String,
-}
-
-impl ObjRef {
-    pub fn label(&self) -> String {
-        let k = self.res.short.first().cloned().unwrap_or_else(|| self.res.singular.clone());
-        if self.ns.is_empty() { format!("{k}/{}", self.name) } else { format!("{k}/{}/{}", self.ns, self.name) }
-    }
-}
 
 /// One informer: a resource type, a namespace (`None`: all, or
 /// cluster-scoped) and a server-side field selector.
@@ -56,30 +42,6 @@ pub fn containers_resource() -> Resource {
     Resource { group: String::new(), version: String::new(), plural: CONTAINERS.into(), singular: "container".into(), kind: "Container".into(), namespaced: true, verbs: vec!["get".into(), "list".into()], short: vec!["co".into()] }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Propagation {
-    Background,
-    Foreground,
-    Orphan,
-}
-
-impl Propagation {
-    pub fn next(self) -> Propagation {
-        match self {
-            Propagation::Background => Propagation::Foreground,
-            Propagation::Foreground => Propagation::Orphan,
-            Propagation::Orphan => Propagation::Background,
-        }
-    }
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Propagation::Background => "Background",
-            Propagation::Foreground => "Foreground",
-            Propagation::Orphan => "Orphan",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub enum LogTarget {
     Pod { ns: String, name: String, container: Option<String> },
@@ -94,14 +56,6 @@ pub enum Purpose {
     Shell,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct ContainerInfo {
-    pub name: String,
-    /// `init`, `ephemeral` or empty.
-    pub kind: String,
-    pub running: bool,
-}
-
 /// A running port-forward.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FwdInfo {
@@ -114,20 +68,6 @@ pub struct FwdInfo {
     pub connections: u64,
     pub error: Option<String>,
     pub started: i64,
-}
-
-/// A node of an xray tree.
-#[derive(Debug, Clone, PartialEq)]
-pub struct XNode {
-    pub depth: u8,
-    pub kind: String,
-    pub name: String,
-    pub status: String,
-    pub health: Health,
-    /// What the actions act on (none for containers).
-    pub obj: Option<ObjRef>,
-    /// The pod of a container node.
-    pub container_of: Option<(String, String)>,
 }
 
 /// What the runtime is asked to do.

@@ -7,7 +7,9 @@ pub mod docker;
 pub mod install;
 pub mod integrations;
 pub mod kube;
+#[cfg(feature = "mcp")]
 pub mod mcp;
+mod skill;
 pub mod obs;
 pub mod registries;
 pub mod remote;

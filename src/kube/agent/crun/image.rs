@@ -40,7 +40,9 @@ use tokio::io::AsyncWriteExt;
 use super::spec::ImageConfig;
 use crate::registries::{Credentials, Endpoint, Registries};
 
+#[cfg(feature = "docker")]
 mod push;
+#[cfg(feature = "docker")]
 pub(crate) use push::PushOptions;
 
 const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, \

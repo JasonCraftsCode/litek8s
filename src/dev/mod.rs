@@ -450,6 +450,7 @@ pub(crate) fn endpoint(state: &DevState) -> Result<crate::ui::client::Endpoint> 
     dev_endpoint_from_path(&credentials_path(state)?, state.port, state.security_profile == Some(config::SecurityProfile::Secure))
 }
 
+#[cfg(feature = "ui-client")]
 pub(crate) fn security_endpoint(state: &DevState) -> Result<crate::ui::client::Endpoint> {
     dev_endpoint_from_path(&credentials_path(state)?, state.port, true)
 }
@@ -483,6 +484,7 @@ async fn up(cluster: &cluster::Cluster, nodes: Option<u32>, opts: UpOptions) -> 
         if let Some(e) = env::running(&home) {
             warn_settings(&e, &opts);
         }
+        #[cfg(feature = "docker")]
         send_docker_settings(cluster, &opts.docker, true).await;
         return Ok(());
     }
@@ -528,6 +530,7 @@ async fn up(cluster: &cluster::Cluster, nodes: Option<u32>, opts: UpOptions) -> 
         install_context(&state, opts.switch)?;
     }
     warn_security_profile(&state, opts.security_profile);
+    #[cfg(feature = "docker")]
     send_docker_settings(cluster, &opts.docker, false).await;
     let nodes = if meta.nodes > 1 { format!("{} nodes, ", meta.nodes) } else { String::new() };
     println!("{context} ready in {:.2}s ({}{}, {}, kubectl context {context})", started.elapsed().as_secs_f64(), nodes, env_state.mode, state.server());
@@ -551,6 +554,7 @@ fn registries_for_nodes(path: &Path) -> Result<Option<String>> {
 
 /// Hand the `docker:` settings to the cluster's Docker API (it keeps them
 /// and applies them to running projects at once). A failure only warns.
+#[cfg(feature = "docker")]
 async fn send_docker_settings(cluster: &cluster::Cluster, settings: &crate::docker::budget::DockerSettings, report: bool) {
     let ep = crate::ui::client::Endpoint::unix(cluster.docker_socket());
     let body = serde_json::to_vec(settings).unwrap_or_default();
@@ -1083,7 +1087,7 @@ pub async fn status_json(cluster: &cluster::Cluster) -> Result<Value> {
         "context": cluster.context(),
         "exists": cluster.exists(&home),
         "running": false,
-        "docker_socket": cluster.docker_socket(),
+        "docker_socket": cfg!(feature = "docker").then(|| cluster.docker_socket()),
     });
     let Some(state) = running(&chome) else { return Ok(v) };
     v["running"] = true.into();
@@ -1130,7 +1134,7 @@ pub async fn list_json() -> Value {
                 "nodes": c.nodes,
                 "memory_bytes": c.memory,
                 "created_unix_ms": c.created_unix_ms,
-                "docker_socket": c.docker_socket,
+                "docker_socket": cfg!(feature = "docker").then_some(c.docker_socket),
             })
         })
         .collect();
@@ -1633,6 +1637,7 @@ async fn inner_apiserver(o: InnerOptions) -> Result<()> {
     };
     // SAFETY: set before any other thread reads the environment.
     unsafe { std::env::set_var("LITEK8S_LOADBALANCER_IP", "127.0.0.1") };
+    #[cfg(feature = "docker")]
     let docker = docker_settings(guest, &o.data_dir, o.docker_alias);
     let data_dir = o.data_dir.join("state");
     let credentials = o.data_dir.join(ADMIN_CONFIG);
@@ -1681,6 +1686,7 @@ async fn inner_apiserver(o: InnerOptions) -> Result<()> {
         extra_listen: o.listen_also,
         disk_root: Some(o.data_dir.clone()),
         node_port_offset: o.node_port_offset,
+        #[cfg(feature = "docker")]
         docker,
         cluster_init: false,
         join_server: None,
@@ -1706,6 +1712,7 @@ async fn inner_apiserver(o: InnerOptions) -> Result<()> {
 /// (Linux) or on the cell's loopback, where the Mac forwards its socket.
 /// `alias` is the socket's path on the host (bind mounts of it get the
 /// engine's own).
+#[cfg(feature = "docker")]
 fn docker_settings(guest: bool, data_dir: &Path, alias: Option<String>) -> Option<crate::docker::Settings> {
     let root = data_dir.join("docker");
     if guest {
@@ -1746,6 +1753,7 @@ fn docker_settings(guest: bool, data_dir: &Path, alias: Option<String>) -> Optio
     }
 }
 
+#[cfg(feature = "docker")]
 fn parse_share() -> Option<String> {
     guest::parse_cmdline(&std::fs::read_to_string("/proc/cmdline").ok()?).share
 }

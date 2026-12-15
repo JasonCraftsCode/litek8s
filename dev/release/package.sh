@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Pack a release archive: dist/litek8s-<version>-<target>.tar.gz holding
-#   litek8s-<version>-<target>/bin/litek8s
+#   litek8s-<version>-<target>/bin/{litek8s,litek8s-ui}
 #   litek8s-<version>-<target>/share/litek8s/vm/   (with --vm: the macOS dev VM's guest)
 #   litek8s-<version>-<target>/{bin/litek8s-microvm-vmm,share/litek8s/microvm/}
 #   litek8s-<version>-<target>/{LICENSE,NOTICE,THIRD-PARTY.md,README.md}
@@ -26,6 +26,9 @@ trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/$name/bin"
 cp "$binary" "$stage/$name/bin/litek8s"
 chmod 755 "$stage/$name/bin/litek8s"
+ui="$(dirname "$binary")/litek8s-ui"
+[[ -x "$ui" && -s "$ui" ]] || { echo "package.sh: missing UI executable $ui" >&2; exit 1; }
+install -m 755 "$ui" "$stage/$name/bin/litek8s-ui"
 cp "$ROOT"/{LICENSE,NOTICE,THIRD-PARTY.md,README.md} "$stage/$name/"
 if [[ -n "$vm" ]]; then
   mkdir -p "$stage/$name/share/litek8s/vm"

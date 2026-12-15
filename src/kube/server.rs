@@ -140,6 +140,7 @@ pub struct ApiServerConfig {
     /// (default: `data_dir`).
     pub disk_root: Option<PathBuf>,
     /// Serve the Docker API with the local node's crun runtime.
+    #[cfg(feature = "docker")]
     pub docker: Option<crate::docker::Settings>,
     /// Start a new HA cluster with this server as its first member (moving
     /// a single server's objects into it).
@@ -1145,6 +1146,7 @@ pub async fn serve(mut config: ApiServerConfig) -> Result<()> {
     if let Some(data_dir) = &config.data_dir {
         eprintln!("apiserver: node enrollment endpoint https://{join_address}; credential file {}", data_dir.join("agent-token").display());
     }
+    #[cfg(feature = "docker")]
     if let (Some(agent), Some(settings)) = (&agent, config.docker.take()) {
         match agent.runtime().image_store() {
             Some(images) => match crate::docker::start(settings, images).await {

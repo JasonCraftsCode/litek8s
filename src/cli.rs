@@ -13,18 +13,31 @@ const HELP_TEMPLATE: &str = "\
 
 {all-args}{after-help}";
 
+// concat! needs literals, so choose optional help lines during macro expansion.
+macro_rules! feature_help {
+    ($name:ident, $feature:literal) => {
+        #[cfg(feature = $feature)]
+        macro_rules! $name { ($line:literal) => { $line }; }
+        #[cfg(not(feature = $feature))]
+        macro_rules! $name { ($line:literal) => { "" }; }
+    };
+}
+feature_help!(tui_help, "ui-launcher");
+feature_help!(mcp_help, "mcp");
+feature_help!(docker_help, "docker");
+
 /// `litek8s` with no arguments: commands grouped by what they talk to.
 /// Every visible subcommand is listed with its `about` (checked by
 /// `main_help_lists_every_command`).
-const MAIN_HELP_TEMPLATE: &str = "\
+const MAIN_HELP_TEMPLATE: &str = concat!("\
 {before-help}{name} {version}
 {about-with-newline}
 {usage-heading} {usage}
 
 Kubernetes:
   dev            Local Kubernetes clusters for development (like kind/k3d), no Docker needed
-  ui             Terminal UI: clusters, containers, images, volumes, Kubernetes, metrics and alerts
-  apiserver      Run the Kubernetes API server (kubectl and Helm talk to it)
+", tui_help!("  ui             Terminal UI: clusters, containers, images, volumes, Kubernetes, metrics and alerts
+"), "  apiserver      Run the Kubernetes API server (kubectl and Helm talk to it)
   agent          Run a node agent that joins a litek8s API server
   server         List or remove the API servers of a highly available control plane
   lb             A TCP load balancer in front of the API servers of an HA control plane
@@ -42,14 +55,14 @@ Observability (built into the API server):
   top            Live CPU and memory of nodes and pods (metrics.k8s.io)
 
 Agents:
-  mcp            MCP server for LLM agents on stdin/stdout (claude mcp add litek8s -- litek8s mcp)
-  skill          Print or install the litek8s agent skill (SKILL.md and references)
+", mcp_help!("  mcp            MCP server for LLM agents on stdin/stdout (claude mcp add litek8s -- litek8s mcp)
+"), "  skill          Print or install the litek8s agent skill (SKILL.md and references)
 
   completion     Print a shell completion script (bash, zsh, fish, powershell, elvish)
   help           Print this message or the help of the given subcommand(s)
 
 Options:
-{options}{after-help}";
+{options}{after-help}");
 
 const COMPLETION_AFTER_HELP: &str = "\
 Load it once per shell session, or install it:
@@ -59,17 +72,17 @@ Load it once per shell session, or install it:
   fish:  litek8s completion fish > ~/.config/fish/completions/litek8s.fish
 Homebrew installs them for you.";
 
-const MAIN_AFTER_HELP: &str = "\
+const MAIN_AFTER_HELP: &str = concat!("\
 Quickstart:
   litek8s dev up                    a local cluster; kubectl context litek8s-dev
   kubectl get nodes
-  litek8s ui                        clusters, containers, pods, logs, metrics
-  litek8s query 'sum by (namespace) (container_memory_working_set_bytes)'
+", tui_help!("  litek8s ui                        clusters, containers, pods, logs, metrics
+"), "  litek8s query 'sum by (namespace) (container_memory_working_set_bytes)'
   litek8s dev down
 
-Docker clients use the same cluster: export DOCKER_HOST=unix://$HOME/.litek8s/docker.sock
+", docker_help!("Docker clients use the same cluster: export DOCKER_HOST=unix://$HOME/.litek8s/docker.sock
 With buildx installed, `docker build` needs DOCKER_BUILDKIT=0 (compose: also COMPOSE_BAKE=false)
-for the image to land in litek8s, or `--load` to build in a BuildKit container instead.";
+for the image to land in litek8s, or `--load` to build in a BuildKit container instead."));
 
 const APISERVER_AFTER_HELP: &str = "\
 Examples:
@@ -169,6 +182,7 @@ macOS: a small Linux VM on Virtualization.framework; NodePorts and LoadBalancers
 on localhost and $HOME is shared at the same path for hostPath volumes. Every cluster
 runs in that one VM or sandbox, in namespaces of its own.";
 
+#[cfg(feature = "ui-launcher")]
 const UI_AFTER_HELP: &str = "\
 Examples:
   litek8s ui                     # the local dev cluster: Home, Containers, Images, Volumes, Free space, Kubernetes, Settings
@@ -279,6 +293,7 @@ Examples:
   litek8s query 'container_memory_working_set_bytes{namespace=\"default\"}' --range 1h --step 5m
 Grafana: add a Prometheus data source with URL http://<server>:6443/prometheus.";
 
+#[cfg(feature = "mcp")]
 const MCP_AFTER_HELP: &str = "\
 Add it to Claude Code:
   claude mcp add litek8s -- litek8s mcp
@@ -505,12 +520,16 @@ enum Command {
         node_external_ip: Option<std::net::IpAddr>,
         #[arg(long, help = "Disable node listeners on bundled LoadBalancer Service ports (NodePorts and health checks still listen)")]
         disable_loadbalancer_ports: bool,
+        #[cfg(feature = "docker")]
         #[arg(long, help = "Also serve the Docker Engine API on this Unix socket (crun runtime; published ports bind on 127.0.0.1)")]
         docker_socket: Option<PathBuf>,
+        #[cfg(feature = "docker")]
         #[arg(long, requires = "docker_socket", help = "Allow this Unix group to administer the Docker engine socket")]
         docker_socket_group: Option<String>,
+        #[cfg(feature = "docker")]
         #[arg(long, requires = "docker_socket", value_name = "PATH", help = "Expose a Docker container summary API on a separate Unix socket")]
         docker_read_only_socket: Option<PathBuf>,
+        #[cfg(feature = "docker")]
         #[arg(long, requires = "docker_read_only_socket", help = "Allow this Unix group to read container summaries")]
         docker_read_only_group: Option<String>,
         #[arg(long, value_name = "FILE", help = "Registry mirrors, credentials and TLS for image pulls (k3s registries.yaml format; default /etc/litek8s/registries.yaml when it exists); read at start")]
@@ -571,6 +590,7 @@ enum Command {
         #[command(subcommand)]
         command: crate::dev::DevCommand,
     },
+    #[cfg(feature = "mcp")]
     #[command(
         about = "MCP server for LLM agents on stdin/stdout (claude mcp add litek8s -- litek8s mcp)",
         help_template = HELP_TEMPLATE,
@@ -599,6 +619,7 @@ enum Command {
         #[arg(long, value_name = "DIR", help = "Write the skill into DIR/litek8s (e.g. ~/.claude/skills or .claude/skills)")]
         install: Option<PathBuf>,
     },
+    #[cfg(feature = "ui-launcher")]
     #[command(
         about = "Terminal UI: clusters, containers, images, volumes, Kubernetes, metrics and alerts",
         help_template = HELP_TEMPLATE,
@@ -1026,9 +1047,13 @@ pub async fn run() -> Result<()> {
             no_wireguard,
             node_external_ip,
             disable_loadbalancer_ports,
+            #[cfg(feature = "docker")]
             docker_socket,
+            #[cfg(feature = "docker")]
             docker_socket_group,
+            #[cfg(feature = "docker")]
             docker_read_only_socket,
+            #[cfg(feature = "docker")]
             docker_read_only_group,
             registry_config,
             cluster_init,
@@ -1056,6 +1081,7 @@ pub async fn run() -> Result<()> {
                 node_integrations.validate_network_profile()?;
             }
             crate::registries::init(registry_config.as_deref())?;
+            #[cfg(feature = "docker")]
             let docker = match &docker_socket {
                 Some(path) => {
                     let listener = crate::docker::bind_private_socket(path, docker_socket_group.as_deref())?;
@@ -1116,6 +1142,7 @@ pub async fn run() -> Result<()> {
                 extra_listen: None,
                 disk_root: None,
                 node_port_offset: 0,
+                #[cfg(feature = "docker")]
                 docker,
                 cluster_init,
                 join_server: server,
@@ -1233,7 +1260,22 @@ pub async fn run() -> Result<()> {
                 Err(e) => anyhow::bail!("NOT linearizable: {e}"),
             }
         }
+        #[cfg(feature = "tui")]
         Command::Ui(args) => crate::ui::run(args).await,
+        #[cfg(all(feature = "ui-launcher", not(feature = "tui")))]
+        Command::Ui(_) => {
+            use std::os::unix::process::CommandExt;
+            let exe = std::env::current_exe()?;
+            let ui = exe.with_file_name("litek8s-ui");
+            let context = || format!("launch {} (install litek8s-ui beside litek8s)", ui.display());
+            if unsafe { libc::geteuid() } == 0 {
+                crate::install::check_companion_source(&exe, &ui).with_context(context)?;
+            }
+            let args = std::env::args_os().skip(1).skip_while(|arg| arg != "ui").skip(1);
+            let error = std::process::Command::new(&ui).args(args).exec();
+            Err(error).with_context(context)
+        }
+        #[cfg(feature = "mcp")]
         Command::Mcp(args) => crate::mcp::run(args).await,
         Command::Completion { shell } => {
             let mut script = Vec::new();
@@ -1480,7 +1522,7 @@ impl Drop for WatchDisplay {
 
 /// `litek8s skill`: the agent skill compiled into this binary.
 fn skill(reference: Option<String>, list: bool, install: Option<PathBuf>) -> Result<()> {
-    use crate::mcp::resources::{SKILL, skill_file};
+    use crate::skill::{SKILL, skill_file};
     if list {
         for d in SKILL {
             println!("{:<34} {}", d.path, d.description);
@@ -1552,6 +1594,17 @@ mod main_help_tests {
     }
 
     #[test]
+    fn command_surface_matches_the_build_features() {
+        let cmd = Cli::command();
+        assert_eq!(cmd.find_subcommand("ui").is_some(), cfg!(feature = "ui-launcher"));
+        assert_eq!(cmd.find_subcommand("mcp").is_some(), cfg!(feature = "mcp"));
+        let server = cmd.find_subcommand("apiserver").unwrap();
+        for flag in ["docker-socket", "docker-socket-group", "docker-read-only-socket", "docker-read-only-group"] {
+            assert_eq!(server.get_arguments().any(|arg| arg.get_long() == Some(flag)), cfg!(feature = "docker"), "{flag}");
+        }
+    }
+
+    #[test]
     fn main_help_renders_groups_and_options() {
         let help = Cli::command().render_help().to_string();
         for heading in ["Kubernetes:", "Observability", "Agents:", "Options:", "Quickstart:", "--version"] {
@@ -1581,7 +1634,7 @@ mod main_help_tests {
             Cli::try_parse_from_args(&args).unwrap_or_else(|e| panic!("{line}: {e}"));
             checked += 1;
         }
-        assert!(checked >= 4, "quickstart has litek8s commands");
+        assert!(checked >= 3 + usize::from(cfg!(feature = "ui-launcher")), "quickstart has litek8s commands");
     }
 
     impl Cli {

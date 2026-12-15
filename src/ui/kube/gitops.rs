@@ -11,7 +11,7 @@ use hyper::Method;
 use serde_json::{Value, json};
 
 use super::resources::Resource;
-use super::state::{ObjRef, XNode};
+use super::objects::{ObjRef, XNode};
 use super::table::Health;
 use crate::ui::client::Endpoint;
 

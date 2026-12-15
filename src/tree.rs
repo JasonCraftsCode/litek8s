@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::ui::theme::Health;
+use crate::ui::health::Health;
 
 use anyhow::Result;
 use hyper::Method;

@@ -104,7 +104,7 @@ jobs:
             -e CARGO_PROFILE_RELEASE_STRIP=symbols \
             -e LITEK8S_RELEASE \
             "$RUST_MUSL_IMAGE" \
-            sh -c 'apk add -q bash musl-dev gcc g++ make perl >/dev/null && dev/cargo build --release --locked'
+            sh -c 'apk add -q bash musl-dev gcc g++ make perl >/dev/null && dev/cargo build --release --locked --bin litek8s && dev/cargo build --release --locked --features ui-client --bin litek8s-ui'
           sudo chown -R "$(id -u):$(id -g)" target
 
       - name: Check the binary
@@ -114,6 +114,8 @@ jobs:
           bin="target/musl/$RUST_TARGET/release/litek8s"
           file "$bin"
           file "$bin" | grep -Eq 'static(ally|-pie) linked' || { echo "::error::not a static binary"; exit 1; }
+          "$bin-ui" --version
+          file "$bin-ui" | grep -Eq 'static(ally|-pie) linked'
           "$bin" --version
           ls -l "$bin"
           qualification="pgo/$RUST_TARGET.source.sha256"
@@ -176,7 +178,9 @@ jobs:
       - name: Build
         env:
           CARGO_PROFILE_RELEASE_STRIP: symbols
-        run: cargo build --release --locked
+        run: |
+          dev/cargo build --release --locked --bin litek8s
+          dev/cargo build --release --locked --features ui-client --bin litek8s-ui
 
       # The dev VM needs com.apple.security.virtualization. An ad-hoc
       # signature carries it (the entitlement is not restricted, so no Apple
@@ -198,6 +202,9 @@ jobs:
           echo "$entitlements"
           grep -q com.apple.security.virtualization <<<"$entitlements"
           codesign --verify --verbose target/release/litek8s
+          codesign --force --sign - target/release/litek8s-ui
+          codesign --verify --verbose target/release/litek8s-ui
+          target/release/litek8s-ui --version
           target/release/litek8s --version
 
       - uses: actions/download-artifact@v4
@@ -256,7 +263,7 @@ jobs:
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          cargo cyclonedx --format json --spec-version 1.5 --no-build-deps \
+          cargo cyclonedx --features ui-client --format json --spec-version 1.5 --no-build-deps \
             --override-filename "litek8s-$VERSION.cdx"
           mkdir -p dist
           mv "litek8s-$VERSION.cdx.json" dist/

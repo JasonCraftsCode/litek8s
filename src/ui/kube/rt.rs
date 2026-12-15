@@ -372,7 +372,7 @@ async fn logs(ep: Endpoint, id: u64, target: LogTarget, previous: bool, tail: u3
 }
 
 /// Carry out one effect of the Kubernetes view.
-pub async fn effect(run: &mut crate::ui::Runtime, e: KEffect, terminal: &mut crate::ui::Term, app: &mut App) -> Result<()> {
+pub async fn effect(run: &mut crate::ui::terminal::Runtime, e: KEffect, terminal: &mut crate::ui::terminal::Term, app: &mut App) -> Result<()> {
     let rt = &mut run.kube_rt;
     let ep = rt.ep.clone();
     let tx = rt.tx.clone();
@@ -682,7 +682,7 @@ pub async fn effect(run: &mut crate::ui::Runtime, e: KEffect, terminal: &mut cra
 /// `kubectl edit`, checked by the server first: the object as YAML in
 /// `$EDITOR`; what comes back is sent as a dry run, and errors come back
 /// into the file as comments; a valid change shows as a diff to apply.
-async fn edit(run: &mut crate::ui::Runtime, terminal: &mut crate::ui::Term, app: &mut App, obj: ObjRef, text: Option<String>) -> Result<()> {
+async fn edit(run: &mut crate::ui::terminal::Runtime, terminal: &mut crate::ui::terminal::Term, app: &mut App, obj: ObjRef, text: Option<String>) -> Result<()> {
     let ep = run.kube_rt.ep.clone();
     let current = match ops::get(&ep, &obj).await {
         Ok(o) => o,

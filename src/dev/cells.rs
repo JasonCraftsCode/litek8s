@@ -306,8 +306,8 @@ impl Manager {
                 bail!("cluster {name} is running already");
             }
         }
-        if !self.guest && fds.len() < 4 {
-            bail!("cluster {name}: expected the API listener, Docker socket, broker and log descriptors");
+        if !self.guest && !matches!(fds.len(), 3 | 4) {
+            bail!("cluster {name}: expected the API listener, optional Docker socket, broker and log descriptors");
         }
         std::fs::create_dir_all(data_dir).with_context(|| format!("cannot create {}", data_dir.display()))?;
         match std::fs::remove_file(data_dir.join(super::ADMIN_CONFIG)) {
@@ -433,11 +433,19 @@ impl Manager {
             cmd.stdout(std::process::Stdio::from(w.try_clone()?)).stderr(std::process::Stdio::from(w));
             log_reader = Some(r);
         } else {
-            let [api, docker, broker, log] = [&spec.fds[0], &spec.fds[1], &spec.fds[2], &spec.fds[3]];
+            let (api, docker, broker, log) = match spec.fds.as_slice() {
+                [api, docker, broker, log] => (api, Some(docker), broker, log),
+                [api, broker, log] => (api, None, broker, log),
+                _ => bail!("invalid cell descriptors"),
+            };
             cmd.stdout(std::process::Stdio::from(log.try_clone()?)).stderr(std::process::Stdio::from(log.try_clone()?));
             if index == 0 {
-                sources.extend([api.as_raw_fd(), broker.as_raw_fd(), docker.as_raw_fd()]);
-                targets.extend([FD_API_LISTENER, FD_BROKER, FD_DOCKER]);
+                sources.extend([api.as_raw_fd(), broker.as_raw_fd()]);
+                targets.extend([FD_API_LISTENER, FD_BROKER]);
+                if let Some(docker) = docker {
+                    sources.push(docker.as_raw_fd());
+                    targets.push(FD_DOCKER);
+                }
             }
         }
         sandbox::remap_fds(&mut cmd, sources, targets);
@@ -643,7 +651,7 @@ struct NodeSpec {
     docker_alias: String,
     integrations: crate::integrations::DevIntegrations,
     security_profile: super::config::SecurityProfile,
-    /// Linux: API listener, Docker listener, broker, log.
+    /// Linux: API listener, optional Docker listener, broker, log.
     fds: Arc<Vec<OwnedFd>>,
 }
 

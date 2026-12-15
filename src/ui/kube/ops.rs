@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use super::describe::{self, Related};
 use super::resources::{self, Resource};
-use super::state::{ContainerInfo, ObjRef, Propagation, XNode};
+use super::objects::{ContainerInfo, ObjRef, Propagation, XNode};
 use super::table::Health;
 use crate::ui::client::{Endpoint, enc};
 

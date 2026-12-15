@@ -57,13 +57,36 @@ dev/lk build-vm                      # needs a Docker API for the musl build
 You do not need Docker or OrbStack for that: a pinned litek8s can provide
 the Docker API ([docs/develop-without-docker.md](docs/develop-without-docker.md)).
 
+### Optional components
+
+The default `litek8s` binary includes MCP, the Docker Engine API and a small
+`ui` command that launches `litek8s-ui` beside it. Release archives ship both
+executables. Build them separately to keep the terminal dependencies out of
+the server build.
+
+```bash
+dev/cargo build --release --bin litek8s
+dev/cargo build --release --features ui-client --bin litek8s-ui
+```
+
+Use `--no-default-features` for a minimal server, or select any of
+`docker`, `mcp` and `ui-launcher` explicitly. Add `--features tui` to
+embed the UI in the main executable. Run `dev/cargo test --features ui-client`
+to include the standalone UI tests.
+
+The standalone TUI accepts the same options as `litek8s ui`. Local dev
+cluster actions use the `litek8s` executable beside it or on `PATH`. The
+`docker` feature controls serving the API. Clients can still connect to an
+external Docker engine. For a macOS dev VM, pass the same Cargo feature
+options to `dev/vm/build-guest-binary.sh` when building its Linux binary.
+
 ## Test
 
 ```bash
 dev/cargo test                       # unit and API tests, no Docker needed
-dev/cargo nextest run --profile ci   # the same, in parallel processes, as CI runs them
+dev/cargo nextest run --features ui-client --profile ci   # server and UI tests, in parallel as in CI
 dev/cargo test discovery_and_default_objects    # one test
-dev/cargo clippy --all-targets -- -D warnings
+dev/cargo clippy --features ui-client --all-targets -- -D warnings
 cargo fmt
 ```
 
@@ -127,7 +150,7 @@ and in-process API load tests, see [speed benchmarks](bench/PERF.md).
 ## Pull requests
 
 - Keep each PR to one change, with tests where the code has them.
-- Run `cargo fmt`, `dev/cargo clippy --all-targets -- -D warnings` and
+- Run `cargo fmt`, `dev/cargo clippy --features ui-client --all-targets -- -D warnings` and
   `dev/cargo test`. [CI](docs/ci.md#ci-of-litek8s-itself) runs nextest on
   Linux and macOS, plus L0/L1 and the GitHub Actions examples on Linux.
 - Performance claims come with numbers and how they were measured; the

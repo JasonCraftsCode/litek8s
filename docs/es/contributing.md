@@ -60,13 +60,37 @@ dev/lk build-vm                      # needs a Docker API for the musl build
 Para eso no necesitas Docker ni OrbStack: un litek8s fijado puede proveer la
 API de Docker ([docs/develop-without-docker.md](develop-without-docker.md)).
 
+### Componentes opcionales
+
+El binario `litek8s` incluye por defecto MCP, la API Docker Engine y un
+comando `ui` que ejecuta `litek8s-ui` desde el mismo directorio. Los paquetes
+de distribución incluyen ambos ejecutables. Compílalos por separado para
+mantener las dependencias de terminal fuera de la compilación del servidor.
+
+```bash
+dev/cargo build --release --bin litek8s
+dev/cargo build --release --features ui-client --bin litek8s-ui
+```
+
+Usa `--no-default-features` para obtener un servidor mínimo, o selecciona
+`docker`, `mcp` y `ui-launcher` según lo que necesites. Añade `--features tui`
+para integrar la TUI en el ejecutable principal. Ejecuta
+`dev/cargo test --features ui-client` para incluir las pruebas de la TUI.
+
+La TUI independiente acepta las mismas opciones que `litek8s ui`. Para operar
+los clústeres de desarrollo locales, busca el ejecutable `litek8s` en su
+propio directorio y luego en `PATH`. La opción `docker` controla el servidor
+de la API. Los clientes pueden seguir usando un motor Docker externo. Para
+una VM de desarrollo en macOS, pasa las mismas opciones de Cargo a
+`dev/vm/build-guest-binary.sh` al compilar su binario Linux.
+
 ## Pruebas
 
 ```bash
 dev/cargo test                       # pruebas unitarias y de API
-dev/cargo nextest run --profile ci   # pruebas en paralelo, como en CI
+dev/cargo nextest run --features ui-client --profile ci   # pruebas en paralelo, como en CI
 dev/cargo test discovery_and_default_objects    # una prueba
-dev/cargo clippy --all-targets -- -D warnings
+dev/cargo clippy --features ui-client --all-targets -- -D warnings
 cargo fmt
 ```
 
@@ -132,7 +156,7 @@ consulta las [pruebas de rendimiento](../../bench/PERF.md).
 ## Pull requests
 
 - Limita cada PR a un solo cambio, con pruebas donde el código las tenga.
-- Ejecuta `cargo fmt`, `dev/cargo clippy --all-targets -- -D warnings` y
+- Ejecuta `cargo fmt`, `dev/cargo clippy --features ui-client --all-targets -- -D warnings` y
   `dev/cargo test`. [CI](ci.md#ci-del-propio-litek8s) usa nextest en Linux
   y macOS, y prueba L0/L1 y los ejemplos de GitHub Actions en Linux.
 - Las afirmaciones sobre rendimiento vienen con números y con cómo se midieron;

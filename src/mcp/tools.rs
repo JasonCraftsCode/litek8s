@@ -1050,7 +1050,7 @@ async fn log_tail(k: &Kube, ns: &str, pod: &str, container: &str, previous: bool
     let status = resp.status();
     let body = http_body_util::BodyExt::collect(resp.into_body()).await?.to_bytes();
     crate::ui::client::check(status, &body)?;
-    Ok(String::from_utf8_lossy(&body).lines().map(|l| crate::ui::docker::printable(l.as_bytes())).collect())
+    Ok(String::from_utf8_lossy(&body).lines().map(|l| crate::ui::log_text::printable(l.as_bytes())).collect())
 }
 
 async fn pod_logs(k: &Kube, a: &Value) -> Result<Value> {
@@ -1077,7 +1077,7 @@ async fn pod_logs(k: &Kube, a: &Value) -> Result<Value> {
         let status = resp.status();
         let body = http_body_util::BodyExt::collect(resp.into_body()).await?.to_bytes();
         crate::ui::client::check(status, &body)?;
-        String::from_utf8_lossy(&body).lines().map(|l| crate::ui::docker::printable(l.as_bytes())).collect()
+        String::from_utf8_lossy(&body).lines().map(|l| crate::ui::log_text::printable(l.as_bytes())).collect()
     };
     Ok(json!({"pod": format!("{ns}/{pod}"), "container": if container.is_empty() { Value::Null } else { json!(container) }, "previous": previous, "lines": lines}))
 }
@@ -1290,7 +1290,7 @@ async fn dev_command(args: &[String], timeout: Duration) -> Result<Value> {
     let out = tokio::time::timeout(timeout, child).await.with_context(|| format!("litek8s dev {} did not finish within {}s", args.join(" "), timeout.as_secs()))??;
     let text = |b: &[u8]| -> Vec<String> {
         let s = String::from_utf8_lossy(b);
-        let lines: Vec<String> = s.lines().map(|l| crate::ui::docker::printable(l.as_bytes())).filter(|l| !l.trim().is_empty()).collect();
+        let lines: Vec<String> = s.lines().map(|l| crate::ui::log_text::printable(l.as_bytes())).filter(|l| !l.trim().is_empty()).collect();
         lines[lines.len().saturating_sub(40)..].to_vec()
     };
     let mut v = json!({"command": format!("litek8s dev {}", args.join(" ")), "ok": out.status.success(), "exit_code": out.status.code(), "output": text(&out.stdout)});
@@ -1319,7 +1319,11 @@ async fn cluster_up(a: &Value) -> Result<Value> {
     let cluster = crate::dev::cluster::Cluster::new(&name)?;
     v["status"] = crate::dev::status_json(&cluster).await?;
     if v["ok"] == true {
-        v["hint"] = json!(format!("Pass context: \"{}\" to the other tools; Docker API at {}", cluster.context(), cluster.docker_socket().display()));
+        let mut hint = format!("Pass context: \"{}\" to the other tools", cluster.context());
+        if let Some(socket) = v["status"]["docker_socket"].as_str() {
+            hint.push_str(&format!("; Docker API at {socket}"));
+        }
+        v["hint"] = json!(hint);
     }
     Ok(v)
 }
@@ -1417,9 +1421,9 @@ async fn docker(tool: &str, a: &Value) -> Result<Value> {
             if tty {
                 text.extend_from_slice(&body);
             } else {
-                crate::ui::docker::Demux::default().feed(&body, &mut text);
+                crate::ui::log_text::Demux::default().feed(&body, &mut text);
             }
-            let lines: Vec<String> = String::from_utf8_lossy(&text).lines().map(|l| crate::ui::docker::printable(l.as_bytes())).collect();
+            let lines: Vec<String> = String::from_utf8_lossy(&text).lines().map(|l| crate::ui::log_text::printable(l.as_bytes())).collect();
             Ok(json!({"container": id, "state": info.pointer("/State/Status"), "exit_code": info.pointer("/State/ExitCode"), "lines": lines}))
         }
     }
