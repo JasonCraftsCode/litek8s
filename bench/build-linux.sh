@@ -53,6 +53,10 @@ docker run "${args[@]}" rust:1.90-alpine sh -ec '
     trap '\''chown -R "$1" "$2/.."'\'' EXIT
   fi
   apk add -q bash musl-dev gcc g++ make perl >/dev/null
+  if [ -f "pgo/$(dev/cargo --print-target).profdata" ]; then
+    apk add -q python3 >/dev/null
+    rustup component add llvm-tools-preview
+  fi
   dev/cargo build --release --locked
   release="$CARGO_TARGET_DIR/$(dev/cargo --print-target)/release"
   for artifact in litek8s-shim litek8s; do

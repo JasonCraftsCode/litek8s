@@ -71,6 +71,36 @@ settings matched. The raw results record the revision and binary checksum.
 Keep each profile checksum alongside the results so PSS, cgroup memory,
 guest `MemAvailable`, idle CPU, and Pod readiness can be traced to the build.
 
+## Function ordering
+
+For Linux musl releases with a server profile, `dev/cargo` selects the Rust
+toolchain's LLD linker. The main binary gets a probe link to find surviving
+function sections. The [linker wrapper](../dev/pgo/rust-lld) ranks them by
+the highest nonzero block count per function, breaking ties by symbol name.
+Exact matches take priority. For legacy Rust names whose trailing hash changed,
+a path can match a single surviving implementation. Ambiguous paths are
+skipped. The build checks the final link map against the requested order.
+An empty match or a layout mismatch fails the build.
+
+Install Python 3.9+ and the matching Rust LLVM tools. To compare builds on
+Linux with the same profile and linker, use separate target directories.
+
+```sh
+rustup component add llvm-tools-preview
+export LITEK8S_PGO_PROFILE="$out/kubernetes.profdata"
+export LITEK8S_RELEASE=1 CARGO_PROFILE_RELEASE_STRIP=symbols
+CARGO_TARGET_DIR="$out/ordered" dev/cargo build --release --locked --bin litek8s
+LITEK8S_PGO_ORDER=off CARGO_TARGET_DIR="$out/control" \
+  env "CARGO_TARGET_$(dev/cargo --print-target | tr '[:lower:]-' '[:upper:]_')_LINKER=rust-lld" \
+  dev/cargo build --release --locked --bin litek8s
+```
+
+`LITEK8S_PGO_PROFILE` selects a server profile in place of the checkout
+default. With `LITEK8S_PGO_ORDER=off`, the wrapper keeps compiler PGO and
+leaves linker selection to Cargo. Explicit Rust profiling or coverage flags
+continue to bypass automatic profile selection and ordering. Training, the
+standalone monitor and the VMM use separate build paths.
+
 ## Repeat the experiment
 
 Use one revision and Rust toolchain for all builds, with the matching

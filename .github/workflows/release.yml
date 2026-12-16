@@ -88,12 +88,11 @@ jobs:
           RUST_TARGET: ${{ matrix.arch }}-unknown-linux-musl
         run: |
           profile="$RUST_TARGET.profdata"
-          if [[ "$RUST_TARGET" == aarch64-* || -f "pgo/$profile.gz" ]]; then
-            test -s "pgo/$RUST_TARGET.source.sha256"
-            test -s "pgo/$RUST_TARGET.binary.sha256"
-            gzip -dc "pgo/$profile.gz" >"pgo/$profile"
-            (cd pgo && sha256sum --check "$profile.sha256")
-          fi
+          test -s "pgo/$RUST_TARGET.source.sha256"
+          test -s "pgo/$RUST_TARGET.binary.sha256"
+          gzip -dc "pgo/$profile.gz" >"pgo/$profile"
+          (cd pgo && sha256sum --check "$profile.sha256")
+          python3 dev/pgo/test_order.py
 
           for helper in litek8s-shim litek8s-microvm-vmm; do
             stem="$helper-$RUST_TARGET"
@@ -107,14 +106,19 @@ jobs:
 
       # In an Alpine container on the native runner: a static musl binary
       # without cross toolchains (aws-lc and zstd build C code).
-      - name: Build (static musl, with PGO when available)
+      - name: Build (static musl, PGO and function ordering)
         run: |
           docker run --rm -v "$PWD:/work" -w /work \
             -e CARGO_TARGET_DIR=/work/target/musl \
             -e CARGO_PROFILE_RELEASE_STRIP=symbols \
             -e LITEK8S_RELEASE \
             "$RUST_MUSL_IMAGE" \
-            sh -c 'apk add -q bash musl-dev gcc g++ make perl >/dev/null && dev/cargo build --release --locked --bin litek8s && dev/cargo build --release --locked --features ui-client --bin litek8s-ui'
+            sh -ec '
+              apk add -q bash musl-dev gcc g++ make perl python3 >/dev/null
+              rustup component add llvm-tools-preview
+              dev/cargo build --release --locked --bin litek8s
+              dev/cargo build --release --locked --features ui-client --bin litek8s-ui
+            '
           sudo chown -R "$(id -u):$(id -g)" target
 
       - name: Check the binary

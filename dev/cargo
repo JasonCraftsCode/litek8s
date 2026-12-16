@@ -101,6 +101,21 @@ add_pgo_profile() {
   trap - EXIT
   export CARGO_ENCODED_RUSTFLAGS="${flags:+$flags$'\037'}-Cprofile-use=$profile"
   echo "Using PGO profile for ${2:-litek8s} $pgo_target (${checksum%% *})" >&2
+  if [[ ${2:-litek8s} == litek8s && ${LITEK8S_PGO_ORDER:-on} != off ]]; then
+    local sysroot host linker_var
+    sysroot=$("${RUSTC:-rustc}" --print sysroot)
+    host=$("${RUSTC:-rustc}" -vV | awk '/^host:/ {print $2}')
+    export LITEK8S_LLVM_BIN="$sysroot/lib/rustlib/$host/bin"
+    if [[ ! -x $LITEK8S_LLVM_BIN/llvm-profdata || ! -x $LITEK8S_LLVM_BIN/rust-lld ]]; then
+      echo "PGO ordering requires Rust's linker and llvm-tools-preview. Run rustup component add llvm-tools-preview or set LITEK8S_PGO_ORDER=off." >&2
+      exit 1
+    fi
+    command -v python3 >/dev/null || { echo "PGO ordering requires Python 3.9+" >&2; exit 1; }
+    export LITEK8S_ORDER_PROFILE=$profile
+    linker_var="CARGO_TARGET_$(printf '%s' "${pgo_target//-/_}" | tr '[:lower:]' '[:upper:]')_LINKER"
+    export "$linker_var=$root/dev/pgo/rust-lld"
+    echo "Ordering litek8s functions with rust-lld" >&2
+  fi
 }
 
 pgo_target=${CARGO_BUILD_TARGET:-}
@@ -145,7 +160,8 @@ if [[ $pgo_target == *-linux-* && -n $output_profile && $1 != install ]]; then
     fi
   )
 fi
-if [[ -n ${native_target:-} ]] && $release; then
-  add_pgo_profile
+if [[ -n ${native_target:-}${LITEK8S_PGO_PROFILE:-} ]] && $release; then
+  [[ -z ${LITEK8S_PGO_PROFILE:-} || -s $LITEK8S_PGO_PROFILE ]] || { echo "Missing PGO profile $LITEK8S_PGO_PROFILE" >&2; exit 1; }
+  add_pgo_profile "${LITEK8S_PGO_PROFILE:-}"
 fi
 exec cargo "$@"

@@ -84,20 +84,8 @@ PY
         done
         "$profdata" merge -o "$out/$profile" "${inputs[@]}"
         if [[ "$mode" == merge || "$mode" == merge-microvm ]]; then exit 0; fi
-        # Cargo fingerprints the profile path in RUSTFLAGS, not the merged
-        # file's contents. Use the digest as an input so a retrain recompiles.
-        digest=$(sha256sum "$out/$profile")
-        mkdir -p "$out/profile-use"
-        selected="$out/profile-use/${digest%% *}.profdata"
-        if [[ ! -f "$selected" ]]; then
-            temporary=$(mktemp "$out/profile-use/.profile.XXXXXXXX")
-            trap 'rm -f "$temporary"' EXIT
-            cp "$out/$profile" "$temporary"
-            mv "$temporary" "$selected"
-            trap - EXIT
-        fi
-        echo "PGO input ${digest%% *} for $mode"
-        flags+=" -Cprofile-use=$selected"
+        # Use the release wrapper's content-addressed profile and link order.
+        export LITEK8S_PGO_PROFILE="$out/$profile"
         ;;
     *) echo "unknown build mode: $mode" >&2; exit 2 ;;
 esac

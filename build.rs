@@ -86,6 +86,12 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(litek8s_pgo_training)");
     println!("cargo:rustc-check-cfg=cfg(litek8s_fixture, values(\"mounts\", \"etcd\"))");
     version();
+    println!("cargo:rerun-if-env-changed=LITEK8S_ORDER_PROFILE");
+    if std::env::var_os("LITEK8S_ORDER_PROFILE").is_some() {
+        println!("cargo:rerun-if-changed=dev/pgo/order.py");
+        println!("cargo:rerun-if-changed=dev/pgo/rust-lld");
+        println!("cargo:rustc-link-arg-bin=litek8s=--litek8s-order");
+    }
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     openapi(&out_dir);
     let root = Path::new("proto");

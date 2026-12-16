@@ -1,7 +1,7 @@
 # Qualified Linux release profiles
 
-ARM64 releases require the checked-in profile. The workflow verifies
-its SHA-256 and compares the executable checksum when the build inputs
+ARM64 and AMD64 releases require their checked-in server profiles. The workflow verifies
+each profile’s SHA-256 and compares the executable checksum when the build inputs
 match the qualification. The macOS release includes the checked Linux
 executable in its guest image.
 
@@ -17,6 +17,20 @@ For a new qualification, update the compressed profile and its three
 SHA-256 files together. Run `bash dev/release/qualification-inputs.sh
 <revision>` to record the source digest for the tested revision.
 [Qualification status](../docs/specs/13-conformance-status.md)
+
+## Function ordering on Linux
+
+The release workflow uses the server profile twice. Rust optimizes the code
+with PGO, then the bundled LLD linker groups frequently executed functions.
+This applies to the ARM64 and AMD64 server binaries, including the ARM64
+guest shipped on macOS. The standalone monitor and VMM retain their own
+builds. Historical binary hashes describe the source inputs recorded with
+each profile. Requalify the ordered binaries before using them as performance
+baselines.
+
+Local profiled builds need Python 3.9+ and `rustup component add llvm-tools-preview`.
+See the [ordering procedure](../bench/PGO.md#function-ordering) for a control
+build and a custom profile.
 
 ## Linux AMD64
 
