@@ -91,7 +91,7 @@ export LITEK8S_PGO_PROFILE="$out/kubernetes.profdata"
 export LITEK8S_RELEASE=1 CARGO_PROFILE_RELEASE_STRIP=symbols
 CARGO_TARGET_DIR="$out/ordered" dev/cargo build --release --locked --bin litek8s
 LITEK8S_PGO_ORDER=off CARGO_TARGET_DIR="$out/control" \
-  env "CARGO_TARGET_$(dev/cargo --print-target | tr '[:lower:]-' '[:upper:]_')_LINKER=rust-lld" \
+  LITEK8S_SHIM_RUSTFLAGS="" RUSTFLAGS="-Clinker=rust-lld" \
   dev/cargo build --release --locked --bin litek8s
 ```
 

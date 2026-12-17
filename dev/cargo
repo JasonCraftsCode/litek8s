@@ -102,7 +102,7 @@ add_pgo_profile() {
   export CARGO_ENCODED_RUSTFLAGS="${flags:+$flags$'\037'}-Cprofile-use=$profile"
   echo "Using PGO profile for ${2:-litek8s} $pgo_target (${checksum%% *})" >&2
   if [[ ${2:-litek8s} == litek8s && ${LITEK8S_PGO_ORDER:-on} != off ]]; then
-    local sysroot host linker_var
+    local sysroot host
     sysroot=$("${RUSTC:-rustc}" --print sysroot)
     host=$("${RUSTC:-rustc}" -vV | awk '/^host:/ {print $2}')
     export LITEK8S_LLVM_BIN="$sysroot/lib/rustlib/$host/bin"
@@ -112,8 +112,9 @@ add_pgo_profile() {
     fi
     command -v python3 >/dev/null || { echo "PGO ordering requires Python 3.9+" >&2; exit 1; }
     export LITEK8S_ORDER_PROFILE=$profile
-    linker_var="CARGO_TARGET_$(printf '%s' "${pgo_target//-/_}" | tr '[:lower:]' '[:upper:]')_LINKER"
-    export "$linker_var=$root/dev/pgo/rust-lld"
+    # Target linker environment variables also affect host proc macros on
+    # native musl. With --target, Cargo applies these flags only to target crates.
+    export CARGO_ENCODED_RUSTFLAGS="$CARGO_ENCODED_RUSTFLAGS"$'\037'"-Clinker=$root/dev/pgo/rust-lld"
     echo "Ordering litek8s functions with rust-lld" >&2
   fi
 }
