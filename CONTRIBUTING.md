@@ -42,6 +42,9 @@ dev/cargo build                      # debug
 dev/cargo build --release            # release profile
 ```
 
+Release builds use Rust 1.100.1. The [Linux image](dev/release/rust-musl-image)
+pins both server architectures. The Dragonball helper uses its own toolchain.
+
 Linux release, benchmark, and guest builds use `pgo/<Rust target>.profdata`
 when present in the checkout. For these builds, install Python 3.9+ and
 run `rustup component add llvm-tools-preview` to order the server's hot

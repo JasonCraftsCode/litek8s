@@ -40,8 +40,8 @@ env:
   CARGO_TERM_COLOR: always
   # build.rs: `--version` is the plain version, not `DEV <commit>`.
   LITEK8S_RELEASE: "1"
-  # Pin the Alpine toolchain used for release qualification.
-  RUST_MUSL_IMAGE: rust@sha256:b4b54b176a74db7e5c68fdfe6029be39a02ccbcfe72b6e5a3e18e2c61b57ae26
+  # Dragonball has its own qualified Alpine base and Rust toolchain.
+  VMM_BUILD_IMAGE: rust@sha256:b4b54b176a74db7e5c68fdfe6029be39a02ccbcfe72b6e5a3e18e2c61b57ae26
 
 jobs:
   version:
@@ -112,7 +112,7 @@ jobs:
             -e CARGO_TARGET_DIR=/work/target/musl \
             -e CARGO_PROFILE_RELEASE_STRIP=symbols \
             -e LITEK8S_RELEASE \
-            "$RUST_MUSL_IMAGE" \
+            "$(cat dev/release/rust-musl-image)" \
             sh -ec '
               apk add -q bash musl-dev gcc g++ make perl python3 >/dev/null
               rustup component add llvm-tools-preview
@@ -151,7 +151,7 @@ jobs:
           if [[ "$TARGET" == linux-x86_64 ]]; then
             release=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
             python3 dev/microvm/guest-assets.py build target/microvm-assets --release "$release" --litek8s "$binary"
-            docker run --rm -v "$PWD:/work" -w /work "$RUST_MUSL_IMAGE" sh -ec '
+            docker run --rm -v "$PWD:/work" -w /work "$VMM_BUILD_IMAGE" sh -ec '
               apk add -q bash ca-certificates cmake gcc g++ git make musl-dev perl pkgconf >/dev/null
               rustup toolchain install 1.97.1-x86_64-unknown-linux-musl --profile minimal
               export RUSTUP_TOOLCHAIN=1.97.1-x86_64-unknown-linux-musl
@@ -194,6 +194,8 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
 
       - uses: Swatinem/rust-cache@v2
         with:

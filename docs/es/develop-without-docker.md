@@ -80,7 +80,7 @@ dev/stable.sh status | down | reset
 
 `install` compila el binario de macOS con tu cargo (directorio target
 `target/stable-host`) y el binario de Linux de la VM en un contenedor
-`rust:1.90-alpine` sobre la API de Docker que esté vigente: la del cluster
+`rust:1.100.1-alpine` sobre la API de Docker que esté vigente: la del cluster
 estable en ejecución, cuando hay uno, así que después de la primera
 instalación litek8s compila su propia siguiente versión. Su caché de cargo
 vive en el volumen de Docker `litek8s-guest-build` (dentro del disco de la VM,

@@ -44,9 +44,15 @@ dev/cargo build                      # depuración
 dev/cargo build --release            # perfil de release
 ```
 
+Las compilaciones de release usan Rust 1.100.1. La [imagen de Linux](../../dev/release/rust-musl-image)
+fija ambas arquitecturas del servidor. Dragonball usa su propia toolchain.
+
 Los builds de release, benchmarks y del guest de Linux usan
-`pgo/<target de Rust>.profdata` si el archivo está en el repositorio. Genera
-el perfil con la misma revisión, target y toolchain de Rust que el release.
+`pgo/<target de Rust>.profdata` si el archivo está en el repositorio.
+Para ordenar las funciones más usadas del servidor al enlazar, instala Python
+3.9 o posterior y ejecuta `rustup component add llvm-tools-preview`. Los
+contenedores de compilación instalan estas herramientas automáticamente.
+Genera el perfil con la misma revisión, target y toolchain de Rust que el release.
 La [guía de PGO](../../bench/PGO.md) describe cómo medir el consumo de
 recursos entre revisiones.
 

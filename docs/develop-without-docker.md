@@ -76,7 +76,7 @@ dev/stable.sh status | down | reset
 ```
 
 `install` builds the macOS binary with your cargo (target dir
-`target/stable-host`) and the VM's Linux binary in a `rust:1.90-alpine`
+`target/stable-host`) and the VM's Linux binary in a `rust:1.100.1-alpine`
 container on whatever Docker API is current: the running stable cluster's,
 when there is one, so after the first install litek8s builds its own next
 version. Its cargo cache lives in the Docker volume `litek8s-guest-build`

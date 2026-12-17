@@ -26,7 +26,7 @@ if [[ -n "${LITEK8S_BUILD_VOLUME:-}" ]]; then
 else
   args+=(-e "CARGO_TARGET_DIR=/work/$TARGET_DIR" -e CARGO_HOME=/work/target/guest-cargo-home)
 fi
-docker run "${args[@]}" rust:1.90-alpine sh -ec '
+docker run "${args[@]}" "$(cat "$ROOT/dev/release/rust-musl-image")" sh -ec '
   owner=$1 out=$2
   shift 2
   if [ "$CARGO_TARGET_DIR" != /cache/target ]; then

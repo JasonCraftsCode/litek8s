@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build a static Linux musl binary with the release image (rust:1.90-alpine).
+# Build a static Linux musl binary with the release image (rust:1.100.1-alpine).
 # Usage: bench/build-linux.sh [arm64|amd64]   -> prints the artifact path
 #
 # Any Docker API does, litek8s's own included (DOCKER_HOST=unix://$HOME/.litek8s/docker.sock,
@@ -48,7 +48,7 @@ if [[ -n "${LITEK8S_BUILD_VOLUME:-}" ]]; then
 else
   args+=(-e "CARGO_TARGET_DIR=/work/$TARGET_DIR")
 fi
-docker run "${args[@]}" rust:1.90-alpine sh -ec '
+docker run "${args[@]}" "$(cat "$ROOT/dev/release/rust-musl-image")" sh -ec '
   if [ "$CARGO_TARGET_DIR" != /cache/target ]; then
     trap '\''chown -R "$1" "$2/.."'\'' EXIT
   fi

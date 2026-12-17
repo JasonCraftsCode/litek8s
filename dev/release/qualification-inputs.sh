@@ -15,7 +15,7 @@ embedded_docs=(
 
 case ${2:-litek8s} in
     litek8s) inputs=(Cargo.toml Cargo.lock build.rs .cargo src proto openapi shim
-        dev/cargo dev/pgo/order.py dev/pgo/rust-lld .github/workflows/release.yml "${embedded_docs[@]}") ;;
+        dev/cargo dev/pgo/order.py dev/pgo/rust-lld dev/release/rust-musl-image .github/workflows/release.yml "${embedded_docs[@]}") ;;
     litek8s-shim) inputs=(Cargo.toml Cargo.lock .cargo shim dev/cargo
         src/kube/agent/crun/{standalone,shim,shim_io,shim_sys,logs,log_policy,log_writer}.rs) ;;
     litek8s-microvm-vmm) inputs=(dev/microvm/build-vmm.sh dev/microvm/vmm) ;;
