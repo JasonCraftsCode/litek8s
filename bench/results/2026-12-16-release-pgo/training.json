@@ -1,0 +1,552 @@
+{
+  "90": {
+    "stock": "472d09b6f79dc7b1b571647262ac88691ac1e83e2a439e6ee951fa2aaed0e87c",
+    "stock.shim": "669ddb33354162945e2681d79d4f49f27265ea2934c94ee5f9cc3569f7535b2b",
+    "train": "3d846c46968cf9388ea910838d5eb34fe5a7fd7bb347039a997d7af1e107aaf3",
+    "train.shim": "76e25be3ac4d5afd7786848fe128ce1203e2a1287d0e5868b3355be65320a75a",
+    "release": "93163b47bb94bef6b2d3b1bd8ec359e947741fa57ce7104c5a5fb01cd5dc527f",
+    "release.shim": "3193d117070d0a9fa011cdb1ff1f10d9a04c805c9b36538bf7b7f5368083123d",
+    "merge": [
+      "rustc 1.90.0 (1159e78c4 2025-09-14)",
+      "LLVM version: 20.1.8",
+      "Independent shim PGO: 28243 counts",
+      "PGO worker: 3000745 counts \u00d7 2168",
+      "PGO follower: 85888929 counts \u00d7 57",
+      "PGO single: 99746891 counts \u00d7 33",
+      "PGO leader: 162663634 counts \u00d7 10",
+      "Using PGO profile for litek8s aarch64-unknown-linux-musl (6885f9994a8956ec04d8f88c0966a0cf3a480baf51451aeb72e7f3271c187c6d)"
+    ],
+    "measurements": {
+      "worker": {
+        "nodes": [
+          "pgo1",
+          "pgo2"
+        ],
+        "admission_policy": "core-pgo",
+        "resized_pods": [
+          "pod/web-b8d7558c-2gftv",
+          "pod/web-b8d7558c-bc6d7"
+        ],
+        "autoscaler_status": {
+          "conditions": [
+            {
+              "lastTransitionTime": "2026-12-17T02:39:38Z",
+              "message": "the target scale was updated",
+              "reason": "SucceededRescale",
+              "status": "True",
+              "type": "AbleToScale"
+            },
+            {
+              "lastTransitionTime": "2026-12-17T02:39:53Z",
+              "message": "a valid metric was calculated",
+              "reason": "ValidMetricFound",
+              "status": "True",
+              "type": "ScalingActive"
+            },
+            {
+              "lastTransitionTime": "2026-12-17T02:39:53Z",
+              "message": "the recommendation exceeds the configured maximum",
+              "reason": "TooManyReplicas",
+              "status": "True",
+              "type": "ScalingLimited"
+            }
+          ],
+          "currentMetrics": [
+            {
+              "resource": {
+                "current": {
+                  "averageValue": "322Ki"
+                },
+                "name": "memory"
+              },
+              "type": "Resource"
+            }
+          ],
+          "currentReplicas": 2,
+          "desiredReplicas": 3,
+          "lastScaleTime": "2026-12-17T02:39:53Z",
+          "observedGeneration": 1
+        },
+        "service_requests": 395,
+        "service_errors": 0,
+        "raw_sha256": [
+          "6ea6cef137c564f5f3d2a3d12022fdbcb8fdef13dcacc693d6e54e253337e2c7"
+        ]
+      },
+      "follower": {
+        "nodes": [
+          "pgo1",
+          "pgo2",
+          "pgo3"
+        ],
+        "admission_policy": "core-pgo",
+        "resized_pods": [
+          "pod/web-b8d7558c-dhr4p",
+          "pod/web-b8d7558c-htqtw",
+          "pod/web-b8d7558c-mtk86"
+        ],
+        "autoscaler_status": {
+          "conditions": [
+            {
+              "lastTransitionTime": "2026-12-17T02:40:41Z",
+              "message": "the target scale was updated",
+              "reason": "SucceededRescale",
+              "status": "True",
+              "type": "AbleToScale"
+            },
+            {
+              "lastTransitionTime": "2026-12-17T02:40:56Z",
+              "message": "a valid metric was calculated",
+              "reason": "ValidMetricFound",
+              "status": "True",
+              "type": "ScalingActive"
+            },
+            {
+              "lastTransitionTime": "2026-12-17T02:40:56Z",
+              "message": "the recommendation exceeds the configured maximum",
+              "reason": "TooManyReplicas",
+              "status": "True",
+              "type": "ScalingLimited"
+            }
+          ],
+          "currentMetrics": [
+            {
+              "resource": {
+                "current": {
+                  "averageValue": "312Ki"
+                },
+                "name": "memory"
+              },
+              "type": "Resource"
+            }
+          ],
+          "currentReplicas": 3,
+          "desiredReplicas": 4,
+          "lastScaleTime": "2026-12-17T02:40:56Z",
+          "observedGeneration": 1
+        },
+        "service_requests": 478,
+        "service_errors": 0,
+        "raw_sha256": [
+          "21a473bbc33d6266740ad802fc4772e733f73a96c616803f1a283d1bb8724d26"
+        ]
+      },
+      "single": {
+        "nodes": [
+          "pgo1"
+        ],
+        "admission_policy": "core-pgo",
+        "resized_pods": [
+          "pod/web-b8d7558c-jk8q6",
+          "pod/web-b8d7558c-zgh27"
+        ],
+        "autoscaler_status": {
+          "conditions": [
+            {
+              "lastTransitionTime": "2026-12-17T02:41:35Z",
+              "message": "the target scale was updated",
+              "reason": "SucceededRescale",
+              "status": "True",
+              "type": "AbleToScale"
+            },
+            {
+              "lastTransitionTime": "2026-12-17T02:41:50Z",
+              "message": "a valid metric was calculated",
+              "reason": "ValidMetricFound",
+              "status": "True",
+              "type": "ScalingActive"
+            },
+            {
+              "lastTransitionTime": "2026-12-17T02:41:50Z",
+              "message": "the recommendation exceeds the configured maximum",
+              "reason": "TooManyReplicas",
+              "status": "True",
+              "type": "ScalingLimited"
+            }
+          ],
+          "currentMetrics": [
+            {
+              "resource": {
+                "current": {
+                  "averageValue": "314Ki"
+                },
+                "name": "memory"
+              },
+              "type": "Resource"
+            }
+          ],
+          "currentReplicas": 2,
+          "desiredReplicas": 3,
+          "lastScaleTime": "2026-12-17T02:41:50Z",
+          "observedGeneration": 1
+        },
+        "service_requests": 462,
+        "service_errors": 0,
+        "raw_sha256": [
+          "a24ac1f04b486e29ed4fc74356e344c9d689b7634cc79024f02960c45aca4a98"
+        ]
+      },
+      "leader": {
+        "nodes": [
+          "pgo1",
+          "pgo2",
+          "pgo3"
+        ],
+        "admission_policy": "core-pgo",
+        "resized_pods": [
+          "pod/web-b8d7558c-t4rs7",
+          "pod/web-b8d7558c-vfhb4",
+          "pod/web-b8d7558c-z5g5w"
+        ],
+        "autoscaler_status": {
+          "conditions": [
+            {
+              "lastTransitionTime": "2026-12-17T02:42:37Z",
+              "message": "the target scale was updated",
+              "reason": "SucceededRescale",
+              "status": "True",
+              "type": "AbleToScale"
+            },
+            {
+              "lastTransitionTime": "2026-12-17T02:42:52Z",
+              "message": "a valid metric was calculated",
+              "reason": "ValidMetricFound",
+              "status": "True",
+              "type": "ScalingActive"
+            },
+            {
+              "lastTransitionTime": "2026-12-17T02:42:52Z",
+              "message": "the recommendation exceeds the configured maximum",
+              "reason": "TooManyReplicas",
+              "status": "True",
+              "type": "ScalingLimited"
+            }
+          ],
+          "currentMetrics": [
+            {
+              "resource": {
+                "current": {
+                  "averageValue": "320Ki"
+                },
+                "name": "memory"
+              },
+              "type": "Resource"
+            }
+          ],
+          "currentReplicas": 3,
+          "desiredReplicas": 4,
+          "lastScaleTime": "2026-12-17T02:42:52Z",
+          "observedGeneration": 1
+        },
+        "service_requests": 452,
+        "service_errors": 0,
+        "raw_sha256": [
+          "2b8549ecd038f21dbbe4f7035ecd5174aea2e6486b0908426eac603e3eedaef2"
+        ]
+      },
+      "shim": {
+        "one": {
+          "count": 1,
+          "shim_sha256": "76e25be3ac4d5afd7786848fe128ce1203e2a1287d0e5868b3355be65320a75a",
+          "Pss": 1288,
+          "Pss_File": 1136,
+          "Pss_Anon": 152,
+          "Pss_Shmem": 0
+        },
+        "eight": {
+          "count": 8,
+          "shim_sha256": "76e25be3ac4d5afd7786848fe128ce1203e2a1287d0e5868b3355be65320a75a",
+          "Pss": 2352,
+          "Pss_File": 1136,
+          "Pss_Anon": 1216,
+          "Pss_Shmem": 0
+        },
+        "raw_sha256": [
+          "70198ed91a913b242782f443bd70edfb80c18cb4f543cf8c3060f21729be4659",
+          "ae701e9e8cfd2b16d43c895f8de92af8e7a56ebd2eeb77c79eed694ea13b718e",
+          "9fb5e0784f205b0483f6372c153d98c0613b3d801124e1464eff3918916f66a9",
+          "70198ed91a913b242782f443bd70edfb80c18cb4f543cf8c3060f21729be4659",
+          "ae701e9e8cfd2b16d43c895f8de92af8e7a56ebd2eeb77c79eed694ea13b718e",
+          "2cd82c2dc948cbec4b82f1f00e2e7f9aa3062382d5e3d03bb70c0c2283f336b1",
+          "ae701e9e8cfd2b16d43c895f8de92af8e7a56ebd2eeb77c79eed694ea13b718e",
+          "908330c1f72715c358582dc64ffef7cb082e99e92b0e0ba06f8ec75d50b5b849"
+        ]
+      }
+    }
+  },
+  "100": {
+    "stock": "472d09b6f79dc7b1b571647262ac88691ac1e83e2a439e6ee951fa2aaed0e87c",
+    "stock.shim": "669ddb33354162945e2681d79d4f49f27265ea2934c94ee5f9cc3569f7535b2b",
+    "train": "108fd6f121e19b8d1fce9e17ea00dffd27c37c7d89ec61130c4e100b5e0a6301",
+    "train.shim": "04c2ba5520bafddfd3b2075acfa5fd78f270f228f3da5da6bb71913bd90ffe96",
+    "release": "5aa932354174fd75cf38f2da6aede72e3cd4fe1272b595721db1c9e6a72fda68",
+    "release.shim": "5bd42926c4268ff48a0a8260aa22644203737029298d917d5a6ae8d9fb153b99",
+    "merge": [
+      "rustc 1.100.1 (20ddd0171 2026-11-25)",
+      "LLVM version: 23.1.5",
+      "Independent shim PGO: 26374 counts",
+      "PGO worker: 3990058 counts \u00d7 1635",
+      "PGO follower: 84338603 counts \u00d7 58",
+      "PGO single: 94661320 counts \u00d7 34",
+      "PGO leader: 163118416 counts \u00d7 10",
+      "Using PGO profile for litek8s aarch64-unknown-linux-musl (db6302aac8a0a7da36eca905ab034febce3857c53570764d43a74c3db9c95bf4)"
+    ],
+    "measurements": {
+      "worker": {
+        "nodes": [
+          "pgo1",
+          "pgo2"
+        ],
+        "admission_policy": "core-pgo",
+        "resized_pods": [
+          "pod/web-b8d7558c-f6w8t",
+          "pod/web-b8d7558c-s5jdj"
+        ],
+        "autoscaler_status": {
+          "conditions": [
+            {
+              "lastTransitionTime": "2026-12-17T02:41:24Z",
+              "message": "the target scale was updated",
+              "reason": "SucceededRescale",
+              "status": "True",
+              "type": "AbleToScale"
+            },
+            {
+              "lastTransitionTime": "2026-12-17T02:41:54Z",
+              "message": "a valid metric was calculated",
+              "reason": "ValidMetricFound",
+              "status": "True",
+              "type": "ScalingActive"
+            },
+            {
+              "lastTransitionTime": "2026-12-17T02:41:54Z",
+              "message": "the recommendation exceeds the configured maximum",
+              "reason": "TooManyReplicas",
+              "status": "True",
+              "type": "ScalingLimited"
+            }
+          ],
+          "currentMetrics": [
+            {
+              "resource": {
+                "current": {
+                  "averageValue": "320Ki"
+                },
+                "name": "memory"
+              },
+              "type": "Resource"
+            }
+          ],
+          "currentReplicas": 2,
+          "desiredReplicas": 3,
+          "lastScaleTime": "2026-12-17T02:41:54Z",
+          "observedGeneration": 1
+        },
+        "service_requests": 688,
+        "service_errors": 0,
+        "raw_sha256": [
+          "0e02094c2eef376e671a55f90dd1a72c576776b15fc6c711e0eb57f86583b115"
+        ]
+      },
+      "follower": {
+        "nodes": [
+          "pgo1",
+          "pgo2",
+          "pgo3"
+        ],
+        "admission_policy": "core-pgo",
+        "resized_pods": [
+          "pod/web-b8d7558c-bgb5j",
+          "pod/web-b8d7558c-crw7w",
+          "pod/web-b8d7558c-msvvn"
+        ],
+        "autoscaler_status": {
+          "conditions": [
+            {
+              "lastTransitionTime": "2026-12-17T02:42:41Z",
+              "message": "the target scale was updated",
+              "reason": "SucceededRescale",
+              "status": "True",
+              "type": "AbleToScale"
+            },
+            {
+              "lastTransitionTime": "2026-12-17T02:43:11Z",
+              "message": "a valid metric was calculated",
+              "reason": "ValidMetricFound",
+              "status": "True",
+              "type": "ScalingActive"
+            },
+            {
+              "lastTransitionTime": "2026-12-17T02:43:11Z",
+              "message": "the recommendation exceeds the configured maximum",
+              "reason": "TooManyReplicas",
+              "status": "True",
+              "type": "ScalingLimited"
+            }
+          ],
+          "currentMetrics": [
+            {
+              "resource": {
+                "current": {
+                  "averageValue": "320Ki"
+                },
+                "name": "memory"
+              },
+              "type": "Resource"
+            }
+          ],
+          "currentReplicas": 3,
+          "desiredReplicas": 4,
+          "lastScaleTime": "2026-12-17T02:43:11Z",
+          "observedGeneration": 1
+        },
+        "service_requests": 752,
+        "service_errors": 0,
+        "raw_sha256": [
+          "e25a957e11f23d3a1dfd25ba758cbdb8391ba2caf493fe7b69969d4baa30e839"
+        ]
+      },
+      "single": {
+        "nodes": [
+          "pgo1"
+        ],
+        "admission_policy": "core-pgo",
+        "resized_pods": [
+          "pod/web-b8d7558c-xf5bh",
+          "pod/web-b8d7558c-z92ql"
+        ],
+        "autoscaler_status": {
+          "conditions": [
+            {
+              "lastTransitionTime": "2026-12-17T02:43:50Z",
+              "message": "the target scale was updated",
+              "reason": "SucceededRescale",
+              "status": "True",
+              "type": "AbleToScale"
+            },
+            {
+              "lastTransitionTime": "2026-12-17T02:44:05Z",
+              "message": "a valid metric was calculated",
+              "reason": "ValidMetricFound",
+              "status": "True",
+              "type": "ScalingActive"
+            },
+            {
+              "lastTransitionTime": "2026-12-17T02:44:05Z",
+              "message": "the recommendation exceeds the configured maximum",
+              "reason": "TooManyReplicas",
+              "status": "True",
+              "type": "ScalingLimited"
+            }
+          ],
+          "currentMetrics": [
+            {
+              "resource": {
+                "current": {
+                  "averageValue": "320Ki"
+                },
+                "name": "memory"
+              },
+              "type": "Resource"
+            }
+          ],
+          "currentReplicas": 2,
+          "desiredReplicas": 3,
+          "lastScaleTime": "2026-12-17T02:44:05Z",
+          "observedGeneration": 1
+        },
+        "service_requests": 446,
+        "service_errors": 0,
+        "raw_sha256": [
+          "7dd9ffdd8034dc5a3ca80095787d7cfec04b804989e2244954fdb1e26da06782"
+        ]
+      },
+      "leader": {
+        "nodes": [
+          "pgo1",
+          "pgo2",
+          "pgo3"
+        ],
+        "admission_policy": "core-pgo",
+        "resized_pods": [
+          "pod/web-b8d7558c-5xmrr",
+          "pod/web-b8d7558c-n4zv7",
+          "pod/web-b8d7558c-xrkn8"
+        ],
+        "autoscaler_status": {
+          "conditions": [
+            {
+              "lastTransitionTime": "2026-12-17T02:44:52Z",
+              "message": "the target scale was updated",
+              "reason": "SucceededRescale",
+              "status": "True",
+              "type": "AbleToScale"
+            },
+            {
+              "lastTransitionTime": "2026-12-17T02:45:22Z",
+              "message": "a valid metric was calculated",
+              "reason": "ValidMetricFound",
+              "status": "True",
+              "type": "ScalingActive"
+            },
+            {
+              "lastTransitionTime": "2026-12-17T02:45:22Z",
+              "message": "the recommendation exceeds the configured maximum",
+              "reason": "TooManyReplicas",
+              "status": "True",
+              "type": "ScalingLimited"
+            }
+          ],
+          "currentMetrics": [
+            {
+              "resource": {
+                "current": {
+                  "averageValue": "312Ki"
+                },
+                "name": "memory"
+              },
+              "type": "Resource"
+            }
+          ],
+          "currentReplicas": 3,
+          "desiredReplicas": 4,
+          "lastScaleTime": "2026-12-17T02:45:22Z",
+          "observedGeneration": 1
+        },
+        "service_requests": 774,
+        "service_errors": 0,
+        "raw_sha256": [
+          "3ca4116e917f0da213bd346579ebf9ac29e03052b688222ab146538117fc79dc"
+        ]
+      },
+      "shim": {
+        "one": {
+          "count": 1,
+          "shim_sha256": "04c2ba5520bafddfd3b2075acfa5fd78f270f228f3da5da6bb71913bd90ffe96",
+          "Pss": 1228,
+          "Pss_File": 1092,
+          "Pss_Anon": 136,
+          "Pss_Shmem": 0
+        },
+        "eight": {
+          "count": 8,
+          "shim_sha256": "04c2ba5520bafddfd3b2075acfa5fd78f270f228f3da5da6bb71913bd90ffe96",
+          "Pss": 2180,
+          "Pss_File": 1088,
+          "Pss_Anon": 1092,
+          "Pss_Shmem": 0
+        },
+        "raw_sha256": [
+          "c890e0bb0dc61ce0c011da76cdce40463f718cdca435f39b669e34199fe26320",
+          "c9106f18836adedce71bcdb6806c96dfc9a4b83fde9fda250169901e31160b48",
+          "c890e0bb0dc61ce0c011da76cdce40463f718cdca435f39b669e34199fe26320",
+          "c890e0bb0dc61ce0c011da76cdce40463f718cdca435f39b669e34199fe26320",
+          "957ab3e887038bb3099d32905832160328439d021927a87d4146882cc69d5735",
+          "c890e0bb0dc61ce0c011da76cdce40463f718cdca435f39b669e34199fe26320",
+          "dad988f44318c27d4be687390e5f62bea0b631256180b6728ed9fed5ef8b3ed9",
+          "957ab3e887038bb3099d32905832160328439d021927a87d4146882cc69d5735"
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,137 @@
+[
+  {
+    "tag": "idle-4-1-base",
+    "stage": "base",
+    "elapsed_ns": 90003231830,
+    "cpu_usec": 373545,
+    "idle_cpu_core_pct": 0.4150350964124929,
+    "idle_pss_kib": {
+      "Pss": 31428,
+      "Pss_Anon": 10108,
+      "Pss_File": 21320,
+      "Pss_Shmem": 0
+    },
+    "idle_cgroup_bytes": 29794304,
+    "mem_available_kib": 313996
+  },
+  {
+    "tag": "idle-4-2-head",
+    "stage": "head",
+    "elapsed_ns": 90000901267,
+    "cpu_usec": 395216,
+    "idle_cpu_core_pct": 0.43912449146207727,
+    "idle_pss_kib": {
+      "Pss": 29624,
+      "Pss_Anon": 9800,
+      "Pss_File": 19824,
+      "Pss_Shmem": 0
+    },
+    "idle_cgroup_bytes": 27570176,
+    "mem_available_kib": 313872
+  },
+  {
+    "tag": "idle-4-3-stock",
+    "stage": "stock",
+    "elapsed_ns": 90010398879,
+    "cpu_usec": 466171,
+    "idle_cpu_core_pct": 0.5179079370892119,
+    "idle_pss_kib": {
+      "Pss": 43504,
+      "Pss_Anon": 10260,
+      "Pss_File": 33244,
+      "Pss_Shmem": 0
+    },
+    "idle_cgroup_bytes": 35954688,
+    "mem_available_kib": 312652
+  },
+  {
+    "tag": "idle-5-1-head",
+    "stage": "head",
+    "elapsed_ns": 90001088060,
+    "cpu_usec": 392477,
+    "idle_cpu_core_pct": 0.436080283538741,
+    "idle_pss_kib": {
+      "Pss": 28720,
+      "Pss_Anon": 9728,
+      "Pss_File": 18992,
+      "Pss_Shmem": 0
+    },
+    "idle_cgroup_bytes": 34557952,
+    "mem_available_kib": 314084
+  },
+  {
+    "tag": "idle-5-2-stock",
+    "stage": "stock",
+    "elapsed_ns": 90005583872,
+    "cpu_usec": 447811,
+    "idle_cpu_core_pct": 0.49753690908427106,
+    "idle_pss_kib": {
+      "Pss": 43628,
+      "Pss_Anon": 10032,
+      "Pss_File": 33596,
+      "Pss_Shmem": 0
+    },
+    "idle_cgroup_bytes": 29863936,
+    "mem_available_kib": 313712
+  },
+  {
+    "tag": "idle-5-3-base",
+    "stage": "base",
+    "elapsed_ns": 90001956473,
+    "cpu_usec": 418890,
+    "idle_cpu_core_pct": 0.4654232156893881,
+    "idle_pss_kib": {
+      "Pss": 30452,
+      "Pss_Anon": 10056,
+      "Pss_File": 20396,
+      "Pss_Shmem": 0
+    },
+    "idle_cgroup_bytes": 30429184,
+    "mem_available_kib": 314468
+  },
+  {
+    "tag": "idle-6-1-stock",
+    "stage": "stock",
+    "elapsed_ns": 90008760509,
+    "cpu_usec": 322337,
+    "idle_cpu_core_pct": 0.35811736344016143,
+    "idle_pss_kib": {
+      "Pss": 43048,
+      "Pss_Anon": 10172,
+      "Pss_File": 32876,
+      "Pss_Shmem": 0
+    },
+    "idle_cgroup_bytes": 28737536,
+    "mem_available_kib": 310076
+  },
+  {
+    "tag": "idle-6-2-base",
+    "stage": "base",
+    "elapsed_ns": 90008609412,
+    "cpu_usec": 377434,
+    "idle_cpu_core_pct": 0.4193309978519458,
+    "idle_pss_kib": {
+      "Pss": 31504,
+      "Pss_Anon": 10064,
+      "Pss_File": 21440,
+      "Pss_Shmem": 0
+    },
+    "idle_cgroup_bytes": 28721152,
+    "mem_available_kib": 310408
+  },
+  {
+    "tag": "idle-6-3-head",
+    "stage": "head",
+    "elapsed_ns": 90010328114,
+    "cpu_usec": 383067,
+    "idle_cpu_core_pct": 0.42558116165829046,
+    "idle_pss_kib": {
+      "Pss": 29028,
+      "Pss_Anon": 9804,
+      "Pss_File": 19224,
+      "Pss_Shmem": 0
+    },
+    "idle_cgroup_bytes": 42262528,
+    "mem_available_kib": 310540
+  }
+]

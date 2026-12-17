@@ -1,0 +1,114 @@
+info: downloading component llvm-tools
+rustc 1.100.1 (20ddd0171 2026-11-25)
+binary: rustc
+commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
+commit-date: 2026-11-25
+host: x86_64-unknown-linux-musl
+release: 1.100.1
+LLVM version: 23.1.5
+LLVM (http://llvm.org/):
+  LLVM version 23.1.5-rust-1.100.1-stable
+  Optimized build.
+training/raw/follower-train-follower-1-4243.profraw
+Instrumentation level: IR  entry_first = 0  instrument_loop_entries = 0
+Total functions: 159809
+Maximum function count: 5176360
+Maximum internal block count: 2141362
+Total number of blocks: 2188790
+Total count: 82072874
+training/raw/leader-train-leader-1-4446.profraw
+Instrumentation level: IR  entry_first = 0  instrument_loop_entries = 0
+Total functions: 159809
+Maximum function count: 6559840
+Maximum internal block count: 4386138
+Total number of blocks: 2188790
+Total count: 163778379
+training/raw/microvm-train-microvm-1-6fe094e9-6afb-4615-b74f-b9a4e762c362.profraw
+Instrumentation level: IR  entry_first = 0  instrument_loop_entries = 0
+Total functions: 159809
+Maximum function count: 23853
+Maximum internal block count: 9320
+Total number of blocks: 2188790
+Total count: 385883
+training/raw/shim-train-shim-1-4535-12354798555922990323_0.profraw
+Instrumentation level: IR  entry_first = 0  instrument_loop_entries = 0
+Total functions: 1364
+Maximum function count: 200
+Maximum internal block count: 143
+Total number of blocks: 9583
+Total count: 3790
+training/raw/shim-train-shim-1-4574-12354798555922990323_0.profraw
+Instrumentation level: IR  entry_first = 0  instrument_loop_entries = 0
+Total functions: 1364
+Maximum function count: 200
+Maximum internal block count: 131
+Total number of blocks: 9583
+Total count: 3583
+training/raw/shim-train-shim-1-4579-12354798555922990323_0.profraw
+Instrumentation level: IR  entry_first = 0  instrument_loop_entries = 0
+Total functions: 1364
+Maximum function count: 200
+Maximum internal block count: 131
+Total number of blocks: 9583
+Total count: 3547
+training/raw/shim-train-shim-1-4592-12354798555922990323_0.profraw
+Instrumentation level: IR  entry_first = 0  instrument_loop_entries = 0
+Total functions: 1364
+Maximum function count: 200
+Maximum internal block count: 131
+Total number of blocks: 9583
+Total count: 3599
+training/raw/shim-train-shim-1-4596-12354798555922990323_0.profraw
+Instrumentation level: IR  entry_first = 0  instrument_loop_entries = 0
+Total functions: 1364
+Maximum function count: 200
+Maximum internal block count: 131
+Total number of blocks: 9583
+Total count: 3561
+training/raw/shim-train-shim-1-4610-12354798555922990323_0.profraw
+Instrumentation level: IR  entry_first = 0  instrument_loop_entries = 0
+Total functions: 1364
+Maximum function count: 200
+Maximum internal block count: 131
+Total number of blocks: 9583
+Total count: 3547
+training/raw/shim-train-shim-1-4615-12354798555922990323_0.profraw
+Instrumentation level: IR  entry_first = 0  instrument_loop_entries = 0
+Total functions: 1364
+Maximum function count: 200
+Maximum internal block count: 131
+Total number of blocks: 9583
+Total count: 3585
+training/raw/shim-train-shim-1-4629-12354798555922990323_0.profraw
+Instrumentation level: IR  entry_first = 0  instrument_loop_entries = 0
+Total functions: 1364
+Maximum function count: 200
+Maximum internal block count: 119
+Total number of blocks: 9583
+Total count: 3342
+training/raw/single-train-single-1-4115.profraw
+Instrumentation level: IR  entry_first = 0  instrument_loop_entries = 0
+Total functions: 159809
+Maximum function count: 6560680
+Maximum internal block count: 2567010
+Total number of blocks: 2188790
+Total count: 103882001
+training/raw/worker-train-worker-1-4195.profraw
+Instrumentation level: IR  entry_first = 0  instrument_loop_entries = 0
+Total functions: 159809
+Maximum function count: 106290
+Maximum internal block count: 246118
+Total number of blocks: 2188790
+Total count: 3738005
+Independent shim PGO: 28554 counts
+PGO microvm: 385883 counts × 19099
+PGO worker: 3738005 counts × 1753
+PGO follower: 82072874 counts × 60
+PGO single: 103882001 counts × 32
+PGO leader: 163778379 counts × 10
+Instrumentation level: IR  entry_first = 0  instrument_loop_entries = 0
+Total functions: 159809
+Maximum function count: 637524830
+Maximum internal block count: 507641210
+Total number of blocks: 2188790
+Total count: 23809082444

@@ -4,10 +4,26 @@ Train the Linux release binary with Kubernetes workloads on disposable VMs.
 Use the same workload to train profiles for each revision when tracking
 resource use across releases.
 
+Train and merge the server profiles on each target architecture using
+Rust 1.100.1 and LLVM 23.1.5 in the [pinned Alpine image](../dev/release/rust-musl-image).
+Install the matching `llvm-tools-preview` component inside that image.
+When changing compilers, start with a clean output directory and remove
+any stale decompressed profile from the build checkout. The release
+wrapper selects an existing `.profdata` file automatically. Keep the
+previous executable and its sibling shim for comparisons.
+
 ## Verify a benchmark binary
 
-An existing qualification lets you check a candidate locally before launching a VM.
-For the full-feature Spec 14 ARM64 release, run
+Use the [ARM64 release measurements](results/2026-12-16-release-pgo/arm64.md)
+and diagnostic replay to check the Rust 1.100.1 binary before launching a VM.
+
+```sh
+python3 bench/verify_retail.py target/musl/aarch64-unknown-linux-musl/release/litek8s \
+  --receipt bench/results/2026-12-16-release-pgo/qualification/receipt.json \
+  --revision 9ebdf6568cf34ffb8278af53d316d5a6f89ed405
+```
+
+For the historical full-feature Spec 14 ARM64 release, run
 
 ```sh
 python3 bench/verify_retail.py target/hpa-pgo/artifacts/release \

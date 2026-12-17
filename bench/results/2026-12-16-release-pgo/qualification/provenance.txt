@@ -1,0 +1,16 @@
+9ebdf6568cf34ffb8278af53d316d5a6f89ed405  source revision
+5a6aea4358b85a37b62b5d3ae938e465e155c7166645761ab3885da4d7b9cb8f  qualified source inputs
+5aa932354174fd75cf38f2da6aede72e3cd4fe1272b595721db1c9e6a72fda68  target/musl/aarch64-unknown-linux-musl/release/litek8s
+5bd42926c4268ff48a0a8260aa22644203737029298d917d5a6ae8d9fb153b99  target/musl/aarch64-unknown-linux-musl/release/litek8s-shim
+db6302aac8a0a7da36eca905ab034febce3857c53570764d43a74c3db9c95bf4  aarch64-unknown-linux-musl.profdata
+rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8
+rustc 1.100.1 (20ddd0171 2026-11-25)
+host: aarch64-unknown-linux-musl
+LLVM version: 23.1.5
+Independent shim PGO: 26374 counts
+PGO worker: 3990058 counts × 1635
+PGO follower: 84338603 counts × 58
+PGO single: 94661320 counts × 34
+PGO leader: 163118416 counts × 10
+Using PGO profile for litek8s aarch64-unknown-linux-musl (db6302aac8a0a7da36eca905ab034febce3857c53570764d43a74c3db9c95bf4)
+Ordering litek8s functions with rust-lld
