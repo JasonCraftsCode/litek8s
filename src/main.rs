@@ -11,8 +11,10 @@ fn main() -> anyhow::Result<()> {
     match args.get(1).map(String::as_str) {
         #[cfg(feature = "docker")]
         Some("docker-fs") => litek8s::docker::fs::main(&args[2..]),
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         Some("microvm-guest") => return litek8s::kube::agent::microvm::guest_main(&args[2..]),
+        #[cfg(all(target_os = "linux", not(target_arch = "x86_64")))]
+        Some("microvm-guest") => anyhow::bail!("microvm-guest requires Linux x86_64"),
         #[cfg(target_os = "linux")]
         Some("dev-sandbox") => litek8s::dev::sandbox::main(&args[2..]),
         #[cfg(target_os = "macos")]

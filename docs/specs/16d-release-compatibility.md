@@ -4,6 +4,8 @@
 
 **Before integration** — No other Spec 16 prerequisite.
 
+The [compatibility drill](../release-compatibility.md) builds 0.2.28 from its pinned commit and replaces a voter while the other two accept writes.
+
 ## Compatibility contract
 
 Today the [limitations](../limitations.md) allow incompatible 0.x formats and the [security policy](../../SECURITY.md) covers the latest release. Before designating a production release, publish supported source and target builds, a dated security maintenance window, end-of-support notices and an emergency patch and key recovery procedure. Start by qualifying one adjacent release pair. Treat skipped releases as unverified until tested.

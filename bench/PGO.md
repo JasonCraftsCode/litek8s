@@ -12,15 +12,36 @@ any stale decompressed profile from the build checkout. The release
 wrapper selects an existing `.profdata` file automatically. Keep the
 previous executable and its sibling shim for comparisons.
 
+For a new optimization level, train and build with the same flags on the
+same architecture. For example, set `CARGO_PROFILE_RELEASE_OPT_LEVEL=s` for
+both the instrumentation and profile-use builds. Keep a separate output
+directory and merged profile per target and level. [Rust's PGO guide](https://doc.rust-lang.org/rustc/profile-guided-optimization.html)
+recommends matching code generation flags. [LLVM checks each function](https://llvm.org/doxygen/PGOInstrumentation_8cpp_source.html)
+and can discard counters when the control flow changes. A successful link
+with a reused profile does not establish coverage. Compare the reused and
+fresh profiles at the same level to isolate the effect of retraining.
+
 ## Verify a benchmark binary
 
-Use the [ARM64 release measurements](results/2026-12-16-release-pgo/arm64.md)
+Use the [native release measurements](results/2026-12-26-native-pgo/README.md)
 and diagnostic replay to check the Rust 1.100.1 binary before launching a VM.
 
 ```sh
 python3 bench/verify_retail.py target/musl/aarch64-unknown-linux-musl/release/litek8s \
-  --receipt bench/results/2026-12-16-release-pgo/qualification/receipt.json \
-  --revision 9ebdf6568cf34ffb8278af53d316d5a6f89ed405
+  --receipt bench/results/2026-12-26-spec16-arm64/qualification/receipt.json \
+  --revision fe9723ca1ee161cd34f0a9caa1eff42a7b0b0810
+```
+
+For x86_64, pass `--target x86_64-unknown-linux-musl` and an explicit
+receipt with a native compiler host and matching profile in its provenance.
+The default target is ARM64. Size-optimization experiments are separate
+from the release gate, which checks optimization level 3.
+
+```sh
+python3 bench/verify_retail.py target/musl/x86_64-unknown-linux-musl/release/litek8s \
+  --target x86_64-unknown-linux-musl \
+  --receipt bench/results/2026-12-26-spec16-amd64/qualification/receipt.json \
+  --revision fe9723ca1ee161cd34f0a9caa1eff42a7b0b0810
 ```
 
 For the historical full-feature Spec 14 ARM64 release, run
@@ -97,6 +118,37 @@ Exact matches take priority. For legacy Rust names whose trailing hash changed,
 a path can match a single surviving implementation. Ambiguous paths are
 skipped. The build checks the final link map against the requested order.
 An empty match or a layout mismatch fails the build.
+
+The ARM64 server also has a [small list of additional functions](../dev/pgo/coverage)
+keyed by the SHA-256 of the selected compiler profile. After the existing
+ranked functions, the linker groups their LLVM-promoted copies, then new
+hits from a paced three-voter run and finally the uninstrumented helpers.
+Measured cold functions retain LLD's order. The list affects only link
+order. It adds no runtime collector. A different profile, including the
+current AMD64 profile, uses the original ordering until it has its own
+measurements. Set `LITEK8S_PGO_ORDER=profile` to reproduce that control
+without disabling compiler PGO or the existing function ranking.
+
+To refresh the list, use the [native fixture](../docs/spec16-qualification.md#repeating-a-trial)
+and a fresh build from `bench/pgo-build.sh train`. Put the instrumented
+server and a standalone release monitor in `$training` under their usual
+names. Supply a new absolute work directory and an unused capture directory.
+Build the list on the training target with its matching LLVM tools.
+
+```sh
+SPEC16_TRAINING_DIR="$out/voters" SPEC16_BURSTS=6 \
+  bench/spec16-native.sh paced "$training" "$out/training.json.gz"
+target=$(rustc -vV | awk '/^host:/ {print $2}')
+tools="$(rustc --print sysroot)/lib/rustlib/$target/bin"
+python3 dev/pgo/workload.py --llvm-profdata "$tools/llvm-profdata" \
+  --profile "pgo/$target.profdata" --output "$out/hints" "$out"/voters/pgo*.profraw
+```
+
+The generator refuses to overwrite a list. Compare the new list in a
+scratch checkout before replacing the matching file in `dev/pgo/coverage`.
+Use a release server for all measurements. Compare executable PSS,
+anonymous PSS, faults, CPU per write and tail latency on the same machine.
+Exclude any trial with missed writes. Report reclaim separately.
 
 Install Python 3.9+ and the matching Rust LLVM tools. To compare builds on
 Linux with the same profile and linker, use separate target directories.
@@ -222,6 +274,34 @@ Use the file-backed and anonymous breakdown to distinguish code residency
 from allocations. The Service probe counts errors throughout the workload.
 Track rollout, recovery, and tail latency alongside memory when comparing
 PGO releases.
+
+Each API trial warms up with 20 Pod LISTs and measures 200 more with a
+10 ms pause after each request. Set `PGO_LIST_SAMPLES=1500` for a longer
+tail latency check. The allowed range is 200–10,000. A value above the
+default also saves individual timings in `list_pods.paced_ms`. Use the
+same count for both builds. The paced samples determine p50 and p99.
+
+Set `PGO_LIST_BATCH=3000` during a comparison to follow the paced Pod
+LIST samples with 3,000 requests on the same authenticated TLS connection.
+The default is zero and the limit is 100,000. Every response must contain
+Pods. The report separates elapsed time from service cgroup CPU time per
+request. The latter includes concurrent work by the measured server and
+excludes the driver, workload and monitors. For followers it covers only
+the local process. The runner checks the cgroup membership at both batch
+boundaries, verifies the service executable and records its hash. Keep the
+batch size fixed across the comparison. Leave it unset during training.
+
+To measure growth with the number of idle Pods, warm a disposable single
+node and stage both binaries with their respective standalone monitors.
+Run `bench/pgo-run.sh run "$out" base capacity cap-base-1` and
+`bench/pgo-run.sh run "$out" head capacity cap-head-1`. Use a fresh tag
+on each repeat. Each case grows from 1 to 5 to 20 sleeping Pods, accounts
+for the server and monitors separately over 15 seconds at each step, and
+checks the number of Pods in every LIST response. This case defaults to
+1,000 unpaced requests per step. It also verifies empty Pod and monitor
+lists 15 seconds after deletion and records the remaining server PSS.
+Results are in `$out/results/<tag>.json`. These steps measure the specified
+workload only. Establish saturation separately.
 
 ## Separate build comparisons
 

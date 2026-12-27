@@ -28,6 +28,9 @@ use super::*;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Config {
     listen: SocketAddrV4,
+    // A separate trusted-Job profile. The operator owns the listener,
+    // authorization and credentials. No fixed-route credentials are loaded.
+    agent_gateway_route: Option<String>,
     routes: BTreeMap<String, Route>,
 }
 
@@ -46,6 +49,7 @@ struct Route {
     principal: String,
     run: Option<String>,
     attempt: Option<String>,
+    job_uid: Option<String>,
     expires: i64,
     #[serde(default)]
     dns: Vec<String>,
@@ -79,6 +83,9 @@ fn config(path: &Path) -> Result<Config> {
         config.listen.port() >= 1024 && config.listen.port() != DNS_PORT && !(30000..=32767).contains(&config.listen.port()),
         "choose an unreserved gateway port outside the NodePort range"
     );
+    if let Some(name) = &config.agent_gateway_route {
+        ensure!(valid_name(name) && config.routes.is_empty(), "expected one shared gateway route and no fixed routes");
+    }
     for route in config.routes.values() {
         let host = route.upstream.ip();
         ensure!(
@@ -93,7 +100,8 @@ fn config(path: &Path) -> Result<Config> {
                 && !route.path.contains(['?', '#'])
                 && !route.bearer.is_empty()
                 && !route.principal.is_empty()
-                && route.run.is_some() == route.attempt.is_some(),
+                && route.run.is_some() == route.attempt.is_some()
+                && route.run.is_some() == route.job_uid.is_some(),
             "invalid egress route"
         );
     }
@@ -102,6 +110,7 @@ fn config(path: &Path) -> Result<Config> {
 
 pub(in crate::kube) struct Gateway {
     pub(super) listen: SocketAddrV4,
+    pub(super) agent_gateway_route: Option<String>,
     pub(super) node: String,
     file: PathBuf,
     readers: Arc<Semaphore>,
@@ -131,8 +140,10 @@ impl Drop for Permit<'_> {
 
 impl Gateway {
     pub(super) fn load(file: PathBuf, node: String) -> Result<Self> {
+        let policy = config(&file)?;
         Ok(Self {
-            listen: config(&file)?.listen,
+            listen: policy.listen,
+            agent_gateway_route: policy.agent_gateway_route,
             node,
             file,
             readers: Arc::new(Semaphore::new(16)),
@@ -163,14 +174,20 @@ impl Gateway {
     }
 
     pub(super) async fn start(self, api: &Arc<ApiState>) -> Result<()> {
-        let listener = TcpListener::bind(self.listen).await.context("bind restricted HTTPS gateway")?;
+        let listener = if self.agent_gateway_route.is_some() {
+            None
+        } else {
+            Some(TcpListener::bind(self.listen).await.context("bind restricted HTTPS gateway")?)
+        };
         let dns = SocketAddrV4::new(*self.listen.ip(), DNS_PORT);
         let udp = tokio::net::UdpSocket::bind(dns).await.context("bind restricted DNS UDP")?;
         let tcp = TcpListener::bind(dns).await.context("bind restricted DNS TCP")?;
         api.egress.set(self).map_err(|_| anyhow::anyhow!("egress already configured"))?;
         tokio::spawn(crate::kube::dns::serve_restricted(api.clone(), udp));
         tokio::spawn(crate::kube::dns::serve_restricted_tcp(api.clone(), tcp));
-        tokio::spawn(serve(api.clone(), listener));
+        if let Some(listener) = listener {
+            tokio::spawn(serve(api.clone(), listener));
+        }
         Ok(())
     }
 
@@ -183,11 +200,11 @@ impl Gateway {
             let _permit = permit;
             config(&file).ok()
         }).await.ok()??;
-        (config.listen == self.listen).then_some(config)
+        (config.listen == self.listen && config.agent_gateway_route == self.agent_gateway_route).then_some(config)
     }
 
     pub(in crate::kube) async fn allows_dns(&self, api: &ApiState, ip: IpAddr, name: &str) -> bool {
-        self.policy().await.is_some_and(|policy| {
+        self.agent_gateway_route.is_none() && self.policy().await.is_some_and(|policy| {
             policy
                 .routes
                 .iter()
@@ -204,10 +221,11 @@ impl Gateway {
             ObjectKey::new("", "serviceaccounts", ns, &route.service_account),
             ObjectKey::new("", "pods", ns, &route.pod),
             ObjectKey::new("", "nodes", "", &self.node),
+            ObjectKey::new("batch", "jobs", ns, &route.service_account),
         ];
-        // Verify all five owners at one revision. A namespace deletion
+        // Verify all owners at one revision. A namespace deletion
         // and immediate recreation cannot splice together two grants.
-        let [Some(cluster), Some(namespace), Some(account), Some(pod), Some(node)] = api.store().guarded_snapshot(keys, std::iter::empty())?
+        let [Some(cluster), Some(namespace), Some(account), Some(pod), Some(node), job] = api.store().guarded_snapshot(keys, std::iter::empty())?
         else {
             return None;
         };
@@ -219,8 +237,19 @@ impl Gateway {
             }
         }
         let annotations = &pod["metadata"]["annotations"];
+        if let Some(uid) = &route.job_uid {
+            let job = job?;
+            if util::uid(&job) != *uid || !trusted_job(&namespace, &pod, &job)
+                || job["metadata"]["annotations"][RUN].as_str() != route.run.as_deref()
+                || job["metadata"]["annotations"][ATTEMPT].as_str() != route.attempt.as_deref()
+                || !job_owns_account(&account, &job)
+            {
+                return None;
+            }
+        } else if !podsecurity::untrusted(Some(&namespace)) || super::super::microvm_shared::agent_run(&pod) {
+            return None;
+        }
         if route.expires <= chrono::Utc::now().timestamp()
-            || !podsecurity::untrusted(Some(&namespace))
             || util::is_terminal(&pod)
             || util::is_deleting(&node)
             || !can_dispatch(api, &pod, &self.node)
@@ -230,8 +259,6 @@ impl Gateway {
             || pod["spec"]["serviceAccountName"] != route.service_account
             || pod["status"]["podIP"] != ip.to_string()
             || annotations[ROUTE] != name
-            || annotations[RUN].as_str() != route.run.as_deref()
-            || annotations[ATTEMPT].as_str() != route.attempt.as_deref()
         {
             return None;
         }
@@ -251,9 +278,8 @@ impl Gateway {
             return None;
         }
         let route = self.policy().await?.routes.remove(name)?;
-        let (pod, node) = self.assignment(api, ip, name, &route)?;
+        let (_, node) = self.assignment(api, ip, name, &route)?;
         let binding = &claims["kubernetes.io"];
-        let annotations = &pod["metadata"]["annotations"];
         if binding["node"]["name"] != self.node
             || binding["node"]["uid"] != util::uid(&node)
             || binding["namespace"] != route.namespace
@@ -261,8 +287,9 @@ impl Gateway {
             || binding["serviceaccount"]["uid"] != route.service_account_uid
             || binding["pod"]["name"] != route.pod
             || binding["pod"]["uid"] != route.pod_uid
-            || claims["litek8s.dev"]["attempt"] != annotations[ATTEMPT]
-            || claims["litek8s.dev"]["run"] != annotations[RUN]
+            || claims["litek8s.dev"]["attempt"].as_str() != route.attempt.as_deref()
+            || claims["litek8s.dev"]["run"].as_str() != route.run.as_deref()
+            || claims["litek8s.dev"]["jobUid"].as_str() != route.job_uid.as_deref()
         {
             return None;
         }
@@ -435,6 +462,25 @@ mod tests {
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[test]
+    fn shared_route_cannot_inherit_fixed_grants_or_use_a_reserved_port() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let load = |policy: Value| {
+            std::fs::write(file.path(), policy.to_string()).unwrap();
+            Gateway::load(file.path().into(), "worker".into())
+        };
+        let mut policy = json!({"listen":"10.42.0.1:8444","agentGatewayRoute":"tools","routes":{}});
+        assert_eq!(load(policy.clone())?.agent_gateway_route.as_deref(), Some("tools"));
+        for invalid in ["", ".. /", "foo/bar"] {
+            policy["agentGatewayRoute"] = json!(invalid);
+            assert!(load(policy.clone()).is_err());
+        }
+        policy["agentGatewayRoute"] = json!("tools");
+        policy["listen"] = json!("10.42.0.1:1053");
+        assert!(load(policy).is_err());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn egress_verifies_projection_and_revokes_a_pending_response() -> Result<()> {
         let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
@@ -464,6 +510,10 @@ mod tests {
             "requestsPerMinute":1,"tokensPerMinute":50,"concurrency":1
         }}});
         let write = |policy: &Value| std::fs::write(file.path(), policy.to_string());
+        let mut mixed = policy.clone();
+        mixed["agentGatewayRoute"] = json!("tools");
+        write(&mixed)?;
+        assert!(Gateway::load(file.path().into(), "worker".into()).is_err());
         write(&policy)?;
         api.egress.set(Gateway::load(file.path().into(), "worker".into())?).ok().unwrap();
         let gateway = api.egress.get().unwrap();
@@ -475,6 +525,54 @@ mod tests {
                     {"serviceAccountToken":{"audience":AUDIENCE,"expirationSeconds":600,"path":"token"}}
                 ]}}]}
         });
+        // The same guarded network also supports a trusted OCI agent. Its
+        // identity comes from a live Job and its owned account, never from
+        // run annotations on a Pod.
+        let image = format!("example.test/runner@sha256:{}", "1".repeat(64));
+        create("namespaces", "", "jobs", json!({"metadata":{"name":"jobs","uid":"jobs-1",
+            "annotations":{(TRUSTED_IMAGE):image,(TRUSTED_ROUTE):"agent"}}}));
+        let owner = json!({"apiVersion":"batch/v1","kind":"Job","name":"agent-a","uid":"j-1"});
+        create("serviceaccounts", "jobs", "agent-a", json!({"metadata":{"name":"agent-a","namespace":"jobs",
+            "uid":"runner-sa","ownerReferences":[owner]}}));
+        let mut runner = pod.clone();
+        runner["spec"]["containers"][0]["image"] = json!(image);
+        runner["spec"]["serviceAccountName"] = json!("agent-a");
+        runner["metadata"] = json!({"namespace":"jobs","name":"worker-pod","annotations":{(ROUTE):"agent"}});
+        let mut reference = owner;
+        reference["controller"] = json!(true);
+        runner["metadata"]["ownerReferences"] = json!([reference]);
+        let job_key = ObjectKey::new("batch","jobs","jobs","agent-a");
+        let mut job = api.store().create(job_key.clone(), json!({
+            "metadata":{"namespace":"jobs","name":"agent-a","uid":"j-1","annotations":{(RUN):"r-1",(ATTEMPT):"a"}},
+            "spec":{"suspend":false,"template":runner}
+        })).unwrap();
+        let mut stripped = runner.clone();
+        stripped["metadata"]["annotations"] = json!({});
+        assert!(api.create_object("", "pods", Some("jobs"), stripped).is_err());
+        let mut runner = api.create_object("", "pods", Some("jobs"), runner).unwrap();
+        assert!(podsecurity::requires_guard(&runner));
+        assert!(!crate::kube::microvm_shared::agent_run(&runner));
+        runner["status"] = json!({"phase":"Running","podIP":"10.42.0.4"});
+        let runner = api.store().update(ObjectKey::new("", "pods", "jobs", "worker-pod"), runner, None).unwrap();
+        let grant = api.mint_agent_token(&runner, "agent-a", AUDIENCE, 600).unwrap();
+        let mut route = policy["routes"]["demo"].clone();
+        for (key, value) in [("namespace","jobs"),("namespaceUid","jobs-1"),("serviceAccount","agent-a"),
+            ("serviceAccountUid","runner-sa"),("pod","worker-pod"),("jobUid","j-1"),("attempt","a"),("run","r-1")] {
+            route[key] = json!(value);
+        }
+        route["podUid"] = runner["metadata"]["uid"].clone();
+        policy["routes"]["agent"] = route;
+        write(&policy)?;
+        let worker_ip = "10.42.0.4".parse()?;
+        assert!(gateway.authorize(&api, worker_ip, &grant, "agent").await.is_some());
+        policy["routes"]["agent"]["attempt"] = json!("later");
+        write(&policy)?;
+        assert!(gateway.authorize(&api, worker_ip, &grant, "agent").await.is_none());
+        policy["routes"]["agent"]["attempt"] = json!("a");
+        write(&policy)?;
+        job["spec"]["suspend"] = json!(true);
+        api.store().update(job_key, job, None).unwrap();
+        assert!(gateway.authorize(&api, worker_ip, &grant, "agent").await.is_none());
         let mut model = gateway.policy().await.unwrap().routes.remove("demo").unwrap();
         model.model = Some("small".into());
         let completion = br#"{"model":"small","prompt":"hello","max_tokens":45}"#;

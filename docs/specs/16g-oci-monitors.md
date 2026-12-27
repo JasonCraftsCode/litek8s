@@ -48,4 +48,4 @@ with the same workload and replacement schedule. Use `single` or `multi` and
 supply every monitor PID including any separate namespace holder. Use
 `bundled` for the earlier binary, `standalone` for this pair, `conmon` per
 container and `conmon-rs` per Pod. Sampling alone cannot qualify a backend.
-The external comparisons and privileged upgrade trial still need recorded results.
+The [ARM64 trial](../spec16-core.md) covers three server builds with the standalone monitor and rollback to the first. Comparisons with external monitors remain open.

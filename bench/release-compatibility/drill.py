@@ -1,7 +1,7 @@
 """Run the adjacent release drill on loopback. Do not use host client configuration."""
 
 import base64
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -39,18 +39,18 @@ def admin_context(root):
 
 
 @contextmanager
-def serve(binary, root, init=False, leader=None):
+def serve(binary, root, init=False, leader=None, *, addresses=None):
     root.mkdir(exist_ok=True)
     (root / "admin").unlink(missing_ok=True)
-    host = "127.0.0.1:" + port()
+    host = "127.0.0.1:" + (addresses[0] if addresses else port())
     url = "https://" + host
     args = [binary, "apiserver", "--listen", host, "--node-name", root.name,
             "--node-ip", "127.0.0.1", "--advertise-address", host, "--no-wireguard",
             "--no-cluster-dns", "--in-cluster-port", "0", "--no-node",
             "--data-dir", root / "data", "--kubeconfig", root / "admin"]
     env = environment(root)
-    if init or leader:
-        args.extend(["--raft-port", port()])
+    if init or leader or addresses:
+        args.extend(["--raft-port", addresses[1] if addresses else port()])
     if init:
         args.append("--cluster-init")
     if leader:
@@ -94,7 +94,12 @@ def serve(binary, root, init=False, leader=None):
         yield url, root, secret
     finally:
         proc.terminate()
-        proc.wait(timeout=10)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise
 
 
 def check(actual, expected):
@@ -136,13 +141,25 @@ def drill(root, previous, new):
     with serve(new, restored) as (_, _, secret):
         check(secret(), expected)
     print("WAL upgrade, rollback and separate restore passed")
-    with serve(new, root / "leader", init=True) as leader:
-        with serve(old, root / "follower", leader=leader) as follower:
-            with serve(new, root / "third", leader=leader) as third:
-                expected = leader[2]("mixed", write=True)
-                check(follower[2]("mixed"), expected)
-                check(third[2]("mixed"), expected)
-                print("mixed control plane read-after-write passed")
+    # Replace one voter on its original disks and addresses while the other
+    # two retain quorum. A returning voter must also see writes it missed.
+    addresses = port(), port()
+    with serve(new, root / "leader", init=True) as leader, ExitStack() as stack:
+        follower = stack.enter_context(serve(old, root / "follower", leader=leader, addresses=addresses))
+        with serve(new, root / "third", leader=leader) as third:
+            expected = leader[2]("mixed", write=True)
+            check(follower[2]("mixed"), expected)
+            check(third[2]("mixed"), expected)
+            print("mixed control plane read-after-write passed")
+            stack.close()
+            missed = third[2]("during-upgrade", write=True)
+            with serve(new, root / "follower", addresses=addresses) as upgraded:
+                check(upgraded[2]("mixed"), expected)
+                check(upgraded[2]("during-upgrade"), missed)
+                final = upgraded[2]("after-upgrade", write=True)
+                for other in (leader, third):
+                    check(other[2]("after-upgrade"), final)
+                print("in-place voter upgrade with quorum writes and catch-up passed")
 
 
 if __name__ == "__main__":

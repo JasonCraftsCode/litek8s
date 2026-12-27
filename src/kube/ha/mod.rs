@@ -40,7 +40,7 @@ pub mod types;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -115,6 +115,7 @@ pub struct Cluster {
     reads: ReadBatcher,
     leader: watch::Receiver<bool>,
     draining: watch::Sender<bool>,
+    stopping: Arc<AtomicBool>,
     /// Raw proposals and read probes hold a shared permit through the Raft
     /// reply. Guarded proposals are serialized by membership_lock instead.
     transfer_gate: tokio::sync::RwLock<()>,
@@ -511,11 +512,18 @@ impl Cluster {
         }
         let (leader_tx, leader_rx) = watch::channel(false);
         let mut metrics = raft.metrics();
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop_requested = stopping.clone();
         tokio::spawn(async move {
             loop {
                 let leading = {
                     let m = metrics.borrow_and_update();
                     if let Err(fatal) = &m.running_state {
+                        // Only an explicit shutdown may stop the core normally.
+                        // A handoff also drains writes but must keep Raft alive.
+                        if matches!(fatal, openraft::error::Fatal::Stopped) && stop_requested.load(Ordering::Acquire) {
+                            return;
+                        }
                         // A stopped Raft is a dead member: exit, so the
                         // service manager restarts it from its disk state.
                         eprintln!("apiserver: raft stopped: {fatal}");
@@ -552,6 +560,7 @@ impl Cluster {
             reads: ReadBatcher::default(),
             leader: leader_rx,
             draining: watch::channel(false).0,
+            stopping,
             transfer_gate: Default::default(),
             membership_lock: Default::default(),
             #[cfg(test)]
@@ -699,6 +708,19 @@ impl Cluster {
 
     pub fn leader_id(&self) -> Option<u64> {
         self.raft.metrics().borrow().current_leader
+    }
+
+    // metrics() clones a receiver which may already have unseen updates.
+    // changed() on a fresh clone can therefore return immediately on every
+    // retry. Wait for a different leader, even if log or vote metrics change.
+    async fn wait_for_leader_change(&self, previous: Option<u64>, remaining: Duration) -> Result<(), String> {
+        let mut metrics = self.raft.metrics();
+        let change = metrics.wait_for(|m| m.current_leader != previous || m.running_state.is_err());
+        match tokio::time::timeout(Duration::from_millis(200).min(remaining), change).await {
+            Err(_) => Ok(()), // Retry the same leader after a transient failure.
+            Ok(Ok(m)) if m.running_state.is_ok() => Ok(()),
+            _ => Err("Raft stopped while waiting for a leader".into()),
+        }
     }
 
     pub(crate) fn accepts_legacy_peer(&self) -> bool {
@@ -931,8 +953,7 @@ impl Cluster {
             };
             let Some(addr) = addr else {
                 // No leader (an election): wait for one.
-                let mut m = self.raft.metrics();
-                let _ = tokio::time::timeout(Duration::from_millis(200).min(remaining), m.changed()).await;
+                self.wait_for_leader_change(leader, remaining).await.map_err(StoreError::Unavailable)?;
                 continue;
             };
             let path = if worker_guarded { "/propose-worker" } else { "/propose" };
@@ -1006,7 +1027,8 @@ impl Cluster {
     async fn read_index(&self) -> Result<u64, String> {
         let deadline = tokio::time::Instant::now() + READ_TIMEOUT - Duration::from_millis(500);
         loop {
-            let attempt = match self.leader_id() {
+            let leader = self.leader_id();
+            let attempt = match leader {
                 Some(l) if l == self.id => self.leader_read_index().await,
                 Some(l) => match self.raft_addr_of(l) {
                     Some(addr) => self
@@ -1024,8 +1046,7 @@ impl Cluster {
                 Err(e) if tokio::time::Instant::now() >= deadline => return Err(e),
                 Err(_) => {}
             }
-            let mut m = self.raft.metrics();
-            let _ = tokio::time::timeout(Duration::from_millis(200), m.changed()).await;
+            self.wait_for_leader_change(leader, deadline.saturating_duration_since(tokio::time::Instant::now())).await?;
         }
     }
 
@@ -1431,6 +1452,11 @@ impl Cluster {
     }
 
     pub async fn shutdown(&self) {
+        // Reject new proposals and retries before stopping the Raft core.
+        // A controller may otherwise retry each write for PROPOSE_TIMEOUT
+        // while its owner waits for that same controller to exit.
+        self.stopping.store(true, Ordering::Release);
+        self.draining.send_replace(true);
         let _ = self.raft.shutdown().await;
     }
 
@@ -2148,6 +2174,37 @@ mod tests {
         let mut update = Mutation::new(MutationKind::Update, key.clone(), Some(object(2)), Some(rv)).unwrap();
         update.guard = Some(RevisionGuard { key: key.clone(), rv });
         (key, update)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retries_ignore_old_raft_metrics_but_wake_on_a_new_leader() -> Result<()> {
+        let (_dir, _store, cluster) = test_cluster(true).await?;
+        let delay = Duration::from_millis(40);
+        let start = tokio::time::Instant::now();
+        cluster.wait_for_leader_change(Some(cluster.id), delay).await.map_err(anyhow::Error::msg)?;
+        assert!(start.elapsed() >= delay);
+        tokio::time::timeout(Duration::from_millis(100), cluster.wait_for_leader_change(None, READ_TIMEOUT))
+            .await?.map_err(anyhow::Error::msg)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_closes_proposal_gate_before_controller_join() -> Result<()> {
+        let (_dir, _store, cluster) = test_cluster(true).await?;
+        let signal = cluster.drain_signal();
+        let mut leader = cluster.leader.clone();
+        assert!(cluster.transfer_permit().is_ok());
+        let membership = cluster.membership_lock.lock().await;
+        let (drain, exclusive, _) = cluster.drain_barrier(&membership).await?;
+        cluster.shutdown().await;
+        drop((exclusive, drain, membership));
+        assert!(*signal.borrow());
+        assert!(cluster.transfer_permit().is_err());
+        // Wait for the watchdog to see the intentional stop before test teardown.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while leader.changed().await.is_ok() {}
+        }).await?;
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

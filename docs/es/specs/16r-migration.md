@@ -4,6 +4,8 @@
 
 **Antes de integrar** — [16c](16c-namespace-isolation.md), [16e](16e-recovery.md), [16k](16k-service-lifecycle.md)
 
+Las [pruebas de migración](../spec16-qualification.md) copian imágenes identificadas por digest entre registros autenticados en ambos sentidos y recuperan el volumen de una aplicación junto con los datos cifrados del plano de control en un segundo host. Faltan las firmas multiplataforma, la conmutación del tráfico real y la migración entre proveedores de almacenamiento.
+
 ## Una aplicación en distintos entornos
 
 Usar un servicio de pedidos como prueba de portabilidad. Guarda pedidos y notificaciones pendientes en PostgreSQL, almacena las facturas PDF por clave de objeto y envía un recibo mediante un servicio de entrega configurable. Conservar las reglas de pedidos, migraciones de esquema, digest del índice de imágenes OCI y manifiestos base de Deployment y Service. Guardar las claves de objeto con independencia de los nombres de bucket y las URL públicas.
@@ -43,9 +45,11 @@ Empezar con un inventario de solo lectura y una migración de registro. Usar el 
 
 ## Sustituir un gestor de flotas
 
-1. Exportar identidades de flotas y sedes, pertenencia, revisiones de políticas, permisos pendientes, intentos de tareas, puntos de control del despliegue y referencias de auditoría. Dar al sustituto acceso de solo lectura. Comparar ambas vistas previas de asignación con el mismo inventario y explicar las diferencias antes de continuar.
-2. Pausar las acciones nuevas. Conciliar con cada sede las tareas y operaciones de mantenimiento en curso. Revocar en la sede la autoridad de escritura anterior antes de conceder la nueva. Dejar pendientes las sedes inaccesibles hasta que confirmen el traspaso y se conozca el estado del trabajo pendiente. Nunca deducir una cancelación por falta de respuesta.
-3. Reanudar en una sola sede. Comprobar que se rechaza una orden tardía del gestor anterior, que una tarea en curso no se pierde ni se repite y que un servicio ajeno sigue disponible. Para revertir, repetir el traspaso en sentido inverso con los puntos de control actuales. Mantener sin cambios la orquestación, la entrega y la telemetría de la sede durante todo el proceso.
+Traspasar la gestión de [máquinas autónomas y miembros de clústeres](16q-fleet.md) sin cambiar sus identidades, su pertenencia a clústeres ni el liderazgo del plano de control.
+
+1. Exportar identidades de flotas, sedes y máquinas, pertenencia actual y deseada, historial de mantenimiento, revisiones de políticas, permisos pendientes, intentos de tareas, puntos de control de traslados y despliegues y referencias de auditoría. Dar al sustituto acceso de solo lectura. Comparar ambas vistas previas de asignación con el mismo inventario y explicar las diferencias antes de continuar.
+2. Pausar las acciones nuevas en el ámbito afectado. Conciliar con cada sede y host autónomo los traslados, tareas y operaciones de mantenimiento en curso. Revocar la autoridad del gestor anterior antes de concedérsela al nuevo. Dejar pendientes las sedes y los hosts inaccesibles hasta que confirmen el traspaso y se conozca el estado del trabajo pendiente. Nunca deducir una cancelación por falta de respuesta.
+3. Reanudar en una sede con un host autónomo y un miembro de un clúster. Comprobar que ambos rechazan órdenes tardías del gestor anterior, que una tarea en curso termina una sola vez y que un servicio ajeno sigue disponible. Para revertir, repetir el traspaso en sentido inverso con los puntos de control actuales. Mantener sin cambios la orquestación, la entrega y la telemetría de la sede durante todo el proceso.
 
 ## Mover cargas entre distribuciones de Kubernetes
 

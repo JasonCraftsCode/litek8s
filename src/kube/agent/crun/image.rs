@@ -900,6 +900,9 @@ impl ImageStore {
     }
 
     pub(super) fn sweep_at(&self, now: i64) -> Result<()> {
+        // Hold the map lock across the count check and removal. A pull
+        // waiting to unpack a layer already owns its own Arc.
+        self.layer_locks.lock().unwrap().retain(|_, lock| Arc::strong_count(lock) > 1);
         let _guard = self.index.lock().unwrap();
         if self.busy.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             return Ok(());
@@ -1896,6 +1899,26 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Write;
+
+    #[test]
+    fn sweep_reclaims_only_unused_layer_locks() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = ImageStore::open(root.path())?;
+        let busy = store.busy();
+        let active = store.layer_locks.lock().unwrap().entry("active".into()).or_default().clone();
+        store.layer_locks.lock().unwrap().entry("idle".into()).or_default();
+        store.sweep()?;
+        {
+            let locks = store.layer_locks.lock().unwrap();
+            assert_eq!(locks.len(), 1);
+            assert!(Arc::ptr_eq(&active, &locks["active"]));
+        }
+        drop(active);
+        drop(busy);
+        store.sweep()?;
+        assert!(store.layer_locks.lock().unwrap().is_empty());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn if_not_present_uses_verified_same_repository_digest_alias() -> Result<()> {

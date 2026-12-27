@@ -50,7 +50,7 @@ class FixtureOwnership(unittest.TestCase):
             "KUBECONFIG": str(self.kubeconfig),
             "VM_TRACE": str(self.trace),
         }
-        for name in (*HARNESSES.values(), "spec12-vm-state.sh", "bundled-vm-defaults.sh"):
+        for name in (*HARNESSES.values(), "spec12-vm-state.sh", "bundled-vm-defaults.sh", "stage-shim.sh"):
             shutil.copy2(BENCH / name, self.root / name)
         for name, script in (
             ("vm.sh", 'touch "$VM_TRACE"; exit 91'),

@@ -107,6 +107,9 @@ pub struct NodePeer {
     /// Reach this node through that one (no direct path).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
+    /// A spoke destination has no direct session, even if the hub is missing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefix_only: bool,
     /// An API server's node: the address the agent dials the server at is
     /// also tried (a cloud server's own address is often private).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -193,6 +196,19 @@ struct Probe {
 impl Probe {
     fn new(now: Instant) -> Self {
         Probe { since: now, rx: 0, rx_at: None, candidate: 0, switched: now, reach: Reach::Unknown, relayed: false, srtt: None, misses: 0 }
+    }
+
+    fn classify(&self, now: Instant, handshake_age: Option<i64>) -> Reach {
+        // A previously responsive direct peer missed two echoes AND
+        // received no WireGuard traffic. Keep the shorter decision until
+        // traffic resumes, even after the smoothed RTT expires.
+        if !self.relayed && self.misses >= 2
+            && (self.srtt.is_some() || self.reach == Reach::Unreachable)
+            && self.rx_at.is_some_and(|rx| now.duration_since(rx) >= TICK * 2)
+        {
+            return Reach::Unreachable;
+        }
+        classify(now, self.since, self.rx_at, handshake_age, self.relayed)
     }
 
     /// Take this round's ping: smooth the round trip like TCP's SRTT (an
@@ -283,16 +299,40 @@ fn candidates(peer: &NodePeer, server_host: Option<Ipv4Addr>) -> Vec<SocketAddrV
 /// whose entry then carries it. Malformed entries are skipped.
 pub(crate) fn to_peers(peers: &[NodePeer], endpoint: impl Fn(&NodePeer) -> Option<SocketAddrV4>) -> BTreeMap<String, Peer> {
     let valid: Vec<(&NodePeer, PublicKey, (Ipv4Addr, u8))> =
-        peers.iter().filter_map(|p| Some((p, PublicKey::parse(&p.public_key).ok()?, parse_cidr(&p.pod_cidr)?))).collect();
-    let relayed = |p: &NodePeer| p.via.as_ref().is_some_and(|v| valid.iter().any(|(r, _, _)| r.name == *v && r.via.is_none()));
+        peers.iter().filter(|p| !p.prefix_only)
+            .filter_map(|p| Some((p, PublicKey::parse(&p.public_key).ok()?, parse_cidr(&p.pod_cidr)?))).collect();
+    // Group delegated prefixes once per sync. Searching every peer for
+    // every destination inside each relay's loop was cubic in a split mesh.
+    // The common all-direct case allocates no auxiliary entries.
+    let mut relays = BTreeMap::new();
+    if peers.iter().any(|p| p.via.is_some()) {
+        for (p, _, _) in &valid {
+            if p.via.is_none() {
+                relays.insert(p.name.as_str(), Vec::new());
+            }
+        }
+        for p in peers.iter().filter(|p| p.prefix_only) {
+            if let Some(prefixes) = p.via.as_deref().and_then(|via| relays.get_mut(via))
+                && let Some(cidr) = parse_cidr(&p.pod_cidr)
+            {
+                prefixes.push(cidr);
+            }
+        }
+        for (p, _, cidr) in &valid {
+            if let Some(prefixes) = p.via.as_deref().and_then(|via| relays.get_mut(via)) {
+                prefixes.push(*cidr);
+            }
+        }
+    }
     valid
         .iter()
         .map(|(p, key, cidr)| {
-            let mut allowed: Vec<(Ipv4Addr, u8)> = if relayed(p) { Vec::new() } else { vec![*cidr] };
-            for (q, _, c) in &valid {
-                if relayed(q) && q.via.as_deref() == Some(p.name.as_str()) {
-                    allowed.push(*c);
-                }
+            let mut allowed = Vec::new();
+            if !p.via.as_deref().is_some_and(|via| relays.contains_key(via)) {
+                allowed.push(*cidr);
+            }
+            if let Some(prefixes) = relays.get(p.name.as_str()) {
+                allowed.extend_from_slice(prefixes);
             }
             allowed.sort();
             let preshared_key = p.preshared_key.as_deref().and_then(decode_psk);
@@ -606,10 +646,10 @@ impl Overlay {
         let routed = to_peers(&peers, |_| None);
         // Pings go the way pods' traffic goes, relayed or not. This ends
         // the last round: its round trips go into this tick's reports.
-        let pings: Vec<(String, Ipv4Addr)> = peers.iter().filter_map(|p| Some((p.name.clone(), parse_cidr(&p.pod_cidr)?.0))).collect();
+        let pings: Vec<(String, Ipv4Addr)> = peers.iter().filter(|p| !p.prefix_only).filter_map(|p| Some((p.name.clone(), parse_cidr(&p.pod_cidr)?.0))).collect();
         let rtt = self.echo.as_ref().map(|e| e.round(&pings));
         let mut targets = Vec::new();
-        for p in &peers {
+        for p in peers.iter().filter(|p| !p.prefix_only) {
             let Ok(key) = PublicKey::parse(&p.public_key) else { continue };
             let Some(entry) = routed.get(key.as_str()) else { continue };
             let relayed = entry.allowed_ips.is_empty();
@@ -637,16 +677,16 @@ impl Overlay {
                 probe.rx = s.rx_bytes;
             }
             let handshake_age = status.as_ref().filter(|s| s.last_handshake > 0).map(|s| (unix - s.last_handshake).max(0));
-            probe.reach = classify(now, probe.since, probe.rx_at, handshake_age, relayed);
+            let sample = rtt.as_ref().and_then(|r| r.get(&p.name).copied());
+            if rtt.is_some() {
+                probe.rtt_sample(sample);
+            }
+            probe.reach = probe.classify(now, handshake_age);
             if probe.reach != Reach::Direct && now.duration_since(probe.switched) >= ROTATE_AFTER && candidates(p, server_host).len() > 1 {
                 probe.candidate += 1;
                 probe.switched = now;
             }
             let endpoint = status.as_ref().and_then(|s| s.endpoint).filter(|_| probe.reach == Reach::Direct).map(|e| e.to_string());
-            let sample = rtt.as_ref().and_then(|r| r.get(&p.name).copied());
-            if rtt.is_some() {
-                probe.rtt_sample(sample);
-            }
             // Measured on the direct entry only: through a relay it is the
             // relayed path, which is not what the server weighs.
             let rtt_ms = probe.srtt.filter(|_| !relayed).map(super::relay::rtt_bucket);
@@ -737,6 +777,7 @@ mod tests {
             confirmed_host_source: None,
             endpoints: Vec::new(),
             via: via.map(str::to_string),
+            prefix_only: false,
             server: false,
             preshared_key: None,
         }
@@ -779,6 +820,66 @@ mod tests {
         assert_eq!(p.allowed_ips, vec![(Ipv4Addr::new(10, 42, 1, 0), 24)]);
         assert_eq!(p.endpoint, Some("192.168.77.1:51820".parse().unwrap()));
         assert_eq!(p.keepalive, KEEPALIVE_SECS);
+    }
+
+    #[test]
+    fn gateway_switch_moves_all_prefixes_without_duplicate_owners() {
+        let (a, b) = (key(), key());
+        let mut nodes = vec![peer("a", &a, "10.42.0.0/24", None), peer("b", &b, "10.42.1.0/24", None)];
+        for n in 2..=101 {
+            nodes.push(peer(&format!("node-{n}"), &key(), &format!("10.42.{n}.0/24"), Some("a")));
+        }
+        let initial = to_peers(&nodes, first);
+        assert_eq!(initial[&a].allowed_ips.len(), 101);
+        for node in &mut nodes[2..] {
+            node.via = Some("b".into());
+        }
+        let switched = to_peers(&nodes, first);
+        assert_eq!(switched[&a].allowed_ips.len(), 1);
+        assert_eq!(switched[&b].allowed_ips.len(), 101);
+        assert_eq!(switched.values().map(|p| p.allowed_ips.len()).sum::<usize>(), 102);
+        assert_eq!(&initial[&a].allowed_ips[1..], &switched[&b].allowed_ips[1..]);
+    }
+
+    #[test]
+    fn fast_failure_needs_a_working_echo_path_and_kernel_silence() {
+        let t = Instant::now();
+        let mut probe = Probe::new(t);
+        probe.rx_at = Some(t);
+        probe.rtt_sample(None);
+        probe.rtt_sample(None);
+        assert_eq!(probe.classify(t + 2 * TICK, Some(20)), Reach::Direct);
+        probe.rtt_sample(Some(Duration::from_millis(3)));
+        probe.rtt_sample(None);
+        assert_eq!(probe.classify(t + 2 * TICK, Some(20)), Reach::Direct);
+        probe.rtt_sample(None);
+        assert_eq!(probe.classify(t + TICK, Some(10)), Reach::Direct);
+        probe.reach = probe.classify(t + 2 * TICK, Some(20));
+        assert_eq!(probe.reach, Reach::Unreachable);
+        probe.rtt_sample(None);
+        assert!(probe.srtt.is_none());
+        assert_eq!(probe.classify(t + 3 * TICK, Some(30)), Reach::Unreachable);
+        probe.rx_at = Some(t + 3 * TICK);
+        assert_eq!(probe.classify(t + 3 * TICK, Some(30)), Reach::Direct);
+        probe.relayed = true;
+        probe.rx_at = Some(t);
+        assert_eq!(probe.classify(t + 3 * TICK, Some(1)), Reach::Direct);
+    }
+
+    #[test]
+    fn spokes_never_install_a_fallback_peer() {
+        let hub = peer("hub", &key(), "10.42.1.0/24", None);
+        let mut destination = peer("b", &key(), "10.42.2.0/24", Some("hub"));
+        destination.prefix_only = true;
+        assert!(to_peers(std::slice::from_ref(&destination), first).is_empty());
+        destination.public_key.clear();
+        let peers = to_peers(&[destination.clone(), hub.clone()], first);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[&hub.public_key].allowed_ips.len(), 2);
+        destination.via = None;
+        let peers = to_peers(&[destination, hub.clone()], first);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[&hub.public_key].allowed_ips.len(), 1);
     }
 
     #[test]

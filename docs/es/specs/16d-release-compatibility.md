@@ -4,6 +4,8 @@
 
 **Antes de integrar** — Sin requisitos previos de la especificación 16.
 
+La [prueba de compatibilidad](../release-compatibility.md) compila 0.2.28 a partir de su commit fijado y sustituye un votante mientras los otros dos aceptan escrituras.
+
 ## Contrato de compatibilidad
 
 Las [limitaciones](../limitations.md) actuales permiten formatos incompatibles en 0.x y la [política de seguridad](../../../SECURITY.md) cubre la versión más reciente. Antes de designar una versión de producción, publicar versiones de origen y destino admitidas, fechas de mantenimiento de seguridad, avisos de fin de soporte y procedimientos de parches urgentes y recuperación de claves. Empezar validando dos versiones consecutivas. Considerar sin verificar los saltos de versiones hasta probarlos.

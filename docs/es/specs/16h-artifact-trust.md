@@ -2,8 +2,7 @@
 
 **Implementación opcional** · Consulta la [política de host](../install.md#fijar-una-política-de-host-sin-conexión)
 y los [permisos de imagen](../registries.md#autorizar-imágenes-de-pods).
-La caché sigue compartida por defecto. Quedan pendientes las pruebas con VM
-Linux y runtimes externos reales.
+La caché sigue compartida por defecto. La [prueba en Linux ARM64](../spec16-qualification.md) denegó el uso de la caché desde otro namespace, tras revocar el permiso y tras recrear el namespace. Falta comprobar los runtimes externos.
 
 [Hoja de ruta y pruebas comunes](16-production-and-agents.md)
 

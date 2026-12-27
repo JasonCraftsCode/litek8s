@@ -1,0 +1,32 @@
+{
+  "label": "ha",
+  "exit_code": 0,
+  "panicked_at": 0,
+  "expected": 10,
+  "passed": 10,
+  "test_seconds": 64.54,
+  "tests": [
+    "forwarded_json_patch_uses_the_media_type_for_audit_capture",
+    "rolls_peer_mtls_then_enrolls_a_replacement",
+    "failover_keeps_acknowledged_writes_and_watches_resume",
+    "linearizable_under_leader_kills_and_partitions",
+    "raft_serializes_new_service_node_port_acquisitions",
+    "lone_server_elects_itself_with_slow_vote_saves",
+    "hpa_resumes_scale_writes_after_leader_failover",
+    "big_objects_replicate",
+    "restarted_leader_serves_fresh_reads",
+    "local_volume_reclaims_on_a_follower_across_leader_failover"
+  ],
+  "handoff": [
+    "planned handoff: 0 lost acknowledged writes, 0 failed requests, longest write gap 1.182632411s"
+  ],
+  "ok": true,
+  "raw_sha256": "487ea222e50b199cfceba5aa609591836ded3b94fae9999538c8dc92623480e1",
+  "history": [
+    "history: Summary { ops: 3497, ok: 950, failed: 1094, unknown: 59, reads: 1394 }"
+  ],
+  "inconclusive": 0,
+  "panics": 0,
+  "stopped_raft_timeouts": 0,
+  "over_60s": 1
+}

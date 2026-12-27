@@ -4,6 +4,8 @@
 
 **Before integration** — [16j](16j-agent-runs.md), [16l](16l-secrets-registry.md)
 
+The [promotion tools](../spec16-qualification.md) verify a signed push payload, independently signed build evidence and a release approval before rendering a change against an exact Git input. A disposable Git test reverts the proposal. These offline tests use synthetic events and locally generated test keys.
+
 ## One repository to production
 
 - **Forge and delivery.** Split Gitea, registry, runners and litecd out of the platform example. Start with a remote forge or Gitea with SQLite for a single instance. Launch isolated, ephemeral build Jobs from authenticated events. Keep signing and deployment rights out of untrusted builds. Promote immutable digests through Git and test rollback. Measure idle runner cost separately from builds.

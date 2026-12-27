@@ -1,0 +1,78 @@
+67174ff2299ce082e60e1b2fd31935e534708fc277b757b96df923079d8f0157  litek8s
+Ready=True
+MemoryPressure=Unknown
+DiskPressure=False
+PIDPressure=False
+MemoryPressure=False
+pod/resident created
+pod/resident condition met
+MemoryPressure=True
+pod/pending created
+pod/resident condition met
+DiskPressure=True
+PIDPressure=True
+pressure_clock 100
+pressure_sample 89.83 38112 34 3762
+pressure_sample 92.07 38112 34 3762
+pressure_sample 94.31 38112 35 3762
+pressure_sample 96.55 38112 35 3762
+pressure_sample 98.79 38240 36 3762
+pressure_sample 101.02 38252 37 3762
+pressure_sample 103.26 38252 37 3762
+pressure_sample 105.50 38252 38 3762
+pressure_sample 107.74 38252 38 3762
+pressure_sample 109.98 38252 39 3762
+pressure_sample 112.22 38252 39 3762
+pressure_sample 114.46 38252 40 3762
+pressure_sample 116.69 38252 40 3762
+pressure_sample 118.93 38252 41 3762
+pressure_sample 121.17 38308 41 3762
+pressure_sample 123.42 38308 42 3762
+pressure_sample 125.66 38308 42 3762
+pressure_sample 127.90 38308 44 3762
+pressure_sample 130.13 38324 44 3762
+pressure_sample 132.38 38324 44 3762
+pressure_sample 134.61 38324 44 3762
+pressure_sample 136.86 38324 45 3762
+pressure_sample 139.10 38356 46 3762
+pressure_sample 141.35 38360 47 3762
+pressure_sample 143.59 38360 47 3762
+pressure_sample 145.82 38360 47 3762
+pressure_sample 148.07 38360 48 3762
+pressure_sample 150.31 38360 49 3762
+pressure_sample 152.55 38360 50 3762
+pressure_sample 154.79 38360 50 3762
+pressure_sample 157.02 38360 51 3762
+pressure_sample 159.26 38360 51 3762
+pressure_sample 161.50 38360 52 3762
+pressure_sample 163.74 38360 52 3762
+pressure_sample 165.97 38360 53 3762
+pressure_sample 168.21 38360 53 3762
+pressure_sample 170.45 38360 55 3762
+pressure_sample 172.69 38360 55 3762
+pressure_sample 174.93 38360 55 3762
+pressure_sample 177.17 38360 55 3762
+pressure_sample 179.41 38368 56 3762
+pressure_sample 181.65 38368 56 3762
+pressure_sample 183.89 38368 58 3762
+pressure_sample 186.13 38368 58 3762
+pressure_sample 188.37 38368 59 3762
+pressure_sample 190.60 38376 59 3762
+pressure_sample 192.84 38376 59 3762
+pressure_sample 195.08 38376 60 3762
+pressure_sample 197.31 38376 60 3762
+pressure_sample 199.56 38376 61 3762
+pressure_sample 201.81 38376 61 3762
+pressure_sample 204.04 38376 63 3762
+pressure_sample 206.28 38360 63 3762
+pressure_sample 208.53 38384 63 3762
+MemoryPressure=True
+DiskPressure=True
+PIDPressure=True
+MemoryPressure=False
+DiskPressure=False
+PIDPressure=False
+pod/pending condition met
+pod "pending" deleted
+pod "resident" deleted
+Pressure eviction, API availability, Lease renewal and stabilized recovery passed

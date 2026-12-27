@@ -49,5 +49,4 @@ la misma carga y secuencia de reemplazos. Indique `single` o `multi` y
 todos los PID de los monitores, incluido el auxiliar del espacio de PID.
 Use `bundled` para el binario anterior, `standalone` para este par, `conmon`
 por contenedor y `conmon-rs` por Pod. El muestreo por sí solo no valida un
-backend. Faltan resultados de las comparaciones externas y de la prueba
-privilegiada de actualización.
+backend. La [prueba ARM64](../spec16-core.md) cubre tres versiones del servidor con el monitor independiente y la vuelta a la primera. Quedan pendientes las comparaciones con monitores externos.

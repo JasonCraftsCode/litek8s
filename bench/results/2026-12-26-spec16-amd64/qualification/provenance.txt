@@ -1,0 +1,22 @@
+fe9723ca1ee161cd34f0a9caa1eff42a7b0b0810  source_revision
+60992a534f3a89980af50ea6e34a6063406fb39215d469b397042187376aa43f  source_input_digest
+12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286  profile_sha256
+67174ff2299ce082e60e1b2fd31935e534708fc277b757b96df923079d8f0157  binary_sha256
+69ecac886e574e947be4149c50da190db8507221714d8006759aba6f2563239d  shim_sha256
+12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286  x86_64-unknown-linux-musl.profdata
+docker.io/library/rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8 jobs=13 mode=release
+command dev/cargo build --release --locked --bin litek8s
+rustc 1.100.1 (20ddd0171 2026-11-25)
+host: x86_64-unknown-linux-musl
+LLVM version: 23.1.5
+Using PGO profile for litek8s x86_64-unknown-linux-musl (12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286)
+Ordering litek8s functions with rust-lld
+67174ff2299ce082e60e1b2fd31935e534708fc277b757b96df923079d8f0157  release/target/musl/x86_64-unknown-linux-musl/release/litek8s
+69ecac886e574e947be4149c50da190db8507221714d8006759aba6f2563239d  release/target/musl/x86_64-unknown-linux-musl/release/litek8s-shim
+Training on 992f4ff91f5567b9cefd72309518f158361aa5ad
+Independent shim PGO: 28715 counts
+PGO microvm: 389415 counts × 19203
+PGO worker: 3193591 counts × 2081
+PGO follower: 87438836 counts × 57
+PGO single: 100346559 counts × 33
+PGO leader: 166172220 counts × 10

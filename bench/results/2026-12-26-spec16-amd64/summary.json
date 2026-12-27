@@ -1,0 +1,1475 @@
+{
+  "previous": "5474701f71ef8cfa1cc876aaaef2558f9df204b0af38ca179110ac45ddbbf2b3",
+  "candidate": "67174ff2299ce082e60e1b2fd31935e534708fc277b757b96df923079d8f0157",
+  "monitor": "69ecac886e574e947be4149c50da190db8507221714d8006759aba6f2563239d",
+  "control_load": [
+    {
+      "writers": 0,
+      "seconds": 15,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 0.3681409797302488,
+          "cpu_us": 62583,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 23.203125,
+          "anonymous_mib": 5.15625,
+          "file_mib": 25.08984375,
+          "core_mib": 30.24609375,
+          "included_mib": 30.24609375,
+          "peak_mib": 30.26171875,
+          "floor_mib": 304.2109375
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 0.21288410827082999,
+          "cpu_us": 36190,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 25.900390625,
+          "anonymous_mib": 4.47265625,
+          "file_mib": 24.14453125,
+          "core_mib": 28.6171875,
+          "included_mib": 28.6171875,
+          "peak_mib": 28.62890625,
+          "floor_mib": 295.19140625
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 0.2513822425252232,
+          "cpu_us": 42735,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 24.1875,
+          "anonymous_mib": 4.44140625,
+          "file_mib": 24.296875,
+          "core_mib": 28.73828125,
+          "included_mib": 28.73828125,
+          "peak_mib": 28.74609375,
+          "floor_mib": 302.29296875
+        }
+      }
+    },
+    {
+      "writers": 1,
+      "seconds": 30,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 31.67031758688902,
+          "cpu_us": 10133143,
+          "monitor_cpu_pct": 0.036379877073814924,
+          "monitor_mib": 0.70703125,
+          "service_cgroup_mib": 28.48828125,
+          "anonymous_mib": 9.390625,
+          "file_mib": 28.46875,
+          "core_mib": 37.859375,
+          "included_mib": 38.56640625,
+          "peak_mib": 39.875,
+          "floor_mib": 281.37109375
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 14.020796061333526,
+          "cpu_us": 4486651,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.6171875,
+          "service_cgroup_mib": 29.4609375,
+          "anonymous_mib": 7.24609375,
+          "file_mib": 27.2890625,
+          "core_mib": 34.53515625,
+          "included_mib": 35.15234375,
+          "peak_mib": 36.76953125,
+          "floor_mib": 300.58984375
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 13.849246147923804,
+          "cpu_us": 4431782,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.56640625,
+          "service_cgroup_mib": 28.078125,
+          "anonymous_mib": 7.41796875,
+          "file_mib": 28.59765625,
+          "core_mib": 36.015625,
+          "included_mib": 36.58203125,
+          "peak_mib": 38.0390625,
+          "floor_mib": 297.79296875
+        }
+      },
+      "writes_per_s": 132.43333333333334,
+      "cluster_cpu_us_per_write": 4795.262018625724,
+      "peer_ms": 285.91152799998554,
+      "p99_ms": 9.714074000015671,
+      "history_mib": 1.7416791915893555,
+      "relists": 0.0
+    },
+    {
+      "writers": 2,
+      "seconds": 30,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 37.722477012686014,
+          "cpu_us": 12071285,
+          "monitor_cpu_pct": 0.03854970505861594,
+          "monitor_mib": 0.703125,
+          "service_cgroup_mib": 33.5078125,
+          "anonymous_mib": 12.41015625,
+          "file_mib": 28.52734375,
+          "core_mib": 40.9375,
+          "included_mib": 41.640625,
+          "peak_mib": 41.8828125,
+          "floor_mib": 277.01171875
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 16.926303895216503,
+          "cpu_us": 5416245,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.57421875,
+          "service_cgroup_mib": 30.828125,
+          "anonymous_mib": 9.77734375,
+          "file_mib": 27.4140625,
+          "core_mib": 37.19140625,
+          "included_mib": 37.765625,
+          "peak_mib": 38.14453125,
+          "floor_mib": 292.96484375
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 16.884360425350266,
+          "cpu_us": 5402982,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.546875,
+          "service_cgroup_mib": 30.73828125,
+          "anonymous_mib": 9.734375,
+          "file_mib": 28.72265625,
+          "core_mib": 38.45703125,
+          "included_mib": 39.00390625,
+          "peak_mib": 39.48828125,
+          "floor_mib": 298.4375
+        }
+      },
+      "writes_per_s": 163.36666666666667,
+      "cluster_cpu_us_per_write": 4670.579881656805,
+      "peer_ms": 288.25185399998077,
+      "p99_ms": 29.027280000008204,
+      "history_mib": 1.5738983154296875,
+      "relists": 0.0
+    },
+    {
+      "writers": 4,
+      "seconds": 30,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 43.88016401291528,
+          "cpu_us": 14041708,
+          "monitor_cpu_pct": 0.037484226800252415,
+          "monitor_mib": 0.69921875,
+          "service_cgroup_mib": 36.921875,
+          "anonymous_mib": 14.88671875,
+          "file_mib": 28.52734375,
+          "core_mib": 43.4140625,
+          "included_mib": 44.11328125,
+          "peak_mib": 44.33203125,
+          "floor_mib": 272.81640625
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 18.425878792598695,
+          "cpu_us": 5896257,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.57421875,
+          "service_cgroup_mib": 32.39453125,
+          "anonymous_mib": 10.80859375,
+          "file_mib": 27.4140625,
+          "core_mib": 38.22265625,
+          "included_mib": 38.796875,
+          "peak_mib": 39.1796875,
+          "floor_mib": 296.19921875
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 18.43550623164863,
+          "cpu_us": 5899391,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.55859375,
+          "service_cgroup_mib": 31.890625,
+          "anonymous_mib": 10.84765625,
+          "file_mib": 28.72265625,
+          "core_mib": 39.5703125,
+          "included_mib": 40.12890625,
+          "peak_mib": 40.55859375,
+          "floor_mib": 296.37109375
+        }
+      },
+      "writes_per_s": 228.16666666666666,
+      "cluster_cpu_us_per_write": 3774.6319941563183,
+      "peer_ms": 313.53554399998984,
+      "p99_ms": 17.31435699997519,
+      "history_mib": 1.5755538940429688,
+      "relists": 0.0
+    },
+    {
+      "writers": 4,
+      "seconds": 120,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 45.63421937515045,
+          "cpu_us": 55673757,
+          "monitor_cpu_pct": 0.010377047435282744,
+          "monitor_mib": 0.70703125,
+          "service_cgroup_mib": 55.3515625,
+          "anonymous_mib": 14.90234375,
+          "file_mib": 27.28125,
+          "core_mib": 42.421875,
+          "included_mib": 43.12890625,
+          "peak_mib": 46.3671875,
+          "floor_mib": 268.796875
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 19.31862565411349,
+          "cpu_us": 23568722,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.55859375,
+          "service_cgroup_mib": 47.71484375,
+          "anonymous_mib": 10.70703125,
+          "file_mib": 28.47265625,
+          "core_mib": 38.953125,
+          "included_mib": 39.51171875,
+          "peak_mib": 40.875,
+          "floor_mib": 289.3203125
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 19.25678810387637,
+          "cpu_us": 23493259,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.55859375,
+          "service_cgroup_mib": 48.578125,
+          "anonymous_mib": 10.87109375,
+          "file_mib": 29.6328125,
+          "core_mib": 40.3046875,
+          "included_mib": 40.86328125,
+          "peak_mib": 42.16015625,
+          "floor_mib": 285.15234375
+        }
+      },
+      "writes_per_s": 225.78333333333333,
+      "cluster_cpu_us_per_write": 3791.826160773603,
+      "peer_ms": 305.2801240000349,
+      "p99_ms": 17.571312999962174,
+      "history_mib": 1.5828189849853516,
+      "relists": 0.0
+    },
+    {
+      "writers": 0,
+      "seconds": 30,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 0.3761608181295355,
+          "cpu_us": 120367,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 37.84375,
+          "anonymous_mib": 13.9609375,
+          "file_mib": 27.453125,
+          "core_mib": 41.4140625,
+          "included_mib": 41.4140625,
+          "peak_mib": 41.80859375,
+          "floor_mib": 293.33203125
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 0.2746732216798879,
+          "cpu_us": 87895,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 32.9921875,
+          "anonymous_mib": 10.15234375,
+          "file_mib": 28.53515625,
+          "core_mib": 38.6875,
+          "included_mib": 38.6875,
+          "peak_mib": 38.703125,
+          "floor_mib": 281.2109375
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 0.30282576400745104,
+          "cpu_us": 96907,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 32.6171875,
+          "anonymous_mib": 10.33984375,
+          "file_mib": 29.6953125,
+          "core_mib": 40.03515625,
+          "included_mib": 40.03515625,
+          "peak_mib": 40.05078125,
+          "floor_mib": 296.1640625
+        }
+      }
+    }
+  ],
+  "control_paced": [
+    {
+      "writers": 0,
+      "seconds": 15,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 0.40027034573512976,
+          "cpu_us": 68044,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 26.22265625,
+          "anonymous_mib": 5.31640625,
+          "file_mib": 24.953125,
+          "core_mib": 30.26953125,
+          "included_mib": 30.26953125,
+          "peak_mib": 30.34375,
+          "floor_mib": 304.2421875
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 0.2621706448808984,
+          "cpu_us": 44567,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 28.79296875,
+          "anonymous_mib": 4.4921875,
+          "file_mib": 24.01171875,
+          "core_mib": 28.50390625,
+          "included_mib": 28.50390625,
+          "peak_mib": 28.6015625,
+          "floor_mib": 299.62890625
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 0.2883778780758412,
+          "cpu_us": 49024,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 22.8125,
+          "anonymous_mib": 4.44140625,
+          "file_mib": 24.15625,
+          "core_mib": 28.59765625,
+          "included_mib": 28.59765625,
+          "peak_mib": 28.703125,
+          "floor_mib": 296.1640625
+        }
+      }
+    },
+    {
+      "writers": 4,
+      "seconds": 30,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 29.111221818253526,
+          "cpu_us": 9315676,
+          "monitor_cpu_pct": 0.04040900620973039,
+          "monitor_mib": 0.703125,
+          "service_cgroup_mib": 33.515625,
+          "anonymous_mib": 11.390625,
+          "file_mib": 28.328125,
+          "core_mib": 39.71875,
+          "included_mib": 40.421875,
+          "peak_mib": 41.63671875,
+          "floor_mib": 278.13671875
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 11.81265634988164,
+          "cpu_us": 3780029,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.62109375,
+          "service_cgroup_mib": 35.80859375,
+          "anonymous_mib": 7.73046875,
+          "file_mib": 26.90625,
+          "core_mib": 34.63671875,
+          "included_mib": 35.2578125,
+          "peak_mib": 36.65234375,
+          "floor_mib": 299.8046875
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 12.20733037496078,
+          "cpu_us": 3906355,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.6171875,
+          "service_cgroup_mib": 31.13671875,
+          "anonymous_mib": 7.71875,
+          "file_mib": 26.9140625,
+          "core_mib": 34.6328125,
+          "included_mib": 35.25,
+          "peak_mib": 36.6875,
+          "floor_mib": 297.4375
+        }
+      },
+      "writes_per_s": 160.0,
+      "cluster_cpu_us_per_write": 3542.0958333333333,
+      "peer_ms": 283.46697399999243,
+      "p99_ms": 23.09959799998751,
+      "history_mib": 1.5829353332519531,
+      "relists": 0.0
+    },
+    {
+      "writers": 0,
+      "seconds": 20,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 0.36236244589226246,
+          "cpu_us": 79714,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 34.0078125,
+          "anonymous_mib": 12.65234375,
+          "file_mib": 28.515625,
+          "core_mib": 41.16796875,
+          "included_mib": 41.16796875,
+          "peak_mib": 41.17578125,
+          "floor_mib": 295.3984375
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 0.25265960771283397,
+          "cpu_us": 55585,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 35.29296875,
+          "anonymous_mib": 9.04296875,
+          "file_mib": 27.0234375,
+          "core_mib": 36.06640625,
+          "included_mib": 36.06640625,
+          "peak_mib": 36.07421875,
+          "floor_mib": 291.625
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 0.29569990014607,
+          "cpu_us": 65051,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 33.07421875,
+          "anonymous_mib": 9.14453125,
+          "file_mib": 27.03125,
+          "core_mib": 36.17578125,
+          "included_mib": 36.17578125,
+          "peak_mib": 36.17578125,
+          "floor_mib": 295.25
+        }
+      }
+    },
+    {
+      "writers": 4,
+      "seconds": 30,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 27.77283511183968,
+          "cpu_us": 8887410,
+          "monitor_cpu_pct": 0.03874955193771999,
+          "monitor_mib": 0.65625,
+          "service_cgroup_mib": 36.578125,
+          "anonymous_mib": 14.35546875,
+          "file_mib": 28.515625,
+          "core_mib": 42.87109375,
+          "included_mib": 43.52734375,
+          "peak_mib": 43.640625,
+          "floor_mib": 275.3046875
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 11.10383887970084,
+          "cpu_us": 3553274,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.55859375,
+          "service_cgroup_mib": 36.8671875,
+          "anonymous_mib": 10.125,
+          "file_mib": 27.0234375,
+          "core_mib": 37.1484375,
+          "included_mib": 37.70703125,
+          "peak_mib": 37.96484375,
+          "floor_mib": 297.01953125
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 11.393849461105445,
+          "cpu_us": 3646135,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.5546875,
+          "service_cgroup_mib": 34.828125,
+          "anonymous_mib": 10.17578125,
+          "file_mib": 27.03125,
+          "core_mib": 37.20703125,
+          "included_mib": 37.76171875,
+          "peak_mib": 37.96875,
+          "floor_mib": 296.04296875
+        }
+      },
+      "writes_per_s": 160.0,
+      "cluster_cpu_us_per_write": 3351.420625,
+      "peer_ms": 285.2984379999839,
+      "p99_ms": 14.290188000018134,
+      "history_mib": 1.567087173461914,
+      "relists": 0.0
+    },
+    {
+      "writers": 0,
+      "seconds": 20,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 0.3884873625544595,
+          "cpu_us": 85468,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 35.3359375,
+          "anonymous_mib": 13.91015625,
+          "file_mib": 28.515625,
+          "core_mib": 42.42578125,
+          "included_mib": 42.42578125,
+          "peak_mib": 42.85546875,
+          "floor_mib": 291.609375
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 0.24492152047875548,
+          "cpu_us": 53885,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 36.60546875,
+          "anonymous_mib": 10.2890625,
+          "file_mib": 27.0234375,
+          "core_mib": 37.3125,
+          "included_mib": 37.3125,
+          "peak_mib": 37.3125,
+          "floor_mib": 298.94921875
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 0.27290213228022664,
+          "cpu_us": 60039,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 34.1328125,
+          "anonymous_mib": 10.29296875,
+          "file_mib": 27.03125,
+          "core_mib": 37.32421875,
+          "included_mib": 37.32421875,
+          "peak_mib": 37.32421875,
+          "floor_mib": 298.07421875
+        }
+      }
+    },
+    {
+      "writers": 4,
+      "seconds": 30,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 28.562510601632752,
+          "cpu_us": 9139995,
+          "monitor_cpu_pct": 0.03784690975174213,
+          "monitor_mib": 0.71484375,
+          "service_cgroup_mib": 37.3515625,
+          "anonymous_mib": 14.95703125,
+          "file_mib": 28.515625,
+          "core_mib": 43.47265625,
+          "included_mib": 44.1875,
+          "peak_mib": 44.32421875,
+          "floor_mib": 274.15625
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 11.570322417568745,
+          "cpu_us": 3702490,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.6171875,
+          "service_cgroup_mib": 37.62890625,
+          "anonymous_mib": 10.83984375,
+          "file_mib": 27.0234375,
+          "core_mib": 37.86328125,
+          "included_mib": 38.48046875,
+          "peak_mib": 38.859375,
+          "floor_mib": 296.57421875
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 11.95878314658827,
+          "cpu_us": 3826810,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.6171875,
+          "service_cgroup_mib": 37.1953125,
+          "anonymous_mib": 10.8515625,
+          "file_mib": 27.03125,
+          "core_mib": 37.8828125,
+          "included_mib": 38.5,
+          "peak_mib": 38.671875,
+          "floor_mib": 295.34375
+        }
+      },
+      "writes_per_s": 160.0,
+      "cluster_cpu_us_per_write": 3472.7697916666666,
+      "peer_ms": 278.29259799995043,
+      "p99_ms": 13.679534000004878,
+      "history_mib": 1.565826416015625,
+      "relists": 0.0
+    },
+    {
+      "writers": 0,
+      "seconds": 90,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 0.39319348993824493,
+          "cpu_us": 361737,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 36.0,
+          "anonymous_mib": 14.484375,
+          "file_mib": 28.640625,
+          "core_mib": 43.125,
+          "included_mib": 43.125,
+          "peak_mib": 43.51953125,
+          "floor_mib": 291.359375
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 0.28726180847262345,
+          "cpu_us": 264281,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 37.1015625,
+          "anonymous_mib": 11.04296875,
+          "file_mib": 27.14453125,
+          "core_mib": 38.1875,
+          "included_mib": 38.1875,
+          "peak_mib": 38.1875,
+          "floor_mib": 295.3515625
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 0.2907400140723881,
+          "cpu_us": 267481,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 35.98046875,
+          "anonymous_mib": 10.8984375,
+          "file_mib": 27.15234375,
+          "core_mib": 38.05078125,
+          "included_mib": 38.05078125,
+          "peak_mib": 38.0703125,
+          "floor_mib": 295.52734375
+        }
+      }
+    }
+  ],
+  "candidate_load": [
+    {
+      "writers": 0,
+      "seconds": 15,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 0.37176991153586714,
+          "cpu_us": 63200,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 30.185546875,
+          "anonymous_mib": 5.423828125,
+          "file_mib": 23.82421875,
+          "core_mib": 29.248046875,
+          "included_mib": 29.248046875,
+          "peak_mib": 29.265625,
+          "floor_mib": 304.03515625
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 0.23788761216850748,
+          "cpu_us": 40441,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 20.4765625,
+          "anonymous_mib": 4.4765625,
+          "file_mib": 23.6484375,
+          "core_mib": 28.125,
+          "included_mib": 28.125,
+          "peak_mib": 28.12890625,
+          "floor_mib": 302.8203125
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 0.2636746022055142,
+          "cpu_us": 44825,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 24.36328125,
+          "anonymous_mib": 4.60546875,
+          "file_mib": 23.70703125,
+          "core_mib": 28.3125,
+          "included_mib": 28.3125,
+          "peak_mib": 28.328125,
+          "floor_mib": 303.421875
+        }
+      }
+    },
+    {
+      "writers": 1,
+      "seconds": 30,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 36.548037895033914,
+          "cpu_us": 11695195,
+          "monitor_cpu_pct": 0.039184968456347266,
+          "monitor_mib": 0.69921875,
+          "service_cgroup_mib": 35.359375,
+          "anonymous_mib": 9.4765625,
+          "file_mib": 27.3515625,
+          "core_mib": 36.828125,
+          "included_mib": 37.52734375,
+          "peak_mib": 38.97265625,
+          "floor_mib": 281.2890625
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 16.25296739466023,
+          "cpu_us": 5200977,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.609375,
+          "service_cgroup_mib": 25.56640625,
+          "anonymous_mib": 7.33203125,
+          "file_mib": 26.8359375,
+          "core_mib": 34.16796875,
+          "included_mib": 34.77734375,
+          "peak_mib": 36.453125,
+          "floor_mib": 298.62890625
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 16.148582664077743,
+          "cpu_us": 5167524,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.62109375,
+          "service_cgroup_mib": 27.30859375,
+          "anonymous_mib": 7.49609375,
+          "file_mib": 26.7734375,
+          "core_mib": 34.26953125,
+          "included_mib": 34.890625,
+          "peak_mib": 36.42578125,
+          "floor_mib": 292.80859375
+        }
+      },
+      "writes_per_s": 144.4,
+      "cluster_cpu_us_per_write": 5093.189289012003,
+      "peer_ms": 278.0521550000117,
+      "p99_ms": 11.57486200000335,
+      "history_mib": 1.595977783203125,
+      "relists": 0.0
+    },
+    {
+      "writers": 2,
+      "seconds": 30,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 45.34274499871198,
+          "cpu_us": 14509754,
+          "monitor_cpu_pct": 0.033871698516807325,
+          "monitor_mib": 0.69921875,
+          "service_cgroup_mib": 38.84765625,
+          "anonymous_mib": 12.5703125,
+          "file_mib": 27.53515625,
+          "core_mib": 40.10546875,
+          "included_mib": 40.8046875,
+          "peak_mib": 41.01953125,
+          "floor_mib": 278.04296875
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 20.318577063349807,
+          "cpu_us": 6501988,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.61328125,
+          "service_cgroup_mib": 29.96484375,
+          "anonymous_mib": 10.08203125,
+          "file_mib": 27.0234375,
+          "core_mib": 37.10546875,
+          "included_mib": 37.71875,
+          "peak_mib": 37.98828125,
+          "floor_mib": 282.1796875
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 19.902248505085932,
+          "cpu_us": 6368744,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.5625,
+          "service_cgroup_mib": 31.48046875,
+          "anonymous_mib": 10.0234375,
+          "file_mib": 26.95703125,
+          "core_mib": 36.98046875,
+          "included_mib": 37.54296875,
+          "peak_mib": 37.90625,
+          "floor_mib": 297.5546875
+        }
+      },
+      "writes_per_s": 206.46666666666667,
+      "cluster_cpu_us_per_write": 4420.485308362932,
+      "peer_ms": 713.1014050000033,
+      "p99_ms": 9.97673599999871,
+      "history_mib": 1.5687971115112305,
+      "relists": 0.0
+    },
+    {
+      "writers": 4,
+      "seconds": 30,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 52.32083646258987,
+          "cpu_us": 16742828,
+          "monitor_cpu_pct": 0.03761213981674611,
+          "monitor_mib": 0.69921875,
+          "service_cgroup_mib": 41.203125,
+          "anonymous_mib": 14.69921875,
+          "file_mib": 27.66015625,
+          "core_mib": 42.359375,
+          "included_mib": 43.05859375,
+          "peak_mib": 43.4921875,
+          "floor_mib": 275.359375
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 22.131361715699537,
+          "cpu_us": 7082057,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.61328125,
+          "service_cgroup_mib": 33.46875,
+          "anonymous_mib": 11.06640625,
+          "file_mib": 28.27734375,
+          "core_mib": 39.34375,
+          "included_mib": 39.95703125,
+          "peak_mib": 40.41015625,
+          "floor_mib": 293.2109375
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 21.857559711236764,
+          "cpu_us": 6994383,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.5703125,
+          "service_cgroup_mib": 29.828125,
+          "anonymous_mib": 11.0859375,
+          "file_mib": 26.95703125,
+          "core_mib": 38.04296875,
+          "included_mib": 38.61328125,
+          "peak_mib": 39.0703125,
+          "floor_mib": 289.8984375
+        }
+      },
+      "writes_per_s": 273.93333333333334,
+      "cluster_cpu_us_per_write": 3750.215137503042,
+      "peer_ms": 289.34209400000555,
+      "p99_ms": 29.65277500004504,
+      "history_mib": 1.571756362915039,
+      "relists": 0.0
+    },
+    {
+      "writers": 4,
+      "seconds": 120,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 56.16289021827887,
+          "cpu_us": 68518827,
+          "monitor_cpu_pct": 0.009475395878030774,
+          "monitor_mib": 0.703125,
+          "service_cgroup_mib": 58.48828125,
+          "anonymous_mib": 14.3203125,
+          "file_mib": 28.66796875,
+          "core_mib": 42.890625,
+          "included_mib": 43.59375,
+          "peak_mib": 44.86328125,
+          "floor_mib": 273.546875
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 23.908886446474447,
+          "cpu_us": 29168910,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.64453125,
+          "service_cgroup_mib": 50.08203125,
+          "anonymous_mib": 10.6171875,
+          "file_mib": 29.3203125,
+          "core_mib": 39.9765625,
+          "included_mib": 40.62109375,
+          "peak_mib": 41.859375,
+          "floor_mib": 293.03125
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 23.63206639587096,
+          "cpu_us": 28831096,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.5703125,
+          "service_cgroup_mib": 48.08984375,
+          "anonymous_mib": 10.625,
+          "file_mib": 28.11328125,
+          "core_mib": 38.65234375,
+          "included_mib": 39.22265625,
+          "peak_mib": 40.578125,
+          "floor_mib": 289.203125
+        }
+      },
+      "writes_per_s": 283.125,
+      "cluster_cpu_us_per_write": 3723.8802943340693,
+      "peer_ms": 285.8053350000205,
+      "p99_ms": 26.255304000017077,
+      "history_mib": 1.576737403869629,
+      "relists": 0.0
+    },
+    {
+      "writers": 0,
+      "seconds": 30,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 0.36686631396512903,
+          "cpu_us": 117396,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 58.56640625,
+          "anonymous_mib": 14.8046875,
+          "file_mib": 28.76171875,
+          "core_mib": 43.56640625,
+          "included_mib": 43.56640625,
+          "peak_mib": 43.56640625,
+          "floor_mib": 293.16015625
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 0.25000283072781904,
+          "cpu_us": 79998,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 47.109375,
+          "anonymous_mib": 11.1484375,
+          "file_mib": 29.37890625,
+          "core_mib": 40.52734375,
+          "included_mib": 40.52734375,
+          "peak_mib": 40.54296875,
+          "floor_mib": 290.2421875
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 0.26037263900655266,
+          "cpu_us": 83319,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 50.8359375,
+          "anonymous_mib": 11.09375,
+          "file_mib": 26.04296875,
+          "core_mib": 37.13671875,
+          "included_mib": 37.13671875,
+          "peak_mib": 37.14453125,
+          "floor_mib": 282.140625
+        }
+      }
+    }
+  ],
+  "candidate_paced": [
+    {
+      "writers": 0,
+      "seconds": 15,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 0.3940379077015527,
+          "cpu_us": 66986,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 28.8984375,
+          "anonymous_mib": 5.5078125,
+          "file_mib": 23.83203125,
+          "core_mib": 29.33984375,
+          "included_mib": 29.33984375,
+          "peak_mib": 29.359375,
+          "floor_mib": 303.67578125
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 0.24256763032051018,
+          "cpu_us": 41236,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 29.4921875,
+          "anonymous_mib": 4.41015625,
+          "file_mib": 23.78125,
+          "core_mib": 28.19140625,
+          "included_mib": 28.19140625,
+          "peak_mib": 28.20703125,
+          "floor_mib": 304.73046875
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 0.2678526168069517,
+          "cpu_us": 45535,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 28.17578125,
+          "anonymous_mib": 4.54296875,
+          "file_mib": 23.640625,
+          "core_mib": 28.18359375,
+          "included_mib": 28.18359375,
+          "peak_mib": 28.19140625,
+          "floor_mib": 302.4453125
+        }
+      }
+    },
+    {
+      "writers": 4,
+      "seconds": 30,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 28.247790577060943,
+          "cpu_us": 9039350,
+          "monitor_cpu_pct": 0.03802476015882531,
+          "monitor_mib": 0.703125,
+          "service_cgroup_mib": 36.546875,
+          "anonymous_mib": 11.32421875,
+          "file_mib": 27.3515625,
+          "core_mib": 38.67578125,
+          "included_mib": 39.37890625,
+          "peak_mib": 40.6953125,
+          "floor_mib": 278.1953125
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 11.557589948622827,
+          "cpu_us": 3698306,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.6171875,
+          "service_cgroup_mib": 34.76953125,
+          "anonymous_mib": 7.48046875,
+          "file_mib": 26.703125,
+          "core_mib": 34.18359375,
+          "included_mib": 34.80078125,
+          "peak_mib": 36.42578125,
+          "floor_mib": 298.95703125
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 11.562165890908311,
+          "cpu_us": 3699795,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.5703125,
+          "service_cgroup_mib": 32.296875,
+          "anonymous_mib": 7.84765625,
+          "file_mib": 26.828125,
+          "core_mib": 34.67578125,
+          "included_mib": 35.24609375,
+          "peak_mib": 36.6953125,
+          "floor_mib": 292.36328125
+        }
+      },
+      "writes_per_s": 160.0,
+      "cluster_cpu_us_per_write": 3424.4689583333334,
+      "peer_ms": 283.1741960000045,
+      "p99_ms": 15.983237000000372,
+      "history_mib": 1.5779457092285156,
+      "relists": 0.0
+    },
+    {
+      "writers": 0,
+      "seconds": 20,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 0.35096247885747545,
+          "cpu_us": 77212,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 37.85546875,
+          "anonymous_mib": 12.71875,
+          "file_mib": 27.65625,
+          "core_mib": 40.375,
+          "included_mib": 40.375,
+          "peak_mib": 40.375,
+          "floor_mib": 295.2578125
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 0.2508476292846643,
+          "cpu_us": 55187,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 35.62890625,
+          "anonymous_mib": 9.0,
+          "file_mib": 26.88671875,
+          "core_mib": 35.88671875,
+          "included_mib": 35.88671875,
+          "peak_mib": 35.90234375,
+          "floor_mib": 299.61328125
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 0.26700082396454283,
+          "cpu_us": 58740,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 33.18359375,
+          "anonymous_mib": 9.15234375,
+          "file_mib": 27.015625,
+          "core_mib": 36.16796875,
+          "included_mib": 36.16796875,
+          "peak_mib": 36.171875,
+          "floor_mib": 300.05859375
+        }
+      }
+    },
+    {
+      "writers": 4,
+      "seconds": 30,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 26.90145698979008,
+          "cpu_us": 8608466,
+          "monitor_cpu_pct": 0.03740625102867192,
+          "monitor_mib": 0.703125,
+          "service_cgroup_mib": 42.625,
+          "anonymous_mib": 14.62109375,
+          "file_mib": 27.65625,
+          "core_mib": 42.27734375,
+          "included_mib": 42.98046875,
+          "peak_mib": 43.1015625,
+          "floor_mib": 275.625
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 10.88075881425263,
+          "cpu_us": 3481839,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.6015625,
+          "service_cgroup_mib": 38.97265625,
+          "anonymous_mib": 10.08203125,
+          "file_mib": 26.88671875,
+          "core_mib": 36.96875,
+          "included_mib": 37.5703125,
+          "peak_mib": 37.765625,
+          "floor_mib": 296.6953125
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 11.080783675836269,
+          "cpu_us": 3545854,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.5546875,
+          "service_cgroup_mib": 34.734375,
+          "anonymous_mib": 10.2109375,
+          "file_mib": 27.015625,
+          "core_mib": 37.2265625,
+          "included_mib": 37.78125,
+          "peak_mib": 37.96484375,
+          "floor_mib": 295.99609375
+        }
+      },
+      "writes_per_s": 160.0,
+      "cluster_cpu_us_per_write": 3257.533125,
+      "peer_ms": 281.13233299998797,
+      "p99_ms": 12.526836999995794,
+      "history_mib": 1.5781612396240234,
+      "relists": 0.0
+    },
+    {
+      "writers": 0,
+      "seconds": 20,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 0.4330440403339463,
+          "cpu_us": 95269,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 41.73046875,
+          "anonymous_mib": 14.31640625,
+          "file_mib": 27.65625,
+          "core_mib": 41.97265625,
+          "included_mib": 41.97265625,
+          "peak_mib": 42.3671875,
+          "floor_mib": 291.26171875
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 0.2837347810798281,
+          "cpu_us": 62422,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 38.6640625,
+          "anonymous_mib": 10.19140625,
+          "file_mib": 26.88671875,
+          "core_mib": 37.078125,
+          "included_mib": 37.078125,
+          "peak_mib": 37.08203125,
+          "floor_mib": 296.75
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 0.29421948959706556,
+          "cpu_us": 64728,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 34.41796875,
+          "anonymous_mib": 10.32421875,
+          "file_mib": 27.015625,
+          "core_mib": 37.33984375,
+          "included_mib": 37.33984375,
+          "peak_mib": 37.33984375,
+          "floor_mib": 298.75390625
+        }
+      }
+    },
+    {
+      "writers": 4,
+      "seconds": 30,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 27.73849498896976,
+          "cpu_us": 8875965,
+          "monitor_cpu_pct": 0.03789213361490929,
+          "monitor_mib": 0.65234375,
+          "service_cgroup_mib": 43.5703125,
+          "anonymous_mib": 15.11328125,
+          "file_mib": 27.65625,
+          "core_mib": 42.78515625,
+          "included_mib": 43.4375,
+          "peak_mib": 43.61328125,
+          "floor_mib": 274.53125
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 11.365997825905458,
+          "cpu_us": 3637091,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.61328125,
+          "service_cgroup_mib": 39.8046875,
+          "anonymous_mib": 10.85546875,
+          "file_mib": 26.88671875,
+          "core_mib": 37.7421875,
+          "included_mib": 38.35546875,
+          "peak_mib": 38.67578125,
+          "floor_mib": 296.828125
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 11.410891931624079,
+          "cpu_us": 3651480,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.546875,
+          "service_cgroup_mib": 35.47265625,
+          "anonymous_mib": 10.88671875,
+          "file_mib": 27.015625,
+          "core_mib": 37.90234375,
+          "included_mib": 38.44921875,
+          "peak_mib": 38.62109375,
+          "floor_mib": 280.578125
+        }
+      },
+      "writes_per_s": 160.0,
+      "cluster_cpu_us_per_write": 3367.6116666666667,
+      "peer_ms": 306.1036380000246,
+      "p99_ms": 12.879710999982308,
+      "history_mib": 1.565826416015625,
+      "relists": 0.0
+    },
+    {
+      "writers": 0,
+      "seconds": 90,
+      "nodes": {
+        "pgo1": {
+          "role": "leader",
+          "cpu_pct": 0.3739951604103632,
+          "cpu_us": 344075,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 42.33203125,
+          "anonymous_mib": 14.58203125,
+          "file_mib": 27.77734375,
+          "core_mib": 42.359375,
+          "included_mib": 42.359375,
+          "peak_mib": 42.78515625,
+          "floor_mib": 290.859375
+        },
+        "pgo2": {
+          "role": "follower",
+          "cpu_pct": 0.2690089934919138,
+          "cpu_us": 247488,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 39.1640625,
+          "anonymous_mib": 10.953125,
+          "file_mib": 27.0078125,
+          "core_mib": 37.9609375,
+          "included_mib": 37.9609375,
+          "peak_mib": 37.9609375,
+          "floor_mib": 295.17578125
+        },
+        "pgo3": {
+          "role": "follower",
+          "cpu_pct": 0.27286791115924186,
+          "cpu_us": 251038,
+          "monitor_cpu_pct": 0.0,
+          "monitor_mib": 0.0,
+          "service_cgroup_mib": 35.078125,
+          "anonymous_mib": 10.90625,
+          "file_mib": 27.140625,
+          "core_mib": 38.046875,
+          "included_mib": 38.046875,
+          "peak_mib": 38.05859375,
+          "floor_mib": 283.390625
+        }
+      }
+    }
+  ],
+  "upgrade": [
+    {
+      "median_mib": 27.8681640625,
+      "peak_mib": 27.9423828125,
+      "seconds": 20.00004381899999,
+      "observed_cpu_s": 0.04,
+      "cpu_pct": 0.19999956181096012,
+      "switch_to_http_s": null
+    },
+    {
+      "median_mib": 30.6572265625,
+      "peak_mib": 30.6689453125,
+      "seconds": 19.99987504900001,
+      "observed_cpu_s": 0.03,
+      "cpu_pct": 0.15000093713835475,
+      "switch_to_http_s": 0.8461123379999975
+    },
+    {
+      "median_mib": 30.7587890625,
+      "peak_mib": 30.7666015625,
+      "seconds": 20.000147725000005,
+      "observed_cpu_s": 0.03,
+      "cpu_pct": 0.1499988920706834,
+      "switch_to_http_s": 0.8416305499999908
+    },
+    {
+      "median_mib": 29.9775390625,
+      "peak_mib": 29.9931640625,
+      "seconds": 20.000160236,
+      "observed_cpu_s": 0.04,
+      "cpu_pct": 0.1999983976528377,
+      "switch_to_http_s": 0.8412433230000005
+    }
+  ],
+  "traffic_baseline": {
+    "median_mib": 34.119140625,
+    "peak_mib": 34.4453125,
+    "seconds": 8.604921140999998,
+    "observed_cpu_s": 0.13,
+    "cpu_pct": 1.510763409330819
+  },
+  "traffic_candidate": {
+    "median_mib": 36.08203125,
+    "peak_mib": 36.7705078125,
+    "seconds": 17.036954423000005,
+    "observed_cpu_s": 0.45,
+    "cpu_pct": 2.6413171557969126
+  },
+  "pressure": {
+    "median_mib": 37.4609375,
+    "peak_mib": 37.484375,
+    "seconds": 118.7,
+    "observed_cpu_s": 0.29,
+    "cpu_pct": 0.24431339511373207
+  },
+  "site": {
+    "fence_to_write_s": 6.113337124000282,
+    "restore_to_http_s": 1.960222299999998,
+    "writer_mib": 36.23828125,
+    "reader_mib": 35.5234375,
+    "resumed_mib": 36.328125
+  },
+  "gateway": {
+    "median_mib": 40.5546875,
+    "peak_mib": 40.72265625,
+    "seconds": 7.248525411000003,
+    "observed_cpu_s": 0.19,
+    "cpu_pct": 2.6212227898334386
+  },
+  "services": {
+    "cpu_s": 0.05,
+    "end_mib": 30.84765625
+  },
+  "pull": {
+    "server": {
+      "cpu_s": 0.05,
+      "end_mib": 29.3515625
+    },
+    "worker": {
+      "cpu_s": 0.15,
+      "end_mib": 28.62890625
+    },
+    "worker_before_mib": 21.64453125,
+    "monitor_mib": 0.5546875,
+    "ready_s": 0.7785086920000026
+  },
+  "grants": {
+    "cpu_s": 0.17,
+    "end_mib": 30.7109375,
+    "monitor_mib": 0.62109375
+  },
+  "ingress": {
+    "cpu_s": 0.33,
+    "end_mib": 34.08203125
+  },
+  "move": {
+    "pgo1": {
+      "cpu_s": 0.44,
+      "end_mib": 39.78515625
+    },
+    "pgo3": {
+      "cpu_s": 0.13,
+      "end_mib": 30.73046875
+    },
+    "worker_mib": [
+      19.95703125,
+      19.8515625,
+      19.796875
+    ],
+    "stale_requests_rejected": 15
+  },
+  "mesh": {
+    "max_gap_s": 40.384388795999996,
+    "pgo1": {
+      "cpu_s": 0.28,
+      "end_mib": 39.171875
+    },
+    "pgo2": {
+      "cpu_s": 0.09,
+      "end_mib": 23.4296875
+    },
+    "pgo3": {
+      "cpu_s": 0.09,
+      "end_mib": 23.43359375
+    },
+    "pgo4": {
+      "cpu_s": 0.03,
+      "end_mib": 21.6171875
+    }
+  }
+}

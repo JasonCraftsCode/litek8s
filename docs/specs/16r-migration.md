@@ -4,6 +4,8 @@
 
 **Before integration** — [16c](16c-namespace-isolation.md), [16e](16e-recovery.md), [16k](16k-service-lifecycle.md)
 
+The [migration trials](../spec16-qualification.md) copy digest-pinned images between authenticated registries in both directions and recover an application's volume with its encrypted control-plane state on a second host. Multi-platform signatures, live traffic cutover and migration between storage providers remain open.
+
 ## One application across environments
 
 Use an order service as the portability test. It commits orders and pending notifications in PostgreSQL, stores invoice PDFs by object key and sends a receipt through a configured delivery service. Keep the order rules, schema migrations, OCI image index digest and base Deployment and Service unchanged. Store object keys independently of bucket names and public URLs.
@@ -43,9 +45,11 @@ Start with a read-only inventory and a single registry migration. Use the source
 
 ## Replace a fleet manager
 
-1. Export fleet and site identities, membership, policy revisions, outstanding grants, task attempts, rollout checkpoints and audit references. Give the replacement read-only access. Compare both placement previews against the same inventory and explain differences before proceeding.
-2. Pause new actions. Reconcile in-flight tasks and maintenance operations with each site. Revoke the old writer's authority at the site before granting the new one. Keep unreachable sites pending until they confirm the handoff and account for outstanding work. Never infer cancellation from silence.
-3. Resume with one site. Test that a delayed command from the former manager is rejected, an active task is neither lost nor repeated and an unrelated service stays available. For rollback, repeat the handoff in reverse using current checkpoints. Keep site orchestration, delivery and telemetry unchanged throughout.
+Transfer management of [standalone and clustered machines](16q-fleet.md) without changing their identities, cluster membership or control-plane leadership.
+
+1. Export fleet, site and machine identities, current and desired membership, maintenance history, policy revisions, outstanding grants, task attempts, transfer and rollout checkpoints, and audit references. Give the replacement read-only access. Compare both placement previews against the same inventory and explain differences before proceeding.
+2. Pause new actions in the affected scope. Reconcile in-flight transfers, tasks and maintenance with each site and standalone host. Revoke the old manager's authority before granting the new one. Keep unreachable sites and hosts pending until they confirm the handoff and account for outstanding work. Never infer cancellation from silence.
+3. Resume with one site that includes a standalone host and a cluster member. Verify that both reject delayed commands from the former manager, an active task finishes once and an unrelated service stays available. For rollback, repeat the handoff in reverse using current checkpoints. Keep site orchestration, delivery and telemetry unchanged throughout.
 
 ## Move workloads between Kubernetes distributions
 

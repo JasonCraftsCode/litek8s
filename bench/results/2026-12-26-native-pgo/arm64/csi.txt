@@ -1,0 +1,72 @@
+litek8s: OK
+litek8s-shim: OK
+litek8s
+node/pgo1 condition met
+namespace/spec11-csi created
+clusterrole.rbac.authorization.k8s.io/external-provisioner-runner created
+clusterrole.rbac.authorization.k8s.io/external-attacher-runner created
+serviceaccount/csi created
+clusterrolebinding.rbac.authorization.k8s.io/spec11-csi-provisioner created
+clusterrolebinding.rbac.authorization.k8s.io/spec11-csi-attacher created
+customresourcedefinition.apiextensions.k8s.io/volumesnapshotclasses.snapshot.storage.k8s.io created
+customresourcedefinition.apiextensions.k8s.io/volumesnapshotclasses.snapshot.storage.k8s.io condition met
+customresourcedefinition.apiextensions.k8s.io/volumesnapshotcontents.snapshot.storage.k8s.io created
+customresourcedefinition.apiextensions.k8s.io/volumesnapshotcontents.snapshot.storage.k8s.io condition met
+customresourcedefinition.apiextensions.k8s.io/volumesnapshots.snapshot.storage.k8s.io created
+customresourcedefinition.apiextensions.k8s.io/volumesnapshots.snapshot.storage.k8s.io condition met
+clusterrole.rbac.authorization.k8s.io/spec11-csi-snapshotter created
+clusterrolebinding.rbac.authorization.k8s.io/spec11-csi-snapshotter created
+csidriver.storage.k8s.io/hostpath.csi.k8s.io created
+pod/driver created
+pod/driver condition met
+csinode.storage.k8s.io/pgo1 condition met
+csinode.storage.k8s.io/pgo1 condition met
+storageclass.storage.k8s.io/spec11-csi created
+storageclass.storage.k8s.io/spec11-csi-delete created
+CSI hostpath fixture ready on pgo1
+pod/driver condition met
+namespace/spec12-csi-snapshots created
+serviceaccount/snapshot-controller created
+clusterrole.rbac.authorization.k8s.io/spec12-csi-snapshots created
+clusterrolebinding.rbac.authorization.k8s.io/spec12-csi-snapshots created
+deployment.apps/snapshot-controller created
+Waiting for deployment "snapshot-controller" rollout to finish: 0 of 1 updated replicas are available...
+deployment "snapshot-controller" successfully rolled out
+serviceaccount/default condition met
+persistentvolumeclaim/source created
+pod/source created
+pod/source condition met
+8+0 records in
+8+0 records out
+8192 bytes (8.0KB) copied, 0.000041 seconds, 190.5MB/s
+pod "source" deleted
+persistentvolumeclaim/pending created
+volumesnapshotclass.snapshot.storage.k8s.io/spec12-csi-snapshots-delete created
+volumesnapshot.snapshot.storage.k8s.io/delete created
+volumesnapshot.snapshot.storage.k8s.io/delete condition met
+volumesnapshotclass.snapshot.storage.k8s.io/spec12-csi-snapshots-retain created
+volumesnapshot.snapshot.storage.k8s.io/retain created
+volumesnapshot.snapshot.storage.k8s.io/retain condition met
+persistentvolumeclaim "source" deleted
+persistentvolumeclaim/restored created
+pod/restored created
+pod/restored condition met
+volumesnapshot.snapshot.storage.k8s.io "delete" deleted
+deployment.apps/snapshot-controller scaled
+deployment "snapshot-controller" successfully rolled out
+pod/snapshot-controller-b8d95859c-r8wzp condition met
+persistentvolumeclaim "pending" deleted
+deployment.apps/snapshot-controller scaled
+deployment "snapshot-controller" successfully rolled out
+volumesnapshot.snapshot.storage.k8s.io/delete condition met
+volumesnapshot.snapshot.storage.k8s.io "retain" deleted
+volumesnapshotcontent.snapshot.storage.k8s.io/snapcontent-7e3262d1-bc22-48ab-8529-1dfbcd986252 patched
+volumesnapshotcontent.snapshot.storage.k8s.io "snapcontent-7e3262d1-bc22-48ab-8529-1dfbcd986252" deleted
+pod "restored" deleted
+persistentvolumeclaim "restored" deleted
+volumesnapshotclass.snapshot.storage.k8s.io "spec12-csi-snapshots-delete" deleted
+volumesnapshotclass.snapshot.storage.k8s.io "spec12-csi-snapshots-retain" deleted
+namespace "spec12-csi-snapshots" deleted
+clusterrolebinding.rbac.authorization.k8s.io "spec12-csi-snapshots" deleted
+clusterrole.rbac.authorization.k8s.io "spec12-csi-snapshots" deleted
+CSI snapshot restore checksum, protection, controller restart, Retain and Delete passed

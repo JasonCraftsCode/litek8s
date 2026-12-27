@@ -1,0 +1,15 @@
+Sun Dec 27 00:19:07 UTC 2026
+Fedora release 45 (Forty Five)
+Linux 7.3.9-300.fc45.x86_64 x86_64 GNU/Linux
+Architecture:                            x86_64
+CPU(s):                                  28
+Vendor ID:                               GenuineIntel
+Model name:                              Intel(R) Xeon(R) CPU E5-2697 v3 @ 2.60GHz
+Thread(s) per core:                      2
+Core(s) per socket:                      14
+Socket(s):                               1
+NUMA node0 CPU(s):                       0-27
+MemTotal:       65719928 kB
+QEMU emulator version 11.1.3 (qemu-11.1.3-1.fc45)
+podman version 6.2.1
+Y

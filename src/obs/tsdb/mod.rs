@@ -379,14 +379,14 @@ fn write_framed(file: &mut File, payload: &[u8]) -> std::io::Result<u64> {
     Ok(rec.len() as u64)
 }
 
-/// The framed records of a log file; a torn tail is cut off.
-fn read_framed(path: &Path) -> Result<Vec<Vec<u8>>> {
+/// Return the records and whether the log was intact before tail repair.
+fn read_framed(path: &Path) -> Result<(Vec<Vec<u8>>, bool)> {
     let mut data = Vec::new();
     match File::open(path) {
         Ok(mut f) => {
             f.read_to_end(&mut data)?;
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), true)),
         Err(e) => return Err(e.into()),
     }
     let mut out = Vec::new();
@@ -404,7 +404,7 @@ fn read_framed(path: &Path) -> Result<Vec<Vec<u8>>> {
         eprintln!("obs: {}: cutting off {} bytes of a torn write", path.display(), data.len() - pos);
         OpenOptions::new().write(true).open(path)?.set_len(pos as u64)?;
     }
-    Ok(out)
+    Ok((out, pos == data.len()))
 }
 
 fn encode_series(id: u32, labels: &Labels) -> Vec<u8> {
@@ -472,6 +472,25 @@ pub fn downsample(samples: &[(i64, f64)], res: i64, counter: bool) -> Vec<(i64, 
     out
 }
 
+/// A temporarily disabled tier can hold the only samples for a series.
+/// An incomplete directory scan also cannot prove that a series is unused.
+fn all_blocks_configured(dir: &Path, tiers: &[Tier]) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if tiers.iter().any(|tier| tier.dir == path) || !std::fs::metadata(&path)?.is_dir() {
+            continue;
+        }
+        for file in std::fs::read_dir(path)? {
+            let name = file?.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".blk") || name.ends_with(".open") {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 impl Db {
     pub fn open(config: Config) -> Result<Self> {
         let (dir, temp) = match &config.dir {
@@ -513,9 +532,10 @@ impl Db {
             });
         }
         let series_path = dir.join("series.log");
-        let series_records = read_framed(&series_path)?;
+        let (series_records, series_intact) = read_framed(&series_path)?;
         let wal_path = dir.join("wal.log");
-        let wal_records = read_framed(&wal_path)?;
+        let (wal_records, wal_intact) = read_framed(&wal_path)?;
+        let mut clean_replay = series_intact && wal_intact && all_blocks_configured(&dir, &tiers).unwrap_or(false);
         let mut inner = Inner {
             syms: Symbols::default(),
             series: Vec::new(),
@@ -535,66 +555,89 @@ impl Db {
             metadata: BTreeMap::new(),
             stats: Stats::default(),
         };
-        for rec in &series_records {
-            if let Some((id, labels)) = decode_series(rec) {
+        for rec in series_records {
+            if let Some((id, labels)) = decode_series(&rec) {
                 inner.insert_series(id, &labels);
+            } else {
+                clean_replay = false;
             }
         }
         // Blocks: sealed ones, open ones (a stale open file next to its
         // sealed block is the leftover of an interrupted seal).
         for tier in &mut inner.tiers {
             let mut opens = Vec::new();
-            for entry in std::fs::read_dir(&tier.dir)?.flatten() {
+            for entry in std::fs::read_dir(&tier.dir)? {
+                let Ok(entry) = entry else {
+                    clean_replay = false;
+                    continue;
+                };
                 let path = entry.path();
                 let name = entry.file_name().to_string_lossy().to_string();
                 if let Some(b) = SealedBlock::parse(&path) {
                     tier.sealed.push(b);
                 } else if let Some(start) = name.strip_suffix(".open").and_then(|s| s.parse::<i64>().ok()) {
-                    opens.push(start);
+                    opens.push((start, entry.metadata()?.len()));
+                } else if name.ends_with(".blk") || name.ends_with(".open") {
+                    clean_replay = false;
                 } else if name.ends_with(".tmp") {
                     let _ = std::fs::remove_file(&path);
                 }
             }
             tier.sealed.sort_by_key(|b| b.start);
-            for start in opens {
+            for (start, original_size) in opens {
                 let end = start + tier.window;
                 if tier.sealed.iter().any(|b| b.start == start) {
                     let _ = std::fs::remove_file(OpenBlock::path_for(&tier.dir, start));
                     continue;
                 }
-                tier.open.insert(start, OpenBlock::open(&tier.dir, start, end)?);
+                let block = OpenBlock::open(&tier.dir, start, end)?;
+                clean_replay &= block.size() == original_size;
+                tier.open.insert(start, block);
             }
         }
-        // Times of each series from block indexes.
-        let mut times: Vec<(u32, i64, i64, bool)> = Vec::new();
+        // A downsampled bucket can start at zero, so count surviving
+        // definitions independently of the last_t sentinel.
+        let mut present = vec![false; inner.series.len()];
         for (ti, tier) in inner.tiers.iter().enumerate() {
+            let mut note = |id: u32, mint: i64, maxt: i64| {
+                if let Some(Some(s)) = inner.series.get_mut(id as usize) {
+                    present[id as usize] = true;
+                    s.first_t = if s.first_t == 0 { mint } else { s.first_t.min(mint) };
+                    s.last_t = s.last_t.max(maxt);
+                    if ti == 0 {
+                        s.flushed_t = s.flushed_t.max(maxt);
+                    }
+                }
+            };
             for b in tier.open.values() {
-                times.extend(b.chunks.iter().map(|c| (c.id, c.mint, c.maxt, ti == 0)));
+                for chunk in &b.chunks {
+                    note(chunk.id, chunk.mint, chunk.maxt);
+                }
             }
             for b in &tier.sealed {
                 match b.index() {
-                    Ok(index) => times.extend(index.into_iter().map(|(id, mint, maxt)| (id, mint, maxt, ti == 0))),
-                    Err(e) => eprintln!("obs: {e:#}"),
-                }
-            }
-        }
-        for (id, mint, maxt, raw) in times {
-            if let Some(Some(s)) = inner.series.get_mut(id as usize) {
-                s.first_t = if s.first_t == 0 { mint } else { s.first_t.min(mint) };
-                s.last_t = s.last_t.max(maxt);
-                if raw {
-                    s.flushed_t = s.flushed_t.max(maxt);
+                    Ok(index) => {
+                        for (id, mint, maxt) in index {
+                            note(id, mint, maxt);
+                        }
+                    }
+                    Err(e) => {
+                        clean_replay = false;
+                        eprintln!("obs: {e:#}");
+                    }
                 }
             }
         }
         // Replay the WAL into heads.
         let mut replayed = 0usize;
-        for rec in &wal_records {
+        for rec in wal_records {
             if rec.len() < 12 {
+                clean_replay = false;
                 continue;
             }
             let ts = i64::from_le_bytes(rec[0..8].try_into().unwrap());
             let n = u32::from_le_bytes(rec[8..12].try_into().unwrap()) as usize;
+            clean_replay &= rec.len() == 12 + n * 12;
             for i in 0..n {
                 let at = 12 + i * 12;
                 let Some(s) = rec.get(at..at + 12) else { break };
@@ -603,7 +646,18 @@ impl Db {
                 let flushed = inner.series.get(id as usize).and_then(|s| s.as_ref()).map(|s| s.flushed_t);
                 if flushed.is_some_and(|f| ts > f) {
                     inner.push(id, ts, v)?;
+                    present[id as usize] = true;
                     replayed += 1;
+                }
+            }
+        }
+        // Retention can remove the last block well before series.log is
+        // rewritten. Only a complete replay proves a definition has no data.
+        // Keep the holes so later appends cannot reuse logged ids.
+        if clean_replay {
+            for (id, has_samples) in present.into_iter().enumerate() {
+                if !has_samples {
+                    inner.remove_series(id as u32);
                 }
             }
         }
@@ -1019,7 +1073,8 @@ impl Inner {
     }
 
     fn index_bytes(&self) -> usize {
-        let series: usize = self.series.iter().map(|s| 8 + s.as_ref().map_or(0, |s| 64 + s.labels.len() * 8)).sum();
+        let series = self.series.capacity() * std::mem::size_of::<Option<Series>>()
+            + self.series.iter().flatten().map(|s| std::mem::size_of_val(&*s.labels)).sum::<usize>();
         let postings: usize = self.postings.values().map(|p| 48 + p.capacity() * 4).sum();
         let values: usize = self.values.values().map(|v| 40 + v.capacity() * 4).sum();
         series + postings + values + self.by_hash.len() * 24 + self.syms.bytes()
@@ -1408,6 +1463,104 @@ mod tests {
         let db = Db::open(config(dir.path())).unwrap();
         let got = db.select(&[Matcher::eq("pod", "a")], t0, t0 + 3_100_000, 10_000).unwrap();
         assert_eq!(got[0].samples.len(), 301);
+    }
+
+    #[test]
+    fn clean_restart_frees_expired_definitions_without_reusing_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.tiers.truncate(1);
+        cfg.max_series = 2;
+        let db = Db::open(cfg.clone()).unwrap();
+        let now = now_ms();
+        db.append("old", now - 86_400_000, vec![(labels("g", "old"), 1.)]).unwrap();
+        db.flush().unwrap();
+        db.maintain(now).unwrap();
+        assert_eq!(db.stats().series, 0);
+        db.append("new", now, vec![(labels("g", "live"), 2.)]).unwrap();
+        drop(db);
+
+        let db = Db::open(cfg).unwrap();
+        assert_eq!(db.stats().series, 1);
+        assert_eq!(db.series_id(labels("g", "live")), Some(1));
+        assert_eq!(db.series_id(labels("g", "other")), Some(2));
+        assert_eq!(db.series_id(labels("g", "old")), None);
+    }
+
+    #[test]
+    fn temporarily_disabling_a_tier_preserves_its_series_and_samples() {
+        const HOUR: i64 = 3_600_000;
+        const COUNT: usize = 1001; // Enough garbage to trigger a series.log rewrite.
+        let midnight = now_ms() / (24 * HOUR) * (24 * HOUR);
+        let now = midnight + 8 * HOUR;
+        // The final raw window of yesterday seals the 1m block. Today's
+        // first raw window leaves the corresponding 1m block open.
+        for ts in [midnight - HOUR, midnight + HOUR] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = config(dir.path());
+            cfg.tiers.truncate(2);
+            let db = Db::open(cfg.clone()).unwrap();
+            let samples = (0..COUNT).map(|i| (labels("g", &i.to_string()), i as f64)).collect();
+            db.append("n", ts, samples).unwrap();
+            db.flush().unwrap();
+            db.maintain(now).unwrap();
+            let stats = db.stats();
+            assert_eq!(stats.tiers[0].blocks, 0);
+            assert_eq!(stats.tiers[1].blocks, 1);
+            drop(db);
+
+            let mut short = cfg.clone();
+            short.tiers.truncate(1);
+            let db = Db::open(short).unwrap();
+            db.maintain(now).unwrap();
+            assert_eq!(db.stats().series, COUNT);
+            drop(db);
+
+            let db = Db::open(cfg).unwrap();
+            let rows = db.select(&[], ts, now, 60_000).unwrap();
+            assert_eq!(rows.len(), COUNT);
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(row.labels, labels("g", &i.to_string()));
+                assert_eq!(row.samples, [(ts, i as f64)]);
+            }
+        }
+    }
+
+    #[test]
+    fn restart_preserves_a_downsampled_bucket_at_the_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path());
+        let db = Db::open(cfg.clone()).unwrap();
+        db.append("n", 1, vec![(labels("g", "a"), 1.)]).unwrap();
+        db.flush().unwrap();
+        db.maintain(8 * 3_600_000).unwrap();
+        assert_eq!(db.stats().tiers[0].blocks, 0);
+        drop(db);
+        let db = Db::open(cfg).unwrap();
+        assert_eq!(db.stats().series, 1);
+        assert_eq!(db.inner.lock().unwrap().series[0].as_ref().unwrap().last_t, 0);
+    }
+
+    #[test]
+    fn damaged_replay_preserves_definitions_without_visible_samples() {
+        for damaged in ["raw/0-7200000.blk", "raw/0.open", "wal.log"] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Db::open(config(dir.path())).unwrap();
+            assert_eq!(db.series_id(labels("g", "a")), Some(0));
+            drop(db);
+            std::fs::write(dir.path().join(damaged), b"torn").unwrap();
+            let db = Db::open(config(dir.path())).unwrap();
+            assert_eq!(db.stats().series, 1, "{damaged}");
+            assert_eq!(db.series_id(labels("g", "a")), Some(0));
+        }
+    }
+
+    #[test]
+    fn index_counts_inline_storage_for_empty_series_slots() {
+        let db = Db::open(Config::default()).unwrap();
+        let mut inner = db.inner.lock().unwrap();
+        inner.series.resize_with(100, || None);
+        assert_eq!(inner.index_bytes(), inner.series.capacity() * std::mem::size_of::<Option<Series>>());
     }
 
     #[test]

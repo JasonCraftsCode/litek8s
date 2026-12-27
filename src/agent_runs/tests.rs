@@ -19,6 +19,35 @@ fn options() -> super::Start {
 }
 
 #[test]
+fn trusted_route_only_projects_an_attempt_scoped_gateway_token() -> Result<()> {
+    let args = serde_json::from_value(json!({"profile":"trusted-oci"}))?;
+    let mut run = Run::new(owner(), &args, 10)?;
+    run.live = Some(serde_json::from_value(json!({
+        "image":format!("example.test/agent@sha256:{}", "1".repeat(64)),
+        "requires_image_grant":false
+    }))?);
+    let plain = run.template();
+    let pod = &plain["job"]["spec"]["template"];
+    assert_eq!(pod["spec"]["volumes"].as_array().unwrap().len(), 1);
+    assert!(pod["metadata"]["annotations"].is_null());
+    run.live.as_mut().unwrap().route = Some("approved".into());
+    let routed = run.template();
+    let pod = &routed["job"]["spec"]["template"];
+    assert_eq!(pod["metadata"]["annotations"], json!({"litek8s.dev/egress-route":"approved"}));
+    assert_eq!(pod["spec"]["automountServiceAccountToken"], false);
+    assert_eq!(pod["spec"]["volumes"][1]["projected"]["sources"][0]["serviceAccountToken"],
+        json!({"audience":"litek8s.dev/egress","expirationSeconds":600,"path":"token"}));
+    assert_eq!(pod["spec"]["containers"][0]["resources"], plain["job"]["spec"]["template"]["spec"]["containers"][0]["resources"]);
+    run.live.as_mut().unwrap().shared_gateway = true;
+    let shared = run.template();
+    let projected = &shared["job"]["spec"]["template"]["spec"]["volumes"][1]["projected"]["sources"];
+    assert_eq!(projected, &json!([{"serviceAccountToken":{
+        "audience":"litek8s.dev/agentgateway","expirationSeconds":600,"path":"token"
+    }}]));
+    Ok(())
+}
+
+#[test]
 fn fixed_template_and_closed_profiles() -> Result<()> {
     assert!(serde_json::from_value::<super::Start>(json!({})).is_err());
     for field in ["image", "hostPath", "pod", "privileged", "untrusted", "qualified", "pvc"] {

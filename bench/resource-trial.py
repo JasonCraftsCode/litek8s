@@ -1,16 +1,17 @@
 """Run one matched resource trial using disposable bench/vm.sh guests."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 STATE = "/var/lib/litek8s"
@@ -40,6 +41,8 @@ class Trial:
         self.cache = Path(os.environ.setdefault("BENCH_WORK", str(HERE / ".work"))) / "resource-images.tar.gz"
         self.packages = self.cache.with_name("runtime-debs.tar.gz")
         self.expected_sha = os.environ.get("BENCH_EXPECTED_BINARY_SHA256")
+        self.expected_shim_sha = os.environ.get("BENCH_EXPECTED_SHIM_SHA256")
+        self.shim_sha = None
         self.expected_image = os.environ.get("BENCH_EXPECTED_WORKLOAD_IMAGE")
         matrix_receipt = os.environ.get("BENCH_RESOURCE_BUILD_RECEIPT")
         retail_receipt = os.environ.get("BENCH_RETAIL_PGO_RECEIPT")
@@ -54,6 +57,10 @@ class Trial:
                 raise RuntimeError("build receipt revision does not match the requested revision")
             self.sha = hashlib.sha256(binary.read_bytes()).hexdigest()
             self.expected_sha = build["binary_sha256"]
+            if build.get("shim_sha256") is not None:
+                if self.expected_shim_sha not in (None, build["shim_sha256"]):
+                    raise RuntimeError("build receipt does not match BENCH_EXPECTED_SHIM_SHA256")
+                self.expected_shim_sha = build["shim_sha256"]
         elif retail_receipt is not None or measurement or not (self.profile or self.hpa):
             # Also works for callers loading this trial module by path.
             checker = [sys.executable, HERE / "verify_retail.py", binary]
@@ -90,6 +97,15 @@ class Trial:
 
     def provision(self, node):
         binary, sha = self.binaries[node]
+        shim = binary.with_name("litek8s-shim")
+        require_shim = self.expected_shim_sha is not None or any(
+            os.environ.get(key) == "1" for key in ("BENCH_VOLUME_RECOVERY", "BENCH_ROLLOUT_HEALTH")
+        )
+        shim_sha = None
+        if require_shim or shim.exists():
+            shim_sha = hashlib.sha256(shim.read_bytes()).hexdigest()
+            if require_shim and shim_sha != self.expected_shim_sha:
+                raise RuntimeError("litek8s-shim requires a matching BENCH_EXPECTED_SHIM_SHA256")
         args = [node, str(self.ports[node]), "512", "1"]
         if self.topology == "six":
             args.append(self.ips[node])
@@ -120,6 +136,15 @@ class Trial:
                 printf '%s  %s\n' 2ac674525a9b20b1e0c97989c254c1054924f1e208da108aebe44d1e67b43689 /usr/bin/crun | sha256sum -c
             """, stdout=log, stderr=log)
         self.vm("scp", node, binary, "/tmp/litek8s")
+        if shim_sha is not None:
+            self.vm("scp", node, shim, "/tmp/litek8s-shim")
+            self.ssh(node, f"echo '{shim_sha}  /tmp/litek8s-shim' | sha256sum -c && "
+                     "sudo install /tmp/litek8s-shim /usr/local/bin/litek8s-shim && "
+                     f"echo '{shim_sha}  /usr/local/bin/litek8s-shim' | sha256sum -c")
+            (self.output / f"{node}-shim.sha256").write_text(shim_sha + "\n")
+            # Leader-only training can install a separate stock build on the peers.
+            if node == self.nodes[0]:
+                self.shim_sha = shim_sha
         for local, remote in [("probe.py", "probe.py"),
                               ("resource-sample.py", "resource-sample.py"),
                               ("resource-workload.py", "resource-workload.py")]:
@@ -162,11 +187,13 @@ class Trial:
                     f"--data-dir={STATE}/api --kubeconfig=/root/litek8s.kubeconfig")
             if self.topology == "six":
                 args += " --cluster-init" if node == first else f" --server=https://{self.ips[first]}:6443"
+        if os.environ.get("BENCH_ROLLOUT_HEALTH") == "1":
+            args += " --enable-rollout-policy"
         token_file = ""
         if token is not None:
             if not token.startswith("K10"):
                 raise RuntimeError(f"unexpected token format for {node}")
-            self.ssh(node, f"sudo install -m 0600 /dev/null /run/bench-join.env && sudo tee /run/bench-join.env >/dev/null",
+            self.ssh(node, "sudo install -m 0600 /dev/null /run/bench-join.env && sudo tee /run/bench-join.env >/dev/null",
                      input=f"LITEK8S_TOKEN={token}\n", text=True)
             token_file = "EnvironmentFile=/run/bench-join.env"
         profile = ""
@@ -181,6 +208,11 @@ Delegate=yes
 KillMode=process
 Restart=on-failure
 """
+        if os.environ.get("BENCH_UPGRADE_FROM"):
+            command = next(line for line in service.splitlines() if line.startswith("ExecStart="))
+            self.ssh(node, f"sudo tee /run/systemd/system/{unit}.service.d/previous.conf >/dev/null",
+                     input="[Service]\nExecStart=\n" + command.replace("/usr/local/bin/", "/opt/previous/") + "\n",
+                     text=True)
         self.ssh(node, f"sudo tee /etc/systemd/system/{unit}.service >/dev/null && "
                  f"sudo systemctl daemon-reload && sudo systemctl start {unit}",
                  input=service, text=True)
@@ -261,12 +293,71 @@ Restart=on-failure
     def attempt(self):
         if self.profile and os.environ.get("BENCH_RESOURCE_MEASUREMENT"):
             raise RuntimeError("instrumented binaries are for training only")
+        if self.profile:
+            if not Path(self.profile).is_dir():
+                raise NotADirectoryError(self.profile)
+            profiled_nodes = [self.training_leader] if self.training_leader else self.nodes
+            for node in profiled_nodes:
+                dest = self.profile_path(node)
+                if os.path.lexists(dest):
+                    raise FileExistsError(dest)
+        self.provisioning_started = True
         self.vm("key", stdout=subprocess.DEVNULL)
         if self.topology == "six":
             self.vm("lanhub-start")
         self.per_node(self.provision)
         first = self.nodes[0]
+        volume = os.environ.get("BENCH_VOLUME_RECOVERY") == "1"
+        rollout = os.environ.get("BENCH_ROLLOUT_HEALTH") == "1"
+        previous = os.environ.get("BENCH_UPGRADE_FROM")
+        if previous and not volume:
+            raise RuntimeError("BENCH_UPGRADE_FROM requires a volume trial")
+        fleet = os.environ.get("BENCH_FLEET_PREVIEW") == "1"
+        if fleet and not rollout:
+            raise RuntimeError("the fleet preview phase requires the two-app fixture")
+        if volume and rollout:
+            raise RuntimeError("choose one fixture per guest")
+        if volume:
+            if self.nodes != ["kubecrun"] or not self.cache.exists() or self.profile or self.hpa:
+                raise RuntimeError("recovery needs a fresh, preloaded, single-node fixture")
+            if previous:
+                # Run only the initial unit with the previous pair, never change the installed files.
+                self.ssh(first, "sudo install -d /opt/previous /run/systemd/system/litek8s-apiserver.service.d")
+                for file, suffix in [("litek8s", "BINARY"), ("litek8s-shim", "SHIM")]:
+                    binary = Path(previous) / file
+                    sha = hashlib.sha256(binary.read_bytes()).hexdigest()
+                    if sha != os.environ[f"BENCH_PREVIOUS_{suffix}_SHA256"] or sha == self.sha:
+                        raise RuntimeError("need a distinct, verified previous build")
+                    self.vm("scp", first, binary, f"/tmp/previous-{file}")
+                    self.ssh(first, f"sudo install /tmp/previous-{file} /opt/previous/{file} && "
+                             f"echo '{sha}  /opt/previous/{file}' | sha256sum -c")
         self.start(first)
+        if volume:
+            if previous:
+                self.ssh(first, "set -e; pid=$(systemctl show litek8s-apiserver -p MainPID --value); "
+                         f"echo '{os.environ['BENCH_PREVIOUS_BINARY_SHA256']}  /proc/'$pid'/exe' | sudo sha256sum -c")
+            self.vm("scp", first, HERE / "node" / "volume-recovery.py", "/tmp/volume-recovery.py")
+            with (self.output / "volume-recovery.json").open("wb") as stream:
+                self.ssh(first, "sudo LITEK8S_DISPOSABLE_VOLUME_TRIAL=1 python3 /tmp/volume-recovery.py", stdout=stream)
+            evidence = json.loads((self.output / "volume-recovery.json").read_bytes())
+            if (evidence["upgrade"] != bool(previous) or evidence["recovered"] != 1
+                    or evidence["adopted"]["binary"] != self.sha or evidence["restored"]["binary"] != self.sha
+                    or evidence["before"]["binary"] != (os.environ["BENCH_PREVIOUS_BINARY_SHA256"] if previous else self.sha)):
+                raise RuntimeError("invalid volume drill evidence")
+            self.verify_binary(first, "after-recovery")
+            return
+        if rollout:
+            if self.topology != "single" or not self.cache.exists() or self.hpa:
+                raise RuntimeError("rollout health requires one node and a preloaded image")
+            self.verify_binary(first, "before-rollout")
+            self.vm("scp", first, HERE / "node" / "rollout-health.py", "/tmp/rollout-health.py")
+            with (self.output / "rollout-health.json").open("wb") as stream:
+                self.ssh(first, f"sudo BENCH_FLEET_PREVIEW={int(fleet)} python3 /tmp/rollout-health.py", stdout=stream)
+            json.loads((self.output / "rollout-health.json").read_bytes())
+            self.verify_binary(first, "after-rollout")
+            if self.profile:
+                self.capture_profile(first, "rollout")
+            return
         if self.topology == "six":
             server_token = self.token(first, "join-token")
             for node in self.nodes[1:3]:
@@ -301,9 +392,10 @@ Restart=on-failure
         for snapshot in [idle_end, peak_end]:
             if self.roles(snapshot) != roles or snapshot["raft_term"] != prepare["raft_term"]:
                 raise RuntimeError("Raft roles or term changed during the measurement")
-        if os.environ.get("BENCH_RESOURCE_MEASUREMENT"):
-            if any(event.get("reason") == "Pulling" for event in peak_end["events"]):
-                raise RuntimeError("unexpected image pull in the benchmark fixture")
+        if os.environ.get("BENCH_RESOURCE_MEASUREMENT") and any(
+            event.get("reason") == "Pulling" for event in peak_end["events"]
+        ):
+            raise RuntimeError("unexpected image pull in the benchmark fixture")
         for node in self.nodes:
             samples = []
             for phase, seconds in [("idle", IDLE_SECONDS), ("peak", WORKLOAD_SECONDS)]:
@@ -336,18 +428,31 @@ Restart=on-failure
                                exercise, self.expected_image)
         if self.profile:
             self.workload("cleanup")
-            profiled_nodes = [self.training_leader] if self.training_leader else self.nodes
             for node in profiled_nodes:
-                members = "."
-                if self.training_leader:
-                    receipt = json.loads((self.output / f"{node}-after-sampling-identity.json").read_text())
-                    pid = receipt["pid"]
-                    self.ssh(node, f'test "$(systemctl show {self.units[node]} -p MainPID --value)" = {pid}')
-                    members = f"{pid}-*.profraw"
-                self.ssh(node, f"sudo systemctl stop {self.units[node]}")
-                dest = Path(self.profile) / f"{self.topology}-{node}.tar.gz"
-                with dest.open("wb") as stream:
-                    self.ssh(node, f"cd {STATE}/resource-pgo && sudo tar -czf - {members}", stdout=stream)
+                self.capture_profile(node, "sampling")
+
+    def profile_path(self, node):
+        return Path(self.profile) / f"{self.topology}-{node}.tar.gz"
+
+    def capture_profile(self, node, phase):
+        members = "."
+        if self.training_leader or phase == "rollout":
+            def pid(stage):
+                receipt = self.output / f"{node}-{stage}-{phase}-identity.json"
+                return int(json.loads(receipt.read_bytes())["pid"])
+
+            main = pid("after")
+            if main <= 1 or main != pid("before"):
+                raise RuntimeError("training server changed during the workload")
+            self.ssh(node, f'test "$(systemctl show {self.units[node]} -p MainPID --value)" = {main}')
+            members = f"{main}-*.profraw"
+        self.ssh(node, f"sudo systemctl stop {self.units[node]}")
+        dest = self.profile_path(node)
+        with tempfile.NamedTemporaryFile(dir=self.profile) as stream:
+            self.ssh(node, f"cd {STATE}/resource-pgo && sudo tar -czf - {members}", stdout=stream)
+            stream.flush()
+            # Publish atomically without overwriting a concurrent capture.
+            os.link(stream.name, dest)
 
     def token(self, node, filename):
         return self.ssh(node, f"sudo cat {STATE}/api/{filename}", stdin=subprocess.DEVNULL,
@@ -359,6 +464,7 @@ Restart=on-failure
         status = "failed"
         teardown = "failed"
         measurements_passed = False
+        self.provisioning_started = False
         try:
             self.attempt()
             measurements_passed = True
@@ -385,19 +491,26 @@ Restart=on-failure
                     raise RuntimeError(f"{node} VM process {pid} survived teardown")
 
             try:
-                try:
-                    self.per_node(dispose)
-                finally:
-                    if self.topology == "six" and self.expected_sha:
-                        self.vm("lanhub-stop")
+                if self.provisioning_started:
+                    try:
+                        self.per_node(dispose)
+                    finally:
+                        if self.topology == "six" and self.expected_sha:
+                            self.vm("lanhub-stop")
                 teardown = "completed"
                 if measurements_passed:
                     status = "completed"
             finally:
                 save_json(self.output / "attempt.json", {
+                    "training": bool(self.profile),
+                    "fleet_preview": os.environ.get("BENCH_FLEET_PREVIEW") == "1",
+                    "volume_recovery": os.environ.get("BENCH_VOLUME_RECOVERY") == "1",
+                    "previous_sha256": os.environ.get("BENCH_PREVIOUS_BINARY_SHA256"),
+                    "rollout_health": os.environ.get("BENCH_ROLLOUT_HEALTH") == "1",
                     "status": status, "teardown": teardown, "start_utc_ns": start, "end_utc_ns": time.time_ns(),
                     "topology": self.topology, "nodes": self.nodes, "binary_sha256": self.sha,
                     "expected_binary_sha256": self.expected_sha,
+                    "shim_sha256": self.shim_sha, "expected_shim_sha256": self.expected_shim_sha,
                     "image_cache_policy": "preseeded" if os.environ.get("BENCH_RESOURCE_MEASUREMENT") else "setup",
                     "settle_s": SETTLE_SECONDS, "idle_s": IDLE_SECONDS, "peak_s": WORKLOAD_SECONDS,
                     "interval_s": 1,

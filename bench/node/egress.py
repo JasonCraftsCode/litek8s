@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """End-to-end restricted networking test. Run as root only inside a fresh small-host guest."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.server
 import json
@@ -58,6 +59,8 @@ def probe():
         require(reply.status == value, f"expected gateway HTTP {value}, got {reply.status}")
         if value == 200:
             require(reply.read() == b"accepted", "bad backend response")
+        else:
+            require(b"partial" not in reply.read(), "revoked response escaped the gateway")
         conn.close()
     elif action == "udp-send":
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -91,7 +94,9 @@ def probe():
 
 
 def main():
-    require(len(sys.argv) == 4 and sys.argv[1] == "--disposable-vm" and os.getuid() == 0,
+    global IMAGE
+    evidence = Path("revocation.json") if sys.argv[4:] == ["--evidence"] else None
+    require((len(sys.argv) == 4 or evidence is not None) and sys.argv[1] == "--disposable-vm" and os.getuid() == 0,
             "usage: sudo python3 egress.py --disposable-vm /path/to/binary-pair /path/to/resource-images.tar.gz")
     binary = Path(sys.argv[2]).resolve() / "litek8s"
     require(binary.is_file() and binary.with_name("litek8s-shim").is_file(), "missing release pair")
@@ -99,7 +104,14 @@ def main():
             "expected an empty disposable guest")
     with open(sys.argv[3], "rb") as cache:
         digest = hashlib.file_digest(cache, "sha256").hexdigest()
-    require(digest == "22b4eae1be55907aa238863921e0294aef130c79014901c3f95dd8d358eabe37", "unexpected ARM64 image cache")
+    cache = {
+        "aarch64": "22b4eae1be55907aa238863921e0294aef130c79014901c3f95dd8d358eabe37",
+        "x86_64": "5e29458e50f6795993fcb77249659ec25f7d35dba4c417815370f29f5d721737",
+    }[os.uname().machine]
+    require(digest == cache, "unexpected image cache")
+    if os.uname().machine == "x86_64":
+        from probe import busybox_image
+        IMAGE = busybox_image(os.uname().machine)
     os.environ.pop("KUBECONFIG", None)
     os.environ.pop("DOCKER_HOST", None)
     base = Path("/var/lib/litek8s")
@@ -109,7 +121,7 @@ def main():
     print(root)
     images = root / "n/crun/images"
     images.mkdir(parents=True)
-    run("tar", "-xzf", sys.argv[3], "-C", images)
+    run("tar", "-xf", sys.argv[3], "-C", images)
     config = root / "k"
     policy = root / "policy"
 
@@ -186,6 +198,7 @@ def main():
         require(token and ca, "missing projection")
         backend = secrets.token_hex(32)
         seen = []
+        pending, disconnected = threading.Event(), threading.Event()
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -195,6 +208,19 @@ def main():
                 seen.append(self.path == "/items" and self.headers.get("Authorization") == f"Bearer {backend}"
                             and "Cookie" not in self.headers)
                 self.send_response(200)
+                if len(seen) == 3:
+                    # Keep the body incomplete until the proxy hangs up.
+                    self.send_header("Content-Length", "1024")
+                    self.end_headers()
+                    self.wfile.write(b"partial")
+                    self.connection.settimeout(5)
+                    pending.set()
+                    try:
+                        if not self.connection.recv(1):
+                            disconnected.set()
+                    except ConnectionResetError:
+                        disconnected.set()
+                    return
                 self.end_headers()
                 self.wfile.write(b"accepted")
 
@@ -265,6 +291,31 @@ def main():
             backend = secrets.token_hex(32)
             grant({"inventory": dict(route, bearer=backend)})
             check("gateway", 200)
+            readings = []
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                done = threading.Event()
+                if evidence:
+                    from agent_runs import measure
+                    monitor = pool.submit(measure, process.pid, done, readings)
+                try:
+                    grant({"inventory": dict(route, bearer=backend, requestsPerMinute=4)})
+                    active = pool.submit(check, "gateway", 403)
+                    require(pending.wait(3), "no open upstream response")
+                    check("gateway", 429)
+                    require(not disconnected.is_set() and not active.done(), "request ended before withdrawal")
+                    revoked = time.monotonic()
+                    grant({})
+                    require(disconnected.wait(2), "proxy retained a revoked upstream")
+                    elapsed = time.monotonic() - revoked
+                    active.result(timeout=2)
+                finally:
+                    done.set()
+                    if evidence:
+                        monitor.result(timeout=2)
+            check("gateway", 403)
+            # Reauthorization must release the previous concurrency slot.
+            grant({"inventory": dict(route, bearer=backend, requestsPerMinute=4)})
+            check("gateway", 200)
             grant({})
             check("gateway", 403)
             check("udp", [SERVICE, None])
@@ -274,7 +325,7 @@ def main():
                     break
                 time.sleep(0.2)
             check("blocked", 8443)
-            require(seen == [True, True], "expected exactly one authenticated upstream call per key")
+            require(seen == [True] * 4, "unexpected upstream requests or credentials")
             server.shutdown()
         workload = k("-n", "demo", "exec", "client", "--", "env") + k("-n", "demo", "logs", "client")
         require(not any(secret in workload for secret in [original, backend]), "backend secret reached workload")
@@ -287,6 +338,11 @@ def main():
             raise RuntimeError("sandbox tables leaked")
         logs = (root / "server.log").read_text()
         require(not any(secret in logs for secret in [token, other, original, backend]), "credential in logs")
+        if evidence:
+            require(len(readings) > 2 and all(len(r["monitors"]) == 1 for r in readings), "missing revocation samples")
+            with evidence.open("x") as output:
+                json.dump(dict(binary=hashlib.sha256(binary.read_bytes()).hexdigest(), closed_s=elapsed,
+                               authenticated_calls=len(seen), ticks=os.sysconf("SC_CLK_TCK"), samples=readings), output)
         print("restricted egress passed")
 
     except Exception:

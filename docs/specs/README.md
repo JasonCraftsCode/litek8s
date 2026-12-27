@@ -15,6 +15,8 @@ The current project implements the Kubernetes API in Rust. To locate code and te
 | [15 · Pods in microVM](15-bundled-microvm-pods.md) | Proposal for Linux with KVM |
 | [16 · Managing fleets, services and isolated workloads](16-production-and-agents.md) | [Project boundaries](16-production-and-agents.md#proposed-project-boundaries) and [21 implementation drafts and dependencies](16-production-and-agents.md#implementation-specs). Start with [capacity](16a-capacity-benchmarks.md), [release compatibility](16d-release-compatibility.md) and [fleet inventory](16t-multiple-fleets.md). See the [self-service example](16u-application-maintenance.md). |
 
+For a discussion of how these features could work together, see [Access, approvals and costs for people, services and agents](actor-access.md).
+
 The [session tracker](SESSION-TRACKER.md) retains the milestones. The links to `target/` in the reports point to local artifacts from the test machine. The published results are saved in
 [bench/results](../../bench/results/) and [compat](../../compat/).
 

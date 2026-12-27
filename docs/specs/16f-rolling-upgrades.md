@@ -4,9 +4,11 @@
 
 **Before integration** — [16d](16d-release-compatibility.md), [16e](16e-recovery.md)
 
+The [upgrade trial](../spec16-qualification.md) checks container identity and monitor adoption across a binary replacement. The leader controller now stops with its server. A [separate worker trial](../../bench/spec16-worker-reboot.sh) tests blocked eviction, replacement readiness, a real guest reboot and resuming the same maintenance plan.
+
 ## Worker maintenance first
 
-**Roll workers and hosts.** First test in-place agent replacement with unchanged container IDs. For a reboot, cordon, check local data and replacement capacity, call the [Eviction API](https://kubernetes.io/docs/concepts/workloads/pods/disruptions/), respect disruption budgets and wait for healthy replacements. The [prune path](../../src/cluster.rs) deletes Pods directly. The [API](../../src/kube/server.rs) already checks budgets on eviction. Pause on refusal, verify the new boot and runtime, then uncordon. Expose the resumable plan to the [fleet client](16q-fleet.md). Keep scheduling decisions and budget checks in this workflow.
+**Roll workers and hosts.** First test in-place agent replacement with unchanged container IDs. For a reboot, cordon, check local data and replacement capacity, call the [Eviction API](https://kubernetes.io/docs/concepts/workloads/pods/disruptions/), respect disruption budgets and wait for healthy replacements. The [API](../../src/kube/server.rs) already checks budgets on eviction. Pause on refusal. [Worker removal](../../src/cluster.rs) also uses eviction, then uninstalls the agent. For routine maintenance, preserve membership and verify the new boot and runtime before restoring scheduling. Expose the resumable plan to the [fleet client](16q-fleet.md). Keep scheduling decisions and budget checks in this workflow.
 
 Persist the original cordon state, host identity, boot ID, phase and target version. Re-read them on retry. Stop before eviction for an unreplicated local writer without a recovery plan. Treat a disruption-budget refusal as a pause and never substitute deletion. Restore the original scheduling state after verification.
 

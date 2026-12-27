@@ -24,6 +24,34 @@ def fixture(phase, pods, nodes):
 
 
 class Capacity(unittest.TestCase):
+    def test_matching_monitor_and_separate_release_directories(self):
+        with tempfile.TemporaryDirectory() as folder:
+            binary = Path(folder)/"litek8s"
+            old = binary.with_name("old")
+            self.assertIsNone(cap.monitor(old))
+            shim = binary.with_name("litek8s-shim")
+            shim.write_bytes(b"standalone")
+            shim.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "invalid standalone"):
+                cap.monitor(binary)
+            shim.chmod(0o700)
+            self.assertEqual(cap.monitor(binary), cap.sha256(shim))
+            with self.assertRaisesRegex(ValueError, "separate directory"):
+                cap.check_pairs(old, binary)
+
+    def test_includes_monitor_cpu_and_rejects_partial_or_reset_counters(self):
+        row = fixture("churn", 1, ["cap0"])
+        samples = row["nodes"]["cap0"]
+        for s in samples:
+            s["monitor_cpu_us"] = s["time"]*5000
+        self.assertEqual(cap.summarize(row, "churn", 1, True)["cpu_pct"], 1)
+        samples[3]["monitor_cpu_us"] = 0
+        with self.assertRaisesRegex(ValueError, "counter reset"):
+            cap.summarize(row, "churn", 1, True)
+        del samples[3]["monitor_cpu_us"]
+        with self.assertRaisesRegex(ValueError, "incomplete monitor"):
+            cap.summarize(row, "churn", 1, True)
+
     def test_nearest_rank_and_growth(self):
         self.assertEqual(cap.percentile(list(range(1, 101)), .99), 99)
         self.assertFalse(cap.scaling([2, 4, 8])["superlinear"])

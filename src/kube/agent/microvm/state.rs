@@ -163,6 +163,7 @@ pub(super) struct Sandbox {
 }
 
 impl Sandbox {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(super) fn pending(id: String, pod_uid: String, spec: &super::super::runtime::SandboxSpec, asset_fingerprint: String, release: String, budget: VmBudget) -> Self {
         Self {
             version: VERSION,
@@ -195,6 +196,7 @@ impl Sandbox {
         Ok(reservation)
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(super) fn tap(&self) -> String {
         format!("lkv{}", &self.generation()[..12])
     }
@@ -258,6 +260,7 @@ impl Journal {
         Ok(())
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(super) fn lock(&self) -> Result<File> {
         use std::os::fd::AsRawFd;
         let file = OpenOptions::new().write(true).create(true).mode(0o600).custom_flags(libc::O_NOFOLLOW)

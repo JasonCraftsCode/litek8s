@@ -7,9 +7,10 @@ use futures_util::stream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
+use super::super::crun::attachment::{InputTask, input_pipe};
 use super::super::protocol::{Frame, Message, read_control, read_frame, write_control, write_frame};
 use super::super::runtime::{ByteStream, ExecSession};
-use super::stream::{InputTask, confirmed_output, input_pipe};
+use super::stream::confirmed_output;
 use super::wire::{MAX_CONTROL_FRAME, Operation, Reply, Request, STREAM, VERSION};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);

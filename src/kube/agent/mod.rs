@@ -1257,6 +1257,7 @@ impl<R: PodRuntime> Agent<R> {
         let mut reader = BufReader::new(reader);
         let (tx, mut rx) = mpsc::channel::<Frame>(1024);
         let mut features: Vec<String> = crate::obs::AGENT_FEATURES.iter().map(|f| f.to_string()).collect();
+        features.push(protocol::ROLLOUT_SAMPLE_FEATURE.into());
         let mut node = self.config.node.clone();
         if let Some(report) = self.resources.lock().unwrap().as_ref() {
             features.push(pressure::FEATURE.into());
@@ -1610,6 +1611,9 @@ impl<R: PodRuntime> Agent<R> {
             }
             Message::MachineReport { stream, what } => {
                 self.spawn_stream(link, stream, move |agent, link, _input| obs::machine_report(agent, link, stream, what));
+            }
+            Message::RolloutSample { stream, pod_uid, port, signal } => {
+                self.spawn_stream(link, stream, move |agent, link, _| obs::rollout_sample(agent, link, stream, pod_uid, port, signal));
             }
             Message::PortForward { stream, pod_uid, port } => {
                 let target = self.views.lock().unwrap().get(&pod_uid).and_then(|v| Some((v.sandbox.clone()?, v.ip.clone())));
@@ -2142,43 +2146,70 @@ async fn port_forward_stream<R: PodRuntime>(
         let command = vec!["nc".to_string(), "127.0.0.1".to_string(), port.to_string()];
         return exec_stream(agent, link, stream, Ok(sandbox), command, true, false, input).await;
     };
-    let mut input = input;
     let _ = conn.set_nodelay(true);
-    let (mut r, mut w) = conn.into_split();
-    let tx = link.tx.clone();
-    let reader = tokio::spawn(async move {
+    relay_socket(conn, link.tx.clone(), stream, input).await;
+    finish(&link, stream, None, None).await;
+}
+
+async fn relay_socket(
+    mut conn: tokio::net::TcpStream,
+    tx: mpsc::Sender<Frame>,
+    stream: u32,
+    mut input: mpsc::UnboundedReceiver<StreamInput>,
+) {
+    // Both directions belong to the stream. Cancelling it drops the socket
+    // even when the pod is silent or either write is backpressured.
+    let (mut r, mut w) = conn.split();
+    let reader = async {
         let mut buf = vec![0u8; 32 * 1024];
-        loop {
-            match tokio::io::AsyncReadExt::read(&mut r, &mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if tx.send(Frame::Data { stream, channel: 1, bytes: Bytes::copy_from_slice(&buf[..n]) }).await.is_err() {
-                        break;
-                    }
-                }
+        while let Ok(n) = tokio::io::AsyncReadExt::read(&mut r, &mut buf).await {
+            if n == 0 || tx.send(Frame::Data { stream, channel: 1, bytes: Bytes::copy_from_slice(&buf[..n]) }).await.is_err() {
+                break;
             }
         }
-    });
-    let mut reader = reader;
-    loop {
-        tokio::select! {
-            _ = &mut reader => break,
-            msg = input.recv() => match msg {
-                Some(StreamInput::Data(_, bytes)) => {
+    };
+    let writer = async {
+        while let Some(msg) = input.recv().await {
+            match msg {
+                StreamInput::Data(_, bytes) => {
                     if w.write_all(&bytes).await.is_err() {
                         break;
                     }
                 }
-                Some(StreamInput::Close) => {
+                StreamInput::Close => {
+                    // Only half-close: the pod may reply after seeing EOF.
                     let _ = w.shutdown().await;
                 }
-                Some(StreamInput::Resize(..)) => {}
-                None => break,
-            },
+                StreamInput::Resize(..) => {}
+            }
         }
+    };
+    tokio::select! {
+        _ = reader => {}
+        _ = writer => {}
     }
-    reader.abort();
-    finish(&link, stream, None, None).await;
+}
+
+#[tokio::test]
+async fn port_forward_socket_half_close_then_cancel_quiet_reader() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let conn = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (mut pod, _) = listener.accept().await.unwrap();
+    let (tx, mut frames) = mpsc::channel(1);
+    let (input, rx) = mpsc::unbounded_channel();
+    let relay = tokio::spawn(relay_socket(conn, tx, 7, rx));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        input.send(StreamInput::Close).unwrap();
+        assert_eq!(pod.read(&mut [0]).await.unwrap(), 0);
+        pod.write_all(b"x").await.unwrap();
+        assert!(matches!(frames.recv().await, Some(Frame::Data { stream: 7, bytes, .. }) if &bytes[..] == b"x"));
+        relay.abort();
+        assert!(relay.await.unwrap_err().is_cancelled());
+        assert!(frames.recv().await.is_none());
+    }).await.unwrap();
 }
 
 // ---------------------------------------------------------------------------

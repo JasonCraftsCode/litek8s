@@ -4,6 +4,8 @@
 
 **Before integration** — [16d](16d-release-compatibility.md)
 
+The [ARM64 drills](../spec16-qualification.md) cover WAL and Raft recovery, a CSI hostpath snapshot and an encrypted etcd export with server identity and Secret. The [two-volume trial](../spec16-core.md) fences the source before restoring a payload, a receipt and an offline SQLite database. The replacement reads the acknowledged data and commits another transaction. Live multi-writer databases and cross-provider snapshots remain untested.
+
 ## First recovery drill
 
 **Back up a recovery set.** Start with the documented stopped-server [WAL](../wal-encryption.md) workflow and a quiesced [local volume](../local-volumes.md) on one node. Add a consistent committed [Raft](../raft-encryption.md) export with fresh membership on restore and a separate [external etcd](../etcd-encryption.md) snapshot path. Include PKI, version, configuration, key references, volume-to-claim mapping and checksums. Coordinate database backups, registry blobs, forge and OpenBao snapshots. Encrypt off-node copies and keep recovery keys separately. Restore into a fenced, empty cluster with external writes disabled. Verify a Secret, a data checksum, an image pull and a real application request before cutover. Record recovery time and data loss. Test missing keys and corruption.

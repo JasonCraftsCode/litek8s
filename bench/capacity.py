@@ -35,6 +35,21 @@ def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def monitor(binary):
+    sibling = binary.with_name("litek8s-shim")
+    if not sibling.exists() and not sibling.is_symlink():
+        return None  # Older releases embed the monitor.
+    if not sibling.is_file() or not os.access(sibling, os.X_OK):
+        raise ValueError(f"invalid standalone monitor {sibling}")
+    return sha256(sibling)
+
+
+def check_pairs(previous, candidate):
+    if (previous.resolve() != candidate.resolve()
+            and previous.parent.resolve() == candidate.parent.resolve() and monitor(previous)):
+        raise ValueError("stage each binary with its matching standalone monitor in a separate directory")
+
+
 def host_memory():
     if platform.system() == "Linux":
         return next(l for l in Path("/proc/meminfo").read_text().splitlines() if l.startswith("MemAvailable:"))
@@ -56,6 +71,7 @@ def scenarios():
 class Cluster:
     def __init__(self, output, scratch, nodes, binary, digest, flags, seed):
         self.output, self.nodes, self.binary, self.digest = output, nodes, binary, digest
+        self.shim = monitor(binary)
         self.flags, self.seed = flags, seed
         self.env = dict(os.environ, BENCH_WORK=str(scratch), BENCH_DISK="8G", BENCH_DATA_DISK="8G",
                         BENCH_DISK_CACHE="none", BENCH_VM_ARCH="amd64" if platform.machine() == "x86_64" else "arm64")
@@ -76,6 +92,10 @@ class Cluster:
         lan = [f"192.168.77.{11+i}"] if len(self.nodes) > 1 else []
         self.vm("up", node, str(22550+i), "512", "1", *lan)
         self.vm("scp", node, self.binary, "/tmp/litek8s")
+        if self.shim:
+            self.vm("scp", node, self.binary.with_name("litek8s-shim"), "/tmp/litek8s-shim")
+            self.ssh(node, f"echo '{self.shim}  /tmp/litek8s-shim' | sha256sum -c && "
+                           "sudo install /tmp/litek8s-shim /usr/local/bin/litek8s-shim")
         for name in ("capacity.py", "probe.py"):
             self.vm("scp", node, HERE / "node" / name, f"/tmp/{name}")
         profile = self.ssh(node, f"""set -eu
@@ -176,7 +196,7 @@ KillMode=process
             self.start(i)
         roles = self.guest("roles", *self.nodes)
         save(self.output / "trial.json", {"roles": roles, "profiles": profiles, "flags": self.flags,
-             "sha256": self.digest, "startup_ms": (time.monotonic()-start)*1000})
+             "sha256": self.digest, "shim_sha256": self.shim, "startup_ms": (time.monotonic()-start)*1000})
         self.measure("idle", [])
         for generation, (name, namespaces, series, pods, logs) in enumerate(scenarios()):
             if name == "warm-1":
@@ -214,6 +234,7 @@ def matrix(settings):
 
 
 def run(args):
+    check_pairs(args.previous, args.candidate)
     image = os.environ.get("BENCH_IMAGE_SHA256", "")
     if not re.fullmatch("[0-9a-f]{64}", image):
         raise ValueError("set BENCH_IMAGE_SHA256 to the pinned Ubuntu guest digest")
@@ -242,7 +263,8 @@ def run(args):
                 "workers": [0, 1, 2, 4], "profile": "release", "seed": args.seed, "feature": args.feature,
                 "image": image, "host": platform.uname()._asdict(), "ready_ms": args.ready_ms,
                 "api_ms": args.api_ms, "floor_mib": args.floor_mib,
-                "previous": sha256(args.previous), "candidate": sha256(args.candidate)}
+                "previous": sha256(args.previous), "candidate": sha256(args.candidate),
+                "previous_shim": monitor(args.previous), "candidate_shim": monitor(args.candidate)}
     args.output.mkdir()
     save(args.output / "run.json", settings)
     cache = args.output.resolve() / "images"
@@ -273,14 +295,20 @@ def summarize(row, name, count, candidate):
     if len(row["ready_ms"]) != count or set(row["roles"]) != set(samples) or not samples:
         raise ValueError(f"missing readiness or node measurements in {name}")
     cpu_us, peak_cpu, mesh, core, total, processes = 0, 0, 0, 0, 0, 0
+    has_monitor = {"monitor_cpu_us" in s for group in samples.values() for s in group}
+    if len(has_monitor) > 1:
+        raise ValueError("incomplete monitor CPU counters")
     for group in samples.values():
         if (len(group) != seconds+1 or len({s["pid"] for s in group}) != 1
                 or any(abs(b["time"]-a["time"]-1) > .25 for a, b in zip(group, group[1:]))
                 or any(not (0 < s["core_kib"] <= s["all_kib"] and s["cgroup_bytes"] > 0) for s in group)):
             raise ValueError(f"incomplete sampling window in {name}")
-        cpu = group[-1]["cpu_us"]-group[0]["cpu_us"]
-        if cpu < 0:
+        if any(b[key] < a[key] for a, b in zip(group, group[1:])
+               for key in ("cpu_us", "monitor_cpu_us") if key in a):
             raise ValueError("CPU counter reset")
+        core_cpu = group[-1]["cpu_us"]-group[0]["cpu_us"]
+        monitor_cpu = group[-1].get("monitor_cpu_us", 0)-group[0].get("monitor_cpu_us", 0)
+        cpu = core_cpu + monitor_cpu
         cpu_us += cpu
         peak_cpu = max(peak_cpu, cpu / seconds / 10000)
         mesh += group[-1]["mesh_tx_bytes"]-group[0]["mesh_tx_bytes"]
@@ -336,6 +364,8 @@ def report(directory):
     for topology, nodes, _, lane, folder in matrix(settings):
         root = directory/folder
         info = read(root/"trial.json")
+        if info.get("shim_sha256") != settings.get("previous_shim" if lane == "previous" else "candidate_shim"):
+            raise ValueError(f"unmatched monitor in {folder}")
         if (len(info["profiles"]) != len(nodes) or not all(info["profiles"]) or set(info["roles"]) != set(nodes) or info["sha256"] != settings["previous" if lane == "previous" else "candidate"]
                 or info["flags"] != (settings["feature"] if lane == "enabled" else [])
                 or profiles.setdefault(topology, info["profiles"]) != info["profiles"]):
@@ -343,6 +373,8 @@ def report(directory):
         rows = {}
         for phase, _, _, pods, _ in [("idle", 0, 0, 0, 0), *scenarios(), ("released", 0, 0, 0, 0)]:
             raw = read(root/f"{phase}.json")
+            if info.get("shim_sha256") and any("monitor_cpu_us" not in s for g in raw["nodes"].values() for s in g):
+                raise ValueError(f"missing standalone monitor counters in {folder}/{phase}")
             expected = ["single"] if len(nodes) == 1 else ["follower", "follower", "leader"]+["worker"]*(len(nodes)-3)
             if set(raw["nodes"]) != set(nodes) or sorted(raw["roles"].values()) != expected:
                 raise ValueError(f"missing nodes in {folder}/{phase}")

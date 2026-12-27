@@ -1,0 +1,28 @@
+db6302aac8a0a7da36eca905ab034febce3857c53570764d43a74c3db9c95bf4  results/existing.profdata
+Profile overlap information for base_profile: /results/existing.profdata and test_profile: /results/kubernetes.profdata
+Program level:
+  # of functions overlap: 124414
+  # of functions mismatch: 959
+  # of functions only in test_profile: 30916
+  Edge profile overlap: 74.669%
+  Mismatched count percentage (Edge): 6.278%
+  Percentage of Edge profile only in test_profile: 10.293%
+  Edge profile base count sum: 16265052844
+  Edge profile test count sum: 15283796946
+  IndirectCall profile overlap: 76.558%
+  Mismatched count percentage (IndirectCall): 2.900%
+  Percentage of IndirectCall profile only in test_profile: 4.518%
+  IndirectCall profile base count sum: 35603796
+  IndirectCall profile test count sum: 34111198
+  MemOP profile overlap: 83.487%
+  Mismatched count percentage (MemOP): 10.587%
+  Percentage of MemOP profile only in test_profile: 3.535%
+  MemOP profile base count sum: 623770659
+  MemOP profile test count sum: 618528948
+Profile overlap information for base_profile: /results/kubernetes.profdata and test_profile: /results/kubernetes.profdata
+Program level:
+  # of functions overlap: 156289
+  Edge profile overlap: 100.000%
+  Edge profile base count sum: 15283796946
+  Edge profile test count sum: 15283796946
+  IndirectCall profile overlap: 100.000%

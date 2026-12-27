@@ -18,6 +18,12 @@ Los saltos de versión, los clústeres mixtos en producción y la reversión
 completa de aplicaciones siguen sin verificar.
 No hay compromiso de soporte para producción.
 
+El mismo comando detiene un votante antiguo, confirma una escritura con el quórum restante, actualiza el votante detenido y comprueba que se pone al día. Después prueba la recuperación de WAL en un servidor y la restauración de Raft con tres votantes tras un cambio de líder. La prueba elimina el estado original, rechaza la restauración sin aislamiento previo, una clave incorrecta y un manifiesto truncado, comprueba siete registros confirmados y sus UID en cada servidor restaurado y verifica una escritura nueva. La prueba de aplicación restaura una base de datos SQLite archivada por separado, comprueba su integridad y la lee mediante un punto de acceso HTTP local. Los objetos del volumen vinculado se comprueban por separado. En [pruebas independientes con máquinas virtuales Linux](spec16-qualification.md) se vuelve a montar un volumen en un Pod nuevo y se reinicia un nodo de trabajo después de que un presupuesto de interrupción bloquee el desalojo.
+
+La prueba de compatibilidad también ejecuta toda la suite de HA con la salida de los procesos en segundo plano. Falla si detecta un pánico de Tokio, aunque el ejecutor de Rust indique que todas las pruebas pasaron. Comprueba que terminó la prueba de escrituras confirmadas y reanudación de la observación.
+
+Cada resultado JSON indica la duración total, el tiempo de restauración y los segundos de CPU de los subprocesos de litek8s. Las mediciones corresponden a la prueba desechable y no garantizan tiempos de recuperación.
+
 ## Comprobar un servidor detenido
 
 ```sh

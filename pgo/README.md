@@ -7,13 +7,19 @@ executable in its guest image.
 
 ## Linux ARM64
 
-The [ARM64 measurements](../bench/results/2026-12-16-release-pgo/arm64.md)
-cover source `9ebdf6568cf34ffb8278af53d316d5a6f89ed405` with Rust 1.100.1
-and LLVM 23.1.5. The server profile weights the worker, Raft follower,
+The [ARM64 measurements](../bench/results/2026-12-26-native-pgo/arm64/README.md)
+use Rust 1.100.1 and LLVM 23.1.5. The [rollout comparison build](../bench/results/2026-12-26-spec16-arm64/qualification/receipt.json)
+uses snapshot `fe9723ca1ee161cd34f0a9caa1eff42a7b0b0810`. The training
+snapshot preceded the HA lease shutdown fix. The server profile weights the worker, Raft follower,
 single node and Raft leader in the ratio 4:3:2:1. Training verifies
 admission policy mutation, in-place container resize and HPA scale-up
 using Pod memory metrics. The eight monitor profiles merge separately.
 The standalone shim ships unprofiled.
+
+The qualified server uses optimization level 3. Retrain before changing the
+level. Substituting this profile at `s` gave [negligible overlap](../bench/results/2026-12-26-native-pgo/arm64/overlap.txt)
+on ARM64. Use the source digest to compare the build inputs of a subsequent
+commit with this snapshot.
 
 For a new qualification, update the compressed profile and its three
 SHA-256 files together. Run `bash dev/release/qualification-inputs.sh
@@ -27,6 +33,10 @@ with PGO, then the bundled LLD linker groups frequently executed functions.
 This applies to the ARM64 and AMD64 server binaries, including the ARM64
 guest shipped on macOS. The standalone monitor and VMM retain their own
 builds. Requalify the ordered binaries after changing build inputs.
+The ARM64 server profile also selects a small list of functions observed
+in a three-voter write workload. The list is tied to the compiler profile
+digest and only changes linker placement. Use `LITEK8S_PGO_ORDER=profile`
+to compare against the original ordering with the same compiler profile.
 See the [PGO procedure](../bench/PGO.md) for training and verification.
 
 Local profiled builds need Python 3.9+ and `rustup component add llvm-tools-preview`.
@@ -35,8 +45,11 @@ build and a custom profile.
 
 ## Linux AMD64
 
-The [AMD64 measurements](../bench/results/2026-12-16-release-pgo/amd64/README.md)
-use the same server toolchain and release inputs as ARM64. The guest
+The [AMD64 measurements](../bench/results/2026-12-26-native-pgo/amd64/README.md)
+use the same server toolchain and release inputs as ARM64. The
+[rollout comparison build](../bench/results/2026-12-26-spec16-amd64/qualification/receipt.json)
+uses snapshot `fe9723ca1ee161cd34f0a9caa1eff42a7b0b0810` and the native
+level 3 profile trained before the lease shutdown fix. The guest
 service, worker, follower, single node and leader have relative priorities
 9:8:6:4:2. The guest service runs inside a dedicated KVM Pod during training.
 
@@ -60,6 +73,6 @@ The release workflow performs these steps automatically.
 )
 ```
 
-[Server measurements](../bench/results/2026-12-16-release-pgo/README.md) ·
+[Server measurements](../bench/results/2026-12-26-native-pgo/README.md) ·
 [VMM measurements](../bench/results/2026-12-15-standalone-pgo/vmm.md) ·
 [Shim comparison](../bench/results/2026-12-15-standalone-pgo/shim.md)

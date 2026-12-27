@@ -69,8 +69,10 @@ case "$mode" in
 from fractions import Fraction
 import sys
 
-ratios = [Fraction(int(priority), int(count))
-          for priority, count in zip(sys.argv[1].split(), sys.argv[2:], strict=True)]
+priorities, counts = sys.argv[1].split(), sys.argv[2:]
+if len(priorities) != len(counts):
+    sys.exit("Expected one execution count per workload priority.")
+ratios = [Fraction(int(priority), int(count)) for priority, count in zip(priorities, counts)]
 scale = 10 / min(ratios)
 print(*(round(ratio * scale) for ratio in ratios))
 PY
@@ -83,9 +85,15 @@ PY
             inputs+=("--weighted-input=${weights[$i]},$out/$workload.profdata")
         done
         "$profdata" merge -o "$out/$profile" "${inputs[@]}"
+        roles="$out/${profile%.profdata}.roles.gz"
+        python3 dev/pgo/order.py --llvm-profdata "$profdata" --output "$roles" "${workloads[@]}"
         if [[ "$mode" == merge || "$mode" == merge-microvm ]]; then exit 0; fi
         # Use the release wrapper's content-addressed profile and link order.
         export LITEK8S_PGO_PROFILE="$out/$profile"
+        # Keep release ordering unless the caller requests this map or supplies a path.
+        if [[ ${LITEK8S_PGO_ROLES:-} == auto ]]; then
+            export LITEK8S_PGO_ROLES="$roles"
+        fi
         ;;
     *) echo "unknown build mode: $mode" >&2; exit 2 ;;
 esac

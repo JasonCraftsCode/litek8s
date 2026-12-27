@@ -1,5 +1,5 @@
-//! Explicitly trusted, namespace-approved OCI image. It gets no provider
-//! authorization. Never resubmit a live Job after an ambiguous API response.
+//! Explicitly trusted, namespace-approved OCI image. A projected identity
+//! still requires an independent grant for this exact Job, account and Pod.
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -17,6 +17,10 @@ const APPROVED: &str = "litek8s.dev/trusted-agent-image";
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Live {
     pub image: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_gateway: bool,
     job_uid: Option<String>,
     account_uid: Option<String>,
     host_revision: Option<String>,
@@ -52,9 +56,13 @@ fn approved_image(ns: &Value, owner: &Owner) -> Result<String> {
     Ok(image.into())
 }
 
-async fn image(ep: &Endpoint, owner: &Owner) -> Result<String> {
+async fn approval(ep: &Endpoint, owner: &Owner) -> Result<(String, Option<String>, bool)> {
     let ns = ep.json(Method::GET, &format!("/api/v1/namespaces/{}", owner.namespace), None).await?;
-    approved_image(&ns, owner)
+    let route = ns["metadata"]["annotations"]["litek8s.dev/trusted-agent-route"].as_str();
+    ensure!(route.is_none_or(|r| !r.is_empty() && r.len() <= 128 && r.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))), "invalid trusted agent route");
+    let gateway = &ns["metadata"]["annotations"]["litek8s.dev/trusted-agent-gateway"];
+    ensure!(gateway.is_null() || (gateway == "agentgateway" && route.is_some()), "invalid trusted agent gateway");
+    Ok((approved_image(&ns, owner)?, route.map(str::to_owned), !gateway.is_null()))
 }
 
 pub(super) async fn prepare(ep: &Endpoint, run: &mut Run) -> Result<()> {
@@ -63,8 +71,11 @@ pub(super) async fn prepare(ep: &Endpoint, run: &mut Run) -> Result<()> {
     } else {
         None
     };
+    let (image, route, shared_gateway) = approval(ep, &run.owner).await?;
     run.live = Some(Live {
-        image: image(ep, &run.owner).await?,
+        image,
+        route,
+        shared_gateway,
         job_uid: None,
         account_uid: None,
         host_revision,
@@ -191,6 +202,8 @@ impl<'a> Client<'a> {
                 && pod["automountServiceAccountToken"] == false
                 && pod["containers"].as_array().is_some_and(|c| c.len() == 1)
                 && pod["containers"][0]["image"] == expected["containers"][0]["image"]
+                && spec["template"]["metadata"]["annotations"]["litek8s.dev/egress-route"]
+                    == template["job"]["spec"]["template"]["metadata"]["annotations"]["litek8s.dev/egress-route"]
                 && pod["volumes"] == expected["volumes"]
                 && pod["initContainers"].is_null()
                 && pod["containers"][0]["env"].is_null()
@@ -202,7 +215,8 @@ impl<'a> Client<'a> {
             "admission changed the trusted Job boundary"
         );
         let live = run.live.as_mut().unwrap();
-        ensure!(image(self.ep, &run.owner).await? == live.image, "trusted image approval changed");
+        let (image, route, shared_gateway) = approval(self.ep, &run.owner).await?;
+        ensure!(image == live.image && route == live.route && shared_gateway == live.shared_gateway, "trusted image or route approval changed");
         let sa = get(self.ep, &format!("{}/{}", self.accounts, self.name)).await?.context("ServiceAccount missing")?;
         ensure!(live.account_uid.as_deref() == Some(uid(&sa)?) && sa["metadata"]["deletionTimestamp"].is_null(), "ServiceAccount changed");
         if live.requires_image_grant {

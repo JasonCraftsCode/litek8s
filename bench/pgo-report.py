@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import math
 import pathlib
 import statistics
 
@@ -76,6 +77,11 @@ for topology in roles:
     pgo = [row for row in rows if row["stage"] == candidate]
     if len(stock) != 3 or len(pgo) != 3 or any(row["topology"] != topology for row in rows):
         parser.error(f"expected three {baseline} and three {candidate} results for {topology}")
+    if any("binary_sha256" in row for row in rows):
+        for build, samples in ((baseline, stock), (candidate, pgo)):
+            expected = hashlib.sha256((args.build_dir / build).read_bytes()).hexdigest()
+            if any(row.get("binary_sha256") != expected for row in samples):
+                parser.error(f"{topology} did not run the expected {build} executable")
     if topology == "shim" or args.microvm:
         # Older single-executable baselines have no separate monitor.
         digests = set()
@@ -288,6 +294,24 @@ for topology in roles:
     if topology != "worker":
         metric("Pod LIST p50", "ms", 1, "list_pods", "p50_ms")
         metric("Pod LIST p99", "ms", 1, "list_pods", "p99_ms")
+        samples = [row["list_pods"] for row in rows]
+        if any("samples" in sample for sample in samples):
+            paced = samples[0].get("samples")
+            if type(paced) is not int or paced <= 0 or any(
+                    type(sample.get("samples")) is not int or sample["samples"] != paced
+                    for sample in samples):
+                parser.error(f"expected matching paced Pod LIST counts for {topology}")
+        if any(key.startswith("batch_") for sample in samples for key in sample):
+            count = samples[0].get("batch_requests")
+            if type(count) is not int or not 1 <= count <= 100_000 or any(
+                    type(sample.get("batch_requests")) is not int or sample["batch_requests"] != count
+                    or type(sample.get("batch_cpu_usec")) is not int or sample["batch_cpu_usec"] <= 0
+                    or type(sample.get("batch_ms")) not in (float, int)
+                    or not math.isfinite(sample["batch_ms"]) or sample["batch_ms"] <= 0
+                    for sample in samples):
+                parser.error(f"expected matching Pod LIST batches with positive CPU and elapsed time for {topology}")
+            metric(f"Service CPU per LIST over {count} requests", "µs", 1/count, "list_pods", "batch_cpu_usec")
+            metric(f"Elapsed time for {count} LISTs", "ms", 1, "list_pods", "batch_ms")
     for label, key in (("Deploy", "deploy_ms"), ("Rollout", "rollout_ms"),
                        ("Pod recovery", "pod_recovery_ms")):
         metric(label, "s", 0.001, key)

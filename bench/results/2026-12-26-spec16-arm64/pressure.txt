@@ -1,0 +1,82 @@
+8704ee5d3267dafa457d978c63dca1a6bb111890d5863eaa9835d2858be29394  litek8s
+Ready=True
+MemoryPressure=Unknown
+DiskPressure=False
+PIDPressure=False
+MemoryPressure=False
+pod/resident created
+pod/resident condition met
+MemoryPressure=True
+pod/pending created
+pod/resident condition met
+DiskPressure=True
+PIDPressure=True
+pressure_clock 100
+pressure_sample 67.02 32004 9 1603
+pressure_sample 69.09 32004 9 1603
+pressure_sample 71.16 32004 10 1603
+pressure_sample 73.24 32004 10 1603
+pressure_sample 75.31 32004 10 1603
+pressure_sample 77.38 32068 10 1603
+pressure_sample 79.46 32068 11 1603
+pressure_sample 81.53 32068 11 1603
+pressure_sample 83.61 32068 11 1603
+pressure_sample 85.68 32068 11 1603
+pressure_sample 87.75 32068 11 1603
+pressure_sample 89.83 32068 11 1603
+pressure_sample 91.90 32068 11 1603
+pressure_sample 93.97 32076 11 1603
+pressure_sample 96.05 32076 12 1603
+pressure_sample 98.12 32076 12 1603
+pressure_sample 100.19 32076 12 1603
+pressure_sample 102.26 32076 12 1603
+pressure_sample 104.33 32076 12 1603
+pressure_sample 106.41 32104 13 1603
+pressure_sample 108.48 32120 13 1603
+pressure_sample 110.55 32120 13 1603
+pressure_sample 112.62 32120 13 1603
+pressure_sample 114.69 32120 13 1603
+pressure_sample 116.76 32124 13 1603
+pressure_sample 118.84 32124 13 1603
+pressure_sample 120.91 32124 14 1603
+pressure_sample 122.98 32124 14 1603
+pressure_sample 125.06 32124 14 1603
+pressure_sample 127.13 32140 14 1603
+pressure_sample 129.21 32140 14 1603
+pressure_sample 131.29 32140 14 1603
+pressure_sample 133.36 32140 15 1603
+pressure_sample 135.43 32144 16 1603
+pressure_sample 137.50 32144 16 1603
+pressure_sample 139.57 32144 16 1603
+pressure_sample 141.64 32116 16 1603
+pressure_sample 143.72 32144 16 1603
+pressure_sample 145.79 32144 16 1603
+pressure_sample 147.87 32144 16 1603
+pressure_sample 149.94 32144 17 1603
+pressure_sample 152.02 32144 17 1603
+pressure_sample 154.09 32144 17 1603
+pressure_sample 156.17 32144 17 1603
+pressure_sample 158.25 32152 17 1603
+pressure_sample 160.32 32152 17 1603
+pressure_sample 162.40 32152 17 1603
+pressure_sample 164.48 32240 17 1603
+pressure_sample 166.56 32240 18 1603
+pressure_sample 168.63 32240 18 1603
+pressure_sample 170.70 32240 18 1603
+pressure_sample 172.78 32240 18 1603
+pressure_sample 174.85 32248 18 1603
+pressure_sample 176.92 32248 18 1603
+pressure_sample 179.00 32220 18 1603
+pressure_sample 181.07 32248 19 1603
+pressure_sample 183.14 32248 19 1603
+pressure_sample 185.21 32248 19 1603
+MemoryPressure=True
+DiskPressure=True
+PIDPressure=True
+MemoryPressure=False
+DiskPressure=False
+PIDPressure=False
+pod/pending condition met
+pod "pending" deleted
+pod "resident" deleted
+Pressure eviction, API availability, Lease renewal and stabilized recovery passed

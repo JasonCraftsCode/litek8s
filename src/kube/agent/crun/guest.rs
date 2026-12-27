@@ -1,6 +1,6 @@
 //! Guest-side crun execution for Linux Pod sandboxes.
 
-pub(super) mod attachment;
+mod attachment;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
+pub(super) use super::attachment::validate_id;
 use super::super::microvm::pool::{GuestMode, WorkloadPool};
 use super::super::microvm::wire::Network as GuestNetwork;
 use super::super::runtime::{ContainerInfo, ContainerSpec, GuestMemoryVolume, LABEL_POD_UID, LABEL_ROLE, MountSource, PodRuntime, Propagation, RuntimeContainer, SandboxInfo, SandboxSpec};
@@ -501,14 +502,6 @@ fn shared_container_spec(spec: &ContainerSpec) -> Result<ContainerSpec> {
     let mut spec = spec.clone();
     spec.cap_drop.push("NET_RAW".into());
     Ok(spec)
-}
-
-pub(super) fn validate_id(id: &str) -> Result<()> {
-    ensure!(
-        id.len() == 32 && id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
-        "invalid guest object ID {id:?}"
-    );
-    Ok(())
 }
 
 fn ensure_not_retired(root: &Path, id: &str) -> Result<()> {

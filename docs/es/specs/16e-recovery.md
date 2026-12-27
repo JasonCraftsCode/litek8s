@@ -4,6 +4,8 @@
 
 **Antes de integrar** — [16d](16d-release-compatibility.md)
 
+Las [pruebas ARM64](../spec16-qualification.md) cubren WAL y Raft, una instantánea CSI hostpath y la exportación de etcd cifrado con identidad del servidor y Secret. La [prueba con dos volúmenes](../spec16-core.md) aísla el origen antes de restaurar los datos, un recibo y una base SQLite fuera de línea. El destino lee los datos confirmados y confirma otra transacción. Quedan sin probar las bases activas con varios escritores y las instantáneas entre proveedores.
+
 ## Primer simulacro de recuperación
 
 **Copia integral de recuperación.** Empezar con el procedimiento documentado de [WAL](../wal-encryption.md) con el servidor detenido y un [volumen local](../local-volumes.md) sin escrituras en un nodo. Añadir una exportación consistente del estado confirmado de [Raft](../raft-encryption.md) con nuevos miembros al restaurar y una vía separada para instantáneas de [etcd externo](../etcd-encryption.md). Incluir PKI, versión, configuración, referencias a claves, correspondencia de volúmenes y solicitudes, y sumas de verificación. Coordinar copias de bases de datos, blobs del registro, repositorios e instantáneas de OpenBao. Cifrar las copias fuera del nodo y guardar las claves por separado. Restaurar en un clúster vacío y aislado con escrituras externas deshabilitadas. Verificar un Secret, una suma de datos, una descarga de imagen y una solicitud real a la aplicación antes de transferir el servicio. Registrar tiempo de recuperación y pérdida de datos. Probar claves ausentes y datos corruptos.

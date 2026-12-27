@@ -20,7 +20,7 @@ def run_matrix(root, binaries, work, verified=False, builds=None, topologies=Non
            "BENCH_RESOURCE_TRIAL": "1", "BENCH_RESOURCE_MEASUREMENT": "1",
            "BENCH_LAN_PORT": "58200", "PORT_KUBECRUN": "22680"}
     for flag in ["BENCH_TRAIN_PROFILES", "BENCH_VERIFY_HPA", "BENCH_LAN_MCAST",
-                 "BENCH_EXPECTED_BINARY_SHA256", "BENCH_TRAIN_LEADER_STOCK"]:
+                 "BENCH_EXPECTED_BINARY_SHA256", "BENCH_EXPECTED_SHIM_SHA256", "BENCH_TRAIN_LEADER_STOCK"]:
         env.pop(flag, None)
     for node in ["kubecrun", *(f"lk{i}" for i in range(1, 7))]:
         if env.get(f"BENCH_HOST_{node}"):
@@ -39,7 +39,7 @@ def run_matrix(root, binaries, work, verified=False, builds=None, topologies=Non
             summary.check_approval(receipt.parent, provenance)
         if provenance["revision"] != revision or hashlib.sha256(binary.read_bytes()).hexdigest() != sha:
             raise RuntimeError(f"{key} retail binary checksum does not match provenance")
-        inputs[key] = (revision, binary, sha)
+        inputs[key] = (revision, binary, sha, provenance.get("shim_sha256"))
     if not inputs:
         raise RuntimeError("no approved binaries selected")
 
@@ -61,7 +61,7 @@ def run_matrix(root, binaries, work, verified=False, builds=None, topologies=Non
             for key in runs[offset:] + runs[:offset]:
                 if key not in inputs:
                     continue
-                revision, binary, sha = inputs[key]
+                revision, binary, sha, shim_sha = inputs[key]
                 parent = root / "raw/trials" / topology / key / f"round-{round_number:02}"
                 if any(summary.read(path)["status"] == "completed"
                        for path in parent.glob("*/attempt.json")):
@@ -74,6 +74,8 @@ def run_matrix(root, binaries, work, verified=False, builds=None, topologies=Non
                         HERE / "ha.sh", "resource-trial", "lk1", "22690", binary, attempt]
                     print(f"{tag} round {round_number} {key} {topology}", flush=True)
                     run_env = {**env, "OUT": str(attempt), "LITEK8S_BIN": str(binary), "LITEK8S_COMMIT": revision}
+                    if shim_sha is not None:
+                        run_env["BENCH_EXPECTED_SHIM_SHA256"] = shim_sha
                     qualification = root / "raw/build" / key / "retail-receipt.json"
                     if qualification.is_file():
                         run_env["BENCH_RETAIL_PGO_RECEIPT"] = str(qualification.resolve())

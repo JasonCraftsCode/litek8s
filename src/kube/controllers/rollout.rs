@@ -12,7 +12,12 @@ use sha2::{Digest, Sha256};
 use super::Requeue;
 use super::util::{self, i, s};
 use crate::kube::server::{ApiError, ApiState};
-use crate::obs::tsdb::{self, MatchOp, Matcher};
+#[cfg(test)]
+use crate::obs::tsdb;
+use crate::obs::tsdb::{MatchOp, Matcher};
+
+mod application;
+pub(super) use application::Jobs;
 
 pub(crate) const GROUP: &str = "rollouts.litek8s.dev";
 pub(crate) const PLURAL: &str = "rolloutpolicies";
@@ -64,6 +69,7 @@ pub(crate) fn policy_crd() -> Value {
                                         "windowSeconds": {"type": "integer", "minimum": 1, "maximum": 3600},
                                         "samplePeriodSeconds": {"type": "integer", "minimum": 1, "maximum": 60, "default": 10},
                                         "maxSampleAgeSeconds": {"type": "integer", "minimum": 1, "maximum": 120, "default": 30},
+                                        "applicationMetrics": application::schema(),
                                         "metric": {"type": "string", "maxLength": 128, "pattern": "^[a-zA-Z_:][a-zA-Z0-9_:]*$"},
                                         "comparison": {"type": "string", "enum": ["AtLeast", "AtMost"]},
                                         "threshold": {"type": "number"},
@@ -78,6 +84,51 @@ pub(crate) fn policy_crd() -> Value {
             }]
         }
     })
+}
+
+/// On upgrade extend only the exact previous built-in observation schema.
+/// Preserve other versions, printer columns and administrator customizations.
+pub(crate) fn upgrade_schema(api: &ApiState) -> anyhow::Result<()> {
+    let group = "apiextensions.k8s.io";
+    let resource = "customresourcedefinitions";
+    let Some(mut crd) = api.get_object(group, resource, "", &format!("{PLURAL}.{GROUP}")) else {
+        anyhow::bail!("missing RolloutPolicy definition");
+    };
+    let Some(version) = crd["spec"]["versions"]
+        .as_array_mut()
+        .and_then(|versions| versions.iter_mut().find(|v| v["name"] == "v1alpha1"))
+    else {
+        return Ok(());
+    };
+    let path = "/schema/openAPIV3Schema/properties/spec/properties/observation";
+    let Some(current) = version.pointer_mut(path) else {
+        return Ok(());
+    };
+    if current["properties"]["applicationMetrics"]["properties"]
+        .get("maxFailureRateIncrease")
+        .is_some()
+    {
+        return Ok(());
+    }
+    let mut previous = policy_crd()["spec"]["versions"][0]
+        .pointer(path)
+        .unwrap()
+        .clone();
+    previous["properties"]["applicationMetrics"]["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("maxFailureRateIncrease");
+    let matches_previous = *current == previous;
+    previous["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("applicationMetrics");
+    if matches_previous || *current == previous {
+        current["properties"]["applicationMetrics"] = application::schema();
+        api.update_object(group, resource, crd)
+            .map_err(|e| anyhow::anyhow!("upgrade RolloutPolicy schema: {}", e.message))?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -100,6 +151,7 @@ enum Mode {
 #[serde(rename_all = "camelCase")]
 struct ObservationSpec {
     window_seconds: i64,
+    application_metrics: Option<application::Config>,
     #[serde(default = "default_sample_period")]
     sample_period_seconds: i64,
     #[serde(default = "default_sample_age")]
@@ -117,7 +169,17 @@ impl ObservationSpec {
     }
 
     fn period_ms(&self) -> i64 {
+        if let Some(config) = &self.application_metrics {
+            return config.interval_seconds.clamp(1, 3600) * 1000;
+        }
         self.sample_period_seconds.clamp(1, 60) * 1000
+    }
+
+    fn passes(&self, value: f64) -> bool {
+        match self.comparison {
+            Comparison::AtLeast => value >= self.threshold,
+            Comparison::AtMost => value <= self.threshold,
+        }
     }
 }
 
@@ -226,6 +288,8 @@ struct Status {
     #[serde(skip_serializing_if = "Option::is_none")]
     last_healthy: Option<Revision>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    last_healthy_counts: Option<crate::obs::application::Counts>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     observation: Option<Observation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     failure: Option<Failure>,
@@ -234,6 +298,17 @@ struct Status {
 }
 
 impl Status {
+    fn mark_healthy(&mut self, revision: Revision, spec: &Policy) {
+        self.last_healthy = Some(revision);
+        self.last_healthy_counts = self
+            .observation
+            .as_ref()
+            .and_then(|obs| obs.application.as_ref())
+            .and_then(|report| {
+                report.baseline_for(spec.observation.as_ref()?.application_metrics.as_ref()?)
+            });
+    }
+
     fn phase(&mut self, phase: Phase, reason: &str) {
         self.phase = phase;
         self.reason = reason.into();
@@ -252,6 +327,8 @@ impl Status {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct Observation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    application: Option<application::Report>,
     started_at_ms: i64,
     next_sample_ms: i64,
     samples: u32,
@@ -272,6 +349,7 @@ struct Rollback {
 }
 
 struct Review<'a> {
+    job: &'a application::Slot,
     api: &'a ApiState,
     ns: &'a str,
     deployment: &'a Value,
@@ -281,11 +359,23 @@ struct Review<'a> {
     now: i64,
 }
 
-pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue, ApiError> {
+#[cfg(test)]
+fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue, ApiError> {
     reconcile_at(api, ns, name, tsdb::now_ms())
 }
 
+#[cfg(test)]
 fn reconcile_at(api: &ApiState, ns: &str, name: &str, now: i64) -> Result<Requeue, ApiError> {
+    Jobs::default().at(api, ns, name, now)
+}
+
+fn review_at(
+    api: &ApiState,
+    ns: &str,
+    name: &str,
+    now: i64,
+    job: &application::Slot,
+) -> Result<Requeue, ApiError> {
     let Some(deployment) = api
         .get_object("apps", "deployments", ns, name)
         .filter(|d| !util::is_deleting(d))
@@ -305,6 +395,7 @@ fn reconcile_at(api: &ApiState, ns: &str, name: &str, now: i64) -> Result<Requeu
         return Ok(None);
     }
     let review = Review {
+        job,
         api,
         ns,
         deployment: &deployment,
@@ -332,6 +423,7 @@ impl Review<'_> {
         if status.observed_generation != generation {
             if status.observation_spec_digest != observation_digest {
                 status.last_healthy = None;
+                status.last_healthy_counts = None;
                 status.rollback = None;
             }
             if status.rollback.is_none() {
@@ -349,6 +441,14 @@ impl Review<'_> {
         } else {
             self.monitor(&mut status, set)
         };
+        if status.phase.terminal()
+            && let Some(report) = status
+                .observation
+                .as_mut()
+                .and_then(|o| o.application.as_mut())
+        {
+            report.release();
+        }
         let event = status.phase != old.phase
             || status.reason != old.reason
             || (status.phase.terminal() && status.current_revision != old.current_revision);
@@ -465,13 +565,33 @@ impl Review<'_> {
             return Assessment::Progressing;
         }
         let observation = status.observation.get_or_insert_with(|| Observation {
+            application: None,
             started_at_ms: self.now,
-            next_sample_ms: self.now + spec.period_ms().min(spec.window_ms()),
+            next_sample_ms: if spec.application_metrics.is_some() {
+                self.now
+            } else {
+                self.now + spec.period_ms().min(spec.window_ms())
+            },
             samples: 0,
             missing_samples: 0,
             replicas: desired,
             waiting_for_scale: false,
         });
+        if let Some(config) = &spec.application_metrics {
+            if config.needs_baseline()
+                && status.last_healthy.is_some()
+                && status.last_healthy_counts.is_none()
+            {
+                return Assessment::Inconclusive("MissingHealthyBaseline");
+            }
+            return self.observe_application(
+                observation,
+                spec,
+                config,
+                set,
+                status.last_healthy_counts,
+            );
+        }
         if self.now < observation.next_sample_ms {
             let remaining = observation
                 .next_sample_ms
@@ -570,11 +690,7 @@ impl Review<'_> {
             if !value.is_finite() || pods.get(name).is_none_or(|start| timestamp < *start) {
                 continue;
             }
-            let pass = match spec.comparison {
-                Comparison::AtLeast => value >= spec.threshold,
-                Comparison::AtMost => value <= spec.threshold,
-            };
-            if !pass {
+            if !spec.passes(value) {
                 return Sample::Breach;
             }
             covered.insert(name);
@@ -617,7 +733,7 @@ impl Review<'_> {
                 return Some(after);
             }
             Assessment::Healthy => {
-                status.last_healthy = Some(current);
+                status.mark_healthy(current, self.spec);
                 status.phase(Phase::Healthy, "RolloutHealthy");
             }
             Assessment::Inconclusive(reason) => status.phase(Phase::Inconclusive, reason),
@@ -739,6 +855,15 @@ impl Review<'_> {
         {
             return false;
         }
+        if spec.application_metrics.is_some() {
+            return intent.failure == Failure::MetricThresholdExceeded
+                && self.application_failure_current(
+                    observation,
+                    set,
+                    spec,
+                    status.last_healthy_counts,
+                );
+        }
         let sample = self.sample(spec, set, observation.started_at_ms);
         if intent.failure == Failure::MetricThresholdExceeded {
             return matches!(sample, Sample::Breach);
@@ -783,7 +908,7 @@ impl Review<'_> {
         }
         match self.observe(status, set) {
             Assessment::Healthy => {
-                status.last_healthy = Some(revision);
+                status.mark_healthy(revision, self.spec);
                 status.rollback = None;
                 status.phase(Phase::RolledBack, "HealthyRevisionRestored");
             }
@@ -1180,6 +1305,7 @@ mod tests {
         let policy = policy(&api);
         let spec = serde_json::from_value(policy["spec"].clone()).unwrap();
         let old = Review {
+            job: &application::Slot::default(),
             api: &api,
             ns: NS,
             deployment: &snapshot,
@@ -1317,6 +1443,54 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_extends_only_the_old_builtin_observation_schema_once() {
+        let api = api(None);
+        let mut old = policy_crd();
+        let path = "/spec/versions/0/schema/openAPIV3Schema/properties/spec/properties/observation/properties";
+        old.pointer_mut(path)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("applicationMetrics");
+        let group = "apiextensions.k8s.io";
+        let resource = "customresourcedefinitions";
+        api.create_object(group, resource, None, old).unwrap();
+        let read = || {
+            api.get_object(group, resource, "", &format!("{PLURAL}.{GROUP}"))
+                .unwrap()
+        };
+        upgrade_schema(&api).unwrap();
+        let updated = read();
+        assert_eq!(
+            updated.pointer(path).unwrap()["applicationMetrics"],
+            application::schema()
+        );
+        upgrade_schema(&api).unwrap();
+        assert_eq!(updated, read());
+        let mut prev = updated;
+        let properties = prev.pointer_mut(path).unwrap()["applicationMetrics"]["properties"]
+            .as_object_mut()
+            .unwrap();
+        properties.remove("maxFailureRateIncrease");
+        api.update_object(group, resource, prev).unwrap();
+        upgrade_schema(&api).unwrap();
+        assert_eq!(
+            read().pointer(path).unwrap()["applicationMetrics"],
+            application::schema()
+        );
+        let mut custom = read();
+        let properties = custom.pointer_mut(path).unwrap()["applicationMetrics"]["properties"]
+            .as_object_mut()
+            .unwrap();
+        properties.remove("maxFailureRateIncrease");
+        properties.remove("bucketLe");
+        api.update_object(group, resource, custom).unwrap();
+        let custom = read();
+        upgrade_schema(&api).unwrap();
+        assert_eq!(custom, read());
+    }
+
+    #[test]
     fn policy_schema_rejects_an_unbounded_observation_or_unknown_mode() {
         let api = api(None);
         api.create_object(
@@ -1340,6 +1514,21 @@ mod tests {
             "Invalid"
         );
         let mut observation: Value = serde_json::from_str(TEST_SPEC).unwrap();
+        for (name, interval) in [("zero", 0), ("negative", -1), ("large", 3601)] {
+            observation["applicationMetrics"] = json!({"intervalSeconds":interval});
+            assert_eq!(
+                invalid(
+                    name,
+                    json!({"deploymentName":NAME, "observation":observation})
+                )
+                .reason,
+                "Invalid"
+            );
+        }
+        observation
+            .as_object_mut()
+            .unwrap()
+            .remove("applicationMetrics");
         observation["windowSeconds"] = json!(3601);
         assert_eq!(
             invalid(

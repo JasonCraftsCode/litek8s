@@ -3,6 +3,7 @@
 //! See docs/observability.md.
 
 pub mod alerts;
+pub mod application;
 pub mod api;
 pub mod cli;
 pub mod expo;

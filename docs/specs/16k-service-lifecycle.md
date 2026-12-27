@@ -4,6 +4,10 @@
 
 **Before integration** — [16d](16d-release-compatibility.md), [16h](16h-artifact-trust.md)
 
+The [offline bundle tool](../spec16-qualification.md) orders local dependencies, leaves external services with their current owners and stages a verified OCI layout.
+
+In the [ARM64 trial](../spec16-arm64.md) a fresh worker failed the anonymous pull and fetched the same digest over TLS using a private CA and a Pod pull Secret. This covers Distribution 3.1.5. Interoperability with a second provider remains open.
+
 ## Interoperability checks
 
 For each integration publish a short, versioned description alongside a working example. Include the following.
@@ -28,7 +32,7 @@ Ship pinned manifests, resource estimates, health checks and recovery steps. Ext
 | Public access | Private Service or [ingress](16o-cloud-ingress.md) with optional external DNS, WAF and CDN | Domain control, certificates, origin restrictions, cache behavior and required filtering rules. Keep the origin private until checks pass. |
 | Email and SMS | Local recording service for development, SMTP or a messaging adapter for live delivery | Authorized senders, opt-outs, delivery status and duplicate prevention. Make live sending an explicit choice. |
 | Recovery | On-demand local export plus off-node storage | Versioned inventory, application hooks, volume mapping, checksums and restore verification. Allow other backup tools and storage providers to supply these steps. |
-| Observability | Embedded logs, metrics and alerts, optional collector | Prometheus and OTLP inputs, scoped owner view, alert routing and history access. Verify HPA and resource metrics before switching. |
+| Observability | Embedded logs, metrics, alerts and optional [rollout checks](16m-app-observability.md) | Preserve scoped rollout verdicts, log access, resource metrics and autoscaling when changing providers. Keep OTLP ingestion, tracing and long-term storage external. |
 | CI and CD | Ephemeral Jobs and [litecd](../litecd.md) | Git revision, build events, image digest and deployment state. Validate workflow and controller differences before transferring write access. |
 | Git forge | Gitea with SQLite | Git refs, hooks and permissions. Inventory issues, pull requests, large files and other metadata requiring separate migration. |
 

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use litek8s::integrations::{HpaController, ServerIntegrations};
 use litek8s::kube::ha::lincheck::{self, http};
-use litek8s::kube::{ApiServerConfig, serve};
+use litek8s::kube::{ApiServerConfig, server::serve_until};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -33,26 +33,27 @@ impl Server {
     }
 
     fn start_with_integrations(name: &str, dir: &Path, port: u16, raft_port: u16, init: bool, join: Option<(&str, &str)>, integrations: ServerIntegrations) -> Self {
-        // A killed server's sockets close as its runtimes wind down in the
-        // background: its Raft listener goes only once the main runtime's
-        // workers have dropped the task that owns the Raft runtime, and that
-        // runtime's workers then drop the listener. Instant on a laptop, even
-        // loaded, but over 5 s now and then on CI runners.
-        // A real server is a process: its exit frees the ports at once.
-        let bind = |p: u16| {
-            let deadline = Instant::now() + ELECTION;
-            loop {
-                match std::net::TcpListener::bind(("127.0.0.1", p)) {
-                    Ok(l) => return l,
-                    Err(e) if Instant::now() > deadline => panic!("cannot bind 127.0.0.1:{p}: {e}"),
-                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        let config = Self::config(name, dir, port, raft_port, init, join, integrations);
+        let addr = config.listen.to_string();
+        let raft_port = config.raft_listener.as_ref().unwrap().local_addr().unwrap().port();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let label = name.to_string();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            rt.block_on(async {
+                if let Err(e) = serve_until(config, async { let _ = stopped.await; }).await {
+                    eprintln!("{label}: server failed: {e:#}");
                 }
-            }
-        };
-        let listener = bind(port);
-        let raft_listener = bind(raft_port);
-        let addr = listener.local_addr().unwrap().to_string();
-        let raft_port = raft_listener.local_addr().unwrap().port();
+            });
+            rt.shutdown_background();
+        });
+        Self { name: name.to_string(), addr, raft_port, dir: dir.to_path_buf(), stop: Some(stop), thread: Some(thread) }
+    }
+
+    fn config(name: &str, dir: &Path, port: u16, raft_port: u16, init: bool, join: Option<(&str, &str)>, integrations: ServerIntegrations) -> ApiServerConfig {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let raft_listener = std::net::TcpListener::bind(("127.0.0.1", raft_port)).unwrap();
+        let listen = listener.local_addr().unwrap();
         let audit_policy = dir.join("audit-policy.yaml");
         let audit = if audit_policy.is_file() {
             litek8s::kube::audit::Options {
@@ -65,13 +66,13 @@ impl Server {
         };
         let peer_tls_config = dir.join("peer-tls.yaml");
         let peer_tls_config = peer_tls_config.is_file().then_some(peer_tls_config);
-        let config = ApiServerConfig {
+        ApiServerConfig {
             allow_http: peer_tls_config.is_none(),
             pod_security_baseline: false,
             pod_security_baseline_on_install: false,
             integrations,
             node_integrations: Default::default(),
-            listen: addr.parse().unwrap(),
+            listen,
             data_dir: Some(dir.to_path_buf()),
             encryption_provider_config: None,
             kubeconfig_out: peer_tls_config.as_ref().map(|_| dir.join("admin.yaml")),
@@ -113,20 +114,7 @@ impl Server {
             additional_client_ca_file: None,
             audit,
             tls_sans: Vec::new(),
-        };
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let label = name.to_string();
-        let thread = std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-            rt.block_on(async {
-                tokio::select! {
-                    r = serve(config) => if let Err(e) = r { eprintln!("{label}: server failed: {e:#}") },
-                    _ = stopped => {}
-                }
-            });
-            rt.shutdown_background();
-        });
-        Self { name: name.to_string(), addr, raft_port, dir: dir.to_path_buf(), stop: Some(stop), thread: Some(thread) }
+        }
     }
 
     fn port(&self) -> u16 {
@@ -139,7 +127,11 @@ impl Server {
             let _ = stop.send(());
         }
         if let Some(t) = self.thread.take() {
-            let _ = t.join();
+            // Propagate a panic from the server's main future even if the
+            // remaining members can still form a quorum.
+            if let Err(panic) = t.join() && !std::thread::panicking() {
+                std::panic::resume_unwind(panic);
+            }
         }
     }
 
@@ -480,6 +472,26 @@ async fn rolls_peer_mtls_then_enrolls_a_replacement() -> anyhow::Result<()> {
     let attempted = Server::start("s3", &retired, 0, false, Some((&url, &retired_token)));
     eventually("a retired peer cannot enroll again", T, || async { attempted.thread.as_ref().unwrap().is_finished() }).await;
     assert!(!retired.join("sa.key").exists());
+
+    // Quorum still permits writes with a voter offline. A planned handoff
+    // must wait for *every* voter, fail closed and release the write gate.
+    all[2] = replacement;
+    let status = peer_test_api(&all[0], Method::GET, membership, None, true, None).await?.1;
+    let voters = status["servers"].as_array().unwrap();
+    let from = voters.iter().find(|s| s["leader"] == true).unwrap();
+    let mut others = voters.iter().filter(|s| s["leader"] == false && s["voter"] == true);
+    let to = others.next().unwrap();
+    let behind = others.next().unwrap();
+    all.iter_mut().find(|s| behind["name"] == s.name).unwrap().kill();
+    let current = all.iter().find(|s| from["name"] == s.name).unwrap();
+    let write = cm("past-stopped-voter", json!({}));
+    assert_eq!(peer_test_api(current, Method::POST, maps, Some(&write), true, None).await?.0, 201);
+    let transfer_request = json!({"leader":from["id"], "target":to["id"], "term":status["term"]});
+    let (code, refused) = peer_test_api(current, Method::POST, transfer, Some(&transfer_request), true, None).await?;
+    assert_eq!(code, 409, "{refused}");
+    assert!(refused["message"].as_str().unwrap().contains("replicated the handoff barrier"), "{refused}");
+    let resumed = cm("after-refusal", json!({}));
+    assert_eq!(peer_test_api(current, Method::POST, maps, Some(&resumed), true, None).await?.0, 201);
     Ok(())
 }
 
@@ -746,6 +758,17 @@ async fn failover_keeps_acknowledged_writes_and_watches_resume() {
     .await;
 }
 
+fn cluster_tls(dir: &Path) -> tokio_rustls::TlsConnector {
+    use rustls::pki_types::pem::PemObject;
+    let stored: Value = serde_json::from_slice(&std::fs::read(dir.join("tls.json")).unwrap()).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(rustls::pki_types::CertificateDer::from_pem_slice(stored["ca_pem"].as_str().unwrap().as_bytes()).unwrap()).unwrap();
+    tokio_rustls::TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth(),
+    ))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn linearizable_under_leader_kills_and_partitions() {
     let _serial = SERIAL.lock().await;
@@ -769,14 +792,7 @@ async fn linearizable_under_leader_kills_and_partitions() {
     }));
 
     // Nemesis: partition the leader away, heal; kill the leader, restart it.
-    use rustls::pki_types::pem::PemObject;
-    let stored: Value = serde_json::from_slice(&std::fs::read(root.path().join("s1/tls.json")).unwrap()).unwrap();
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(rustls::pki_types::CertificateDer::from_pem_slice(stored["ca_pem"].as_str().unwrap().as_bytes()).unwrap()).unwrap();
-    let tls = tokio_rustls::TlsConnector::from(Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth(),
-    ));
+    let tls = cluster_tls(&root.path().join("s1"));
     let partition = |from: String, to: Vec<String>, blocked: bool| {
         let secret = secret.clone();
         let tls = tls.clone();
@@ -885,6 +901,37 @@ async fn big_objects_replicate() {
         assert_eq!(code, 200);
         let n = list["items"].as_array().unwrap().iter().filter(|o| o["metadata"]["name"].as_str().unwrap().starts_with("big-")).count();
         assert_eq!(n, 12, "on {a}");
+    }
+}
+
+/// Keep the caller's runtime alive. Its shutdown must not be what releases
+/// the ports, even if a connection is waiting for the first TLS bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_member_releases_both_listeners_before_runtime_teardown() {
+    let _serial = SERIAL.lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let config = Server::config("single", root.path(), 0, 0, true, None, ServerIntegrations::default());
+    let api = config.listen;
+    let raft = config.raft_listener.as_ref().unwrap().local_addr().unwrap();
+    let addr = api.to_string();
+    let mut peer = None;
+    let stop = async {
+        eventually("single member ready", ELECTION, || async { leader_name(&addr).await.is_some() }).await;
+        let stream = tokio::net::TcpStream::connect(raft).await.unwrap();
+        let tls = cluster_tls(root.path()).connect("kubernetes.default.svc".try_into().unwrap(), stream).await.unwrap();
+        peer = Some(tls.into_inner().0);
+    };
+    tokio::time::timeout(ELECTION + T, serve_until(config, stop)).await.unwrap().unwrap();
+    // A pooled connection must stop reaching the old member even while
+    // both runtimes are alive. Drain any TLS tickets before checking EOF.
+    let mut peer = peer.unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(2), peer.read_to_end(&mut Vec::new())).await
+        .expect("stopped Raft member kept a peer connection open");
+    if let Err(error) = closed {
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+    for address in [api, raft] {
+        std::net::TcpListener::bind(address).unwrap_or_else(|error| panic!("rebind {address}: {error}"));
     }
 }
 

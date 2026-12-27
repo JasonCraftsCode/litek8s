@@ -1,14 +1,14 @@
 //! Guest process measurements used by the disposable PGO fixture.
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::{fs, path::Path};
 
-#[cfg(litek8s_pgo_training)]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", litek8s_pgo_training))]
 use anyhow::ensure;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-#[cfg(litek8s_pgo_training)]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", litek8s_pgo_training))]
 pub(super) const MAX_PROFILE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -25,7 +25,7 @@ pub(super) struct Memory {
     pub(super) pss_shmem_kib: u64,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(super) fn memory() -> Result<GuestMemory> {
     Ok(GuestMemory {
         supervisor: process_memory(Path::new("/proc/1/smaps_rollup"))?,
@@ -33,7 +33,7 @@ pub(super) fn memory() -> Result<GuestMemory> {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn process_memory(path: &Path) -> Result<Memory> {
     let rollup = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     parse_memory(&rollup).with_context(|| format!("parse {}", path.display()))
@@ -66,7 +66,7 @@ fn parse_memory(rollup: &str) -> Result<Memory> {
 
 /// Snapshot the service process after guest-side workload teardown. The
 /// supervisor and exec'd shims have independent LLVM counters.
-#[cfg(litek8s_pgo_training)]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", litek8s_pgo_training))]
 pub(super) fn snapshot() -> Result<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     use std::os::fd::{AsRawFd, IntoRawFd};
@@ -148,7 +148,7 @@ pub(super) fn snapshot() -> Result<Vec<u8>> {
     Ok(data)
 }
 
-#[cfg(all(target_os = "linux", not(litek8s_pgo_training)))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", not(litek8s_pgo_training)))]
 pub(super) fn snapshot() -> Result<Vec<u8>> {
     anyhow::bail!(
         "this microVM guest lacks LLVM instrumentation; build it with bench/pgo-build.sh train"

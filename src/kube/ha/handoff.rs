@@ -28,7 +28,11 @@ pub(super) struct Drain<'a>(&'a Cluster);
 impl Drop for Drain<'_> {
     fn drop(&mut self) {
         self.0.raft.runtime_config().heartbeat(true);
-        self.0.draining.send_replace(false);
+        // Serialize with shutdown's send_replace. Dropping a cancelled
+        // handoff must never reopen a member that is already stopping.
+        self.0.draining.send_modify(|draining| {
+            *draining = self.0.stopping.load(Ordering::Acquire);
+        });
     }
 }
 
@@ -106,6 +110,27 @@ impl Cluster {
         };
         // Check protocol support and application before stopping heartbeats.
         ask(false).await.context("target not ready for leadership")?;
+        // The successor's reply says nothing about the other followers.
+        // Let their AppendEntries acknowledgements reach the leader before
+        // deciding that a voter is behind. Keep heartbeats enabled during
+        // the wait and stop immediately if this is no longer our term.
+        let followers: Vec<_> = members.voter_ids().filter(|id| *id != self.id).collect();
+        self.raft
+            .wait(Some(Duration::from_secs(2)))
+            .metrics(
+                |m| {
+                    m.current_term != request.term
+                        || m.current_leader != Some(self.id)
+                        || m.replication.as_ref().is_some_and(|progress| {
+                            followers.iter().all(|id| {
+                                progress.get(id).is_some_and(|matched| matched.is_some_and(|log| log.index >= index))
+                            })
+                        })
+                },
+                "replicate the handoff barrier to every voter",
+            )
+            .await
+            .context("a voter has not replicated the handoff barrier")?;
         let status = self.status();
         ensure!(
             status.term == request.term

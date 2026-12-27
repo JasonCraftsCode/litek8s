@@ -233,7 +233,7 @@ pub trait Replicator: Send + Sync {
 #[derive(Clone)]
 struct HistoryEntry {
     rv: u64,
-    key: ObjectKey,
+    key: Arc<ObjectKey>,
     event: EventType,
     previous_rv: Option<u64>,
     /// Shared with the object map while this is the current version.
@@ -244,13 +244,13 @@ impl HistoryEntry {
     fn at<'a>(history: &'a VecDeque<Self>, key: &ObjectKey, rv: u64) -> Option<&'a Self> {
         let first = history.partition_point(|entry| entry.rv < rv);
         history.iter().skip(first).take_while(|entry| entry.rv == rv)
-            .find(|entry| &entry.key == key)
+            .find(|entry| entry.key.as_ref() == key)
     }
 
     fn to_event(&self) -> Arc<WatchEvent> {
         Arc::new(WatchEvent {
             rv: self.rv,
-            key: self.key.clone(),
+            key: (*self.key).clone(),
             event: self.event,
             object: serde_json::from_slice(&self.object).unwrap_or(Value::Null),
         })
@@ -722,7 +722,7 @@ impl Store {
         let inner = self.inner.lock().unwrap();
         inner.objects.get(key)?;
         Some(inner.history.iter().rev()
-            .find(|entry| entry.key == *key && entry.event == EventType::Added)
+            .find(|entry| entry.key.as_ref() == key && entry.event == EventType::Added)
             .map_or(inner.history_floor, |entry| entry.rv.max(inner.history_floor)))
     }
 
@@ -730,7 +730,7 @@ impl Store {
         self.inner.lock().unwrap().history.iter()
             .rev()
             .take_while(|event| event.rv > after)
-            .find(|event| event.rv <= through && event.key == *key && event.event == EventType::Deleted)
+            .find(|event| event.rv <= through && event.key.as_ref() == key && event.event == EventType::Deleted)
             .map(|event| event.rv)
     }
 
@@ -1207,16 +1207,13 @@ impl Store {
         event: EventType,
     ) -> Result<Value, StoreError> {
         let rv = inner.rv + 1;
-        let event_before = super::events::peer(&key).map(|peer| {
-            let before = Self::event_rows(inner, &key, &peer);
-            (peer, before)
-        });
+        let Some(peer) = super::events::peer(&key) else {
+            return self.commit_at(inner, key, object, event, rv);
+        };
+        let before = Self::event_rows(inner, &key, &peer);
         let stored = self.commit_at(inner, key.clone(), object, event, rv)?;
-        if let Some((peer, before)) = event_before {
-            let after = Self::event_rows(inner, &key, &peer);
-            Self::publish_logical_events(inner, rv, Self::logical_event_changes(&key, before, after, rv));
-        }
-        Self::trim_history(inner);
+        let after = Self::event_rows(inner, &key, &peer);
+        Self::publish_logical_events(inner, rv, Self::logical_event_changes(&key, before, after, rv));
         Ok(stored)
     }
 
@@ -1262,7 +1259,6 @@ impl Store {
             // in its watch can advertise this batch's revision.
             logical.sort_by_key(|(_, event, _)| *event != EventType::Invalidated);
             Self::publish_logical_events(&mut inner, revision, logical);
-            Self::trim_history(&mut inner);
         }
         let advanced = inner.rv > before;
         drop(inner);
@@ -1365,17 +1361,30 @@ impl Store {
         Ok(stored)
     }
 
-    fn trim_history(inner: &mut Inner) {
-        while inner.history.len() > HISTORY_CAPACITY || inner.history_bytes > HISTORY_MAX_BYTES {
+    fn publish(inner: &mut Inner, key: ObjectKey, event: EventType, rv: u64, previous_rv: Option<u64>, object: &Value, json: Arc<[u8]>) {
+        // Evict before pushing. Pushing a 4097th entry would double the
+        // deque's allocation permanently, even for a short burst of writes.
+        while inner.history.len() >= HISTORY_CAPACITY || inner.history_bytes + json.len() > HISTORY_MAX_BYTES {
             let Some(old) = inner.history.pop_front() else { break };
             inner.history_bytes -= old.object.len();
             inner.history_floor = old.rv;
         }
-    }
-
-    fn publish(inner: &mut Inner, key: ObjectKey, event: EventType, rv: u64, previous_rv: Option<u64>, object: &Value, json: Arc<[u8]>) {
-        inner.history_bytes += json.len();
-        inner.history.push_back(HistoryEntry { rv, key: key.clone(), event, previous_rv, object: json });
+        if json.len() > HISTORY_MAX_BYTES {
+            inner.history_floor = rv;
+        } else {
+            // Normally each revision occupies one slot. External batches,
+            // skipped revisions and logical Events can invalidate the hint.
+            // Only share an exact match, with no scan or extra key cache.
+            let shared = previous_rv.and_then(|prev| {
+                let distance = usize::try_from(rv.checked_sub(prev)?).ok()?;
+                let prior = inner.history.get(inner.history.len().checked_sub(distance)?)?;
+                (prior.rv == prev && prior.key.as_ref() == &key).then(|| prior.key.clone())
+            });
+            inner.history_bytes += json.len();
+            inner.history.push_back(HistoryEntry {
+                rv, key: shared.unwrap_or_else(|| Arc::new(key.clone())), event, previous_rv, object: json,
+            });
+        }
         let _ = inner.events.send(Arc::new(WatchEvent { rv, key, event, object: object.clone() }));
     }
 
@@ -2029,6 +2038,35 @@ mod tests {
         let only_a = store.subscribe_for(Some(0), |k| k.name == "a").unwrap();
         let names: Vec<_> = only_a.backlog.iter().map(|e| e.key.name.clone()).collect();
         assert_eq!(names, vec!["a"]);
+    }
+
+    #[test]
+    fn hot_keys_share_history_without_shortening_replay() {
+        let store = Store::open(None).unwrap();
+        for name in ["a", "b"] {
+            store.create(key(name), cm(name)).unwrap();
+        }
+        for i in 0..HISTORY_CAPACITY {
+            let name = if i % 2 == 0 { "a" } else { "b" };
+            store.update(key(name), cm(name), None).unwrap();
+        }
+        {
+            let inner = store.inner.lock().unwrap();
+            assert_eq!(inner.history.len(), HISTORY_CAPACITY);
+            assert_eq!(inner.history.capacity(), HISTORY_CAPACITY);
+            assert_eq!(inner.history_floor, 2);
+            for (i, entry) in inner.history.iter().enumerate() {
+                assert!(Arc::ptr_eq(&entry.key, &inner.history[i % 2].key));
+                assert_eq!(entry.rv, i as u64 + 3);
+            }
+        }
+        assert!(matches!(store.subscribe(Some(1)), Err(StoreError::Gone)));
+        let replay = store.subscribe_for(Some(2), |k| k.name == "b").unwrap();
+        assert_eq!(replay.backlog.len(), HISTORY_CAPACITY / 2);
+        for event in &replay.backlog {
+            assert_eq!(event.key, key("b"));
+            assert_eq!(resource_version(&event.object), Some(event.rv));
+        }
     }
 
     #[test]

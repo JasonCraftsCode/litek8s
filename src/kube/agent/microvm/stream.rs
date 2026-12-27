@@ -1,15 +1,12 @@
-//! An explicit stdin close is distinct from dropping the stream on disconnect.
+//! MicroVM connection limits and stream completion over vsock.
 
 use std::io;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
 use futures_util::{StreamExt, stream};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, TryAcquireError};
 
 use super::super::protocol::{Frame, Message, read_frame, write_frame};
@@ -50,41 +47,6 @@ impl ConnectionLimits {
             operation if operation.is_streaming() => &self.streams,
             _ => &self.lifecycle,
         }.try_acquire()
-    }
-}
-
-pub(in crate::kube::agent) struct InputPipe {
-    pipe: DuplexStream,
-    eof: Arc<AtomicBool>,
-}
-
-pub(in crate::kube::agent) fn input_pipe() -> (InputPipe, DuplexStream, Arc<AtomicBool>) {
-    let (pipe, reader) = tokio::io::duplex(16 * 1024);
-    let eof = Arc::new(AtomicBool::new(false));
-    (InputPipe { pipe, eof: eof.clone() }, reader, eof)
-}
-
-impl AsyncWrite for InputPipe {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.pipe).poll_write(cx, bytes)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.pipe).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.eof.store(true, Ordering::Release);
-        Pin::new(&mut self.pipe).poll_shutdown(cx)
-    }
-}
-
-/// Tie the independent input pump to the output stream's lifetime.
-pub(in crate::kube::agent) struct InputTask(pub tokio::task::JoinHandle<()>);
-
-impl Drop for InputTask {
-    fn drop(&mut self) {
-        self.0.abort();
     }
 }
 
@@ -173,6 +135,8 @@ pub(super) fn confirmed_output(socket: impl AsyncRead + AsyncWrite + Unpin + Sen
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kube::agent::crun::attachment::input_pipe;
+    use std::sync::atomic::Ordering;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[tokio::test]

@@ -15,6 +15,12 @@ and a separate restore preserving Secret data and UID. Run
 refusal after activation. Skipped versions, mixed production clusters and
 full application downgrades remain unverified. There is no production support commitment.
 
+The same command stops one old voter, commits with the remaining quorum, upgrades the stopped voter and checks catch-up. It then exercises standalone WAL recovery and a three-voter Raft restore after a leader handoff. The drill deletes the original state, rejects an unfenced restore, a wrong key and a truncated manifest, checks seven acknowledged records and their UIDs on every restored server and verifies a new write. The application check restores a separately archived SQLite database, checks its integrity and reads it through a local HTTP endpoint. The fixture checks the bound volume objects separately. The [separate Linux guest trials](spec16-qualification.md) remount a volume in a fresh Pod and exercise a worker reboot after a disruption budget blocks eviction.
+
+The compatibility drill also runs the full HA integration suite with worker output visible. It fails on a background task panic even when Rust reports a passing suite. It checks that the acknowledged-write and watch-resumption case ran to completion.
+
+Each JSON result reports elapsed time, restore time and CPU seconds of the litek8s subprocesses. These are measurements of the disposable drill, not recovery guarantees.
+
 ## Check a stopped server
 
 ```sh

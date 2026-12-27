@@ -40,7 +40,7 @@ fn parse_value(s: &str) -> Option<f64> {
 }
 
 /// Parse one sample line: `name{a="b",c="d"} value [timestamp]`.
-fn parse_line(line: &str) -> Option<(Labels, f64)> {
+pub(super) fn parse_line(line: &str) -> Option<(Labels, f64)> {
     let (name, rest) = match line.find(['{', ' ']) {
         Some(i) => (&line[..i], &line[i..]),
         None => return None,

@@ -4,6 +4,10 @@
 
 **Antes de integrar** — [16d](16d-release-compatibility.md), [16h](16h-artifact-trust.md)
 
+La [herramienta de paquetes sin conexión](../spec16-qualification.md) ordena las dependencias locales, respeta la titularidad de servicios externos y prepara una distribución OCI verificada.
+
+En la [prueba ARM64](../spec16-arm64.md) un trabajador nuevo rechaza la descarga anónima. El mismo digest se descarga por TLS con la CA privada y un Secret del Pod. Se verificó Distribution 3.1.5. Falta otro proveedor para demostrar la interoperabilidad.
+
 ## Comprobaciones de interoperabilidad
 
 Publicar para cada integración una descripción breve y versionada junto con un ejemplo funcional. Incluir lo siguiente.
@@ -28,7 +32,7 @@ Distribuir manifiestos con versiones fijadas, estimaciones de consumo, comprobac
 | Acceso público | Service privado o [entrada](16o-cloud-ingress.md) con DNS externo, WAF y CDN opcionales | Control del dominio, certificados, restricciones de origen, comportamiento de la caché y reglas de filtrado necesarias. Mantener el origen privado hasta superar las comprobaciones. |
 | Correo y SMS | Servicio local que registra los envíos en desarrollo, SMTP o adaptador de mensajería para entregas reales | Remitentes autorizados, bajas, estado de entrega y prevención de duplicados. Exigir una elección explícita para activar envíos reales. |
 | Recuperación | Exportación local bajo demanda y almacenamiento fuera del nodo | Inventario versionado, operaciones de aplicación, correspondencia de volúmenes, sumas de verificación y prueba de restauración. Permitir que otras herramientas de copia y proveedores de almacenamiento realicen estos pasos. |
-| Observabilidad | Registros, métricas y alertas integrados y recolector opcional | Entradas Prometheus y OTLP, vista restringida del propietario, enrutamiento de alertas y acceso al historial. Verificar HPA y métricas de recursos antes de cambiar. |
+| Observabilidad | Registros, métricas y alertas integrados y [comprobaciones de despliegue](16m-app-observability.md) opcionales | Conservar los resultados por ámbito autorizado, el acceso a registros, las métricas de recursos y el escalado automático al cambiar de proveedor. Delegar la ingesta OTLP, las trazas y el almacenamiento prolongado a servicios externos. |
 | CI y CD | Jobs efímeros y [litecd](../litecd.md) | Revisión de Git, eventos de compilación, digest y estado de despliegue. Validar diferencias de flujos y controladores antes de transferir la escritura. |
 | Servicio Git | Gitea con SQLite | Referencias de Git, hooks y permisos. Inventariar incidencias, solicitudes de cambio, archivos grandes y otros metadatos que requieran migración aparte. |
 

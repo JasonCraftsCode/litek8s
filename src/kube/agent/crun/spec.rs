@@ -53,7 +53,7 @@ pub(crate) struct User {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum MountKind {
     Bind,
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
     GuestMemory,
     Image,
     Tmpfs,
@@ -592,7 +592,7 @@ fn mounts(p: &BundleParams) -> Vec<Value> {
                 json!({"destination": target, "type": "bind", "source": m.source,
                     "options": ["bind", "private", "ro", "nodev", "nosuid", "noexec"]})
             }
-            #[cfg(any(target_os = "linux", test))]
+            #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
             MountKind::GuestMemory => {
                 let mut options = vec!["bind", "private", "nosuid", "nodev"];
                 if m.read_only {

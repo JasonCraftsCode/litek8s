@@ -4,6 +4,8 @@
 
 **Before integration** — [16c](16c-namespace-isolation.md), [16k](16k-service-lifecycle.md)
 
+The [private origin trial](../spec16-qualification.md) resolves a Service by cluster DNS, rolls two replicas under HTTP traffic, keeps a stream open, rejects an unapproved host and preserves a different LoadBalancer class's status. The renderer writes a cloudflared routing fragment. Public DNS and tunnel reconciliation remain external.
+
 ## Controller ownership
 
 Use [existing ownership switches](../cloud-controller-manager.md) for node initialization, routes and classless LoadBalancers. Assign exactly one owner per resource and responsibility. Allow additional [LoadBalancer classes](https://kubernetes.io/docs/concepts/services-networking/service/) and GatewayClasses concurrently. For mixed clouds require disjoint node selection supported by each controller, or a dispatcher that is the sole writer. Refuse overlapping claims. Qualify a second provider alongside the Hetzner fixture, including leader leases, status, finalizers, provider outage and deletion.

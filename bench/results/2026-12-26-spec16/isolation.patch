@@ -1,0 +1,32 @@
+--- a/bench/spec12-cluster.sh
++++ b/bench/spec12-cluster.sh
+@@ -77,6 +77,9 @@
+ start_node() {
+     local i=$1 name="lk$1" ip unit args kubeconfig token_path token_file=join-token
+     ip=$(node_ip "$i")
++    "$vm" scp "$name" "$work/runtime-debs.tar.gz" /tmp/runtime-debs.tar.gz
++    "$vm" scp "$name" "$work/resource-images.tar.gz" /tmp/resource-images.tar.gz
++    r "$name" 'set -e; cd /tmp; mkdir runtime-debs; tar xzf runtime-debs.tar.gz -C runtime-debs; sudo dpkg -i runtime-debs/*.deb >/dev/null; sudo install -d -m 0700 /var/lib/spec12/node/crun/images; sudo tar xzf resource-images.tar.gz -C /var/lib/spec12/node/crun/images'
+     unit=spec12-kube
+     if [[ $profile == containerd || $profile == delegated ]]; then
+         prepare_containerd "$i"
+--- a/bench/spec16-isolation.sh
++++ b/bench/spec16-isolation.sh
+@@ -53,7 +53,7 @@
+ metadata:
+   name: $1
+   labels: {litek8s.dev/isolation: isolated}
+-  annotations: {litek8s.dev/allowed-images: 'busybox:1.36.1'}
++  annotations: {litek8s.dev/allowed-images: 'docker.io/library/busybox@sha256:bd44eb136a95dcc8dc58995e43abc40a413f2e8e3d4a2aae6bccbe94686acb05'}
+ YAML
+ }
+ for ns in "$a" "$b"; do
+@@ -85,7 +85,7 @@
+   terminationGracePeriodSeconds: 1
+   containers:
+   - name: app
+-    image: busybox:1.36.1
++    image: docker.io/library/busybox@sha256:bd44eb136a95dcc8dc58995e43abc40a413f2e8e3d4a2aae6bccbe94686acb05
+     command: [sh, -ec, 'cp /input/value /tmp/index.html; exec httpd -f -p 8080 -h /tmp']
+     readinessProbe: {tcpSocket: {port: 8080}, periodSeconds: 1}
+     volumeMounts: [{name: input, mountPath: /input, readOnly: true}]

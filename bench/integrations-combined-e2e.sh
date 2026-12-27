@@ -103,15 +103,31 @@ peer=$(k get nodes -o json | jq -r --arg origin "$origin" '
   | .metadata.name][0] // empty')
 test -n "$peer"
 
-kn set image deploy/exercise app=busybox:1.37.0
+image=busybox:1.37.0
+kn set image deploy/exercise app="$image"
 kn rollout status deploy/exercise --timeout=3m
 kn wait rolloutpolicy/exercise --for='jsonpath={.status.lastHealthy.revision}=2' --timeout=90s
 kn run peer --image=busybox:1.36.1 --restart=Never \
     --overrides="{\"spec\":{\"nodeName\":\"$peer\"}}" --command -- sleep 3600
 kn wait pod/peer --for=condition=Ready --timeout=90s
 kn exec peer -- wget -qO- http://exercise:8080/seen | grep -Fx "$first"
-kn get pods -l app=exercise --field-selector status.phase=Running -o name | while read -r pod; do
-    kn exec "$pod" -- rm -f /work/load
+# Terminating Pods can still be Running. Use the names from the same snapshot
+# that confirms both replacements are ready and the old Pods are gone.
+deadline=$((SECONDS + 90))
+until pods=$(kn get pods -l app=exercise -o json | jq -er --arg image "$image" '
+    .items | select(length == 2 and all(.[];
+        .metadata.deletionTimestamp == null and .status.phase == "Running" and
+        any(.spec.containers[]; .name == "app" and .image == $image) and
+        any(.status.conditions[]?; .type == "Ready" and .status == "True")))
+    | .[].metadata.name'); do
+    if ((SECONDS >= deadline)); then
+        echo "Timed out waiting for two ready $image Pods after rollout" >&2
+        exit 1
+    fi
+    sleep 1
 done
+while read -r pod; do
+    kn exec "$pod" -- rm -f /work/load
+done <<< "$pods"
 kn wait deploy/exercise --for='jsonpath={.spec.replicas}=1' --timeout=3m
 echo "The deployment scaled 1→2→1 and a peer node read its CSI data after the monitored rollout."

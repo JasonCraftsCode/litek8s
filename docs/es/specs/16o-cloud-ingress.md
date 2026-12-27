@@ -4,6 +4,8 @@
 
 **Antes de integrar** — [16c](16c-namespace-isolation.md), [16k](16k-service-lifecycle.md)
 
+La [prueba de origen privado](../spec16-qualification.md) resuelve un Service por DNS del clúster, actualiza dos réplicas con tráfico HTTP, mantiene un flujo abierto, rechaza un host sin autorización y conserva el estado de otra clase de LoadBalancer. El generador escribe un fragmento de rutas para cloudflared. La reconciliación del DNS público y de los túneles sigue siendo externa.
+
 ## Responsabilidad de los controladores
 
 Aprovechar las [opciones de propiedad actuales](../cloud-controller-manager.md) para la inicialización de nodos, las rutas y los LoadBalancers sin clase. Asignar un único responsable por recurso y función. Permitir otras [clases de LoadBalancer](https://kubernetes.io/docs/concepts/services-networking/service/) y GatewayClasses simultáneamente. En nubes mixtas exigir selección de nodos sin solapamientos admitida por cada controlador o un distribuidor que sea el único escritor. Rechazar conflictos. Validar un segundo proveedor junto a la prueba de Hetzner, incluidas concesiones de liderazgo, estado, finalizadores, caída del proveedor y eliminación.

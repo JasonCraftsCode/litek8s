@@ -4,6 +4,8 @@
 
 **Before integration** — [16e](16e-recovery.md), [16k](16k-service-lifecycle.md)
 
+The [service trials](../spec16-qualification.md) cover OpenBao snapshot restore, unseal after restart, Kubernetes identity, rotation and revocation. Distribution required separate credentials for both directions of an OCI copy and rejected anonymous access and an incorrect password. Independent share custody and a clean worker's private pull remain open.
+
 ## Independent packages
 
 | Service | Smallest useful deployment | Production checks |

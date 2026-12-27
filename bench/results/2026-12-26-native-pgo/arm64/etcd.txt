@@ -1,0 +1,34 @@
+macOS 27.3.1 arm64
+dev/cargo build --locked --bin litek8s
+16ece382e73be25b0f3f5d63e16e17f530a307c73909c82d6caaf750737d5dad  target/debug/litek8s
+rustc 1.100.1 (20ddd0171 2026-11-25)
+bench/etcd-encryption-e2e.sh encrypted "$PWD/target/debug/litek8s"
+14d7743f9ed07950a8e85491646e067e394a09e049e42083e2f6473fefa717a8  etcd-v3.6.5-darwin-arm64.zip
+17e3d0a6d9908914c67370b329b6aa9489de7ca035ecd5b7773456cdbe318bbd  kubectl-v1.33.13-darwin-arm64
+etcd Version: 3.6.5
+etcdctl version: 3.6.5
+etcdutl version: 3.6.5
+Error: another litek8s API server owns the etcd prefix writer lease
+rewrote 3 objects in etcd
+rewrote 0 objects in etcd
+{"phase": "initial", "samples": 200, "writes_per_second": 146.33145227324397, "write_ms": {"p50": 6.157041, "p99": 17.019167}, "write_to_watch_ms": {"p50": 6.082, "p99": 16.875083}}
+Error: missing decryption key for encrypted etcd object
+{"phase": "mixed", "samples": 200, "writes_per_second": 140.17170332799162, "write_ms": {"p50": 6.210041, "p99": 19.676375}, "write_to_watch_ms": {"p50": 6.139666, "p99": 19.575333}}
+rewrote 1 objects in etcd
+{"phase": "rotated", "samples": 200, "writes_per_second": 157.02033501662405, "write_ms": {"p50": 6.039209, "p99": 14.985417}, "write_to_watch_ms": {"p50": 5.961208, "p99": 14.928125}}
+Error: encrypted etcd object failed authentication
+Error: missing decryption key for encrypted etcd object
+Error: encrypted etcd object failed authentication
+{"phase": "restored", "samples": 200, "writes_per_second": 152.77048802627883, "write_ms": {"p50": 5.995584, "p99": 16.789792}, "write_to_watch_ms": {"p50": 5.931084, "p99": 16.7075}}
+exported 79 objects
+verified 79 objects in etcd
+test kube::etcd::migration::tests::rewrite_is_fenced_after_first_replacement ... ok
+test kube::etcd::migration::tests::rewrite_preserves_event_authority_during_fencing_and_archive_import ... ok
+test kube::etcd::migration::tests::rewrite_reports_an_oversized_event_pair_without_changing_either_row ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 1525 filtered out; finished in 1.12s
+rewrote 1 objects in etcd
+Error: another litek8s API server owns the etcd prefix writer lease
+rewrote 1 objects in etcd
+rewrote 0 objects in etcd
+Two etcd frontends passed key rotation and writer failover
+Piece 14c fixture passed (encrypted)

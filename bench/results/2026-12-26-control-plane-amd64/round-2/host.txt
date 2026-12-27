@@ -1,0 +1,50 @@
+Previous KVM guests, test keys, local LAN hubs and listeners absent. No running trial, QEMU or compiler detected.
+All three executable pairs match original validated raw samples, receipt and SHA256 manifests.
+Sun Dec 27 02:18:53 UTC 2026
+Fedora release 45 (Forty Five)
+Linux 7.3.9-300.fc45.x86_64 x86_64 GNU/Linux
+Architecture:                            x86_64
+CPU(s):                                  28
+Vendor ID:                               GenuineIntel
+Model name:                              Intel(R) Xeon(R) CPU E5-2697 v3 @ 2.60GHz
+Thread(s) per core:                      2
+Core(s) per socket:                      14
+Socket(s):                               1
+Virtualization:                          VT-x
+NUMA node(s):                            1
+MemTotal:       65719928 kB
+MemAvailable:   60546676 kB
+SwapTotal:       8388604 kB
+SwapFree:        8388604 kB
+Logical CPUs available to caller = 28
+Host load averages before tests = 1.80 3.00 6.03
+Scratch filesystem available = 600G
+KVM character device accessible R/W, kvm_intel nested = Y
+QEMU emulator version 11.1.3 (qemu-11.1.3-1.fc45)
+podman version 6.2.1
+Python 3.15.3
+Guest image URL https://cloud-images.ubuntu.com/releases/noble/release/ubuntu-24.04-server-cloudimg-amd64.img
+Ubuntu 24.04 amd64 and offline fixture digests successfully rechecked.
+Three independent KVM voter groups, 3 x 1 vCPU 512 MiB, root 8 GiB + data 8 GiB, no swap. No disk cache override.
+Host ephemeral port range 32768 to 60999
+TCP+UDP 24101 free, outside ephemeral range
+TCP+UDP 24102 free, outside ephemeral range
+TCP+UDP 24103 free, outside ephemeral range
+TCP+UDP 24150 free, outside ephemeral range
+TCP+UDP 24202 free, outside ephemeral range
+TCP+UDP 24203 free, outside ephemeral range
+TCP+UDP 24204 free, outside ephemeral range
+TCP+UDP 24301 free, outside ephemeral range
+TCP+UDP 24302 free, outside ephemeral range
+TCP+UDP 24303 free, outside ephemeral range
+TCP+UDP 24350 free, outside ephemeral range
+TCP+UDP 24402 free, outside ephemeral range
+TCP+UDP 24403 free, outside ephemeral range
+TCP+UDP 24404 free, outside ephemeral range
+TCP+UDP 24501 free, outside ephemeral range
+TCP+UDP 24502 free, outside ephemeral range
+TCP+UDP 24503 free, outside ephemeral range
+TCP+UDP 24550 free, outside ephemeral range
+TCP+UDP 24602 free, outside ephemeral range
+TCP+UDP 24603 free, outside ephemeral range
+TCP+UDP 24604 free, outside ephemeral range

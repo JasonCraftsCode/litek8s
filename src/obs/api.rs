@@ -20,7 +20,7 @@ use super::logs::{LogLine, LogQuery};
 use super::promql::{self, Value as QValue, format_value};
 use super::server::Obs;
 use super::tsdb::{self, Labels, Matcher};
-use crate::kube::agent::hub::StreamEvent;
+use crate::kube::agent::hub::{StreamEvent, StreamHandle};
 use crate::kube::agent::protocol::Message;
 use crate::kube::apf::Seat;
 use crate::kube::server::{ApiState, Body, full};
@@ -312,6 +312,24 @@ pub fn status(obs: &Obs) -> Response<Body> {
     respond(StatusCode::OK, "application/json", serde_json::to_vec(&body).unwrap_or_default())
 }
 
+async fn forward_logs(node: String, mut h: StreamHandle, tx: tokio::sync::mpsc::Sender<Bytes>) {
+    loop {
+        // Dropping the handle cancels the agent even when no logs arrive.
+        let event = tokio::select! {
+            _ = tx.closed() => return,
+            event = h.events.recv() => event,
+        };
+        let bytes = match event {
+            Some(StreamEvent::Data { bytes, .. }) => bytes,
+            Some(StreamEvent::Done { error: Some(e), .. }) => Bytes::from(format!("{}\n", json!({"node": node, "error": e}))),
+            Some(StreamEvent::Done { .. }) | None => return,
+        };
+        if tx.send(bytes).await.is_err() {
+            return;
+        }
+    }
+}
+
 /// `GET /litek8s/v1/logs`: `namespace`, `selector`, `pod` (regex),
 /// `container`, `since` (`1h` or RFC 3339), `until`, `grep` (regex),
 /// `limit`, `follow`, `node`. JSON lines of [`LogLine`]; a node that
@@ -355,20 +373,8 @@ pub async fn logs(api: &Arc<ApiState>, p: &Params) -> Response<Body> {
     }
     if follow {
         let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(256);
-        for (node, mut h) in handles {
-            let tx = tx.clone();
-            tokio::spawn(async move {
-                while let Some(ev) = h.events.recv().await {
-                    let bytes = match ev {
-                        StreamEvent::Data { bytes, .. } => bytes,
-                        StreamEvent::Done { error: Some(e), .. } => Bytes::from(format!("{}\n", json!({"node": node, "error": e}))),
-                        StreamEvent::Done { .. } => break,
-                    };
-                    if tx.send(bytes).await.is_err() {
-                        break;
-                    }
-                }
-            });
+        for (node, h) in handles {
+            tokio::spawn(forward_logs(node, h, tx.clone()));
         }
         for (node, e) in errors {
             let _ = tx.send(Bytes::from(format!("{}\n", json!({"node": node, "error": e})))).await;
@@ -506,6 +512,15 @@ mod tests {
         assert_eq!(percent_decode("a+b%20c%"), "a b c%");
         assert_eq!(time_param(&p, "start", 0), Ok(1000));
         assert_eq!(duration_param("1m"), Ok(60_000));
+    }
+
+    #[tokio::test]
+    async fn disconnect_cancels_quiet_log_follow() {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let handle = StreamHandle::echo_upper_for_tests();
+        let forward = tokio::spawn(forward_logs("node".into(), handle, tx));
+        drop(rx);
+        tokio::time::timeout(std::time::Duration::from_secs(1), forward).await.unwrap().unwrap();
     }
 
     #[test]

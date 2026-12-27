@@ -50,6 +50,21 @@ kubectl label node my-cloud-vm litek8s.dev/relay=true
 kubectl label node my-server litek8s.dev/relay=false
 ```
 
+Para usar una topología fija, actualiza primero todos los agentes y servidores.
+Asigna la etiqueta `litek8s.dev.node-restriction.kubernetes.io/wireguard-role`
+con el valor `hub` a los nodos de tránsito y después el valor `spoke` a los
+extremos. Sin etiqueta se mantiene la malla normal. Un valor desconocido se
+trata como `spoke`. Un extremo solo establece sesiones WireGuard con los
+hubs. Para alcanzar otro nodo que no sea hub, ambos lados usan el primer
+hub por nombre con conectividad directa confirmada en ambos sentidos.
+`litek8s.dev/relay=false` impide el tránsito por un hub. Si ninguno sirve,
+se retira el prefijo (`no-hub`), incluso si hay un camino directo. Para
+volver a la malla, quita primero la etiqueta de los extremos.
+
+Una sesión directa que antes respondía puede declararse inaccesible tras
+dos ecos perdidos y 20 s sin recibir tráfico. Durante el arranque o al
+usar un relay se mantiene la ventana de 40 s.
+
 El camino de datos se queda en el kernel. Cuando `a` y `b` no tienen camino
 directo y el relay `s` llega a ambos:
 

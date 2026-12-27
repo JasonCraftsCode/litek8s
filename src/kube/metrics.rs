@@ -17,6 +17,7 @@ use std::time::Duration;
 use hyper::Method;
 use hyper::body::{Body as HttpBody, Bytes, Frame, SizeHint};
 
+use super::registry::Registry;
 use super::server::Body;
 
 const VERBS: [&str; 8] = ["get", "list", "watch", "create", "update", "patch", "delete", "other"];
@@ -171,6 +172,10 @@ pub fn rss_bytes() -> u64 {
 // ---------------------------------------------------------------------------
 // kube-apiserver's request metrics
 
+// Keep existing counters monotonic. Once this many series have been
+// admitted, only the finite set of built-in routes gets new path labels.
+const REQUEST_SERIES_LIMIT: usize = 4096;
+
 /// What a request does, in kube-apiserver's terms (its `RequestInfo`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RequestInfo {
@@ -187,6 +192,25 @@ pub struct RequestInfo {
 impl RequestInfo {
     pub fn is_long_running(&self) -> bool {
         matches!(self.verb, "WATCH" | "CONNECT")
+    }
+
+    fn builtin(&self, registry: &Registry) -> bool {
+        if self.scope.is_empty() {
+            return true;
+        }
+        matches!(self.subresource.as_str(),
+            "" | "status" | "scale" | "finalize" | "approval" | "token" | "log" | "proxy"
+                | "exec" | "attach" | "portforward" | "binding" | "eviction" | "ephemeralcontainers" | "resize")
+            && (registry.find(&self.group, &self.version, &self.resource).is_some_and(|rt| !rt.custom && !rt.aggregated)
+                || matches!((self.group.as_str(), self.version.as_str(), self.resource.as_str()),
+                    ("metrics.k8s.io", "v1beta1", "nodes" | "pods")))
+    }
+
+    fn overflow(&mut self) {
+        self.group = String::new();
+        self.version = String::new();
+        self.resource = "<other>".into();
+        self.subresource = String::new();
     }
 }
 
@@ -243,14 +267,21 @@ pub fn request_info(method: &Method, path: &str, query: &HashMap<String, String>
     } else {
         "cluster"
     };
-    RequestInfo {
+    let mut info = RequestInfo {
         verb,
         group: group.to_string(),
         version: version.to_string(),
         resource: resource.to_string(),
         subresource: subresource.to_string(),
         scope,
+    };
+    // These segments come straight from the URI, including on 404s.
+    if [group, version, resource, subresource].iter().any(|segment| {
+        segment.len() > 253 || !segment.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    }) {
+        info.overflow();
     }
+    info
 }
 
 fn non_resource_verb(method: &Method) -> &'static str {
@@ -266,23 +297,41 @@ fn non_resource_verb(method: &Method) -> &'static str {
 }
 
 #[derive(Default)]
+struct RequestTotals {
+    counts: HashMap<(RequestInfo, u16), u64>,
+    // Fixed <other> buckets do not consume the path label budget.
+    paths: usize,
+}
+
+#[derive(Default)]
 pub struct RequestMetrics {
-    total: Mutex<HashMap<(RequestInfo, u16), u64>>,
+    total: Mutex<RequestTotals>,
     long_running: Arc<Mutex<HashMap<RequestInfo, i64>>>,
 }
 
 impl RequestMetrics {
     /// Counts a finished request; a long-running one (a watch, an exec)
     /// also counts as in flight until `body` is dropped.
-    pub fn observe(&self, info: RequestInfo, code: u16, body: Body) -> Body {
-        let long_running = info.is_long_running() && code < 300;
-        if long_running {
-            *self.long_running.lock().unwrap().entry(info.clone()).or_default() += 1;
+    pub fn observe(&self, registry: &Registry, info: RequestInfo, code: u16, body: Body) -> Body {
+        let mut key = (info, code);
+        let mut total = self.total.lock().unwrap();
+        // Rejected and missing paths can contain arbitrary resource names.
+        // Reserve new labels for built-ins and requests that reached a resource.
+        if (matches!(code, 403 | 404) || total.paths >= REQUEST_SERIES_LIMIT)
+            && !total.counts.contains_key(&key) && !key.0.builtin(registry)
+        {
+            key.0.overflow();
         }
-        *self.total.lock().unwrap().entry((info.clone(), code)).or_default() += 1;
-        if !long_running {
-            return body;
+        let running = (key.0.is_long_running() && code < 300).then(|| key.0.clone());
+        let named = key.0.resource != "<other>";
+        let count = total.counts.entry(key).or_default();
+        *count += 1;
+        if *count == 1 && named {
+            total.paths += 1;
         }
+        drop(total);
+        let Some(info) = running else { return body };
+        *self.long_running.lock().unwrap().entry(info.clone()).or_default() += 1;
         let guard = InFlight { info, gauge: self.long_running.clone() };
         http_body_util::BodyExt::boxed_unsync(Tracked { inner: body, _guard: guard })
     }
@@ -292,7 +341,7 @@ impl RequestMetrics {
         let mut out = String::new();
         out.push_str("# HELP apiserver_request_total Counter of apiserver requests broken out for each verb, dry run value, group, version, resource, scope, component, and HTTP response code.\n");
         out.push_str("# TYPE apiserver_request_total counter\n");
-        let total: BTreeMap<_, _> = self.total.lock().unwrap().iter().map(|(k, v)| (k.clone(), *v)).collect();
+        let total: BTreeMap<_, _> = self.total.lock().unwrap().counts.iter().map(|(k, v)| (k.clone(), *v)).collect();
         for ((info, code), n) in total {
             out.push_str(&format!("apiserver_request_total{{code=\"{code}\",{}}} {n}\n", labels(&info)));
         }
@@ -323,6 +372,9 @@ impl Drop for InFlight {
         let mut gauge = self.gauge.lock().unwrap();
         if let Some(n) = gauge.get_mut(&self.info) {
             *n -= 1;
+            if *n == 0 {
+                gauge.remove(&self.info);
+            }
         }
     }
 }
@@ -412,13 +464,78 @@ mod request_tests {
     }
 
     #[test]
+    fn path_churn_overflows_without_displacing_existing_or_builtin_series() {
+        let m = RequestMetrics::default();
+        let registry = Registry::with_builtins();
+        let observe = |path: &str| {
+            let request = info(Method::GET, path, "");
+            drop(m.observe(&registry, request, 200, crate::kube::server::full(Bytes::new())));
+        };
+        let custom = "/apis/example.test/v1/widgets";
+        observe(custom);
+        for i in 0..REQUEST_SERIES_LIMIT + 10 {
+            observe(&format!("/apis/g{i}/v{i}/r{i}/name/s{i}"));
+        }
+        observe(custom);
+        observe("/apis/apps/v1/namespaces/test/deployments/run/status");
+        observe("/api/v1/namespaces/test/pods/run/log");
+        observe("/api/v1/namespaces/test/pods/run/random");
+        let total = &m.total.lock().unwrap().counts;
+        assert_eq!(total.len(), REQUEST_SERIES_LIMIT + 3);
+        assert_eq!(total[&(info(Method::GET, custom, ""), 200)], 2);
+        let count = |sub: &str| total.iter().find(|((i, _), _)| i.subresource == sub).map(|(_, n)| *n);
+        assert_eq!(count("status"), Some(1));
+        assert_eq!(count("log"), Some(1));
+        assert_eq!(count("random"), None);
+        assert_eq!(total.iter().filter(|((i, _), _)| i.resource == "<other>").map(|(_, n)| n).sum::<u64>(), 12);
+        let huge = info(Method::GET, &format!("/api/v1/{}", "a".repeat(1024)), "");
+        assert_eq!(huge.resource, "<other>");
+    }
+
+    #[test]
+    fn rejected_path_churn_preserves_room_for_custom_resources() {
+        let m = RequestMetrics::default();
+        let registry = Registry::with_builtins();
+        let observe = |path: &str, code| {
+            drop(m.observe(&registry, info(Method::GET, path, ""), code, crate::kube::server::full(Bytes::new())));
+        };
+        for i in 0..5000 {
+            observe(&format!("/apis/bogus-{i}/v1/widgets"), if i % 2 == 0 { 403 } else { 404 });
+        }
+        assert_eq!(m.total.lock().unwrap().paths, 0);
+        let custom = "/apis/example.test/v1/widgets";
+        let builtin = "/api/v1/pods";
+        for code in [200, 409, 422] {
+            observe(custom, code);
+        }
+        for code in [403, 404] {
+            observe(builtin, code);
+        }
+        let total = &m.total.lock().unwrap().counts;
+        assert_eq!(total.len(), 7);
+        let mut overflow = info(Method::GET, custom, "");
+        overflow.overflow();
+        for code in [403, 404] {
+            assert_eq!(total[&(overflow.clone(), code)], 2500);
+            assert_eq!(total[&(info(Method::GET, builtin, ""), code)], 1);
+        }
+        for code in [200, 409, 422] {
+            assert_eq!(total[&(info(Method::GET, custom, ""), code)], 1);
+        }
+    }
+
+    #[test]
     fn watches_are_in_flight_until_the_body_drops() {
         let m = RequestMetrics::default();
+        let registry = Registry::with_builtins();
         let w = info(Method::GET, "/api/v1/pods", "watch=1");
-        let body = m.observe(w, 200, crate::kube::server::full(Bytes::new()));
+        let body = m.observe(&registry, w.clone(), 200, crate::kube::server::full(Bytes::new()));
+        let other = m.observe(&registry, w, 200, crate::kube::server::full(Bytes::new()));
+        drop(other);
         assert!(m.render().contains("apiserver_longrunning_requests{component=\"apiserver\",dry_run=\"\",group=\"\",resource=\"pods\",scope=\"cluster\",subresource=\"\",verb=\"WATCH\",version=\"v1\"} 1"));
         drop(body);
-        assert!(m.render().contains("verb=\"WATCH\",version=\"v1\"} 0"));
-        assert!(m.render().contains("apiserver_request_total{code=\"200\",component=\"apiserver\",dry_run=\"\",group=\"\",resource=\"pods\",scope=\"cluster\",subresource=\"\",verb=\"WATCH\",version=\"v1\"} 1"));
+        assert!(m.long_running.lock().unwrap().is_empty());
+        assert!(!m.render().contains("apiserver_longrunning_requests{"));
+        assert!(m.render().contains("apiserver_request_total{code=\"200\",component=\"apiserver\",dry_run=\"\",group=\"\",resource=\"pods\",scope=\"cluster\",subresource=\"\",verb=\"WATCH\",version=\"v1\"} 2"));
     }
 }

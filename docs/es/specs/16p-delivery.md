@@ -4,6 +4,8 @@
 
 **Antes de integrar** — [16j](16j-agent-runs.md), [16l](16l-secrets-registry.md)
 
+Las [herramientas de promoción](../spec16-qualification.md) verifican el contenido firmado de un push, las pruebas de compilación firmadas por separado y una aprobación de publicación antes de preparar un cambio sobre una entrada exacta de Git. Una prueba en un repositorio desechable revierte la propuesta. Las pruebas sin conexión utilizan eventos sintéticos y claves de prueba locales.
+
 ## De un repositorio a producción
 
 - **Repositorios y entrega.** Separar Gitea, registro, ejecutores y litecd del ejemplo de plataforma. Empezar con un servicio Git remoto o Gitea con SQLite para una instancia. Lanzar Jobs de compilación aislados y efímeros desde eventos autenticados. Mantener los permisos de firma y despliegue fuera de compilaciones sin confianza. Promover imágenes por digest inmutable mediante Git y probar la reversión. Medir el coste en reposo de los ejecutores por separado.

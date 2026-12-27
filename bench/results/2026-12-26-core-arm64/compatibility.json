@@ -1,0 +1,723 @@
+{
+  "release": "0.2.29",
+  "previous": "0.2.28",
+  "server": "235722c2730237ac626736d7831460f6d0b663b041481da8a33e0a7cb6f18d69",
+  "monitor": "5bd42926c4268ff48a0a8260aa22644203737029298d917d5a6ae8d9fb153b99",
+  "old_server": "e624ddaf678813f03eb681d632cd26c46db8cf899f6048de7a0ca9e9c25be18c",
+  "release_checks": [
+    "release 0.2.28 client joined, decoded Welcome, received HeartbeatAck",
+    "WAL upgrade, rollback and separate restore passed",
+    "mixed control plane read-after-write passed",
+    "in-place voter upgrade with quorum writes and catch-up passed",
+    "Accept -> Warn Hold",
+    "Accept -> Accept RequestDrain",
+    "Refuse Hold"
+  ],
+  "recovery": [
+    {
+      "storage": "wal",
+      "restore_seconds": 0.1671712499999991,
+      "members": 1,
+      "volume_verified": true,
+      "application_http": 200,
+      "acknowledged": 7,
+      "recovered": 7,
+      "elapsed_seconds": 0.3607611249999998,
+      "litek8s_cpu_seconds": 0.162954
+    },
+    {
+      "storage": "raft",
+      "handoff_seconds": 3.3461209600000004,
+      "restore_seconds": 0.3984394579999986,
+      "members": 3,
+      "volume_verified": true,
+      "application_http": 200,
+      "acknowledged": 7,
+      "recovered": 7,
+      "elapsed_seconds": 4.179054168999999,
+      "litek8s_cpu_seconds": 0.40253000000000005
+    }
+  ],
+  "cases": {
+    "version": {
+      "status": "pass",
+      "tier": "L0",
+      "seconds": 0
+    },
+    "healthz": {
+      "status": "pass",
+      "tier": "L0",
+      "seconds": 1
+    },
+    "api_versions": {
+      "status": "pass",
+      "tier": "L0",
+      "seconds": 0
+    },
+    "api_resources_core": {
+      "status": "pass",
+      "tier": "L0",
+      "seconds": 0
+    },
+    "api_resources_apps": {
+      "status": "pass",
+      "tier": "L0",
+      "seconds": 0
+    },
+    "default_namespaces": {
+      "status": "pass",
+      "tier": "L0",
+      "seconds": 0
+    },
+    "openapi_v3": {
+      "status": "pass",
+      "tier": "L0",
+      "seconds": 0
+    },
+    "crd_cel_compile": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 1
+    },
+    "crd_cel_cost": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "crd_cel_rules": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "crd_cel_transition": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 1
+    },
+    "crd_cel_libraries": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "crd_pattern_format": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "crd_value_validations": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "crd_ratcheting": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 3
+    },
+    "crd_list_types": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "crd_stored_versions": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 1
+    },
+    "ssa_managed_fields": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "ssa_conflict_force": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "ssa_field_removal": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 1
+    },
+    "ssa_list_types": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "ssa_builtin_lists": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "gateway_api_cel": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 1
+    },
+    "crd_validation_cleanup": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "ssa_from_client_side": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 1
+    },
+    "ns_lifecycle": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "cm_create_get": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "cm_metadata": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 1
+    },
+    "apply_idempotent": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "apply_update": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "apply_server_side": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "patch_merge": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 1
+    },
+    "patch_json": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "patch_strategic": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "label_annotate": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "field_selector": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 1
+    },
+    "secret_generic": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "replace_put": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "update_conflict": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "generate_name": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 1
+    },
+    "already_exists": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "not_found": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "watch_events": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 2
+    },
+    "watch_from_rv": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 6
+    },
+    "ns_cascade": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 1
+    },
+    "dry_run_server": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "list_all_namespaces": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "table_output": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "crd_roundtrip": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 1
+    },
+    "serviceaccount_default": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "invalid_names": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "invalid_labels": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "invalid_workload_selector": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "invalid_pod_containers": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 1
+    },
+    "invalid_service_ports": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "invalid_job_restart": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 0
+    },
+    "pod_security_enforce": {
+      "status": "pass",
+      "tier": "L1",
+      "seconds": 1
+    },
+    "deploy_ready": {
+      "status": "pass",
+      "tier": "L2",
+      "seconds": 4
+    },
+    "deploy_scale": {
+      "status": "pass",
+      "tier": "L2",
+      "seconds": 2
+    },
+    "deploy_rollout_undo": {
+      "status": "pass",
+      "tier": "L2",
+      "seconds": 9
+    },
+    "deploy_progress_deadline": {
+      "status": "pass",
+      "tier": "L2",
+      "seconds": 10
+    },
+    "pod_logs": {
+      "status": "pass",
+      "tier": "L2",
+      "seconds": 2
+    },
+    "pod_exec": {
+      "status": "pass",
+      "tier": "L2",
+      "seconds": 0
+    },
+    "port_forward": {
+      "status": "pass",
+      "tier": "L2",
+      "seconds": 2
+    },
+    "job_complete": {
+      "status": "pass",
+      "tier": "L2",
+      "seconds": 0
+    },
+    "cronjob_schedules": {
+      "status": "pass",
+      "tier": "L2",
+      "seconds": 16
+    },
+    "statefulset_ordinals": {
+      "status": "pass",
+      "tier": "L2",
+      "seconds": 0
+    },
+    "daemonset_all_nodes": {
+      "status": "pass",
+      "tier": "L2",
+      "seconds": 0
+    },
+    "multi_container_pod": {
+      "status": "pass",
+      "tier": "L2",
+      "seconds": 1
+    },
+    "config_injection": {
+      "status": "pass",
+      "tier": "L2",
+      "seconds": 0
+    },
+    "http_readiness": {
+      "status": "pass",
+      "tier": "L2",
+      "seconds": 1
+    },
+    "restart_on_crash": {
+      "status": "pass",
+      "tier": "L2",
+      "seconds": 2
+    },
+    "pvc_local": {
+      "status": "pass",
+      "tier": "L2",
+      "seconds": 31
+    },
+    "kubectl_top": {
+      "status": "pass",
+      "tier": "L2",
+      "seconds": 15
+    },
+    "svc_clusterip": {
+      "status": "pass",
+      "tier": "L3",
+      "seconds": 0
+    },
+    "svc_dns": {
+      "status": "pass",
+      "tier": "L3",
+      "seconds": 1
+    },
+    "svc_endpoints": {
+      "status": "pass",
+      "tier": "L3",
+      "seconds": 0
+    },
+    "svc_headless": {
+      "status": "pass",
+      "tier": "L3",
+      "seconds": 0
+    },
+    "svc_nodeport": {
+      "status": "pass",
+      "tier": "L3",
+      "seconds": 0
+    },
+    "pod_to_pod": {
+      "status": "pass",
+      "tier": "L3",
+      "seconds": 1
+    },
+    "api_from_pod": {
+      "status": "pass",
+      "tier": "L3",
+      "seconds": 0
+    },
+    "netpol_ingress_pods": {
+      "status": "pass",
+      "tier": "L3",
+      "seconds": 19
+    },
+    "netpol_namespaces": {
+      "status": "pass",
+      "tier": "L3",
+      "seconds": 45
+    },
+    "netpol_egress_dns": {
+      "status": "pass",
+      "tier": "L3",
+      "seconds": 16
+    },
+    "netpol_ipblock": {
+      "status": "pass",
+      "tier": "L3",
+      "seconds": 10
+    },
+    "helm_podinfo": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 6
+    },
+    "helm_traefik": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 6
+    },
+    "helm_cert_manager": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 20
+    },
+    "helm_metrics_server": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 24
+    },
+    "helm_node_exporter": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 4
+    },
+    "helm_ksm": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 8
+    },
+    "helm_grafana": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 10
+    },
+    "helm_kyverno": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 32
+    },
+    "helm_ext_secrets": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 27
+    },
+    "helm_reloader": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 12
+    },
+    "helm_keda": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 27
+    },
+    "helm_argo_cd": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 29
+    },
+    "helm_cnpg": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 12
+    },
+    "helm_headlamp": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 6
+    },
+    "helm_nats": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 23
+    },
+    "helm_vault": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 16
+    },
+    "helm_minio_operator": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 6
+    },
+    "helm_external_dns": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 9
+    },
+    "helm_gitea": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 10
+    },
+    "helm_loki": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 43
+    },
+    "helm_kps": {
+      "status": "fail",
+      "tier": "L4",
+      "seconds": 331,
+      "chart": "kube-prometheus-stack-96.11.0",
+      "operator_finalizer": "monitoring.coreos.com/status-cleanup",
+      "terminating": [
+        "kps-kube-prometheus-stack-prometheus",
+        "kps-kube-prometheus-stack-alertmanager"
+      ],
+      "error": "helm uninstall --wait timed out"
+    },
+    "helm_vm_single": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 9
+    },
+    "helm_alloy": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 28
+    },
+    "helm_haproxy": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 29
+    },
+    "helm_envoy_gateway": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 8
+    },
+    "helm_nginx_ingress": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 7
+    },
+    "helm_metallb": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 21
+    },
+    "helm_openebs_local": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 4
+    },
+    "helm_redis_operator": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 4
+    },
+    "helm_mariadb_op": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 25
+    },
+    "helm_zalando_pg": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 9
+    },
+    "helm_valkey": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 5
+    },
+    "helm_home_assistant": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 30
+    },
+    "helm_jellyfin": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 29
+    },
+    "helm_nextcloud": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 26
+    },
+    "helm_uptime_kuma": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 26
+    },
+    "helm_vaultwarden": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 10
+    },
+    "helm_pihole": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 66
+    },
+    "helm_node_red": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 21
+    },
+    "helm_homepage": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 10
+    },
+    "helm_gatus": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 3
+    },
+    "helm_zot": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 16
+    },
+    "helm_registry": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 13
+    },
+    "helm_flux2": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 12
+    },
+    "helm_argo_wf": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 24
+    },
+    "helm_descheduler": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 1
+    },
+    "helm_trivy_operator": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 12
+    },
+    "argocd_ssa": {
+      "status": "pass",
+      "tier": "L4",
+      "seconds": 34
+    }
+  },
+  "staged_cleanup": {
+    "chart": "kube-prometheus-stack-96.11.0",
+    "command": "kubectl -n compat-helm-kps delete alertmanagers.monitoring.coreos.com,prometheuses.monitoring.coreos.com -l release=kps --wait --timeout=90s",
+    "cleared_by_operator": 2,
+    "helm_uninstalled": true,
+    "namespace_deleted": true
+  },
+  "default_passed": 132
+}

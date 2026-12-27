@@ -2,7 +2,7 @@
 
 **Opt-in implementation** · See the [host policy](../install.md#pin-an-offline-host-policy)
 and [image grants](../registries.md#authorize-pod-images). The default cache
-is still shared. Live Linux VM and external runtime qualification remains open.
+is still shared. The [Linux ARM64 trial](../spec16-qualification.md) denied cached use by another namespace, after revocation and after namespace recreation. External runtimes still need verification.
 
 [Roadmap and shared checks](16-production-and-agents.md)
 

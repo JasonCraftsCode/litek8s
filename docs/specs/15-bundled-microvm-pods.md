@@ -6,7 +6,7 @@
 
 Add an opt-in microVM backend to the litek8s node agent. A standard Kubernetes `RuntimeClass` selects it. The litek8s release supplies the VMM and guest assets, and the node keeps its built-in image store, Pod network, DNS, Service proxy, and Pod reconciliation. Use one microVM per Pod for the Kubernetes compatibility profile. A second profile lets explicitly trusted Pods share a long-lived microVM on the same litek8s node, including during standard Deployment rollouts.
 
-See the [runtime profiles](../runtime-integrations.md) for installation and drain procedures. Protocol v2 binds operations to a guest boot. Agent runs require dedicated VMs. TAP egress qualification, KVM recovery trials with these assets and matched rollout density measurements remain open.
+See the [runtime profiles](../runtime-integrations.md) for installation and drain procedures. Protocol v2 binds operations to a guest boot. Pods marked with `litek8s.dev/run-id` or `litek8s.dev/attempt-id` require dedicated VMs. [Trusted OCI Jobs](16j-agent-runs.md) run separately on the ordinary application runtime. TAP egress qualification, KVM recovery trials with these assets and matched rollout density measurements remain open.
 
 ## Kubernetes compatibility
 
@@ -68,7 +68,7 @@ Reuse the dev VM's Linux guest bootstrap, vsock listener, and guest image build 
 
 ## Shared guests and rolling updates
 
-Add a separate `microvm-shared` handler after establishing the dedicated profile. Keep [agent runs](16j-agent-runs.md) in dedicated VMs. For trusted services, the RuntimeClass selects an administrator-configured group bound to one namespace UID. Verify authorization at admission and on the node. A recreated namespace needs a new grant even when its name is unchanged. Reject shared mode for namespaces labeled `litek8s.dev/isolation: untrusted`. A group gets one warm VM per eligible litek8s node. The host node agent owns all membership and placement. The shared guest runs the same supervisor and monitor as the dedicated guest and has no Kubernetes Node identity.
+Add a separate `microvm-shared` handler after establishing the dedicated profile. Keep [agent runs requiring VM isolation](16j-agent-runs.md) in dedicated VMs. For trusted services, the RuntimeClass selects an administrator-configured group bound to one namespace UID. Verify authorization at admission and on the node. A recreated namespace needs a new grant even when its name is unchanged. Reject shared mode for namespaces labeled `litek8s.dev/isolation: untrusted`. A group gets one warm VM per eligible litek8s node. The host node agent owns all membership and placement. The shared guest runs the same supervisor and monitor as the dedicated guest and has no Kubernetes Node identity.
 
 Give every Pod a distinct sandbox ID, network namespace and IP, cgroup, set of mounts, and container IDs inside the guest. Route each Pod IP through the guest's virtual NIC into the host network. Prototype host routes and neighbor handling for same-subnet crun Pods. Apply NetworkPolicy to traffic that stays inside the guest as well as traffic that crosses its NIC. Use one guest failure domain for the configured group and scope all teardown to the departing Pod's sandbox. Retain the guest according to the group's configured idle policy, including across a rollout or temporary scale-to-zero when configured to stay warm.
 

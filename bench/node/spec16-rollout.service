@@ -1,0 +1,10 @@
+[Unit]
+Description=Disposable rollout and monitor upgrade test
+After=network.target
+
+[Service]
+Type=exec
+Delegate=yes
+KillMode=process
+Environment=LITEK8S_HOME=/var/lib/litek8s/home
+ExecStart=/usr/local/bin/litek8s apiserver --enable-rollout-policy --listen=0.0.0.0:6443 --data-dir=/var/lib/litek8s/api --kubeconfig=/root/litek8s.kubeconfig --runtime=crun --node-name=pgo1 --node-ip=192.168.77.52 --node-dir=/var/lib/litek8s/node

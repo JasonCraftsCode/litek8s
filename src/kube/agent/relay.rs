@@ -22,7 +22,11 @@
 //! the same routes from the same objects. This module is that computation:
 //! pure functions over Node objects.
 //!
-//! A pair is relayed only when one of its sides reports the other
+//! A spoke has kernel peers only for explicitly labeled hubs. For any
+//! other destination a spoke uses the first mutually reachable hub, or
+//! withdraws the prefix. No direct peer is provisioned for that pair.
+//!
+//! In the default mesh a pair is relayed only when one side reports the other
 //! unreachable, never otherwise; both sides must see the path working again
 //! to go back to direct. The relay of a pair is the same seen from both
 //! sides (traffic and replies through one relay, or WireGuard drops the
@@ -55,6 +59,15 @@ pub const ANNOTATION_PEERS: &str = "litek8s.dev/wireguard-peers";
 pub const ANNOTATION_ROUTES: &str = "litek8s.dev/wireguard-routes";
 /// `true`: this node relays for others; `false`: never. Default: servers do.
 pub const LABEL_RELAY: &str = "litek8s.dev/relay";
+pub const LABEL_ROLE: &str = "litek8s.dev.node-restriction.kubernetes.io/wireguard-role";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Mesh,
+    Hub,
+    Spoke,
+}
+
 const CONTROL_PLANE_LABEL: &str = crate::kube::join::CONTROL_PLANE_LABEL;
 /// Extra endpoints offered per node.
 const MAX_OBSERVED: usize = 3;
@@ -105,6 +118,8 @@ pub type Reports = BTreeMap<String, PeerReport>;
 pub enum Route {
     Direct,
     Via(String),
+    /// Only a prefix on a hub, never a direct WireGuard peer.
+    Hub(Option<String>),
     /// No direct path and no relay both sides reach: still tried directly.
     Unreachable,
 }
@@ -114,12 +129,18 @@ impl Route {
         match self {
             Route::Direct => "direct".into(),
             Route::Via(relay) => format!("via {relay}"),
+            Route::Hub(Some(hub)) => format!("hub {hub}"),
+            Route::Hub(None) => "no-hub".into(),
             Route::Unreachable => "unreachable".into(),
         }
     }
 
     pub fn parse(text: &str) -> Route {
+        if let Some(name) = text.strip_prefix("hub ") {
+            return Route::Hub(Some(name.to_string()));
+        }
         match text.strip_prefix("via ") {
+            None if text == "no-hub" => Route::Hub(None),
             Some(relay) => Route::Via(relay.to_string()),
             None if text == "unreachable" => Route::Unreachable,
             None => Route::Direct,
@@ -133,6 +154,7 @@ pub struct MeshNode {
     pub name: String,
     /// Eligible to relay for others.
     pub relay: bool,
+    pub role: Role,
     pub server: bool,
     /// The endpoint it announces (host:port).
     pub endpoint: String,
@@ -169,14 +191,22 @@ impl MeshNode {
         let endpoint = annotation(node, super::overlay::ANNOTATION_ENDPOINT)?.to_string();
         annotation(node, super::overlay::ANNOTATION_PUBLIC_KEY)?;
         let server = label(node, CONTROL_PLANE_LABEL).is_some();
+        let role = match label(node, LABEL_ROLE) {
+            None => Role::Mesh,
+            Some("hub") => Role::Hub,
+            // A typo must never give a spoke direct routes or relay privileges.
+            Some(_) => Role::Spoke,
+        };
         let relay = match label(node, LABEL_RELAY) {
+            _ if role == Role::Spoke => false,
             Some("true") => true,
             Some("false") => false,
-            _ => server,
+            _ => role == Role::Hub || server,
         };
         Some(MeshNode {
             name: node.pointer("/metadata/name").and_then(Value::as_str)?.to_string(),
             relay,
+            role,
             server,
             endpoint,
             reports: reports_of(node),
@@ -239,14 +269,32 @@ pub fn relay_for<'a>(nodes: &'a [MeshNode], a: &MeshNode, b: &MeshNode) -> Optio
     }
 }
 
+fn confirmed(a: &MeshNode, b: &MeshNode) -> bool {
+    a.reports(&b.name) == Some(Reach::Direct) && b.reports(&a.name) == Some(Reach::Direct)
+}
+
 /// How `me` reaches every other node.
 pub fn routes_for(nodes: &[MeshNode], me: &str) -> BTreeMap<String, Route> {
     let Some(a) = nodes.iter().find(|n| n.name == me) else { return BTreeMap::new() };
+    // Keep a direct session to each hub, including the standby, so that
+    // switching prefixes needs no new key exchange. Require recent reports in
+    // both directions on both legs. Only a fixed topology needs this list.
+    let mut hubs = Vec::new();
+    if a.role != Role::Hub && nodes.iter().any(|n| n.role == Role::Spoke) {
+        hubs.extend(nodes.iter().filter(|n| n.role == Role::Hub && n.relay && confirmed(a, n)));
+        hubs.sort_unstable_by_key(|n| &n.name);
+    }
     nodes
         .iter()
         .filter(|b| b.name != me)
         .map(|b| {
-            let route = if pair_ok(a, b) {
+            let route = if a.role == Role::Spoke || b.role == Role::Spoke {
+                if a.role == Role::Hub || b.role == Role::Hub {
+                    if pair_ok(a, b) { Route::Direct } else { Route::Unreachable }
+                } else {
+                    Route::Hub(hubs.iter().find(|hub| confirmed(b, hub)).map(|hub| hub.name.clone()))
+                }
+            } else if pair_ok(a, b) {
                 Route::Direct
             } else {
                 match relay_for(nodes, a, b) {
@@ -298,6 +346,7 @@ mod tests {
             name: name.into(),
             relay,
             server: relay,
+            role: Role::Mesh,
             endpoint: format!("{name}:51820"),
             reports: reports.iter().map(|(p, s)| (p.to_string(), PeerReport { state: *s, endpoint: None, rtt_ms: None })).collect(),
             routes: BTreeMap::new(),
@@ -313,6 +362,39 @@ mod tests {
     }
 
     use Reach::*;
+
+    #[test]
+    fn spokes_only_use_mutually_confirmed_hubs_in_stable_order() {
+        let mut nodes = vec![
+            node("b", false, &[("a", Direct)]),
+            node("a", false, &[("b", Direct)]),
+            node("h2", true, &[]),
+            node("h1", true, &[]),
+            node("ordinary", true, &[]),
+        ];
+        nodes[0].role = Role::Spoke;
+        nodes[1].role = Role::Spoke;
+        nodes[2].role = Role::Hub;
+        nodes[3].role = Role::Hub;
+        let check = |nodes: &[MeshNode], via: Option<&str>| {
+            let route = Route::Hub(via.map(str::to_string));
+            assert_eq!(routes_for(nodes, "a")["b"], route);
+            assert_eq!(routes_for(nodes, "b")["a"], route);
+            assert_eq!(Route::parse(&route.text()), route);
+        };
+        check(&nodes, None);
+        for hub in ["h1", "h2"] {
+            rtt(&mut nodes, "a", hub, 2);
+            rtt(&mut nodes, "b", hub, 2);
+        }
+        check(&nodes, Some("h1"));
+        nodes[3].reports.get_mut("a").unwrap().state = Unreachable;
+        check(&nodes, Some("h2"));
+        nodes[2].relay = false;
+        check(&nodes, None);
+        assert_eq!(routes_for(&nodes, "h1")["a"], Route::Unreachable);
+        assert_eq!(routes_for(&nodes, "ordinary")["a"], Route::Hub(None));
+    }
 
     #[test]
     fn pairs_that_work_stay_direct() {

@@ -1,0 +1,241 @@
+"""Regression checks for profile generation, release identity and the busy API workload."""
+
+import gzip
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+HERE = Path(__file__).resolve().parent
+retail = runpy.run_path(str(HERE / "verify_retail.py"))
+identity = retail["benchmark_identity"]
+AMD64 = retail["AMD64"]
+workload = runpy.run_path(str(HERE / "node/pgo_workload.py"))
+
+
+class RoleMap(unittest.TestCase):
+    def test_optimize_generates_roles_but_only_uses_them_on_request(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            out = root / "out"
+            (out / "raw").mkdir(parents=True)
+            for role in ("worker", "follower", "single", "leader", "shim"):
+                (out / "raw" / f"{role}-1.profraw").touch()
+            (root / "bench").mkdir()
+            script = root / "bench/pgo-build.sh"
+            script.symlink_to(HERE / "pgo-build.sh")
+
+            def tool(name, body):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
+                path.chmod(0o755)
+
+            tool("uname", "echo Linux")
+            tool("rustc", 'if [ "$1" = -vV ]; then echo "host: test"; else pwd; fi')
+            tool("lib/rustlib/test/bin/llvm-profdata", """
+if [ "$1" = merge ]; then touch "$3"; else
+    echo 'Total count: 1'
+    echo '  shared:'
+    echo '    Block counts: [1]'
+fi""")
+            tool("dev/cargo", """
+if [ "$1" = --print-target ]; then echo test; exit; fi
+dir=$CARGO_TARGET_DIR/test/release
+mkdir -p "$dir"
+echo "${LITEK8S_PGO_ROLES-unset}" > "$dir/litek8s"
+touch "$dir/litek8s-shim" """)
+            (root / "dev/pgo").symlink_to(HERE.parent / "dev/pgo")
+            roles = out / "kubernetes.roles.gz"
+            for value, expected in [(None, "unset"), ("off", "off"), ("auto", str(roles)), ("custom.gz", "custom.gz")]:
+                with self.subTest(value=value):
+                    env = {"PATH": f"{root}{os.pathsep}{os.environ['PATH']}"}
+                    if value is not None:
+                        env["LITEK8S_PGO_ROLES"] = value
+                    subprocess.run(["bash", script, "optimize", out], env=env, check=True, stdout=subprocess.PIPE)
+                    self.assertEqual(gzip.decompress(roles.read_bytes()), b"shared follower leader single worker\n")
+                    self.assertEqual((out / "optimize").read_text().strip(), expected)
+                    roles.unlink()
+
+    def test_repeated_merge_uses_current_workloads_and_rejects_missing_counts(self):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            tool = out / "llvm-profdata"
+            tool.write_text('#!/bin/sh\ncat "$4"\n')
+            tool.chmod(0o755)
+            path = out / "kubernetes.roles.gz"
+            command = [sys.executable, HERE.parent / "dev/pgo/order.py", "--llvm-profdata", tool,
+                       "--output", path, "worker", "leader"]
+            for role in ("worker", "leader", "microvm"):
+                (out / f"{role}.profdata").write_text(
+                    f"  shared:\n    Block counts: [1]\n  {role}:\n    Block counts: [3]\n"
+                )
+            subprocess.run([*command, "microvm"], check=True)
+            self.assertIn(b"shared leader microvm worker\n", gzip.decompress(path.read_bytes()))
+            subprocess.run(command, check=True)
+            current = path.read_bytes()
+            self.assertEqual(gzip.decompress(current), b"leader leader\nshared leader worker\nworker worker\n")
+            (out / "worker.profdata").write_text("  worker:\n    Block counts: [0]\n")
+            failed = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("nonzero block counts", failed.stderr)
+            self.assertEqual(path.read_bytes(), current)
+
+
+class Receipt(unittest.TestCase):
+    def test_native_target_is_explicit_and_bound_to_evidence(self):
+        path = HERE / "results/2026-12-16-release-pgo/qualification/receipt.json"
+        record = json.loads(path.read_text())
+        binary = record["binary_sha256"]
+        self.assertEqual(binary, identity(binary, path))
+        with self.assertRaisesRegex(ValueError, "release configuration"):
+            identity(binary, path, target=AMD64)
+        with self.assertRaisesRegex(ValueError, "explicit receipt"):
+            identity(binary, target=AMD64)
+        with tempfile.TemporaryDirectory() as folder:
+            test = Path(folder) / "receipt.json"
+            for key in ("replay_identity", "llvm_probe", "release_provenance"):
+                record[key] = str(path.parent / record[key])
+            record["target"] = AMD64
+            test.write_text(json.dumps(record))
+            with self.assertRaisesRegex(ValueError, "native x86_64"):
+                identity(binary, test, target=AMD64)
+            provenance = test.with_suffix(".txt")
+            provenance.write_text(Path(record["release_provenance"]).read_text().replace(retail["ARM64"], AMD64))
+            record["release_provenance"] = str(provenance)
+            test.write_text(json.dumps(record))
+            self.assertEqual(binary, identity(binary, test, target=AMD64))
+            with self.assertRaisesRegex(ValueError, "release configuration"):
+                identity(binary, test)
+            record["opt_level"] = "s"
+            test.write_text(json.dumps(record))
+            with self.assertRaisesRegex(ValueError, "release configuration"):
+                identity(binary, test, target=AMD64)
+
+
+class Batch(unittest.TestCase):
+    def test_paced_samples_exclude_warmup_and_cpu_batch(self):
+        connection = Mock()
+        response = connection.getresponse.return_value
+        response.status = 200
+        response.read.return_value = b'{"items":[{}]}'
+        work = Mock(pid=5, list_samples=250)
+        work.k.return_value = json.dumps({
+            "clusters": [{"cluster": {"server": "https://localhost", "certificate-authority-data": ""}}],
+            "users": [{"user": {"client-certificate-data": "", "client-key-data": ""}}],
+        })
+        latency = workload["Workload"].latency
+        boundaries = []
+
+        def cpu(group, pid):
+            boundaries.append(connection.request.call_count)
+            return 100 * len(boundaries)
+
+        with tempfile.TemporaryDirectory() as folder, patch("ssl.create_default_context"), \
+                patch("http.client.HTTPSConnection", return_value=connection), \
+                patch("time.sleep") as pause, patch.dict(latency.__globals__, server_cpu_usec=cpu):
+            work.directory = Path(folder)
+            result = latency(work, 12)
+            self.assertEqual(boundaries, [270, 282])
+            self.assertEqual(pause.call_count, 270)
+            self.assertEqual(result["samples"], 250)
+            self.assertEqual(len(result["paced_ms"]), 250)
+            self.assertEqual(result["batch_cpu_usec"], 100)
+            self.assertEqual(result["p99_ms"], sorted(result["paced_ms"])[247])
+            work.list_samples = 200
+            self.assertNotIn("paced_ms", latency(work))
+
+    def test_rejects_invalid_paced_count_before_starting_a_client(self):
+        for value in ("0", "199", "10001"):
+            with self.subTest(value=value), patch.object(sys, "argv", ["run", "dir", "k", "unit",
+                    "head", "single", "test", "0", value]), self.assertRaisesRegex(ValueError, "paced"):
+                workload["main"]()
+
+    def test_counter_only_accepts_the_server(self):
+        cpu = workload["server_cpu_usec"]
+        with tempfile.TemporaryDirectory() as folder:
+            group = Path(folder)
+            (group / "cpu.stat").write_text("usage_usec 425\nuser_usec 380\n")
+            (group / "cgroup.procs").write_text("14\n")
+            self.assertEqual(cpu(group, 14), 425)
+            for members in ("", "21\n", "14\n21\n"):
+                (group / "cgroup.procs").write_text(members)
+                with self.assertRaisesRegex(RuntimeError, "only the measured server"):
+                    cpu(group, 14)
+
+    def report(self, *batches):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder)
+            (out / "results").mkdir()
+            for name in ("base", "head"):
+                (out / name).write_text(name)
+            mem = {"Pss": 512, "Pss_Anon": 256, "Pss_File": 256}
+            for i, batch in enumerate(batches, 1):
+                row = dict(stage="head" if i in (2, 3, 6) else "base", topology="single",
+                           idle_pss_kib=mem, peak_pss_kib=mem, settled_pss_kib=mem,
+                           list_pods=dict(batch, p50_ms=.1, p99_ms=.5), deploy_ms=50,
+                           rollout_ms=500, pod_recovery_ms=800, service_errors=0, service_requests=25)
+                (out / "results" / f"test-single-{i}.json").write_text(json.dumps(row))
+            return subprocess.run([sys.executable, HERE / "pgo-report.py", "--paired", out, "test"],
+                                  capture_output=True, text=True, timeout=10)
+
+    def test_report_uses_service_counter_per_request(self):
+        current = self.report(*[dict(batch_requests=3000, batch_cpu_usec=37500, batch_ms=142)] * 6)
+        self.assertEqual(current.returncode, 0, current.stderr)
+        self.assertIn("CPU per LIST over 3000 requests (µs) | 12.500", current.stdout)
+        prior = self.report(*[{}] * 6)
+        self.assertEqual(prior.returncode, 0, prior.stderr)
+        self.assertNotIn("CPU per LIST", prior.stdout)
+
+    def test_no_mixed_missing_or_invalid_samples(self):
+        batch = dict(batch_requests=3000, batch_cpu_usec=37500, batch_ms=142)
+        for invalid in ({}, dict(batch, batch_requests=100), dict(batch, batch_cpu_usec=-1),
+                        dict(batch, batch_ms=0), dict(batch, batch_ms=float("nan"))):
+            with self.subTest(invalid=invalid):
+                result = self.report(invalid, *[batch] * 5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("matching Pod LIST batches", result.stderr)
+
+    def test_report_rejects_different_latency_sample_counts(self):
+        for first in ({}, {"samples": 200}):
+            result = self.report(first, *[{"samples": 1500}] * 5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("matching paced Pod LIST counts", result.stderr)
+
+
+class Capacity(unittest.TestCase):
+    def run_steps(self, remains=False, monitor="sha"):
+        work = Mock(pid=5, list_batch=0)
+        work.in_namespace.return_value = json.dumps({"items": [{}] if remains else []})
+        work.shim_memory.side_effect = lambda n: {"count": n, "shim_sha256": monitor}
+        work.latency.side_effect = lambda batch, expected_items: (batch, expected_items)
+        with tempfile.TemporaryDirectory() as folder:
+            group = Path(folder)
+            (group / "memory.current").write_text("5000")
+            work.unit_cgroup.return_value = group
+            capacity = workload["capacity"]
+            with patch.dict(capacity.__globals__, cpu_usec=lambda _: 0, server_cpu_usec=lambda *_: 10), \
+                    patch("time.sleep"):
+                result = capacity(work)
+        self.assertEqual([len(c.args) for c in work.apply.call_args_list], [1, 4, 15])
+        work.shim_memory.assert_called_with(0)
+        return result
+
+    def test_grows_in_place_and_measures_the_intended_list_sizes(self):
+        rows = self.run_steps()["steps"]
+        self.assertEqual([r["list_pods"] for r in rows], [(1000, 1), (1000, 5), (1000, 20)])
+
+    def test_requires_a_standalone_monitor_and_empty_teardown(self):
+        with self.assertRaisesRegex(RuntimeError, "standalone monitor"):
+            self.run_steps(monitor=None)
+        with self.assertRaisesRegex(RuntimeError, "remained after deletion"):
+            self.run_steps(remains=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

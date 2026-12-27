@@ -1,5 +1,5 @@
 //! One fixed template. Never merge a caller's Pod, command, credentials or mounts.
-//! Only the mock profile renders the gateway contract, always with dryRun=All.
+//! The mock uses dryRun=All. A live route requires namespace approval.
 use serde_json::{Value, json};
 
 use super::Run;
@@ -24,19 +24,26 @@ impl Run {
         let mut volumes = vec![json!({"name":"workspace","emptyDir":{"sizeLimit":"64Mi"}})];
         let mut mounts = vec![json!({"name":"workspace","mountPath":"/workspace"})];
         let mut pod_meta = json!({});
-        let image = if let Some(live) = &self.live {
-            // Run annotations on Pods require a dedicated VM. An explicitly
-            // trusted batch Job uses only Job ownership, never a gateway grant.
-            live.image.as_str()
-        } else {
+        // Run annotations on Pods require a dedicated VM. A trusted OCI
+        // Pod gets only the route. Its verified Job supplies attempt identity.
+        let image = self.live.as_ref().map_or(IMAGE, |live| live.image.as_str());
+        if self.live.is_none() {
             annotations["litek8s.dev/egress-route"] = json!(ROUTE);
             pod_meta["annotations"] = annotations.clone();
+        } else if let Some(route) = self.live.as_ref().and_then(|live| live.route.as_ref()) {
+            pod_meta["annotations"] = json!({"litek8s.dev/egress-route":route});
+        }
+        if pod_meta["annotations"].get("litek8s.dev/egress-route").is_some() {
+            let audience = if self.live.as_ref().is_some_and(|live| live.shared_gateway) {
+                "litek8s.dev/agentgateway"
+            } else {
+                "litek8s.dev/egress"
+            };
             volumes.push(json!({"name":"gateway","projected":{"sources":[{"serviceAccountToken":{
-                "audience":"litek8s.dev/egress","expirationSeconds":600,"path":"token"
+                "audience":audience,"expirationSeconds":600,"path":"token"
             }}]}}));
             mounts.push(json!({"name":"gateway","mountPath":"/var/run/litek8s/egress","readOnly":true}));
-            IMAGE
-        };
+        }
         let pod = json!({
             "restartPolicy":"Never", "dnsPolicy":"ClusterFirst",
             "serviceAccountName":name, "automountServiceAccountToken":false, "enableServiceLinks":false,

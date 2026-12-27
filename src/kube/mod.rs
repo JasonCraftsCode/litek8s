@@ -20,6 +20,7 @@ pub mod dns;
 mod egress;
 pub(crate) mod encryption;
 pub mod fields;
+mod fleet;
 pub(crate) mod grpc;
 pub mod ha;
 pub mod join;

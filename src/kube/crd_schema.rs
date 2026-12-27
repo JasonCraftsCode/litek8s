@@ -1165,6 +1165,28 @@ mod tests {
     }
 
     #[test]
+    fn nested_integer_comparison_uses_schema_cost_and_keeps_the_budget() {
+        // Kubernetes 1.33.13 and 1.37.3 estimate 9 units per item, with
+        // 1,048,576 possible occurrences under an unbounded array.
+        let rule = "has(self.minShards) ? self.minShards <= (has(self.maxShards) && self.maxShards != 0 ? self.maxShards : 50) : true";
+        let mut queue = json!({"type": "object", "properties": {
+            "minShards": {"type": "integer"}, "maxShards": {"type": "integer"}
+        }});
+        let decl = check::Decl::from_schema(&queue, false, "selfType1").unwrap();
+        let program = cel::parse::parse(rule).unwrap();
+        let checked = check::check(&program, &rule_vars(&decl, false)).unwrap();
+        assert_eq!(cost::estimate(&program, &checked).max, 9);
+        let nested = |schema| crd(json!({"type": "object", "properties": {
+            "writers": {"type": "array", "items": {"type": "object", "properties": {"queue": schema}}}
+        }}));
+        queue["x-kubernetes-validations"] = json!([{"rule": rule}]);
+        assert_eq!(validate_crd(&nested(queue.clone()), None), Vec::<String>::new());
+        queue["x-kubernetes-validations"][0]["rule"] = json!(format!("({rule}) && has(self.maxShards)"));
+        let errors = validate_crd(&nested(queue), None);
+        assert!(errors.iter().any(|e| e.contains("estimated rule cost exceeds budget")), "{errors:?}");
+    }
+
+    #[test]
     fn new_crd_rules_have_no_semver_library() {
         let schema = json!({"type": "string", "x-kubernetes-validations": [
             {"rule": "isSemver(self, true) || semver(self) == semver('1.0.0')"}

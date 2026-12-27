@@ -72,7 +72,6 @@ pub(super) enum Operation {
 
 impl Operation {
     /// Keep command arguments, credentials and Pod data out of transport errors.
-    #[cfg(any(target_os = "linux", test))]
     pub(super) fn name(&self) -> &'static str {
         match self {
             Self::Hello => "hello",
@@ -103,7 +102,6 @@ impl Operation {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Reply {
     Ready { version: u32, boot_id: String, release: String },
-    #[cfg(any(target_os = "linux", test))]
     GuestStats { #[serde(flatten)] memory: super::training::GuestMemory },
     UnsupportedVersion { version: u32 },
     Sandbox { sandbox: SandboxInfo },
@@ -117,6 +115,7 @@ pub(super) enum Reply {
     Error { message: String },
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 impl Reply {
     pub(super) fn check(self) -> Result<Self> {
         match self {

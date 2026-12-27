@@ -2,13 +2,14 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import sys
 import time
 import urllib.request
 
-from probe import kube
+from probe import busybox_image, kube
 
-IMAGE = "docker.io/library/busybox@sha256:bd44eb136a95dcc8dc58995e43abc40a413f2e8e3d4a2aae6bccbe94686acb05"
+IMAGE = busybox_image(os.uname().machine)
 URL = "https://127.0.0.1:6443"
 PODS = "/api/v1/namespaces/default/pods"
 DEPLOYMENTS = "/apis/apps/v1/namespaces/default/deployments"

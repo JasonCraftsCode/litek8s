@@ -1,0 +1,10 @@
+{
+  "before": "6.8.0-147-generic",
+  "after": "6.8.0-163-generic",
+  "verifiedNewBoot": true,
+  "machinePreserved": true,
+  "installSeconds": 12.106824709,
+  "restartAndCheckSeconds": 17.813265,
+  "phase": "Complete",
+  "historyEvents": 1
+}

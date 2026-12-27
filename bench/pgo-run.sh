@@ -12,6 +12,9 @@ export BENCH_LAN_PORT=${BENCH_LAN_PORT:-47851}
 guest=/home/bench/core-pgo
 unit=litek8s-core-pgo
 nodes=(pgo1 pgo2 pgo3)
+if [[ ${1:-} == up && ${2:-} == four ]] || [[ ${1:-} == down && -f "$BENCH_WORK/pgo-four" ]]; then
+    nodes+=(pgo4)
+fi
 topologies=(shim worker follower single leader)
 
 for vm in "${nodes[@]}"; do
@@ -24,7 +27,12 @@ done
 
 r() { "$vm_tool" ssh "$@"; }
 ip_of() { echo "192.168.77.$((51 + ${1#pgo}))"; }
-port_of() { echo "$((22441 + ${1#pgo}))"; }
+PGO_PORT=${PGO_PORT:-22441}
+if [[ ! $PGO_PORT =~ ^[1-9][0-9]{0,4}$ ]] || (( PGO_PORT > 65531 )); then
+    echo "PGO_PORT must be a base port between 1 and 65531" >&2
+    exit 2
+fi
+port_of() { echo "$((PGO_PORT + ${1#pgo}))"; }
 log() { echo "pgo: $*" >&2; }
 
 up() {
@@ -33,7 +41,9 @@ up() {
     case "${1:-all}" in
         all) ;;
         single) guests=(pgo1) ;;
-        *) echo "up expects single or all" >&2; return 2 ;;
+        worker) guests=(pgo1 pgo2) ;;
+        four) touch "$BENCH_WORK/pgo-four" ;;
+        *) echo "up expects single, worker, all or four" >&2; return 2 ;;
     esac
     "$vm_tool" key >/dev/null
     for vm in "${guests[@]}"; do
@@ -44,8 +54,36 @@ up() {
             r "$vm" "sudo install -d -o bench -g bench /var/lib/litek8s/core-pgo &&
                 ln -sfnT /var/lib/litek8s/core-pgo '$guest'"
         fi
-        r "$vm" "mkdir -p '$guest' && command -v crun >/dev/null && command -v iptables >/dev/null" ||
-            r "$vm" 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq crun iptables'
+        if [[ -n ${PGO_FIXTURE:-} && ${BENCH_VM_ARCH:-} == amd64 ]]; then
+            # Native Fedora runs use the same Ubuntu crun and libyajl versions as ARM64.
+            for f in kubectl crun_1.14.1-1_amd64.deb libyajl2_2.1.0-5build1_amd64.deb resource-images.tar; do
+                "$vm_tool" scp "$vm" "$PGO_FIXTURE/$f" "$guest/$f"
+            done
+            r "$vm" "set -e; cd '$guest'; test \"\$(uname -m)\" = x86_64
+                echo '316d712726d857c20744c57cb36aa47cfc79bc0af7e82cebf3780244b654c073  kubectl
+2263368dabe3d126189dffd9da7cc31159d8766c9a9a2e3ca8231ad3fcc11109  crun_1.14.1-1_amd64.deb
+faa268c632f7d2931509cf7b8b7ddd810aa775adc26ead88ea158e2ede5208f8  libyajl2_2.1.0-5build1_amd64.deb
+5e29458e50f6795993fcb77249659ec25f7d35dba4c417815370f29f5d721737  resource-images.tar' | sha256sum -c
+                chmod +x kubectl; sudo install kubectl /usr/local/bin
+                sudo dpkg -i libyajl2_2.1.0-5build1_amd64.deb crun_1.14.1-1_amd64.deb
+                mkdir images; sudo tar xf resource-images.tar -C images
+                command -v crun; command -v iptables"
+        elif [[ -n ${PGO_FIXTURE:-} ]]; then
+            # Reproduce the offline ARM64 runtime and resident BusyBox workload.
+            for f in kubectl runtime-debs.tar.gz resource-images.tar.gz; do
+                "$vm_tool" scp "$vm" "$PGO_FIXTURE/$f" "$guest/$f"
+            done
+            r "$vm" "set -e; cd '$guest'; test \"\$(uname -m)\" = aarch64
+                echo '9fe8aadd5aab9421978c7ac95de6fad304a3c4c0ce9dbf4127579779e0699080  kubectl' | sha256sum -c
+                echo '05fe930b6c15f94fcd87d010616203ccdfb5d3ef595eb3a9a1d769b87d1dcc5b  runtime-debs.tar.gz' | sha256sum -c
+                echo '22b4eae1be55907aa238863921e0294aef130c79014901c3f95dd8d358eabe37  resource-images.tar.gz' | sha256sum -c
+                chmod +x kubectl; sudo install kubectl /usr/local/bin
+                tar xzf runtime-debs.tar.gz; sudo dpkg -i ./*.deb; mkdir images; sudo tar xzf resource-images.tar.gz -C images
+                command -v crun; command -v iptables"
+        else
+            r "$vm" "mkdir -p '$guest' && command -v crun >/dev/null && command -v iptables >/dev/null" ||
+                r "$vm" 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq crun iptables'
+        fi
         r "$vm" "cd '$guest' && bash -s -- '$(ip_of "$vm")'" <<'SH'
 set -euo pipefail
 ip=$1
@@ -322,6 +360,8 @@ run_case() (
     case "$topology" in
         worker) active=(pgo1 pgo2); measured=pgo2; join_token=agent-token ;;
         single|shim) ;;
+        capacity)
+            [[ $stage == base || $stage == head ]] || { log "capacity requires base or head"; exit 2; } ;;
         microvm|microvm-crun|microvm-shared) microvm_case=1 ;;
         leader) active=("${nodes[@]}") ;;
         follower) active=("${nodes[@]}"); measured=pgo2 ;;
@@ -341,6 +381,16 @@ run_case() (
         if [[ $stage == train && ( $topology != microvm || $cache != warm ) ]]; then
             log "microVM PGO training uses the warm dedicated profile"; exit 2;
         fi
+    fi
+    local batch=${PGO_LIST_BATCH:-0}
+    if [[ ! $batch =~ ^[0-9]{1,6}$ ]] || (( 10#$batch > 100000 )); then
+        log "Invalid PGO_LIST_BATCH"
+        exit 2
+    fi
+    local samples=${PGO_LIST_SAMPLES:-200}
+    if [[ ! $samples =~ ^[0-9]{3,5}$ ]] || (( 10#$samples < 200 || 10#$samples > 10000 )); then
+        log "Invalid PGO_LIST_SAMPLES"
+        exit 2
     fi
     build=$(cd "$1" && pwd)
     local case_dir="$guest/$tag"
@@ -388,7 +438,7 @@ run_case() (
             tee "$build/results/$tag.tmp" || rc=$?
     else
         "$vm_tool" scp "$measured" "$here/node/pgo_workload.py" "$case_dir/workload.py"
-        r "$measured" "python3 '$case_dir/workload.py' '$case_dir' '$guest/kubectl' '$unit' '$stage' '$topology' '$tag'" |
+        r "$measured" "python3 '$case_dir/workload.py' '$case_dir' '$guest/kubectl' '$unit' '$stage' '$topology' '$tag' '$batch' '$samples'" |
             tee "$build/results/$tag.tmp" || rc=$?
     fi
     if [[ $rc != 0 ]]; then return "$rc"; fi
@@ -518,7 +568,8 @@ case "${1:-}" in
     pair-all) shift; pair_all "$@" ;;
     down)
         for vm in "${nodes[@]}"; do "$vm_tool" down "$vm"; done
+        rm -f "$BENCH_WORK/pgo-four"
         "$vm_tool" lanhub-stop
         ;;
-    *) echo "usage: $0 up [single|all] | run BUILD_DIR STAGE TOPOLOGY TAG | warm BUILD_DIR TAG | train BUILD_DIR TAG | train-with-microvm BUILD_DIR TAG | compare BUILD_DIR TAG | compare-shim BUILD_DIR TAG | compare-microvm BUILD_DIR TAG crun|dedicated|shared | pair BUILD_DIR TAG | pair-all BUILD_DIR TAG | down" >&2; exit 2 ;;
+    *) echo "usage: $0 up [single|worker|all|four] | run BUILD_DIR STAGE TOPOLOGY TAG | warm BUILD_DIR TAG | train BUILD_DIR TAG | train-with-microvm BUILD_DIR TAG | compare BUILD_DIR TAG | compare-shim BUILD_DIR TAG | compare-microvm BUILD_DIR TAG crun|dedicated|shared | pair BUILD_DIR TAG | pair-all BUILD_DIR TAG | down" >&2; exit 2 ;;
 esac

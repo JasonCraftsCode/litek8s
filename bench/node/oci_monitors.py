@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Spec 16g. Run lifecycle only in a fresh, disposable Linux small-host VM."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -47,9 +48,10 @@ def sample(kind, shape, pids, stage):
         path = os.readlink(exe)
         if path.endswith(" (deleted)"):
             retained[st.st_dev, st.st_ino] = st.st_size
-        rows.append(dict(pid=pid, path=path, inode=st.st_ino, device=st.st_dev, bytes=st.st_size,
+        stat = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+        rows.append(dict(pid=pid, startTicks=int(stat[19]), path=path, inode=st.st_ino, device=st.st_dev, bytes=st.st_size,
                          pssKiB=counter(proc / "smaps_rollup", "Pss:"),
-                         cpuTicks=sum(map(int, (proc / "stat").read_text().rsplit(")", 1)[1].split()[11:13]))))
+                         cpuTicks=sum(map(int, stat[11:13]))))
     group = CGROUP / (PROC / str(pids[0]) / "cgroup").read_text().strip().split("0::", 1)[1].lstrip("/")
     return dict(kind=kind, shape=shape, stage=stage, time=time.time(), processes=rows,
                 retainedBytes=sum(retained.values()), pssKiB=sum(p["pssKiB"] for p in rows),
@@ -103,9 +105,13 @@ done"""
 
 
 class Fixture:
-    def __init__(self, root):
+    def __init__(self, root, images=None):
         self.root = root
         self.runtime = root / "n/crun"
+        self.images = images
+        if images is not None:
+            self.runtime.mkdir(parents=True)
+            (self.runtime / "images").symlink_to(images.resolve())
         self.config = root / "k"
         self.binary = root / "litek8s"
         self.process = None
@@ -167,7 +173,12 @@ class Fixture:
         return pid
 
     def create(self, name, count):
-        self.k("create", "-f", "-", data=json.dumps(pod(name, count)))
+        workload = pod(name, count)
+        if self.images is not None:
+            from probe import busybox_image
+            for container in workload["spec"]["containers"]:
+                container.update(image=busybox_image(os.uname().machine), imagePullPolicy="Never")
+        self.k("create", "-f", "-", data=json.dumps(workload))
         bundles = self.running(name, count)
         for bundle in bundles:
             wait(lambda: (bundle / "log.1").exists() and "ready" in (bundle / "log").read_text(), "rotation failed")
@@ -238,6 +249,7 @@ def main():
     reader.add_argument("pids", nargs="+", type=int)
     run = sub.add_parser("lifecycle")
     run.add_argument("--disposable-vm", required=True, action="store_true")
+    run.add_argument("--images", type=Path, help="disposable local image cache with pinned BusyBox")
     run.add_argument("release", type=Path, nargs=3, help="three directories containing a matching v1 binary pair")
     args = parser.parse_args()
     if args.command == "sample":
@@ -248,8 +260,24 @@ def main():
     require(not os.getenv("DOCKER_HOST") and not os.getenv("KUBECONFIG"), "unset external cluster clients")
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 6443))
-    fixture = Fixture(Path(tempfile.mkdtemp(prefix="oci-", dir="/tmp")))
-    emit(dict(directory=str(fixture.root), releases=[str(r) for r in args.release]))
+    if args.images is not None:
+        require((args.images / "refs.json").is_file(), "missing offline images")
+    digests = []
+    for release in args.release:
+        pair = {}
+        for name in ("litek8s", "litek8s-shim"):
+            file = release / name
+            require(os.access(file, os.X_OK), f"missing executable: {file}")
+            with file.open("rb") as stream:
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: stream.read(1 << 20), b""):
+                    digest.update(chunk)
+                pair[name] = digest.hexdigest()
+        digests.append(pair)
+    require(len({p["litek8s"] for p in digests}) == 3, "need three distinct builds")
+    fixture = Fixture(Path(tempfile.mkdtemp(prefix="oci-", dir="/tmp")), args.images)
+    emit(dict(directory=str(fixture.root), releases=[str(r) for r in args.release], digests=digests,
+              ticks=os.sysconf("SC_CLK_TCK")))
     try:
         fixture.run(args.release)
     finally:

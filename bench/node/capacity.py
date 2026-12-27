@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
+import os
 import threading
 from pathlib import Path
 import sys
@@ -9,12 +10,12 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 
-from probe import kube, kube_tls
+from probe import busybox_image, kube, kube_tls
 
 API = "https://127.0.0.1:6443"
 NS = "/api/v1/namespaces"
 HOT, QUIET = "capacity", "capacity-peer"
-IMAGE = "docker.io/library/busybox@sha256:bd44eb136a95dcc8dc58995e43abc40a413f2e8e3d4a2aae6bccbe94686acb05"
+IMAGE = busybox_image(os.uname().machine)
 
 
 clients = threading.local()
@@ -143,13 +144,19 @@ def cleanup(namespaces):
             raise RuntimeError(f"objects survived namespace deletion: {resource}")
 
 
-def churn(deadline, seed):
+def churn(deadline, seed, prefix="key-", start=None, rate=0):
     # Bounded hot set. Compare every last successful write to an unfiltered list.
     path = f"{NS}/{HOT}/configmaps"
     latest = {}
     iteration = 0
     while time.monotonic() < deadline:
-        key = f"key-{(iteration + seed) % 32}"
+        if rate:
+            due = start + iteration / rate
+            if due >= deadline:
+                time.sleep(max(0, deadline - time.monotonic()))
+                break
+            time.sleep(max(0, due - time.monotonic()))
+        key = f"{prefix}{(iteration + seed) % 32}"
         body = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": key},
                 "data": {"value": str(iteration)}}
         if key in latest:
@@ -158,25 +165,30 @@ def churn(deadline, seed):
         else:
             latest[key] = request(path, "POST", body)
         iteration += 1
-    actual = {o["metadata"]["name"]: o["data"] for o in items(path) if o["metadata"]["name"].startswith("key-")}
+    actual = {o["metadata"]["name"]: o["data"] for o in items(path) if o["metadata"]["name"].startswith(prefix)}
     if len(latest) != 32 or actual != {k: v["data"] for k, v in latest.items()}:
         raise RuntimeError("hot namespace failed to converge")
     return iteration
 
 
-def traffic(seconds, saturate, seed):
+def traffic(seconds, saturate, seed, writers=1, rate=0):
+    if not 1 <= writers <= 8:
+        raise ValueError("expected 1 to 8 writers")
     before = metrics()
     latencies, failures = [], []
     start = time.monotonic()
     deadline = start + seconds
     path = deployments(QUIET)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        write = pool.submit(churn, deadline, seed) if saturate else None
+    peer_ms = None
+    with ThreadPoolExecutor(max_workers=writers) as pool:
+        tasks = [pool.submit(churn, deadline, seed, f"key-{i}-", start, rate) for i in range(writers)] if saturate else []
         if saturate:
             time.sleep(1)
+            peer_start = time.monotonic()
             request(path, "POST", deployment("peer", 1, 1))
             wait(lambda: any(ready(p) for p in items(f"{NS}/{QUIET}/pods")), seconds - 1)
-            if write.done() or time.monotonic() >= deadline:
+            peer_ms = (time.monotonic() - peer_start) * 1000
+            if any(t.done() for t in tasks) or time.monotonic() >= deadline:
                 raise RuntimeError("no peer progress during churn")
         while time.monotonic() < deadline:
             tick = time.monotonic()
@@ -186,15 +198,39 @@ def traffic(seconds, saturate, seed):
             except (HTTPError, URLError, TimeoutError) as exc:
                 failures.append(str(exc))
             time.sleep(max(0, .05 - (time.monotonic() - tick)))
-        writes = write.result() if write else 0
+        counts = [task.result() for task in tasks]
     if saturate:
         peer = items(f"{NS}/{QUIET}/pods")
         if len(peer) != 1 or not ready(peer[0]):
             raise RuntimeError("peer did not converge")
-    return {"before": before, "after": metrics(), "latencies_ms": latencies, "failures": failures, "writes": writes}
+    return {"before": before, "after": metrics(), "latencies_ms": latencies, "failures": failures,
+            "writes": sum(counts), "writer_counts": counts, "peer_ready_ms": peer_ms}
 
 
-def sample():
+def executable_pss(lines, device, inode):
+    """Attribute executable mappings by identity, including replaced files."""
+    total = 0
+    reading = False
+    found = False
+    for line in lines:
+        fields = line.split(None, 5)
+        if len(fields) >= 5 and "-" in fields[0]:
+            if reading:
+                raise ValueError("missing executable PSS")
+            reading = ("x" in fields[1] and int(fields[4]) == inode
+                       and tuple(int(v, 16) for v in fields[3].split(":")) == device)
+        elif reading and line.startswith("Pss:"):
+            if fields[2] != "kB":
+                raise ValueError("unknown executable PSS unit")
+            total += int(fields[1])
+            found = True
+            reading = False
+    if not found or reading:
+        raise ValueError("missing executable PSS")
+    return total
+
+
+def sample(process_cpu=False):
     cg = Path("/sys/fs/cgroup")
     service = cg / "system.slice/litek8s.service"
     shims = cg / "litek8s/shims"
@@ -204,18 +240,50 @@ def sample():
         return {int(p) for file in group.rglob("cgroup.procs") for p in file.read_text().split()}
 
     def pss(pid):
-        line = next(l for l in Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines() if l.startswith("Pss:"))
-        return int(line.split()[1])
+        status = Path(f"/proc/{pid}/smaps_rollup").read_text()
+        return {line.split(":")[0]: int(line.split()[1]) for line in status.splitlines()
+                if line.startswith(("Pss:", "Pss_Anon:", "Pss_File:"))}
 
     core = int(Path("/run/capacity.pid").read_text())
-    processes = pids(service) | pids(shims)
-    if core not in processes:
-        raise RuntimeError("service process disappeared")
+    monitors = pids(shims)
+    members = pids(service)
+    if process_cpu:
+        # A fork/exec can briefly share this group. Use only the server's
+        # own CPU and still require a clean sample and the original PID.
+        for _ in range(10):
+            if core not in members or members == {core}:
+                break
+            time.sleep(0.01)
+            members = pids(service)
+    if members != {core}:
+        raise RuntimeError(f"missing or mixed service identity: expected {core}, got {sorted(members)}")
+    for pid in monitors:
+        if Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[1:2] != [b"crun-shim"]:
+            raise RuntimeError("unexpected monitor identity")
+    processes = {core} | monitors
     sizes = {p: pss(p) for p in processes}
     net = Path("/sys/class/net/litek8s-wg/statistics")
     archive = Path("/var/lib/litek8s/node/logs")
     cpu = dict(line.split() for line in (service / "cpu.stat").read_text().splitlines())
-    return {"time": time.monotonic(), "pid": core, "core_kib": sizes[core], "all_kib": sum(sizes.values()),
+    attribution = {}
+    if process_cpu:
+        proc = Path(f"/proc/{core}")
+        if not (proc / "exe").samefile("/usr/local/bin/litek8s"):
+            raise RuntimeError("unexpected server executable")
+        fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+        ticks = int(fields[11]) + int(fields[12])  # utime + stime, never children
+        hz = os.sysconf("SC_CLK_TCK")
+        exe = (proc / "exe").stat()
+        device = (os.major(exe.st_dev), os.minor(exe.st_dev))
+        with (proc / "smaps").open(errors="replace") as lines:
+            code = executable_pss(lines, device, exe.st_ino)
+        attribution = dict(start_ticks=int(fields[19]), cpu_ticks=ticks, hz=hz,
+                           exe_code_kib=code, minor_faults=int(fields[7]), major_faults=int(fields[9]))
+        cpu["usage_usec"] = ticks * 1_000_000 // hz
+    monitor_cpu = dict(line.split() for line in (shims / "cpu.stat").read_text().splitlines()) if shims.exists() else {}
+    return {**attribution, "time": time.monotonic(), "pid": core, "core_kib": sizes[core]["Pss"],
+            "all_kib": sum(s["Pss"] for s in sizes.values()), "core_pss_kib": sizes[core],
+            "monitor_cpu_us": int(monitor_cpu.get("usage_usec", 0)),
             "processes": len(sizes), "cpu_us": int(cpu["usage_usec"]),
             "cgroup_bytes": int((service / "memory.current").read_text()),
             "available_kib": int(next(l for l in Path("/proc/meminfo").read_text().splitlines()
@@ -236,12 +304,12 @@ if __name__ == "__main__":
         result = traffic(*map(int, args))
     elif action == "cleanup":
         result = cleanup(*map(int, args))
-    elif action == "sample":
+    elif action in ("sample", "sample-process"):
         result = []
         start = time.monotonic()
         for i in range(int(args[0]) + 1):
             time.sleep(max(0, start + i - time.monotonic()))
-            result.append(sample())
+            result.append(sample(process_cpu=action == "sample-process"))
     else:
         raise ValueError(action)
     print(json.dumps(result))

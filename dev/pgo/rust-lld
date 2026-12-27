@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 
-from order import layout, match_symbols, read_profile
+from order import layout, place, read_coverage, read_profile, read_roles
 
 tools = Path(os.environ["LITEK8S_LLVM_BIN"])
 lld = tools / "rust-lld"
@@ -16,7 +16,16 @@ if marker not in args:
     os.execv(lld, [lld, *args])
 args.remove(marker)
 profile = Path(os.environ["LITEK8S_ORDER_PROFILE"])
-hot = read_profile(tools / "llvm-profdata", profile)
+counts = read_profile(tools / "llvm-profdata", profile)
+# dev/cargo names the immutable profile snapshot by its SHA-256 digest.
+hints = Path(__file__).with_name("coverage") / (profile.stem + ".gz")
+coverage = None
+if hints.is_file() and os.environ.get("LITEK8S_PGO_ORDER") != "profile":
+    coverage = read_coverage(hints)
+roles = None
+role_map = os.environ.get("LITEK8S_PGO_ROLES")
+if role_map and role_map != "off":
+    roles = read_roles(Path(role_map))
 with tempfile.TemporaryDirectory() as temp:
     # Link once to identify surviving symbols after optimization and GC.
     # Use a private output so a failed ordering pass cannot leave a binary.
@@ -25,7 +34,7 @@ with tempfile.TemporaryDirectory() as temp:
     order = directory / "hot.txt"
     cmd = [lld, *args, f"--Map={link_map}"]
     subprocess.run([*cmd, "-o", directory / "probe"], check=True)
-    names = match_symbols(hot, set(layout(link_map)))
+    names = place(counts, link_map, coverage, roles)
     if not names:
         sys.exit("no hot profile symbols matched the linked program")
     order.write_text("".join(name + "\n" for name in names))

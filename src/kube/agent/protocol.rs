@@ -30,6 +30,8 @@ pub const PROTOCOL_VERSION: &str = "litek8s-agent/v1";
 
 /// The agent answers [`Message::MachineReport`].
 pub const MACHINE_FEATURE: &str = "machine";
+/// One bounded, sandbox-local application sample for a rollout.
+pub const ROLLOUT_SAMPLE_FEATURE: &str = "rollout-sample-v1";
 /// The agent sends [`Message::PodEvent`]s.
 pub const POD_EVENTS_FEATURE: &str = "pod-events";
 /// The agent applies [`Message::ServiceSnapshot`] before rebuilding a container environment.
@@ -290,6 +292,12 @@ pub enum Message {
         limit_bytes: Option<i64>,
     },
     PortForward { stream: u32, pod_uid: String, port: u16 },
+    RolloutSample {
+        stream: u32,
+        pod_uid: String,
+        port: u16,
+        signal: crate::obs::application::Signal,
+    },
     /// Search this node's container logs; matching lines come back as JSON
     /// lines on the stream (`crate::obs::logs`).
     LogQuery { stream: u32, query: crate::obs::logs::LogQuery },
@@ -420,7 +428,7 @@ async fn read_wire_frame<R: AsyncRead + Unpin>(r: &mut R, max_frame: usize) -> R
     Ok(Some(buf))
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
 pub(super) async fn read_control<R, M>(r: &mut R, max_frame: usize) -> Result<M>
 where
     R: AsyncRead + Unpin,
@@ -431,7 +439,7 @@ where
     serde_json::from_slice(&buf[5..]).context("invalid control message")
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
 pub(super) async fn write_control<W: AsyncWrite + Unpin>(w: &mut W, msg: &impl Serialize) -> Result<()> {
     write_wire_frame(w, 0, 0, &serde_json::to_vec(msg)?).await
 }

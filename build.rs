@@ -88,6 +88,14 @@ fn main() {
     version();
     println!("cargo:rerun-if-env-changed=LITEK8S_ORDER_PROFILE");
     if std::env::var_os("LITEK8S_ORDER_PROFILE").is_some() {
+        println!("cargo:rerun-if-env-changed=LITEK8S_PGO_ORDER");
+        println!("cargo:rerun-if-env-changed=LITEK8S_PGO_ROLES");
+        if let Ok(path) = std::env::var("LITEK8S_PGO_ROLES")
+            && !path.is_empty() && path != "off"
+        {
+            println!("cargo:rerun-if-changed={path}");
+        }
+        println!("cargo:rerun-if-changed=dev/pgo/coverage");
         println!("cargo:rerun-if-changed=dev/pgo/order.py");
         println!("cargo:rerun-if-changed=dev/pgo/rust-lld");
         println!("cargo:rustc-link-arg-bin=litek8s=--litek8s-order");

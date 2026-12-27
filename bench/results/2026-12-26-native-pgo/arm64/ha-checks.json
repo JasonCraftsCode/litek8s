@@ -1,0 +1,87 @@
+{
+  "old_failover": {
+    "sha256": "d0eb3296c235444a6fcc8698111fb982e92cf78d18af5b1061a789ee76184482",
+    "background_panics": 1,
+    "results": [
+      "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 8.07s"
+    ],
+    "transfers": [],
+    "diagnosis": "renew_server_lease polled Interval::tick after timer shutdown"
+  },
+  "native_tests": {
+    "sha256": "f951955fb5665354865930908714e6b99b69ae0060136b629d12b5b679c124e6",
+    "background_panics": 0,
+    "results": [
+      "test result: ok. 1520 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 21.33s",
+      "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+      "test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.05s",
+      "test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 60.79s",
+      "test result: ok. 72 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.19s",
+      "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.40s",
+      "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.07s",
+      "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.93s",
+      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+    ],
+    "transfers": []
+  },
+  "release": {
+    "sha256": "e5196e9b6b28446dff51306a1c1d438d6ae9ac6e152b9ab570c5a672034dd51e",
+    "background_panics": 0,
+    "results": [
+      "test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 66.87s"
+    ],
+    "transfers": []
+  },
+  "ha": {
+    "sha256": "4ea9993469f718b51b5d38759e3e61c33b29e0d337a50abc69c1abbb16b0b544",
+    "background_panics": 0,
+    "results": [
+      "test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 63.28s"
+    ],
+    "transfers": [
+      "planned handoff: 0 lost acknowledged writes, 0 failed requests, longest write gap 1.194698334s"
+    ]
+  },
+  "failover_1": {
+    "sha256": "5ab46bd28ac3db893ceb2a8b1540536c80dfec052507d79fa28dfd5ba2ff6202",
+    "background_panics": 0,
+    "results": [
+      "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 7.95s"
+    ],
+    "transfers": []
+  },
+  "failover_2": {
+    "sha256": "90069b349f307d1122b6afc02861c2c22ee1118e5453c0341c381ce0dd614004",
+    "background_panics": 0,
+    "results": [
+      "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 7.81s"
+    ],
+    "transfers": []
+  },
+  "failover_3": {
+    "sha256": "9c593723a6730008b389b065f3f33cafa29bcaed9d431695ba519e29a6f12f2f",
+    "background_panics": 0,
+    "results": [
+      "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 7.94s"
+    ],
+    "transfers": []
+  },
+  "failover_4": {
+    "sha256": "ecc61f1d793ce10b3c3d1face312a3eb7d5732c33570abf686bf1a8f880efc58",
+    "background_panics": 0,
+    "results": [
+      "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 8.32s"
+    ],
+    "transfers": []
+  },
+  "failover_5": {
+    "sha256": "ce2065f602790b3e0e19d1ab0ef669750f87dd21a0672657755d7d99a088397a",
+    "background_panics": 0,
+    "results": [
+      "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 9.48s"
+    ],
+    "transfers": []
+  },
+  "before": "992f4ff91f5567b9cefd72309518f158361aa5ad",
+  "after": "43941cf7efbf7a15beeb1dc2962fb810ee1fbe42"
+}

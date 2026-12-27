@@ -103,11 +103,17 @@ def check_approval(path, build):
             raise ValueError(f"PGO evidence does not qualify the candidate in {path}")
 
 
-def check_trial(path, attempt, sha):
+def check_trial(path, attempt, sha, shim_sha=None):
     if attempt.get("expected_binary_sha256") != sha or attempt.get("teardown") != "completed":
         raise ValueError(f"missing executable approval or teardown in {path}")
+    if shim_sha is not None and (not re.fullmatch(r"[0-9a-f]{64}", shim_sha)
+                                 or attempt.get("shim_sha256") != shim_sha):
+        raise ValueError(f"trial shim differs from approved SHA in {path}")
     evidence = {}
     for node in attempt["nodes"]:
+        shim_receipt = path / f"{node}-shim.sha256"
+        if shim_sha is not None and shim_receipt.exists() and shim_receipt.read_text().strip() != shim_sha:
+            raise ValueError(f"guest shim differs from approved SHA in {path} ({node})")
         for stage in ["installed", "before-sampling", "after-sampling"]:
             receipt = read(path / f"{node}-{stage}-identity.json")
             if (receipt["node"] != node or receipt["installed_sha256"] != sha
@@ -179,7 +185,7 @@ def generate(root, verified=False, releases=None, comparison_baseline=None, repo
             raise ValueError(f"trial binary differs from verified retail build in {metadata}")
         if verified:
             check_approval(root / "raw/build" / key, build)
-            pids = check_trial(metadata.parent, attempt, build["binary_sha256"])
+            pids = check_trial(metadata.parent, attempt, build["binary_sha256"], build.get("shim_sha256"))
         completed[identity] = tag
         for node in attempt["nodes"]:
             for phase in ["idle", "peak"]:

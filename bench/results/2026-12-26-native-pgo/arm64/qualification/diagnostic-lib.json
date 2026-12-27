@@ -1,0 +1,7 @@
+{
+  "missing": 12168,
+  "mismatched": 783,
+  "nonzero_mismatches": 114,
+  "discarded_upper_bound": 114743971,
+  "probe_count": 108055359130
+}

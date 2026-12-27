@@ -1,0 +1,276 @@
+{
+  "stock": {
+    "source_revision": "992f4ff91f5567b9cefd72309518f158361aa5ad",
+    "source_input_digest": "d5a813f7d1d1edcec7e1f9f904c8e3ac5f9853aa4cee7d65928264ac38d0567c",
+    "target": "x86_64-unknown-linux-musl",
+    "cargo_profile": "release",
+    "opt_level": 3,
+    "compiler": "rustc 1.100.1",
+    "llvm": "23.1.5",
+    "rust_musl_image": "rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8",
+    "binary_sha256": "eb4704643e68c0f6b8159a48b7fc26dc14bf9b813fea61575f4b496249993471",
+    "binary_bytes": 61199656,
+    "shim_sha256": "69ecac886e574e947be4149c50da190db8507221714d8006759aba6f2563239d",
+    "shim_bytes": 647976,
+    "profile_sha256": null,
+    "product_flags": {
+      "lib-litek8s": [],
+      "bin-litek8s": [],
+      "bin-litek8s-shim": []
+    },
+    "build_log_sha256": "3de225445fa1ef2132b829efd42a278ecf5afb80c40af90f80df717b1ed4620a",
+    "order_enabled": false,
+    "original_log_header": [
+      "docker.io/library/rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8 jobs=8 mode=stock",
+      "command bash bench/pgo-build.sh stock /work/target/training ",
+      "Sat Dec 26 20:33:43 UTC 2026"
+    ],
+    "mismatch_warnings": 0
+  },
+  "train": {
+    "source_revision": "992f4ff91f5567b9cefd72309518f158361aa5ad",
+    "source_input_digest": "d5a813f7d1d1edcec7e1f9f904c8e3ac5f9853aa4cee7d65928264ac38d0567c",
+    "target": "x86_64-unknown-linux-musl",
+    "cargo_profile": "release",
+    "opt_level": 3,
+    "compiler": "rustc 1.100.1",
+    "llvm": "23.1.5",
+    "rust_musl_image": "rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8",
+    "binary_sha256": "6bb696fd203e7a6de059013f5eda51d81f6e92944930145c2fafe567acbb1499",
+    "binary_bytes": 187525808,
+    "shim_sha256": "94b64a9216057e9b09f55f5d2ad8d3f4de1afd83f28413f7df147ee5e4966dcc",
+    "shim_bytes": 1498744,
+    "profile_sha256": null,
+    "product_flags": {
+      "lib-litek8s": [
+        "--cfg",
+        "litek8s_pgo_training",
+        "-Cprofile-generate=/work/target/training/raw"
+      ],
+      "bin-litek8s": [
+        "--cfg",
+        "litek8s_pgo_training",
+        "-Cprofile-generate=/work/target/training/raw"
+      ],
+      "bin-litek8s-shim": [
+        "-Cprofile-generate=/work/target/training/raw"
+      ]
+    },
+    "build_log_sha256": "f509667375ac00779e6ed88835a05e3f0bf12b53152893ac93309d97c19a896a",
+    "order_enabled": false,
+    "original_log_header": [
+      "docker.io/library/rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8 jobs=12 mode=train",
+      "command bash bench/pgo-build.sh train /work/target/training ",
+      "Sat Dec 26 20:33:43 UTC 2026"
+    ],
+    "mismatch_warnings": 0
+  },
+  "trains": {
+    "source_revision": "992f4ff91f5567b9cefd72309518f158361aa5ad",
+    "source_input_digest": "d5a813f7d1d1edcec7e1f9f904c8e3ac5f9853aa4cee7d65928264ac38d0567c",
+    "target": "x86_64-unknown-linux-musl",
+    "cargo_profile": "release",
+    "opt_level": "s",
+    "compiler": "rustc 1.100.1",
+    "llvm": "23.1.5",
+    "rust_musl_image": "rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8",
+    "binary_sha256": "2eeec31d4e89402c894a9a997897c03c6ce9f8662225d00a6628c59d40b2da73",
+    "binary_bytes": 144832720,
+    "shim_sha256": "94b64a9216057e9b09f55f5d2ad8d3f4de1afd83f28413f7df147ee5e4966dcc",
+    "shim_bytes": 1498744,
+    "profile_sha256": null,
+    "product_flags": {
+      "lib-litek8s": [
+        "--cfg",
+        "litek8s_pgo_training",
+        "-Cprofile-generate=/work/target/training/raw"
+      ],
+      "bin-litek8s": [
+        "--cfg",
+        "litek8s_pgo_training",
+        "-Cprofile-generate=/work/target/training/raw"
+      ],
+      "bin-litek8s-shim": [
+        "-Cprofile-generate=/work/target/training/raw"
+      ]
+    },
+    "build_log_sha256": "ac70a1fb654a49e13ce41a7e7638e9a4b0d553dac04c1af169f4a26a5e14c439",
+    "order_enabled": false,
+    "original_log_header": [
+      "docker.io/library/rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8 jobs=8 mode=trains",
+      "command env CARGO_PROFILE_RELEASE_OPT_LEVEL=s bash bench/pgo-build.sh train /work/target/training ",
+      "Sat Dec 26 20:34:48 UTC 2026"
+    ],
+    "mismatch_warnings": 0
+  },
+  "base": {
+    "source_revision": "992f4ff91f5567b9cefd72309518f158361aa5ad",
+    "source_input_digest": "d5a813f7d1d1edcec7e1f9f904c8e3ac5f9853aa4cee7d65928264ac38d0567c",
+    "target": "x86_64-unknown-linux-musl",
+    "cargo_profile": "release",
+    "opt_level": 3,
+    "compiler": "rustc 1.100.1",
+    "llvm": "23.1.5",
+    "rust_musl_image": "rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8",
+    "binary_sha256": "7e8670e03ff7bd486a77e8998c9edd8519fec37fb5f9a39485cef2f164841d64",
+    "binary_bytes": 58038616,
+    "shim_sha256": "69ecac886e574e947be4149c50da190db8507221714d8006759aba6f2563239d",
+    "shim_bytes": 647976,
+    "profile_sha256": "2a9b9ecefd20ab22b034900156d9caeb4e50db9f15de322c6da2dafc268930cc",
+    "product_flags": {
+      "lib-litek8s": [
+        "-Cprofile-use=/work/target/musl/pgo-profiles/2a9b9ecefd20ab22b034900156d9caeb4e50db9f15de322c6da2dafc268930cc.profdata",
+        "-Clinker=/work/dev/pgo/rust-lld"
+      ],
+      "bin-litek8s": [
+        "-Cprofile-use=/work/target/musl/pgo-profiles/2a9b9ecefd20ab22b034900156d9caeb4e50db9f15de322c6da2dafc268930cc.profdata",
+        "-Clinker=/work/dev/pgo/rust-lld"
+      ],
+      "bin-litek8s-shim": []
+    },
+    "build_log_sha256": "0143acd2171a11be7f219267821c93da10cbef1ab813979ad442c98fbd3a8e97",
+    "order_enabled": true,
+    "original_log_header": [
+      "docker.io/library/rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8 jobs=8 mode=base",
+      "command dev/cargo build --release --locked --bin litek8s ",
+      "Sat Dec 26 20:33:43 UTC 2026"
+    ],
+    "mismatch_warnings": 5075
+  },
+  "release": {
+    "source_revision": "992f4ff91f5567b9cefd72309518f158361aa5ad",
+    "source_input_digest": "d5a813f7d1d1edcec7e1f9f904c8e3ac5f9853aa4cee7d65928264ac38d0567c",
+    "target": "x86_64-unknown-linux-musl",
+    "cargo_profile": "release",
+    "opt_level": 3,
+    "compiler": "rustc 1.100.1",
+    "llvm": "23.1.5",
+    "rust_musl_image": "rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8",
+    "binary_sha256": "11f4689e3a223520890918f01c684425bd2ec0ea87520c297ff456d1a62f2af6",
+    "binary_bytes": 57355064,
+    "shim_sha256": "69ecac886e574e947be4149c50da190db8507221714d8006759aba6f2563239d",
+    "shim_bytes": 647976,
+    "profile_sha256": "12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286",
+    "product_flags": {
+      "lib-litek8s": [
+        "-Cprofile-use=/work/target/musl/pgo-profiles/12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286.profdata",
+        "-Clinker=/work/dev/pgo/rust-lld"
+      ],
+      "bin-litek8s": [
+        "-Cprofile-use=/work/target/musl/pgo-profiles/12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286.profdata",
+        "-Clinker=/work/dev/pgo/rust-lld"
+      ],
+      "bin-litek8s-shim": []
+    },
+    "build_log_sha256": "1554f8d7213c9f214302c2783663b25f67390fd85db0f36827c0925072fca670",
+    "order_enabled": true,
+    "original_log_header": [
+      "docker.io/library/rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8 jobs=13 mode=release",
+      "command dev/cargo build --release --locked --bin litek8s ",
+      "Sat Dec 26 21:02:33 UTC 2026"
+    ],
+    "mismatch_warnings": 3851
+  },
+  "replay": {
+    "source_revision": "992f4ff91f5567b9cefd72309518f158361aa5ad",
+    "source_input_digest": "d5a813f7d1d1edcec7e1f9f904c8e3ac5f9853aa4cee7d65928264ac38d0567c",
+    "target": "x86_64-unknown-linux-musl",
+    "cargo_profile": "release",
+    "opt_level": 3,
+    "compiler": "rustc 1.100.1",
+    "llvm": "23.1.5",
+    "rust_musl_image": "rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8",
+    "binary_sha256": "11f4689e3a223520890918f01c684425bd2ec0ea87520c297ff456d1a62f2af6",
+    "binary_bytes": 57355064,
+    "shim_sha256": "69ecac886e574e947be4149c50da190db8507221714d8006759aba6f2563239d",
+    "shim_bytes": 647976,
+    "profile_sha256": "12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286",
+    "product_flags": {
+      "lib-litek8s": [
+        "-Cprofile-use=/work/target/musl/pgo-profiles/12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286.profdata",
+        "-Clinker=/work/dev/pgo/rust-lld"
+      ],
+      "bin-litek8s": [
+        "-Cprofile-use=/work/target/musl/pgo-profiles/12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286.profdata",
+        "-Clinker=/work/dev/pgo/rust-lld"
+      ],
+      "bin-litek8s-shim": []
+    },
+    "build_log_sha256": "50bd88f98eff90378ee01bbadc74659192ff8ed45b595a593b37a4f752a46c21",
+    "order_enabled": true,
+    "original_log_header": [
+      "docker.io/library/rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8 jobs=13 mode=replay",
+      "command env RUSTC_WRAPPER=/work/diagnose dev/cargo build --release --locked --bin litek8s ",
+      "Sat Dec 26 21:02:33 UTC 2026"
+    ],
+    "mismatch_warnings": 0
+  },
+  "size": {
+    "source_revision": "992f4ff91f5567b9cefd72309518f158361aa5ad",
+    "source_input_digest": "d5a813f7d1d1edcec7e1f9f904c8e3ac5f9853aa4cee7d65928264ac38d0567c",
+    "target": "x86_64-unknown-linux-musl",
+    "cargo_profile": "release",
+    "opt_level": "s",
+    "compiler": "rustc 1.100.1",
+    "llvm": "23.1.5",
+    "rust_musl_image": "rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8",
+    "binary_sha256": "a89084dca005191dee7bf3e392c46f53c6e84e67b85cac3e13fad0bfabe3e548",
+    "binary_bytes": 46595096,
+    "shim_sha256": "69ecac886e574e947be4149c50da190db8507221714d8006759aba6f2563239d",
+    "shim_bytes": 647976,
+    "profile_sha256": "12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286",
+    "product_flags": {
+      "lib-litek8s": [
+        "-Cprofile-use=/work/target/musl/pgo-profiles/12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286.profdata",
+        "-Clinker=/work/dev/pgo/rust-lld"
+      ],
+      "bin-litek8s": [
+        "-Cprofile-use=/work/target/musl/pgo-profiles/12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286.profdata",
+        "-Clinker=/work/dev/pgo/rust-lld"
+      ],
+      "bin-litek8s-shim": []
+    },
+    "build_log_sha256": "0b725b4f133885bf4ba02eb0e600db100c2322f10c3740a65d4677b269aa99fa",
+    "order_enabled": true,
+    "original_log_header": [
+      "docker.io/library/rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8 jobs=8 mode=size",
+      "command env CARGO_PROFILE_RELEASE_OPT_LEVEL=s dev/cargo build --release --locked --bin litek8s ",
+      "Sat Dec 26 21:02:33 UTC 2026"
+    ],
+    "mismatch_warnings": 0
+  },
+  "sizes": {
+    "source_revision": "992f4ff91f5567b9cefd72309518f158361aa5ad",
+    "source_input_digest": "d5a813f7d1d1edcec7e1f9f904c8e3ac5f9853aa4cee7d65928264ac38d0567c",
+    "target": "x86_64-unknown-linux-musl",
+    "cargo_profile": "release",
+    "opt_level": "s",
+    "compiler": "rustc 1.100.1",
+    "llvm": "23.1.5",
+    "rust_musl_image": "rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8",
+    "binary_sha256": "079c82f6776a7e139da297eee50433b0509e2a8bc97afdf1df8b1526f98abd4d",
+    "binary_bytes": 49249240,
+    "shim_sha256": "69ecac886e574e947be4149c50da190db8507221714d8006759aba6f2563239d",
+    "shim_bytes": 647976,
+    "profile_sha256": "0ff885af7ae295be9716f2eaacda9988342f8129dfaaec86e6d2e558f73380ff",
+    "product_flags": {
+      "lib-litek8s": [
+        "-Cprofile-use=/work/target/musl/pgo-profiles/0ff885af7ae295be9716f2eaacda9988342f8129dfaaec86e6d2e558f73380ff.profdata",
+        "-Clinker=/work/dev/pgo/rust-lld"
+      ],
+      "bin-litek8s": [
+        "-Cprofile-use=/work/target/musl/pgo-profiles/0ff885af7ae295be9716f2eaacda9988342f8129dfaaec86e6d2e558f73380ff.profdata",
+        "-Clinker=/work/dev/pgo/rust-lld"
+      ],
+      "bin-litek8s-shim": []
+    },
+    "build_log_sha256": "ce3d8ec81e5192b3d21610f453ad1c83a5de0e4591b8da4521d3af9328cd126f",
+    "order_enabled": true,
+    "original_log_header": [
+      "docker.io/library/rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8 jobs=8 mode=sizes",
+      "command env CARGO_PROFILE_RELEASE_OPT_LEVEL=s dev/cargo build --release --locked --bin litek8s ",
+      "Sat Dec 26 20:58:54 UTC 2026"
+    ],
+    "mismatch_warnings": 2234
+  }
+}

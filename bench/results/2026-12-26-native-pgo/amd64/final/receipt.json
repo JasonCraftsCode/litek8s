@@ -1,0 +1,39 @@
+{
+  "source_revision": "43941cf7efbf7a15beeb1dc2962fb810ee1fbe42",
+  "source_input_digest": "7e574425ffe13e8605dba529a88abe93a907af100aa6e6f0f6855d86f963d169",
+  "target": "x86_64-unknown-linux-musl",
+  "cargo_profile": "release",
+  "opt_level": 3,
+  "compiler": "rustc 1.100.1",
+  "llvm": "23.1.5",
+  "rust_musl_image": "rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8",
+  "binary_sha256": "5474701f71ef8cfa1cc876aaaef2558f9df204b0af38ca179110ac45ddbbf2b3",
+  "binary_bytes": 57358904,
+  "shim_sha256": "69ecac886e574e947be4149c50da190db8507221714d8006759aba6f2563239d",
+  "shim_bytes": 647976,
+  "profile_sha256": "12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286",
+  "product_flags": {
+    "lib-litek8s": [
+      "-Cprofile-use=/work/target/musl/pgo-profiles/12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286.profdata",
+      "-Clinker=/work/dev/pgo/rust-lld"
+    ],
+    "bin-litek8s": [
+      "-Cprofile-use=/work/target/musl/pgo-profiles/12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286.profdata",
+      "-Clinker=/work/dev/pgo/rust-lld"
+    ],
+    "bin-litek8s-shim": []
+  },
+  "build_log_sha256": "3fd53ce31d2b0f724dcd8677b7a17365c741b069846f5efc71e85e851bd28c63",
+  "order_enabled": true,
+  "original_log_header": [
+    "docker.io/library/rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8 jobs=13 mode=release",
+    "command dev/cargo build --release --locked --bin litek8s ",
+    "Sat Dec 26 21:46:42 UTC 2026"
+  ],
+  "mismatch_warnings": 3575,
+  "hot_symbol": "_RINvXs6_NtCs5j4cWkFq0qq_10serde_json2deQINtB6_12DeserializerNtNtB8_4read9SliceReadENtNtCsiVrCYslMKkb_10serde_core2de12Deserializer18deserialize_structNtNvXNvNvNtNtCsfkyvMohxHnt_7litek8s4kube6server15stored_selecteds_1__NtB2v_4MetaNtB1l_11Deserialize11deserialize9___VisitorEB2B_",
+  "release_provenance": "provenance.txt",
+  "replay_identity": "replay.sha256",
+  "llvm_probe": "lib-server.txt",
+  "llvm_bin_probe": "bin-server.txt"
+}

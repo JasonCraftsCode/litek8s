@@ -45,6 +45,20 @@ kubectl label node my-cloud-vm litek8s.dev/relay=true
 kubectl label node my-server litek8s.dev/relay=false
 ```
 
+For a fixed topology, upgrade all agents and servers first. Set the Node
+label `litek8s.dev.node-restriction.kubernetes.io/wireguard-role` to `hub`
+on transit nodes, then to `spoke` on the endpoints. Unlabeled nodes keep
+the usual mesh. An unknown value acts as `spoke`. Spokes establish
+WireGuard sessions only with hubs. For a spoke to reach any other non-hub,
+both ends use the first hub by name with confirmed bidirectional direct
+reachability to both. Setting `litek8s.dev/relay=false` disables transit
+through a hub. With no eligible hub the prefix is withdrawn (`no-hub`),
+even if a direct path works. Remove the spoke labels first to restore the mesh.
+
+A previously responsive direct session can be declared unreachable after
+two missed echoes and 20 s without inbound traffic. Startup and relayed
+paths retain the 40 s window.
+
 The data path stays in the kernel. When `a` and `b` have no direct path and
 relay `s` reaches both:
 

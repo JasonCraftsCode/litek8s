@@ -103,6 +103,31 @@ after=$(lease)
 [[ -z $(k get pod pending -o jsonpath='{.spec.nodeName}') ]]
 k get node probe -o json | jq -e '.status.conditions[] | select(.type == "DiskPressure") |
     .message | fromjson | .filesystems | any(.free_inodes < 2)' >/dev/null
+hold=${SPEC16_PRESSURE_SECONDS:-0}
+[[ "$hold" =~ ^(0|[1-9][0-9]{0,3})$ ]]
+if (( hold > 0 )); then
+    # No workload starts in this synthetic resource fixture. Sample the API
+    # server and embedded worker without charging kubectl or the sampler.
+    read_process() {
+        kill -0 "$pid"
+        awk '/^Pss:/ {print $2}' "/proc/$pid/smaps_rollup"
+        awk '{print $14+$15, $22}' "/proc/$pid/stat"
+    }
+    echo "pressure_clock $(getconf CLK_TCK)"
+    start=$SECONDS
+    before=$(lease)
+    while (( SECONDS < start+hold )); do
+        k get --raw /readyz >/dev/null
+        k get node probe -o json | jq -e '
+            [.status.conditions[] | select(.status=="True") | .type] |
+            contains(["MemoryPressure","DiskPressure","PIDPressure"])' >/dev/null
+        [[ -z $(k get pod pending -o jsonpath='{.spec.nodeName}') ]]
+        echo "pressure_sample $(cut -d' ' -f1 /proc/uptime) $(read_process | paste -sd ' ' -)"
+        sleep 2
+    done
+    after=$(lease)
+    [[ -n $after && $after != "$before" ]]
+fi
 cat "$work/healthy" > "$work/memory"
 printf '0.0 0.0 0.0 1/100 1\n' > "$work/tasks"
 rm "$work/node/logs"/inode-*

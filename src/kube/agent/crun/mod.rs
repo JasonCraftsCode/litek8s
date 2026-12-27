@@ -20,15 +20,19 @@
 //! namespace files, console sockets); network namespaces are in /run/netns.
 
 mod apparmor;
-pub(super) mod beneath;
 #[cfg(any(target_os = "linux", test))]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) mod attachment;
+pub(super) mod beneath;
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
+#[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
 pub(crate) mod guest;
 pub(crate) mod image;
 mod image_volume;
 pub(crate) mod logs;
 pub(crate) mod log_reader;
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+// The server reads MAX_FILES everywhere, but only sends Policy to microVM guests.
+// The standalone shim compiles its own copy on every Linux architecture.
+#[cfg_attr(not(all(target_os = "linux", target_arch = "x86_64")), allow(dead_code))]
 pub(crate) mod log_policy;
 #[cfg(test)]
 #[allow(dead_code)]
@@ -1990,7 +1994,7 @@ impl PodRuntime for CrunPods {
             if !meta.monitor.legacy() {
                 anyhow::ensure!(monitor_lifecycle::pid(&self.container_dir(id), &meta)?.is_some(), "monitor exited");
                 let connection = crate::docker::attach::connect(&Self::attach_socket(id), Duration::from_millis(500)).await?;
-                return Ok(guest::attachment::session(id, connection, stdin));
+                return Ok(attachment::session(id, connection, stdin));
             }
             // Older host monitors only offered a log-follow fallback.
             let output = self.logs(id, LogOptions { follow: true, tail_lines: None, timestamps: false, since_seconds: None });
@@ -2070,7 +2074,7 @@ impl PodRuntime for CrunPods {
     async fn exec_exit_code(&self, exec_id: &str) -> Result<Option<i64>> {
         dispatch_microvm!(self, exec_id, host => host.exec_exit_code(exec_id).await);
         #[cfg(any(target_os = "linux", test))]
-        if let Some(id) = guest::attachment::attach_attempt(exec_id)? {
+        if let Some(id) = attachment::attach_attempt(exec_id)? {
             return Ok(self.inspect(id).await?.and_then(|info| info.exit_code));
         }
         let rx = self.inner.execs.lock().unwrap().get(exec_id).map(|e| e.code.clone());
@@ -2083,9 +2087,9 @@ impl PodRuntime for CrunPods {
         dispatch_microvm!(self, exec_id, host => host.resize_exec(exec_id, width, height).await);
         use std::os::fd::AsRawFd;
         #[cfg(any(target_os = "linux", test))]
-        if let Some(id) = guest::attachment::attach_attempt(exec_id)? {
+        if let Some(id) = attachment::attach_attempt(exec_id)? {
             anyhow::ensure!(self.shim_pid(id).is_some(), "monitor exited");
-            return guest::attachment::resize(&Self::attach_socket(id), height, width).await;
+            return attachment::resize(&Self::attach_socket(id), height, width).await;
         }
         let pty = self.inner.execs.lock().unwrap().get(exec_id).and_then(|e| e.pty.clone());
         if let Some(pty) = pty {

@@ -4,6 +4,8 @@
 
 **Antes de integrar** — [16e](16e-recovery.md), [16k](16k-service-lifecycle.md)
 
+Las [pruebas de servicios](../spec16-qualification.md) cubren la restauración de una instantánea de OpenBao, el desbloqueo tras reiniciar, la identidad de Kubernetes, la rotación y la revocación. Distribution exigió credenciales distintas para cada registro en la copia OCI bidireccional y rechazó el acceso anónimo y una contraseña incorrecta. Faltan la custodia independiente de las partes de la clave y la descarga privada desde un trabajador nuevo.
+
 ## Paquetes independientes
 
 | Servicio | Despliegue mínimo útil | Comprobaciones de producción |

@@ -11,9 +11,11 @@ import sys
 HERE = Path(__file__).resolve().parent
 DEFAULT_RECEIPT = HERE / "results/2026-12-04-feature-ablation/qualification/spec14-retail-receipt.json"
 PUBLIC_RECORD = HERE / "results/2026-12-04-matched-resource/raw/build/public/provenance.json"
+ARM64 = "aarch64-unknown-linux-musl"
+AMD64 = "x86_64-unknown-linux-musl"
 
 
-def verify(binary_sha, receipt, revision=None):
+def verify(binary_sha, receipt, revision=None, target=ARM64):
     """Return the approved SHA or raise before the benchmark provisions a guest."""
     record = json.loads(receipt.read_text())
     approved = record["binary_sha256"]
@@ -23,8 +25,8 @@ def verify(binary_sha, receipt, revision=None):
     if not re.fullmatch(r"[0-9a-f]{40}", source) or (revision and source != revision):
         raise ValueError(f"release source revision {source} differs from the requested revision")
     if (record["cargo_profile"] != "release" or record["opt_level"] != 3
-            or record["target"] != "aarch64-unknown-linux-musl"):
-        raise ValueError("qualification must identify the optimized ARM64 musl release configuration")
+            or target not in (ARM64, AMD64) or record["target"] != target):
+        raise ValueError(f"qualification must identify the optimized {target} release configuration")
 
     # The release build and the compiler replay have separate identity records.
     # Both must refer to the candidate. A profile hash alone only identifies an input.
@@ -35,6 +37,9 @@ def verify(binary_sha, receipt, revision=None):
     if not re.fullmatch(r"[0-9a-f]{64}", profile):
         raise ValueError("missing PGO profile identity")
     provenance = evidence("release_provenance")
+    if target == AMD64 and (f"host: {target}" not in provenance.splitlines()
+                            or f"{profile}  {target}.profdata" not in provenance.splitlines()):
+        raise ValueError("missing native x86_64 compiler or profile identity")
     for value in (source, approved, profile):
         if not re.search(r"^" + value + r"(?:\s|$)", provenance, re.M):
             raise ValueError(f"release provenance lacks {value}")
@@ -55,19 +60,22 @@ def verify(binary_sha, receipt, revision=None):
     raise ValueError("LLVM probe lacks an accepted nonzero block count")
 
 
-def benchmark_identity(binary_sha, receipt=None, revision=None):
+def benchmark_identity(binary_sha, receipt=None, revision=None, target=ARM64):
     if receipt is None:
+        if target != ARM64:
+            raise ValueError("an explicit receipt is required for x86_64")
         public = json.loads(PUBLIC_RECORD.read_text())
         if revision == public["revision"] and binary_sha == public["binary_sha256"]:
             print("Verified Public v0.2.26 as shipped (without PGO)", file=sys.stderr)
             return binary_sha
         receipt = DEFAULT_RECEIPT
-    return verify(binary_sha, receipt, revision)
+    return verify(binary_sha, receipt, revision, target)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--target", choices=(ARM64, AMD64), default=ARM64)
     parser.add_argument("--receipt", type=Path, default=os.environ.get("BENCH_RETAIL_PGO_RECEIPT"),
                         help="independently reviewed PGO receipt (default: qualified Spec 14 release)")
     parser.add_argument("--revision", default=os.environ.get("BENCH_EXPECTED_SOURCE_REVISION") or
@@ -75,7 +83,7 @@ def main():
     args = parser.parse_args()
     try:
         sha = hashlib.sha256(args.binary.read_bytes()).hexdigest()
-        print(benchmark_identity(sha, args.receipt, args.revision))
+        print(benchmark_identity(sha, args.receipt, args.revision, args.target))
     except (OSError, ValueError, KeyError, TypeError) as exc:
         sys.exit(f"release preflight failed: {exc}")
 

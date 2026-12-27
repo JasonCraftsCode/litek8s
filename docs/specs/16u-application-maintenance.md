@@ -4,6 +4,8 @@
 
 **Before integration** — [16j](16j-agent-runs.md), [16m](16m-app-observability.md), [16p](16p-delivery.md)
 
+The [offline preview](../spec16-qualification.md) reproduces the month-end bug and separates the layout request. The layout example shows the proposed change and applies a signed, unexpired owner decision to private local settings. It cannot approve a code change, release an image or send mail.
+
 ## Start with a business user
 
 A bookkeeper reports that the monthly report omits the last day and asks for a new totals column. The agent opens two linked cases. It reproduces the date bug against the deployed revision with synthetic invoices, including a leap day. It also generates a private preview of the requested column. The bookkeeper can try both changes and see which messages would have been sent. No customer receives mail.
@@ -36,7 +38,7 @@ The agent may draft a change and request review. An independent service verifies
 2. **Reproduce.** Give a fresh sandbox only the authorized inputs. Use generated data by default. Require separate permission, minimization and deletion deadlines for a sanitized sample. Replace email, payments and webhooks with recording fakes. Deny live endpoints and credentials even if a mock fails. Label simulations and record what remains untested.
 3. **Verify.** Demonstrate the failure on the original revision and the fix on the candidate. For a feature, agree on examples and check existing behavior. Run protected tests independently of proposed edits. Give the user a private preview with expected effects, limitations and a way to reject it. Escalate ambiguous requirements, failed reproduction, exhausted budgets or missing safeguards.
 4. **Collaborate.** Preserve the minimal reproducer, redacted evidence, branch, diff, test results, unresolved questions and next requested decision under one case ID. A developer can take ownership, edit or pair with the agent. Revoke the previous writer's grant before transfer. Rerun checks and renew approvals on changes. Release the sandbox while waiting.
-5. **Deliver and observe.** Use [verified artifacts](16h-artifact-trust.md) and the existing release path. Compare a small rollout against the previous revision using independent error, latency and application checks over a defined window. Pause on stale signals. Revert only when safe, otherwise page the owner. Report the actual outcome to the requester through the authorized case channel. Keep an audit record outside the agent's write access.
+5. **Deliver and observe.** Use [verified artifacts](16h-artifact-trust.md) and the existing release path. Use the [rollout health verdict](16m-app-observability.md) and independent application checks to compare a canary with the previous revision. Pause promotion on inconclusive evidence, including insufficient traffic. Revert only when safe, otherwise page the owner. Report the actual outcome to the requester through the authorized case channel. Keep an audit record outside the agent's write access.
 
 For security monitoring, match approved advisories to deployed components and versions. Show affected sites, available evidence and unverified targets. After patching, confirm the running version and repeat the original check before closing the case.
 

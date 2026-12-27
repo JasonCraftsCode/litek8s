@@ -51,6 +51,31 @@ pub fn main(args: &[String]) -> ! {
     }
 }
 
+/// Publish the startup result and close the pipe before monitoring the container.
+#[cfg(any(target_os = "linux", test))]
+fn report_startup(ready: &mut Option<std::fs::File>, message: &str) {
+    use std::io::Write;
+    if let Some(mut pipe) = ready.take() {
+        let _ = writeln!(pipe, "{message}");
+    }
+}
+
+#[test]
+fn startup_report_closes_the_pipe_after_success_or_failure() {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+
+    for message in ["ok", "crun failed"] {
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let mut ready = Some(std::fs::File::from(OwnedFd::from(writer)));
+        report_startup(&mut ready, message);
+        assert!(ready.is_none());
+        let mut result = String::new();
+        reader.read_to_string(&mut result).unwrap();
+        assert_eq!(result, format!("{message}\n"));
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::io::{BufRead, Read, Write};
@@ -166,11 +191,11 @@ mod linux {
             -1 => fail_early("fork failed"),
             0 => {
                 drop(ready_r);
-                let mut ready = std::fs::File::from(ready_w);
+                let mut ready = Some(std::fs::File::from(ready_w));
                 let code = match run(&opts, &mut ready) {
                     Ok(()) => 0,
                     Err(e) => {
-                        let _ = writeln!(ready, "{e}");
+                        super::report_startup(&mut ready, &e);
                         1
                     }
                 };
@@ -178,8 +203,7 @@ mod linux {
             }
             _ => {
                 drop(ready_w);
-                // The child keeps its end open while it runs: "ok" comes
-                // as a line, an error as everything up to its exit.
+                // "ok" comes as a line, an error as everything up to EOF.
                 let mut reader = std::io::BufReader::new(std::fs::File::from(ready_r));
                 let mut msg = String::new();
                 let _ = reader.read_line(&mut msg);
@@ -287,7 +311,7 @@ mod linux {
         }
     }
 
-    fn run(o: &Opts, ready: &mut std::fs::File) -> Result<(), String> {
+    fn run(o: &Opts, ready: &mut Option<std::fs::File>) -> Result<(), String> {
         let policy = match &o.policy {
             Some(raw) => Policy::decode(serde_json::from_str(raw).map_err(|e| e.to_string())?)?,
             None => Policy::node()?,
@@ -420,7 +444,7 @@ mod linux {
         if o.launch.is_none() {
             let _ = std::fs::write(o.bundle.join("shim.pid"), std::process::id().to_string());
         }
-        let _ = ready.write_all(b"ok\n");
+        super::report_startup(ready, "ok");
 
         let status = pump(o, &sigfd, init, outputs, keep_stdin, attach.as_mut(), policy, log, reopen, &mut oom);
         let code = finish(o, status, oom.result());

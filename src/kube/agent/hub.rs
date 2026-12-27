@@ -169,9 +169,18 @@ impl AgentHub {
     /// Open a stream on `node`. `request` builds the opening message from
     /// the stream id.
     pub async fn open_stream(&self, node: &str, request: impl FnOnce(u32) -> Message) -> Result<StreamHandle> {
+        self.open_optional_stream(node, None, request).await
+    }
+
+    /// Check the feature on the same connection that receives the request.
+    /// An older agent may have reconnected since the last feature lookup.
+    pub(crate) async fn open_optional_stream(&self, node: &str, feature: Option<&str>, request: impl FnOnce(u32) -> Message) -> Result<StreamHandle> {
         let (tx, streams) = {
             let nodes = self.nodes.lock().unwrap();
             let conn = nodes.get(node).with_context(|| format!("node \"{node}\" is not connected"))?;
+            if let Some(feature) = feature {
+                anyhow::ensure!(conn.features.iter().any(|f| f == feature), "node does not support {feature}");
+            }
             (conn.tx.clone(), conn.streams.clone())
         };
         let id = self.next_stream.fetch_add(1, Ordering::Relaxed) + 1;
@@ -996,6 +1005,11 @@ fn overlay_peers(api: &ApiState, node: &str) -> (Vec<NodePeer>, bool) {
     let (nodes, _) = api.store().list("", "nodes", None);
     let members: Vec<&Value> = nodes.iter().filter(|n| !util::s(n, "/spec/podCIDR").is_empty()).collect();
     let mesh: Vec<MeshNode> = members.iter().filter_map(|n| MeshNode::from_node(n)).collect();
+    // A reconnect can precede our own key or CIDR announcement. An empty
+    // route table in that window must not grant direct access to spokes.
+    if !mesh.iter().any(|m| m.name == node) && nodes.iter().any(|n| !n["metadata"]["labels"][relay::LABEL_ROLE].is_null()) {
+        return (Vec::new(), false);
+    }
     let routes = relay::routes_for(&mesh, node);
     let relays = mesh.iter().find(|m| m.name == node).is_some_and(|m| m.relay);
     let annotation = |n: &Value, k: &str| n.pointer("/metadata/annotations").and_then(|a| a.get(k)).and_then(Value::as_str).map(str::to_string);
@@ -1005,18 +1019,21 @@ fn overlay_peers(api: &ApiState, node: &str) -> (Vec<NodePeer>, bool) {
         .iter()
         .filter_map(|n| {
             let name = util::name(n);
-            let via = match routes.get(&name) {
-                Some(Route::Via(r)) => Some(r.clone()),
-                _ => None,
+            let (via, prefix_only) = match routes.get(&name) {
+                Some(Route::Via(r)) => (Some(r.clone()), false),
+                Some(Route::Hub(hub)) => (hub.clone(), true),
+                _ => (None, false),
             };
             let node_ips = peer_node_ips(n);
             let host_source = annotation(n, ANNOTATION_HOST_SOURCE).and_then(|ip| ip.parse().ok())
                 .filter(|ip| node_ips.contains(ip) && super::overlay::usable_node_ip(*ip));
-            let public_key = annotation(n, ANNOTATION_PUBLIC_KEY)?;
-            let preshared_key = own_key.as_deref().filter(|_| takes_psk(n)).map(|own| pair_psk(api, own, &public_key));
+            // Retain node and Service metadata, but never send a direct
+            // endpoint or key for a spoke prefix, even to an older agent.
+            let public_key = if prefix_only { String::new() } else { annotation(n, ANNOTATION_PUBLIC_KEY)? };
+            let preshared_key = own_key.as_deref().filter(|_| !prefix_only && takes_psk(n)).map(|own| pair_psk(api, own, &public_key));
             Some(NodePeer {
                 public_key,
-                endpoint: annotation(n, ANNOTATION_ENDPOINT)?,
+                endpoint: if prefix_only { String::new() } else { annotation(n, ANNOTATION_ENDPOINT)? },
                 pod_cidr: util::s(n, "/spec/podCIDR").to_string(),
                 node_ips,
                 host_source,
@@ -1025,7 +1042,8 @@ fn overlay_peers(api: &ApiState, node: &str) -> (Vec<NodePeer>, bool) {
                     let applied: AppliedHostSources = serde_json::from_str(&annotation(n, ANNOTATION_HOST_SOURCES_APPLIED)?).ok()?;
                     (applied.session == session).then(|| applied.sources.get(node).copied()).flatten()
                 }),
-                endpoints: relay::observed_endpoints(&mesh, &name),
+                endpoints: if prefix_only { Vec::new() } else { relay::observed_endpoints(&mesh, &name) },
+                prefix_only,
                 via,
                 server: mesh.iter().any(|m| m.name == name && m.server),
                 preshared_key,
@@ -1128,6 +1146,12 @@ fn pod_fingerprint(pod: &Value) -> Value {
     });
     if crate::kube::controllers::dra::pod_protected(pod) {
         fingerprint["draProtected"] = json!(true);
+    }
+    // Keep just the lookup key for routed Pods. A Job status event must
+    // not cause every Pod in a busy namespace to be deserialized.
+    if !fingerprint["annotations"][crate::kube::egress::BINDING].is_null() {
+        fingerprint["gatewayNamespace"] = pod["metadata"]["namespace"].clone();
+        fingerprint["gatewayPod"] = pod["metadata"]["name"].clone();
     }
     fingerprint
 }
@@ -1300,6 +1324,15 @@ impl ReclaimFeed {
     }
 }
 
+fn remove_namespace_pod(namespaces: &mut HashMap<String, usize>, ns: &str) {
+    if let Some(count) = namespaces.get_mut(ns) {
+        *count -= 1;
+        if *count == 0 {
+            namespaces.remove(ns);
+        }
+    }
+}
+
 /// Push the node's pods: a full sync, then every relevant change.
 /// `policies`: the agent enforces NetworkPolicies, send their rules (with
 /// the guards of untrusted pods when `Some(true)`).
@@ -1321,16 +1354,18 @@ async fn feed_pods(
     };
     let mut sent: HashMap<String, Value> = HashMap::new();
     let bundled_services = api.node_integrations.service_dataplane.is_builtin();
-    let track_services = bundled_services || api.integrations().storage_backend == crate::integrations::StorageBackend::Etcd;
+    // Only legacy updates need an explicit delete for each missing Service.
+    let track_services = snapshot_frame_limit.is_none()
+        && (bundled_services || api.integrations().storage_backend == crate::integrations::StorageBackend::Etcd);
     let mut service_names = HashSet::new();
     let mut observed_rv = api.store().current_rv();
     'resync: loop {
         let Ok(sub) = api.store().subscribe(None) else { return };
         let mut live = sub.live;
         // The initial list and subsequent refresh use one store revision.
-        let (services, _) = api.store().list("", "services", None);
+        let (mut services, _) = api.store().values("", "services", None);
         let (frames, links_pending) = if let Some(limit) = snapshot_frame_limit {
-            match super::protocol::service_snapshot_frames_limited(listed_service_links(&services), limit) {
+            match super::protocol::service_snapshot_frames_limited(listed_service_links(services.by_ref()), limit) {
                 Ok(frames) => (Some(frames), false),
                 Err(error) => {
                     eprintln!("apiserver: {error:#}");
@@ -1360,16 +1395,17 @@ async fn feed_pods(
         // Agents that understand snapshots get bounded batches of that
         // revision. Older agents still get one ServiceUpdate per Service,
         // in the same order, and no snapshot.
-        let mut previous_services = std::mem::take(&mut service_names);
         let mut slice_services = HashMap::new();
         let mut slice_revision = 0;
         if let Some(frames) = frames {
+            drop(services);
             for frame in frames {
                 if tx.send(Frame::Control(frame)).await.is_err() {
                     return;
                 }
             }
         } else {
+            let mut previous_services = std::mem::take(&mut service_names);
             let slices = if bundled_services {
                 let (slices, revision) = api.store().list("discovery.k8s.io", "endpointslices", None);
                 slice_revision = revision;
@@ -1385,15 +1421,15 @@ async fn feed_pods(
                     service_slices.entry((util::s(slice, "/metadata/namespace"), name)).or_default().push(slice);
                 }
             }
-            for svc in &services {
-                let (ns, name) = util::ns_name(svc);
+            for svc in services {
+                let (ns, name) = util::ns_name(&svc);
                 if name.is_empty() {
                     continue;
                 }
                 let update = Message::ServiceUpdate {
                     namespace: ns.clone(),
                     name: name.clone(),
-                    service: Some(svc.clone()),
+                    service: Some(svc),
                     endpoints: if bundled_services {
                         let slices = service_slices.get(&(ns.as_str(), name.as_str()));
                         bundled_endpoints(&api, &ns, &name, slices.into_iter().flatten().copied())
@@ -1414,10 +1450,10 @@ async fn feed_pods(
                 }
             }
         }
-        let (pods, listed_rv) = api.store().list("", "pods", None);
-        for pod in pods.iter().filter(|p| util::s(p, "/spec/nodeName") == node) {
-            let uid = util::uid(pod);
-            if blocked(pod) {
+        let (pods, listed_rv) = api.store().values("", "pods", None);
+        for pod in pods.filter(|p| util::s(p, "/spec/nodeName") == node) {
+            let uid = util::uid(&pod);
+            if blocked(&pod) {
                 previous_pods.remove(&uid);
                 if tx.send(Frame::Control(Message::PodDelete { uid, force: true })).await.is_err() {
                     return;
@@ -1427,12 +1463,12 @@ async fn feed_pods(
             let was_sent = previous_pods.remove(&uid).is_some();
             // A reconnect has no sent map. A terminating Pod may already
             // have a worker on the agent and still needs teardown.
-            if links_pending && !was_sent && !util::is_deleting(pod) {
+            if links_pending && !was_sent && !util::is_deleting(&pod) {
                 continue;
             }
-            sent.insert(uid, pod_fingerprint(pod));
-            *namespaces.entry(util::s(pod, "/metadata/namespace").to_string()).or_default() += 1;
-            if tx.send(Frame::Control(Message::PodUpsert { pod: pod.clone() })).await.is_err() {
+            sent.insert(uid, pod_fingerprint(&pod));
+            *namespaces.entry(util::s(&pod, "/metadata/namespace").to_string()).or_default() += 1;
+            if tx.send(Frame::Control(Message::PodUpsert { pod })).await.is_err() {
                 return;
             }
         }
@@ -1458,6 +1494,7 @@ async fn feed_pods(
                 return;
             }
         }
+        drop(forced_deletions);
         let sync = if links_pending {
             csi.then_some(Message::Resync)
         } else {
@@ -1511,6 +1548,23 @@ async fn feed_pods(
                 p.observe(&event.key.group, &event.key.resource, event.event, &event.object);
             }
             let msg = match (event.key.group.as_str(), event.key.resource.as_str()) {
+                // For an opted-in shared gateway, losing the approved
+                // owner must tear down the sandbox even when the Pod
+                // itself did not change. Reuse the existing event feed.
+                ("", "namespaces" | "serviceaccounts") | ("batch", "jobs")
+                    if crate::kube::egress::shared(&api) =>
+                {
+                    let ns = if event.key.resource == "namespaces" { &event.key.name } else { &event.key.namespace };
+                    if namespaces.contains_key(ns) && sent.iter().any(|(uid, fp)| {
+                        fp["gatewayNamespace"].as_str() == Some(ns.as_str())
+                            && (event.key.resource == "namespaces" || fp["spec"]["serviceAccountName"] == event.key.name)
+                            && api.get_object("", "pods", ns, fp["gatewayPod"].as_str().unwrap_or_default())
+                                .is_some_and(|pod| util::uid(&pod) == *uid && blocked(&pod))
+                    }) {
+                        continue 'resync;
+                    }
+                    continue;
+                }
                 ("", "services") if links_pending => continue 'resync,
                 ("", "persistentvolumes") if volume_reclaim => {
                     reclaim.observe(&node, event.event, &event.object);
@@ -1522,9 +1576,7 @@ async fn feed_pods(
                     let blocked = blocked(&event.object);
                     if event.event == EventType::Deleted || blocked {
                         if sent.remove(&uid).is_some() {
-                            if let Some(n) = namespaces.get_mut(&ns) {
-                                *n = n.saturating_sub(1);
-                            }
+                            remove_namespace_pod(&mut namespaces, &ns);
                         }
                         let force = blocked || event.object.pointer("/metadata/deletionGracePeriodSeconds").and_then(Value::as_i64) == Some(0);
                         Message::PodDelete { uid, force }
@@ -1609,7 +1661,7 @@ async fn feed_pods(
                     if resource == "persistentvolumeclaims" || event.event != EventType::Deleted =>
                 {
                     let ns = &event.key.namespace;
-                    let owns_namespace = namespaces.get(ns).is_some_and(|count| *count > 0);
+                    let owns_namespace = namespaces.contains_key(ns);
                     // A reconnect can have running workers whose ordinary Pod
                     // upserts are held by Service replay. Use the current
                     // assignment to deliver claim events to those workers.
@@ -1683,15 +1735,14 @@ fn host_port_conflict(api: &ApiState, node: &str, pod: &Value) -> bool {
 }
 
 /// The environment fields from one Service list revision, in list order.
-fn listed_service_links(services: &[Value]) -> Vec<super::protocol::ServiceLink> {
+fn listed_service_links(services: impl Iterator<Item = Value>) -> Vec<super::protocol::ServiceLink> {
     services
-        .iter()
         .filter_map(|service| {
-            let (namespace, name) = util::ns_name(service);
+            let (namespace, name) = util::ns_name(&service);
             if name.is_empty() {
                 return None;
             }
-            let service = service_link_object(service);
+            let service = service_link_object(&service);
             Some(super::protocol::ServiceLink { namespace, name, service })
         })
         .collect()
@@ -2347,6 +2398,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_namespaces_with_remaining_pods_stay_in_the_feed() {
+        let mut namespaces = HashMap::from([("shop".into(), 2), ("other".into(), 1)]);
+        remove_namespace_pod(&mut namespaces, "shop");
+        assert_eq!(namespaces["shop"], 1);
+        remove_namespace_pod(&mut namespaces, "shop");
+        assert_eq!(namespaces, HashMap::from([("other".into(), 1)]));
+    }
+
+    #[test]
     fn pod_observed_generation_keeps_the_newest_report() -> anyhow::Result<()> {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
         let pod = api.create_object("", "pods", Some("default"), json!({
@@ -2694,8 +2754,7 @@ mod tests {
         api.create_object("", "services", Some("app"), json!({"metadata": {"name": "web"}, "spec": {"clusterIP": "10.43.1.2", "ports": [{"port": 80}]}})).unwrap();
         api.create_object("", "services", Some("app"), json!({"metadata": {"name": "db"}, "spec": {"clusterIP": "10.43.1.3", "ports": [{"port": 5432}]}})).unwrap();
         let api = Arc::new(api);
-        let (listed, _) = api.store().list("", "services", None);
-        let listed = listed_service_links(&listed);
+        let listed = listed_service_links(api.store().values("", "services", None).0);
         let node = json!({"metadata": {"name": "n1", "annotations": {crate::kube::agent::ANNOTATION_SERVICE_DATAPLANE: "external"}}, "status": {}});
         let (mut agent_end, server_end) = tokio::io::duplex(1 << 16);
         let server = tokio::spawn(AgentHub::serve_agent(api, server_end, "10.8.0.5".into(), 6443, None));
@@ -3483,6 +3542,19 @@ mod tests {
             annotations[ANNOTATION_PSK] = json!("true");
         }
         json!({"metadata": {"name": name, "annotations": annotations}, "spec": {"podCIDR": cidr}, "status": {}})
+    }
+
+    #[tokio::test]
+    async fn spoke_waits_for_its_own_announcement_before_receiving_peers() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let mut spoke = mesh_node("edge", "10.42.1.0/24", true);
+        spoke["metadata"]["labels"] = json!({relay::LABEL_ROLE: "spoke"});
+        api.create_object("", "nodes", None, spoke).unwrap();
+        assert!(overlay_peers(&api, "joining").0.is_empty());
+        api.create_object("", "nodes", None, mesh_node("joining", "10.42.2.0/24", true)).unwrap();
+        let peer = overlay_peers(&api, "joining").0.into_iter().find(|p| p.name == "edge").unwrap();
+        assert!(peer.prefix_only && peer.via.is_none() && peer.preshared_key.is_none());
+        assert!(peer.public_key.is_empty() && peer.endpoint.is_empty());
     }
 
     fn psk_of(api: &ApiState, node: &str, peer: &str) -> Option<String> {

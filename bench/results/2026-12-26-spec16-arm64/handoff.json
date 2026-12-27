@@ -1,0 +1,243 @@
+{
+  "binary": "8704ee5d3267dafa457d978c63dca1a6bb111890d5863eaa9835d2858be29394",
+  "clockTicks": 100,
+  "events": [
+    {
+      "sequence": 1,
+      "destination": "pgo1",
+      "before": {
+        "pgo1": {
+          "pid": 2779,
+          "start_ticks": 8337,
+          "cpu_ticks": 2,
+          "pss_kib": 19892
+        },
+        "pgo3": {
+          "pid": 2770,
+          "start_ticks": 4365,
+          "cpu_ticks": 3,
+          "pss_kib": 19984
+        }
+      },
+      "commands": [
+        [
+          "Admission",
+          "Apply"
+        ],
+        [
+          "Enrollment",
+          "Apply"
+        ],
+        [
+          "Enrollment",
+          "Inspect"
+        ]
+      ],
+      "staleRequestsRejected": 3,
+      "signedCommands": 3,
+      "formerOwnerRejected": true,
+      "worker": {
+        "pid": 3021,
+        "start_ticks": 6551,
+        "cpu_ticks": 3,
+        "pss_kib": 16220
+      },
+      "uid": "179c2901-e881-413a-8da3-a0b370b25ca0",
+      "after": {
+        "pgo1": {
+          "pid": 2779,
+          "start_ticks": 8337,
+          "cpu_ticks": 4,
+          "pss_kib": 24732
+        },
+        "pgo3": {
+          "pid": 2770,
+          "start_ticks": 4365,
+          "cpu_ticks": 3,
+          "pss_kib": 19984
+        }
+      }
+    },
+    {
+      "sequence": 2,
+      "destination": "pgo3",
+      "before": {
+        "pgo1": {
+          "pid": 2779,
+          "start_ticks": 8337,
+          "cpu_ticks": 8,
+          "pss_kib": 33292
+        },
+        "pgo3": {
+          "pid": 2770,
+          "start_ticks": 4365,
+          "cpu_ticks": 3,
+          "pss_kib": 20544
+        }
+      },
+      "blocked": "DisruptionBudget",
+      "warning": "ReducedCapacity",
+      "commands": [
+        [
+          "Drain",
+          "Apply"
+        ],
+        [
+          "Release",
+          "Apply"
+        ],
+        [
+          "Admission",
+          "Apply"
+        ],
+        [
+          "Enrollment",
+          "Apply"
+        ],
+        [
+          "Enrollment",
+          "Inspect"
+        ]
+      ],
+      "staleRequestsRejected": 5,
+      "signedCommands": 5,
+      "evicted": "a2253e67-6f47-4dd4-8d7f-fd9a9d5398f9",
+      "replaced": "1024599a-6734-462a-9dff-4dab00361c02",
+      "oldCredentialStatus": 403,
+      "formerOwnerRejected": true,
+      "worker": {
+        "pid": 3769,
+        "start_ticks": 7534,
+        "cpu_ticks": 2,
+        "pss_kib": 16148
+      },
+      "uid": "44b02583-09c3-4d5f-a4ee-683bbbaa5246",
+      "after": {
+        "pgo1": {
+          "pid": 2779,
+          "start_ticks": 8337,
+          "cpu_ticks": 11,
+          "pss_kib": 33948
+        },
+        "pgo3": {
+          "pid": 2770,
+          "start_ticks": 4365,
+          "cpu_ticks": 5,
+          "pss_kib": 25236
+        }
+      }
+    },
+    {
+      "sequence": 3,
+      "destination": "pgo1",
+      "before": {
+        "pgo1": {
+          "pid": 2779,
+          "start_ticks": 8337,
+          "cpu_ticks": 11,
+          "pss_kib": 33948
+        },
+        "pgo3": {
+          "pid": 2770,
+          "start_ticks": 4365,
+          "cpu_ticks": 5,
+          "pss_kib": 25236
+        }
+      },
+      "warning": "ReducedCapacity",
+      "commands": [
+        [
+          "Drain",
+          "Apply"
+        ],
+        [
+          "Release",
+          "Apply"
+        ],
+        [
+          "Admission",
+          "Apply"
+        ],
+        [
+          "Enrollment",
+          "Apply"
+        ],
+        [
+          "Enrollment",
+          "Inspect"
+        ]
+      ],
+      "staleRequestsRejected": 5,
+      "signedCommands": 5,
+      "oldCredentialStatus": 403,
+      "formerOwnerRejected": true,
+      "worker": {
+        "pid": 4451,
+        "start_ticks": 7935,
+        "cpu_ticks": 2,
+        "pss_kib": 16216
+      },
+      "uid": "dc7358a9-b3e1-476b-af8c-35b43a3e14bf",
+      "after": {
+        "pgo1": {
+          "pid": 2779,
+          "start_ticks": 8337,
+          "cpu_ticks": 12,
+          "pss_kib": 34148
+        },
+        "pgo3": {
+          "pid": 2770,
+          "start_ticks": 4365,
+          "cpu_ticks": 6,
+          "pss_kib": 25824
+        }
+      }
+    },
+    {
+      "sequence": 4,
+      "destination": "standalone",
+      "before": {
+        "pgo1": {
+          "pid": 2779,
+          "start_ticks": 8337,
+          "cpu_ticks": 12,
+          "pss_kib": 34148
+        },
+        "pgo3": {
+          "pid": 2770,
+          "start_ticks": 4365,
+          "cpu_ticks": 6,
+          "pss_kib": 25824
+        }
+      },
+      "warning": "ReducedCapacity",
+      "commands": [
+        [
+          "Drain",
+          "Apply"
+        ],
+        [
+          "Release",
+          "Apply"
+        ]
+      ],
+      "staleRequestsRejected": 2,
+      "signedCommands": 2,
+      "oldCredentialStatus": 403,
+      "after": {
+        "pgo1": {
+          "pid": 2779,
+          "start_ticks": 8337,
+          "cpu_ticks": 13,
+          "pss_kib": 34100
+        },
+        "pgo3": {
+          "pid": 2770,
+          "start_ticks": 4365,
+          "cpu_ticks": 6,
+          "pss_kib": 25824
+        }
+      }
+    }
+  ]
+}

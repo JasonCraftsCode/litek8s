@@ -1,8 +1,9 @@
 //! The private host-to-guest connection for bundled microVMs.
 
-#[cfg(target_os = "linux")]
+#![cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod guest;
-#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
 pub(crate) mod assets;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod client;
@@ -12,11 +13,8 @@ pub(super) mod host;
 mod process;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod storage;
-#[cfg(any(target_os = "linux", test))]
-pub(super) mod stream;
-#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
+mod stream;
 mod state;
-#[cfg(any(target_os = "linux", test))]
 mod training;
 pub(super) mod wire;
 pub(super) mod pool;
@@ -31,7 +29,6 @@ fn hello(version: u32, boot_id: &str) -> Reply {
     }
 }
 
-#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
 pub(super) fn budget(spec: &serde_json::Value) -> anyhow::Result<super::runtime::VmBudget> {
     super::runtime::VmBudget::dedicated(spec)
 }
@@ -50,7 +47,7 @@ fn microvm_guest_budget_covers_launch_and_preserves_larger_requests() {
 
 /// PID 1 of a bundled microVM. The initramfs mounts the guest image and
 /// moves the virtual filesystems into it before switching root.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn guest_main(args: &[String]) -> anyhow::Result<()> {
     guest::main(args)
 }
@@ -83,7 +80,7 @@ pub(crate) async fn uninstall(node_dir: &std::path::Path) -> anyhow::Result<()> 
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod vsock {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};

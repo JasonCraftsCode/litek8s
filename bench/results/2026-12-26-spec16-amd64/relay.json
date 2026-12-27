@@ -1,0 +1,236 @@
+{
+  "stages": [
+    {
+      "phase": "direct",
+      "owners": [
+        "pgo3",
+        "pgo2"
+      ],
+      "elapsed_s": 2.274998726999911,
+      "usage": {
+        "pgo1": [
+          {
+            "pid": 3315,
+            "start_ticks": 27830,
+            "cpu_ticks": 33,
+            "pss_kib": 39604
+          }
+        ],
+        "pgo2": [
+          {
+            "pid": 3428,
+            "start_ticks": 24217,
+            "cpu_ticks": 10,
+            "pss_kib": 22564
+          },
+          {
+            "pid": 3602,
+            "start_ticks": 24866,
+            "cpu_ticks": 0,
+            "pss_kib": 636
+          }
+        ],
+        "pgo3": [
+          {
+            "pid": 3416,
+            "start_ticks": 20491,
+            "cpu_ticks": 10,
+            "pss_kib": 22564
+          },
+          {
+            "pid": 3588,
+            "start_ticks": 20912,
+            "cpu_ticks": 0,
+            "pss_kib": 636
+          }
+        ],
+        "pgo4": [
+          {
+            "pid": 3400,
+            "start_ticks": 16805,
+            "cpu_ticks": 9,
+            "pss_kib": 21264
+          }
+        ]
+      }
+    },
+    {
+      "phase": "relay",
+      "owners": [
+        "pgo4",
+        "pgo4"
+      ],
+      "elapsed_s": 41.06906730999981,
+      "usage": {
+        "pgo1": [
+          {
+            "pid": 3315,
+            "start_ticks": 27830,
+            "cpu_ticks": 46,
+            "pss_kib": 39896
+          }
+        ],
+        "pgo2": [
+          {
+            "pid": 3428,
+            "start_ticks": 24217,
+            "cpu_ticks": 15,
+            "pss_kib": 23292
+          },
+          {
+            "pid": 3602,
+            "start_ticks": 24866,
+            "cpu_ticks": 0,
+            "pss_kib": 636
+          }
+        ],
+        "pgo3": [
+          {
+            "pid": 3416,
+            "start_ticks": 20491,
+            "cpu_ticks": 14,
+            "pss_kib": 23348
+          },
+          {
+            "pid": 3588,
+            "start_ticks": 20912,
+            "cpu_ticks": 0,
+            "pss_kib": 636
+          }
+        ],
+        "pgo4": [
+          {
+            "pid": 3400,
+            "start_ticks": 16805,
+            "cpu_ticks": 10,
+            "pss_kib": 21424
+          }
+        ]
+      }
+    },
+    {
+      "phase": "standby",
+      "owners": [
+        "pgo1",
+        "pgo1"
+      ],
+      "elapsed_s": 40.44545647999985,
+      "usage": {
+        "pgo1": [
+          {
+            "pid": 3315,
+            "start_ticks": 27830,
+            "cpu_ticks": 56,
+            "pss_kib": 40032
+          }
+        ],
+        "pgo2": [
+          {
+            "pid": 3428,
+            "start_ticks": 24217,
+            "cpu_ticks": 17,
+            "pss_kib": 23356
+          },
+          {
+            "pid": 3602,
+            "start_ticks": 24866,
+            "cpu_ticks": 0,
+            "pss_kib": 636
+          }
+        ],
+        "pgo3": [
+          {
+            "pid": 3416,
+            "start_ticks": 20491,
+            "cpu_ticks": 17,
+            "pss_kib": 23360
+          },
+          {
+            "pid": 3588,
+            "start_ticks": 20912,
+            "cpu_ticks": 0,
+            "pss_kib": 636
+          }
+        ],
+        "pgo4": [
+          {
+            "pid": 3400,
+            "start_ticks": 16805,
+            "cpu_ticks": 10,
+            "pss_kib": 21808
+          }
+        ]
+      }
+    },
+    {
+      "phase": "direct-again",
+      "owners": [
+        "pgo3",
+        "pgo2"
+      ],
+      "elapsed_s": 13.843977701000313,
+      "usage": {
+        "pgo1": [
+          {
+            "pid": 3315,
+            "start_ticks": 27830,
+            "cpu_ticks": 61,
+            "pss_kib": 40112
+          }
+        ],
+        "pgo2": [
+          {
+            "pid": 3428,
+            "start_ticks": 24217,
+            "cpu_ticks": 19,
+            "pss_kib": 23356
+          },
+          {
+            "pid": 3602,
+            "start_ticks": 24866,
+            "cpu_ticks": 0,
+            "pss_kib": 636
+          }
+        ],
+        "pgo3": [
+          {
+            "pid": 3416,
+            "start_ticks": 20491,
+            "cpu_ticks": 19,
+            "pss_kib": 23360
+          },
+          {
+            "pid": 3588,
+            "start_ticks": 20912,
+            "cpu_ticks": 0,
+            "pss_kib": 636
+          }
+        ],
+        "pgo4": [
+          {
+            "pid": 3400,
+            "start_ticks": 16805,
+            "cpu_ticks": 12,
+            "pss_kib": 22136
+          }
+        ]
+      }
+    }
+  ],
+  "traffic": {
+    "pgo2": {
+      "sent": 332,
+      "received": 157,
+      "max_gap_s": 40.384388795999996,
+      "p99_ms": 7.298595000008845
+    },
+    "pgo3": {
+      "sent": 332,
+      "received": 157,
+      "max_gap_s": 40.38124520500003,
+      "p99_ms": 7.882875000007061
+    }
+  },
+  "ticks": 100,
+  "binary": "67174ff2299ce082e60e1b2fd31935e534708fc277b757b96df923079d8f0157"
+}

@@ -18,6 +18,8 @@ tarea y comprueba el estado en el informe correspondiente.
 | [15 · Pods en microVM](15-bundled-microvm-pods.md) | Propuesta para Linux con KVM |
 | [16 · Gestión de flotas, servicios y cargas aisladas](16-production-and-agents.md) | [Límites entre proyectos](16-production-and-agents.md#límites-propuestos-entre-proyectos) y [21 borradores de implementación y dependencias](16-production-and-agents.md#especificaciones-de-implementación). Empezar por [capacidad](16a-capacity-benchmarks.md), [compatibilidad entre versiones](16d-release-compatibility.md) e [inventario de flotas](16t-multiple-fleets.md). Ver el [ejemplo de autoservicio](16u-application-maintenance.md). |
 
+Para debatir cómo combinar estas funciones, consulta [Acceso, aprobaciones y costes para personas, servicios y agentes](actor-access.md).
+
 El [registro de sesiones](SESSION-TRACKER.md) conserva los hitos. Los
 enlaces a `target/` en los informes apuntan a artefactos locales de la
 máquina de pruebas. Los resultados publicados se guardan en

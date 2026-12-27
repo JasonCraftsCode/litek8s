@@ -84,7 +84,7 @@ pub(crate) fn open(base: &Path, rel: &str, create: bool) -> Result<Opened> {
 }
 
 /// A microVM can export one managed volume, with no traversal into nested mounts.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
 pub(in crate::kube::agent) fn open_scoped(base: &Path, rel: &str, staging: Option<&Path>, gid: Option<u32>) -> Result<Opened> {
     open_inner(base, rel, staging.is_some(), staging.map(|root| (root, gid)), true)
 }

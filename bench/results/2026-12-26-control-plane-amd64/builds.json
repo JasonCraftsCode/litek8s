@@ -1,0 +1,185 @@
+{
+  "control": {
+    "base_revision": "fe9723ca1ee161cd34f0a9caa1eff42a7b0b0810",
+    "variant": "control",
+    "overlay": [],
+    "source_input_digest": "60992a534f3a89980af50ea6e34a6063406fb39215d469b397042187376aa43f",
+    "shim_input_digest": "5f2ab0551da11a7717aa0c15c3ae6d3e7bba235e2d1a4d80aef67336a6a1e68e",
+    "source_check": {
+      "tree": "decb4a7c2468313ab8d91da7d42be8b18481402a",
+      "checked_files": 856
+    },
+    "target": "x86_64-unknown-linux-musl",
+    "cargo_profile": "release",
+    "opt_level": 3,
+    "strip": "symbols",
+    "release_env": "LITEK8S_RELEASE=1",
+    "compiler": "rustc 1.100.1",
+    "llvm": "23.1.5",
+    "rust_musl_image": "rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8",
+    "profile_sha256": "12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286",
+    "profile_gzip_sha256": "69bc747003766de3c2544658d6ae445da3ba1b1e2844dc75d1f57e8a83b22e55",
+    "order_enabled": true,
+    "product_flags": {
+      "lib-litek8s": [
+        "-Cprofile-use=/work/target/musl/pgo-profiles/12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286.profdata",
+        "-Clinker=/work/dev/pgo/rust-lld"
+      ],
+      "bin-litek8s": [
+        "-Cprofile-use=/work/target/musl/pgo-profiles/12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286.profdata",
+        "-Clinker=/work/dev/pgo/rust-lld"
+      ],
+      "bin-litek8s-shim": []
+    },
+    "build_log_sha256": "b0c241a629c9632ff58e7a92dbb7401b13b74b0428b1d425d1548bf90d787223",
+    "build_log_origin": "previously qualified build log",
+    "build_exit_status": 0,
+    "compiler_pgo_diagnostics": {
+      "library": {
+        "hash_mismatch_warnings": 2647,
+        "nonzero_bound": 480,
+        "sum_reported_upper_bounds": 1711633812
+      },
+      "binary": {
+        "hash_mismatch_warnings": 964,
+        "nonzero_bound": 171,
+        "sum_reported_upper_bounds": 46575726
+      },
+      "total": {
+        "hash_mismatch_warnings": 3611,
+        "nonzero_bound": 651,
+        "sum_reported_upper_bounds": 1758209538
+      }
+    },
+    "binary_bytes": 56837912,
+    "binary_sha256": "67174ff2299ce082e60e1b2fd31935e534708fc277b757b96df923079d8f0157",
+    "binary_file": "ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, stripped",
+    "shim_bytes": 647976,
+    "shim_sha256": "69ecac886e574e947be4149c50da190db8507221714d8006759aba6f2563239d",
+    "shim_file": "ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, BuildID[sha1]=2eb6cabc44d0e2e37e8e3a33d9304aeaf8fdc4d5, stripped"
+  },
+  "watch-only": {
+    "base_revision": "fe9723ca1ee161cd34f0a9caa1eff42a7b0b0810",
+    "variant": "watch-only",
+    "overlay": [
+      "src/kube/store.rs"
+    ],
+    "source_input_digest": "0e2ad88c57a21d67772258ead37e60ef812596fdddb7d5ca51398b353f65642d",
+    "shim_input_digest": "5f2ab0551da11a7717aa0c15c3ae6d3e7bba235e2d1a4d80aef67336a6a1e68e",
+    "source_check": {
+      "tree": "78b06553f279c1f1d26ae4f40c42b617ac5f743a",
+      "checked_files": 856
+    },
+    "target": "x86_64-unknown-linux-musl",
+    "cargo_profile": "release",
+    "opt_level": 3,
+    "strip": "symbols",
+    "release_env": "LITEK8S_RELEASE=1",
+    "compiler": "rustc 1.100.1",
+    "llvm": "23.1.5",
+    "rust_musl_image": "rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8",
+    "profile_sha256": "12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286",
+    "profile_gzip_sha256": "69bc747003766de3c2544658d6ae445da3ba1b1e2844dc75d1f57e8a83b22e55",
+    "order_enabled": true,
+    "product_flags": {
+      "lib-litek8s": [
+        "-Cprofile-use=/work/target/musl/pgo-profiles/12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286.profdata",
+        "-Clinker=/work/dev/pgo/rust-lld"
+      ],
+      "bin-litek8s": [
+        "-Cprofile-use=/work/target/musl/pgo-profiles/12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286.profdata",
+        "-Clinker=/work/dev/pgo/rust-lld"
+      ],
+      "bin-litek8s-shim": []
+    },
+    "build_log_sha256": "e09808d4cb568d0527a8a7fec25ae2136e80b16830a9069990ec0a1657bce610",
+    "build_log_origin": "original 3-line command header and podman logs --follow",
+    "build_exit_status": 0,
+    "compiler_pgo_diagnostics": {
+      "library": {
+        "hash_mismatch_warnings": 3464,
+        "nonzero_bound": 500,
+        "sum_reported_upper_bounds": 1795299248
+      },
+      "binary": {
+        "hash_mismatch_warnings": 1010,
+        "nonzero_bound": 173,
+        "sum_reported_upper_bounds": 42437556
+      },
+      "total": {
+        "hash_mismatch_warnings": 4474,
+        "nonzero_bound": 673,
+        "sum_reported_upper_bounds": 1837736804
+      }
+    },
+    "binary_bytes": 56975576,
+    "binary_sha256": "e76528c97ca4286dd6d1bf10ecb430ffad2228565145ab5e4e88fb57d2e0f5be",
+    "binary_file": "ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, stripped",
+    "shim_bytes": 647976,
+    "shim_sha256": "69ecac886e574e947be4149c50da190db8507221714d8006759aba6f2563239d",
+    "shim_file": "ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, BuildID[sha1]=2eb6cabc44d0e2e37e8e3a33d9304aeaf8fdc4d5, stripped"
+  },
+  "combined-index": {
+    "base_revision": "fe9723ca1ee161cd34f0a9caa1eff42a7b0b0810",
+    "variant": "combined-index",
+    "overlay": [
+      "src/kube/store.rs",
+      "src/kube/ha/log.rs",
+      "src/kube/ha/log/index.rs"
+    ],
+    "source_input_digest": "a608477ea1d8da3c3933db57c6bf9f71fbe9b60d4945c901ce7c51e0db353ce5",
+    "shim_input_digest": "5f2ab0551da11a7717aa0c15c3ae6d3e7bba235e2d1a4d80aef67336a6a1e68e",
+    "source_check": {
+      "tree": "3819f1cbae1d7782a4c1beba08d9b62a7bdba96c",
+      "checked_files": 857
+    },
+    "target": "x86_64-unknown-linux-musl",
+    "cargo_profile": "release",
+    "opt_level": 3,
+    "strip": "symbols",
+    "release_env": "LITEK8S_RELEASE=1",
+    "compiler": "rustc 1.100.1",
+    "llvm": "23.1.5",
+    "rust_musl_image": "rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8",
+    "profile_sha256": "12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286",
+    "profile_gzip_sha256": "69bc747003766de3c2544658d6ae445da3ba1b1e2844dc75d1f57e8a83b22e55",
+    "order_enabled": true,
+    "product_flags": {
+      "lib-litek8s": [
+        "-Cprofile-use=/work/target/musl/pgo-profiles/12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286.profdata",
+        "-Clinker=/work/dev/pgo/rust-lld"
+      ],
+      "bin-litek8s": [
+        "-Cprofile-use=/work/target/musl/pgo-profiles/12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286.profdata",
+        "-Clinker=/work/dev/pgo/rust-lld"
+      ],
+      "bin-litek8s-shim": []
+    },
+    "build_log_sha256": "d632d983f3ace6e0cb0e5e3a9bd06a88bec73de75fd3de23f54e7da099918bb4",
+    "build_log_origin": "original 3-line command header and podman logs --follow",
+    "build_exit_status": 0,
+    "compiler_pgo_diagnostics": {
+      "library": {
+        "hash_mismatch_warnings": 2373,
+        "nonzero_bound": 405,
+        "sum_reported_upper_bounds": 523737203
+      },
+      "binary": {
+        "hash_mismatch_warnings": 1639,
+        "nonzero_bound": 410,
+        "sum_reported_upper_bounds": 367942230
+      },
+      "total": {
+        "hash_mismatch_warnings": 4012,
+        "nonzero_bound": 815,
+        "sum_reported_upper_bounds": 891679433
+      }
+    },
+    "binary_bytes": 57585368,
+    "binary_sha256": "3ff9a115aa1151925c905541c412a942b771f3eb637777e43ee683bd0d32d49b",
+    "binary_file": "ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, stripped",
+    "shim_bytes": 647976,
+    "shim_sha256": "69ecac886e574e947be4149c50da190db8507221714d8006759aba6f2563239d",
+    "shim_file": "ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, BuildID[sha1]=2eb6cabc44d0e2e37e8e3a33d9304aeaf8fdc4d5, stripped"
+  }
+}

@@ -33,6 +33,18 @@ CG = "/sys/fs/cgroup"
 TICK = os.sysconf("SC_CLK_TCK")
 SELF = {os.getpid(), os.getppid()}
 
+
+def busybox_image(machine):
+    """Linux child manifests of the same BusyBox 1.36.1 OCI index."""
+    if machine in ("aarch64", "arm64"):
+        digest = "bd44eb136a95dcc8dc58995e43abc40a413f2e8e3d4a2aae6bccbe94686acb05"
+    elif machine == "x86_64":
+        digest = "b7f3d86d6e84fc17718c48bcde1450807faa2d56704205c697b4bd5df7b9e29f"
+    else:
+        raise ValueError("unsupported BusyBox architecture " + machine)
+    return "docker.io/library/busybox@sha256:" + digest
+
+
 CATEGORY = {
     "litek8s-serve": "control-plane",
     "k3s-server": "control-plane",
