@@ -241,6 +241,13 @@ reinicio de un servidor cierra sus conexiones existentes.
   nodo lo nombra); a los webhooks y API servers agregados en esos nodos se
   llega a través de un túnel entre servidores hacia la conexión del agent de
   ese nodo.
+- **Métricas.** Cada servidor almacena las muestras de los agentes conectados.
+  Las consultas de `/prometheus`, `metrics.k8s.io` y las reglas de alerta
+  combinan las series de todos los servidores. Solo el líder evalúa las
+  alertas (ver [observabilidad](observability.md#con-varios-api-servers)).
+  Los informes de `/litek8s/v1/{cpu,memory,disk}` que muestra la pantalla
+  de inicio de `litek8s ui` también consultan a los demás servidores. Si
+  uno no responde, su nodo aparece con una fila de error.
 - **Transporte.** Los servidores hablan HTTPS anclado a la CA del cluster y
   autenticado con mTLS entre pares o, en modo de compatibilidad, con el
   secreto de unión. Raft (RPCs, propuestas,

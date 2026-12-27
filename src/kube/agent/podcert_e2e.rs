@@ -562,7 +562,7 @@ fn sign_pending(api: &ApiState, signer: &str, ca: &rcgen::Certificate, ca_key: &
     n
 }
 
-async fn eventually<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+pub(super) async fn eventually<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
     for _ in 0..200 {
         if let Some(v) = check() {
             return v;
@@ -580,7 +580,7 @@ fn mounted(rt: &FakeRuntime, target: &str) -> Option<std::path::PathBuf> {
     })
 }
 
-async fn start_agent(root: &Path) -> (Arc<ApiState>, Arc<FakeRuntime>) {
+pub(super) async fn start_agent(root: &Path) -> (Arc<ApiState>, Arc<FakeRuntime>) {
     let api = Arc::new(ApiState::open(None, "127.0.0.1:6443".into(), false).unwrap());
     let agent = Agent::new(
         FakeRuntime::default(),

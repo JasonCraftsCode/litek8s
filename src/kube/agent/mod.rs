@@ -26,6 +26,8 @@ mod csi;
 mod device_plugin;
 mod dra;
 pub mod hub;
+#[cfg(test)]
+mod image_pull;
 pub(crate) mod image_trust;
 mod kube_router;
 mod kubelet;

@@ -177,7 +177,7 @@ La consulta de estado guarda el resultado terminal y el manifiesto. La exportaci
 
 ### Prueba de Job firmado
 
-En una [máquina pequeña](../../CONTRIBUTING.md#small-host-fixture) desechable
+En una [máquina pequeña](contributing.md#nodos-pequeños) desechable
 con Linux ARM64, crun, kubectl, Python y OpenSSL, ejecuta
 `sudo python3 bench/node/agent_runs.py --disposable-vm PAIR CACHE`.
 Usa un directorio con `litek8s` y `litek8s-shim` para PAIR y el archivo de

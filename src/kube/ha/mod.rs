@@ -40,7 +40,7 @@ pub mod types;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -115,7 +115,6 @@ pub struct Cluster {
     reads: ReadBatcher,
     leader: watch::Receiver<bool>,
     draining: watch::Sender<bool>,
-    stopping: Arc<AtomicBool>,
     /// Raw proposals and read probes hold a shared permit through the Raft
     /// reply. Guarded proposals are serialized by membership_lock instead.
     transfer_gate: tokio::sync::RwLock<()>,
@@ -135,6 +134,20 @@ pub struct Cluster {
     me: std::sync::Weak<Cluster>,
     /// Mirrors `runtime_config().elect(..)`, which openraft does not report.
     elections: std::sync::atomic::AtomicBool,
+    /// Set once the server stops (its [`StopGuard`] is dropped): no
+    /// [`wait_for`] blocks from then on.
+    stopping: watch::Sender<bool>,
+}
+
+/// Stops the server's waits on the cluster when dropped. `serve` holds
+/// it: a server dropped while a thread is blocked in [`wait_for`] would
+/// otherwise keep its runtime from shutting down.
+pub struct StopGuard(Arc<Cluster>);
+
+impl Drop for StopGuard {
+    fn drop(&mut self) {
+        self.0.stopping.send_replace(true);
+    }
 }
 
 /// What a joining server needs to be one of the cluster's servers.
@@ -512,7 +525,7 @@ impl Cluster {
         }
         let (leader_tx, leader_rx) = watch::channel(false);
         let mut metrics = raft.metrics();
-        let stopping = Arc::new(AtomicBool::new(false));
+        let stopping = watch::channel(false).0;
         let stop_requested = stopping.clone();
         tokio::spawn(async move {
             loop {
@@ -521,7 +534,7 @@ impl Cluster {
                     if let Err(fatal) = &m.running_state {
                         // Only an explicit shutdown may stop the core normally.
                         // A handoff also drains writes but must keep Raft alive.
-                        if matches!(fatal, openraft::error::Fatal::Stopped) && stop_requested.load(Ordering::Acquire) {
+                        if matches!(fatal, openraft::error::Fatal::Stopped) && *stop_requested.borrow() {
                             return;
                         }
                         // A stopped Raft is a dead member: exit, so the
@@ -706,6 +719,17 @@ impl Cluster {
         *self.leader.borrow()
     }
 
+    /// Wait until Raft's state changes (an election ends, a leader is
+    /// heard) or `max` passes. `Raft::metrics()` clones a receiver openraft
+    /// never marks as seen, so its `changed()` returns at once: without
+    /// marking the current state seen first, a loop waiting for a leader
+    /// spins a core.
+    pub async fn raft_changed(&self, max: Duration) {
+        let mut m = self.raft.metrics();
+        m.borrow_and_update();
+        let _ = tokio::time::timeout(max, m.changed()).await;
+    }
+
     pub fn leader_id(&self) -> Option<u64> {
         self.raft.metrics().borrow().current_leader
     }
@@ -775,6 +799,17 @@ impl Cluster {
         let metrics = self.raft.metrics().borrow().clone();
         let membership = metrics.membership_config.membership();
         membership.nodes().find(|(_, n)| n.name == name).map(|(_, n)| n.addr.clone())
+    }
+
+    /// The addresses of the other servers of the membership.
+    pub fn peer_addrs(&self) -> Vec<String> {
+        self.peer_servers().into_iter().map(|(_, addr)| addr).collect()
+    }
+
+    /// The other servers of the membership: (name, address).
+    pub fn peer_servers(&self) -> Vec<(String, String)> {
+        let metrics = self.raft.metrics().borrow().clone();
+        metrics.membership_config.membership().nodes().filter(|(id, _)| **id != self.id).map(|(_, n)| (n.name.clone(), n.addr.clone())).collect()
     }
 
     pub fn last_applied(&self) -> u64 {
@@ -1455,9 +1490,18 @@ impl Cluster {
         // Reject new proposals and retries before stopping the Raft core.
         // A controller may otherwise retry each write for PROPOSE_TIMEOUT
         // while its owner waits for that same controller to exit.
-        self.stopping.store(true, Ordering::Release);
+        self.stopping.send_replace(true);
         self.draining.send_replace(true);
         let _ = self.raft.shutdown().await;
+    }
+
+    pub(crate) fn stopping(&self) -> &watch::Sender<bool> {
+        &self.stopping
+    }
+
+    /// Held while the server runs; see [`StopGuard`].
+    pub fn stop_guard(self: &Arc<Self>) -> StopGuard {
+        StopGuard(self.clone())
     }
 
     pub fn runtime(&self) -> &tokio::runtime::Handle {
@@ -1510,7 +1554,7 @@ impl Replicator for Cluster {
         let Some(me) = self.me.upgrade() else {
             return Err(shutting_down());
         };
-        wait_for(async move {
+        wait_for(&self.stopping, async move {
             if mutation.key.group.is_empty() && mutation.key.resource == "services"
                 && let Some(object) = mutation.object.as_ref()
                     .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
@@ -1534,7 +1578,13 @@ fn mixed_cluster_guard_error() -> StoreError {
 /// Inside a runtime the future runs as a task of it, so a runtime that
 /// shuts down meanwhile cancels it (`None`): polled from this thread
 /// instead, its timers would panic once the runtime's timer is gone.
-fn wait_for<F>(f: F) -> Option<F::Output>
+///
+/// `None` too once `stopping` is set. A worker blocked here has handed
+/// its core to a new thread; once the runtime shuts down no new thread
+/// starts, and the task, queued on that core, never runs. With every
+/// worker blocked so, the runtime never finishes shutting down: its tasks
+/// (listeners, the Raft runtime) live on.
+pub(crate) fn wait_for<F>(stopping: &watch::Sender<bool>, f: F) -> Option<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
@@ -1544,11 +1594,28 @@ where
             panic!("a replicated store needs the multi-threaded tokio runtime")
         }
         Ok(handle) => {
+            let mut stop = stopping.subscribe();
+            if *stop.borrow_and_update() {
+                return None;
+            }
             let task = handle.spawn(f);
-            match tokio::task::block_in_place(|| handle.block_on(task)) {
-                Ok(out) => Some(out),
-                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-                Err(_) => None,
+            let abort = task.abort_handle();
+            let done = tokio::task::block_in_place(|| {
+                handle.block_on(async {
+                    tokio::select! {
+                        r = task => Some(r),
+                        _ = stop.wait_for(|s| *s) => None,
+                    }
+                })
+            });
+            match done {
+                Some(Ok(out)) => Some(out),
+                Some(Err(e)) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                Some(Err(_)) => None,
+                None => {
+                    abort.abort();
+                    None
+                }
             }
         }
         // Outside the runtime (a plain thread): drive it on a small one;
@@ -1743,7 +1810,8 @@ pub(crate) async fn serve_peer(
             return error(StatusCode::UNAUTHORIZED, "invalid control-plane credential");
         }
     }
-    let current_membership_required = matches!(path.as_str(), "/security" | "/tunnel" | "/status" | "/podcidr" | "/members/capability");
+    let current_membership_required = matches!(path.as_str(), "/security" | "/tunnel" | "/status" | "/podcidr" | "/members/capability"
+        | crate::obs::federate::SELECT_PATH | crate::kube::server::PEER_MACHINE_PATH);
     if let Some(peer) = peer && current_membership_required {
         if cluster.read_barrier().await.is_err() {
             return error(StatusCode::SERVICE_UNAVAILABLE, "cannot confirm peer membership");
@@ -1987,6 +2055,36 @@ pub(crate) async fn serve_peer(
             json_reply(StatusCode::OK, &cluster.status())
         }
         (Method::POST, "/status") => json_reply(StatusCode::OK, &cluster.status()),
+        (Method::POST, crate::obs::federate::SELECT_PATH) => {
+            let Some(obs) = state.obs.get().cloned() else { return error(StatusCode::NOT_FOUND, "observability is off on this server") };
+            let bytes = match read_body(body, 1 << 20).await {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let req: crate::obs::federate::SelectRequest = match parse(&bytes) {
+                Ok(r) => r,
+                Err(r) => return r,
+            };
+            match tokio::task::spawn_blocking(move || crate::obs::federate::select_local(&obs.db, &req)).await {
+                Ok(Ok(answer)) => json_reply(StatusCode::OK, &answer),
+                Ok(Err(e)) => error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+                Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            }
+        }
+        (Method::POST, crate::kube::server::PEER_MACHINE_PATH) => {
+            let bytes = match read_body(body, 1 << 16).await {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let req: crate::kube::server::MachineRequest = match parse(&bytes) {
+                Ok(r) => r,
+                Err(r) => return r,
+            };
+            if !matches!(req.what.as_str(), "cpu" | "memory" | "disk") {
+                return error(StatusCode::BAD_REQUEST, format!("unknown machine report {:?}", req.what));
+            }
+            json_reply(StatusCode::OK, &crate::kube::server::own_machine_reports(state, &req.what, req.node.as_deref()).await)
+        }
         (Method::POST, "/tunnel") => serve_tunnel(state, parts.uri.query(), upgrade).await,
         // Fault injection for tests (LITEK8S_HA_FAULTS=1): cut or restore
         // this server's links to the servers at `addrs`.
@@ -3026,5 +3124,51 @@ mod tests {
         });
         rt.shutdown_background();
         result
+    }
+
+    /// A runtime whose workers are all blocked in `wait_for` as it shuts
+    /// down still drops its tasks once the server stops. Without the stop
+    /// signal some of these runtimes never did (their listener task, here
+    /// `Sentinel`, lived on).
+    #[test]
+    fn wait_for_does_not_hold_a_runtime_that_shuts_down() {
+        struct Sentinel(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Sentinel {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let mut stuck = 0;
+        for _ in 0..300 {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let sentinel = Sentinel(dropped.clone());
+            rt.spawn(async move {
+                let _sentinel = sentinel;
+                std::future::pending::<()>().await
+            });
+            let stopping = Arc::new(watch::channel(false).0);
+            for _ in 0..8 {
+                let stopping = stopping.clone();
+                rt.spawn(async move {
+                    loop {
+                        wait_for(&stopping, tokio::time::sleep(Duration::from_micros(100)));
+                        tokio::task::yield_now().await;
+                    }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(3));
+            stopping.send_replace(true);
+            rt.shutdown_background();
+            let start = std::time::Instant::now();
+            while !dropped.load(Ordering::SeqCst) {
+                if start.elapsed() > Duration::from_secs(2) {
+                    stuck += 1;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(stuck, 0, "{stuck} of 300 runtimes kept their tasks after shutting down");
     }
 }

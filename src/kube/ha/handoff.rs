@@ -31,7 +31,7 @@ impl Drop for Drain<'_> {
         // Serialize with shutdown's send_replace. Dropping a cancelled
         // handoff must never reopen a member that is already stopping.
         self.0.draining.send_modify(|draining| {
-            *draining = self.0.stopping.load(Ordering::Acquire);
+            *draining = *self.0.stopping.borrow();
         });
     }
 }

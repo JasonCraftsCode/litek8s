@@ -3,19 +3,20 @@
 //! agents send, alert evaluation and notifications, all on one interval.
 //!
 //! This is a module of its own with its own data directory (`<data
-//! dir>/obs`), so it can follow the control plane's leader when the API
-//! server runs replicated: only the instance that runs the controllers
-//! should run [`run`].
+//! dir>/obs`). When the API server runs replicated every server stores
+//! what its own node agents send and queries read all of them
+//! (federate.rs); only the leader evaluates alerts and notifies.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::alerts::{self, Alerts};
+use super::federate::{Backoff, Federated};
 use super::resource_metrics;
 use super::tsdb::{self, Db, Labels, TierConfig};
 use super::ObsSettings;
@@ -59,6 +60,10 @@ pub struct Obs {
     pub db: Db,
     pub alerts: Alerts,
     pub config: ObsConfig,
+    /// Set when the API server is replicated: queries then read the other
+    /// servers' stores too (see federate.rs).
+    cluster: OnceLock<Weak<crate::kube::ha::Cluster>>,
+    backoff: Backoff,
 }
 
 impl Obs {
@@ -67,7 +72,13 @@ impl Obs {
         let max_series = ((config.memory_budget * 2 / 3) / BYTES_PER_SERIES).max(1000) as usize;
         let db = Db::open(tsdb::Config { dir: config.dir.clone(), tiers: config.tiers.clone(), max_series, ..tsdb::Config::default() })?;
         let alerts = Alerts::load(db.dir());
-        Ok(Obs { db, alerts, config })
+        Ok(Obs { db, alerts, config, cluster: OnceLock::new(), backoff: Backoff::default() })
+    }
+
+    /// What queries read: this store, and the other servers' when
+    /// replicated.
+    pub fn source(&self) -> Federated<'_> {
+        Federated { db: &self.db, cluster: self.cluster.get().and_then(Weak::upgrade), backoff: &self.backoff }
     }
 
     pub fn settings(&self) -> ObsSettings {
@@ -281,6 +292,9 @@ pub(crate) fn install_crds(api: &ApiState) {
 /// answer).
 pub fn start(api: &Arc<ApiState>, config: ObsConfig) -> Result<Arc<Obs>> {
     let obs = Arc::new(Obs::open(config)?);
+    if let Some(cluster) = api.ha() {
+        let _ = obs.cluster.set(Arc::downgrade(&cluster));
+    }
     if api.obs.set(obs.clone()).is_err() {
         anyhow::bail!("observability already started");
     }
@@ -298,7 +312,8 @@ pub async fn run(api: Arc<ApiState>, obs: Arc<Obs>) {
     if api.etcd_multi().is_none() {
         install_crds(&api);
     }
-    let node = crate::kube::agent::default_node_name();
+    // Under HA, the server's name: its metrics stay apart from the others'.
+    let node = api.ha().map(|c| c.name.clone()).unwrap_or_else(crate::kube::agent::default_node_name);
     let interval = obs.config.interval.max(Duration::from_secs(1));
     let mut last_eval: Option<std::time::Instant> = None;
     loop {
@@ -330,12 +345,16 @@ pub async fn run(api: Arc<ApiState>, obs: Arc<Obs>) {
             if !evaluate {
                 return Vec::new();
             }
+            if api.ha().is_some_and(|c| !c.is_leader()) {
+                let _ = obs.db.end_source("alerts", next);
+                return Vec::new();
+            }
             let evaluate = || {
                 let mut rules = if obs.config.builtin_alerts { alerts::builtin_rules() } else { Vec::new() };
                 rules.extend(alerts::object_rules(api.store()));
                 let silences = alerts::silences(api.store());
                 let now = tsdb::now_ms();
-                for done in obs.alerts.evaluate(&obs.db, rules, &silences, now) {
+                for done in obs.alerts.evaluate(&obs.source(), rules, &silences, now) {
                     let _ = api.delete_named(alerts::GROUP, "silences", "", &done);
                 }
                 let _ = obs.db.append("alerts", next, obs.alerts_series());

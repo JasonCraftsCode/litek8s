@@ -64,7 +64,7 @@ pub(super) fn builtin(api: &ApiState, namespace: &str) -> anyhow::Result<PodSamp
         anyhow::bail!("no resource metrics API is configured");
     };
     Ok(resource_metrics::container_samples(
-        &obs.db,
+        &obs.source(),
         tsdb::now_ms(),
         obs.config.interval.as_millis() as i64,
         Some(namespace),

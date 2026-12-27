@@ -4,7 +4,7 @@
 labs y el edge. Sirve la API real de Kubernetes, así que `kubectl`, Helm y
 Argo CD funcionan sin cambios, pero todo el control plane, el scheduler, los
 controladores, el DNS, el proxy de servicios y el agente de nodo son un solo
-proceso de Rust. En la [prueba de v0.2.1](numbers.md) ocupó 23 MiB en reposo en Linux.
+proceso de Rust. En la [prueba de v0.2.29](numbers.md) ocupó 28.4 MiB en reposo en Linux.
 
 ```bash
 litek8s dev up        # a local cluster: ~0.2 s on Linux, ~1.3 s on macOS

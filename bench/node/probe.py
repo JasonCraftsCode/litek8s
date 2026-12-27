@@ -368,9 +368,22 @@ def kube_tls():
     return context
 
 
+# Historical releases used HTTP on the guest loopback interface. Keep
+# their join token off the command line and out of requests to other hosts.
+@lru_cache(maxsize=1)
+def kube_token():
+    try:
+        with open(os.environ.get("LITEK8S_TOKEN_FILE", "/var/lib/litek8s/apiserver/join-token")) as token:
+            return token.read().strip()
+    except FileNotFoundError:
+        return ""
+
+
 def kube(url, method, path, body=None, raw=False):
     req = urllib.request.Request(url + path, method=method, data=None if body is None else json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
+    if url == "http://127.0.0.1:6443" and (token := kube_token()):
+        req.add_unredirected_header("Authorization", "Bearer " + token)
     with urllib.request.urlopen(req, timeout=10, context=kube_tls() if url.startswith("https:") else None) as r:
         return r.read() if raw else json.load(r)
 

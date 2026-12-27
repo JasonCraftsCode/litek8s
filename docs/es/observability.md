@@ -399,14 +399,23 @@ nada en absoluto en caso contrario (ver [ui.md](ui.md#ligera-para-la-máquina)).
 
 ## Con varios API servers
 
-El almacén, su directorio (`<data dir>/obs`) y los recolectores son un módulo
-propio (`src/obs`), separado del almacén de objetos, para que puedan seguir al
-líder del control plane una vez que el API server esté replicado: el
-recolector de estado de objetos, la evaluación de alertas y las notificaciones
-deben correr en un solo servidor (leen el almacén y escriben borrados de
-`Silence`), y las muestras de los agentes de nodo deben llegar a ese servidor
-(un follower reenviaría los mensajes `Metrics` de los agentes conectados a
-él). Hoy cada API server los ejecuta para los agentes conectados a él.
+En un cluster Raft, cada API server mantiene su propio almacén
+(`<data dir>/obs`) con las muestras de los agentes conectados, sus propias
+métricas (`instance` es el nombre del servidor) y el estado de los objetos
+del almacén replicado. Al responder a una consulta de Prometheus, de
+`metrics.k8s.io` (`kubectl top`, `litek8s top`) o de una regla de alerta,
+el servidor solicita las series a los demás y las combina con las suyas.
+La petición `POST /apis/server.litek8s.dev/v1/obs/select` se autentica
+mediante mTLS entre servidores o con el secreto del cluster en modo de
+compatibilidad. Para el estado de los objetos (`job="kube-state-metrics"`)
+solo se usa la copia local. Si un servidor no responde en 5 s, se registra
+el fallo y se omite ese servidor durante 15 s. Si responde con un error,
+se vuelve a consultar en la siguiente petición.
+
+Solo el líder evalúa las reglas, envía notificaciones y escribe `ALERTS`.
+Los demás le reenvían las solicitudes de `/litek8s/v1/alerts` y
+`/prometheus/api/v1/{rules,alerts}`. Las consultas de `series`, `labels` y
+valores de etiquetas de Grafana siguen usando el almacén local.
 
 ## Límites
 

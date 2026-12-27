@@ -579,7 +579,7 @@ anterior del nodo o servidor con Pods restringidos activos. Prueba la
 pasarela, DNS y las reglas generadas con `dev/cargo test --lib egress`.
 
 Para una prueba en vivo, instala crun, nftables, iptables, Python 3.12,
-nsenter y kubectl en una [VM ARM64 pequeña](../../CONTRIBUTING.md#small-host-fixture)
+nsenter y kubectl en una [VM ARM64 pequeña](contributing.md#nodos-pequeños)
 nueva y desechable. Copia [la prueba](../../bench/node/egress.py), el par
 de binarios de Linux y la [caché de BusyBox](../../bench/results/2026-12-04-matched-resource/raw/fixture.json)
 de la versión indicada en la VM. Ejecuta lo siguiente dentro de esa VM y
