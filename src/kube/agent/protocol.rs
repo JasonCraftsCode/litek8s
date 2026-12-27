@@ -123,6 +123,9 @@ pub enum Message {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         series: Vec<(u32, Vec<(String, String)>)>,
         values: Vec<(u32, f64)>,
+        /// IDs evicted by the agent, distinct from series missing for one tick.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        retired: Vec<u32>,
     },
     /// How this node's WireGuard peers get through (peer name → state;
     /// `crate::kube::agent::relay`), sent when it changes and after each
@@ -469,6 +472,28 @@ mod tests {
         }
         assert!(matches!(read_frame(&mut b).await.unwrap(), Some(Frame::CloseInput { stream: 7 })));
         assert!(read_frame(&mut b).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn metrics_retirements_are_backward_compatible() {
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum LegacyMessage {
+            Metrics { ts: i64, values: Vec<(u32, f64)> },
+        }
+
+        let legacy = serde_json::json!({"type": "metrics", "ts": 10, "values": [[2, 1.5]]});
+        let msg: Message = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(matches!(&msg, Message::Metrics { retired, .. } if retired.is_empty()));
+        assert_eq!(serde_json::to_value(msg).unwrap(), legacy);
+
+        let msg = Message::Metrics { ts: 20, series: vec![], values: vec![(2, 3.5)], retired: vec![1, 3] };
+        let bytes = serde_json::to_vec(&msg).unwrap();
+        assert!(matches!(serde_json::from_slice::<Message>(&bytes).unwrap(),
+            Message::Metrics { retired, .. } if retired == [1, 3]));
+        let LegacyMessage::Metrics { ts, values } = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(ts, 20);
+        assert_eq!(values, [(2, 3.5)]);
     }
 
     #[test]

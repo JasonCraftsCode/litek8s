@@ -358,6 +358,7 @@ struct PortListener {
     kind: PortKind,
     task: JoinHandle<()>,
     transparent: bool,
+    picker: BackendPicker,
 }
 
 type Listeners = Mutex<HashMap<u16, PortListener>>;
@@ -426,6 +427,16 @@ struct BackendPicker {
 }
 
 impl BackendPicker {
+    fn sweep(&mut self, now: Instant) {
+        let Some(policy) = &self.policy else { return };
+        self.sticky.retain(|_, (_, at)| now.duration_since(*at) < policy.timeout);
+        let target = self.sticky.len().max(16);
+        if self.sticky.capacity() > target.saturating_mul(4) {
+            self.sticky.shrink_to(target);
+        }
+        self.last_sweep = Some(now);
+    }
+
     fn pick(&mut self, target: PortTarget, peer: IpAddr, now: Instant) -> Option<Backend> {
         if self.policy != target.affinity {
             *self = Self { policy: target.affinity, ..Self::default() };
@@ -433,13 +444,13 @@ impl BackendPicker {
         if let Some(policy) = &self.policy {
             // Bound full scans on busy ports. Always check the caller's
             // own timeout, including between sweeps.
-            let interval = policy.timeout.min(Duration::from_secs(60));
+            let timeout = policy.timeout;
+            let interval = timeout.min(Duration::from_secs(60));
             if self.last_sweep.is_none_or(|last| now.duration_since(last) >= interval) {
-                self.sticky.retain(|_, (_, at)| now.duration_since(*at) < policy.timeout);
-                self.last_sweep = Some(now);
+                self.sweep(now);
             }
             if let Some((backend, at)) = self.sticky.get_mut(&peer)
-                && now.duration_since(*at) < policy.timeout && target.backends.contains(backend)
+                && now.duration_since(*at) < timeout && target.backends.contains(backend)
             {
                 *at = now;
                 return Some(backend.clone());
@@ -888,14 +899,22 @@ pub(crate) async fn run<R: PodRuntime>(proxy: Arc<Proxy>, rt: Arc<R>) {
     let mut service_sync = kernel::RuleSync::default();
     let mut peer_sync = kernel::RuleSync::default();
     let mut retry = false;
+    let mut sweep = tokio::time::interval(Duration::from_secs(60));
+    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        if retry {
-            tokio::select! {
-                _ = proxy.changed.notified() => {}
-                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+        tokio::select! {
+            _ = proxy.changed.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(5)), if retry => {}
+            _ = sweep.tick() => {
+                // Idle listeners can outlive both traffic and Service updates.
+                let now = Instant::now();
+                for ports in [&proxy.node_ports, &proxy.host_ports] {
+                    for listener in ports.lock().unwrap().values_mut() {
+                        listener.picker.sweep(now);
+                    }
+                }
+                continue;
             }
-        } else {
-            proxy.changed.notified().await;
         }
         // Debounce: a rollout changes many endpoints at once.
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -969,9 +988,15 @@ fn sync_ports(proxy: &Arc<Proxy>, host: bool, publish_lb: bool, bundled: bool) -
     let wanted = proxy.wanted_ports(publish_lb);
     let mut retry = false;
     let mut listeners = proxy.listeners(host).lock().unwrap();
+    let now = Instant::now();
     listeners.retain(|port, listener| {
         if let Some(want) = wanted.get(port).filter(|_| !listener.task.is_finished()) {
-            listener.kind = *want;
+            if listener.kind != *want {
+                listener.kind = *want;
+                listener.picker = BackendPicker::default();
+            } else {
+                listener.picker.sweep(now);
+            }
             true
         } else {
             listener.task.abort();
@@ -998,7 +1023,7 @@ fn sync_ports(proxy: &Arc<Proxy>, host: bool, publish_lb: bool, bundled: bool) -
                 }
             }
         };
-        slot.insert(PortListener { kind, task, transparent });
+        slot.insert(PortListener { kind, task, transparent, picker: BackendPicker::default() });
     }
     retry
 }
@@ -1052,20 +1077,21 @@ async fn connect_from(source: Ipv4Addr, destination: SocketAddrV4) -> std::io::R
 }
 
 async fn serve_port(proxy: Arc<Proxy>, listener: TcpListener, port: u16, host: bool, bundled: bool) {
-    let mut picker = BackendPicker::default();
     loop {
         let Ok((mut client, peer)) = listener.accept().await else { continue };
         let arrived_on = client.local_addr().ok().map(|addr| addr.ip());
         let kind = proxy.listeners(host).lock().unwrap().get(&port).map(|listener| listener.kind);
         let Some(kind) = kind else { continue };
         if kind == PortKind::HealthCheck {
-            picker = BackendPicker::default();
             tokio::spawn(serve_health_check(proxy.clone(), client, port));
             continue;
         }
         let target = proxy.port_target(port, kind, peer.ip(), arrived_on);
         let external_local = target.external_local;
-        let Some(b) = picker.pick(target, peer.ip(), Instant::now()) else { continue };
+        let backend = proxy.listeners(host).lock().unwrap().get_mut(&port)
+            .filter(|listener| listener.kind == kind)
+            .and_then(|listener| listener.picker.pick(target, peer.ip(), Instant::now()));
+        let Some(b) = backend else { continue };
         // A bundled route may time out while NetworkPolicy denies ingress.
         // Retry it on the next connection, even after a cached Docker miss.
         let direct = bundled || proxy.direct.load(std::sync::atomic::Ordering::Relaxed);
@@ -1276,6 +1302,39 @@ mod tests {
         proxy.update("ns".into(), "web".into(), None, None);
         assert_eq!(picker.pick(target(), a, later), None);
         assert!(picker.sticky.is_empty());
+    }
+
+    #[tokio::test]
+    async fn backend_refresh_reclaims_idle_affinity_without_new_connections() {
+        let proxy = Arc::new(Proxy::default());
+        let update = |ip| {
+            proxy.update("ns".into(), "web".into(), Some(json!({"spec": {
+                "type": "NodePort", "ports": [{"port": 80, "nodePort": 30080}],
+                "sessionAffinity": "ClientIP", "sessionAffinityConfig": {"clientIP": {"timeoutSeconds": 60}}
+            }})), Some(json!({"subsets": [{
+                "addresses": [{"ip": "10.42.0.2"}, {"ip": ip}], "ports": [{"port": 8080}]
+            }]})));
+        };
+        update("10.42.0.3");
+        let mut picker = BackendPicker::default();
+        let active = IpAddr::from([192, 0, 2, 1]);
+        let now = Instant::now();
+        let target = proxy.port_target(30080, PortKind::NodePort, active, None);
+        let backend = picker.pick(target, active, now).unwrap();
+        for peer in 1..=2048 {
+            picker.sticky.insert(Ipv4Addr::from(peer).into(), (backend.clone(), now - Duration::from_secs(61)));
+        }
+        let capacity = picker.sticky.capacity();
+        proxy.node_ports.lock().unwrap().insert(30080, PortListener {
+            kind: PortKind::NodePort, task: tokio::spawn(std::future::pending()), transparent: false, picker,
+        });
+        update("10.42.0.4");
+        assert!(!sync_ports(&proxy, false, false, false));
+        let listener = proxy.node_ports.lock().unwrap().remove(&30080).unwrap();
+        listener.task.abort();
+        assert_eq!(listener.picker.sticky.len(), 1);
+        assert_eq!(listener.picker.sticky[&active], (backend, now));
+        assert!(listener.picker.sticky.capacity() < capacity / 4);
     }
 
     #[test]
@@ -1567,6 +1626,7 @@ mod tests {
         // real peer reconciliation without a privileged Linux socket.
         proxy.node_ports.lock().unwrap().insert(LEGACY_PORT, PortListener {
             kind: PortKind::NodePort, task: tokio::spawn(std::future::pending()), transparent: true,
+            picker: BackendPicker::default(),
         });
         let service = |ip| json!({"spec": {"type": "NodePort", "clusterIP": ip, "externalTrafficPolicy": "Local",
             "ports": [{"port": 80, "nodePort": LEGACY_PORT}]}});
@@ -2006,6 +2066,7 @@ mod tests {
             kind: PortKind::NodePort,
             task,
             transparent: false,
+            picker: BackendPicker::default(),
         });
         // The listener task owns a proxy reference. Abort it through this
         // handle when the test completes.

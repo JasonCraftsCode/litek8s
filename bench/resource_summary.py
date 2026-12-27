@@ -34,12 +34,18 @@ RELEASES = {
 }
 
 LABELS = {
-    "shim": "Cluster crun-shim",
+    "shim": "Cluster resident crun-shim",
+    "shims": "Cluster all live shims per node",
+    "total": "Cluster main process and all live shims per node",
+    "six-shims": "Six-node sum of all live shims",
+    "six-total": "Six-node sum of main processes and all live shims",
     "worker": "Cluster worker",
     "follower": "Cluster raft follower",
     "leader": "Cluster raft leader",
     "cgroup": "Cluster cgroup",
-    "single-shim": "Single-node crun-shim",
+    "single-shim": "Single-node resident crun-shim",
+    "single-shims": "Single-node all live shims",
+    "single-total": "Single-node main process and all live shims",
     "single": "Single-node server",
     "single-cgroup": "Single-node cgroup",
     "size": "Executable size",
@@ -57,6 +63,81 @@ PINNED_BINARIES = {
     "spec14": "21f79f2ad53cccbafdc69382114dd0fe20f5a1cdc451c3e1dd7fb5ff74e8f1bf",
 }
 
+TIMING = {
+    "idle_seconds": ("idle_s", 15, "Idle sampling window in seconds"),
+    "settle_seconds": ("settle_s", 15, "Wait after preparing the resident Pods"),
+    "recovery_seconds": ("recovery_s", 0, "Sample after deleting load Pods (default 15 for explicit churn)"),
+    "churn_cycles": ("churn_cycles", 1, "Number of deployment and traffic cycles"),
+    "checkpoint_seconds": ("checkpoint_s", 300, "Idle snapshot interval, with endpoints for recovery trials"),
+}
+
+
+def add_timing_options(parser):
+    for name, (_, _, help_text) in TIMING.items():
+        parser.add_argument("--" + name.replace("_", "-"), type=int, help=f"{help_text} (BENCH_{name.upper()})")
+
+
+def trial_timing(**options):
+    if unknown := options.keys() - TIMING.keys():
+        raise ValueError(f"unknown trial timing options: {sorted(unknown)}")
+    values = {name: os.environ.get("BENCH_" + name.upper()) for name in TIMING}
+    values.update({name: value for name, value in options.items() if value is not None})
+    if values["churn_cycles"] is not None and values["recovery_seconds"] is None:
+        values["recovery_seconds"] = 15
+    result = {field: default if values[name] is None else int(values[name])
+              for name, (field, default, _) in TIMING.items()}
+    validate_timing(result)
+    return result
+
+
+def validate_timing(attempt):
+    cycles = attempt.get("churn_cycles", 1)
+    recovery = attempt.get("recovery_s", 0)
+    if (attempt.get("idle_s", 15) < 1 or attempt.get("settle_s", 15) < 0 or attempt.get("checkpoint_s", 300) < 1
+            or attempt.get("peak_s", 24) < 1 or recovery < 0 or cycles < 1 or (cycles > 1 and not recovery)):
+        raise ValueError("invalid trial timing: positive idle, checkpoints and cycles required, "
+                         "with a recovery window for repeated deployments")
+
+
+def phase_windows(attempt):
+    validate_timing(attempt)
+    yield "idle", attempt.get("idle_s", 15)
+    for cycle in range(1, attempt.get("churn_cycles", 1) + 1):
+        suffix = f"-{cycle}" if cycle > 1 else ""
+        yield "peak" + suffix, attempt.get("peak_s", 24)
+        if attempt.get("recovery_s"):
+            yield "recovery" + suffix, attempt["recovery_s"]
+
+
+def exercise_file(phase):
+    return phase.replace("peak", "exercise", 1) + ".json"
+
+
+def has_checkpoints(attempt, phase):
+    interval = attempt.get("checkpoint_s")
+    return interval and (phase.startswith("recovery") or (
+        phase == "idle" and (attempt.get("recovery_s") or attempt["idle_s"] >= interval)))
+
+
+SERVER_METRICS = ("litek8s_store_history_bytes", "litek8s_agent_streams",
+                  "litek8s_tsdb_series", "litek8s_tsdb_index_bytes")
+
+
+def check_samples(rows, attempt, node, phase, seconds):
+    if len(rows) != seconds + 1 or any(
+            row["tick"] != tick or row["node"] != node or row["phase"] != phase
+            for tick, row in enumerate(rows)):
+        raise ValueError(f"missing or mislabeled {phase} samples on {node}")
+    if any(abs(b["monotonic_ns"] - a["monotonic_ns"] - 1_000_000_000) > 200_000_000
+           for a, b in zip(rows, rows[1:])):
+        raise ValueError(f"{node} missed a one-second sampling interval during {phase}")
+    if has_checkpoints(attempt, phase):
+        for row in rows:
+            if row["tick"] % attempt["checkpoint_s"] == 0 or row["tick"] == seconds:
+                if not row.get("checkpoint") or (row["role"] != "worker" and
+                                                 not set(SERVER_METRICS) <= row.get("metrics", {}).keys()):
+                    raise ValueError(f"missing {phase} checkpoint on {node} at {row['tick']}s")
+
 
 def read(path):
     return json.loads(path.read_text())
@@ -67,6 +148,96 @@ def describe(observations):
         return {"status": "unrecorded", "n": 0, **dict.fromkeys(["min", "max", "median", "mean"])}
     return dict(status="recorded", n=len(observations), min=min(observations), max=max(observations),
                 median=statistics.median(observations), mean=statistics.mean(observations))
+
+
+def shim_sum(row, field):
+    total = row.get("shims_" + field)
+    shims = row.get("shims")
+    if shims is not None and all(field in shim for shim in shims):
+        measured = sum(shim[field] for shim in shims)
+        if total is not None and total != measured:
+            raise ValueError(f"inconsistent all-shim {field} at tick {row['tick']}")
+        return measured
+    return total
+
+
+def tick_metrics(row, topology):
+    """Sum PSS at a single instant. Independent maxima can occur at different ticks."""
+    prefix = "single-" if topology == "single" else ""
+    role = row["role"]
+    main = row["process"]
+    resident = row.get("shim") or {}
+    values = {}
+    for metric, field in (("memory", "pss_kib"), ("pss_anon", "pss_anon_kib"), ("pss_file", "pss_file_kib")):
+        if field in main:
+            values[role, metric] = main[field] / 1024
+        if field in resident:
+            values[prefix + "shim", metric] = resident[field] / 1024
+        total = shim_sum(row, field)
+        if total is not None:
+            values[prefix + "shims", metric] = total / 1024
+            if field in main:
+                values[prefix + "total", metric] = (main[field] + total) / 1024
+    if "shims" in row:
+        values[prefix + "shims", "count"] = len(row["shims"])
+    for metric in ("threads", "fds"):
+        if metric in main:
+            values[role, metric] = main[metric]
+    for metric in SERVER_METRICS:
+        if metric in row.get("metrics", {}):
+            values[role, metric] = row["metrics"][metric]
+    return values
+
+
+def telemetry(rows, topology, phase, synchronized=None):
+    """Optional fields require a full window. Checkpoints retain the exact endpoint values."""
+    series = {}
+    for row in rows:
+        for (scenario, metric), value in tick_metrics(row, topology).items():
+            if row.get("checkpoint"):
+                yield scenario, metric, f"{phase}@{row['tick']}s", value
+            if metric == "memory" and scenario in SCENARIOS[topology]:
+                continue  # already paired with CPU below
+            if metric not in SERVER_METRICS:
+                series.setdefault((scenario, metric), []).append(value)
+    reduce = max if phase.startswith("peak") else statistics.median
+    for (scenario, metric), values in series.items():
+        if len(values) == len(rows):
+            yield scenario, metric, phase, reduce(values)
+            if synchronized is not None and scenario in ("shims", "total"):
+                synchronized.setdefault((scenario, metric), []).append(values)
+
+
+def cluster_totals(synchronized, phase, seconds, checkpoints):
+    """Require a complete six-node series before summing simultaneous samples."""
+    for (scenario, metric), series in synchronized.items():
+        if len(series) != 6 or any(len(node) != seconds + 1 for node in series):
+            continue
+        totals = [sum(tick) for tick in zip(*series)]
+        reduce = max if phase.startswith("peak") else statistics.median
+        yield "six-" + scenario, metric, phase, reduce(totals)
+        for tick in sorted(checkpoints):
+            yield "six-" + scenario, metric, f"{phase}@{tick}s", totals[tick]
+
+
+def accounting(scenario, metric):
+    service = scenario.endswith("cgroup")
+    if metric == "cpu":
+        return "% of one core", "cgroup v2 usage_usec" if service else "process CPU ticks"
+    if metric == "memory":
+        if scenario.endswith("-available"):
+            return "MiB", "guest MemAvailable (load minimum)"
+        return "MiB", "cgroup v2 memory.current" if service else "process PSS"
+    if metric in SERVER_METRICS:
+        return ("bytes" if metric.endswith("_bytes") else "count"), "API server gauge"
+    return {
+        "pss_anon": ("MiB", "anonymous PSS"),
+        "pss_file": ("MiB", "file-backed PSS"),
+        "threads": ("count", "main process threads"),
+        "fds": ("count", "main process open file descriptors"),
+        "count": ("count", "live shims"),
+        "readiness": ("seconds", "elapsed to all load replicas Ready"),
+    }[metric]
 
 
 def observation(rows, process, phase):
@@ -83,7 +254,7 @@ def observation(rows, process, phase):
         raise ValueError("invalid sampling timestamps")
     if any(b < a for a, b in zip(counters, counters[1:])):
         raise ValueError("CPU counter decreased within a phase")
-    if phase == "idle":
+    if not phase.startswith("peak"):
         return statistics.median(values), 100 * (counters[-1] - counters[0]) / (stamps[-1] - stamps[0])
     return max(values), max(100 * (b - a) / (tb - ta)
                             for a, b, ta, tb in zip(counters, counters[1:], stamps, stamps[1:]))
@@ -112,8 +283,11 @@ def check_trial(path, attempt, sha, shim_sha=None):
     evidence = {}
     for node in attempt["nodes"]:
         shim_receipt = path / f"{node}-shim.sha256"
-        if shim_sha is not None and shim_receipt.exists() and shim_receipt.read_text().strip() != shim_sha:
-            raise ValueError(f"guest shim differs from approved SHA in {path} ({node})")
+        if shim_sha is not None:
+            if not shim_receipt.is_file():
+                raise ValueError(f"missing guest shim receipt in {path} ({node})")
+            if shim_receipt.read_text().strip() != shim_sha:
+                raise ValueError(f"guest shim differs from approved SHA in {path} ({node})")
         for stage in ["installed", "before-sampling", "after-sampling"]:
             receipt = read(path / f"{node}-{stage}-identity.json")
             if (receipt["node"] != node or receipt["installed_sha256"] != sha
@@ -126,25 +300,40 @@ def check_trial(path, attempt, sha, shim_sha=None):
     return evidence
 
 
-def check_workload(path, attempt, workload, image):
-    nodes = set(attempt["nodes"])
+def check_exercise(path, workload, replicas, seconds):
     counts = workload["http_requests"]
     elapsed = (workload["ready_utc_ns"] - workload["utc_ns"]) / 1e9
-    if (workload["deployment_replicas"] != len(nodes) or len(counts) != len(nodes)
-            or set(counts.values()) != {120} or not 0 < elapsed < attempt["peak_s"]):
+    if (workload["deployment_replicas"] != replicas or len(counts) != replicas
+            or set(counts.values()) != {seconds * 5} or not 0 < elapsed < seconds):
         raise ValueError(f"incomplete workload in {path}")
+    return elapsed
+
+
+def resident_ids(snapshot):
+    return {pod["metadata"]["name"]: pod["metadata"]["uid"] for pod in snapshot["pods"]
+            if pod["metadata"].get("labels", {}).get("app") == "resident"}
+
+
+def check_workload(path, attempt, workload, image):
+    nodes = set(attempt["nodes"])
+    elapsed = check_exercise(path, workload, len(nodes), attempt["peak_s"])
 
     def ready(obj):
         return any(item["type"] == "Ready" and item["status"] == "True"
                    for item in obj.get("status", {}).get("conditions", []))
 
     raft = None
-    for phase in ["prepare", "idle-end", "peak-end"]:
+    for phase in ["prepare", *(name + "-end" for name, _ in phase_windows(attempt))]:
         observed = read(path / f"{phase}.json")
         node_names = {obj["metadata"]["name"] for obj in observed["nodes"] if ready(obj)}
-        expected_count = len(nodes) * (2 if phase == "peak-end" else 1)
+        expected_count = len(nodes) * (2 if phase.startswith("peak") else 1)
         if node_names != nodes or len(observed["pods"]) != expected_count:
             raise ValueError(f"unexpected Ready nodes or Pod count at {phase} in {path}")
+        if attempt.get("recovery_s"):
+            if phase == "prepare":
+                residents = resident_ids(observed)
+            if len(residents) != len(nodes) or resident_ids(observed) != residents:
+                raise ValueError(f"resident Pods changed at {phase} in {path}")
         if not all(ready(pod) and len(pod["status"]["containerStatuses"]) == 1 and all(
             container["imageID"].endswith(image.split("@", 1)[1]) and container["restartCount"] == 0
             for container in pod["status"]["containerStatuses"]
@@ -174,6 +363,8 @@ def generate(root, verified=False, releases=None, comparison_baseline=None, repo
     for metadata in sorted((root / "raw/trials").glob("*/*/round-*/*/attempt.json")):
         attempt = read(metadata)
         topology, key, rd, tag, _ = metadata.relative_to(root / "raw/trials").parts
+        if topology not in scenarios_by_topology or key not in releases:
+            continue
         if attempt["status"] != "completed":
             failures.append(str(metadata.parent.relative_to(root)))
             continue
@@ -187,8 +378,11 @@ def generate(root, verified=False, releases=None, comparison_baseline=None, repo
             check_approval(root / "raw/build" / key, build)
             pids = check_trial(metadata.parent, attempt, build["binary_sha256"], build.get("shim_sha256"))
         completed[identity] = tag
-        for node in attempt["nodes"]:
-            for phase in ["idle", "peak"]:
+        for phase, seconds in phase_windows(attempt):
+            synchronized = {} if topology == "six" and len(set(attempt["nodes"])) == 6 else None
+            sources = []
+            checkpoints = None
+            for node in attempt["nodes"]:
                 raw_path = metadata.parent / f"{node}-{phase}.jsonl"
                 raw_bytes = raw_path.read_bytes()
                 samples = [json.loads(line) for line in raw_bytes.splitlines()]
@@ -199,15 +393,14 @@ def generate(root, verified=False, releases=None, comparison_baseline=None, repo
                 sample_identity = {"round": int(rd.split("-")[1]), "attempt": tag, "node": node,
                                    "role": role, "raw": str(raw_path.relative_to(root))}
                 if verified:
-                    if len(samples) != (16 if phase == "idle" else 25) or any(
-                        row["process"]["pid"] != pids[node] for row in samples
-                    ):
+                    check_samples(samples, attempt, node, phase, seconds)
+                    if any(row["process"]["pid"] != pids[node] for row in samples):
                         raise ValueError(f"sampling window does not match trial evidence in {raw_path}")
                     sample_identity.update(binary_sha256=build["binary_sha256"],
                                            raw_sha256=hashlib.sha256(raw_bytes).hexdigest(),
                                            trial=str(metadata.relative_to(root)))
                     available = [row["mem_available_kib"] / 1024 for row in samples]
-                    value = statistics.median(available) if phase == "idle" else min(available)
+                    value = min(available) if phase.startswith("peak") else statistics.median(available)
                     records.setdefault((key, topology, f"{topology}-available", "memory", phase), []).append({
                         **sample_identity, "value": value,
                     })
@@ -219,18 +412,59 @@ def generate(root, verified=False, releases=None, comparison_baseline=None, repo
                         records.setdefault((key, topology, scenario, measure, phase), []).append({
                             **sample_identity, "value": value,
                         })
+                if synchronized is not None:
+                    sources.append(sample_identity)
+                    current = {row["tick"] for row in samples if row.get("checkpoint")}
+                    checkpoints = current if checkpoints is None else checkpoints & current
+                    if any(row.get("tick") != tick for tick, row in enumerate(samples)):
+                        synchronized = None
+                for scenario, metric, window, value in telemetry(samples, topology, phase, synchronized):
+                    records.setdefault((key, topology, scenario, metric, window), []).append({
+                        **sample_identity, "value": value,
+                    })
+            if synchronized and len(sources) == 6:
+                trial = str(metadata.relative_to(root))
+                cluster = dict(round=int(rd.split("-")[1]), attempt=tag, node="cluster", role="cluster",
+                               raw=trial, trial=trial, sources=sources)
+                if verified:
+                    cluster.update(binary_sha256=build["binary_sha256"],
+                                   raw_sha256=hashlib.sha256(metadata.read_bytes()).hexdigest())
+                for scenario, metric, window, value in cluster_totals(synchronized, phase, seconds, checkpoints):
+                    records.setdefault((key, topology, scenario, metric, window), []).append({
+                        **cluster, "value": value,
+                    })
         if verified:
-            workload_path = metadata.parent / "exercise.json"
-            workload_bytes = workload_path.read_bytes()
-            workload = json.loads(workload_bytes)
-            elapsed = check_workload(metadata.parent, attempt, workload, image)
-            records.setdefault((key, topology, f"{topology}-readiness", "readiness", "peak"), []).append({
-                "round": int(rd.split("-")[1]), "attempt": tag, "node": attempt["nodes"][0],
-                "role": "cluster" if topology == "six" else "single",
-                "raw": str(workload_path.relative_to(root)), "trial": str(metadata.relative_to(root)),
-                "raw_sha256": hashlib.sha256(workload_bytes).hexdigest(), "binary_sha256": build["binary_sha256"],
-                "value": elapsed,
-            })
+            for phase, seconds in phase_windows(attempt):
+                if not phase.startswith("peak"):
+                    continue
+                workload_path = metadata.parent / exercise_file(phase)
+                workload_bytes = workload_path.read_bytes()
+                workload = json.loads(workload_bytes)
+                if phase == "peak":
+                    elapsed = check_workload(metadata.parent, attempt, workload, image)
+                else:
+                    elapsed = check_exercise(workload_path, workload, len(attempt["nodes"]), seconds)
+                records.setdefault((key, topology, f"{topology}-readiness", "readiness", phase), []).append({
+                    "round": int(rd.split("-")[1]), "attempt": tag, "node": attempt["nodes"][0],
+                    "role": "cluster" if topology == "six" else "single",
+                    "raw": str(workload_path.relative_to(root)), "trial": str(metadata.relative_to(root)),
+                    "raw_sha256": hashlib.sha256(workload_bytes).hexdigest(), "binary_sha256": build["binary_sha256"],
+                    "value": elapsed,
+                })
+
+    # Preserve historical columns, then include new counters and phase windows
+    # across every build. Missing evidence is unrecorded, never zero.
+    columns = {}
+    for topology, scenarios in scenarios_by_topology.items():
+        columns[topology] = dict.fromkeys((scenario, measure, phase) for scenario in scenarios
+                                          for measure in ("memory", "cpu") for phase in ("idle", "peak"))
+        if verified:
+            for phase in ("idle", "peak"):
+                columns[topology][f"{topology}-available", "memory", phase] = None
+            columns[topology][f"{topology}-readiness", "readiness", "peak"] = None
+    for _, topology, scenario, measure, phase in records:
+        if topology in columns:
+            columns[topology][scenario, measure, phase] = None
 
     builds = []
     output_rows = []
@@ -242,27 +476,14 @@ def generate(root, verified=False, releases=None, comparison_baseline=None, repo
         counts = {topology: sum(t == topology and k == key for t, k, _ in completed)
                   for topology in scenarios_by_topology}
         builds.append({"key": key, "label": label, "revision": revision, "completed": counts, **build})
-        for topology, scenarios in scenarios_by_topology.items():
-            for scenario, process in scenarios.items():
-                for measure in ["memory", "cpu"]:
-                    accounting = ("cgroup v2 memory.current" if process == "service" else "process PSS") if measure == "memory"                         else ("cgroup v2 usage_usec" if process == "service" else "process CPU ticks")
-                    unit = "MiB" if measure == "memory" else "% of one core"
-                    for phase in ["idle", "peak"]:
-                        values = records.get((key, topology, scenario, measure, phase), [])
-                        output_rows.append(dict(build=label, fixture=topology, scenario=scenario, metric=measure,
-                                                phase=phase, unit=unit, accounting=accounting,
-                                                **describe([r["value"] for r in values if r["value"] is not None]),
-                                                observations=values))
-            if verified:
-                for scenario, measure, unit, accounting, phases in [
-                    (f"{topology}-available", "memory", "MiB", "guest MemAvailable (load minimum)", ["idle", "peak"]),
-                    (f"{topology}-readiness", "readiness", "seconds", "elapsed to all load replicas Ready", ["peak"]),
-                ]:
-                    for phase in phases:
-                        values = records.get((key, topology, scenario, measure, phase), [])
-                        output_rows.append(dict(build=label, fixture=topology, scenario=scenario, metric=measure,
-                                                phase=phase, unit=unit, accounting=accounting,
-                                                **describe([r["value"] for r in values]), observations=values))
+        for topology, fields in columns.items():
+            for scenario, measure, phase in fields:
+                unit, source = accounting(scenario, measure)
+                values = records.get((key, topology, scenario, measure, phase), [])
+                output_rows.append(dict(build=label, fixture=topology, scenario=scenario, metric=measure,
+                                        phase=phase, unit=unit, accounting=source,
+                                        **describe([r["value"] for r in values if r["value"] is not None]),
+                                        observations=values))
         for phase, field in [("stripped", "stripped_bytes"), ("unstripped", "unstripped_bytes")]:
             size = build.get(field)
             output_rows.append(dict(build=label, fixture="binary", scenario="size", metric="size",
@@ -401,8 +622,9 @@ def write_release_report(root, summary):
             name = f"[{name}](raw/build/{build['key']}/provenance.json)"
         counts = build["completed"]
         size = f"{build['stripped_bytes'] / 1024**2:.2f}" if build.get("approved") else "—"
-        for scenario in ["single", "single-shim", "leader", "follower", "worker", "shim"]:
-            if (build["label"], scenario, "idle") not in pss:
+        for scenario in ["single", "single-shim", "single-shims", "single-total",
+                         "leader", "follower", "worker", "shim", "shims", "total", "six-shims", "six-total"]:
+            if not all((build["label"], scenario, phase) in pss for phase in ("idle", "peak")):
                 continue
             idle = pss[build["label"], scenario, "idle"]
             peak = pss[build["label"], scenario, "peak"]

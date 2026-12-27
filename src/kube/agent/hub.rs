@@ -14,14 +14,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{Context, Result, bail};
 use hyper::body::Bytes;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncWrite, BufReader, BufWriter};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use super::device_plugin::{self, Resources};
 use super::netpol::{self, PodRules};
@@ -40,6 +40,8 @@ use crate::kube::microvm_shared;
 use crate::kube::server::{ApiError, ApiState};
 use crate::kube::service::endpoint_slice_service;
 use crate::kube::store::EventType;
+use crate::obs::server::Obs;
+use crate::obs::tsdb::Labels;
 
 /// What a relayed stream delivers to the API handler.
 #[derive(Debug)]
@@ -53,6 +55,7 @@ struct NodeConn {
     /// What the agent announced it can do beyond the base protocol.
     features: Vec<String>,
     tx: mpsc::Sender<Frame>,
+    cancels: Weak<PendingCancels>,
     replaced: tokio::sync::oneshot::Sender<()>,
     streams: Arc<Mutex<HashMap<u32, mpsc::Sender<StreamEvent>>>>,
 }
@@ -68,6 +71,7 @@ pub struct AgentHub {
 pub struct StreamHandle {
     pub id: u32,
     tx: mpsc::Sender<Frame>,
+    cancels: Weak<PendingCancels>,
     pub events: mpsc::Receiver<StreamEvent>,
     streams: Arc<Mutex<HashMap<u32, mpsc::Sender<StreamEvent>>>>,
 }
@@ -109,7 +113,7 @@ impl StreamHandle {
                 }
             }
         });
-        StreamHandle { id: 1, tx, events, streams: Arc::default() }
+        StreamHandle { id: 1, tx, cancels: Weak::new(), events, streams: Arc::default() }
     }
 }
 
@@ -135,8 +139,59 @@ impl StreamInput {
 
 impl Drop for StreamHandle {
     fn drop(&mut self) {
-        self.streams.lock().unwrap().remove(&self.id);
-        let _ = self.tx.try_send(Frame::Control(Message::Cancel { stream: self.id }));
+        // Only the first removal of a live stream can queue a cancellation.
+        // StreamDone and connection teardown also remove these entries.
+        if self.streams.lock().unwrap().remove(&self.id).is_none() {
+            return;
+        }
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(Frame::Control(Message::Cancel { stream: self.id }))
+            && let Some(cancels) = self.cancels.upgrade()
+        {
+            let mut ids = cancels.ids.lock().unwrap();
+            ids.push(self.id);
+            if ids.len() == 1 {
+                cancels.ready.notify_one();
+            }
+        }
+    }
+}
+
+/// Only the writer owns this queue. A handle outliving its connection can
+/// neither keep pending IDs alive nor cancel a stream on a new connection.
+#[derive(Default)]
+struct PendingCancels {
+    ids: Mutex<Vec<u32>>,
+    ready: Notify,
+}
+
+async fn write_frames<W: AsyncWrite + Unpin>(writer: W, mut rx: mpsc::Receiver<Frame>, cancels: Arc<PendingCancels>) -> Result<()> {
+    let mut writer = BufWriter::new(writer);
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancels.ready.notified() => {
+                let ids = std::mem::take(&mut *cancels.ids.lock().unwrap());
+                // The stream's opening request may still be queued. Drain
+                // this bounded prefix first, never waiting for new traffic
+                // to stop or letting Cancel overtake its own request.
+                for _ in 0..rx.len() {
+                    let Some(frame) = rx.recv().await else { break };
+                    write_frame(&mut writer, &frame).await?;
+                }
+                for stream in ids {
+                    write_frame(&mut writer, &Frame::Control(Message::Cancel { stream })).await?;
+                }
+            }
+            frame = rx.recv() => {
+                let Some(frame) = frame else { return Ok(()) };
+                write_frame(&mut writer, &frame).await?;
+                // Flush once the queue is drained, batching bursts.
+                if !rx.is_empty() {
+                    continue;
+                }
+            }
+        }
+        writer.flush().await.context("flush agent frames")?;
     }
 }
 
@@ -175,24 +230,29 @@ impl AgentHub {
     /// Check the feature on the same connection that receives the request.
     /// An older agent may have reconnected since the last feature lookup.
     pub(crate) async fn open_optional_stream(&self, node: &str, feature: Option<&str>, request: impl FnOnce(u32) -> Message) -> Result<StreamHandle> {
-        let (tx, streams) = {
+        let tx = {
             let nodes = self.nodes.lock().unwrap();
             let conn = nodes.get(node).with_context(|| format!("node \"{node}\" is not connected"))?;
             if let Some(feature) = feature {
                 anyhow::ensure!(conn.features.iter().any(|f| f == feature), "node does not support {feature}");
             }
-            (conn.tx.clone(), conn.streams.clone())
+            conn.tx.clone()
         };
+        // A cancelled wait for capacity must never create a stream or grow
+        // the cancellation queue while the writer is blocked.
+        let permit = tx.reserve().await.with_context(|| format!("node \"{node}\" disconnected"))?;
         let id = self.next_stream.fetch_add(1, Ordering::Relaxed) + 1;
+        let frame = Frame::Control(request(id));
         let (events_tx, events) = mpsc::channel(64);
-        streams.lock().unwrap().insert(id, events_tx);
-        let handle = StreamHandle { id, tx, events, streams };
-        handle
-            .tx
-            .send(Frame::Control(request(id)))
-            .await
-            .map_err(|_| anyhow::anyhow!("node \"{node}\" disconnected"))?;
-        Ok(handle)
+        let (streams, cancels) = {
+            // Don't insert into a disconnected stream table after waiting.
+            let nodes = self.nodes.lock().unwrap();
+            let conn = nodes.get(node).filter(|c| c.tx.same_channel(&tx)).with_context(|| format!("node \"{node}\" disconnected"))?;
+            conn.streams.lock().unwrap().insert(id, events_tx);
+            (conn.streams.clone(), conn.cancels.clone())
+        };
+        permit.send(frame);
+        Ok(StreamHandle { id, tx, cancels, events, streams })
     }
 
     /// Serve one agent connection until it ends. `authenticated` is the
@@ -301,6 +361,15 @@ impl AgentHub {
         } else {
             register_node(&api, &node, authenticated.as_ref().map(|(_, uid, _, _)| uid.as_str()), &credential_fence)?;
         }
+        // The initial Pod inventory authorizes force-deleting orphans. Fence
+        // its reads before publishing the session or starting the feed.
+        api.confirm_worker_reads().await?;
+        // Readiness recovery needs the announced status. Keep only the initial
+        // extended resource names separate as device reports mutate that status.
+        let mut status = node.get_mut("status").map(Value::take).unwrap_or_else(|| json!({}));
+        drop(node);
+        let initial_capacity: HashSet<_> = status.get("capacity").and_then(Value::as_object).into_iter()
+            .flat_map(|capacity| capacity.keys()).filter(|name| device_plugin::valid_resource(name)).cloned().collect();
         let trusted_ip = authenticated.as_ref().and_then(|(_, _, peer, _)| *peer).map(|ip| ip.to_canonical()).filter(|ip| !ip.is_loopback());
         let local = authenticated.is_none();
         let node_uid = authenticated.map(|(_, uid, _, _)| uid).or_else(|| {
@@ -318,30 +387,20 @@ impl AgentHub {
         anyhow::ensure!(authorized(), "Node credential changed during agent registration");
         renew_agent_lease(&api, &node_name, &node_uid, &credential_fence);
 
-        let (tx, mut rx) = mpsc::channel::<Frame>(1024);
+        let (tx, rx) = mpsc::channel::<Frame>(1024);
+        let cancels = Arc::new(PendingCancels::default());
         let streams: Arc<Mutex<HashMap<u32, mpsc::Sender<StreamEvent>>>> = Arc::default();
         let conn_id = hub.next_conn.fetch_add(1, Ordering::Relaxed);
         let (replaced, replacement) = tokio::sync::oneshot::channel();
         if let Some(old) = hub.nodes.lock().unwrap().insert(
             node_name.clone(),
-            NodeConn { id: conn_id, features: features.clone(), tx: tx.clone(), replaced, streams: streams.clone() },
+            NodeConn { id: conn_id, features: features.clone(), tx: tx.clone(), cancels: Arc::downgrade(&cancels), replaced, streams: streams.clone() },
         ) {
             let _ = old.replaced.send(());
         }
         eprintln!("apiserver: node {node_name} connected");
 
-        let writer_task = tokio::spawn(async move {
-            let mut writer = BufWriter::new(writer);
-            while let Some(frame) = rx.recv().await {
-                if write_frame(&mut writer, &frame).await.is_err() {
-                    break;
-                }
-                // Flush once the queue is drained, batching bursts.
-                if rx.is_empty() && tokio::io::AsyncWriteExt::flush(&mut writer).await.is_err() {
-                    break;
-                }
-            }
-        });
+        let mut writer_task = tokio::spawn(write_frames(writer, rx, cancels));
         let service_snapshot = !service_dataplane.is_builtin()
             && features.iter().any(|f| f == super::protocol::SERVICE_SNAPSHOT_BATCHES_FEATURE);
         let dns_ip = api.cluster_dns.get().copied();
@@ -377,7 +436,6 @@ impl AgentHub {
             api.clone(), node_name.clone(), tx.clone(), policies.then_some(guards), volume_reclaim, snapshot_frame_limit, csi, guarded_runtime, isolated_runtime,
         ));
 
-        let mut status = node.get("status").cloned().unwrap_or_else(|| json!({}));
         let mut devices = Resources::new();
         // This connection's metric series ids → the store's.
         let mut metric_ids: HashMap<u32, Option<u32>> = HashMap::new();
@@ -417,7 +475,7 @@ impl AgentHub {
                         if hub.nodes.lock().unwrap().get(&node_name).is_some_and(|c| c.id == conn_id) {
                             let resources = resources.into_iter().filter(|(name, r)| {
                                 device_plugin::valid_resource(name) && r.allocatable <= r.capacity
-                                    && !node.pointer("/status/capacity").is_some_and(|cap| cap.get(name).is_some())
+                                    && !initial_capacity.contains(name)
                             }).collect();
                             write_device_resources(&api, &node_name, &node_uid, &devices, &resources, &credential_fence)?;
                             set_device_resources(&mut status, &devices, &resources);
@@ -446,9 +504,9 @@ impl AgentHub {
                         }
                         let _ = tx.send(Frame::Control(Message::HeartbeatAck)).await;
                     }
-                    Frame::Control(Message::Metrics { ts, series, values }) => {
+                    Frame::Control(Message::Metrics { ts, series, values, retired }) => {
                         if let Some(obs) = api.obs.get() {
-                            obs.ingest_node(&node_name, ts, series, values, &mut metric_ids);
+                            ingest_metrics(obs, &node_name, &mut metric_ids, ts, series, values, &retired);
                         }
                     }
                     Frame::Control(Message::OverlayStatus { peers }) => {
@@ -557,6 +615,7 @@ impl AgentHub {
             _ = replacement => Ok(()),
             _ = lost_writer() => Ok(()),
             _ = node_changed => Ok(()),
+            result = &mut writer_task => result.context("agent writer task").and_then(|result| result),
             result = messages => result,
         };
 
@@ -581,6 +640,15 @@ impl AgentHub {
         eprintln!("apiserver: node {node_name} disconnected");
         result
     }
+}
+
+fn ingest_metrics(
+    obs: &Obs, node: &str, metric_ids: &mut HashMap<u32, Option<u32>>,
+    ts: i64, series: Vec<(u32, Labels)>, values: Vec<(u32, f64)>, retired: &[u32],
+) {
+    // Resolve this batch first, even if an agent also retires an ID it just used.
+    obs.ingest_node(node, ts, series, values, metric_ids);
+    Obs::retire_node_ids(metric_ids, retired);
 }
 
 fn kubelet_review_result(id: u64, code: u16) -> Frame {
@@ -1156,16 +1224,56 @@ fn pod_fingerprint(pod: &Value) -> Value {
     fingerprint
 }
 
+/// The inputs to peer matching and named port resolution in
+/// `crate::kube::netpol::Snapshot`. Keep exact values, without a JSON tree
+/// for every pod on every connected node.
+#[derive(PartialEq)]
+struct PolicyPod {
+    labels: Box<[(Box<str>, Box<str>)]>,
+    ports: Box<[NamedPort]>,
+    ip: Option<Ipv4Addr>,
+    terminal: bool,
+    host_network: bool,
+}
+
+#[derive(PartialEq)]
+struct NamedPort {
+    name: Box<str>,
+    protocol: Box<str>,
+    port: Option<u16>,
+}
+
+impl PolicyPod {
+    fn new(pod: &Value) -> Self {
+        let labels = pod.pointer("/metadata/labels").and_then(Value::as_object).into_iter().flatten()
+            .filter_map(|(key, value)| Some((key.as_str().into(), value.as_str()?.into()))).collect();
+        let ports = pod.pointer("/spec/containers").and_then(Value::as_array).into_iter().flatten()
+            .flat_map(|c| c.get("ports").and_then(Value::as_array).into_iter().flatten())
+            .filter_map(|p| Some(NamedPort {
+                name: p.get("name")?.as_str()?.into(),
+                protocol: util::s(p, "/protocol").into(),
+                port: p.get("containerPort").and_then(Value::as_u64).and_then(|n| n.try_into().ok()),
+            })).collect();
+        Self {
+            labels,
+            ports,
+            ip: util::s(pod, "/status/podIP").parse().ok(),
+            terminal: util::is_terminal(pod),
+            host_network: pod.pointer("/spec/hostNetwork").and_then(Value::as_bool).unwrap_or(false),
+        }
+    }
+}
+
 /// The NetworkPolicy rules of a node's pods as last sent to its agent, and
 /// what of every pod they were computed from.
 #[derive(Default)]
 struct PolicyFeed {
     /// pod uid → rules (isolated pods of this node only).
     sent: HashMap<String, PodRules>,
-    /// pod uid → `crate::kube::netpol::fingerprint`, for every pod.
-    seen: HashMap<String, Value>,
-    /// node name → [`node_fingerprint`].
-    nodes: HashMap<String, Value>,
+    /// Peer changes only matter while at least one NetworkPolicy exists.
+    seen: Option<HashMap<String, PolicyPod>>,
+    /// Guard rules can depend on node addresses even without policies.
+    nodes: Option<HashMap<String, PolicyNode>>,
     /// The agent renders guards (`netpol::GUARD_FEATURE`).
     guards: bool,
     /// Something changed: recompute every pod's rules at this time.
@@ -1180,12 +1288,12 @@ const POLICY_BATCH: std::time::Duration = std::time::Duration::from_millis(100);
 fn policy_snapshot(api: &ApiState) -> Option<(crate::kube::netpol::Snapshot, Vec<Value>)> {
     let (policies, _) = api.store().list(crate::kube::netpol::GROUP, crate::kube::netpol::RESOURCE, None);
     let (namespaces, _) = api.store().list("", "namespaces", None);
-    let (pods, _) = api.store().list("", "pods", None);
     if policies.is_empty() && !namespaces.iter().any(|n| crate::kube::podsecurity::untrusted(Some(n)))
-        && !pods.iter().any(crate::kube::podsecurity::requires_guard)
+        && !api.store().any("", "pods", None, crate::kube::podsecurity::requires_guard)
     {
         return None;
     }
+    let (pods, _) = api.store().list("", "pods", None);
     let (nodes, _) = api.store().list("", "nodes", None);
     let snapshot = crate::kube::netpol::Snapshot::new(policies, namespaces, &pods).with_nodes(&nodes);
     Some((snapshot, pods))
@@ -1193,8 +1301,23 @@ fn policy_snapshot(api: &ApiState) -> Option<(crate::kube::netpol::Snapshot, Vec
 
 /// What of a Node matters to the rules: the addresses untrusted pods never
 /// reach.
-fn node_fingerprint(node: &Value) -> Value {
-    json!([node.pointer("/status/addresses"), node.pointer("/metadata/annotations").and_then(|a| a.get(crate::kube::netpol::NODE_ADDRESSES)), node.pointer("/spec/podCIDR")])
+#[derive(PartialEq)]
+struct PolicyNode {
+    addresses: Box<[Ipv4Addr]>,
+    pod_cidr: Box<str>,
+}
+
+impl PolicyNode {
+    fn new(node: &Value) -> Self {
+        let status = node.pointer("/status/addresses").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|a| a.get("address").and_then(Value::as_str));
+        let reported = node.pointer("/metadata/annotations").and_then(|a| a.get(crate::kube::netpol::NODE_ADDRESSES))
+            .and_then(Value::as_str).unwrap_or_default().split(',');
+        Self {
+            addresses: status.chain(reported).filter_map(|a| a.trim().parse().ok()).collect(),
+            pod_cidr: util::s(node, "/spec/podCIDR").into(),
+        }
+    }
 }
 
 impl PolicyFeed {
@@ -1204,15 +1327,22 @@ impl PolicyFeed {
         let snapshot = policy_snapshot(api);
         let mut now: HashMap<String, PodRules> = HashMap::new();
         if let Some((snapshot, pods)) = &snapshot {
+            self.nodes.get_or_insert_with(HashMap::new);
+            if !snapshot.has_policies() {
+                self.seen = None;
+            } else if full || self.seen.is_none() {
+                // The first policy can select a peer that has never emitted
+                // an event on this connection. Seed from this same snapshot.
+                self.seen = Some(pods.iter().map(|p| (util::uid(p), PolicyPod::new(p))).collect());
+            }
             for pod in pods.iter().filter(|p| util::s(p, "/spec/nodeName") == node) {
                 if let Some(r) = snapshot.rules_for(pod) {
                     now.insert(util::uid(pod), if self.guards { r } else { r.without_guard() });
                 }
             }
-        }
-        if full {
-            let (pods, _) = api.store().list("", "pods", None);
-            self.seen = pods.iter().map(|p| (util::uid(p), crate::kube::netpol::fingerprint(p))).collect();
+        } else {
+            self.seen = None;
+            self.nodes = None;
         }
         let mut changes = std::collections::BTreeMap::new();
         for (uid, r) in &now {
@@ -1248,23 +1378,41 @@ impl PolicyFeed {
     fn observe(&mut self, group: &str, resource: &str, event: EventType, object: &Value) {
         let changed = match (group, resource) {
             ("", "pods") => {
-                let uid = util::uid(object);
-                if event == EventType::Deleted {
-                    self.seen.remove(&uid).is_some()
+                let uid = util::s(object, "/metadata/uid");
+                if let Some(seen) = &mut self.seen {
+                    if event == EventType::Deleted {
+                        seen.remove(uid).is_some()
+                    } else {
+                        let pod = PolicyPod::new(object);
+                        if seen.get(uid) == Some(&pod) {
+                            return;
+                        }
+                        seen.insert(uid.into(), pod);
+                        true
+                    }
+                } else if event == EventType::Deleted {
+                    self.sent.contains_key(uid)
                 } else {
-                    let fp = crate::kube::netpol::fingerprint(object);
-                    self.seen.insert(uid, fp.clone()) != Some(fp)
+                    // Without policies, before_upsert handles local rules.
+                    // Only the first guarded Pod needs to start Node tracking.
+                    self.nodes.is_none() && crate::kube::podsecurity::requires_guard(object)
                 }
             }
             ("", "namespaces") => true,
             ("", "nodes") => {
-                let name = util::name(object);
+                let Some(nodes) = &mut self.nodes else { return };
+                let name = util::s(object, "/metadata/name");
                 if event == EventType::Deleted {
-                    self.nodes.remove(&name).is_some()
+                    // A node may have been present before the first event.
+                    nodes.remove(name);
                 } else {
-                    let fp = node_fingerprint(object);
-                    self.nodes.insert(name, fp.clone()) != Some(fp)
+                    let node = PolicyNode::new(object);
+                    if nodes.get(name) == Some(&node) {
+                        return;
+                    }
+                    nodes.insert(name.into(), node);
                 }
+                true
             }
             (crate::kube::netpol::GROUP, crate::kube::netpol::RESOURCE) => true,
             _ => false,
@@ -2397,6 +2545,97 @@ fn apply_pod_status(api: &ApiState, node: &str, ns: &str, name: &str, uid: &str,
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn metrics_retire_evicted_ids_and_release_capacity_under_churn() -> Result<()> {
+        use crate::kube::agent::{Link, obs::MetricSender};
+        use crate::obs::tsdb::{Matcher, now_ms};
+
+        async fn receive(frame: Frame, obs: &Obs, ids: &mut HashMap<u32, Option<u32>>) -> Result<()> {
+            let mut wire = Vec::new();
+            write_frame(&mut wire, &frame).await?;
+            let Some(Frame::Control(Message::Metrics { ts, series, values, retired })) = read_frame(&mut wire.as_slice()).await? else {
+                bail!("missing metrics frame");
+            };
+            ingest_metrics(obs, "worker", ids, ts, series, values, &retired);
+            Ok(())
+        }
+
+        let obs = Obs::open(Default::default())?;
+        let mut ids = HashMap::new();
+        let mut sender = MetricSender::default();
+        let (tx, mut rx) = mpsc::channel(1);
+        let link = Arc::new(Link::new(tx));
+        let sample = |i, v| (vec![("__name__".into(), "load".into()), ("pod".into(), format!("p{i}"))], v);
+        let start = now_ms() - 60_000;
+        sender.send(link.clone(), start, (0..512).map(|i| sample(i, 1.)).collect()).await;
+        receive(rx.try_recv()?, &obs, &mut ids).await?;
+        assert_eq!(ids.len(), 512);
+        let capacity = ids.capacity();
+        let active = ids[&0];
+        assert!(active.is_some());
+
+        sender.send(link.clone(), start + 10_000, vec![sample(0, 2.)]).await;
+        receive(rx.try_recv()?, &obs, &mut ids).await?;
+        assert_eq!(ids, HashMap::from([(0, active)]));
+        assert!(ids.capacity() < capacity / 2);
+
+        // The surviving ID still works without its labels. A returning pod
+        // announces a fresh ID, leaving its old mapping retired.
+        sender.send(link, start + 20_000, vec![sample(0, 3.), sample(1, 4.)]).await;
+        receive(rx.try_recv()?, &obs, &mut ids).await?;
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[&0], active);
+        assert!(!ids.contains_key(&1));
+
+        // A malformed retirement must not discard the same batch's value.
+        ingest_metrics(&obs, "worker", &mut ids, start + 30_000, vec![], vec![(0, 5.)], &[0]);
+        assert!(!ids.contains_key(&0));
+        let live = obs.db.select(&[Matcher::eq("pod", "p0")], start, start + 30_000, 10_000)?;
+        assert_eq!(live[0].samples, [(start, 1.), (start + 10_000, 2.), (start + 20_000, 3.), (start + 30_000, 5.)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_streams_on_a_full_connection_delivers_each_cancel_after_its_open() -> Result<()> {
+        let hub = AgentHub::default();
+        let (tx, rx) = mpsc::channel(2);
+        let cancels = Arc::new(PendingCancels::default());
+        let (replaced, _replacement) = tokio::sync::oneshot::channel();
+        hub.nodes.lock().unwrap().insert("n1".into(), NodeConn {
+            id: 1, features: Vec::new(), tx, cancels: Arc::downgrade(&cancels), replaced, streams: Arc::default(),
+        });
+        let request = |stream| Message::PortForward { stream, pod_uid: "pod".into(), port: 80 };
+        let first = hub.open_stream("n1", request).await?;
+        let second = hub.open_stream("n1", request).await?;
+        assert_eq!(rx.capacity(), 0);
+        // Abandoning an open blocked on the same queue creates no extra ID.
+        tokio::select! {
+            biased;
+            _ = hub.open_stream("n1", request) => panic!("open did not wait for capacity"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(hub.stream_count(), 2);
+        let ids = [first.id, second.id];
+        drop((first, second));
+        assert_eq!(hub.stream_count(), 0);
+
+        let (mut agent, server) = tokio::io::duplex(1024);
+        let writer = tokio::spawn(write_frames(server, rx, cancels));
+        // Keep the connection open without any subsequent frames to wake it.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            for id in ids {
+                assert!(matches!(read_frame(&mut agent).await?, Some(Frame::Control(Message::PortForward { stream, .. })) if stream == id));
+            }
+            for id in ids {
+                assert!(matches!(read_frame(&mut agent).await?, Some(Frame::Control(Message::Cancel { stream })) if stream == id));
+            }
+            drop(hub);
+            writer.await??;
+            assert!(read_frame(&mut agent).await?.is_none());
+            Ok::<_, anyhow::Error>(())
+        }).await.context("waiting for queued stream cancellations")?
+    }
+
     #[test]
     fn only_namespaces_with_remaining_pods_stay_in_the_feed() {
         let mut namespaces = HashMap::from([("shop".into(), 2), ("other".into(), 1)]);
@@ -3447,6 +3686,94 @@ mod tests {
         let back_off = |e: &[(String, String, u64)]| e.iter().find(|(r, _, _)| r == "BackOff").map(|(_, m, c)| (m.clone(), *c));
         let got = eventually(&api, |e| back_off(e).is_some_and(|(_, c)| c == 2)).await;
         assert_eq!(back_off(&got).unwrap().0, format!("Back-off restarting failed container c in pod web_shop({})", util::uid(&mine)));
+    }
+
+    #[test]
+    fn policy_feed_tracks_peers_only_between_first_and_last_policy() -> Result<()> {
+        use crate::kube::netpol::{GROUP, RESOURCE};
+
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.create_object("", "namespaces", None, json!({"metadata": {"name": "shop"}}))?;
+        let db = put_pod(&api, pod("db", "n1", "db", "10.42.0.5"));
+        let client = put_pod(&api, pod("api", "n2", "api", "10.42.1.7"));
+        let uid = util::uid(&db);
+        let mut feed = PolicyFeed::default();
+        assert!(matches!(feed.recompute(&api, "n1", true), Some(Message::NetPolicy { pods, full: true }) if pods.is_empty()));
+        feed.observe("", "pods", EventType::Modified, &client);
+        feed.observe("", "nodes", EventType::Added, &json!({"metadata":{"name":"n2"}}));
+        assert!(feed.due.is_none() && feed.seen.is_none() && feed.nodes.is_none() && feed.sent.is_empty());
+
+        let mut policy = api.create_object(GROUP, RESOURCE, Some("shop"), json!({
+            "metadata": {"name": "db"},
+            "spec": {"podSelector": {"matchLabels": {"app": "db"}},
+                     "ingress": [{"from": [{"podSelector": {"matchLabels": {"app": "api"}}}]}]}
+        }))?;
+        feed.observe(GROUP, RESOURCE, EventType::Added, &policy);
+        assert!(feed.due.is_some());
+        let added = feed.recompute(&api, "n1", false).unwrap();
+        let (changes, full) = rules_of(&added).unwrap();
+        assert!(!full && changes.len() == 1);
+        assert_eq!(changes[&uid].as_ref().unwrap().ingress.as_ref().unwrap()[0].peers.as_deref().unwrap(), ["10.42.1.7/32"]);
+        assert_eq!(feed.seen.as_ref().unwrap().len(), 2);
+        let mut noise = client.clone();
+        noise["status"]["conditions"] = json!([{"type":"Ready","status":"True"}]);
+        feed.observe("", "pods", EventType::Modified, &noise);
+        assert!(feed.due.is_none());
+
+        policy["spec"]["ingress"] = json!([]);
+        let policy = api.update_object(GROUP, RESOURCE, policy)?;
+        feed.observe(GROUP, RESOURCE, EventType::Modified, &policy);
+        assert!(feed.due.is_some());
+        let modified = feed.recompute(&api, "n1", false).unwrap();
+        let (changes, full) = rules_of(&modified).unwrap();
+        assert!(!full && changes.len() == 1);
+        assert_eq!(changes[&uid].as_ref().unwrap().ingress, Some(vec![]));
+
+        api.store().delete(&ObjectKey::new(GROUP, RESOURCE, "shop", "db"), None).unwrap();
+        feed.observe(GROUP, RESOURCE, EventType::Deleted, &policy);
+        assert!(feed.due.is_some());
+        let deleted = feed.recompute(&api, "n1", false).unwrap();
+        let (changes, full) = rules_of(&deleted).unwrap();
+        assert!(!full);
+        assert_eq!(changes, &BTreeMap::from([(uid, None)]));
+        feed.observe("", "pods", EventType::Added, &db);
+        assert!(feed.due.is_none() && feed.seen.is_none() && feed.nodes.is_none() && feed.sent.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_pods_still_follow_node_addresses_without_peer_tracking() -> Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let mut feed = PolicyFeed { guards: true, ..Default::default() };
+        feed.recompute(&api, "n1", true);
+        let mut guarded = pod("worker", "n1", "worker", "10.42.0.5");
+        guarded["metadata"]["uid"] = json!("worker-uid");
+        guarded["metadata"]["annotations"] = json!({"litek8s.dev/isolation": "untrusted"});
+        let key = ObjectKey::new("", "pods", "shop", "worker");
+        let guarded = api.store().create(key.clone(), guarded).unwrap();
+        feed.observe("", "pods", EventType::Added, &guarded);
+        assert!(feed.due.is_some());
+        feed.recompute(&api, "n1", false).unwrap();
+        assert!(feed.seen.is_none() && feed.sent["worker-uid"].guard.is_some());
+
+        let mut status_update = guarded.clone();
+        status_update["status"]["conditions"] = json!([{"type": "Ready", "status": "True"}]);
+        feed.observe("", "pods", EventType::Modified, &status_update);
+        assert!(feed.due.is_none());
+
+        let node = api.store().create(ObjectKey::new("", "nodes", "", "n2"), json!({
+            "metadata": {"name":"n2"}, "status": {"addresses":[{"address":"192.0.2.1"}]}
+        })).unwrap();
+        feed.observe("", "nodes", EventType::Added, &node);
+        assert!(feed.due.is_some());
+        feed.recompute(&api, "n1", false).unwrap();
+        assert!(feed.sent["worker-uid"].guard.as_ref().unwrap().never.iter().any(|cidr| cidr == "192.0.2.1/32"));
+        api.store().delete(&key, None).unwrap();
+        feed.observe("", "pods", EventType::Deleted, &guarded);
+        assert!(feed.due.is_some());
+        feed.recompute(&api, "n1", false).unwrap();
+        assert!(feed.nodes.is_none() && feed.seen.is_none() && feed.sent.is_empty());
+        Ok(())
     }
 
     #[tokio::test]

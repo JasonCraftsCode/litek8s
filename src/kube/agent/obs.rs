@@ -3,7 +3,7 @@
 //! log archive within its limits, and answer log searches
 //! ([`crate::obs::logs`]).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -14,8 +14,9 @@ use super::protocol::{Frame, Message};
 use super::runtime::{LogOptions, PodRuntime};
 use super::{Agent, Link, finish};
 use crate::obs::ObsSettings;
-use crate::obs::logs::{Compiled, Follower, LogLine, LogQuery, Source, merge, normalize_ts};
+use crate::obs::logs::{Compiled, Follower, LogLine, LogQuery, MAX_LINE_BYTES, MAX_RECORD_BYTES, Newest, Source, normalize_ts};
 use crate::obs::node::{ClaimRef, Collector, ContainerRef, PodRef, SeriesIds};
+use crate::obs::tsdb::Labels;
 
 /// Every (re)connection's `Welcome` says whether to send metrics; the
 /// sampler runs once per agent, following the current connection.
@@ -55,12 +56,68 @@ async fn pods<R: PodRuntime>(agent: &Arc<Agent<R>>) -> Vec<PodRef> {
     out
 }
 
+#[derive(Default)]
+pub(super) struct MetricSender {
+    ids: SeriesIds,
+    last_link: Weak<Link>,
+}
+
+impl MetricSender {
+    pub(super) async fn send(&mut self, link: Arc<Link>, ts: i64, samples: Vec<(Labels, f64)>) {
+        let current = Arc::downgrade(&link);
+        if !self.last_link.ptr_eq(&current) {
+            self.ids.reset_sent();
+            self.last_link = current;
+        }
+        // Even an empty batch marks the previous samples stale. It can
+        // also retire IDs when the last pods disappear.
+        let (series, values, retired) = self.ids.encode_with_retired(samples);
+        if !link.send(Message::Metrics { ts, series, values, retired }).await {
+            // The writer closed. Its ID map dies with the connection, so
+            // reannounce labels on the next send without retrying retirements.
+            self.ids.reset_sent();
+        }
+    }
+}
+
+#[tokio::test]
+async fn metrics_reannounce_on_reconnect_and_send_empty_ticks() {
+    let mut metrics = MetricSender::default();
+    let sample = |i| (vec![("__name__".into(), format!("m{i}"))], 1.);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let link = Arc::new(Link::new(tx));
+    metrics.send(link.clone(), 1, vec![sample(0)]).await;
+    assert!(matches!(rx.try_recv().unwrap(), Frame::Control(Message::Metrics { series, .. }) if series.len() == 1));
+    metrics.send(link.clone(), 2, vec![sample(0)]).await;
+    assert!(matches!(rx.try_recv().unwrap(), Frame::Control(Message::Metrics { series, .. }) if series.is_empty()));
+    drop(link);
+    assert!(rx.is_closed());
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let link = Arc::new(Link::new(tx));
+    metrics.send(link.clone(), 3, vec![sample(0)]).await;
+    assert!(matches!(rx.try_recv().unwrap(), Frame::Control(Message::Metrics { series, .. }) if series.len() == 1));
+    drop(rx);
+    metrics.send(link, 4, vec![sample(0), sample(1)]).await;
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let link = Arc::new(Link::new(tx));
+    metrics.send(link.clone(), 5, (0..128).map(sample).collect()).await;
+    assert!(matches!(rx.try_recv().unwrap(), Frame::Control(Message::Metrics { series, .. }) if series.len() == 128));
+
+    metrics.send(link.clone(), 6, vec![]).await;
+    assert!(matches!(rx.try_recv().unwrap(), Frame::Control(Message::Metrics { series, values, retired, .. })
+        if series.is_empty() && values.is_empty() && retired.len() == 128));
+    metrics.send(link, 7, vec![]).await;
+    assert!(matches!(rx.try_recv().unwrap(), Frame::Control(Message::Metrics { series, values, retired, .. })
+        if series.is_empty() && values.is_empty() && retired.is_empty()));
+}
+
 async fn sample_loop<R: PodRuntime>(agent: Arc<Agent<R>>) {
     let root = agent.config().root_dir.clone();
     let node = agent.config().node_name.clone();
     let mut collector = Some(Collector::new(&node, &root));
-    let mut ids = SeriesIds::default();
-    let mut last_link = Weak::<Link>::new();
+    let mut metrics = MetricSender::default();
     let mut last_sweep: Option<std::time::Instant> = None;
     loop {
         let Some(s) = settings(&agent) else { return };
@@ -94,14 +151,7 @@ async fn sample_loop<R: PodRuntime>(agent: Arc<Agent<R>>) {
         // Sampling may span a reconnect. Send on the current session and
         // retain only its identity between samples.
         let Some(link) = agent.link() else { continue };
-        let current = Arc::downgrade(&link);
-        if !last_link.ptr_eq(&current) {
-            ids.reset_sent();
-            last_link = current;
-        }
-        let (series, values) = ids.encode(samples);
-        let _ = link.send(Message::Metrics { ts: next, series, values }).await;
-        drop(link);
+        metrics.send(link, next, samples).await;
 
         if last_sweep.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
             last_sweep = Some(std::time::Instant::now());
@@ -143,38 +193,60 @@ fn live_sources<R: PodRuntime>(agent: &Agent<R>, q: &Compiled) -> Vec<Live> {
     out
 }
 
+/// Timestamped runtime records can span any number of API frames. Keep
+/// only the same prefix as CRI history and discard the rest up to newline.
+fn runtime_records<'a>(pending: &'a mut Vec<u8>, bytes: &'a [u8]) -> impl Iterator<Item = (String, String)> + 'a {
+    bytes.split_inclusive(|b| *b == b'\n').filter_map(move |part| {
+        let complete = part.strip_suffix(b"\n");
+        let bytes = complete.unwrap_or(part);
+        pending.extend_from_slice(&bytes[..bytes.len().min(MAX_RECORD_BYTES - pending.len())]);
+        complete?;
+        let record = pending.iter().position(|b| *b == b' ').and_then(|pos| {
+            let (ts, text) = (&pending[..pos], &pending[pos + 1..]);
+            let ts = normalize_ts(std::str::from_utf8(ts).ok()?)?;
+            Some((ts, String::from_utf8_lossy(&text[..text.len().min(MAX_LINE_BYTES)]).into_owned()))
+        });
+        pending.clear();
+        record
+    })
+}
+
+#[test]
+fn runtime_records_bound_unterminated_frames_and_resume_after_newline() {
+    let mut pending = Vec::new();
+    let ts = "2026-10-19T10:00:00Z";
+    assert_eq!(runtime_records(&mut pending, format!("{ts} ").as_bytes()).count(), 0);
+    let chunk = vec![b'x'; MAX_LINE_BYTES * 2];
+    for _ in 0..32 {
+        assert_eq!(runtime_records(&mut pending, &chunk).count(), 0);
+        assert!(pending.len() <= MAX_RECORD_BYTES);
+    }
+    let got: Vec<_> = runtime_records(&mut pending, format!("discard\n{ts} next\n").as_bytes()).collect();
+    let ts = normalize_ts(ts).unwrap();
+    assert_eq!(got, [(ts.clone(), "x".repeat(MAX_LINE_BYTES)), (ts, "next".into())]);
+    assert!(pending.is_empty());
+}
+
 /// Lines from a runtime's log API (`<RFC 3339 time> <text>` with
 /// timestamps on).
-async fn runtime_lines<R: PodRuntime>(agent: &Agent<R>, id: &str, src: &Source, q: &Compiled, node: &str) -> VecDeque<LogLine> {
+async fn runtime_lines<R: PodRuntime>(agent: &Agent<R>, id: &str, src: &Source, q: &Compiled, node: &str, out: &mut Newest) {
     let since = q.q.since_ms.map(|ms| ((crate::obs::tsdb::now_ms() - ms) / 1000).max(1));
     let mut logs = agent.runtime().logs(id, LogOptions { follow: false, tail_lines: None, timestamps: true, since_seconds: since });
-    let mut out = VecDeque::new();
-    let mut pending: Vec<u8> = Vec::new();
+    let mut pending = Vec::new();
     while let Some(Ok((channel, bytes))) = logs.next().await {
-        pending.extend_from_slice(&bytes);
-        while let Some(pos) = pending.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = pending.drain(..=pos).collect();
-            let text = String::from_utf8_lossy(&line[..line.len() - 1]).to_string();
-            let Some((ts, rest)) = text.split_once(' ') else { continue };
-            let Some(ts) = normalize_ts(ts) else { continue };
-            if !q.wants_line(&ts, rest) {
-                continue;
-            }
-            if out.len() == q.limit {
-                out.pop_front();
-            }
-            out.push_back(LogLine {
+        let matches = runtime_records(&mut pending, &bytes)
+            .filter(|(ts, text)| q.wants_line(ts, text))
+            .map(|(ts, line)| LogLine {
                 ts,
                 namespace: src.namespace.clone(),
                 pod: src.pod.clone(),
                 container: src.container.clone(),
                 node: node.to_string(),
                 stream: if channel == 2 { "stderr" } else { "stdout" }.into(),
-                line: rest.to_string(),
+                line,
             });
-        }
+        out.extend(matches, q.limit);
     }
-    out
 }
 
 async fn send_lines(link: &Link, stream: u32, lines: &[LogLine]) -> bool {
@@ -283,29 +355,31 @@ pub(super) async fn log_query_stream<R: PodRuntime>(agent: Arc<Agent<R>>, link: 
     let live = live_sources(&agent, &q);
     let (files, runtime): (Vec<Live>, Vec<Live>) = live.into_iter().partition(|l| l.runtime_id.is_none());
     let file_sources: Vec<Source> = files.into_iter().map(|l| l.source).collect();
-    let history = {
+    let mut history = {
         let (q, node, sources) = (q.clone(), node.clone(), file_sources.clone());
         tokio::task::spawn_blocking(move || {
-            let mut parts: Vec<VecDeque<LogLine>> = sources.iter().map(|s| s.search(&q, &node)).collect();
+            let mut history = Newest::default();
+            for s in sources {
+                history.extend(s.search(&q, &node), q.limit);
+            }
             if !q.q.live_only {
                 for s in crate::obs::logs::archived(&archive) {
                     if q.wants(&s.namespace, &s.pod, &s.container, &s.labels) {
-                        parts.push(s.search(&q, &node));
+                        history.extend(s.search(&q, &node), q.limit);
                     }
                 }
             }
-            parts
+            history
         })
         .await
         .unwrap_or_default()
     };
-    let mut parts = history;
     for r in runtime {
         if let Some(id) = r.runtime_id {
-            parts.push(runtime_lines(&agent, &id, &r.source, &q, &node).await);
+            runtime_lines(&agent, &id, &r.source, &q, &node, &mut history).await;
         }
     }
-    if !send_lines(&link, stream, &merge(parts, q.limit)).await {
+    if !send_lines(&link, stream, &history.finish()).await {
         return;
     }
     if !q.q.follow {
@@ -358,13 +432,8 @@ async fn follow_runtime<R: PodRuntime>(agent: Arc<Agent<R>>, id: String, src: So
     let mut logs = agent.runtime().logs(&id, LogOptions { follow: true, tail_lines: Some(0), timestamps: true, since_seconds: None });
     let mut pending: Vec<u8> = Vec::new();
     while let Some(Ok((channel, bytes))) = logs.next().await {
-        pending.extend_from_slice(&bytes);
-        while let Some(pos) = pending.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = pending.drain(..=pos).collect();
-            let text = String::from_utf8_lossy(&line[..line.len() - 1]).to_string();
-            let Some((ts, rest)) = text.split_once(' ') else { continue };
-            let Some(ts) = normalize_ts(ts) else { continue };
-            if !q.grep_matches(rest) {
+        for (ts, line) in runtime_records(&mut pending, &bytes) {
+            if !q.grep_matches(&line) {
                 continue;
             }
             let l = LogLine {
@@ -374,7 +443,7 @@ async fn follow_runtime<R: PodRuntime>(agent: Arc<Agent<R>>, id: String, src: So
                 container: src.container.clone(),
                 node: node.clone(),
                 stream: if channel == 2 { "stderr" } else { "stdout" }.into(),
-                line: rest.to_string(),
+                line,
             };
             if tx.send(l).await.is_err() {
                 return;

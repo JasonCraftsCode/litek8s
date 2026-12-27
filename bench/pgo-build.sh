@@ -16,6 +16,22 @@ export LITEK8S_RELEASE=1
 [[ -z ${CARGO_ENCODED_RUSTFLAGS:-} ]] || { echo "Use RUSTFLAGS consistently across the three builds." >&2; exit 2; }
 flags=${RUSTFLAGS:-}
 
+# Opt-in release experiments. Cargo handles bitcode for LTO and keeps the
+# separate shim profile's explicit CGU/LTO settings intact.
+if [[ -n ${LITEK8S_PGO_CGU:-} ]]; then
+    [[ $LITEK8S_PGO_CGU =~ ^[1-9][0-9]*$ ]] || { echo "LITEK8S_PGO_CGU must be a positive integer" >&2; exit 2; }
+    export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=$LITEK8S_PGO_CGU
+fi
+if [[ -n ${LITEK8S_PGO_LTO:-} ]]; then
+    case "$LITEK8S_PGO_LTO" in
+        thin|fat|off) export CARGO_PROFILE_RELEASE_LTO=$LITEK8S_PGO_LTO ;;
+        *) echo "LITEK8S_PGO_LTO must be thin, fat or off" >&2; exit 2 ;;
+    esac
+fi
+if [[ -n ${LITEK8S_PGO_CGU:-}${LITEK8S_PGO_LTO:-} ]]; then
+    echo "PGO $mode release codegen-units=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-default} lto=${CARGO_PROFILE_RELEASE_LTO:-default}"
+fi
+
 export LITEK8S_SHIM_RUSTFLAGS=$flags LITEK8S_SHIM_PROFILE=off
 case "$mode" in
     stock) ;;

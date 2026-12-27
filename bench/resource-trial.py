@@ -1,4 +1,8 @@
-"""Run one matched resource trial using disposable bench/vm.sh guests."""
+"""Run one matched resource trial using disposable bench/vm.sh guests.
+
+Set LITEK8S_SHIM to a standalone artifact, BENCH_REQUIRE_SHIM=1 to require
+its sibling, or BENCH_LEGACY_SINGLE_BINARY=1 for an embedded-shim baseline.
+"""
 
 import argparse
 import hashlib
@@ -14,10 +18,15 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+# Some fixture drivers load this script with runpy from outside bench/.
+sys.path.insert(0, str(HERE))
+try:
+    import resource_summary as summary
+finally:
+    sys.path.pop(0)
+
 STATE = "/var/lib/litek8s"
-IDLE_SECONDS = 15
 WORKLOAD_SECONDS = 24
-SETTLE_SECONDS = 15
 KERNEL = "6.8.0-147-generic"
 CRUN = "1.14.1-1"
 JOIN_TOKEN = re.compile(rb"K10[0-9a-f]{64}::[A-Za-z0-9+/_=-]+")
@@ -28,8 +37,10 @@ def save_json(path, data):
 
 
 class Trial:
-    def __init__(self, topology, node, port, binary, output):
+    def __init__(self, topology, node, port, binary, output, **timing):
         self.output = output
+        self.timing = dict(summary.trial_timing(**timing), peak_s=WORKLOAD_SECONDS)
+        self.resident_pids = {}
         self.topology = topology
         self.nodes = [node] if topology == "single" else [f"lk{i}" for i in range(1, 7)]
         self.ports = {name: port + i for i, name in enumerate(self.nodes)}
@@ -48,11 +59,9 @@ class Trial:
         retail_receipt = os.environ.get("BENCH_RETAIL_PGO_RECEIPT")
         measurement = os.environ.get("BENCH_RESOURCE_MEASUREMENT") == "1"
         if matrix_receipt:
-            from resource_summary import check_approval
-
             receipt_path = Path(matrix_receipt)
             build = json.loads(receipt_path.read_text())
-            check_approval(receipt_path.parent, build)
+            summary.check_approval(receipt_path.parent, build)
             if build["revision"] != os.environ.get("LITEK8S_COMMIT"):
                 raise RuntimeError("build receipt revision does not match the requested revision")
             self.sha = hashlib.sha256(binary.read_bytes()).hexdigest()
@@ -62,10 +71,15 @@ class Trial:
                     raise RuntimeError("build receipt does not match BENCH_EXPECTED_SHIM_SHA256")
                 self.expected_shim_sha = build["shim_sha256"]
         elif retail_receipt is not None or measurement or not (self.profile or self.hpa):
-            # Also works for callers loading this trial module by path.
             checker = [sys.executable, HERE / "verify_retail.py", binary]
             self.sha = subprocess.check_output(checker, text=True).strip()
             self.expected_sha = self.expected_sha or self.sha
+            if retail_receipt:
+                shim_sha = summary.read(Path(retail_receipt)).get("shim_sha256")
+                if shim_sha is not None:
+                    if self.expected_shim_sha not in (None, shim_sha):
+                        raise RuntimeError("retail receipt does not match BENCH_EXPECTED_SHIM_SHA256")
+                    self.expected_shim_sha = shim_sha
         else:
             self.sha = hashlib.sha256(binary.read_bytes()).hexdigest()
         if self.expected_sha and self.sha != self.expected_sha:
@@ -82,6 +96,14 @@ class Trial:
                 raise RuntimeError("training peers must use the approved stock executable")
             self.training_leader = self.nodes[0]
             self.binaries.update(dict.fromkeys(self.nodes[1:], (stock, stock_sha)))
+        # pgo-build.sh writes train.shim, optimize.shim, etc. Remember a
+        # discovered sibling so its disappearance cannot turn a pair into a baseline.
+        self.shims = {}
+        for node, (path, _) in self.binaries.items():
+            paired = path.with_name(path.name + ".shim")
+            sibling = paired if os.path.lexists(paired) else path.with_name("litek8s-shim")
+            if os.path.lexists(sibling):
+                self.shims[node] = sibling
         if os.environ.get("BENCH_RESOURCE_MEASUREMENT") and not self.cache.is_file():
             raise RuntimeError("measurement requires the pinned, preseeded image cache")
 
@@ -97,14 +119,21 @@ class Trial:
 
     def provision(self, node):
         binary, sha = self.binaries[node]
-        shim = binary.with_name("litek8s-shim")
-        require_shim = self.expected_shim_sha is not None or any(
+        override = os.environ.get("LITEK8S_SHIM")
+        shim = Path(override) if override else self.shims.get(node, binary.with_name("litek8s-shim"))
+        require_pin = self.expected_shim_sha is not None or any(
             os.environ.get(key) == "1" for key in ("BENCH_VOLUME_RECOVERY", "BENCH_ROLLOUT_HEALTH")
         )
+        legacy = os.environ.get("BENCH_LEGACY_SINGLE_BINARY") == "1"
+        required = require_pin or override or os.environ.get("BENCH_REQUIRE_SHIM") == "1"
+        if legacy and required:
+            raise RuntimeError("legacy single-binary mode conflicts with a requested standalone shim")
         shim_sha = None
-        if require_shim or shim.exists():
+        if not legacy and (required or node in self.shims or os.path.lexists(shim)):
+            if not shim.is_file():
+                raise FileNotFoundError(f"missing or invalid standalone litek8s-shim: {shim}")
             shim_sha = hashlib.sha256(shim.read_bytes()).hexdigest()
-            if require_shim and shim_sha != self.expected_shim_sha:
+            if require_pin and shim_sha != self.expected_shim_sha:
                 raise RuntimeError("litek8s-shim requires a matching BENCH_EXPECTED_SHIM_SHA256")
         args = [node, str(self.ports[node]), "512", "1"]
         if self.topology == "six":
@@ -231,6 +260,12 @@ Restart=on-failure
             self.ssh(self.nodes[0], remote, stdout=stream)
         return json.loads(outfile.read_bytes())
 
+    def delete_load(self):
+        # The training cleanup also deletes residents. kube-delete waits
+        # for just the named Deployment's Pods to disappear.
+        self.ssh(self.nodes[0], "sudo python3 /tmp/probe.py kube-delete https://127.0.0.1:6443 load",
+                 stdout=subprocess.DEVNULL)
+
     def verify_binary(self, node, stage):
         installed = "/usr/local/bin/litek8s"
         files = installed
@@ -259,28 +294,38 @@ Restart=on-failure
 
     def sample(self, phase, roles, seconds):
         starts = time.time_ns() + 5_000_000_000
-        if phase == "peak":
+        if phase.startswith("peak"):
             first = self.nodes[0]
+            client = "resource-client-" + phase
+            result = "/tmp/" + summary.exercise_file(phase)
             command = shlex.join(["/usr/bin/python3", "/tmp/resource-workload.py",
                                   "exercise", ",".join(self.nodes), str(starts + 100_000_000), str(seconds)])
-            self.ssh(first, "sudo systemd-run --quiet --no-block --unit=resource-client "
-                     f"--property=StandardOutput=file:/tmp/resource-results.json {command}",
+            self.ssh(first, f"sudo systemd-run --quiet --no-block --unit={client} "
+                     f"--property=StandardOutput=file:{result} {command}",
                      stdin=subprocess.DEVNULL)
 
         def collect(node):
             filename = self.output / f"{node}-{phase}.jsonl"
             with filename.open("wb") as stream:
-                remote = f"sudo python3 /tmp/resource-sample.py {self.units[node]} {node} {roles[node]} {phase} {seconds} {starts}"
-                self.ssh(node, remote, stdin=subprocess.DEVNULL, stdout=stream)
+                command = ["sudo", "python3", "/tmp/resource-sample.py", self.units[node], node,
+                           roles[node], phase, str(seconds), str(starts)]
+                if node in self.resident_pids:
+                    command.extend(["--resident-pid", str(self.resident_pids[node])])
+                else:
+                    command.append("--require-resident-shim")
+                if summary.has_checkpoints(self.timing, phase):
+                    command.extend(["--checkpoint-seconds", str(self.timing["checkpoint_s"])])
+                self.ssh(node, shlex.join(command), stdin=subprocess.DEVNULL, stdout=stream)
 
         self.per_node(collect)
-        if phase == "peak":
-            with (self.output / "exercise.json").open("wb") as stream:
+        if phase.startswith("peak"):
+            exercise = self.output / summary.exercise_file(phase)
+            with exercise.open("wb") as stream:
                 self.ssh(first, "for _ in $(seq 1 10); do "
-                         "if test -s /tmp/resource-results.json; then cat /tmp/resource-results.json; exit; fi; "
-                         "sleep 1; done; sudo journalctl -u resource-client --no-pager >&2; exit 1",
+                         f"if test -s {result}; then cat {result}; exit; fi; "
+                         f"sleep 1; done; sudo journalctl -u {client} --no-pager >&2; exit 1",
                          stdout=stream)
-            json.loads((self.output / "exercise.json").read_bytes())
+            summary.check_exercise(exercise, summary.read(exercise), len(self.nodes), seconds)
 
     def save_evidence(self, node):
         if not (Path(os.environ["BENCH_WORK"]) / "vms" / node / "port").is_file():
@@ -375,61 +420,60 @@ Restart=on-failure
             self.workload("hpa")
             return
 
-        time.sleep(SETTLE_SECONDS)
+        self.measure(prepare)
+        if self.profile:
+            if not self.timing["recovery_s"]:
+                self.workload("cleanup")
+            for node in profiled_nodes:
+                self.capture_profile(node, "sampling")
+
+    def measure(self, prepare):
+        time.sleep(self.timing["settle_s"])
         roles = self.roles(prepare)
         if self.training_leader and roles[self.training_leader] != "leader":
             raise RuntimeError("the instrumented node did not become the elected leader")
         if self.expected_sha:
             self.per_node(lambda node: self.verify_binary(node, "before-sampling"))
-        self.sample("idle", roles, IDLE_SECONDS)
-        idle_end = self.workload("snapshot")
-        (self.output / "snapshot.json").replace(self.output / "idle-end.json")
-        self.sample("peak", roles, WORKLOAD_SECONDS)
-        peak_end = self.workload("snapshot")
-        (self.output / "snapshot.json").replace(self.output / "peak-end.json")
-        if self.expected_sha:
-            self.per_node(lambda node: self.verify_binary(node, "after-sampling"))
-        for snapshot in [idle_end, peak_end]:
+        identities = {}
+        for phase, seconds in summary.phase_windows(self.timing):
+            if phase.startswith("recovery"):
+                self.delete_load()
+            self.sample(phase, roles, seconds)
+            snapshot = self.workload("snapshot")
+            (self.output / "snapshot.json").replace(self.output / f"{phase}-end.json")
             if self.roles(snapshot) != roles or snapshot["raft_term"] != prepare["raft_term"]:
                 raise RuntimeError("Raft roles or term changed during the measurement")
-        if os.environ.get("BENCH_RESOURCE_MEASUREMENT") and any(
-            event.get("reason") == "Pulling" for event in peak_end["events"]
-        ):
-            raise RuntimeError("unexpected image pull in the benchmark fixture")
-        for node in self.nodes:
-            samples = []
-            for phase, seconds in [("idle", IDLE_SECONDS), ("peak", WORKLOAD_SECONDS)]:
-                rows = [json.loads(line) for line in (self.output / f"{node}-{phase}.jsonl").read_text().splitlines()]
-                if [row["tick"] for row in rows] != list(range(seconds + 1)):
-                    raise RuntimeError(f"missing {phase} samples on {node}")
-                times = [row["monotonic_ns"] for row in rows]
-                if any(abs((b - a) - 1_000_000_000) > 200_000_000 for a, b in zip(times, times[1:])):
-                    raise RuntimeError(f"{node} missed a one-second sampling interval during {phase}")
-                samples.extend(rows)
-            for key in ["process", "shim"]:
-                if len({(row[key]["pid"], row[key]["start_ticks"]) for row in samples}) != 1:
-                    raise RuntimeError(f"{node} {key} restarted during measurement")
-            if self.expected_sha:
-                for stage in ["before-sampling", "after-sampling"]:
-                    receipt = json.loads((self.output / f"{node}-{stage}-identity.json").read_text())
-                    if receipt["pid"] != samples[0]["process"]["pid"]:
-                        raise RuntimeError(f"{node} sampled PID differs from the verified executable PID")
-        if self.expected_sha:
-            exercise = json.loads((self.output / "exercise.json").read_text())
-            counts = exercise["http_requests"]
-            if exercise["deployment_replicas"] != len(self.nodes) or len(counts) != len(self.nodes) or any(
-                count != WORKLOAD_SECONDS * 5 for count in counts.values()
+            if os.environ.get("BENCH_RESOURCE_MEASUREMENT") and any(
+                event.get("reason") == "Pulling" for event in snapshot["events"]
             ):
-                raise RuntimeError("shortfall in Ready deployment replicas or completed HTTP requests")
-            if self.expected_image:
-                from resource_summary import check_workload
+                raise RuntimeError("unexpected image pull in the benchmark fixture")
+            if self.timing["recovery_s"]:
+                expected = len(self.nodes) * (2 if phase.startswith("peak") else 1)
+                residents = summary.resident_ids(snapshot)
+                if (len(snapshot["pods"]) != expected or len(residents) != len(self.nodes)
+                        or residents != summary.resident_ids(prepare)):
+                    raise RuntimeError(f"resident Pods changed or wrong Pod count after {phase}")
 
-                check_workload(self.output, {"nodes": self.nodes, "peak_s": WORKLOAD_SECONDS},
-                               exercise, self.expected_image)
-        if self.profile:
-            self.workload("cleanup")
-            for node in profiled_nodes:
-                self.capture_profile(node, "sampling")
+            for node in self.nodes:
+                with (self.output / f"{node}-{phase}.jsonl").open() as stream:
+                    rows = [json.loads(line) for line in stream]
+                summary.check_samples(rows, self.timing, node, phase, seconds)
+                for key in ("process", "shim"):
+                    identity = identities.setdefault((node, key), (rows[0][key]["pid"], rows[0][key]["start_ticks"]))
+                    if any((row[key]["pid"], row[key]["start_ticks"]) != identity for row in rows):
+                        raise RuntimeError(f"{node} {key} restarted during measurement")
+                if self.timing["recovery_s"]:
+                    self.resident_pids[node] = identities[node, "shim"][0]
+        if self.expected_sha:
+            self.per_node(lambda node: self.verify_binary(node, "after-sampling"))
+            for node in self.nodes:
+                for stage in ("before-sampling", "after-sampling"):
+                    receipt = summary.read(self.output / f"{node}-{stage}-identity.json")
+                    if receipt["pid"] != identities[node, "process"][0]:
+                        raise RuntimeError(f"{node} sampled PID differs from the verified executable PID")
+            if self.expected_image:
+                summary.check_workload(self.output, dict(self.timing, nodes=self.nodes),
+                                       summary.read(self.output / "exercise.json"), self.expected_image)
 
     def profile_path(self, node):
         return Path(self.profile) / f"{self.topology}-{node}.tar.gz"
@@ -512,7 +556,7 @@ Restart=on-failure
                     "expected_binary_sha256": self.expected_sha,
                     "shim_sha256": self.shim_sha, "expected_shim_sha256": self.expected_shim_sha,
                     "image_cache_policy": "preseeded" if os.environ.get("BENCH_RESOURCE_MEASUREMENT") else "setup",
-                    "settle_s": SETTLE_SECONDS, "idle_s": IDLE_SECONDS, "peak_s": WORKLOAD_SECONDS,
+                    **self.timing,
                     "interval_s": 1,
                     "host_load_at_start": load_at_start, "host_load_at_end": os.getloadavg(),
                 })
@@ -525,6 +569,7 @@ if __name__ == "__main__":
     parser.add_argument("port", type=int)
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path)
+    summary.add_timing_options(parser)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     Trial(**vars(args)).run()

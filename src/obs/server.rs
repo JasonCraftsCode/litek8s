@@ -93,13 +93,24 @@ impl Obs {
         }
     }
 
+    /// Forget only IDs explicitly evicted by this agent. A temporarily
+    /// absent ID can still be used without sending its labels again.
+    pub fn retire_node_ids(ids: &mut HashMap<u32, Option<u32>>, retired: &[u32]) {
+        for id in retired {
+            ids.remove(id);
+        }
+        if ids.capacity() > ids.len() * 4 + 64 {
+            ids.shrink_to(ids.len() * 2);
+        }
+    }
+
     /// A node's connection ended: its series end now.
     pub fn node_gone(&self, node: &str) {
         let _ = self.db.end_source(&format!("node/{node}"), tsdb::now_ms());
     }
 
     fn self_metrics(&self, api: &ApiState, node: &str) -> Vec<(Labels, f64)> {
-        let parsed = super::expo::parse(&api.render_metrics());
+        let parsed = api.collect_metrics();
         for (name, kind, help) in &parsed.metadata {
             self.db.set_metadata(name, kind, help);
         }
@@ -149,6 +160,45 @@ impl Obs {
             })
             .collect()
     }
+}
+
+#[test]
+fn collected_self_metrics_match_the_http_scrape() {
+    let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+    let expected = super::expo::parse(&api.render_metrics());
+    let actual = api.collect_metrics();
+    assert_eq!(actual.metadata, expected.metadata);
+    assert_eq!(actual.samples.len(), expected.samples.len());
+    for ((labels, value), (other, number)) in actual.samples.iter().zip(&expected.samples) {
+        assert_eq!(labels, other);
+        // Process memory may change between the two snapshots.
+        if labels[0].1 != "litek8s_process_resident_bytes" {
+            assert_eq!(value, number, "{labels:?}");
+        }
+    }
+    let obs = Obs::open(ObsConfig::default()).unwrap();
+    let samples = obs.self_metrics(&api, "server");
+    let metadata = obs.db.metadata();
+    for (name, kind, help) in expected.metadata {
+        assert_eq!(metadata[&name], (kind, help));
+    }
+    for ((labels, _), (mut expected, _)) in samples.iter().zip(expected.samples) {
+        expected.extend([("job".into(), "apiserver".into()), ("instance".into(), "server".into())]);
+        assert_eq!(labels, &expected);
+    }
+}
+
+#[test]
+fn retiring_agent_ids_keeps_live_and_refused_mappings() {
+    let mut ids: HashMap<_, _> = (0..1024).map(|id| (id, Some(id + 100))).collect();
+    ids.insert(0, None);
+    ids.insert(2, None);
+    let capacity = ids.capacity();
+    Obs::retire_node_ids(&mut ids, &(2..1025).collect::<Vec<_>>());
+    assert_eq!(ids, HashMap::from([(0, None), (1, Some(101))]));
+    assert!(ids.capacity() < capacity / 2);
+    Obs::retire_node_ids(&mut ids, &[0, 0]);
+    assert_eq!(ids, HashMap::from([(1, Some(101))]));
 }
 
 fn process_cpu_seconds() -> f64 {
@@ -289,11 +339,11 @@ pub async fn run(api: Arc<ApiState>, obs: Arc<Obs>) {
                     let _ = api.delete_named(alerts::GROUP, "silences", "", &done);
                 }
                 let _ = obs.db.append("alerts", next, obs.alerts_series());
-                let (receivers, errors) = alerts::receivers(api.store());
+                let (receivers, configured, errors) = alerts::receivers(api.store());
                 for e in errors {
                     eprintln!("obs: {e}");
                 }
-                obs.alerts.outgoing(&receivers, now)
+                obs.alerts.outgoing(&receivers, configured, now)
             };
             match term {
                 Some(term) => crate::kube::etcd::multi::in_term_sync(term, || {

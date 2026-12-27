@@ -1027,9 +1027,19 @@ fn command() -> clap::Command {
     Cli::command().version(Box::leak(crate::config::version_line().into_boxed_str()) as &'static str)
 }
 
+fn parse_command(mut matches: clap::ArgMatches) -> Result<Cli, clap::Error> {
+    let inherit_hpa_controller = matches.subcommand_matches("apiserver")
+        .and_then(|args| args.value_source("hpa_controller")) == Some(clap::parser::ValueSource::DefaultValue);
+    let mut cli = Cli::from_arg_matches_mut(&mut matches)?;
+    drop(matches);
+    if let Command::Apiserver { integrations, .. } = &mut cli.command {
+        integrations.inherit_hpa_controller = inherit_hpa_controller;
+    }
+    Ok(cli)
+}
+
 pub async fn run() -> Result<()> {
-    let matches = command().get_matches();
-    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let cli = parse_command(command().get_matches()).unwrap_or_else(|e| e.exit());
 
     if matches!(&cli.command, Command::Apiserver { .. } | Command::Agent { .. })
         && std::env::var_os("LITEK8S_HOST_TRUST").is_some() {
@@ -1090,8 +1100,6 @@ pub async fn run() -> Result<()> {
             audit,
             obs,
         } => {
-            integrations.inherit_hpa_controller = matches.subcommand_matches("apiserver")
-                .and_then(|args| args.value_source("hpa_controller")) == Some(clap::parser::ValueSource::DefaultValue);
             integrations.enable_csi = node_integrations.enable_csi;
             integrations.enable_dra = node_integrations.enable_dra;
             crate::kube::encryption::validate_backend(
@@ -1686,6 +1694,16 @@ mod main_help_tests {
         // The legacy daemon's commands and global flags are gone.
         for args in [&["litek8s", "agent"][..], &["litek8s", "serve"], &["litek8s", "get", "deployments"], &["litek8s", "--server", "127.0.0.1:6443", "top"], &["litek8s", "--socket-path", "/tmp/s", "tree"], &["litek8s", "tensor", "multiply"]] {
             assert!(<Cli as clap::Parser>::try_parse_from(args).is_err(), "{args:?} still parses");
+        }
+    }
+
+    #[test]
+    fn only_an_omitted_hpa_controller_inherits_the_cluster_setting() {
+        for (args, inherit) in [(&[][..], true), (&["--hpa-controller", "builtin"][..], false), (&["--hpa-controller", "disabled"][..], false)] {
+            let matches = Cli::command().try_get_matches_from(["litek8s", "apiserver"].into_iter().chain(args.iter().copied())).unwrap();
+            let cli = super::parse_command(matches).unwrap();
+            let super::Command::Apiserver { integrations, .. } = cli.command else { panic!("expected apiserver") };
+            assert_eq!(integrations.inherit_hpa_controller, inherit);
         }
     }
 

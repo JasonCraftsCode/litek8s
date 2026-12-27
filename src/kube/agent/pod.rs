@@ -15,7 +15,7 @@ use base64::Engine;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use super::cdi;
@@ -49,6 +49,7 @@ pub(crate) enum PodMsg {
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 const MIN_STOP_GRACE_SECONDS: u64 = 2;
 const CLEANUP_RETRY: Duration = Duration::from_secs(5);
+const MAX_RETIRED_ATTEMPTS: usize = 32;
 const TERMINAL_RELEASE_RETRY: Duration = Duration::from_secs(1);
 const EFFECTIVE_SERVICE_ENV: &str = "effective-v1:";
 
@@ -211,11 +212,17 @@ struct Worker<R: PodRuntime> {
     image_volume_setup: Option<tokio::task::JoinHandle<Result<HashMap<String, Prepared>, String>>>,
     image_volume_retry: Option<(Instant, String)>,
     sandbox: Option<SandboxInfo>,
+    /// A failed policy setup must be rolled back before another sandbox starts.
+    rejected_sandbox: Option<String>,
     microvm: bool,
     sandbox_stopped: bool,
     terminal: bool,
     pending_exits: HashSet<String>,
     exit_retry_at: Option<Instant>,
+    /// Attempts older than the current and previous log slots, by next retry.
+    retired: HashMap<String, Instant>,
+    /// One removal at a time. Its ID still counts toward the backlog limit.
+    retired_removal: JoinSet<(String, bool)>,
     init: Vec<Container>,
     main: Vec<Container>,
     /// Set once every init container has completed.
@@ -255,12 +262,11 @@ fn s<'a>(v: &'a Value, ptr: &str) -> &'a str {
     v.pointer(ptr).and_then(Value::as_str).unwrap_or_default()
 }
 
-pub(crate) async fn run<R: PodRuntime>(
+fn new_worker<R: PodRuntime>(
     agent: Arc<Agent<R>>,
     pod: Value,
     tx: mpsc::UnboundedSender<PodMsg>,
-    mut rx: mpsc::UnboundedReceiver<PodMsg>,
-) {
+) -> Worker<R> {
     let uid = s(&pod, "/metadata/uid").to_string();
     let can_resize = agent.runtime().supports_resize();
     let mut resize_requested = false;
@@ -291,7 +297,7 @@ pub(crate) async fn run<R: PodRuntime>(
     let mut w = Worker {
         dir: agent.config().root_dir.join("pods").join(&uid),
         node: agent.config().node.clone(),
-        agent: agent.clone(),
+        agent,
         ns: s(&pod, "/metadata/namespace").to_string(),
         name: s(&pod, "/metadata/name").to_string(),
         init: containers("/spec/initContainers", true, Some("initContainerStatuses")),
@@ -311,11 +317,14 @@ pub(crate) async fn run<R: PodRuntime>(
         image_volume_setup: None,
         image_volume_retry: None,
         sandbox: None,
+        rejected_sandbox: None,
         microvm: false,
         sandbox_stopped: false,
         terminal: finished,
         pending_exits: HashSet::new(),
         exit_retry_at: None,
+        retired: HashMap::new(),
+        retired_removal: JoinSet::new(),
         failed: None,
         blocked: None,
         start_time: s(&pod, "/status/startTime").to_string(),
@@ -336,6 +345,17 @@ pub(crate) async fn run<R: PodRuntime>(
     if w.init.is_empty() {
         w.initialized = true;
     }
+    w
+}
+
+pub(crate) async fn run<R: PodRuntime>(
+    agent: Arc<Agent<R>>,
+    pod: Value,
+    tx: mpsc::UnboundedSender<PodMsg>,
+    mut rx: mpsc::UnboundedReceiver<PodMsg>,
+) {
+    let mut w = new_worker(agent.clone(), pod, tx);
+    let finished = w.terminal;
     let mut adopted = false;
     let mut sandbox_check = None;
     let mut resize_at = None;
@@ -345,7 +365,8 @@ pub(crate) async fn run<R: PodRuntime>(
     let deleting = |pod: &Value| pod.pointer("/metadata/deletionTimestamp").is_some_and(|v| !v.is_null());
     let mut guard = agent.netpol().map(|policy| policy.watch_guard());
     let (removed, force) = loop {
-        if !adopted {
+        // Drain an oversized inventory in batches before choosing log slots again.
+        if !adopted && w.retired.is_empty() {
             match w.adopt().await {
                 Ok(()) => adopted = true,
                 Err(error) => {
@@ -354,7 +375,7 @@ pub(crate) async fn run<R: PodRuntime>(
                 }
             }
         }
-        if adopted && deleting(&w.pod) {
+        if (adopted || !w.retired.is_empty()) && deleting(&w.pod) {
             break (false, false);
         }
         if adopted && w.exit_retry_at.is_some_and(|at| at <= Instant::now()) {
@@ -408,6 +429,7 @@ pub(crate) async fn run<R: PodRuntime>(
             sandbox_check = None;
         }
         let wake = w.wake_at.take().into_iter().chain(w.exit_retry_at).min();
+        let cleanup = w.retired.iter().min_by_key(|(_, at)| **at);
         tokio::select! {
             msg = rx.recv() => match msg {
                 None => break (false, false),
@@ -483,6 +505,17 @@ pub(crate) async fn run<R: PodRuntime>(
                 }
             }, if w.untrusted() && guard.is_some() => {}
             _ = sleep_until(wake) => {}
+            _ = sleep_until(cleanup.map(|(_, at)| *at)), if cleanup.is_some() && w.retired_removal.is_empty() => {
+                let id = cleanup.unwrap().0.clone();
+                w.retired_removal.spawn(Worker::remove_retired(agent.runtime().clone(), id));
+            }
+            Some(result) = w.retired_removal.join_next(), if !w.retired_removal.is_empty() => {
+                match result {
+                    Ok((id, true)) => { w.retired.remove(&id); }
+                    Ok((id, false)) => { w.retired.insert(id, Instant::now() + CLEANUP_RETRY); }
+                    Err(error) => eprintln!("node-agent: old container removal task failed: {error}"),
+                }
+            }
             _ = sleep_until(sandbox_check) => {
                 sandbox_check = None;
                 if let Some(id) = w.sandbox.as_ref().map(|sb| sb.id.clone()) {
@@ -1113,6 +1146,17 @@ impl<R: PodRuntime> Worker<R> {
         ])
     }
 
+    async fn remove_retired(runtime: Arc<R>, id: String) -> (String, bool) {
+        let result = runtime.remove(&id).await;
+        // A lost reply can hide success, and a runtime may acknowledge a
+        // removal still in progress. Only forget a confirmed absence.
+        let gone = matches!(runtime.inspect(&id).await, Ok(None));
+        if !gone && let Err(error) = result {
+            eprintln!("node-agent: removing old container {id}: {error:#}");
+        }
+        (id, gone)
+    }
+
     /// Pick up a sandbox and container attempts left by a previous agent
     /// (the API server restarted with its pods intact).
     async fn adopt(&mut self) -> anyhow::Result<()> {
@@ -1295,8 +1339,11 @@ impl<R: PodRuntime> Worker<R> {
                 slot.previous_id = Some(previous.id.clone());
             }
         }
+        // Re-list overflow after this batch drains. Never await old removals
+        // on the Pod worker, including during adoption.
         for c in mine.iter().filter(|c| !stopped && !is_sandbox(c) && !kept.contains(&c.id)) {
-            let _ = runtime.remove(&c.id).await;
+            anyhow::ensure!(self.retired.len() < MAX_RETIRED_ATTEMPTS, "old container removals still pending");
+            self.retired.insert(c.id.clone(), Instant::now());
         }
         // A later attempt proves that preceding plain init containers ran.
         // Their allocations may already be shared with that attempt.
@@ -1652,6 +1699,28 @@ impl<R: PodRuntime> Worker<R> {
             return;
         }
         self.blocked = None;
+        if let Err(error) = self.rollback_rejected_sandbox().await {
+            self.failed_sandbox(error).await;
+            return;
+        }
+        if self.sandbox.is_none() {
+            // A dead sandbox can leave its workloads alive. Preserve their
+            // log slots and confirm their exits before launching replacements.
+            let lost: Vec<_> = self.init.iter().chain(&self.main)
+                .filter(|c| c.running()).filter_map(|c| c.id.clone()).collect();
+            for id in lost {
+                let _ = self.agent.runtime().stop(&id, Duration::from_secs(1)).await;
+                self.on_exit(&id).await;
+            }
+            // StopContainer can succeed before the process exits.
+            if self.init.iter().chain(&self.main).any(Container::running) {
+                self.wake_in(TERMINAL_RELEASE_RETRY);
+                return;
+            }
+            if matches!(self.phase(), "Succeeded" | "Failed") {
+                return;
+            }
+        }
         if self.untrusted() {
             let guarded = self.agent.runtime().scheme() == "crun"
                 && self.agent.netpol().is_some_and(|policy| policy.guard_ready(&self.uid))
@@ -2067,6 +2136,19 @@ impl<R: PodRuntime> Worker<R> {
         self.wake_in(Duration::from_secs(3));
     }
 
+    async fn rollback_rejected_sandbox(&mut self) -> anyhow::Result<()> {
+        let Some(id) = &self.rejected_sandbox else { return Ok(()) };
+        self.agent.runtime().remove(id).await.context("rolling back a rejected sandbox")?;
+        if crate::kube::egress::selected(&self.pod) {
+            super::netpol::release_egress(id).await?;
+        }
+        if let Some(policy) = self.agent.netpol() {
+            policy.unregister(&self.uid);
+        }
+        self.rejected_sandbox = None;
+        Ok(())
+    }
+
     async fn run_sandbox(&mut self, runtime_handler: String, shared_vm: Option<super::runtime::SharedVmSpec>) -> anyhow::Result<SandboxInfo> {
         let mut labels = self.labels();
         labels.insert(LABEL_ROLE.into(), "sandbox".into());
@@ -2224,13 +2306,8 @@ impl<R: PodRuntime> Worker<R> {
         if let Err(error) = self.protect_sandbox(&sandbox).await {
             // A timeout may have committed the nft batch. Retain it if
             // removal fails, otherwise undo both tables before retrying.
-            self.agent.runtime().remove(&sandbox.id).await.context("rolling back a rejected sandbox")?;
-            if crate::kube::egress::selected(&self.pod) {
-                super::netpol::release_egress(&sandbox.id).await?;
-            }
-            if let Some(policy) = self.agent.netpol() {
-                policy.unregister(&self.uid);
-            }
+            self.rejected_sandbox = Some(sandbox.id);
+            self.rollback_rejected_sandbox().await?;
             return Err(error.context("network policy"));
         }
         self.agent.track_container(&sandbox.id, &self.uid);
@@ -2278,6 +2355,11 @@ impl<R: PodRuntime> Worker<R> {
         }
         let (image, policy, new_pull) = {
             let c = if init { &self.init[i] } else { &self.main[i] };
+            // Bound cleanup during a prolonged runtime outage without
+            // dropping an ID. A successful retry wakes reconciliation.
+            if c.id.is_some() && c.previous_id.is_some() && self.retired.len() >= MAX_RETIRED_ATTEMPTS {
+                return false;
+            }
             if self.sandbox_supports_resize() && !c.ephemeral && c.start_resources.is_none() {
                 return false;
             }
@@ -2373,11 +2455,8 @@ impl<R: PodRuntime> Worker<R> {
                 if let Some(current) = c.id.take()
                     && let Some(old) = c.previous_id.replace(current)
                 {
-                    let rt = self.agent.runtime().clone();
                     self.agent.untrack_container(&old);
-                    tokio::spawn(async move {
-                        let _ = rt.remove(&old).await;
-                    });
+                    self.retired.insert(old, Instant::now());
                 }
                 c.attempts += 1;
                 self.agent.track_container(&id, &uid);
@@ -2955,14 +3034,6 @@ impl<R: PodRuntime> Worker<R> {
                 }
                 if !matches!(self.phase(), "Succeeded" | "Failed") {
                     self.reset_microvm_init();
-                }
-                return;
-            }
-            for c in self.init.iter_mut().chain(self.main.iter_mut()) {
-                if let Some(cid) = c.id.clone() {
-                    if c.running() {
-                        let _ = self.agent.runtime().stop(&cid, Duration::from_secs(1)).await;
-                    }
                 }
             }
             return;
@@ -3878,6 +3949,8 @@ impl<R: PodRuntime> Worker<R> {
     }
 
     async fn teardown(&mut self, force: bool, mut removed: bool, messages: &mut mpsc::UnboundedReceiver<PodMsg>) {
+        // Inventory cleanup below takes over any unfinished removal.
+        self.retired_removal.shutdown().await;
         self.cancel_image_volume_setup().await;
         let rt = self.agent.runtime().clone();
         let initial_deadline = teardown_deadline(&self.pod, force);
@@ -3982,6 +4055,11 @@ impl<R: PodRuntime> Worker<R> {
         if let Some(np) = self.agent.netpol() {
             // Before the address is released and given to another pod.
             np.unregister(&self.uid);
+        }
+        // A failed egress rollback can outlive the sandbox in runtime.list().
+        while let Err(error) = self.rollback_rejected_sandbox().await {
+            eprintln!("node-agent: rolling back sandbox of pod {}/{}: {error:#}", self.ns, self.name);
+            tokio::time::sleep(TERMINAL_RELEASE_RETRY).await;
         }
         let grace = Duration::from_secs(MIN_STOP_GRACE_SECONDS);
         while let Err(error) = self.remove_runtime_objects(grace).await {
@@ -4270,7 +4348,7 @@ mod tests {
                 "metadata": {"uid": "uid", "name": "pod", "namespace": "ns"},
                 "spec": {
                     "nodeName": "node",
-                    "restartPolicy": "Never",
+                    "restartPolicy": if matches!(backend, Microvm) { "Always" } else { "Never" },
                     "volumes": [{"name": "data", "emptyDir": {}}],
                     "containers": [{"name": "app", "image": "cached:test", "imagePullPolicy": "Never",
                         "volumeMounts": [{"name": "data", "mountPath": "/data"}]}],
@@ -4337,6 +4415,10 @@ mod tests {
                                     let sandbox = format!("sb-{}", agent.runtime().sandboxes.lock().unwrap()[0].name);
                                     let expected = (sandbox.clone(), volumes::microvm_empty_dir_volume("uid", "data"));
                                     assert_eq!(agent.runtime().prepared_volume_roots.lock().unwrap().as_slice(), [expected]);
+                                    // The guest and its workload disappear together. The fake
+                                    // runtime otherwise reports the old attempt as running forever.
+                                    let id = agent.container_id("uid", "app", false).unwrap();
+                                    agent.runtime().containers.lock().unwrap().remove(&id).unwrap();
                                     agent.workers.lock().unwrap()["uid"].send(PodMsg::Died(sandbox)).unwrap();
                                     recreating_microvm = true;
                                 }
@@ -5849,6 +5931,206 @@ mod tests {
         assert_eq!(agent.container_id("pod-1", "app", false), Ok(id));
         tx.send(PodMsg::Delete { force: false }).unwrap();
         worker.await.unwrap();
+    }
+
+    fn lifecycle_agent(root: &Path) -> Arc<Agent<FakeRuntime>> {
+        Agent::new(FakeRuntime::default(), AgentConfig {
+            node_name: "test".into(), root_dir: root.into(), node: json!({"metadata": {"name": "test"}}),
+            node_ip: "10.0.0.1".into(), devices: Default::default(), enable_csi: false,
+            enable_dra: false, service_dataplane: Default::default(),
+        })
+    }
+
+    fn lifecycle_pod() -> Value {
+        json!({
+            "metadata": {"uid": "pod-1", "name": "job", "namespace": "app"},
+            "spec": {"restartPolicy": "Always", "containers": [{"name": "app", "image": "cached:test"}]},
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_retired_removal_does_not_block_pod_updates() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        use RuntimeContainerState::{Exited, Running};
+
+        let root = tempfile::tempdir()?;
+        let agent = lifecycle_agent(root.path());
+        let _frames = agent.install_test_link();
+        let mut pod = lifecycle_pod();
+        let runtime = agent.runtime();
+        let uid = "pod-1";
+        let labels = HashMap::from([(LABEL_POD_UID.into(), uid.into())]);
+        runtime.listed.lock().unwrap().extend([
+            RuntimeContainer { id: "sandbox".into(), state: Running, labels: HashMap::from([
+                (LABEL_POD_UID.into(), uid.into()), (LABEL_ROLE.into(), "sandbox".into()),
+            ]) },
+            RuntimeContainer { id: "old-1".into(), state: Exited, labels: labels.clone() },
+            RuntimeContainer { id: "old-2".into(), state: Exited, labels },
+        ]);
+
+        // Hold the fake runtime inside remove(), after it counts the call.
+        let (locked, ready) = oneshot::channel();
+        let (release, gate) = oneshot::channel();
+        let rt = runtime.clone();
+        let holder = tokio::task::spawn_blocking(move || {
+            let _guard = rt.remove_errors.lock().unwrap();
+            locked.send(()).unwrap();
+            let _ = gate.blocking_recv();
+        });
+        ready.await?;
+        agent.upsert(pod.clone());
+        until("a retired removal to start", || runtime.remove_attempts.load(Ordering::Relaxed) > 0).await;
+        pod["metadata"]["labels"] = json!({"updated": "yes"});
+        agent.upsert(pod);
+        tokio::time::timeout(Duration::from_secs(2), until("updated Pod view", || {
+            agent.views.lock().unwrap().get(uid).is_some_and(|v| v.labels.contains_key("updated"))
+        })).await?;
+        assert_eq!(runtime.remove_attempts.load(Ordering::Relaxed), 1);
+        release.send(()).unwrap();
+        holder.await?;
+        until("both old containers to be removed", || runtime.removed.lock().unwrap().len() == 2).await;
+        agent.tell(uid, PodMsg::Delete { force: true });
+        until("worker teardown", || !agent.has_worker(uid)).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn teardown_retries_rejected_sandbox_missing_from_inventory() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let agent = lifecycle_agent(root.path());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut worker = new_worker(agent.clone(), lifecycle_pod(), tx);
+        // Removal already succeeded, but the policy rollback was incomplete.
+        worker.rejected_sandbox = Some("rejected".into());
+        assert!(agent.runtime().list().await?.is_empty());
+        tokio::time::timeout(Duration::from_secs(2), worker.teardown(true, true, &mut rx)).await?;
+        assert!(worker.rejected_sandbox.is_none());
+        assert_eq!(*agent.runtime().removed.lock().unwrap(), ["rejected"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lost_sandbox_waits_for_confirmed_exit_after_successful_stop() -> anyhow::Result<()> {
+        use RuntimeContainerState::{Exited, Running};
+
+        let root = tempfile::tempdir()?;
+        let agent = lifecycle_agent(root.path());
+        let _frames = agent.install_test_link();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut worker = new_worker(agent.clone(), lifecycle_pod(), tx);
+        worker.main[0].id = Some("old".into());
+        worker.main[0].state = State::Running { started_at: now_str() };
+        let runtime = agent.runtime();
+        runtime.inspect_results.lock().unwrap().insert("old".into(), [
+            Ok(Some(ContainerInfo { state: Running, ..Default::default() })),
+            Err(anyhow::anyhow!("transient inspection failure")),
+            Ok(Some(ContainerInfo { state: Exited, exit_code: Some(1), ..Default::default() })),
+        ].into());
+        for _ in 0..2 {
+            worker.step().await;
+            assert!(worker.main[0].running());
+            assert!(runtime.sandboxes.lock().unwrap().is_empty());
+            assert!(worker.wake_at.take().is_some());
+        }
+        worker.step().await;
+        assert_eq!(runtime.sandboxes.lock().unwrap().len(), 1);
+        assert_eq!(*runtime.stopped.lock().unwrap(), ["old", "old", "old"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lost_sandbox_retries_workload_stop_before_replacement() {
+        use RuntimeContainerState::{Exited, Running};
+        let root = tempfile::tempdir().unwrap();
+        let runtime = FakeRuntime::default();
+        let spec = json!({"name": "app", "image": "cached:test"});
+        let uid = "pod-1";
+        runtime.listed.lock().unwrap().extend([
+            RuntimeContainer { id: "sandbox".into(), state: Running, labels: HashMap::from([
+                (LABEL_POD_UID.into(), uid.into()), (LABEL_ROLE.into(), "sandbox".into()),
+            ]) },
+            RuntimeContainer { id: "old".into(), state: Running, labels: HashMap::from([
+                (LABEL_POD_UID.into(), uid.into()), (LABEL_CONTAINER.into(), "app".into()),
+                (LABEL_HASH.into(), Worker::<FakeRuntime>::container_hash(&spec)),
+            ]) },
+        ]);
+        let agent = Agent::new(runtime, AgentConfig {
+            node_name: "test".into(), root_dir: root.path().into(), node: json!({"metadata": {"name": "test"}}),
+            node_ip: "10.0.0.1".into(), devices: Default::default(), enable_csi: false,
+            enable_dra: false, service_dataplane: Default::default(),
+        });
+        let mut frames = agent.install_test_link();
+        agent.upsert(json!({
+            "metadata": {"uid": uid, "name": "job", "namespace": "app"},
+            "spec": {"restartPolicy": "Always", "containers": [spec]},
+        }));
+        wait_for_pod_status(&mut frames, "old workload", |status| status["phase"] == "Running").await;
+        let runtime = agent.runtime();
+        *runtime.stop_errors.lock().unwrap() = 1;
+        runtime.listed.lock().unwrap()[0].state = Exited;
+        agent.tell(uid, PodMsg::Died("sandbox".into()));
+        until("first failed stop", || *runtime.stop_errors.lock().unwrap() == 0).await;
+        assert!(runtime.sandboxes.lock().unwrap().is_empty());
+        until("replacement workload", || !runtime.started.lock().unwrap().is_empty()).await;
+        assert_eq!(*runtime.stop_calls.lock().unwrap(), ["old", "old"]);
+        assert_eq!(agent.container_id(uid, "app", true).as_deref(), Ok("old"));
+        agent.tell(uid, PodMsg::Delete { force: true });
+        until("worker teardown", || !agent.has_worker(uid)).await;
+    }
+
+    #[tokio::test]
+    async fn retries_retired_attempts_without_disturbing_current_or_previous_logs() -> anyhow::Result<()> {
+        use RuntimeContainerState::{Exited, Running};
+
+        let root = tempfile::tempdir()?;
+        let runtime = FakeRuntime::default();
+        let spec = json!({"name": "app", "image": "cached:test"});
+        let uid = "pod-1";
+        let attempt = |id: &str, number: u32, state| RuntimeContainer {
+            id: id.into(), state, labels: HashMap::from([
+                (LABEL_POD_UID.into(), uid.into()),
+                (LABEL_CONTAINER.into(), "app".into()),
+                (LABEL_ATTEMPT.into(), number.to_string()),
+                (LABEL_HASH.into(), Worker::<FakeRuntime>::container_hash(&spec)),
+            ]),
+        };
+        runtime.listed.lock().unwrap().extend([
+            RuntimeContainer { id: "sandbox".into(), state: Running, labels: HashMap::from([
+                (LABEL_POD_UID.into(), uid.into()), (LABEL_ROLE.into(), "sandbox".into()),
+            ]) },
+            attempt("retired", 0, Exited),
+            attempt("previous", 1, Exited),
+            attempt("current", 2, Running),
+        ]);
+        *runtime.remove_errors.lock().unwrap() = 2;
+        let agent = Agent::new(runtime, AgentConfig {
+            node_name: "test".into(), root_dir: root.path().into(), node: json!({"metadata": {"name": "test"}}),
+            node_ip: "10.0.0.1".into(), devices: Default::default(), enable_csi: false,
+            enable_dra: false, service_dataplane: Default::default(),
+        });
+        let mut frames = agent.install_test_link();
+        agent.upsert(json!({
+            "metadata": {"uid": uid, "name": "job", "namespace": "app"},
+            "spec": {"restartPolicy": "Always", "containers": [spec]},
+        }));
+        wait_for_pod_status(&mut frames, "adopted attempt", |status| status["phase"] == "Running").await;
+        let runtime = agent.runtime();
+        assert!(runtime.removed.lock().unwrap().is_empty());
+        // Rotate again while the failed adoption cleanup is still pending.
+        runtime.listed.lock().unwrap()[3].state = Exited;
+        agent.tell(uid, PodMsg::Died("current".into()));
+        until("both initial removals", || *runtime.remove_errors.lock().unwrap() == 0).await;
+        until("retry of both old attempts", || runtime.removed.lock().unwrap().len() >= 2).await;
+        let mut removed = runtime.removed.lock().unwrap().clone();
+        removed.sort();
+        assert_eq!(removed, ["previous", "retired"]);
+        assert_eq!(runtime.remove_attempts.load(std::sync::atomic::Ordering::Relaxed), 4);
+        assert_eq!(agent.container_id(uid, "app", true).as_deref(), Ok("current"));
+        let id = agent.container_id(uid, "app", false).unwrap();
+        assert!(runtime.containers.lock().unwrap().contains_key(&id));
+        agent.tell(uid, PodMsg::Delete { force: true });
+        until("worker teardown", || !agent.has_worker(uid)).await;
+        Ok(())
     }
 
     #[tokio::test]

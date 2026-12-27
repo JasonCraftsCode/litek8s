@@ -10225,29 +10225,43 @@ impl ApiState {
     /// `/metrics`
     pub(crate) fn render_metrics(&self) -> String {
         let mut out = String::new();
-        self.metrics.render(&mut out);
-        out.push_str(&self.request_metrics.render());
-        self.apf.render(&mut out);
-        if let Some(audit) = &self.audit {
-            audit.render_metrics(&mut out);
-        }
-        if self.integrations().enable_rollout_policy {
-            super::controllers::rollout::render_metrics(self, &mut out);
-        }
-        let st = self.store.stats();
-        metrics::gauge(&mut out, "litek8s_store_objects", st.objects);
-        metrics::gauge(&mut out, "litek8s_store_object_bytes", st.object_bytes);
-        metrics::gauge(&mut out, "litek8s_store_resource_version", st.resource_version);
-        metrics::gauge(&mut out, "litek8s_store_wal_records", st.wal_records);
-        metrics::gauge(&mut out, "litek8s_store_wal_bytes", st.wal_bytes);
-        metrics::gauge(&mut out, "litek8s_store_compactions_total", st.compactions);
-        metrics::gauge(&mut out, "litek8s_store_history_entries", st.history_entries);
-        metrics::gauge(&mut out, "litek8s_store_history_bytes", st.history_bytes);
-        metrics::gauge(&mut out, "litek8s_store_feed_receivers", st.feed_receivers);
-        metrics::gauge(&mut out, "litek8s_agent_connections", self.hub.connected_count());
-        metrics::gauge(&mut out, "litek8s_agent_streams", self.hub.stream_count());
-        metrics::gauge(&mut out, "litek8s_process_resident_bytes", metrics::rss_bytes());
+        self.emit_metrics(&mut out);
         out
+    }
+
+    /// The same samples and metadata for the embedded TSDB.
+    pub(crate) fn collect_metrics(&self) -> crate::obs::expo::Parsed {
+        let mut out = crate::obs::expo::Parsed::default();
+        self.emit_metrics(&mut out);
+        out
+    }
+
+    fn emit_metrics(&self, out: &mut impl metrics::Sink) {
+        self.metrics.emit(out);
+        self.request_metrics.emit(out);
+        // These components currently expose only Prometheus text.
+        out.text_only(|text| {
+            self.apf.render(text);
+            if let Some(audit) = &self.audit {
+                audit.render_metrics(text);
+            }
+            if self.integrations().enable_rollout_policy {
+                super::controllers::rollout::render_metrics(self, text);
+            }
+        });
+        let st = self.store.stats();
+        out.gauge("litek8s_store_objects", st.objects);
+        out.gauge("litek8s_store_object_bytes", st.object_bytes);
+        out.gauge("litek8s_store_resource_version", st.resource_version);
+        out.gauge("litek8s_store_wal_records", st.wal_records);
+        out.gauge("litek8s_store_wal_bytes", st.wal_bytes);
+        out.gauge("litek8s_store_compactions_total", st.compactions);
+        out.gauge("litek8s_store_history_entries", st.history_entries);
+        out.gauge("litek8s_store_history_bytes", st.history_bytes);
+        out.gauge("litek8s_store_feed_receivers", st.feed_receivers);
+        out.gauge("litek8s_agent_connections", self.hub.connected_count());
+        out.gauge("litek8s_agent_streams", self.hub.stream_count());
+        out.gauge("litek8s_process_resident_bytes", metrics::rss_bytes());
     }
 }
 

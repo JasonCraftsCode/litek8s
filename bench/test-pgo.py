@@ -19,48 +19,76 @@ workload = runpy.run_path(str(HERE / "node/pgo_workload.py"))
 
 
 class RoleMap(unittest.TestCase):
-    def test_optimize_generates_roles_but_only_uses_them_on_request(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder).resolve()
-            out = root / "out"
-            (out / "raw").mkdir(parents=True)
-            for role in ("worker", "follower", "single", "leader", "shim"):
-                (out / "raw" / f"{role}-1.profraw").touch()
-            (root / "bench").mkdir()
-            script = root / "bench/pgo-build.sh"
-            script.symlink_to(HERE / "pgo-build.sh")
+    def build_fixture(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name).resolve()
+        out = root / "out"
+        (out / "raw").mkdir(parents=True)
+        for role in ("worker", "follower", "single", "leader", "shim"):
+            (out / "raw" / f"{role}-1.profraw").touch()
+        (root / "bench").mkdir()
+        script = root / "bench/pgo-build.sh"
+        script.symlink_to(HERE / "pgo-build.sh")
 
-            def tool(name, body):
-                path = root / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
-                path.chmod(0o755)
+        def tool(name, body):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/bin/sh\nset -eu\n" + body + "\n")
+            path.chmod(0o755)
 
-            tool("uname", "echo Linux")
-            tool("rustc", 'if [ "$1" = -vV ]; then echo "host: test"; else pwd; fi')
-            tool("lib/rustlib/test/bin/llvm-profdata", """
+        tool("uname", "echo Linux")
+        tool("rustc", 'if [ "$1" = -vV ]; then echo "host: test"; else pwd; fi')
+        tool("lib/rustlib/test/bin/llvm-profdata", """
 if [ "$1" = merge ]; then touch "$3"; else
     echo 'Total count: 1'
     echo '  shared:'
     echo '    Block counts: [1]'
 fi""")
-            tool("dev/cargo", """
+        tool("dev/cargo", """
 if [ "$1" = --print-target ]; then echo test; exit; fi
 dir=$CARGO_TARGET_DIR/test/release
 mkdir -p "$dir"
 echo "${LITEK8S_PGO_ROLES-unset}" > "$dir/litek8s"
-touch "$dir/litek8s-shim" """)
-            (root / "dev/pgo").symlink_to(HERE.parent / "dev/pgo")
-            roles = out / "kubernetes.roles.gz"
-            for value, expected in [(None, "unset"), ("off", "off"), ("auto", str(roles)), ("custom.gz", "custom.gz")]:
-                with self.subTest(value=value):
-                    env = {"PATH": f"{root}{os.pathsep}{os.environ['PATH']}"}
-                    if value is not None:
-                        env["LITEK8S_PGO_ROLES"] = value
-                    subprocess.run(["bash", script, "optimize", out], env=env, check=True, stdout=subprocess.PIPE)
-                    self.assertEqual(gzip.decompress(roles.read_bytes()), b"shared follower leader single worker\n")
-                    self.assertEqual((out / "optimize").read_text().strip(), expected)
-                    roles.unlink()
+echo "${CARGO_PROFILE_RELEASE_CODEGEN_UNITS-unset} ${CARGO_PROFILE_RELEASE_LTO-unset}" > "$dir/litek8s-shim"
+""")
+        (root / "dev/pgo").symlink_to(HERE.parent / "dev/pgo")
+        return script, out, f"{root}{os.pathsep}{os.environ['PATH']}"
+
+    def test_optimize_generates_roles_but_only_uses_them_on_request(self):
+        script, out, path = self.build_fixture()
+        roles = out / "kubernetes.roles.gz"
+        for value, expected in [(None, "unset"), ("off", "off"), ("auto", str(roles)), ("custom.gz", "custom.gz")]:
+            with self.subTest(value=value):
+                env = {"PATH": path}
+                if value is not None:
+                    env["LITEK8S_PGO_ROLES"] = value
+                subprocess.run(["bash", script, "optimize", out], env=env, check=True, stdout=subprocess.PIPE)
+                self.assertEqual(gzip.decompress(roles.read_bytes()), b"shared follower leader single worker\n")
+                self.assertEqual((out / "optimize").read_text().strip(), expected)
+                self.assertEqual((out / "optimize.shim").read_text().strip(), "unset unset")
+                roles.unlink()
+
+    def test_release_codegen_experiments_apply_to_training_and_optimization(self):
+        script, out, path = self.build_fixture()
+        for mode in ("train", "optimize"):
+            for cgu, lto in [("", ""), ("1", ""), ("", "fat"), ("2", "thin"), ("1", "off")]:
+                with self.subTest(mode=mode, cgu=cgu, lto=lto):
+                    env = dict(PATH=path, LITEK8S_PGO_CGU=cgu, LITEK8S_PGO_LTO=lto)
+                    result = subprocess.run(["bash", script, mode, out], env=env,
+                                            check=True, capture_output=True, text=True)
+                    self.assertEqual((out / f"{mode}.shim").read_text().strip(),
+                                     f"{cgu or 'unset'} {lto or 'unset'}")
+                    if cgu or lto:
+                        self.assertIn(f"codegen-units={cgu or 'default'} lto={lto or 'default'}", result.stdout)
+                    else:
+                        self.assertNotIn("codegen-units=", result.stdout)
+        for name, value in [("CGU", "0"), ("CGU", "-1"), ("LTO", "full")]:
+            key = f"LITEK8S_PGO_{name}"
+            result = subprocess.run(["bash", script, "train", out], env={"PATH": path, key: value},
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(key, result.stderr)
 
     def test_repeated_merge_uses_current_workloads_and_rejects_missing_counts(self):
         with tempfile.TemporaryDirectory() as folder:

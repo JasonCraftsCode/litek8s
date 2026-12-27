@@ -167,7 +167,15 @@ struct ContainerBundle<'a> {
 
 struct Exec {
     code: watch::Receiver<Option<i64>>,
-    pty: Option<Arc<tokio::io::unix::AsyncFd<OwnedFd>>>,
+    // Only the I/O streams own the terminal. Retaining an exit code for
+    // inspection must not keep the master open.
+    pty: std::sync::Weak<tokio::io::unix::AsyncFd<OwnedFd>>,
+}
+
+impl Exec {
+    fn new(code: watch::Receiver<Option<i64>>, pty: Option<Arc<tokio::io::unix::AsyncFd<OwnedFd>>>) -> Self {
+        Self { code, pty: pty.as_ref().map(Arc::downgrade).unwrap_or_default() }
+    }
 }
 
 struct Inner {
@@ -1266,6 +1274,21 @@ impl CrunPods {
         Path::new(RUN_DIR).join("console").join(format!("{name}.sock"))
     }
 
+    fn exec_command(&self, meta: &ContainerMeta, exec_id: &str, command: Vec<String>, tty: bool)
+        -> Result<(tokio::process::Command, tempfile::TempPath)>
+    {
+        let dir = self.container_dir(&meta.id);
+        anyhow::ensure!(monitor_lifecycle::pid(&dir, meta)?.is_some(), "container {} is not running", meta.name);
+        let mut process = meta.process.clone();
+        process["args"] = json!(command);
+        process["terminal"] = json!(tty);
+        let file = tempfile::TempPath::try_from_path(dir.join(format!("exec-{exec_id}.json")))?;
+        std::fs::write(&file, serde_json::to_vec(&process)?).context("write crun exec process")?;
+        let mut cmd = tokio::process::Command::new(&self.inner.crun);
+        cmd.arg("--root").arg(&self.inner.state_root).arg("exec").arg("--process").arg(&file);
+        Ok((cmd, file))
+    }
+
     fn cgroup_dir(&self, rel: &str) -> PathBuf {
         self.inner.cgroup_root.join(rel.trim_start_matches('/'))
     }
@@ -1433,6 +1456,124 @@ fn pty_output(fd: Arc<tokio::io::unix::AsyncFd<OwnedFd>>) -> ByteStream {
         }
     })
     .boxed()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn exec_parent(stat: &[u8]) -> Option<i32> {
+    // The comm field can contain spaces, parentheses and non-UTF-8 bytes.
+    let end = stat.iter().rposition(|b| *b == b')')?;
+    let tail = std::str::from_utf8(&stat[end + 1..]).ok()?;
+    tail.split_ascii_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn kill_exec_tree(pid: i32, launcher: i32) {
+    use std::os::fd::AsRawFd;
+
+    fn pin_child(pid: i32, parent: i32) -> Option<OwnedFd> {
+        if pid <= 1 {
+            return None;
+        }
+        let fd = sys::pidfd_open(pid).ok()?;
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        (exec_parent(&stat) == Some(parent)).then_some(fd)
+    }
+
+    fn signal(fd: &OwnedFd, sig: i32) -> bool {
+        // SAFETY: fd remains open for the syscall and no siginfo is supplied.
+        unsafe {
+            libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), sig, std::ptr::null::<libc::siginfo_t>(), 0) == 0
+        }
+    }
+
+    // The launcher is unreaped. Pin and verify every edge below it, even
+    // when the exec or one of its children has started a new session.
+    let Some(root) = pin_child(pid, launcher) else { return };
+    let mut tree = vec![(pid, root)];
+    let mut next = 0;
+    while next < tree.len() {
+        let index = next;
+        next += 1;
+        let parent = tree[index].0;
+        // Quiesce forking while inspecting all threads' child lists.
+        if !signal(&tree[index].1, libc::SIGSTOP) {
+            continue;
+        }
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{parent}/task")) else { continue };
+        for task in tasks.flatten() {
+            let Ok(children) = std::fs::read_to_string(task.path().join("children")) else { continue };
+            for pid in children.split_ascii_whitespace().filter_map(|s| s.parse().ok()) {
+                if let Some(child) = pin_child(pid, parent)
+                    // The numeric parent PID must still belong to our pinned process.
+                    && signal(&tree[index].1, 0)
+                {
+                    tree.push((pid, child));
+                }
+            }
+        }
+    }
+    for (_, fd) in tree.iter().rev() {
+        signal(fd, libc::SIGKILL);
+    }
+}
+
+/// A probe owns its launcher through waitpid, including if an outer hook
+/// deadline or a worker shutdown cancels the future.
+struct ExecProbe {
+    child: tokio::process::Child,
+    #[cfg(target_os = "linux")]
+    pid_file: tempfile::TempPath,
+}
+
+impl ExecProbe {
+    fn spawn(mut cmd: tokio::process::Command, id: &str, _process_file: &Path) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        let pid_file = {
+            let path = tempfile::TempPath::try_from_path(_process_file.with_extension("pid"))?;
+            cmd.arg("--pid-file").arg(&path);
+            path
+        };
+        let child = cmd.arg(id).process_group(0).kill_on_drop(true).spawn().context("start crun exec probe")?;
+        Ok(Self {
+            child,
+            #[cfg(target_os = "linux")]
+            pid_file,
+        })
+    }
+
+    fn kill(&mut self) {
+        let Some(launcher) = self.child.id() else { return };
+        #[cfg(target_os = "linux")]
+        self.kill_exec_process(launcher);
+        // SAFETY: the unreaped launcher leads a private process group.
+        unsafe { libc::kill(-(launcher as i32), libc::SIGKILL) };
+        let _ = self.child.start_kill();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn kill_exec_process(&self, launcher: u32) {
+        let Some(pid) = std::fs::read_to_string(&self.pid_file).ok()
+            .and_then(|raw| raw.trim().parse().ok())
+        else { return };
+        kill_exec_tree(pid, launcher as i32);
+    }
+
+    async fn wait(&mut self, timeout: Duration) -> Result<bool> {
+        match tokio::time::timeout(timeout, self.child.wait()).await {
+            Ok(status) => Ok(status.context("wait for crun exec probe")?.success()),
+            Err(_) => {
+                self.kill();
+                self.child.wait().await.context("reap timed-out crun exec probe")?;
+                Ok(false)
+            }
+        }
+    }
+}
+
+impl Drop for ExecProbe {
+    fn drop(&mut self) {
+        self.kill();
+    }
 }
 
 impl PodRuntime for CrunPods {
@@ -1718,7 +1859,9 @@ impl PodRuntime for CrunPods {
         }
         .await;
         if let Err(e) = result {
-            let _ = self.remove(&id).await;
+            // A failed rollback stays in the inventory. The next sandbox
+            // reconciliation retries it by name before allocating a new ID.
+            self.remove(&id).await.with_context(|| format!("rolling back sandbox {id} after setup failed: {e:#}"))?;
             return Err(e.context("failed to set up the pod sandbox"));
         }
         if !spec.host_ports.is_empty() && self.inner.cni.is_none() {
@@ -1928,7 +2071,7 @@ impl PodRuntime for CrunPods {
             self.stop_sandbox(&mut meta).await?;
             let pod_uid = meta.labels.get(LABEL_POD_UID).cloned().unwrap_or_else(|| meta.id.clone());
             let _ = std::fs::remove_dir(self.cgroup_dir(&format!("/litek8s/pod{}", pod_uid.replace('-', "_"))));
-            let _ = std::fs::remove_dir_all(self.sandbox_dir(id));
+            std::fs::remove_dir_all(self.sandbox_dir(id)).with_context(|| format!("failed to remove sandbox {id}"))?;
             return Ok(());
         }
         let Some(meta) = self.read_container_meta_strict(id)? else { return Ok(()) };
@@ -1944,11 +2087,18 @@ impl PodRuntime for CrunPods {
         if owner.is_some() {
             anyhow::ensure!(stopped, "container {id} still has live processes");
             self.finish_owner(&meta, &dir, &cgroup).await?;
-        } else if !stopped || !dir.join("exit.json").exists() {
-            // Retry forced cleanup for a failed or interrupted shim teardown.
-            let _ = self.crun(&["delete", "-f", id]).await;
-            let _ = kill_cgroup(&cgroup);
-            anyhow::ensure!(self.wait_stopped(&meta, Duration::from_secs(1)).await?, "container {id} still has live processes");
+        } else {
+            // A legacy shim can publish an exit before deleting crun state.
+            // Keep the bundle discoverable until that cleanup is confirmed.
+            let state = self.inner.state_root.join(id);
+            if state.try_exists()? {
+                self.crun(&["delete", "-f", id]).await.context("delete abandoned crun state")?;
+                anyhow::ensure!(!state.try_exists()?, "crun state remains for {id}");
+            }
+            if !stopped {
+                let _ = kill_cgroup(&cgroup);
+                anyhow::ensure!(self.wait_stopped(&meta, Duration::from_secs(1)).await?, "container {id} still has live processes");
+            }
         }
         subpath::cleanup(&dir)?;
         let rootfs = dir.join("rootfs");
@@ -2000,45 +2150,33 @@ impl PodRuntime for CrunPods {
             let output = self.logs(id, LogOptions { follow: true, tail_lines: None, timestamps: false, since_seconds: None });
             return Ok(ExecSession { id: format!("follow-{}", image::random_hex(8)), output, input: Box::pin(tokio::io::sink()) });
         }
-        if monitor_lifecycle::pid(&self.container_dir(id), &meta)?.is_none() {
-            bail!("container {} is not running", meta.name);
-        }
         let exec_id = image::random_hex(8);
-        let dir = self.container_dir(id);
-        let mut process = meta.process.clone();
-        process["args"] = json!(command);
-        process["terminal"] = json!(tty);
-        let process_file = dir.join(format!("exec-{exec_id}.json"));
-        std::fs::write(&process_file, serde_json::to_vec(&process)?)?;
-        let mut cmd = tokio::process::Command::new(&self.inner.crun);
-        cmd.arg("--root").arg(&self.inner.state_root).arg("exec").arg("--process").arg(&process_file);
-        let console = Self::console_path(&format!("x{exec_id}"));
+        let (mut cmd, process_file) = self.exec_command(&meta, &exec_id, command, tty)?;
         let listener = if tty {
+            let console = tempfile::TempPath::try_from_path(Self::console_path(&format!("x{exec_id}")))?;
             let _ = std::fs::remove_file(&console);
             let l = std::os::unix::net::UnixListener::bind(&console).context("failed to create the console socket")?;
             cmd.arg("--console-socket").arg(&console);
             cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
-            Some(l)
+            Some((l, console))
         } else {
             cmd.stdin(if stdin { std::process::Stdio::piped() } else { std::process::Stdio::null() })
                 .stdout(std::process::Stdio::piped());
             None
         };
         cmd.stderr(std::process::Stdio::piped()).arg(id);
-        let mut child = cmd.spawn().context("failed to run crun exec")?;
+        let mut child = cmd.kill_on_drop(true).spawn().context("failed to run crun exec")?;
         let (code_tx, code_rx) = watch::channel(None);
         let (output, input, pty): (ByteStream, std::pin::Pin<Box<dyn AsyncWrite + Send>>, _) = match listener {
-            Some(l) => {
+            Some((l, console)) => {
                 let fd = match tokio::task::spawn_blocking(move || sys::receive_fd(&l, 10_000)).await? {
                     Ok(fd) => fd,
                     Err(e) => {
                         let _ = child.kill().await;
-                        let _ = std::fs::remove_file(&console);
-                        let _ = std::fs::remove_file(&process_file);
                         bail!("exec: no terminal: {e}");
                     }
                 };
-                let _ = std::fs::remove_file(&console);
+                drop(console);
                 let afd = Arc::new(sys::register_pty(fd)?);
                 let stderr = child.stderr.take().map(|e| read_stream(e, 2));
                 let mut out = pty_output(afd.clone());
@@ -2057,18 +2195,40 @@ impl PodRuntime for CrunPods {
                 (futures_util::stream::select(stdout, stderr).boxed(), input, None)
             }
         };
-        self.inner.execs.lock().unwrap().insert(exec_id.clone(), Exec { code: code_rx, pty });
+        self.inner.execs.lock().unwrap().insert(exec_id.clone(), Exec::new(code_rx, pty));
         let pods = self.clone();
         let eid = exec_id.clone();
         tokio::spawn(async move {
             let code = child.wait().await.ok().and_then(|s| s.code()).map(i64::from);
             let _ = code_tx.send(Some(code.unwrap_or(-1)));
-            let _ = std::fs::remove_file(&process_file);
+            drop(process_file);
             // Keep the code around for the caller, then forget it.
             tokio::time::sleep(Duration::from_secs(60)).await;
             pods.inner.execs.lock().unwrap().remove(&eid);
         });
         Ok(ExecSession { id: exec_id, output, input })
+    }
+
+    async fn exec_check(&self, id: &str, command: Vec<String>, timeout: Duration) -> Result<bool> {
+        if microvm_id(id) {
+            // A guest owns its own child process and streams the result.
+            return Ok(tokio::time::timeout(timeout, async {
+                let Ok(mut session) = self.exec(id, command, false, false).await else { return false };
+                while session.output.next().await.is_some() {}
+                self.exec_exit_code(&session.id).await.ok().flatten() == Some(0)
+            }).await.unwrap_or(false));
+        }
+        if command.is_empty() {
+            return Ok(false);
+        }
+        // Probes need only an exit status. Never detach a waiter, allocate a
+        // terminal, or retain a 60-second interactive exec record for them.
+        let meta = self.read_container_meta_strict(id)?.context("container not found")?;
+        let (mut cmd, process_file) = self.exec_command(&meta, &image::random_hex(8), command, false)?;
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        ExecProbe::spawn(cmd, id, &process_file)?.wait(timeout).await
     }
 
     async fn exec_exit_code(&self, exec_id: &str) -> Result<Option<i64>> {
@@ -2091,7 +2251,7 @@ impl PodRuntime for CrunPods {
             anyhow::ensure!(self.shim_pid(id).is_some(), "monitor exited");
             return attachment::resize(&Self::attach_socket(id), height, width).await;
         }
-        let pty = self.inner.execs.lock().unwrap().get(exec_id).and_then(|e| e.pty.clone());
+        let pty = self.inner.execs.lock().unwrap().get(exec_id).and_then(|e| e.pty.upgrade());
         if let Some(pty) = pty {
             let ws = libc::winsize { ws_row: height, ws_col: width, ws_xpixel: 0, ws_ypixel: 0 };
             // SAFETY: TIOCSWINSZ reads the winsize we pass.
@@ -2553,6 +2713,80 @@ mod tests {
     use super::*;
     use futures_util::FutureExt;
 
+    #[test]
+    fn exec_parent_uses_ppid_after_the_entire_command_name() {
+        assert_eq!(exec_parent(b"101 (sh) S 99 101 101"), Some(99));
+        assert_eq!(exec_parent(b"101 (a ) S 42 \xff) R 99 101 101"), Some(99));
+        assert_eq!(exec_parent(b"101 (truncated) S"), None);
+        assert_eq!(exec_parent(b"101 S 99"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exec_tree_kills_grandchildren_without_signalling_the_launcher_group() -> Result<()> {
+        let mut shell = tokio::process::Command::new("/bin/sh")
+            .args(["-c", "(sleep 30 & printf x; wait) & wait"])
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut pipe = shell.stdout.take().context("probe stdout")?;
+        assert_eq!(tokio::time::timeout(Duration::from_secs(3), pipe.read_u8()).await??, b'x');
+        let pid = shell.id().context("probe pid")? as i32;
+        kill_exec_tree(pid, std::process::id() as i32);
+        tokio::time::timeout(Duration::from_secs(3), shell.wait()).await??;
+        // The innermost sleep inherited stdout. Killing the shells alone
+        // would leave this pipe open for the full thirty seconds.
+        assert_eq!(tokio::time::timeout(Duration::from_secs(3), pipe.read(&mut [0])).await??, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exec_probe_deadline_reaps_launcher_and_kills_its_process_group() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        for cancel in [false, true] {
+            // The background child inherits stdout. EOF proves that killing
+            // the launcher did not leave a live descendant holding the pipe.
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", "sleep 30 & printf x; wait"]).stdout(std::process::Stdio::piped());
+            let mut probe = ExecProbe::spawn(cmd, "test", &root.path().join("exec.json"))?;
+            let mut pipe = probe.child.stdout.take().context("probe stdout")?;
+            assert_eq!(tokio::time::timeout(Duration::from_secs(3), pipe.read_u8()).await??, b'x');
+            if cancel {
+                drop(probe);
+            } else {
+                assert!(!probe.wait(Duration::from_millis(10)).await?);
+                assert!(probe.child.id().is_none(), "timed-out launcher was not reaped");
+            }
+            assert_eq!(tokio::time::timeout(Duration::from_secs(3), pipe.read(&mut [0])).await??, 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cached_exec_status_does_not_hold_the_pty_open() -> Result<()> {
+        use std::os::fd::FromRawFd;
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: openpty fills both output descriptors. No name, termios
+        // or initial size is requested. Take ownership only on success.
+        let (master, _slave) = unsafe {
+            if libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error()).context("open test terminal");
+            }
+            (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+        };
+        let terminal = Arc::new(sys::register_pty(master)?);
+        let output = pty_output(terminal.clone());
+        let input = PtyWriter(terminal.clone());
+        let (status, code) = watch::channel(None);
+        let exec = Exec::new(code, Some(terminal));
+        assert!(exec.pty.upgrade().is_some(), "running exec must remain resizable");
+        status.send(Some(0))?;
+        drop((input, output));
+        assert!(exec.pty.upgrade().is_none());
+        assert_eq!(*exec.code.borrow(), Some(0));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn scratch_volume_ownership_is_checked_before_reusing_legacy_storage() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -2715,6 +2949,27 @@ mod tests {
         }).await;
         assert!(result.unwrap_err().to_string().contains("mount preparation failed"));
         assert!(!dir.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_legacy_crun_delete_leaves_the_attempt_available_for_retry() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut pods = open(root.path());
+        Arc::get_mut(&mut pods.inner).unwrap().crun = "/usr/bin/false".into();
+        let (mut meta, _) = monitor_bundle(&pods)?;
+        let dir = pods.container_dir(&meta.id);
+        meta.monitor = Monitor::Legacy;
+        std::fs::remove_file(dir.join("monitor.json"))?;
+        write_json(&dir.join("meta.json"), &meta)?;
+        write_json(&dir.join("exit.json"), &json!({"exitCode": 0, "finishedAt": "2026-01-01T00:00:00Z"}))?;
+        let state = pods.inner.state_root.join(&meta.id);
+        std::fs::create_dir_all(&state)?;
+        assert!(pods.remove(&meta.id).await.unwrap_err().to_string().contains("delete abandoned crun state"));
+        assert_eq!(pods.list().await?[0].id, meta.id);
+        std::fs::remove_dir(&state)?;
+        pods.remove(&meta.id).await?;
+        assert!(pods.list().await?.is_empty());
         Ok(())
     }
 

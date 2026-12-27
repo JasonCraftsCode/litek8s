@@ -1396,16 +1396,19 @@ impl<R: PodRuntime> Agent<R> {
         });
         // Containers can outlive their pod when the runtime fails mid-way
         // (a create that succeeded behind a timed-out start): sweep them.
-        let synced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (synced, mut ready) = watch::channel(false);
         let sweeper = {
             let agent = self.clone();
-            let synced = synced.clone();
+            let link = link.clone();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
                 tick.tick().await;
                 loop {
-                    tick.tick().await;
-                    if synced.load(Ordering::Acquire) && agent.link().is_some() {
+                    tokio::select! {
+                        _ = tick.tick() => {}
+                        changed = ready.changed() => if changed.is_err() { break },
+                    }
+                    if *ready.borrow_and_update() && agent.link().is_some_and(|current| Arc::ptr_eq(&current, &link)) {
                         agent.cleanup_orphans().await;
                     }
                 }
@@ -1414,6 +1417,9 @@ impl<R: PodRuntime> Agent<R> {
 
         let _session = SessionGuard { agent: self, tasks: [heartbeat, sweeper, writer_task] };
         let mut device_reports = tokio::task::JoinSet::new();
+        // Only this connection's completed inventory can retire a worker.
+        // Dropping a partial feed discards its candidates, not the workers.
+        let mut unseen = None;
         loop {
             let frame = match tokio::time::timeout(SERVER_SILENCE, read_frame(&mut reader)).await {
                 Ok(frame) => frame?,
@@ -1425,9 +1431,37 @@ impl<R: PodRuntime> Agent<R> {
                     if let Message::Welcome { service_dataplane, .. } = &msg {
                         anyhow::ensure!(*service_dataplane == self.config.service_dataplane, "server Service dataplane does not match the agent's {}", self.config.service_dataplane.name());
                     }
-                    match msg {
-                        Message::SyncDone => synced.store(true, Ordering::Release),
-                        Message::ServiceSnapshot { more: true, .. } | Message::Peers { service_sync: true, .. } => synced.store(false, Ordering::Release),
+                    match &msg {
+                        // Welcome also covers older hubs without the Peers marker.
+                        // Resync requests a status replay, not a fresh inventory.
+                        Message::Welcome { .. } | Message::Peers { service_sync: true, .. } => {
+                            synced.send_replace(false);
+                            unseen = Some(self.workers.lock().unwrap().keys().cloned().collect::<HashSet<_>>());
+                        }
+                        Message::ServiceSnapshot { more: true, .. } => { synced.send_replace(false); }
+                        Message::PodUpsert { pod } => {
+                            if let Some(unseen) = &mut unseen {
+                                unseen.remove(crate::kube::controllers::util::s(pod, "/metadata/uid"));
+                            }
+                        }
+                        Message::PodDelete { uid, .. } => {
+                            // Honor an explicit deletion's own grace period.
+                            if let Some(unseen) = &mut unseen {
+                                unseen.remove(uid);
+                            }
+                        }
+                        Message::SyncDone => {
+                            if let Some(unseen) = unseen.take()
+                                && self.link.borrow().as_ref().is_some_and(|current| Arc::ptr_eq(current, &link))
+                            {
+                                // Keep the worker registered until normal teardown
+                                // has released its containers, mounts and devices.
+                                for uid in unseen {
+                                    self.tell(&uid, pod::PodMsg::Delete { force: true });
+                                }
+                                synced.send_replace(true);
+                            }
+                        }
                         _ => {}
                     }
                     if let Message::Welcome { device_plugin_reports: true, .. } = &msg
@@ -1555,8 +1589,6 @@ impl<R: PodRuntime> Agent<R> {
                 if let Some(proxy) = &self.proxy {
                     proxy.sync_done();
                 }
-                let agent = self.clone();
-                tokio::spawn(async move { agent.cleanup_orphans().await });
                 // Lag restarts the feed with a pod list and no claim replay.
                 self.reconcile_mounted_expansions();
             }
@@ -1837,6 +1869,75 @@ async fn legacy_welcome_discards_an_interrupted_marked_service_sync() {
 }
 
 #[tokio::test]
+async fn reconnect_reaps_missing_pods_only_after_a_complete_inventory() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let agent = Agent::new(podcert_e2e::FakeRuntime::default(), AgentConfig {
+        node_name: "test".into(),
+        root_dir: root.path().to_owned(),
+        node: json!({"metadata": {"name": "test"}}),
+        node_ip: "10.0.0.1".into(),
+        devices: Default::default(),
+        enable_csi: false,
+        enable_dra: false,
+        service_dataplane: ServiceDataplane::External,
+    });
+    let pod = |uid: &str| Message::PodUpsert { pod: json!({
+        "metadata": {"uid": uid, "name": uid, "namespace": "demo"},
+        "spec": {"containers": [{"name": "app", "image": "cached:test"}]}
+    }) };
+    let feed = |messages: Vec<Message>| {
+        let agent = agent.clone();
+        async move {
+            let (client, mut server) = tokio::io::duplex(64 * 1024);
+            let welcome = service_welcome(ServiceDataplane::External, false, None);
+            write_frame(&mut server, &Frame::Control(welcome)).await?;
+            for msg in messages {
+                write_frame(&mut server, &Frame::Control(msg)).await?;
+            }
+            let task = tokio::spawn(async move { agent.session(client).await });
+            Ok::<_, anyhow::Error>((server, task))
+        }
+    };
+    let (mut server, session) = feed(vec![pod("gone"), pod("keep"), Message::SyncDone]).await?;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while agent.runtime().started.lock().unwrap().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    }).await.context("starting both pods")?;
+    server.shutdown().await?;
+    session.await??;
+    let marker = Message::Peers { peers: vec![], relay: false, node_port_ips: vec![], service_sync: true };
+    // The hub can request status during a partial snapshot, then disconnect.
+    let (mut server, session) = feed(vec![marker.clone(), pod("gone"), Message::Resync]).await?;
+    server.shutdown().await?;
+    session.await??;
+    assert!(agent.link().is_none());
+    agent.cleanup_orphans().await;
+    assert!(agent.workers.lock().unwrap().values().all(|w| !*w.force_delete.borrow()));
+    assert!(agent.runtime().stops.lock().unwrap().is_empty());
+    assert_eq!(agent.runtime().containers.lock().unwrap().len(), 2);
+
+    // The interrupted feed's "gone" must not count towards this one.
+    let (mut server, session) = feed(vec![marker, Message::Resync, pod("keep"), Message::SyncDone]).await?;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while agent.has_worker("gone") {
+            tokio::task::yield_now().await;
+        }
+    }).await.context("reaping the missing pod")?;
+    assert!(!*agent.workers.lock().unwrap()["keep"].force_delete.borrow());
+    let remaining = agent.runtime().list().await?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].labels[runtime::LABEL_POD_UID], "keep");
+    let stops = agent.runtime().stops.lock().unwrap().clone();
+    assert_eq!(stops.len(), 1);
+    assert_eq!(stops[0].1, Duration::from_secs(2), "force delete must use minimum stop grace");
+    agent.tell("keep", pod::PodMsg::Delete { force: true });
+    server.shutdown().await?;
+    session.await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn reconnect_restarts_with_the_complete_service_list() {
     for snapshots in [true, false] {
         reconnect_with_service_updates(snapshots).await;
@@ -2025,6 +2126,8 @@ async fn relay_runtime_stream<R: PodRuntime>(
             },
         }
     };
+    // Release the terminal before waiting for the exit code or a slow link.
+    drop((output, stdin_writer));
     let code = agent.rt.exec_exit_code(&exec_id).await.ok().flatten();
     finish(link, stream, code, error).await;
 }

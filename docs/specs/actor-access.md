@@ -2,6 +2,8 @@
 
 **Discussion draft · 27 December 2026** · [Project boundaries](16-production-and-agents.md) · [Spanish](../es/specs/actor-access.md)
 
+This discussion supplies the use cases and alternatives for [Spec 17](17-actor-extensions.md). See the [implementation plan](17a-actor-implementation.md) for the first release and acceptance tests. The [evidence review](17b-actor-evidence.md) separates published standards from drafts and research findings.
+
 Give a person, a SaaS application and an AI agent the same way to **propose an operation, see its limits, ask for access, and inspect the result**. Keep their identities distinct. An operator should be able to stop one operation, one delegation or a whole tenant, then tell which effects were prevented, completed or remain uncertain.
 
 **Every SaaS service and agent must have a named, verified human who is ultimately accountable for it.** This includes group actors, scheduled services and agents created by other agents. No group, role, shared login, workload or automated approval can satisfy or waive this requirement.
@@ -41,6 +43,8 @@ Choose a human owner, workload profile, parents, who may use it, data boundary, 
 - **Human access.** Default to a personal view of effective permissions and requests. Offer time-limited access to a specific resource. For example, allow a support engineer to view redacted logs for one deployment without granting shell, Secret or bulk export access. Enforce this at the resource or a mandatory proxy and remove broader parallel access first.
 
 ## Component map
+
+See [Spec 17c](17c-actor-components.md) for open-source candidates, recent releases, licenses and the first replacement test.
 
 These are responsibilities with separate interfaces. Several can run in one process. Keep Kubernetes admission, scheduling, identity binding, host enforcement and cleanup in litek8s. Start with one optional workflow service and one shared gateway. Run them locally or point at managed equivalents. Keep model traffic and provider secrets out of the Kubernetes API server.
 
@@ -212,7 +216,7 @@ Share authentication, routing, load balancing, rate and concurrency limits, time
 | LLM | Resolve a model alias to an allowed provider, model version, region, data policy, context window, tool support and price. Record the actual choice. Tool proposals go back through authorization. |
 | A2A | Verify the peer behind an Agent Card. Scope task creation, subscription, artifact access, callbacks, cancellation and subdelegation independently. Cap fan-out, depth, time and shared spend. |
 
-Pin protocol versions on both sides. [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog) has a stateless core and optional tasks. Partition discovery caches by authorization scope. Apply [HTTP authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) at each boundary and never pass a caller token through to another audience. The [local stdio server](../../src/mcp/mod.rs) supports earlier revisions. Qualify those separately. Map [A2A](https://a2a-protocol.org/latest/specification/) input and authentication waits to inbox references. Keep the actual decision in the workflow service.
+Pin protocol versions on both sides. [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog) has a stateless core and optional tasks. Partition discovery caches by authorization scope. For MCP over HTTP with OAuth apply [HTTP authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) at each boundary and obtain a separate credential for each upstream. The [local stdio server](../../src/mcp/mod.rs) supports earlier revisions. Qualify those separately. Map [A2A](https://a2a-protocol.org/latest/specification/) input and authentication waits to inbox references. Keep the actual decision in the workflow service.
 
 ### Model sessions and cost
 
@@ -223,7 +227,7 @@ Pin protocol versions on both sides. [MCP 2026-07-28](https://modelcontextprotoc
 
 ## Security and operations
 
-**Protect the whole path.** Following [NIST SP 800-207A](https://csrc.nist.gov/pubs/sp/800/207/a/final) and [Kubernetes multi-tenancy guidance](https://kubernetes.io/docs/concepts/security/multi-tenancy/), check each trust boundary. Enforce [namespace isolation](16c-namespace-isolation.md) and [egress](16i-egress.md) before a protected process starts. Cover DNS, direct IP, metadata, private Services, host sockets, volume access and administrative paths such as exec and port forwarding. Reject unsupported network families and runtimes. Restrict who can change routes, read secrets or deploy a privileged substitute. A compromised host or gateway can still act within its authority. Use separate nodes, gateways, keys or clusters where that risk is unacceptable.
+**Protect the whole path.** Following [NIST SP 800-207A](https://csrc.nist.gov/pubs/sp/800/207/a/final) and [Kubernetes multi-tenancy guidance](https://kubernetes.io/docs/concepts/security/multi-tenancy/), check each trust boundary. Before startup verify which [isolation](16c-namespace-isolation.md) and [egress](16i-egress.md) controls can coexist. The isolated profile currently blocks the shared gateway. Cover DNS, direct IP, metadata, private Services, host sockets, volume access and administrative paths such as exec and port forwarding. Reject unsupported network families and runtimes. Restrict who can change routes, read secrets or deploy a privileged substitute. A compromised host or gateway can still act within its authority. Use separate nodes, gateways, keys or clusters where that risk is unacceptable.
 
 **Control data leaving the system.** A right to read a customer record does not imply permission to send it to a model or another tenant. Enforce source-to-destination rules on retrieval, model input, tool arguments, logs, browser profiles and artifact export. Separate untrusted content from privileged instructions. For sensitive actions, allow only validated fields from approved sources. Set deletion deadlines for workspaces, caches, backups and retained evidence. Include restore and tenant deletion in tests.
 

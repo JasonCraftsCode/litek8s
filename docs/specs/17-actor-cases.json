@@ -1,0 +1,131 @@
+{
+  "version": "v1alpha1",
+  "fixture": {
+    "tenant": "shop-8",
+    "actor": "agent/support",
+    "owner": "user/mira",
+    "initiator": "user/ana",
+    "initiatorAlias": "user/ana-secondary",
+    "reviewer": "user/lee",
+    "parents": ["user/ana", "service/stock"],
+    "serviceOwners": {"service/stock": "user/sam", "service/inventory": "user/jo"},
+    "warehouses": {"user/ana": ["West", "East"], "service/stock": ["West"]},
+    "grantor": "user/ana",
+    "operation": "op41",
+    "attempt": 2,
+    "purpose": {"id": "fulfil-R-17", "revision": 1},
+    "action": "inventory.reserve@1",
+    "target": {"order": "R-17", "revision": 6, "warehouse": "West"},
+    "arguments": {"sku": "SKU-42", "quantity": 3},
+    "destination": "service/inventory",
+    "sourceDestinations": {"forecast": ["service/stock", "agent/support"], "catalog": ["service/stock", "agent/support", "service/inventory"]},
+    "policyRevision": 27,
+    "minimumPolicyRevision": 27,
+    "quantityLimit": 3,
+    "budgetMicros": 100,
+    "maximumMicros": 100,
+    "actualMicros": 42
+  },
+  "cases": [
+    {
+      "id": "answer-only",
+      "steps": ["answer-west", "claim"],
+      "expect": {"result": "pending", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0}
+    },
+    {
+      "id": "approved",
+      "steps": ["approve", "claim", "deliver", "receipt"],
+      "expect": {"result": "completed", "claims": 1, "effects": 1, "heldMicros": 0, "spentMicros": 42, "heldUnits": 0, "settledUnits": 3}
+    },
+    {
+      "id": "outside-shared-scope",
+      "steps": ["request-east", "claim"],
+      "expect": {"result": "denied", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0}
+    },
+    {
+      "id": "approval-drift",
+      "steps": ["approve", "claim-four"],
+      "expect": {"result": "conflict", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0}
+    },
+    {
+      "id": "inactive-owner",
+      "steps": ["approve", "disable-owner", "claim"],
+      "expect": {"result": "suspended", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0}
+    },
+    {
+      "id": "parent-revoked",
+      "steps": ["approve", "revoke-west", "claim"],
+      "expect": {"result": "denied", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0}
+    },
+    {
+      "id": "stale-attempt",
+      "steps": ["approve", "claim-attempt-one"],
+      "expect": {"result": "denied", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0}
+    },
+    {
+      "id": "insufficient-funds",
+      "steps": ["cap-at-99", "approve", "claim"],
+      "expect": {"result": "budget_exceeded", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0}
+    },
+    {
+      "id": "duplicate-claim-and-receipt",
+      "steps": ["approve", "race-claims", "deliver", "receipt", "receipt"],
+      "expect": {"result": "completed", "claims": 1, "effects": 1, "heldMicros": 0, "spentMicros": 42, "heldUnits": 0, "settledUnits": 3}
+    },
+    {
+      "id": "crash-before-send",
+      "steps": ["approve", "claim", "restart", "claim"],
+      "expect": {"result": "unknown", "claims": 1, "effects": 0, "heldMicros": 100, "spentMicros": 0, "heldUnits": 3, "settledUnits": 0}
+    },
+    {
+      "id": "lost-reply",
+      "steps": ["approve", "claim", "deliver", "restart", "claim"],
+      "expect": {"result": "unknown", "claims": 1, "effects": 1, "heldMicros": 100, "spentMicros": 0, "heldUnits": 3, "settledUnits": 0}
+    },
+    {
+      "id": "recovered-receipt",
+      "steps": ["approve", "claim", "deliver", "restart", "lookup", "receipt"],
+      "expect": {"result": "completed", "claims": 1, "effects": 1, "heldMicros": 0, "spentMicros": 42, "heldUnits": 0, "settledUnits": 3}
+    },
+    {
+      "id": "self-review-by-alias",
+      "steps": ["review-as-alias", "claim"],
+      "expect": {"result": "pending", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0}
+    },
+    {
+      "id": "new-purpose-same-session",
+      "steps": ["approve", "claim-new-purpose"],
+      "expect": {"result": "conflict", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0}
+    },
+    {
+      "id": "policy-replica-behind",
+      "steps": ["approve", "use-stale-replica", "claim"],
+      "expect": {"result": "unavailable", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0}
+    },
+    {
+      "id": "reordered-parent-events",
+      "steps": ["approve", "revoke-west", "old-west-event", "claim"],
+      "expect": {"result": "denied", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0}
+    },
+    {
+      "id": "restricted-summary",
+      "steps": ["read-forecast", "summarize", "pass-to-child", "claim"],
+      "expect": {"result": "denied", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0}
+    },
+    {
+      "id": "permitted-summary",
+      "steps": ["read-catalog", "summarize", "pass-to-child", "approve", "claim", "deliver", "receipt"],
+      "expect": {"result": "completed", "claims": 1, "effects": 1, "heldMicros": 0, "spentMicros": 42, "heldUnits": 0, "settledUnits": 3}
+    },
+    {
+      "id": "uncertain-sibling",
+      "steps": ["approve", "hold-same-order", "claim"],
+      "expect": {"result": "limit_exceeded", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0}
+    },
+    {
+      "id": "independent-order",
+      "steps": ["approve", "hold-other-order", "claim", "deliver", "receipt"],
+      "expect": {"result": "completed", "claims": 1, "effects": 1, "heldMicros": 0, "spentMicros": 42, "heldUnits": 0, "settledUnits": 3}
+    }
+  ]
+}

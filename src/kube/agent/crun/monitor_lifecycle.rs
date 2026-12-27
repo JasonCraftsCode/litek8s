@@ -424,13 +424,20 @@ fn monitor_legacy_identity_requires_exact_role_and_id_arguments() {
     assert!(!legacy_command(b"other\0--arg\0crun-pause\0", None));
 }
 
-#[test]
-fn monitor_lock_excludes_competing_teardown() {
-    let dir = tempfile::tempdir().unwrap();
-    let guard = lock(dir.path()).unwrap();
-    assert!(lock(dir.path()).is_err());
+#[tokio::test]
+async fn monitor_lock_excludes_competing_teardown() -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let dir = tempfile::tempdir()?;
+    let guard = lock(dir.path())?;
+    // SAFETY: F_GETFD takes only the live file descriptor and the command.
+    let flags = unsafe { libc::fcntl(guard.as_raw_fd(), libc::F_GETFD) };
+    assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+    assert!(try_lock(dir.path())?.is_none());
     drop(guard);
-    assert!(lock(dir.path()).is_ok());
+    // A parallel fork can retain the open file description until exec.
+    tokio::time::timeout(Duration::from_millis(250), removal_lock(dir.path())).await??;
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

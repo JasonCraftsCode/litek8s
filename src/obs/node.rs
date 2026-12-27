@@ -403,6 +403,13 @@ impl SeriesIds {
 
     /// (new series to announce, values).
     pub fn encode(&mut self, samples: Vec<(Labels, f64)>) -> (Vec<(u32, Labels)>, Vec<(u32, f64)>) {
+        let (new, values, _) = self.encode_with_retired(samples);
+        (new, values)
+    }
+
+    /// Also return the IDs actually evicted this tick. A missing sample
+    /// alone does not retire an ID: it may return without an announcement.
+    pub fn encode_with_retired(&mut self, samples: Vec<(Labels, f64)>) -> (Vec<(u32, Labels)>, Vec<(u32, f64)>, Vec<u32>) {
         let mut new = Vec::new();
         let mut values = Vec::with_capacity(samples.len());
         let mut live = HashSet::with_capacity(samples.len());
@@ -428,11 +435,20 @@ impl SeriesIds {
         }
         // Forget series that are gone (a deleted pod's), so the map stays
         // as big as what is running.
+        let mut retired = Vec::new();
         if self.ids.len() > live.len() * 2 + 64 {
-            self.ids.retain(|_, id| live.contains(id));
+            self.ids.retain(|_, id| {
+                if live.contains(id) {
+                    return true;
+                }
+                retired.push(*id);
+                false
+            });
             self.sent.retain(|id| live.contains(id));
+            self.ids.shrink_to(live.len() * 2);
+            self.sent.shrink_to(live.len() * 2);
         }
-        (new, values)
+        (new, values, retired)
     }
 }
 
@@ -530,6 +546,29 @@ mod tests {
         let idle = collector.sample(&pods, &[]);
         assert_eq!(usage(&idle, "container_cpu_usage_seconds_total"), Some(0.0));
         assert_eq!(usage(&idle, "container_memory_working_set_bytes"), Some(0.0));
+    }
+
+    #[test]
+    fn only_evicted_ids_retire_and_returning_series_get_fresh_ids() {
+        let mut ids = SeriesIds::default();
+        let sample = |i: u32| (l(&[("__name__", &format!("m{i}"))]), 1.);
+        let (_, _, retired) = ids.encode_with_retired((0..66).map(sample).collect());
+        assert!(retired.is_empty());
+        let (_, _, retired) = ids.encode_with_retired(vec![sample(0)]);
+        assert!(retired.is_empty(), "at the threshold we keep missing IDs");
+        let (new, values, retired) = ids.encode_with_retired(vec![sample(1), sample(66)]);
+        assert_eq!(new.len(), 1);
+        assert_eq!(values, [(1, 1.), (66, 1.)]);
+        assert!(retired.is_empty());
+        let (new, _, mut retired) = ids.encode_with_retired(vec![sample(0)]);
+        assert!(new.is_empty());
+        retired.sort_unstable();
+        assert_eq!(retired, (1..67).collect::<Vec<_>>());
+        assert_eq!(ids.sent, HashSet::from([0]));
+        let (new, values, retired) = ids.encode_with_retired(vec![sample(1)]);
+        assert_eq!(new[0].0, 67);
+        assert_eq!(values, [(67, 1.)]);
+        assert!(retired.is_empty());
     }
 
     #[test]

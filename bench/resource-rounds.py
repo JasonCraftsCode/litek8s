@@ -13,12 +13,29 @@ import resource_summary as summary
 HERE = Path(__file__).resolve().parent
 
 
+def pending_trials(root, key, topologies, round_numbers, windows):
+    pending = {}
+    for topology in topologies:
+        for number in round_numbers:
+            parent = root / "raw/trials" / topology / key / f"round-{number:02}"
+            completed = [attempt for path in parent.glob("*/attempt.json")
+                         if (attempt := summary.read(path))["status"] == "completed"]
+            if any(attempt.get(field, default) != windows[field]
+                   for attempt in completed for field, default, _ in summary.TIMING.values()):
+                raise RuntimeError(f"completed trial in {parent} used different sampling windows")
+            if not completed:
+                pending[topology, number] = parent
+    return pending
+
+
 def run_matrix(root, binaries, work, verified=False, builds=None, topologies=None, rounds=5,
-               releases=None, comparison_baseline=None):
+               releases=None, comparison_baseline=None, **timing):
     releases = summary.RELEASES if releases is None else releases
     env = {**os.environ, "BENCH_WORK": str(work), "BENCH_VM_ARCH": "arm64",
            "BENCH_RESOURCE_TRIAL": "1", "BENCH_RESOURCE_MEASUREMENT": "1",
            "BENCH_LAN_PORT": "58200", "PORT_KUBECRUN": "22680"}
+    windows = summary.trial_timing(**timing)
+    env.update({"BENCH_" + name.upper(): str(windows[field]) for name, (field, _, _) in summary.TIMING.items()})
     for flag in ["BENCH_TRAIN_PROFILES", "BENCH_VERIFY_HPA", "BENCH_LAN_MCAST",
                  "BENCH_EXPECTED_BINARY_SHA256", "BENCH_EXPECTED_SHIM_SHA256", "BENCH_TRAIN_LEADER_STOCK"]:
         env.pop(flag, None)
@@ -54,18 +71,18 @@ def run_matrix(root, binaries, work, verified=False, builds=None, topologies=Non
 
     env["LITEK8S_HOME"] = str(work / "home")
     runs = list(releases) if verified else list(inputs)
+    requested = topologies or ["single", "six"]
+    round_numbers = range(1, rounds + 1)
+    pending = {key: pending_trials(root, key, requested, round_numbers, windows) for key in inputs}
     failures = []
-    for round_number in range(1, rounds + 1):
+    for round_number in round_numbers:
         offset = (round_number - 1) % len(runs)
-        for topology in topologies or ["single", "six"]:
+        for topology in requested:
             for key in runs[offset:] + runs[:offset]:
-                if key not in inputs:
+                if key not in inputs or (topology, round_number) not in pending[key]:
                     continue
                 revision, binary, sha, shim_sha = inputs[key]
-                parent = root / "raw/trials" / topology / key / f"round-{round_number:02}"
-                if any(summary.read(path)["status"] == "completed"
-                       for path in parent.glob("*/attempt.json")):
-                    continue
+                parent = pending[key][topology, round_number]
                 for _ in range(3):
                     tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
                     attempt = parent / tag
@@ -89,15 +106,16 @@ def run_matrix(root, binaries, work, verified=False, builds=None, topologies=Non
                         metadata.write_text(json.dumps({"status": "failed", "exit_status": result.returncode}) + "\n")
                     state = summary.read(metadata)["status"]
                     print(f"{state} {key} {topology} {round_number}", flush=True)
+                    # Ordinary reruns update the full matrix. Comparisons define their own plan.
                     report = summary.generate(root, verified=verified, releases=releases,
                                               comparison_baseline=comparison_baseline,
                                               report_topologies=topologies if comparison_baseline else None,
                                               rounds=rounds if comparison_baseline else 5)
                     summary.write_files(root, report)
                     if state == "completed" and result.returncode == 0:
-                        release = next(item for item in report["releases"] if item["key"] == key)
-                        if all(total == 5 for total in release["completed"].values()):
-                            print(f"RELEASE COMPLETE {release['label']}", flush=True)
+                        del pending[key][topology, round_number]
+                        if not pending[key]:
+                            print(f"RELEASE COMPLETE {releases[key][0]}", flush=True)
                         break
                     if state == "completed":
                         raise RuntimeError(f"VM teardown failed for {attempt}")
@@ -116,5 +134,7 @@ if __name__ == "__main__":
     parser.add_argument("--build", action="append", choices=summary.RELEASES, help="Run only these builds")
     parser.add_argument("--topology", action="append", choices=["single", "six"], help="Run only these topologies")
     parser.add_argument("--rounds", type=int, choices=range(1, 6), default=5)
+    summary.add_timing_options(parser)
     args = parser.parse_args()
-    run_matrix(args.results, args.binaries, args.scratch, args.verified, args.build, args.topology, args.rounds)
+    run_matrix(args.results, args.binaries, args.scratch, args.verified, args.build, args.topology, args.rounds,
+               **{name: getattr(args, name) for name in summary.TIMING})

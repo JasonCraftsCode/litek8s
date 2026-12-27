@@ -2,6 +2,8 @@
 
 **Borrador para debatir · 27 de diciembre de 2026** · [Límites del proyecto](16-production-and-agents.md) · [Inglés](../../specs/actor-access.md)
 
+Este debate aporta los casos de uso y las alternativas de la [especificación 17](17-actor-extensions.md). El [plan de implementación](17a-actor-implementation.md) recoge la primera versión y las pruebas de aceptación. La [revisión de evidencias](17b-actor-evidence.md) separa los estándares publicados de los borradores y los resultados de investigación.
+
 Ofrecer a las personas, las aplicaciones SaaS y los agentes de IA la misma forma de **proponer una operación, consultar sus límites, solicitar acceso e inspeccionar el resultado**. Mantener sus identidades separadas. Un operador debe poder detener una operación, una delegación o la actividad de todo un inquilino y distinguir los efectos evitados, los completados y los que siguen sin confirmarse.
 
 **Todo servicio SaaS y todo agente debe tener como responsable último a una persona identificada y verificada.** Esto incluye a los actores de grupo, los servicios programados y los agentes creados por otros agentes. Ningún grupo, rol, cuenta compartida, carga de trabajo ni aprobación automática puede satisfacer ni anular este requisito.
@@ -41,6 +43,8 @@ Elegir una persona responsable, perfil de carga, actores padre, quién puede usa
 - **Acceso humano.** Mostrar por defecto los permisos efectivos y las solicitudes de cada persona. Ofrecer acceso temporal a un recurso concreto. Por ejemplo, permitir que un técnico consulte registros censurados de un despliegue sin acceso a la consola, a Secrets ni a la exportación masiva. Aplicarlo en el recurso o en un proxy obligatorio y retirar antes los accesos paralelos más amplios.
 
 ## Mapa de componentes
+
+Consultar la [especificación 17c](17c-actor-components.md) para ver candidatos de código abierto, versiones recientes, licencias y la primera prueba de sustitución.
 
 Cada responsabilidad tiene su propia interfaz. Varias pueden compartir proceso. Mantener en litek8s la admisión de Kubernetes, la planificación, la vinculación de identidades, los controles del host y la limpieza. Empezar con un servicio opcional de flujos de trabajo y una pasarela compartida. Ejecutarlos localmente o usar equivalentes gestionados. Mantener el tráfico de modelos y las credenciales de proveedores fuera del servidor de la API de Kubernetes.
 
@@ -212,7 +216,7 @@ Compartir autenticación, enrutamiento, reparto de carga, límites de frecuencia
 | LLM | Resolver el alias a un proveedor, versión del modelo, región, política de datos, ventana de contexto, herramientas y precio permitidos. Registrar la elección real. Las propuestas de herramientas vuelven a pasar por autorización. |
 | A2A | Verificar al interlocutor detrás de la ficha del agente. Autorizar por separado creación de tareas, suscripción, acceso a artefactos, notificaciones de retorno, cancelación y subdelegación. Limitar ramificación, profundidad, tiempo y gasto compartido. |
 
-Fijar las versiones de protocolo en ambos extremos. [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog) tiene un núcleo sin estado y tareas opcionales. Dividir las cachés de descubrimiento según el alcance autorizado. Aplicar la [autorización HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) en cada límite y nunca reenviar el token del solicitante a otra audiencia. El [servidor stdio local](../../../src/mcp/mod.rs) admite revisiones anteriores. Validarlas por separado. Traducir las esperas de entrada y autenticación de [A2A](https://a2a-protocol.org/latest/specification/) a referencias de la bandeja. Mantener la decisión efectiva en el servicio de flujos.
+Fijar las versiones de protocolo en ambos extremos. [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog) tiene un núcleo sin estado y tareas opcionales. Dividir las cachés de descubrimiento según el alcance autorizado. Para MCP sobre HTTP con OAuth aplicar la [autorización HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) en cada límite y obtener una credencial independiente por destino. El [servidor stdio local](../../../src/mcp/mod.rs) admite revisiones anteriores. Validarlas por separado. Traducir las esperas de entrada y autenticación de [A2A](https://a2a-protocol.org/latest/specification/) a referencias de la bandeja. Mantener la decisión efectiva en el servicio de flujos.
 
 ### Sesiones de modelos y coste
 
@@ -223,7 +227,7 @@ Fijar las versiones de protocolo en ambos extremos. [MCP 2026-07-28](https://mod
 
 ## Seguridad y operaciones
 
-**Proteger toda la ruta.** Seguir [NIST SP 800-207A](https://csrc.nist.gov/pubs/sp/800/207/a/final) y las [recomendaciones de Kubernetes para varios inquilinos](https://kubernetes.io/docs/concepts/security/multi-tenancy/) para comprobar cada límite de confianza. Aplicar [aislamiento por espacio de nombres](16c-namespace-isolation.md) y [controles de salida](16i-egress.md) antes de iniciar un proceso protegido. Cubrir DNS, IP directa, metadatos, Services privados, sockets del host, volúmenes y accesos administrativos como exec y reenvío de puertos. Rechazar familias de red y entornos de ejecución no admitidos. Limitar quién puede cambiar rutas, leer secretos o desplegar un sustituto privilegiado. Un host o pasarela comprometidos pueden seguir actuando dentro de sus permisos. Usar nodos, pasarelas, claves o clústeres distintos si el riesgo es inaceptable.
+**Proteger toda la ruta.** Seguir [NIST SP 800-207A](https://csrc.nist.gov/pubs/sp/800/207/a/final) y las [recomendaciones de Kubernetes para varios inquilinos](https://kubernetes.io/docs/concepts/security/multi-tenancy/) para comprobar cada límite de confianza. Antes del arranque comprobar qué controles de [aislamiento](16c-namespace-isolation.md) y [salida](16i-egress.md) pueden coexistir. Hoy el perfil aislado bloquea la pasarela compartida. Cubrir DNS, IP directa, metadatos, Services privados, sockets del host, volúmenes y accesos administrativos como exec y reenvío de puertos. Rechazar familias de red y entornos de ejecución no admitidos. Limitar quién puede cambiar rutas, leer secretos o desplegar un sustituto privilegiado. Un host o pasarela comprometidos pueden seguir actuando dentro de sus permisos. Usar nodos, pasarelas, claves o clústeres distintos si el riesgo es inaceptable.
 
 **Controlar la salida de datos.** Poder leer una ficha de cliente no implica poder enviarla a un modelo u otro inquilino. Aplicar reglas de origen y destino en recuperación, entrada del modelo, argumentos de herramientas, registros, perfiles del navegador y exportación de artefactos. Separar el contenido sin confianza de las instrucciones privilegiadas. Para acciones sensibles, permitir solo campos validados de fuentes aprobadas. Definir plazos de borrado para espacios de trabajo, cachés, copias y evidencias conservadas. Probar la restauración y la eliminación del inquilino.
 
