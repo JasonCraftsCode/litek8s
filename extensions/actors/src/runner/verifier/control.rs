@@ -1,6 +1,7 @@
 //! Private operator control plane. The Unix socket must live in a directory
 //! accessible only by the administrator. Actor tokens never grant admin access.
 use super::*;
+use crate::store::oversight::Signal;
 use pods::{Action, Grant, Verb};
 use std::os::unix::{
     fs::{MetadataExt, PermissionsExt},
@@ -15,6 +16,7 @@ enum Control {
     Drained { grant: Grant },
     History,
     Inspect { attempt: String },
+    Observe { signal: Signal },
     Mediate { authorization: String },
 }
 
@@ -45,6 +47,68 @@ fn drained(v: &Verifier, grant: &Grant) -> Result<()> {
     Ok(())
 }
 
+// The administrator controls the source of classifications. A log entry
+// cannot substitute for a denial, a current host lease or a registry receipt.
+fn inspect(v: &Verifier, attempt: &str) -> Result<(Assignment, Value)> {
+    v.preflight()?;
+    let assignments = assignments(&*v.source)?;
+    let a = assignments
+        .iter()
+        .find(|a| a.attempt == attempt)
+        .context("unknown assignment")?;
+    ensure!(
+        a.tenant == v.cfg.owner.tenant && a.placement == v.cfg.placement,
+        "wrong assignment"
+    );
+    let api = v.registry.adapter();
+    let feed = api.api.get(MAP)?;
+    let claims = crate::api::parse_object(
+        feed["data"]["proofs.json"]
+            .as_str()
+            .context("missing evidence")?
+            .as_bytes(),
+    )?;
+    let proof = &claims[&a.attempt];
+    let signed = proof["management"]
+        .as_str()
+        .context("missing management evidence")?;
+    let public = &v.signer.public;
+    verify_management(a, signed, public, now())?;
+    let snap = management::snapshot(a, signed, public, now())?;
+    let pod = snap.pod.context("unseen Pod")?;
+    a.verify_pod(&pod)?;
+    let receipt = v.registry.receipt(a)?;
+    ensure!(
+        receipt.revision == snap.revision.context("missing revision")?,
+        "rotated receipt"
+    );
+    client::guard(
+        a,
+        a.pod_uid.as_deref(),
+        "running",
+        proof["running"].as_str().context("missing host evidence")?,
+        public,
+        now(),
+    )?;
+    Ok((
+        a.clone(),
+        json!({"receipt":receipt,"owner":v.cfg.owner,"expires":snap.expiry,"deadline":a.deadline}),
+    ))
+}
+
+fn forward(api: &impl Api, a: &Assignment, s: &Signal, at: i64) -> Result<Value> {
+    ensure!(
+        a.is_ready(at) && s.matches(a, at),
+        "invalid or stale observation"
+    );
+    let response = api.post("/v1alpha1/events", &serde_json::to_value(s)?)?;
+    ensure!(
+        response == json!({"status":"recorded"}) || response == json!({"status":"duplicate"}),
+        "unconfirmed observation"
+    );
+    Ok(response)
+}
+
 fn handle(v: &mut Verifier, cmd: Control) -> Result<Value> {
     let operator = &Peer::Operator;
     match cmd {
@@ -66,50 +130,16 @@ fn handle(v: &mut Verifier, cmd: Control) -> Result<Value> {
             Ok(json!({"confirmed":true,"revision":grant.revision}))
         }
         Control::History => Ok(serde_json::to_value(v.registry.history(operator)?)?),
-        Control::Inspect { attempt } => {
-            v.preflight()?;
-            let assignments = assignments(&*v.source)?;
-            let a = assignments
-                .iter()
-                .find(|a| a.attempt == attempt)
-                .context("unknown assignment")?;
+        Control::Inspect { attempt } => Ok(inspect(v, &attempt)?.1),
+        Control::Observe { signal } => {
+            let (a, state) = inspect(v, &signal.attempt)?;
+            let at = now();
             ensure!(
-                a.tenant == v.cfg.owner.tenant && a.placement == v.cfg.placement,
-                "wrong assignment"
+                state["expires"].as_i64().is_some_and(|t| at < t)
+                    && state["receipt"]["revision"] == signal.grant_revision,
+                "unverified source"
             );
-            let api = v.registry.adapter();
-            let feed = api.api.get(MAP)?;
-            let claims = crate::api::parse_object(
-                feed["data"]["proofs.json"]
-                    .as_str()
-                    .context("missing evidence")?
-                    .as_bytes(),
-            )?;
-            let proof = &claims[&a.attempt];
-            let signed = proof["management"]
-                .as_str()
-                .context("missing management evidence")?;
-            let public = &v.signer.public;
-            verify_management(a, signed, public, now())?;
-            let snap = management::snapshot(a, signed, public, now())?;
-            let pod = snap.pod.context("unseen Pod")?;
-            a.verify_pod(&pod)?;
-            let receipt = v.registry.receipt(a)?;
-            ensure!(
-                receipt.revision == snap.revision.context("missing revision")?,
-                "rotated receipt"
-            );
-            client::guard(
-                a,
-                a.pod_uid.as_deref(),
-                "running",
-                proof["running"].as_str().context("missing host evidence")?,
-                public,
-                now(),
-            )?;
-            Ok(
-                json!({"receipt":receipt,"owner":v.cfg.owner,"expires":snap.expiry,"deadline":a.deadline}),
-            )
+            forward(&*v.source, &a, &signal, at)
         }
         Control::Mediate { authorization } => {
             let keys = gateway::load_keys(
@@ -250,4 +280,63 @@ pub fn request(socket: &Path, path: &Path) -> Result<Value> {
         .get("result")
         .cloned()
         .context("operation denied or incomplete")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct Capture(Cell<u32>);
+    impl Api for Capture {
+        fn call(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Option<Value>> {
+            assert_eq!((method, path), (Method::POST, "/v1alpha1/events"));
+            let body = body.unwrap();
+            assert_eq!(body["marker"], "westLookup");
+            assert!(body.get("raw").is_none());
+            self.0.set(self.0.get() + 1);
+            Ok(Some(json!({"status":"recorded"})))
+        }
+    }
+
+    #[test]
+    fn submit_only_current_bound_classifications() -> Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        Queue::migrate(&db)?;
+        let mut a: Assignment = serde_json::from_value(Queue::enqueue(
+            &db,
+            "tenant",
+            crate::runner::tests::request(),
+            1000,
+        )?)?;
+        a.phase = Phase::Ready;
+        a.pod_uid = Some("pod".into());
+        a.pod_name = Some("agent-a-123".into());
+        a.job_uid = Some("j".into());
+        a.account_uid = Some("sa".into());
+        a.grant_revision = Some(1);
+        a.observed_at = 1000;
+        a.valid_until = 1010;
+        let mut request = json!({"action":"observe","signal":{"run":"run-1","attempt":"a","generation":1,
+            "podUid":"pod","grantRevision":1,"eventId":"marker-1","sequence":1,
+            "occurredAt":1000,"source":"logs","marker":"westLookup"}});
+        let Control::Observe { mut signal } = serde_json::from_value(request.clone())? else {
+            unreachable!()
+        };
+        let captured = Capture(Cell::new(0));
+        forward(&captured, &a, &signal, 1001)?;
+        assert!(forward(&captured, &a, &signal, 1010).is_err());
+        request["signal"]["raw"] = json!("private");
+        assert!(serde_json::from_value::<Control>(request).is_err());
+        signal.marker = "transferBlocked".into();
+        assert!(forward(&captured, &a, &signal, 1001).is_err());
+        signal.marker = "westLookup".into();
+        signal.pod_uid = "reused".into();
+        assert!(forward(&captured, &a, &signal, 1001).is_err());
+        signal.pod_uid = "pod".into();
+        a.grant_revision = Some(2);
+        assert!(forward(&captured, &a, &signal, 1001).is_err());
+        assert_eq!(captured.0.get(), 1);
+        Ok(())
+    }
 }
