@@ -5,12 +5,14 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import struct
+from unittest.mock import patch
 
 DEPLOY = Path(__file__).resolve().parents[2] / "deploy"
 sys.path.insert(0, str(DEPLOY))
 from render import render
 from verify_site import settings, MEDIATOR, INSPECTOR, JOBS, RUNNER, FULL
-from verify_host import check_table, expected, runtime
+from verify_host import arp_guard, check_table, expected, runtime
 
 
 class Verifier(unittest.TestCase):
@@ -98,7 +100,12 @@ class Verifier(unittest.TestCase):
             if family == "netdev":
                 implicit = copy.deepcopy(records)
                 implicit[1]["rule"]["expr"].pop(0)
-                check_table(implicit, name, family, policy)
+                implicit[1]["rule"]["handle"] = 9
+                with patch("verify_host.kernel_arp") as check:
+                    check_table(implicit, name, family, policy)
+                    check.assert_called_once_with(name, "from_pod", 9)
+                with patch("verify_host.kernel_arp", side_effect=ValueError), self.assertRaises(ValueError):
+                    check_table(implicit, name, family, policy)
                 for index in (0, 1):
                     wrong = copy.deepcopy(implicit)
                     wrong[1]["rule"]["expr"][index]["match"]["right"] = "10.42.0.200"
@@ -115,6 +122,26 @@ class Verifier(unittest.TestCase):
                     check_table(bad, name, family, policy)
             with self.assertRaises(ValueError):
                 check_table(records, "other", family, policy)
+
+    def test_arp_requires_kernel_ethertype_comparison(self):
+        def be(i):
+            return struct.pack("!I", i)
+
+        def attrs(*args):
+            return b"".join(struct.pack("=HH", 4 + len(v), i + 1) + v + bytes(-len(v) % 4)
+                            for i, v in enumerate(args))
+
+        load = {1: b"payload\0", 2: attrs(be(1), be(0), be(12), be(2))}
+        compare = {1: b"cmp\0", 2: attrs(be(1), be(0), attrs(b"\x08\x06"))}
+        arp_guard([load, compare])
+        arp_guard([{1: b"meta\0", 2: attrs(be(1), be(1))}, compare])
+        for bad in [attrs(be(1), be(1), be(12), be(2)), attrs(be(2), be(0), be(12), be(2)),
+                    attrs(be(1), be(0), be(10), be(2))]:
+            with self.assertRaises(ValueError):
+                arp_guard([{1: b"payload\0", 2: bad}, compare])
+        for bad in [attrs(be(1), be(0), attrs(b"\x08\x00")), attrs(be(1), be(1), attrs(b"\x08\x06"))]:
+            with self.assertRaises(ValueError):
+                arp_guard([load, {1: b"cmp\0", 2: bad}])
 
     def test_disappearing_api_pod_is_not_workspace_destruction(self):
         with tempfile.TemporaryDirectory() as d:

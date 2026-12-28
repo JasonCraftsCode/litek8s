@@ -117,6 +117,69 @@ def expected(sandbox_id, ip, bridge):
     }
 
 
+# Linux uapi/linux/netfilter/nf_tables.h. Read one rule by handle rather
+# than inferring the protocol guard from human-readable nft output.
+def attrs(raw):
+    while raw:
+        length, kind = struct.unpack_from("=HH", raw)
+        end = (length + 3) & ~3
+        require(4 <= length <= end <= len(raw))
+        yield kind & 0x3fff, raw[4:length]
+        raw = raw[end:]
+
+
+def fields(raw):
+    pairs = list(attrs(raw))
+    result = dict(pairs)
+    require(len(result) == len(pairs))
+    return result
+
+
+def arp_guard(expressions):
+    # First load a packet's EtherType, then compare that same register
+    # to ETH_P_ARP. Field offsets by themselves do not establish protocol.
+    load, compare = expressions[:2]
+    be = lambda i: struct.pack("!I", i)
+    key, data = load[1], fields(load[2])
+    register = data[1]
+    require(register != be(0) and len(register) == 4)
+    if key == b"payload\0":
+        require(data == {1: register, 2: be(0), 3: be(12), 4: be(2)})
+    else:
+        require(key == b"meta\0" and data == {1: register, 2: be(1)})
+    require(compare[1] == b"cmp\0")
+    test = fields(compare[2])
+    require(set(test) == {1, 2, 3} and test[1] == register and test[2] == be(0)
+            and fields(test[3]) == {1: b"\x08\x06"})
+
+
+def kernel_arp(name, chain, handle):
+    def attr(tag, data):
+        return struct.pack("=HH", 4 + len(data), tag) + data + bytes(-len(data) % 4)
+
+    # NFPROTO_NETDEV, NFNL_SUBSYS_NFTABLES, NFT_MSG_GETRULE. Receive the
+    # exact kernel reply only; no transaction, dump or mutation flags.
+    table = name.encode() + b"\0"
+    group = chain.encode() + b"\0"
+    index = struct.pack("!Q", handle)
+    body = bytes([5, 0, 0, 0]) + attr(1, table) + attr(2, group) + attr(3, index)
+    header = struct.pack("=IHHII", 16 + len(body), 0x0a07, 1, 1, 0)
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 12) as conn:
+        conn.settimeout(0.5)
+        conn.sendto(header + body, (0, 0))
+        raw, source = conn.recvfrom(65536)
+        require(source == (0, 0))
+    length, kind, _, seq, _ = struct.unpack_from("=IHHII", raw)
+    require(length == len(raw) and kind == 0x0a06 and seq == 1 and raw[16] == 5)
+    rule = fields(raw[20:])
+    require(rule[1] == table and rule[2] == group and rule[3] == index)
+    expressions = []
+    for kind, expression in attrs(rule[4]):
+        require(kind == 1)
+        expressions.append(fields(expression))
+    arp_guard(expressions)
+
+
 def check_table(items, name, family, policy):
     chains = {}
     for item in items:
@@ -145,6 +208,7 @@ def check_table(items, name, family, policy):
             if family == "netdev" and chain == "from_pod" and not chains[chain][-1]:
                 arp = policy[chain][-1][0]
                 if rules == arp[1:]:
+                    kernel_arp(name, chain, record["handle"])
                     rules = [arp[0], *rules]
             chains[chain][-1].append(rules)
     require(chains == policy)
