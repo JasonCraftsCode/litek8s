@@ -180,3 +180,15 @@ Cada autorización de envío reserva el importe entero máximo, los tokens, la s
 Los contadores del flujo son provisionales. La factura final debe firmarse con la clave Ed25519 inscrita sobre el par JSON canónico `["litek8s.actors/model-invoice/v1", payload]`. La contabilidad comprueba la operación, el resumen de la solicitud, la cuenta, el modelo, la revisión de precios, la solicitud del proveedor, el recibo, el consumo y el importe entero. Las reglas de inclusión del razonamiento y la caché son explícitas. Los contadores desconocidos mantienen la reserva completa hasta que llegue evidencia firmada, incluso tras una cancelación o un reinicio.
 
 Seis pruebas cubrieron el proveedor TLS local, los flujos bloqueados o interrumpidos, los cambios de cuenta y de ruta, los procesos hijos simultáneos y las facturas duplicadas o tardías. Las pruebas usan datos sintéticos y raíces de confianza efímeras. No se han cualificado modelos externos, rutas del sitio, canales de facturación ni presupuestos compartidos de producción.
+
+## Reproducir un intento gestionado con un proceso local
+
+Ejecuta la prueba en Linux con acceso a los metadatos de procesos o en macOS. Las [cuatro pruebas del ciclo de vida](tests/standalone.rs) necesitan un directorio temporal privado y permiso para iniciar el mismo ejecutable de prueba.
+
+```sh
+dev/cargo test --locked --manifest-path extensions/actors/Cargo.toml --test standalone
+```
+
+El [adaptador local](src/runner/standalone.rs) reproduce la cola gestionada en un diario desechable. Fija el resumen del ejecutable y claves distintas de asignación y verificación del host antes de aprobar una única tarea de latido. El hijo recibe una clave pública y un socket privado. El host verifica el proceso aún sin recoger y su imagen antes de cada autorización firmada de hasta 1,5 segundos. Aunque el socket siga abierto, el proceso hijo debe terminar por su propio temporizador al dejar de recibir renovaciones. Un cambio de permisos o la cancelación impiden renovar. El reemplazo sigue bloqueado tras reabrir el diario hasta que el host verifique la salida del proceso y la eliminación del espacio temporal.
+
+La asignación de Kubernetes nunca pasa al estado listo. La prueba no crea identidades de Pod, rutas, credenciales de proveedor ni opciones de ejecución en producción. Ambos firmantes pertenecen a la prueba en el mismo host. Solo se evalúa el ciclo de vida del latido. No cubre aislamiento, garantías de apagado remoto, ejecución de comandos arbitrarios ni envíos protegidos.

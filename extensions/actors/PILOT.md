@@ -180,3 +180,15 @@ Each successful issue reserves the worst-case integer charge, token count, reque
 Stream counters are provisional. A final invoice must be signed over the canonical JSON pair `["litek8s.actors/model-invoice/v1", payload]` with the enrolled Ed25519 key. Accounting verifies the operation, request digest, account, model, price revision, provider request, receipt, usage and integer charge. It keeps reasoning and cache inclusion rules explicit. Unknown counters preserve the full hold until signed evidence arrives, including after cancellation or restart.
 
 Six tests exercised the local TLS provider, stalled and interrupted streams, account and route changes, concurrent siblings and duplicate or delayed invoices. The tests use synthetic data and ephemeral trust roots. No external model, site route, production invoice feed or shared production budget has been qualified.
+
+## Replay a managed attempt on a local process
+
+Run on Linux with readable process metadata or macOS. The [four lifecycle tests](tests/standalone.rs) require a private temporary directory and permission to launch this same test executable.
+
+```sh
+dev/cargo test --locked --manifest-path extensions/actors/Cargo.toml --test standalone
+```
+
+The [local adapter](src/runner/standalone.rs) replays the managed queue in a disposable journal. It pins the executable digest and separate assignment and host verification keys before approving one heartbeat task. The child receives a public key and a private socket. A host observation checks the unreaped process and image before each signed lease of at most 1.5 seconds. With the socket still open, withholding renewals must make the child exit on its own timer. A grant change or cancellation denies fresh leases. Replacement stays blocked across journal reopen until the host verifies process exit and scratch removal.
+
+The Kubernetes assignment stays unready. The trial creates no Pod identity, route, provider credential or production runtime option. Both signers belong to this same-host test. This qualifies only the heartbeat lifecycle and provides no sandbox, remote shutdown guarantee, arbitrary command execution or protected dispatch.
