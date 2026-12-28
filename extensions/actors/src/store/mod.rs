@@ -1,5 +1,6 @@
 //! All mutable authority and accounting decisions pass through one immediate
 //! SQLite transaction. An issued row is permanent, even if its caller dies.
+pub mod children;
 mod effects;
 pub use effects::Gate;
 pub mod recovery;
