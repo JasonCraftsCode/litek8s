@@ -43,7 +43,7 @@ class Trial:
         self.certificate("server", 1, "serverAuth")
         for n, (name, role) in enumerate([("ops", "operator"), ("mira", "owner"),
                                           ("ana", "requester"), ("lee", "reviewer"),
-                                          ("unassigned", "human")], 2):
+                                          ("unassigned", "human"), ("ren", "owner")], 2):
             self.enroll(name, role, n)
         self.transport = {"purpose": "management", "listen": host, "serverCert": "server.pem",
                           "serverKey": "server.key", "clientCa": "ca.pem", "allowedHosts": [host],
@@ -164,7 +164,7 @@ class Trial:
         self.check(False)
         self.transport["serverKey"] = "server.key"
         self.contexts["old"] = self.contexts["lee"]
-        self.enroll("lee", "reviewer", 7)
+        self.enroll("lee", "reviewer", 8)
         self.configure()
         with self.started():
             self.request("old", path, expected=403)
@@ -173,11 +173,29 @@ class Trial:
             require(op["status"] == "approved" and op["digest"] == review["digest"] and
                     not any(op["balances"].values()) and not op["receipts"], "restart altered review or charged")
             self.request("ana", "runs/" + key + "/cancel", {"revision": op["revision"]})
-        with self.started():
+            invite = self.request("ops", "invitations", {"subject": "user/ren"})
+            self.request("ren", "invitations/accept", {"token": invite["token"]})
+            change = "actors/support/changes"
+            current = self.request("mira", "integrations")["ownershipRevision"]
+            nominee = self.request("mira", change, {
+                "change": "nominate", "revision": current, "successor": "user/ren",
+                "trigger": "planned", "expiresAt": int(time.time()) + 300,
+            }, 202)
+            acceptance = {"change": "acceptSuccession", "revision": current, "id": nominee["id"]}
+            self.request("mira", change, acceptance, 403)
+        with self.started() as info:
+            require(info["owners"]["agent/support"] == "user/mira", "premature transfer")
+            accepted = self.request("ren", change, acceptance)
+            require(accepted["status"] == "transferred" and accepted["revision"] > current,
+                    "ownership handoff failed")
+            owners = self.request("ren", "integrations")["owners"]
+            require(owners == {"agent/support": "user/ren", "service/inventory": "user/mira",
+                               "service/stock": "user/mira"}, "transfer affected a different actor")
+            self.request("mira", change, {"change": "revoke", "revision": accepted["revision"]}, 403)
             require(self.tool("operation_get", {"id": key})["status"] == "cancelled", "lost cancellation")
             require(self.request("ops", "events?cursor=0")["items"], "no audit evidence")
         return {"profile": "management", "engine": "cedar", "starts": 3, "claims": 0,
-                "rotation": "old pin refused", "status": "cancelled"}
+                "rotation": "old pin refused", "status": "cancelled", "supportOwner": "user/ren"}
 
 
 if __name__ == "__main__":
