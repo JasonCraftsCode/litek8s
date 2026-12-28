@@ -3952,6 +3952,77 @@ async fn pod_resize_strategic_patch_updates_only_container_cpu_and_memory() -> R
 }
 
 #[tokio::test]
+async fn authentication_reload_follows_replacement_and_keeps_the_last_valid_policy() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    use tokio::time::{sleep, timeout};
+
+    let root = tempfile::tempdir()?;
+    let kubeconfig = root.path().join("kubeconfig");
+    let config = root.path().join("auth.yaml");
+    let first = root.path().join("first");
+    let next = root.path().join("next");
+    let previous = root.path().join("previous");
+    let document = |public: bool| {
+        let mut paths = vec![json!({"path": "/readyz"})];
+        if public { paths.push(json!({"path": "/version"})); }
+        json!({
+            "apiVersion":"apiserver.config.k8s.io/v1beta1", "kind":"AuthenticationConfiguration",
+            "anonymous":{"enabled":true, "conditions": paths}
+        }).to_string()
+    };
+    std::fs::write(&first, document(true))?;
+    symlink(&first, &config)?;
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_litek8s"))
+        .kill_on_drop(true)
+        .env("LITEK8S_HOME", root.path().join("home"))
+        .args(["apiserver", "--listen", "127.0.0.1:0", "--no-node", "--no-cluster-dns",
+            "--no-observability", "--in-cluster-port", "0", "--allow-http"])
+        .arg("--authentication-config").arg(&config)
+        .arg("--data-dir").arg(root.path().join("state"))
+        .arg("--kubeconfig").arg(&kubeconfig)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let mut stderr = BufReader::new(server.stderr.take().unwrap()).lines();
+    let addr = wait_cli_server(&kubeconfig).await?;
+    let bound = Duration::from_secs(if cfg!(target_os = "linux") { 2 } else { 7 });
+    let status = async |expected| -> Result<()> {
+        timeout(bound, async {
+            loop {
+                if get(&addr, "/version").await?.0 == expected { return Ok(()); }
+                sleep(Duration::from_millis(25)).await;
+            }
+        }).await.context("anonymous access did not converge")?
+    };
+    let failed = async |lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStderr>>| -> Result<()> {
+        timeout(bound, async {
+            while let Some(line) = lines.next_line().await? {
+                if line.contains("invalid authentication configuration reload") { return Ok(()); }
+            }
+            anyhow::bail!("API server exited before reporting a failed reload")
+        }).await.context("missing authentication reload error")?
+    };
+    status(200).await?;
+    std::fs::write(&first, document(false))?;
+    status(401).await?;
+    std::fs::write(&next, "invalid")?;
+    std::fs::rename(&next, &first)?;
+    failed(&mut stderr).await?;
+    assert_eq!(get(&addr, "/version").await?.0, 401);
+    std::fs::write(&previous, document(true))?;
+    symlink(&previous, &next)?;
+    std::fs::rename(&next, &config)?;
+    status(200).await?;
+    std::fs::remove_file(&previous)?;
+    failed(&mut stderr).await?;
+    assert_eq!(get(&addr, "/version").await?.0, 200);
+    std::fs::write(&previous, document(false))?;
+    status(401).await?;
+    server.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn fresh_plugin_policy_survives_restart_and_legacy_state_stays_opt_in() -> Result<()> {
     let root = tempfile::tempdir()?;
     let kubeconfig = root.path().join("kubeconfig");
