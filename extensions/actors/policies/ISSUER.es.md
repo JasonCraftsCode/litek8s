@@ -1,6 +1,6 @@
 # Complementar mTLS privado con credenciales del emisor
 
-[English](ISSUER.md) · [Inscripción del directorio](GOVERNANCE.es.md) · [Ejemplo de registro](issuer.example.json)
+[English](ISSUER.md) · [Inscripción del directorio](GOVERNANCE.es.md) · [Ejemplo de registro](issuer.example.json) · [Prueba de Rauthy](../trials/identity/README.es.md)
 
 Usa la opción `issuer` para un inquilino nuevo de tipo `management` con [directorio local](directory.example.json). Copia el objeto del ejemplo en esa opción. Sustituye los nombres y las audiencias por los valores revisados de tu instalación. El registro fija la configuración. El reinicio falla si se modifica o elimina.
 

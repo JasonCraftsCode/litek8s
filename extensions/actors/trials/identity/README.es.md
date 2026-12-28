@@ -1,0 +1,29 @@
+# Prueba de identidad y almacenamiento de Rauthy
+
+[English](README.md) · [Configuración del emisor](../../policies/ISSUER.es.md) · [Especificación 17a](../../../../docs/es/specs/17a-actor-implementation.md#pruebas-de-integración-de-rauthy)
+
+**Validación parcial.** En esta prueba funcionan tanto la contraseña como la clave de acceso residente. Con la clave de acceso, el token incluye `amr: ["mfa"]` y carece de `acr`. Estos datos no acreditan la garantía WebAuthn exigida para las aprobaciones sensibles. La API rechaza tanto este token del revisor como las credenciales de máquina. Mantén el requisito y deja deshabilitadas las aprobaciones mediante este emisor.
+
+## Ejecutar en una máquina virtual desechable con Docker
+
+Usa un sistema Unix con Python 3.9 o posterior, la CLI de Docker y el entorno de desarrollo de Rust del repositorio. Asigna a `DISPOSABLE_DOCKER_SOCKET` la ruta absoluta del socket Unix de un motor Docker nuevo y vacío, sin esquema de URL. Comprueba primero el contexto y el socket. Evita cualquier motor personal, compartido o vinculado a un clúster. Ejecuta desde la raíz del repositorio.
+
+```sh
+python3 extensions/actors/trials/identity/lab.py --socket "$DISPOSABLE_DOCKER_SOCKET" --pull
+```
+
+El programa usa una configuración vacía de Docker, rechaza los motores que contengan cualquier contenedor y compila la prueba de actores con `dev/cargo`. Omite `--pull` solo si ya tienes todas las imágenes fijadas. En cada ejecución, un contenedor independiente sin credenciales descarga de PyPI los [paquetes con hashes fijados](wheels.txt). El navegador, el emisor y PostgreSQL comparten después un espacio de red que solo dispone de la interfaz de bucle local. Los contenedores no publican puertos ni montan archivos del anfitrión. La prueba crea sus propios usuarios, autenticador virtual con credencial residente, claves, bases de datos y certificados. El servicio de actores escucha en el bucle local del anfitrión con mTLS independiente. Un socket Unix privado transmite los tokens temporales a la prueba de Rust. Descarta la máquina virtual al terminar, especialmente si se interrumpe la prueba.
+
+## Comprobaciones
+
+- El navegador usa el flujo de código de autorización con PKCE S256 y clientes distintos para actores y Kubernetes. Solicita recursos separados para la API y MCP. La prueba comprueba las audiencias exactas y rechaza la sustitución de recursos, el cruce de tokens, los tokens de identidad y la suplantación de personas por máquinas. Propone la misma operación por ambos transportes. Los ámbitos usan `scopeFormat: "colon"`.
+- Un emisor aislado publica claves de firma de varias familias y las rota. La API y MCP rechazan tanto los tokens reales con firma ML-DSA-44 como las cabeceras excesivas. La prueba comprueba que RS256 sigue funcionando. Nunca habilita la verificación poscuántica ni genera claves en un emisor compartido.
+- Se obtiene de un nodo Hiqlite detenido una copia de SQLite que incluye las páginas confirmadas del WAL. La prueba verifica la integridad y conserva los datos locales para la [comprobación de versión del esquema](https://github.com/sebadob/rauthy/blob/v0.38.5/src/data/src/migration/db_migrate.rs#L105-L124). Migra una sola vez a una base de datos vacía de PostgreSQL y vuelve a crear el servicio dos veces sin `MIGRATE_DB_FROM`. La [guía de migración de Rauthy](https://sebadob.github.io/rauthy/config/db_migration.html) explica el riesgo de sobrescribir el destino. Nunca reutilices esta configuración con una base de datos existente.
+- El diario original de actores en SQLite permanece en línea. Durante la transición se comprueban el inicio de sesión, las credenciales de servicio, la eliminación de grupos, el emisor, el sujeto, los clientes, los responsables humanos y la identidad de la operación. Al restaurar solo el proveedor desde una copia de PostgreSQL anterior a la revocación, el acceso dependiente debe quedar bloqueado hasta conciliar las revocaciones. Los datos ausentes o antiguos se rechazan. La operación pendiente sigue cancelada.
+- Un diario independiente de actores en PostgreSQL usa el [esquema real](../../migrations/postgres.sql) y funciones separadas de aprovisionamiento y ejecución con mTLS. Un enlace temporal de bucle local transporta los registros cifrados. Ambas funciones deben fallar al conectarse a la base de datos de identidad y a su copia restaurada. La función de identidad debe fallar al conectarse a la base de datos de actores. Las aprobaciones de prueba de este diario quedan inutilizables tras suspenderlo y restaurar el proveedor.
+
+## Alcance registrado
+
+La ejecución local utilizó un anfitrión de actores macOS arm64, contenedores Linux arm64 y Docker 29.5.2. [El programa](lab.py) fija todas las imágenes OCI por digest. El emisor fue [Rauthy 0.38.5](https://github.com/sebadob/rauthy/releases/tag/v0.38.5) con `ghcr.io/sebadob/rauthy@sha256:21d2ecaa95c5dc47f40182d427ae3c3fb8645e0241cbf9833f904e5cd529f423` y Hiqlite 0.17.0 según el [archivo de dependencias de la versión](https://github.com/sebadob/rauthy/blob/v0.38.5/Cargo.lock). El segundo motor fue PostgreSQL 17.12 con `postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325`. Chromium usó Playwright 1.55.0.
+
+Aún se requieren pruebas independientes de PostgreSQL administrado, amd64, la publicación de instantáneas en producción, otro emisor real, las puertas de enlace externas y la cadena de autenticación de Kubernetes, incluidos los webhooks alternativos. Aquí el cliente de Kubernetes solo verifica la separación en el emisor. Siguen desactivados el inicio de sesión intermediado, el intercambio de tokens y la delegación posterior. Las pruebas con tokens firmados de [tenants/issuer.rs](../../tests/tenants/issuer.rs) cubren por separado el rechazo de audiencias combinadas y la aprobación con garantía suficiente. Ninguna aprobación del proveedor real cumplió los requisitos para su reutilización.

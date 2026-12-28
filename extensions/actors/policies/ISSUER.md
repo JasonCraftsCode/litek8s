@@ -1,6 +1,6 @@
 # Supplement private mTLS with issuer credentials
 
-[Español](ISSUER.es.md) · [Directory enrollment](GOVERNANCE.md) · [Registration example](issuer.example.json)
+[Español](ISSUER.es.md) · [Directory enrollment](GOVERNANCE.md) · [Registration example](issuer.example.json) · [Rauthy trial](../trials/identity/README.md)
 
 Use the optional `issuer` setting on a new `management` tenant with a [local directory](directory.example.json). Copy the example object into that setting. Replace all names and audiences with the reviewed site values. The journal pins the registration. A restart with it removed or changed fails.
 
