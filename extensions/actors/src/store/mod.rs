@@ -50,6 +50,8 @@ pub struct Operation {
     pub evidence: Evaluation,
     pub expiry: i64,
     pub vote: Option<Vote>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_reviews: Vec<Vote>,
     pub exception: Option<Exception>,
     pub claim_revision: Option<u64>,
     pub cancelled: bool,
@@ -79,6 +81,12 @@ impl Operation {
         v["mayRequestException"] = json!(self.evidence.may_request);
         v["reviewer"] = self.intent["authority"]["review"].clone();
         v["ownerConfirmation"] = json!(self.vote.as_ref().is_some_and(|v| v.confirmation));
+        v["reviewQuorum"] = json!(
+            self.intent["authority"]["reviewQuorum"]
+                .as_u64()
+                .unwrap_or(1)
+        );
+        v["independentVotes"] = json!(self.reviews().filter(|v| !v.confirmation).count());
         v["checks"] = json!(self.evidence.records);
         v
     }
@@ -86,33 +94,50 @@ impl Operation {
         let who = a.person(who);
         a.human(who)
             && a.reviewers.contains(who)
+            && a.issuer_role(who, "reviewer")
             && who != self.subject
             && self.exception.as_ref().is_none_or(|e| e.sponsor != who)
     }
+    pub(crate) fn reviews(&self) -> impl Iterator<Item = &Vote> {
+        self.prior_reviews.iter().chain(self.vote.iter())
+    }
+    fn valid_independent(&self, a: &Authority, v: &Vote, now: i64) -> bool {
+        !v.confirmation
+            && v.digest == self.digest
+            && now < v.expires
+            && self.reviewable(a, &v.human)
+            && a.human_check(
+                &self.proposal,
+                &self.subject,
+                &v.human,
+                "mayReview",
+                true,
+                &self.attempt,
+            )
+    }
     pub fn valid_review(&self, a: &Authority, now: i64) -> bool {
-        self.vote.as_ref().is_some_and(|v| {
-            v.digest == self.digest
-                && now < v.expires
-                && now < self.expiry
-                && self.intent["authority"] == a.basis(self.proposal.mode())
-                && if v.confirmation {
-                    a.personal
-                        && !a.independent
-                        && self.exception.is_none()
-                        && a.human(&v.human)
-                        && a.owners.get(SUPPORT) == Some(&v.human)
-                } else {
-                    self.reviewable(a, &v.human)
-                        && a.human_check(
-                            &self.proposal,
-                            &self.subject,
-                            &v.human,
-                            "mayReview",
-                            true,
-                            &self.attempt,
-                        )
-                }
-        })
+        let Some(last) = self.vote.as_ref() else {
+            return false;
+        };
+        if now >= self.expiry || self.intent["authority"] != a.basis(self.proposal.mode()) {
+            return false;
+        }
+        if last.confirmation {
+            return a.personal
+                && !a.independent
+                && self.prior_reviews.is_empty()
+                && a.quorum() == 1
+                && self.exception.is_none()
+                && last.digest == self.digest
+                && now < last.expires
+                && a.human(&last.human)
+                && a.owners.get(SUPPORT) == Some(&last.human);
+        }
+        let mut people = Set::new();
+        self.prior_reviews.len() + 1 == a.quorum()
+            && self
+                .reviews()
+                .all(|v| people.insert(a.person(&v.human)) && self.valid_independent(a, v, now))
     }
     pub fn permits_exception(&self, a: &Authority, who: &str, now: i64, operation: &str) -> bool {
         !a.personal
@@ -438,7 +463,7 @@ impl Site<'_> {
             json!({"operation":o.id,"subject":o.subject,"attempt":o.attempt,
             "digest":o.digest,"revision":o.revision,"status":o.status,"decision":o.evidence.result,
             "reservation":o.witness,"expires":o.expiry,"generation":o.generation,
-            "claimRevision":o.claim_revision,"review":o.vote,"authority":o.intent["authority"],
+            "claimRevision":o.claim_revision,"review":o.vote,"priorReviews":o.prior_reviews,"authority":o.intent["authority"],
             "checks":o.evidence.records,
             "destination":INVENTORY,"payer":self.a.payer,"balances":self.balance(&o.id)?}),
         )
@@ -539,6 +564,7 @@ impl Site<'_> {
             evidence,
             expiry,
             vote: None,
+            prior_reviews: Vec::new(),
             exception: None,
             claim_revision: None,
             cancelled: false,
@@ -673,6 +699,11 @@ impl Site<'_> {
             || !fresh
             || self.now >= o.expiry
             || o.status != "pending"
+            || (decision == "approve"
+                && (o.prior_reviews.iter().any(|v| {
+                    self.a.person(&v.human) == who || !o.valid_independent(&self.a, v, self.now)
+                }) || o.prior_reviews.len() >= self.a.quorum()))
+            || (confirmation && (!o.prior_reviews.is_empty() || self.a.quorum() != 1))
             || o.vote.as_ref().is_some_and(|vote| self.now < vote.expires)
             || o.intent["authority"] != self.a.basis(o.proposal.mode())
         {
@@ -703,14 +734,19 @@ impl Site<'_> {
             "refuse" => o.status = "refused".into(),
             "answer" => {}
             "approve" | "confirm" => {
-                o.vote = Some(Vote {
+                let vote = Vote {
                     human: who.into(),
                     digest: o.digest.clone(),
                     revision: self.a.revision,
                     confirmation,
                     expires: o.expiry,
-                });
-                o.status = "approved".into();
+                };
+                if o.prior_reviews.len() + 1 == self.a.quorum() {
+                    o.vote = Some(vote);
+                    o.status = "approved".into();
+                } else {
+                    o.prior_reviews.push(vote);
+                }
             }
             _ => anyhow::bail!("invalid decision"),
         }

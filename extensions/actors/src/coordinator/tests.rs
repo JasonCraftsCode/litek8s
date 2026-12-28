@@ -425,3 +425,54 @@ fn retired_or_fenced_enrollment_never_reaches_the_identity_store() -> Result<()>
     assert!(Coordinator::open(Settings::load(&file)?).is_err());
     Ok(())
 }
+
+#[test]
+fn independent_quorum_survives_restart_and_rechecks_every_reviewer() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("site.json");
+    let configure = |n| {
+        std::fs::write(&file,json!({"tenant":"shop-8","profile":"management","database":"db","tlsConfig":"unused","reviewQuorum":n}).to_string())
+    };
+    for n in [0, 3] {
+        configure(n)?;
+        assert!(Settings::load(&file).is_err());
+    }
+    configure(2)?;
+    let c = Coordinator::open(Settings::load(&file)?)?;
+    accept(&c)?;
+    let p = proposal(&verify_cases(CASES)?["fixture"])?;
+    let op = call(&c, "requester", "operations", json!(p), 202)?;
+    let id = op["operationId"].as_str().unwrap();
+    let path = format!("requests/{id}");
+    approve(&c, &op)?;
+    drop(c);
+    configure(1)?;
+    assert!(Coordinator::open(Settings::load(&file)?).is_err());
+    configure(2)?;
+    let c = Coordinator::open(Settings::load(&file)?)?;
+    let pending = call(&c, "reviewer", &path, Value::Null, 200)?;
+    assert_eq!(pending["reviewQuorum"], 2);
+    assert_eq!(pending["independentVotes"], 1);
+    assert_eq!(pending["status"], "pending");
+    let now = i64::try_from(identity::now()?)?;
+    c.db.lock().unwrap().write("shop-8", now, |s| {
+        let mut o = s.get(id)?;
+        let pin = o.digest.clone();
+        let revision = o.revision;
+        assert!(!o.valid_review(&s.a, now));
+        s.a.aliases
+            .insert("user/second-login".into(), "user/lee".into());
+        for who in ["user/lee", "user/second-login", "user/ana"] {
+            assert!(!s.decide(&mut o, who, revision, &pin, "approve", true)?);
+        }
+        assert!(!s.decide(&mut o, "user/pat", revision, &pin, "approve", false)?);
+        assert!(s.decide(&mut o, "user/pat", revision, &pin, "approve", true)?);
+        assert_eq!(o.preview()["independentVotes"], 2);
+        assert!(o.valid_review(&s.a, now));
+        s.a.reviewers.remove("user/lee");
+        assert!(!o.valid_review(&s.a, now));
+        assert!(!s.claim(&mut o, &p, "management", crate::store::Gate::Immediate)?);
+        assert_eq!(s.balance(id)?["claims"], 0);
+        Ok(())
+    })
+}

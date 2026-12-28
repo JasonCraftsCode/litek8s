@@ -84,6 +84,7 @@ struct Settings {
     audit_key: Option<ed25519_dalek::VerifyingKey>,
     #[serde(default, deserialize_with = "succession::verification_key")]
     retirement_key: Option<ed25519_dalek::VerifyingKey>,
+    review_quorum: Option<u8>,
     capture: Option<audit::Capture>,
     #[serde(default)]
     child_rights: std::collections::BTreeSet<String>,
@@ -129,6 +130,14 @@ impl Settings {
             *file = base.join(&*file);
         }
         cfg.load_directory(base)?;
+        if let Some(n) = cfg.review_quorum {
+            ensure!(
+                (1..=16).contains(&n)
+                    && cfg.governance.is_none()
+                    && usize::from(n) <= cfg.initial_authority()?.reviewers.len(),
+                "invalid organizational review quorum"
+            );
+        }
         if let Some(config) = &mut cfg.issuer {
             ensure!(
                 cfg.directory.is_some() && cfg.profile == "management",
@@ -232,6 +241,23 @@ impl Settings {
             cfg.placement.is_some(),
         )?;
         cfg.validate_pins(&transport)?;
+        if cfg.review_quorum.unwrap_or(1) > 1 {
+            let authority = cfg.initial_authority()?;
+            let eligible = transport
+                .identities()
+                .iter()
+                .filter(|e| {
+                    e.tenant == cfg.tenant
+                        && e.role == "reviewer"
+                        && authority.reviewers.contains(authority.person(&e.subject))
+                })
+                .map(|e| authority.person(&e.subject))
+                .collect::<std::collections::BTreeSet<_>>();
+            ensure!(
+                eligible.len() >= usize::from(cfg.review_quorum.unwrap_or(1)),
+                "insufficient distinct reviewer identities"
+            );
+        }
         ensure!(
             cfg.issuer.is_none() || transport.report["a2a"] != true,
             "private A2A requires a separately qualified issuer audience"
@@ -263,6 +289,7 @@ impl Settings {
     }
     fn enrolled_authority(&self) -> Result<Authority> {
         let mut a = self.initial_authority()?;
+        a.review_quorum = self.review_quorum.filter(|n| *n != 1);
         if let Some(rule) = &self.governance {
             ensure!(
                 self.profile == "management" && self.child_rights.is_empty(),
@@ -289,7 +316,7 @@ impl Settings {
         let mut view = json!({"version":"v1alpha1","profile":self.profile,"tenant":self.tenant,
             "governance":if self.governance.is_some(){"personal"}else{"organizational"},"trust":"standard","audit":self.capture.as_ref().map(|v|json!(v.policy.level)).unwrap_or_else(||json!("essential")),"independentAcknowledgment":self.audit_key.is_some(),
             "authentication":"actor-mtls","policy":policy,"transport":self.transport,
-            "retirementEnabled":self.retirement_key.is_some(),"journal":"sqlite","placement":self.placement,
+            "reviewQuorum":self.review_quorum.unwrap_or(1),"retirementEnabled":self.retirement_key.is_some(),"journal":"sqlite","placement":self.placement,
             "permissions":if self.placement.is_some(){vec!["runner:Jobs","runner:ServiceAccounts","runner:SelfSubjectAccessReview","verifier:assignedPod"]}else{vec![]},
             "podManagement":self.pod_capabilities(),
             "childReservations":{"rights":self.child_rights,"execution":false},
@@ -374,6 +401,7 @@ impl Coordinator {
             departure_key: None,
             audit_key: None,
             retirement_key: None,
+            review_quorum: None,
             capture: None,
             child_rights: Default::default(),
             policy_config: None,
@@ -410,6 +438,10 @@ impl Coordinator {
             );
             // Preserve the exact cleanup route through every restart. An
             // expired or stopping assignment still needs its original runner.
+            ensure!(
+                s.a.review_quorum == a.review_quorum,
+                "work approval quorum differs from enrollment"
+            );
             let outstanding = Queue::snapshot(s.db, &cfg.tenant)?;
             for attempt in outstanding["items"]
                 .as_array()

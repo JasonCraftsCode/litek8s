@@ -309,6 +309,11 @@ impl Coordinator {
                         "ineligible reviewer"
                     );
                     additional.push(("mayReview", who.as_str()));
+                    additional.extend(
+                        op.prior_reviews
+                            .iter()
+                            .map(|v| ("mayReview", v.human.as_str())),
+                    );
                 }
                 s.policy_inputs(&op.proposal, &op.subject, &op.attempt, &additional)
             }
@@ -324,7 +329,7 @@ impl Coordinator {
                     .context("invalid assignments")?
                 {
                     let op = s.get(item["run"].as_str().context("invalid run")?)?;
-                    if let Some(vote) = op.vote.filter(|v| {
+                    for vote in op.reviews().filter(|v| {
                         !v.confirmation && v.expires > s.now && s.a.reviewers.contains(&v.human)
                     }) {
                         inputs.push(s.a.policy_input(
@@ -375,9 +380,7 @@ impl Coordinator {
                 );
                 let p: Proposal = parse(request["proposal"].clone())?;
                 let mut additional = Vec::new();
-                if let Some(v) = &launch.vote
-                    && !v.confirmation
-                {
+                for v in launch.reviews().filter(|v| !v.confirmation) {
                     additional.push(("mayReview", v.human.as_str()));
                 }
                 let op;
@@ -391,9 +394,7 @@ impl Coordinator {
                             && op.intent.get("run").is_none(),
                         "invalid operation"
                     );
-                    if let Some(v) = &op.vote
-                        && !v.confirmation
-                    {
+                    for v in op.reviews().filter(|v| !v.confirmation) {
                         additional.push(("mayReview", v.human.as_str()));
                     }
                     if let Some(e) = &op.exception {
@@ -569,6 +570,7 @@ mod tests {
             departure_key: None,
             audit_key: None,
             retirement_key: None,
+            review_quorum: None,
             capture: None,
             child_rights: Default::default(),
             policy_config: None,

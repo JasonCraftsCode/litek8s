@@ -218,6 +218,8 @@ pub struct Authority {
     pub restrictions: Set<String>,
     pub rights: Map<String, Set<String>>,
     pub reviewers: Set<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_quorum: Option<u8>,
     pub users: Set<String>,
     pub groups: Map<String, Set<String>>,
     pub shared: Set<String>,
@@ -305,6 +307,7 @@ impl Authority {
                 ),
                 (text("actor")?, Set::from(["agentMayPerform".into()])),
             ]),
+            review_quorum: None,
             reviewers: Set::from([text("reviewer")?, pat.clone()]),
             users: Set::from([ana]),
             groups: serde_json::from_value(f["groups"].clone())?,
@@ -455,6 +458,9 @@ impl Authority {
         }
     }
 
+    pub fn quorum(&self) -> usize {
+        usize::from(self.review_quorum.unwrap_or(1))
+    }
     pub fn basis(&self, mode: &str) -> Value {
         let authority = self
             .mapping()
@@ -465,6 +471,9 @@ impl Authority {
             "governance":if self.personal {"personal"}else{"organizational"},
             "independent":self.independent,"authority":authority,"grantor":if mode=="service" {STOCK}else{self.customer()},
             "review":"warehouse-manager","audit":"essential"});
+        if let Some(n) = self.review_quorum {
+            basis["reviewQuorum"] = json!(n);
+        }
         if let Some(scope) = &self.scope {
             basis["directoryDigest"] = json!(scope.directory_digest);
             if let Some(pin) = &scope.issuer_registration {

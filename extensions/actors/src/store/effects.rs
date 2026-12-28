@@ -60,6 +60,7 @@ impl Site<'_> {
             self.release(o)?;
             o.status = "cancelled".into();
             o.vote = None;
+            o.prior_reviews.clear();
         }
         o.revision += 1;
         self.save(o, "cancelled")
@@ -173,17 +174,20 @@ impl Site<'_> {
         if o.evidence.result["decision"] == "unavailable" || self.now >= o.expiry {
             return self.block(o, "unavailable");
         }
-        let reviewer = o
-            .vote
-            .as_ref()
+        let reviewers = o
+            .reviews()
             .filter(|v| !v.confirmation)
             .map(|v| ("mayReview", v.human.as_str()));
         let sponsor = o
             .exception
             .as_ref()
             .map(|e| ("maySponsor", e.sponsor.as_str()));
-        for (check, who) in reviewer.into_iter().chain(sponsor) {
-            let trace = self.human_record(o, who, check);
+        let checks = reviewers
+            .chain(sponsor)
+            .map(|(check, who)| (check, who.to_owned()))
+            .collect::<Vec<_>>();
+        for (check, who) in checks {
+            let trace = self.human_record(o, &who, check);
             let unavailable = trace["result"]["decision"] == "unavailable";
             o.evidence.records.push(trace);
             if unavailable {

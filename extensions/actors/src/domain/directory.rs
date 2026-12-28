@@ -176,6 +176,7 @@ impl SiteDirectory {
                 ),
                 (SUPPORT.into(), Set::from(["agentMayPerform".into()])),
             ]),
+            review_quorum: None,
             reviewers: self.reviewers.clone(),
             users: Set::from([self.customer.clone()]),
             groups: self.groups.clone(),
