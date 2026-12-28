@@ -24,13 +24,16 @@ use tokio::{
 
 use super::*;
 
+mod relay;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Config {
     listen: SocketAddrV4,
-    // A separate trusted-Job profile. The operator owns the listener,
-    // authorization and credentials. No fixed-route credentials are loaded.
+    // A shared gateway owns TLS, authorization and credentials. By default
+    // it binds the bridge directly. In a Pod only the TCP relay binds it.
     agent_gateway_route: Option<String>,
+    agent_gateway_service: Option<relay::Service>,
     routes: BTreeMap<String, Route>,
 }
 
@@ -85,6 +88,8 @@ fn config(path: &Path) -> Result<Config> {
     );
     if let Some(name) = &config.agent_gateway_route {
         ensure!(valid_name(name) && config.routes.is_empty(), "expected one shared gateway route and no fixed routes");
+    } else {
+        ensure!(config.agent_gateway_service.is_none(), "gateway service requires a shared route");
     }
     for route in config.routes.values() {
         let host = route.upstream.ip();
@@ -111,6 +116,7 @@ fn config(path: &Path) -> Result<Config> {
 pub(in crate::kube) struct Gateway {
     pub(super) listen: SocketAddrV4,
     pub(super) agent_gateway_route: Option<String>,
+    agent_gateway_service: Option<relay::Service>,
     pub(super) node: String,
     file: PathBuf,
     readers: Arc<Semaphore>,
@@ -144,6 +150,7 @@ impl Gateway {
         Ok(Self {
             listen: policy.listen,
             agent_gateway_route: policy.agent_gateway_route,
+            agent_gateway_service: policy.agent_gateway_service,
             node,
             file,
             readers: Arc::new(Semaphore::new(16)),
@@ -174,7 +181,7 @@ impl Gateway {
     }
 
     pub(super) async fn start(self, api: &Arc<ApiState>) -> Result<()> {
-        let listener = if self.agent_gateway_route.is_some() {
+        let listener = if self.agent_gateway_route.is_some() && self.agent_gateway_service.is_none() {
             None
         } else {
             Some(TcpListener::bind(self.listen).await.context("bind restricted HTTPS gateway")?)
@@ -200,7 +207,9 @@ impl Gateway {
             let _permit = permit;
             config(&file).ok()
         }).await.ok()??;
-        (config.listen == self.listen && config.agent_gateway_route == self.agent_gateway_route).then_some(config)
+        (config.listen == self.listen
+            && config.agent_gateway_route == self.agent_gateway_route
+            && config.agent_gateway_service == self.agent_gateway_service).then_some(config)
     }
 
     pub(in crate::kube) async fn allows_dns(&self, api: &ApiState, ip: IpAddr, name: &str) -> bool {
@@ -422,6 +431,14 @@ async fn serve(api: Arc<ApiState>, listener: TcpListener) {
         let api = api.clone();
         tokio::spawn(async move {
             let _slot = slot;
+            let gateway = api.egress.get().unwrap();
+            if let Some(service) = &gateway.agent_gateway_service {
+                // No TLS termination, client certificate handling or application
+                // parsing in the server. Connections share the same slot limit.
+                let relay = service.relay(&api, gateway, socket, peer.ip());
+                let _ = tokio::time::timeout(Duration::from_secs(40), relay).await;
+                return;
+            }
             let Some(tls) = api.tls() else { return };
             let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(5), tls.accept(socket)).await else { return };
             let service = service_fn(move |req: Request<Incoming>| {
