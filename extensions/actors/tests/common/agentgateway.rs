@@ -169,6 +169,19 @@ async fn compare_gateway_routes() -> Result<()> {
     Ok(())
 }
 
+#[path = "gateway_denials.rs"]
+mod denials;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compare_gateway_denials() -> Result<()> {
+    let _serial = SITES.lock().await;
+    let upstream = denials::exercise(Mode::Agentgateway).await?;
+    let direct = denials::exercise(Mode::Direct).await?;
+    ensure!(upstream == direct, "ingress denial coverage differs");
+    println!("ACTORS_GATEWAY_DENIALS={upstream}");
+    Ok(())
+}
+
 pub(super) fn configure_signing(site: &Site, bridge: &mut Bridge) -> Result<()> {
     let dir = site.dir.path();
     let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?.serialize_pem();

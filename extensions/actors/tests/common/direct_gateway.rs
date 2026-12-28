@@ -117,7 +117,7 @@ fn validate(token: &str) -> Result<()> {
     let h = decode_header(token)?;
     ensure!(
         h.alg == Algorithm::ES256
-            && h.kid.as_deref() == Some("cluster")
+            && h.kid.is_some()
             && h.jku.is_none()
             && h.jwk.is_none()
             && h.x5u.is_none()
@@ -133,17 +133,33 @@ fn validate(token: &str) -> Result<()> {
     ensure!(bytes.len() <= MAX, "oversize JWKS");
     let keys: Value = serde_json::from_slice(&bytes)?;
     let keys = keys["keys"].as_array().context("missing cluster keys")?;
-    ensure!(keys.len() == 1, "expected one trial issuer");
-    let key = &keys[0];
-    ensure!(
-        key["kid"] == "cluster"
-            && key["alg"] == "ES256"
-            && key["kty"] == "EC"
-            && key["crv"] == "P-256"
-            && key.get("d").is_none(),
-        "unknown key"
-    );
-    let key = DecodingKey::from_jwk(&serde_json::from_value(key.clone())?)?;
+    // Rotation can temporarily expose both generations. Select only the
+    // named verification key, rejecting malformed or ambiguous trust sets.
+    ensure!((1..=32).contains(&keys.len()), "invalid key count");
+    let mut seen = std::collections::BTreeSet::new();
+    let mut selected = None;
+    for key in keys {
+        let kid = key["kid"].as_str().context("missing key id")?;
+        ensure!(
+            (1..=128).contains(&kid.len())
+                && kid
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                && seen.insert(kid)
+                && key["alg"] == "ES256"
+                && key["kty"] == "EC"
+                && key["crv"] == "P-256"
+                && key.get("d").is_none()
+                && (key["use"].is_null() || key["use"] == "sig")
+                && (key["key_ops"].is_null() || key["key_ops"] == json!(["verify"])),
+            "invalid public key"
+        );
+        let decoded = DecodingKey::from_jwk(&serde_json::from_value(key.clone())?)?;
+        if h.kid.as_deref() == Some(kid) {
+            selected = Some(decoded);
+        }
+    }
+    let key = selected.context("key no longer enrolled")?;
     let mut rules = Validation::new(Algorithm::ES256);
     rules.set_issuer(&[ISS]);
     rules.set_audience(&[AUD]);
