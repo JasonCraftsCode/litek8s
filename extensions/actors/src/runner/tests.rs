@@ -197,3 +197,79 @@ fn admission_and_pod_mutations_fail_closed() -> Result<()> {
     }
     Ok(())
 }
+
+fn signing_key(kid: &str) -> Result<(jsonwebtoken::EncodingKey, Value)> {
+    use jsonwebtoken::{Algorithm, EncodingKey, jwk::Jwk};
+    let key = EncodingKey::from_ec_pem(
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?
+            .serialize_pem()
+            .as_bytes(),
+    )?;
+    let mut jwk = serde_json::to_value(Jwk::from_encoding_key(&key, Algorithm::ES256)?)?;
+    jwk["kid"] = json!(kid);
+    Ok((key, json!({"keys":[jwk]})))
+}
+
+#[test]
+fn gateway_binds_projection_then_consumes_one_request() -> Result<()> {
+    use jsonwebtoken::{Algorithm, Header, encode};
+    let db = Connection::open_in_memory()?;
+    let a = ready(&db)?;
+    let (cluster, cluster_keys) = signing_key("cluster")?;
+    let (signer, keys) = signing_key("bridge")?;
+    let mut header = Header::new(Algorithm::ES256);
+    header.kid = Some("cluster".into());
+    let token = json!({
+        "iss":"https://kubernetes.default.svc.cluster.local","aud":[AUDIENCE],"nbf":1000,"iat":1000,"exp":1600,
+        "sub":"system:serviceaccount:actors-jobs:agent-a",
+        "kubernetes.io":{"namespace":"actors-jobs","serviceaccount":{"name":"agent-a","uid":"sa"},
+            "pod":{"name":"agent-a-123","uid":"p"}},
+        "litek8s.dev":{"route":"inventory","run":"run-1","attempt":"a","jobUid":"j"}
+    });
+    let body = json!({"attempt":"a","proposal":{"quantity":3},"operationId":"op41"});
+    let sign = |token: &Value| -> Result<_> {
+        gateway::sign(
+            &a,
+            &encode(&header, token, &cluster)?,
+            &cluster_keys,
+            &signer,
+            "bridge",
+            "POST",
+            &body,
+            1003,
+        )
+    };
+    for (ptr, value) in [
+        ("/aud", json!([AUDIENCE, "other"])),
+        ("/iss", json!("another")),
+        ("/exp", json!(1003)),
+        ("/kubernetes.io/pod/uid", json!("another")),
+        ("/kubernetes.io/serviceaccount/uid", json!("another")),
+        ("/litek8s.dev/route", json!("other")),
+        ("/litek8s.dev/jobUid", json!("other")),
+        ("/litek8s.dev/run", json!("other")),
+    ] {
+        let mut invalid = token.clone();
+        *invalid.pointer_mut(ptr).unwrap() = value;
+        assert!(sign(&invalid).is_err(), "{ptr}");
+    }
+    let assertion = sign(&token)?;
+    let check = |t: &str, k: &Value, method: &str, b: &Value, now: i64| {
+        gateway::verify_binding(t, &assertion, k, method, b, now)
+    };
+    assert_eq!(check("tenant", &keys, "POST", &body, 1004)?, a);
+    let mut changed = body.clone();
+    changed["proposal"]["quantity"] = json!(4);
+    assert!(check("tenant", &keys, "POST", &changed, 1004).is_err());
+    assert!(check("tenant", &keys, "GET", &body, 1004).is_err());
+    assert!(check("tenant", &keys, "POST", &body, 1013).is_err());
+    assert!(check("tenant", &cluster_keys, "POST", &body, 1004).is_err());
+    assert!(check("other", &keys, "POST", &body, 1004).is_err());
+    let verify =
+        |assertion: &str| gateway::verify(&db, "tenant", assertion, &keys, "POST", &body, 1004);
+    assert_eq!(verify(&assertion)?, a);
+    assert!(verify(&assertion).is_err());
+    Queue::cancel(&db, "tenant", "run-1")?;
+    assert!(verify(&sign(&token)?).is_err());
+    Ok(())
+}
