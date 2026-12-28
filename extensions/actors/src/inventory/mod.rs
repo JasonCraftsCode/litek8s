@@ -3,7 +3,9 @@
 //! permanent tombstone in the same key space, including across writer changes.
 
 mod recovery;
+mod service;
 pub use recovery::{Cursor, Page};
+pub use service::run;
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -13,6 +15,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 pub struct Inventory(Mutex<Connection>);
 
@@ -71,7 +74,7 @@ impl<'a> Order<'a> {
     pub(crate) fn receipt(&self, closed: bool) -> Value {
         json!({
             "tenant":self.tenant, "providerAccount":self.provider_account, "operationId":self.operation_id,
-            "digest":self.digest, "receiptId":format!("reservation-{}",self.operation_id),
+            "digest":self.digest, "receiptId":format!("reservation-{:x}", Sha256::digest(self.operation_id)),
             "quantity":if closed { 0 } else { self.quantity }, "micros":if closed { 0 } else { 42 },
             "closed":closed
         })

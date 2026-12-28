@@ -5,7 +5,7 @@ use tempfile::tempdir;
 const TENANT: &str = "shop-8";
 const ACCOUNT: &str = "inventory/shop-8";
 
-fn order(id: &str) -> Value {
+pub(super) fn order(id: &str) -> Value {
     json!({"tenant":TENANT,"providerAccount":ACCOUNT,"operationId":id,
         "digest":"a".repeat(64),"order":"R-17","revision":6,"sku":"SKU-42",
         "warehouse":"West","quantity":3,"generation":1})
