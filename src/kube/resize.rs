@@ -77,27 +77,7 @@ pub(crate) fn restart_required(container: &Value, actual: &Value, desired: &Valu
 }
 
 fn qos(spec: &Value) -> &'static str {
-    let mut any = false;
-    let mut guaranteed = true;
-    for (field, _) in CONTAINERS {
-        for container in list(&spec[field]) {
-            let resources = requirements(container);
-            for resource in RESOURCES {
-                let request = resources["requests"].get(resource);
-                let limit = resources["limits"].get(resource);
-                let positive = limit.is_some_and(quantity::is_positive_quantity);
-                any |= positive || request.is_some_and(quantity::is_positive_quantity);
-                guaranteed &= positive && quantities_equal(request, limit);
-            }
-        }
-    }
-    if !any {
-        "BestEffort"
-    } else if guaranteed {
-        "Guaranteed"
-    } else {
-        "Burstable"
-    }
+    spec.as_object().map_or("BestEffort", super::defaults::qos_class)
 }
 
 /// The resize strategy retains the stored Pod outside container resources.

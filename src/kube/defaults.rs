@@ -5,7 +5,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::quantity;
+use super::resources;
 
 pub const SA_MOUNT_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 pub const ROOT_CA_CONFIGMAP: &str = "kube-root-ca.crt";
@@ -502,29 +502,35 @@ fn container(c: &mut Value) {
     }
 }
 
-/// Guaranteed when every container sets equal cpu and memory requests and
-/// limits, BestEffort when none sets any, Burstable otherwise.
+/// Only CPU and memory affect QoS. A Pod budget takes precedence over
+/// individual containers, even when only one of those resources is set.
 pub fn qos_class(spec: &Map<String, Value>) -> &'static str {
-    let containers: Vec<&Value> = ["initContainers", "containers"]
-        .iter()
-        .filter_map(|f| spec.get(*f).and_then(Value::as_array))
+    let budget = spec.get("resources").filter(|resources| {
+        ["requests", "limits"].iter().any(|field| {
+            resources[*field].as_object().is_some_and(|list| {
+                list.keys().any(|key| matches!(key.as_str(), "cpu" | "memory") || key.starts_with("hugepages-"))
+            })
+        })
+    });
+    let containers = ["initContainers", "containers"].into_iter()
+        .filter_map(|field| spec.get(field).and_then(Value::as_array))
         .flatten()
-        .collect();
+        .map(|c| &c["resources"]);
     let mut any = false;
-    let mut guaranteed = !containers.is_empty();
-    for c in &containers {
-        let requests = c.pointer("/resources/requests").and_then(Value::as_object);
-        let limits = c.pointer("/resources/limits").and_then(Value::as_object);
-        if requests.is_some_and(|r| !r.is_empty()) || limits.is_some_and(|l| !l.is_empty()) {
-            any = true;
-        }
-        for res in ["cpu", "memory"] {
-            let limit = limits.and_then(|l| l.get(res)).and_then(quantity::milli_of);
-            // A request defaults to the limit.
-            let request = requests.and_then(|r| r.get(res)).and_then(quantity::milli_of).or(limit);
-            if limit.is_none() || request != limit {
-                guaranteed = false;
-            }
+    let mut guaranteed = true;
+    for requirements in budget.into_iter().chain(containers.filter(|_| budget.is_none())) {
+        for key in ["cpu", "memory"] {
+            let limit = requirements["limits"].get(key).and_then(resources::nanos_of);
+            let request = requirements["requests"].get(key).and_then(resources::nanos_of).or_else(|| {
+                // A Pod limit defaults its request from the containers first.
+                let limit = limit?;
+                if budget.is_some() {
+                    return resources::container_request_peak(spec, key).or(Some(limit));
+                }
+                Some(limit)
+            });
+            any |= limit.unwrap_or(0) > 0 || request.unwrap_or(0) > 0;
+            guaranteed &= limit.unwrap_or(0) > 0 && request == limit;
         }
     }
     if !any {
@@ -802,6 +808,30 @@ pub fn event_to_core(v1: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pod_qos_uses_only_nonzero_compute_resources_at_the_right_scope() {
+        let class = |spec: Value| {
+            let mut pod = json!({"spec": spec});
+            pod_on_create(&mut pod, None, "abcde", (300, 300));
+            pod["status"]["qosClass"].clone()
+        };
+        for requests in [json!({"example.com/device":"1"}), json!({"ephemeral-storage":"4Mi"}), json!({"cpu":"0","memory":"0"})] {
+            assert_eq!(class(json!({"containers":[{"resources":{"requests":requests}}]})), "BestEffort");
+        }
+        let mut spec = json!({"containers":[{"resources":{
+            "limits":{"cpu":"1","memory":"512Mi"},"requests":{"cpu":"1000m","memory":"0.5Gi"}
+        }}]});
+        assert_eq!(class(spec.clone()), "Guaranteed");
+        spec["initContainers"] = json!([{}]);
+        assert_eq!(class(spec.clone()), "Burstable");
+        spec["resources"] = json!({"limits":{"cpu":"1","memory":"512Mi"}});
+        assert_eq!(class(spec.clone()), "Guaranteed");
+        spec["resources"]["limits"]["memory"] = json!("1Gi");
+        assert_eq!(class(spec.clone()), "Burstable");
+        spec["resources"]["requests"] = json!({"cpu":"1","memory":"1024Mi"});
+        assert_eq!(class(spec), "Guaranteed");
+    }
 
     #[test]
     fn image_volume_defaults_follow_the_reference_without_overriding_policy() {

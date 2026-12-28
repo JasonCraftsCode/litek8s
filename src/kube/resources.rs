@@ -1,7 +1,7 @@
 //! Effective Pod resource quantities. Keep nano-units through overlap and
 //! overhead accounting, rounding at the scheduling or eviction boundary.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::{quantity, resize};
 
@@ -24,17 +24,17 @@ pub(super) fn units(nanos: i128) -> i128 {
 
 /// Peak resource use while init containers start and while the app runs.
 /// Restartable init containers remain active for every subsequent phase.
-fn container_peak(spec: &Value, amount: impl Fn(&str, &Value) -> Option<i128>) -> Option<i128> {
+fn container_peak(spec: &Map<String, Value>, amount: impl Fn(&str, &Value) -> Option<i128>) -> Option<i128> {
     let mut sidecars = 0i128;
     let mut init_peak = None;
-    for container in spec["initContainers"].as_array().into_iter().flatten() {
+    for container in spec.get("initContainers").and_then(Value::as_array).into_iter().flatten() {
         let Some(requested) = amount("initContainerStatuses", container) else { continue };
         init_peak = init_peak.max(Some(sidecars.saturating_add(requested)));
         if container["restartPolicy"] == "Always" {
             sidecars = sidecars.saturating_add(requested);
         }
     }
-    let apps = spec["containers"].as_array().into_iter().flatten()
+    let apps = spec.get("containers").and_then(Value::as_array).into_iter().flatten()
         .filter_map(|container| amount("containerStatuses", container))
         .reduce(i128::saturating_add);
     init_peak.max(apps.map(|apps| apps.saturating_add(sidecars)))
@@ -45,6 +45,10 @@ fn container_request(container: &Value, resource: &str) -> Option<i128> {
     let resources = &container["resources"];
     resources["requests"].get(resource).or_else(|| resources["limits"].get(resource))
         .and_then(nanos_of)
+}
+
+pub(super) fn container_request_peak(spec: &Map<String, Value>, resource: &str) -> Option<i128> {
+    container_peak(spec, |_, container| container_request(container, resource))
 }
 
 fn overhead(spec: &Value, resource: &str) -> i128 {
@@ -60,7 +64,8 @@ fn pod_level(spec: &Value, kind: &str, resource: &str) -> Option<i128> {
 }
 
 fn effective_request(spec: &Value, resource: &str, amount: impl Fn(&str, &Value) -> Option<i128>) -> i128 {
-    let containers = container_peak(spec, amount).unwrap_or(0);
+    let Some(fields) = spec.as_object() else { return 0 };
+    let containers = container_peak(fields, amount).unwrap_or(0);
     let pod = pod_level(spec, "requests", resource).or_else(|| {
         let limit = pod_level(spec, "limits", resource)?;
         if resource.starts_with("hugepages-") {
@@ -68,7 +73,7 @@ fn effective_request(spec: &Value, resource: &str, amount: impl Fn(&str, &Value)
         }
         // A limit-only Pod defaults its requests from the desired containers
         // when they supply this resource, otherwise from the Pod limit.
-        Some(container_peak(spec, |_, container| container_request(container, resource)).unwrap_or(limit))
+        Some(container_request_peak(fields, resource).unwrap_or(limit))
     }).unwrap_or(0);
     // A valid Pod budget covers its containers' declared requests. A stored
     // legacy spec or a not-yet-actuated resize can still leave a larger peak.
@@ -81,7 +86,8 @@ pub(super) fn request_nanos(spec: &Value, resource: &str) -> i128 {
 
 pub(super) fn limit_nanos(spec: &Value, resource: &str) -> i128 {
     let limit = pod_level(spec, "limits", resource).unwrap_or_else(|| {
-        container_peak(spec, |_, container| {
+        let Some(fields) = spec.as_object() else { return 0 };
+        container_peak(fields, |_, container| {
             container["resources"]["limits"].get(resource).and_then(nanos_of)
         }).unwrap_or(0)
     });
