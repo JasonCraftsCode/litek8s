@@ -713,6 +713,7 @@ impl Coordinator {
             };
             return match (method, parts) {
                 ("GET", ["events"]) => {
+                    s.escalate_oversight()?;
                     let mut page = s.events(body["cursor"].as_i64().unwrap_or_default())?;
                     page["generation"] = json!(s.generation);
                     Ok((200, page))
