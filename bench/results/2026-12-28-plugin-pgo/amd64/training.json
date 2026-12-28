@@ -1,0 +1,77 @@
+{
+  "revision": "3ca9ac3262e73af30bbed2a4c04b6adb9530850c",
+  "old": "bf50777d419350df60116f8d337df1d835dcb60490d18b82abbd22a8beb86910",
+  "new": "f6dc0fd50432d943b4198834d6973372df7e41a6a071853662e3b813f8172b6e",
+  "stages": {
+    "train": {
+      "binary": "973e45ae9ed662318046586d640dd2a7de793eef98da2c1844f4a63386af64a1",
+      "shim": "b67133003308ab1947a120a8aa3dad4327d081fc09e12410f930dfd2a6af2f73",
+      "bytes": 118012400,
+      "mismatch_warnings": 0
+    },
+    "control": {
+      "binary": "385e161b126c2d45194f3b776a798296d6a7ff2674e8eee8f397c6bbde04270d",
+      "shim": "e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4",
+      "bytes": 38138648,
+      "mismatch_warnings": 127
+    },
+    "release": {
+      "binary": "c5b1766ff78816af6e324528c4edcf939ddd25e365bf1f5e12c58f4453dfd1a4",
+      "shim": "e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4",
+      "bytes": 37828920,
+      "mismatch_warnings": 8
+    },
+    "replay": {
+      "binary": "c5b1766ff78816af6e324528c4edcf939ddd25e365bf1f5e12c58f4453dfd1a4",
+      "shim": "e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4",
+      "bytes": 37828920,
+      "mismatch_warnings": 8
+    }
+  },
+  "workloads": {
+    "shim": {
+      "nodes": 1,
+      "enabled": true,
+      "profiles": 8,
+      "service_requests": null,
+      "service_errors": null
+    },
+    "microvm": {
+      "nodes": 1,
+      "enabled": true,
+      "profiles": 1,
+      "service_requests": null,
+      "service_errors": null
+    },
+    "worker": {
+      "nodes": 2,
+      "enabled": true,
+      "profiles": 1,
+      "service_requests": 404,
+      "service_errors": 0
+    },
+    "follower": {
+      "nodes": 3,
+      "enabled": true,
+      "profiles": 1,
+      "service_requests": 509,
+      "service_errors": 0
+    },
+    "single": {
+      "nodes": 1,
+      "enabled": true,
+      "profiles": 1,
+      "service_requests": 770,
+      "service_errors": 0
+    },
+    "leader": {
+      "nodes": 3,
+      "enabled": true,
+      "profiles": 1,
+      "service_requests": 789,
+      "service_errors": 0
+    }
+  },
+  "helper_wait_status": 0,
+  "vmm_sha256": "45f5ca4283fd7d184ac36f72024cc2defcf34b45b7cf5d5db8957609999062cd"
+}

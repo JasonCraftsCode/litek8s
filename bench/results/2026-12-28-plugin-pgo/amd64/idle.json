@@ -1,0 +1,146 @@
+{
+  "arms": {
+    "prior_default": [
+      {
+        "index": 0,
+        "metrics": {
+          "core_kib": 23280,
+          "pss_file_kib": 20108,
+          "pss_anon_kib": 3172,
+          "cpu_pct": 0.08358973033424724,
+          "api_p99_ms": 0.7706330000019079,
+          "peak_kib": 23316,
+          "cgroup_bytes": 5533696,
+          "fds": 25,
+          "watches": 1,
+          "tasks": 4
+        }
+      }
+    ],
+    "fresh_default": [
+      {
+        "index": 1,
+        "metrics": {
+          "core_kib": 18572,
+          "pss_file_kib": 15408,
+          "pss_anon_kib": 3164,
+          "cpu_pct": 0.08945465934585645,
+          "api_p99_ms": 0.9521409999990738,
+          "peak_kib": 18600,
+          "cgroup_bytes": 5562368,
+          "fds": 25,
+          "watches": 1,
+          "tasks": 4
+        }
+      }
+    ],
+    "prior_off": [
+      {
+        "index": 2,
+        "metrics": {
+          "core_kib": 20292,
+          "pss_file_kib": 17164,
+          "pss_anon_kib": 3128,
+          "cpu_pct": 0.07462342546810964,
+          "api_p99_ms": 0.7092689999979029,
+          "peak_kib": 20336,
+          "cgroup_bytes": 5468160,
+          "fds": 20,
+          "watches": 0,
+          "tasks": 4
+        }
+      }
+    ],
+    "fresh_off": [
+      {
+        "index": 3,
+        "metrics": {
+          "core_kib": 18808,
+          "pss_file_kib": 15664,
+          "pss_anon_kib": 3144,
+          "cpu_pct": 0.08790417869272107,
+          "api_p99_ms": 0.9832439999968301,
+          "peak_kib": 18852,
+          "cgroup_bytes": 5484544,
+          "fds": 20,
+          "watches": 0,
+          "tasks": 4
+        }
+      }
+    ]
+  },
+  "deltas": {
+    "fresh_default-minus-prior_default": {
+      "core_kib": -4708,
+      "pss_file_kib": -4700,
+      "pss_anon_kib": -8,
+      "cpu_pct": 0.0058649290116092045,
+      "api_p99_ms": 0.18150799999716583,
+      "peak_kib": -4716,
+      "cgroup_bytes": 28672,
+      "fds": 0,
+      "watches": 0,
+      "tasks": 0
+    },
+    "fresh_off-minus-prior_off": {
+      "core_kib": -1484,
+      "pss_file_kib": -1500,
+      "pss_anon_kib": 16,
+      "cpu_pct": 0.013280753224611433,
+      "api_p99_ms": 0.27397499999892716,
+      "peak_kib": -1484,
+      "cgroup_bytes": 16384,
+      "fds": 0,
+      "watches": 0,
+      "tasks": 0
+    },
+    "prior_default-minus-prior_off": {
+      "core_kib": 2988,
+      "pss_file_kib": 2944,
+      "pss_anon_kib": 44,
+      "cpu_pct": 0.0089663048661376,
+      "api_p99_ms": 0.06136400000400499,
+      "peak_kib": 2980,
+      "cgroup_bytes": 65536,
+      "fds": 5,
+      "watches": 1,
+      "tasks": 0
+    },
+    "fresh_default-minus-fresh_off": {
+      "core_kib": -236,
+      "pss_file_kib": -256,
+      "pss_anon_kib": 20,
+      "cpu_pct": 0.001550480653135372,
+      "api_p99_ms": -0.031102999997756342,
+      "peak_kib": -252,
+      "cgroup_bytes": 77824,
+      "fds": 5,
+      "watches": 1,
+      "tasks": 0
+    }
+  },
+  "host": {
+    "sampling_seconds": 5,
+    "samples": 108,
+    "rustc_snapshots": 0,
+    "extra_vm_snapshots": 108,
+    "max_load_1m": 5.97
+  },
+  "sha256": {
+    "manifest": "aa90e9ec7d45fe94e56bcb8bbf67ca15639f27a72d6904bd44062d52b7587b0c",
+    "records": "02705bdcf391ba5a9ffb93f5252321d32e515dcbcec621ae5087cf543d275bb6",
+    "summary": "31a86bf136095ffdb71247850cfb07c45192745bdb48780c08791f1a509e7b3c"
+  },
+  "order": [
+    "Adefault",
+    "Bdefault",
+    "Aoff",
+    "Boff"
+  ],
+  "seconds": 60,
+  "settle": 10,
+  "samples_per_vm": 3,
+  "image": "docker.io/library/busybox@sha256:b7f3d86d6e84fc17718c48bcde1450807faa2d56704205c697b4bd5df7b9e29f",
+  "kernel": "6.8.0-147-generic",
+  "runtime": "1.14.1-1"
+}

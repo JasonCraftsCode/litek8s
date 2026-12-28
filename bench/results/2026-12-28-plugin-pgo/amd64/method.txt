@@ -1,0 +1,56 @@
+Native AMD64 release refresh on Fedora
+
+Both servers used Git revision 3ca9ac3262e73af30bbed2a4c04b6adb9530850c.
+The prior control used the checked-in server profile and its matching role map.
+The new release used fresh five-role training. Both selected the matching
+role map automatically and retained the same unprofiled shim. The clean
+release and independent replay used the same pinned Alpine image with
+Rust 1.100.1 and LLVM 23.1.5. The replay enabled missing-function,
+control-flow mismatch and block-count reporting for both product crates.
+The linker recorded the final order after its placement check. The server
+probe shows LLVM accepting nonzero counts for the CSI registry scan.
+The replay used -pgo-warn-missing-function, -no-pgo-warn-mismatch=false,
+-no-pgo-warn-mismatch-comdat-weak=false and -pgo-view-counts=text.
+
+Three Ubuntu KVM training guests each had 2 vCPUs, 3072 MiB, separate
+8 GiB disks and no swap. Each case bound a private kubelet directory
+to /var/lib/kubelet, verified the bind and checked configured CSI, DRA
+and device-plugin capabilities for every participating node, including peers.
+The offline BusyBox tag resolved to the verified cache manifest
+sha256:b7f3d86d6e84fc17718c48bcde1450807faa2d56704205c697b4bd5df7b9e29f.
+The helper matched the pinned AMD64 release checksum. The guest assets
+contained the training executable and the unprofiled shim.
+
+The first guest export failed and contributed no counts. All final profiles
+came from one fresh run of the patched train-with-microvm harness. At Pod
+deletion, after the workload, the guest helper's allowance increased from
+0.25 to 1 CPU for counter export. The returned profile matched the verified
+guest boot ID and its helper exited cleanly. The server merge used the
+release priorities of 9, 8, 6, 4 and 2 for microVM, worker, follower, single
+node and leader. Eight separate shim profiles were excluded.
+
+Coverage counts match Rust symbol fragments. They include generic functions
+and may overlap. The enabled but unused workload checks listener startup,
+registry monitoring and negotiated capabilities without external drivers.
+LLVM reports upper bounds on discarded profile counts.
+
+The short idle comparison used fresh KVM guests with 1 vCPU, 512 MiB,
+two 8 GiB disks and no swap. Both arms checked each node's current policy.
+The default used no plugin flags. The off case disabled all three explicitly.
+No Pods, watches or drivers were installed. Each 60-second window followed
+10 seconds of settling. CPU is a percentage of one core from the service
+cgroup. PSS is the median of three observations in KiB. A single window
+per configuration cannot establish an idle budget or a CPU improvement.
+
+The paired busy comparison ran three alternating pairs in the patched
+single-node PGO fixture. Each case had fresh data and a private kubelet
+directory, retaining the image cache after warm-up. A paced series of
+1,500 Pod LISTs provided latency samples. A separate batch of 3,000 LISTs
+provided throughput and server CPU per request. The 15-second idle sample
+in this fixture follows namespace creation and uses cluster DNS. Compare
+within each fixture. Reported paired percentages use
+the median of the three paired relative changes. Samples of host activity
+every five seconds can miss brief overlap. See both JSON reports.
+59d96ae3118306e16923db93c39fc9ce2704c744  bench/pgo-run.sh
+71313072f7905ad8a994be800f23648dc7c5d266  bench/node/pgo_workload.py
+a31e8c15b386c6a7738c6ac0564239932e49a487  bench/node/microvm_pgo.py

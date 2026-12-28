@@ -1,0 +1,54 @@
+{
+  "lib": {
+    "view_headers": 12252,
+    "missing_occurrences": 0,
+    "hash_mismatch_occurrences": 8,
+    "hash_mismatch_diagnostics": 4,
+    "nonzero_views": {
+      "server": 677,
+      "CSI": 88,
+      "registry": 59,
+      "follow_registry": 26,
+      "agent": 3235,
+      "controller": 544,
+      "microvm": 169,
+      "device": 86,
+      "registration": 30,
+      "device_listener": 24,
+      "DRA": 31
+    },
+    "peak_block_counts": {
+      "server": 1006038,
+      "CSI": 10137,
+      "registry": 10005,
+      "follow_registry": 10005,
+      "agent": 431561850,
+      "controller": 7565002,
+      "microvm": 8924019,
+      "device": 50416,
+      "registration": 8004,
+      "device_listener": 8004,
+      "DRA": 12243
+    },
+    "stream_sha256": "84d7755836d3ffb0282ac13b065758273cf17f73bdaf638f61cefaaa7bb55c25"
+  },
+  "bin": {
+    "view_headers": 155,
+    "missing_occurrences": 0,
+    "hash_mismatch_occurrences": 8,
+    "hash_mismatch_diagnostics": 4,
+    "nonzero_views": {
+      "agent": 30,
+      "server": 2,
+      "device": 1,
+      "registration": 1
+    },
+    "peak_block_counts": {
+      "agent": 30336,
+      "server": 105,
+      "device": 1896,
+      "registration": 1896
+    },
+    "stream_sha256": "72d52056765cef935f898ea6d42159d251e996a77d8ce5a32f03c4b282651ceb"
+  }
+}

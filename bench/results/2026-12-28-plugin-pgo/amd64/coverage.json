@@ -1,0 +1,228 @@
+{
+  "prior": {
+    "sha256": "1511ba8aa252a66f4569c1c550f98d1000cfcccee4a6d53e8a4ecab2bec436b3",
+    "entries": 15769,
+    "roles": [
+      "follower",
+      "leader",
+      "microvm",
+      "single",
+      "worker"
+    ],
+    "counts": {
+      "CSI": {
+        "names": 0,
+        "roles": {
+          "follower": 0,
+          "leader": 0,
+          "microvm": 0,
+          "single": 0,
+          "worker": 0
+        }
+      },
+      "DRA": {
+        "names": 0,
+        "roles": {
+          "follower": 0,
+          "leader": 0,
+          "microvm": 0,
+          "single": 0,
+          "worker": 0
+        }
+      },
+      "device": {
+        "names": 12,
+        "roles": {
+          "follower": 12,
+          "leader": 12,
+          "microvm": 0,
+          "single": 12,
+          "worker": 7
+        }
+      },
+      "device_registration": {
+        "names": 1,
+        "roles": {
+          "follower": 1,
+          "leader": 1,
+          "microvm": 0,
+          "single": 1,
+          "worker": 1
+        }
+      },
+      "device_serve": {
+        "names": 0,
+        "roles": {
+          "follower": 0,
+          "leader": 0,
+          "microvm": 0,
+          "single": 0,
+          "worker": 0
+        }
+      },
+      "device_start": {
+        "names": 0,
+        "roles": {
+          "follower": 0,
+          "leader": 0,
+          "microvm": 0,
+          "single": 0,
+          "worker": 0
+        }
+      },
+      "registry_run": {
+        "names": 0,
+        "roles": {
+          "follower": 0,
+          "leader": 0,
+          "microvm": 0,
+          "single": 0,
+          "worker": 0
+        }
+      },
+      "follow_registry": {
+        "names": 0,
+        "roles": {
+          "follower": 0,
+          "leader": 0,
+          "microvm": 0,
+          "single": 0,
+          "worker": 0
+        }
+      },
+      "registry": {
+        "names": 0,
+        "roles": {
+          "follower": 0,
+          "leader": 0,
+          "microvm": 0,
+          "single": 0,
+          "worker": 0
+        }
+      },
+      "device_disabled": {
+        "names": 1,
+        "roles": {
+          "follower": 1,
+          "leader": 1,
+          "microvm": 0,
+          "single": 1,
+          "worker": 1
+        }
+      }
+    }
+  },
+  "fresh": {
+    "sha256": "5393e394d6929053404830813ef20fb781b84c599b2b834ba2bacbf51741cbfd",
+    "entries": 16229,
+    "roles": [
+      "follower",
+      "leader",
+      "microvm",
+      "single",
+      "worker"
+    ],
+    "counts": {
+      "CSI": {
+        "names": 89,
+        "roles": {
+          "follower": 88,
+          "leader": 88,
+          "microvm": 0,
+          "single": 88,
+          "worker": 80
+        }
+      },
+      "DRA": {
+        "names": 31,
+        "roles": {
+          "follower": 31,
+          "leader": 31,
+          "microvm": 0,
+          "single": 31,
+          "worker": 31
+        }
+      },
+      "device": {
+        "names": 89,
+        "roles": {
+          "follower": 86,
+          "leader": 86,
+          "microvm": 0,
+          "single": 86,
+          "worker": 78
+        }
+      },
+      "device_registration": {
+        "names": 32,
+        "roles": {
+          "follower": 30,
+          "leader": 30,
+          "microvm": 0,
+          "single": 30,
+          "worker": 31
+        }
+      },
+      "device_serve": {
+        "names": 25,
+        "roles": {
+          "follower": 25,
+          "leader": 25,
+          "microvm": 0,
+          "single": 25,
+          "worker": 25
+        }
+      },
+      "device_start": {
+        "names": 3,
+        "roles": {
+          "follower": 2,
+          "leader": 2,
+          "microvm": 0,
+          "single": 2,
+          "worker": 2
+        }
+      },
+      "registry_run": {
+        "names": 23,
+        "roles": {
+          "follower": 22,
+          "leader": 22,
+          "microvm": 0,
+          "single": 22,
+          "worker": 23
+        }
+      },
+      "follow_registry": {
+        "names": 26,
+        "roles": {
+          "follower": 26,
+          "leader": 26,
+          "microvm": 0,
+          "single": 26,
+          "worker": 26
+        }
+      },
+      "registry": {
+        "names": 60,
+        "roles": {
+          "follower": 59,
+          "leader": 59,
+          "microvm": 0,
+          "single": 59,
+          "worker": 60
+        }
+      },
+      "device_disabled": {
+        "names": 0,
+        "roles": {
+          "follower": 0,
+          "leader": 0,
+          "microvm": 0,
+          "single": 0,
+          "worker": 0
+        }
+      }
+    }
+  }
+}
