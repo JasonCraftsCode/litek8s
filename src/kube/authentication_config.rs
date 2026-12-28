@@ -1,7 +1,7 @@
 //! Kubernetes AuthenticationConfiguration for JWT issuers and anonymous paths.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, ensure};
@@ -130,6 +130,8 @@ pub(super) struct Active {
 pub(super) struct Configuration {
     active: RwLock<Arc<Active>>,
     failed: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    checks: std::sync::atomic::AtomicUsize,
 }
 
 impl Configuration {
@@ -137,6 +139,8 @@ impl Configuration {
         Ok(Arc::new(Self {
             active: RwLock::new(Arc::new(Active::parse(&read_config(path)?)?)),
             failed: false.into(),
+            #[cfg(test)]
+            checks: Default::default(),
         }))
     }
 
@@ -148,10 +152,38 @@ impl Configuration {
         self.failed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub(super) async fn follow(self: Arc<Self>, path: std::path::PathBuf) {
+    pub(super) async fn follow(self: Arc<Self>, path: PathBuf) {
         let mut previous = None;
+        use std::os::unix::fs::MetadataExt;
+        use std::time::Duration;
+        let mut stamp = None;
+        let mut watch = crate::changes::Changes::file(&path);
+        let mut targets = Vec::new();
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            let resolved = watch_targets(&path);
+            if targets != resolved {
+                targets = resolved;
+                watch = crate::changes::Changes::files(
+                    std::iter::once(path.as_path()).chain(targets.iter().map(PathBuf::as_path)),
+                );
+                // A link may have changed between resolution and subscription.
+                continue;
+            }
+            #[cfg(test)]
+            self.checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let metadata = std::fs::metadata(&path).ok();
+            let current = metadata.as_ref().map(|m|
+                (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec(), m.mtime(), m.mtime_nsec()));
+            let safety = if targets.is_empty() && metadata.as_ref().is_some_and(|m| local_single_file(&path, m)) {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_secs(5)
+            };
+            if current.is_some() && stamp == current && previous.is_some() {
+                watch.wait(Duration::from_secs(5), if self.failed() { Duration::from_secs(5) } else { safety }).await;
+                continue;
+            }
+            stamp = current;
             let config = self.clone();
             let path = path.clone();
             if let Ok(bytes) = tokio::task::spawn_blocking(move || {
@@ -177,8 +209,52 @@ impl Configuration {
             } else {
                 previous = None;
             }
+            watch.wait(Duration::from_secs(5), if self.failed() { Duration::from_secs(5) } else { safety }).await;
         }
     }
+}
+
+// A directory watch may miss writes through another hard link, a symlinked
+// parent or a remote mount. Only relax the backstop for direct local files.
+// Changes::wait always uses the short fallback when it cannot arm inotify.
+#[cfg(target_os = "linux")]
+fn local_single_file(path: &Path, metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    if !metadata.is_file() || metadata.nlink() != 1 || !path.is_absolute() {
+        return false;
+    }
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: path is NUL-terminated and statfs initializes stat on success.
+    let kind = unsafe {
+        if libc::statfs(path.as_ptr(), stat.as_mut_ptr()) != 0 { return false; }
+        stat.assume_init().f_type
+    };
+    [libc::EXT4_SUPER_MAGIC, libc::XFS_SUPER_MAGIC, libc::BTRFS_SUPER_MAGIC, libc::TMPFS_MAGIC, libc::OVERLAYFS_SUPER_MAGIC]
+        .into_iter().any(|local| local as u64 == kind as u64)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn local_single_file(_: &Path, _: &std::fs::Metadata) -> bool { false }
+
+// canonicalize() alone drops the target as soon as it is deleted. Follow
+// the link names too, so creating the missing file wakes the reload task.
+fn watch_targets(path: &Path) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    // Bound resolution even for cycles spelled with repeated ../ components.
+    for _ in 0..40 {
+        let link = targets.last().map_or(path, PathBuf::as_path);
+        let Ok(destination) = link.read_link() else { break };
+        let target = link.with_file_name(destination);
+        if target == path || targets.contains(&target) { break; }
+        targets.push(target);
+    }
+    if let Ok(resolved) = path.canonicalize()
+        && resolved != path && !targets.contains(&resolved)
+    {
+        targets.push(resolved);
+    }
+    targets
 }
 
 fn read_config(path: &Path) -> Result<Vec<u8>> {
@@ -442,6 +518,70 @@ fn strings(value: Val) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn spec18_quiet_auth() -> Result<()> {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("auth.yaml");
+        let yaml = "apiVersion: apiserver.config.k8s.io/v1beta1\nkind: AuthenticationConfiguration\nanonymous:\n  enabled: true\n";
+        std::fs::write(&path, yaml)?;
+        let config = Configuration::load(&path)?;
+        let task = tokio::spawn(config.clone().follow(path.clone()));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while config.checks.load(Ordering::Relaxed) == 0 { tokio::task::yield_now().await; }
+        }).await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        config.checks.store(0, Ordering::Relaxed);
+        tokio::time::sleep(crate::kube::agent::quiet_tests::window()).await;
+        let checks = config.checks.load(Ordering::Relaxed);
+        let start = std::time::Instant::now();
+        let next = path.with_extension("next");
+        std::fs::write(&next, yaml.replace("true", "false"))?;
+        std::fs::rename(next, &path)?;
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while config.snapshot().anonymous.as_ref().unwrap().enabled {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }).await?;
+        println!("spec18-quiet {}", json!({"case":"auth","metadata_checks":checks,"reload_us":start.elapsed().as_micros()}));
+        task.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn authentication_reload_keeps_fast_checks_for_hard_links_and_relative_paths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("auth.yaml");
+        std::fs::write(&path, "test")?;
+        assert!(!local_single_file(Path::new("auth.yaml"), &path.metadata()?));
+        std::fs::hard_link(&path, path.with_extension("other"))?;
+        assert!(!local_single_file(&path, &path.metadata()?));
+        Ok(())
+    }
+
+    #[test]
+    fn reload_watches_the_missing_target_of_a_relative_link_chain() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let config = root.join("auth.yaml");
+        let current = root.join("current");
+        let target = root.join("policy.yaml");
+        symlink("current", &config)?;
+        symlink(&target, &current)?;
+        std::fs::write(&target, "first")?;
+        let expected = vec![current.clone(), target.clone()];
+        assert_eq!(watch_targets(&config), expected);
+        std::fs::remove_file(&target)?;
+        assert_eq!(watch_targets(&config), expected);
+        std::fs::remove_file(&current)?;
+        symlink("auth.yaml", &current)?;
+        assert_eq!(watch_targets(&config), [current]);
+        Ok(())
+    }
 
     #[test]
     fn issuer_mappings_cannot_create_admin_groups_and_see_complete_user_fields() {

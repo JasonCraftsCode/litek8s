@@ -233,6 +233,29 @@ phase_kube() {
     log "$tag: installing docker.io + litek8s apiserver"
     install_docker "$vm"
   fi
+  if [[ -n ${BENCH_SPEC18_INPUT:-} ]]; then
+    [[ "$rt" == crun && -z ${BENCH_HOST_kubecrun:-} ]] || return 2
+    "$VM" scp "$vm" "$HERE/node/capacity.py" /tmp/capacity.py
+    "$VM" scp "$vm" "$HERE/node/spec18.py" /tmp/spec18.py
+    "$VM" scp "$vm" "$HERE/node/spec18_diagnostics.py" /tmp/spec18_diagnostics.py
+    "$VM" scp "$vm" "$BENCH_SPEC18_INPUT" /tmp/spec18-input.json
+    if [[ -n ${BENCH_SPEC18_SEED:-} ]]; then
+      # Seed both sides with an actual pre-policy cluster. Stop it before
+      # replacing either executable and preserve its entire data directory.
+      "$VM" scp "$vm" "$BENCH_SPEC18_SEED" /tmp/litek8s
+      bench_stage_shim "$VM" "$vm" "$BENCH_SPEC18_SEED"
+      # The readiness loop runs in the guest.
+      # shellcheck disable=SC2016
+      rroot "$vm" 'set -eu
+        install -m 755 /tmp/litek8s /usr/local/bin/litek8s
+        rm /tmp/litek8s
+        systemd-run --unit=spec18-seed --quiet /usr/local/bin/litek8s apiserver --listen 127.0.0.1:6443 \
+          --data-dir /var/lib/litek8s/apiserver --kubeconfig /root/litek8s.kubeconfig --runtime crun
+        for i in $(seq 1 100); do probe.py kube-health https://127.0.0.1:6443 >/dev/null 2>&1 && break; sleep 0.1; done
+        python3 /tmp/spec18.py --seed
+        systemctl stop spec18-seed'
+    fi
+  fi
   "$VM" scp "$vm" "$bin" /tmp/litek8s
   bench_stage_shim "$VM" "$vm" "$bin"
   prepare_coverage "$vm"
@@ -265,6 +288,12 @@ print(json.dumps({
   'runtime_version': ver,
 }))
 PY" | save $tag.size.json
+
+  if [[ -n ${BENCH_SPEC18_INPUT:-} ]]; then
+    rroot "$vm" 'python3 /tmp/spec18.py' | save spec18.json
+    "$VM" down "$vm"
+    return
+  fi
 
   measure_idle "$vm" $tag idle0
 

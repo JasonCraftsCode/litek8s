@@ -12,13 +12,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use futures_util::{StreamExt, stream};
+
 use prost::Message;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Mutex, RwLock};
 
-use super::{Agent, PodRuntime};
+#[cfg(test)]
+use super::Agent;
 use crate::kube::grpc::GrpcClient;
 
 pub(super) const FEATURE: &str = "dra-node-v1beta1";
@@ -27,7 +28,7 @@ pub(super) const FEATURE: &str = "dra-node-v1beta1";
 const REGISTRATION_SERVICE: &str = "v1beta1.DRAPlugin";
 pub(super) const JOURNAL: &str = "dra-claims.json";
 const TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_SOCKETS: usize = 128;
+pub(super) const MAX_SOCKETS: usize = 128;
 
 #[derive(Deserialize)]
 pub(super) struct ClaimContext {
@@ -85,14 +86,14 @@ impl Prepared {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct SocketId {
+pub(super) struct SocketId {
     dev: u64,
     inode: u64,
     ctime: (i64, i64),
 }
 
 impl SocketId {
-    fn of(path: &Path) -> Result<Self> {
+    pub(super) fn of(path: &Path) -> Result<Self> {
         let meta = std::fs::symlink_metadata(path)?;
         ensure!(
             meta.file_type().is_socket(),
@@ -107,8 +108,8 @@ impl SocketId {
     }
 }
 
-struct Plugin {
-    name: String,
+pub(super) struct Plugin {
+    pub(super) name: String,
     endpoint: PathBuf,
     endpoint_id: SocketId,
     client: GrpcClient,
@@ -118,8 +119,8 @@ pub(super) struct NodeResources {
     kubelet: PathBuf,
     journal: PathBuf,
     operations: Mutex<()>,
-    registered: RwLock<BTreeMap<String, Arc<Plugin>>>,
-    enabled: AtomicBool,
+    pub(super) registered: RwLock<BTreeMap<String, Arc<Plugin>>>,
+    pub(super) enabled: AtomicBool,
 }
 
 impl NodeResources {
@@ -346,33 +347,8 @@ impl NodeResources {
         }
     }
 
-    async fn register(&self, socket: PathBuf) -> Result<Option<Plugin>> {
-        let registrar = GrpcClient::unix(socket);
-        let info: wire::PluginInfo = rpc(
-            &registrar,
-            "/pluginregistration.Registration/GetInfo",
-            wire::Empty {},
-        )
-        .await?;
-        // CSI uses the same registrar directory and RPCs.
-        if info.kind != "DRAPlugin" {
-            return Ok(None);
-        }
-        let plugin = self.connect_driver(info);
-        let _: wire::Empty = rpc(
-            &registrar,
-            "/pluginregistration.Registration/NotifyRegistrationStatus",
-            wire::Registration {
-                registered: plugin.is_ok(),
-                error: plugin
-                    .as_ref()
-                    .err()
-                    .map(ToString::to_string)
-                    .unwrap_or_default(),
-            },
-        )
-        .await?;
-        plugin.map(Some)
+    pub(super) fn connect(&self, name: String, endpoint: String, services: Vec<String>) -> Result<Plugin> {
+        self.connect_driver(wire::PluginInfo { kind: "DRAPlugin".into(), name, endpoint, services })
     }
 
     fn connect_driver(&self, info: wire::PluginInfo) -> Result<Plugin> {
@@ -421,77 +397,6 @@ async fn rpc<T: Message + Default>(
 ) -> Result<T> {
     let response = client.unary(path, msg.encode_to_vec(), TIMEOUT).await?;
     Ok(T::decode(response)?)
-}
-
-pub(super) async fn run<R: PodRuntime>(agent: Arc<Agent<R>>) {
-    let Some(dra) = &agent.dra else { return };
-    let mut cache: BTreeMap<PathBuf, (SocketId, Option<Arc<Plugin>>)> = BTreeMap::new();
-    let mut tick = tokio::time::interval(Duration::from_secs(3));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tick.tick().await;
-        if !dra.enabled.load(Ordering::Acquire) {
-            continue;
-        }
-        let registry = dra.kubelet.join("plugins_registry");
-        let sockets = match std::fs::read_dir(&registry) {
-            Ok(entries) => entries
-                .flatten()
-                .filter_map(|entry| {
-                    let path = entry.path();
-                    Some((SocketId::of(&path).ok()?, path))
-                })
-                .take(MAX_SOCKETS)
-                .map(|(id, path)| (path, id))
-                .collect::<BTreeMap<_, _>>(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(error) => {
-                eprintln!("node-agent: scan DRA registrars: {error:#}");
-                continue;
-            }
-        };
-        cache.retain(|path, (id, plugin)| {
-            sockets.get(path) == Some(id)
-                && plugin.as_ref().is_none_or(|plugin| {
-                    SocketId::of(&plugin.endpoint).ok() == Some(plugin.endpoint_id)
-                })
-        });
-        let new: Vec<_> = sockets
-            .into_iter()
-            .filter(|(path, _)| !cache.contains_key(path))
-            .collect();
-        let mut registrations = stream::iter(new)
-            .map(|(path, id)| async move {
-                let result = tokio::time::timeout(TIMEOUT, dra.register(path.clone())).await;
-                (path, id, result)
-            })
-            .buffer_unordered(8);
-        while let Some((path, id, result)) = registrations.next().await {
-            match result {
-                Ok(Ok(plugin)) => {
-                    cache.insert(path, (id, plugin.map(Arc::new)));
-                }
-                Ok(Err(error)) => {
-                    eprintln!("node-agent: DRA registrar {}: {error:#}", path.display())
-                }
-                Err(_) => eprintln!("node-agent: DRA registrar {} timed out", path.display()),
-            }
-        }
-        let mut by_name = BTreeMap::new();
-        let mut duplicates = BTreeSet::new();
-        for plugin in cache.values().filter_map(|(_, plugin)| plugin.as_ref()) {
-            if by_name
-                .insert(plugin.name.clone(), plugin.clone())
-                .is_some()
-            {
-                duplicates.insert(plugin.name.clone());
-            }
-        }
-        for duplicate in duplicates {
-            by_name.remove(&duplicate);
-        }
-        *dra.registered.write().await = by_name;
-    }
 }
 
 #[cfg(test)]

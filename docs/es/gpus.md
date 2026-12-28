@@ -2,13 +2,11 @@
 
 Los nodos Linux pueden anunciar dispositivos desde especificaciones CDI o
 mediante un plugin de dispositivos v1beta1 de Kubernetes. En crun, la opción
-predeterminada sigue siendo CDI directo. Para habilitar el registro en un
+predeterminada sigue siendo CDI directo. Para comprobar el registro en un
 nodo, consulta [Plugins de dispositivos](#plugins-de-dispositivos).
 
 Para los ResourceClaims, consulta [Asignación dinámica de recursos](dra.md).
-La API sirve `resource.k8s.io/v1` por defecto. Para programar Pods con
-estas solicitudes, activa `--enable-dra` en los servidores de API y los
-nodos Linux participantes.
+La API sirve `resource.k8s.io/v1` por defecto. Los servidores y nodos Linux compatibles nuevos activan DRA de forma automática.
 
 ## CDI integrado
 
@@ -98,9 +96,9 @@ con GPU.
 
 ## Plugins de dispositivos
 
-Pase la opción `--enable-device-plugins` al `litek8s agent` o al `litek8s apiserver` que ejecuta el nodo local. Para servicios gestionados, pase la opción a través de `litek8s install agent` o `litek8s install server`. Aplique esta opción en cada nodo que ejecute un plugin. Los plugins de dispositivos requieren un Linux con privilegios, cgroup v2 y el runtime crun o CRI. CRI requiere su endpoint y configuración de red habituales, y los dispositivos CDI devueltos por los plugins requieren que el soporte CDI esté habilitado en el runtime CRI. Instale el controlador del proveedor en el host.
+Los nodos nuevos con Linux privilegiado, cgroup v2, rutas privadas y crun o CRI escuchan el registro de forma automática. Usa `--disable-device-plugins` para desactivarlo. La opción `--enable-device-plugins` exige el registro y conserva la activación explícita al actualizar. Instala el controlador del fabricante y activa CDI en el runtime CRI si el plugin devuelve nombres CDI.
 
-El agente escucha en `/var/lib/kubelet/device-plugins/kubelet.sock`. Ejecute el plugin como un servicio de nodo confiable o un DaemonSet privilegiado con este directorio montado en la ruta estándar. El directorio debe ser accesible únicamente por su propietario y el plugin debe ejecutarse con el UID Unix del agente. Reserve este directorio para un solo agente o kubelet y sus plugins. El agente elimina los sockets de plugins obsoletos al inicio. Un nodo dedicado puede establecer `--device-plugin-dir` en un directorio absoluto diferente y montarlo en la ruta que espera el plugin. El plugin sirve su punto final en el mismo directorio y se registra con `v1beta1.Registration/Register`.
+El agente escucha en `/var/lib/kubelet/device-plugins/kubelet.sock`. Ejecute el plugin como un servicio de nodo confiable o un DaemonSet privilegiado con este directorio montado en la ruta estándar. El directorio debe ser accesible únicamente por su propietario y el plugin debe ejecutarse con el UID Unix del agente. Reserve este directorio para un solo agente o kubelet y sus plugins. Al iniciar, el agente solo elimina sockets registrados cuya identidad coincida con la guardada. Un nodo dedicado puede establecer `--device-plugin-dir` en un directorio absoluto diferente y montarlo en la ruta que espera el plugin. El plugin sirve su punto final en el mismo directorio y se registra con `v1beta1.Registration/Register`.
 
 El plugin registra un recurso cualificado como `vendor.example/gpu`. Solicita un número entero de dispositivos dentro de los límites de recursos del contenedor, manteniendo la misma solicitud si está especificada. El agente gestiona los recursos provenientes de los plugins registrados y los recursos que previamente asignó y guardó. Otros recursos escalares anunciados en el Nodo son independientes de la asignación de recursos del plugin. Los CDI agrupados poseen cualquier tipo que ya hayan anunciado. Para un plugin cuyo especificador de CDI define el mismo tipo, utilice la opción `--device-plugin-resource vendor.example/gpu` para que el plugin posea el recuento de recursos, manteniendo ese especificador de CDI disponible para las respuestas de Allocate. Repita la opción para cada tipo correspondiente. Desconectar los dispositivos en uso antes de cambiar su proveedor.
 

@@ -651,12 +651,12 @@ mod tests {
                 std::future::pending::<()>().await;
                 drop(send);
             });
-            let old = task.id();
+            let old = Some(task.id());
             controller.requests.insert(
                 key.clone(),
                 Request {
                     plan: plan.clone(),
-                    task,
+                    task: controller.track(&key,task),
                     received,
                     cancelled: false,
                 },

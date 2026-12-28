@@ -471,6 +471,10 @@ pub struct Store {
     committed: tokio::sync::Notify,
     /// Local generation of the APF configuration snapshot.
     apf_changes: tokio::sync::watch::Sender<u64>,
+    pub(super) api_services: tokio::sync::watch::Sender<()>,
+    pub(super) api_backends: tokio::sync::watch::Sender<()>,
+    pub(super) delegated_services: Mutex<HashSet<(String,String)>>,
+    pub(super) server_endpoints: tokio::sync::watch::Sender<()>,
     rbac_generation: AtomicU64,
 }
 
@@ -554,6 +558,10 @@ impl Store {
             replicator: OnceLock::new(),
             committed: tokio::sync::Notify::new(),
             apf_changes: tokio::sync::watch::Sender::new(0),
+            api_services: tokio::sync::watch::Sender::new(()),
+            api_backends: tokio::sync::watch::Sender::new(()),
+            delegated_services: Mutex::default(),
+            server_endpoints: tokio::sync::watch::Sender::new(()),
             rbac_generation: AtomicU64::new(0),
         })
     }
@@ -1159,6 +1167,9 @@ impl Store {
         inner.history_floor = rv;
         inner.history_bytes = 0;
         inner.events = broadcast::channel(FEED_CAPACITY).0;
+        self.api_services.send_replace(());
+        self.api_backends.send_replace(());
+        self.server_endpoints.send_replace(());
         self.apf_changes.send_modify(|generation| *generation += 1);
         self.rbac_generation.fetch_add(1, Ordering::Release);
         drop(inner);
@@ -1315,6 +1326,37 @@ impl Store {
             inner.object_bytes += current.bytes();
             inner.objects.insert(key.clone(), current)
         };
+        match (key.group.as_str(), key.resource.as_str()) {
+            ("apiregistration.k8s.io", "apiservices") => {
+                if event != EventType::Modified || previous.as_ref().is_none_or(|old| {
+                    let old = old.value();
+                    old["spec"] != stored["spec"] || old["metadata"]["uid"] != stored["metadata"]["uid"]
+                }) {
+                    self.api_services.send_replace(());
+                }
+            }
+            ("", "services" | "endpoints") | ("discovery.k8s.io", "endpointslices") => {
+                if self.api_backends.receiver_count() != 0 {
+                    let services = self.delegated_services.lock().unwrap();
+                    let referenced = |name: &str| services.contains(&(key.namespace.clone(), name.to_owned()));
+                    let relevant = if key.resource == "endpointslices" {
+                        referenced(super::service::endpoint_slice_service(&stored))
+                            || previous.as_ref().is_some_and(|old| referenced(super::service::endpoint_slice_service(&old.value())))
+                    } else {
+                        referenced(&key.name)
+                    };
+                    if relevant { self.api_backends.send_replace(()); }
+                }
+                if key.namespace == "default" && key.name == "kubernetes" {
+                    self.server_endpoints.send_replace(());
+                }
+            }
+            ("coordination.k8s.io", "leases") if key.namespace == "kube-system"
+                && key.name.starts_with(super::server::SERVER_LEASE_PREFIX) => {
+                self.server_endpoints.send_replace(());
+            }
+            _ => {}
+        }
         let previous_rv = previous.and_then(|old| {
             inner.object_bytes -= old.bytes();
             (event != EventType::Deleted).then_some(old.rv)

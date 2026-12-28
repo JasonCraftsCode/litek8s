@@ -16,19 +16,73 @@ use crate::ui::client::{Endpoint, Lines, enc};
 /// a list, then a watch from its resourceVersion; re-list when the watch
 /// ends. Only what `model::pod` reads is kept of each pod.
 pub fn spawn_watches(ep: Endpoint, tx: UnboundedSender<Msg>) -> Vec<tokio::task::JoinHandle<()>> {
-    vec![tokio::spawn(watch_pods(ep.clone(), tx.clone())), tokio::spawn(poll_nodes(ep, tx))]
+    vec![tokio::spawn(watch_pods(ep.clone(), tx.clone())), tokio::spawn(watch_nodes(ep, tx))]
 }
 
-/// The nodes' allocatable CPUs and memory, what Home's reserved figures are
-/// shares of: a list every 30 s (nodes come and go rarely).
-async fn poll_nodes(ep: Endpoint, tx: UnboundedSender<Msg>) {
+/// Keep only Node capacity and name. Fall back to listing for list-only RBAC.
+async fn watch_nodes(ep: Endpoint, tx: UnboundedSender<Msg>) {
+    let mut retry = Duration::ZERO;
     loop {
-        if let Ok(list) = ep.json_accept::<Value>("/api/v1/nodes", "application/json").await {
-            if tx.send(Msg::Nodes(model::nodes_alloc(&list))).is_err() {
+        tokio::select! {
+            _ = tx.closed() => return,
+            _ = tokio::time::sleep(retry) => {}
+        }
+        retry = Duration::from_secs(1);
+        let Ok(list) = ep.json_accept::<Value>("/api/v1/nodes", "application/json").await else {
+            continue;
+        };
+        let mut nodes: BTreeMap<_, _> = model::nodes_alloc(&list)
+            .into_iter()
+            .map(|n| (n.name.clone(), n))
+            .collect();
+        let publish =
+            |nodes: &BTreeMap<String, model::NodeAlloc>| tx.send(Msg::Nodes(nodes.values().cloned().collect())).is_ok();
+        if !publish(&nodes) {
+            return;
+        }
+        let Some(rv) = list.pointer("/metadata/resourceVersion").and_then(Value::as_str) else {
+            retry = Duration::from_secs(30);
+            continue;
+        };
+        let path = format!("/api/v1/nodes?watch=1&resourceVersion={}", enc(rv));
+        drop(list);
+        let Ok(resp) = ep.send(Method::GET, &path, None, Vec::new()).await else {
+            continue;
+        };
+        if resp.status() == hyper::StatusCode::FORBIDDEN {
+            retry = Duration::from_secs(30);
+        }
+        if !resp.status().is_success() {
+            continue;
+        }
+        let mut lines = Lines::new(resp.into_body());
+        loop {
+            let line = tokio::select! {
+                _ = tx.closed() => return,
+                line = lines.next() => line,
+            };
+            let Some(line) = line else { break };
+            let Ok(ev) = serde_json::from_slice::<Value>(&line) else {
+                break;
+            };
+            let obj = &ev["object"];
+            let Some(name) = obj.pointer("/metadata/name").and_then(Value::as_str) else {
+                break;
+            };
+            let changed = match ev["type"].as_str() {
+                Some("DELETED") => nodes.remove(name).is_some(),
+                Some("ADDED" | "MODIFIED") => {
+                    let Some(node) = model::nodes_alloc(&serde_json::json!({"items":[obj]})).pop() else {
+                        break;
+                    };
+                    nodes.insert(name.to_owned(), node.clone()).as_ref() != Some(&node)
+                }
+                _ => break,
+            };
+            if changed && !publish(&nodes) {
                 return;
             }
         }
-        tokio::time::sleep(Duration::from_secs(30)).await;
     }
 }
 

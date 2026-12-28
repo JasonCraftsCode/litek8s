@@ -391,10 +391,20 @@ pub(super) async fn log_query_stream<R: PodRuntime>(agent: Arc<Agent<R>>, link: 
     drop(file_sources);
     let (tx, mut rx) = tokio::sync::mpsc::channel::<LogLine>(1024);
     let mut followers = RuntimeFollowers::default();
-    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    let mut membership = agent.view_changes.subscribe();
+    let mut changes = crate::changes::Changes::default();
+    let mut first = true;
     loop {
         tokio::select! {
-            _ = tick.tick() => {
+            _ = async {
+                if !first {
+                    tokio::select! {
+                        _ = membership.changed() => {},
+                        _ = changes.wait(Duration::from_millis(500), Duration::from_secs(10)) => {},
+                    }
+                }
+            } => {
+                first = false;
                 let live = live_sources(&agent, &q);
                 followers.reap(&live.iter().filter_map(|l| l.runtime_id.as_deref()).collect());
                 let mut sources = Vec::new();
@@ -409,6 +419,7 @@ pub(super) async fn log_query_stream<R: PodRuntime>(agent: Arc<Agent<R>>, link: 
                         Some(_) => {}
                     }
                 }
+                changes = crate::changes::Changes::files(sources.iter().filter_map(|s| s.files.last().map(|p|p.as_path())));
                 let (q2, node2) = (q.clone(), node.clone());
                 let Ok((f, lines)) = tokio::task::spawn_blocking(move || {
                     let lines = follower.poll(&sources, &q2, &node2);

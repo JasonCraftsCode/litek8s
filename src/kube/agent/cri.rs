@@ -1,5 +1,6 @@
 //! CRI v1 runtime with containerd-owned Pod sandboxes and CNI.
 
+mod exits;
 mod logs;
 mod streaming;
 mod volumes;
@@ -87,11 +88,22 @@ struct Inner {
     version: String,
     streams: streaming::Streams,
     known: Mutex<HashMap<String, KnownContainer>>,
+    reconcile_exits: tokio::sync::Notify,
 }
 
 struct KnownContainer {
     labels: HashMap<String, String>,
     awaiting_exit: bool,
+    // Allocated on the first log follow. Closing the sender wakes all
+    // current readers, including ones that are still draining the file.
+    log_exit: Option<tokio::sync::watch::Sender<()>>,
+}
+
+impl KnownContainer {
+    fn confirm_exit(&mut self) -> bool {
+        self.log_exit = None;
+        std::mem::take(&mut self.awaiting_exit)
+    }
 }
 
 impl CriPods {
@@ -199,6 +211,7 @@ impl CriPods {
                 version: version.runtime_version,
                 streams: streaming::Streams::new(stream_address),
                 known: Default::default(),
+                reconcile_exits: Default::default(),
             }),
         };
         pods.runtime_health().await?;
@@ -325,6 +338,7 @@ impl CriPods {
 
     fn remember(&self, item: RuntimeContainer) {
         remember_container(&mut self.inner.known.lock().unwrap(), item);
+        self.inner.reconcile_exits.notify_one();
     }
 
     fn volume_dir(&self, name: &str) -> Result<PathBuf> {
@@ -1287,7 +1301,9 @@ impl PodRuntime for CriPods {
             }))
             .collect();
         let mut known = self.inner.known.lock().unwrap();
+        let newly_active = items.iter().any(|item| item.state.is_active() && !known.get(&item.id).is_some_and(|old| old.awaiting_exit));
         record_listed_containers(&mut known, &items);
+        if newly_active { self.inner.reconcile_exits.notify_one(); }
         Ok(items)
     }
 
@@ -1417,41 +1433,7 @@ impl PodRuntime for CriPods {
     }
 
     fn exits(&self) -> BoxStream<'static, String> {
-        let (tx, rx) = mpsc::channel(128);
-        let events = self.clone();
-        tokio::spawn(async move { events.watch_exits(tx).await });
-        let mut tick = tokio::time::interval(Duration::from_secs(3));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let state = (self.clone(), VecDeque::new(), tick, rx);
-        stream::unfold(state, |(rt, mut pending, mut tick, mut rx)| async move {
-            loop {
-                if let Some(id) = pending.pop_front() {
-                    return Some((id, (rt, pending, tick, rx)));
-                }
-                tokio::select! {
-                    _ = tick.tick() => {}
-                    Some(id) = rx.recv() => {
-                        // Events prompt a relist. Keep tracking the attempt
-                        // until the runtime confirms it stopped or disappeared.
-                        if !rt.inner.known.lock().unwrap().get(&id).is_some_and(|item| item.awaiting_exit) {
-                            continue;
-                        }
-                    }
-                }
-                let before = rt
-                    .inner
-                    .known
-                    .lock()
-                    .unwrap()
-                    .keys()
-                    .cloned()
-                    .collect::<HashSet<_>>();
-                let Ok(items) = rt.list().await else { continue };
-                let mut known = rt.inner.known.lock().unwrap();
-                pending.extend(reconcile_polled_exits(&mut known, &before, &items));
-            }
-        })
-        .boxed()
+        self.exit_stream()
     }
 
     fn reaches_pods_directly(&self) -> bool {
@@ -1491,7 +1473,7 @@ impl CriPods {
         can_remove_log(listed, removed, log)
     }
 
-    async fn watch_exits(&self, tx: mpsc::Sender<String>) {
+    async fn watch_exits(&self, tx: mpsc::Sender<String>, online: tokio::sync::watch::Sender<bool>) {
         const PATH: &str = "/runtime.v1.RuntimeService/GetContainerEvents";
         let mut delay = Duration::from_secs(1);
         loop {
@@ -1500,7 +1482,10 @@ impl CriPods {
                 stream = self.inner.client.server_stream(PATH, Bytes::new(), Some(Duration::from_secs(30)), Some(Duration::from_secs(86_400))) => stream,
             };
             match stream {
-                Ok(mut stream) => loop {
+                Ok(mut stream) => {
+                    online.send_replace(true);
+                    self.inner.reconcile_exits.notify_one();
+                    loop {
                     let message = tokio::select! {
                         _ = tx.closed() => return,
                         message = stream.recv() => message,
@@ -1515,9 +1500,11 @@ impl CriPods {
                         api::ContainerEventType::ContainerStoppedEvent
                             | api::ContainerEventType::ContainerDeletedEvent
                     ) {
-                        // A full event queue is repaired by the periodic CRI relist.
-                        let _ = tx.try_send(event.container_id);
+                        if tx.try_send(event.container_id).is_err() {
+                            self.inner.reconcile_exits.notify_one();
+                        }
                     }
+                }
                 },
                 Err(error)
                     if error
@@ -1527,6 +1514,9 @@ impl CriPods {
                     return;
                 }
                 Err(_) => {}
+            }
+            if online.send_replace(false) {
+                self.inner.reconcile_exits.notify_one();
             }
             tokio::select! {
                 _ = tx.closed() => return,
@@ -1731,8 +1721,13 @@ fn container_info(status: api::ContainerStatus, info: ContainerInfo) -> Containe
 fn remember_container(known: &mut HashMap<String, KnownContainer>, item: RuntimeContainer) {
     // Created and Unknown may reach Exited between polls without ever being
     // seen Running. Keep the pending notification until that exit is delivered.
-    let awaiting_exit = item.state.is_active() || known.get(&item.id).is_some_and(|old| old.awaiting_exit);
-    known.insert(item.id, KnownContainer { labels: item.labels, awaiting_exit });
+    let attempt = known.entry(item.id).or_insert_with(|| KnownContainer {
+        labels: HashMap::new(),
+        awaiting_exit: false,
+        log_exit: None,
+    });
+    attempt.awaiting_exit |= item.state.is_active();
+    attempt.labels = item.labels;
 }
 
 fn record_listed_containers(known: &mut HashMap<String, KnownContainer>, items: &[RuntimeContainer]) {
@@ -1754,8 +1749,7 @@ fn reconcile_polled_exits(
         .iter_mut()
         .filter_map(|(id, item)| {
             let confirmed_stopped = observed.get(id.as_str()).is_none_or(|state| !state.is_active());
-            if item.awaiting_exit && before.contains(id) && confirmed_stopped {
-                item.awaiting_exit = false;
+            if before.contains(id) && confirmed_stopped && item.confirm_exit() {
                 Some(id.clone())
             } else {
                 None
@@ -1905,6 +1899,7 @@ mod tests {
                 version: "2.1.6".into(),
                 streams: streaming::Streams::new(([127, 0, 0, 1], 1).into()),
                 known: Default::default(),
+                reconcile_exits: Default::default(),
             }),
         };
         cri.remember(RuntimeContainer {
@@ -2029,6 +2024,7 @@ mod tests {
 
 #[cfg(test)]
 mod observed_state_tests {
+    mod quiet;
     use super::*;
 
     #[test]
@@ -2089,6 +2085,7 @@ mod observed_state_tests {
                 version: "2.1.6".into(),
                 streams: streaming::Streams::new(([127, 0, 0, 1], 1).into()),
                 known: Default::default(),
+                reconcile_exits: Default::default(),
             }),
         }
     }
@@ -2271,6 +2268,48 @@ mod observed_state_tests {
         assert_eq!(exited.exit_code, Some(0));
         assert_eq!(observed.lock().unwrap().1, 1);
         server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cri_followers_share_confirmed_exit_and_drain_final_rotation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let pods = test_pods(root.path(), root.path().join("no-status-rpcs.sock"));
+        let dir = root.path().join("logs");
+        std::fs::create_dir(&dir)?;
+        let log = dir.join("attempt.log");
+        let mut item = runtime_item(RuntimeContainerState::Running);
+        item.labels.insert(LOG_PATH.into(), log.to_str().unwrap().into());
+        std::fs::write(&log, b"2026-01-01T00:00:00Z stdout F first\n")?;
+        pods.remember(item.clone());
+        let follow = || logs::read(pods.clone(), "attempt".into(), runtime::LogOptions {
+            follow: true, ..Default::default()
+        });
+        let mut readers = [follow(), follow(), follow()];
+        for reader in &mut readers {
+            assert_eq!(reader.next().await.unwrap()?, (1, Bytes::from_static(b"first\n")));
+        }
+        let [mut fast, mut slow, cancelled] = readers;
+        drop(cancelled);
+        item.state = RuntimeContainerState::Unknown;
+        pods.remember(item);
+        // A status RPC would fail on this socket. A quiet, tracked reader
+        // must survive beyond the old per-reader status interval.
+        assert!(tokio::time::timeout(Duration::from_millis(1100), fast.next()).await.is_err());
+        {
+            let known = pods.inner.known.lock().unwrap();
+            assert_eq!(known["attempt"].log_exit.as_ref().unwrap().receiver_count(), 2);
+        }
+        std::fs::write(dir.join("next"), b"2026-01-01T00:00:01Z stderr F final\n")?;
+        std::fs::rename(dir.join("next"), &log)?;
+        let before = HashSet::from(["attempt".to_owned()]);
+        let exits = reconcile_polled_exits(&mut pods.inner.known.lock().unwrap(), &before, &[]);
+        assert_eq!(exits, ["attempt"]);
+        for reader in [&mut fast, &mut slow] {
+            assert_eq!(tokio::time::timeout(Duration::from_secs(1), reader.next()).await?.unwrap()?,
+                (2, Bytes::from_static(b"final\n")));
+            assert!(tokio::time::timeout(Duration::from_secs(1), reader.next()).await?.is_none());
+        }
         Ok(())
     }
 

@@ -25,6 +25,21 @@ die() { log "$*"; exit 1; }
 k() { kubectl --kubeconfig "$KUBECONFIG" --request-timeout=25s "$@"; }
 n() { k -n "$ns" "$@"; }
 
+mixed=${SPEC18_MIXED:-0}
+if [[ $mixed == 1 ]]; then
+  here=$(cd "$(dirname "$0")" && pwd)
+  # shellcheck source=spec12-vm-state.sh
+  source "$here/spec12-vm-state.sh"
+  : "${BENCH_WORK:?set the Spec 12 scratch directory}"
+  [[ $target == litek8s && $DRA_NODE == lk2 && $KUBECONFIG == "$BENCH_WORK/spec12.kubeconfig" ]]
+  spec12_owns "$BENCH_WORK" csi
+  spec12_check_uid "$BENCH_WORK" "$KUBECONFIG"
+  k get csinode "$DRA_NODE" -o json | jq -e '
+    [.spec.drivers[].name] == ["hostpath.csi.k8s.io"]' >/dev/null
+  k get storageclass spec11-csi-delete -o json | jq -e '
+    .provisioner == "hostpath.csi.k8s.io" and .reclaimPolicy == "Delete"' >/dev/null
+fi
+
 [[ "$DRA_NODE" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ ]] || die 'Invalid worker hostname'
 [[ "$driver" =~ ^[a-z0-9._:/-]+@sha256:[0-9a-f]{64}$ ]] || die 'Use a digest-pinned driver image'
 [[ "$timeout" =~ ^[1-9][0-9]{0,3}$ ]] || die 'Invalid DRA_WAIT_SECONDS'
@@ -35,6 +50,9 @@ case "$target:$version" in
   *) die "Unexpected version $version for target $target (expected upstream or litek8s)" ;;
 esac
 k get node "$DRA_NODE" -o json >"$artifacts/node.json"
+if [[ ${SPEC18_VERIFY_DEFAULTS:-0} == 1 ]]; then
+    jq -e '.metadata.annotations["litek8s.dev/plugin-capabilities"] | fromjson | .dra' "$artifacts/node.json" >/dev/null
+fi
 [[ $(jq -r '.metadata.labels["kubernetes.io/hostname"]' "$artifacts/node.json") == "$DRA_NODE" ]] ||
     die 'The node must carry kubernetes.io/hostname equal to its name'
 [[ $(jq -r .status.nodeInfo.operatingSystem "$artifacts/node.json") == linux ]] || die 'The worker must run Linux'
@@ -200,6 +218,22 @@ spec:
         - cel: {expression: "device.capacity['gpu.example.com'].memory.compareTo(quantity('40Gi')) >= 0"}
 MANIFEST
 
+volume=
+mount=
+if [[ $mixed == 1 ]]; then
+  n create -f - <<MANIFEST
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: mixed}
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: spec11-csi-delete
+  resources: {requests: {storage: 64Mi}}
+MANIFEST
+  volume='volumes: [{name: proof, persistentVolumeClaim: {claimName: mixed}}]'
+  mount='volumeMounts: [{name: proof, mountPath: /proof}]'
+fi
+
 create_pod() {
   n apply --server-side -f - <<MANIFEST
 apiVersion: v1
@@ -207,11 +241,13 @@ kind: Pod
 metadata: {name: $1}
 spec:
   terminationGracePeriodSeconds: 1
+  $volume
   resourceClaims:
   - {name: gpu, $2: $3}
   containers:
   - name: consumer
     image: $busybox
+    $mount
     command: [sleep, "3600"]
     resources:
       claims:
@@ -277,6 +313,21 @@ wait_for 'the holder Pod and its CDI devices' ready holder
 wait_for 'the holder claim UID in the consumer only' cdi holder held
 allocation holder held >"$artifacts/allocation-before.json"
 holder_uid=$(n get pod holder -o jsonpath='{.metadata.uid}')
+if [[ $mixed == 1 ]]; then
+  mixed_pv=$(n get pvc mixed -o json | jq -er '.spec.volumeName | select(length > 0)')
+  k get "pv/$mixed_pv" -o json | jq -e '.spec.csi.driver == "hostpath.csi.k8s.io"' >/dev/null
+  # The positional parameter belongs to the consumer's shell.
+  # shellcheck disable=SC2016
+  n exec holder -c consumer -- sh -ec 'echo "$1" >/proof/uid' sh "$holder_uid"
+  # Exercise real allocations and a worker restart while the other two
+  # drivers still have a mounted volume and a prepared claim on that worker.
+  SPEC18_VM_DEVICE=1 "$here/device-plugin-e2e.sh" "$KUBECONFIG" "$DRA_NODE" \
+    "$DRA_RESTART_HOOK" agent "$DRA_NODE" | tee "$artifacts/device-plugin.log"
+  wait_for 'holder CDI after device plugin restart' cdi holder held
+  [[ $(n exec holder -c consumer -- cat /proof/uid) == "$holder_uid" ]]
+  allocation holder held >"$artifacts/allocation-mixed.json"
+  cmp "$artifacts/allocation-before.json" "$artifacts/allocation-mixed.json"
+fi
 create_pod contender resourceClaimTemplateName generated
 wait_for 'the competing Pod to be unschedulable' pending
 contender_claim=$(n get pod contender -o jsonpath='{.status.resourceClaimStatuses[0].resourceClaimName}')
@@ -313,6 +364,9 @@ wait_for 'the named claim to deallocate' idle_claim held
 wait_for 'the competing Pod to acquire the released device' ready contender
 wait_for 'the competing Pod CDI to expose its own claim UID' cdi contender "$contender_claim"
 allocation contender "$contender_claim" >"$artifacts/contender-allocation.json"
+if [[ $mixed == 1 ]]; then
+  [[ $(n exec contender -c consumer -- cat /proof/uid) == "$holder_uid" ]]
+fi
 jq -e --slurp '.[0][0].device == .[1][0].device' "$artifacts/allocation-before.json" "$artifacts/contender-allocation.json" >/dev/null
 
 before=$(unprepare_count)
@@ -321,5 +375,10 @@ wait_for 'the contender to terminate' gone pod contender
 wait_for 'the driver to unprepare the generated claim' unprepared "$before"
 wait_for 'the generated claim to disappear' gone "$resource_claim" "$contender_claim"
 n delete "$resource_claim" held --timeout="${timeout}s"
+if [[ $mixed == 1 ]]; then
+  n delete pvc mixed --timeout="${timeout}s"
+  k wait "pv/$mixed_pv" --for=delete --timeout="${timeout}s"
+  log 'PASS concurrent CSI I/O, DRA claim delivery and device plugin allocation'
+fi
 n logs daemonset/example-driver >"$artifacts/driver-lifecycle.log"
 log 'PASS inventory, scheduling, contention, CDI isolation, restarts and claim cleanup'

@@ -188,6 +188,12 @@ impl ServerIntegrations {
 #[derive(Args, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct DevIntegrations {
+    #[arg(long)]
+    pub disable_csi: bool,
+    #[arg(long)]
+    pub disable_dra: bool,
+    #[arg(long)]
+    pub disable_device_plugins: bool,
     #[arg(long, value_enum, default_value = "enabled")]
     pub local_provisioner: LocalProvisioner,
     #[arg(long, value_enum, default_value = "builtin")]
@@ -207,8 +213,17 @@ impl DevIntegrations {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn plugin_args(self) -> Vec<String> {
+        let mut args=Vec::new();
+        if self.disable_csi { args.push("--disable-csi".into()); }
+        if self.disable_dra { args.push("--disable-dra".into()); }
+        if self.disable_device_plugins { args.push("--disable-device-plugins".into()); }
+        args
+    }
+
+    #[cfg(target_os = "linux")]
     pub(crate) fn args(self) -> Vec<String> {
-        let mut args = Vec::new();
+        let mut args = self.plugin_args();
         if self.local_provisioner == LocalProvisioner::Disabled {
             args.push("--local-provisioner=disabled".into());
         }

@@ -87,6 +87,7 @@ YAML
 )
 fi
 
+install_driver() {
 ns apply -f - <<YAML
 apiVersion: storage.k8s.io/v1
 kind: CSIDriver
@@ -151,11 +152,28 @@ $resizer
   - name: dev
     hostPath: {path: /dev, type: Directory}
 YAML
+}
+install_driver
 ns wait pod/driver --for=condition=Ready --timeout=3m
 NODE=$(ns get pod driver -o jsonpath='{.spec.nodeName}')
 [[ "$NODE" == "${CSI_DRIVER_NODE:-$NODE}" ]]
 k wait "csinode/$NODE" --for=create --timeout=90s
 k wait "csinode/$NODE" --for="jsonpath={.spec.drivers[?(@.name==\"$DRIVER\")].name}=$DRIVER" --timeout=90s
+if [[ ${SPEC18_VERIFY_DEFAULTS:-0} == 1 ]]; then
+    k get node "$NODE" -o json | jq -e '.metadata.annotations["litek8s.dev/plugin-capabilities"] | fromjson | .csi' >/dev/null
+    ns delete pod driver --wait=true --timeout=90s
+    for attempt in {1..90}; do
+        if k get csinode -o json | jq -e --arg driver "$DRIVER" 'all(.items[].spec.drivers[]?; .name != $driver)' >/dev/null; then
+            break
+        fi
+        [[ "$attempt" != 90 ]] || { echo "CSI registration was retained" >&2; exit 1; }
+        sleep 1
+    done
+    install_driver
+    ns wait pod/driver --for=condition=Ready --timeout=3m
+    NODE=$(ns get pod driver -o jsonpath='{.spec.nodeName}')
+    k wait "csinode/$NODE" --for="jsonpath={.spec.drivers[?(@.name==\"$DRIVER\")].name}=$DRIVER" --timeout=90s
+fi
 for policy in Retain Delete; do
     class=spec11-csi
     if [[ "$policy" == Delete ]]; then class=spec11-csi-delete; fi

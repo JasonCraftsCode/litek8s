@@ -412,6 +412,7 @@ impl Manager {
             cmd.env("LITEK8S_TOKEN", token.trim());
             cmd.args(["agent", "--join", &format!("https://{server_ip}:{CELL_API_PORT}"), "--node-name", &node_name, "--node-ip", ip]);
             cmd.arg("--node-dir").arg(spec.data_dir.join("workers").join(index.to_string()));
+            cmd.args(spec.integrations.plugin_args());
             cmd.args(["--runtime", "crun", "--wireguard-port", &WIREGUARD_PORT.to_string()]);
             cmd.arg("--registry-config").arg(registries_path(&spec.data_dir));
         }

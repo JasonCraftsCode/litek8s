@@ -536,7 +536,9 @@ async fn check(state: &ApiState, api: &Value) -> Option<(String, String)> {
             format!("service/{name} in \"{ns}\" is not present"),
         )
     } else {
-        match discover(state, api, &group, &version).await {
+        let result = discover(state, api, &group, &version).await;
+        if !current_registration(state, api) { return None; }
+        match result {
             Ok(types) => {
                 state.registry.set_aggregated(&group, &version, types);
                 (true, "Passed", "all checks passed".to_string())
@@ -568,11 +570,17 @@ fn local_types(state: &ApiState, group: &str, version: &str) -> Option<Vec<Resou
     .then(resource_metrics::types)
 }
 
+fn current_registration(state: &ApiState, api: &Value) -> bool {
+    state.get_object(GROUP, PLURAL, "", &util::name(api)).is_some_and(|current|
+        current["metadata"]["uid"] == api["metadata"]["uid"] && current["spec"] == api["spec"])
+}
+
 async fn availability(state: &ApiState, api: &Value) -> Option<(String, String)> {
     // One slow APIService must never stop the others from being checked.
     match tokio::time::timeout(CHECK_TIMEOUT, check(state, api)).await {
         Ok(result) => result,
         Err(_) => {
+            if !current_registration(state, api) { return None; }
             let gv = (util::s(api, "/spec/group").to_string(), util::s(api, "/spec/version").to_string());
             state.registry.update_aggregated(&gv.0, &gv.1, None);
             if let Some(current) = state.get_object(GROUP, PLURAL, "", &util::name(api)) {
@@ -585,23 +593,76 @@ async fn availability(state: &ApiState, api: &Value) -> Option<(String, String)>
 
 /// The availability loop.
 pub async fn run(state: Arc<ApiState>) {
+    use futures_util::StreamExt;
     let mut served: HashSet<(String, String)> = HashSet::new();
+    let mut registrations = state.store().api_services.subscribe();
+    let slots = tokio::sync::Semaphore::new(8);
     loop {
+        let mut backends = state.store().api_backends.subscribe();
+        crate::changes::AGGREGATION_LISTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (apis, _) = state.store().list(GROUP, PLURAL, None);
-        let mut now = HashSet::new();
-        for api in &apis {
-            let probe = availability(&state, api);
-            let group_version = match state.etcd_multi().and_then(|multi| multi.term()) {
-                Some(term) => super::etcd::multi::in_term(term, probe).await,
-                None => probe.await,
-            };
-            now.extend(group_version);
-        }
+        *state.store().delegated_services.lock().unwrap() = apis
+            .iter()
+            .filter(|api| delegates(api))
+            .map(|api| {
+                (
+                    util::s(api, "/spec/service/namespace").to_owned(),
+                    util::s(api, "/spec/service/name").to_owned(),
+                )
+            })
+            .collect();
+        let now: HashSet<_> = apis
+            .iter()
+            .filter(|api| delegates(api))
+            .map(|api| {
+                (
+                    util::s(api, "/spec/group").to_owned(),
+                    util::s(api, "/spec/version").to_owned(),
+                )
+            })
+            .collect();
         for (group, version) in served.difference(&now) {
-            state.registry.update_aggregated(group, version, local_types(&state, group, version));
+            state
+                .registry
+                .update_aggregated(group, version, local_types(&state, group, version));
         }
         served = now;
-        tokio::time::sleep(Duration::from_secs(if served.is_empty() { 2 } else { 1 })).await;
+        if served.is_empty() {
+            drop(backends);
+            for api in &apis {
+                check(&state, api).await;
+            }
+            if registrations.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
+        // Each delegate has its own health deadline. Rebuilding the set
+        // drops outstanding probes, including ones waiting for a permit.
+        let mut probes = apis
+            .iter()
+            .map(|api| async {
+                loop {
+                    let permit = slots.acquire().await.unwrap();
+                    let probe = availability(&state, api);
+                    match state.etcd_multi().and_then(|multi| multi.term()) {
+                        Some(term) => super::etcd::multi::in_term(term, probe).await,
+                        None => probe.await,
+                    };
+                    drop(permit);
+                    if !delegates(api) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            })
+            .collect::<futures_util::stream::FuturesUnordered<_>>();
+        tokio::select! {
+            biased;
+            _ = registrations.changed() => {}
+            _ = backends.changed() => {}
+            _ = async { while probes.next().await.is_some() {} } => {}
+        }
     }
 }
 
@@ -609,6 +670,55 @@ pub async fn run(state: Arc<ApiState>) {
 mod tests {
     use super::*;
     use hyper::body::Frame;
+
+    #[test]
+    fn invalidations_exclude_status_and_unrelated_backends() -> anyhow::Result<()> {
+        use super::super::store::ObjectKey;
+        let state = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let store = state.store();
+        let mut registrations = store.api_services.subscribe();
+        let mut backends = store.api_backends.subscribe();
+        let key = ObjectKey::new(GROUP, PLURAL, "", "v1.example");
+        let mut obj = store
+            .create(
+                key.clone(),
+                json!({"metadata":{"name":"v1.example"},"spec":{"service":{"name":"svc","namespace":"ns"}}}),
+            )
+            .unwrap();
+        assert!(registrations.has_changed()?);
+        registrations.borrow_and_update();
+        obj["status"] = json!({"conditions":[]});
+        let mut obj = store.update(key.clone(), obj, None).unwrap();
+        assert!(!registrations.has_changed()?);
+        obj["spec"]["service"]["port"] = json!(443);
+        store.update(key, obj, None).unwrap();
+        assert!(registrations.has_changed()?);
+        store
+            .delegated_services
+            .lock()
+            .unwrap()
+            .insert(("ns".into(), "svc".into()));
+        store
+            .create(
+                ObjectKey::new("", "services", "ns", "other"),
+                json!({"metadata":{"name":"other"}}),
+            )
+            .unwrap();
+        assert!(!backends.has_changed()?);
+        let slice = ObjectKey::new("discovery.k8s.io", "endpointslices", "ns", "slice");
+        let mut obj = store
+            .create(
+                slice.clone(),
+                json!({"metadata":{"name":"slice","labels":{"kubernetes.io/service-name":"svc"}}}),
+            )
+            .unwrap();
+        assert!(backends.has_changed()?);
+        backends.borrow_and_update();
+        obj["metadata"]["labels"] = json!({});
+        store.update(slice, obj, None).unwrap();
+        assert!(backends.has_changed()?);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn apf_aggregated_response_releases_its_seat_on_finish_drop_and_deadline() -> anyhow::Result<()> {

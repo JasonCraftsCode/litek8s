@@ -2281,11 +2281,17 @@ impl PodRuntime for CrunPods {
             follow: bool,
             tail: Option<usize>,
             reader: Option<crate::kube::agent::crun::log_reader::Cursor>,
+            changes: crate::changes::Changes,
             pending: VecDeque<(u8, Bytes)>,
             done: bool,
         }
         let dir = self.container_dir(id);
         let state = State {
+            changes: if options.follow {
+                let mut watch = crate::changes::Changes::file(&logs::directory(&dir).join("log"));
+                watch.add_file(&dir.join("exit.json"));
+                watch
+            } else { Default::default() },
             log_dir: logs::directory(&dir),
             dir,
             filter: logs::Filter {
@@ -2332,7 +2338,7 @@ impl PodRuntime for CrunPods {
                             if exited {
                                 return None;
                             }
-                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            st.changes.wait(Duration::from_millis(250), Duration::from_secs(5)).await;
                         }
                     }
                 }

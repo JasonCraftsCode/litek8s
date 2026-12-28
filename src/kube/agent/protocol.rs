@@ -186,6 +186,9 @@ pub enum Message {
         pod_events: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         csi_enabled: bool,
+        /// The server repairs empty CSINode state from its change feed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        csi_empty_repair: bool,
         /// A [`Message::ServiceSnapshot`] replaces the Service list before pods are sent.
         /// Absent on older servers: the agent keeps the incremental [`Message::ServiceUpdate`] flow.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -499,12 +502,12 @@ mod tests {
     #[test]
     fn older_welcome_omits_the_service_snapshot_flag() {
         let raw = r#"{"type":"welcome","node":"n1","api_host":"10.0.0.1","api_port":6443}"#;
-        let Message::Welcome { service_snapshot, service_dataplane, csi_enabled, .. } = serde_json::from_str(raw).unwrap() else {
+        let Message::Welcome { service_snapshot, service_dataplane, csi_enabled, csi_empty_repair, .. } = serde_json::from_str(raw).unwrap() else {
             panic!("welcome");
         };
         assert!(!service_snapshot);
         assert!(service_dataplane.is_builtin());
-        assert!(!csi_enabled);
+        assert!(!csi_enabled && !csi_empty_repair);
     }
 
     #[test]
