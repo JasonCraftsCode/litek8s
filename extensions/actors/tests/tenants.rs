@@ -364,3 +364,7 @@ async fn preflight_validates_every_credential_and_restart_rejects_directory_repl
 
 #[path = "tenants/issuer.rs"]
 mod issuer;
+
+#[cfg(all(unix, feature = "rauthy-trial"))]
+#[path = "tenants/rauthy.rs"]
+mod rauthy;
