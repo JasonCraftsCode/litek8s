@@ -1760,8 +1760,18 @@ mod tests {
         assert_eq!(node_of(&api, "higher"), "");
         assert_eq!(s(&get_pod(&api, "higher").unwrap(), "/status/nominatedNodeName"), "a");
 
+        // Releasing the user finalizer does not stop the running workload.
+        // Its nomination still blocks a second preemption until the node
+        // confirms that the original victim has actually drained.
+        let uid = util::uid(&held);
         held["metadata"]["finalizers"] = json!([]);
         api.update_object("", "pods", held).unwrap();
+        assert!(util::is_deleting(&get_pod(&api, "victim").unwrap()));
+        schedule(&api, "default", "higher").unwrap();
+        assert!(!evicted(&api, "replacement"));
+        assert_eq!(node_of(&api, "higher"), "");
+        assert_eq!(s(&get_pod(&api, "higher").unwrap(), "/status/nominatedNodeName"), "a");
+        api.finish_pod_deletion("a", "default", "victim", &uid, false, false);
         assert!(get_pod(&api, "victim").is_none());
         schedule(&api, "default", "higher").unwrap();
         assert!(evicted(&api, "replacement"));
