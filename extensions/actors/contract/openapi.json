@@ -738,6 +738,141 @@
               "computeMs",
               "micros"
             ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "change": {
+                "type": "string",
+                "enum": [
+                  "inspectGovernance"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "change"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "change": {
+                "type": "string",
+                "enum": [
+                  "proposeGovernance",
+                  "revokeGovernance"
+                ]
+              },
+              "revision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "amendment": {
+                "$ref": "#/components/schemas/GovernanceAmendment"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "change",
+              "revision",
+              "reason",
+              "amendment"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "change": {
+                "type": "string",
+                "enum": [
+                  "reviewGovernance"
+                ]
+              },
+              "revision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "digest": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "decision": {
+                "type": "string",
+                "enum": [
+                  "approve",
+                  "refuse"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "change",
+              "revision",
+              "digest",
+              "decision"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "change": {
+                "type": "string",
+                "enum": [
+                  "invokeMandate"
+                ]
+              },
+              "group": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "proposal": {
+                "$ref": "#/components/schemas/Proposal"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "change",
+              "group",
+              "proposal"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "change": {
+                "type": "string",
+                "enum": [
+                  "oversight"
+                ]
+              },
+              "revision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "duty": {
+                "type": "string",
+                "enum": [
+                  "pause",
+                  "revoke"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "change",
+              "revision",
+              "duty"
+            ]
           }
         ]
       },
@@ -1236,6 +1371,547 @@
             "additionalProperties": false,
             "required": [
               "retire"
+            ]
+          }
+        ]
+      },
+      "PolicyBinding": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "authority": {
+                "type": "string",
+                "enum": [
+                  "cel"
+                ]
+              },
+              "format": {
+                "type": "string",
+                "enum": [
+                  "cel-expression",
+                  "cel-policy-yaml"
+                ]
+              },
+              "source": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "authority",
+              "format",
+              "source"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "authority": {
+                "type": "string",
+                "enum": [
+                  "cedar"
+                ]
+              },
+              "format": {
+                "type": "string",
+                "enum": [
+                  "cedar-text",
+                  "cedar-json"
+                ]
+              },
+              "source": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "authority",
+              "format",
+              "source"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "authority": {
+                "type": "string",
+                "enum": [
+                  "external"
+                ]
+              },
+              "configRef": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "evaluatorVersion": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "authority",
+              "configRef",
+              "evaluatorVersion"
+            ]
+          }
+        ]
+      },
+      "CheckAssignment": {
+        "type": "object",
+        "properties": {
+          "check": {
+            "type": "string",
+            "enum": [
+              "parentWarehouseAccess",
+              "mayAcceptOwnership",
+              "mayInvoke",
+              "representedSubjectMayPerform",
+              "representedSubjectMayDelegate",
+              "agentMayPerform",
+              "mayReview",
+              "maySponsor",
+              "warehouseRestriction"
+            ]
+          },
+          "subjectType": {
+            "type": "string",
+            "enum": [
+              "agent",
+              "human",
+              "service"
+            ]
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "grant",
+              "restriction"
+            ]
+          },
+          "schema": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "policyRevision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "binding": {
+            "$ref": "#/components/schemas/PolicyBinding"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "check",
+          "subjectType",
+          "kind",
+          "schema",
+          "policyRevision",
+          "binding"
+        ]
+      },
+      "InventoryCatalog": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "string",
+            "enum": [
+              "v1alpha1"
+            ]
+          },
+          "tenant": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "inventory.reserve@1"
+            ]
+          },
+          "resourceType": {
+            "type": "string",
+            "enum": [
+              "warehouse"
+            ]
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "reviewers": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          "assignments": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "$ref": "#/components/schemas/CheckAssignment"
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "version",
+          "tenant",
+          "action",
+          "resourceType",
+          "revision",
+          "reviewers",
+          "assignments"
+        ]
+      },
+      "GovernanceParent": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "restrictive",
+              "delegating",
+              "supervising"
+            ]
+          },
+          "duties": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "enum": [
+                "pause",
+                "revoke"
+              ]
+            }
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "id"
+        ]
+      },
+      "GovernanceAmendment": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "membership"
+                ]
+              },
+              "group": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "human": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "enabled": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "type",
+              "group",
+              "human",
+              "enabled"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "sharing"
+                ]
+              },
+              "group": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "expiresAt": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "type",
+              "group",
+              "enabled"
+            ],
+            "if": {
+              "properties": {
+                "enabled": {
+                  "const": true
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "expiresAt"
+              ]
+            }
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "reviewer"
+                ]
+              },
+              "human": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "expiresAt": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "type",
+              "human",
+              "enabled"
+            ],
+            "if": {
+              "properties": {
+                "enabled": {
+                  "const": true
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "expiresAt"
+              ]
+            }
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "grant"
+                ]
+              },
+              "principal": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "right": {
+                "type": "string",
+                "enum": [
+                  "mayInvoke",
+                  "representedSubjectMayPerform",
+                  "representedSubjectMayDelegate",
+                  "agentMayPerform"
+                ]
+              },
+              "enabled": {
+                "type": "boolean"
+              },
+              "expiresAt": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "type",
+              "principal",
+              "right",
+              "enabled"
+            ],
+            "if": {
+              "properties": {
+                "enabled": {
+                  "const": true
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "expiresAt"
+              ]
+            }
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "parents"
+                ]
+              },
+              "parents": {
+                "type": "array",
+                "uniqueItems": true,
+                "items": {
+                  "$ref": "#/components/schemas/GovernanceParent"
+                }
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "type",
+              "parents"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "mandate"
+                ]
+              },
+              "group": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "manager": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "trigger": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "warehouse": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "units": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "ceiling": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "expiresAt": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "type",
+              "group",
+              "manager",
+              "trigger",
+              "warehouse",
+              "units",
+              "ceiling",
+              "expiresAt"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "endMandate"
+                ]
+              },
+              "group": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "type",
+              "group"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "organizational"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "type"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "catalog"
+                ]
+              },
+              "catalog": {
+                "$ref": "#/components/schemas/InventoryCatalog"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "type",
+              "catalog"
             ]
           }
         ]
