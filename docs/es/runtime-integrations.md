@@ -103,6 +103,16 @@ los incrementos en contenedores activos mediante avisos `OOMKill` del Pod.
 Un contenedor puede terminar entre muestras. Los contadores identifican el
 cgroup y no permiten identificar el proceso exacto.
 
+El nodo también comprueba los límites positivos de `ephemeral-storage`
+de los contenedores normales y de inicio reiniciables en Pods no críticos
+de crun. Cada diez segundos mide los bloques de archivos asignados en la
+capa de escritura actual y los registros gestionados. Si el contenedor
+supera su límite, el nodo desaloja el Pod aunque tenga espacio libre.
+La comprobación es periódica y recorre hasta 10 000 entradas y 64 niveles
+de directorios. Puede subestimar el uso de árboles mayores y de archivos
+eliminados aún abiertos. Los volúmenes compartidos y las capas de la
+imagen quedan fuera del cálculo por contenedor.
+
 ## RuntimeClass
 
 Un Pod sin `runtimeClassName` usa el runtime predeterminado del nodo. Si el Pod indica una `RuntimeClass`, el agente pasa su `handler` al runtime CRI externo, que debe tenerlo configurado. Los nodos con crun o Docker aceptan `crun` o `docker`, respectivamente. Si el handler no está disponible en el nodo asignado, falla la creación del sandbox y el agente emite `FailedCreatePodSandBox`. Define `scheduling.nodeSelector` en la clase para seleccionar los nodos que ofrecen ese handler. El agente comprueba los selectores antes de crear el sandbox, incluso para Pods vinculados directamente a un nodo.

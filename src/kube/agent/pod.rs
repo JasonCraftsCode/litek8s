@@ -36,6 +36,7 @@ pub(crate) enum PodMsg {
     Update(Value),
     Delete { force: bool },
     Evict(&'static str),
+    StorageLimit { id: String, used: u64, limit: u64 },
     Died(String),
     Probe(ProbeResult),
     /// Something the worker waits for happened (an image pull finished).
@@ -435,10 +436,13 @@ pub(crate) async fn run<R: PodRuntime>(
                 None => break (false, false),
                 Some(PodMsg::Delete { force }) => break (true, force),
                 Some(PodMsg::Evict(condition)) => {
-                    if !w.terminal && !deleting(&w.pod) {
-                        let message = format!("Node reported {condition} after reclamation");
-                        w.failed = Some(("Evicted".into(), message.clone()));
-                        agent.pod_event(&w.ns, &w.name, &w.uid, "Warning", "Evicted", message).await;
+                    w.evict(format!("Node reported {condition} after reclamation")).await;
+                }
+                Some(PodMsg::StorageLimit { id, used, limit }) => {
+                    // A disk scan can finish after the sampled attempt exits.
+                    if let Some(c) = w.main.iter().chain(&w.init).find(|c| c.running() && c.id.as_ref() == Some(&id)) {
+                        let message = format!("Container {} used {used} bytes of ephemeral-storage, exceeding its limit of {limit} bytes", c.name);
+                        w.evict(message).await;
                     }
                 }
                 Some(PodMsg::Update(pod)) => w.update(pod).await,
@@ -3633,6 +3637,13 @@ impl<R: PodRuntime> Worker<R> {
         Ok(cdi::container_devices(&held, &main_wants, init, i, mine))
     }
 
+    async fn evict(&mut self, message: String) {
+        if !self.terminal && !self.deleting() {
+            self.failed = Some(("Evicted".into(), message.clone()));
+            self.agent.pod_event(&self.ns, &self.name, &self.uid, "Warning", "Evicted", message).await;
+        }
+    }
+
     fn phase(&self) -> &'static str {
         if self.failed.is_some() {
             return "Failed";
@@ -6101,6 +6112,36 @@ mod tests {
             "metadata": {"uid": "pod-1", "name": "job", "namespace": "app"},
             "spec": {"restartPolicy": "Always", "containers": [{"name": "app", "image": "cached:test"}]},
         })
+    }
+
+    #[tokio::test]
+    async fn container_storage_limit_evicts_the_pod_without_node_pressure() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = resize_test_agent(root.path());
+        let mut frames = agent.install_test_link();
+        let mut pod = lifecycle_pod();
+        pod["spec"]["containers"][0]["resources"] = json!({"limits":{"ephemeral-storage":"5Mi"}});
+        pod["spec"]["containers"].as_array_mut().unwrap().push(json!({"name":"other","image":"cached:test"}));
+        agent.upsert(pod);
+        wait_for_pod_status(&mut frames, "both containers", |s| {
+            s["containerStatuses"].as_array().is_some_and(|list| list.len() == 2 && list.iter().all(|c| c["ready"] == true))
+        }).await;
+        let app = agent.container_id("pod-1", "app", false).unwrap();
+        let sample = |bytes| super::super::pressure::check_container_storage(&agent, |id| {
+            assert_eq!(id, app, "do not scan unlimited siblings");
+            bytes
+        });
+        agent.tell("pod-1", PodMsg::StorageLimit { id: "old-attempt".into(), used: 12345, limit: 100 });
+        sample(5 << 20);
+        sample(10 << 20);
+        let failed = wait_for_pod_status(&mut frames, "storage eviction", |s| s["phase"] == "Failed").await;
+        assert_eq!(failed["reason"], "Evicted");
+        let message = failed["message"].as_str().unwrap();
+        assert!(message.contains("app") && message.contains("ephemeral-storage") && message.contains("10485760"), "{message}");
+        until("evicted containers removed", || agent.runtime().listed.lock().unwrap().iter()
+            .all(|c| c.labels.get(LABEL_POD_UID).is_none_or(|uid| uid != "pod-1") || is_sandbox(c))).await;
+        agent.tell("pod-1", PodMsg::Delete { force: true });
+        until("evicted worker cleanup", || !agent.has_worker("pod-1")).await;
     }
 
     #[tokio::test]

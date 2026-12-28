@@ -50,6 +50,7 @@ use monitor_state::{Launch, Monitor, Process};
 #[cfg(target_os = "linux")]
 mod shim_sys;
 pub(crate) mod spec;
+mod storage;
 pub(crate) mod subpath;
 pub(crate) mod sys;
 

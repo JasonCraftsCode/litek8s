@@ -367,6 +367,7 @@ pub(super) struct Workload {
     memory: u64,
     storage: u64,
     scratch: Vec<String>,
+    storage_limits: Vec<(String, u64)>,
 }
 
 impl Workload {
@@ -380,12 +381,49 @@ impl Workload {
                 _ => None,
             })
             .collect();
-        Self { priority: spec["priority"].as_i64().unwrap_or_default(), memory: bytes("memory"), storage: bytes("ephemeral-storage"), scratch }
+        let priority = spec["priority"].as_i64().unwrap_or_default();
+        let mut storage_limits = Vec::new();
+        // The agent runs API workloads. A user-supplied mirror annotation
+        // alone cannot turn one into a static Pod exempt from eviction.
+        if priority < 2_000_000_000 {
+            let apps = spec["containers"].as_array().into_iter().flatten();
+            let sidecars = spec["initContainers"].as_array().into_iter().flatten().filter(|c| c["restartPolicy"] == "Always");
+            for c in apps.chain(sidecars) {
+                if let Some(limit) = quantity::positive_units(&c["resources"]["limits"]["ephemeral-storage"])
+                    && let Some(name) = c["name"].as_str()
+                {
+                    storage_limits.push((name.to_string(), limit as u64));
+                }
+            }
+        }
+        Self { priority, memory: bytes("memory"), storage: bytes("ephemeral-storage"), scratch, storage_limits }
     }
 
     fn rank(&self, resource: usize, usage: u64) -> (bool, std::cmp::Reverse<i64>, i128) {
         let requested = match resource { 0 => self.memory, 1 => self.storage, _ => 0 };
         (usage > requested, std::cmp::Reverse(self.priority), i128::from(usage) - i128::from(requested))
+    }
+}
+
+/// A container limit is independent of node DiskPressure. Snapshot only
+/// the relevant attempts and never hold the views lock during filesystem I/O.
+pub(super) fn check_container_storage<R: PodRuntime>(agent: &Agent<R>, usage: impl Fn(&str) -> u64) {
+    let mut checks = Vec::new();
+    for (uid, view) in agent.views.lock().unwrap().iter() {
+        if view.terminal || view.sandbox.is_none() { continue }
+        for (name, limit) in &view.workload.storage_limits {
+            if let Some((Some(id), _)) = view.containers.get(name)
+                && agent.runtime().container_scheme(id) == "crun"
+            {
+                checks.push((uid.clone(), id.clone(), *limit));
+            }
+        }
+    }
+    for (uid, id, limit) in checks {
+        let used = usage(&id);
+        if used > limit {
+            agent.tell(&uid, pod::PodMsg::StorageLimit { id, used, limit });
+        }
     }
 }
 
@@ -470,6 +508,9 @@ pub(super) async fn run(agent: Arc<Agent<NodeRuntime>>, mut monitor: Monitor) {
         let sample_agent = agent.clone();
         let Ok((next, report, counts, events)) = tokio::task::spawn_blocking(move || {
             let report = monitor.sample_after_exit(node_oom);
+            if let NodeRuntime::Crun(rt) = &*sample_agent.rt {
+                check_container_storage(&sample_agent, |id| rt.container_storage_bytes(id));
+            }
             let mut events = Vec::new();
             let mut counts = BTreeMap::new();
             // Piggyback on the existing node sample. Leave the shim asleep
@@ -659,6 +700,21 @@ mod tests {
             assert!(options.validate(RuntimeChoice::Cri).is_err());
             assert_eq!(options.validate(RuntimeChoice::Crun).is_ok(), name == "pids");
         }
+    }
+
+    #[test]
+    fn container_storage_limits_include_only_apps_and_restartable_init_containers() {
+        let container = |name| json!({"name":name,"resources":{"limits":{"ephemeral-storage":"5Mi"}}});
+        let mut pod = json!({"spec":{
+            "containers":[container("app"),{"name":"zero","resources":{"limits":{"ephemeral-storage":"0"}}}],
+            "initContainers":[container("init"),container("sidecar")],
+            "ephemeralContainers":[container("debug")]
+        }});
+        pod["metadata"]["annotations"]["kubernetes.io/config.mirror"] = json!("client-label");
+        pod["spec"]["initContainers"][1]["restartPolicy"] = json!("Always");
+        assert_eq!(Workload::of(&pod, None).storage_limits, [("app".into(), 5 << 20), ("sidecar".into(), 5 << 20)]);
+        pod["spec"]["priority"] = json!(2_000_000_000);
+        assert!(Workload::of(&pod, None).storage_limits.is_empty());
     }
 
     #[test]

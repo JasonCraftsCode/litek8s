@@ -35,7 +35,7 @@ fn components(rel: &str) -> Result<Vec<CString>> {
     Ok(out)
 }
 
-fn open_at(dir: &OwnedFd, name: &CString, flags: libc::c_int, same_mount: bool) -> std::io::Result<OwnedFd> {
+pub(super) fn open_at(dir: &OwnedFd, name: &CString, flags: libc::c_int, same_mount: bool) -> std::io::Result<OwnedFd> {
     let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     #[cfg(target_os = "linux")]
     if same_mount {

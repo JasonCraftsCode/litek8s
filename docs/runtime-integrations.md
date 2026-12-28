@@ -93,6 +93,15 @@ sample reports increases for active containers as `OOMKill` Pod warnings
 when events are enabled. A short-lived attempt may exit between samples.
 The counters identify a cgroup and cannot identify the exact victim.
 
+The node also checks positive `ephemeral-storage` limits for regular
+containers and restartable init containers in noncritical crun Pods.
+Every ten seconds it samples allocated file blocks in the current
+writable layer and managed logs. Exceeding the container limit evicts
+the Pod even when the node has free disk space. This is periodic
+enforcement. A scan covers up to 10,000 entries and 64 directory levels,
+so larger trees and deleted files that are still open can be undercounted.
+Shared volumes and image layers are outside the per-container check.
+
 ## RuntimeClass
 
 A Pod without `runtimeClassName` uses the node's configured default runtime. A named `RuntimeClass` passes its `handler` to a CRI node, where that handler must be configured in the external runtime. Nodes running crun or Docker accept `crun` or `docker`, respectively. If the handler is unavailable on the assigned node, sandbox creation fails and the agent emits `FailedCreatePodSandBox`. Set `scheduling.nodeSelector` on the class to select nodes that offer its handler. The agent checks the selectors before creating a sandbox, including for directly bound Pods.
