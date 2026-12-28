@@ -1,0 +1,464 @@
+//! Both management transports enter here with a verified, canonical caller.
+//! Operator settings select a deployment profile. A proposal cannot select a
+//! runner, policy implementation, account or tenant.
+mod execution;
+use crate::{
+    api::{self, Caller},
+    contract::{CASES, Proposal, digest, verify_cases},
+    domain::{Authority, INVENTORY, STOCK, SUPPORT},
+    environment, identity,
+    policy::Engine,
+    runner::{Placement, Queue},
+    store::{Journal, Operation, Site},
+};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{OptionalExtension, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+type Reply = (u16, Value);
+fn refuse(status: u16, reason: &str) -> Reply {
+    (status, json!({"reason":reason}))
+}
+fn denied() -> Reply {
+    refuse(403, "denied")
+}
+fn conflict() -> Reply {
+    refuse(409, "conflict")
+}
+fn result(o: &Operation, detail: bool) -> Reply {
+    let status = match o.status.as_str() {
+        "pending" | "reserved" | "unknown" | "billing_pending" => 202,
+        "unavailable" => 503,
+        "suspended" | "refused" | "denied" => 403,
+        "conflict" => 409,
+        "budget_exceeded" | "limit_exceeded" => 429,
+        _ => 200,
+    };
+    let mut body = if detail { o.preview() } else { o.status() };
+    if status >= 400 {
+        body["reason"] = json!(o.status)
+    }
+    (status, body)
+}
+fn parse<T: serde::de::DeserializeOwned>(v: Value) -> Result<T> {
+    serde_json::from_value(v).context("invalid_input")
+}
+fn id() -> Result<String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("entropy unavailable"))?;
+    Ok(hex::encode(bytes))
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Settings {
+    tenant: String,
+    profile: String,
+    tls_config: PathBuf,
+    database: PathBuf,
+    placement: Option<Placement>,
+    gateway_keys: Option<PathBuf>,
+    engine: Option<Engine>,
+}
+impl Settings {
+    fn load(path: &Path) -> Result<Self> {
+        let mut cfg: Self =
+            serde_json::from_slice(&std::fs::read(path).context("coordinator configuration")?)?;
+        let base = path.parent().context("config path")?;
+        for file in [&mut cfg.database, &mut cfg.tls_config]
+            .into_iter()
+            .chain(cfg.gateway_keys.iter_mut())
+        {
+            ensure!(!file.as_os_str().is_empty(), "missing path");
+            *file = base.join(&*file);
+        }
+        ensure!(
+            cfg.tenant == "shop-8",
+            "only the synthetic shop catalog is installed"
+        );
+        match cfg.profile.as_str() {
+            "management" => ensure!(
+                cfg.placement.is_none() && cfg.gateway_keys.is_none(),
+                "unexpected execution settings"
+            ),
+            "trusted-http" => {
+                let place = cfg.placement.as_ref().context("placement required")?;
+                ensure!(
+                    !place.cluster_uid.starts_with("replace-")
+                        && !place.namespace_uid.starts_with("replace-"),
+                    "unbound placement"
+                );
+                let keys = api::parse_object(&std::fs::read(
+                    cfg.gateway_keys.as_ref().context("gateway keys required")?,
+                )?)?;
+                ensure!(
+                    keys["keys"].as_array().is_some_and(|v| !v.is_empty()),
+                    "empty gateway keys"
+                );
+            }
+            _ => anyhow::bail!("unsupported profile"),
+        }
+        Ok(cfg)
+    }
+    fn integrations(&self) -> Value {
+        json!({"version":"v1alpha1","profile":self.profile,"tenant":self.tenant,
+            "governance":"organizational","trust":"standard","audit":"essential",
+            "authentication":"actor-mtls","policy":self.engine.unwrap_or(Engine::Cel),
+            "journal":"sqlite","placement":self.placement,
+            "permissions":if self.placement.is_some(){vec!["runner:Jobs","runner:ServiceAccounts","runner:observePods"]}else{vec![]},
+            "saas":if self.placement.is_some(){"synthetic-native-inventory"}else{"disabled"},
+            "dispatch":self.placement.is_some(),"limits":{"maxMicros":100,"units":3,"reviewSeconds":300},
+            "disabled":{"untrusted":"microVM evidence required","publicIngress":"private profile",
+            "federation":"issuer unqualified","downstreamMcp":"unqualified","realBilling":"synthetic only",
+            "liveDevelopment":"pilot gates unqualified"}})
+    }
+}
+pub fn preflight(config: &Path) -> Result<Value> {
+    Ok(Settings::load(config)?.integrations())
+}
+pub async fn run(config: &Path) -> Result<()> {
+    let cfg = Settings::load(config)?;
+    let tls = cfg.tls_config.clone();
+    let coordinator = Coordinator::open(cfg)?;
+    api::serve(&tls, move |c, m, p, b| coordinator.handle(c, m, p, b)).await
+}
+
+pub struct Coordinator {
+    db: Mutex<Journal>,
+    cfg: Settings,
+}
+impl Coordinator {
+    pub fn management(database: &Path, tenant: &str) -> Result<Self> {
+        Self::open(Settings {
+            database: database.into(),
+            tenant: tenant.into(),
+            profile: "management".into(),
+            placement: None,
+            gateway_keys: None,
+            tls_config: PathBuf::new(),
+            engine: None,
+        })
+    }
+    fn open(cfg: Settings) -> Result<Self> {
+        let mut db = Journal::open(&cfg.database)?;
+        let suite = verify_cases(CASES)?;
+        let mut a = Authority::fixture(&suite["fixture"], cfg.engine.unwrap_or(Engine::Cel))?;
+        ensure!(cfg.tenant == a.tenant, "unsupported catalog");
+        // The synthetic roles are installed explicitly. None of the three
+        // actors starts with an accepted owner, including after first setup.
+        a.owners.clear();
+        db.enroll(&a)?;
+        db.write(&cfg.tenant, 0, |s| {
+            ensure!(
+                s.a.engine == a.engine,
+                "review a policy change before switching engines"
+            );
+            Ok(())
+        })?;
+        Ok(Self {
+            db: Mutex::new(db),
+            cfg,
+        })
+    }
+    pub fn handle(&self, c: Caller, method: &str, path: &str, body: Value) -> Result<Reply> {
+        if c.tenant != self.cfg.tenant {
+            return Ok(denied());
+        }
+        let Some(path) = path.strip_prefix("/v1alpha1/") else {
+            return Ok(denied());
+        };
+        let parts: Vec<_> = path.split('/').collect();
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal unavailable"))?;
+        let now = i64::try_from(identity::now()?)?;
+        let response = db.write(&c.tenant, now, |s| {
+            let out = self.route(s, &c, method, &parts, body)?;
+            if out.0 >= 400 {
+                s.event(
+                    "refused",
+                    json!({"subject":c.subject,"interface":parts.first(),"status":out.0}),
+                )?;
+            }
+            Ok(out)
+        });
+        match response {
+            Err(e) if e.to_string() == "invalid_input" => Ok(refuse(400, "invalid_input")),
+            Err(e)
+                if e.to_string() == "unknown operation" || e.to_string() == "invocation denied" =>
+            {
+                Ok(denied())
+            }
+            Err(e) if e.to_string() == "conflict" => Ok(conflict()),
+            other => other,
+        }
+    }
+    fn route(
+        &self,
+        s: &mut Site<'_>,
+        c: &Caller,
+        method: &str,
+        parts: &[&str],
+        body: Value,
+    ) -> Result<Reply> {
+        let who = c.subject.as_str();
+        let role = c.role.as_str();
+        let tenant = &c.tenant;
+        if matches!(role, "runner" | "connector" | "recovery" | "gateway") {
+            return self.execution(s, c, method, parts, body);
+        }
+        match (method, parts, role) {
+            ("GET", ["integrations"], "operator" | "owner") => {
+                let mut v = self.cfg.integrations();
+                v["locked"] = json!(s.locked);
+                v["owners"] = json!(s.a.owners);
+                Ok((200, v))
+            }
+            ("GET", ["events"], "operator" | "owner") => {
+                let cursor = body["cursor"].as_i64().unwrap_or(0);
+                if cursor < 0 {
+                    return Ok(conflict());
+                }
+                Ok((200, s.events(cursor)?))
+            }
+            ("POST", ["actors"], "operator") => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields, rename_all = "camelCase")]
+                struct Create {
+                    actor: String,
+                    owner: String,
+                    request_key: String,
+                }
+                let req: Create = parse(body)?;
+                if ![SUPPORT, STOCK, INVENTORY].contains(&req.actor.as_str())
+                    || !s.a.human(&req.owner)
+                    || req.request_key.is_empty()
+                    || req.request_key.len() > 128
+                    || s.locked
+                {
+                    return Ok(denied());
+                }
+                let key = digest(&(tenant, who, "actors", &req.request_key))?;
+                let existing:Option<(String,String,i64,bool)>=s.db.query_row(
+                    "SELECT actor,candidate,revision,accepted FROM changes WHERE tenant=?1 AND id=?2",params![tenant,key],
+                    |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+                if let Some((actor, owner, revision, accepted)) = existing {
+                    if req.actor != actor || req.owner != owner {
+                        return Ok(conflict());
+                    }
+                    return Ok((
+                        if accepted { 200 } else { 202 },
+                        json!({"id":key,"revision":revision,"accepted":accepted}),
+                    ));
+                }
+                if s.a.owners.contains_key(&req.actor) {
+                    return Ok(conflict());
+                }
+                s.db.execute(
+                    "INSERT INTO changes VALUES(?1,?2,?3,?4,1,0)",
+                    params![tenant, key, req.actor, req.owner],
+                )?;
+                s.event(
+                    "ownerProposed",
+                    json!({"id":key,"actor":req.actor,"candidate":req.owner}),
+                )?;
+                Ok((202, json!({"id":key,"revision":1,"accepted":false})))
+            }
+            ("POST", ["ownership", key, "accept"], "owner") => {
+                let pending:Option<(String,i64)>=s.db.query_row("SELECT actor,revision FROM changes WHERE tenant=?1 AND id=?2 AND candidate=?3 AND NOT accepted",
+                    params![tenant,key,who],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+                let Some((actor, revision)) = pending else {
+                    return Ok(denied());
+                };
+                if s.locked
+                    || !s.a.human(who)
+                    || s.a.owners.contains_key(&actor)
+                    || body["revision"] != revision
+                    || body.as_object().is_none_or(|m| m.len() != 1)
+                {
+                    return Ok(conflict());
+                }
+                let p = crate::rehearsal::proposal(&verify_cases(CASES)?["fixture"])?;
+                if !s
+                    .a
+                    .human_check(&p, who, who, "mayAcceptOwnership", true, "enrollment")
+                {
+                    return Ok(denied());
+                }
+                s.db.execute(
+                    "UPDATE changes SET accepted=1 WHERE tenant=?1 AND id=?2",
+                    params![tenant, key],
+                )?;
+                s.a.owners.insert(actor.clone(), who.into());
+                s.a.owner_revision += 1;
+                s.event(
+                    "ownerAccepted",
+                    json!({"actor":actor,"owner":who,"revision":s.a.owner_revision}),
+                )?;
+                Ok((200, json!({"accepted":true,"revision":s.a.owner_revision})))
+            }
+            ("POST", ["actors", actor, "changes"], "owner" | "operator") => {
+                let Some(id) = ([SUPPORT, STOCK, INVENTORY])
+                    .into_iter()
+                    .find(|id| id.split('/').next_back() == Some(actor))
+                else {
+                    return Ok(denied());
+                };
+                if role == "owner" && s.a.owners.get(id).map(String::as_str) != Some(who) {
+                    return Ok(denied());
+                }
+                if body["revision"] != s.a.owner_revision {
+                    return Ok(conflict());
+                }
+                if !matches!(body["change"].as_str(), Some("suspend" | "revoke"))
+                    || body.as_object().is_none_or(|m| m.len() != 2)
+                {
+                    return Ok(denied());
+                }
+                s.a.suspended = true;
+                s.a.owner_revision += 1;
+                s.a.revision_of_grants += 1;
+                let mut pending = vec![];
+                for item in Queue::assignments(s.db, tenant, s.now)?["items"]
+                    .as_array()
+                    .context("assignments")?
+                {
+                    let run = item["run"].as_str().context("run")?;
+                    pending.push(Queue::cancel(s.db, tenant, run)?);
+                }
+                s.event("revoked", json!({"actor":id,"by":who}))?;
+                Ok((
+                    200,
+                    json!({"status":"suspended","revision":s.a.owner_revision,"cleanup":pending}),
+                ))
+            }
+            ("POST", ["access", "preview"], "requester" | "service") => {
+                if !s.a.can_invoke(who) {
+                    return Ok(denied());
+                }
+                if body.get("profile").is_some() {
+                    return Ok((200, environment::preview(&body).context("invalid_input")?));
+                }
+                let o = s.plan("preview", who, parse(body)?, "management")?;
+                let mut view = o.preview();
+                view["dispatch"] = json!(false);
+                Ok((200, view))
+            }
+            ("POST", ["operations"], "requester" | "service") => {
+                let p: Proposal = parse(body)?;
+                p.validate().context("invalid_input")?;
+                let o = s.propose(&id()?, who, p, "management")?;
+                Ok(result(&o, true))
+            }
+            ("GET", ["requests"], "requester" | "reviewer" | "owner") => {
+                let mut stmt=s.db.prepare("SELECT data FROM operations WHERE tenant=?1 AND state='pending' AND (?2 OR subject=?3) ORDER BY rowid DESC LIMIT 100")?;
+                let mut items = vec![];
+                for row in stmt.query_map(params![tenant, role == "reviewer", who], |r| {
+                    r.get::<_, String>(0)
+                })? {
+                    let o: Operation = serde_json::from_str(&row?)?;
+                    if visible(s, c, &o) && s.now < o.expiry {
+                        items.push(o.preview())
+                    }
+                }
+                Ok((200, json!({"items":items})))
+            }
+            ("GET", ["requests" | "operations", id], _) => {
+                let o = s.get(id)?;
+                if !visible(s, c, &o) {
+                    return Ok(denied());
+                }
+                Ok((200, o.preview()))
+            }
+            ("POST", ["requests", id, "correct"], "requester") => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Correction {
+                    revision: u64,
+                    proposal: Proposal,
+                }
+                let change: Correction = parse(body)?;
+                let old = s.get(id)?;
+                if old.subject != who || old.attempt != "management" || old.cancelled {
+                    return Ok(denied());
+                }
+                if old.revision != change.revision
+                    || old.proposal.request_key != change.proposal.request_key
+                    || !matches!(old.status.as_str(), "pending" | "approved" | "denied")
+                {
+                    return Ok(conflict());
+                }
+                let mut replacement = s.plan(id, who, change.proposal, "management")?;
+                replacement.revision = old.revision + 1;
+                replacement.intent["replaces"] = json!(old.digest);
+                replacement.digest = digest(&replacement.intent)?;
+                s.save(&replacement, "corrected")?;
+                Ok(result(&replacement, true))
+            }
+            ("POST", ["requests", id, "decisions"], "reviewer" | "requester" | "owner") => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Decision {
+                    revision: u64,
+                    digest: String,
+                    decision: String,
+                }
+                let d: Decision = parse(body)?;
+                let mut o = s.get(id)?;
+                if !visible(s, c, &o) {
+                    return Ok(denied());
+                }
+                if !s.decide(
+                    &mut o,
+                    who,
+                    d.revision,
+                    &d.digest,
+                    &d.decision,
+                    c.fresh || d.decision == "answer",
+                )? {
+                    return Ok(denied());
+                }
+                if o.status == "approved" && o.intent.get("run").is_some() {
+                    self.activate(s, &o)?;
+                }
+                Ok((200, o.preview()))
+            }
+            ("POST", ["runs", id, "cancel"], "operator" | "requester" | "owner") => {
+                let mut o = s.get(id)?;
+                if !(o.subject == who
+                    || role == "operator"
+                    || (role == "owner" && s.a.owners.get(SUPPORT) == Some(&c.subject)))
+                {
+                    return Ok(denied());
+                }
+                if body["revision"] != o.revision {
+                    return Ok(conflict());
+                }
+                s.cancel(&mut o)?;
+                let mut reply = o.status();
+                if o.intent.get("run").is_some() && Queue::get(s.db, tenant, id).is_ok() {
+                    reply["cleanup"] = Queue::cancel(s.db, tenant, id)?;
+                }
+                Ok((200, reply))
+            }
+            ("POST", ["runs"], "requester") | ("GET", ["runs", _], "requester") => {
+                self.execution(s, c, method, parts, body)
+            }
+            _ => Ok(denied()),
+        }
+    }
+}
+fn visible(s: &Site<'_>, c: &Caller, o: &Operation) -> bool {
+    match c.role.as_str() {
+        "requester" | "service" | "owner" => {
+            s.a.person(&c.subject) == o.subject && s.a.can_invoke(&c.subject)
+        }
+        "reviewer" => o.reviewable(&s.a, &c.subject),
+        _ => false,
+    }
+}

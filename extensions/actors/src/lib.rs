@@ -1,3 +1,18 @@
 //! Standalone implementation of the v1alpha1 actor interfaces.
 
+pub mod api;
+pub mod connector;
 pub mod contract;
+pub mod coordinator;
+pub mod domain;
+pub mod environment;
+pub mod federation;
+pub mod harness;
+pub mod identity;
+pub mod inventory;
+pub mod mcp;
+pub mod pilot;
+pub mod policy;
+pub mod rehearsal;
+pub mod runner;
+pub mod store;
