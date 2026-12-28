@@ -1062,6 +1062,7 @@ fn service(obj: &Value, old: Option<&Value>, errs: &mut Vec<String>) {
         ));
     }
     service_class(obj, old, errs);
+    service_source_ranges(obj, old, errs);
     if let Some(allocate) = obj.pointer("/spec/allocateLoadBalancerNodePorts").filter(|v| !v.is_null()) {
         if svc_type != "LoadBalancer" {
             errs.push("spec.allocateLoadBalancerNodePorts: Forbidden: may only be used when `type` is 'LoadBalancer'".into());
@@ -1096,6 +1097,36 @@ fn service(obj: &Value, old: Option<&Value>, errs: &mut Vec<String>) {
     }
     if health(obj) != 0 && ports.iter().any(|p| p.get("nodePort").and_then(Value::as_i64) == Some(health(obj))) {
         errs.push("spec.healthCheckNodePort: Invalid value: already used as a Service NodePort".into());
+    }
+}
+
+fn service_source_ranges(obj: &Value, old: Option<&Value>, errs: &mut Vec<String>) {
+    const FIELD: &str = "/spec/loadBalancerSourceRanges";
+    let Some(value) = obj.pointer(FIELD).filter(|v| !v.is_null()) else { return };
+    let Some(ranges) = value.as_array() else {
+        errs.push("spec.loadBalancerSourceRanges: Invalid value: must be a list of CIDRs".into());
+        return;
+    };
+    if !ranges.is_empty() && !super::service::is_load_balancer(obj) {
+        errs.push("spec.loadBalancerSourceRanges: Forbidden: may only be used when `type` is 'LoadBalancer'".into());
+    }
+    // Kubernetes accepts surrounding spaces and lets old entries survive
+    // unrelated updates. New entries must have all host bits clear.
+    let existing: BTreeSet<_> = old.and_then(|svc| svc.pointer(FIELD)).and_then(Value::as_array)
+        .into_iter().flatten().filter_map(Value::as_str).map(str::trim).collect();
+    for (i, value) in ranges.iter().enumerate() {
+        let valid = value.as_str().map(str::trim).is_some_and(|raw| {
+            if existing.contains(raw) {
+                return true;
+            }
+            let Ok(cidr) = raw.parse::<super::ip::Cidr>() else { return false };
+            let Some((ip, prefix)) = raw.split_once('/') else { return false };
+            prefix == cidr.prefix.to_string() && cidr.at(0).is_some_and(|base|
+                base == base.to_canonical() && ip.parse() == Ok(base))
+        });
+        if !valid {
+            errs.push(format!("spec.loadBalancerSourceRanges[{i}]: Invalid value: {value}: must be a valid network CIDR"));
+        }
     }
 }
 
@@ -1494,6 +1525,29 @@ mod tests {
         let mut init = pod(json!([{"name": "a", "image": "x"}]));
         init["spec"]["initContainers"] = json!([{"name": "a", "image": "x"}]);
         assert_eq!(validate("", "Pod", &init, None), vec!["spec.initContainers[0].name: Duplicate value: \"a\""]);
+    }
+
+    #[test]
+    fn load_balancer_source_ranges_require_unambiguous_networks() {
+        let svc = |ranges: Value| json!({"metadata": {"name": "web"}, "spec": {
+            "type": "LoadBalancer", "ports": [{"port": 80, "protocol": "TCP"}], "loadBalancerSourceRanges": ranges
+        }});
+        let valid = svc(json!([" 192.0.2.0/24 ", "2001:DB8::/32", "0.0.0.0/0"]));
+        assert!(validate("", "Service", &valid, None).is_empty());
+        for range in ["192.0.2.17/0", "10.0.0.0/08", "0.0.0.0/+0", "::ffff:192.0.2.0/120", "bad"] {
+            let invalid = svc(json!([range]));
+            assert!(!validate("", "Service", &invalid, None).is_empty(), "{range}");
+            assert!(!validate("", "Service", &invalid, Some(&valid)).is_empty(), "{range}");
+            assert!(validate("", "Service", &invalid, Some(&invalid)).is_empty(), "{range}");
+        }
+        for ranges in [json!("0.0.0.0/0"), json!([42]), json!([null])] {
+            assert!(!validate("", "Service", &svc(ranges), None).is_empty());
+        }
+        let mut cluster_ip = valid;
+        cluster_ip["spec"]["type"] = json!("ClusterIP");
+        assert!(!validate("", "Service", &cluster_ip, None).is_empty());
+        cluster_ip["spec"]["loadBalancerSourceRanges"] = json!([]);
+        assert!(validate("", "Service", &cluster_ip, None).is_empty());
     }
 
     #[test]

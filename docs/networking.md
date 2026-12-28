@@ -234,7 +234,9 @@ NodePorts and health check ports take precedence.
 
 Set `spec.loadBalancerSourceRanges` to a list of allowed client CIDRs to
 restrict new TCP connections to the bundled Service ports. An omitted or
-empty list allows all sources. The agent checks the source IP it receives,
+empty list allows all sources. Specify the network address for each CIDR.
+For example, use `192.0.2.0/24` for the subnet or `192.0.2.17/32` for a
+single IPv4 client. The agent checks the source IP it receives,
 which can be the client's node IP after address translation. The check
 also applies to the direct Linux forwarding path with
 `externalTrafficPolicy: Local`. ClusterIP, NodePort and health check ports

@@ -245,7 +245,9 @@ de comprobación de estado tienen prioridad.
 
 Para limitar las nuevas conexiones TCP a los puertos del Service integrado,
 indica los CIDR de clientes permitidos en `spec.loadBalancerSourceRanges`.
-Si se omite la lista o está vacía, se permiten todos los orígenes. El agente
+Si se omite la lista o está vacía, se permiten todos los orígenes. Indica la
+dirección de red de cada CIDR. Por ejemplo, usa `192.0.2.0/24` para la
+subred o `192.0.2.17/32` para un solo cliente IPv4. El agente
 comprueba la IP de origen que recibe, que puede ser la del nodo del cliente
 tras la traducción de direcciones. La comprobación también se aplica al
 reenvío directo de Linux con `externalTrafficPolicy: Local`. ClusterIP,
