@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, Permissions},
-    io::{Read, Seek, Write},
+    io::{self, Read, Seek, Write},
     os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Stdio},
@@ -16,7 +16,39 @@ use tempfile::TempDir;
 pub(super) const MAIN: &str = "refs/heads/main";
 pub(super) const EMPTY: &str = "0000000000000000000000000000000000000000";
 
-pub(super) struct Git(TempDir);
+pub(super) struct Git {
+    directory: TempDir,
+    pin: String,
+}
+
+fn pinned_bytes(executable: &Path, pin: &str) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let limit = 128 * 1024 * 1024;
+    File::open(executable)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= limit && hex::encode(Sha256::digest(&bytes)) == pin,
+        "git_pin_mismatch"
+    );
+    Ok(bytes)
+}
+
+// On Linux a concurrent fork can briefly inherit the write descriptor
+// before close-on-exec takes effect. ETXTBSY means exec never ran Git.
+// Recheck the private copy before retrying. Never replay a started command.
+fn start<T>(binary: &Path, pin: &str, mut spawn: impl FnMut() -> io::Result<T>) -> Result<T> {
+    for delay in [2, 4, 8, 16, 32] {
+        match spawn() {
+            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy => {
+                thread::sleep(Duration::from_millis(delay));
+                pinned_bytes(binary, pin)?;
+            }
+            result => return result.context("start_pinned_git"),
+        }
+    }
+    spawn().context("start_pinned_git")
+}
 
 impl Git {
     pub fn new(executable: &Path, pin: &str) -> Result<Self> {
@@ -31,19 +63,13 @@ impl Git {
         // Execute exactly the pinned bytes, even if a package upgrade replaces
         // the source executable between two operations in this trial.
         let binary = dir.path().join("git");
-        let mut bytes = Vec::new();
-        let limit = 128 * 1024 * 1024;
-        File::open(executable)?
-            .take(limit + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() as u64 <= limit && hex::encode(Sha256::digest(&bytes)) == pin,
-            "git_pin_mismatch"
-        );
-        fs::write(&binary, bytes)?;
+        fs::write(&binary, pinned_bytes(executable, pin)?)?;
         fs::set_permissions(&binary, Permissions::from_mode(0o500))?;
         fs::create_dir(dir.path().join("remote.git"))?;
-        let git = Self(dir);
+        let git = Self {
+            directory: dir,
+            pin: pin.into(),
+        };
         git.run(
             &[
                 "init",
@@ -60,7 +86,7 @@ impl Git {
     }
 
     pub fn root(&self) -> &Path {
-        self.0.path()
+        self.directory.path()
     }
 
     pub fn run(&self, args: &[&str], input: &[u8], index: Option<&Path>) -> Result<String> {
@@ -69,7 +95,8 @@ impl Git {
         stdin.write_all(input)?;
         stdin.rewind()?;
         let mut stdout = tempfile::tempfile_in(self.root())?;
-        let mut command = Command::new(self.root().join("git"));
+        let binary = self.root().join("git");
+        let mut command = Command::new(&binary);
         command
             .current_dir(self.root().join("remote.git"))
             .env_clear()
@@ -101,7 +128,7 @@ impl Git {
         if let Some(path) = index {
             command.env("GIT_INDEX_FILE", path);
         }
-        let mut child = command.spawn().context("start_pinned_git")?;
+        let mut child = start(&binary, &self.pin, || command.spawn())?;
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(status) = child.try_wait()? {
@@ -193,4 +220,50 @@ impl Git {
             ),
         }
     }
+}
+
+#[test]
+fn only_a_busy_unexecuted_copy_can_retry_and_it_must_still_match() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let binary = dir.path().join("git");
+    let pin = hex::encode(Sha256::digest(b"approved"));
+    fs::write(&binary, b"approved")?;
+    let mut calls = 0;
+    start(&binary, &pin, || {
+        calls += 1;
+        if calls == 1 {
+            return Err(io::ErrorKind::ExecutableFileBusy.into());
+        }
+        Ok(())
+    })?;
+    assert_eq!(calls, 2);
+    for (kind, expected) in [
+        (io::ErrorKind::PermissionDenied, 1),
+        (io::ErrorKind::ExecutableFileBusy, 6),
+    ] {
+        let mut calls = 0;
+        let result = start(&binary, &pin, || -> io::Result<()> {
+            calls += 1;
+            Err(kind.into())
+        });
+        assert_eq!(
+            result
+                .unwrap_err()
+                .downcast_ref::<io::Error>()
+                .unwrap()
+                .kind(),
+            kind
+        );
+        assert_eq!(calls, expected);
+    }
+    let mut calls = 0;
+    let error = start(&binary, &pin, || -> io::Result<()> {
+        calls += 1;
+        fs::write(&binary, b"changed")?;
+        Err(io::ErrorKind::ExecutableFileBusy.into())
+    })
+    .unwrap_err();
+    assert_eq!(calls, 1);
+    assert_eq!(error.to_string(), "git_pin_mismatch");
+    Ok(())
 }
