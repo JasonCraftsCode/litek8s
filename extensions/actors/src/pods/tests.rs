@@ -342,3 +342,24 @@ fn changed_resource_version_and_lost_ownership_deny_mutation() -> Result<()> {
     assert!(r.cluster.sent.borrow().is_empty());
     Ok(())
 }
+
+#[test]
+fn automatic_enrollment_keeps_controller_tombstone_after_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("test.db");
+    let mut r = Registry::open(&path, fixture(Access::FullControl))?;
+    r.automatic(&"admin", pod(), &scope())?;
+    r.automatic(&"admin", pod(), &scope())?;
+    assert_eq!(r.history(&"admin")?.len(), 1);
+    r.handoff(&"admin", change(Access::None, 1))?;
+    drop(r);
+    let mut r = Registry::open(&path, fixture(Access::FullControl))?;
+    let replacement = Pod {
+        uid: "next".into(),
+        ..pod()
+    };
+    r.cluster.observation.pod["metadata"]["uid"] = json!("next");
+    assert!(r.automatic(&"admin", replacement, &scope()).is_err());
+    assert_eq!(r.history(&"admin")?.len(), 2);
+    Ok(())
+}

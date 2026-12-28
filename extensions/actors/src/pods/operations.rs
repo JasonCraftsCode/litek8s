@@ -17,7 +17,7 @@ impl Edit {
         }
     }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
     Read(Verb),
     Change(Edit),
@@ -186,6 +186,13 @@ impl<C: Cluster> Registry<C> {
             "already dispatched"
         );
         self.cache.remove(&grant.pod.key()?);
-        self.cluster.send(id, &grant, &view.version, &q.edit)
+        self.cluster.send(id, &grant, &view.version, &q.edit)?;
+        if self.cluster.acknowledged(&q.edit) {
+            self.db.execute(
+                "UPDATE edits SET state='settled' WHERE id=?1 AND state='sent'",
+                [id],
+            )?;
+        }
+        Ok(())
     }
 }

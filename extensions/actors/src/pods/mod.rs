@@ -10,6 +10,7 @@ use serde_json::Value;
 use std::{collections::HashMap, path::Path};
 use tokio::sync::watch;
 
+pub(crate) mod kubernetes;
 mod operations;
 pub use operations::{Action, Edit, Stream, View};
 #[cfg(test)]
@@ -294,6 +295,10 @@ pub trait Cluster {
     fn authorize(&self, peer: &Self::Peer, grant: &Grant, action: &Action) -> Result<Caller>;
     /// Enforce Kubernetes admission and UID + resourceVersion preconditions.
     fn send(&self, id: i64, grant: &Grant, version: &str, edit: &Edit) -> Result<()>;
+    /// Only for transports whose successful response confirms commitment.
+    fn acknowledged(&self, _edit: &Edit) -> bool {
+        false
+    }
     /// A positive result must cover actual completion or proven non-delivery.
     fn settled(&self, id: i64, pod: &Pod) -> Result<bool>;
 }
@@ -350,6 +355,9 @@ impl<C: Cluster> Registry<C> {
             "missing owner"
         );
         self.cluster.accepted(owner)
+    }
+    pub(crate) fn adapter(&self) -> &C {
+        &self.cluster
     }
     pub fn preauthorize(&mut self, peer: &C::Peer, scope: &Scope) -> Result<()> {
         let admin = self.admin(peer)?;
@@ -470,6 +478,34 @@ impl<C: Cluster> Registry<C> {
             include_replicas: true,
         })
     }
+    /// Reopening the verifier must never replace a withdrawn authorization.
+    /// Remember the original controller decision even if a handoff later
+    /// removes the scope that previously permitted new replicas.
+    pub(crate) fn automatic(&mut self, peer: &C::Peer, pod: Pod, scope: &Scope) -> Result<Grant> {
+        self.admin(peer)?;
+        let prior: Option<String> = self
+            .db
+            .query_row(
+                "SELECT body FROM scopes WHERE cluster_uid=?1 AND controller_uid=?2",
+                params![scope.cluster_uid, scope.uid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(prior) = prior {
+            ensure!(
+                serde_json::from_str::<Scope>(&prior)? == *scope,
+                "different controller enrollment"
+            );
+        } else {
+            let history=self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM history WHERE json_extract(body,'$.grant.scope.cluster_uid')=?1 AND json_extract(body,'$.grant.scope.uid')=?2)",
+                params![scope.cluster_uid,scope.uid], |row|row.get::<_,bool>(0))?;
+            ensure!(!history, "controller enrollment was withdrawn");
+            self.preauthorize(peer, scope)?;
+        }
+        self.enroll(pod, scope)
+    }
+
     pub fn history(&self, peer: &C::Peer) -> Result<Vec<Audit>> {
         self.admin(peer)?;
         let mut q = self.db.prepare("SELECT body FROM history ORDER BY seq")?;
@@ -592,6 +628,8 @@ impl<C: Cluster> Registry<C> {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Change {
     pub pod: Pod,
     pub owner: Ownership,
