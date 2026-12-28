@@ -344,7 +344,16 @@ pub(super) async fn run() -> Result<()> {
                     }
                 }),
             );
-            let _ = timeout(Duration::from_secs(15), session).await;
+            // Do not tear down a request mid-settlement at the connection
+            // deadline. Stop accepting new work and drain one bounded reply.
+            tokio::pin!(session);
+            if timeout(Duration::from_secs(15), &mut session)
+                .await
+                .is_err()
+            {
+                session.as_mut().graceful_shutdown();
+                let _ = timeout(Duration::from_secs(6), &mut session).await;
+            }
         });
     }
 }
