@@ -319,7 +319,8 @@ impl Site {
             "listen":mgmt,"internalListen":internal,"allowedHosts":[mgmt.to_string(),internal.to_string()],
             "allowedOrigins":[],"enrollmentDb":"owners.db","serverCert":"server.pem","serverKey":"key.pem",
             "clientCa":"ca.pem","identities":[self.enroll("operator","operator")?,self.enroll("owner","owner")?,
-                self.enroll("claims","connector")?,self.enroll("close","recovery")?]}))?;
+                self.enroll("claims","connector")?,self.enroll("close","recovery")?,
+                self.enroll("ready","gateway")?,self.enroll("jobs","runner")?]}))?;
         Ok((mgmt, internal, cfg))
     }
 
@@ -998,5 +999,51 @@ async fn stock_rejects_substituted_orders_and_mismatched_provider_results() -> R
         assert!(response.json::<Value>().await?.get("stock").is_none());
         assert_eq!(calls.load(SeqCst), expected_calls);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn preflight_matches_the_served_trust_profile_without_creating_databases() -> Result<()> {
+    use litek8s_actors::coordinator;
+    let site = Site::new()?;
+    let (addr, _, tls) = site.coordinator_tls()?;
+    let mut transport: Value = serde_json::from_slice(&fs::read(&tls)?)?;
+    let settings = site.config(
+        "startup.json",
+        json!({"profile":"management",
+        "tenant":"shop-8","tlsConfig":tls,"database":"journal.db"}),
+    )?;
+    assert!(coordinator::preflight(&settings).is_err());
+    transport.as_object_mut().unwrap().remove("internalListen");
+    transport["enrollmentDb"] = json!("./journal.db");
+    fs::write(&tls, transport.to_string())?;
+    assert!(coordinator::preflight(&settings).is_err());
+    transport["enrollmentDb"] = json!("owners.db");
+    transport["serverKey"] = json!("operator.pem");
+    fs::write(&tls, transport.to_string())?;
+    assert!(coordinator::preflight(&settings).is_err());
+    transport["serverKey"] = json!("key.pem");
+    fs::write(&tls, transport.to_string())?;
+    let preview = coordinator::preflight(&settings)?;
+    assert_eq!(preview["transport"]["internalListener"], false);
+    assert!(preview["transport"]["clientCaSha256"].is_string());
+    for name in ["journal.db", "owners.db"] {
+        assert!(!site.dir.path().join(name).exists());
+    }
+    let server = tokio::spawn(async move { coordinator::run(&settings).await });
+    let stop = server.abort_handle();
+    wait_ready(addr, server).await?;
+    let mut view: Value = site
+        .client("operator")?
+        .get(format!("https://{addr}/v1alpha1/integrations"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    stop.abort();
+    view.as_object_mut().unwrap().remove("locked");
+    view.as_object_mut().unwrap().remove("owners");
+    assert_eq!(preview, view);
     Ok(())
 }

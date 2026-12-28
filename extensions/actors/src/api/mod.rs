@@ -32,6 +32,8 @@ use tokio::{net::TcpListener, sync::Semaphore, time::timeout};
 pub use crate::identity::Caller;
 use crate::identity::{Directory, Identity, now};
 
+const REQUEST_SLOTS: usize = 16;
+const RECOVERY_SLOTS: usize = 4;
 const BODY_LIMIT: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(7);
 type Handler = dyn Fn(Caller, &str, &str, Value) -> Result<(u16, Value)> + Send + Sync;
@@ -120,13 +122,22 @@ impl Config {
             origins: self.allowed_origins,
             directory: Directory::open(self.identities, self.enrollment_db.as_deref())?,
             handler,
-            normal: Arc::new(Semaphore::new(16)),
-            recovery: Arc::new(Semaphore::new(4)),
+            normal: Arc::new(Semaphore::new(REQUEST_SLOTS)),
+            recovery: Arc::new(Semaphore::new(RECOVERY_SLOTS)),
         }))
     }
 
     async fn run(self, listener: TcpListener, handler: Arc<Handler>) -> Result<()> {
         let tls = tls::acceptor(&self.client_ca, &self.server_cert, &self.server_key)?;
+        self.run_with_tls(listener, tls, handler).await
+    }
+
+    async fn run_with_tls(
+        self,
+        listener: TcpListener,
+        tls: tokio_rustls::TlsAcceptor,
+        handler: Arc<Handler>,
+    ) -> Result<()> {
         let internal = self.internal_listen;
         let app = self.app(handler)?;
         let management = tls::listen(listener, tls.clone(), app.routes(app.purpose));
@@ -142,6 +153,84 @@ impl Config {
             management.await?;
         }
         Ok(())
+    }
+}
+
+/// Load exactly the settings that will be served. Inspection never creates
+/// enrollment tables, opens a journal, or binds a listener.
+pub(crate) struct Management {
+    config: Config,
+    tls: tokio_rustls::TlsAcceptor,
+    pub report: Value,
+}
+
+impl Management {
+    pub fn inspect(path: &Path, tenant: &str, database: &Path, execution: bool) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+        let config = Config::load(path)?;
+        ensure!(
+            config.purpose == Purpose::Management && config.internal_listen.is_some() == execution,
+            "listener configuration does not match coordinator profile"
+        );
+        let enrollment = config
+            .enrollment_db
+            .as_deref()
+            .context("missing enrollment database")?;
+        let resolved = |p: &Path| -> Result<PathBuf> {
+            if p.try_exists()? {
+                ensure!(p.is_file(), "invalid database path");
+                Ok(p.canonicalize()?)
+            } else {
+                let parent = p.parent().context("database directory")?;
+                let dir = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+                Ok(dir
+                    .canonicalize()?
+                    .join(p.file_name().context("database name")?))
+            }
+        };
+        ensure!(
+            resolved(enrollment)? != resolved(database)?,
+            "enrollment and journal must be separate"
+        );
+        let directory = Directory::open(config.identities.clone(), None)?;
+        let roles = directory.roles(tenant);
+        ensure!(
+            roles.contains("operator") && roles.contains("owner"),
+            "missing operator or owner"
+        );
+        if execution {
+            for role in ["connector", "runner", "gateway", "recovery"] {
+                ensure!(
+                    roles.contains(role),
+                    "missing execution identity for {role}"
+                );
+            }
+        }
+        let tls = tls::acceptor(&config.client_ca, &config.server_cert, &config.server_key)?;
+        let report = json!({"clientCaSha256":hex::encode(Sha256::digest(std::fs::read(&config.client_ca)?)),
+             "roles":roles,"internalListener":execution,"mcp":!config.allowed_origins.is_empty(),
+             "maxConnectionsPerListener":tls::MAX_CONNECTIONS,"maxRequests":REQUEST_SLOTS,"recoverySlots":RECOVERY_SLOTS});
+        Ok(Self {
+            config,
+            tls,
+            report,
+        })
+    }
+
+    pub async fn serve(
+        self,
+        handler: impl Fn(Caller, &str, &str, Value) -> Result<(u16, Value)> + Send + Sync + 'static,
+    ) -> Result<()> {
+        let listener = TcpListener::bind(self.config.listen)
+            .await
+            .context("bind coordinator listener")?;
+        self.config
+            .run_with_tls(listener, self.tls, Arc::new(handler))
+            .await
     }
 }
 

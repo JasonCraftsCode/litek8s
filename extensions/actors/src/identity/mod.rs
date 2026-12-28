@@ -29,7 +29,7 @@ pub struct Caller {
 /// Operator-controlled mapping. `verifiedAt` records the Unix time of an
 /// independent human assurance check, never a certificate creation time or a
 /// value supplied by a client. Ordinary TLS authentication cannot refresh it.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Identity {
     sha256: String,
@@ -139,6 +139,14 @@ impl Directory {
             enrollment: Some(Mutex::new(db)),
             active: RwLock::new(active),
         })
+    }
+
+    pub fn roles(&self, tenant: &str) -> std::collections::BTreeSet<&str> {
+        self.identities
+            .values()
+            .filter(|entry| entry.tenant == tenant)
+            .map(|entry| entry.role.as_str())
+            .collect()
     }
 
     pub fn resolve(&self, leaf: &[u8], now: u64) -> Option<Caller> {

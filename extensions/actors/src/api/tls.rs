@@ -19,7 +19,7 @@ use rustls::{
 use tokio::{net::TcpListener, task::JoinSet, time::timeout};
 use tokio_rustls::TlsAcceptor;
 
-const MAX_CONNECTIONS: usize = 64;
+pub(super) const MAX_CONNECTIONS: usize = 64;
 const HANDSHAKE: Duration = Duration::from_secs(3);
 const HTTP_LIFETIME: Duration = Duration::from_secs(12);
 

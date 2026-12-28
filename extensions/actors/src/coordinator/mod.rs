@@ -67,6 +67,8 @@ struct Settings {
     policy_config: Option<policies::Config>,
     #[serde(skip)]
     active_policy: Option<policies::Runtime>,
+    #[serde(skip)]
+    transport: Value,
 }
 impl Settings {
     fn load(path: &Path) -> Result<Self> {
@@ -116,6 +118,17 @@ impl Settings {
         }
         Ok(cfg)
     }
+    fn inspect(path: &Path) -> Result<(Self, api::Management)> {
+        let mut cfg = Self::load(path)?;
+        let transport = api::Management::inspect(
+            &cfg.tls_config,
+            &cfg.tenant,
+            &cfg.database,
+            cfg.placement.is_some(),
+        )?;
+        cfg.transport = transport.report.clone();
+        Ok((cfg, transport))
+    }
     fn integrations(&self) -> Value {
         let policy = self
             .active_policy
@@ -124,7 +137,7 @@ impl Settings {
             .unwrap_or_else(|| json!(self.engine.unwrap_or(Engine::Cel)));
         json!({"version":"v1alpha1","profile":self.profile,"tenant":self.tenant,
             "governance":"organizational","trust":"standard","audit":"essential",
-            "authentication":"actor-mtls","policy":policy,
+            "authentication":"actor-mtls","policy":policy,"transport":self.transport,
             "journal":"sqlite","placement":self.placement,
             "permissions":if self.placement.is_some(){vec!["runner:Jobs","runner:ServiceAccounts","runner:observePods"]}else{vec![]},
             "saas":if self.placement.is_some(){"synthetic-native-inventory"}else{"disabled"},
@@ -135,13 +148,14 @@ impl Settings {
     }
 }
 pub fn preflight(config: &Path) -> Result<Value> {
-    Ok(Settings::load(config)?.integrations())
+    Ok(Settings::inspect(config)?.0.integrations())
 }
 pub async fn run(config: &Path) -> Result<()> {
-    let cfg = Settings::load(config)?;
-    let tls = cfg.tls_config.clone();
+    let (cfg, transport) = Settings::inspect(config)?;
     let coordinator = Coordinator::open(cfg)?;
-    api::serve(&tls, move |c, m, p, b| coordinator.handle(c, m, p, b)).await
+    transport
+        .serve(move |c, m, p, b| coordinator.handle(c, m, p, b))
+        .await
 }
 
 pub struct Coordinator {
@@ -160,6 +174,7 @@ impl Coordinator {
             engine: None,
             policy_config: None,
             active_policy: None,
+            transport: Value::Null,
         })
     }
     fn open(cfg: Settings) -> Result<Self> {

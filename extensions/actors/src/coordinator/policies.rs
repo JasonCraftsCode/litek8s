@@ -383,7 +383,9 @@ mod tests {
         let mut settings = json!({"tenant":"shop-8","database":"trial","profile":"management",
             "tlsConfig":"tls.json","policyConfig":{"catalog":"catalog.json"}});
         std::fs::write(&config, settings.to_string())?;
-        let preview = preflight(&config)?;
+        assert!(preflight(&config).is_err());
+        assert!(!dir.path().join("trial").exists());
+        let preview = Settings::load(&config)?.integrations();
         let service = Coordinator::open(Settings::load(&config)?)?;
         let (_, view) = service.handle(
             actor("operator", "operator"),
@@ -402,11 +404,11 @@ mod tests {
             evaluator_version: "1".into(),
         };
         std::fs::write(&file, serde_json::to_vec(&spec)?)?;
-        assert!(preflight(&config).is_err());
+        assert!(Settings::load(&config).is_err());
         std::fs::write(&file, bytes)?;
         settings["engine"] = json!("cel");
         std::fs::write(&config, settings.to_string())?;
-        assert!(preflight(&config).is_err());
+        assert!(Settings::load(&config).is_err());
         Ok(())
     }
 
@@ -497,6 +499,7 @@ mod tests {
             engine: None,
             policy_config: None,
             active_policy: Some(runtime),
+            transport: Value::Null,
         })?;
         let proposal = json!(crate::rehearsal::proposal(f)?);
         let post = |c, body| service.handle(c, "POST", "/v1alpha1/operations", body);
