@@ -4121,10 +4121,12 @@ fn agent_connect(state: &Arc<ApiState>, req: &Req) -> Result<Response<Body>, Api
 // Verbs
 
 /// A 429 eviction refusal with the DisruptionBudget cause clients look for.
-fn disruption_error(message: String) -> ApiError {
-    let mut e = ApiError::new(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests", message.clone());
-    e.details = Some(json!({"causes": [{"reason": "DisruptionBudget", "message": message}]}));
-    e
+fn disruption_error(message: String, retry_after: Option<u32>) -> ApiError {
+    let mut details = json!({"causes": [{"reason": "DisruptionBudget", "message": message}]});
+    if let Some(seconds) = retry_after {
+        details["retryAfterSeconds"] = json!(seconds);
+    }
+    ApiError::new(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests", message).with_details(details)
 }
 
 fn now_rfc3339() -> String {
@@ -7475,7 +7477,6 @@ impl ApiState {
         }
         let ready = util::condition_true(pod, "Ready");
         let (pdbs, _) = self.store.list("policy", "poddisruptionbudgets", Some(ns));
-        let too_many = |msg: String| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "TooManyRequests", msg);
         for pdb in pdbs {
             let Some(sel) = LabelSelector::from_object(pdb.pointer("/spec/selector")) else { continue };
             if !sel.matches(pod) {
@@ -7493,14 +7494,17 @@ impl ApiState {
             let observed = util::i(&pdb, "/status/observedGeneration");
             let generation = util::i(&pdb, "/metadata/generation").unwrap_or(1);
             if observed.is_none_or(|o| o < generation) {
-                return Err(too_many("Cannot evict pod as it would violate the pod's disruption budget. The disruption budget is still being processed by the server.".into()));
+                return Err(disruption_error(format!(
+                    "Cannot evict pod as it would violate the pod's disruption budget. The disruption budget {} is still being processed by the server.",
+                    name_of(&pdb)
+                ), Some(10)));
             }
             let allowed = util::i(&pdb, "/status/disruptionsAllowed").unwrap_or(0);
             if allowed <= 0 {
                 return Err(disruption_error(format!(
                     "Cannot evict pod as it would violate the pod's disruption budget. The disruption budget {} needs {desired} healthy pods and has {current} currently",
                     name_of(&pdb)
-                )));
+                ), None));
             }
             if dry_run { continue; }
             let mut updated = pdb.clone();
@@ -12589,6 +12593,37 @@ mod tests {
                 assert!(api.store.get(&core).is_none());
                 assert_eq!(api.store.get(&alternate).unwrap()["metadata"]["uid"], "older");
             }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pod_eviction_reports_the_budget_cause_while_the_controller_catches_up() -> anyhow::Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let mut pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata":{"name":"web","labels":{"app":"web"}},
+            "spec":{"containers":[{"name":"web","image":"nginx"}]}
+        }))?;
+        pod["status"] = json!({"phase":"Running","conditions":[{"type":"Ready","status":"True"}]});
+        api.update_status("", "pods", pod)?;
+        let mut pdb = api.create_object("policy", "poddisruptionbudgets", Some("default"), json!({
+            "metadata":{"name":"guard"},
+            "spec":{"selector":{"matchLabels":{"app":"web"}},"minAvailable":"90%"}
+        }))?;
+        for stale in [false, true] {
+            if stale {
+                pdb["status"] = json!({"observedGeneration":0,"disruptionsAllowed":1});
+                pdb = api.update_status("policy", "poddisruptionbudgets", pdb)?;
+            }
+            let req = Req::for_test(Method::POST, "", "application/json", br#"{"metadata":{"name":"web"}}"#);
+            let path = ["namespaces", "default", "pods", "web", "eviction"];
+            let error = resource_request(&api, &req, "", "v1", &path, None).await.err().expect("pending budget");
+            assert_eq!(error.code, StatusCode::TOO_MANY_REQUESTS);
+            let details = error.details.unwrap_or_default();
+            assert_eq!(details["causes"][0]["reason"], "DisruptionBudget");
+            assert_eq!(details["retryAfterSeconds"], 10);
+            assert!(api.get_object("", "pods", "default", "web").is_some());
+            assert_eq!(api.get_object("policy", "poddisruptionbudgets", "default", "guard").unwrap(), pdb);
         }
         Ok(())
     }
