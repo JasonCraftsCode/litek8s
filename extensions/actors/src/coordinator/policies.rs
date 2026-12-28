@@ -162,6 +162,7 @@ impl Runtime {
                     s.a.mapping() == Some(self.catalog.digest()),
                     "stale policy catalog"
                 );
+                governance::sweep(s)?;
                 // A malformed or ineligible request produces no provider
                 // traffic. The real handler still returns its scoped error.
                 let inputs = coordinator
@@ -201,6 +202,9 @@ impl Coordinator {
         let tenant = &c.tenant;
         let who = &c.subject;
         match (method, parts, c.role.as_str()) {
+            ("POST", ["actors", "support", "changes"], _) if governance::matches(body) => {
+                governance::inputs(s, c, body)
+            }
             ("POST", ["actors", "support", "changes"], "owner" | "operator")
                 if succession::matches(body) =>
             {

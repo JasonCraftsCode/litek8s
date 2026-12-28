@@ -1,10 +1,12 @@
 //! The synthetic catalog is deliberately narrow. A new function must define
 //! its own invocation scope, execution grant, reviewer and result projection.
+pub(crate) mod governance;
 use crate::{
     contract::{Proposal, digest},
     policy::{Catalog, Engine, Evidence, Prepared, Reason, combine},
 };
 use anyhow::{Context, Result, ensure};
+use governance::Governance;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
@@ -206,6 +208,8 @@ pub struct Authority {
     pub humans: Set<String>,
     pub aliases: Map<String, String>,
     pub candidate: Option<Succession>,
+    #[serde(default, skip_serializing_if = "Governance::empty")]
+    pub(crate) governance: Governance,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub(crate) handoffs: Map<Trigger, Handoff>,
     pub suspended: bool,
@@ -280,6 +284,7 @@ impl Authority {
             humans,
             aliases: Map::from([(text("initiatorAlias")?, ana.clone())]),
             candidate: None,
+            governance: Governance::default(),
             handoffs: Map::new(),
             suspended: false,
             warehouses: serde_json::from_value(f["warehouses"].clone())?,
@@ -321,6 +326,11 @@ impl Authority {
     }
     pub fn accepted(&self, actor: &str) -> bool {
         self.owners.get(actor).is_some_and(|id| self.human(id))
+    }
+    /// A group path can only be chosen by the explicit mandate handler.
+    /// A revoked mandate never silently switches back to personal authority.
+    pub fn represented<'a>(&self, subject: &'a str, attempt: &'a str) -> &'a str {
+        attempt.strip_prefix("mandate:").unwrap_or(subject)
     }
     pub fn can_invoke(&self, id: &str) -> bool {
         let id = self.person(id);
@@ -520,7 +530,16 @@ impl Authority {
             if service && check.starts_with("represented") {
                 continue;
             }
-            let rights = self.rights.get(id).cloned().unwrap_or_default();
+            let mut rights = self.rights.get(id).cloned().unwrap_or_default();
+            if check == "mayInvoke"
+                && self.shared.iter().any(|g| {
+                    self.groups
+                        .get(g)
+                        .is_some_and(|members| members.contains(id))
+                })
+            {
+                rights.insert(check.into());
+            }
             inputs.push(self.policy_input(
                 p,
                 subject,
@@ -601,6 +620,7 @@ impl Authority {
         let service = p.mode() == "service";
         let parents = self.graph.restrictive(SUPPORT);
         let active = !self.suspended
+            && !self.governance_due(now)
             && self.graph.validate(SUPPORT).is_ok()
             && parents.contains(STOCK)
             && (service || parents.contains(subject))

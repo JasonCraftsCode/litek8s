@@ -3,6 +3,7 @@
 //! runner, policy implementation, account or tenant.
 mod children;
 mod execution;
+mod governance;
 mod policies;
 mod succession;
 use crate::{
@@ -303,6 +304,7 @@ impl Coordinator {
             if let Some((catalog, evidence)) = prepared {
                 s.bind_policy(catalog, evidence)?;
             }
+            governance::sweep(s)?;
             let out = self.route(s, &c, method, &parts, body)?;
             if out.0 >= 400 {
                 s.event(
@@ -313,7 +315,12 @@ impl Coordinator {
             Ok(out)
         });
         match response {
-            Err(e) if e.to_string() == "child change" => {
+            Err(e) if matches!(e.to_string().as_str(), "child change" | "governance change") => {
+                let interface = if e.to_string() == "child change" {
+                    "children"
+                } else {
+                    "governance"
+                };
                 // Failed writes roll back before the refusal is recorded.
                 if e.downcast_ref::<rusqlite::Error>()
                     .is_some_and(|err| !matches!(err, rusqlite::Error::QueryReturnedNoRows))
@@ -323,7 +330,8 @@ impl Coordinator {
                 let reply = match e.chain().nth(1).map(ToString::to_string).as_deref() {
                     Some("invalid_input") => refuse(400, "invalid_input"),
                     Some(
-                        "child key conflict"
+                        "conflict"
+                        | "child key conflict"
                         | "child template revision conflict"
                         | "stale template"
                         | "conflicting child receipt",
@@ -333,7 +341,7 @@ impl Coordinator {
                 db.write(&c.tenant, now, |s| {
                     s.event(
                         "refused",
-                        json!({"subject":c.subject,"interface":"children","status":reply.0}),
+                        json!({"subject":c.subject,"interface":interface,"status":reply.0}),
                     )
                 })?;
                 Ok(reply)
@@ -366,6 +374,15 @@ impl Coordinator {
         let who = c.subject.as_str();
         let role = c.role.as_str();
         let tenant = &c.tenant;
+        if method == "POST"
+            && parts == ["actors", "support", "changes"]
+            && governance::matches(&body)
+        {
+            if s.locked {
+                return Ok(denied());
+            }
+            return governance::apply(s, c, body).context("governance change");
+        }
         if method == "POST" && parts == ["actors", "support", "changes"] && children::matches(&body)
         {
             if self.cfg.child_rights.is_empty() || s.locked || !self.cfg.matches_child_rights(&s.a)
@@ -374,7 +391,10 @@ impl Coordinator {
             }
             return children::apply(s, c, body).context("child change");
         }
-        if matches!(role, "runner" | "connector" | "recovery" | "gateway") {
+        if matches!(
+            role,
+            "runner" | "connector" | "recovery" | "gateway" | "verifier"
+        ) {
             return self.execution(s, c, method, parts, body);
         }
         // Enrollment authorizes a human to accept a proposal. Only a current
@@ -400,6 +420,7 @@ impl Coordinator {
                 v["owners"] = json!(s.a.owners);
                 if !s.a.owners.is_empty() || s.a.owner_revision > 1 {
                     v["ownershipRevision"] = json!(s.a.owner_revision);
+                    v["grantRevision"] = json!(s.a.revision_of_grants);
                     v["suspended"] = json!(s.a.suspended);
                 }
                 Ok((200, v))

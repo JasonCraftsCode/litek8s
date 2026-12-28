@@ -1,0 +1,274 @@
+//! Durable governance records. A new approval covers exactly one revision
+//! and one authority basis. Sensitive grants have a separate review deadline.
+use super::*;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Pending {
+    pub digest: String,
+    pub author: String,
+    pub role: String,
+    pub revision: u64,
+    pub basis: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub reason: String,
+    pub amendment: Amendment,
+    pub impact: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Standing {
+    pub reviewer: String,
+    pub owner_revision: u64,
+    pub expires_at: i64,
+    pub amendment: Amendment,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Governance {
+    pub pending: Option<Pending>,
+    pub standing: Map<String, Standing>,
+}
+
+impl Governance {
+    pub fn empty(&self) -> bool {
+        self.pending.is_none() && self.standing.is_empty()
+    }
+}
+
+#[derive(Copy, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Right {
+    MayInvoke,
+    RepresentedSubjectMayPerform,
+    RepresentedSubjectMayDelegate,
+    AgentMayPerform,
+}
+impl Right {
+    fn name(self) -> &'static str {
+        match self {
+            Self::MayInvoke => "mayInvoke",
+            Self::RepresentedSubjectMayPerform => "representedSubjectMayPerform",
+            Self::RepresentedSubjectMayDelegate => "representedSubjectMayDelegate",
+            Self::AgentMayPerform => "agentMayPerform",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(crate) enum Amendment {
+    Membership {
+        group: String,
+        human: String,
+        enabled: bool,
+    },
+    Sharing {
+        group: String,
+        enabled: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expires_at: Option<i64>,
+    },
+    Reviewer {
+        human: String,
+        enabled: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expires_at: Option<i64>,
+    },
+    Grant {
+        principal: String,
+        right: Right,
+        enabled: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        expires_at: Option<i64>,
+    },
+}
+
+impl Amendment {
+    pub fn beneficiary(&self, human: &str, a: &Authority) -> bool {
+        match self {
+            Self::Grant {
+                principal,
+                enabled: true,
+                ..
+            } => principal == human || a.owners.get(principal).is_some_and(|o| o == human),
+            Self::Reviewer {
+                human: id,
+                enabled: true,
+                ..
+            }
+            | Self::Membership {
+                human: id,
+                enabled: true,
+                ..
+            } => id == human,
+            Self::Sharing {
+                group,
+                enabled: true,
+                ..
+            } => a.groups.get(group).is_some_and(|v| v.contains(human)),
+            _ => false,
+        }
+    }
+    pub fn revocation(&self) -> bool {
+        matches!(
+            self,
+            Self::Membership { enabled: false, .. }
+                | Self::Sharing { enabled: false, .. }
+                | Self::Reviewer { enabled: false, .. }
+                | Self::Grant { enabled: false, .. }
+        )
+    }
+    fn standing(&self) -> Option<(String, Option<i64>)> {
+        match self {
+            Self::Sharing {
+                group, expires_at, ..
+            } => Some((format!("share/{group}"), *expires_at)),
+            Self::Reviewer {
+                human, expires_at, ..
+            } => Some((format!("review/{human}"), *expires_at)),
+            Self::Grant {
+                principal,
+                right,
+                expires_at,
+                ..
+            } => Some((format!("grant/{principal}/{}", right.name()), *expires_at)),
+            _ => None,
+        }
+    }
+    /// Only the catalog's explicit, bounded inventory actions are grantable.
+    /// Granting an invocation never supplies either represented-party right.
+    fn mutate(&self, a: &mut Authority, enable: bool) -> Result<bool> {
+        fn set(items: &mut Set<String>, key: &str, enable: bool) -> bool {
+            if enable {
+                items.insert(key.into())
+            } else {
+                items.remove(key)
+            }
+        }
+        Ok(match self {
+            Self::Membership { group, human, .. } => {
+                ensure!(
+                    !enable || a.human(human) && a.person(human) == human,
+                    "unknown human"
+                );
+                set(
+                    a.groups.get_mut(group).context("unknown group")?,
+                    human,
+                    enable,
+                )
+            }
+            Self::Sharing { group, .. } => {
+                ensure!(a.groups.contains_key(group), "unknown group");
+                set(&mut a.shared, group, enable)
+            }
+            Self::Reviewer { human, .. } => {
+                ensure!(
+                    !enable || a.human(human) && a.person(human) == human,
+                    "unknown reviewer"
+                );
+                set(&mut a.reviewers, human, enable)
+            }
+            Self::Grant {
+                principal, right, ..
+            } => {
+                ensure!(
+                    if *right == Right::AgentMayPerform {
+                        principal == SUPPORT
+                    } else {
+                        !enable || a.human(principal) && a.person(principal) == principal
+                    },
+                    "invalid grant subject"
+                );
+                if *right == Right::MayInvoke {
+                    set(&mut a.users, principal, enable);
+                }
+                set(
+                    a.rights.entry(principal.clone()).or_default(),
+                    right.name(),
+                    enable,
+                )
+            }
+        })
+    }
+    pub fn apply(&self, a: &mut Authority, reviewer: &str, now: i64) -> Result<()> {
+        ensure!(!a.personal, "organizational governance required");
+        let enable = !self.revocation();
+        let changed = self.mutate(a, enable)?;
+        match self.standing() {
+            Some((key, Some(until))) if enable => {
+                ensure!(
+                    until > now && until <= now.saturating_add(30 * 86400),
+                    "invalid review deadline"
+                );
+                ensure!(
+                    changed || a.governance.standing.contains_key(&key),
+                    "already enabled"
+                );
+                a.governance.standing.insert(
+                    key,
+                    Standing {
+                        reviewer: reviewer.into(),
+                        owner_revision: a.owner_revision,
+                        expires_at: until,
+                        amendment: self.clone(),
+                    },
+                );
+            }
+            Some((key, None)) if !enable => {
+                ensure!(changed, "already revoked");
+                a.governance.standing.remove(&key);
+            }
+            None => ensure!(changed, "unchanged membership"),
+            _ => anyhow::bail!("missing or unexpected deadline"),
+        }
+        Ok(())
+    }
+}
+
+impl Authority {
+    pub(crate) fn governance_basis(&self, generation: i64) -> Result<String> {
+        let mut snapshot = self.clone();
+        snapshot.governance.pending = None;
+        digest(&("governance@1", generation, &snapshot))
+    }
+    fn overdue(&self, grant: &Standing, now: i64) -> bool {
+        grant.expires_at <= now
+            || grant.owner_revision != self.owner_revision
+            || !self.human(&grant.reviewer)
+            || !self.reviewers.contains(&grant.reviewer)
+    }
+    pub(crate) fn governance_due(&self, now: i64) -> bool {
+        self.governance
+            .standing
+            .values()
+            .any(|v| self.overdue(v, now))
+    }
+    pub(crate) fn expire_governance(&mut self, now: i64) -> Result<Vec<String>> {
+        let mut expired = vec![];
+        // Losing a reviewer's own standing grant can invalidate other grants.
+        while let Some(key) = self
+            .governance
+            .standing
+            .iter()
+            .find_map(|(key, v)| self.overdue(v, now).then(|| key.clone()))
+        {
+            let record = self
+                .governance
+                .standing
+                .remove(&key)
+                .context("missing review")?;
+            record.amendment.mutate(self, false)?;
+            expired.push(key);
+        }
+        Ok(expired)
+    }
+}
