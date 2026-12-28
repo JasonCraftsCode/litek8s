@@ -7,8 +7,10 @@ use sha2::{Digest, Sha256};
 
 mod client;
 pub mod gateway;
+mod management;
 mod reconcile;
 pub use client::run;
+pub use management::verify_management;
 mod queue;
 mod template;
 pub mod worker;
@@ -148,6 +150,8 @@ pub struct Assignment {
     pub account_uid: Option<String>,
     pub pod_uid: Option<String>,
     pub pod_name: Option<String>,
+    #[serde(default)]
+    pub grant_revision: Option<u64>,
     pub observed_at: i64,
     pub valid_until: i64,
     pub outcome: Option<Outcome>,
@@ -188,6 +192,7 @@ impl Assignment {
 
     fn is_ready(&self, now: i64) -> bool {
         self.phase == Phase::Ready
+            && self.grant_revision.is_some_and(|v| v > 0)
             && self.outcome.is_none()
             && self.observed_at <= now
             && now < self.valid_until

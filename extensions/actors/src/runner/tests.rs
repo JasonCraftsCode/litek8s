@@ -42,6 +42,8 @@ fn running(pod: &str) -> Event {
         pod_uid: pod.into(),
         pod_name: "agent-a-123".into(),
         guard_expiry: 1100,
+        grant_revision: 1,
+        access: crate::pods::Access::FullControl,
     }
 }
 
@@ -312,6 +314,10 @@ struct Fixture {
     pods: RefCell<Vec<Value>>,
     lose_reply: Cell<bool>,
     guard: Cell<bool>,
+    management: Cell<bool>,
+    cleanup: Cell<bool>,
+    withdraw_on_delete: Cell<bool>,
+    bad_permission: Cell<&'static str>,
 }
 
 const NS: &str = "/api/v1/namespaces/actors-jobs";
@@ -336,6 +342,10 @@ impl Fixture {
             pods: RefCell::default(),
             lose_reply: Cell::new(false),
             guard: Cell::new(true),
+            management: Cell::new(true),
+            cleanup: Cell::new(true),
+            withdraw_on_delete: Cell::new(false),
+            bad_permission: Cell::new(""),
         })
     }
     fn current(&self) -> Result<Assignment> {
@@ -353,6 +363,19 @@ impl Site for Fixture {
     fn now(&self) -> i64 {
         1001
     }
+    async fn management(&self, _: &Assignment) -> Result<management::Management> {
+        let pods = self.pods.borrow();
+        ensure!(
+            self.management.get() && pods.len() <= 1,
+            "management unavailable"
+        );
+        Ok(management::Management {
+            pod: pods.first().cloned(),
+            revision: pods.first().map(|_| 1),
+            expiry: 1010,
+            cleanup: self.cleanup.get(),
+        })
+    }
     async fn guard(&self, _: &Assignment, _: Option<&str>, _: &str) -> Result<i64> {
         ensure!(self.guard.get(), "no evidence");
         Ok(1010)
@@ -363,9 +386,27 @@ impl Site for Fixture {
     async fn kube(&self, method: Method, path: &str, mut body: Value) -> Result<Option<Value>> {
         let mut objects = self.objects.borrow_mut();
         match method {
-            Method::GET if path.ends_with("/pods?limit=256") => {
-                Ok(Some(json!({"items":self.pods.borrow().clone()})))
+            Method::POST if path.ends_with("/selfsubjectaccessreviews") => {
+                let a = &body["spec"]["resourceAttributes"];
+                let allowed = match a["resource"].as_str().unwrap() {
+                    "namespaces" => a["name"] == "kube-system" || a["name"] == "actors-jobs",
+                    "jobs" => {
+                        a["namespace"] == "actors-jobs"
+                            && matches!(
+                                a["verb"].as_str().unwrap(),
+                                "get" | "list" | "create" | "watch" | "patch" | "delete"
+                            )
+                    }
+                    "serviceaccounts" => {
+                        a["subresource"] == ""
+                            && matches!(a["verb"].as_str().unwrap(), "create" | "get" | "delete")
+                    }
+                    _ => false,
+                };
+                let allowed = allowed ^ (a["resource"] == self.bad_permission.get());
+                Ok(Some(json!({"status":{"allowed":allowed}})))
             }
+            _ if path.contains("/pods") => panic!("direct Pod access"),
             Method::GET => Ok(objects.get(path).cloned()),
             Method::POST => {
                 let key = format!("{path}/agent-a");
@@ -375,6 +416,7 @@ impl Site for Fixture {
                     body = admitted_job(&self.current()?);
                 } else {
                     body["metadata"]["uid"] = json!("sa");
+                    body["metadata"]["resourceVersion"] = json!("9");
                 }
                 objects.insert(key, body.clone());
                 ensure!(!self.lose_reply.replace(false), "lost create reply");
@@ -383,7 +425,9 @@ impl Site for Fixture {
             Method::PATCH => {
                 let job = objects.get_mut(path).unwrap();
                 assert_eq!(body[0]["value"], job["metadata"]["uid"]);
-                if body[1]["path"] == "/metadata/resourceVersion" {
+                assert_eq!(body[1]["path"], "/metadata/resourceVersion");
+                assert_eq!(body[1]["value"], job["metadata"]["resourceVersion"]);
+                if body[2]["path"] == "/spec/suspend" {
                     assert_eq!(self.current()?.phase, Phase::Starting);
                     assert_eq!(job["spec"]["suspend"], true);
                     job["spec"]["suspend"] = json!(false);
@@ -391,12 +435,20 @@ impl Site for Fixture {
                 } else {
                     assert_eq!(self.current()?.phase, Phase::Stopping);
                     job["metadata"]["finalizers"] = json!([]);
+                    job["metadata"]["resourceVersion"] = json!("12");
                 }
                 Ok(Some(job.clone()))
             }
             Method::DELETE => {
                 let o = objects.remove(path).unwrap();
+                if self.withdraw_on_delete.get() {
+                    self.management.set(false);
+                }
                 assert_eq!(body["preconditions"]["uid"], o["metadata"]["uid"]);
+                assert_eq!(
+                    body["preconditions"]["resourceVersion"],
+                    o["metadata"]["resourceVersion"]
+                );
                 assert_eq!(self.current()?.phase, Phase::Stopping);
                 Ok(Some(o))
             }
@@ -425,7 +477,11 @@ async fn recover_create_delay_observation_fence_duplicates_and_confirm_destructi
     let mut duplicate = admitted_pod(&a);
     duplicate["metadata"]["uid"] = json!("q");
     f.pods.borrow_mut().push(duplicate);
-    assert_eq!(f.step().await?.outcome, Some(Outcome::Fenced));
+    assert!(f.step().await.is_err());
+    assert_eq!(f.current()?.outcome, Some(Outcome::Fenced));
+    assert!(f.step().await.is_err());
+    assert!(f.objects.borrow().contains_key(JOB));
+    f.pods.borrow_mut().pop();
     assert!(Queue::ready(&f.db, "tenant", "a", 1001).is_err());
     assert_eq!(f.step().await?.phase, Phase::Stopping);
     f.guard.set(false);
@@ -559,5 +615,120 @@ fn preflight_and_rotation_reject_ambiguous_or_private_key_sets() -> Result<()> {
         assert!(check(json!({"keys":[key,invalid]})).is_err());
         assert!(check(json!({"keys":[invalid]})).is_err());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_access_reviews_block_missing_and_cumulative_permissions() -> Result<()> {
+    for resource in [
+        "jobs",
+        "namespaces",
+        "serviceaccounts",
+        "pods",
+        "rolebindings",
+        "secrets",
+    ] {
+        let f = Fixture::new()?;
+        f.bad_permission.set(resource);
+        assert!(f.step().await.is_err(), "{resource}");
+        assert!(!f.objects.borrow().contains_key(JOB));
+        f.bad_permission.set("");
+        f.step().await?;
+        f.bad_permission.set(resource);
+        assert!(f.step().await.is_err(), "{resource}");
+        assert_eq!(f.objects.borrow()[JOB]["spec"]["suspend"], true);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn withdrawal_fences_dispatch_and_blocks_queued_or_partial_cleanup() -> Result<()> {
+    for stage in ["ready", "queued", "partial", "cleanup"] {
+        let f = Fixture::new()?;
+        let a = f.step().await?;
+        f.step().await?;
+        f.pods.borrow_mut().push(admitted_pod(&a));
+        assert_eq!(f.step().await?.grant_revision, Some(1));
+        if stage != "ready" {
+            Queue::cancel(&f.db, "tenant", "run-1")?;
+        }
+        match stage {
+            "ready" | "queued" => f.management.set(false),
+            "partial" => f.withdraw_on_delete.set(true),
+            "cleanup" => f.cleanup.set(false),
+            _ => unreachable!(),
+        }
+        assert!(f.step().await.is_err());
+        assert_eq!(f.current()?.phase, Phase::Stopping);
+        assert!(Queue::ready(&f.db, "tenant", "a", 1001).is_err());
+        assert!(f.step().await.is_err());
+        let objects = f.objects.borrow();
+        assert_eq!(
+            objects[JOB]["metadata"]["finalizers"],
+            a.job()["metadata"]["finalizers"]
+        );
+        assert_eq!(
+            objects.contains_key(&format!("{NS}/serviceaccounts/agent-a")),
+            stage != "partial"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn management_proof_requires_exact_live_grant_and_controller() -> Result<()> {
+    use jsonwebtoken::{Algorithm, Header, encode};
+    let db = Connection::open_in_memory()?;
+    let a = ready(&db)?;
+    let (signer, keys) = signing_key("site")?;
+    let mut header = Header::new(Algorithm::ES256);
+    header.kid = Some("site".into());
+    let proof = json!({
+        "iss":"litek8s.dev/site-verifier","aud":["litek8s.dev/actors/runner"],"iat":1000,"nbf":1000,"exp":1010,
+        "subject":{"tenant":a.tenant,"placement":a.placement,"attempt":a.attempt,"generation":a.generation,
+            "templateDigest":a.template_digest,"jobUid":a.job_uid,"accountUid":a.account_uid,"podUid":null},
+        "check":"management","runner":"system:serviceaccount:actors-system:litek8s-actors-runner",
+        "controllerAuthorized":true,"exclusiveController":true,"noDirectPodAccess":true,"ownerAccepted":true,
+        "checkedDenials":true,"revisionEnforced":true,"cleanupAuthorized":false,
+        "pods":[{"pod":admitted_pod(&a),"receipt":{"clusterUid":"cluster-1","namespaceUid":"ns-1",
+        "namespace":"actors-jobs","name":"agent-a-123","uid":"p","controllerUid":"j","tenant":"tenant",
+        "attempt":"a","revision":1,"access":"fullControl","verbs":["get","list","watch","patch","update","delete"]}}]
+    });
+    let check = |value: &Value, now: i64| -> Result<()> {
+        let jwt = encode(&header, value, &signer)?;
+        verify_management(&a, &jwt, &keys, now)?;
+        let snapshot = management::snapshot(&a, &jwt, &keys, now)?;
+        assert_eq!(snapshot.revision, Some(1));
+        Ok(())
+    };
+    check(&proof, 1003)?;
+    assert!(check(&proof, 1010).is_err());
+    for (ptr, value) in [
+        ("/controllerAuthorized", json!(false)),
+        ("/exclusiveController", json!(false)),
+        ("/noDirectPodAccess", json!(false)),
+        ("/revisionEnforced", json!(false)),
+        ("/ownerAccepted", json!(false)),
+        ("/checkedDenials", json!(false)),
+        ("/pods/0/receipt/access", json!("readOnly")),
+        ("/pods/0/receipt/revision", json!(2)),
+        ("/pods/0/receipt/verbs", json!(["get", "list", "watch"])),
+        ("/pods/0/receipt/verbs/4", json!("delete")),
+        ("/pods/0/receipt/uid", json!("replacement")),
+        ("/pods/0/pod/metadata/uid", json!("replacement")),
+        ("/pods/0/receipt/controllerUid", json!("other")),
+        ("/pods/0/receipt/namespaceUid", json!("other")),
+        ("/subject/attempt", json!("other")),
+        ("/pods", json!([])),
+    ] {
+        let mut bad = proof.clone();
+        *bad.pointer_mut(ptr).unwrap() = value;
+        assert!(check(&bad, 1003).is_err(), "{ptr}");
+    }
+    let mut changed = running("p");
+    if let Event::Running { grant_revision, .. } = &mut changed {
+        *grant_revision = 2;
+    }
+    assert_eq!(send(&db, &a, changed, 1003)?.outcome, Some(Outcome::Fenced));
     Ok(())
 }

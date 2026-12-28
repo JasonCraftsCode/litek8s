@@ -32,6 +32,8 @@ pub(super) enum Event {
         pod_uid: String,
         pod_name: String,
         guard_expiry: i64,
+        grant_revision: u64,
+        access: crate::pods::Access,
     },
     Exited {
         success: bool,
@@ -95,6 +97,8 @@ impl Assignment {
                 pod_uid,
                 pod_name,
                 guard_expiry,
+                grant_revision,
+                access,
             } => {
                 ensure!(
                     matches!(self.phase, Phase::Starting | Phase::Ready),
@@ -104,13 +108,17 @@ impl Assignment {
                     guard_expiry > now && identifier(&pod_uid) && identifier(&pod_name),
                     "invalid Pod evidence"
                 );
-                if self.pod_uid.as_ref().is_some_and(|v| v != &pod_uid)
+                if access != crate::pods::Access::FullControl
+                    || grant_revision == 0
+                    || self.grant_revision.is_some_and(|old| old != grant_revision)
+                    || self.pod_uid.as_ref().is_some_and(|v| v != &pod_uid)
                     || self.pod_name.as_ref().is_some_and(|v| v != &pod_name)
                 {
                     self.stop(Outcome::Fenced);
                     return Ok(());
                 }
                 self.phase = Phase::Ready;
+                self.grant_revision = Some(grant_revision);
                 self.pod_uid = Some(pod_uid);
                 self.pod_name = Some(pod_name);
                 self.valid_until = self
@@ -215,6 +223,7 @@ impl Queue {
             account_uid: None,
             pod_uid: None,
             pod_name: None,
+            grant_revision: None,
             observed_at: now,
             valid_until: 0,
             outcome: None,

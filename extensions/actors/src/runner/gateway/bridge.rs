@@ -375,7 +375,7 @@ mod tests {
             "tenant",
             "a",
             json!({"generation":1,"revision":3,"observedAt":t,
-            "event":{"type":"running","podName":"agent-a-123","podUid":"p","guardExpiry":t+30}}),
+            "event":{"type":"running","grantRevision":1,"access":"fullControl","podName":"agent-a-123","podUid":"p","guardExpiry":t+30}}),
             t,
         )?;
         assert_eq!(submit(poll).await?, (200, json!({"ready":true})));

@@ -139,22 +139,6 @@ impl Live {
             .await;
         Ok(active)
     }
-
-    async fn wait_change(&self) -> Result<()> {
-        // A single namespace watch only wakes the full reconciliation.
-        // Do not use event contents or sequence gaps as authority.
-        let path = format!(
-            "/api/v1/namespaces/{}/pods?watch=true&timeoutSeconds=3",
-            self.config.placement.namespace
-        );
-        let events = self
-            .kube
-            .request_events::<Value>(Request::get(path).body(Vec::new())?)
-            .await?;
-        tokio::pin!(events);
-        events.next().await.transpose()?;
-        Ok(())
-    }
 }
 
 impl Site for Live {
@@ -200,6 +184,15 @@ impl Site for Live {
             .map_err(|_| anyhow::anyhow!("Kubernetes response unavailable"))?
             .to_bytes();
         Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    async fn management(&self, a: &Assignment) -> Result<management::Management> {
+        let keys = serde_json::from_slice(&fs::read(&self.config.verifier_keys).await?)?;
+        let evidence: Value = serde_json::from_slice(&fs::read(&self.config.evidence).await?)?;
+        let token = evidence[&a.attempt]["management"]
+            .as_str()
+            .context("missing management proof")?;
+        management::snapshot(a, token, &keys, self.now())
     }
 
     async fn guard(&self, a: &Assignment, pod: Option<&str>, check: &str) -> Result<i64> {
@@ -269,11 +262,7 @@ pub async fn run(config: &Path) -> Result<()> {
     let live = Live::open(config).await?;
     loop {
         match live.step().await {
-            Ok(true) => {
-                if let Ok(Err(_)) = timeout(Duration::from_secs(3), live.wait_change()).await {
-                    sleep(Duration::from_millis(500)).await;
-                }
-            }
+            Ok(true) => sleep(Duration::from_secs(2)).await,
             Ok(false) => sleep(Duration::from_secs(3)).await,
             Err(_) => {
                 eprintln!("assignment source unavailable, no lease renewal");

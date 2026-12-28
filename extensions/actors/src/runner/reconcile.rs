@@ -5,10 +5,18 @@ use super::{queue::Event, template::uid, *};
 use http::Method;
 use serde_json::json;
 
+fn version(object: &Value) -> Result<&str> {
+    object["metadata"]["resourceVersion"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .context("missing resource version")
+}
+
 pub(super) trait Site {
     fn now(&self) -> i64;
     async fn kube(&self, method: Method, path: &str, body: Value) -> Result<Option<Value>>;
     async fn report(&self, a: &Assignment, event: Event) -> Result<Assignment>;
+    async fn management(&self, a: &Assignment) -> Result<management::Management>;
     async fn guard(&self, a: &Assignment, pod: Option<&str>, check: &str) -> Result<i64>;
 
     async fn get(&self, path: &str) -> Result<Option<Value>> {
@@ -20,19 +28,44 @@ pub(super) trait Site {
             .context("create failed")
     }
     async fn delete(&self, path: &str, object: &Value) -> Result<()> {
-        let options = json!({"kind":"DeleteOptions","apiVersion":"v1","preconditions":{"uid":uid(object)?},"propagationPolicy":"Background"});
+        let options = json!({"kind":"DeleteOptions","apiVersion":"v1","preconditions":{"uid":uid(object)?,"resourceVersion":version(object)?},"propagationPolicy":"Background"});
         self.kube(Method::DELETE, path, options).await?;
         Ok(())
     }
 }
 
 impl Assignment {
+    // Reread the operator feed before *each* mutation, even after a partial
+    // cleanup. The cluster must independently enforce revision at admission.
+    async fn authorize_cleanup(&self, s: &impl Site, suspended: bool) -> Result<()> {
+        let fresh = s.management(self).await?;
+        ensure!(
+            fresh.cleanup
+                && fresh.expiry > s.now()
+                && match self.grant_revision {
+                    Some(rev) => fresh.revision == Some(rev) && fresh.pod.is_some(),
+                    None => suspended && fresh.pod.is_none() && self.pod_uid.is_none(),
+                },
+            "cleanup not authorized by current grant"
+        );
+        Ok(())
+    }
+
+    async fn authorize_create(&self, s: &impl Site) -> Result<()> {
+        let current = s.management(self).await?;
+        ensure!(
+            current.pod.is_none() && current.expiry > s.now() && self.deadline > s.now(),
+            "creation withdrawn"
+        );
+        Ok(())
+    }
+
     async fn cleanup(
         &self,
         s: &impl Site,
         job_path: &str,
         account_path: &str,
-        pods: &[Value],
+        empty: bool,
     ) -> Result<()> {
         let job = s.get(job_path).await?;
         let account = s.get(account_path).await?;
@@ -44,6 +77,7 @@ impl Assignment {
                 self.verify_job(j, true)?;
             }
         }
+        let suspended = job.as_ref().is_some_and(|j| j["spec"]["suspend"] == true);
         if let Some(sa) = &account {
             let owner = match job.as_ref() {
                 Some(j) => uid(j)?,
@@ -53,19 +87,32 @@ impl Assignment {
                     .context("unverified account owner")?,
             };
             self.verify_account(sa, owner)?;
+            self.authorize_cleanup(s, suspended).await?;
             s.delete(account_path, sa).await?;
         }
-        if let Some(job) = job {
+        if let Some(mut job) = job {
             if job["metadata"]["finalizers"] == self.job()["metadata"]["finalizers"] {
                 let patch = json!([
                     {"op":"test","path":"/metadata/uid","value":uid(&job)?},
+                    {"op":"test","path":"/metadata/resourceVersion","value":version(&job)?},
                     {"op":"test","path":"/metadata/finalizers","value":job["metadata"]["finalizers"]},
                     {"op":"remove","path":"/metadata/finalizers"}
                 ]);
-                s.kube(Method::PATCH, job_path, patch).await?;
+                self.authorize_cleanup(s, suspended).await?;
+                let patched = s
+                    .kube(Method::PATCH, job_path, patch)
+                    .await?
+                    .context("Job vanished")?;
+                ensure!(
+                    uid(&patched)? == uid(&job)? && patched["spec"] == job["spec"],
+                    "Job changed during cleanup"
+                );
+                self.owned(&patched)?;
+                job = patched;
             }
+            self.authorize_cleanup(s, suspended).await?;
             s.delete(job_path, &job).await?;
-        } else if account.is_none() && pods.is_empty() {
+        } else if account.is_none() && empty {
             // API absence is not proof that a disconnected worker stopped.
             if self.job_uid.is_some() {
                 s.guard(self, self.pod_uid.as_deref(), "destroyed").await?;
@@ -94,21 +141,42 @@ impl Assignment {
             }
             anyhow::bail!("different cluster or namespace");
         }
+        let management = match s.management(self).await {
+            Ok(m) => m,
+            Err(e) if self.phase == Phase::Ready => {
+                s.report(self, Event::Fence).await?;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         if self.phase != Phase::Stopping {
             if self.verify_namespace(&cluster, &namespace).is_err() || self.deadline <= s.now() {
                 s.report(self, Event::Fence).await?;
                 return Ok(());
             }
+            if matches!(self.phase, Phase::Assigned | Phase::Registered) {
+                management::permissions(s, p).await?;
+            }
             if self.phase == Phase::Assigned {
+                ensure!(
+                    management.pod.is_none(),
+                    "unexpected Pod before registration"
+                );
                 let job = match s.get(&job_path).await? {
                     Some(j) => j,
-                    None => s.create(&jobs, self.job()).await?,
+                    None => {
+                        self.authorize_create(s).await?;
+                        s.create(&jobs, self.job()).await?
+                    }
                 };
                 self.verify_job(&job, true)?;
                 let job_uid = uid(&job)?;
                 let sa = match s.get(&account_path).await? {
                     Some(sa) => sa,
-                    None => s.create(&accounts, self.account(job_uid)).await?,
+                    None => {
+                        self.authorize_create(s).await?;
+                        s.create(&accounts, self.account(job_uid)).await?
+                    }
                 };
                 self.verify_account(&sa, job_uid)?;
                 s.report(
@@ -122,36 +190,10 @@ impl Assignment {
                 return Ok(());
             }
         }
-        // The dedicated namespace is bounded by quota. Inspect all owners
-        // including Pods with removed or altered Job labels.
-        let list = s
-            .get(&format!("{ns_path}/pods?limit=256"))
-            .await?
-            .context("missing Pod list")?;
-        ensure!(
-            list["metadata"]["continue"]
-                .as_str()
-                .is_none_or(str::is_empty),
-            "incomplete Pod list"
-        );
-        let mut pods = list["items"]
-            .as_array()
-            .context("invalid Pod list")?
-            .clone();
-        pods.retain(|pod| {
-            pod["spec"]["serviceAccountName"] == self.name()
-                || pod["metadata"]["ownerReferences"]
-                    .as_array()
-                    .is_some_and(|refs| {
-                        refs.iter().any(|r| {
-                            r["kind"] == "Job"
-                                && (r["name"] == self.name()
-                                    || self.job_uid.as_ref().is_some_and(|id| r["uid"] == *id))
-                        })
-                    })
-        });
         if self.phase == Phase::Stopping {
-            return self.cleanup(s, &job_path, &account_path, &pods).await;
+            return self
+                .cleanup(s, &job_path, &account_path, management.pod.is_none())
+                .await;
         }
         let (Some(job), Some(sa)) = (s.get(&job_path).await?, s.get(&account_path).await?) else {
             s.report(self, Event::Fence).await?;
@@ -160,8 +202,7 @@ impl Assignment {
         let activate = self.phase == Phase::Registered;
         if self.verify_job(&job, activate).is_err()
             || self.verify_account(&sa, uid(&job)?).is_err()
-            || pods.len() > 1
-            || (activate && !pods.is_empty())
+            || (activate && management.pod.is_some())
         {
             s.report(self, Event::Fence).await?;
             return Ok(());
@@ -182,9 +223,7 @@ impl Assignment {
                     && now < self.deadline,
                 "activation no longer authorized"
             );
-            let version = job["metadata"]["resourceVersion"]
-                .as_str()
-                .context("missing resource version")?;
+            let version = version(&job)?;
             let patch = json!([
                 {"op":"test","path":"/metadata/uid","value":uid(&job)?},
                 {"op":"test","path":"/metadata/resourceVersion","value":version},
@@ -192,12 +231,16 @@ impl Assignment {
                 {"op":"replace","path":"/spec/activeDeadlineSeconds","value":self.deadline-now},
                 {"op":"replace","path":"/spec/suspend","value":false}
             ]);
+            ensure!(
+                s.management(self).await?.pod.is_none() && s.now() < expires,
+                "activation withdrawn"
+            );
             s.kube(Method::PATCH, &job_path, patch)
                 .await?
                 .context("Job vanished")?;
             return Ok(());
         }
-        let Some(pod) = pods.first() else {
+        let Some(pod) = &management.pod else {
             if self.phase == Phase::Ready || !job["status"]["completionTime"].is_null() {
                 s.report(self, Event::Fence).await?;
             }
@@ -243,7 +286,9 @@ impl Assignment {
                         .as_str()
                         .context("missing Pod name")?
                         .into(),
-                    guard_expiry,
+                    guard_expiry: guard_expiry.min(management.expiry),
+                    grant_revision: management.revision.context("missing management grant")?,
+                    access: crate::pods::Access::FullControl,
                 }
             }
             _ => Event::Fence,
