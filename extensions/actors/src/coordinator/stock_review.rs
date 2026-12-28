@@ -25,23 +25,39 @@ pub(super) struct Config {
 
 impl Settings {
     pub(super) fn validate_stock_review(&mut self, base: &Path) -> Result<()> {
-        let Some(config) = &mut self.stock_review else {
+        let Some(config) = &self.stock_review else {
             return Ok(());
         };
+        let authority = self.initial_authority()?;
         let key = config
             .public_key
             .context("independent stock reviewer required")?;
         ensure!(
             self.profile == "trusted-http"
                 && self.tenant == "shop-8"
-                && self.oversight.is_some()
+                && self
+                    .oversight
+                    .as_ref()
+                    .is_some_and(|o| o.registers("service/watch"))
                 && config.reviewer == SERVICE
-                && config.owner.starts_with("user/")
+                && authority.human(&config.owner)
+                && authority.person(&config.owner) == config.owner
+                && authority.directory_role(&config.owner, "owner")
                 && ![self.audit_key, self.retirement_key, self.departure_key].contains(&Some(key))
                 && !config.decisions_file.as_os_str().is_empty(),
             "invalid stock review enrollment"
         );
-        config.decisions_file = base.join(&config.decisions_file);
+        let path = base.join(&config.decisions_file);
+        ensure!(
+            self.evidence
+                .as_ref()
+                .context("missing verifier feed")?
+                .canonicalize()?
+                != path.canonicalize()?,
+            "stock decisions must use a separate file"
+        );
+        let config = self.stock_review.as_mut().context("missing stock review")?;
+        config.decisions_file = path;
         config.decisions()?;
         Ok(())
     }

@@ -305,3 +305,55 @@ fn missing_sources_incidents_or_loss_of_authority_block_signed_decisions() -> Re
     }
     Ok(())
 }
+
+#[test]
+fn enrollment_needs_a_separate_key_feed_owner_and_monitored_service() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("decisions.json");
+    let feed = dir.path().join("proofs.json");
+    let key = hex::encode(signer().verifying_key().as_bytes());
+    let settings = json!({
+        "tenant": SHOP, "profile":"trusted-http","database":"site.db","tlsConfig":"tls.json",
+        "evidence":feed,
+        "oversight":{"route":"critical-on-call","supervisors":[
+            {"id":WATCH,"owner":"user/mira","revision":format!("sha256:{}","1".repeat(64))}]},
+        "stockReview":{"reviewer":SERVICE,"owner":"user/sam","publicKey":key,"decisionsFile":"decisions.json"}
+    });
+    let check = |raw: Value| -> Result<()> {
+        let mut cfg: Settings = serde_json::from_value(raw)?;
+        cfg.validate_stock_review(dir.path())
+    };
+    std::fs::write(&feed, "{}")?;
+    assert!(check(settings.clone()).is_err());
+    std::fs::write(&path, "{}")?;
+    check(settings.clone())?;
+    for (pointer, value) in [
+        ("/profile", json!("management")),
+        ("/tenant", json!("other")),
+        ("/oversight", Value::Null),
+        ("/oversight/supervisors/0/id", json!("agent/watch")),
+        ("/stockReview/reviewer", json!(WATCH)),
+        ("/stockReview/owner", json!("user/unknown")),
+        ("/stockReview/owner", json!("user/ana-secondary")),
+        ("/stockReview/publicKey", json!("00".repeat(32))),
+        ("/stockReview/decisionsFile", json!("./proofs.json")),
+    ] {
+        let mut changed = settings.clone();
+        *changed.pointer_mut(pointer).unwrap() = value;
+        assert!(check(changed).is_err(), "{pointer}");
+    }
+    for field in ["auditKey", "retirementKey", "departureKey"] {
+        let mut changed = settings.clone();
+        changed[field] = json!(key);
+        assert!(check(changed).is_err(), "{field}");
+    }
+    for bad in [r#"{"a":{},"a":{}}"#, "[]", ""] {
+        std::fs::write(&path, bad)?;
+        assert!(check(settings.clone()).is_err());
+    }
+    std::fs::write(&path, format!("{{}}{}", " ".repeat(131_071)))?;
+    assert!(check(settings.clone()).is_err());
+    let mut off = settings;
+    off["stockReview"] = Value::Null;
+    check(off)
+}
