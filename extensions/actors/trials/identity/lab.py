@@ -15,6 +15,8 @@ import tempfile
 import time
 from pathlib import Path
 
+import databases
+
 RAUTHY = "ghcr.io/sebadob/rauthy@sha256:21d2ecaa95c5dc47f40182d427ae3c3fb8645e0241cbf9833f904e5cd529f423"
 POSTGRES = (
     "postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325"
@@ -49,7 +51,6 @@ class Lab:
         self.password = "Ad!" + secrets.token_urlsafe(26) + "9"
         self.machine = secrets.token_hex(32)
         self.dbpass = secrets.token_hex(24)
-        self.actorpass = secrets.token_hex(24)
         self.dbname = "rauthy"
         self.ids = {}
 
@@ -61,16 +62,19 @@ class Lab:
         self.raft = secrets.token_hex(24)
         self.cluster = secrets.token_hex(24)
 
-    def docker(self, *args, data=None, timeout=90):
-        env = {
+    @property
+    def docker_env(self):
+        return {
             k: v for k, v in os.environ.items() if not k.startswith(("DOCKER_", "KUBE"))
         }
+
+    def docker(self, *args, data=None, timeout=90):
         process = subprocess.run(
             [*self.command, *args],
             input=data,
             capture_output=True,
             check=False,
-            env=env,
+            env=self.docker_env,
             timeout=timeout,
         )
         if process.returncode:
@@ -207,12 +211,13 @@ class Lab:
             probe,
             "/tmp",
             {
-                "extensions": "basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n"
+                "client": "basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n",
+                "extensions": "basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
             },
             0,
         )
 
-        def leaf(name):
+        def leaf(name, client=False):
             path = "/tmp/" + name
             self.docker(
                 "exec",
@@ -228,7 +233,7 @@ class Lab:
                 "-keyout",
                 path + ".key",
                 "-subj",
-                "/CN=localhost",
+                "/CN=" + (name if client else "localhost"),
             )
             self.docker(
                 "exec",
@@ -247,7 +252,7 @@ class Lab:
                 "-days",
                 "1",
                 "-extfile",
-                "/tmp/extensions",
+                "/tmp/client" if client else "/tmp/extensions",
             )
             return tuple(
                 self.docker("exec", probe, "cat", path + suffix)
@@ -256,6 +261,12 @@ class Lab:
 
         self.cert, self.key = leaf("tls")
         self.pgcert, self.pgkey = leaf("db")
+        (self.root / "lab.pem").write_bytes(self.ca)
+        for role in databases.ROLES:
+            certificate, key = leaf(role, True)
+            path = self.root / (role + ".bundle")
+            path.touch(mode=0o600)
+            path.write_bytes(certificate + key)
 
     def seed(self):
         client = lambda name, secret: {
@@ -528,6 +539,10 @@ sys.stdout.buffer.write(Path("/tmp/embedded/export.db").read_bytes())
                 "ssl_key_file=/tmp/server.key",
                 "-c",
                 "ssl_cert_file=/tmp/server.crt",
+                "-c",
+                "ssl_ca_file=/tmp/ca.crt",
+                "-c",
+                "hba_file=/tmp/pg_hba.conf",
             ),
             network=True,
             options=(
@@ -543,7 +558,7 @@ sys.stdout.buffer.write(Path("/tmp/embedded/export.db").read_bytes())
                 "server.crt": self.pgcert,
                 "ca.crt": self.ca,
                 "password": secrets.token_hex(24),
-                "roles.pgpass": f"localhost:5432:*:identity:{self.dbpass}\nlocalhost:5432:*:actors:{self.actorpass}\n",
+                "pg_hba.conf": databases.HBA,
             },
             70,
         )
@@ -562,27 +577,7 @@ sys.stdout.buffer.write(Path("/tmp/embedded/export.db").read_bytes())
         else:
             raise RuntimeError("PostgreSQL not ready")
         print("PostgreSQL", self.sql("show server_version"), flush=True)
-        self.sql(f"""
-            CREATE ROLE identity LOGIN PASSWORD '{self.dbpass}';
-            CREATE ROLE actors LOGIN PASSWORD '{self.actorpass}';
-            CREATE DATABASE rauthy OWNER identity;
-            CREATE DATABASE actors OWNER actors;
-            CREATE DATABASE restored OWNER identity;
-            REVOKE ALL ON DATABASE rauthy,actors,restored FROM PUBLIC;
-            """)
-        for role, allowed, denied in [
-            ("identity", "rauthy", "actors"),
-            ("actors", "actors", "rauthy"),
-        ]:
-            test = """export PGPASSFILE=/tmp/roles.pgpass PGSSLMODE=verify-full PGSSLROOTCERT=/tmp/ca.crt
-                psql -X -h localhost -U "$1" -d "$2" -Atc 'SELECT current_user' || exit 1
-                if psql -X -h localhost -U "$1" -d "$3" -c 'SELECT current_user' 2>/tmp/err; then exit 1; fi
-                grep -q 'permission denied for database' /tmp/err"""
-            require(
-                self.pg("sh", "-c", test, "sh", role, allowed, denied).strip()
-                == role.encode(),
-                "database isolation failed",
-            )
+        databases.provision(self)
 
     def empty(self):
         require(
@@ -602,6 +597,9 @@ sys.stdout.buffer.write(Path("/tmp/embedded/export.db").read_bytes())
         self.empty()
         self.start_idp("migration", backup)
         self.check("migration")
+        databases.journal(self, "new")
+        databases.journal(self, "prepare")
+        databases.isolation(self, POSTGRES)
         self.stop_idp()
         for restart in range(2):
             self.start_idp("postgres-" + str(restart))
@@ -618,6 +616,7 @@ sys.stdout.buffer.write(Path("/tmp/embedded/export.db").read_bytes())
                     "pg_dump", "-Fc", "--no-owner", "-U", "postgres", "-d", self.dbname
                 )
                 self.check("revoked", group=False, remove=True)
+                databases.journal(self, "revoke")
             self.stop_idp()
         self.send({"phase": "restore-hold"})
         self.dbname = "restored"
@@ -634,6 +633,8 @@ sys.stdout.buffer.write(Path("/tmp/embedded/export.db").read_bytes())
             data=dump,
         )
         self.start_idp("provider-restore")
+        databases.isolation(self, POSTGRES)
+        databases.journal(self, "zero")
         self.check("reconciled", group=False, remove=True)
         self.stop_idp()
 
@@ -650,6 +651,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir="/tmp") as root:
         lab = Lab(args.socket, Path(root))
         wheels = lab.assets(args.pull)
+        lab.binary = databases.build()
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
             path = str(Path(root) / "actor.sock")
             server.bind(path)
