@@ -300,7 +300,7 @@ el desmontaje, la segunda aún encontró cuatro invitados QEMU, rustc al
 99 % de CPU y un proceso e2e activo. No se ejecutaron 343 ni 344. Consulte
 `/var/tmp/lk13a-b06-03161dfc.3M0zhX6l/capacity.txt`.
 
-### Punto de control
+### Primer punto de control
 
 En `03161dfc` **pasaron 31 ID de diagnóstico distintos** en 32 ejecuciones
 satisfactorias. Dos ID fallaron y siguen en investigación. Otros 2711 no
@@ -309,10 +309,386 @@ No se aceptó ninguna omisión ni exclusión. Los controles de conformidad
 y las comparaciones de referencia se contabilizan aparte. No se repitió
 el requisito de publicación de 462 casos.
 
-La **siguiente ejecución** corresponde a B06 en un host Fedora sin carga. Ejecute 343
-(Cluster) y 344 (Local) por separado con la misma compilación verificada.
-Registre por actualización las solicitudes HTTP, los endpoints, la
-disponibilidad y la presión de CPU. La prueba fijada exige al menos un
-95 % de éxito en cada actualización. Si el host sigue ocupado, continúe
-con B08 (665, 738, 739) en invitados separados cuando haya capacidad.
-Mantenga B07 abierto para verificar la autorización y los métodos indicados.
+## 2026-12-28 · Acceso al nodo, cambios de recursos y terminación ordenada
+
+### Hallazgos y decisiones de publicación
+
+| Casos | Regresión y corrección | Impacto y riesgo de regresión |
+| --- | --- | --- |
+| B07 · 170, 171 | La prueba con token firmado recibió 405 antes de la autenticación. `35880536` revisa el método HTTP real antes de atender la solicitud. Un agente anterior que omite el método sigue solicitando GET. Una consulta GET autorizada a `/metrics` expone la identidad del nodo y el número de entornos de Pod activos. | Publicar para los clientes que comprueban el acceso antes de recopilar métricas. Riesgo moderado porque la nueva ruta debe aplicar el RBAC del nodo. HEAD requiere verbos comodín sobre el subrecurso de métricas porque el autorizador de Kubernetes usa un verbo vacío. |
+| B09 · 862, 863, 457 | Las dos pruebas de terminación ordenada fallaban al detenerse todas las sondas. `28e6aee4` mantiene las sondas de disponibilidad de los contenedores iniciados hasta que se detiene cada uno. Las de inicio y actividad terminan al comenzar el período de gracia. | Publicar para evitar tráfico nuevo hacia destinos que dejan de atender solicitudes durante el drenaje. Riesgo moderado en el orden de apagado. Una cola de estado llena puede demorar una actualización, pero la eliminación forzada sigue adelante. |
+| B08 · control independiente de QoS | Al investigar 665, la prueba de estado recibió Burstable para un Pod que solo solicitaba un dispositivo. `67cc0465` usa CPU y memoria no nulas en el ámbito efectivo para el estado y la admisión de cambios de recursos. Se prueban almacenamiento, ceros, contenedores de inicio, cantidades equivalentes y presupuestos del Pod. | Publicar para mantener la coherencia entre el estado y la política de recursos. Riesgo bajo a moderado para Pods antiguos con solicitudes ausentes o de valor cero. |
+| B08 · 665, 669, 679, 763, 793 | Faltaba `process.oomScoreAdj` en la configuración OCI y el agente no enviaba el valor. `5b9a5099` usa la solicitud de memoria concedida, la QoS y la capacidad del nodo en cada arranque. Una prueba unitaria de 512 MiB verifica 932 → 942 → 932 para 35 → 30 → 35 MiB en intentos distintos. | Publicar para elegir correctamente qué proceso terminar cuando falta memoria. Riesgo moderado por el cambio de prioridades del kernel. Los procesos en ejecución conservan su valor. Los valores negativos requieren que el runtime tenga `CAP_SYS_RESOURCE` en el espacio de nombres de usuario inicial. |
+| B09 · 440 | La prueba del agente agotó el tiempo de espera del desalojo. `e9c2902f` comprueba los archivos de escritura y los registros gestionados de cada contenedor crun con límite incluso sin presión en el nodo. La prueba mantiene el Pod con 5 MiB, ignora intentos antiguos y lo desaloja con 10 MiB. | Publicar para reducir el riesgo de agotar el disco. Riesgo moderado por la E/S y la terminación de cargas que antes sobrepasaban sus límites declarados. Solo se comprueban los contenedores normales y de inicio reiniciables de Pods no críticos. El muestreo cada diez segundos recorre hasta 10 000 entradas o 64 niveles por capa de escritura. Puede subestimar árboles mayores y archivos eliminados aún abiertos. Los límites de volúmenes compartidos se tratan aparte. |
+| B09 · 844 | El proxy de Pods del nodo devolvió 404. Un permiso que incluía el puerto dio 403 y el inventario directo omitió la fase. `9427be1d` negocia la lectura del estado real de los Pods del agente, incluida la fase Running durante preStop. Los dos formatos de descubrimiento anuncian solo GET. | Publicar para diagnosticar el drenaje. Riesgo moderado por el inventario de varios espacios de nombres. Exigir `get nodes/proxy` con el nombre solicitado literal, incluido el puerto si se indica. Admitir solo la lista de Pods y el puerto de kubelet. El agente no recibe URL ni token. El proxy limita la respuesta a 4096 entradas, 1 MiB y cinco segundos. Los agentes anteriores o desconectados dan 503. |
+| B09 · 862, 863, 457 | El primer informe de disponibilidad durante el período de gracia hacía que la API eliminara un Pod cuyo proceso seguía vivo. `1a809a70` conserva las actualizaciones ordinarias hasta que el nodo asignado confirma la parada del mismo UID o se fuerza la eliminación. El último finalizador y la confirmación pueden llegar en cualquier orden. | Publicar para evitar la reutilización prematura del nombre y la pérdida del estado de servicio. Riesgo moderado si se pierde la confirmación. El Pod puede quedar en terminación hasta la reconciliación o la eliminación forzada. |
+| B11 · 410, 412 | El tráfico de ClusterIP desde el host solo llegaba al destino local. La prueba de regresión detectó que faltaba la traducción de origen para destinos remotos. `39f851cb` usa la puerta de enlace del puente cuando una dirección local ajena al CIDR de Pods llega a un Pod remoto por WireGuard tras el DNAT del Service. | Publicar para restablecer el acceso desde el host y hostNetwork. Riesgo moderado porque los destinos remotos ven la puerta de enlace del puente. La regla requiere crun integrado, el proxy integrado y la red superpuesta. Excluye clientes Pod, destinos locales y conexiones directas a NodePort. |
+
+La [política de OOM](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/kubelet/qos/policy.go),
+las [pruebas de sondas](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/container_probe.go),
+la [prueba de preStop](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/pre_stop.go)
+y el [gestor de desalojos](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/kubelet/eviction/eviction_manager.go)
+de Kubernetes definen las comparaciones. La comprobación de almacenamiento
+cubre los límites de contenedor en el sistema de archivos integrado.
+Este trabajo no incorpora cambios de recursos a nivel del Pod, contabilidad
+de memoria de DRA ni un proxy de nodos de uso general.
+
+### Verificación local
+
+En macOS arm64 con Rust 1.100.1 pasaron 8 comprobaciones de autorización,
+7 pruebas de valores predeterminados y cambios de recursos, 23 de OOM y
+cambios de recursos, 11 de almacenamiento, presión y terminación y 24 de
+inventario del nodo y funciones relacionadas. Algunos controles se repiten
+entre ejecuciones. La batería predeterminada de `dev/cargo test` superó
+1787 pruebas en `5b9a5099` y 1794 en `9427be1d`, con cinco omisiones
+preexistentes en cada una. La batería de compatibilidad de Python superó
+38 pruebas desde el archivo del commit y 42 en el árbol de trabajo.
+
+El binario fijado de Darwin coincidió con las 63 selecciones de diez grupos,
+incluidas las repeticiones, tanto en las listas sin conexión como en los
+JUnit preliminares. Cubrieron B01, B06–B09, B11, la muestra ampliada de B08,
+el subconjunto de sondas de B09, `bundled-drain` y `bundled-resize`. Clippy
+con Rust 1.99.0 y las advertencias como errores siguió fallando con los mismos
+283 diagnósticos por archivo y mensaje que en `03161dfc`. Los registros
+privados están en `target/spec13a/round2/`.
+
+Las dos pruebas de regresión de la API perdían el Pod y conservaban un
+período de gracia de 30 segundos tras la parada, respectivamente. Pasaron
+con la corrección junto con otras 81 pruebas específicas. En la primera
+ejecución completa de `1a809a70` pasaron 1684 pruebas de biblioteca y falló
+una del planificador. Su entorno suponía que retirar un finalizador de
+usuario significaba que el proceso ya había salido. El cambio exclusivo
+de prueba `8bf4b51e` comprueba que la nominación siga protegiendo al
+reemplazo durante otro ciclo de planificación y envía la confirmación
+que faltaba. Al repetir la batería pasaron las 1796 pruebas activas con
+cinco omisiones preexistentes.
+
+Pasaron la regresión de ClusterIP desde el host y otras 70 comprobaciones
+de red, proxy y políticas. En `39f851cb` pasaron las 1797 pruebas activas
+con cinco omisiones preexistentes. La comparación de Clippy no cambió.
+
+La segunda verificación preliminar confirmó 27 selecciones en 12 grupos,
+incluidas las pruebas individuales de despliegue de B06, los subgrupos
+de B09 y B11, B01 y B07 juntos, B08 y los próximos casos de B12 y B13.
+Estas comprobaciones sin conexión no cuentan como resultados en vivo.
+
+### Fedora amd64 · Kubernetes v1.37.3
+
+Todas las ejecuciones siguientes usaron los clientes fijados arriba, la
+semilla 137003 y un proceso de Ginkgo. Las filas indican los códigos de
+salida del ejecutor y de la verificación de selección exacta. Los lotes
+fallidos conservan sus códigos originales aunque pasen pruebas individuales.
+
+#### Referencia B08 y B09
+
+Un clúster de referencia nuevo coincidió con el perfil anterior de kubeadm,
+el código fuente y las huellas de la imagen y los clientes. Cada uno de sus
+tres invitados tenía dos vCPU, 4096 MiB y un disco de 32 GiB. Los 14 casos
+pasaron al primer intento. Comparar solo el comportamiento porque los
+tamaños de los entornos difieren.
+
+| Grupo | ID | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| B08a | 738, 739 | Se rechazaron los cambios de recursos BestEffort. | 0 / 0 |
+| B08b | 665, 669, 679, 763, 793 | Los valores de PID 1 en 665 y 763 fueron 992 → 993 → 992. En 669 fueron 992 → 990 → 992. El caso 679 mantuvo 992 sin reiniciarse. El caso 793 mantuvo −997 en ambos reinicios. | 0 / 0 |
+| B09a | 862, 863, 844 | Los dos primeros perdieron la disponibilidad tras 5,875 y 5,049 segundos en fase Running, sin reinicios. El caso 863 salió con 137 tras el período de gracia. El Pod de preStop siguió en fase Running. | 0 / 0 |
+| B09b | 440, 448, 449, 457 | Tras el desalojo se rechazó la conexión. Los destinos en terminación que seguían disponibles atendieron tráfico en ambos casos Local. El destino no disponible dejó de atenderlo. | 0 / 0 |
+
+El observador opcional de EndpointSlice reprodujo el historial de eventos
+tras recibir una matriz nula. Un supervisor de preparación inactivo terminó
+con 143. Ninguno afectó a las pruebas. Los tres nodos siguieron Ready con
+las identidades previstas. El desmontaje salió con cero, eliminó invitados
+y credenciales y liberó los puertos. Fedora conserva `findings.md`,
+`redacted.json`, `commands.txt` y `SHA256SUMS` en
+`/var/tmp/lk-stock-b08-b09.kEqUxzOO/evidence/`. El SHA-256 del manifiesto es
+`99d9e3fb234a152f5a32beb4db55cf3811dc6807af7e8c37108c37f147be8ab2`.
+
+#### Referencia integrada adicional · `03161dfc`
+
+Un entorno nuevo de tres nodos reutilizó las huellas verificadas del
+servidor y del monitor indicadas arriba. La comprobación de capacidad de
+B06 devolvió 2. Dos VM ajenas consumían unos cuatro núcleos, por lo que
+no se iniciaron 343 ni 344.
+
+| Grupo | ID | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| B08 | 738, 739 | Ambos cambios inválidos se rechazaron. El Pod siguió en BestEffort sin asignación. | 0 / 0 |
+| B08 | 665 | La API y el cgroup coincidieron tras el reinicio. PID 1 indicó 0 en vez de 935. | 1 / 1 |
+| B09 nodos, primer intento | 862, 863, 844 | El comando del host recibió SIGTERM. El invitado siguió en ejecución y registró tres fallos. Se detuvieron el concentrador LAN y la réplica del registro, y dos nodos pasaron a NotReady. Se excluye del recuento. | Interrumpido |
+| B09 nodos, repetición | 862, 863, 844 | Tras recuperar los UID originales de los nodos, la disponibilidad siguió activa al desaparecer los archivos de las sondas. La consulta de Pods del nodo dio 404. | 1 / 1 |
+| B09 Services | 440, 448, 449, 457 | El Pod siguió en fase Running con 10 MiB frente a un límite de 5 MiB. Un Pod llegó al NodePort Local de otro nodo. El caso 449 pasó. El destino de 457 devolvió 503 en `/readyz`, pero la API aún indicaba Ready y el Service devolvió 200 en `/hostname`. | 1 / 1 |
+
+Pasaron tres pruebas individuales y fallaron siete en diez ID distintos.
+El intento recuperado se conserva aparte. La presión del host aumentó
+durante el grupo de Services. Se eliminaron los entornos y se verificaron
+4866 sumas de comprobación en `/var/tmp/lk13a-resume.Rmj8OdbS/`
+(`REPORT.md`, `PREPARATION.md`, `SHA256SUMS`).
+
+#### Integrada · `5b9a5099`
+
+La primera compilación nueva con Rust 1.100.1 y musl coincidió con el
+árbol `9bca9917bb7a4a801c26ecb6174feb01c7f72505`. Los tres invitados
+pequeños de Ubuntu usaron la imagen verificada, crun 1.14.1 y los valores
+integrados anteriores. Se indican los SHA-256 del servidor y del monitor.
+
+```text
+litek8s   eaa46437642aa67d3a0741d9b3857b5d735625e2dece1355a448a309df9f870f
+shim      e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4
+```
+
+| Grupo | ID | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| B08 | 665 | El valor pasó de 924 a 935 y volvió a 924 al revertir el cambio. Los tres intentos coincidieron con los informes de recursos y los cgroups. | 0 / 0 |
+| B08 | 738, 739, 669, 679, 763, 793 | Pasaron los seis. En 679 cambió el cgroup pero PID 1 conservó el valor 924. | 0 / 0 |
+| B07 | 170, 171, 186, 188 | Pasaron las dos sondas de métricas y las dos comprobaciones de Secrets. | 0 / 0 |
+| B01 | 1068, 1069, 1070 | Pasaron los dos permisos y la denegación. | 0 / 0 |
+| B09 | 862, 863, 457 | Los tres Pods desaparecieron de la API en estado Ready con el PID 1 original aún vivo. En 457 el mismo proceso seguía vivo cuatro minutos después. | 1 / 1 |
+
+Hubo 14 éxitos y tres fallos individuales, sin omisiones, casos ausentes
+ni repeticiones. Las mediciones independientes de PID 1 para Guaranteed,
+BestEffort y Burstable con 8 MiB solicitados fueron −997, 1000 y 983.
+Las dos rutas HTTPS de métricas superaron las 32 comprobaciones de
+autorización, incluidos distintos nodos. El indicador de Pods en ejecución
+pasó de 0 a 1 y volvió a 0.
+
+El desmontaje salió con cero y eliminó invitados, discos, sockets,
+credenciales y túneles. En `/var/tmp/lk13a-5b9a5099.ZXbaz0df/` se conservan
+`REPORT.md`, `evidence/results.json` y `attempts/B09-01/grace-evidence.json`.
+El SHA-256 del manifiesto de 866 archivos es
+`f570d3c671f3c21b944d21c1dbaeea446ea4537eb3871b3045de93688b5504c9`.
+
+#### Referencia B11
+
+El mismo perfil de kubeadm en tres invitados nuevos superó 413, 415, 410,
+412 y 417 al primer intento (ejecutor y verificador 0 / 0). Las nueve rutas
+HTTP y UDP desde clientes Pod y hostNetwork a ClusterIP y NodePort llegaron
+a los tres destinos identificados por nombre. Los registros de los destinos
+coincidieron con 37 respuestas. Otros dos intentos desde Pods a ClusterIP
+no tuvieron respuesta correspondiente. Los clientes apuntaban al NodePort
+de otro nodo. El desmontaje eliminó los tres invitados, las credenciales,
+el conmutador y el túnel y liberó los puertos.
+
+Consulte `findings.md`, `redacted.json`, `B11-1-observation/backend-evidence.json`
+y `SHA256SUMS` en `/var/tmp/lk-stock-b11.57rTkPKn/evidence/`.
+El SHA-256 del JUnit fue
+`1c688831f550c2679156f368c2e8ce85e2c12dbb2a2ea4bf0e57518acbe84a37`.
+El SHA-256 del manifiesto fue
+`11c678f78042de0a9483e2f8d40e58e0c33b505d2faf4a89dd6d1b3efbbaf522`.
+
+#### Integrada · `9427be1d`
+
+La compilación coincidió con el árbol `904891a1378e9930cf642a81417a327edd204929`.
+Estas huellas identifican los binarios de los invitados pequeños.
+
+```text
+litek8s   c6d8061148ddfd4a2748e49410afa12a5fc30865f03581a1bb1b3ee955f4a1ca
+shim      e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4
+```
+
+| Grupo | ID | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| Cambios de recursos recurrentes | 719–731, 734–747 | Pasaron las 27 pruebas. | 0 / 0 |
+| Controles B08 | 669, 679, 763, 793 | Coincidieron las 12 mediciones de PID 1. | 0 / 0 |
+| B11 | 413, 415, 410, 412, 417 | Solo pasó 413. Tanto HTTP como UDP desde el host solo llegaron al destino local por ClusterIP. UDP desde el Pod llegó a los tres por ClusterIP y luego falló en NodePort. También falló el acceso independiente al NodePort UDP. | 1 / 1 |
+
+En este entorno pasaron 32 de 36 casos individuales. B06 no pudo iniciarse
+con otros siete invitados y tres compiladores de Rust. Consulte `REPORT.md`,
+`evidence/replay-final/runs.json`, `attempts/B11-01/verified-routes.log`
+y `SHA256SUMS` en `/var/tmp/lk13a-test9427.HmQTtxrZ/`.
+
+Otro entorno dirigió solicitudes a un único Pod remoto. Desde el host,
+tanto TCP como UDP a ClusterIP fallaron tres veces con la dirección de
+origen predeterminada y tuvieron éxito tres veces al emplear la puerta de
+enlace local de Pods. La interfaz receptora de WireGuard registró 18
+errores de trama por 18 paquetes perdidos con origen fuera del CIDR de
+Pods del emisor. El NodePort TCP pasó 9/9, el UDP falló 9/9 y dos sondas
+UDP adicionales recibieron ICMP de puerto inalcanzable. Las 68 sondas
+figuran en `evidence/trials.csv`, junto con `REPORT.md` y `SHA256SUMS`
+en `/var/tmp/lk13a-net9427.VlpjVqjp/`. Cada entorno liberó sus tres
+invitados y sus 11 puertos.
+
+En otro clúster con la misma compilación pasaron 14 de 18 ID distintos
+individualmente. También pasó la repetición prevista de 449. Los nueve
+ejecutores terminaron con las selecciones esperadas, sin omisiones ni
+reintentos, y se volvieron a verificar los resultados a partir de los
+informes conservados.
+
+| Grupo | ID | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| B09 desalojo | 440 | El agente contabilizó 10 MiB de datos y 4 KiB de registros. Desalojó el Pod en 13,9 segundos. Se rechazó una conexión independiente. | 0 / 0 |
+| B09 preStop | 844 | El agente indicó Running a los 22,7 segundos de los 30 de gracia. | 0 / 0 |
+| B09 sondas | 862, 863 | Ambos desaparecieron de la API tras unos 1,1 segundos. Los mismos UID siguieron en fase Running en el nodo al menos otros 22,7 y 28,8 segundos. | 1 / 1 |
+| B09 Services | 448, 449, 457 | En 448 un Pod llegó al NodePort de otro nodo. El caso 449 pasó. En 457 el Pod desapareció tras 6,1 segundos y siguió en fase Running en el nodo otros 293 segundos. | 1 / 1 |
+| Drenaje recurrente | 449, 451 | Ambas políticas de tráfico interno usaron el destino en terminación que aún atendía tráfico. | 0 / 0 |
+| B08 | 665, 738, 739 | Los valores de PID 1 fueron 924 → 935 → 924. Los dos cambios inválidos no provocaron reinicios. | 0 / 0 |
+| B07 | 170, 171, 186, 188 | Pasaron las dos sondas y las dos comprobaciones de Secrets. | 0 / 0 |
+| B01 | 1068, 1069, 1070 | Pasaron los dos permisos y la denegación. | 0 / 0 |
+| Control de conformidad | PreStop should call prestop when killing a pod | Pasó de forma independiente. | 0 / n/a |
+
+Tres controles aclaran estos resultados.
+
+- El selector del Service de 440 nunca coincidió con el Pod. Su
+  EndpointSlice estuvo vacío en todo momento. El primer control con dos
+  Pods seleccionados falló porque el host usó la dirección de origen
+  predeterminada. Al repetirlo con la puerta de enlace del puente de Pods
+  se alcanzaron ambos antes del desalojo. Con el mismo límite de 5 MiB,
+  el que escribió 2 MiB seguía atendiendo tráfico a los 24 segundos.
+  Se desalojó al que escribió 10 MiB y su Service rechazó las conexiones.
+- Los tokens reales con permisos exactos de `nodes/proxy` con y sin
+  puerto dieron 200 para el inventario correspondiente. Las discrepancias
+  de nombre, otro nodo y un permiso de `nodes/pods` dieron 403. Los
+  puertos 80 y 10255 dieron 404 para un administrador.
+- Tras los casos de Kubernetes se detuvo el concentrador LAN durante la
+  preparación de una comparación con finalizador. Se reinició con los
+  mismos invitados y UID. Coincidieron el primer intento y la repetición
+  con todos los nodos Ready. A los 1,86 segundos el Pod sin finalizador
+  devolvió 404 y el otro devolvió 200 con Ready en falso. Ambos seguían
+  en fase Running en el nodo.
+
+Se eliminaron los tres invitados y los nueve ejecutores y se liberaron
+11 puertos. Fedora conserva `REPORT.md`, `evidence/replay-final/results.json`,
+`attempts/B09-service-01/448-evidence.json`, `attempts/direct-02/`,
+`attempts/grace-control-02/` y `SHA256SUMS` en
+`/var/tmp/lk13a-combined.vCBnzDxO/`.
+
+#### Integrada · `1a809a70`
+
+La corrección de la confirmación de parada se ejecutó en un clúster
+pequeño nuevo con el árbol `044ba9aefdd29cfeff197ecffb685bf7e6d5a821`
+y las huellas de compilación correspondientes en todos los nodos.
+Pasaron 17 de 18 ID de diagnóstico. El control de conformidad separado
+pasó. Ningún ejecutor se interrumpió ni se repitió.
+
+```text
+litek8s   1c66dd2d7205a570a9f66bb970e9d9873260b327ae31dac04273c72d4e25f4ae
+shim      e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4
+```
+
+| Grupo | ID | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| B09 sondas | 862, 863 | Ambos Pods dejaron de estar listos en fase Running con PID 1 vivo y sin reinicios. La API los eliminó unos 26 y 19 segundos después. | 0 / 0 |
+| B09 sin disponibilidad | 457 | El destino en terminación dejó de atender tráfico con PID 1 aún vivo. Dejaron de llegarle solicitudes nuevas del Service. | 0 / 0 |
+| B09 NodePort Local | 448 | El Pod alcanzó la dirección de otro nodo y recibió HTTP 200. La prueba esperaba un error de conexión. | 1 / 1 |
+| B09 preStop | 844 | El Pod siguió en fase Running durante preStop. La eliminación tardó 30 segundos. | 0 / 0 |
+| B09 desalojo | 440 | Se desalojó al Pod que superó el límite. Se rechazó la conexión. Volvieron a pasar ambos controles con selectores coincidentes. | 0 / 0 |
+| Drenaje recurrente | 449, 451 | Con la política Local solo el Pod local recibió cinco respuestas. Con Cluster ambos Pods recibieron cinco cada uno. | 0 / 0 |
+| B08 | 665, 738, 739 | En 665 se observaron tres ID de contenedor distintos durante el cambio y su reversión. Se rechazaron ambos cambios inválidos. | 0 / 0 |
+| B01 | 1068, 1069, 1070 | Pasaron los dos permisos y la denegación. | 0 / 0 |
+| B07 | 170, 171, 186, 188 | Pasaron las dos sondas y las dos comprobaciones de Secrets. | 0 / 0 |
+| Control de conformidad | PreStop should call prestop when killing a pod | Pasó de forma independiente. | 0 / n/a |
+
+B06 solo tuvo una verificación preliminar sin conexión. La última muestra
+detectó otras cuatro VM y compilaciones activas. Se liberaron todas las
+VM propias, discos, credenciales, sockets y puertos. No se observaron
+terminaciones por falta de memoria ni reinicios de servicios en los
+invitados. Consulte `REPORT.md`, `B09-priority.md`, `evidence/outcomes.csv`
+y `CONTENTS.sha256` en `/var/tmp/lk13a-verify.GnpCH3o7/`. El SHA-256
+del manifiesto fue
+`dbc9ceea320ee10dc63ae179ed4e84928004d9942fade86ad15b4ed3a13c4d98`.
+
+#### Integrada · `39f851cb`
+
+Un clúster pequeño nuevo ejecutó la compilación conjunta del árbol
+`45f486890b94c4488abd111c8cf89175ed3bcec9`. Tras la reconstrucción
+coincidieron los 3931 archivos y sus permisos.
+
+```text
+litek8s   06b6b7cde717a465c30f1b3df6045cfd98d2b4ae15c0841c0f3056adb12cdec4
+shim      e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4
+```
+
+| Grupo | ID | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| B11 HTTP desde el host | 410 | El host llegó a los tres destinos. El nodo de origen registró dos paquetes SNAT para los dos destinos remotos. Los contadores de los demás nodos no cambiaron. | 0 / 0 |
+| B11 HTTP desde el Pod | 413 | Respondieron los tres destinos sin cambios en los contadores SNAT del host. | 0 / 0 |
+| B11 UDP | 412, 415, 417 | Las solicitudes a ClusterIP desde el host y el Pod llegaron a los tres destinos. El primer paso fallido de los tres casos fue el NodePort UDP. Cada uno recibió cero respuestas en 39 intentos. | 1 / 1 |
+| B09 sondas y destino sin disponibilidad | 862, 863, 457 | Ambos Pods de las sondas dejaron de estar listos unos 5,1 segundos después de iniciarse la eliminación, en fase Running sin reinicios. El destino no disponible dejó de atender tráfico. | 0 / 0 |
+| Controles B09 | 844, 440, 449, 451 | El Pod de preStop siguió presente durante 30,1 segundos. Pasaron el desalojo y las dos políticas de destinos en terminación. | 0 / 0 |
+| B01 | 1068, 1069, 1070 | Pasaron las tres comprobaciones de acceso al estado del nodo. | 0 / 0 |
+| B07 | 170, 171, 186, 188 | Pasaron las cuatro comprobaciones de identidad y Secrets. | 0 / 0 |
+| B08 | 665, 738, 739 | Tres instancias de PID 1 dieron 924 → 935 → 924. Los límites de cgroup coincidieron con el estado del Pod durante el reinicio y la reversión. Se rechazaron ambos cambios inválidos. | 0 / 0 |
+| B09 NodePort Local | 448 | Un Pod de lk1 consultó el puerto de lk3 y recibió el nombre del único destino en terminación que seguía atendiendo tráfico en lk1. La comprobación falló porque la conexión tuvo éxito. | 1 / 1 |
+
+Pasaron los 42 controles independientes HTTP y UDP, incluidas las
+direcciones de origen y los contadores SNAT de los tres nodos. El tráfico
+UDP del host a ClusterIP llegó a cada destino, con cuatro coincidencias
+SNAT para cuatro paquetes remotos. Las solicitudes de Pods no cambiaron
+los contadores. No había escucha UDP ni regla DNAT para el NodePort UDP
+30001.
+
+La comprobación de capacidad de B06 al terminar la batería salió con 2.
+Otros cuatro invitados usaban unas dos CPU y el host indicó presión de
+CPU. No se ejecutaron 343 ni 344. Se volvieron a verificar los informes
+de los nueve ejecutores, incluidos los grupos fallidos. Coincidieron los
+126 archivos archivados. El desmontaje salió con cero y liberó los
+invitados, las credenciales y los 11 puertos. El último destino de 448
+aún estaba en terminación al eliminar el entorno. No se observó el
+momento de su salida definitiva.
+
+La evidencia privada está en `/var/tmp/lk13a-39f851cb.iIDqDxLh/`.
+Consulte `REPORT.md`, `evidence/results.json`, `evidence/448-check.log`,
+`evidence/B06/capacity-343/gate.json` y `CONTENTS.sha256`.
+El SHA-256 del manifiesto fue
+`3b5d6031950652656f532b8b18ad4de5c72ccc43ccfac7dbc65ec046392e1345`.
+
+### Comportamiento de Services pendiente
+
+**B09 · 448.** El [caso de Kubernetes](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/service.go#L3156-L3238)
+espera que falle la petición de un Pod al NodePort TCP Local de otro
+nodo cuando solo el nodo de origen tiene un destino en terminación
+que aún atiende tráfico. En `9427be1d` el Pod recibió HTTP 200 y el
+nombre del destino esperado. El destino estaba en terminación, atendía
+tráfico y no estaba listo. El contador TPROXY del puente de origen para
+la dirección y el puerto del otro nodo aumentó en seis paquetes. La
+respuesta por sí sola no demuestra que el nodo de destino reenviara
+tráfico externo.
+
+El [proxy integrado](../networking.md#services-loadbalancer-en-servidores-y-nodos)
+mantiene los destinos de todo el clúster para clientes Pod de forma
+deliberada. El [caso de aceptación S11](../../../compat/cases/S11-loadbalancer.sh)
+exige acceso al otro nodo y aplicación de la política de salida con un
+destino listo. Mantener 448 abierto. En `1a809a70` un Pod independiente
+llegó al NodePort del otro nodo tanto con el destino listo como durante
+la terminación mientras seguía atendiendo tráfico. Un invitado externo
+recibió un reinicio de conexión del otro nodo y HTTP 200 del nodo del
+destino. Con serving en falso, ningún NodePort devolvió HTTP aunque la
+IP del Pod de destino siguió respondiendo. Repetir la matriz de clientes
+Pod y externos con S11 antes de cambiar la política. Investigar de
+inmediato si un cliente externo puede usar un nodo sin destino local o
+si se selecciona un destino que ya no atiende tráfico.
+
+**B11 · 412, 415, 417.** El proxy integrado admite UDP para ClusterIP.
+La [selección de puertos de escucha](../../../src/kube/service.rs) publica
+NodePorts solo para TCP. Las pruebas y capturas UDP muestran una
+limitación real para los clientes de puertos UDP asignados. Mantener
+estos ID abiertos. Una implementación general debe resolver conflictos
+de puertos, conservación del origen, políticas Local y Cluster, afinidad,
+NetworkPolicy y eliminación de flujos obsoletos al cambiar destinos y
+Services. Verificar esos controles y repetir los cinco ID de B11 antes
+de declarar la compatibilidad con NodePort UDP.
+
+### Punto de control
+
+En `39f851cb` **pasaron 19 de 23 ID distintos**. Fallaron cuatro (412,
+415, 417 y 448) y siguen bajo investigación. Los otros 2721 no tienen
+intentos en vivo con esta compilación. **Siguen abiertos 2725**. No
+hubo omisiones, casos ausentes, reintentos ni exclusiones aceptadas.
+Los resultados de compilaciones anteriores, las comparaciones con
+Kubernetes y los controles independientes quedan fuera del recuento.
+No se ha repetido la batería de conformidad de 462 casos.
+
+La **siguiente ejecución** es B06 en Fedora sin carga con la compilación
+verificada. Ejecutar 343 (Cluster) y 344 (Local) por separado. Registrar
+los éxitos HTTP por despliegue frente al umbral del 95 %, la
+disponibilidad, la composición de EndpointSlice, la presión de CPU y la
+latencia de la API. Repetir la batería recurrente de cambios de recursos
+y la cobertura anterior de B01–B11 con la futura versión candidata.
+
+Para B12 ejecutar 112 por separado al menos tres veces en cada plataforma
+disponible. Capturar respuestas de desalojo, presión de CPU, latencia de
+la API y el presupuesto en cada solicitud. Comparar el número deseado
+del ReplicaSet con los Pods coincidentes, listos y en terminación. El
+[controlador de presupuestos](../../../src/kube/controllers/misc.rs)
+calcula el porcentaje a partir de los Pods activos coincidentes.
+Comprobar si la diferencia afecta a la decisión antes de atribuir un fallo
+a la carga. Continuar con B13–B16 y los controles ampliados del plan.
