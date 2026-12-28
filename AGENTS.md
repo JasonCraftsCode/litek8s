@@ -12,6 +12,7 @@
 - Do not add ignored tests or disable existing tests unless explicitly requested. Select tests that require special setup only in compatible runs. Fail the run if the required setup or expected tests are missing. Never return success to skip a test.
 - Run checkout builds with `dev/lk` (defaults to `~/.litek8s-dev`) or an isolated `LITEK8S_HOME`. Never target the user's clusters.
 - Check the context and Docker socket before using clients. `eval "$(dev/lk env)"` selects the checkout's kubeconfig and socket.
+- Use verified optimized release builds for every measured binary in memory and performance analysis. Record the build profile, optimization settings and binary digest. Use debug, unoptimized or unverified builds for functional checks only.
 - For bundled Linux benchmarks and Kubernetes e2e runs, follow the [small-host fixture](CONTRIBUTING.md#small-host-fixture).
 
 ## Conventions

@@ -5,10 +5,12 @@
 These are experiments on disposable installations. Each measurement applies to the recorded build, hardware and controls. No production access, public release or external notification service is required. Historical installation data, process rehearsals and benchmarks cover different environments. Do not pool them or compare their times as interchangeable estimates.
 The [commit index](commits.tsv) lists the 291 implementation and evidence commits through `d6fd7792` with full IDs, line counts and changed files. Use `git show <id>` in the worktree to inspect a change. The index excludes the packaging of this report and its own checksums.
 
+**Measurement eligibility.** Use only verified optimized releases of every participating binary. Development, unoptimized and unverified runs provide functional evidence only. This excludes the idle sample at `97cf0c6f`, [oversight](oversight-linux-arm64.json) and the [core builds](core-darwin-arm64.json) from performance analysis. The full site’s 64 MiB target remains unassessed.
+
 | Question | Evidence | Scope |
 | --- | --- | --- |
 | What ran together? | [Test counts and five process reports](tests.json), [source hashes](sources.sha256) | macOS arm64. The manifest pins all 248 non-Markdown package files at `90ebbbd4`. The real gateway, all-feature lint and VM fixture checks used `82a51777`. |
-| What ran on Kubernetes? | [Management](fedora/live/summary.json), [execution](fedora/97cf0c6f/live/post-revoke.txt), [Helm](fedora/97cf0c6f/live/helm-exercise.txt), [idle sample](fedora/97cf0c6f/live/idle.txt) | Fedora x86_64, separate isolated sites. The short execution sample exceeds the proposed 64 MiB limit. The earlier runner recorded late terminal observations as fenced. |
+| What ran on Kubernetes? | [Management](fedora/live/summary.json), [execution](fedora/97cf0c6f/live/post-revoke.txt), [Helm](fedora/97cf0c6f/live/helm-exercise.txt), [idle sample](fedora/97cf0c6f/live/idle.txt) | Fedora x86_64, separate isolated sites. The sample mixes release and development binaries. Exclude it from memory and performance analysis. The earlier runner recorded late terminal observations as fenced. |
 | How much did management cost? | [Linux arm64](linux-arm64/README.md) | Three 15-minute trials in one guest. The unloaded coordinator alone exceeded the proposed 16 MiB rehearsal target. |
 | How fast were local claims? | [macOS](accounting-darwin-arm64.json), [Linux](linux-arm64/accounting.json) | Committed SQLite claims, settlement and a separate direct provider. No HTTP or Job cost. |
 | What did protected HTTP add? | [macOS comparison and earlier failures](gateway-darwin-arm64.json) | Each request uses an independent preapproved order. Job observations are synthetic. The direct Rust comparison remains test-only. |
@@ -35,7 +37,9 @@ results=bench/results/2026-12-28-spec17-actors
 archive=$(mktemp -d)
 git archive 90ebbbd4 extensions/actors | tar -xf - -C "$archive"
 (cd "$archive/extensions/actors" && shasum -a 256 -c "$root/$results/sources.sha256")
-(cd extensions/actors && shasum -a 256 -c "$root/$results/final-sources.sha256")
+final=$(mktemp -d)
+git archive dffd0594 extensions/actors | tar -xf - -C "$final"
+(cd "$final/extensions/actors" && shasum -a 256 -c "$root/$results/final-sources.sha256")
 (cd extensions/actors && ci/check.sh)
 ```
 

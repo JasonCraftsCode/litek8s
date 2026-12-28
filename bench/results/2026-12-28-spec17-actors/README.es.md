@@ -5,10 +5,12 @@
 Los ensayos usan instalaciones desechables. Cada medida corresponde a la compilación, el equipo y los controles indicados. No requieren acceso a producción, publicación pública ni servicios externos de notificación. Las instalaciones históricas, los ensayos con procesos y las mediciones de rendimiento cubren entornos diferentes. No agrupes sus tiempos ni los trates como estimaciones intercambiables.
 El [índice de cambios](commits.tsv) enumera los 291 cambios de implementación y evidencia hasta `d6fd7792`, con identificadores completos, recuentos y archivos. Usa `git show <identificador>` desde el árbol de trabajo para revisar uno. El índice excluye la publicación de este informe y sus propias sumas.
 
+**Criterio para las mediciones.** Usa únicamente versiones optimizadas verificadas de todos los binarios. Los registros de desarrollo, sin optimizar o sin perfil comprobado solo documentan el comportamiento funcional. Esto incluye la muestra en reposo de `97cf0c6f`, [supervisión](oversight-linux-arm64.json) y las [compilaciones del núcleo](core-darwin-arm64.json). El objetivo de 64 MiB del sitio completo sigue sin evaluar.
+
 | Pregunta | Evidencia | Alcance |
 | --- | --- | --- |
 | ¿Qué se ejecutó en conjunto? | [Recuentos y cinco ensayos con procesos](tests.json), [sumas de los archivos fuente](sources.sha256) | macOS arm64. El manifiesto fija los 248 archivos del paquete distintos de Markdown en `90ebbbd4`. La puerta de enlace real, el análisis estático con todas las funciones y las pruebas locales de la máquina virtual usaron `82a51777`. |
-| ¿Qué se probó en Kubernetes? | [Gestión](fedora/live/summary.json), [ejecución](fedora/97cf0c6f/live/post-revoke.txt), [Helm](fedora/97cf0c6f/live/helm-exercise.txt), [muestra en reposo](fedora/97cf0c6f/live/idle.txt) | Fedora x86_64 en sitios aislados distintos. La muestra corta de ejecución supera el límite propuesto de 64 MiB. El ejecutor anterior registró como bloqueadas las salidas cuya observación final llegó tarde. |
+| ¿Qué se probó en Kubernetes? | [Gestión](fedora/live/summary.json), [ejecución](fedora/97cf0c6f/live/post-revoke.txt), [Helm](fedora/97cf0c6f/live/helm-exercise.txt), [muestra en reposo](fedora/97cf0c6f/live/idle.txt) | Fedora x86_64 en sitios aislados distintos. La muestra mezcla versiones optimizadas y de desarrollo. Se excluye del análisis de memoria y rendimiento. El ejecutor anterior registró como bloqueadas las salidas cuya observación final llegó tarde. |
 | ¿Cuánto costó la gestión? | [Linux arm64](linux-arm64/README.es.md) | Tres ensayos de 15 minutos en una máquina invitada. El coordinador en reposo por sí solo superó el objetivo de ensayo de 16 MiB. |
 | ¿Cuánto tardaron las autorizaciones locales? | [macOS](accounting-darwin-arm64.json), [Linux](linux-arm64/accounting.json) | Confirmaciones en SQLite, liquidación y proveedor directo independiente. Excluye el coste de HTTP y del Job. |
 | ¿Qué añadió el acceso HTTP protegido? | [Comparación en macOS y fallos anteriores](gateway-darwin-arm64.json) | Cada solicitud usa una orden independiente ya aprobada. Las observaciones del Job son sintéticas. El servidor directo en Rust solo se usa en pruebas. |
@@ -35,7 +37,9 @@ results=bench/results/2026-12-28-spec17-actors
 archive=$(mktemp -d)
 git archive 90ebbbd4 extensions/actors | tar -xf - -C "$archive"
 (cd "$archive/extensions/actors" && shasum -a 256 -c "$root/$results/sources.sha256")
-(cd extensions/actors && shasum -a 256 -c "$root/$results/final-sources.sha256")
+final=$(mktemp -d)
+git archive dffd0594 extensions/actors | tar -xf - -C "$final"
+(cd "$final/extensions/actors" && shasum -a 256 -c "$root/$results/final-sources.sha256")
 (cd extensions/actors && ci/check.sh)
 ```
 
