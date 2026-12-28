@@ -4,6 +4,8 @@ pub mod capture;
 pub mod children;
 mod effects;
 pub use effects::Gate;
+#[cfg(feature = "postgres")]
+pub mod postgres;
 pub mod recovery;
 use crate::{
     contract::{Proposal, digest},
@@ -134,6 +136,8 @@ impl Operation {
     }
 }
 pub struct Journal {
+    #[cfg(feature = "postgres")]
+    remote: Option<postgres::Remote>,
     vault: Option<capture::Vault>,
     pub(crate) db: Connection,
 }
@@ -147,6 +151,17 @@ pub struct Site<'a> {
     activated: Option<String>,
 }
 impl Journal {
+    pub(crate) fn is_local(&self) -> bool {
+        #[cfg(feature = "postgres")]
+        {
+            self.remote.is_none()
+        }
+        #[cfg(not(feature = "postgres"))]
+        {
+            true
+        }
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let mut db = Connection::open(path).context("open actor journal")?;
         db.busy_timeout(Duration::from_secs(3))?;
@@ -166,12 +181,22 @@ impl Journal {
         crate::runner::Queue::migrate(&tx)?;
         recovery::check_schema(&tx)?;
         tx.commit()?;
-        Ok(Self { db, vault: None })
+        Ok(Self {
+            db,
+            vault: None,
+            #[cfg(feature = "postgres")]
+            remote: None,
+        })
     }
     pub fn enroll(&self, a: &Authority) -> Result<()> {
         ensure!(
             !a.tenant.is_empty() && a.account == format!("inventory/{}", a.tenant),
             "invalid tenant binding"
+        );
+        #[cfg(feature = "postgres")]
+        ensure!(
+            self.remote.is_none(),
+            "provision PostgreSQL tenants separately"
         );
         self.db.execute(
             "INSERT OR IGNORE INTO sites(tenant,facts) VALUES(?1,?2)",
@@ -185,6 +210,12 @@ impl Journal {
         now: i64,
         apply: impl FnOnce(&mut Site<'_>) -> Result<T>,
     ) -> Result<T> {
+        #[cfg(feature = "postgres")]
+        let version = self
+            .remote
+            .as_ref()
+            .map(|remote| remote.read(tenant, &mut self.db))
+            .transpose()?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -227,6 +258,10 @@ impl Journal {
                 "grants":site.a.revision_of_grants,"suspended":site.a.suspended,"factsDigest":digest(&site.a)?}))?;
         }
         tx.commit()?;
+        #[cfg(feature = "postgres")]
+        if let Some(remote) = &self.remote {
+            remote.publish(tenant, version, &mut self.db)?;
+        }
         Ok(out)
     }
 }

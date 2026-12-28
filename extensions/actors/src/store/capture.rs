@@ -168,7 +168,7 @@ impl Vault {
 impl Journal {
     pub fn attach_vault(&mut self, vault: Vault) -> Result<()> {
         ensure!(
-            self.db.path() != vault.db.path(),
+            self.is_local() && self.db.path() != vault.db.path(),
             "evidence requires separate storage"
         );
         self.vault = Some(vault);

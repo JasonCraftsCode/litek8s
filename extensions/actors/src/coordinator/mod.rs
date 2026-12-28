@@ -68,6 +68,8 @@ struct Settings {
     profile: String,
     tls_config: PathBuf,
     database: PathBuf,
+    #[cfg(feature = "postgres")]
+    postgres: Option<crate::store::postgres::Config>,
     directory_file: Option<PathBuf>,
     issuer: Option<issuer::Config>,
     #[serde(skip)]
@@ -96,6 +98,19 @@ impl Settings {
         let mut cfg: Self =
             serde_json::from_slice(&std::fs::read(path).context("coordinator configuration")?)?;
         let base = path.parent().context("config path")?;
+        #[cfg(feature = "postgres")]
+        let remote = cfg.postgres.is_some();
+        #[cfg(not(feature = "postgres"))]
+        let remote = false;
+        ensure!(
+            (cfg.database == Path::new("@postgres")) == remote,
+            "PostgreSQL requires both the @postgres selector and connection settings"
+        );
+        #[cfg(feature = "postgres")]
+        if let Some(config) = &mut cfg.postgres {
+            ensure!(cfg.capture.is_none(), "capture requires the local journal");
+            config.resolve(base)?;
+        }
         for file in [&mut cfg.database, &mut cfg.tls_config]
             .into_iter()
             .chain(cfg.gateway_keys.iter_mut())
@@ -238,6 +253,25 @@ impl Settings {
         cfg.transport = transport.report.clone();
         Ok((cfg, transport))
     }
+    fn enrolled_authority(&self) -> Result<Authority> {
+        let mut a = self.initial_authority()?;
+        if let Some(rule) = &self.governance {
+            ensure!(
+                self.profile == "management" && self.child_rights.is_empty(),
+                "personal enrollment profile"
+            );
+            rule.initialize(&mut a)?;
+        }
+        self.check_child_rights()?;
+        a.rights
+            .get_mut(SUPPORT)
+            .context("missing support actor")?
+            .extend(self.child_rights.iter().cloned());
+        if let Some(runtime) = &self.active_policy {
+            a.configure_catalog(&runtime.catalog)?;
+        }
+        Ok(a)
+    }
     fn integrations(&self) -> Value {
         let policy = self
             .active_policy
@@ -256,6 +290,11 @@ impl Settings {
             "disabled":{"untrusted":"microVM evidence required","publicIngress":"private profile",
             "federation":"issuer unqualified","downstreamMcp":"unqualified","realBilling":"synthetic only",
             "liveDevelopment":"pilot gates unqualified"}});
+        #[cfg(feature = "postgres")]
+        if let Some(pg) = &self.postgres {
+            view["journal"] = json!("postgres");
+            view["journalWriterEpoch"] = json!(pg.writer_epoch);
+        }
         if let Some(dir) = &self.directory {
             view["directoryDigest"] = json!(digest(dir).ok());
             view["limits"] = json!({"maxMicros":dir.inventory.maximum_micros,"budgetMicros":dir.inventory.budget_micros,"units":dir.inventory.quantity_limit,"reviewSeconds":300});
@@ -270,6 +309,16 @@ impl Settings {
         }
         view
     }
+}
+#[cfg(feature = "postgres")]
+pub fn provision_postgres(config: &Path) -> Result<Value> {
+    let (cfg, _) = Settings::inspect(config)?;
+    let pg = cfg
+        .postgres
+        .as_ref()
+        .context("missing PostgreSQL configuration")?;
+    Journal::provision_postgres(pg, &cfg.enrolled_authority()?)?;
+    Ok(json!({"provisioned":cfg.tenant,"writerEpoch":pg.writer_epoch}))
 }
 pub fn preflight(config: &Path) -> Result<Value> {
     let (cfg, _) = Settings::inspect(config)?;
@@ -300,6 +349,8 @@ impl Coordinator {
     pub fn management(database: &Path, tenant: &str) -> Result<Self> {
         Self::open(Settings {
             database: database.into(),
+            #[cfg(feature = "postgres")]
+            postgres: None,
             directory_file: None,
             issuer: None,
             directory: None,
@@ -322,26 +373,17 @@ impl Coordinator {
         })
     }
     fn open(cfg: Settings) -> Result<Self> {
+        #[cfg(feature = "postgres")]
+        let mut db = match &cfg.postgres {
+            Some(pg) => Journal::open_postgres(pg)?,
+            None => Journal::open(&cfg.database)?,
+        };
+        #[cfg(not(feature = "postgres"))]
         let mut db = Journal::open(&cfg.database)?;
         if let Some(v) = &cfg.capture {
             db.attach_vault(v.open(&cfg.tenant)?)?;
         }
-        let mut a = cfg.initial_authority()?;
-        if let Some(rule) = &cfg.governance {
-            ensure!(
-                cfg.profile == "management" && cfg.child_rights.is_empty(),
-                "personal enrollment profile"
-            );
-            rule.initialize(&mut a)?;
-        }
-        cfg.check_child_rights()?;
-        a.rights
-            .get_mut(SUPPORT)
-            .context("missing support actor")?
-            .extend(cfg.child_rights.iter().cloned());
-        if let Some(runtime) = &cfg.active_policy {
-            a.configure_catalog(&runtime.catalog)?;
-        }
+        let a = cfg.enrolled_authority()?;
         // A missing feed prevents dependent requests. Independent operators
         // must still be able to recover a site during an issuer outage.
         let latest = if let Some(config) = &cfg.issuer {
@@ -349,7 +391,9 @@ impl Coordinator {
         } else {
             None
         };
-        db.enroll(&a)?;
+        if db.is_local() {
+            db.enroll(&a)?;
+        }
         db.write(&cfg.tenant, i64::try_from(identity::now()?)?, |s| {
             ensure!(
                 s.a.scope == a.scope,

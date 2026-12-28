@@ -555,6 +555,8 @@ mod tests {
             profile: "management".into(),
             tls_config: PathBuf::new(),
             database,
+            #[cfg(feature = "postgres")]
+            postgres: None,
             directory_file: None,
             issuer: None,
             directory: None,

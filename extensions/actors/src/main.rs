@@ -71,6 +71,9 @@ enum Command {
         #[command(subcommand)]
         action: litek8s_actors::store::recovery::operator::Action,
     },
+    /// Insert one new tenant with a separate provisioning credential.
+    #[cfg(feature = "postgres")]
+    ProvisionPostgres(Config),
     /// Inspect the selected coordinator profile without starting services.
     Preflight(Config),
     /// Private actor HTTPS and MCP endpoints.
@@ -138,6 +141,8 @@ async fn run() -> Result<()> {
             litek8s_actors::witness::run(&config, export).await?
         }
         Command::Custody { action } => action.run()?,
+        #[cfg(feature = "postgres")]
+        Command::ProvisionPostgres(c) => coordinator::provision_postgres(&c.config)?,
         Command::Preflight(c) => coordinator::preflight(&c.config)?,
         Command::Coordinator(c) => return coordinator::run(&c.config).await,
         Command::Worker {

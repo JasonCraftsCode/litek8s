@@ -14,6 +14,7 @@ description = "Independent actor coordinator, runner and synthetic inventory tri
 # run must fail when either prerequisite is missing.
 agentgateway-trial = []
 rauthy-trial = []
+postgres = ["dep:tokio-postgres", "dep:tokio-postgres-rustls", "rusqlite/serialize"]
 
 [dependencies]
 anyhow = "1"
@@ -46,6 +47,8 @@ tempfile = "3"
 time = { version = "0.3", features = ["parsing", "formatting"] }
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = "0.26"
+tokio-postgres = { version = "0.7", optional = true }
+tokio-postgres-rustls = { version = "0.14", optional = true }
 
 [dev-dependencies]
 rcgen = "0.14"
@@ -59,3 +62,7 @@ lto = "thin"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
+
+[[example]]
+name = "postgres-trial"
+required-features = ["postgres"]
