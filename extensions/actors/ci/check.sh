@@ -35,6 +35,7 @@ artifacts = [json.loads(line) for line in sys.stdin]
 print(executable)')
 python3 tests/site/management.py "$binary"
 python3 -IB tests/site/saas.py "$binary"
+python3 -IB tests/site/combined.py "$binary"
 python3 -IB tests/site/lifecycle.py "$binary"
 python3 -IB tests/site/callback.py "$binary"
 python3 -IB tests/site/oversight.py --binary "$binary"

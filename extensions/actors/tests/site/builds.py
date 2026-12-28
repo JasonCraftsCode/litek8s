@@ -1,4 +1,5 @@
 """Record optimized Cargo artifacts before installation, then verify the live executables."""
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -23,7 +24,7 @@ def digest(path):
     return sha.hexdigest()
 
 
-def manifest(messages):
+def manifest(messages, expected=ACTOR):
     """Consume the successful build's Cargo JSON stream on the builder."""
     approved, builds = set(), {}
     finished = False
@@ -45,7 +46,7 @@ def manifest(messages):
                 raise ValueError(f"{name} requires a verified optimized --release build")
             builds[name] = {"profile": "release", "optLevel": profile["opt_level"], "debugAssertions": False,
                             "sha256": digest(Path(msg["executable"]))}
-    if not finished or ACTOR not in builds:
+    if not finished or expected not in builds:
         raise ValueError("incomplete actor build")
     return builds
 
@@ -65,5 +66,22 @@ def verify(role, path, builds):
     return record
 
 
+def combined(actors, server):
+    builds = manifest(actors)
+    builds["litek8s"] = manifest(server, "litek8s")["litek8s"]
+    if any(builds[name]["optLevel"] != "s" for name in (ACTOR, "litek8s")):
+        raise ValueError("combined site requires the size-optimized server and actor release profiles")
+    return builds
+
+
 if __name__ == "__main__":
-    print(json.dumps(manifest(map(json.loads, sys.stdin)), indent=2))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--site-server", type=Path, help="Cargo JSON from the dedicated site-server release build")
+    args = parser.parse_args()
+    actor_messages = map(json.loads, sys.stdin)
+    if args.site_server:
+        with args.site_server.open() as stream:
+            result = combined(actor_messages, map(json.loads, stream))
+    else:
+        result = manifest(actor_messages)
+    print(json.dumps(result, indent=2))

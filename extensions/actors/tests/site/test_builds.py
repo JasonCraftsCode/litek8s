@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from builds import ACTOR, GATEWAY, manifest, verify
+from builds import ACTOR, GATEWAY, combined, manifest, verify
 from cost import verify_processes, window
 
 
@@ -21,6 +21,18 @@ class ReleaseEvidence(unittest.TestCase):
                          "profile": {"debug_assertions": False, "opt_level": "3", "test": False}}
         self.finish = {"reason": "build-finished", "success": True}
         self.builds = manifest([self.cfg, self.artifact, self.finish])
+
+    def test_combined_measurements_require_both_matching_builds(self):
+        def stream(name, level="s"):
+            return [self.cfg, dict(self.artifact, target={"name": name, "kind": ["bin"]},
+                                   profile={**self.artifact["profile"], "opt_level": level}), self.finish]
+        details = combined(stream(ACTOR), stream("litek8s"))
+        self.assertEqual(set(details), {ACTOR, "litek8s"})
+        self.assertEqual(verify("litek8s", self.binary, details)["optLevel"], "s")
+        for old, new in [(stream(ACTOR), stream("litek8s", "3")), (stream(ACTOR, "3"), stream("litek8s")),
+                         (stream(ACTOR), stream(ACTOR)), (stream(ACTOR), stream("litek8s")[1:])]:
+            with self.assertRaises(ValueError):
+                combined(old, new)
 
     def test_only_complete_optimized_release_builds(self):
         for profile in [{"opt_level": "0"}, {"test": True}, {"debug_assertions": True}]:

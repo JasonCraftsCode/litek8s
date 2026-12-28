@@ -149,6 +149,8 @@ def main():
     require(sorted(actual) == sorted(n for n in expected if n != "actors-inventory"), "unexpected deployment set")
     status, integrations = actor_read(args.url, args.operator_certs, "operator", "integrations")
     require(status == 200 and integrations["profile"] == args.profile, "profile disagreement")
+    if args.profile == "trusted-http":
+        require(integrations.get("inProcessExecution") is True, "missing in-process execution")
     status, _ = actor_read(args.url, args.operator_certs, "requester", "assignments")
     require(status in (403, 404), "internal method reachable on the client Service")
     status, _ = actor_read(args.url, args.operator_certs, "unassigned", "requests")

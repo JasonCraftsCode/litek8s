@@ -14,11 +14,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from builds import verify
 
 CORE = {"coordinator", "runner", "connector", "gateway"}
-# The host verifier is mandatory in both mediated execution profiles.
+# Keep historical measurement input readable for before/after comparisons.
 SITE = CORE | {"verifier", "inventory"}
 ROLES = {
     "management": {"coordinator"},
-    "trusted-http": SITE,
+    "trusted-http": {"coordinator", "gateway", "inventory", "litek8s"},
+    "separate": SITE,
     "trusted-http-adapter": SITE | {"bridge"},
 }
 
@@ -114,6 +115,12 @@ def summary(rows, hz):
         result["fourRoleMedianPssKiB"] = statistics.median(totals(CORE))
         result["extensionMedianPssKiB"] = statistics.median(totals(extension))
         result["extensionCorePercentWithReapedChildren"] = sum(cpu[k] + children[k] for k in extension)
+    if {"coordinator", "gateway", "litek8s"} <= roles and not CORE <= roles:
+        # Always report the native server so embedded verification is counted.
+        for label, names in [("extension", {"coordinator", "gateway"}),
+                             ("withServer", {"coordinator", "gateway", "litek8s"})]:
+            result[label + "MedianPssKiB"] = statistics.median(totals(names))
+            result[label + "CorePercentWithReapedChildren"] = sum(cpu[k] + children[k] for k in names)
     if "host" in start:
         result["host"] = host_summary(rows)
     return result
@@ -158,7 +165,11 @@ def main():
     parser.add_argument("--seconds", type=int, default=300)
     args = parser.parse_args()
     pids = parse_pids(args.profile, args.pids, args.extra)
-    report = window(pids, args.seconds, builds=json.loads(args.builds.read_bytes()))
+    builds = json.loads(args.builds.read_bytes())
+    if args.profile == "trusted-http" and any(builds.get(k, {}).get("optLevel") != "s"
+                                                for k in ("litek8s", "litek8s-actors")):
+        raise ValueError("expected matched size-optimized release builds")
+    report = window(pids, args.seconds, builds=builds)
     print(json.dumps({"profile": args.profile, **report}))
 
 

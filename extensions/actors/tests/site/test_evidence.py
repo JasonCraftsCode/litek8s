@@ -28,6 +28,21 @@ class Evidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             summary(rows, 100)
 
+    def test_combined_profile_counts_native_server_and_probes(self):
+        pids = ["coordinator=2", "gateway=3", "inventory=4", "litek8s=5"]
+        for i in range(len(pids)):
+            with self.assertRaises(ValueError):
+                parse_pids("trusted-http", pids[:i] + pids[i + 1:])
+        roles = parse_pids("trusted-http", pids)
+        rows = [{"elapsed": n, "roles": {
+            name: {"startTicks": pid, "cpuTicks": n, "reapedChildTicks": n if name == "litek8s" else 0,
+                   "pssKiB": pid} for name, pid in roles.items()}} for n in range(3)]
+        summary_ = summary(rows, 100)
+        self.assertEqual(summary_["extensionMedianPssKiB"], 5)
+        self.assertEqual(summary_["withServerMedianPssKiB"], 10)
+        self.assertEqual(summary_["withServerCorePercentWithReapedChildren"], 4)
+        self.assertEqual(summary_["medianPssKiB"], 14)
+
     def test_read_proc_with_complex_name(self):
         with tempfile.TemporaryDirectory() as root:
             directory = Path(root) / "44"

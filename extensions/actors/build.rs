@@ -1,7 +1,7 @@
 // Removing debug symbols or disabling assertions alone does not enable optimization.
 use std::env;
 
-fn main() {
+pub fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rustc-check-cfg=cfg(actors_optimized_release)");
     let flags = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
