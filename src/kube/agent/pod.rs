@@ -98,7 +98,7 @@ struct Container {
     ready: bool,
     started: bool,
     started_tx: Option<watch::Sender<bool>>,
-    probes: Vec<JoinHandle<()>>,
+    probes: HashMap<ProbeKind, JoinHandle<()>>,
     counters: HashMap<ProbeKind, (u32, u32)>,
     backoff: Duration,
     next_start: Option<Instant>,
@@ -150,7 +150,7 @@ impl Container {
             ready: false,
             started: false,
             started_tx: None,
-            probes: Vec::new(),
+            probes: HashMap::new(),
             counters: HashMap::new(),
             backoff: Duration::ZERO,
             next_start: None,
@@ -180,7 +180,7 @@ impl Container {
     }
 
     fn stop_probes(&mut self) {
-        for p in self.probes.drain(..) {
+        for (_, p) in self.probes.drain() {
             p.abort();
         }
         self.started_tx = None;
@@ -2871,7 +2871,8 @@ impl<R: PodRuntime> Worker<R> {
                         host: host.clone(),
                         ports: ports.clone(),
                     };
-                    c.probes.push(tokio::spawn(probe::run(rt.clone(), kind, probe.clone(), target, started_rx.clone(), tx.clone())));
+                    let task = probe::run(rt.clone(), kind, probe.clone(), target, started_rx.clone(), tx.clone());
+                    c.probes.insert(kind, tokio::spawn(task));
                 }
             }
         }
@@ -2895,7 +2896,7 @@ impl<R: PodRuntime> Worker<R> {
             return;
         };
         // A probe queued before cancellation belongs to the retiring attempt.
-        if c.image_stop_deadline.is_some() {
+        if c.image_stop_deadline.is_some() || !c.probes.contains_key(&r.kind) {
             return;
         }
         let probe_field = match r.kind {
@@ -2969,6 +2970,11 @@ impl<R: PodRuntime> Worker<R> {
                     }
                 }
             }
+        }
+        // Teardown only needs the readiness update. Waiting for space in the
+        // event queue could prevent a force delete from shortening the grace.
+        if self.deleting() {
+            return;
         }
         for (event_type, reason, message) in events {
             self.agent.pod_event(&self.ns, &self.name, &self.uid, event_type, reason, message).await;
@@ -3849,8 +3855,8 @@ impl<R: PodRuntime> Worker<R> {
             return Some(link);
         }
         let msg = Message::PodStatus { namespace: self.ns.clone(), name: self.name.clone(), uid: self.uid.clone(), status: status.clone() };
-        let sent = if self.terminal {
-            // Terminal cleanup must continue while the session queue is full.
+        let sent = if self.terminal || self.deleting() {
+            // Cleanup must continue while the session queue is full.
             link.tx.try_send(Frame::Control(msg)).is_ok()
         } else {
             link.send(msg).await
@@ -3968,16 +3974,27 @@ impl<R: PodRuntime> Worker<R> {
         let mut previous_sidecar = None;
         let mut ids = Vec::new();
         let mut stops = Vec::new();
-        let containers = std::mem::take(&mut self.main)
-            .into_iter()
-            .chain(std::mem::take(&mut self.init).into_iter().rev());
-        for mut c in containers {
-            c.stop_probes();
+        // A terminating endpoint may still serve traffic. Keep its readiness
+        // checks and their existing thresholds until the process stops, but
+        // a startup or liveness failure must never restart it during grace.
+        let draining = !removed && !self.terminal && self.deleting() && initial_deadline > Instant::now();
+        for c in self.main.iter_mut().chain(&mut self.init) {
+            if draining && c.running() && c.started {
+                for kind in [ProbeKind::Startup, ProbeKind::Liveness] {
+                    if let Some(task) = c.probes.remove(&kind) {
+                        task.abort();
+                    }
+                }
+            } else {
+                c.stop_probes();
+            }
+        }
+        for c in self.main.iter().chain(self.init.iter().rev()) {
             let pre_stop = c.id.as_deref().filter(|_| c.running() && c.image_stop_deadline.is_none()).and_then(|id| {
                 let hook = c.spec.pointer("/lifecycle/preStop").filter(|h| h.is_object())?.clone();
-                Some((hook, self.hook_target(&c, id)))
+                Some((hook, self.hook_target(c, id)))
             });
-            for (id, hook, current) in [(c.id, pre_stop, true), (c.previous_id, None, false)] {
+            for (id, hook, current) in [(c.id.clone(), pre_stop, true), (c.previous_id.clone(), None, false)] {
                 let Some(id) = id else { continue };
                 let mut prerequisites = [None, None];
                 let stopped = if current && c.sidecar {
@@ -3995,6 +4012,7 @@ impl<R: PodRuntime> Worker<R> {
                 ids.push(id.clone());
                 let rt = rt.clone();
                 let mut deadline = deadline.clone();
+                let mut notify = (draining && current && c.running()).then(|| self.tx.clone());
                 stops.push(tokio::spawn(async move {
                     if let Some((hook, target)) = hook {
                         let budget = deadline.borrow().saturating_duration_since(Instant::now());
@@ -4014,10 +4032,18 @@ impl<R: PodRuntime> Worker<R> {
                     let mut stopped = stopped;
                     if stop_with_teardown_deadline(&*rt, &id, &mut deadline).await.is_ok() {
                         drop(stopped.take());
+                        // The runtime exit stream can lag behind a successful
+                        // stop. Do not keep checking this attempt during removal.
+                        if let Some(tx) = notify.take() {
+                            let _ = tx.send(PodMsg::Died(id.clone()));
+                        }
                     }
                     while let Err(error) = rt.remove(&id).await {
                         eprintln!("node-agent: removing container {id}: {error:#}");
                         tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                    if let Some(tx) = notify {
+                        let _ = tx.send(PodMsg::Died(id));
                     }
                 }));
             }
@@ -4035,8 +4061,24 @@ impl<R: PodRuntime> Worker<R> {
                 message = messages.recv() => message,
             };
             let next = match message {
+                Some(PodMsg::Probe(result)) if draining && !removed && result.kind == ProbeKind::Readiness => {
+                    self.on_probe(result).await;
+                    self.report().await;
+                    None
+                }
+                Some(PodMsg::Died(id)) if draining && !removed => {
+                    if let Some(c) = self.main.iter_mut().chain(&mut self.init).find(|c| c.id.as_ref() == Some(&id)) {
+                        c.stop_probes();
+                        c.ready = false;
+                        self.report().await;
+                    }
+                    None
+                }
                 Some(PodMsg::Delete { force }) => {
                     removed = true;
+                    for c in self.main.iter_mut().chain(&mut self.init) {
+                        c.stop_probes();
+                    }
                     force.then(Instant::now)
                 }
                 Some(PodMsg::Update(pod)) if crate::kube::controllers::util::is_deleting(&pod) => {
@@ -4057,6 +4099,9 @@ impl<R: PodRuntime> Worker<R> {
                 });
             }
         };
+        for mut c in self.main.drain(..).chain(self.init.drain(..)) {
+            c.stop_probes();
+        }
         for id in &ids {
             self.agent.untrack_container(id);
         }
@@ -6040,6 +6085,90 @@ mod tests {
             "metadata": {"uid": "pod-1", "name": "job", "namespace": "app"},
             "spec": {"restartPolicy": "Always", "containers": [{"name": "app", "image": "cached:test"}]},
         })
+    }
+
+    #[tokio::test]
+    async fn graceful_deletion_keeps_readiness_but_stops_restart_probes() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let agent = lifecycle_agent(root.path());
+        let mut frames = agent.install_test_link();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        let mut pod = lifecycle_pod();
+        let app = &mut pod["spec"]["containers"][0];
+        app["readinessProbe"] = json!({
+            "tcpSocket": {"host": "127.0.0.1", "port": port}, "periodSeconds": 1, "failureThreshold": 1
+        });
+        app["startupProbe"] = json!({"exec": {"command": ["startup"]}, "periodSeconds": 1});
+        app["livenessProbe"] = json!({"exec": {"command": ["live"]}, "periodSeconds": 1});
+        // Keep both processes running until the test shortens the grace period.
+        app["lifecycle"] = json!({"preStop": {"sleep": {"seconds": 60}}});
+        pod["spec"]["containers"].as_array_mut().unwrap().push(json!({
+            "name": "healthy", "image": "cached:test", "lifecycle": {"preStop": {"sleep": {"seconds": 60}}}
+        }));
+        agent.upsert(pod.clone());
+        wait_for_pod_status(&mut frames, "initial readiness", |status| status["containerStatuses"][0]["ready"] == true).await;
+        until("liveness to start", || agent.runtime().exec_calls.lock().unwrap().iter().any(|(_, command)| command == &["live"])).await;
+        let calls = agent.runtime().exec_calls.lock().unwrap().clone();
+        pod["metadata"]["deletionTimestamp"] = json!(now_str());
+        agent.upsert(pod);
+        // Drain the initial connection and observe a real check during grace
+        // before the application stops listening.
+        tokio::time::timeout(Duration::from_secs(3), listener.accept()).await??;
+        tokio::time::timeout(Duration::from_secs(3), listener.accept()).await??;
+        drop(listener);
+        let status = wait_for_pod_status(&mut frames, "readiness loss during grace", |status| {
+            status["containerStatuses"][0]["ready"] == false
+        }).await;
+        assert_eq!(status["phase"], "Running");
+        assert_eq!(status["containerStatuses"][0]["restartCount"], 0);
+        assert_eq!(status["containerStatuses"][1]["ready"], true);
+        for condition in ["ContainersReady", "Ready"] {
+            assert!(status["conditions"].as_array().unwrap().iter().any(|c| c["type"] == condition && c["status"] == "False"));
+        }
+        assert_eq!(*agent.runtime().exec_calls.lock().unwrap(), calls);
+        assert!(agent.runtime().stops.lock().unwrap().is_empty());
+        agent.tell("pod-1", PodMsg::Delete { force: true });
+        until("forced cleanup", || !agent.has_worker("pod-1")).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn graceful_deletion_stops_readiness_as_each_container_exits() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let agent = lifecycle_agent(root.path());
+        let mut frames = agent.install_test_link();
+        let mut pod = lifecycle_pod();
+        pod["spec"]["containers"][0]["readinessProbe"] = json!({"exec": {"command": ["short"]}, "periodSeconds": 1});
+        pod["spec"]["containers"].as_array_mut().unwrap().push(json!({
+            "name": "long", "image": "cached:test", "lifecycle": {"preStop": {"sleep": {"seconds": 60}}},
+            "readinessProbe": {"exec": {"command": ["long"]}, "periodSeconds": 1, "failureThreshold": 1}
+        }));
+        agent.upsert(pod.clone());
+        wait_for_pod_status(&mut frames, "both containers ready", |status| {
+            status["containerStatuses"][0]["ready"] == true && status["containerStatuses"][1]["ready"] == true
+        }).await;
+        pod["metadata"]["deletionTimestamp"] = json!(now_str());
+        agent.upsert(pod);
+        let status = wait_for_pod_status(&mut frames, "short container to stop", |status| {
+            status["containerStatuses"][0]["ready"] == false
+        }).await;
+        assert_eq!(status["containerStatuses"][1]["ready"], true);
+        agent.runtime().exec_calls.lock().unwrap().clear();
+        until("two more checks on the long container", || agent.runtime().exec_calls.lock().unwrap().len() >= 2).await;
+        assert!(agent.runtime().exec_calls.lock().unwrap().iter().all(|(_, command)| command == &["long"]));
+        // A failure just ahead of a force delete must not stall cleanup on
+        // either a warning event or a status update if the hub cannot keep up.
+        agent.pod_events.store(true, std::sync::atomic::Ordering::Relaxed);
+        let link = agent.link().unwrap();
+        let _full = link.tx.try_reserve_many(link.tx.capacity()).unwrap();
+        agent.tell("pod-1", PodMsg::Probe(ProbeResult {
+            container: "long".into(), container_id: agent.container_id("pod-1", "long", false).unwrap(),
+            kind: ProbeKind::Readiness, outcome: probe::Outcome::Failure,
+        }));
+        agent.tell("pod-1", PodMsg::Delete { force: true });
+        until("forced cleanup", || !agent.has_worker("pod-1")).await;
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
