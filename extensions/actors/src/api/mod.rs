@@ -547,7 +547,24 @@ async fn route(app: Arc<App>, purpose: Purpose, request: Request) -> Result<Resp
         .await;
     }
     let value = if let Some(projection) = projection {
-        if value.as_object().is_none_or(|m| {
+        if path == "/v1alpha1/mcp" {
+            let accept = parts
+                .headers
+                .get(header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default();
+            if parts
+                .headers
+                .get("mcp-protocol-version")
+                .and_then(|v| v.to_str().ok())
+                != Some("2025-06-18")
+                || !["application/json", "text/event-stream"]
+                    .iter()
+                    .all(|expected| accept.split(',').any(|v| v.trim() == *expected))
+            {
+                return Err(forbidden());
+            }
+        } else if value.as_object().is_none_or(|m| {
             !m.contains_key("attempt")
                 || m.keys()
                     .any(|k| !matches!(k.as_str(), "attempt" | "proposal" | "operationId"))
@@ -558,10 +575,17 @@ async fn route(app: Arc<App>, purpose: Purpose, request: Request) -> Result<Resp
     } else {
         value
     };
-    Ok(response(
-        app.dispatch(purpose, peer, parts.method.as_str(), path, value)
-            .await,
-    ))
+    let reply = app
+        .dispatch(purpose, peer, parts.method.as_str(), path, value)
+        .await;
+    if purpose == Purpose::Bridge
+        && path == "/v1alpha1/mcp"
+        && reply.0 == StatusCode::ACCEPTED
+        && reply.1.is_null()
+    {
+        return Ok(StatusCode::ACCEPTED.into_response());
+    }
+    Ok(response(reply))
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {

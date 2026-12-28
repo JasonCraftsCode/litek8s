@@ -901,6 +901,12 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 16384
+          },
+          "toolScope": {
+            "type": "string",
+            "enum": [
+              "2025-06-18"
+            ]
           }
         },
         "additionalProperties": false,

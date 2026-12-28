@@ -42,13 +42,13 @@ site['placement'].update(clusterUid='cluster',namespaceUid='jobs')
 site['existingBridge']=render(site,'bridge')['startupConfig']
 plan=Path(folder)/'site.json'
 plan.write_text(json.dumps(site))
-sys.argv=['configure.py','--site',str(plan),'--keys',folder,'--binary',binary,'--sha256',digest,'--signer-port','19444']
+sys.argv=['configure.py','--site',str(plan),'--keys',folder,'--binary',binary,'--sha256',digest,'--signer-port','19444','--execution-mcp']
 with contextlib.redirect_stdout(io.StringIO()) as output:
     main()
 checked=json.loads(output.getvalue())
 assert checked['gateways']['actors']['bindAddress']=='10.42.0.1'
 assert checked['routes'][0]['backends'][0]['host']=='127.0.0.1:19444'
-cfg=listener(Path(folder),'127.0.0.1',int(port),int(signer),'inventory','actors-jobs')
+cfg=listener(Path(folder),'127.0.0.1',int(port),int(signer),'inventory','actors-jobs',execution_mcp=True)
 # A long refill interval makes the denial deterministic under slow test hosts.
 cfg['routes'][0]['policies']['localRateLimit']=[dict(maxTokens=12,tokensPerFill=1,fillInterval='60s')]
 print(json.dumps(cfg))
@@ -177,7 +177,7 @@ async fn real_gateway_to_private_inventory() -> Result<()> {
         fs::copy(dir.join(input), dir.join(output))?;
     }
     let cfg=site.config("adapter.json",json!({"tlsConfig":tls,"tenant":"shop-8","gateway":"service/agentgateway",
-        "placement":bridge.assignment.placement,"clusterKeys":"cluster-jwks.json","signingKey":"signing.pem","keyId":"bridge",
+        "executionMcp":true,"placement":bridge.assignment.placement,"clusterKeys":"cluster-jwks.json","signingKey":"signing.pem","keyId":"bridge",
         "coordinator":endpoint(&format!("https://{}",internal["internalListen"].as_str().unwrap()),"ready"),
         "connector":endpoint(url.strip_suffix(OP).unwrap(),"gateway")}))?;
     let adapter = tokio::spawn(async move { gateway::run(&cfg).await });
@@ -236,6 +236,75 @@ async fn real_gateway_to_private_inventory() -> Result<()> {
         .json::<Value>()
         .await?;
     assert_eq!(pending["operationId"], "op41");
+    let rpc_url = format!("https://{proxy}/v1alpha1/mcp");
+    let rpc = |method: &str, params: Value| {
+        client
+            .post(&rpc_url)
+            .header("mcp-protocol-version", "2025-06-18")
+            .header("accept", "application/json, text/event-stream")
+            .bearer_auth(&bridge.projection)
+            .json(&json!({"jsonrpc":"2.0","id":37,"method":method,"params":params}))
+    };
+    let init = rpc(
+        "initialize",
+        json!({"protocolVersion":"2025-06-18","capabilities":{},
+        "clientInfo":{"name":"private-trial","version":"1"}}),
+    )
+    .send()
+    .await?
+    .error_for_status()?
+    .json::<Value>()
+    .await?;
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    let tools = rpc("tools/list", json!({}))
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        tools["result"]["tools"][0]["inputSchema"]["properties"]["action"]["enum"],
+        json!(["inventory.reserve@1"])
+    );
+    let call = |args: &Value| {
+        rpc(
+            "tools/call",
+            json!({"name":"inventory_action","arguments":args}),
+        )
+    };
+    let mut args = request["proposal"].clone();
+    let replay = call(&args)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    let result = &replay["result"];
+    assert_eq!(
+        result["structuredContent"]["operationId"],
+        pending["operationId"]
+    );
+    assert_eq!(result["structuredContent"]["status"], "pending");
+    assert_eq!(result["isError"], false);
+    assert_eq!(
+        result["content"][0]["text"],
+        result["structuredContent"].to_string()
+    );
+    let mut swapped = args.clone();
+    swapped["arguments"]["quantity"] = json!(1);
+    assert_eq!(
+        call(&swapped).send().await?.json::<Value>().await?["error"]["code"],
+        -32602
+    );
+    assert_eq!(
+        rpc("tools/list", json!({}))
+            .header("origin", "https://forged.test")
+            .send()
+            .await?
+            .status(),
+        403
+    );
     writer.lock().unwrap().write("shop-8", now(), |s| {
         let mut op = s.get("op41")?;
         let (rev, digest) = (op.revision, op.digest.clone());
@@ -245,6 +314,14 @@ async fn real_gateway_to_private_inventory() -> Result<()> {
         );
         Ok(())
     })?;
+    args["operationId"] = json!("op41");
+    let issued = call(&args)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(issued["result"]["structuredContent"]["status"], "completed");
     request["operationId"] = json!("op41");
     let settled = submit()
         .json(&request)
@@ -263,9 +340,12 @@ async fn real_gateway_to_private_inventory() -> Result<()> {
         Ok(())
     })?;
     Queue::cancel(&bridge.db.lock().unwrap(), "shop-8", "r")?;
+    assert_eq!(rpc("tools/list", json!({})).send().await?.status(), 403);
+    assert_eq!(call(&args).send().await?.status(), 403);
     assert_eq!(submit().json(&status).send().await?.status(), 403);
     let mut throttled = false;
-    for _ in 0..10 {
+    // The rotated JWKS file may have reloaded the listener and reset its bucket.
+    for _ in 0..14 {
         if submit().json(&status).send().await?.status() == 429 {
             throttled = true;
             break;

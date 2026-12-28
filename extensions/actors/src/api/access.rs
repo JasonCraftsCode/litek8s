@@ -40,7 +40,7 @@ pub(super) fn allowed(purpose: Purpose, caller: &Caller, method: &str, path: &st
                 "deliver" | "lookup" | "stock" | "snapshot" | "list" | "close",
             ],
         ) => role == "connector",
-        (Purpose::Bridge, "POST", ["operations"]) => {
+        (Purpose::Bridge, "POST", ["operations" | "mcp"]) => {
             role == "gateway" && caller.subject == "service/agentgateway"
         }
         (Purpose::Connector, "POST", ["operations"]) => role == "gateway",

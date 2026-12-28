@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Produce the dedicated Agentgateway listener for a reviewed bridge plan."""
 import argparse
+import copy
 import hashlib
 import ipaddress
 import json
@@ -19,7 +20,7 @@ AUDIENCE = "litek8s.dev/agentgateway"
 PATH = "/v1alpha1/operations"
 
 
-def listener(root, ip, port, signer, route, namespace):
+def listener(root, ip, port, signer, route, namespace, *, execution_mcp=False):
     """One dedicated address and one route. The CLI obtains them from render()."""
     require(ipaddress.IPv4Address(ip).is_private and not ipaddress.ip_address(ip).is_unspecified,
             "expected a private IPv4 address")
@@ -50,13 +51,30 @@ def listener(root, ip, port, signer, route, namespace):
             "replace": '{"content-type":"application/json","authorization": request.headers["authorization"]}',
             "set": {":authority": json.dumps(backend)}}},
     }
-    return {
+    config = {
         "config": {"adminAddr": "off", "statsAddr": "off", "readinessAddr": "off", "workerThreads": 1},
         "gateways": {"actors": {"port": port, "bindAddress": ip, "protocol": "HTTPS", "tls": tls}},
         "routes": [{"name": route, "gateways": ["actors"],
                     "matches": [{"path": {"exact": PATH}, "method": "POST"}],
                     "policies": policies, "backends": [{"host": backend, "policies": {"backendTLS": mtls}}]}],
     }
+
+    if execution_mcp:
+        tool = copy.deepcopy(config["routes"][0])
+        tool["name"] = "actors-mcp" if route != "actors-mcp" else "actors-tools"
+        tool["matches"][0]["path"]["exact"] = "/v1alpha1/mcp"
+        # This private profile is used only by explicitly configured Job clients.
+        # A browser Origin, session ID or unsupported revision is never forwarded.
+        rule = (claims + ' && !("origin" in request.headers) && !("mcp-session-id" in request.headers)'
+                ' && request.headers["mcp-protocol-version"] == "2025-06-18"'
+                ' && request.headers["accept"].contains("application/json")'
+                ' && request.headers["accept"].contains("text/event-stream")')
+        tool["policies"]["authorization"]["rules"] = [rule]
+        tool["policies"]["transformations"]["request"]["replace"] = (
+            '{"content-type":"application/json","authorization":request.headers["authorization"],'
+            '"accept":"application/json, text/event-stream","mcp-protocol-version":"2025-06-18"}')
+        config["routes"].append(tool)
+    return config
 
 
 def verify(binary, digest):
@@ -73,6 +91,7 @@ def main():
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--signer-port", type=int, default=19444)
+    parser.add_argument("--execution-mcp", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     verify(binary, args.sha256)
@@ -82,7 +101,8 @@ def main():
     render(site, "trusted-http")
     placement = plan["signerConfig"]["placement"]
     ip, port = placement["bridge"].split(":")
-    result = listener(args.keys, ip, int(port), args.signer_port, placement["route"], placement["namespace"])
+    result = listener(args.keys, ip, int(port), args.signer_port, placement["route"], placement["namespace"],
+                      execution_mcp=args.execution_mcp)
     encoded = json.dumps(result, indent=2)
     subprocess.run([binary, "-c", encoded, "--validate-only"], check=True, timeout=20,
                    stdout=subprocess.DEVNULL)

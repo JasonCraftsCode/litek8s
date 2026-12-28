@@ -1,6 +1,7 @@
 //! Optional host-side adapter inside the gateway trust boundary. Use when
 //! the bridge cannot call the signing library in-process. Never deploy it
 //! in the Job namespace or give it a Kubernetes credential.
+mod execution;
 use super::*;
 use crate::{
     api::{self, Caller},
@@ -16,6 +17,8 @@ type Reply = (u16, Value);
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Settings {
     tls_config: PathBuf,
+    #[serde(default)]
+    execution_mcp: bool,
     tenant: String,
     gateway: String,
     placement: Placement,
@@ -37,6 +40,7 @@ impl Transport for Peer {
 }
 
 struct Bridge<T> {
+    execution_mcp: bool,
     tenant: String,
     gateway: String,
     placement: Placement,
@@ -64,6 +68,26 @@ impl<T: Transport> Bridge<T> {
     }
 
     async fn handle(
+        &self,
+        caller: Caller,
+        method: &str,
+        path: &str,
+        input: Value,
+    ) -> Result<Reply> {
+        if path == execution::PATH {
+            if !self.execution_mcp
+                || caller.role != "gateway"
+                || caller.tenant != self.tenant
+                || caller.subject != self.gateway
+                || method != "POST"
+            {
+                return Ok(denied());
+            }
+            return self.mcp(caller, input).await;
+        }
+        self.forward(caller, method, path, input).await
+    }
+    async fn forward(
         &self,
         caller: Caller,
         method: &str,
@@ -212,6 +236,7 @@ pub async fn run(path: &Path) -> Result<()> {
         "separate gateway credentials required"
     );
     let bridge = Bridge {
+        execution_mcp: cfg.execution_mcp,
         tenant: cfg.tenant,
         gateway: cfg.gateway,
         placement: cfg.placement,
@@ -350,6 +375,7 @@ mod tests {
             calls: Cell::new(0),
         });
         let bridge = Bridge {
+            execution_mcp: false,
             tenant: "tenant".into(),
             gateway: "parent".into(),
             placement: serde_json::from_value(a["placement"].clone())?,

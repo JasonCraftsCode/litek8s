@@ -344,6 +344,7 @@ impl Site {
         let (mgmt, internal, cfg) = self.coordinator_tls()?;
         let db = bridge.db.clone();
         let keys = bridge.keys.clone();
+        let approved = bridge.signed(false)?["proposal"].clone();
         let task = tokio::spawn(async move {
             api::serve(&cfg, move |caller, method, path, mut body| {
                 if path == "/v1alpha1/attempts/a/readiness" && caller.subject == "ready" {
@@ -358,6 +359,12 @@ impl Site {
                         now(),
                     );
                     return Ok(match result {
+                        Ok(Some(assignment)) if body["toolScope"] == "2025-06-18" => (
+                            200,
+                            json!({
+                            "assignment":assignment,"action":approved["action"],
+                            "proposalDigest":litek8s_actors::contract::digest(&approved)?}),
+                        ),
                         Ok(Some(assignment)) => (200, json!(assignment)),
                         Ok(None) => (503, json!({"reason":"unready"})),
                         Err(_) => (403, json!({"reason":"invalid_projection"})),

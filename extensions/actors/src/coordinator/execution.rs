@@ -164,7 +164,13 @@ impl Coordinator {
                 Ok((200, view))
             }
             ("POST", ["attempts", attempt, "readiness"], "gateway") => {
-                if s.locked || s.a.suspended || body.as_object().is_none_or(|v| v.len() != 1) {
+                let tool_scope = body["toolScope"] == "2025-06-18";
+                if s.locked
+                    || s.a.suspended
+                    || body
+                        .as_object()
+                        .is_none_or(|v| v.len() != 1 + usize::from(tool_scope))
+                {
                     return Ok(denied());
                 }
                 let Some(projection) = body["projection"].as_str() else {
@@ -182,6 +188,23 @@ impl Coordinator {
                         if self.managed(&assignment, s.now).is_err() {
                             Queue::cancel(s.db, tenant, &assignment.run)?;
                             return Ok(refuse(503, "unverified_management"));
+                        }
+                        if tool_scope {
+                            let launch = s.get(&assignment.run)?;
+                            let input = &launch.intent["approvedInput"];
+                            if !launch.valid_review(&s.a, s.now)
+                                || launch.cancelled
+                                || launch.generation != s.generation
+                                || launch.attempt != assignment.attempt
+                                || !s.a.can_invoke(&launch.subject)
+                                || digest(&launch.intent)? != launch.digest
+                            {
+                                return Ok(denied());
+                            }
+                            return Ok((
+                                200,
+                                json!({"assignment":assignment,"action":input["action"],"proposalDigest":digest(input)?}),
+                            ));
                         }
                         Ok((200, json!(assignment)))
                     }
