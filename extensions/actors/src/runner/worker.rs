@@ -6,9 +6,14 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Certificate, Client};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{net::SocketAddrV4, time::Duration};
+use std::{
+    net::SocketAddrV4,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tokio::{
     fs,
+    io::AsyncReadExt,
     time::{sleep, timeout},
 };
 
@@ -31,6 +36,50 @@ trait Gateway {
 struct Listener {
     client: Client,
     url: String,
+    projection: PathBuf,
+}
+
+impl Listener {
+    fn open(bridge: SocketAddrV4, ca: &[u8], projection: PathBuf) -> Result<Self> {
+        let roots = Certificate::from_pem_bundle(ca)?;
+        ensure!(!roots.is_empty(), "missing gateway trust root");
+        let client = Client::builder()
+            .tls_certs_only(roots)
+            .tls_version_min(reqwest::tls::Version::TLS_1_3)
+            .https_only(true)
+            .http1_only()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(Duration::from_secs(8))
+            .build()?;
+        Ok(Self {
+            client,
+            url: format!("https://{bridge}/v1alpha1/operations"),
+            projection,
+        })
+    }
+}
+
+// Resolve the token path for every request. Atomic volume updates replace
+// the file beneath it. Never cache either the value or an open handle.
+async fn bearer(path: &Path) -> Result<String> {
+    let mut token = String::new();
+    fs::File::open(path)
+        .await?
+        .take(16385)
+        .read_to_string(&mut token)
+        .await?;
+    ensure!(
+        token.len() <= 16384
+            && token.split('.').count() == 3
+            && token.split('.').all(|part| !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))),
+        "invalid projection"
+    );
+    Ok(token)
 }
 
 impl Gateway for Listener {
@@ -39,14 +88,7 @@ impl Gateway for Listener {
     }
 
     async fn submit(&self, body: &Value) -> Result<(u16, Value)> {
-        // Read the current projection each round. The listener injects the
-        // verified identity into a private envelope for the signing adapter.
-        let token = fs::read_to_string(TOKEN).await?;
-        let token = token.trim();
-        ensure!(
-            (1..=16384).contains(&token.len()) && token.split('.').count() == 3,
-            "invalid projection"
-        );
+        let token = bearer(&self.projection).await?;
         let mut response = self
             .client
             .post(&self.url)
@@ -58,6 +100,15 @@ impl Gateway for Listener {
         let status = response.status().as_u16();
         ensure!(
             !response.status().is_redirection()
+                && response
+                    .headers()
+                    .get_all(reqwest::header::CONTENT_TYPE)
+                    .iter()
+                    .count()
+                    == 1
+                && !response
+                    .headers()
+                    .contains_key(reqwest::header::CONTENT_ENCODING)
                 && response
                     .headers()
                     .get(reqwest::header::CONTENT_TYPE)
@@ -167,22 +218,7 @@ pub async fn run(attempt: &str, deadline: i64, bridge: SocketAddrV4) -> Result<(
             && bridge.ip().is_private(),
         "unexpected worker placement"
     );
-    let roots = Certificate::from_pem_bundle(&fs::read(CA).await?)?;
-    ensure!(!roots.is_empty(), "missing gateway trust root");
-    let client = Client::builder()
-        .tls_certs_only(roots)
-        .tls_version_min(reqwest::tls::Version::TLS_1_3)
-        .https_only(true)
-        .http1_only()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(8))
-        .build()?;
-    let listener = Listener {
-        client,
-        url: format!("https://{bridge}/v1alpha1/operations"),
-    };
+    let listener = Listener::open(bridge, &fs::read(CA).await?, PathBuf::from(TOKEN))?;
     let seconds = deadline.saturating_sub(time::OffsetDateTime::now_utc().unix_timestamp());
     ensure!(
         (1..=super::MAX_DURATION).contains(&seconds),
@@ -289,5 +325,141 @@ mod tests {
         let g = mock(vec![Some((200, json!({"ready":true}))), Some(success)]);
         execute(&g, "a", &p).await.unwrap();
         assert_eq!(g.calls.borrow().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn reject_invalid_or_oversized_projection_before_transport() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let token = dir.path().join("token");
+        for value in [
+            "a..c",
+            "a.b.c.d",
+            "a.b.c\r\nX-Other: caller",
+            "a.b.=",
+            &format!("a.b.{}", "s".repeat(16381)),
+        ] {
+            fs::write(&token, value).await?;
+            assert!(bearer(&token).await.is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn https_worker_rotates_projection_and_never_repeats_an_uncertain_write() -> Result<()> {
+        use http_body_util::{BodyExt, Full};
+        use hyper::{
+            Request, Response,
+            body::{Bytes, Incoming},
+            service::service_fn,
+        };
+        use hyper_util::rt::TokioIo;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+
+        let tmp = tempfile::tempdir()?;
+        let token = tmp.path().join("token");
+        fs::write(&token, "a.old.sig").await?;
+        let pair = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])?;
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![pair.cert.der().clone()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der()).into(),
+        )?;
+        let tls = TlsAcceptor::from(Arc::new(server));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?.to_string().parse()?;
+        let worker = Listener::open(addr, pair.cert.pem().as_bytes(), token.clone())?;
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        let serve = async move {
+            let (stream, _) = listener.accept().await?;
+            let stream = tls.accept(stream).await?;
+            let service = service_fn(move |r: Request<Incoming>| {
+                let path = token.clone();
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_eq!(r.method(), "POST");
+                    assert_eq!(r.uri(), "/v1alpha1/operations");
+                    assert_eq!(r.headers()["content-type"], "application/json");
+                    assert_eq!(
+                        r.headers()["authorization"],
+                        if n <= 1 {
+                            "Bearer a.old.sig"
+                        } else {
+                            "Bearer b.new.sig"
+                        }
+                    );
+                    let b = r.collect().await?.to_bytes();
+                    let body = api::parse_object(&b)?;
+                    let value = match n {
+                        0 => {
+                            assert_eq!(body, json!({"attempt":"probe"}));
+                            return Ok::<_, anyhow::Error>(
+                                Response::builder()
+                                    .status(307)
+                                    .header("location", "/other")
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::new()))?,
+                            );
+                        }
+                        1 => {
+                            assert_eq!(body, json!({"attempt":"a"}));
+                            let next = path.with_extension("new");
+                            fs::write(&next, "b.new.sig").await?;
+                            fs::rename(next, path).await?;
+                            json!({"ready":true})
+                        }
+                        2 => {
+                            assert_eq!(body, json!({"attempt":"a","proposal":proposal()}));
+                            response(200, "approved").unwrap().1
+                        }
+                        3 => {
+                            assert_eq!(
+                                body,
+                                json!({"attempt":"a","proposal":proposal(),"operationId":"op41"})
+                            );
+                            anyhow::bail!("reply lost after dispatch");
+                        }
+                        _ => panic!("unexpected retry"),
+                    };
+                    Ok::<_, anyhow::Error>(
+                        Response::builder()
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from(value.to_string())))?,
+                    )
+                }
+            });
+            let result = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+            assert!(result.is_err());
+            // A retry would need a fresh TCP connection.
+            assert!(
+                timeout(Duration::from_millis(150), listener.accept())
+                    .await
+                    .is_err()
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        let p = proposal();
+        let (server, reply) = timeout(Duration::from_secs(5), async {
+            tokio::join!(serve, async {
+                assert!(worker.submit(&json!({"attempt":"probe"})).await.is_err());
+                execute(&worker, "a", &p).await
+            })
+        })
+        .await?;
+        server?;
+        assert_eq!(count.load(Ordering::SeqCst), 4);
+        assert_eq!(reply.unwrap_err().to_string(), "dispatch outcome unknown");
+        Ok(())
     }
 }

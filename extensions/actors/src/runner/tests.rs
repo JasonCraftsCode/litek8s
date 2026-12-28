@@ -221,11 +221,15 @@ fn gateway_binds_projection_then_consumes_one_request() -> Result<()> {
     let (signer, keys) = signing_key("bridge")?;
     let mut header = Header::new(Algorithm::ES256);
     header.kid = Some("cluster".into());
+    // Match litek8s sa_token::claims and egress::bind_claims. The
+    // production signer omits typ and binds the Pod to its node.
+    header.typ = None;
     let token = json!({
         "iss":"https://kubernetes.default.svc.cluster.local","aud":[AUDIENCE],"nbf":1000,"iat":1000,"exp":1600,
         "sub":"system:serviceaccount:actors-jobs:agent-a",
+        "jti":"12345678-1234-5678-9123-456789012345",
         "kubernetes.io":{"namespace":"actors-jobs","serviceaccount":{"name":"agent-a","uid":"sa"},
-            "pod":{"name":"agent-a-123","uid":"p"}},
+            "pod":{"name":"agent-a-123","uid":"p"},"node":{"name":"worker","uid":"node-1"}},
         "litek8s.dev":{"route":"inventory","run":"run-1","attempt":"a","jobUid":"j"}
     });
     let body = json!({"attempt":"a","proposal":{"quantity":3},"operationId":"op41"});
@@ -246,6 +250,8 @@ fn gateway_binds_projection_then_consumes_one_request() -> Result<()> {
         ("/iss", json!("another")),
         ("/exp", json!(1003)),
         ("/kubernetes.io/pod/uid", json!("another")),
+        ("/kubernetes.io/node/name", json!("another")),
+        ("/exp", json!(1601)),
         ("/kubernetes.io/serviceaccount/uid", json!("another")),
         ("/litek8s.dev/route", json!("other")),
         ("/litek8s.dev/jobUid", json!("other")),
