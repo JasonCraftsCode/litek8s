@@ -1,5 +1,6 @@
-//! Single-server verifier. This is a separate administrator process. No
-//! Kubernetes credential, admission key or signing key crosses into a Job.
+//! Single-server verifier. Run under the cluster administrator, either
+//! separately or inside the opt-in site server. No Kubernetes credential,
+//! admission key or signing key crosses into a Job.
 mod admission;
 mod control;
 #[cfg(test)]
@@ -59,10 +60,12 @@ fn now() -> i64 {
 }
 
 fn load(path: &Path) -> Result<Value> {
+    read_object(&fs::File::open(path)?)
+}
+
+fn read_object(file: &fs::File) -> Result<Value> {
     let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(1_048_577)
-        .read_to_end(&mut bytes)?;
+    file.take(1_048_577).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= 1_048_576, "file too large");
     Ok(crate::api::parse_object(&bytes)?)
 }
@@ -519,7 +522,14 @@ impl Verifier {
 }
 
 pub fn serve(path: &Path) -> Result<()> {
-    let cfg: Config = serde_json::from_value(load(path)?)?;
+    serve_while(&fs::File::open(path)?, || true)
+}
+
+/// Host the verifier while the administrator's enrollment remains current.
+/// The site server can withdraw and replace its verifier without restarting
+/// the Kubernetes API. As on a standalone restart, old leases expire.
+pub fn serve_while(file: &fs::File, active: impl Fn() -> bool) -> Result<()> {
+    let cfg: Config = serde_json::from_value(read_object(file)?)?;
     cfg.placement.validate()?;
     ensure!(
         cfg.placement.namespace == "actors-jobs"
@@ -568,7 +578,7 @@ pub fn serve(path: &Path) -> Result<()> {
     let admission =
         rt.spawn(async move { admission::listen(listener, &cert, &key, gate, source).await });
     let control = control::listen(&verifier.cfg.socket)?;
-    loop {
+    while active() {
         ensure!(!admission.is_finished(), "admission listener stopped");
         if verifier.tick().is_err() {
             verifier.registry.adapter().assignments.borrow_mut().clear();
@@ -578,6 +588,10 @@ pub fn serve(path: &Path) -> Result<()> {
         }
         control::service(&control, &mut verifier)?;
     }
+    verifier.gate.lock().unwrap().clear();
+    admission.abort();
+    let _ = verifier.publish(&json!({}));
+    Ok(())
 }
 
 pub use control::request;

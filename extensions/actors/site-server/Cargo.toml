@@ -1,0 +1,28 @@
+[package]
+name = "litek8s-actor-site"
+version = "0.1.0-alpha.1"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Opt-in single-node litek8s server with independent actor workload verification"
+
+[workspace]
+
+[[bin]]
+name = "litek8s"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+litek8s = { path = "../../.." }
+litek8s-actors = { path = ".." }
+tokio = { version = "1", features = ["rt-multi-thread"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+# Match the bundled Linux server release profile, including verifier code.
+[profile.release]
+opt-level = "s"
+codegen-units = 1
