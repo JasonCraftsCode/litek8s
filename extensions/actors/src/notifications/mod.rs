@@ -320,5 +320,9 @@ mod delivery;
 mod ingress;
 mod trial;
 pub use trial::trial;
+mod service;
 #[cfg(test)]
 mod tests;
+mod wire;
+pub use service::serve;
+pub use wire::{receiver, webhook};

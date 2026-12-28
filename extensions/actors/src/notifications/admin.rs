@@ -98,7 +98,7 @@ pub(super) fn masked(c: &str, target: &str) -> Result<String> {
     Ok(format!("contact-{}", &digest(&(c, target))?[..12]))
 }
 
-fn outline(active: &Active, def: &Definition) -> Result<Value> {
+pub(super) fn outline(active: &Active, def: &Definition) -> Result<Value> {
     let b = &active.binding;
     let mut stages = vec![];
     for (stage, at) in def.route.steps() {
