@@ -134,6 +134,20 @@ class Verifier(unittest.TestCase):
         load = {1: b"payload\0", 2: attrs(be(1), be(0), be(12), be(2))}
         compare = {1: b"cmp\0", 2: attrs(be(1), be(0), attrs(b"\x08\x06"))}
         arp_guard([load, compare])
+        # Actual Fedora 45 / nft 1.1.6 NETLINK_NETFILTER attributes.
+        prefix = [{1: b"meta\0", 2: bytes.fromhex("08000200000000080800010000000001")},
+                  {1: b"cmp\0", 2: bytes.fromhex("080001000000000108000200000000000c0003000600010001000000")}]
+        if sys.byteorder == "little":
+            arp_guard(prefix + [
+                {1: b"payload\0", 2: bytes.fromhex("08000100000000010800020000000000080003000000000c0800040000000002")},
+                {1: b"cmp\0", 2: bytes.fromhex("080001000000000108000200000000000c0003000600010008060000")}])
+        native = [{1: b"meta\0", 2: attrs(be(1), be(8))},
+                  {1: b"cmp\0", 2: attrs(be(1), be(0), attrs(struct.pack("=H", 1)))}]
+        arp_guard(native + [load, compare])
+        with self.assertRaises(ValueError):
+            arp_guard(native)
+        with self.assertRaises(ValueError):
+            arp_guard(native + [{1: b"payload\0", 2: attrs(be(1), be(1), be(14), be(4))}, compare])
         arp_guard([{1: b"meta\0", 2: attrs(be(1), be(1))}, compare])
         for bad in [attrs(be(1), be(1), be(12), be(2)), attrs(be(2), be(0), be(12), be(2)),
                     attrs(be(1), be(0), be(10), be(2))]:

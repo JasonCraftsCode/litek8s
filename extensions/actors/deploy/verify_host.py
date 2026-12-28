@@ -136,21 +136,33 @@ def fields(raw):
 
 
 def arp_guard(expressions):
-    # First load a packet's EtherType, then compare that same register
-    # to ETH_P_ARP. Field offsets by themselves do not establish protocol.
+    # The compiler can first establish that the ingress device uses
+    # Ethernet framing (NFT_META_IIFTYPE == ARPHRD_ETHER, native u16).
+    # That condition alone never substitutes for an EtherType check.
+    def be(i):
+        return struct.pack("!I", i)
+
+    def equal(expr, register, expected):
+        require(register != be(0) and len(register) == 4 and expr[1] == b"cmp\0")
+        test = fields(expr[2])
+        require(set(test) == {1, 2, 3} and test[1] == register and test[2] == be(0)
+                and fields(test[3]) == {1: expected})
+
+    require(len(expressions) >= 2)
+    prefix = expressions[0]
+    if prefix[1] == b"meta\0" and fields(prefix[2]).get(2) == be(8):
+        data = fields(prefix[2])
+        require(set(data) == {1, 2} and len(expressions) >= 4)
+        equal(expressions[1], data[1], struct.pack("=H", 1))
+        expressions = expressions[2:]
     load, compare = expressions[:2]
-    be = lambda i: struct.pack("!I", i)
     key, data = load[1], fields(load[2])
     register = data[1]
-    require(register != be(0) and len(register) == 4)
     if key == b"payload\0":
         require(data == {1: register, 2: be(0), 3: be(12), 4: be(2)})
     else:
         require(key == b"meta\0" and data == {1: register, 2: be(1)})
-    require(compare[1] == b"cmp\0")
-    test = fields(compare[2])
-    require(set(test) == {1, 2, 3} and test[1] == register and test[2] == be(0)
-            and fields(test[3]) == {1: b"\x08\x06"})
+    equal(compare, register, b"\x08\x06")
 
 
 def kernel_arp(name, chain, handle):
