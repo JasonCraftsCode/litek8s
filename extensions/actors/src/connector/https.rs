@@ -10,7 +10,7 @@ use std::time::Duration;
 
 const LIMIT: usize = 64 * 1024;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Endpoint {
     url: String,
@@ -81,6 +81,25 @@ impl Peer {
 
     pub fn same_credential(&self, other: &Peer) -> bool {
         self.leaf == other.leaf
+    }
+
+    pub(crate) fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    pub(crate) async fn notify(&self, path: &str, body: &Value) -> Result<()> {
+        let bytes = serde_json::to_vec(body)?;
+        ensure!(bytes.len() <= LIMIT, "notification too large");
+        let reply = self
+            .client
+            .post(format!("{}{path}", self.origin))
+            .header(header::CONTENT_TYPE, "application/a2a+json")
+            .header("A2A-Version", "1.0")
+            .body(bytes)
+            .send()
+            .await?;
+        ensure!(reply.status().is_success(), "unconfirmed notification");
+        Ok(())
     }
 
     pub async fn post(&self, path: &str, body: &Value) -> Result<(u16, Value)> {

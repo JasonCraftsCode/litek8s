@@ -1,6 +1,7 @@
 //! Deliberately narrow A2A 1.0 JSON-RPC binding for the private inbox.
 //! Only canonical management requests enter the shared operation handlers.
 //! Client messages, context IDs and task IDs never act as credentials.
+mod push;
 use super::*;
 use crate::contract::{Proposal, digest};
 use std::collections::BTreeSet;
@@ -13,9 +14,12 @@ pub(super) const CARD: &str = "/v1alpha1/a2a/card";
 pub(super) struct Profile {
     authority: String,
     requesters: BTreeSet<String>,
+    callback: Option<push::Settings>,
+    #[serde(skip)]
+    worker: Option<push::Worker>,
 }
 impl Profile {
-    pub(super) fn check(&self, cfg: &Config) -> Result<()> {
+    pub(super) fn check(&mut self, cfg: &Config, base: &Path) -> Result<()> {
         ensure!(
             cfg.purpose == Purpose::Management
                 && cfg.allowed_hosts.contains(&self.authority)
@@ -26,13 +30,30 @@ impl Profile {
                     .any(|i| &i.subject == id && i.role == "requester")),
             "A2A requires a private authority and enrolled requesters"
         );
+        if let Some(callback) = &self.callback {
+            ensure!(
+                self.requesters.contains(&callback.subject),
+                "unregistered notification recipient"
+            );
+            self.worker = Some(push::Worker::prepare(callback, cfg, base)?);
+        }
         Ok(())
     }
-    fn card(&self) -> Value {
+    pub(super) fn pushes(&self) -> bool {
+        self.worker.is_some()
+    }
+    pub(super) async fn run(&self, app: &Arc<App>) -> Result<()> {
+        self.worker
+            .as_ref()
+            .context("missing notification worker")?
+            .run(app)
+            .await
+    }
+    fn card(&self, caller: &Caller) -> Value {
         json!({"name":"Inventory review","description":"Propose an inventory reservation and follow independent review.",
             "version":env!("CARGO_PKG_VERSION"),"supportedInterfaces":[{"url":format!("https://{}{PATH}",self.authority),
             "protocolBinding":"JSONRPC","protocolVersion":"1.0"}],
-            "capabilities":{"streaming":false,"pushNotifications":false},
+            "capabilities":{"streaming":false,"pushNotifications":self.worker.as_ref().is_some_and(|worker|worker.matches(caller))},
             "defaultInputModes":["application/json"],"defaultOutputModes":["application/json"],
             "skills":[{"id":"inventory.reserve@1","name":"Reservation review","description":"Request human review","tags":["inventory"]}],
             "securitySchemes":{"private":{"mtlsSecurityScheme":{}}},"securityRequirements":[{"schemes":{"private":{"list":[]}}}]})
@@ -135,6 +156,22 @@ async fn rpc(app: &Arc<App>, peer: Peer, c: &Caller, req: Rpc) -> Result<Reply> 
     let absent = || fault(id, -32001);
     let params = req.params;
     match req.method.as_str() {
+        "CreateTaskPushNotificationConfig"
+        | "GetTaskPushNotificationConfig"
+        | "ListTaskPushNotificationConfigs"
+        | "DeleteTaskPushNotificationConfig" => {
+            let Some(worker) = app
+                .a2a
+                .as_ref()
+                .and_then(|cfg| cfg.worker.as_ref())
+                .filter(|w| w.matches(c))
+            else {
+                return Ok(fault(id, -32003));
+            };
+            worker
+                .configure(app, peer, c, id, &req.method, params)
+                .await
+        }
         "SendMessage" => {
             let Ok(Send { message: m }) = serde_json::from_value(params) else {
                 return Ok(invalid());
@@ -260,7 +297,7 @@ pub(super) async fn handle(
         return forbidden();
     }
     if request.uri.path() == CARD && request.method == Method::GET {
-        return (StatusCode::OK, cfg.card());
+        return (StatusCode::OK, cfg.card(c));
     }
     if request.uri.path() != PATH
         || request.method != Method::POST

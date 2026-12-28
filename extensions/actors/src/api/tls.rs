@@ -52,7 +52,7 @@ fn provider(profile: Profile) -> Result<Arc<CryptoProvider>> {
     Ok(Arc::new(provider))
 }
 
-fn roots(ca: &Path) -> Result<RootCertStore> {
+pub(super) fn roots(ca: &Path) -> Result<RootCertStore> {
     let mut roots = RootCertStore::empty();
     for root in CertificateDer::pem_file_iter(ca).context("read actor CA")? {
         roots.add(root?).context("invalid actor CA")?;

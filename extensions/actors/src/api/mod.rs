@@ -138,8 +138,9 @@ impl Config {
             );
             *file = base.join(&*file);
         }
-        if let Some(profile) = &config.a2a {
-            profile.check(&config)?;
+        if let Some(mut profile) = config.a2a.take() {
+            profile.check(&config, base)?;
+            config.a2a = Some(profile);
         }
         Ok(config)
     }
@@ -175,14 +176,24 @@ impl Config {
     ) -> Result<()> {
         let internal = self.internal_listen;
         let app = self.app(handler)?;
-        let management = tls::listen(listener, tls.clone(), app.routes(app.purpose));
+        let management = async {
+            let serving = tls::listen(listener, tls.clone(), app.routes(app.purpose));
+            if let Some(profile) = app.a2a.as_ref().filter(|p| p.pushes()) {
+                tokio::select! {
+                    result = serving => result,
+                    result = profile.run(&app) => result,
+                }
+            } else {
+                serving.await
+            }
+        };
         if let Some(addr) = internal {
             let private = TcpListener::bind(addr)
                 .await
                 .context("bind actor internal listener")?;
             tokio::try_join!(
                 management,
-                tls::listen(private, tls, app.routes(Purpose::Internal))
+                tls::listen(private, tls.clone(), app.routes(Purpose::Internal))
             )?;
         } else {
             management.await?;
@@ -273,7 +284,7 @@ impl Management {
             .collect();
         let report = json!({"tlsProfile":config.tls_profile, "tlsVersion":"1.3", "keyExchangeGroups":groups,
              "clientCaSha256":hex::encode(Sha256::digest(std::fs::read(&config.client_ca)?)),
-             "roles":roles,"a2a":config.a2a.is_some(),"internalListener":execution,"mcp":!config.allowed_origins.is_empty(),
+             "roles":roles,"a2a":config.a2a.is_some(),"a2aNotifications":config.a2a.as_ref().is_some_and(a2a::Profile::pushes),"internalListener":execution,"mcp":!config.allowed_origins.is_empty(),
              "maxConnectionsPerListener":tls::MAX_CONNECTIONS,"maxRequests":REQUEST_SLOTS,"recoverySlots":RECOVERY_SLOTS});
         Ok(Self {
             config,
@@ -338,6 +349,10 @@ pub fn router(
     ensure!(
         config.tls_profile == tls::Profile::Standard,
         "hybridOnly requires the actor TLS listener"
+    );
+    ensure!(
+        !config.a2a.as_ref().is_some_and(a2a::Profile::pushes),
+        "notifications require the actor listener"
     );
     let app = config.app(Endpoint::Local(Arc::new(handler)))?;
     Ok(app.routes(app.purpose))
