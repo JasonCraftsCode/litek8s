@@ -4,6 +4,14 @@
 
 Envía cada solicitud a `POST /v1alpha1/actors/support/changes` por el servicio privado de gestión. Usa el certificado registrado de la persona correspondiente. El servicio obtiene el inquilino, la identidad y la función de la conexión. Los cambios requieren verificación humana independiente de menos de cinco minutos. Usa la revisión de permisos vigente, distinta de la revisión de propiedad.
 
+## Inscribir otro inquilino de gestión
+
+Configura `tenant` y `directoryFile` en la configuración del coordinador. La ruta es relativa a ese archivo. Parte del [directorio de ejemplo](directory.example.json) y usa el perfil `management`. Una instalación con directorio propio permite revisar solicitudes de inventario. El envío y las excepciones patrocinadas quedan desactivados. Solo la prueba integrada de `shop-8` permite omitir el directorio.
+
+Asigna a cada inquilino un servicio mTLS privado, su propia CA de actores, huellas de certificados y una base de inscripciones. Usa un certificado distinto para cada función. En `tlsConfig`, asocia cada `id` de persona y cada función declarada con una huella del mismo inquilino. Añade una credencial `operator` distinta. Cada persona usa un identificador estable `user/…`. Los nombres visibles pueden repetirse incluso en un mismo inquilino. Nunca selecciones al revisor por el nombre visible. Un testigo independiente opcional requiere una credencial exclusiva `service/auditor` con la función `auditor`.
+
+El directorio declara un cliente de inventario, un pedido, una revisión, un SKU, un propósito, almacenes permitidos y límites. Proporciona los miembros iniciales de los grupos y los revisores autorizados. No asigna propietarios. Invita al propietario y obtén su aceptación explícita para Support, Stock e Inventory. Comprueba `directoryDigest` y los límites en la verificación previa y en `GET /v1alpha1/integrations`. El registro fija la inscripción al arrancar. Editar el archivo no permite sustituir una instalación inscrita ni revertir un cambio revisado. Usa la ruta de gestión que se describe a continuación para cambiar permisos, miembros y revisores. Adapta los identificadores de prueba de los ejemplos a la instalación inscrita.
+
 ## Consultar, proponer y revisar
 
 1. Como operador, propietario de Support o revisor autorizado, envía `{"change":"inspectGovernance"}`. Examina `revision`, `pending`, `standing`, los padres y los revisores vigentes.

@@ -4,6 +4,14 @@
 
 Send each request below to `POST /v1alpha1/actors/support/changes` over the private management listener. Authenticate with the participant's pinned certificate. The service obtains the tenant, identity and role from the connection. Changes require independent human assurance less than five minutes old. Use the current grant revision, which is separate from the ownership revision.
 
+## Enroll another management tenant
+
+Set `tenant` and `directoryFile` in the coordinator configuration. The path is relative to that file. Start from [the directory example](directory.example.json) and use the `management` profile. A site with a custom directory can review inventory work. Dispatch and sponsored exceptions are disabled. Only the built-in `shop-8` trial can omit the directory.
+
+Give each tenant a private mTLS listener, actor CA, leaf pins and enrollment database. Use a separate certificate per role. In `tlsConfig`, match each person's `id` and each declared role to a pin in that tenant. Add a distinct `operator` credential. Every person uses a stable `user/…` ID. Duplicate display names are safe, including within one tenant. Never select a reviewer by display name. An optional independent witness requires a dedicated `service/auditor` credential with role `auditor`.
+
+The directory declares one inventory customer, order, revision, SKU, purpose, allowed warehouses and limits. It supplies the initial group memberships and eligible reviewers. It assigns no owners. Invite the owner and obtain explicit acceptance for Support, Stock and Inventory. Inspect `directoryDigest` and the limits during preflight and on `GET /v1alpha1/integrations`. The journal pins this enrollment at startup. Editing the file cannot replace an enrolled site or reset a reviewed change. Use the management route below for subsequent grants, membership and review changes. Adapt the trial IDs in the examples to the enrolled site.
+
 ## Inspect, propose and review
 
 1. As the operator, assigned Support owner or eligible reviewer send `{"change":"inspectGovernance"}`. Inspect `revision`, `pending`, `standing`, the parents and current reviewers.
@@ -18,7 +26,7 @@ Send each request below to `POST /v1alpha1/actors/support/changes` over the priv
 }
 ```
 
-3. Inspect the HTTP 202 response. It shows the proposed change, digest, caller gains and losses including alternate paths, descendants, pending and issued work, balances and destinations. The proposal grants nothing. Only one proposal can be pending at a time.
+3. Inspect the HTTP 202 response. It shows the proposed change, digest, caller gains and losses including alternate paths, descendants, pending and issued work, limits and destinations. The proposal grants nothing. Only one proposal can be pending at a time.
 4. As an independent reviewer authorized by current policy, inspect the stored proposal and send `{"change":"reviewGovernance","revision":1,"digest":"<returned digest>","decision":"approve"}` or use `refuse`. The author, affected beneficiary and Support owner cannot approve their own change. The review window is 300 seconds. A changed digest, stale authority or conflicting impact requires a new review.
 
 To contain exposure immediately, the owner or operator can use `revokeGovernance` with a reason, current revision and a disabling amendment. Review cannot widen access through this route. Expired grants are blocked at use and removed on the next coordinator transaction. Revocation and activation invalidate queued work, reservations and approvals for this actor tree. Cleanup and settlement remain separate. Issued effects keep their holds until reconciled.
