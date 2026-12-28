@@ -25,6 +25,7 @@ impl Cedar {
                 PolicySet::from_str_with_depth_limit(source, 32).context("Cedar text")?
             }
             Format::CedarJson => {
+                crate::api::parse_object(source.as_bytes()).context("strict Cedar JSON")?;
                 PolicySet::from_json_str_with_depth_limit(source, 32).context("Cedar JSON")?
             }
             _ => anyhow::bail!("incompatible Cedar format"),

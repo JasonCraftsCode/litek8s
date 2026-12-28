@@ -270,6 +270,7 @@ impl Catalog {
                 continue;
             }
             let request = ProviderRequest {
+                evaluator_version,
                 version: VERSION,
                 digest: &key,
                 mapping_revision: self.revision,
@@ -312,6 +313,7 @@ impl Catalog {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderRequest<'a> {
+    pub evaluator_version: &'a str,
     pub version: &'static str,
     pub digest: &'a str,
     pub mapping_revision: u64,

@@ -1,5 +1,7 @@
 //! Actor permission checks. These do not replace the coordinator's ownership,
 //! grant-chain, review, workload or accounting checks.
+mod provider;
+pub use provider::HttpProvider;
 mod catalog;
 pub use catalog::*;
 mod cedar;
@@ -164,7 +166,7 @@ impl From<Reason> for Outcome {
 
 enum Program {
     Cel(cel::Cel),
-    Cedar(cedar::Cedar),
+    Cedar(Box<cedar::Cedar>),
 }
 
 impl Program {
@@ -172,7 +174,7 @@ impl Program {
         ensure!(source.len() <= 16_384, "policy exceeds 16 KiB");
         Ok(match format.engine() {
             Engine::Cel => Self::Cel(cel::Cel::compile(check, format, source)?),
-            Engine::Cedar => Self::Cedar(cedar::Cedar::compile(check, format, source)?),
+            Engine::Cedar => Self::Cedar(Box::new(cedar::Cedar::compile(check, format, source)?)),
         })
     }
 
@@ -264,3 +266,6 @@ impl Engine {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod replacement;
