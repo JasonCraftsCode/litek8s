@@ -69,7 +69,10 @@ def sha(data):
 
 def digest(path):
     with path.open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
+        result = hashlib.sha256()
+        for piece in iter(lambda: source.read(1024 * 1024), b""):
+            result.update(piece)
+        return result.hexdigest()
 
 
 def fixture(case):
