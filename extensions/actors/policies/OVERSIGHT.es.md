@@ -58,6 +58,29 @@ Usa la revisión actual de asignación para cada cambio. Propón un alcance meno
 
 Ejecuta `dev/cargo test --locked --manifest-path extensions/actors/Cargo.toml --test tenants oversight::` desde la raíz del repositorio. Estas pruebas cubren mTLS privado, los tres tipos de supervisor y ciclos de autorización independientes. No certifican una imagen de producción, un productor de señales, la entrega externa ni el aislamiento del clúster.
 
+## Ejecutar el supervisor
+
+El ejemplo de proceso requiere una asignación para una ejecución concreta. Incluye `run` en la propuesta, concede los campos `marker` y `reason` y verifica `bindingDigest` en la vista previa. El emisor y el coordinador deben usar el mismo plan. Para instalar un plan distinto, incluye `"routePlan":{"path":"/private/route.yaml","sha256":"<64 hex>"}` dentro de `oversight` y en la raíz de la configuración del emisor. El hash corresponde a los bytes del archivo. Tras cambiar un destino o el calendario, revisa de nuevo las asignaciones afectadas. El emisor rechaza una publicación con otra huella.
+
+Monta en el contenedor únicamente el ejecutable, la configuración, la CA y la identidad mTLS combinada de `service/watch`. Ejecuta sin privilegios, sin credenciales de Kubernetes, sin volúmenes de aplicaciones ni acceso al diario. Sustituye los identificadores por los de la asignación aprobada.
+
+```json
+{"coordinator":{"url":"https://coordinator.actors-system.svc:8443","ca":"ca.pem","identity":"watch.pem"},
+ "assignment":"<assignment-id>","revision":1,"run":"support-41","generation":1,
+ "cancelOnFinding":true,"maxPolls":120}
+```
+
+Ejecuta `litek8s-actors supervise --config watch.json`. Cada consulta vuelve a comprobar la asignación. El supervisor cuenta transferencias distintas en los últimos 60 segundos y cita la evidencia. Solo pide cancelar si el coordinador confirma una retención vigente de la misma asignación. `stopping` indica que falta la prueba de destrucción. Consulta la bandeja del revisor para conocer el resultado. Tras verificar la limpieza, usa la revisión y la huella de la bandeja con `resolveOversight` y `verified_cleanup`. Para una falsa alarma, el revisor debe verificar la carga actual y la cobertura antes de usar `false_positive`.
+
+El [verificador](../deploy/verifier.es.md) recibe señales clasificadas del administrador. Configura por separado [el testigo y los relés](../AUDIT.es.md). El ensayo de proceso se ejecuta en la CI. Para la variante con contenedores, prepara un servidor Docker Linux desechable, sin montajes del host. Usa la imagen Alpine fijada en [el controlador](../tests/site/oversight_containers.py), instala las herramientas de compilación, Bash, Python 3 y OpenSSL y copia la revisión a `/src` dentro del contenedor de compilación. Compila todos los binarios de depuración con `dev/cargo build --locked --manifest-path extensions/actors/Cargo.toml --bins`. Conecta el contenedor únicamente a una red Docker interna. En el host, verifica el contexto, el nombre del motor y el socket Unix explícito en `DOCKER_HOST`. Ejecuta desde la raíz del repositorio.
+
+```sh
+python3 -IB extensions/actors/tests/site/oversight_containers.py \
+  --engine "$DISPOSABLE_ENGINE" --builder "$BUILDER" --target aarch64-unknown-linux-musl
+```
+
+Para amd64 usa `x86_64-unknown-linux-musl`. La prueba comprueba las observaciones de dos cargas, la retirada en vivo, la entrega local y la reconstrucción después de detener el supervisor. Emplea procesos reales en contenedores, decisiones de denegación sintéticas y pruebas firmadas de un clúster simulado.
+
 ## Reconstruir un incidente sin conexión
 
 Recopila las páginas del testigo hasta la última limpieza y el último recibo pertinente. Ejecuta `litek8s-actors witness --config <witness.json> --export` en el entorno independiente del testigo. Entrega a un investigador autorizado la exportación JSON protegida y la clave pública fijada de forma independiente. El lector no necesita clave de firma ni supervisor activo.

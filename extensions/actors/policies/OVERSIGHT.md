@@ -58,6 +58,29 @@ Use the current assignment revision for every change. Propose narrower settings 
 
 Run `dev/cargo test --locked --manifest-path extensions/actors/Cargo.toml --test tenants oversight::` from the checkout root. These tests exercise private mTLS, all three supervisor kinds and independent grant lifecycles. They do not certify a production image, a signal producer, external delivery or cluster isolation.
 
+## Run a supervisor
+
+The example process needs an assignment for a single run. Include `run` in the proposal, grant the fields `marker` and `reason` and check `bindingDigest` in the preview. The sender and coordinator must use the same plan. To install an alternate plan, include `"routePlan":{"path":"/private/route.yaml","sha256":"<64 hex>"}` inside `oversight` and at the top level of the sender configuration. Hash the raw file bytes. Review affected assignments again after changing a destination or schedule. The sender rejects a publication with a different digest.
+
+Give the container only the executable, configuration, CA and combined mTLS identity of `service/watch`. Run unprivileged, without Kubernetes credentials, application volumes or journal access. Substitute the identifiers from the approved assignment.
+
+```json
+{"coordinator":{"url":"https://coordinator.actors-system.svc:8443","ca":"ca.pem","identity":"watch.pem"},
+ "assignment":"<assignment-id>","revision":1,"run":"support-41","generation":1,
+ "cancelOnFinding":true,"maxPolls":120}
+```
+
+Run `litek8s-actors supervise --config watch.json`. Every poll rechecks the assignment. The supervisor counts distinct transfers over the preceding 60 seconds and cites its evidence. It requests cancellation only when the coordinator confirms an active hold for the same assignment. The `stopping` state still needs a destruction proof. Check the reviewer's inbox for the outcome. After verified cleanup, submit the inbox revision and digest with `resolveOversight` and `verified_cleanup`. For a false alarm the reviewer must verify current workload identity and coverage before using `false_positive`.
+
+The [site verifier](../deploy/verifier.md) accepts administrator-classified signals. Set up the [witness and relays](../AUDIT.md) separately. The process trial runs in CI. For the container variant, prepare a disposable Linux Docker engine without host mounts. Use the pinned Alpine image in the [driver](../tests/site/oversight_containers.py), install build tools, Bash, Python 3 and OpenSSL and copy the checkout into `/src` in the builder. Build all debug binaries with `dev/cargo build --locked --manifest-path extensions/actors/Cargo.toml --bins`. Connect the builder to an internal Docker network only. On the host verify the context, engine name and explicit Unix socket in `DOCKER_HOST`. Run from the repository root.
+
+```sh
+python3 -IB extensions/actors/tests/site/oversight_containers.py \
+  --engine "$DISPOSABLE_ENGINE" --builder "$BUILDER" --target aarch64-unknown-linux-musl
+```
+
+For amd64 use `x86_64-unknown-linux-musl`. The trial checks observations from two workloads, live withdrawal, local delivery and reconstruction after the supervisor stops. It uses real container processes, synthetic policy denials and signed fixture proofs for the cluster.
+
 ## Reconstruct an incident offline
 
 Collect the witness pages through the latest relevant cleanup and receipt. Use `litek8s-actors witness --config <witness.json> --export` in the separate witness environment. Give an authorized investigator the protected JSON export and the independently pinned public key. No signing key or live supervisor is needed for the reader.
