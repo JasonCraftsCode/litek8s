@@ -57,3 +57,29 @@ dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml --example po
 The default run compares the starter CEL catalog with Cedar and recompiles the original rules at a newer rollback revision. To supply two local files, append `-- --current old.json --candidate new.json`. The candidate must have a higher revision. The report lists source digests, reviewer changes, coverage and mismatches for 228 synthetic inputs across 19 assignments. It exits unsuccessfully on a changed decision or reason, an unavailable result or a failed rollback check. Inspect reviewer changes separately. Matching fixture decisions cannot prove that all inputs behave identically.
 
 The comparison rejects external assignments and opens no journal. Its output grants no authority. Activating a revision still requires independently authenticated people and a reviewed change.
+
+## Measure both native catalogs
+
+Run the [local benchmark](../examples/policy-bench.rs) from the checkout. It requires a release build on macOS or Linux. The tests also exercise mismatched answers, incomplete inputs, cross-tenant probes and the Linux memory parser.
+
+```sh
+dev/cargo test --locked --manifest-path extensions/actors/Cargo.toml --example policy-bench
+dev/cargo run --locked --release --manifest-path extensions/actors/Cargo.toml --example policy-bench
+```
+
+Each process loads CEL Policy YAML first and Cedar text second, both at revision 27. Each load starts with compact JSON in memory and includes parsing, catalog and schema validation, digest calculation and compilation. `firstLoadNs` records the first compilation of each engine in that process. `reloadNs` covers 30 fresh catalog builds. Both exclude file I/O, JSON generation and executable startup.
+
+The benchmark exercises one allow and one deny for each of 19 check and subject assignments. It verifies the expected result, reason and assignment metadata independently for each engine. A mismatch or unavailable answer fails the run. After one warm-up round, it keeps both catalogs resident and samples process memory once a second for five seconds. Append `-- --idle-seconds 300` for five minutes. Linux requires RSS and PSS from `/proc/self/smaps_rollup`. macOS reports RSS from `ps` and leaves PSS null.
+
+`evaluationNs` covers 200 rounds per catalog, with 3,800 allowed and 3,800 denied checks. Timing includes assignment resolution, input validation, native evaluation and construction of the decision record. Input creation and answer verification are outside the timer. Percentiles use nearest rank. No provider, journal, coordinator, workload or network is involved.
+
+### macOS arm64 sample
+
+The [three release runs](native-inventory-macos-arm64.json) on a shared Apple M4 Max report the following medians of the individual run statistics. All values in the table are microseconds.
+
+| Catalog | First load | Reload p50 | Check p50 | Check p95 | Check p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CEL Policy YAML | 631.875 | 141.083 | 5.208 | 5.459 | 6.625 |
+| Cedar text | 3,205.958 | 349.458 | 53.417 | 57.958 | 72.209 |
+
+Median idle RSS with both catalogs loaded was 14,768 KiB. Other builds ran on the host. Cedar p95 ranged from 56.333 to 137.542 µs, and one check took 45.108 ms. These short samples characterize the example process only. Whole-site capacity, Linux PSS and claim latency including a journal commit require separate measurements.

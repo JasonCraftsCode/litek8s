@@ -1,0 +1,306 @@
+{
+  "measuredOn": "2026-12-28",
+  "exampleCommit": "72b156311db49c560399e88a2b6a716f038a1aae",
+  "cpu": "Apple M4 Max",
+  "operatingSystem": "macOS 27.3.1",
+  "rustc": "1.99.0 (b940084d7 2026-09-28)",
+  "host": "aarch64-apple-darwin",
+  "exampleBytes": 10899264,
+  "command": "dev/cargo run --locked --release --manifest-path extensions/actors/Cargo.toml --example policy-bench",
+  "runs": [
+    {
+      "benchmark": "native-inventory-v1",
+      "os": "macos",
+      "arch": "aarch64",
+      "profile": "release",
+      "assignments": 19,
+      "warmupPerCatalog": 38,
+      "rounds": 200,
+      "bothLoadedIdle": {
+        "seconds": 5,
+        "rssKiB": {
+          "count": 5,
+          "p50": 14576,
+          "p95": 14576,
+          "p99": 14576,
+          "max": 14576
+        },
+        "pssKiB": null
+      },
+      "catalogs": [
+        {
+          "authority": "cel",
+          "format": "cel-policy-yaml",
+          "catalogDigest": "132f7d7ef82ba6f1f93421963ee6585b11eabe273a1e2c8d6993fad7ff2c6198",
+          "revision": 27,
+          "compactJsonBytes": 6239,
+          "firstLoadNs": 660666,
+          "reloadNs": {
+            "count": 30,
+            "p50": 142625,
+            "p95": 159041,
+            "p99": 243417,
+            "max": 243417
+          },
+          "evaluationNs": {
+            "all": {
+              "count": 7600,
+              "p50": 5208,
+              "p95": 5459,
+              "p99": 6625,
+              "max": 35084
+            },
+            "allow": {
+              "count": 3800,
+              "p50": 5250,
+              "p95": 5500,
+              "p99": 6709,
+              "max": 33917
+            },
+            "deny": {
+              "count": 3800,
+              "p50": 5084,
+              "p95": 5375,
+              "p99": 6417,
+              "max": 35084
+            }
+          }
+        },
+        {
+          "authority": "cedar",
+          "format": "cedar-text",
+          "catalogDigest": "63529f3ac3b8c2368189b2dc5135341df506a593aefd7e34fef296076c9e50cd",
+          "revision": 27,
+          "compactJsonBytes": 6663,
+          "firstLoadNs": 3205958,
+          "reloadNs": {
+            "count": 30,
+            "p50": 349458,
+            "p95": 605334,
+            "p99": 621291,
+            "max": 621291
+          },
+          "evaluationNs": {
+            "all": {
+              "count": 7600,
+              "p50": 53417,
+              "p95": 57958,
+              "p99": 72209,
+              "max": 154417
+            },
+            "allow": {
+              "count": 3800,
+              "p50": 54250,
+              "p95": 58709,
+              "p99": 74541,
+              "max": 134000
+            },
+            "deny": {
+              "count": 3800,
+              "p50": 51959,
+              "p95": 56209,
+              "p99": 69583,
+              "max": 154417
+            }
+          }
+        }
+      ]
+    },
+    {
+      "benchmark": "native-inventory-v1",
+      "os": "macos",
+      "arch": "aarch64",
+      "profile": "release",
+      "assignments": 19,
+      "warmupPerCatalog": 38,
+      "rounds": 200,
+      "bothLoadedIdle": {
+        "seconds": 5,
+        "rssKiB": {
+          "count": 5,
+          "p50": 15152,
+          "p95": 15152,
+          "p99": 15152,
+          "max": 15152
+        },
+        "pssKiB": null
+      },
+      "catalogs": [
+        {
+          "authority": "cel",
+          "format": "cel-policy-yaml",
+          "catalogDigest": "132f7d7ef82ba6f1f93421963ee6585b11eabe273a1e2c8d6993fad7ff2c6198",
+          "revision": 27,
+          "compactJsonBytes": 6239,
+          "firstLoadNs": 631875,
+          "reloadNs": {
+            "count": 30,
+            "p50": 141083,
+            "p95": 160959,
+            "p99": 241916,
+            "max": 241916
+          },
+          "evaluationNs": {
+            "all": {
+              "count": 7600,
+              "p50": 5209,
+              "p95": 5416,
+              "p99": 5542,
+              "max": 52666
+            },
+            "allow": {
+              "count": 3800,
+              "p50": 5250,
+              "p95": 5417,
+              "p99": 5625,
+              "max": 52666
+            },
+            "deny": {
+              "count": 3800,
+              "p50": 5167,
+              "p95": 5334,
+              "p99": 5458,
+              "max": 44625
+            }
+          }
+        },
+        {
+          "authority": "cedar",
+          "format": "cedar-text",
+          "catalogDigest": "63529f3ac3b8c2368189b2dc5135341df506a593aefd7e34fef296076c9e50cd",
+          "revision": 27,
+          "compactJsonBytes": 6663,
+          "firstLoadNs": 7160250,
+          "reloadNs": {
+            "count": 30,
+            "p50": 390791,
+            "p95": 605458,
+            "p99": 606792,
+            "max": 606792
+          },
+          "evaluationNs": {
+            "all": {
+              "count": 7600,
+              "p50": 57666,
+              "p95": 137542,
+              "p99": 529791,
+              "max": 45107833
+            },
+            "allow": {
+              "count": 3800,
+              "p50": 59167,
+              "p95": 138208,
+              "p99": 529791,
+              "max": 45107833
+            },
+            "deny": {
+              "count": 3800,
+              "p50": 56541,
+              "p95": 135291,
+              "p99": 501417,
+              "max": 16793500
+            }
+          }
+        }
+      ]
+    },
+    {
+      "benchmark": "native-inventory-v1",
+      "os": "macos",
+      "arch": "aarch64",
+      "profile": "release",
+      "assignments": 19,
+      "warmupPerCatalog": 38,
+      "rounds": 200,
+      "bothLoadedIdle": {
+        "seconds": 5,
+        "rssKiB": {
+          "count": 5,
+          "p50": 14768,
+          "p95": 14768,
+          "p99": 14768,
+          "max": 14768
+        },
+        "pssKiB": null
+      },
+      "catalogs": [
+        {
+          "authority": "cel",
+          "format": "cel-policy-yaml",
+          "catalogDigest": "132f7d7ef82ba6f1f93421963ee6585b11eabe273a1e2c8d6993fad7ff2c6198",
+          "revision": 27,
+          "compactJsonBytes": 6239,
+          "firstLoadNs": 625125,
+          "reloadNs": {
+            "count": 30,
+            "p50": 140917,
+            "p95": 157500,
+            "p99": 241750,
+            "max": 241750
+          },
+          "evaluationNs": {
+            "all": {
+              "count": 7600,
+              "p50": 5167,
+              "p95": 5583,
+              "p99": 7458,
+              "max": 26792
+            },
+            "allow": {
+              "count": 3800,
+              "p50": 5250,
+              "p95": 5625,
+              "p99": 7416,
+              "max": 26417
+            },
+            "deny": {
+              "count": 3800,
+              "p50": 5125,
+              "p95": 5375,
+              "p99": 7459,
+              "max": 26792
+            }
+          }
+        },
+        {
+          "authority": "cedar",
+          "format": "cedar-text",
+          "catalogDigest": "63529f3ac3b8c2368189b2dc5135341df506a593aefd7e34fef296076c9e50cd",
+          "revision": 27,
+          "compactJsonBytes": 6663,
+          "firstLoadNs": 2866500,
+          "reloadNs": {
+            "count": 30,
+            "p50": 347625,
+            "p95": 385583,
+            "p99": 631750,
+            "max": 631750
+          },
+          "evaluationNs": {
+            "all": {
+              "count": 7600,
+              "p50": 53250,
+              "p95": 56333,
+              "p99": 63583,
+              "max": 127250
+            },
+            "allow": {
+              "count": 3800,
+              "p50": 53959,
+              "p95": 57000,
+              "p99": 65417,
+              "max": 127250
+            },
+            "deny": {
+              "count": 3800,
+              "p50": 51500,
+              "p95": 55167,
+              "p99": 62166,
+              "max": 100916
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

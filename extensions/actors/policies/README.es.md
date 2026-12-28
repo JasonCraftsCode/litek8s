@@ -57,3 +57,29 @@ dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml --example po
 La ejecución predeterminada compara el catálogo inicial de CEL con Cedar y recompila las reglas originales con una revisión posterior para comprobar la reversión. Para proporcionar dos archivos locales, añada `-- --current old.json --candidate new.json`. La propuesta debe tener una revisión superior. El informe incluye los resúmenes de las fuentes, los cambios de revisores, la cobertura y las diferencias para 228 entradas sintéticas en 19 asignaciones. El proceso devuelve un error si cambia una decisión o un motivo, si un resultado no está disponible o si falla la comprobación de reversión. Examine los cambios de revisores por separado. La coincidencia de las pruebas no demuestra que todas las entradas se comporten igual.
 
 La comparación rechaza asignaciones externas y no abre ningún diario. Su resultado no otorga autoridad. Para activar una revisión siguen haciendo falta personas autenticadas de forma independiente y un cambio revisado.
+
+## Medir ambos catálogos nativos
+
+Ejecute la [prueba local](../examples/policy-bench.rs) desde la raíz del repositorio. Requiere una compilación de producción en macOS o Linux. Las pruebas también cubren respuestas incorrectas, datos incompletos, consultas entre inquilinos y el lector de memoria de Linux.
+
+```sh
+dev/cargo test --locked --manifest-path extensions/actors/Cargo.toml --example policy-bench
+dev/cargo run --locked --release --manifest-path extensions/actors/Cargo.toml --example policy-bench
+```
+
+Cada proceso carga primero CEL Policy YAML y después Cedar en texto, ambos en la revisión 27. Cada carga parte de JSON compacto en memoria e incluye el análisis, la validación del catálogo y del esquema, el cálculo del resumen y la compilación. `firstLoadNs` registra la primera compilación de cada motor en ese proceso. `reloadNs` cubre 30 compilaciones nuevas del catálogo. Ambas medidas excluyen el acceso a archivos, la generación de JSON y el arranque del ejecutable.
+
+La prueba comprueba una autorización y una denegación para cada una de las 19 combinaciones de comprobación y tipo de sujeto. Verifica el resultado previsto, el motivo y los metadatos de la asignación de manera independiente para cada motor. Una discrepancia o una respuesta no disponible hace fallar la ejecución. Tras una ronda de calentamiento, mantiene los dos catálogos en memoria y mide el proceso cada segundo durante cinco segundos. Añada `-- --idle-seconds 300` para medir durante cinco minutos. Linux requiere RSS y PSS de `/proc/self/smaps_rollup`. macOS obtiene RSS de `ps` y deja PSS en nulo.
+
+`evaluationNs` cubre 200 rondas por catálogo, con 3.800 autorizaciones y 3.800 denegaciones. El tiempo incluye la resolución de la asignación, la validación de entradas, la evaluación nativa y la construcción del registro de decisión. La creación de entradas y la verificación de respuestas quedan fuera del intervalo. Los percentiles usan el rango más próximo. No intervienen proveedores, diario, coordinador, cargas de trabajo ni red.
+
+### Muestra en macOS arm64
+
+Las [tres ejecuciones de producción](native-inventory-macos-arm64.json) en un Apple M4 Max compartido dieron las siguientes medianas de las estadísticas de cada ejecución. Todos los valores de la tabla están en microsegundos.
+
+| Catálogo | Primera carga | Recarga p50 | Comprobación p50 | Comprobación p95 | Comprobación p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CEL Policy YAML | 631,875 | 141,083 | 5,208 | 5,459 | 6,625 |
+| Cedar en texto | 3.205,958 | 349,458 | 53,417 | 57,958 | 72,209 |
+
+La mediana del RSS en reposo con ambos catálogos cargados fue de 14.768 KiB. El equipo ejecutaba otras compilaciones. El p95 de Cedar osciló entre 56,333 y 137,542 µs y una comprobación duró 45,108 ms. Estas muestras breves solo caracterizan el proceso de ejemplo. La capacidad de todo el sitio, la PSS en Linux y la latencia de autorización con confirmación en el diario requieren mediciones independientes.
