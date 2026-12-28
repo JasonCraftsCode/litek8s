@@ -11,6 +11,7 @@ mod reconcile;
 pub use client::run;
 mod queue;
 mod template;
+pub mod worker;
 
 pub use queue::Queue;
 

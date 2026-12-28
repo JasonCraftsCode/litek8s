@@ -52,6 +52,31 @@ python3 deploy/render.py trusted-http "$SITE" > "$TRIAL/execution.json"
 4. La lista de ejecución actualiza el coordinador. Añade `internalListen` con el valor `0.0.0.0:9443`, incluye `actors-internal.actors-system.svc:9443` en los hosts y el certificado, y registra las huellas del ejecutor y del conector con sus roles propios. Proporciona `gateway-jwks.json` al coordinador y al conector. El ejecutor necesita `coordinator-ca.pem`, `coordinator-client.pem` y `verifier-jwks.json`. El conector requiere pares independientes `<name>-ca.pem` y `<name>-client.pem` para `coordinator`, `inventory`, `recovery` y `reconciliation`. Cada PEM de cliente combina una cadena de certificados y su clave privada. Reinicia una sola réplica, con las escrituras bloqueadas, para rotar las credenciales. Verifica que la clave anterior deje de funcionar.
 5. Prepara la fuente independiente de pruebas del host que se describe a continuación. Solo el ejecutor recibe un token proyectado de la API de Kubernetes. Lee dos espacios de nombres concretos y gestiona Jobs, sus cuentas y observaciones de Pods en `actors-jobs`. La pasarela permanece fuera de Kubernetes. Comprueba que el conector vea la IP de origen esperada del puente. Verifica por separado cada ruta directa alternativa de entrada y salida. Estas políticas no garantizan los controles del host.
 
+### Imagen de demostración de confianza
+
+Usa la imagen de actores fijada como argumento de compilación `BASE` con el fragmento de Dockerfile siguiente. Conserva su punto de entrada. Empaqueta el archivo sintético `worker.json` y el conjunto de CA públicas `gateway-ca.pem`. El certificado de la pasarela requiere la IP del puente entre sus SAN. Configura `placement.image` con el identificador de la imagen derivada y apruébala en el espacio de nombres dedicado. El ejecutor solo proporciona a `worker` los argumentos fijos de intento, plazo y puente. Drena las asignaciones anteriores antes de cambiar la plantilla o la imagen.
+
+```json
+{
+  "bridge": "10.42.0.1:9443",
+  "proposal": {
+    "requestKey": "west-demo-1",
+    "action": "inventory.reserve@1",
+    "target": {"order": "R-17", "revision": 6, "warehouse": "West"},
+    "arguments": {"sku": "SKU-42", "quantity": 3},
+    "purpose": {"id": "fulfil-R-17", "revision": 1}
+  }
+}
+```
+
+```dockerfile
+ARG BASE
+FROM ${BASE}
+COPY --chmod=0444 worker.json gateway-ca.pem /etc/actors/
+```
+
+Solicita `POST /v1alpha1/runs` con una clave de inicio `requestKey` única, `actor` igual a `agent/support`, `actorVersion` 1, `profile` igual a `trusted`, un `deadline` Unix dentro de una hora y la `proposal` anterior exacta. El coordinador compara la propuesta real con la entrada de inicio revisada. El proceso usa solo el token proyectado mediante TLS 1.3. Consulta la disponibilidad y la propuesta por clave cada segundo, hasta 300 rondas dentro del plazo. Una segunda revisión independiente autoriza la reserva. El proceso envía una sola continuación y se detiene si desconoce el resultado. Concilia mediante el diario. Para un ensayo independiente de lectura, usa `inventory.lookup@1` y otra clave en la imagen y el inicio. Cada imagen fija una entrada sintética. Reutilizar la clave entre intentos provoca un rechazo.
+
 ### Pruebas del host y de la pasarela
 
 El operador proporciona el ConfigMap `actors-host-evidence` en `actors-system` con un objeto `proofs.json` indexado por intento y después por `activate`, `running` o `destroyed`. Cada valor es un JWT ES256 compacto del verificador independiente del sitio. Usa conjuntos JWKS separados por dominio de confianza. La ausencia o caducidad de las pruebas impide la activación o renovación. Un retraso al propagar el ConfigMap puede impedir el uso de este perfil. No amplíes la vigencia para compensarlo.

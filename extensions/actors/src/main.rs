@@ -33,6 +33,15 @@ enum Command {
     Coordinator(Config),
     /// Reconcile assignments in one dedicated Job namespace.
     Runner(Config),
+    /// Run a single inventory task from a pinned, trusted demonstration image.
+    Worker {
+        #[arg(long)]
+        attempt: String,
+        #[arg(long)]
+        deadline: i64,
+        #[arg(long)]
+        bridge: std::net::SocketAddrV4,
+    },
     /// One request-bound inventory route.
     Connector(Config),
     /// Trusted gateway-side projection verifier and request signer.
@@ -66,6 +75,11 @@ async fn run() -> Result<()> {
         }
         Command::Preflight(c) => coordinator::preflight(&c.config)?,
         Command::Coordinator(c) => return coordinator::run(&c.config).await,
+        Command::Worker {
+            attempt,
+            deadline,
+            bridge,
+        } => return runner::worker::run(&attempt, deadline, bridge).await,
         Command::Runner(c) => return runner::run(&c.config).await,
         Command::Connector(c) => return connector::run(&c.config).await,
         Command::Bridge(c) => return runner::gateway::run(&c.config).await,

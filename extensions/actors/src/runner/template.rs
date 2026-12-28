@@ -20,6 +20,7 @@ impl Assignment {
                 "seccompProfile":{"type":"RuntimeDefault"},"appArmorProfile":{"type":"RuntimeDefault"}},
             "containers":[{
                 "name":"agent","image":self.placement.image,"imagePullPolicy":"IfNotPresent",
+                "args":["worker","--attempt",self.attempt,"--deadline",self.deadline.to_string(),"--bridge",self.placement.bridge.to_string()],
                 "terminationMessagePath":"/dev/termination-log","terminationMessagePolicy":"File",
                 "workingDir":"/workspace","resources":{"requests":limits,"limits":limits},
                 "securityContext":{"readOnlyRootFilesystem":true,"allowPrivilegeEscalation":false,

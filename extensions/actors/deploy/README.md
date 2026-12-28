@@ -52,6 +52,31 @@ python3 deploy/render.py trusted-http "$SITE" > "$TRIAL/execution.json"
 4. The execution List updates the coordinator. Add `internalListen` set to `0.0.0.0:9443`, add `actors-internal.actors-system.svc:9443` to its hosts and certificate, and enroll the runner and connector pins under their own roles. Supply `gateway-jwks.json` to coordinator and connector. The runner needs `coordinator-ca.pem`, `coordinator-client.pem` and `verifier-jwks.json`. The connector needs separate `<name>-ca.pem` and `<name>-client.pem` pairs for `coordinator`, `inventory`, `recovery` and `reconciliation`. Each client PEM combines one certificate chain and private key. Restart one fenced replica to rotate service credentials. Verify denial with the old key.
 5. Provision the independent host verifier feed below. Only the runner gets a projected Kubernetes API token. It reads two named namespaces and manages Jobs, owned accounts and Pod observations in `actors-jobs`. The gateway remains outside Kubernetes. Check the connector sees the expected bridge source IP. Verify every direct alternate ingress and egress path separately. The policies here cannot guarantee host controls.
 
+### Trusted demonstration image
+
+Use the pinned actor image as the build argument `BASE` with the Dockerfile fragment below. Preserve its entrypoint. Package the following synthetic `worker.json` and the public CA bundle `gateway-ca.pem`. The gateway certificate needs the bridge IP in its SANs. Set `placement.image` to the digest of this derived image and approve it in the dedicated namespace. The runner supplies fixed `worker` arguments for attempt, deadline and bridge only. Drain older assignments before changing the template or image.
+
+```json
+{
+  "bridge": "10.42.0.1:9443",
+  "proposal": {
+    "requestKey": "west-demo-1",
+    "action": "inventory.reserve@1",
+    "target": {"order": "R-17", "revision": 6, "warehouse": "West"},
+    "arguments": {"sku": "SKU-42", "quantity": 3},
+    "purpose": {"id": "fulfil-R-17", "revision": 1}
+  }
+}
+```
+
+```dockerfile
+ARG BASE
+FROM ${BASE}
+COPY --chmod=0444 worker.json gateway-ca.pem /etc/actors/
+```
+
+Request `POST /v1alpha1/runs` with a unique launch `requestKey`, `actor` set to `agent/support`, `actorVersion` 1, `profile` set to `trusted`, a Unix `deadline` within one hour and the exact `proposal` above. The coordinator compares the actual proposal with the reviewed launch input. The worker uses only the projected bearer over TLS 1.3. It polls readiness and the keyed proposal once a second for up to 300 rounds within the deadline. A second independent review authorizes the reservation. The worker sends one continuation and stops on an unknown outcome. Reconcile through the journal. For a separate lookup trial, use `inventory.lookup@1` and a distinct request key in both image and launch. One image pins one synthetic input. Reusing the same key across attempts fails.
+
 ### Host and gateway evidence
 
 The operator supplies ConfigMap `actors-host-evidence` in `actors-system` with a `proofs.json` object indexed first by attempt and then by `activate`, `running` or `destroyed`. Each value is a compact ES256 JWT from the independent site verifier. Use separate JWKS sets for each trust domain. Missing or stale evidence blocks activation or renewal. Delayed ConfigMap propagation may make this profile unavailable. Do not extend the evidence lifetime to compensate.
