@@ -1,0 +1,29 @@
+{
+  "postgres": "postgres (PostgreSQL) 17.11",
+  "tls": "1.3, client certificates",
+  "management": {
+    "profile": "management",
+    "engine": "cedar",
+    "starts": 3,
+    "claims": 0,
+    "sharing": "reviewed then revoked",
+    "rotation": "old pin refused",
+    "status": "cancelled",
+    "supportOwner": "user/ren",
+    "childReservations": 1,
+    "childExecutions": 0
+  },
+  "concurrentClaimsPerRace": [
+    1,
+    1
+  ],
+  "heldMicrosPerRace": [
+    100,
+    100
+  ],
+  "droppedCommitReply": "one claim, resend denied",
+  "afterRevocation": 0,
+  "offlinePublish": "refused",
+  "replacement": "verified physical backup",
+  "wrongRootHostRoleEpochFormatDigest": "refused"
+}
