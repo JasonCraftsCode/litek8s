@@ -1,0 +1,16 @@
+{
+  "registration": {
+    "enabled": true,
+    "tenant": "north",
+    "issuer": "https://identity.example/auth/v1",
+    "apiAudience": "https://actors.example/v1alpha1",
+    "mcpAudience": "https://actors.example/mcp",
+    "actorClient": "actor-login",
+    "clusterClient": "kubernetes",
+    "assuranceContext": "passkey",
+    "maxFactAge": 30,
+    "maxKeyAge": 60,
+    "allowedResources": ["https://actors.example/v1alpha1", "https://actors.example/mcp"]
+  },
+  "snapshotFile": "issuer-state.json"
+}
