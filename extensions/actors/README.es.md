@@ -91,3 +91,12 @@ La migración a la versión 2 del diario conserva las reservas anteriores. Haz u
 ## Empaquetado
 
 El [flujo de CI](../../.github/workflows/actors.yml) prueba el paquete independiente. Las compilaciones manuales y las etiquetas de versión coincidentes empaquetan binarios estáticos de Linux, sumas de verificación e imágenes basadas en scratch. El [Dockerfile](Dockerfile) espera `dist/litek8s-actors-linux-amd64` o `dist/litek8s-actors-linux-arm64`. La compilación local no publica versiones. Un Job de confianza usa una imagen fijada aparte con su tarea sintética inmutable y la CA pública de la pasarela.
+
+Para una etiqueta de versión `actors-v`, el flujo firma la procedencia de ambos conjuntos de artefactos Linux cuando pasa la matriz de pruebas. Las compilaciones manuales y las copias locales no están firmadas. Descarga el artefacto completo de una arquitectura en un directorio vacío bajo control del operador. Obtén el repositorio, la etiqueta y el identificador completo de la revisión aprobada por un canal independiente. Usa una copia de confianza del [verificador de versiones](ci/verify_release.py) y una versión de GitHub CLI que admita atestaciones antes de cargar la imagen o ejecutar cualquier artefacto.
+
+```sh
+python3 -IB ci/verify_release.py "$STAGED_ARTIFACTS" --architecture arm64 \
+  --repository "$TRUSTED_REPOSITORY" --tag "$APPROVED_TAG" --commit "$APPROVED_COMMIT"
+```
+
+Usa `amd64` para x86_64. Repite la verificación tras cambios de confianza, incluso para el contenido de la caché. Mantén el directorio privado e intacto hasta el uso. La comprobación cubre el archivo de imagen exportado. Una copia en un registro sigue necesitando la huella de imagen y el permiso de carga aprobados por el sitio. La publicación y el despliegue son decisiones independientes del operador.

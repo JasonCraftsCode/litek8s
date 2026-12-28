@@ -91,3 +91,12 @@ Migration to journal schema 2 preserves earlier reservations. Back up the journa
 ## Packaging
 
 The [workflow](../../.github/workflows/actors.yml) tests the independent package. Manual and matching version-tag builds package static Linux binaries, checksums and saved scratch images. The [Dockerfile](Dockerfile) expects `dist/litek8s-actors-linux-amd64` or `dist/litek8s-actors-linux-arm64`. No release is published by a local build. A trusted Job uses a separately pinned image with its immutable synthetic task and public gateway CA.
+
+For an `actors-v` version tag, the workflow signs the build provenance of both Linux artifact sets after the test matrix passes. Manual builds and local copies are unsigned. Download one architecture's complete artifact into an empty, operator-controlled directory. Obtain the approved repository, tag and full source commit independently of that download. Use a trusted copy of the [release verifier](ci/verify_release.py) with GitHub CLI attestation support before loading the archive or executing any artifact.
+
+```sh
+python3 -IB ci/verify_release.py "$STAGED_ARTIFACTS" --architecture arm64 \
+  --repository "$TRUSTED_REPOSITORY" --tag "$APPROVED_TAG" --commit "$APPROVED_COMMIT"
+```
+
+Use `amd64` for x86_64. Repeat verification after a trust change, including for cached bytes. Keep the directory private and unchanged between verification and use. The check covers the saved archive. A registry copy still needs the site's independently approved image digest and workload grant. Publication and deployment are separate operator decisions.

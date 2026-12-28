@@ -100,3 +100,31 @@ jobs:
           name: actors-${{ runner.arch }}
           path: extensions/actors/dist
           if-no-files-found: error
+
+  attest:
+    needs: test
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'actors-v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      matrix:
+        arch: [X64, ARM64]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: actors-${{ matrix.arch }}
+          path: dist
+      - name: Verify the complete artifact set before signing
+        working-directory: dist
+        run: sha256sum --check --strict SHA256SUMS
+      - name: Attest actor binaries, host probe, image archive and checksums
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*-linux-*
+            dist/verify_host.py
+            dist/actors-*.tar.gz
+            dist/SHA256SUMS
