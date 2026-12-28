@@ -1,6 +1,7 @@
 //! Both management transports enter here with a verified, canonical caller.
 //! Operator settings select a deployment profile. A proposal cannot select a
 //! runner, policy implementation, account or tenant.
+mod children;
 mod execution;
 mod policies;
 mod succession;
@@ -68,6 +69,8 @@ struct Settings {
     evidence: Option<PathBuf>,
     #[serde(default, deserialize_with = "succession::verification_key")]
     departure_key: Option<ed25519_dalek::VerifyingKey>,
+    #[serde(default)]
+    child_rights: std::collections::BTreeSet<String>,
     engine: Option<Engine>,
     policy_config: Option<policies::Config>,
     #[serde(skip)]
@@ -114,6 +117,7 @@ impl Settings {
             }
             _ => anyhow::bail!("unsupported profile"),
         }
+        cfg.check_child_rights()?;
         if let Some(config) = cfg.policy_config.take() {
             ensure!(
                 cfg.engine.is_none(),
@@ -177,6 +181,17 @@ impl Settings {
             &cfg.database,
             cfg.placement.is_some(),
         )?;
+        if !cfg.child_rights.is_empty() {
+            let roles = transport.report["roles"]
+                .as_array()
+                .context("transport roles")?;
+            for role in ["service", "reviewer", "recovery"] {
+                ensure!(
+                    roles.iter().any(|v| v == role),
+                    "missing child reservation identity for {role}"
+                );
+            }
+        }
         cfg.transport = transport.report.clone();
         Ok((cfg, transport))
     }
@@ -192,6 +207,7 @@ impl Settings {
             "journal":"sqlite","placement":self.placement,
             "permissions":if self.placement.is_some(){vec!["runner:Jobs","runner:ServiceAccounts","runner:SelfSubjectAccessReview","verifier:assignedPod"]}else{vec![]},
             "podManagement":self.pod_capabilities(),
+            "childReservations":{"rights":self.child_rights,"execution":false},
             "saas":if self.placement.is_some(){"synthetic-native-inventory"}else{"disabled"},
             "dispatch":self.placement.is_some(),"limits":{"maxMicros":100,"units":3,"reviewSeconds":300},
             "disabled":{"untrusted":"microVM evidence required","publicIngress":"private profile",
@@ -227,6 +243,7 @@ impl Coordinator {
             tls_config: PathBuf::new(),
             engine: None,
             departure_key: None,
+            child_rights: Default::default(),
             policy_config: None,
             active_policy: None,
             transport: Value::Null,
@@ -240,11 +257,20 @@ impl Coordinator {
         // The synthetic roles are installed explicitly. None of the three
         // actors starts with an accepted owner, including after first setup.
         a.owners.clear();
+        cfg.check_child_rights()?;
+        a.rights
+            .get_mut(SUPPORT)
+            .context("missing support actor")?
+            .extend(cfg.child_rights.iter().cloned());
         if let Some(runtime) = &cfg.active_policy {
             a.configure_catalog(&runtime.catalog)?;
         }
         db.enroll(&a)?;
         db.write(&cfg.tenant, 0, |s| {
+            ensure!(
+                cfg.matches_child_rights(&s.a),
+                "child grants differ from the enrolled journal"
+            );
             ensure!(
                 s.a.engine == a.engine && s.a.mapping() == a.mapping(),
                 "review a policy change before switching engines"
@@ -287,6 +313,31 @@ impl Coordinator {
             Ok(out)
         });
         match response {
+            Err(e) if e.to_string() == "child change" => {
+                // Failed writes roll back before the refusal is recorded.
+                if e.downcast_ref::<rusqlite::Error>()
+                    .is_some_and(|err| !matches!(err, rusqlite::Error::QueryReturnedNoRows))
+                {
+                    return Err(e);
+                }
+                let reply = match e.chain().nth(1).map(ToString::to_string).as_deref() {
+                    Some("invalid_input") => refuse(400, "invalid_input"),
+                    Some(
+                        "child key conflict"
+                        | "child template revision conflict"
+                        | "stale template"
+                        | "conflicting child receipt",
+                    ) => conflict(),
+                    _ => denied(),
+                };
+                db.write(&c.tenant, now, |s| {
+                    s.event(
+                        "refused",
+                        json!({"subject":c.subject,"interface":"children","status":reply.0}),
+                    )
+                })?;
+                Ok(reply)
+            }
             Err(e) if e.to_string() == "invalid_input" => Ok(refuse(400, "invalid_input")),
             Err(e)
                 if matches!(
@@ -315,6 +366,14 @@ impl Coordinator {
         let who = c.subject.as_str();
         let role = c.role.as_str();
         let tenant = &c.tenant;
+        if method == "POST" && parts == ["actors", "support", "changes"] && children::matches(&body)
+        {
+            if self.cfg.child_rights.is_empty() || s.locked || !self.cfg.matches_child_rights(&s.a)
+            {
+                return Ok(denied());
+            }
+            return children::apply(s, c, body).context("child change");
+        }
         if matches!(role, "runner" | "connector" | "recovery" | "gateway") {
             return self.execution(s, c, method, parts, body);
         }

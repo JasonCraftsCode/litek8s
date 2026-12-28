@@ -50,6 +50,12 @@ pub(super) fn allowed(purpose: Purpose, caller: &Caller, method: &str, path: &st
         (Purpose::Management, "POST", ["invitations", "accept"] | ["ownership", _, "accept"]) => {
             role == "owner"
         }
+        (Purpose::Management, "POST", ["actors", "support", "changes"]) => {
+            matches!(
+                role,
+                "operator" | "owner" | "reviewer" | "service" | "recovery"
+            )
+        }
         (Purpose::Management, "POST", ["actors"] | ["actors", _, "changes"]) => {
             matches!(role, "operator" | "owner")
         }

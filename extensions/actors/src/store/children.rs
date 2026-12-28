@@ -239,6 +239,28 @@ impl Site<'_> {
         Ok(accepted)
     }
 
+    /// Show the exact terms to the assigned owner or eligible reviewer.
+    /// This projection does not grant access to earlier templates or children.
+    pub(crate) fn child_template_view(&self, caller: &Caller) -> Result<Value> {
+        let accepted = self.current_template()?;
+        let who = self.a.person(&caller.subject);
+        ensure!(
+            caller.tenant == self.a.tenant
+                && self.a.human(who)
+                && match caller.role.as_str() {
+                    "owner" => who == accepted.owner,
+                    "reviewer" => self.a.reviewers.contains(who) && who != accepted.owner,
+                    _ => false,
+                },
+            "template access denied"
+        );
+        Ok(
+            json!({"template":accepted.template,"owner":accepted.owner,"digest":digest(&accepted)?,
+            "payer":self.a.payer,"ownershipRevision":self.a.owner_revision,
+            "actor":SUPPORT,"executionGranted":false}),
+        )
+    }
+
     /// Bounded templates require independent review. Only the exact owner-
     /// accepted digest is eligible. The reviewer cannot change the template.
     pub fn review_child_template(&self, caller: &Caller, pin: &str) -> Result<()> {
