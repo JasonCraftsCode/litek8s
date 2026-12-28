@@ -43,7 +43,9 @@ dev/cargo build --release            # release profile
 ```
 
 Release builds use Rust 1.100.1. The [Linux image](dev/release/rust-musl-image)
-pins both server architectures. The Dragonball helper uses its own toolchain.
+pins both server architectures. Linux release binaries use `codegen-units = 1`
+and `opt-level = "s"`. The [Dragonball build script](dev/microvm/build-vmm.sh)
+sets these defaults separately because it builds in Kata's workspace.
 
 Linux release, benchmark, and guest builds use `pgo/<Rust target>.profdata`
 when present in the checkout. For these builds, install Python 3.9+ and
@@ -79,6 +81,11 @@ Use `--no-default-features` for a minimal server, or select any of
 `docker`, `mcp` and `ui-launcher` explicitly. Add `--features tui` to
 embed the UI in the main executable. Run `dev/cargo test --features ui-client`
 to include the standalone UI tests.
+
+On Linux, `dev/cargo` builds the container monitor as a separate
+`litek8s-shim` executable. On AMD64, `litek8s` also runs inside microVMs
+as the guest service. The virtual machine monitor runs separately on the
+host as `litek8s-microvm-vmm`.
 
 The standalone TUI accepts the same options as `litek8s ui`. Local dev
 cluster actions use the `litek8s` executable beside it or on `PATH`. The

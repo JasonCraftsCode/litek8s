@@ -45,7 +45,9 @@ dev/cargo build --release            # perfil de release
 ```
 
 Las compilaciones de release usan Rust 1.100.1. La [imagen de Linux](../../dev/release/rust-musl-image)
-fija ambas arquitecturas del servidor. Dragonball usa su propia toolchain.
+fija ambas arquitecturas del servidor. Los binarios de release para Linux usan
+`codegen-units = 1` y `opt-level = "s"`. El [script de compilación de Dragonball](../../dev/microvm/build-vmm.sh)
+fija estos valores por separado porque compila en el workspace de Kata.
 
 Los builds de release, benchmarks y del guest de Linux usan
 `pgo/<target de Rust>.profdata` si el archivo está en el repositorio.
@@ -82,6 +84,11 @@ Usa `--no-default-features` para obtener un servidor mínimo, o selecciona
 `docker`, `mcp` y `ui-launcher` según lo que necesites. Añade `--features tui`
 para integrar la TUI en el ejecutable principal. Ejecuta
 `dev/cargo test --features ui-client` para incluir las pruebas de la TUI.
+
+En Linux, `dev/cargo` compila el monitor de contenedores como un ejecutable
+independiente llamado `litek8s-shim`. En AMD64, `litek8s` también se ejecuta
+dentro de las microVM como servicio del invitado. El monitor de máquinas
+virtuales se ejecuta por separado en el host como `litek8s-microvm-vmm`.
 
 La TUI independiente acepta las mismas opciones que `litek8s ui`. Para operar
 los clústeres de desarrollo locales, busca el ejecutable `litek8s` en su

@@ -15,7 +15,8 @@ The [training procedure](../../PGO.md) used `opt-level = "s"` and
 used its own counters, merged profile and role map. The release command
 was `dev/cargo build --release --locked --bin litek8s` with
 `LITEK8S_RELEASE=1` and `CARGO_PROFILE_RELEASE_STRIP=symbols`.
-The shim stayed unprofiled. The Dragonball profile was unchanged.
+The shim stayed unprofiled. The server runs preceded the separate
+[Dragonball qualification](#dragonball-launcher).
 
 ## ARM64
 
@@ -65,3 +66,21 @@ The cold smoke run timed out because the cached image lacked the requested
 tag. The [warmed smoke test](amd64/smoke.txt) passed on a fresh 512 MiB KVM
 guest with 178 successful Service probes. The six-node memory results above
 apply only to ARM64.
+
+## Dragonball launcher
+
+The AMD64 launcher and Dragonball used `codegen-units = 1` and
+`opt-level = "s"` for both [training and release](vmm/verification.txt).
+The [native KVM run](vmm/provenance.txt) used the server and shim from
+`21ebbb52` with the updated launcher wrapper, Rust 1.97.1 and LLVM 22.1.6.
+LLVM merged two dedicated VM profiles and one shared VM profile.
+The optimized IR showed nonzero entry counts in both
+[Dragonball](vmm/dragonball-probe.txt) and the
+[launcher](vmm/litek8s_microvm_vmm-probe.txt). There were no profile hash
+mismatch warnings. The release, diagnostic build and recompilation produced
+the same 12,989,568-byte static executable.
+
+The release passed one warm rollout in each mode. All 82 dedicated and
+49 shared Service requests succeeded, and all three helpers exited cleanly.
+These smoke tests establish functionality. Measuring memory savings would
+require a paired run with the previous launcher on the same fixture.

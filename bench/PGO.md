@@ -506,6 +506,9 @@ Guest PSS is already represented in the host working set.
 Use the release workflow's native Linux AMD64 Alpine environment, Rust
 1.97.1 and the matching llvm-tools component. The launcher has a different
 LLVM version from the server. Keep its raw and indexed profiles separate.
+`dev/microvm/build-vmm.sh` sets the same release defaults as the server
+inside Kata's workspace. Use `codegen-units = 1` and `opt-level = "s"` for
+both instrumentation and profile use. Retrain after changing either setting.
 Use a fresh output directory with a stock server, stock shim and matching
 guest assets. Supply the authorized shared RuntimeClass template for the
 shared run.
@@ -517,13 +520,15 @@ RUSTFLAGS=-Cprofile-generate=/run LITEK8S_VMM_PROFILE=off \
 
 LLVM writes `/run/default_%m.profraw` inside each launcher's jail.
 Set `PGO_VMM_PROFILE_NAME` to the expanded basename for that instrumented
-build. The qualification used `default_2767534203954801941_0.profraw`.
-A different module signature requires a new basename. The trainer holds
+build. To find the basename, run the instrumented launcher's `--version`
+in a disposable build container with an empty, writable `/run`. Discard that
+probe profile. The example below uses the signature from the December 27
+build. A different module signature requires a new basename. The trainer holds
 the file open across VM cleanup and verifies a zero wait status for every
 generation before copying counters. A missing or empty profile fails the run.
 
 ```sh
-export PGO_VMM_PROFILE_NAME=default_2767534203954801941_0.profraw
+export PGO_VMM_PROFILE_NAME=default_8940069246688611142_0.profraw
 bench/pgo-run.sh run "$out" stock microvm vmm-dedicated
 bench/pgo-run.sh run "$out" stock microvm-shared vmm-shared
 unset PGO_VMM_PROFILE_NAME
@@ -537,4 +542,5 @@ CARGO_TARGET_DIR=/work/target/dragonball dev/microvm/build-vmm.sh target/litek8s
 
 Use `LITEK8S_VMM_PROFILE=off` to build the baseline. Keep the host,
 guest and workload fixed, and alternate the launcher between paired runs.
-[AMD64 VMM results](results/2026-12-15-standalone-pgo/vmm.md)
+[AMD64 VMM qualification](results/2026-12-27-cgu-pgo/README.md#dragonball-launcher)
+and [earlier paired measurements](results/2026-12-15-standalone-pgo/vmm.md)

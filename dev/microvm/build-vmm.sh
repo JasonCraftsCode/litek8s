@@ -58,6 +58,10 @@ if [[ $profile != off && ( -f $profile || -n ${LITEK8S_VMM_PROFILE:-} ) ]]; then
     esac
 fi
 export LITEK8S_DRAGONBALL_REVISION=$revision
+# Kata's workspace does not inherit our Cargo.toml. Match the server's
+# release defaults for both instrumentation and profile use.
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}
+export CARGO_PROFILE_RELEASE_OPT_LEVEL=${CARGO_PROFILE_RELEASE_OPT_LEVEL:-s}
 export CARGO_PROFILE_RELEASE_STRIP=${CARGO_PROFILE_RELEASE_STRIP:-symbols}
 (
     cd "$source_dir"

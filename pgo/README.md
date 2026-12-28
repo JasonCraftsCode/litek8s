@@ -37,8 +37,10 @@ The [AMD64 profile](../bench/results/2026-12-27-cgu-pgo/amd64/receipt.json)
 weights the guest service, worker, follower, single node and leader in the ratio
 9:8:6:4:2. The guest service runs inside a dedicated KVM Pod during training.
 
-Dragonball uses Rust 1.97.1 and LLVM 22.1.6. Its independent profile covers
-two dedicated VMs and one shared VM. Use
+Dragonball uses Rust 1.97.1 and LLVM 22.1.6. Its
+[build script](../dev/microvm/build-vmm.sh) sets `codegen-units = 1` and
+`opt-level = "s"` in Kata's workspace. Its [separate training run](../bench/PGO.md#train-the-dragonball-launcher)
+covers two dedicated VMs and one shared VM. Use
 `bash dev/release/qualification-inputs.sh HEAD litek8s-microvm-vmm` for
 the helper digest. The standalone crun monitor ships without PGO because
 its trained build used more memory.
@@ -61,5 +63,5 @@ The release workflow performs these steps automatically.
 ```
 
 [Earlier server measurements](../bench/results/2026-12-26-native-pgo/README.md) ·
-[VMM measurements](../bench/results/2026-12-15-standalone-pgo/vmm.md) ·
+[VMM qualification](../bench/results/2026-12-27-cgu-pgo/README.md#dragonball-launcher) ·
 [Shim comparison](../bench/results/2026-12-15-standalone-pgo/shim.md)
