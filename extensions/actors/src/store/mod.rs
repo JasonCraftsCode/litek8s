@@ -312,21 +312,47 @@ impl Site<'_> {
         Ok(())
     }
     pub fn events(&self, after: i64) -> Result<Value> {
-        let mut stmt=self.db.prepare("SELECT payload,digest FROM audit WHERE tenant=?1 AND position>?2 ORDER BY position LIMIT 256")?;
+        let mut previous: String = if after == 0 {
+            String::new()
+        } else {
+            self.db
+                .query_row(
+                    "SELECT digest FROM audit WHERE tenant=?1 AND position=?2",
+                    params![self.a.tenant, after],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .context("invalid cursor")?
+        };
+        let mut stmt=self.db.prepare("SELECT payload,digest,previous,position FROM audit WHERE tenant=?1 AND position>?2 ORDER BY position LIMIT 256")?;
         let mut rows = stmt.query(params![self.a.tenant, after])?;
         let mut items = vec![];
         let mut pos = after;
+        let mut bytes = 0;
         while let Some(row) = rows.next()? {
-            let v: Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
+            let payload = row.get::<_, String>(0)?;
+            // Leave headroom for JSON envelopes below the HTTP response cap.
+            bytes += payload.len() + 128;
+            if bytes > 900 * 1024 {
+                ensure!(!items.is_empty(), "oversized event");
+                break;
+            }
+            let v: Value = serde_json::from_str(&payload)?;
             let hash: String = row.get(1)?;
-            pos += 1;
+            pos = pos.checked_add(1).context("cursor overflow")?;
             ensure!(
-                v["position"] == pos && digest(&v)? == hash,
+                row.get::<_, i64>(3)? == pos
+                    && v["position"] == pos
+                    && v["tenant"] == self.a.tenant
+                    && row.get::<_, String>(2)? == previous
+                    && v["previous"] == previous
+                    && digest(&v)? == hash,
                 "event gap or corrupt event"
             );
-            items.push(json!({"event":v,"digest":hash}));
+            previous = hash;
+            items.push(json!({"event":v,"digest":previous}));
         }
-        Ok(json!({"items":items,"cursor":pos}))
+        Ok(json!({"items":items,"cursor":pos,"head":previous}))
     }
     pub fn get(&self, id: &str) -> Result<Operation> {
         let raw: String = self

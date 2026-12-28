@@ -214,6 +214,18 @@ fn launch_review_and_effect_review_are_not_interchangeable() -> Result<()> {
             .write("shop-8", now, |s| s.balance(id))?;
     assert_eq!(balance["spentMicros"], 42);
     assert_eq!(balance["claims"], 1);
+    let details = call(
+        &c,
+        "requester",
+        &format!("operations/{id}"),
+        Value::Null,
+        200,
+    )?;
+    assert_eq!(details["balances"], balance);
+    assert_eq!(details["cumulative"]["committedOrHeldUnits"], 3);
+    assert_eq!(details["cumulative"]["spentOrHeldMicros"], 42);
+    assert_eq!(details["receipts"].as_array().unwrap().len(), 1);
+    assert_eq!(details["receipts"][0]["receiptId"], receipt["receiptId"]);
     assert_eq!(store.counts("shop-8", "inventory/shop-8")?, (1, 0));
     let revoke = call(&c, "owner", "integrations", Value::Null, 200)?;
     assert_eq!(revoke["owners"][SUPPORT], "user/mira");

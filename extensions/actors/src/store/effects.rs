@@ -64,26 +64,45 @@ impl Site<'_> {
         o.revision += 1;
         self.save(o, "cancelled")
     }
-    fn reserve(&self, o: &Operation) -> Result<Option<&'static str>> {
+    fn aggregate(&self, p: &Proposal) -> Result<(u64, u64)> {
         let a = &self.a;
-        let p = &o.proposal;
-        let units:i64=self.db.query_row("SELECT coalesce(sum(units+settled),0) FROM balances WHERE tenant=?1 AND order_id=?2 AND sku=?3",
+        let units: i64 = self.db.query_row(
+            "SELECT coalesce(sum(units+settled),0) FROM balances WHERE tenant=?1 AND order_id=?2 AND sku=?3",
             params![a.tenant,p.target.order,p.arguments.sku],|r|r.get(0))?;
         let money: i64 = self.db.query_row(
             "SELECT coalesce(sum(held+spent),0) FROM balances WHERE tenant=?1 AND payer=?2",
             params![a.tenant, a.payer],
             |r| r.get(0),
         )?;
-        if u64::try_from(units)?
+        Ok((u64::try_from(units)?, u64::try_from(money)?))
+    }
+    /// Current totals include unsettled operations across attempts and
+    /// transports. Only the transaction at issue can reserve the remainder.
+    pub fn consequences(&self, o: &Operation) -> Result<Value> {
+        let (units, money) = self.aggregate(&o.proposal)?;
+        let mut view = o.preview();
+        view["balances"] = self.balance(&o.id)?;
+        view["cumulative"] = json!({"committedOrHeldUnits":units, "unitLimit":self.a.units,
+            "spentOrHeldMicros":money,"budgetMicros":self.a.budget});
+        let mut stmt = self.db.prepare("SELECT id,evidence FROM receipts WHERE tenant=?1 AND account=?2 AND op=?3 ORDER BY rowid LIMIT 32")?;
+        let receipts = stmt.query_map(params![self.a.tenant,o.intent["account"].as_str(),o.id], |row| {
+            Ok(json!({"receiptId":row.get::<_, String>(0)?, "digest":row.get::<_, String>(1)?}))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        view["receipts"] = json!(receipts);
+        view["quarantined"] = json!(o.quarantined);
+        Ok(view)
+    }
+    fn reserve(&self, o: &Operation) -> Result<Option<&'static str>> {
+        let a = &self.a;
+        let p = &o.proposal;
+        let (units, money) = self.aggregate(p)?;
+        if units
             .checked_add(p.arguments.quantity)
             .is_none_or(|n| n > a.units)
         {
             return Ok(Some("limit_exceeded"));
         }
-        if u64::try_from(money)?
-            .checked_add(a.ceiling)
-            .is_none_or(|n| n > a.budget)
-        {
+        if money.checked_add(a.ceiling).is_none_or(|n| n > a.budget) {
             return Ok(Some("budget_exceeded"));
         }
         self.db.execute(

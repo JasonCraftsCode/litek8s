@@ -563,6 +563,13 @@ mod tests {
             for n in 0..260 {
                 site.event("trial", json!({"n":n}))?;
             }
+            let first = site.events(0)?;
+            assert_eq!(first["cursor"], 256);
+            let next = site.events(256)?;
+            assert_eq!(next["items"][0]["event"]["previous"], first["head"]);
+            assert_eq!(next["cursor"], 260);
+            assert!(site.events(261).is_err());
+            assert!(site.events(-1).is_err());
             site.export_evidence(&signer)
         })?;
         let bytes = serde_json::to_vec(&export)?;
@@ -588,6 +595,7 @@ mod tests {
         journal
             .db
             .execute("INSERT INTO audit VALUES(?1,262,'','','{}')", [&a.tenant])?;
+        assert!(journal.write(&a.tenant, 11, |s| s.events(260)).is_err());
         assert!(
             journal
                 .write(&a.tenant, 11, |s| s.export_evidence(&signer))

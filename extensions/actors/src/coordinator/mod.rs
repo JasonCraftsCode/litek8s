@@ -241,6 +241,7 @@ impl Coordinator {
             {
                 Ok(denied())
             }
+            Err(e) if e.to_string() == "invalid cursor" => Ok(refuse(400, "invalid_cursor")),
             Err(e) if e.to_string() == "conflict" => Ok(conflict()),
             other => other,
         }
@@ -392,7 +393,7 @@ impl Coordinator {
                     return Ok((200, environment::preview(&body).context("invalid_input")?));
                 }
                 let o = s.plan("preview", who, parse(body)?, "management")?;
-                let mut view = o.preview();
+                let mut view = s.consequences(&o)?;
                 view["dispatch"] = json!(false);
                 Ok((200, view))
             }
@@ -419,7 +420,7 @@ impl Coordinator {
                         && s.now < o.expiry
                         && (o.status == "pending" || can_sponsor(s, c, &o))
                     {
-                        items.push(o.preview())
+                        items.push(s.consequences(&o)?)
                     }
                 }
                 Ok((200, json!({"items":items})))
@@ -429,7 +430,7 @@ impl Coordinator {
                 if !visible(s, c, &o) {
                     return Ok(denied());
                 }
-                Ok((200, o.preview()))
+                Ok((200, s.consequences(&o)?))
             }
             ("POST", ["requests", id, "correct"], "requester") => {
                 #[derive(Deserialize)]
@@ -477,7 +478,7 @@ impl Coordinator {
                         return Ok(conflict());
                     }
                     s.sponsor(&mut o, who)?;
-                    return Ok((200, o.preview()));
+                    return Ok((200, s.consequences(&o)?));
                 }
                 if !s.decide(
                     &mut o,
@@ -492,7 +493,7 @@ impl Coordinator {
                 if o.status == "approved" && o.intent.get("run").is_some() {
                     self.activate(s, &o)?;
                 }
-                Ok((200, o.preview()))
+                Ok((200, s.consequences(&o)?))
             }
             ("POST", ["runs", id, "cancel"], "operator" | "requester" | "owner") => {
                 let mut o = s.get(id)?;
