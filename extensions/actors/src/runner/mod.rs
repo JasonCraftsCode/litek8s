@@ -204,6 +204,18 @@ impl Assignment {
         }))
     }
 
+    // Job completion, Pod termination and host guard loss are observed
+    // independently. Revoke dispatch immediately, but give the verifier a
+    // bounded window to establish an already completed exit before removal.
+    fn awaiting_exit(&self, now: i64) -> bool {
+        self.phase == Phase::Stopping
+            && self.outcome == Some(Outcome::Fenced)
+            && self.valid_until == 0
+            && self.pod_uid.is_some()
+            && self.grant_revision.is_some()
+            && now < self.observed_at.saturating_add(MAX_LEASE)
+    }
+
     fn is_ready(&self, now: i64) -> bool {
         self.phase == Phase::Ready
             && self.grant_revision.is_some_and(|v| v > 0)

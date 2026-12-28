@@ -287,6 +287,46 @@ impl Queue {
         Ok(serde_json::to_value(a)?)
     }
 
+    pub(crate) fn verify_exit(
+        db: &Connection,
+        tenant: &str,
+        attempt: &str,
+        proof: &str,
+        keys: &Value,
+        now: i64,
+        success: bool,
+    ) -> Result<()> {
+        let a = load(db, tenant, attempt)?;
+        let outcome = management::verified_exit(&a, proof, keys, now)?;
+        ensure!(
+            success == (outcome == Outcome::Succeeded),
+            "unverified exit"
+        );
+        Ok(())
+    }
+
+    /// Never reopen dispatch or override a cancellation. Only the separate
+    /// site's signed terminal observation can resolve a fence/exit race.
+    pub(crate) fn reconcile_exit(
+        db: &Connection,
+        tenant: &str,
+        attempt: &str,
+        proof: &str,
+        keys: &Value,
+        now: i64,
+    ) -> Result<Option<Assignment>> {
+        let mut a = load(db, tenant, attempt)?;
+        if !a.awaiting_exit(now) {
+            return Ok(None);
+        }
+        let Ok(outcome) = management::verified_exit(&a, proof, keys, now) else {
+            return Ok(None);
+        };
+        a.outcome = Some(outcome);
+        a.save(db)?;
+        Ok(Some(a))
+    }
+
     /// Bind a previously observed Pod for destruction checks only. Missing
     /// or unverifiable evidence leaves the assignment stopped and unbound.
     pub(crate) fn bind_stopping(

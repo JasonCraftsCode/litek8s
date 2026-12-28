@@ -42,6 +42,7 @@ impl Assignment {
         let fresh = s.management(self).await?;
         ensure!(
             fresh.cleanup
+                && !self.awaiting_exit(s.now())
                 && fresh.expiry > s.now()
                 && match self.grant_revision {
                     Some(rev) => fresh.revision == Some(rev) && fresh.pod.is_some(),

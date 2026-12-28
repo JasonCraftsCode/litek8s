@@ -25,8 +25,9 @@ pub fn signed_snapshot(
         "nbf":now,"iat":now,"exp":now+10,"subject":subject,"check":"management",
         "runner":"system:serviceaccount:actors-system:litek8s-actors-runner",
         "controllerAuthorized":true,"exclusiveController":true,"noDirectPodAccess":true,
-        "checkedDenials":true,"revisionEnforced":true,"ownerAccepted":true,"cleanupAuthorized":true,
-        "pods":[{"receipt":receipt,"pod":{"metadata":{"name":a["podName"],"uid":a["podUid"],"namespace":p["namespace"]}}}]}),
+        "checkedDenials":true,"revisionEnforced":true,"ownerAccepted":true,"cleanupAuthorized":false,
+        "pods":[{"receipt":receipt,"pod":{"metadata":{"name":a["podName"],"uid":a["podUid"],"namespace":p["namespace"]},
+        "status":{"phase":"Running","containerStatuses":[{"name":"agent","state":{"running":{}}}]}}}]}),
         verifier,
     )?;
     Ok(json!({a["attempt"].as_str().unwrap():{"management":token}}))

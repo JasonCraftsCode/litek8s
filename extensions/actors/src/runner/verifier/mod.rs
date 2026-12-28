@@ -253,11 +253,28 @@ fn redact(pod: &Value) -> Value {
     let states=status["containerStatuses"].as_array().into_iter().flatten().map(|s|{
         let state=&s["state"];
         json!({"name":s["name"],"state":{"running":state["running"].as_object().map(|_|json!({})),
-            "terminated":{"exitCode":state["terminated"]["exitCode"]}}})
+            "terminated":{"exitCode":state["terminated"]["exitCode"],"finishedAt":state["terminated"]["finishedAt"]}}})
     }).collect::<Vec<_>>();
     json!({"metadata":{"namespace":m["namespace"],"name":m["name"],"uid":m["uid"],
         "ownerReferences":m["ownerReferences"],"annotations":annotations},
         "spec":pod["spec"],"status":{"phase":status["phase"],"containerStatuses":states}})
+}
+
+fn job_outcome(a: &Assignment, job: &Value) -> Option<Outcome> {
+    a.verify_job(job, false).ok()?;
+    let mut terminal = job["status"]["conditions"]
+        .as_array()?
+        .iter()
+        .filter(|c| c["status"] == "True" && (c["type"] == "Complete" || c["type"] == "Failed"));
+    let condition = terminal.next()?;
+    if terminal.next().is_some() {
+        return None;
+    }
+    match condition["type"].as_str()? {
+        "Complete" if job["status"]["completionTime"].is_string() => Some(Outcome::Succeeded),
+        "Failed" if job["status"]["completionTime"].is_null() => Some(Outcome::Failed),
+        _ => None,
+    }
 }
 
 struct Verifier {
@@ -425,7 +442,9 @@ impl Verifier {
             };
             proofs[check] = json!(self.signer.issue(a, check, uid.as_deref(), claims, start)?);
         }
+        let outcome = job.as_ref().and_then(|job| job_outcome(a, job));
         let cleanup = stopping
+            && !a.awaiting_exit(start)
             && job.is_some()
             && ((a.grant_revision.is_some() && a.pod_uid.is_some() && uid == a.pod_uid)
                 || (a.grant_revision.is_none()
@@ -438,7 +457,7 @@ impl Verifier {
             json!({
                 "runner":pods::RUNNER,"controllerAuthorized":true,"exclusiveController":true,
                 "noDirectPodAccess":true,"checkedDenials":true,"revisionEnforced":true,
-                "ownerAccepted":true,"cleanupAuthorized":cleanup,"pods":pods
+                "ownerAccepted":true,"cleanupAuthorized":cleanup,"pods":pods,"jobOutcome":outcome
             }),
             start
         )?);

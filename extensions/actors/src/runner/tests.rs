@@ -316,6 +316,7 @@ use std::{
 
 struct Fixture {
     db: Connection,
+    clock: Cell<i64>,
     objects: RefCell<HashMap<String, Value>>,
     pods: RefCell<Vec<Value>>,
     lose_reply: Cell<bool>,
@@ -344,6 +345,7 @@ impl Fixture {
         ]));
         Ok(Self {
             db,
+            clock: Cell::new(1001),
             objects,
             pods: RefCell::default(),
             lose_reply: Cell::new(false),
@@ -367,7 +369,7 @@ impl Fixture {
 
 impl Site for Fixture {
     fn now(&self) -> i64 {
-        1001
+        self.clock.get()
     }
     async fn denials(&self, ns: &str) -> Result<()> {
         ensure!(
@@ -385,7 +387,7 @@ impl Site for Fixture {
         Ok(management::Management {
             pod: pods.first().cloned(),
             revision: pods.first().map(|_| 1),
-            expiry: 1010,
+            expiry: self.now() + MAX_LEASE,
             cleanup: self.cleanup.get(),
         })
     }
@@ -497,6 +499,11 @@ async fn recover_create_delay_observation_fence_duplicates_and_confirm_destructi
     assert!(f.objects.borrow().contains_key(JOB));
     f.pods.borrow_mut().pop();
     assert!(Queue::ready(&f.db, "tenant", "a", 1001).is_err());
+    assert!(f.step().await.is_err());
+    assert!(f.objects.borrow().contains_key(JOB));
+    // No terminal status was possible here. Ordinary fenced cleanup
+    // resumes only after the bounded observation window.
+    f.clock.set(1001 + MAX_LEASE);
     assert_eq!(f.step().await?.phase, Phase::Stopping);
     f.guard.set(false);
     f.pods.borrow_mut().clear();
@@ -781,6 +788,100 @@ async fn early_exit_or_cancellation_can_bind_only_for_verified_cleanup() -> Resu
         assert!(f.step().await.is_err());
         f.guard.set(true);
         assert_eq!(f.step().await?.phase, Phase::Cleaned);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_running_or_missing_feed_fences_then_recovers_only_a_verified_prior_exit()
+-> Result<()> {
+    use jsonwebtoken::{Algorithm, Header, encode};
+    let (signer, keys) = signing_key("site")?;
+    let mut header = Header::new(Algorithm::ES256);
+    header.kid = Some("site".into());
+    for gap in [false, true] {
+        let f = Fixture::new()?;
+        let registered = f.step().await?;
+        f.step().await?;
+        f.pods.borrow_mut().push(admitted_pod(&registered));
+        let ready = f.step().await?;
+        assert_eq!(ready.phase, Phase::Ready);
+        f.clock.set(1004);
+        // The Job has completed before the signed Pod feed catches up.
+        f.objects.borrow_mut().get_mut(JOB).unwrap()["status"] = json!({
+            "completionTime":"1970-01-01T00:16:43Z","conditions":[{"status":"True","type":"Complete"}]});
+        if gap {
+            f.management.set(false);
+            assert!(f.step().await.is_err());
+            f.management.set(true);
+        } else {
+            f.step().await?;
+        }
+        let fence = f.current()?;
+        assert_eq!(fence.outcome, Some(Outcome::Fenced));
+        assert_eq!(fence.valid_until, 0);
+        assert!(Queue::ready(&f.db, "tenant", "a", 1004).is_err());
+        f.clock.set(1006);
+        assert!(f.step().await.is_err());
+        assert!(f.objects.borrow().contains_key(JOB));
+        let mut proof = management_claims(&ready);
+        let status = json!({"phase":"Succeeded","containerStatuses":[{"name":"agent",
+            "state":{"terminated":{"exitCode":0,"finishedAt":"1970-01-01T00:16:43Z"}}}]});
+        f.pods.borrow_mut()[0]["status"] = status.clone();
+        proof["pods"][0]["pod"]["status"] = status;
+        proof["jobOutcome"] = json!("succeeded");
+        assert!(
+            verify_management(&ready, &encode(&header, &proof, &signer)?, &keys, 1004).is_err()
+        );
+        proof["stoppingRevision"] = json!(fence.revision);
+        let accept = |value: &Value| -> Result<Option<Assignment>> {
+            let token = encode(&header, value, &signer)?;
+            Queue::reconcile_exit(&f.db, "tenant", "a", &token, &keys, 1006)
+        };
+        for (ptr, value) in [
+            ("/stoppingRevision", json!(ready.revision)),
+            ("/cleanupAuthorized", json!(true)),
+            ("/jobOutcome", json!("failed")),
+            ("/pods/0/receipt/access", json!("readOnly")),
+            ("/pods/0/receipt/revision", json!(2)),
+            (
+                "/pods/0/pod/status/containerStatuses/0/state/terminated/exitCode",
+                json!(1),
+            ),
+            (
+                "/pods/0/pod/status/containerStatuses/0/state/terminated/finishedAt",
+                json!("1970-01-01T00:16:45Z"),
+            ),
+            ("/pods/0/pod/metadata/uid", json!("different")),
+        ] {
+            let mut bad = proof.clone();
+            *bad.pointer_mut(ptr).unwrap() = value;
+            assert!(accept(&bad)?.is_none(), "{ptr}");
+        }
+        assert_eq!(f.current()?, fence);
+        let resolved = accept(&proof)?.context("missing terminal proof")?;
+        assert_eq!(resolved.phase, Phase::Stopping);
+        assert_eq!(resolved.outcome, Some(Outcome::Succeeded));
+        assert_eq!(resolved.valid_until, 0);
+        assert!(accept(&proof)?.is_none());
+        assert!(Queue::ready(&f.db, "tenant", "a", 1006).is_err());
+        let old: i64 = f.db.query_row(
+            "SELECT count(*) FROM attempt_events WHERE json_extract(record,'$.outcome')='fenced'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(old, 1, "preserve the original incident");
+        f.cleanup.set(false);
+        assert!(f.step().await.is_err());
+        f.cleanup.set(true);
+        f.step().await?;
+        f.pods.borrow_mut().clear();
+        f.guard.set(false);
+        assert!(f.step().await.is_err());
+        f.guard.set(true);
+        let final_state = f.step().await?;
+        assert_eq!(final_state.phase, Phase::Cleaned);
+        assert_eq!(final_state.outcome, Some(Outcome::Succeeded));
     }
     Ok(())
 }

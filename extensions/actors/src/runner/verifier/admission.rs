@@ -39,7 +39,8 @@ impl Permit {
                 && r["subResource"].as_str().unwrap_or("").is_empty()
                 && r["resource"]["version"] == "v1"
                 && r["dryRun"] == false
-                && now < self.expires,
+                && now < self.expires
+                && !a.awaiting_exit(now),
             "invalid runner admission"
         );
         let old = &r["oldObject"];

@@ -139,3 +139,32 @@ fn require_ready_enrolled_node_with_guard_and_bundled_runtime() -> Result<()> {
     assert!(approved_node(&node, &foreign, "node").is_err());
     Ok(())
 }
+
+#[test]
+fn terminal_proof_needs_one_matching_job_result_and_preserves_finish_time() -> Result<()> {
+    let a = assigned()?;
+    let mut j = crate::runner::tests::admitted_job(&a);
+    j["spec"]["suspend"] = json!(false);
+    j["status"] = json!({"conditions":[{"type":"Complete","status":"True"}]});
+    assert!(job_outcome(&a, &j).is_none());
+    j["status"]["completionTime"] = json!("1970-01-01T00:16:43Z");
+    assert_eq!(job_outcome(&a, &j), Some(Outcome::Succeeded));
+    j["status"]["conditions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"Failed","status":"True"}));
+    assert!(job_outcome(&a, &j).is_none());
+    j["status"] = json!({"conditions":[{"type":"Failed","status":"True"}]});
+    assert_eq!(job_outcome(&a, &j), Some(Outcome::Failed));
+    j["metadata"]["uid"] = json!("other");
+    assert!(job_outcome(&a, &j).is_none());
+    let mut p = admitted_pod(&a);
+    p["status"]["containerStatuses"][0]["state"] = json!({
+        "terminated":{"exitCode":0,"finishedAt":"1970-01-01T00:16:43Z","message":"secret"}});
+    let out = redact(&p);
+    assert_eq!(
+        out["status"]["containerStatuses"][0]["state"]["terminated"],
+        json!({"exitCode":0,"finishedAt":"1970-01-01T00:16:43Z"})
+    );
+    Ok(())
+}

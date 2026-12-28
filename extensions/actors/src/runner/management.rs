@@ -64,7 +64,85 @@ pub fn verify_management(a: &Assignment, proof: &str, keys: &Value, now: i64) ->
     ensure!(a.is_ready(now), "unready assignment");
     a.validate()?;
     let c = claims(a, proof, keys, now)?;
+    let status = &c["pods"][0]["pod"]["status"];
+    let state = &status["containerStatuses"][0]["state"];
+    ensure!(
+        c["cleanupAuthorized"] == false
+            && c["stoppingRevision"].is_null()
+            && c["jobOutcome"].is_null()
+            && status["phase"] == "Running"
+            && status["containerStatuses"]
+                .as_array()
+                .is_some_and(|v| v.len() == 1 && v[0]["name"] == "agent")
+            && state["running"].is_object()
+            && state["terminated"]["exitCode"].is_null(),
+        "Pod no longer running"
+    );
     grant(a, &c)?.verify_assignment(a)
+}
+
+/// A successful process exit must never be inferred from a missing host
+/// guard. Compare the independent Job result with the exact Pod and exit.
+pub(super) fn verified_exit(
+    a: &Assignment,
+    proof: &str,
+    keys: &Value,
+    now: i64,
+) -> Result<Outcome> {
+    a.validate()?;
+    let c = claims(a, proof, keys, now)?;
+    let receipt = grant(a, &c)?;
+    let pod = &c["pods"][0]["pod"];
+    receipt.verify_job(a, pod)?;
+    a.verify_pod(pod)?;
+    ensure!(c["cleanupAuthorized"] == false, "cleanup already permitted");
+    let status = &pod["status"];
+    let state = &status["containerStatuses"][0]["state"];
+    ensure!(
+        status["containerStatuses"]
+            .as_array()
+            .is_some_and(|v| v.len() == 1 && v[0]["name"] == "agent")
+            && state["running"].is_null(),
+        "invalid terminal container"
+    );
+    if a.phase == Phase::Stopping {
+        ensure!(
+            a.awaiting_exit(now) && c["stoppingRevision"] == a.revision,
+            "not awaiting exit"
+        );
+        receipt.verify_assignment(a)?;
+        // Do not reinterpret a job that subsequently exited after a fence.
+        let finished = time::OffsetDateTime::parse(
+            state["terminated"]["finishedAt"]
+                .as_str()
+                .context("missing finish time")?,
+            &time::format_description::well_known::Rfc3339,
+        )?
+        .unix_timestamp();
+        ensure!(
+            finished <= a.observed_at && finished < a.deadline,
+            "exit followed fence"
+        );
+    } else {
+        ensure!(
+            matches!(a.phase, Phase::Starting | Phase::Ready) && c["stoppingRevision"].is_null(),
+            "inactive attempt"
+        );
+        if a.phase == Phase::Ready {
+            receipt.verify_assignment(a)?;
+        } else {
+            ensure!(receipt.revision == 1, "grant changed before first report");
+        }
+    }
+    match (
+        c["jobOutcome"].as_str(),
+        status["phase"].as_str(),
+        state["terminated"]["exitCode"].as_i64(),
+    ) {
+        (Some("succeeded"), Some("Succeeded"), Some(0)) => Ok(Outcome::Succeeded),
+        (Some("failed"), Some("Failed"), Some(_)) => Ok(Outcome::Failed),
+        _ => anyhow::bail!("inconsistent Job and Pod result"),
+    }
 }
 
 // A process can exit (or its launch can be cancelled) between admission
@@ -113,7 +191,10 @@ pub(super) fn snapshot(a: &Assignment, proof: &str, keys: &Value, now: i64) -> R
         pod: None,
         revision: None,
         expiry: c["exp"].as_i64().context("missing expiry")?,
-        cleanup: c["cleanupAuthorized"] == true,
+        cleanup: c["cleanupAuthorized"] == true
+            && c["stoppingRevision"] == a.revision
+            && a.phase == Phase::Stopping
+            && !a.awaiting_exit(now),
     };
     if c["pods"] != json!([]) {
         let r = grant(a, &c)?;

@@ -229,17 +229,17 @@ impl Coordinator {
                 for a in items["items"].as_array().context("assignments")? {
                     let run = a["run"].as_str().context("run")?;
                     let o = s.get(run)?;
-                    if s.locked
+                    let withdrawn = s.locked
                         || s.a.suspended
                         || s.generation != o.generation
                         || a["placement"] != json!(placement)
                         || o.cancelled
-                        || !o.valid_review(&s.a, s.now)
-                    {
+                        || !o.valid_review(&s.a, s.now);
+                    if withdrawn {
                         Queue::cancel(s.db, tenant, run)?;
                     }
                     if a["phase"] == "stopping"
-                        && a["podUid"].is_null()
+                        && (a["podUid"].is_null() || (!withdrawn && a["outcome"] == "fenced"))
                         && a["activationWithheld"] != true
                         && a["placement"] == json!(placement)
                         && let Some(attempt) = a["attempt"].as_str()
@@ -250,25 +250,55 @@ impl Coordinator {
                             ))
                         })
                         && let Some(proof) = proofs[attempt]["management"].as_str()
-                        && let Some(bound) =
-                            Queue::bind_stopping(s.db, tenant, attempt, proof, keys, s.now)?
                     {
-                        s.event(
-                            "cleanupPodBound",
-                            json!({"attempt":attempt,"pod":bound.pod_uid,
-                            "grantRevision":bound.grant_revision,"revision":bound.revision}),
-                        )?;
+                        let (event, result) = if a["podUid"].is_null() {
+                            (
+                                "cleanupPodBound",
+                                Queue::bind_stopping(s.db, tenant, attempt, proof, keys, s.now)?,
+                            )
+                        } else {
+                            (
+                                "terminalAfterFence",
+                                Queue::reconcile_exit(s.db, tenant, attempt, proof, keys, s.now)?,
+                            )
+                        };
+                        if let Some(bound) = result {
+                            s.event(
+                                event,
+                                json!({"attempt":attempt,"pod":bound.pod_uid,
+                                "previousOutcome":a["outcome"],"outcome":bound.outcome,
+                                "grantRevision":bound.grant_revision,"revision":bound.revision}),
+                            )?;
+                        }
                     }
                 }
                 Ok((200, Queue::assignments(s.db, tenant, s.now)?))
             }
             ("POST", ["attempts", attempt, "observations"], "runner") => {
+                if body["event"]["type"] == "exited" {
+                    let (_, keys) = self.cfg.verification_keys()?;
+                    let proofs = self.cfg.proofs()?;
+                    let proof = proofs[attempt]["management"]
+                        .as_str()
+                        .context("missing exit proof")?;
+                    Queue::verify_exit(
+                        s.db,
+                        tenant,
+                        attempt,
+                        proof,
+                        &keys,
+                        s.now,
+                        body["event"]["success"]
+                            .as_bool()
+                            .context("missing exit outcome")?,
+                    )?;
+                }
                 let observation = Queue::observe(s.db, tenant, attempt, body, s.now)?;
                 if observation["phase"] == "ready" {
                     let a = Queue::ready(s.db, tenant, attempt, s.now)?;
                     self.managed(&a, s.now).context("unverified management")?;
                 }
-                s.event("observed",json!({"attempt":attempt,"phase":observation["phase"],"pod":observation["podUid"],"grantRevision":observation["grantRevision"]}))?;
+                s.event("observed",json!({"attempt":attempt,"phase":observation["phase"],"outcome":observation["outcome"],"revision":observation["revision"],"pod":observation["podUid"],"grantRevision":observation["grantRevision"]}))?;
                 Ok((200, observation))
             }
             ("POST", ["operations", id, "receipts"], "connector") => {
