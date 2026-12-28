@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Keep checks runnable in a separately released copy of the actor package.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ -d ../../docs/specs ]]; then
+  for file in contract/17*.json; do
+    cmp "$file" "../../docs/specs/${file##*/}"
+  done
+fi
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo run --locked -- contract
+report=$(mktemp)
+trap 'rm -f "$report"' EXIT
+cargo run --locked -- rehearse > "$report"
+python3 - "$report" <<'PY'
+import json, sys
+report = json.load(open(sys.argv[1]))
+manifest = json.load(open("contract/cases.lock.json"))
+runs = report["actors"]["results"]
+required = {(engine, case) for engine in ("cel", "cedar") for case in manifest["ids"]}
+if len(runs) != 104 or {(r["engine"],r["case"]) for r in runs} != required:
+    raise SystemExit("actor rehearsal coverage incomplete")
+if len(report["harness"]["results"]) != 22 or report["pilot"]["liveExecution"] is not False:
+    raise SystemExit("harness or pilot rehearsal incomplete")
+PY
+python3 -m unittest discover -s tests/site -v
