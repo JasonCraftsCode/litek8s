@@ -1,0 +1,60 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Inventory permission facts for v1alpha1",
+  "allOf": [
+    { "$ref": "../contract/17-policy-input.schema.json" },
+    {
+      "if": {
+        "properties": {
+          "context": { "properties": { "check": { "enum": ["mayAcceptOwnership", "mayReview", "maySponsor"] } } }
+        }
+      },
+      "then": { "properties": { "principal": { "properties": { "type": { "const": "human" } } } } }
+    },
+    {
+      "if": {
+        "properties": {
+          "context": { "properties": { "check": { "const": "agentMayPerform" } } }
+        }
+      },
+      "then": { "properties": { "principal": { "properties": { "type": { "enum": ["agent", "service"] } } } } }
+    }
+  ],
+  "properties": {
+    "principal": {
+      "required": ["rights"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "enum": ["human", "agent", "service"] },
+        "id": {},
+        "rights": {
+          "type": "array",
+          "uniqueItems": true,
+          "maxItems": 256,
+          "items": { "type": "string", "minLength": 1, "maxLength": 512 }
+        }
+      }
+    },
+    "action": { "const": "inventory.reserve@1" },
+    "resource": { "$ref": "../contract/17-warehouse-input.schema.json#/properties/resource" },
+    "context": {
+      "required": ["initiator", "actingFor", "workload"],
+      "additionalProperties": false,
+      "properties": {
+        "tenant": {},
+        "caller": {},
+        "initiator": {},
+        "workload": {},
+        "check": {
+          "enum": [
+            "mayAcceptOwnership", "mayInvoke", "representedSubjectMayPerform",
+            "representedSubjectMayDelegate", "agentMayPerform", "mayReview",
+            "maySponsor", "warehouseRestriction"
+          ]
+        },
+        "actingFor": { "$ref": "../contract/17-warehouse-input.schema.json#/properties/context/properties/actingFor" },
+        "arguments": { "$ref": "../contract/17-warehouse-input.schema.json#/properties/context/properties/arguments" }
+      }
+    }
+  }
+}

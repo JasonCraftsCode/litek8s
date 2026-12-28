@@ -75,7 +75,7 @@ impl Check {
         if self == Self::ParentWarehouseAccess {
             "17-warehouse-input.schema.json"
         } else {
-            "inventory-rights-v1alpha1"
+            "inventory-rights-v1alpha1.schema.json"
         }
     }
 }

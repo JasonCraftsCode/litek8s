@@ -97,3 +97,58 @@ pub(super) fn validate(v: &Value, check: Check) -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn every_check_has_an_explicit_schema_and_actor_mapping() -> Result<()> {
+    let rights: Value = serde_json::from_str(include_str!(
+        "../../policies/inventory-rights-v1alpha1.schema.json"
+    ))?;
+    let parent: Value = serde_json::from_str(include_str!(
+        "../../contract/17-warehouse-input.schema.json"
+    ))?;
+    let checks = &rights["properties"]["context"]["properties"]["check"]["enum"];
+    let names: Vec<_> = Check::ALL
+        .iter()
+        .filter(|&&c| c != Check::ParentWarehouseAccess)
+        .map(|c| c.name())
+        .collect();
+    assert_eq!(checks, &serde_json::json!(names));
+    assert_eq!(
+        parent["properties"]["context"]["properties"]["check"]["const"],
+        Check::ParentWarehouseAccess.name()
+    );
+    for check in Check::ALL {
+        let schema = if check == Check::ParentWarehouseAccess {
+            &parent
+        } else {
+            &rights
+        };
+        assert_eq!(
+            schema["properties"]["principal"]["required"][0],
+            check.collection()
+        );
+        for actor in ["agent", "service", "human"] {
+            let actor = serde_json::json!(actor);
+            let mut expected = schema["properties"]["principal"]["properties"]["type"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&actor);
+            for branch in &schema["allOf"].as_array().unwrap()[1..] {
+                let condition = &branch["if"]["properties"]["context"]["properties"]["check"];
+                if condition["const"] == check.name()
+                    || condition["enum"]
+                        .as_array()
+                        .is_some_and(|c| c.iter().any(|s| s == check.name()))
+                {
+                    let allowed = &branch["then"]["properties"]["principal"]["properties"]["type"];
+                    expected = allowed["const"] == actor
+                        || allowed["enum"]
+                            .as_array()
+                            .is_some_and(|c| c.contains(&actor));
+                }
+            }
+            assert_eq!(expected, check.accepts(&actor));
+        }
+    }
+    Ok(())
+}
