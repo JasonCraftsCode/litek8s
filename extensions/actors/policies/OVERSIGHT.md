@@ -1,0 +1,59 @@
+# Assign oversight of Support
+
+Oversight is off by default. A separate certificate identifies each supervisor on the private management listener. The registration bounds what an owner may propose. Observation and intervention start only after independent review.
+
+## Register the participants
+
+Start with the normal actor site, accepted owners for Support, Stock and Inventory, and an independent reviewer. This example uses `shop-8`, owner `user/mira` and reviewer `user/lee`. The management profile can test enrollment and scoped reads. The trusted HTTP profile also permits a proposal for containment, subject to live workload and source checks. Personal governance, issuer-backed review and multiple required reviewers are outside this profile.
+
+In the TLS identities, give each supervisor its own leaf SHA-256, the site's tenant and role `supervisor`. The allowed machines are `service/watch` and `agent/watch`. A human such as `user/ben` must be a canonical person in the tenant and have an independently verified `verifiedAt`. A custom directory must also list `supervisor` among that person's roles. The owner, reviewer and administrative operator use their own certificates and fresh human assurance. A supervisor cannot approve its assignment. Keep the supervisor's runtime separate from the subject. Give it only its own actor client credentials, with no cluster credentials, shared workspace or host log mount.
+
+Add an `oversight` object in the coordinator configuration. Replace the example revision with the exact measured release digest before deployment.
+
+```json
+{
+  "oversight": {
+    "route": "critical-on-call",
+    "supervisors": [
+      {
+        "id": "service/watch",
+        "owner": "user/mira",
+        "revision": "sha256:<64 lowercase hex digits>",
+        "permissions": ["report", "notify", "pause", "cancel"]
+      }
+    ]
+  }
+}
+```
+
+Use `human` as the revision for a person. Bind the model or service release for a machine. The registration records an operator pin. It does not attest to the running image. An AI agent may receive only `report` and `notify`. Omitted permissions authorize no response. Every supervisor uses the same controls. Each has a separate assignment revision. Rotating its pin, owner credential, release or response limits invalidates its active assignment and pending review at startup.
+
+## Preview, review and enable
+
+All paths below use `/v1alpha1`. As an owner, reviewer or operator, POST the following body to `/access/preview`. Substitute an integer Unix expiry within the next 24 hours. Use an existing live `run` ID to narrow the grant further, or omit it to cover Support. A caller cannot supply an actor, recipient, threshold or alternate authority.
+
+```json
+{
+  "change": "proposeOversight",
+  "supervisor": "service/watch",
+  "revision": 0,
+  "reason": "Detect repeated denied stock transfers",
+  "mode": "contain",
+  "sources": ["logs", "monitoring", "denials"],
+  "fields": ["marker", "reason"],
+  "permissions": ["report", "notify", "pause", "cancel"],
+  "expiresAt": 1900000000,
+  "escalationSeconds": 300
+}
+```
+
+- `observe` permits selected redacted signals and optional reporting. `alert` needs denials and notification permission. `contain` needs monitoring and denials plus an explicit pause or cancellation grant. Neither intervention substitutes for the other. Escalation must be between 30 and 900 seconds.
+- The sample finding describes three distinct denied transfers in 60 seconds. Preview does not trigger a response. Review missing signals, selected fields, expiry, response limits and the [component references](../contract/17-notification-route.yaml). A missing tenant binding blocks notification authorization. Verify any separately operated sender and active contacts independently. Preview does not certify delivery or runtime coverage.
+- The current Support owner posts the same body to `/actors/support/changes`. This accepts human responsibility and returns a pending digest. A distinct reviewer inspects the pending scope using `{"change":"inspectOversight"}` on that endpoint. Within five minutes, submit `{"change":"reviewOversight","supervisor":"service/watch","revision":0,"digest":"<pending digest>","decision":"approve","reason":"Checked scope and response limits"}`. Use `refuse` to discard a pending proposal. Approval rechecks the active policy, registration, current authority, generation and expiry.
+- With the supervisor certificate, POST `{"profile":"oversight"}` to `/access/preview` and read `GET /events`. No actor-wide audit permission or review vote is implied. A grant cannot create a runtime signal or authorize a workload mutation by itself.
+
+## Change or stop access
+
+Use the current assignment revision for every change. Propose narrower settings through the same review. To suspend coverage immediately, the operator or owner posts `{"change":"pauseOversight","supervisor":"service/watch","revision":1,"reason":"Investigating source loss"}` to the changes endpoint. Use `revokeOversight` to remove access and the rollback candidate. Neither action releases a hold. The owner can propose `restoreOversight` with a reason and current revision to reauthorize the previous still-valid scope after a pause or edit. Restoration always requires new independent review. Expiry never clears a hold.
+
+Run `dev/cargo test --locked --manifest-path extensions/actors/Cargo.toml --test tenants oversight::` from the checkout root. These tests exercise private mTLS, all three supervisor kinds and independent grant lifecycles. They do not certify a production image, a signal producer, external delivery or cluster isolation.
