@@ -171,10 +171,16 @@ impl Configuration {
             }
             #[cfg(test)]
             self.checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let current = std::fs::metadata(&path).ok().map(|m|
+            let metadata = std::fs::metadata(&path).ok();
+            let current = metadata.as_ref().map(|m|
                 (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec(), m.mtime(), m.mtime_nsec()));
+            let safety = if targets.is_empty() && metadata.as_ref().is_some_and(|m| local_single_file(&path, m)) {
+                Duration::from_secs(30)
+            } else {
+                Duration::from_secs(5)
+            };
             if current.is_some() && stamp == current && previous.is_some() {
-                watch.wait(Duration::from_secs(5), Duration::from_secs(5)).await;
+                watch.wait(Duration::from_secs(5), if self.failed() { Duration::from_secs(5) } else { safety }).await;
                 continue;
             }
             stamp = current;
@@ -203,10 +209,33 @@ impl Configuration {
             } else {
                 previous = None;
             }
-            watch.wait(Duration::from_secs(5), Duration::from_secs(5)).await;
+            watch.wait(Duration::from_secs(5), if self.failed() { Duration::from_secs(5) } else { safety }).await;
         }
     }
 }
+
+// A directory watch may miss writes through another hard link, a symlinked
+// parent or a remote mount. Only relax the backstop for direct local files.
+// Changes::wait always uses the short fallback when it cannot arm inotify.
+#[cfg(target_os = "linux")]
+fn local_single_file(path: &Path, metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    if !metadata.is_file() || metadata.nlink() != 1 || !path.is_absolute() {
+        return false;
+    }
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return false };
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: path is NUL-terminated and statfs initializes stat on success.
+    let kind = unsafe {
+        if libc::statfs(path.as_ptr(), stat.as_mut_ptr()) != 0 { return false; }
+        stat.assume_init().f_type
+    };
+    [libc::EXT4_SUPER_MAGIC, libc::XFS_SUPER_MAGIC, libc::BTRFS_SUPER_MAGIC, libc::TMPFS_MAGIC, libc::OVERLAYFS_SUPER_MAGIC]
+        .into_iter().any(|local| local as u64 == kind as u64)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn local_single_file(_: &Path, _: &std::fs::Metadata) -> bool { false }
 
 // canonicalize() alone drops the target as soon as it is deleted. Follow
 // the link names too, so creating the missing file wakes the reload task.
