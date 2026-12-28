@@ -62,6 +62,7 @@ struct Cluster {
     allowed: bool,
     continuous: bool,
     approved: Option<String>,
+    vote_until: u64,
 }
 impl Default for Cluster {
     fn default() -> Self {
@@ -77,6 +78,7 @@ impl Default for Cluster {
             allowed: true,
             continuous: true,
             approved: None,
+            vote_until: 150,
             impact: Impact {
                 exclusive_handoff: true,
                 complete_and_enforceable: true,
@@ -122,7 +124,7 @@ impl Evidence for Cluster {
         Some(Approval {
             id: format!("vote-{}", change.operation),
             digest: self.approved.clone()?,
-            expires_at: 150,
+            expires_at: self.vote_until,
         })
     }
 }
@@ -390,5 +392,69 @@ fn restart_fences_duplicate_issue_and_preserves_reconciliation_after_withdrawal(
             .is_err()
     );
     assert_eq!(adapter.audit(&admin())?.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn explicit_uninstall_is_bound_to_cluster_revision_and_send_deadline() -> Result<()> {
+    let db = tempfile::NamedTempFile::new()?;
+    let mut adapter = Adapter::open(db.path(), site(), Cluster::default())?;
+    assert!(
+        Adapter::open(
+            db.path(),
+            Site {
+                cluster_uid: "another".into(),
+                ..site()
+            },
+            Cluster::default()
+        )
+        .is_err()
+    );
+    adapter.set(&admin(), &grant(1, Level::FullControl), "control", NOW)?;
+    let queued = change("first", 3, Action::Uninstall);
+    approve(&mut adapter, &queued)?;
+    adapter
+        .evidence
+        .releases
+        .get_mut(&release("west"))
+        .unwrap()
+        .0 = 4;
+    assert!(adapter.issue(&ana(), queued, NOW).is_err());
+    let stale = change("expired", 4, Action::Uninstall);
+    approve(&mut adapter, &stale)?;
+    let issue = adapter.issue(&ana(), stale, NOW)?;
+    let no_effect = receipt(&issue, Outcome::NoEffect);
+    assert!(
+        issue
+            .dispatch::<()>(150, |_, _| panic!("expired dispatch"))
+            .is_err()
+    );
+    adapter.reconcile(&executor(), no_effect, 151)?;
+    let authorized = change("approved", 4, Action::Uninstall);
+    assert!(adapter.issue(&ana(), authorized.clone(), 152).is_err());
+    adapter
+        .evidence
+        .releases
+        .insert(release("east"), (1, "same-chart".into(), "private".into()));
+    adapter.evidence.approved = Some(adapter.preview(&ana(), &authorized, 152)?);
+    adapter.evidence.vote_until = 160;
+    let issued = adapter.issue(&ana(), authorized, 152)?;
+    let evidence = issued.dispatch(152, |plan, hash| {
+        assert_eq!(plan.action, Action::Uninstall);
+        adapter
+            .evidence
+            .releases
+            .remove(&plan.target)
+            .context("missing_installation")?;
+        Ok(Receipt {
+            tenant: "shop".into(),
+            operation: plan.operation.clone(),
+            digest: hash.into(),
+            outcome: Outcome::Uninstalled,
+        })
+    })?;
+    assert!(adapter.reconcile(&executor(), evidence, 153)?);
+    assert!(adapter.status(&ana(), &release("west"), 153)?.is_none());
+    assert!(adapter.evidence.releases.contains_key(&release("east")));
     Ok(())
 }

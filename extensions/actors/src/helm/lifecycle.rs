@@ -56,9 +56,19 @@ pub struct Approval {
 /// This send right is emitted only once, after durable issue. A timeout or
 /// dropped response must be reconciled by operation ID without replay.
 pub struct Issue {
-    pub change: Change,
-    pub digest: String,
-    pub valid_until: u64,
+    pub(super) change: Change,
+    pub(super) digest: String,
+    pub(super) valid_until: u64,
+}
+
+impl Issue {
+    /// Consume the only send right. The executor must preserve the operation
+    /// key and enforce the reviewed release revision and resource fences.
+    /// Failure or expiration never authorizes retry or releases the hold.
+    pub fn dispatch<T>(self, now: u64, send: impl FnOnce(&Change, &str) -> Result<T>) -> Result<T> {
+        ensure!(now < self.valid_until, "expired_issue");
+        send(&self.change, &self.digest)
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]

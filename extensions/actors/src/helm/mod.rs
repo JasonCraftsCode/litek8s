@@ -183,6 +183,15 @@ impl<E: Evidence> Adapter<E> {
         let db = Connection::open(path).context("open cluster release grants")?;
         db.execute_batch(include_str!("schema.sql"))
             .context("migrate cluster release grants")?;
+        db.execute(
+            "INSERT INTO site(singleton,cluster_uid) VALUES(1,?1) ON CONFLICT DO NOTHING",
+            params![site.cluster_uid],
+        )?;
+        let cluster: String =
+            db.query_row("SELECT cluster_uid FROM site WHERE singleton=1", [], |r| {
+                r.get(0)
+            })?;
+        ensure!(site.cluster_uid == cluster, "wrong_cluster_journal");
         Ok(Self {
             site,
             evidence,

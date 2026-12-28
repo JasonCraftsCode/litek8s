@@ -1,5 +1,8 @@
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=FULL;
+CREATE TABLE IF NOT EXISTS site(
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1), cluster_uid TEXT NOT NULL
+) STRICT;
 CREATE TABLE IF NOT EXISTS grants(
   tenant TEXT NOT NULL, target TEXT NOT NULL, body TEXT NOT NULL,
   PRIMARY KEY(tenant,target)
