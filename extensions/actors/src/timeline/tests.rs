@@ -296,3 +296,42 @@ fn wrong_pin_forgery_and_even_signed_semantic_gaps_fail_closed() -> Result<()> {
     assert!(read(&path, TENANT, &pin).is_err());
     Ok(())
 }
+
+#[test]
+fn late_review_alert_is_bound_to_the_original_deadline_and_episode() -> Result<()> {
+    let mut journal = Journal::open(Path::new(":memory:"))?;
+    let f = &verify_cases(CASES)?["fixture"];
+    journal.enroll(&Authority::fixture(f, Engine::Cel)?)?;
+    let mut held = journal.write(TENANT, 10, |s| {
+        authorise(s, true)?;
+        let a = attempt(s, "one")?;
+        hold(s, &a)
+    })?;
+    let due = number(&held, "reviewBy")?;
+    let mut history = journal.write(TENANT, due, |s| {
+        s.escalate_oversight()?;
+        s.escalate_oversight()?;
+        s.review_alert(held.clone(), true)?;
+        held["action"] = json!("released");
+        held["reasonCode"] = json!("false_positive");
+        held["by"] = json!("user/lee");
+        s.event("oversight", held)?;
+        s.export_evidence(&fixture_key())
+    })?;
+    let view = report(&history)?;
+    assert_eq!(view["holds"][0]["active"], false);
+    assert_eq!(view["holds"][0]["escalated"], false);
+    assert_eq!(
+        view["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["action"] == "reviewOverdue")
+            .count(),
+        1
+    );
+    evidence(&mut history, "reviewOverdue")["reviewBy"] = json!(due - 1);
+    sign(&mut history)?;
+    assert!(report(&history).is_err());
+    Ok(())
+}

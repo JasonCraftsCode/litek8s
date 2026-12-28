@@ -55,10 +55,13 @@ impl Channel {
             }
             Self::Health
                 if kind == "oversight"
-                    && matches!(e["action"].as_str(), Some("gap" | "resynchronized")) =>
+                    && matches!(
+                        e["action"].as_str(),
+                        Some("gap" | "resynchronized" | "reviewOverdue" | "reviewResolved")
+                    ) =>
             {
                 ensure!(valid_hash(&e["healthEpisode"]), "invalid health episode");
-                let (revision, state) = if e["action"] == "gap" {
+                let (revision, state) = if e["action"] == "gap" || e["action"] == "reviewOverdue" {
                     (1, "open")
                 } else {
                     (2, "resolved")

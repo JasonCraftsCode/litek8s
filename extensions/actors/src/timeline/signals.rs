@@ -237,6 +237,40 @@ impl<'a> Replay<'a> {
                     "The verifier established a new coverage boundary. Earlier gaps remain historical.",
                 );
             }
+            "reviewOverdue" | "reviewResolved" => {
+                let episode = hash(e, "episode")?;
+                let id = hash(e, "assignment")?;
+                let origin = self
+                    .episodes
+                    .get(&(episode, id))
+                    .context("unknown review episode")?;
+                let h = self.holds.get_mut(episode).context("missing review hold")?;
+                let alert = hash(e, "healthEpisode")?;
+                let overdue = action == "reviewOverdue";
+                ensure!(
+                    who == "coordinator"
+                        && scoped(e, origin)
+                        && e["cause"] == origin["cause"]
+                        && h["active"] == true
+                        && h["assignment"] == id
+                        && same(e, origin, &["reviewBy"])
+                        && number(e, "reviewBy")? <= at
+                        && alert == digest(&("oversight/review@1", tenant, episode))?
+                        && ((overdue && reason == "review_overdue" && h["escalated"].is_null())
+                            || (!overdue
+                                && reason == "review_completed"
+                                && h["escalated"] == true)),
+                    "invalid review escalation"
+                );
+                h["escalated"] = json!(overdue);
+                self.notifications.push(json!({"episode":alert,"state":if overdue{"open"}else{"resolved"},
+                    "position":row["position"],"delivery":"unverified","humanAcknowledgment":"unknown"}));
+                return Ok(if overdue {
+                    "An independent responder was requested at the review deadline."
+                } else {
+                    "The reviewer closed the overdue alert."
+                });
+            }
             "released" | "stopVerified" | "cancelApplied" | "cancelRequested" | "notify" => {
                 return self.outcome(e, action, reason, row);
             }

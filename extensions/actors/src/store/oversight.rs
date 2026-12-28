@@ -72,6 +72,67 @@ pub(crate) fn record(
 }
 
 impl Site<'_> {
+    /// Called by the periodic independent witness, including while the
+    /// named supervisor is unavailable. Paging never releases a hold.
+    pub(crate) fn escalate_oversight(&self) -> Result<()> {
+        if self.a.oversight.is_empty() {
+            return Ok(());
+        }
+        let mut query=self.db.prepare("SELECT h.payload FROM audit h WHERE h.tenant=?1
+            AND json_extract(h.payload,'$.kind')='oversight'
+            AND json_extract(h.payload,'$.evidence.action')='held'
+            AND json_extract(h.payload,'$.evidence.reviewBy')<=?2
+            AND NOT EXISTS (SELECT 1 FROM audit r WHERE r.tenant=h.tenant AND r.position>h.position
+              AND json_extract(r.payload,'$.kind')='oversight'
+              AND json_extract(r.payload,'$.evidence.attempt')=json_extract(h.payload,'$.evidence.attempt')
+              AND json_extract(r.payload,'$.evidence.episode')=json_extract(h.payload,'$.evidence.episode')
+              AND json_extract(r.payload,'$.evidence.action') IN ('reviewOverdue','released'))
+            ORDER BY h.position LIMIT 64")?;
+        let pending = query
+            .query_map(params![self.a.tenant, self.now], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for raw in pending {
+            let mut h: Value = serde_json::from_str(&raw)?;
+            self.review_alert(h["evidence"].take(), false)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn review_alert(&self, mut h: Value, resolved: bool) -> Result<()> {
+        if resolved {
+            let recorded:bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM audit WHERE tenant=?1
+              AND json_extract(payload,'$.kind')='oversight' AND json_extract(payload,'$.evidence.attempt')=?2
+              AND json_extract(payload,'$.evidence.episode')=?3 AND json_extract(payload,'$.evidence.action')='reviewOverdue')",
+              params![self.a.tenant,h["attempt"].as_str(),h["episode"].as_str()], |r|r.get(0))?;
+            if !recorded {
+                self.review_alert(h.clone(), false)?;
+            }
+        }
+        let (action, reason, description) = if resolved {
+            (
+                "reviewResolved",
+                "review_completed",
+                "An independent decision closed the overdue review alert.",
+            )
+        } else {
+            (
+                "reviewOverdue",
+                "review_overdue",
+                "The review deadline passed. An independent responder must check this hold.",
+            )
+        };
+        h["healthEpisode"] = json!(digest(&(
+            "oversight/review@1",
+            &self.a.tenant,
+            &h["episode"]
+        ))?);
+        h["by"] = json!("coordinator");
+        h["action"] = json!(action);
+        h["reasonCode"] = json!(reason);
+        h["explanation"] = json!(description);
+        self.event("oversight", h)
+    }
+
     pub(crate) fn oversight_held(&self, attempt: &str) -> Result<bool> {
         Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM audit h WHERE h.tenant=?1
             AND json_extract(h.payload,'$.kind')='oversight'

@@ -370,6 +370,10 @@ impl Coordinator {
         if !ok {
             return refused(s, c, "release", "independent_review_required");
         }
+        let overdue = h["reviewBy"].as_i64().is_some_and(|t| s.now >= t);
+        if overdue {
+            s.review_alert(h.clone(), true)?;
+        }
         h["action"] = json!("released");
         h["reasonCode"] = body["reason"].clone();
         h["by"] = json!(c.subject);
@@ -397,6 +401,7 @@ pub(super) fn inbox(s: &Site<'_>, c: &Caller) -> Result<Vec<Value>> {
     if !c.fresh || !matches!(c.role.as_str(), "reviewer" | "owner") {
         return Ok(items);
     }
+    s.escalate_oversight()?;
     let mut stmt=s.db.prepare("SELECT payload FROM audit h WHERE h.tenant=?1 AND json_extract(h.payload,'$.kind')='oversight'
         AND json_extract(h.payload,'$.evidence.action')='held'
         AND NOT EXISTS(SELECT 1 FROM audit r WHERE r.tenant=h.tenant AND json_extract(r.payload,'$.kind')='oversight'
@@ -422,7 +427,7 @@ pub(super) fn inbox(s: &Site<'_>, c: &Caller) -> Result<Vec<Value>> {
         )?;
         items.push(json!({"episode":h["episode"],"run":run,"revision":h["revision"],"digest":digest(h)?,
             "decision":"held","reasonCode":h["reasonCode"],"explanation":h["explanation"],"count":h["count"],
-            "reviewBy":h["reviewBy"],"workload":phase["phase"],"unresolved":unsettled,
+            "reviewBy":h["reviewBy"],"overdue":h["reviewBy"].as_i64().is_some_and(|t|s.now>=t),"workload":phase["phase"],"unresolved":unsettled,
             "stopVerified":phase["phase"]=="cleaned" && phase["podUid"]==h["podUid"]}));
     }
     Ok(items)

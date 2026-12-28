@@ -240,3 +240,30 @@ fn dispatch_and_hold_are_serialized_and_issued_work_can_still_settle() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn overdue_review_has_one_independent_alert_even_after_supervisor_withdrawal() -> Result<()> {
+    let (mut db, a) = setup(Path::new(":memory:"))?;
+    db.write(SHOP, 0, |s| {
+        for i in 1..=3 {
+            s.ingest(&a, &signal(0, i, &format!("denial-{i}")))?;
+        }
+        s.a.oversight.get_mut("service/watch").unwrap().current = None;
+        Ok(())
+    })?;
+    for now in [299, 300, 500, 1001] {
+        db.write(SHOP, now, |s| {
+            s.escalate_oversight()?;
+            let count = s.events(0)?["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["event"]["evidence"]["action"] == "reviewOverdue")
+                .count();
+            assert_eq!(count, usize::from(now >= 300));
+            assert!(s.oversight_held("a")?);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
