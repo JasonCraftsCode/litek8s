@@ -3,6 +3,7 @@
 mod evidence;
 mod forge;
 mod git;
+pub mod kvm;
 pub mod publication;
 pub use forge::{Action, Receipt, Target};
 
@@ -229,7 +230,7 @@ pub fn trial(git: &Path, git_sha256: &str) -> Result<Value> {
         &assignment,
         &serde_json::to_vec(&report)?,
         supervisor.verifying_key(),
-        now,
+        || now,
     )?;
     Ok(
         json!({"publication":publication,"offlineTest":{"source":"simulated","runtimeQualified":false,"assignment":assignment,"report":report},"mode":"disposable","review":review,"candidate":candidate,"snapshot":snapshot.base(),

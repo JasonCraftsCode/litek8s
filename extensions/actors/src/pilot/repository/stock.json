@@ -1,0 +1,11 @@
+{
+  "source": "pub const STOCK: u8 = 2;\n#[test]\nfn reviewed_stock() {\n    assert_eq!(STOCK, stock_dependency::EXPECTED);\n}\n",
+  "lock": "version = 4\n\n[[package]]\nname = \"stock-dependency\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"stock-test\"\nversion = \"1.0.0\"\ndependencies = [\n \"stock-dependency\",\n]\n",
+  "manifest": "[package]\nname = \"stock-test\"\nversion = \"1.0.0\"\nedition = \"2024\"\n[lib]\ndoctest = false\n[dependencies]\nstock-dependency = { path = \"vendor\" }\n[profile.test]\ndebug = 0\nincremental = false\n",
+  "vendor": {
+    "vendor/Cargo.toml": "28378d00ffa44c29cc145f90347402a968cf4887d1801f5dc9251fbdf7118fb5",
+    "vendor/src/lib.rs": "71e02a13f085c50e0b8da1f8940ec81c863828650a139779fed32a85b5db4e12",
+    "prepare.rs": "e390c8066b25b9c3da2d34c6b995f94943a5416391705ebddc4fe92b3d30144b"
+  },
+  "fixture": "19e4a0351dc3988d4e90afa2682454d70651840411e8bc34093199c3546bced5"
+}

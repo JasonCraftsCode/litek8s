@@ -270,7 +270,7 @@ pub(super) fn simulate_lost_responses(
     build: &Assignment,
     report: &[u8],
     supervisor: VerifyingKey,
-    now: i64,
+    clock: impl Fn() -> i64,
 ) -> Result<Value> {
     let reviewer = ephemeral()?;
     let connect = || {
@@ -285,10 +285,10 @@ pub(super) fn simulate_lost_responses(
     for action in [Action::CreateBranch, Action::OpenPullRequest] {
         let mut publisher = connect()?;
         publisher.drop_write_replies = true;
-        let intent = publisher.preview(review, candidate, build, report, action, now)?;
+        let intent = publisher.preview(review, candidate, build, report, action, clock())?;
         let approval = Signed::issue(intent, APPROVAL_DOMAIN, &reviewer)?;
         let error = publisher
-            .send(review, candidate, build, report, &approval, now)
+            .send(review, candidate, build, report, &approval, clock())
             .expect_err("disposable forge configured to drop the write response");
         ensure!(
             error.to_string() == "response_lost",

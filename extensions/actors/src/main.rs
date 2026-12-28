@@ -34,6 +34,19 @@ enum Command {
         #[arg(long)]
         git_sha256: String,
     },
+    /// Private paired command for the disposable, offline repository.py supervisor.
+    RepositoryKvmTrial {
+        #[arg(long)]
+        git: PathBuf,
+        #[arg(long)]
+        git_sha256: String,
+        #[arg(long)]
+        approved: String,
+        #[arg(long)]
+        source_key: String,
+        #[arg(long)]
+        supervisor_key: String,
+    },
     /// Inspect the native Goose tool catalog before admitting a model request.
     GooseTrial {
         #[arg(long)]
@@ -130,6 +143,19 @@ async fn run() -> Result<()> {
         Command::RepositoryTrial { git, git_sha256 } => {
             pilot::repository::trial(&git, &git_sha256)?
         }
+        Command::RepositoryKvmTrial {
+            git,
+            git_sha256,
+            approved,
+            source_key,
+            supervisor_key,
+        } => pilot::repository::kvm::paired(
+            &git,
+            &git_sha256,
+            &approved,
+            &source_key,
+            &supervisor_key,
+        )?,
         Command::GooseTrial {
             goose,
             goose_sha256,

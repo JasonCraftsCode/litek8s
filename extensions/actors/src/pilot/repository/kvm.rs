@@ -1,0 +1,249 @@
+//! The trusted caller starts the paired Python supervisor. It approves the
+//! fixed code inventory independently and passes only two verification keys
+//! to this process. No path, project or command can come from the guest.
+use super::*;
+use crate::environment::{
+    Limits,
+    offline::{Assignment, Report, Signed, Staged, is_hash},
+};
+use anyhow::Context;
+use ed25519_dalek::VerifyingKey;
+use serde::Deserialize;
+use std::io::{self, IsTerminal, Read, Write};
+
+const SOURCE_DOMAIN: &str = "litek8s.actors/repository-release/v1";
+const MAX_REPLY: u64 = 16_384;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stock {
+    source: String,
+    lock: String,
+    manifest: String,
+    vendor: BTreeMap<String, String>,
+    fixture: String,
+}
+
+fn sha(data: impl AsRef<[u8]>) -> String {
+    hex::encode(Sha256::digest(data))
+}
+
+impl Stock {
+    fn verify_git_inputs(&self, repo: &Disposable, candidate: &Candidate) -> Result<Staged> {
+        let blob = |name| repo.git.file(&candidate.head, name);
+        let source = blob("src/lib.rs")?;
+        let lock = blob("Cargo.lock")?;
+        let manifest = blob("Cargo.toml")?;
+        let vendor = serde_jcs::to_vec(&self.vendor)?;
+        let mut files = self.vendor.clone();
+        files.insert("src/lib.rs".into(), sha(&source));
+        files.insert("Cargo.lock".into(), sha(&lock));
+        files.insert("Cargo.toml".into(), sha(&manifest));
+        let record = json!({"case":"pass","recipe":["cargo","test","--locked","--offline"],
+            "source":candidate.original_sha256, "patch":digest(&[&candidate.patch.path,&candidate.patch.before,&candidate.patch.after])?,
+            "reviewed":sha(&source),"lockfile":sha(&lock),"vendor":sha(&vendor),"files":files});
+        ensure!(
+            digest(&record)? == self.fixture && candidate.proposed_sha256 == sha(&source),
+            "different_recipe_inputs"
+        );
+        Staged::verify(
+            lock.as_bytes(),
+            &vendor,
+            &sha(&self.lock),
+            &digest(&self.vendor)?,
+        )
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Permission {
+    challenge: String,
+    fixture: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Reply {
+    permission: Signed<Permission>,
+    attempt: String,
+    issued_at: i64,
+    boot: String,
+    image: String,
+    inventory: String,
+    runtime: String,
+    machine_report: Signed<Report>,
+    report: Signed<Report>,
+}
+
+fn clock() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
+}
+
+fn parse_key(pin: &str) -> Result<VerifyingKey> {
+    ensure!(is_hash(pin), "invalid_issuer_pin");
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(pin, &mut bytes)?;
+    let key = VerifyingKey::from_bytes(&bytes)?;
+    ensure!(!key.is_weak(), "invalid_issuer");
+    Ok(key)
+}
+
+fn verify(
+    challenge: &Value,
+    dependencies: Staged,
+    reply: &Reply,
+    source: &VerifyingKey,
+    host: &VerifyingKey,
+    now: i64,
+) -> Result<Assignment> {
+    ensure!(
+        source != host && !source.is_weak() && !host.is_weak(),
+        "separate_issuers_required"
+    );
+    reply.permission.verify(SOURCE_DOMAIN, source)?;
+    let permit = &reply.permission.payload;
+    ensure!(
+        permit.challenge == digest(challenge)?
+            && permit.fixture == challenge["fixture"]
+            && reply.issued_at >= challenge["issuedAt"].as_i64().context("missing_issue")?
+            && reply.issued_at <= now
+            && reply.attempt.len() == 32
+            && reply.attempt.bytes().all(|b| b.is_ascii_hexdigit()),
+        "wrong_build_release"
+    );
+    let mut build = Assignment {
+        candidate: permit.fixture.clone(),
+        attempt: reply.attempt.clone(),
+        generation: 1,
+        recipient: "user/disposable".into(),
+        boot: reply.boot.clone(),
+        runtime_qualification: reply.runtime.clone(),
+        image: reply.image.clone(),
+        inventory: reply.inventory.clone(),
+        architecture: "x86_64".into(),
+        dependencies,
+        limits: Limits {
+            cpu: 2,
+            memory_mib: 3072,
+            scratch_mib: 128,
+            processes: 48,
+            seconds: 90,
+            output_bytes: 32768,
+            maximum_micros: 1,
+        },
+        issued_at: reply.issued_at,
+        expires_at: reply.issued_at.checked_add(90).context("lease_overflow")?,
+    };
+    // Check the actual machine's original signed record, then the same
+    // supervisor's separate binding to this repository, grant and revision.
+    build.verify(&serde_json::to_vec(&reply.machine_report)?, host, now)?;
+    build.candidate = challenge["candidateId"]
+        .as_str()
+        .context("missing_candidate")?
+        .into();
+    build.generation = challenge["generation"]
+        .as_u64()
+        .context("missing_generation")?;
+    build.runtime_qualification = challenge["approved"]
+        .as_str()
+        .context("missing_manifest")?
+        .into();
+    build.verify(&serde_json::to_vec(&reply.report)?, host, now)?;
+    let mut machine = reply.machine_report.payload.clone();
+    machine.assignment = build.id()?;
+    ensure!(
+        digest(&machine)? == digest(&reply.report.payload)?
+            && machine.peak_memory_bytes > 0
+            && machine.output_bytes > 0,
+        "changed_host_observation"
+    );
+    Ok(build)
+}
+
+fn exercise(
+    git: &Path,
+    git_pin: &str,
+    approved: &str,
+    source: VerifyingKey,
+    host: VerifyingKey,
+    exchange: impl FnOnce(&Value) -> Result<Vec<u8>>,
+) -> Result<Value> {
+    ensure!(is_hash(approved) && source != host, "invalid_kvm_pins");
+    let stock: Stock = serde_json::from_str(include_str!("stock.json"))?;
+    let (mut review, _, patch) = fixture();
+    let issued = clock();
+    review.binding.owner = "user/disposable".into();
+    review.binding.expires_at = issued + 180;
+    review.readable = BTreeSet::from([
+        "src/lib.rs".into(),
+        "Cargo.toml".into(),
+        "Cargo.lock".into(),
+    ]);
+    let files = BTreeMap::from([
+        ("src/lib.rs".into(), stock.source.clone()),
+        ("Cargo.lock".into(), stock.lock.clone()),
+        ("Cargo.toml".into(), stock.manifest.clone()),
+        ("private.txt".into(), "excluded\n".into()),
+    ]);
+    let repo = Disposable::create(git, git_pin, files, &review)?;
+    let snapshot = repo.snapshot(&review, clock())?;
+    ensure!(snapshot.read("private.txt").is_err(), "unapproved_read");
+    let candidate = repo.stage(&review, clock(), patch)?;
+    let staged = stock.verify_git_inputs(&repo, &candidate)?;
+    let challenge = json!({"approved":approved,"candidate":candidate,"candidateId":digest(&candidate)?,
+        "fixture":stock.fixture,"generation":review.binding.generation+1,
+        "issuedAt":issued,"recipient":review.binding.owner,
+        "reviewExpiresAt":review.binding.expires_at});
+    let bytes = exchange(&challenge)?;
+    ensure!(bytes.len() <= MAX_REPLY as usize, "excessive_kvm_reply");
+    let reply: Reply = serde_json::from_slice(&bytes)?;
+    let build = verify(&challenge, staged, &reply, &source, &host, clock())?;
+    let publication = publication::simulate_lost_responses(
+        &repo,
+        &review,
+        &candidate,
+        &build,
+        &serde_json::to_vec(&reply.report)?,
+        host,
+        clock,
+    )?;
+    Ok(
+        json!({"mode":"disposable-kvm","challenge":challenge,"assignment":build,"evidence":reply,
+        "review":review,"publication":publication,"livePublication":false,"siteQualified":false,
+        "projectCodeExecuted":false,"syntheticRecipeExecuted":true}),
+    )
+}
+
+/// One JSON challenge followed by one bounded response on inherited private
+/// pipes. The wrapper owns the subprocess deadline. No endpoint is opened.
+pub fn paired(
+    git: &Path,
+    git_pin: &str,
+    approved: &str,
+    source_key: &str,
+    supervisor_key: &str,
+) -> Result<Value> {
+    ensure!(
+        !io::stdin().is_terminal() && !io::stdout().is_terminal(),
+        "private_pipes_required"
+    );
+    exercise(
+        git,
+        git_pin,
+        approved,
+        parse_key(source_key)?,
+        parse_key(supervisor_key)?,
+        |challenge| {
+            let mut out = io::stdout().lock();
+            writeln!(out, "{challenge}")?;
+            out.flush()?;
+            let mut bytes = vec![];
+            io::stdin()
+                .lock()
+                .take(MAX_REPLY + 1)
+                .read_to_end(&mut bytes)?;
+            Ok(bytes)
+        },
+    )
+}
