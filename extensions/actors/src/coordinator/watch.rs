@@ -39,16 +39,26 @@ pub async fn run(config: &Path) -> Result<Value> {
         .post("/v1alpha1/access/preview", &json!({"profile":"oversight"}))
         .await?;
     let assignment = &preview["assignment"];
+    let includes = |field: &str, value: &str| {
+        assignment[field]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item == value))
+    };
     ensure!(
         code == 200
             && assignment["id"] == cfg.assignment
             && assignment["revision"] == cfg.revision
             && assignment["kind"] == "service"
             && assignment["run"] == cfg.run
-            && assignment["permissions"]
-                .as_array()
-                .is_some_and(|p| p.contains(&json!("report"))
-                    && (!cfg.cancel_on_finding || p.contains(&json!("cancel")))),
+            && includes("permissions", "report")
+            && includes("fields", "reason")
+            && includes("sources", "denials")
+            && (!cfg.cancel_on_finding
+                || (assignment["mode"] == "contain"
+                    && includes("permissions", "pause")
+                    && includes("permissions", "cancel")
+                    && includes("fields", "marker")
+                    && includes("sources", "monitoring"))),
         "supervisor scope unavailable"
     );
     let mut cursor = 0;
@@ -78,6 +88,11 @@ pub async fn run(config: &Path) -> Result<Value> {
                 "{}",
                 json!({"signal":e["id"],"marker":e["marker"],"source":e["source"]})
             );
+            if e["source"] == "monitoring"
+                && matches!(e["marker"].as_str(), Some("sourceLost" | "resynchronized"))
+            {
+                recent.clear();
+            }
             if e["source"] != "denials" {
                 continue;
             }
