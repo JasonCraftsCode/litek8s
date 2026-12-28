@@ -2,11 +2,11 @@
 //! A dropped response leaves the reservation intact. Provider evidence can be
 //! reconciled after revocation and is independent of worker progress events.
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Tokens {
     pub input: Option<u64>,
     pub output: Option<u64>,
@@ -54,8 +54,8 @@ impl Tokens {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Amount {
     pub micros: u64,
     pub tokens: u64,
@@ -72,7 +72,7 @@ impl Amount {
             requests: 1,
         }
     }
-    fn add(self, other: Self) -> Result<Self> {
+    pub(super) fn add(self, other: Self) -> Result<Self> {
         Ok(Self {
             micros: self
                 .micros
@@ -92,7 +92,7 @@ impl Amount {
                 .context("usage_overflow")?,
         })
     }
-    fn covers(&self, used: &Self) -> bool {
+    pub(super) fn covers(&self, used: &Self) -> bool {
         self.micros >= used.micros
             && self.tokens >= used.tokens
             && self.outbound_bytes >= used.outbound_bytes
