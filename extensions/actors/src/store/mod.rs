@@ -1,0 +1,496 @@
+//! All mutable authority and accounting decisions pass through one immediate
+//! SQLite transaction. An issued row is permanent, even if its caller dies.
+mod effects;
+pub use effects::Gate;
+pub mod recovery;
+use crate::{
+    contract::{Proposal, digest},
+    domain::{Authority, Evaluation, INVENTORY, SUPPORT},
+};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet as Set, path::Path, time::Duration};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Vote {
+    pub human: String,
+    pub digest: String,
+    pub revision: u64,
+    pub confirmation: bool,
+    pub expires: i64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Exception {
+    pub sponsor: String,
+    pub operation: String,
+    pub payer: String,
+    pub ceiling: u64,
+    pub expires: i64,
+    pub reason: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Operation {
+    pub id: String,
+    pub subject: String,
+    pub attempt: String,
+    pub proposal: Proposal,
+    pub revision: u64,
+    pub intent: Value,
+    pub digest: String,
+    pub status: String,
+    pub evidence: Evaluation,
+    pub expiry: i64,
+    pub vote: Option<Vote>,
+    pub exception: Option<Exception>,
+    pub claim_revision: Option<u64>,
+    pub cancelled: bool,
+    pub quarantined: bool,
+    pub witness: Option<String>,
+    pub generation: i64,
+}
+impl Operation {
+    pub fn order(&self) -> Value {
+        json!({"operationId":self.id,"tenant":self.intent["tenant"],"providerAccount":self.intent["account"],
+           "digest":self.digest,"order":self.proposal.target.order,"revision":self.proposal.target.revision,
+           "warehouse":self.proposal.target.warehouse,"sku":self.proposal.arguments.sku,
+           "quantity":self.proposal.arguments.quantity,"generation":self.generation})
+    }
+    pub fn status(&self) -> Value {
+        json!({"operationId":self.id,"requestId":self.id,"status":self.status,"digest":self.digest,
+            "revision":self.revision,"cancelled":self.cancelled,"expires":self.expiry})
+    }
+    pub fn preview(&self) -> Value {
+        let mut v = self.status();
+        v["intent"] = self.intent.clone();
+        v["ordinaryDecision"] = self.evidence.result.clone();
+        v["mayRequestException"] = json!(self.evidence.may_request);
+        v["reviewer"] = self.intent["authority"]["review"].clone();
+        v["ownerConfirmation"] = json!(self.vote.as_ref().is_some_and(|v| v.confirmation));
+        v["checks"] = json!(self.evidence.records);
+        v
+    }
+    pub fn reviewable(&self, a: &Authority, who: &str) -> bool {
+        let who = a.person(who);
+        a.human(who)
+            && a.reviewers.contains(who)
+            && who != self.subject
+            && self.exception.as_ref().is_none_or(|e| e.sponsor != who)
+    }
+    pub fn valid_review(&self, a: &Authority, now: i64) -> bool {
+        self.vote.as_ref().is_some_and(|v| {
+            v.digest == self.digest
+                && now < v.expires
+                && now < self.expiry
+                && self.intent["authority"] == a.basis(self.proposal.mode())
+                && if v.confirmation {
+                    a.personal
+                        && !a.independent
+                        && self.exception.is_none()
+                        && a.human(&v.human)
+                        && a.owners.get(SUPPORT) == Some(&v.human)
+                } else {
+                    self.reviewable(a, &v.human)
+                        && a.human_check(
+                            &self.proposal,
+                            &self.subject,
+                            &v.human,
+                            "mayReview",
+                            true,
+                            &self.attempt,
+                        )
+                }
+        })
+    }
+    pub fn permits_exception(&self, a: &Authority, who: &str, now: i64, operation: &str) -> bool {
+        !a.personal
+            && self.evidence.may_request
+            && who != self.subject
+            && a.sponsors.contains(who)
+            && self.id == operation
+            && self.claim_revision.is_none()
+            && self.expiry > now
+            && a.human_check(
+                &self.proposal,
+                &self.subject,
+                who,
+                "maySponsor",
+                true,
+                &self.attempt,
+            )
+    }
+}
+pub struct Journal {
+    pub(crate) db: Connection,
+}
+pub struct Site<'a> {
+    pub db: &'a Connection,
+    pub a: Authority,
+    pub now: i64,
+    pub generation: i64,
+    pub locked: bool,
+}
+impl Journal {
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = Connection::open(path).context("open actor journal")?;
+        db.busy_timeout(Duration::from_secs(3))?;
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
+        )?;
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        ensure!(version <= 1, "unsupported journal schema");
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch(include_str!("../../migrations/001.sql"))?;
+        crate::runner::Queue::migrate(&tx)?;
+        tx.commit()?;
+        Ok(Self { db })
+    }
+    pub fn enroll(&self, a: &Authority) -> Result<()> {
+        ensure!(
+            !a.tenant.is_empty() && a.account == format!("inventory/{}", a.tenant),
+            "invalid tenant binding"
+        );
+        self.db.execute(
+            "INSERT OR IGNORE INTO sites(tenant,facts) VALUES(?1,?2)",
+            params![a.tenant, serde_json::to_string(a)?],
+        )?;
+        Ok(())
+    }
+    pub fn write<T>(
+        &mut self,
+        tenant: &str,
+        now: i64,
+        apply: impl FnOnce(&mut Site<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (raw, generation, locked): (String, i64, bool) = tx.query_row(
+            "SELECT facts,generation,locked FROM sites WHERE tenant=?1",
+            [tenant],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let a: Authority = serde_json::from_str(&raw)?;
+        ensure!(a.tenant == tenant, "tenant mismatch");
+        let mut site = Site {
+            db: &tx,
+            a,
+            now,
+            generation,
+            locked,
+        };
+        let out = apply(&mut site)?;
+        let updated = serde_json::to_string(&site.a)?;
+        if raw != updated {
+            ensure!(site.a.tenant == tenant && !locked, "authority locked");
+            tx.execute(
+                "UPDATE sites SET facts=?2 WHERE tenant=?1",
+                params![tenant, updated],
+            )?;
+            site.event("authority",json!({"revision":site.a.revision,"ownershipRevision":site.a.owner_revision,
+                "grants":site.a.revision_of_grants,"suspended":site.a.suspended,"factsDigest":digest(&site.a)?}))?;
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+}
+impl Site<'_> {
+    pub fn event(&self, kind: &str, evidence: Value) -> Result<()> {
+        let (pos, prev): (i64, String) = self
+            .db
+            .query_row(
+                "SELECT position,digest FROM audit WHERE tenant=?1 ORDER BY position DESC LIMIT 1",
+                [&self.a.tenant],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default();
+        let body = json!({"tenant":self.a.tenant,"position":pos+1,"previous":prev,"at":self.now,"kind":kind,"evidence":evidence});
+        self.db.execute(
+            "INSERT INTO audit VALUES(?1,?2,?3,?4,?5)",
+            params![
+                self.a.tenant,
+                pos + 1,
+                prev,
+                digest(&body)?,
+                body.to_string()
+            ],
+        )?;
+        Ok(())
+    }
+    pub fn events(&self, after: i64) -> Result<Value> {
+        let mut stmt=self.db.prepare("SELECT payload,digest FROM audit WHERE tenant=?1 AND position>?2 ORDER BY position LIMIT 256")?;
+        let mut rows = stmt.query(params![self.a.tenant, after])?;
+        let mut items = vec![];
+        let mut pos = after;
+        while let Some(row) = rows.next()? {
+            let v: Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
+            let hash: String = row.get(1)?;
+            pos += 1;
+            ensure!(
+                v["position"] == pos && digest(&v)? == hash,
+                "event gap or corrupt event"
+            );
+            items.push(json!({"event":v,"digest":hash}));
+        }
+        Ok(json!({"items":items,"cursor":pos}))
+    }
+    pub fn get(&self, id: &str) -> Result<Operation> {
+        let raw: String = self
+            .db
+            .query_row(
+                "SELECT data FROM operations WHERE tenant=?1 AND id=?2",
+                params![self.a.tenant, id],
+                |r| r.get(0),
+            )
+            .context("unknown operation")?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+    pub fn save(&self, o: &Operation, kind: &str) -> Result<()> {
+        ensure!(o.intent["tenant"] == self.a.tenant, "wrong tenant");
+        ensure!(
+            self.db.execute(
+                "UPDATE operations SET data=?3,state=?4 WHERE tenant=?1 AND id=?2",
+                params![self.a.tenant, o.id, serde_json::to_string(o)?, o.status]
+            )? == 1,
+            "operation unavailable"
+        );
+        self.event(
+            kind,
+            json!({"operation":o.id,"subject":o.subject,"attempt":o.attempt,
+            "digest":o.digest,"revision":o.revision,"status":o.status,"decision":o.evidence.result,
+            "claimRevision":o.claim_revision,"review":o.vote,"authority":o.intent["authority"],
+            "destination":INVENTORY,"payer":self.a.payer,"balances":self.balance(&o.id)?}),
+        )
+    }
+    pub fn sources(&self, attempt: &str) -> Result<Set<String>> {
+        let mut s = self
+            .db
+            .prepare("SELECT source FROM sources WHERE tenant=?1 AND attempt=?2")?;
+        Ok(s.query_map(params![self.a.tenant, attempt], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn read(&self, attempt: &str, source: &str, recipient: &str) -> Result<()> {
+        ensure!(
+            !self.locked
+                && self
+                    .a
+                    .sources
+                    .get(source)
+                    .is_some_and(|d| d.contains(recipient)),
+            "source denied"
+        );
+        self.db.execute(
+            "INSERT OR IGNORE INTO sources VALUES(?1,?2,?3)",
+            params![self.a.tenant, attempt, source],
+        )?;
+        self.event(
+            "read",
+            json!({"attempt":attempt,"source":source,"recipient":recipient}),
+        )
+    }
+    pub fn inherit(&self, parent: &str, child: &str, recipient: &str) -> Result<()> {
+        for source in self.sources(parent)? {
+            self.read(child, &source, recipient)?;
+        }
+        Ok(())
+    }
+    pub fn child(&self, key: &str, cap: u64) -> Result<bool> {
+        ensure!(
+            !self.locked && !self.a.suspended && self.a.accepted(SUPPORT),
+            "creation denied"
+        );
+        let existing=self.db.query_row("SELECT reserved AND NOT retired FROM children WHERE tenant=?1 AND root=?2 AND request_key=?3",
+            params![self.a.tenant,SUPPORT,key],|r|r.get::<_,bool>(0)).optional()?;
+        if let Some(win) = existing {
+            return Ok(win);
+        }
+        let (count, _) = self.children()?;
+        let win = u64::try_from(count)? < cap;
+        self.db.execute(
+            "INSERT INTO children(tenant,root,request_key,owner,reserved) VALUES(?1,?2,?3,?4,?5)",
+            params![self.a.tenant, SUPPORT, key, self.a.owners[SUPPORT], win],
+        )?;
+        self.event(
+            "child",
+            json!({"root":SUPPORT,"requestKeyDigest":digest(&key)?,"reserved":win}),
+        )?;
+        Ok(win)
+    }
+    pub fn children(&self) -> Result<(i64, Option<String>)> {
+        Ok(self.db.query_row(
+            "SELECT count(*),min(owner) FROM children WHERE tenant=?1 AND root=?2 AND reserved",
+            params![self.a.tenant, SUPPORT],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+    pub fn plan(&self, id: &str, who: &str, p: Proposal, attempt: &str) -> Result<Operation> {
+        p.validate()?;
+        let who = self.a.person(who);
+        let sources = self.sources(attempt)?;
+        let evidence = self.a.evaluate(&p, who, &sources, attempt, self.now);
+        let status = if self.locked {
+            "unavailable"
+        } else if !evidence.active {
+            "suspended"
+        } else {
+            match evidence.result["decision"].as_str() {
+                Some("allow") => "pending",
+                Some("deny") => "denied",
+                _ => "unavailable",
+            }
+        };
+        let expiry = self.now + 300;
+        let intent = json!({"tenant":self.a.tenant,"operation":id,"actor":SUPPORT,"version":1,"schema":"v1alpha1",
+            "initiator":who,"represented":who,"proposal":p,"attempt":attempt,"generation":self.generation,
+            "destination":INVENTORY,"account":self.a.account,"payer":self.a.payer,"ceiling":self.a.ceiling,
+            "units":self.a.units,"sources":sources,"expires":expiry,"authority":self.a.basis(p.mode()),
+            "reversible":false,"exception":null});
+        Ok(Operation {
+            id: id.into(),
+            subject: who.into(),
+            attempt: attempt.into(),
+            proposal: p,
+            revision: 1,
+            digest: digest(&intent)?,
+            intent,
+            status: status.into(),
+            evidence,
+            expiry,
+            vote: None,
+            exception: None,
+            claim_revision: None,
+            cancelled: false,
+            quarantined: false,
+            witness: None,
+            generation: self.generation,
+        })
+    }
+    pub fn propose(&self, id: &str, who: &str, p: Proposal, attempt: &str) -> Result<Operation> {
+        let who = self.a.person(who);
+        ensure!(!self.locked && self.a.can_invoke(who), "invocation denied");
+        let scope = digest(&(who, SUPPORT, who, "operations"))?;
+        let found: Option<String> = self
+            .db
+            .query_row(
+                "SELECT id FROM operations WHERE tenant=?1 AND scope=?2 AND request_key=?3",
+                params![self.a.tenant, scope, p.request_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(key) = found {
+            let o = self.get(&key)?;
+            ensure!(o.proposal == p && o.attempt == attempt, "conflict");
+            return Ok(o);
+        }
+        let o = self.plan(id, who, p, attempt)?;
+        self.db.execute(
+            "INSERT INTO operations VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                self.a.tenant,
+                id,
+                scope,
+                o.proposal.request_key,
+                who,
+                attempt,
+                o.status,
+                serde_json::to_string(&o)?
+            ],
+        )?;
+        self.save(&o, "proposed")?;
+        Ok(o)
+    }
+    pub fn sponsor(&self, o: &mut Operation, who: &str) -> Result<()> {
+        ensure!(
+            o.exception.is_none()
+                && o.status == "denied"
+                && o.permits_exception(&self.a, who, self.now, &o.id),
+            "sponsorship denied"
+        );
+        let ex = Exception {
+            sponsor: who.into(),
+            operation: o.id.clone(),
+            payer: self.a.payer.clone(),
+            ceiling: self.a.ceiling,
+            expires: o.expiry,
+            reason: "Exceeds parent access".into(),
+        };
+        o.intent["exception"] = json!(ex);
+        o.digest = digest(&o.intent)?;
+        o.exception = Some(ex);
+        o.revision += 1;
+        o.status = "pending".into();
+        self.save(o, "sponsored")
+    }
+    pub fn decide(
+        &self,
+        o: &mut Operation,
+        who: &str,
+        revision: u64,
+        expected: &str,
+        decision: &str,
+        fresh: bool,
+    ) -> Result<bool> {
+        ensure!(o.revision == revision && o.digest == expected, "conflict");
+        let who = self.a.person(who);
+        let confirmation = decision == "confirm";
+        let authorized = if confirmation {
+            self.a.personal
+                && !self.a.independent
+                && o.exception.is_none()
+                && self.a.owners.get(SUPPORT).map(String::as_str) == Some(who)
+                && self.a.human(who)
+        } else if decision == "answer" {
+            who == o.subject
+        } else {
+            o.reviewable(&self.a, who)
+                && self
+                    .a
+                    .human_check(&o.proposal, &o.subject, who, "mayReview", true, &o.attempt)
+        };
+        if self.locked
+            || !authorized
+            || !fresh
+            || self.now >= o.expiry
+            || o.status != "pending"
+            || o.vote.is_some()
+            || o.intent["authority"] != self.a.basis(o.proposal.mode())
+        {
+            self.event("reviewRefused", json!({"operation":o.id,"subject":who}))?;
+            return Ok(false);
+        }
+        let evidence = self.a.evaluate(
+            &o.proposal,
+            &o.subject,
+            &self.sources(&o.attempt)?,
+            &o.attempt,
+            self.now,
+        );
+        if !evidence.active
+            || !(evidence.result["decision"] == "allow"
+                || (evidence.may_request && o.exception.is_some()))
+        {
+            return Ok(false);
+        }
+        o.evidence = evidence;
+        match decision {
+            "refuse" => o.status = "refused".into(),
+            "answer" => {}
+            "approve" | "confirm" => {
+                o.vote = Some(Vote {
+                    human: who.into(),
+                    digest: o.digest.clone(),
+                    revision: self.a.revision,
+                    confirmation,
+                    expires: o.expiry,
+                });
+                o.status = "approved".into();
+            }
+            _ => anyhow::bail!("invalid decision"),
+        }
+        o.revision += 1;
+        self.save(o, decision)?;
+        Ok(true)
+    }
+}

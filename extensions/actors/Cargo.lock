@@ -1980,6 +1980,7 @@ dependencies = [
  "cedar-policy",
  "cel-core",
  "clap",
+ "ed25519-dalek",
  "futures-util",
  "getrandom 0.4.4",
  "hex",

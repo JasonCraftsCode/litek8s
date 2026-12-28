@@ -17,6 +17,7 @@ clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 hex = "0.4"
 getrandom = "0.4"
+ed25519-dalek = "2"
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "http2", "server", "client"] }

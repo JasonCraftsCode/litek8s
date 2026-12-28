@@ -1,0 +1,292 @@
+use super::*;
+use ed25519_dalek::{Signature, VerifyingKey};
+
+/// The public key is supplied by trusted site configuration. No signature
+/// or acknowledgement alone is a send right.
+pub enum Gate<'a> {
+    Immediate,
+    Reserve(&'a VerifyingKey),
+    Acknowledge(&'a VerifyingKey, &'a Signature),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Receipt {
+    tenant: String,
+    provider_account: String,
+    operation_id: String,
+    digest: String,
+    receipt_id: String,
+    quantity: u64,
+    micros: Option<u64>,
+    closed: bool,
+}
+
+impl Site<'_> {
+    pub fn balance(&self, id: &str) -> Result<Value> {
+        let row = self
+            .db
+            .query_row(
+                "SELECT held,spent,units,settled,issued FROM balances WHERE tenant=?1 AND op=?2",
+                params![self.a.tenant, id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .optional()?
+            .unwrap_or_default();
+        Ok(
+            json!({"heldMicros":row.0,"spentMicros":row.1,"heldUnits":row.2,"settledUnits":row.3,"claims":row.4}),
+        )
+    }
+    fn release(&self, o: &mut Operation) -> Result<()> {
+        if o.witness.take().is_some() {
+            self.db.execute(
+                "DELETE FROM balances WHERE tenant=?1 AND op=?2 AND issued=0",
+                params![self.a.tenant, o.id],
+            )?;
+        }
+        Ok(())
+    }
+    pub fn cancel(&self, o: &mut Operation) -> Result<()> {
+        o.cancelled = true;
+        if self.balance(&o.id)?["claims"] == 0 {
+            self.release(o)?;
+            o.status = "cancelled".into();
+            o.vote = None;
+        }
+        o.revision += 1;
+        self.save(o, "cancelled")
+    }
+    fn reserve(&self, o: &Operation) -> Result<Option<&'static str>> {
+        let a = &self.a;
+        let p = &o.proposal;
+        let units:i64=self.db.query_row("SELECT coalesce(sum(units+settled),0) FROM balances WHERE tenant=?1 AND order_id=?2 AND sku=?3",
+            params![a.tenant,p.target.order,p.arguments.sku],|r|r.get(0))?;
+        let money: i64 = self.db.query_row(
+            "SELECT coalesce(sum(held+spent),0) FROM balances WHERE tenant=?1 AND payer=?2",
+            params![a.tenant, a.payer],
+            |r| r.get(0),
+        )?;
+        if u64::try_from(units)?
+            .checked_add(p.arguments.quantity)
+            .is_none_or(|n| n > a.units)
+        {
+            return Ok(Some("limit_exceeded"));
+        }
+        if u64::try_from(money)?.checked_add(a.ceiling).is_none_or(|n| n > a.budget) {
+            return Ok(Some("budget_exceeded"));
+        }
+        self.db.execute(
+            "INSERT INTO balances VALUES(?1,?2,?3,?4,?5,?6,0,?7,0,0)",
+            params![
+                a.tenant,
+                o.id,
+                a.payer,
+                p.target.order,
+                p.arguments.sku,
+                i64::try_from(a.ceiling)?,
+                i64::try_from(p.arguments.quantity)?
+            ],
+        )?;
+        Ok(None)
+    }
+    fn block(&self, o: &mut Operation, status: &str) -> Result<bool> {
+        self.release(o)?;
+        o.status = status.into();
+        self.save(o, "blocked")?;
+        Ok(false)
+    }
+    /// The caller must await the enclosing Journal::write commit before
+    /// using a true result. A database error, missing reply or duplicate
+    /// never permits a send. Even the winner records unknown until proof.
+    pub fn claim(
+        &self,
+        o: &mut Operation,
+        p: &Proposal,
+        attempt: &str,
+        gate: Gate,
+    ) -> Result<bool> {
+        let a = &self.a;
+        if self.balance(&o.id)?["claims"] != 0 || o.cancelled || o.status == "refused" {
+            return Ok(false);
+        }
+        if self.locked || self.generation != o.generation {
+            return self.block(o, "unavailable");
+        }
+        if o.witness.is_some() && !matches!(gate, Gate::Acknowledge(..)) {
+            return Ok(false);
+        }
+        if o.proposal != *p || digest(&o.intent)? != o.digest {
+            return self.block(o, "conflict");
+        }
+        if attempt != o.attempt || p.action == "inventory.lookup@1" {
+            return self.block(o, "denied");
+        }
+        let sources = self.sources(attempt)?;
+        o.evidence = a.evaluate(p, &o.subject, &sources, attempt, self.now);
+        o.claim_revision = Some(a.revision);
+        if !o.evidence.active {
+            return self.block(o, "suspended");
+        }
+        if o.evidence.result["decision"] == "unavailable" || self.now >= o.expiry {
+            return self.block(o, "unavailable");
+        }
+        let exception = o.exception.as_ref().is_some_and(|e| {
+            o.evidence.may_request
+                && e.operation == o.id
+                && e.payer == a.payer
+                && e.ceiling == a.ceiling
+                && self.now < e.expires
+                && a.sponsors.contains(&e.sponsor)
+                && a.human_check(p, &o.subject, &e.sponsor, "maySponsor", true, attempt)
+        });
+        if (o.evidence.result["decision"] != "allow" || o.exception.is_some()) && !exception {
+            return self.block(o, "denied");
+        }
+        if o.intent["authority"] != a.basis(p.mode())
+            || o.intent["sources"] != json!(sources)
+            || o.intent["ceiling"] != a.ceiling
+            || o.intent["payer"] != a.payer
+            || o.intent["account"] != a.account
+            || o.intent["units"] != a.units
+        {
+            return self.block(o, "conflict");
+        }
+        if a.personal && a.independent && a.reviewers.is_empty() {
+            return self.block(o, "unavailable");
+        }
+        if !o.valid_review(a, self.now) {
+            return self.block(o, "pending");
+        }
+        match gate {
+            Gate::Acknowledge(key, signature) => {
+                let expected = digest(&("reserve", o.digest.as_str(), o.revision, key.to_bytes()))?;
+                if o.witness.as_deref() != Some(expected.as_str())
+                    || key.verify_strict(expected.as_bytes(), signature).is_err()
+                {
+                    return Ok(false);
+                }
+            }
+            Gate::Reserve(_) | Gate::Immediate => {
+                if let Some(reason) = self.reserve(o)? {
+                    return self.block(o, reason);
+                }
+                if let Gate::Reserve(key) = gate {
+                    o.witness = Some(digest(&(
+                        "reserve",
+                        o.digest.as_str(),
+                        o.revision,
+                        key.to_bytes(),
+                    ))?);
+                    o.status = "reserved".into();
+                    self.save(o, "reserved")?;
+                    return Ok(false);
+                }
+            }
+        }
+        ensure!(
+            self.db.execute(
+                "UPDATE balances SET issued=1 WHERE tenant=?1 AND op=?2 AND issued=0",
+                params![a.tenant, o.id]
+            )? == 1,
+            "reservation lost"
+        );
+        o.status = "unknown".into();
+        o.witness = None;
+        o.revision += 1;
+        self.save(o, "issued")?;
+        Ok(true)
+    }
+
+    pub fn receipt(&self, o: &mut Operation, body: &Value) -> Result<bool> {
+        let a = &self.a;
+        let quarantine = |o: &mut Operation| -> Result<bool> {
+            o.quarantined = true;
+            self.event(
+                "quarantined",
+                json!({"operation":o.id,"evidenceDigest":digest(body)?}),
+            )?;
+            self.save(o, "receiptRefused")?;
+            Ok(false)
+        };
+        let Ok(r) = serde_json::from_value::<Receipt>(body.clone()) else {
+            return quarantine(o);
+        };
+        let balance = self.balance(&o.id)?;
+        if r.tenant != a.tenant
+            || r.provider_account != o.intent["account"]
+            || r.operation_id != o.id
+            || r.digest != o.digest
+            || r.receipt_id.is_empty()
+            || r.receipt_id.len() > 128
+            || balance["claims"] != 1
+            || r.micros
+                .is_some_and(|n| n > o.intent["ceiling"].as_u64().unwrap_or(0))
+            || if r.closed {
+                r.quantity != 0 || r.micros != Some(0)
+            } else {
+                r.quantity != o.proposal.arguments.quantity
+            }
+        {
+            return quarantine(o);
+        }
+        let hash = digest(body)?;
+        let seen: Option<String> = self
+            .db
+            .query_row(
+                "SELECT evidence FROM receipts WHERE tenant=?1 AND account=?2 AND id=?3",
+                params![a.tenant, r.provider_account, r.receipt_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(old) = seen {
+            return if old == hash { Ok(true) } else { quarantine(o) };
+        }
+        if (o.status == "closed") != r.closed && o.status != "unknown"
+            || (o.status == "completed" && r.micros.is_some_and(|n| balance["spentMicros"] != n))
+        {
+            return quarantine(o);
+        }
+        self.db.execute(
+            "INSERT INTO receipts VALUES(?1,?2,?3,?4,?5)",
+            params![a.tenant, r.provider_account, r.receipt_id, o.id, hash],
+        )?;
+        if matches!(o.status.as_str(), "completed" | "closed") {
+            return Ok(true);
+        }
+        self.db.execute(
+            "UPDATE balances SET units=0,settled=?3,held=CASE WHEN ?4 IS NULL THEN held ELSE 0 END,
+            spent=coalesce(?4,spent) WHERE tenant=?1 AND op=?2 AND issued=1",
+            params![a.tenant, o.id, i64::try_from(r.quantity)?, r.micros.map(i64::try_from).transpose()?],
+        )?;
+        o.status = if r.closed {
+            "closed"
+        } else if r.micros.is_none() {
+            "billing_pending"
+        } else {
+            "completed"
+        }
+        .into();
+        o.revision += 1;
+        self.event(
+            "receipt",
+            json!({"operation":o.id,"receiptId":r.receipt_id,"digest":hash}),
+        )?;
+        self.save(
+            o,
+            if r.micros.is_some() {
+                "settled"
+            } else {
+                "effectVerified"
+            },
+        )?;
+        Ok(true)
+    }
+}
