@@ -35,6 +35,7 @@ mod kubelet;
 pub mod microvm;
 pub mod netpol;
 mod obs;
+pub(crate) mod policy;
 pub mod overlay;
 mod pod;
 mod podcert;
@@ -194,21 +195,30 @@ pub struct NodeIntegrationOptions {
     /// Name of the external NetworkPolicy implementation.
     #[arg(long)]
     pub external_policy_provider: Option<String>,
-    /// Enable CSI node driver registration and mounts on this node.
-    #[arg(long)]
+    /// Require CSI support (automatic on new eligible nodes and servers).
+    #[arg(long, conflicts_with = "disable_csi")]
     pub enable_csi: bool,
-    /// Enable Kubernetes v1beta1 device plugin registration on this node.
+    /// Disable CSI on this server or standalone node.
     #[arg(long)]
+    pub disable_csi: bool,
+    /// Require the device plugin listener (automatic on new eligible nodes).
+    #[arg(long, conflicts_with = "disable_device_plugins")]
     pub enable_device_plugins: bool,
-    /// Override /var/lib/kubelet/device-plugins for a dedicated node.
-    #[arg(long, requires = "enable_device_plugins")]
-    pub device_plugin_dir: Option<PathBuf>,
-    /// Let a device plugin advertise this resource even if a bundled CDI spec has that kind.
-    #[arg(long = "device-plugin-resource", requires = "enable_device_plugins")]
-    pub device_plugin_resources: Vec<String>,
-    /// Enable the Kubernetes v1beta1 Dynamic Resource Allocation profile.
+    /// Disable the node-local device plugin listener.
     #[arg(long)]
+    pub disable_device_plugins: bool,
+    /// Require device plugins in this dedicated directory.
+    #[arg(long, conflicts_with = "disable_device_plugins")]
+    pub device_plugin_dir: Option<PathBuf>,
+    /// Require device plugins and give this resource precedence over bundled CDI.
+    #[arg(long = "device-plugin-resource", conflicts_with = "disable_device_plugins")]
+    pub device_plugin_resources: Vec<String>,
+    /// Require DRA support (automatic on new eligible nodes and servers).
+    #[arg(long, conflicts_with = "disable_dra")]
     pub enable_dra: bool,
+    /// Disable DRA on this server or standalone node.
+    #[arg(long)]
+    pub disable_dra: bool,
     /// Enable bundled dedicated microVM Pods alongside crun on Linux amd64.
     #[arg(long)]
     pub enable_microvm: bool,
@@ -246,6 +256,7 @@ impl NodeIntegrationOptions {
     }
 
     pub fn validate(&self, runtime: RuntimeChoice) -> Result<()> {
+        self.check_modes(false)?;
         self.validate_network_profile()?;
         pressure::Reservations::parse(self)?;
         if self.enable_microvm {
@@ -287,7 +298,7 @@ impl NodeIntegrationOptions {
             anyhow::ensure!(runtime == RuntimeChoice::Cri && address.ip().is_loopback() && address.port() != 0, "--cri-stream-address requires --runtime=cri and a fixed loopback address");
         }
         anyhow::ensure!(self.pod_network == PodNetworkMode::Cni || (self.cni_config.is_none() && self.cni_bin_dir.is_none()), "CNI plugin paths require --pod-network=cni");
-        if self.pod_network != PodNetworkMode::Builtin || self.enable_csi || self.enable_device_plugins || self.enable_dra {
+        if self.pod_network != PodNetworkMode::Builtin || self.enable_csi || self.device_required() || self.enable_dra {
             anyhow::ensure!(cfg!(target_os = "linux"), "external node integrations require Linux");
         }
         if self.enable_csi {
@@ -296,7 +307,7 @@ impl NodeIntegrationOptions {
         if !self.service_dataplane.is_builtin() {
             anyhow::ensure!(cfg!(target_os = "linux") && runtime != RuntimeChoice::Docker, "external Service forwarding requires Linux with crun or CRI");
         }
-        if self.enable_device_plugins {
+        if self.device_required() {
             anyhow::ensure!(runtime != RuntimeChoice::Docker, "device plugins require the crun or CRI runtime");
             anyhow::ensure!(self.device_plugin_dir.as_ref().is_none_or(|path| path.is_absolute()), "--device-plugin-dir must be an absolute path");
             for resource in &self.device_plugin_resources {
@@ -333,7 +344,13 @@ impl NodeIntegrationOptions {
                 .is_ok_and(|controllers| controllers.split_whitespace().any(|name| name == "pids")),
                 "--require-node-limit=pids requires crun and the cgroup v2 pids controller");
         }
-        if self.enable_csi || self.enable_device_plugins || self.enable_dra || self.pod_network != PodNetworkMode::Builtin {
+        if self.enable_csi || self.device_required() || self.enable_dra {
+            anyhow::ensure!(!policy::rootless(), "node plugins require privileged Linux outside a rootless user namespace");
+            if runtime == RuntimeChoice::Auto {
+                crun::available().map_err(anyhow::Error::msg).context("node plugins cannot use the Docker fallback")?;
+            }
+        }
+        if self.enable_csi || self.device_required() || self.enable_dra || self.pod_network != PodNetworkMode::Builtin {
             anyhow::ensure!(cfg!(target_os = "linux") && unsafe { libc::geteuid() } == 0, "external node integrations require privileged Linux");
             anyhow::ensure!(std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").is_file(), "external node integrations require cgroup v2");
         }
@@ -515,11 +532,13 @@ pub struct Agent<R: PodRuntime> {
     config: AgentConfig,
     csi: Option<csi::NodeVolumes>,
     device_plugins: Option<device_plugin::Registration>,
+    plugin_locks: std::sync::OnceLock<Vec<std::fs::File>>,
     dra: Option<dra::NodeResources>,
     link: watch::Sender<Option<Arc<Link>>>,
     api: Mutex<Option<ApiEndpoint>>,
     workers: Mutex<HashMap<String, WorkerMailbox>>,
     views: Mutex<HashMap<String, PodView>>,
+    view_changes: watch::Sender<()>,
     resources: Mutex<Option<pressure::Report>>,
     /// container id → pod uid, to route exits.
     containers: Mutex<HashMap<String, String>>,
@@ -824,12 +843,14 @@ impl<R: PodRuntime> Agent<R> {
             rt: Arc::new(rt),
             csi: config.enable_csi.then(|| csi::NodeVolumes::new(&config.root_dir)),
             device_plugins,
+            plugin_locks: Default::default(),
             dra: config.enable_dra.then(|| dra::NodeResources::new(&config.root_dir)),
             config,
             link,
             api: Mutex::new(None),
             workers: Mutex::new(HashMap::new()),
             views: Mutex::new(HashMap::new()),
+            view_changes: watch::Sender::new(()),
             resources: Mutex::default(),
             containers: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
@@ -875,11 +896,8 @@ impl<R: PodRuntime> Agent<R> {
             ));
             tokio::spawn(overlay_loop(agent.clone()));
         }
-        if agent.csi.is_some() {
-            tokio::spawn(csi::run(agent.clone()));
-        }
-        if agent.dra.is_some() {
-            tokio::spawn(dra::run(agent.clone()));
+        if agent.csi.is_some() || agent.dra.is_some() {
+            tokio::spawn(csi::registry::run(agent.clone()));
         }
         if let Some(np) = agent.netpol.clone() {
             tokio::spawn(np.run());
@@ -1025,6 +1043,7 @@ impl<R: PodRuntime> Agent<R> {
 
     pub(crate) fn set_view(&self, uid: &str, view: PodView) {
         self.views.lock().unwrap().insert(uid.to_string(), view);
+        self.view_changes.send_replace(());
     }
 
     pub(crate) fn track_container(&self, id: &str, uid: &str) {
@@ -1127,6 +1146,7 @@ impl<R: PodRuntime> Agent<R> {
             pod::run(agent.clone(), pod_obj, tx, rx).await;
             agent.workers.lock().unwrap().remove(&uid);
             agent.views.lock().unwrap().remove(&uid);
+            agent.view_changes.send_replace(());
             agent.claims.lock().unwrap().remove(&uid);
         });
     }
@@ -2545,7 +2565,7 @@ pub async fn node_agent_with_integrations(
     root_dir: Option<PathBuf>,
     network: NodeNetwork,
     grace_period: Option<Duration>,
-    options: NodeIntegrationOptions,
+    mut options: NodeIntegrationOptions,
 ) -> Result<Arc<Agent<NodeRuntime>>> {
     options.validate(choice)?;
     options.check_node_host(choice)?;
@@ -2559,6 +2579,8 @@ pub async fn node_agent_with_integrations(
         RuntimeChoice::Docker | RuntimeChoice::Cri => false,
         RuntimeChoice::Auto => crun::available().is_ok(),
     };
+    let (mut locks, inactive, new_policy) = options.activate(&root_dir, use_crun || choice == RuntimeChoice::Cri)?;
+    if !inactive.is_empty() { eprintln!("node-agent: plugin policy: {inactive}"); }
     anyhow::ensure!(!options.enable_microvm || use_crun && network.pod_routes_owner.is_bundled()
             && network.pod_cidr_v6.is_none(),
         "--enable-microvm requires crun with built-in IPv4 Pod routing");
@@ -2674,6 +2696,7 @@ pub async fn node_agent_with_integrations(
     monitor.discover_storage(&rt).await;
     let report = monitor.sample();
     let mut node = node_description(info, &node_name, &network, &report);
+    node["metadata"]["annotations"]["litek8s.dev/plugin-policy"] = json!(if inactive.is_empty() { "configured" } else { &inactive });
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let rt = match (rt, vm_assets) {
         (NodeRuntime::Crun(crun), Some(assets)) => {
@@ -2738,17 +2761,20 @@ pub async fn node_agent_with_integrations(
         worker_password_renewal: false,
     };
     let _ = std::fs::write(root_dir.join("join.json"), serde_json::to_vec(&saved)?);
+    policy::record_node(&root_dir, new_policy)?;
     if !profile_path.exists() {
         std::fs::write(profile_path, runtime_profile).context("save node runtime and network profile")?;
     }
     eprintln!("node-agent: running pods with {}", node.pointer("/status/nodeInfo/containerRuntimeVersion").and_then(Value::as_str).unwrap_or("?"));
     let device_plugins = if options.enable_device_plugins {
         let dir = options.device_plugin_dir.unwrap_or_else(|| PathBuf::from(device_plugin::SOCKET_DIR));
-        Some(device_plugin::Registration::start(dir, &root_dir, devices.clone()).await?)
+        let lock = locks.pop().context("device directory lock missing")?;
+        Some(device_plugin::Registration::start_locked(dir, &root_dir, devices.clone(), lock).await?)
     } else {
         None
     };
     let agent = Agent::with_overlay(rt, AgentConfig { node_name, root_dir, node, node_ip, devices, enable_csi: options.enable_csi, enable_dra: options.enable_dra, service_dataplane: options.service_dataplane }, overlay, device_plugins);
+    let _ = agent.plugin_locks.set(locks);
     if let Some(proxy) = &agent.proxy {
         proxy.recognize_pod_networks([&network.pod_cidr, &network.cluster_cidr]);
         proxy.publish_lb.store(network.loadbalancer_ports, Ordering::Relaxed);

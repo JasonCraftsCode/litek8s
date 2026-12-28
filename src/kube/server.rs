@@ -753,6 +753,19 @@ async fn serve_inner(
         compatibility::check_data_dir(dir)?;
     }
     use crate::integrations::StorageBackend;
+    config.node_integrations.check_modes(!config.run_node)?;
+    let new_policy = super::agent::policy::server_defaults(config.data_dir.as_deref())?;
+    let inherit_csi = !config.node_integrations.enable_csi && !config.node_integrations.disable_csi;
+    let inherit_dra = !config.node_integrations.enable_dra && !config.node_integrations.disable_dra;
+    let mut defaults = (new_policy, new_policy);
+    if let Some(dir) = config.data_dir.as_deref()
+        && super::ha::is_member(dir) && dir.join("joined-plugin-defaults").try_exists()?
+    {
+        defaults = serde_json::from_slice(&read_private(&dir.join("joined-plugin-defaults"))?)
+            .context("read inherited CSI and DRA settings")?;
+    }
+    (config.integrations.enable_csi, config.integrations.enable_dra) =
+        config.node_integrations.server_modes(defaults);
     let extra_client_trust = config.additional_client_ca_file.as_deref().map(tls::ServerTls::read_client_trust).transpose()?;
     let ha_mode = config.cluster_init || config.join_server.is_some() || config.data_dir.as_deref().is_some_and(super::ha::is_member);
     let node_name = config.node_name.clone().unwrap_or_else(super::agent::default_node_name);
@@ -850,6 +863,7 @@ async fn serve_inner(
             endpoint,
             token: config.token.clone(),
             inherit_hpa_controller: config.integrations.inherit_hpa_controller,
+            inherit_plugins: (inherit_csi, inherit_dra),
             loadbalancer_owner: config.integrations.loadbalancer_owner,
             cloud_provider: config.integrations.cloud_provider,
             pod_routes_owner: config.integrations.pod_routes_owner,
@@ -864,7 +878,9 @@ async fn serve_inner(
     if let (Some(server), Some(dir)) = (&config.join_server, &config.data_dir) {
         if !super::ha::is_member(dir) {
             let token = config.token.as_deref().context("--server needs the cluster's --token")?;
-            super::ha::fetch_bootstrap(dir, server, token, peer_tls.clone()).await?;
+            let inherited = super::ha::fetch_bootstrap(dir, server, token, peer_tls.clone(), &config.node_integrations).await?;
+            write_private(&dir.join("joined-plugin-defaults"), &serde_json::to_vec(&inherited)?)?;
+            (config.integrations.enable_csi, config.integrations.enable_dra) = inherited;
             eprintln!("apiserver: got the cluster's certificates and keys from {server}");
         }
     }
@@ -894,6 +910,9 @@ async fn serve_inner(
     if external && let Some(dir) = &config.data_dir {
         compatibility::record(dir, Storage::Etcd, true)?;
     }
+    if let Some(multi) = etcd.as_ref().and_then(|backend| backend.multi()) {
+        (config.integrations.enable_csi, config.integrations.enable_dra) = multi.plugins;
+    }
     if !ha_mode && let Err(error) = verify_disabled_integrations(&config.integrations, &store) {
         if let Some(backend) = &etcd {
             backend.revoke().await;
@@ -909,6 +928,9 @@ async fn serve_inner(
             return Err(error);
         }
     };
+    super::agent::policy::record_server(config.data_dir.as_deref(), new_policy)?;
+    if !config.integrations.enable_csi { config.node_integrations.disable_csi = true; }
+    if !config.integrations.enable_dra { config.node_integrations.disable_dra = true; }
     state.network = config.network.clone();
     state.node_integrations = config.node_integrations.clone();
     if let Some(multi) = etcd.as_ref().and_then(|backend| backend.multi()) {
@@ -1078,7 +1100,6 @@ async fn serve_inner(
             tokio::spawn(follow_crds(state.clone()));
         }
         tokio::spawn(super::controllers::run(state.clone()));
-        tokio::spawn(expire_events(state.clone()));
         tokio::spawn(super::rbac::run_aggregation(state.clone()));
     }
     let extra_listener = if let Some(extra) = config.extra_listen {
@@ -1363,7 +1384,6 @@ async fn leader_tasks(state: Arc<ApiState>) {
     state.security.events(&state);
     tokio::join!(
         super::controllers::run(state.clone()),
-        expire_events(state.clone()),
         state.security.follow(&state),
         publish_server_endpoints(state.clone()),
         super::rbac::run_aggregation(state.clone()),
@@ -1389,14 +1409,13 @@ async fn etcd_writer_tasks(state: Arc<ApiState>) {
     multi.mark_bootstrapped(term);
     tokio::join!(
         super::controllers::run(state.clone()),
-        expire_events(state.clone()),
         state.security.follow(&state),
         super::rbac::run_aggregation(state.clone()),
     );
 }
 
 /// Each server's Lease in kube-system: where pods reach it (HA).
-const SERVER_LEASE_PREFIX: &str = "litek8s-apiserver-";
+pub(super) const SERVER_LEASE_PREFIX: &str = "litek8s-apiserver-";
 const SERVER_ENDPOINT_ANNOTATION: &str = "litek8s.dev/pod-endpoint";
 const SERVER_LEASE_SECS: i64 = 30;
 
@@ -1440,11 +1459,12 @@ async fn renew_server_lease(state: Arc<ApiState>, endpoint: Option<std::net::Soc
 /// The `kubernetes` Service's endpoints: every server whose Lease is fresh
 /// (HA, leader only).
 async fn publish_server_endpoints(state: Arc<ApiState>) {
-    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let mut changes = state.store.server_endpoints.subscribe();
     loop {
-        tick.tick().await;
         let (leases, _) = state.store.list("coordination.k8s.io", "leases", Some("kube-system"));
         let now = chrono::Utc::now();
+        // Bound clock-step recovery even if a peer writes a future timestamp.
+        let mut next = Duration::from_secs(SERVER_LEASE_SECS as u64);
         let mut endpoints: Vec<std::net::SocketAddrV4> = leases
             .iter()
             .filter(|l| name_of(l).starts_with(SERVER_LEASE_PREFIX))
@@ -1452,7 +1472,12 @@ async fn publish_server_endpoints(state: Arc<ApiState>) {
                 l.pointer("/spec/renewTime")
                     .and_then(Value::as_str)
                     .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-                    .is_some_and(|t| (now - t.with_timezone(&chrono::Utc)).num_seconds() < SERVER_LEASE_SECS)
+                    .is_some_and(|t| {
+                        let expiry = t.with_timezone(&chrono::Utc) + chrono::Duration::seconds(SERVER_LEASE_SECS);
+                        if expiry <= now { return false; }
+                        next = next.min((expiry - now).to_std().unwrap_or_default());
+                        true
+                    })
             })
             .filter_map(|l| l.pointer(&format!("/metadata/annotations/{}", SERVER_ENDPOINT_ANNOTATION.replace('/', "~1"))).and_then(Value::as_str).map(str::to_string))
             .filter_map(|endpoint| endpoint.parse().ok())
@@ -1463,6 +1488,11 @@ async fn publish_server_endpoints(state: Arc<ApiState>) {
         let ips: Vec<_> = endpoints.into_iter().filter(|endpoint| endpoint.port() == port).map(|endpoint| *endpoint.ip()).collect();
         if let Err(e) = state.publish_api_endpoints_of(&ips, port) {
             eprintln!("apiserver: failed to publish the kubernetes endpoints: {e:#}");
+            next = next.min(Duration::from_secs(5));
+        }
+        tokio::select! {
+            _ = changes.changed() => {}
+            _ = tokio::time::sleep(next) => {}
         }
     }
 }
@@ -9168,14 +9198,17 @@ impl ApiState {
             let mut last_bookmark = 0u64;
             let mut delivery_rv = last_rv;
             let mut delivered = HashSet::new();
-            let mut tick = tokio::time::interval(Duration::from_secs(if bookmarks { 30 } else { 5 }));
-            tick.tick().await;
+            let mut tick = (bookmarks || guard.is_some() || scope.is_some()).then(|| {
+                let period = Duration::from_secs(if bookmarks { 30 } else { 5 });
+                tokio::time::interval_at(tokio::time::Instant::now() + period, period)
+            });
             let mut expiry = std::pin::pin!(tokio::time::sleep_until(deadline));
             loop {
                 tokio::select! {
                     _ = tx.closed() => return,
                     _ = &mut expiry => return,
-                    _ = tick.tick() => {
+                    _ = async { tick.as_mut().unwrap().tick().await }, if tick.is_some() => {
+                        crate::changes::WATCH_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if tx.is_closed() || !guard_current() {
                             return;
                         }
@@ -9307,29 +9340,51 @@ impl ApiState {
 /// sync; without a TTL they pile up in memory and in the object log.
 const EVENT_TTL: Duration = Duration::from_secs(3600);
 
-async fn expire_events(state: Arc<ApiState>) {
-    let mut tick = tokio::time::interval(Duration::from_secs(60));
-    loop {
-        tick.tick().await;
-        state.expire_events_before(chrono::Utc::now() - chrono::Duration::from_std(EVENT_TTL).unwrap_or_default());
-    }
-}
-
 impl ApiState {
-    fn expire_events_before(&self, cutoff: chrono::DateTime<chrono::Utc>) {
-        // Deleting the core/v1 Event also deletes its events.k8s.io mirror.
-        for event in self.store.list("", "events", None).0 {
-            if event_last_seen(&event).is_some_and(|t| t < cutoff) {
-                let ns = meta(&event).get("namespace").and_then(Value::as_str).unwrap_or_default().to_string();
-                let _ = self.delete_named("", "events", &ns, &name_of(&event));
+    /// One controller timer per name. Re-read both physical rows at expiry,
+    /// preserving the peer revision fence used by ordinary Event deletes.
+    pub(crate) fn expire_event(&self, ns: &str, name: &str) -> Result<super::controllers::Requeue, ApiError> {
+        let now = chrono::Utc::now();
+        let mut next = None;
+        for group in EVENT_GROUPS {
+            let key = ObjectKey::new(group, "events", ns, name);
+            let peer = event_peer(&key).unwrap();
+            let rt = self.builtin(group, "events");
+            let Some((storage, old, view)) = self
+                .observe_event_storage(key.clone(), peer)
+                .map_err(|e| ApiError::from_store(e, &rt, name))?
+            else {
+                continue;
+            };
+            if storage != key || event_delete_pending(&old) {
+                continue;
+            }
+            let Some(last) = event_last_seen(&old) else { continue };
+            let remaining = last.signed_duration_since(now) + chrono::Duration::from_std(EVENT_TTL).unwrap();
+            if remaining > chrono::Duration::zero() {
+                let delay = remaining.to_std().unwrap_or(EVENT_TTL);
+                next = Some(next.map_or(delay, |previous: Duration| previous.min(delay)));
+            } else {
+                let revision = resource_version(&old);
+                self.delete_object_observed(
+                    &rt,
+                    &storage,
+                    events::convert(group, old),
+                    revision,
+                    None,
+                    None,
+                    Some(&view),
+                )
+                .map_err(|e| ApiError::from_store(e, &rt, name))?;
             }
         }
+        Ok(next)
     }
 }
 
 /// When a core/v1 Event was last recorded: the latest of its timestamps.
 fn event_last_seen(event: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
-    ["/lastTimestamp", "/eventTime", "/series/lastObservedTime", "/firstTimestamp", "/metadata/creationTimestamp"]
+    ["/lastTimestamp", "/deprecatedLastTimestamp", "/eventTime", "/series/lastObservedTime", "/firstTimestamp", "/deprecatedFirstTimestamp", "/metadata/creationTimestamp"]
         .iter()
         .filter_map(|p| event.pointer(p).and_then(Value::as_str))
         .filter_map(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
@@ -10340,6 +10395,7 @@ impl ApiState {
     fn emit_metrics(&self, out: &mut impl metrics::Sink) {
         self.metrics.emit(out);
         self.request_metrics.emit(out);
+        for (name,value) in crate::changes::counters() { out.gauge(name,value); }
         // These components currently expose only Prometheus text.
         out.text_only(|text| {
             self.apf.render(text);
@@ -14861,7 +14917,8 @@ mod tests {
         old["metadata"]["creationTimestamp"] = old["lastTimestamp"].clone();
         let key = ObjectKey::new("", "events", "default", "old");
         api.store().update(key, old, None).unwrap();
-        api.expire_events_before(now - chrono::Duration::hours(1));
+        api.expire_event("default","old").unwrap();
+        assert!(api.expire_event("default","new").unwrap().is_some());
         assert!(api.get_object("", "events", "default", "old").is_none());
         assert!(api.get_object("events.k8s.io", "events", "default", "old").is_none());
         assert!(api.get_object("", "events", "default", "new").is_some());

@@ -35,6 +35,9 @@ case "$target:$version" in
   *) die "Unexpected version $version for target $target (expected upstream or litek8s)" ;;
 esac
 k get node "$DRA_NODE" -o json >"$artifacts/node.json"
+if [[ ${SPEC18_VERIFY_DEFAULTS:-0} == 1 ]]; then
+    jq -e '.metadata.annotations["litek8s.dev/plugin-capabilities"] | fromjson | .dra' "$artifacts/node.json" >/dev/null
+fi
 [[ $(jq -r '.metadata.labels["kubernetes.io/hostname"]' "$artifacts/node.json") == "$DRA_NODE" ]] ||
     die 'The node must carry kubernetes.io/hostname equal to its name'
 [[ $(jq -r .status.nodeInfo.operatingSystem "$artifacts/node.json") == linux ]] || die 'The worker must run Linux'

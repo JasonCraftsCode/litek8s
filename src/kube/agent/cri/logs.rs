@@ -48,7 +48,8 @@ async fn read_file(
             path
         }
     };
-    let file = match File::open(path).await {
+    let mut changes = if options.follow { crate::changes::Changes::file(&path) } else { Default::default() };
+    let file = match File::open(&path).await {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !options.follow => return Ok(()),
         Err(e) => return Err(e).context("open CRI container log"),
@@ -66,11 +67,12 @@ async fn read_file(
             .and_then(|duration| chrono::Utc::now().checked_sub_signed(duration)),
     };
     let mut record = Vec::new();
+    let mut final_read = false;
     let mut last_status = tokio::time::Instant::now();
     loop {
         let buffer = reader.fill_buf().await?;
         if buffer.is_empty() {
-            if !options.follow {
+            if !options.follow || final_read {
                 return Ok(());
             }
             if last_status.elapsed() >= Duration::from_secs(1) {
@@ -78,13 +80,22 @@ async fn read_file(
                 match runtime.container_status(id).await {
                     Ok(Some(status)) if status.state() == api::ContainerState::ContainerRunning => {
                     }
-                    Ok(_) => return Ok(()),
+                    Ok(_) => { final_read = true; continue; }
                     Err(e) => return Err(e),
+                }
+            }
+            // Drain the old descriptor before following a rotated file.
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(next) = tokio::fs::metadata(&path).await {
+                let old = reader.get_ref().metadata().await?;
+                if (old.dev(), old.ino()) != (next.dev(), next.ino()) {
+                    reader = BufReader::new(File::open(&path).await?);
+                    continue;
                 }
             }
             tokio::select! {
                 _ = tx.closed() => return Ok(()),
-                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                _ = changes.wait(Duration::from_millis(250), Duration::from_secs(1).saturating_sub(last_status.elapsed())) => {}
             }
             continue;
         }

@@ -266,6 +266,16 @@ print(json.dumps({
 }))
 PY" | save $tag.size.json
 
+  if [[ -n ${BENCH_SPEC18_INPUT:-} ]]; then
+    [[ "$rt" == crun && -z ${BENCH_HOST_kubecrun:-} ]] || return 2
+    "$VM" scp "$vm" "$HERE/node/capacity.py" /tmp/capacity.py
+    "$VM" scp "$vm" "$HERE/node/spec18.py" /tmp/spec18.py
+    "$VM" scp "$vm" "$BENCH_SPEC18_INPUT" /tmp/spec18-input.json
+    rroot "$vm" 'python3 /tmp/spec18.py' | save spec18.json
+    "$VM" down "$vm"
+    return
+  fi
+
   measure_idle "$vm" $tag idle0
 
   log "$tag: time-to-ready x$TTR_RUNS (image pre-pulled)"

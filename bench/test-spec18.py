@@ -1,0 +1,91 @@
+import contextlib
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import spec18
+
+
+class Paired(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.plan = []
+        for n, item in enumerate(spec18.schedule(["noise", "matched", "cost"], None)):
+            item.update(n=n, settle=60, seconds=300, offsets=[150, 300], watches=1)
+            self.plan.append(item)
+            trial = self.root / f"{n:03d}"
+            trial.mkdir()
+            samples = [dict(time=t, core_kib=2000, available_kib=5000, cpu_us=t * 10000,
+                            monitor_cpu_us=0, pid=1, oom=0, oom_kill=0) for t in (0, 150, 300)]
+            spec18.save(trial / "spec18.json", dict(config=item, observed=item["bits"],
+                        samples=samples, arch="x86_64", kernel="test", crun="1", image="test@sha256:123",
+                        api_s=[0.1] * 100, ready_s=1, watch_s=[0.5]))
+        spec18.save(self.root / "manifest.json", dict(plan=self.plan))
+
+    def test_masks_and_order(self):
+        for n in range(8):
+            a = spec18.selection(f"A{n}")
+            b = spec18.selection(f"B{n}")
+            self.assertEqual(a["bits"], b["bits"])
+            self.assertEqual(len(a["flags"]), bin(n).count("1"))
+            self.assertEqual(len(b["flags"]), 3)
+        self.assertEqual([t["side"] for t in self.plan[:4]], [0, 1, 1, 0])
+        with contextlib.redirect_stdout(io.StringIO()):
+            spec18.report(self.root)
+        summary = json.loads((self.root / "summary.json").read_text())
+        self.assertTrue(summary["cost"]["core_kib"]["within_budget"])
+        self.assertFalse(summary["matched"]["cpu_pct"]["above_noise"])
+
+    def test_missing_round(self):
+        (self.root / "002/spec18.json").unlink()
+        with self.assertRaises(ValueError):
+            spec18.report(self.root)
+
+    def test_diagnostics_require_candidate_counters(self):
+        item = self.plan[7]
+        self.assertEqual(item["build"], "B")
+        record = json.loads((self.root / "007/spec18.json").read_text())
+        item["diagnostic"] = record["config"]["diagnostic"] = True
+        record["counters"] = [{}, {}]
+        with self.assertRaisesRegex(ValueError, "missing diagnostic"):
+            spec18.validate(item, record)
+        counters = dict.fromkeys(("registry_scans", "registration_handshakes", "aggregation_lists",
+                                  "watch_ticks", "filesystem_notifications", "filesystem_overflows",
+                                  "filesystem_fallback_polls", "filesystem_fallback_milliseconds",
+                                  "filesystem_recoveries"), 1)
+        record["counters"] = [counters, counters.copy()]
+        spec18.validate(item, record)
+        record["counters"][1]["registry_scans"] = 0
+        with self.assertRaisesRegex(ValueError, "counter reset"):
+            spec18.validate(item, record)
+
+    def test_invalid_samples(self):
+        path = self.root / "000/spec18.json"
+        for case in ("missing", "duplicate", "reset", "oom", "mismatch", "lost", "restart"):
+            with self.subTest(case=case):
+                record = json.loads(path.read_text())
+                samples = record["samples"]
+                if case == "missing":
+                    samples.pop()
+                if case == "duplicate":
+                    samples[1] = samples[0]
+                if case == "reset":
+                    samples[-1]["cpu_us"] = 0
+                if case == "oom":
+                    samples[-1]["oom_kill"] = 1
+                if case == "mismatch":
+                    record["observed"]["dra"] = False
+                if case == "lost":
+                    record["watch_s"].clear()
+                if case == "restart":
+                    samples[-1]["pid"] += 1
+                with self.assertRaises(ValueError):
+                    spec18.validate(self.plan[0], record)
+
+
+if __name__ == "__main__":
+    unittest.main()

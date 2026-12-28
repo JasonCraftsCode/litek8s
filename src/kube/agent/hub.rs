@@ -351,6 +351,12 @@ impl AgentHub {
             && features.iter().any(|feature| feature == netpol::ISOLATION_FEATURE);
         node["metadata"]["annotations"][crate::kube::isolation::NODE_READY] = json!(isolated_runtime.to_string());
         let dra_enabled = api.integrations().enable_dra && features.iter().any(|feature| feature == super::dra::FEATURE);
+        let capabilities = json!({
+            "csi": api.integrations().enable_csi && features.iter().any(|f| f == super::csi::FEATURE),
+            "dra": dra_enabled,
+            "devicePlugins": features.iter().any(|f| f == super::device_plugin::FEATURE),
+        });
+        node["metadata"]["annotations"]["litek8s.dev/plugin-capabilities"] = json!(capabilities.to_string());
         if api.integrations().enable_dra {
             node["metadata"]["annotations"][crate::kube::controllers::dra::NODE_ENABLED] = json!(if dra_enabled { "true" } else { "false" });
         }
@@ -745,7 +751,7 @@ fn restrict_hello(node: &mut Value) {
     if let Some(annotations) = node.pointer_mut("/metadata/annotations").and_then(Value::as_object_mut) {
         annotations.retain(|key, value| value.is_string() && matches!(key.as_str(),
             ANNOTATION_PUBLIC_KEY | ANNOTATION_ENDPOINT | ANNOTATION_HOST_SOURCE | ANNOTATION_HOST_SOURCE_SESSION
-            | super::ANNOTATION_NETWORK_PROFILE | super::ANNOTATION_SERVICE_DATAPLANE | NODE_ADDRESSES | PROVIDED_NODE_IP));
+            | super::ANNOTATION_NETWORK_PROFILE | super::ANNOTATION_SERVICE_DATAPLANE | NODE_ADDRESSES | PROVIDED_NODE_IP | "litek8s.dev/plugin-policy"));
     }
     if let Some(spec) = node.get_mut("spec") {
         *spec = json!({});

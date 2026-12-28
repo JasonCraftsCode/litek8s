@@ -845,6 +845,7 @@ pub(crate) fn parse_service_args(role: crate::install::Role, args: &[String]) ->
             if !no_node {
                 node_integrations.validate(runtime)?;
             } else {
+                node_integrations.check_modes(true)?;
                 node_integrations.validate_network_profile()?;
             }
             ServiceArgs {
@@ -1111,6 +1112,7 @@ pub async fn run() -> Result<()> {
                 node_integrations.validate(runtime)?;
                 node_integrations.check_node_host(runtime)?;
             } else {
+                node_integrations.check_modes(true)?;
                 node_integrations.validate_network_profile()?;
             }
             crate::registries::init(registry_config.as_deref())?;
@@ -1694,6 +1696,34 @@ mod main_help_tests {
         // The legacy daemon's commands and global flags are gone.
         for args in [&["litek8s", "agent"][..], &["litek8s", "serve"], &["litek8s", "get", "deployments"], &["litek8s", "--server", "127.0.0.1:6443", "top"], &["litek8s", "--socket-path", "/tmp/s", "tree"], &["litek8s", "tensor", "multiply"]] {
             assert!(<Cli as clap::Parser>::try_parse_from(args).is_err(), "{args:?} still parses");
+        }
+    }
+
+    #[test]
+    fn plugin_modes_reject_conflicts_and_node_only_server_options() {
+        for flags in [
+            ["--enable-csi", "--disable-csi"],
+            ["--disable-dra", "--enable-dra"],
+            ["--enable-device-plugins", "--disable-device-plugins"],
+            ["--device-plugin-dir=/srv/sockets", "--disable-device-plugins"],
+            ["--device-plugin-resource=example.com/gpu", "--disable-device-plugins"],
+        ] {
+            assert!(<Cli as clap::Parser>::try_parse_from(["litek8s", "apiserver"].into_iter().chain(flags)).is_err());
+        }
+        for arg in [
+            "--device-plugin-dir=/srv/sockets",
+            "--device-plugin-resource=example.com/gpu",
+        ] {
+            let cli = <Cli as clap::Parser>::try_parse_from(["litek8s", "apiserver", arg]).unwrap();
+            let super::Command::Apiserver {
+                node_integrations: opts,
+                ..
+            } = cli.command
+            else {
+                unreachable!()
+            };
+            assert!(opts.check_modes(true).is_err());
+            assert!(opts.validate(crate::kube::agent::RuntimeChoice::Docker).is_err());
         }
     }
 

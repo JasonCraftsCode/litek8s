@@ -135,6 +135,9 @@ wait_reregistered() {
     return 1
 }
 
+if [[ ${SPEC18_VERIFY_DEFAULTS:-0} == 1 ]]; then
+    k get node "$NODE" -o json | jq -e '.metadata.annotations["litek8s.dev/plugin-capabilities"] | fromjson | .devicePlugins' >/dev/null
+fi
 start=$SECONDS
 plugin
 resources 2 2

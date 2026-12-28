@@ -3952,6 +3952,42 @@ async fn pod_resize_strategic_patch_updates_only_container_cpu_and_memory() -> R
 }
 
 #[tokio::test]
+async fn fresh_plugin_policy_survives_restart_and_legacy_state_stays_opt_in() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let kubeconfig = root.path().join("kubeconfig");
+    let state = root.path().join("state");
+    for (i, (flags, expected)) in [
+        (&[][..], true),
+        (&["--disable-csi", "--disable-dra"][..], false),
+        (&[][..], true),
+        (&[][..], false),
+        (&["--enable-dra", "--enable-csi"][..], true),
+        (&[][..], false),
+    ].into_iter().enumerate() {
+        if i == 3 { std::fs::remove_file(state.join("server-plugin-defaults"))?; }
+        let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_litek8s"))
+            .kill_on_drop(true)
+            .env("LITEK8S_HOME", root.path().join("home"))
+            .args(["apiserver", "--listen", "127.0.0.1:0", "--no-node", "--no-cluster-dns",
+                "--no-observability", "--in-cluster-port", "0", "--allow-http", "--authorization-mode", "AlwaysAllow"])
+            .args(flags)
+            .arg("--data-dir").arg(&state)
+            .arg("--kubeconfig").arg(&kubeconfig)
+            .stdout(std::process::Stdio::null())
+            .spawn()?;
+        let addr = wait_cli_server(&kubeconfig).await?;
+        let (code, modes) = get(&addr, "/litek8s/v1/integrations").await?;
+        assert_eq!(code, 200);
+        assert_eq!(modes["enableDra"], expected, "iteration {i}");
+        assert_eq!(modes["enableCsi"], expected, "iteration {i}");
+        assert!(!state.join("node-agent").exists());
+        server.kill().await?;
+        std::fs::remove_file(&kubeconfig)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn dra_v1_external_allocation_survives_restart_with_scheduling_disabled() -> Result<()> {
     let root = tempfile::tempdir()?;
     let kubeconfig = root.path().join("kubeconfig");
@@ -3959,7 +3995,7 @@ async fn dra_v1_external_allocation_survives_restart_with_scheduling_disabled() 
         tokio::process::Command::new(env!("CARGO_BIN_EXE_litek8s"))
             .kill_on_drop(true)
             .env("LITEK8S_HOME", root.path().join("home"))
-            .args(["apiserver", "--listen", "127.0.0.1:0", "--no-node", "--no-cluster-dns",
+            .args(["apiserver", "--disable-dra", "--listen", "127.0.0.1:0", "--no-node", "--no-cluster-dns",
                 "--no-observability", "--in-cluster-port", "0", "--allow-http", "--authorization-mode", "AlwaysAllow"])
             .arg("--data-dir").arg(root.path().join("state"))
             .arg("--kubeconfig").arg(&kubeconfig)

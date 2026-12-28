@@ -350,7 +350,13 @@ async fn device_plugin_registers_qualified_resources_and_preserves_socket_owners
     // A process crash can leave the registration socket on disk.
     let socket = f.dir.join("kubelet.sock");
     drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    assert!(Registration::start(f.dir.clone(), f.root.path(), Arc::default()).await.is_err());
+    assert!(socket.exists());
+    registration::remember(f.root.path(), &socket, &std::fs::symlink_metadata(&socket).unwrap()).unwrap();
+    let foreign = f.dir.join("foreign.sock");
+    let _foreign = std::os::unix::net::UnixListener::bind(&foreign).unwrap();
     let _reg = f.start().await;
+    assert!(foreign.exists());
 }
 
 #[tokio::test]

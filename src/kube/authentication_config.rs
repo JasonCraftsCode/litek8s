@@ -150,8 +150,25 @@ impl Configuration {
 
     pub(super) async fn follow(self: Arc<Self>, path: std::path::PathBuf) {
         let mut previous = None;
+        use std::os::unix::fs::MetadataExt;
+        use std::time::Duration;
+        let mut stamp = None;
+        let mut watch = crate::changes::Changes::file(&path);
+        let mut target = None;
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            let resolved = path.canonicalize().ok().filter(|p| *p != path);
+            if target != resolved {
+                watch = crate::changes::Changes::file(&path);
+                if let Some(p) = &resolved { watch.add_file(p); }
+                target = resolved;
+            }
+            let current = std::fs::metadata(&path).ok().map(|m|
+                (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec(), m.mtime(), m.mtime_nsec()));
+            if current.is_some() && stamp == current && previous.is_some() {
+                watch.wait(Duration::from_secs(5), Duration::from_secs(5)).await;
+                continue;
+            }
+            stamp = current;
             let config = self.clone();
             let path = path.clone();
             if let Ok(bytes) = tokio::task::spawn_blocking(move || {
@@ -177,6 +194,7 @@ impl Configuration {
             } else {
                 previous = None;
             }
+            watch.wait(Duration::from_secs(5), Duration::from_secs(5)).await;
         }
     }
 }

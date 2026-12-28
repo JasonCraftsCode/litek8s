@@ -10,6 +10,7 @@ mod subpath;
 #[cfg(test)]
 mod block_tests;
 mod wire;
+pub(super) mod registry;
 
 use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
@@ -27,7 +28,7 @@ use sha2::{Digest, Sha256};
 use crate::kube::grpc::{GrpcClient, GrpcStatus};
 
 use super::protocol::Message;
-use super::{Agent, PodRuntime};
+
 
 pub(crate) const FEATURE: &str = "csi-node-v1";
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -96,12 +97,12 @@ pub(super) struct NodeVolumes {
 
 /// Registrations finish in arbitrary order. Never choose a storage driver
 /// by response timing when two registrars advertise the same name.
-fn unique_drivers(drivers: Vec<Driver>) -> BTreeMap<String, Arc<Driver>> {
+fn unique_drivers(drivers: Vec<Arc<Driver>>) -> BTreeMap<String, Arc<Driver>> {
     let mut registered = BTreeMap::new();
     let mut duplicates = HashSet::new();
     for driver in drivers {
         let name = driver.report.name.clone();
-        if registered.insert(name.clone(), Arc::new(driver)).is_some() {
+        if registered.insert(name.clone(), driver).is_some() {
             duplicates.insert(name);
         }
     }
@@ -133,62 +134,6 @@ impl NodeVolumes {
             "node data still holds CSI mounts; drain the node before disabling CSI"
         );
         Ok(())
-    }
-
-    async fn discover(&self) -> Result<Vec<DriverReport>> {
-        use futures_util::StreamExt;
-
-        let registry = self.kubelet.join("plugins_registry");
-        checked_dir(&self.kubelet, &registry)?;
-        checked_dir(&self.kubelet, &self.kubelet.join("plugins"))?;
-        let sockets: Vec<_> = std::fs::read_dir(&registry)?
-            .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|t| t.is_socket()))
-            .take(MAX_DRIVERS)
-            .map(|entry| entry.path())
-            .collect();
-        let drivers = futures_util::stream::iter(sockets)
-            .map(|path| async move {
-                tokio::time::timeout(TIMEOUT, self.register(path))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-            })
-            .buffer_unordered(8)
-            .filter_map(|driver| async { driver })
-            .collect::<Vec<_>>()
-            .await;
-        let drivers = unique_drivers(drivers);
-        let reports = drivers.values().map(|d| d.report.clone()).collect();
-        *self.drivers.write().await = drivers;
-        Ok(reports)
-    }
-
-    async fn register(&self, socket: PathBuf) -> Result<Driver> {
-        let registrar = GrpcClient::unix(socket);
-        let info: wire::PluginInfo = rpc(
-            &registrar,
-            "/pluginregistration.Registration/GetInfo",
-            wire::Empty {},
-        )
-        .await?;
-        ensure!(info.kind == "CSIPlugin", "registrar does not provide CSI");
-        let driver = self.connect_driver(&info).await;
-        let status = wire::Registration {
-            registered: driver.is_ok(),
-            error: driver
-                .as_ref()
-                .err()
-                .map(ToString::to_string)
-                .unwrap_or_default(),
-        };
-        let _: wire::Empty = rpc(
-            &registrar,
-            "/pluginregistration.Registration/NotifyRegistrationStatus",
-            status,
-        )
-        .await?;
-        driver
     }
 
     async fn connect_driver(&self, info: &wire::PluginInfo) -> Result<Driver> {
@@ -720,42 +665,6 @@ impl Driver {
     }
 }
 
-pub(super) async fn run<R: PodRuntime>(agent: Arc<Agent<R>>) {
-    let Some(csi) = &agent.csi else { return };
-    let mut last = None;
-    let mut interval = tokio::time::interval(Duration::from_secs(5));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        interval.tick().await;
-        if !csi.enabled_by_server.load(Ordering::Acquire) {
-            continue;
-        }
-        let Some(link) = agent.link() else { continue };
-        let reports = match csi.discover().await {
-            Ok(reports) => reports,
-            Err(error) => {
-                eprintln!("node-agent: CSI driver discovery: {error:#}");
-                continue;
-            }
-        };
-        if last
-            .as_ref()
-            .is_none_or(|(previous, old, sent): &(_, _, tokio::time::Instant)| {
-                !Arc::ptr_eq(previous, &link)
-                    || old != &reports
-                    || sent.elapsed() >= Duration::from_secs(30)
-            })
-            && link
-                .send(Message::CsiNode {
-                    drivers: reports.clone(),
-                })
-                .await
-        {
-            last = Some((link, reports, tokio::time::Instant::now()));
-        }
-    }
-}
-
 async fn rpc<T: prost::Message + Default>(
     client: &GrpcClient,
     method: &str,
@@ -914,7 +823,7 @@ mod tests {
             expand: false,
             single_node_modes: false,
         };
-        let drivers = unique_drivers(vec![driver("a"), driver("b"), driver("a"), driver("a")]);
+        let drivers = unique_drivers(["a","b","a","a"].map(|name| Arc::new(driver(name))).into());
         assert_eq!(drivers.len(), 1);
         assert!(drivers.contains_key("b"));
     }

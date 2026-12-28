@@ -87,6 +87,7 @@ struct Inner {
     version: String,
     streams: streaming::Streams,
     known: Mutex<HashMap<String, KnownContainer>>,
+    reconcile_exits: tokio::sync::Notify,
 }
 
 struct KnownContainer {
@@ -199,6 +200,7 @@ impl CriPods {
                 version: version.runtime_version,
                 streams: streaming::Streams::new(stream_address),
                 known: Default::default(),
+                reconcile_exits: Default::default(),
             }),
         };
         pods.runtime_health().await?;
@@ -325,6 +327,7 @@ impl CriPods {
 
     fn remember(&self, item: RuntimeContainer) {
         remember_container(&mut self.inner.known.lock().unwrap(), item);
+        self.inner.reconcile_exits.notify_one();
     }
 
     fn volume_dir(&self, name: &str) -> Result<PathBuf> {
@@ -1287,7 +1290,9 @@ impl PodRuntime for CriPods {
             }))
             .collect();
         let mut known = self.inner.known.lock().unwrap();
+        let newly_active = items.iter().any(|item| item.state.is_active() && !known.get(&item.id).is_some_and(|old| old.awaiting_exit));
         record_listed_containers(&mut known, &items);
+        if newly_active { self.inner.reconcile_exits.notify_one(); }
         Ok(items)
     }
 
@@ -1419,6 +1424,7 @@ impl PodRuntime for CriPods {
     fn exits(&self) -> BoxStream<'static, String> {
         let (tx, rx) = mpsc::channel(128);
         let events = self.clone();
+        self.inner.reconcile_exits.notify_one();
         tokio::spawn(async move { events.watch_exits(tx).await });
         let mut tick = tokio::time::interval(Duration::from_secs(3));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1428,12 +1434,27 @@ impl PodRuntime for CriPods {
                 if let Some(id) = pending.pop_front() {
                     return Some((id, (rt, pending, tick, rx)));
                 }
+                let tracking = rt.inner.known.lock().unwrap().values().any(|c| c.awaiting_exit);
                 tokio::select! {
-                    _ = tick.tick() => {}
+                    _ = tick.tick(), if tracking => {}
+                    _ = rt.inner.reconcile_exits.notified() => {}
                     Some(id) = rx.recv() => {
-                        // Events prompt a relist. Keep tracking the attempt
-                        // until the runtime confirms it stopped or disappeared.
+                        // Scope the fast path to this attempt. Uncertain status,
+                        // sandbox hints and lost events still get a full relist.
                         if !rt.inner.known.lock().unwrap().get(&id).is_some_and(|item| item.awaiting_exit) {
+                            continue;
+                        }
+                        if rt.known_role(&id) == Some(false)
+                            && let Ok(status) = rt.container_status(&id).await
+                        {
+                            if status.as_ref().is_some_and(|s| s.id != id || container_state(s.state).is_active()) {
+                                continue;
+                            }
+                            let mut known = rt.inner.known.lock().unwrap();
+                            if let Some(item)=known.get_mut(&id) && std::mem::take(&mut item.awaiting_exit) {
+                                if status.is_none() { known.remove(&id); }
+                                pending.push_back(id);
+                            }
                             continue;
                         }
                     }
@@ -1500,7 +1521,9 @@ impl CriPods {
                 stream = self.inner.client.server_stream(PATH, Bytes::new(), Some(Duration::from_secs(30)), Some(Duration::from_secs(86_400))) => stream,
             };
             match stream {
-                Ok(mut stream) => loop {
+                Ok(mut stream) => {
+                    self.inner.reconcile_exits.notify_one();
+                    loop {
                     let message = tokio::select! {
                         _ = tx.closed() => return,
                         message = stream.recv() => message,
@@ -1515,9 +1538,11 @@ impl CriPods {
                         api::ContainerEventType::ContainerStoppedEvent
                             | api::ContainerEventType::ContainerDeletedEvent
                     ) {
-                        // A full event queue is repaired by the periodic CRI relist.
-                        let _ = tx.try_send(event.container_id);
+                        if tx.try_send(event.container_id).is_err() {
+                            self.inner.reconcile_exits.notify_one();
+                        }
                     }
+                }
                 },
                 Err(error)
                     if error
@@ -1905,6 +1930,7 @@ mod tests {
                 version: "2.1.6".into(),
                 streams: streaming::Streams::new(([127, 0, 0, 1], 1).into()),
                 known: Default::default(),
+                reconcile_exits: Default::default(),
             }),
         };
         cri.remember(RuntimeContainer {
@@ -2089,6 +2115,7 @@ mod observed_state_tests {
                 version: "2.1.6".into(),
                 streams: streaming::Streams::new(([127, 0, 0, 1], 1).into()),
                 known: Default::default(),
+                reconcile_exits: Default::default(),
             }),
         }
     }
