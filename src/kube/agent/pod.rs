@@ -3348,23 +3348,13 @@ impl<R: PodRuntime> Worker<R> {
                 )
             };
             let from_expr = m.get("subPathExpr").and_then(Value::as_str).filter(|e| !e.is_empty());
-            let sub = if matches!(prepared, Prepared::Csi { .. } | Prepared::Image(..)) {
-                csi_subpath(m, &env_pairs).map_err(|e| subpath_error(&e))?
-            } else {
-                let sub = match from_expr {
-                    Some(expr) => {
-                        if expr.contains('`') {
-                            return Err(subpath_error(&"subpath may not contain backticks"));
-                        }
-                        expand(expr, &env_pairs)
-                    }
-                    None => s(m, "/subPath").to_string(),
-                };
-                if sub.starts_with('/') || sub.contains('\0') || sub.split('/').any(|p| p == "..") {
-                    return Err(subpath_error(&format!("subPath {sub:?} must be a relative path without \"..\"")));
+            let mut sub = mount_subpath(m, &env_pairs).map_err(|e| subpath_error(&e))?;
+            if !matches!(prepared, Prepared::Csi { .. } | Prepared::Image(..)) {
+                if from_expr.is_some_and(|expr| expr.contains('`')) {
+                    return Err(subpath_error(&"subpath may not contain backticks"));
                 }
-                sub.trim_matches('/').to_string()
-            };
+                sub.truncate(sub.trim_end_matches('/').len());
+            }
             let source = match prepared {
                 Prepared::Image(path, _) => MountSource::Image {
                     path: path.clone(),
@@ -4122,7 +4112,7 @@ fn service_env_hash(env: &[(String, String)]) -> String {
     hex::encode(Sha256::digest(serde_json::to_vec(env).expect("serialize Service environment")))
 }
 
-fn csi_subpath(mount: &Value, env: &[(String, String)]) -> anyhow::Result<String> {
+fn mount_subpath(mount: &Value, env: &[(String, String)]) -> anyhow::Result<String> {
     let literal = s(mount, "/subPath");
     let expr = s(mount, "/subPathExpr");
     anyhow::ensure!(
@@ -5222,16 +5212,16 @@ mod tests {
     }
 
     #[test]
-    fn csi_subpath_expands_resolved_values_and_rejects_unsafe_input() {
+    fn mount_subpath_expands_resolved_values_and_rejects_unsafe_input() {
         let env = [
             ("POD".into(), "worker".into()),
             ("UP".into(), "safe/../outside".into()),
             ("ABS".into(), "/outside".into()),
             ("EMPTY".into(), String::new()),
         ];
-        assert_eq!(csi_subpath(&json!({}), &env).unwrap(), "");
-        assert_eq!(csi_subpath(&json!({"subPath": "$(POD)/file"}), &env).unwrap(), "$(POD)/file");
-        assert_eq!(csi_subpath(&json!({"subPathExpr": "$(POD)/$$(NAME)"}), &env).unwrap(), "worker/$(NAME)");
+        assert_eq!(mount_subpath(&json!({}), &env).unwrap(), "");
+        assert_eq!(mount_subpath(&json!({"subPath": "$(POD)/file"}), &env).unwrap(), "$(POD)/file");
+        assert_eq!(mount_subpath(&json!({"subPathExpr": "$(POD)/$$(NAME)"}), &env).unwrap(), "worker/$(NAME)");
         for mount in [
             json!({"subPath": "/"}),
             json!({"subPath": "nested/../path"}),
@@ -5242,7 +5232,7 @@ mod tests {
             json!({"subPathExpr": "nested/$(EMPTY)"}),
             json!({"subPath": "one", "subPathExpr": "two"}),
         ] {
-            assert!(csi_subpath(&mount, &env).is_err(), "{mount}");
+            assert!(mount_subpath(&mount, &env).is_err(), "{mount}");
         }
     }
     #[tokio::test]

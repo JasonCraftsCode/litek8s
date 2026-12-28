@@ -36,6 +36,12 @@ nodo apto. Varios montajes de una misma solicitud usan un solo volumen.
 
 Los volúmenes de ruta estática utilizan una única fuente con una ruta absoluta debajo de la raíz del host, sin componentes `..` y el modo de volumen `Filesystem`. Con crun integrado, `subPath` puede seleccionar un archivo o directorio en un volumen `hostPath` en línea o en un volumen estático `local` o `hostPath`. El entorno de ejecución ancla el objeto seleccionado en su propio espacio de nombres de montaje. Docker y los demonios CRI resuelven las rutas de enlace en su propio entorno de montaje, por lo que estas plataformas rechazan estas solicitudes de `subPath` antes de enviar un montaje. crun también crea un directorio faltante `subPath` y preserva los sistemas de archivos ya montados dentro de la selección. Las opciones de montaje estáticas, el formato de sistema de archivos y los dispositivos de bloque no son compatibles. Utilice `Retain` para volúmenes de respaldo estáticos. litek8s gestiona la limpieza de los volúmenes de ejecución combinados.
 
+Cuando un montaje usa `subPathExpr`, cada variable de entorno referenciada
+debe tener un valor no vacío. Si falta una variable o su valor está vacío,
+el contenedor queda en espera con `CreateContainerConfigError` para evitar
+que monte un directorio más amplio. Usa `$$(NAME)` para incluir el texto
+literal `$(NAME)` en una expresión.
+
 ### Actualizar los PV locales estáticos existentes
 
 Las nuevas PVs estáticas `local` registran `storage.litek8s.dev/local-backing: declared-path` al crearse. Los agentes anteriores utilizaban un volumen temporal llamado `litek8s-pv-<pv-name>` para fuentes arbitrarias de `spec.local.path`. Algunas versiones de desarrollo montaron la ruta declarada. Una PV existente y sin marcar mantiene su vinculación y espera una opción de respaldo antes de la siguiente montagem. Los agentes antiguos no pueden montar estas PVs a través del servidor API actualizado. Actualice el servidor API y los workers afectados antes de reiniciar las cargas de trabajo.

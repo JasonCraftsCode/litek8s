@@ -858,6 +858,40 @@ async fn projects_many_trust_bundles_by_name_and_signer() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hostpath_subpath_expr_requires_all_variables_before_mounting() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (api, rt) = start_agent(root.path()).await;
+    for (name, expr) in [("empty", "$(EMPTY)"), ("missing", "shared/$(MISSING)"), ("valid", "$(DIR)/$$(LITERAL)")] {
+        api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": name},
+            "spec": {
+                "nodeName": "n1", "automountServiceAccountToken": false,
+                "containers": [{"name": name, "image": "app",
+                    "env": [{"name": "EMPTY", "value": ""}, {"name": "DIR", "value": "tenant"}],
+                    "volumeMounts": [{"name": "data", "mountPath": "/data", "subPathExpr": expr}]
+                }],
+                "volumes": [{"name": "data", "hostPath": {"path": "/srv/vol"}}]
+            }
+        }))?;
+        let state = eventually("subPathExpr resolution", || {
+            let pod = api.get_object("", "pods", "default", name)?;
+            let state = pod.pointer("/status/containerStatuses/0/state")?;
+            (state.get("running").is_some() || state["waiting"]["reason"] == "CreateContainerConfigError").then(|| state.clone())
+        }).await;
+        if name == "valid" {
+            assert!(state.get("running").is_some(), "{state}");
+            assert!(rt.containers.lock().unwrap().values().any(|c| c.mounts.iter().any(|m|
+                matches!(&m.source, MountSource::HostPath { subpath: Some(sub), .. } if sub == "tenant/$(LITERAL)"))));
+        } else {
+            assert_eq!(state["waiting"]["reason"], "CreateContainerConfigError", "{state}");
+            assert!(state["waiting"]["message"].as_str().unwrap().contains("missing value for"));
+            assert!(rt.containers.lock().unwrap().is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inline_hostpath_keeps_subpath_separate_until_the_runtime_pins_it() {
     let root = tempfile::tempdir().unwrap();
     let (api, rt) = start_agent(root.path()).await;

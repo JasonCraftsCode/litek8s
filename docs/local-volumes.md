@@ -60,6 +60,11 @@ Static mount options, filesystem formatting, and block devices are
 unsupported. Use `Retain`
 for static backing. litek8s manages cleanup of bundled runtime volumes.
 
+When a mount uses `subPathExpr`, every referenced environment variable must
+have a nonempty value. A missing or empty value leaves the container waiting
+with `CreateContainerConfigError` so it cannot mount a broader directory.
+Use `$$(NAME)` to include the literal text `$(NAME)` in an expression.
+
 ### Upgrading existing static local PVs
 
 New static `local` PVs record `storage.litek8s.dev/local-backing: declared-path`
