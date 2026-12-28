@@ -140,16 +140,23 @@ pub struct Site<'a> {
 }
 impl Journal {
     pub fn open(path: &Path) -> Result<Self> {
-        let db = Connection::open(path).context("open actor journal")?;
+        let mut db = Connection::open(path).context("open actor journal")?;
         db.busy_timeout(Duration::from_secs(3))?;
         db.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
         )?;
-        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version <= 1, "unsupported journal schema");
-        let tx = db.unchecked_transaction()?;
-        tx.execute_batch(include_str!("../../migrations/001.sql"))?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        ensure!((0..=2).contains(&version), "unsupported journal schema");
+        if version == 0 {
+            tx.execute_batch(include_str!("../../migrations/001.sql"))?;
+        }
+        if version < 2 {
+            tx.execute_batch(include_str!("../../migrations/002-children.sql"))?;
+            tx.pragma_update(None, "user_version", 2)?;
+        }
         crate::runner::Queue::migrate(&tx)?;
+        recovery::check_schema(&tx)?;
         tx.commit()?;
         Ok(Self { db })
     }

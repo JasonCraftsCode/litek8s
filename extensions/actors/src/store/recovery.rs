@@ -117,7 +117,7 @@ impl Evidence {
     }
 }
 
-// An allow-list for schema 1. Only these columns cross the trust boundary,
+// An allow-list for schema 2. Only these columns cross the trust boundary,
 // and the destination tenant is always supplied by the operator. Replay
 // attempt_events *after* the trigger on actor_attempts has run.
 const TABLES: &[(&str, &str)] = &[
@@ -133,6 +133,12 @@ const TABLES: &[(&str, &str)] = &[
     ("sources", "attempt,source"),
     ("children", "root,request_key,owner,reserved,retired"),
     ("changes", "id,actor,candidate,revision,accepted"),
+    ("child_templates", "root,revision,body"),
+    (
+        "child_instances",
+        "id,root,parent,revision,expires,retired,compute_ms,micros,body",
+    ),
+    ("child_actions", "caller,scope,request_key,digest,result"),
     (
         "actor_attempts",
         "attempt,run,generation,revision,active,record",
@@ -140,6 +146,18 @@ const TABLES: &[(&str, &str)] = &[
     ("attempt_events", "sequence,record"),
     ("gateway_nonces", "nonce,expires"),
 ];
+
+/// A missing ledger must not be interpreted as an empty budget. Prepare
+/// all recovery projections before admitting work, even on an existing v2 DB.
+pub(super) fn check_schema(db: &Connection) -> Result<()> {
+    for &(table, columns) in TABLES {
+        db.prepare(&format!("SELECT tenant,{columns} FROM {table} LIMIT 0"))
+            .with_context(|| format!("invalid journal schema for {table}"))?;
+    }
+    db.prepare("SELECT tenant,facts,generation,locked FROM sites LIMIT 0")?;
+    db.prepare("SELECT tenant,position,previous,digest,payload FROM audit LIMIT 0")?;
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -550,6 +568,84 @@ mod tests {
         let mut seed = [0; 32];
         getrandom::fill(&mut seed).expect("test signing key");
         SigningKey::from_bytes(&seed)
+    }
+
+    #[test]
+    fn upgrade_retains_reservations_and_recovers_descendant_state() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("journal");
+        let a = fixture()?;
+        let tenant = &a.tenant;
+        let v1 = Connection::open(&path)?;
+        v1.execute_batch(include_str!("../../migrations/001.sql"))?;
+        v1.execute(
+            "INSERT INTO sites(tenant,facts) VALUES(?1,?2)",
+            params![tenant, serde_json::to_string(&a)?],
+        )?;
+        v1.execute(
+            "INSERT INTO children VALUES(?1,?2,'old','user/mira',1,0)",
+            params![tenant, SUPPORT],
+        )?;
+        drop(v1);
+        let inventory = Inventory::open(&dir.path().join("inventory"))?;
+        let mut journal = Journal::open(&path)?;
+        assert_eq!(
+            journal
+                .db
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+            2
+        );
+        let cursor = inventory.snapshot(tenant, &a.account)?;
+        let image = journal.write(tenant, 12, |s| {
+            assert_eq!(s.children()?.0, 1);
+            // Distinct sentinel values detect dropped or reordered columns in
+            // the recovery allow-list independently of the template evaluator.
+            s.db.execute(
+                "INSERT INTO child_templates VALUES(?1,?2,7,'{}')",
+                params![tenant, SUPPORT],
+            )?;
+            s.db.execute(
+                "INSERT INTO child_instances VALUES(?1,'new',?2,?2,7,80,1,21,12,'{}')",
+                params![tenant, SUPPORT],
+            )?;
+            s.db.execute(
+                "INSERT INTO child_actions VALUES(?1,?2,'create','k','digest','{}')",
+                params![tenant, SUPPORT],
+            )?;
+            Image::capture(s, cursor.clone())
+        })?;
+        drop(journal);
+        let mut reopened = Journal::open(&path)?;
+        reopened.write(tenant, 13, |s| {
+            for table in ["child_instances", "child_actions", "child_templates"] {
+                s.db.execute(&format!("DELETE FROM {table} WHERE tenant=?1"), [tenant])?;
+            }
+            image.install(s.db, tenant)?;
+            assert_eq!(Image::capture(s, cursor)?.tables, image.tables);
+            Ok(())
+        })?;
+        reopened.db.execute_batch("DROP TABLE child_instances")?;
+        drop(reopened);
+        assert!(Journal::open(&path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_upgrade_rolls_back_every_table_and_version() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("journal");
+        let db = Connection::open(&path)?;
+        db.execute_batch(include_str!("../../migrations/001.sql"))?;
+        db.execute_batch("CREATE TABLE child_actions(tenant TEXT)")?;
+        assert!(Journal::open(&path).is_err());
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+            1
+        );
+        assert!(db.prepare("SELECT * FROM child_templates").is_err());
+        db.execute_batch("DROP TABLE child_actions; PRAGMA user_version=3")?;
+        assert!(Journal::open(&path).is_err());
+        Ok(())
     }
 
     #[test]
