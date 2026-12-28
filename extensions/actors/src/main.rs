@@ -41,8 +41,21 @@ enum Command {
     Inventory(Config),
 }
 
+// Static musl binaries can start with too little discoverable main-thread
+// stack for Cedar's recursion guard. RUST_MIN_STACK only affects spawned
+// threads. Give catalog compilation and local evaluation a known stack even
+// when running directly from the scratch image.
+fn main() -> Result<()> {
+    std::thread::Builder::new()
+        .name("actors".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run)?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     let output = match Args::parse().command {
         Command::Contract => {
             let suite = contract::verify_cases(contract::CASES)?;
