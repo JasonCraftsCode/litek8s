@@ -44,7 +44,7 @@ fn leaf(issuer: &Issuer<'_, KeyPair>, server: bool) -> Result<(Certificate, KeyP
 }
 
 struct Site {
-    _files: tempfile::TempDir,
+    files: tempfile::TempDir,
     base: String,
     clients: HashMap<&'static str, Client>,
     server: JoinHandle<Result<()>>,
@@ -71,6 +71,14 @@ impl Site {
 
     async fn with_handler(
         purpose: &str,
+        handler: impl Fn(Caller, &str, &str, Value) -> Result<(u16, Value)> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Self::with_profile(purpose, None, handler).await
+    }
+
+    async fn with_profile(
+        purpose: &str,
+        profile: Option<&str>,
         handler: impl Fn(Caller, &str, &str, Value) -> Result<(u16, Value)> + Send + Sync + 'static,
     ) -> Result<Self> {
         let files = tempfile::tempdir()?;
@@ -110,6 +118,9 @@ impl Site {
         ] {
             let (cert, key) = leaf(if who == "cluster" { &cluster } else { &issuer }, false)?;
             let pem = cert.pem() + &key.serialize_pem();
+            if profile.is_some() && who == "ops" {
+                fs::write(files.path().join("ops.pem"), &pem)?;
+            }
             clients.insert(
                 who,
                 client()?
@@ -138,6 +149,9 @@ impl Site {
             "clientCa":"ca.pem","allowedHosts":[addr.to_string()],"allowedOrigins":[],
             "identities":identities
         });
+        if let Some(profile) = profile {
+            settings["tlsProfile"] = json!(profile);
+        }
         if purpose == "management" {
             settings["enrollmentDb"] = "enrollment.sqlite".into();
             settings["allowedOrigins"] = json!([ORIGIN]);
@@ -158,7 +172,7 @@ impl Site {
             .await
         });
         Ok(Self {
-            _files: files,
+            files,
             base: format!("https://{addr}"),
             clients,
             server,
@@ -952,10 +966,204 @@ async fn router_requires_a_verified_leaf_and_rejects_ambiguous_configuration() -
         ("internalListen", base["listen"].clone()),
         ("purpose", json!("internal")),
         ("allowAnonymous", json!(true)),
+        ("tlsProfile", json!("hybridOnly")),
+        ("tlsProfile", json!("hybridIfPossible")),
+        ("tlsProfile", Value::Null),
     ] {
         let mut config = base.clone();
         config[field] = value;
         assert!(make(&config).is_err(), "{field}");
     }
+    Ok(())
+}
+
+// Restrict the real client to a chosen offer. Independently compare its
+// handshake observation to the server-side group on the same connection.
+async fn probe_group(
+    site: &Site,
+    groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+    expected: Option<rustls::NamedGroup>,
+) -> Result<()> {
+    use rustls::{
+        ClientConfig, RootCertStore,
+        crypto::aws_lc_rs,
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    };
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = site.files.path();
+    let mut roots = RootCertStore::empty();
+    roots.add(CertificateDer::from_pem_file(dir.join("ca.pem"))?)?;
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = groups;
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![CertificateDer::from_pem_file(dir.join("ops.pem"))?],
+            PrivateKeyDer::from_pem_file(dir.join("ops.pem"))?,
+        )?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let address = site.base.trim_start_matches("https://");
+    let tcp = tokio::net::TcpStream::connect(address).await?;
+    let handshake = connector.connect("127.0.0.1".try_into()?, tcp).await;
+    let Some(expected) = expected else {
+        return require_handshake_failure(handshake);
+    };
+    let mut stream = handshake?;
+    let connection = stream.get_ref().1;
+    assert_eq!(
+        connection.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_3)
+    );
+    let actual = connection.negotiated_key_exchange_group().unwrap().name();
+    assert_eq!(actual, expected);
+    let request = format!("GET /v1alpha1/integrations HTTP/1.1\r\nHost: {address}\r\n\r\n");
+    stream.write_all(request.as_bytes()).await?;
+    let mut lines = BufReader::new(stream).lines();
+    assert_eq!(lines.next_line().await?.as_deref(), Some("HTTP/1.1 200 OK"));
+    let mut server = vec![];
+    while let Some(line) = lines.next_line().await? {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("x-actor-tls-group")
+        {
+            server.push(value.trim().to_string());
+        }
+    }
+    assert_eq!(server, [actual.as_str().unwrap()]);
+    eprintln!("Negotiated TLS 1.3 group {actual:?} on both client and server");
+    Ok(())
+}
+
+#[tokio::test]
+async fn hybrid_only_requires_the_negotiated_group_before_http() -> Result<()> {
+    use rustls::{
+        NamedGroup,
+        crypto::aws_lc_rs::kx_group::{X25519, X25519MLKEM768},
+    };
+    let setup = |profile| {
+        Site::with_profile("management", Some(profile), |_, _, _, _| {
+            Ok((200, json!({})))
+        })
+    };
+    let standard = setup("standard").await?;
+    standard.activate().await?;
+    probe_group(&standard, vec![X25519], Some(NamedGroup::X25519)).await?;
+    let site = setup("hybridOnly").await?;
+    let path = site.files.path().join("coordinator.json");
+    fs::write(
+        &path,
+        serde_json::to_vec(&json!({"tenant":"shop-8","profile":"management",
+        "database":"trial.sqlite","tlsConfig":"transport.json"}))?,
+    )?;
+    let report = litek8s_actors::coordinator::preflight(&path)?;
+    let tls = &report["transport"];
+    assert_eq!(tls["tlsVersion"], "1.3");
+    assert_eq!(tls["tlsProfile"], "hybridOnly");
+    assert_eq!(tls["keyExchangeGroups"], json!(["X25519MLKEM768"]));
+    eprintln!(
+        "Configured {} with {}",
+        tls["tlsProfile"], tls["keyExchangeGroups"]
+    );
+    probe_group(&site, vec![X25519], None).await?;
+    assert_eq!(site.calls.load(Ordering::Relaxed), 0);
+    site.activate().await?;
+    for groups in [vec![X25519MLKEM768], vec![X25519, X25519MLKEM768]] {
+        probe_group(&site, groups, Some(NamedGroup::X25519MLKEM768)).await?;
+    }
+    let api = site.get("ops", "integrations");
+    let mcp = site
+        .mcp("ana")
+        .header("origin", ORIGIN)
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}));
+    for request in [api, mcp] {
+        let response = request.send().await?.error_for_status()?;
+        assert_eq!(response.headers()["x-actor-tls-group"], "X25519MLKEM768");
+    }
+    assert!(site.get("cluster", "integrations").send().await.is_err());
+    assert_eq!(
+        site.get("ops", "integrations")
+            .header("x-actor-tls-group", "X25519")
+            .send()
+            .await?
+            .status(),
+        403
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn hybrid_client_refuses_a_classical_only_listener() -> Result<()> {
+    use rustls::{
+        ServerConfig,
+        crypto::aws_lc_rs,
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    };
+    let site = Site::with_profile("management", Some("hybridOnly"), |_, _, _, _| {
+        Ok((200, json!({})))
+    })
+    .await?;
+    site.activate().await?;
+    let dir = site.files.path();
+    let config = api::hybrid_client_config(
+        &dir.join("ca.pem"),
+        &dir.join("ops.pem"),
+        &dir.join("ops.pem"),
+    )?;
+    assert_eq!(config.crypto_provider().kx_groups.len(), 1);
+    let client = Client::builder()
+        .no_proxy()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(3))
+        .tls_backend_preconfigured(config.clone())
+        .build()?;
+    let response = client
+        .get(format!("{}/v1alpha1/integrations", site.base))
+        .send()
+        .await?
+        .error_for_status()?;
+    assert_eq!(response.headers()["x-actor-tls-group"], "X25519MLKEM768");
+
+    // Same trusted server certificate, but this server has only X25519.
+    // The client must refuse during TLS, before any credentials or HTTP.
+    let mut classical = aws_lc_rs::default_provider();
+    classical.kx_groups = vec![aws_lc_rs::kx_group::X25519];
+    let server = ServerConfig::builder_with_provider(Arc::new(classical))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from_pem_file(dir.join("server.pem"))?],
+            PrivateKeyDer::from_pem_file(dir.join("key.pem"))?,
+        )?;
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let socket = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
+    let (server, client) = tokio::join!(
+        acceptor.accept(listener.accept().await?.0),
+        connector.connect("127.0.0.1".try_into()?, socket),
+    );
+    assert!(server.is_err());
+    require_handshake_failure(client)
+}
+
+fn require_handshake_failure<T>(handshake: std::io::Result<T>) -> Result<()> {
+    let Err(error) = handshake else {
+        anyhow::bail!("unexpected classical fallback")
+    };
+    assert!(
+        matches!(
+            error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<rustls::Error>()),
+            Some(rustls::Error::AlertReceived(
+                rustls::AlertDescription::HandshakeFailure
+            ))
+        ),
+        "{error}"
+    );
     Ok(())
 }

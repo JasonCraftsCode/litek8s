@@ -9,6 +9,7 @@ mod tls;
 
 use access::Purpose;
 pub(crate) use json::object as parse_object;
+pub use tls::hybrid_client_config;
 
 use std::{
     net::SocketAddr,
@@ -56,6 +57,8 @@ pub(crate) struct Peer {
 struct Config {
     #[serde(default)]
     purpose: Purpose,
+    #[serde(default)]
+    tls_profile: tls::Profile,
     listen: SocketAddr,
     internal_listen: Option<SocketAddr>,
     server_cert: PathBuf,
@@ -155,7 +158,12 @@ impl Config {
     }
 
     async fn run(self, listener: TcpListener, handler: Endpoint) -> Result<()> {
-        let tls = tls::acceptor(&self.client_ca, &self.server_cert, &self.server_key)?;
+        let tls = tls::acceptor(
+            &self.client_ca,
+            &self.server_cert,
+            &self.server_key,
+            self.tls_profile,
+        )?;
         self.run_with_tls(listener, tls, handler).await
     }
 
@@ -250,8 +258,21 @@ impl Management {
                 );
             }
         }
-        let tls = tls::acceptor(&config.client_ca, &config.server_cert, &config.server_key)?;
-        let report = json!({"clientCaSha256":hex::encode(Sha256::digest(std::fs::read(&config.client_ca)?)),
+        let tls = tls::acceptor(
+            &config.client_ca,
+            &config.server_cert,
+            &config.server_key,
+            config.tls_profile,
+        )?;
+        let groups: Vec<_> = tls
+            .config()
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .filter_map(|g| g.name().as_str())
+            .collect();
+        let report = json!({"tlsProfile":config.tls_profile, "tlsVersion":"1.3", "keyExchangeGroups":groups,
+             "clientCaSha256":hex::encode(Sha256::digest(std::fs::read(&config.client_ca)?)),
              "roles":roles,"a2a":config.a2a.is_some(),"internalListener":execution,"mcp":!config.allowed_origins.is_empty(),
              "maxConnectionsPerListener":tls::MAX_CONNECTIONS,"maxRequests":REQUEST_SLOTS,"recoverySlots":RECOVERY_SLOTS});
         Ok(Self {
@@ -308,11 +329,17 @@ pub async fn serve_on(
 /// Build the management routes without opening a socket. The embedding TLS
 /// acceptor must attach a verified client leaf as a `CertificateDer<'static>`
 /// request extension. Missing certificates never reach the handler.
+/// A required hybrid profile can only use the built-in TLS listener.
 pub fn router(
     config: &Path,
     handler: impl Fn(Caller, &str, &str, Value) -> Result<(u16, Value)> + Send + Sync + 'static,
 ) -> Result<Router> {
-    let app = Config::load(config)?.app(Endpoint::Local(Arc::new(handler)))?;
+    let config = Config::load(config)?;
+    ensure!(
+        config.tls_profile == tls::Profile::Standard,
+        "hybridOnly requires the actor TLS listener"
+    );
+    let app = config.app(Endpoint::Local(Arc::new(handler)))?;
     Ok(app.routes(app.purpose))
 }
 
@@ -366,6 +393,7 @@ pub(crate) fn response((status, value): Reply) -> Response {
 }
 
 async fn entry(State((app, purpose)): State<(Arc<App>, Purpose)>, request: Request) -> Response {
+    let negotiated = request.extensions().get::<tls::Negotiated>().copied();
     let mut res = match timeout(REQUEST_TIMEOUT, route(app, purpose, request)).await {
         Ok(Ok(res)) => res,
         Ok(Err(reply)) => response(reply),
@@ -378,6 +406,10 @@ async fn entry(State((app, purpose)): State<(Arc<App>, Purpose)>, request: Reque
         .is_some_and(|n| n <= 1024 * 1024)
     {
         res = response(error(StatusCode::SERVICE_UNAVAILABLE, "response_limit"));
+    }
+    if let Some(tls::Negotiated(group)) = negotiated {
+        res.headers_mut()
+            .insert("x-actor-tls-group", HeaderValue::from_static(group));
     }
     res.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
