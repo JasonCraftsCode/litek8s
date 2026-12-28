@@ -113,6 +113,13 @@ async fn independent_assignments_survive_restart_and_never_expand_on_rollback() 
     let mut agent = draft(AGENT)?;
     agent["mode"] = json!("alert");
     agent["permissions"] = json!(["report", "notify"]);
+    let preview = site.call("reviewer", PREVIEW, agent.clone(), 200).await?;
+    assert_eq!(
+        preview["notification"]["recipients"]["initial"]["email"],
+        "security/duty-inbox"
+    );
+    assert_eq!(preview["notification"]["delivery"], "unverified");
+    assert!(!preview.to_string().contains("infra/"));
     let ai = activate(&site, agent).await?;
     assert_eq!(human["kind"], "human");
     assert_eq!(ai["kind"], "agent");
@@ -245,6 +252,13 @@ async fn grant_envelopes_bound_coverage_operators_and_images() -> Result<()> {
         .await?;
     assert_eq!(view["runCancellationAvailable"], false);
     site.call("owner", CHANGES, unavailable, 403).await?;
+    let mut unbound = draft(SERVICE)?;
+    unbound["mode"] = json!("alert");
+    unbound["permissions"] = json!(["notify"]);
+    let scoped = site.call("reviewer", PREVIEW, unbound.clone(), 200).await?;
+    assert_eq!(scoped["missingNotificationBinding"], true);
+    assert!(scoped["notification"].is_null());
+    site.call("owner", CHANGES, unbound, 403).await?;
     let mut forbidden = draft(AGENT)?;
     forbidden["mode"] = json!("contain");
     forbidden["permissions"] = json!(["cancel"]);

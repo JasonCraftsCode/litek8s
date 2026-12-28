@@ -17,6 +17,8 @@ pub(super) struct Config {
     bindings: BTreeMap<String, String>,
     #[serde(skip)]
     execution: bool,
+    #[serde(skip)]
+    notification: Option<Value>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -36,6 +38,30 @@ impl Registration {
             _ => "human",
         }
     }
+}
+
+/// Project only references from this component and tenant. Channel credentials
+/// and contact addresses stay with the separately operated sender. A referenced
+/// route is not proof that a sender is live or that delivery succeeded.
+fn notification(tenant: &str) -> Result<Option<Value>> {
+    let definition: Value =
+        serde_yaml::from_str(include_str!("../../contract/17-notification-route.yaml"))?;
+    let route = &definition["route"];
+    ensure!(route["id"] == ROUTE, "unexpected notification route");
+    let binding = definition["bindings"]
+        .as_array()
+        .context("notification bindings")?
+        .iter()
+        .find(|v| {
+            v["component"] == "transfer-oversight"
+                && v["routeRef"] == ROUTE
+                && v["scope"] == format!("tenant/{tenant}")
+        });
+    Ok(binding.map(|b| {
+        json!({"component":b["component"],"route":ROUTE,"routeRevision":route["revision"],
+        "bindingRevision":b["revision"],"recipients":b["destinations"],"stages":route["stages"],
+        "ackDeadlineSeconds":route["ackDeadlineSeconds"],"delivery":"unverified"})
+    }))
 }
 
 impl Settings {
@@ -61,6 +87,7 @@ impl Settings {
             "unsupported oversight enrollment"
         );
         config.execution = self.placement.is_some();
+        config.notification = notification(&a.tenant)?;
         for r in &config.supervisors {
             let pin = |role: &str, id: &str| {
                 let mut matches = entries
@@ -115,6 +142,10 @@ impl Settings {
                 &config.route,
                 r,
                 config.execution,
+                config
+                    .notification
+                    .as_ref()
+                    .filter(|_| r.permissions.contains("notify")),
                 leaf,
                 owner,
             ))?;
@@ -223,7 +254,10 @@ impl Config {
                     "pending":state.pending,"previous":state.previous,"enabled":active.is_some()}),
                 );
             }
-            return Ok((200, json!({"items":items,"route":self.route})));
+            return Ok((
+                200,
+                json!({"items":items,"route":self.route, "notification": self.notification}),
+            ));
         }
         self.change(s, directory, c, parts == ["access", "preview"], body)
     }
@@ -585,6 +619,7 @@ impl Config {
         if !reg.permits(s, &assignment)? {
             return Ok(denied());
         }
+        let notify = assignment.permissions.contains("notify");
         if preview {
             let missing: Vec<_> = ["logs", "monitoring", "denials"]
                 .into_iter()
@@ -594,12 +629,15 @@ impl Config {
                 "pauseAvailable":self.execution && assignment.permissions.contains("pause"),
                 "runCancellationAvailable":self.execution && assignment.permissions.contains("cancel"),
                 "coverage":"unverified","requiresIndependentReview":true,"dispatch":false,
-                "notificationComponent":"transfer-oversight","automaticReview":false,
+                "notification":self.notification.as_ref().filter(|_|notify),
+                "missingNotificationBinding":notify && self.notification.is_none(),"automaticReview":false,
                 "sample":{"mode":"observe","reasonCode":"denial_threshold","distinctTransfers":3,"windowSeconds":60,"effects":[]}
             });
             return Ok((200, view));
         }
-        if assignment.mode == "contain" && !self.execution {
+        if (notify && self.notification.is_none())
+            || (assignment.mode == "contain" && !self.execution)
+        {
             return Ok(denied());
         }
         let reason_digest = digest(&reason)?;
