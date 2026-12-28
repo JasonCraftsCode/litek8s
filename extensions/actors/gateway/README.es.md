@@ -2,38 +2,53 @@
 
 [English](README.md) · [Plan del sitio](../deploy/README.es.md)
 
-Usa la [versión 1.8.1 de Agentgateway](https://github.com/agentgateway/agentgateway/releases/tag/v1.8.1) con la [configuración independiente](https://agentgateway.dev/docs/standalone/latest/reference/configuration/). El generador comprueba el resumen del binario, la versión y la revisión y pide al binario que valide la configuración. Separa esta escucha de las rutas ordinarias. El operador debe conciliar cualquier escucha existente. No sobrescribas configuraciones ajenas.
+Usa la [versión 1.8.1 de Agentgateway](https://github.com/agentgateway/agentgateway/releases/tag/v1.8.1) de tu arquitectura Linux. Empaqueta el binario estático verificado como punto de entrada de la imagen. Por ejemplo, basta este Dockerfile.
 
-Tras confirmar el plan de arranque del puente y la ubicación inmutable, monta un directorio privado con el certificado y la clave de la IP del puente (`listener.pem`, `listener.key`), la cadena y la clave de cliente dedicadas (`agentgateway.pem`, `agentgateway.key`), `signer-ca.pem` y las claves públicas del clúster en `cluster-jwks.json`. Mantén la clave de firma y la identidad de cliente del conector fuera de ese directorio. Restringe las claves a la cuenta del servicio. Desde la raíz del paquete, con un binario verificado y un resumen SHA-256 de confianza independiente, ejecuta
+```dockerfile
+FROM scratch
+COPY --chmod=0555 agentgateway /agentgateway
+USER 65532:65532
+ENTRYPOINT ["/agentgateway"]
+```
+
+Asigna a `gatewayImage` en los [ajustes del sitio](../deploy/site.example.json) la referencia del registro con el digest OCI aprobado. Verifica la suma del ejecutable por separado. El [servidor nativo del sitio](../site-server/README.es.md) reenvía el flujo TCP del puente protegido a un Pod local listo de `agentgateway.actors-system.svc:9443`. TLS termina en ese Pod. Conserva la dirección del puente del Job y emite el certificado `listener.pem` para esa IP.
+
+Crea el Secret `actors-agentgateway-tls` en `actors-system` con `listener.pem`, `listener.key`, la cadena y clave del cliente dedicado `agentgateway.pem` y `agentgateway.key`, `signer-ca.pem` para el servicio de entrada del coordinador y las claves públicas `cluster-jwks.json`. Mantén la clave de firma, las credenciales del proveedor y los tokens de la API de Kubernetes fuera de este Pod. Su política de red admite TCP entrante por 9443 desde la dirección del puente y salidas de DNS y TCP por 19444 hacia el coordinador.
+
+Desde `extensions/actors`, valida la configuración con una copia privada de los archivos del Secret en `$KEYS`. Usa el binario verificado y un SHA-256 de confianza obtenido de forma independiente. Asigna a `existingBridge` la configuración `startupConfig` ya confirmada antes de la validación.
 
 ```sh
 umask 077
 python3 -B gateway/configure.py --site "$SITE" --keys "$KEYS" --binary "$GATEWAY" --sha256 "$SHA256" > "$PRIVATE/listener.json"
-"$GATEWAY" -f "$PRIVATE/listener.json"
+python3 -IB deploy/render.py trusted-http "$SITE" > "$PRIVATE/execution.json"
 ```
 
-Ejecuta el comando `bridge` por separado con el `signerConfig` generado. Su transporte exige `purpose: "bridge"`, la dirección local `127.0.0.1:19444`, esa única autoridad en `allowedHosts`, ningún origen y un solo cliente fijado con el rol `gateway` y el sujeto `service/agentgateway`. Emite su certificado de servidor para `localhost`. Separa los puertos del proxy y del firmante. Autentica el conector por separado. La carga envía un token proyectado y una solicitud JSON normal. El proxy sustituye las cabeceras y reenvía el token solo al firmante mediante mTLS. El firmante comprueba de nuevo la proyección con las claves actuales y la asignación vigente. El conector recibe únicamente una afirmación de corta duración vinculada a la solicitud. Los tokens normales de Kubernetes sin los atributos del Job se rechazan. Desactiva la ruta si el clúster no puede proporcionarlos.
+El comando comprueba la versión, la revisión y el resumen del ejecutable y ejecuta `--validate-only`. El resultado utiliza el montaje de instalación en `/etc/actors/tls`. El generador incluye la misma configuración en el ConfigMap `actors-agentgateway`. Despliega la lista revisada. El Pod arranca con `-f /etc/actors/config.json`.
 
-La [prueba local](../tests/common/agentgateway.rs) fija los resúmenes para Linux x86_64 y macOS arm64. Usa credenciales temporales y una asignación sintética. Ejecútala con el binario de la versión correspondiente
+El proxy comprueba el token del Job, sustituye las cabeceras no fiables y reenvía el token verificado y el JSON por mTLS a `actors-gateway.actors-system.svc:19444`. Usa el [bridge.json del coordinador](../deploy/README.es.md) para fijar únicamente `service/agentgateway`. El coordinador vuelve a verificar el token y la asignación vigente antes de firmar la solicitud y verificar el permiso de envío dentro del proceso. Rechaza tokens sin los atributos del Job exigidos.
+
+La [prueba local](../tests/common/agentgateway.rs) usa credenciales temporales y una asignación sintética. Ejecútala desde la raíz del repositorio con el binario verificado de la versión correspondiente.
 
 ```sh
-ACTORS_AGENTGATEWAY="$GATEWAY" cargo test --locked --features agentgateway-trial --test connector agentgateway::real_gateway_to_private_inventory -- --exact
+ACTORS_AGENTGATEWAY="$GATEWAY" dev/cargo test --release --locked \
+  --manifest-path extensions/actors/Cargo.toml --features agentgateway-trial \
+  --test connector agentgateway::real_gateway_to_private_inventory -- --exact
 ```
 
 Comprueba que haya pasado una prueba. Se verifican el proxy y los saltos TLS. El sitio aún necesita pruebas vigentes del host, la admisión, la proyección y el bloqueo de accesos directos. Retira la ruta y detén los trabajadores antes de cambiar credenciales. Rota por separado la confianza del firmante y de la pasarela y repite las pruebas de rechazo.
 
 ## Ejecución MCP privada opcional
 
-Activa `--execution-mcp` en el generador y `"executionMcp": true` en la configuración del firmante. Conserva el inquilino, la ubicación del Job, las claves JWKS del clúster, el conector y la revisión de HTTP. Envía el token proyectado y JSON mediante `POST /v1alpha1/mcp` con `Accept: application/json, text/event-stream`. Esta ruta rechaza orígenes de navegador y cabeceras de sesión. El firmante comprueba el Job vigente antes del descubrimiento y de nuevo al enviar. Solo ofrece `inventory_action` para la acción elegida en la ejecución revisada. Los argumentos deben coincidir con el resumen de la propuesta aprobada.
+Añade `"executionMcp": true` a los ajustes del sitio y vuelve a generar los dos Pods juntos. El generador habilita la misma ruta en Agentgateway y en el coordinador. Conserva la identidad, la ubicación, las claves públicas y los requisitos de revisión de HTTP. Envía un token proyectado y JSON por `POST /v1alpha1/mcp` con `Accept: application/json, text/event-stream`. Se rechazan orígenes de navegador y cabeceras de sesión. El coordinador comprueba el Job vigente antes del descubrimiento y del envío y solo ofrece `inventory_action` para la ejecución revisada. Los argumentos deben coincidir con el resumen de la propuesta aprobada.
 
 - Con `MCP-Protocol-Version: 2025-06-18`, inicializa, enumera las herramientas y envía la propuesta. Si la escritura queda pendiente, tras la revisión independiente repite la propuesta con el `operationId` recibido.
 - Con [Streamable HTTP de 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http), usa el [descubrimiento sin sesión](https://modelcontextprotocol.io/specification/2026-07-28/server/discover) y la versión, método, nombre de herramienta y metadatos correspondientes. Tras `input_required`, sigue el [protocolo de varias rondas](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr). Espera la revisión independiente, usa otro ID JSON-RPC, conserva los argumentos y devuelve el valor opaco `params.requestState`. El estado firmado caduca en cinco minutos o antes si vence el Job o la operación. No confiere autoridad. Si caduca, repite el descubrimiento y usa la clave de solicitud original.
 
-La pasarela reenvía las solicitudes HTTP al firmante sin traducir MCP. Ninguno de los perfiles anuncia tareas MCP ni OAuth. La [prueba del binario original](../tests/common/agentgateway.rs) usa Jobs separados para comprobar repeticiones, cantidades alteradas, estado falsificado, degradación de versión, retirada de claves, pérdida de pertenencia entre rondas, cancelación y recuperación por HTTP. Verifica una sola emisión en caso de éxito y cero tras la revocación.
+La pasarela reenvía las solicitudes HTTP al coordinador sin traducir MCP. Ninguno de los perfiles anuncia tareas MCP ni OAuth. La [prueba del binario original](../tests/common/agentgateway.rs) usa Jobs separados para comprobar repeticiones, cantidades alteradas, estado falsificado, degradación de versión, retirada de claves, pérdida de pertenencia entre rondas, cancelación y recuperación por HTTP. Verifica una sola emisión en caso de éxito y cero tras la revocación.
 
 ## Comparar los dos procesos de entrada de forma aislada
 
-El [servidor directo en Rust](../tests/common/direct_gateway.rs) solo existe en el binario de pruebas de integración opcionales. El despliegue, el generador de configuración y los comandos instalados siguen requiriendo Agentgateway. La comparación crea identidades temporales de prueba y dos puertos de bucle local para el servidor de entrada y el firmante. Nunca lee la configuración de un clúster. Inicia un único proceso de entrada por sitio desechable y lo destruye antes de crear el siguiente sitio.
+El [servidor directo en Rust](../tests/common/direct_gateway.rs) solo existe en el binario de pruebas de integración opcionales. El despliegue, el generador de configuración y los comandos instalados siguen requiriendo Agentgateway. La comparación crea identidades temporales de prueba y dos puertos de bucle local para el servidor de entrada y el firmante. Nunca lee la configuración de un clúster. Inicia un único proceso de entrada por sitio desechable y lo destruye antes de crear el siguiente sitio. Estos servicios locales prueban el protocolo de forma aislada. El coordinador instalado invoca directamente sus módulos de firma y conexión.
 
 Desde la raíz del repositorio, asigna a `ACTORS_AGENTGATEWAY` la ruta del ejecutable verificado y ejecuta
 
@@ -66,7 +81,7 @@ El coordinador de prueba acepta seis propuestas pendientes, con cero autorizacio
 
 ### Mediciones locales
 
-La [ejecución guardada de macOS arm64](comparison-macos-arm64.json) usó macOS 27.3.1 y una compilación optimizada del binario de pruebas con Rust 1.99. La tabla recoge las medianas de tres pares de pruebas con orden alterno. Cada prueba usó un proceso y un sitio nuevos. Otros dos sitios comprobaron la retirada de pertenencia al grupo. Los tiempos incluyen el transporte de bucle local, la comprobación vigente de identidad y autorización, la transacción del diario y la respuesta. La finalización por MCP incluye además la escritura en el inventario y el recibo.
+La [ejecución guardada de macOS arm64](comparison-macos-arm64.json) usó macOS 27.3.1 y una compilación optimizada del binario de pruebas con Rust 1.99. La tabla recoge las medianas de tres pares de pruebas con orden alterno. Cada prueba usó un proceso y un sitio nuevos. Otros dos sitios comprobaron la retirada de pertenencia al grupo. Los tiempos incluyen el transporte de bucle local, la comprobación vigente de identidad y autorización, la transacción del diario y la respuesta. La finalización por MCP incluye además la escritura en el inventario y el recibo. Estas mediciones históricas solo cubren el tráfico de entrada.
 
 | Entrada | RSS antes / después (KiB) | Disponibilidad (ms) | HTTP pendiente (ms) | Finalización aprobada por MCP (ms) |
 | --- | ---: | ---: | ---: | ---: |
