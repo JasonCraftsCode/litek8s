@@ -53,6 +53,9 @@ pub(crate) struct IssuerSnapshot {
     pub revision: u64,
     pub observed_at: u64,
     pub digest: String,
+    pub membership_digest: String,
+    pub requesters: Map<String, Set<String>>,
+    pub reviewers: Set<String>,
 }
 
 fn identifier(value: &str) -> bool {
@@ -201,6 +204,33 @@ impl SiteDirectory {
 }
 
 impl Authority {
+    fn external(&self) -> bool {
+        self.scope
+            .as_ref()
+            .is_some_and(|s| s.issuer_registration.is_some())
+    }
+    pub(crate) fn issuer_role(&self, id: &str, role: &str) -> bool {
+        !self.external()
+            || self
+                .issuer_snapshot
+                .as_ref()
+                .is_some_and(|snapshot| match role {
+                    "requester" => snapshot.requesters.contains_key(id),
+                    "reviewer" => snapshot.reviewers.contains(id),
+                    _ => false,
+                })
+    }
+    pub(crate) fn group_member(&self, group: &str, id: &str) -> bool {
+        self.groups
+            .get(group)
+            .is_some_and(|members| members.contains(id))
+            && (!self.external()
+                || self
+                    .issuer_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.requesters.get(id))
+                    .is_some_and(|groups| groups.contains(group)))
+    }
     pub(crate) fn directory_role(&self, id: &str, role: &str) -> bool {
         self.scope
             .as_ref()
@@ -242,6 +272,7 @@ impl Authority {
             p.target.order == i.order
                 && p.target.revision == i.revision
                 && p.arguments.sku == i.sku
+                && p.arguments.quantity <= i.quantity_limit
                 && p.purpose.id == i.purpose
                 && p.purpose.revision == i.purpose_revision
                 && i.warehouses.contains(&p.target.warehouse)
@@ -307,6 +338,7 @@ mod tests {
             ("/purpose/id", json!("fulfil-south")),
             ("/purpose/revision", json!(3)),
             ("/arguments/sku", json!("SKU-42")),
+            ("/arguments/quantity", json!(6)),
         ] {
             let mut proposal = json!(p);
             *proposal.pointer_mut(path).unwrap() = value;

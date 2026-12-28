@@ -197,7 +197,7 @@ fn impact(s: &Site<'_>, next: &Authority) -> Result<Value> {
     )
 }
 
-fn invalidate(s: &mut Site<'_>) -> Result<Vec<Value>> {
+pub(super) fn invalidate(s: &mut Site<'_>) -> Result<Vec<Value>> {
     s.a.revision_of_grants =
         s.a.revision_of_grants
             .checked_add(1)

@@ -349,11 +349,8 @@ impl Authority {
     pub fn can_invoke(&self, id: &str) -> bool {
         let id = self.person(id);
         self.human(id)
-            && (self.users.contains(id)
-                || self
-                    .shared
-                    .iter()
-                    .any(|g| self.groups.get(g).is_some_and(|v| v.contains(id))))
+            && self.issuer_role(id, "requester")
+            && (self.users.contains(id) || self.shared.iter().any(|g| self.group_member(g, id)))
     }
     pub fn change_ownership(&mut self, actor: &str, owner: &str) -> Result<()> {
         ensure!(
@@ -570,13 +567,7 @@ impl Authority {
             } else {
                 (id, self.rights.get(id).cloned().unwrap_or_default())
             };
-            if check == "mayInvoke"
-                && self.shared.iter().any(|g| {
-                    self.groups
-                        .get(g)
-                        .is_some_and(|members| members.contains(id))
-                })
-            {
+            if check == "mayInvoke" && self.shared.iter().any(|g| self.group_member(g, id)) {
                 rights.insert(check.into());
             }
             inputs.push(self.policy_input(

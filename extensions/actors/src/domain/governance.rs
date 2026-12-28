@@ -309,9 +309,7 @@ impl Amendment {
                             && a.human(trigger)
                             && a.person(trigger) == trigger
                             && a.shared.contains(group)
-                            && a.groups
-                                .get(group)
-                                .is_some_and(|members| members.contains(trigger)),
+                            && a.group_member(group, trigger),
                         "ineligible manager or trigger"
                     );
                     ensure!(
@@ -559,10 +557,7 @@ impl Authority {
             return None;
         };
         (self.shared.contains(group)
-            && self
-                .groups
-                .get(group)
-                .is_some_and(|members| members.contains(subject))
+            && self.group_member(group, subject)
             && self.human(subject)
             && self.human(manager)
             && self.owners.get(SUPPORT) == Some(manager)
@@ -577,6 +572,13 @@ impl Authority {
     pub(crate) fn governance_basis(&self, generation: i64) -> Result<String> {
         let mut snapshot = self.clone();
         snapshot.governance.pending = None;
+        // Key rotation and a renewed timestamp alone do not change the
+        // persons, membership or approval rights under review.
+        if let Some(pin) = snapshot.issuer_snapshot.as_mut() {
+            pin.revision = 0;
+            pin.observed_at = 0;
+            pin.digest.clear();
+        }
         digest(&("governance@1", generation, &snapshot))
     }
     fn overdue(&self, grant: &Standing, now: i64) -> bool {
@@ -584,6 +586,7 @@ impl Authority {
             || grant.owner_revision != self.owner_revision
             || !self.human(&grant.reviewer)
             || !self.reviewers.contains(&grant.reviewer)
+            || !self.issuer_role(&grant.reviewer, "reviewer")
     }
     pub(crate) fn governance_due(&self, now: i64) -> bool {
         self.governance

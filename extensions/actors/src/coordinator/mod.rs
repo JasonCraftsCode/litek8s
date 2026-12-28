@@ -338,12 +338,22 @@ impl Coordinator {
         if let Some(runtime) = &cfg.active_policy {
             a.configure_catalog(&runtime.catalog)?;
         }
+        // A missing feed prevents dependent requests. Independent operators
+        // must still be able to recover a site during an issuer outage.
+        let latest = if let Some(config) = &cfg.issuer {
+            config.inspect(identity::now()?, &a).ok()
+        } else {
+            None
+        };
         db.enroll(&a)?;
         db.write(&cfg.tenant, i64::try_from(identity::now()?)?, |s| {
             ensure!(
                 s.a.scope == a.scope,
                 "the enrolled tenant directory cannot be replaced"
             );
+            if let Some(snapshot) = &latest {
+                snapshot.publish(s)?;
+            }
             audit::enroll(s, cfg.audit_key.as_ref())?;
             ensure!(
                 s.a.governance.enrollment == cfg.governance,
@@ -394,14 +404,24 @@ impl Coordinator {
             Some(runtime) => Some(runtime.prepare(self, &c, method, &parts, &body)?),
             None => None,
         };
+        // An MCP handler or policy prefetch can outlive a login. Read the
+        // latest complete feed before taking the SQLite write lock.
+        let refreshed = if proof.is_some() {
+            let Ok(loaded) = self.load_issuer() else {
+                return Ok(denied());
+            };
+            Some(loaded)
+        } else {
+            None
+        };
         let mut db = self
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("journal unavailable"))?;
         let now = i64::try_from(identity::now()?)?;
         let response = db.write(&c.tenant, now, |s| {
-            if let Some(proof) = proof
-                && !proof.current(s, &c, method, path, &body)
+            if let (Some(proof), Some(refreshed)) = (proof, &refreshed)
+                && (!refreshed.publish(s)? || !proof.current(s, &c, method, path, &body))
             {
                 s.event(
                     "refused",

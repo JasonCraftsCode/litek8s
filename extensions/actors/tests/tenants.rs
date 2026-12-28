@@ -361,3 +361,6 @@ async fn preflight_validates_every_credential_and_restart_rejects_directory_repl
     );
     Ok(())
 }
+
+#[path = "tenants/issuer.rs"]
+mod issuer;

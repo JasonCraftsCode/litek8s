@@ -7,7 +7,10 @@ use crate::{
     domain::directory::IssuerSnapshot,
     federation::{Action, Enrollment, Kind, Registration, Resource, Snapshot, Verified, Verifier},
 };
-use std::{collections::BTreeSet, io::Read};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -79,11 +82,31 @@ impl Config {
             doc.members.len() <= 1024 && (1..=9_007_199_254_740_991).contains(&doc.revision),
             "invalid issuer snapshot"
         );
+        // Reordering a full snapshot must not retire active work.
+        let identities = doc
+            .members
+            .iter()
+            .map(|m| (&m.subject, (&m.actor, &m.role, &m.groups, m.valid_since)))
+            .collect::<BTreeMap<_, _>>();
+        let membership_digest = digest(&identities)?;
         let mut members = Vec::with_capacity(doc.members.len());
+        let mut requesters = BTreeMap::new();
+        let mut reviewers = BTreeSet::new();
         for m in doc.members {
             let kind = match m.role.as_str() {
-                "requester" => Kind::Requester,
-                "reviewer" => Kind::Reviewer,
+                "requester" => {
+                    ensure!(
+                        requesters
+                            .insert(m.actor.clone(), m.groups.clone())
+                            .is_none_or(|groups| groups == m.groups),
+                        "inconsistent memberships for one person"
+                    );
+                    Kind::Requester
+                }
+                "reviewer" => {
+                    reviewers.insert(m.actor.clone());
+                    Kind::Reviewer
+                }
                 _ => anyhow::bail!("unsupported issuer role"),
             };
             ensure!(
@@ -125,8 +148,42 @@ impl Config {
                 revision: doc.revision,
                 observed_at: doc.observed_at,
                 digest: hash,
+                membership_digest,
+                requesters,
+                reviewers,
             },
         })
+    }
+}
+
+impl Loaded {
+    pub(super) fn publish(&self, s: &mut Site<'_>) -> Result<bool> {
+        if s.locked {
+            return Ok(false);
+        }
+        let pin = &self.pin;
+        let mut changed = false;
+        if let Some(current) = &s.a.issuer_snapshot {
+            if pin == current {
+                return Ok(true);
+            }
+            if pin.revision <= current.revision || pin.observed_at < current.observed_at {
+                return Ok(false);
+            }
+            changed = pin.membership_digest != current.membership_digest;
+        }
+        s.a.issuer_snapshot = Some(pin.clone());
+        let stopped = if changed {
+            governance::invalidate(s)?.len()
+        } else {
+            0
+        };
+        s.event(
+            "issuerSnapshot",
+            json!({"revision":pin.revision,"digest":pin.digest,
+            "observedAt":pin.observed_at,"membershipChanged":changed,"stopping":stopped}),
+        )?;
+        Ok(true)
     }
 }
 
@@ -169,6 +226,13 @@ fn purpose(c: &Caller, method: &str, path: &str, value: &Value) -> (Resource, Ac
 }
 
 impl Coordinator {
+    pub(super) fn load_issuer(&self) -> Result<Loaded> {
+        self.cfg
+            .issuer
+            .as_ref()
+            .context("issuer disabled")?
+            .inspect(identity::now()?, &self.cfg.initial_authority()?)
+    }
     pub(crate) fn needs_issuer(&self, c: &Caller) -> bool {
         self.cfg.issuer.is_some() && matches!(c.role.as_str(), "requester" | "reviewer")
     }
@@ -185,28 +249,16 @@ impl Coordinator {
             "unregistered login"
         );
         let (resource, action) = purpose(c, method, path, body);
-        let config = self.cfg.issuer.as_ref().context("issuer disabled")?;
-        let loaded = config.inspect(identity::now()?, &self.cfg.initial_authority()?)?;
+        let loaded = self.load_issuer()?;
         let mut db = self
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("journal unavailable"))?;
         let now = identity::now()?;
-        db.write(&c.tenant, i64::try_from(now)?, |s| {
-            if let Some(current) = &s.a.issuer_snapshot {
-                if current == &loaded.pin {
-                    return Ok(());
-                }
-                ensure!(
-                    loaded.pin.revision > current.revision
-                        && loaded.pin.observed_at >= current.observed_at,
-                    "obsolete issuer snapshot"
-                );
-            }
-            ensure!(!s.locked, "issuer refresh during recovery");
-            s.a.issuer_snapshot = Some(loaded.pin.clone());
-            s.event("issuerSnapshot", json!(loaded.pin))
-        })?;
+        ensure!(
+            db.write(&c.tenant, i64::try_from(now)?, |s| loaded.publish(s))?,
+            "obsolete issuer snapshot"
+        );
         drop(db);
         let verified = loaded.verifier.verify(token, resource, action, None, now)?;
         let proof = Proof {
@@ -250,17 +302,9 @@ impl Proof {
         let Ok(now) = identity::now() else {
             return false;
         };
-        let Ok(principal) = self.principal(c, action(c, method, path, body), now) else {
-            return false;
-        };
-        // Issuer membership is only a ceiling. A stale local group grant
-        // cannot remain usable after removal in the authoritative snapshot.
         s.a.issuer_snapshot.as_ref() == Some(&self.loaded.pin)
-            && s.a.shared.iter().all(|group| {
-                !s.a.groups
-                    .get(group)
-                    .is_some_and(|members| members.contains(&c.subject))
-                    || principal.groups.contains(group)
-            })
+            && self
+                .principal(c, action(c, method, path, body), now)
+                .is_ok()
     }
 }
