@@ -515,6 +515,7 @@ mod tests {
             gateway_keys: None,
             verifier_keys: None,
             evidence: None,
+            governance: None,
             engine: None,
             departure_key: None,
             child_rights: Default::default(),

@@ -1,7 +1,7 @@
 //! The current authority, never the candidate, chooses the reviewer. Apply
 //! revocations, audit and attempt fencing in the originating write transaction.
 use super::*;
-use crate::domain::governance::{Amendment, Pending};
+use crate::domain::governance::{Amendment, Enrollment, Pending};
 use std::collections::BTreeSet;
 
 #[derive(Deserialize)]
@@ -64,6 +64,17 @@ fn author(a: &Authority, c: &Caller) -> bool {
     c.role == "operator"
         || c.role == "owner" && a.human(&c.subject) && a.owners.get(SUPPORT) == Some(&c.subject)
 }
+fn transition_reviewer(a: &Authority, c: &Caller) -> bool {
+    a.personal
+        && c.role == "reviewer"
+        && a.humans.contains(&c.subject)
+        && a.person(&c.subject) == c.subject
+        && matches!(&a.governance.enrollment,Some(Enrollment::Personal{transition_reviewer,..}) if transition_reviewer==&c.subject)
+        && a.governance
+            .pending
+            .as_ref()
+            .is_some_and(|p| matches!(p.amendment, Amendment::Organizational {}))
+}
 fn reviewer(a: &Authority, c: &Caller) -> bool {
     c.role == "reviewer"
         && a.human(&c.subject)
@@ -94,7 +105,10 @@ fn pending_review<'a>(
     pin: &str,
 ) -> Result<&'a Pending> {
     check_request(s, c, revision)?;
-    ensure!(current(s) && reviewer(&s.a, c), "ineligible reviewer");
+    ensure!(
+        current(s) && (reviewer(&s.a, c) || transition_reviewer(&s.a, c)),
+        "ineligible reviewer"
+    );
     let p = s.a.governance.pending.as_ref().context("conflict")?;
     let mut unsigned = p.clone();
     unsigned.digest.clear();
@@ -177,6 +191,7 @@ fn impact(s: &Site<'_>, next: &Authority) -> Result<Value> {
         "affectedDescendants":children,"pendingWork":pending,"inFlight":issued,
         "dataDestinations":[INVENTORY],"budgetMicros":next.budget,"ceilingMicros":next.ceiling,
         "units":next.units,"actor":SUPPORT,"historyShared":false,"credentialsShared":false,
+        "governance":if next.personal{"personal"}else{"organizational"},
         "executionRightsChanged":s.a.rights!=next.rights}),
     )
 }
@@ -244,6 +259,12 @@ fn propose(
         },
         "invalid change"
     );
+    if matches!(amendment, Amendment::Organizational {}) {
+        ensure!(
+            c.role == "owner" && s.a.personal,
+            "owner authorization required"
+        );
+    }
     if let Amendment::Mandate { manager, .. } = &amendment {
         ensure!(
             c.role == "owner" && &c.subject == manager,
@@ -365,6 +386,12 @@ pub(super) fn apply(s: &mut Site<'_>, c: &Caller, body: Value) -> Result<Reply> 
             ))
         }
         Command::Inspect {} => {
+            if transition_reviewer(&s.a, c) && c.fresh {
+                return Ok((
+                    200,
+                    json!({"revision":s.a.revision_of_grants,"pending":s.a.governance.pending}),
+                ));
+            }
             ensure!(author(&s.a, c) || reviewer(&s.a, c), "not authorized");
             Ok((
                 200,

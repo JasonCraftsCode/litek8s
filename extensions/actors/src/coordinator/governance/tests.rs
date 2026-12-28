@@ -385,3 +385,138 @@ fn a_mandate_requires_the_manager_and_every_restrictive_parent() -> Result<()> {
     assert_eq!(inspect(&c)?["revision"], 4);
     Ok(())
 }
+
+fn personal(path: &Path, confirm: bool) -> Result<Coordinator> {
+    let settings: Settings = parse(
+        json!({"database":path,"profile":"management","tenant":TENANT,"tlsConfig":"unused",
+        "governance":{"profile":"personal","owner":ANA,"allowOwnerConfirmation":confirm,
+        "transitionReviewer":LEE,"organizationalReviewers":["user/pat"]}}),
+    )?;
+    let c = Coordinator::open(settings)?;
+    for actor in [SUPPORT, STOCK, INVENTORY] {
+        let (status, staged) = c.handle(
+            peer("ops", "operator"),
+            "POST",
+            "/v1alpha1/actors",
+            json!({"actor":actor,"owner":ANA,"requestKey":actor}),
+        )?;
+        if status == 200 {
+            continue;
+        }
+        ensure!(status == 202, "unaccepted actor");
+        let path = format!(
+            "/v1alpha1/ownership/{}/accept",
+            staged["id"].as_str().unwrap()
+        );
+        assert_eq!(
+            c.handle(peer(ANA, "owner"), "POST", &path, json!({"revision":1}))?
+                .0,
+            200
+        );
+    }
+    Ok(c)
+}
+#[test]
+fn personal_owner_confirmation_requires_a_distinct_fresh_session_and_counts_no_vote() -> Result<()>
+{
+    for enabled in [true, false] {
+        let tmp = tempfile::tempdir()?;
+        let c = personal(&tmp.path().join("personal"), enabled)?;
+        let (_, op) = c.handle(
+            peer(ANA, "requester"),
+            "POST",
+            "/v1alpha1/operations",
+            json!(crate::rehearsal::proposal(
+                &verify_cases(CASES)?["fixture"]
+            )?),
+        )?;
+        assert_eq!(op["status"], "pending");
+        let path = format!(
+            "/v1alpha1/requests/{}/decisions",
+            op["requestId"].as_str().unwrap()
+        );
+        let body = json!({"decision":"confirm","digest":op["digest"],"revision":op["revision"]});
+        assert_eq!(
+            c.handle(peer(ANA, "requester"), "POST", &path, body.clone())?
+                .0,
+            403
+        );
+        let mut stale = peer(ANA, "owner");
+        stale.fresh = false;
+        assert_eq!(c.handle(stale, "POST", &path, body.clone())?.0, 403);
+        let (status, approved) = c.handle(peer(ANA, "owner"), "POST", &path, body)?;
+        assert_eq!(status, if enabled { 200 } else { 403 });
+        if enabled {
+            assert_eq!(approved["ownerConfirmation"], true);
+            let events = c
+                .handle(peer(ANA, "owner"), "GET", "/v1alpha1/events", Value::Null)?
+                .1;
+            assert!(
+                events["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["event"]["kind"] == "owner_confirmation"
+                        && v["event"]["evidence"]["independentVotes"] == 0)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn personal_to_organizational_is_reviewed_only_by_the_enrolled_transition_human() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("personal");
+    let c = personal(&path, true)?;
+    let proposal = |amendment: Value| json!({"change":"proposeGovernance","revision":1,"reason":"team enrollment","amendment":amendment});
+    post(
+        &c,
+        peer(ANA, "owner"),
+        proposal(shared("group/support")?),
+        403,
+    )?;
+    post(
+        &c,
+        peer(LEE, "reviewer"),
+        json!({"change":"inspectGovernance"}),
+        403,
+    )?;
+    let pending = post(
+        &c,
+        peer(ANA, "owner"),
+        proposal(json!({"type":"organizational"})),
+        202,
+    )?;
+    post(&c, peer("user/pat", "reviewer"), approval(&pending), 403)?;
+    post(&c, peer(ANA, "owner"), approval(&pending), 403)?;
+    let transition = post(
+        &c,
+        peer(LEE, "reviewer"),
+        json!({"change":"inspectGovernance"}),
+        200,
+    )?;
+    assert_eq!(transition["pending"], pending);
+    assert!(transition.get("standing").is_none());
+    drop(c);
+    assert!(Coordinator::management(&path, TENANT).is_err());
+    assert!(personal(&path, false).is_err());
+    let c = personal(&path, true)?;
+    post(&c, peer(LEE, "reviewer"), approval(&pending), 200)?;
+    drop(c);
+    let c = personal(&path, true)?;
+    let state = inspect(&c)?;
+    assert_eq!(state["personal"], false);
+    assert_eq!(state["reviewers"], json!(["user/pat"]));
+    post(
+        &c,
+        peer(LEE, "reviewer"),
+        json!({"change":"inspectGovernance"}),
+        403,
+    )?;
+    let mut request = proposal(shared("group/support")?);
+    request["revision"] = json!(2);
+    let p = post(&c, peer(ANA, "owner"), request, 202)?;
+    post(&c, peer("user/pat", "reviewer"), approval(&p), 200)?;
+    Ok(())
+}

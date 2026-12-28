@@ -322,7 +322,14 @@ impl Authority {
         self.aliases.get(id).map(String::as_str).unwrap_or(id)
     }
     pub fn human(&self, id: &str) -> bool {
-        self.humans.contains(self.person(id)) && id.starts_with("user/")
+        self.humans.contains(self.person(id))
+            && id.starts_with("user/")
+            && (!self.personal
+                || self
+                    .governance
+                    .enrollment
+                    .as_ref()
+                    .is_none_or(|e| e.owner() == self.person(id)))
     }
     pub fn accepted(&self, actor: &str) -> bool {
         self.owners.get(actor).is_some_and(|id| self.human(id))

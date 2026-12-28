@@ -72,6 +72,7 @@ struct Settings {
     departure_key: Option<ed25519_dalek::VerifyingKey>,
     #[serde(default)]
     child_rights: std::collections::BTreeSet<String>,
+    governance: Option<crate::domain::governance::Enrollment>,
     engine: Option<Engine>,
     policy_config: Option<policies::Config>,
     #[serde(skip)]
@@ -97,6 +98,16 @@ impl Settings {
             cfg.tenant == "shop-8",
             "only the synthetic shop catalog is installed"
         );
+        if let Some(rule) = &cfg.governance {
+            ensure!(
+                cfg.profile == "management" && cfg.child_rights.is_empty(),
+                "personal enrollment requires management without child permissions"
+            );
+            rule.validate(&Authority::fixture(
+                &verify_cases(CASES)?["fixture"],
+                cfg.engine.unwrap_or(Engine::Cel),
+            )?)?;
+        }
         match cfg.profile.as_str() {
             "management" => ensure!(
                 cfg.placement.is_none()
@@ -203,7 +214,7 @@ impl Settings {
             .map(policies::Runtime::summary)
             .unwrap_or_else(|| json!(self.engine.unwrap_or(Engine::Cel)));
         json!({"version":"v1alpha1","profile":self.profile,"tenant":self.tenant,
-            "governance":"organizational","trust":"standard","audit":"essential",
+            "governance":if self.governance.is_some(){"personal"}else{"organizational"},"trust":"standard","audit":"essential",
             "authentication":"actor-mtls","policy":policy,"transport":self.transport,
             "journal":"sqlite","placement":self.placement,
             "permissions":if self.placement.is_some(){vec!["runner:Jobs","runner:ServiceAccounts","runner:SelfSubjectAccessReview","verifier:assignedPod"]}else{vec![]},
@@ -242,6 +253,7 @@ impl Coordinator {
             verifier_keys: None,
             evidence: None,
             tls_config: PathBuf::new(),
+            governance: None,
             engine: None,
             departure_key: None,
             child_rights: Default::default(),
@@ -258,6 +270,13 @@ impl Coordinator {
         // The synthetic roles are installed explicitly. None of the three
         // actors starts with an accepted owner, including after first setup.
         a.owners.clear();
+        if let Some(rule) = &cfg.governance {
+            ensure!(
+                cfg.profile == "management" && cfg.child_rights.is_empty(),
+                "personal enrollment profile"
+            );
+            rule.initialize(&mut a)?;
+        }
         cfg.check_child_rights()?;
         a.rights
             .get_mut(SUPPORT)
@@ -268,6 +287,10 @@ impl Coordinator {
         }
         db.enroll(&a)?;
         db.write(&cfg.tenant, 0, |s| {
+            ensure!(
+                s.a.governance.enrollment == cfg.governance,
+                "governance enrollment differs from journal"
+            );
             ensure!(
                 cfg.matches_child_rights(&s.a),
                 "child grants differ from the enrolled journal"
@@ -418,6 +441,11 @@ impl Coordinator {
                 let mut v = self.cfg.integrations();
                 v["locked"] = json!(s.locked);
                 v["owners"] = json!(s.a.owners);
+                v["governance"] = json!(if s.a.personal {
+                    "personal"
+                } else {
+                    "organizational"
+                });
                 if !s.a.owners.is_empty() || s.a.owner_revision > 1 {
                     v["ownershipRevision"] = json!(s.a.owner_revision);
                     v["grantRevision"] = json!(s.a.revision_of_grants);
@@ -639,6 +667,14 @@ impl Coordinator {
                     s.sponsor(&mut o, who)?;
                     return Ok((200, s.consequences(&o)?));
                 }
+                if !matches!(
+                    (role, d.decision.as_str()),
+                    ("owner", "confirm")
+                        | ("reviewer", "approve" | "refuse" | "answer")
+                        | ("requester", "answer")
+                ) {
+                    return Ok(denied());
+                }
                 if !s.decide(
                     &mut o,
                     who,
@@ -651,6 +687,9 @@ impl Coordinator {
                 }
                 if o.status == "approved" && o.intent.get("run").is_some() {
                     self.activate(s, &o)?;
+                }
+                if d.decision == "confirm" {
+                    s.event("owner_confirmation",json!({"operation":o.id,"owner":who,"digest":o.digest,"independentVotes":0}))?;
                 }
                 Ok((200, s.consequences(&o)?))
             }

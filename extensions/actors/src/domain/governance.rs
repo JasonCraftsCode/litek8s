@@ -29,13 +29,78 @@ pub(crate) struct Standing {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Governance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrollment: Option<Enrollment>,
     pub pending: Option<Pending>,
     pub standing: Map<String, Standing>,
 }
 
 impl Governance {
     pub fn empty(&self) -> bool {
-        self.pending.is_none() && self.standing.is_empty()
+        self.pending.is_none() && self.standing.is_empty() && self.enrollment.is_none()
+    }
+}
+
+/// An immutable enrollment rule. The transition-only human is never copied
+/// into the ordinary reviewer set when a personal site becomes organizational.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(
+    tag = "profile",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(crate) enum Enrollment {
+    Personal {
+        owner: String,
+        allow_owner_confirmation: bool,
+        transition_reviewer: String,
+        organizational_reviewers: Set<String>,
+    },
+}
+impl Enrollment {
+    pub fn validate(&self, a: &Authority) -> Result<()> {
+        let Self::Personal {
+            owner,
+            transition_reviewer,
+            organizational_reviewers,
+            ..
+        } = self;
+        ensure!(
+            a.users.contains(owner)
+                && a.human(owner)
+                && a.person(owner) == owner
+                && a.human(transition_reviewer)
+                && a.person(transition_reviewer) == transition_reviewer
+                && owner != transition_reviewer
+                && !organizational_reviewers.is_empty()
+                && organizational_reviewers.iter().all(|id| a.human(id)
+                    && a.person(id) == id
+                    && id != owner
+                    && id != transition_reviewer),
+            "invalid enrollment identities"
+        );
+        Ok(())
+    }
+    pub fn initialize(&self, a: &mut Authority) -> Result<()> {
+        self.validate(a)?;
+        let Self::Personal {
+            owner,
+            allow_owner_confirmation,
+            ..
+        } = self;
+        a.personal = true;
+        a.independent = !*allow_owner_confirmation;
+        a.reviewers.clear();
+        a.sponsors.clear();
+        a.shared.clear();
+        a.users.retain(|id| id == owner);
+        a.governance.enrollment = Some(self.clone());
+        Ok(())
+    }
+    pub fn owner(&self) -> &str {
+        let Self::Personal { owner, .. } = self;
+        owner
     }
 }
 
@@ -66,6 +131,7 @@ impl Right {
     deny_unknown_fields
 )]
 pub(crate) enum Amendment {
+    Organizational {},
     Mandate {
         group: String,
         manager: String,
@@ -181,6 +247,27 @@ impl Amendment {
             }
         }
         Ok(match self {
+            Self::Organizational {} => {
+                let Some(Enrollment::Personal {
+                    organizational_reviewers,
+                    ..
+                }) = &a.governance.enrollment
+                else {
+                    anyhow::bail!("no transition rule");
+                };
+                ensure!(
+                    a.personal
+                        && enable
+                        && organizational_reviewers
+                            .iter()
+                            .all(|id| a.humans.contains(id)),
+                    "transition unavailable"
+                );
+                a.personal = false;
+                a.independent = true;
+                a.reviewers = organizational_reviewers.clone();
+                true
+            }
             Self::Mandate {
                 group,
                 manager,
@@ -334,7 +421,10 @@ impl Amendment {
         })
     }
     pub fn apply(&self, a: &mut Authority, reviewer: &str, now: i64) -> Result<()> {
-        ensure!(!a.personal, "organizational governance required");
+        ensure!(
+            !a.personal || matches!(self, Self::Organizational {}),
+            "organizational governance required"
+        );
         let enable = !self.revocation();
         let changed = self.mutate(a, enable)?;
         match self.standing() {
