@@ -185,9 +185,11 @@ async fn measured(req: reqwest::RequestBuilder) -> Result<(u64, Value)> {
     let start = Instant::now();
     let response = req.send().await?;
     let code = response.status();
-    let body: Value = response.json().await?;
+    // A proxy may return a plain-text rejection. Report the status without
+    // printing an untrusted body or ever replaying an ambiguous write.
+    ensure!(code == 200, "unexpected HTTP {code}");
+    let body: Value = response.json().await.context("invalid settlement JSON")?;
     let elapsed = u64::try_from(start.elapsed().as_micros())?;
-    ensure!(code == 200, "unexpected HTTP {code} ({})", body["reason"]);
     Ok((elapsed, body))
 }
 
@@ -261,11 +263,20 @@ async fn protected_write_and_direct_inventory() -> Result<()> {
     let client = site.client("ready")?;
     let control = site.client("control")?;
     let (mut rx, prepare) = samples(count, dir.to_owned());
-    let mut tasks = tokio::task::JoinSet::new();
+    let mut tasks = tokio::task::JoinSet::<Result<(u64, u64, u64)>>::new();
+    let (mut costs, mut baseline_costs, mut lag) = (vec![], vec![], vec![]);
     let listener_cpu = cpu_seconds(listener.0.id())?;
     let before = cpu_seconds(std::process::id())?;
     let start = Instant::now() + INTERVAL;
     for i in 0..count {
+        // Notice a failed pair promptly. Keep only measurements for completed
+        // tasks instead of retaining every task allocation until minute five.
+        while let Some(result) = tasks.try_join_next() {
+            let (a, b, c) = result??;
+            costs.push(a);
+            baseline_costs.push(b);
+            lag.push(c);
+        }
         let Some((id, sample)) = rx.recv().await else {
             prepare.await??;
             anyhow::bail!("missing preapproved request");
@@ -291,10 +302,16 @@ async fn protected_write_and_direct_inventory() -> Result<()> {
         }
         tasks.spawn(async move {
             let lag = u64::try_from(due.elapsed().as_micros())?;
-            let a = measured(test);
+            let a = async {
+                measured(test)
+                    .await
+                    .with_context(|| format!("protected sample {i}"))
+            };
             let b = async {
                 sleep_until(due + INTERVAL / 2).await;
-                measured(baseline).await
+                measured(baseline)
+                    .await
+                    .with_context(|| format!("control sample {i}"))
             };
             let ((governed, result), (raw, receipt)) = tokio::try_join!(a, b)?;
             let sample = active
@@ -314,11 +331,10 @@ async fn protected_write_and_direct_inventory() -> Result<()> {
         });
     }
     prepare.await??;
-    let (mut costs, mut baseline, mut lag) = (vec![], vec![], vec![]);
     while let Some(result) = tasks.join_next().await {
         let (a, b, c) = result??;
         costs.push(a);
-        baseline.push(b);
+        baseline_costs.push(b);
         lag.push(c);
     }
     sleep_until(start + INTERVAL * count).await;
@@ -333,7 +349,7 @@ async fn protected_write_and_direct_inventory() -> Result<()> {
     let report = json!({"ingress":ingress,"requests":count,"seconds":seconds,"rate":count as f64/seconds,
         "failures":0,"claims":count,"settledMicros":count*42,"settledUnits":count*3,
         "lateByOneInterval":lag.iter().filter(|&&v|v>=100_000).count(),
-        "gatewayToSettlementUs":distribution(costs),"directInventoryUs":distribution(baseline),
+        "gatewayToSettlementUs":distribution(costs),"directInventoryUs":distribution(baseline_costs),
         "scheduleLagUs":distribution(lag),"combinedCpuSeconds":cpu_seconds,"ingressCpuSeconds":ingress_cpu,
         "combinedCpuUsPerPair":cpu_seconds*1e6/count as f64});
     println!("ACTORS_LOAD_RESULT {report}");
