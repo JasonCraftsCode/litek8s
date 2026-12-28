@@ -40,6 +40,12 @@ jobs:
           linker_var=${target//-/_}
           echo "CARGO_TARGET_${linker_var^^}_LINKER=musl-gcc" >> "$GITHUB_ENV"
       - run: extensions/actors/ci/check.sh
+      - name: Test the native site server and restricted gateway relay
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          set -euo pipefail
+          dev/cargo test --locked --lib kube::egress
+          dev/cargo test --locked --manifest-path extensions/actors/site-server/Cargo.toml --target-dir target/actor-site
       - name: Verify optional journals and live PostgreSQL recovery
         if: matrix.os == 'ubuntu-24.04'
         working-directory: extensions/actors
@@ -62,6 +68,10 @@ jobs:
           curl --fail --location --retry 3 https://github.com/agentgateway/agentgateway/releases/download/v1.8.1/agentgateway-linux-amd64 -o "$ACTORS_AGENTGATEWAY"
           echo "69ed119d794b772eaeab84e7384043a8557c3b336c7a1988284ad682549bb191  $ACTORS_AGENTGATEWAY" | sha256sum -c -
           chmod 700 "$ACTORS_AGENTGATEWAY"
+          context=$(mktemp -d)
+          cp "$ACTORS_AGENTGATEWAY" "$context/agentgateway"
+          docker build -f gateway/Dockerfile -t actors-gateway:test "$context"
+          docker run --rm --read-only --network none --cap-drop ALL actors-gateway:test --version
           for trial in agentgateway::real_gateway_to_private_inventory agentgateway::compare_gateway_routes agentgateway::compare_gateway_denials throughput::protected_write_and_direct_inventory; do
             cargo test --release --locked --features agentgateway-trial --test connector "$trial" -- --exact --nocapture | tee "$RUNNER_TEMP/gateway-test.log"
             grep -q '^test result: ok. 1 passed;' "$RUNNER_TEMP/gateway-test.log"

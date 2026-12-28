@@ -2,13 +2,10 @@
 
 [Español](README.es.md) · [Site plan](../deploy/README.md)
 
-Use the pinned [Agentgateway 1.8.1 release](https://github.com/agentgateway/agentgateway/releases/tag/v1.8.1) for your Linux architecture. Package the verified static binary as the image entrypoint. For example, the entire Dockerfile can be
+Use the pinned [Agentgateway 1.8.1 release](https://github.com/agentgateway/agentgateway/releases/tag/v1.8.1) for your Linux architecture. Package the verified static binary as the image entrypoint. From `extensions/actors`, use the [gateway Dockerfile](Dockerfile) with a clean context containing only the verified executable named `agentgateway`.
 
-```dockerfile
-FROM scratch
-COPY --chmod=0555 agentgateway /agentgateway
-USER 65532:65532
-ENTRYPOINT ["/agentgateway"]
+```sh
+docker build --platform "linux/$ARCH" -f gateway/Dockerfile -t "agentgateway:1.8.1-$ARCH" "$CONTEXT"
 ```
 
 Set `gatewayImage` in the [site settings](../deploy/site.example.json) to the resulting registry reference with the approved OCI digest. Verify the executable checksum separately. The [native site server](../site-server/README.md) forwards the protected bridge’s TCP stream to a ready local Pod of `agentgateway.actors-system.svc:9443`. TLS terminates in that Pod. Keep the Job’s bridge address unchanged and issue the `listener.pem` certificate for that IP.

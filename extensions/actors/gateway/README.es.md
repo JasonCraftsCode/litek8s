@@ -2,13 +2,10 @@
 
 [English](README.md) · [Plan del sitio](../deploy/README.es.md)
 
-Usa la [versión 1.8.1 de Agentgateway](https://github.com/agentgateway/agentgateway/releases/tag/v1.8.1) de tu arquitectura Linux. Empaqueta el binario estático verificado como punto de entrada de la imagen. Por ejemplo, basta este Dockerfile.
+Usa la [versión 1.8.1 de Agentgateway](https://github.com/agentgateway/agentgateway/releases/tag/v1.8.1) de tu arquitectura Linux. Empaqueta el binario estático verificado como punto de entrada de la imagen. Desde `extensions/actors`, usa el [Dockerfile de la pasarela](Dockerfile) con un directorio limpio que contenga únicamente el binario verificado llamado `agentgateway`.
 
-```dockerfile
-FROM scratch
-COPY --chmod=0555 agentgateway /agentgateway
-USER 65532:65532
-ENTRYPOINT ["/agentgateway"]
+```sh
+docker build --platform "linux/$ARCH" -f gateway/Dockerfile -t "agentgateway:1.8.1-$ARCH" "$CONTEXT"
 ```
 
 Asigna a `gatewayImage` en los [ajustes del sitio](../deploy/site.example.json) la referencia del registro con el digest OCI aprobado. Verifica la suma del ejecutable por separado. El [servidor nativo del sitio](../site-server/README.es.md) reenvía el flujo TCP del puente protegido a un Pod local listo de `agentgateway.actors-system.svc:9443`. TLS termina en ese Pod. Conserva la dirección del puente del Job y emite el certificado `listener.pem` para esa IP.
