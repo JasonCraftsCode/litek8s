@@ -107,10 +107,13 @@ Run the access checks from a client with private reachability. The certificate d
 python3 tests/site/live.py management --site "$SITE" --url "$ACTOR_URL" \
   --operator-certs "$CERTS" --kubeconfig "$FIXTURE_CONFIG" --context "$FIXTURE_CONTEXT" \
   --cluster-uid "$CLUSTER_UID"
-python3 tests/site/cost.py trusted-http coordinator="$C" runner="$R" connector="$A" gateway="$G" > "$TRIAL/idle.json"
+python3 tests/site/cost.py trusted-http-adapter coordinator="$C" runner="$R" connector="$A" \
+  gateway="$G" verifier="$V" inventory="$I" bridge="$B" > "$TRIAL/idle.json"
 ```
 
-Repeat the access check with `trusted-http` only after execution setup. Sample all four Linux PIDs concurrently. For a separate adapter use `trusted-http-adapter` and include `bridge="$B"` as a fifth PID. Account for inventory, the host, Jobs and monitors separately. One sample does not qualify the site. Follow the matched trials and failure matrix in Spec 17a.
+Repeat the access check with `trusted-http` only after execution setup. On Linux, supply distinct PIDs for the coordinator, runner, connector, gateway, independent verifier and inventory. The separate signing process requires `trusted-http-adapter` and `bridge="$B"` as shown. Use `trusted-http` only with an in-process signer and omit `bridge`. Add `--extra monitor="$M"` for an additional resident monitor. For management use `management coordinator="$C"`.
+
+The sampler reads each process and host counters once per second for five minutes. It reports the four-role subtotal, extension total including the verifier and signer, and overall total including inventory and any extras. It takes the median of the simultaneous sums, counts the full gateway once, and separates CPU time for reaped children such as probe processes. A missing process, replacement or missed interval fails the sample. Account for short-lived Jobs and runtime helpers separately. Host memory is total minus available, including unrelated activity. Record a matched baseline to estimate incremental cost when the gateway already existed. One sample does not qualify the site.
 
 Before replacement or removal, fence new claims, revoke leases, drain Jobs, reconcile uncertain operations, export evidence and back up both databases and keys under separate custody. Preserve host restrictions until destruction is confirmed. Keep the site locked on evidence gaps. Revoke service credentials and the dedicated RBAC bindings. Retain the encrypted PVCs under the site's retention policy. Remove only dedicated resources and leave a pre-existing shared bridge intact. Confirm DNS, the unrelated application and normal cluster operations before declaring removal complete.
 

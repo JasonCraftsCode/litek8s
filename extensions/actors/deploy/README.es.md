@@ -107,10 +107,13 @@ Ejecuta las comprobaciones de acceso desde un cliente con conectividad privada. 
 python3 tests/site/live.py management --site "$SITE" --url "$ACTOR_URL" \
   --operator-certs "$CERTS" --kubeconfig "$FIXTURE_CONFIG" --context "$FIXTURE_CONTEXT" \
   --cluster-uid "$CLUSTER_UID"
-python3 tests/site/cost.py trusted-http coordinator="$C" runner="$R" connector="$A" gateway="$G" > "$TRIAL/idle.json"
+python3 tests/site/cost.py trusted-http-adapter coordinator="$C" runner="$R" connector="$A" \
+  gateway="$G" verifier="$V" inventory="$I" bridge="$B" > "$TRIAL/idle.json"
 ```
 
-Repite la comprobación con `trusted-http` solo tras preparar la ejecución. Mide simultáneamente los cuatro PID Linux. Para el adaptador separado usa `trusted-http-adapter` y añade `bridge="$B"` como quinto PID. Contabiliza por separado inventario, host, Jobs y monitores. Una muestra no acredita el sitio. Sigue los ensayos comparables y la matriz de fallos de Spec 17a.
+Repite la comprobación con `trusted-http` solo tras preparar la ejecución. En Linux indica los PID distintos del coordinador, el ejecutor, el conector, la pasarela, el verificador independiente y el inventario. El proceso de firma independiente requiere `trusted-http-adapter` y `bridge="$B"` como en el ejemplo. Usa `trusted-http` sin `bridge` solo cuando la firma se realiza dentro de la pasarela. Añade `--extra monitor="$M"` para cada supervisor residente adicional. En gestión usa `management coordinator="$C"`.
+
+El muestreador lee los contadores de cada proceso y del host cada segundo durante cinco minutos. Publica el subtotal de cuatro roles, el de la extensión con el verificador y el firmante, y el global con el inventario y los procesos adicionales. Calcula la mediana de las sumas simultáneas, cuenta la pasarela completa una vez y separa el tiempo de CPU de los hijos ya recogidos, como las sondas. La prueba falla si falta un proceso, cambia el PID o se pierde un intervalo. Mide por separado los Jobs breves y los auxiliares de ejecución. La memoria del host es la total menos la disponible e incluye actividad ajena. Registra una base comparable para estimar el coste adicional cuando la pasarela ya existía. Una sola muestra no acredita el sitio.
 
 Antes de sustituir o retirar componentes, bloquea las nuevas autorizaciones, revoca las concesiones temporales, drena los Jobs, concilia las operaciones inciertas, exporta pruebas y guarda copias de las bases de datos y claves bajo custodia separada. Conserva las restricciones del host hasta confirmar la destrucción. Mantén bloqueado el sitio si faltan pruebas. Revoca las credenciales de servicio y los enlaces RBAC dedicados. Conserva los PVC cifrados según la política de retención. Elimina solo recursos dedicados y conserva el puente compartido preexistente. Confirma DNS, la aplicación ajena y el funcionamiento normal del clúster antes de declarar finalizada la retirada.
 
