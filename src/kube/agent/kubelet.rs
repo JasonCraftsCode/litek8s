@@ -113,12 +113,12 @@ fn text(code: StatusCode, content_type: &'static str, body: String) -> Response<
     resp
 }
 
-async fn handle<R: PodRuntime>(agent: Arc<Agent<R>>, req: Request<hyper::body::Incoming>) -> Response<Full<Bytes>> {
+async fn handle<R: PodRuntime, B>(agent: Arc<Agent<R>>, req: Request<B>) -> Response<Full<Bytes>> {
     let path = req.uri().path();
     if req.method() != hyper::Method::GET {
         return text(StatusCode::METHOD_NOT_ALLOWED, "text/plain", "GET required".into());
     }
-    if matches!(path, "/metrics/resource" | "/pods") {
+    if matches!(path, "/healthz" | "/metrics/resource" | "/pods") {
         let auth = req.headers().get(hyper::header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok()).unwrap_or_default();
         let Some(token) = crate::kube::authn::bearer_token(auth).filter(|token| token.len() <= 32 * 1024) else {
@@ -226,4 +226,46 @@ async fn resource_metrics<R: PodRuntime>(agent: &Agent<R>) -> String {
     metric(&mut out, "scrape_error", "gauge", "1 if there was an error while getting container metrics, 0 otherwise");
     out.push_str("scrape_error 0\n");
     out
+}
+
+#[tokio::test]
+async fn kubelet_healthz_reviews_bearer_access_for_the_serving_node() -> anyhow::Result<()> {
+    use crate::kube::rbac::GROUP;
+
+    let root = tempfile::tempdir()?;
+    let (api, agent) = super::podcert_e2e::connected_agent(root.path()).await;
+    let grant = |name: &str, resource: &str, node: &str| -> anyhow::Result<String> {
+        api.create_object("", "serviceaccounts", Some("default"), json!({"metadata": {"name": name}}))?;
+        api.create_object(GROUP, "clusterroles", None, json!({
+            "metadata": {"name": name},
+            "rules": [{"apiGroups": [""], "verbs": ["get"], "resources": [resource], "resourceNames": [node]}]
+        }))?;
+        api.create_object(GROUP, "clusterrolebindings", None, json!({
+            "metadata": {"name": name},
+            "roleRef": {"apiGroup": GROUP, "kind": "ClusterRole", "name": name},
+            "subjects": [{"kind": "ServiceAccount", "namespace": "default", "name": name}]
+        }))?;
+        Ok(api.mint_token("default", name, vec![], 600, None)?.0)
+    };
+    let get = |path: &str, token: &str| {
+        let mut req = Request::builder().uri(path);
+        if !token.is_empty() {
+            req = req.header(hyper::header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        handle(agent.clone(), req.body(()).unwrap())
+    };
+    let health = grant("health", "nodes/healthz", "n1")?;
+    let proxy = grant("proxy", "nodes/proxy", "n1")?;
+    let config = grant("config", "nodes/configz", "n1")?;
+    let other = grant("other", "nodes/healthz", "n2")?;
+    assert_eq!(get("/healthz", &health).await.status(), StatusCode::OK);
+    assert_eq!(get("/healthz", &proxy).await.status(), StatusCode::OK);
+    assert_eq!(get("/healthz", &config).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(get("/healthz", &other).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(get("/healthz", "").await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(get("/healthz", "invalid").await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(get("/pods", &health).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(get("/pods", &proxy).await.status(), StatusCode::OK);
+    assert_eq!(get("/metrics/resource", &proxy).await.status(), StatusCode::FORBIDDEN);
+    Ok(())
 }

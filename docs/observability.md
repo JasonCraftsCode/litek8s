@@ -198,7 +198,10 @@ The kubelet-compatible listener serves HTTPS on port 10250. The
 Use a Node hostname covered by the certificate or a Node IP that was
 verified on its agent connection. Grant a scraper `get` on
 `nodes/metrics` for `/metrics/resource`. `/pods` requires `get` on
-`nodes/pods` or `nodes/proxy`. Health probes are separate.
+`nodes/pods` or `nodes/proxy`. Probes of `/healthz` on port 10250 need a
+bearer token with `get` on `nodes/healthz` or `nodes/proxy` for that node.
+Use `nodes/healthz` for a probe that only needs the health check. The API
+server's own health checks are separate.
 
 The API server's Prometheus endpoints use the API listener's TLS and
 authorization. `--prometheus-listen 127.0.0.1:PORT` offers a loopback-only

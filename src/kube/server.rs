@@ -7106,6 +7106,7 @@ impl ApiState {
 
     pub(super) async fn check_kubelet_access(&self, node: &str, token: &str, endpoint: &str) -> u16 {
         let subresource = match endpoint {
+            "/healthz" => "healthz",
             "/metrics/resource" => "metrics",
             "/pods" => "pods",
             _ => return 403,
@@ -7126,7 +7127,7 @@ impl ApiState {
         if allowed(&attrs) {
             return 200;
         }
-        if endpoint == "/pods" {
+        if matches!(endpoint, "/pods" | "/healthz") {
             attrs.subresource = "proxy".into();
             if allowed(&attrs) {
                 return 200;

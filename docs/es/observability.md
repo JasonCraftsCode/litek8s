@@ -206,8 +206,11 @@ ConfigMap `kube-system/litek8s-kubelet-ca` publica la CA del servidor. Usa
 un nombre de host del Node incluido en el certificado o una IP del Node
 verificada en la conexión de su agente. Para acceder a `/metrics/resource`,
 concede al recolector el permiso `get` sobre `nodes/metrics`. Para `/pods`
-se requiere `get` sobre `nodes/pods` o `nodes/proxy`. Las sondas de salud
-son independientes.
+se requiere `get` sobre `nodes/pods` o `nodes/proxy`. Las sondas de
+`/healthz` en el puerto 10250 necesitan un token de portador con permiso
+`get` sobre `nodes/healthz` o `nodes/proxy` para ese nodo. Usa `nodes/healthz`
+para una sonda que solo comprueba el estado. Las comprobaciones de estado
+del servidor de API son independientes.
 
 Los endpoints de Prometheus del servidor de API usan el mismo TLS y la
 misma autorización que la API. `--prometheus-listen 127.0.0.1:PORT` abre un
