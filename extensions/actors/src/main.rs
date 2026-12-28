@@ -34,6 +34,13 @@ enum Command {
         #[arg(long)]
         git_sha256: String,
     },
+    /// Inspect the native Goose tool catalog before admitting a model request.
+    GooseTrial {
+        #[arg(long)]
+        goose: PathBuf,
+        #[arg(long)]
+        goose_sha256: String,
+    },
     /// Inventory a local Pi SDK or run the isolated scripted-provider trial with both pins.
     PiTrial {
         #[arg(long)]
@@ -101,6 +108,10 @@ async fn run() -> Result<()> {
         Command::RepositoryTrial { git, git_sha256 } => {
             pilot::repository::trial(&git, &git_sha256)?
         }
+        Command::GooseTrial {
+            goose,
+            goose_sha256,
+        } => harness::goose::trial(&goose, &goose_sha256)?,
         Command::PiTrial {
             node,
             sdk,
