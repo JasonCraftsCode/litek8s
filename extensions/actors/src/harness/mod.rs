@@ -160,7 +160,7 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    fn new(
+    pub(crate) fn new(
         binding: &Binding,
         revision: u64,
         model: &str,
