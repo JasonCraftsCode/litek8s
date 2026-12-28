@@ -15,6 +15,7 @@ import tempfile
 import time
 from pathlib import Path
 
+import cost
 import databases
 
 RAUTHY = "ghcr.io/sebadob/rauthy@sha256:21d2ecaa95c5dc47f40182d427ae3c3fb8645e0241cbf9833f904e5cd529f423"
@@ -44,6 +45,8 @@ class Lab:
             "specify an isolated Docker socket",
         )
         self.root = root
+        self.cost = None
+        self.startup = {}
         self.command = ["docker", "--config", str(root), "--host", f"unix://{socket}"]
         self.containers = set()
         self.prefix = "lk-idp-" + secrets.token_hex(6)
@@ -402,6 +405,7 @@ rp_origin="https://localhost:8443"
             files[".env"] = "MIGRATE_DB_FROM=sqlite:/app/source.sqlite\n"
             files["source.sqlite"] = backup
         self.put(idp, "/app", files, 10001)
+        started = time.monotonic_ns()
         self.docker("start", idp)
         for _ in range(100):
             if (
@@ -417,6 +421,7 @@ rp_origin="https://localhost:8443"
                 'import ssl,urllib.request;\ntry:\n print(urllib.request.urlopen("https://localhost:8443/auth/v1/.well-known/openid-configuration",context=ssl.create_default_context(cafile="/tmp/ca.pem"),timeout=1).status)\nexcept Exception: print(0)',
             )
             if state.strip() == b"200":
+                self.startup[mode] = (time.monotonic_ns() - started) // 1000
                 print(mode, "OIDC discovery available", flush=True)
                 return
             time.sleep(0.5)
@@ -467,6 +472,9 @@ rp_origin="https://localhost:8443"
             flush=True,
         )
         self.send({"phase": phase, **result})
+        if self.cost is not None and phase in ("embedded", "restart-1"):
+            backend = "hiqlite" if phase == "embedded" else "postgres"
+            self.cost[backend] = cost.measure(self, PROBE, data)
 
     def send(self, package):
         self.peer.sendall(json.dumps(package).encode() + b"\n")
@@ -562,6 +570,7 @@ sys.stdout.buffer.write(Path("/tmp/embedded/export.db").read_bytes())
             },
             70,
         )
+        started = time.monotonic_ns()
         self.docker("start", pg)
         for _ in range(60):
             if (
@@ -576,7 +585,11 @@ sys.stdout.buffer.write(Path("/tmp/embedded/export.db").read_bytes())
             time.sleep(0.25)
         else:
             raise RuntimeError("PostgreSQL not ready")
-        print("PostgreSQL", self.sql("show server_version"), flush=True)
+        self.startup["postgresService"] = (time.monotonic_ns() - started) // 1000
+        version = self.sql("show server_version")
+        if self.cost is not None:
+            self.cost["postgresVersion"] = version
+        print("PostgreSQL", version, flush=True)
         databases.provision(self)
 
     def empty(self):
@@ -647,10 +660,21 @@ if __name__ == "__main__":
         action="store_true",
         help="pull the pinned release images before testing",
     )
+    p.add_argument(
+        "--cost-report",
+        type=Path,
+        help="write a new JSON file with optional local resource and latency observations",
+    )
     args = p.parse_args()
+    if args.cost_report:
+        require(not args.cost_report.exists(), "cost report destination exists")
     with tempfile.TemporaryDirectory(dir="/tmp") as root:
         lab = Lab(args.socket, Path(root))
         wheels = lab.assets(args.pull)
+        if args.cost_report:
+            lab.cost = cost.metadata(
+                lab, {"rauthy": RAUTHY, "postgres": POSTGRES, "browser": PROBE}
+            )
         lab.binary = databases.build()
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
             path = str(Path(root) / "actor.sock")
@@ -687,3 +711,8 @@ if __name__ == "__main__":
                     require(actor.wait(timeout=15) == 0, "actor-side assertions failed")
                 finally:
                     lab.cleanup()
+        if args.cost_report:
+            lab.cost["startupUs"] = lab.startup
+            with args.cost_report.open("x") as report:
+                json.dump(lab.cost, report, indent=2)
+                report.write("\n")

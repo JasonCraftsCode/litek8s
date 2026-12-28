@@ -6,6 +6,7 @@ import json
 import secrets
 import ssl
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -306,4 +307,46 @@ def run():
     print(json.dumps(result))
 
 
-run()
+def measure():
+    method = cfg["measure"]
+    elapsed = []
+
+    def sample(callable):
+        for _ in range(cfg["count"]):
+            start = time.perf_counter_ns()
+            result = callable()
+            elapsed.append((time.perf_counter_ns() - start) // 1000)
+            require(result["alg"] == "RS256", "unexpected measurement profile")
+
+    if method == "clientCredentials":
+        form = {
+            "client_id": "machine",
+            "client_secret": cfg["machine"],
+            "grant_type": "client_credentials",
+            "scope": "openid actors:read",
+            "resource": api,
+        }
+        sample(
+            lambda: check_token(call("/oidc/token", form=form), "machine", api, False)
+        )
+    else:
+        require(method in ("passwordPkce", "passkeyPkce"), "unknown measurement")
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(
+                args=["--ignore-certificate-errors-spki-list=" + cfg["spki"]]
+            )
+            try:
+                sample(
+                    lambda: login(
+                        browser, "actor-login", api, passkey=method == "passkeyPkce"
+                    )
+                )
+            finally:
+                browser.close()
+    print(json.dumps(elapsed))
+
+
+if "measure" in cfg:
+    measure()
+else:
+    run()
