@@ -36,6 +36,14 @@ All three detection cases and six [paging schedules](../extensions/actors/NOTIFI
 
 The [local macOS arm64 comparison](../bench/results/2026-12-28-spec17-actors/gateway-darwin-arm64.json) scheduled ten writes per second for five minutes per route. Each sample used a preapproved order, a durable journal and a separate client against inventory. Job observations came from the fixture. Agentgateway 1.8.1 settled 3,000 operations at 20.317 ms p95 and 22.854 ms p99. The test-only Rust listener settled another 3,000 at 26.711 ms p95 and 72.809 ms p99. Two earlier Rust runs failed while retiring pooled connections. The successful run used an explicit close on the preceding response. The [denial trial](../extensions/actors/tests/common/gateway_denials.rs) exercises 21 invalid projections over each of HTTP and MCP per listener, rotation and interruption. The comparison grants no production approval for the alternate listener.
 
+## Linux arm64 management and settlement
+
+The [three native trials](../bench/results/2026-12-28-spec17-actors/linux-arm64/README.md) used six vCPUs and 8 GiB. Each observed the idle coordinator, the drained coordinator and the guest after removal for five minutes each. Median idle PSS was 18,856 KiB. All 78 proposal and read pairs finished. The 20-way waves returned 16 busy responses before admission. With retries their p95 was 128.327 ms. These are coordinator measurements. They exclude Kubernetes, the runner, the connector and the gateway.
+
+In the [local accounting run](../bench/results/2026-12-28-spec17-actors/linux-arm64/accounting.json), all 3,000 claims settled. Commit latency was 9.109 ms p95 and 33.961 ms p99. After restart, revocation blocked all ten attempts. Managed and direct calls missed 26 and 17 deadlines of 100 ms respectively. Sustained throughput masks these delays.
+
+The [integrated run](../bench/results/2026-12-28-spec17-actors/tests.json) on macOS arm64 passed 261 Rust tests, 24 site tests and five process trials. The [PostgreSQL trial](../bench/results/2026-12-28-spec17-actors/postgres-darwin-arm64.json) used 17.11 with mutual TLS. In each race one writer claimed the order. A lost commit response left one claim and a refused resend. A verified physical backup supported cold replacement. This does not qualify concurrent active replicas.
+
 ## Fedora installation and resource limits
 
 The [management site](../bench/results/2026-12-28-spec17-actors/fedora/live/summary.json) used one vCPU, 512 MiB and encrypted storage on unmodified litek8s `3ca9ac32`. Replacing a reviewer credential invalidated the old leaf. Restoring the cold copy preserved the decision. After removal the dedicated namespace and retained volume remained. Two unrelated applications and DNS continued working.
