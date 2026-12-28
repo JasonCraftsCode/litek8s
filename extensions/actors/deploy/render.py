@@ -143,6 +143,7 @@ def management(site, internal):
         config.update(profile="trusted-http", placement=site["placement"], gatewayKeys=TLS + "/gateway-jwks.json")
         yield service("coordinator", SYSTEM, "actors-internal", 9443)
         peers.append(ingress(9443, source(SYSTEM, "runner", "connector")))
+        peers.append(ingress(9443, {"ipBlock": {"cidr": site["placement"]["bridge"].split(":")[0] + "/32"}}))
         peers.append(ingress(8443, source(SYSTEM, "connector")))
     yield policy("coordinator", SYSTEM, peers)
     yield service("coordinator", SYSTEM, "actors", 8443)
@@ -225,7 +226,7 @@ def render(site, profile):
     require(type(site) is dict and not set(site) - {
         "tenant", "image", "encryptedStorageClass", "writerGeneration", "placement", "existingBridge"
     }, "unknown site settings")
-    require(re.fullmatch(r"[A-Za-z0-9._-]{1,128}", site["tenant"]), "invalid tenant")
+    require(site["tenant"] == "shop-8", "only the shop-8 trial catalog is installed")
     pinned(site["image"])
     require(re.fullmatch(r"[a-z0-9][-a-z0-9.]*", site["encryptedStorageClass"]), "expected encrypted storage class")
     if profile in ("inventory", "trusted-http"):
@@ -245,15 +246,21 @@ def render(site, profile):
         existing = site.get("existingBridge")
         require(existing is None or existing == bridge, "conflicting bridge route")
         if profile == "bridge":
+            host = "connector.actors-system.svc:8443"
+            adapter = {"tlsConfig": "bridge-tls.json", "tenant": site["tenant"], "gateway": "service/agentgateway",
+                       "placement": p, "clusterKeys": "cluster-jwks.json", "signingKey": "gateway-key.pem",
+                       "keyId": "bridge-1", "coordinator": endpoint(COORDINATOR, "readiness"),
+                       "connector": endpoint(host, "connector")}
             return {"startupConfig": bridge, "operatorRestartRequired": existing is None,
-                    "requiredGateway": {"tls": True, "audience": "litek8s.dev/agentgateway",
+                    "signerConfig": adapter, "requiredGateway": {"tls": True, "audience": "litek8s.dev/agentgateway",
                                         "path": "/v1alpha1/operations", "method": "POST",
                                         "backend": "https://connector.actors-system.svc:8443",
                                         "backendIdentity": "service/gateway", "requiredAssertion": "ES256",
                                         "dispatchEnabled": False}}
         if profile == "trusted-http":
             require(existing == bridge, "shared route must already be configured and verified")
-            require(all(re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", p[k]) for k in ["node", "namespaceUid", "clusterUid"]),
+            require(all(re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", p[k]) and not p[k].startswith("replace-")
+                        for k in ["node", "namespaceUid", "clusterUid"]),
                     "missing enrollment")
     parts = {"management": lambda: management(site, False), "inventory": lambda: inventory(site),
              "bootstrap": lambda: bootstrap(site), "trusted-http": lambda: execution(site)}

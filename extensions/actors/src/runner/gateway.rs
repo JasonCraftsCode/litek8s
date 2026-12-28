@@ -1,7 +1,9 @@
 //! Request binding for a trusted synthetic Job. The projection terminates
 //! at the bridge. Only a short-lived assertion can cross to the connector.
 //! A plain Agentgateway JWT allow rule does not perform this handoff.
+mod bridge;
 use super::*;
+pub use bridge::run;
 use jsonwebtoken::{
     Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode,
 };
@@ -81,6 +83,11 @@ pub(super) fn signed(
 
 fn projected(a: &Assignment, token: &str, keys: &Value, now: i64) -> Result<i64> {
     let c = signed(token, keys, CLUSTER, AUDIENCE, now, 600)?;
+    match_projection(a, &c)?;
+    c["exp"].as_i64().context("missing expiry")
+}
+
+fn match_projection(a: &Assignment, c: &Value) -> Result<()> {
     let k = &c["kubernetes.io"];
     let p = &a.placement;
     let l = &c["litek8s.dev"];
@@ -88,13 +95,84 @@ fn projected(a: &Assignment, token: &str, keys: &Value, now: i64) -> Result<i64>
         c["sub"] == format!("system:serviceaccount:{}:{}", p.namespace, a.name())
             && k["namespace"] == p.namespace
             && k["serviceaccount"] == json!({"name":a.name(),"uid":a.account_uid})
-            && k["pod"] == json!({"name":a.pod_name,"uid":a.pod_uid})
+            && a.job_uid.is_some()
+            && a.account_uid.is_some()
+            && k["pod"]["name"].as_str().is_some_and(identifier)
+            && k["pod"]["uid"].as_str().is_some_and(identifier)
+            && (a.pod_uid.is_none() || k["pod"] == json!({"name":a.pod_name,"uid":a.pod_uid}))
             && k["secret"].is_null()
             && (k["node"].is_null() || k["node"]["name"] == p.node)
             && l == &json!({"route":p.route,"run":a.run,"attempt":a.attempt,"jobUid":a.job_uid}),
         "projection does not match the live assignment"
     );
-    c["exp"].as_i64().context("missing expiry")
+    Ok(())
+}
+
+const READINESS: &str = "litek8s.dev/actors/readiness";
+
+/// This attestation is a read-only statement about a verified projected
+/// token. Never forward the Job's bearer token beyond the gateway.
+#[allow(clippy::too_many_arguments)]
+pub fn attest(
+    tenant: &str,
+    placement: &Placement,
+    attempt: &str,
+    projection: &str,
+    cluster_keys: &Value,
+    signer: &EncodingKey,
+    kid: &str,
+    now: i64,
+) -> Result<String> {
+    let c = signed(projection, cluster_keys, CLUSTER, AUDIENCE, now, 600)?;
+    let k = &c["kubernetes.io"];
+    let l = &c["litek8s.dev"];
+    ensure!(
+        identifier(kid)
+            && label(attempt)
+            && l["attempt"] == attempt
+            && l["route"] == placement.route
+            && k["namespace"] == placement.namespace
+            && k["secret"].is_null()
+            && k["serviceaccount"]["name"] == format!("agent-{attempt}"),
+        "invalid workload binding"
+    );
+    let exp = c["exp"]
+        .as_i64()
+        .context("missing expiry")?
+        .min(now.saturating_add(MAX_LEASE));
+    let claims = json!({"iss":GATEWAY,"aud":[READINESS],"iat":now,"nbf":now,"exp":exp,
+        "tenant":tenant,"clusterUid":placement.cluster_uid,"namespaceUid":placement.namespace_uid,
+        "sub":c["sub"],"kubernetes.io":k,"litek8s.dev":l});
+    let mut h = Header::new(Algorithm::ES256);
+    h.kid = Some(kid.into());
+    Ok(encode(&h, &claims, signer)?)
+}
+
+/// The gateway cannot select the Pod. While waiting for independent
+/// verification return no assignment and permit only this status read.
+pub fn readiness(
+    db: &Connection,
+    tenant: &str,
+    attempt: &str,
+    projection: &str,
+    gateway_keys: &Value,
+    now: i64,
+) -> Result<Option<Assignment>> {
+    let c = signed(projection, gateway_keys, GATEWAY, READINESS, now, MAX_LEASE)?;
+    ensure!(
+        c["tenant"] == tenant && c["litek8s.dev"]["attempt"] == attempt,
+        "wrong attempt"
+    );
+    let a = queue::load(db, tenant, attempt)?;
+    ensure!(
+        a.placement.cluster_uid == c["clusterUid"]
+            && a.placement.namespace_uid == c["namespaceUid"]
+            && matches!(a.phase, Phase::Starting | Phase::Ready)
+            && a.deadline > now,
+        "inactive attempt"
+    );
+    match_projection(&a, &c)?;
+    Ok(a.is_ready(now).then_some(a))
 }
 
 fn request(a: &Assignment, method: &str, body: &Value) -> Result<String> {

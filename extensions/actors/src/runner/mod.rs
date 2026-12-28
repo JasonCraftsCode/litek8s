@@ -48,7 +48,7 @@ fn identifier(s: &str) -> bool {
 }
 
 impl Placement {
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         ensure!(
             identifier(&self.cluster_uid)
                 && identifier(&self.namespace_uid)

@@ -21,6 +21,7 @@ def index(data):
 class Deployment(unittest.TestCase):
     def setUp(self):
         self.site = json.loads((DEPLOY / "site.example.json").read_text(), object_pairs_hook=unique)
+        self.site["placement"].update(namespaceUid="n1", clusterUid="c1")
         self.bridge = render(self.site, "bridge")
         self.site["existingBridge"] = self.bridge["startupConfig"]
 
@@ -73,6 +74,9 @@ class Deployment(unittest.TestCase):
     def test_route_conflict_and_missing_enrollment(self):
         self.assertTrue(self.bridge["operatorRestartRequired"])
         self.assertFalse(self.bridge["requiredGateway"]["dispatchEnabled"])
+        signer = self.bridge["signerConfig"]
+        self.assertEqual(signer["placement"], self.site["placement"])
+        self.assertNotEqual(signer["coordinator"]["identity"], signer["connector"]["identity"])
         self.assertFalse(render(self.site, "bridge")["operatorRestartRequired"])
         for patch in [{"existingBridge": None}, {"existingBridge": {"agentGatewayRoute": "different"}},
                       {"image": "example.test/tag:latest"}, {"writerGeneration": False}, {"unsafe": True}]:

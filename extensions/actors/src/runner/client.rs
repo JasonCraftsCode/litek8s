@@ -63,6 +63,8 @@ impl Live {
         );
         let client = Client::builder()
             .https_only(true)
+            .http1_only()
+            .tls_version_min(reqwest::tls::Version::TLS_1_3)
             .no_proxy()
             .timeout(Duration::from_secs(4))
             .redirect(reqwest::redirect::Policy::none())
@@ -96,6 +98,10 @@ impl Live {
             self.client.get(url)
         };
         let mut res = req.send().await?.error_for_status()?;
+        ensure!(
+            res.status() == StatusCode::OK,
+            "unexpected coordinator response"
+        );
         let mut buf = Vec::new();
         while let Some(chunk) = res.chunk().await? {
             ensure!(

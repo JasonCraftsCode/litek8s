@@ -3,7 +3,7 @@ use super::*;
 use rusqlite::Connection;
 use serde_json::json;
 
-fn request() -> Value {
+pub(super) fn request() -> Value {
     json!({"run":"run-1","attempt":"a","generation":1,"deadline":1600,
         "placement":{"clusterUid":"cluster-1","namespace":"actors-jobs","namespaceUid":"ns-1",
         "image":format!("registry.test/job@sha256:{}","a".repeat(64)),
@@ -198,7 +198,7 @@ fn admission_and_pod_mutations_fail_closed() -> Result<()> {
     Ok(())
 }
 
-fn signing_key(kid: &str) -> Result<(jsonwebtoken::EncodingKey, Value)> {
+pub(super) fn signing_key(kid: &str) -> Result<(jsonwebtoken::EncodingKey, Value)> {
     use jsonwebtoken::{Algorithm, EncodingKey, jwk::Jwk};
     let key = EncodingKey::from_ec_pem(
         rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?
@@ -253,6 +253,31 @@ fn gateway_binds_projection_then_consumes_one_request() -> Result<()> {
         *invalid.pointer_mut(ptr).unwrap() = value;
         assert!(sign(&invalid).is_err(), "{ptr}");
     }
+    let pending_db = Connection::open_in_memory()?;
+    let pending = queue(&pending_db)?;
+    let registered = send(&pending_db, &pending, register(), 1000)?;
+    send(&pending_db, &registered, Event::Starting, 1001)?;
+    let projection = encode(&header, &token, &cluster)?;
+    let proof = gateway::attest(
+        "tenant",
+        &a.placement,
+        "a",
+        &projection,
+        &cluster_keys,
+        &signer,
+        "bridge",
+        1003,
+    )?;
+    assert!(!proof.contains(&projection));
+    assert!(gateway::readiness(&pending_db, "tenant", "a", &proof, &keys, 1004)?.is_none());
+    assert!(Queue::ready(&pending_db, "tenant", "a", 1004).is_err());
+    assert_eq!(
+        gateway::readiness(&db, "tenant", "a", &proof, &keys, 1004)?,
+        Some(a.clone())
+    );
+    assert!(gateway::readiness(&db, "tenant", "a", &projection, &cluster_keys, 1004).is_err());
+    assert!(gateway::readiness(&db, "foreign", "a", &proof, &keys, 1004).is_err());
+    assert!(gateway::readiness(&db, "tenant", "a", &proof, &keys, 1013).is_err());
     let assertion = sign(&token)?;
     let check = |t: &str, k: &Value, method: &str, b: &Value, now: i64| {
         gateway::verify_binding(t, &assertion, k, method, b, now)

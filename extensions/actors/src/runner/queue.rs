@@ -158,7 +158,7 @@ impl Assignment {
     }
 }
 
-fn load(db: &Connection, tenant: &str, id: &str) -> Result<Assignment> {
+pub(super) fn load(db: &Connection, tenant: &str, id: &str) -> Result<Assignment> {
     let data: String = db.query_row(
         "SELECT record FROM actor_attempts WHERE tenant=?1 AND attempt=?2",
         params![tenant, id],
