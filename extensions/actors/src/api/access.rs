@@ -53,7 +53,7 @@ pub(super) fn allowed(purpose: Purpose, caller: &Caller, method: &str, path: &st
         (Purpose::Management, "POST", ["actors", "support", "changes"]) => {
             matches!(
                 role,
-                "operator" | "owner" | "reviewer" | "service" | "recovery"
+                "operator" | "owner" | "reviewer" | "service" | "recovery" | "requester"
             )
         }
         (Purpose::Management, "POST", ["actors"] | ["actors", _, "changes"]) => {
@@ -211,6 +211,12 @@ impl App {
             ]
             .iter()
             .any(|field| body.get(field).is_some())
+            {
+                return Ok(forbidden());
+            }
+            if caller.role == "requester"
+                && path == "/v1alpha1/actors/support/changes"
+                && !matches!(body["change"].as_str(), Some("invokeMandate" | "oversight"))
             {
                 return Ok(forbidden());
             }
