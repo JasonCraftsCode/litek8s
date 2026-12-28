@@ -269,3 +269,6 @@ mod tests;
 
 #[cfg(test)]
 mod replacement;
+
+mod shadow;
+pub use shadow::{local_catalog, shadow_report};

@@ -45,3 +45,15 @@ The corresponding coordinator field pins the authorized service and client crede
 Preflight and startup use TLS 1.3 with mutual authentication for `GET /capabilities`. The [private adapter](../src/policy/provider.rs) expects `version` set to `v1alpha1`, `tenant` set to `shop-8`, `action` set to `inventory.reserve@1`, the pinned `evaluatorVersion` and the required `checks`. The provider must pass the site's qualification tests before an operator adds this entry.
 
 `POST /evaluate` receives the verified check input, its digest and revision evidence. Return a [ProviderReply](../src/policy/catalog.rs) with matching version, digest, evaluator version, policy revision, Unix expiry in seconds and [normalized result](../contract/17-policy-result.schema.json). A bare `false` result denies without enabling sponsorship. Every call has a two-second timeout, a 16 KiB reply limit and no redirects or retries. Answers expire within 30 seconds. The coordinator rechecks the entire input, catalog and fact revision inside the journal transaction. Stale or absent evidence blocks authorization. The [separate process test](../src/policy/replacement.rs) exercises this interface with disposable credentials.
+
+## Compare two local catalogs offline
+
+Run the [read-only example](../examples/policy-shadow.rs) from the repository root.
+
+```sh
+dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml --example policy-shadow
+```
+
+The default run compares the starter CEL catalog with Cedar and recompiles the original rules at a newer rollback revision. To supply two local files, append `-- --current old.json --candidate new.json`. The candidate must have a higher revision. The report lists source digests, reviewer changes, coverage and mismatches for 228 synthetic inputs across 19 assignments. It exits unsuccessfully on a changed decision or reason, an unavailable result or a failed rollback check. Inspect reviewer changes separately. Matching fixture decisions cannot prove that all inputs behave identically.
+
+The comparison rejects external assignments and opens no journal. Its output grants no authority. Activating a revision still requires independently authenticated people and a reviewed change.

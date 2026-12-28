@@ -45,3 +45,15 @@ El campo correspondiente del coordinador fija el servicio autorizado y la creden
 La comprobación previa y el arranque usan TLS 1.3 con autenticación mutua para `GET /capabilities`. El [adaptador privado](../src/policy/provider.rs) espera `version` con valor `v1alpha1`, `tenant` con valor `shop-8`, `action` con valor `inventory.reserve@1`, la versión fijada en `evaluatorVersion` y las comprobaciones requeridas en `checks`. El proveedor debe superar las pruebas de calificación del sitio antes de que el operador añada esta entrada.
 
 `POST /evaluate` recibe la entrada verificada de la comprobación, su resumen y las pruebas de revisión. Devuelva un [ProviderReply](../src/policy/catalog.rs) con la misma versión, resumen, versión del evaluador y revisión de política, además del vencimiento en segundos Unix y el [resultado normalizado](../contract/17-policy-result.schema.json). Un resultado `false` sin clasificar deniega el acceso e impide el patrocinio. Cada llamada tiene un límite de dos segundos y una respuesta máxima de 16 KiB, sin redirecciones ni reintentos. Las respuestas caducan en un máximo de 30 segundos. El coordinador comprueba de nuevo la entrada completa, el catálogo y la revisión de los hechos dentro de la transacción del diario. La ausencia o caducidad de las pruebas bloquea la autorización. La [prueba en un proceso independiente](../src/policy/replacement.rs) usa credenciales desechables.
+
+## Comparar dos catálogos locales sin conexión
+
+Ejecute el [ejemplo de solo lectura](../examples/policy-shadow.rs) desde la raíz del repositorio.
+
+```sh
+dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml --example policy-shadow
+```
+
+La ejecución predeterminada compara el catálogo inicial de CEL con Cedar y recompila las reglas originales con una revisión posterior para comprobar la reversión. Para proporcionar dos archivos locales, añada `-- --current old.json --candidate new.json`. La propuesta debe tener una revisión superior. El informe incluye los resúmenes de las fuentes, los cambios de revisores, la cobertura y las diferencias para 228 entradas sintéticas en 19 asignaciones. El proceso devuelve un error si cambia una decisión o un motivo, si un resultado no está disponible o si falla la comprobación de reversión. Examine los cambios de revisores por separado. La coincidencia de las pruebas no demuestra que todas las entradas se comporten igual.
+
+La comparación rechaza asignaciones externas y no abre ningún diario. Su resultado no otorga autoridad. Para activar una revisión siguen haciendo falta personas autenticadas de forma independiente y un cambio revisado.
