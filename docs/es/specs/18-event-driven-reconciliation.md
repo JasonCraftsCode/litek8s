@@ -169,3 +169,26 @@ Usa `--diagnostic` en una ejecución separada para registrar en
 `diagnostics.json` la variación de los contadores de cada ensayo. Si la base
 no ofrece instrumentación, el conjunto queda vacío. El escenario `defaults`
 usa datos nuevos para ambas versiones.
+
+Ejecuta `--scenario upgrade` por separado. Ambas máquinas arrancan A sin
+opciones y guardan un marcador. Una reinicia A y la otra cambia a B, también
+sin opciones. La máquina comprueba los UID originales del Node y del
+ConfigMap, ambos archivos de política y las tres opciones efectivas. Las
+tres integraciones deben permanecer desactivadas en ambas máquinas.
+
+Para la prueba combinada, usa un `BENCH_WORK` nuevo y exporta
+`SPEC12_PROFILE=csi` y `SPEC18_VERIFY_DEFAULTS=1`. Tras ejecutar
+`bench/spec12-cluster.sh up`, ejecuta lo siguiente desde el repositorio.
+Finaliza con `bench/spec12-cluster.sh down` aunque falle la prueba.
+
+```bash
+KUBECONFIG="$BENCH_WORK/spec12.kubeconfig" DRA_NODE=lk2 \
+  DRA_RESTART_HOOK="$PWD/bench/spec12-cluster.sh" SPEC18_MIXED=1 \
+  bench/dra-e2e.sh litek8s
+```
+
+El consumidor DRA escribe el UID de su Pod en un volumen CSI en lk2. La
+prueba del plugin de dispositivos asigna dispositivos en ese nodo y reinicia
+su agente. Tras el traspaso, el siguiente consumidor DRA debe leer los
+mismos bytes. Mantén esta prueba de mayor tamaño separada de las mediciones
+en reposo de la máquina pequeña.

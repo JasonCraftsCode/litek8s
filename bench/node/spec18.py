@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import platform
 import subprocess
+import sys
 import time
 
 import capacity as cap
@@ -59,7 +60,11 @@ def counters():
 def capabilities(config):
     def ready():
         nodes = cap.items("/api/v1/nodes")
-        return nodes[0] if len(nodes) == 1 and cap.ready(nodes[0]) else None
+        if len(nodes) != 1 or not cap.ready(nodes[0]):
+            return None
+        if config["build"] == "B" and "litek8s.dev/plugin-capabilities" not in nodes[0]["metadata"].get("annotations", {}):
+            return None
+        return nodes[0]
     node = cap.wait(ready)
     settings = cap.request("/litek8s/v1/integrations")
     bits = config["bits"]
@@ -123,14 +128,43 @@ def deliver(readers):
     return latencies
 
 
+def process(unit, hashes):
+    pid = int(subprocess.check_output(["systemctl", "show", unit, "-p", "MainPID", "--value"]))
+    require(os.cpu_count() == 1 and os.path.ismount("/var/lib/litek8s"), "incorrect VM shape")
+    require(digest(f"/proc/{pid}/exe") == hashes["binary"], "wrong running binary")
+    require(digest("/usr/local/bin/litek8s-shim") == hashes["shim"], "wrong installed shim")
+    return pid
+
+
+def legacy_state():
+    root = Path("/var/lib/litek8s/apiserver")
+    require((root / "node-agent/runtime-network-profile").is_file(), "node state missing")
+    require(not (root / "server-plugin-defaults").exists() and
+            not (root / "node-agent/node-plugin-defaults").exists(), "unexpected policy migration")
+    return {"node": cap.items("/api/v1/nodes")[0]["metadata"]["uid"],
+            "marker": cap.request(MAPS + "/spec18-seed")["metadata"]["uid"]}
+
+
 def main():
     config = json.loads(Path("/tmp/spec18-input.json").read_text())
-    pid = int(subprocess.check_output(["systemctl", "show", "litek8s", "-p", "MainPID", "--value"]))
+    receipt = Path("/run/spec18-seed.json")
+    if sys.argv[1:] == ["--seed"]:
+        process("spec18-seed", config["seed"])
+        require(not any(config["bits"].values()) and not config["flags"], "unexpected seed policy")
+        capabilities(dict(build="A", bits=config["bits"]))
+        cap.request(MAPS, "POST", {"apiVersion": "v1", "kind": "ConfigMap",
+                                   "metadata": {"name": "spec18-seed"}})
+        receipt.write_text(json.dumps({"hashes": config["seed"], "state": legacy_state()}))
+        return
+    pid = process("litek8s", config)
     Path("/run/capacity.pid").write_text(str(pid))
-    require(os.cpu_count() == 1 and os.path.ismount("/var/lib/litek8s"), "incorrect VM shape")
-    require(digest(f"/proc/{pid}/exe") == config["binary"], "wrong running binary")
-    require(digest("/usr/local/bin/litek8s-shim") == config["shim"], "wrong installed shim")
     observed = capabilities(config)
+    require(receipt.exists() == ("seed" in config), "unexpected upgrade setup")
+    seed = None
+    if receipt.exists():
+        evidence = json.loads(receipt.read_text())
+        require(legacy_state() == evidence["state"], "cluster identity or persisted object lost")
+        seed = evidence["hashes"]
     ready = workload(config["pods"])
     pre = snapshot()
     readers = watch(config["watches"], config["seconds"] + config["settle"])
@@ -153,7 +187,7 @@ def main():
         api.append(time.monotonic() - t)
     require(post["fds"] <= pre["fds"] + 8, "watch descriptors retained")
     require(capabilities(config) == observed, "integration state changed")
-    print(json.dumps(dict(config=config, observed=observed, kernel=platform.release(),
+    print(json.dumps(dict(config=config, observed=observed, seed=seed, kernel=platform.release(),
                           arch=platform.machine(), image=cap.IMAGE, ready_s=ready, api_s=api,
                           crun=subprocess.check_output(["crun", "--version"], text=True).splitlines()[0],
                           watch_s=latencies, pre=pre, post=post, samples=samples, counters=readings)))

@@ -168,3 +168,24 @@ on the candidate. The bundled trial alone cannot establish driver operation.
 Use `--diagnostic` in a separate run to collect per-trial counter deltas in
 `diagnostics.json`. An empty baseline counter set means instrumentation was
 unavailable. The `defaults` scenario uses fresh data on both sides.
+
+Run `--scenario upgrade` separately. Both sides start A without flags and
+persist a marker. One restarts A and the other switches to B, also without
+flags. The guest checks the original Node and ConfigMap UIDs, both policy
+files and all three effective settings. Both sides must remain opted out.
+
+For the combined driver check, use a fresh `BENCH_WORK` with
+`SPEC12_PROFILE=csi` and `SPEC18_VERIFY_DEFAULTS=1` exported. After
+`bench/spec12-cluster.sh up`, run the following from the checkout and
+tear down with `bench/spec12-cluster.sh down` even on failure.
+
+```bash
+KUBECONFIG="$BENCH_WORK/spec12.kubeconfig" DRA_NODE=lk2 \
+  DRA_RESTART_HOOK="$PWD/bench/spec12-cluster.sh" SPEC18_MIXED=1 \
+  bench/dra-e2e.sh litek8s
+```
+
+The DRA consumer writes its Pod UID to a CSI volume on lk2. The device
+plugin test allocates devices on that worker and restarts its agent. After
+claim handoff the next DRA consumer must read the same bytes. Keep this
+larger fixture separate from the small-host idle measurements.

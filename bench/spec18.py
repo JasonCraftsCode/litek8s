@@ -9,14 +9,13 @@ import platform
 import re
 from statistics import median
 import subprocess
-import sys
 
 HERE = Path(__file__).resolve().parent
 FEATURES = ("csi", "dra", "devicePlugins")
 FLAGS = ("csi", "dra", "device-plugins")
 SETS = {"noise": ("A7", "A7"), "matched": ("A7", "B7"),
         "cost": ("B0", "Bdefault"), "defaults": ("Adefault", "Bdefault"),
-        "equivalence": ("B7", "Bdefault")}
+        "equivalence": ("B7", "Bdefault"), "upgrade": ("Alegacy", "Blegacy")}
 SETS.update({f"mask-{n}": (f"A{n}", f"B{n}") for n in range(8)})
 
 
@@ -28,9 +27,13 @@ def require(condition, message):
 def selection(label):
     build = label[0]
     default = label.endswith("default")
-    mask = (7 if build == "B" else 0) if default else int(label[1])
+    legacy = label.endswith("legacy")
+    if default or legacy:
+        mask = 7 if build == "B" and default else 0
+    else:
+        mask = int(label[1])
     bits = {name: bool(mask & (1 << n)) for n, name in enumerate(FEATURES)}
-    flags = [] if default else [
+    flags = [] if default or legacy else [
         f"--{'enable' if value else 'disable'}-{flag}"
         for value, flag in zip(bits.values(), FLAGS) if value or build == "B"
     ]
@@ -61,7 +64,7 @@ def digest(path):
 def run(args):
     require(platform.system() == "Linux" and platform.machine() == "x86_64" and
             os.access("/dev/kvm", os.R_OK | os.W_OK), "requires Fedora amd64/KVM")
-    require(args.seconds > 0 and args.settle >= 0 and (args.pairs or 1) > 0 and args.pairs != 0,
+    require(args.seconds > 0 and args.settle >= 0 and (args.pairs is None or args.pairs > 0),
             "invalid timing or pair count")
     env = os.environ.copy()
     for k in list(env):
@@ -81,8 +84,12 @@ def run(args):
     plan = [dict(n=n, **item, **hashes[item["build"]], settle=args.settle, seconds=args.seconds,
                  offsets=offsets, pods=args.pods, watches=args.watches, diagnostic=args.diagnostic)
             for n, item in enumerate(schedule(labels, args.pairs))]
+    for item in plan:
+        if item["scenario"] == "upgrade":
+            item["seed"] = hashes["A"]
     root.mkdir(parents=True, exist_ok=False)
-    save(root / "manifest.json", dict(plan=plan, image=args.sha256, host=platform.uname()._asdict(),
+    save(root / "manifest.json", dict(plan=plan, image=args.sha256, binaries=hashes,
+                                     host=platform.uname()._asdict(),
                                      revisions=[args.a_revision, args.b_revision],
                                      recipe=args.recipe, scheduler_tracing="unavailable in primary runs"))
     env.update(BENCH_IMAGE_SHA256=args.sha256, BENCH_DISK="8G", BENCH_DATA_DISK="8G",
@@ -96,7 +103,8 @@ def run(args):
         (work / "images/ubuntu-24.04-server-cloudimg-amd64.img").symlink_to(base_image)
         save(trial / "input.json", item)
         env.update(BENCH_WORK=str(work), OUT=str(trial), LITEK8S_BIN=str(binaries[item["build"]]),
-                   BENCH_SPEC18_INPUT=str(trial / "input.json"), KUBE_ARGS=" ".join(item["flags"]))
+                   BENCH_SPEC18_INPUT=str(trial / "input.json"), KUBE_ARGS=" ".join(item["flags"]),
+                   BENCH_SPEC18_SEED=str(binaries["A"]) if "seed" in item else "")
         print(trial, item["scenario"], item["build"], flush=True)
         with (trial / "run.log").open("w") as log:
             try:
@@ -115,6 +123,10 @@ def percentile(values, q):
 
 def validate(item, record):
     require(record["config"] == item and record["observed"] == item["bits"], "trial mismatch")
+    if item["scenario"] == "upgrade":
+        require(item.get("seed") and record.get("seed") == item["seed"], "missing upgrade evidence")
+    else:
+        require(not item.get("seed") and not record.get("seed"), "unexpected seeded guest")
     require(record["arch"] == "x86_64" and "@sha256:" in record["image"], "unmatched guest or workload")
     require(len(record["watch_s"]) == item["watches"] and len(record["api_s"]) == 100,
             "incomplete latency sequence")
@@ -132,6 +144,7 @@ def validate(item, record):
         require(all(0 <= before[k] <= after[k] for k in before), "diagnostic counter reset")
     samples = record["samples"]
     offsets = [0] + item["offsets"]
+    require(offsets[-1] == item["seconds"] and item["seconds"] > 0, "missing end of window")
     require(len(samples) == len(offsets) and len(samples) >= 2, "missing or duplicate samples")
     start, end = samples[0], samples[-1]
     for offset, sample in zip(offsets, samples):
@@ -143,11 +156,16 @@ def validate(item, record):
                 right["monitor_cpu_us"] >= left["monitor_cpu_us"], "reset or duplicate sample")
     elapsed = end["time"] - start["time"]
     result = dict(cpu_pct=(end["cpu_us"] - start["cpu_us"]) / (elapsed * 10000),
+                  monitor_cpu_pct=(end["monitor_cpu_us"] - start["monitor_cpu_us"]) / (elapsed * 10000),
                   core_kib=median(s["core_kib"] for s in samples),
                   peak_kib=max(s["core_kib"] for s in samples),
                   available_kib=min(s["available_kib"] for s in samples),
                   api_p99_ms=1000 * percentile(record["api_s"], .99),
                   ready_s=record["ready_s"])
+    for key in ("all_kib", "cgroup_bytes", "watches", "tasks", "fds"):
+        result[key] = median(s[key] for s in samples)
+    for key in ("Pss_Anon", "Pss_File"):
+        result[key.lower() + "_kib"] = median(s["core_pss_kib"][key] for s in samples)
     if item["watches"]:
         result["delivery_ms"] = 1000 * max(record["watch_s"])
     require(all(math.isfinite(v) and v >= 0 for v in result.values()), "invalid metric")
@@ -164,6 +182,11 @@ def report(root):
     common = ("seconds", "settle", "offsets", "watches", "pods", "diagnostic")
     for n, item in enumerate(plan):
         require(all(item.get(k) == plan[0].get(k) for k in common), "mixed workload or timing")
+        hashes = manifest["binaries"]
+        require(all(item[k] == hashes[item["build"]][k] for k in ("binary", "shim")),
+                "binary or shim mismatch")
+        if item["scenario"] == "upgrade":
+            require(item.get("seed") == hashes["A"], "invalid upgrade baseline")
         require(item["n"] == n and item["side"] == (n + item["pair"]) % 2, "unexpected run order")
         label = SETS[item["scenario"]][item["side"]]
         require(all(item[k] == v for k, v in selection(label).items()), "invalid selection")
@@ -193,7 +216,9 @@ def report(root):
             qualified = (len(delta) >= 5 and key in noise and plan[0]["seconds"] >= 300
                          and plan[0]["settle"] >= 60 and name != "noise" and not diagnostics)
             signal = qualified and abs(mid) > noise[key] and sum(d*mid > 0 for d in delta) >= .8*len(delta)
-            summary[name][key] = dict(deltas=delta, median=mid, minimum=min(delta), maximum=max(delta),
+            summary[name][key] = dict(left=median(p[0][key] for p in pairs.values()),
+                                      right=median(p[1][key] for p in pairs.values()),
+                                      deltas=delta, median=mid, minimum=min(delta), maximum=max(delta),
                                       noise=noise.get(key), above_noise=signal)
             if name == "cost" and key in ("core_kib", "cpu_pct"):
                 limit = 1024 if key == "core_kib" else .02
