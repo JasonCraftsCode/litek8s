@@ -1,0 +1,82 @@
+# Spec 17 site trial
+
+[Español](README.es.md) · [Design](../../../docs/specs/17-actor-extensions.md) · [Qualification gates](../../../docs/specs/17a-actor-implementation.md)
+
+These manifests target an isolated, single-server Linux trial. They do not qualify a live site. Start with management. The execution profile requires site-specific host evidence and a gateway with request signing. The renderer does not contact a cluster, create credentials or alter a host route.
+
+## Prepare and inspect management
+
+Use Python 3.9 or newer from `extensions/actors`. Make a local copy of [site.example.json](site.example.json) outside the repository. Replace the example digests with approved release artifacts. Set `encryptedStorageClass` to a class with verified encryption, retention and backup. A class name or a PVC alone proves none of these properties. The synthetic catalog currently accepts only `shop-8`. Management needs only `tenant`, `image` and `encryptedStorageClass`.
+
+```sh
+python3 -m unittest discover -s tests/site -v
+python3 deploy/render.py management "$SITE" > "$TRIAL/management.json"
+```
+
+Inspect the generated Kubernetes List. There is one coordinator, one ClusterIP Service, a Recreate rollout, one PVC and no cluster credential. The coordinator egress policy denies outbound connections. Grant private client access only from namespaces labeled `actors.litek8s.dev/client=true`. Verify enforcement after admission. TCP readiness alone does not establish mTLS or journal health.
+
+Use a disposable kubeconfig. Verify its context and the `kube-system` UID independently. Apply only reviewed objects to this fixture. The operator creates each dedicated namespace and provisions the referenced Secrets before starting the Deployments. Never copy the operator kubeconfig, signing keys for the host or gateway, or provider credentials into a Job. Installation grants no actor rights.
+
+### Credential layout
+
+Each service uses its own `actors-<role>-tls` Secret mounted at `/etc/actors/tls`. Supply `server.json`, `server.pem`, `server-key.pem` and `client-ca.pem` for every server. The leaf certificate SANs must match the Service names. Use private trust roots separate from Kubernetes. The following management transport example needs real DER leaf SHA-256 pins, separately verified people, purpose-specific credentials and the site's exact origins.
+
+```json
+{
+  "purpose": "management", "listen": "0.0.0.0:8443",
+  "serverCert": "server.pem", "serverKey": "server-key.pem", "clientCa": "client-ca.pem",
+  "allowedHosts": ["actors.actors-system.svc:8443"],
+  "allowedOrigins": ["https://client.example"],
+  "enrollmentDb": "/var/lib/actors/enrollment.db",
+  "identities": [
+    {"tenant": "shop-8", "sha256": "<operator-pin>", "subject": "operator/install", "role": "operator"},
+    {"tenant": "shop-8", "sha256": "<owner-pin>", "subject": "user/mira", "role": "owner"}
+  ]
+}
+```
+
+Pin requester, reviewer and recovery identities independently. Record `verifiedAt` in Unix seconds only after fresh human verification. Complete the invitation through the separately authenticated owner session. Verify both the API and MCP before adding any execution credential.
+
+## Add the trusted HTTP trial
+
+```sh
+python3 deploy/render.py bootstrap "$SITE" > "$TRIAL/jobs.json"
+python3 deploy/render.py bridge "$SITE"
+python3 deploy/render.py inventory "$SITE" > "$TRIAL/inventory.json"
+python3 deploy/render.py trusted-http "$SITE" > "$TRIAL/execution.json"
+```
+
+1. Review the bootstrap separately. Reserve `actors-jobs` exclusively for the runner. Keep secrets and privileged accounts out of it. A Role cannot constrain Job contents. Require independent admission enforcement if the runner is outside the trust boundary. After creation set `placement.namespaceUid` and `placement.clusterUid` to the observed namespace and `kube-system` UIDs. Pin the server node, trusted worker image and bridge. The worker image supplies its own entrypoint and bridge trust roots. Only the short-lived gateway projection and temporary workspace are mounted.
+2. Compare the bridge plan with the actual host configuration. A changed or new `LITEK8S_EGRESS_CONFIG` requires an operator-controlled server restart. Reuse a compatible route without a restart. The renderer refuses a conflict. Set `existingBridge` to the verified `startupConfig` only after verifying the host. The plan is **not** a deployable Agentgateway configuration. Use a version-pinned bridge listener with TLS, rate limits and the [request-binding interface](../src/runner/gateway.rs). A generic JWT allow rule is insufficient. Keep dispatch disabled until alternate paths, DNS, outages, existing flows and sender binding have been tested.
+3. Install inventory independently in `actors-inventory` with its own journal. Its server uses purpose `inventory` and host `inventory.actors-inventory.svc:8443`. Pin `service/connector` and `service/reconciliation` separately with role `connector`. The connector server uses purpose `connector` and host `connector.actors-system.svc:8443`. Pin `service/gateway` with role `gateway` and `service/recovery` with role `recovery`. Both service configurations omit `enrollmentDb` and use empty `allowedOrigins`.
+4. The execution List updates the coordinator. Add `internalListen` set to `0.0.0.0:9443`, add `actors-internal.actors-system.svc:9443` to its hosts and certificate, and enroll the runner and connector pins under their own roles. Supply `gateway-jwks.json` to coordinator and connector. The runner needs `coordinator-ca.pem`, `coordinator-client.pem` and `verifier-jwks.json`. The connector needs separate `<name>-ca.pem` and `<name>-client.pem` pairs for `coordinator`, `inventory`, `recovery` and `reconciliation`. Each client PEM combines one certificate chain and private key. Restart one fenced replica to rotate service credentials. Verify denial with the old key.
+5. Provision the independent host verifier feed below. Only the runner gets a projected Kubernetes API token. It reads two named namespaces and manages Jobs, owned accounts and Pod observations in `actors-jobs`. The gateway remains outside Kubernetes. Check the connector sees the expected bridge source IP. Verify every direct alternate ingress and egress path separately. The policies here cannot guarantee host controls.
+
+### Host and gateway evidence
+
+The operator supplies ConfigMap `actors-host-evidence` in `actors-system` with a `proofs.json` object indexed first by attempt and then by `activate`, `running` or `destroyed`. Each value is a compact ES256 JWT from the independent site verifier. Use separate JWKS sets for each trust domain. Missing or stale evidence blocks activation or renewal. Delayed ConfigMap propagation may make this profile unavailable. Do not extend the evidence lifetime to compensate.
+
+The [runner check](../src/runner/client.rs) requires issuer `litek8s.dev/site-verifier`, sole audience `litek8s.dev/actors/runner`, `iat`, `nbf`, `exp` with lifetime at most 30 seconds, the exact `check` and a `subject` with tenant, placement, attempt, generation, templateDigest, jobUid, accountUid and podUid. Use null for a Pod that is not yet bound. Activation and renewal require runtime `bundled-ipv4-crun` and verified `rbac`, `singleServer`, `workerGuard`, `imageTrusted`, `bridgeTls`, `dnsRestricted`, `noAlternateRoute`, `gatewayBinding` and `workloadIsolated`. Destruction requires `stopped` and `workspaceRemoved`. Never derive these assertions from a workload or an input manifest.
+
+### Gateway handoff
+
+Use the signing functions in the gateway process, or run the optional host adapter with `litek8s-actors bridge --config bridge.json`. The latter adds a fifth process. Keep it in the gateway trust boundary and bind it only to loopback. Extract `signerConfig` from the bridge plan as `bridge.json`. Use the enrolled cluster JWKS, the gateway's P-256 PKCS#8 key and its actual key ID. Place `bridge-tls.json` beside it with purpose `connector`, a loopback listener and only the upstream Agentgateway mTLS pin for `service/agentgateway` with role `gateway`. The adapter uses different `readiness` and `connector` client PEMs and CAs from `/etc/actors/tls`. Enroll those leaves as `service/gateway` with role `gateway` at coordinator and connector respectively. Ensure host DNS, trust roots, source address and private reachability match the plan.
+
+The trusted listener strips incoming identity headers and forwards only `POST /v1alpha1/operations` over mTLS. Construct the envelope `{"projection":"<verified Job JWT>","request":{"attempt":"a-..."}}` from its authenticated bearer and the validated body. This read-only shape returns 503 until the runner independently binds one Pod. Only retry the readiness read within the deadline. Add `proposal` and later `operationId` inside `request` for the inventory workflow. The adapter sends a separate signed attestation to the coordinator's internal readiness endpoint. Neither that endpoint nor the connector receives the Job JWT. Never retry the dispatch automatically.
+
+The bridge must validate the projection against the enrolled cluster keys and fresh runner observations. Discard caller identity headers and credentials. Sign the exact method, route, path and canonical body for one connector request. Inject only the signed assertion into the body and use the gateway client certificate. The connector and coordinator both verify it. The coordinator consumes each nonce once. A copied bearer projection can still be replayed while the trusted Pod is live. This trial cannot qualify sender-bound or untrusted workloads.
+
+## Check and reverse
+
+Run the access checks from a client with private reachability. The certificate directory contains `server-ca.pem` and separate combined PEMs `operator.pem`, `requester.pem` and `unassigned.pem`. The latter chains to the actor CA and has no inbox grant. The test requires kubectl, read access and impersonation for the runner permission checks. It never reads Secrets.
+
+```sh
+python3 tests/site/live.py management --site "$SITE" --url "$ACTOR_URL" \
+  --operator-certs "$CERTS" --kubeconfig "$FIXTURE_CONFIG" --context "$FIXTURE_CONTEXT" \
+  --cluster-uid "$CLUSTER_UID"
+python3 tests/site/cost.py trusted-http coordinator="$C" runner="$R" connector="$A" gateway="$G" > "$TRIAL/idle.json"
+```
+
+Repeat the access check with `trusted-http` only after execution setup. Sample all four Linux PIDs concurrently. For a separate adapter use `trusted-http-adapter` and include `bridge="$B"` as a fifth PID. Account for inventory, the host, Jobs and monitors separately. One sample does not qualify the site. Follow the matched trials and failure matrix in Spec 17a.
+
+Before replacement or removal, fence new claims, revoke leases, drain Jobs, reconcile uncertain operations, export evidence and back up both databases and keys under separate custody. Preserve host restrictions until destruction is confirmed. Keep the site locked on evidence gaps. Revoke service credentials and the dedicated RBAC bindings. Retain the encrypted PVCs under the site's retention policy. Remove only dedicated resources and leave a pre-existing shared bridge intact. Confirm DNS, the unrelated application and normal cluster operations before declaring removal complete.

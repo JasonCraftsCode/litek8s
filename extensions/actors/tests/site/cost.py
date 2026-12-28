@@ -9,7 +9,11 @@ import sys
 import time
 from pathlib import Path
 
-ROLES = {"management": {"coordinator"}, "trusted-http": {"coordinator", "runner", "connector", "gateway"}}
+ROLES = {
+    "management": {"coordinator"},
+    "trusted-http": {"coordinator", "runner", "connector", "gateway"},
+    "trusted-http-adapter": {"coordinator", "runner", "connector", "gateway", "bridge"},
+}
 
 
 def parse_pids(profile, assignments):

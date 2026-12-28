@@ -1,0 +1,82 @@
+# Ensayo de sitio de Spec 17
+
+[English](README.md) · [Diseño](../../../docs/es/specs/17-actor-extensions.md) · [Criterios de validación](../../../docs/es/specs/17a-actor-implementation.md)
+
+Estos manifiestos sirven para un ensayo aislado en un solo servidor Linux. El sitio aún requiere validación en vivo. Empieza por la gestión. El perfil de ejecución necesita pruebas del host específicas del sitio y una pasarela que firme las solicitudes. El generador no contacta con ningún clúster, crea credenciales ni modifica rutas del host.
+
+## Preparar y revisar la gestión
+
+Usa Python 3.9 o posterior desde `extensions/actors`. Copia [site.example.json](site.example.json) fuera del repositorio. Sustituye los identificadores de ejemplo por los de imágenes aprobadas. Selecciona en `encryptedStorageClass` una clase con cifrado, retención y copias de seguridad verificados. El nombre de la clase y el PVC por sí solos no demuestran estas propiedades. El catálogo sintético solo admite `shop-8`. La gestión requiere únicamente `tenant`, `image` y `encryptedStorageClass`.
+
+```sh
+python3 -m unittest discover -s tests/site -v
+python3 deploy/render.py management "$SITE" > "$TRIAL/management.json"
+```
+
+Revisa la lista de Kubernetes generada. Incluye un coordinador, un Service ClusterIP, una actualización Recreate, un PVC y ninguna credencial del clúster. La política de salida del coordinador impide iniciar conexiones. Concede acceso privado a clientes solo desde espacios de nombres con la etiqueta `actors.litek8s.dev/client=true`. Verifica la aplicación de las reglas tras la admisión. La comprobación TCP por sí sola no acredita el estado de mTLS o del diario.
+
+Usa un kubeconfig desechable. Comprueba por separado el contexto y el UID de `kube-system`. Aplica solo los objetos revisados al entorno de ensayo. El operador crea cada espacio de nombres dedicado y prepara los Secrets referenciados antes de iniciar los Deployments. Nunca copies a un Job el kubeconfig del operador, las claves de firma del host o de la pasarela ni las credenciales de proveedores. Instalar el sistema no concede derechos de actor.
+
+### Distribución de credenciales
+
+Cada servicio usa su propio Secret `actors-<role>-tls` montado en `/etc/actors/tls`. Proporciona `server.json`, `server.pem`, `server-key.pem` y `client-ca.pem` para cada servidor. Los SAN de los certificados deben coincidir con los nombres de los Services. Usa raíces de confianza privadas independientes de Kubernetes. Este ejemplo de gestión requiere huellas SHA-256 reales de los certificados DER finales, personas verificadas por separado, credenciales para cada propósito y los orígenes exactos del sitio.
+
+```json
+{
+  "purpose": "management", "listen": "0.0.0.0:8443",
+  "serverCert": "server.pem", "serverKey": "server-key.pem", "clientCa": "client-ca.pem",
+  "allowedHosts": ["actors.actors-system.svc:8443"],
+  "allowedOrigins": ["https://client.example"],
+  "enrollmentDb": "/var/lib/actors/enrollment.db",
+  "identities": [
+    {"tenant": "shop-8", "sha256": "<operator-pin>", "subject": "operator/install", "role": "operator"},
+    {"tenant": "shop-8", "sha256": "<owner-pin>", "subject": "user/mira", "role": "owner"}
+  ]
+}
+```
+
+Fija por separado las identidades de solicitantes, revisores y responsables de recuperación. Registra `verifiedAt` en segundos Unix solo tras una comprobación humana reciente. Acepta la invitación desde una sesión del propietario autenticada por separado. Verifica tanto la API como MCP antes de añadir credenciales de ejecución.
+
+## Añadir el ensayo HTTP de confianza
+
+```sh
+python3 deploy/render.py bootstrap "$SITE" > "$TRIAL/jobs.json"
+python3 deploy/render.py bridge "$SITE"
+python3 deploy/render.py inventory "$SITE" > "$TRIAL/inventory.json"
+python3 deploy/render.py trusted-http "$SITE" > "$TRIAL/execution.json"
+```
+
+1. Revisa por separado la preparación inicial. Reserva `actors-jobs` exclusivamente para el ejecutor. Mantén fuera los secretos y las cuentas privilegiadas. Un Role no puede limitar el contenido del Job. Exige controles independientes de admisión si el ejecutor queda fuera del límite de confianza. Tras la creación, configura `placement.namespaceUid` y `placement.clusterUid` con los UID observados del espacio de nombres y de `kube-system`. Fija el nodo servidor, la imagen de confianza y el puente. La imagen incluye su punto de entrada y las raíces de confianza del puente. Solo se montan la proyección de corta duración y el espacio de trabajo temporal.
+2. Compara el plan del puente con la configuración real del host. Añadir o cambiar `LITEK8S_EGRESS_CONFIG` requiere reiniciar el servidor bajo control del operador. Reutiliza una ruta compatible sin reiniciar. El generador rechaza los conflictos. Asigna a `existingBridge` la configuración `startupConfig` confirmada solo después de verificar el host. El plan no es una configuración instalable de Agentgateway. Usa una versión fijada del servicio de escucha con TLS, límites de tráfico y la [interfaz de vinculación](../src/runner/gateway.rs). Una regla genérica de aceptación de JWT es insuficiente. Mantén los envíos deshabilitados hasta probar rutas alternativas, DNS, interrupciones, flujos existentes y vinculación del emisor.
+3. Instala el inventario por separado en `actors-inventory` con su propio diario. Su servidor usa el propósito `inventory` y el host `inventory.actors-inventory.svc:8443`. Fija por separado `service/connector` y `service/reconciliation` con el rol `connector`. El servidor del conector usa el propósito `connector` y el host `connector.actors-system.svc:8443`. Fija `service/gateway` con el rol `gateway` y `service/recovery` con el rol `recovery`. Ambas configuraciones omiten `enrollmentDb` y dejan vacío `allowedOrigins`.
+4. La lista de ejecución actualiza el coordinador. Añade `internalListen` con el valor `0.0.0.0:9443`, incluye `actors-internal.actors-system.svc:9443` en los hosts y el certificado, y registra las huellas del ejecutor y del conector con sus roles propios. Proporciona `gateway-jwks.json` al coordinador y al conector. El ejecutor necesita `coordinator-ca.pem`, `coordinator-client.pem` y `verifier-jwks.json`. El conector requiere pares independientes `<name>-ca.pem` y `<name>-client.pem` para `coordinator`, `inventory`, `recovery` y `reconciliation`. Cada PEM de cliente combina una cadena de certificados y su clave privada. Reinicia una sola réplica, con las escrituras bloqueadas, para rotar las credenciales. Verifica que la clave anterior deje de funcionar.
+5. Prepara la fuente independiente de pruebas del host que se describe a continuación. Solo el ejecutor recibe un token proyectado de la API de Kubernetes. Lee dos espacios de nombres concretos y gestiona Jobs, sus cuentas y observaciones de Pods en `actors-jobs`. La pasarela permanece fuera de Kubernetes. Comprueba que el conector vea la IP de origen esperada del puente. Verifica por separado cada ruta directa alternativa de entrada y salida. Estas políticas no garantizan los controles del host.
+
+### Pruebas del host y de la pasarela
+
+El operador proporciona el ConfigMap `actors-host-evidence` en `actors-system` con un objeto `proofs.json` indexado por intento y después por `activate`, `running` o `destroyed`. Cada valor es un JWT ES256 compacto del verificador independiente del sitio. Usa conjuntos JWKS separados por dominio de confianza. La ausencia o caducidad de las pruebas impide la activación o renovación. Un retraso al propagar el ConfigMap puede impedir el uso de este perfil. No amplíes la vigencia para compensarlo.
+
+La [comprobación del ejecutor](../src/runner/client.rs) exige el emisor `litek8s.dev/site-verifier`, la audiencia única `litek8s.dev/actors/runner`, `iat`, `nbf`, `exp` con un máximo de 30 segundos de vigencia, el `check` exacto y un `subject` con tenant, placement, attempt, generation, templateDigest, jobUid, accountUid y podUid. Usa null para un Pod aún sin vincular. La activación y renovación requieren el entorno `bundled-ipv4-crun` y las comprobaciones `rbac`, `singleServer`, `workerGuard`, `imageTrusted`, `bridgeTls`, `dnsRestricted`, `noAlternateRoute`, `gatewayBinding` y `workloadIsolated`. La destrucción exige `stopped` y `workspaceRemoved`. Nunca deduzcas estas afirmaciones de una carga o un manifiesto de entrada.
+
+### Entrega en la pasarela
+
+Usa las funciones de firma dentro de la pasarela o ejecuta el adaptador opcional del host con `litek8s-actors bridge --config bridge.json`. Este último añade un quinto proceso. Mantenlo dentro del límite de confianza de la pasarela y vincúlalo solo a la interfaz local. Extrae `signerConfig` del plan del puente como `bridge.json`. Usa el JWKS del clúster registrado, la clave P-256 PKCS#8 de la pasarela y su ID real. Coloca al lado `bridge-tls.json` con propósito `connector`, escucha local y solo la huella mTLS de Agentgateway para `service/agentgateway` con rol `gateway`. El adaptador usa PEM de cliente y CA distintos para `readiness` y `connector` en `/etc/actors/tls`. Registra esos certificados como `service/gateway` con rol `gateway` en el coordinador y el conector respectivamente. Verifica que DNS, raíces de confianza, dirección de origen y acceso privado del host coincidan con el plan.
+
+El servicio de escucha de confianza elimina las cabeceras de identidad entrantes y reenvía solo `POST /v1alpha1/operations` por mTLS. Construye el mensaje `{"projection":"<verified Job JWT>","request":{"attempt":"a-..."}}` con el token autenticado y el cuerpo validado. Esta lectura devuelve 503 hasta que el ejecutor vincule un Pod de forma independiente. Reintenta solo la lectura de disponibilidad antes del plazo. Incluye `proposal` y más tarde `operationId` dentro de `request` para el flujo de inventario. El adaptador envía una prueba firmada aparte al punto de disponibilidad interno del coordinador. Ni este punto ni el conector reciben el JWT del Job. Nunca reintentes automáticamente el envío.
+
+El puente debe validar la proyección con las claves del clúster inscrito y observaciones recientes del ejecutor. Descarta las cabeceras de identidad y credenciales del solicitante. Firma el método, ruta, destino y cuerpo canónico exactos para una solicitud al conector. Inyecta solo la prueba firmada en el cuerpo y usa el certificado de cliente de la pasarela. El conector y el coordinador la verifican. El coordinador consume cada valor único una sola vez. Una copia del token aún podría reutilizarse mientras siga activo el Pod de confianza. Este ensayo no acredita cargas no fiables o vinculadas al emisor.
+
+## Comprobar y revertir
+
+Ejecuta las comprobaciones de acceso desde un cliente con conectividad privada. El directorio de certificados contiene `server-ca.pem` y los PEM combinados independientes `operator.pem`, `requester.pem` y `unassigned.pem`. El último enlaza con la CA de actores y carece de permiso para la bandeja de entrada. La prueba requiere kubectl, acceso de lectura y suplantación para verificar los permisos del ejecutor. Nunca lee Secrets.
+
+```sh
+python3 tests/site/live.py management --site "$SITE" --url "$ACTOR_URL" \
+  --operator-certs "$CERTS" --kubeconfig "$FIXTURE_CONFIG" --context "$FIXTURE_CONTEXT" \
+  --cluster-uid "$CLUSTER_UID"
+python3 tests/site/cost.py trusted-http coordinator="$C" runner="$R" connector="$A" gateway="$G" > "$TRIAL/idle.json"
+```
+
+Repite la comprobación con `trusted-http` solo tras preparar la ejecución. Mide simultáneamente los cuatro PID Linux. Para el adaptador separado usa `trusted-http-adapter` y añade `bridge="$B"` como quinto PID. Contabiliza por separado inventario, host, Jobs y monitores. Una muestra no acredita el sitio. Sigue los ensayos comparables y la matriz de fallos de Spec 17a.
+
+Antes de sustituir o retirar componentes, bloquea las nuevas autorizaciones, revoca las concesiones temporales, drena los Jobs, concilia las operaciones inciertas, exporta pruebas y guarda copias de las bases de datos y claves bajo custodia separada. Conserva las restricciones del host hasta confirmar la destrucción. Mantén bloqueado el sitio si faltan pruebas. Revoca las credenciales de servicio y los enlaces RBAC dedicados. Conserva los PVC cifrados según la política de retención. Elimina solo recursos dedicados y conserva el puente compartido preexistente. Confirma DNS, la aplicación ajena y el funcionamiento normal del clúster antes de declarar finalizada la retirada.
