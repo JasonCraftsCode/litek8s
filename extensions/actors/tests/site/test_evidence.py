@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from cost import host, parse_pids, sample, summary
+from matrix import compare
 from live import check_pod, runner_permissions
 from render import render
 
@@ -64,6 +65,25 @@ class Evidence(unittest.TestCase):
             (root / "stat").write_text("cpu 12 1 2 5 5 1 1 1 2 1\n")
             (root / "meminfo").write_text("MemTotal: 1200 kB\nMemAvailable: 900 kB\n")
             self.assertEqual(host(root), {"totalTicks": 28, "busyTicks": 18, "usedKiB": 300})
+
+    def test_matrix_requires_three_matched_trials_with_full_windows_and_workloads(self):
+        rows = [{"elapsed": second} for second in range(301)]
+        window = {"machine": "x86_64", "kernel": "fixture", "measurements": rows,
+                  "summary": {"medianPssKiB": 16, "peakPssKiB": 17, "corePercentWithReapedChildren": 1}}
+        timing = {"busyProposals": 1, "busyReads": 0, "seconds": 1}
+        trial = {"startupToAuthenticatedReadSeconds": 0.1, "journalAndEnrollmentBytes": [10, 20],
+                 "workloads": [{"tasks": n, "proposalAndRead": [timing] * n} for n in (1, 5, 20)],
+                 "idle": window, "drained": window, "removed": {
+                     "host": {"medianUsedKiB": 77, "busyPercent": 3}, "measurements": rows}}
+        self.assertEqual(compare([trial] * 3)["busyResponsesPerTrial"], 26)
+        variants = [dict(trial, drained=dict(window, machine="aarch64")),
+                    dict(trial, removed=dict(trial["removed"], measurements=rows[:-1])),
+                    dict(trial, workloads=trial["workloads"][:-1]),
+                    dict(trial, workloads=[dict(trial["workloads"][0], proposalAndRead=[]),
+                                          *trial["workloads"][1:]])]
+        for invalid in [[trial, trial], *[[trial, trial, row] for row in variants]]:
+            with self.assertRaises(RuntimeError):
+                compare(invalid)
 
     def test_probe_detects_extra_mount_and_forbidden_grants(self):
         settings = Path(__file__).resolve().parents[2] / "deploy" / "site.example.json"
