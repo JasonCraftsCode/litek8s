@@ -67,7 +67,7 @@ impl<T: Transport> Bridge<T> {
         else {
             return Ok(denied());
         };
-        let proof = attest(
+        let Ok(proof) = attest(
             &self.tenant,
             &self.placement,
             attempt,
@@ -76,7 +76,11 @@ impl<T: Transport> Bridge<T> {
             &self.signer,
             &self.kid,
             now(),
-        )?;
+        ) else {
+            // A valid signature alone cannot bind a Secret, old route or
+            // different account to this workload. Match the HTTP refusal.
+            return Ok(denied());
+        };
         let path = format!("/v1alpha1/attempts/{attempt}/readiness");
         let (status, scope) = self
             .coordinator

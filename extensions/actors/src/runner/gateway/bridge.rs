@@ -375,7 +375,7 @@ mod tests {
             calls: Cell::new(0),
         });
         let bridge = Bridge {
-            execution_mcp: false,
+            execution_mcp: true,
             tenant: "tenant".into(),
             gateway: "parent".into(),
             placement: serde_json::from_value(a["placement"].clone())?,
@@ -391,6 +391,26 @@ mod tests {
             subject: "parent".into(),
             fresh: false,
         };
+        let mut rejected = signed(&projection, &cluster_keys, CLUSTER, AUDIENCE, t, 600)?;
+        rejected["kubernetes.io"]["secret"] = json!({"name":"unbound"});
+        let rejected = encode(&h, &rejected, &cluster_signer)?;
+        for (path, body) in [
+            (
+                OPERATIONS,
+                json!({"request":{"attempt":"a"},"projection":rejected}),
+            ),
+            (
+                execution::PATH,
+                json!({"request":{"jsonrpc":"2.0","method":"tools/list","params":{},"id":1},
+                "protocol":"2025-06-18","projection":rejected}),
+            ),
+        ] {
+            assert_eq!(
+                bridge.handle(caller.clone(), "POST", path, body).await?,
+                denied()
+            );
+        }
+        assert_eq!(trial.calls.get(), 0);
         let poll = json!({"request":{"attempt":"a"},"projection":projection});
         let action =
             json!({"request":{"attempt":"a","proposal":{"quantity":3}},"projection":projection});
