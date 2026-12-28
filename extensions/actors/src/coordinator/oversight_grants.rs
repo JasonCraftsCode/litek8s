@@ -21,6 +21,12 @@ pub(super) struct Config {
     notification: Option<Value>,
 }
 
+impl Config {
+    pub(super) fn registers(&self, id: &str) -> bool {
+        self.supervisors.iter().any(|r| r.id == id)
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Registration {
