@@ -1055,7 +1055,7 @@ Private `REPORT.md`, `evidence/112-details.json`,
 `/var/tmp/lk13a-schpdb-a14.ep7EmqiG/`. Manifest SHA-256
 `b0695544c2779dc9f9ca286df8dbf33c8a25726bc9d45ca48d1ba59c9b3b9cf7`.
 
-### Checkpoint
+### Fourth checkpoint
 
 On `a14df2be`, **43 distinct IDs passed in 46 executions** on two
 bundled clusters. These were 19 availability cases, 11 scheduling cases,
@@ -1066,23 +1066,370 @@ build. Earlier runs, stock comparisons and supplemental checks contribute
 no additional passes. The four conformance controls ran on `50e1cbd7`.
 The separate 462-case conformance gate still needs a full run.
 
-**Next run** is B06 when Fedora is idle. Run 343 (Cluster) and 344
-(Local) separately on verified small guests. Measure HTTP success per
-rollout against the 95% threshold, readiness, EndpointSlice membership,
-CPU pressure and API latency.
+## 2026-12-28 · Bound CSI volumes and device claims
 
-If the capacity check still fails, continue with **B15** on fresh
-bundled guests without a CSI driver installed. The [upstream cases](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_volume_limit_scaling.go#L45-L145)
-use a bound volume. Verify Pod assignment when the CSIDriver omits
-`preventPodSchedulingIfMissing` (1120) and when there is no CSIDriver
-object (1121). With the field set to true (1122), check the
-`FailedScheduling` event for the missing driver's name and reason.
-The [scheduler](../../src/kube/controllers/scheduler.rs) currently checks
-registration for every bound CSI volume. Compare placement with stock
-and preserve topology, attachment and mount checks.
+### Placement, quota and status decisions
 
-For **B16** start with 59 and verify device quota accounting. For
-965–967 establish allocation before testing status writes by each
-identity. Recheck B01–B11, including the recurring resize suite and
-the [open Service cases](#unresolved-service-behavior) 412, 415, 417
-and 448, on the eventual release candidate.
+| Group | Reproduction and change | Shipping assessment |
+| --- | --- | --- |
+| B15 · 1120, 1121 | The scheduler rejected every node missing the driver for a bound PV. In `1f29e5da` only a CSIDriver with `preventPodSchedulingIfMissing: true` requires registration. Tests cover omitted, false and true policies, partial deployment, volume affinity and attachment. | Ship for workloads placed before plugin startup. Moderate risk. A Pod can reserve capacity while it waits for a mount. Prefer eligible registered nodes. Keep delayed provisioning and actual attachment and mount checks. |
+| B15 · 1122 | A driver mismatch and a topology conflict gave the same generic message. `267dd8a4` names the missing driver in the event and condition. Registering the right driver unblocks the Pod and creates one attachment. | Ship for operators diagnosing stalled Pods. Low risk for clients parsing event text. No eligibility change in this commit. |
+| B16 · 59 | One claim consumed zero devices. A second request could exceed the class budget. `344320c1` charges requests until removal, including the maximum per class for alternatives and 32 for `All`. | Ship to enforce device budgets before allocation. Moderate risk. Existing claims can consume headroom even for a class that an alternative never uses. |
+| B16 · 59 mutation control | An admission policy raised the device count from one to two after a limit of one had been checked. `ccf1cbff` checks the final claim. The increase returns 403 without writing. The reverse mutation succeeds. | Ship to prevent overcommit and false denials. Low risk. Mutators see an initially over-limit create. No extra charge on status updates. |
+| B16 · 965, 966 and control 982 | A complete network pool yielded no devices because the scheduler required a fixed node name. `9cc60272` intersects the selected slices’ requirements per claim. Tests cover malformed exclusions, exclusivity, reuse and fixed-node binding. | Ship to unblock eligible consumers. Moderate risk from wider reuse and additional selector checks. Preserve the network selector for authorization. All-node and per-device topology remain outside this scheduling profile. |
+| B16 · 967, 965, 966 | A typed client omitted empty lists and the server rejected the allocation as changed. `370c4bba` accepts omission of empty `devices.config` and `config[].requests` in the allocation and keeps the stored value. | Ship so authorized drivers can report health. Low risk. Tests still reject changes to opaque data and named requests and verify driver permissions and reservations. |
+
+The [CSI tests](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_volume_limit_scaling.go#L45-L145) exercise [the scheduler's opt-in check](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/scheduler/framework/plugins/nodevolumelimits/csi.go#L365-L390).
+The [quota test](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/apimachinery/resource_quota.go#L509-L551) uses the [claim evaluator](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/quota/v1/evaluator/core/resource_claims.go#L225-L294).
+Compare the [slice builder](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/utils/builder.go#L745-L782) and the [network](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L3844-L4068) and
+[node-local](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L4219-L4293) permission checks with the [supported DRA profile](../dra.md).
+
+### Local verification
+
+All 11 regression tests observed failing during development passed in
+the combined build. With Rust 1.100.1, `dev/cargo build` succeeded and
+`dev/cargo test` passed 1,823 tests with five pre-existing ignores.
+With `--features ui-client`, 1,939 passed with six existing ignores.
+Clippy 1.99.0 with `--features ui-client --all-targets -- -D warnings`
+still failed. The 282 diagnostics matched the previous run by file,
+message and count. Python compatibility tests passed in the workspace
+(42) and committed archive (38). Both copies produced identical filters.
+Pinned list-only selection and both JUnit phases matched 85 test
+appearances in 22 groups including B06, B15, B16, B51, E01, E02,
+subsets and recurring suites.
+
+An isolated checkout API with RBAC charged one claim and two devices,
+denied the next request and returned to zero on deletion. The first
+supplemental run then hit a stale Node resource version in the fixture.
+After fetching the current Node, the repeat bound two Pods and reserved
+one local and one network device. The v0.37.3 Go client wrote and read
+back both statuses twice with unchanged allocations and reservations.
+Five unauthorized writes returned HTTP 422. This check used a synthetic
+Node and exercised no device preparation.
+
+### Stock comparison on Fedora
+
+Three Ubuntu 24.04.5 KVM guests ran kubeadm v1.37.3
+(`f81a9c5f95912fd97b7c8aa4966301aeae84a253`), containerd 2.3.8,
+runc 1.5.3 and Calico v3.33.1 VXLAN. Each had 2 vCPU, 4 GiB RAM
+and a 32 GiB disk. The stock profile differs in size and runtime from
+the bundled fixture. Compare behavior only. Driver registries were
+empty. All runs below used the pinned v1.37.3 clients, seed 137003
+and one worker.
+
+| Group | IDs | Observations | Driver / checker |
+| --- | --- | --- | --- |
+| B15 | 1120–1122 | All 1 GiB volumes bound before Pod creation. Omitted policy defaulted to false. Both permissive cases scheduled on lk2. True produced the expected missing-driver event across three nodes. | 0 / 0 |
+| B16 | 59 | Both object count and gold device usage went from zero to one and back to zero. | 0 / 0 |
+| B16 | 965–967 | Network devices on lk3 denied node and status-only writes with 422. The controller wrote and read back status under two grants. The associated node on lk2 did the same for its local device. | 0 / 0 |
+
+All three status cases reached allocation and reservation. Preparation
+reported the unregistered driver as expected. Teardown exited zero and
+removed guests, tunnel, disks and credentials. All three live checks
+passed again. Private `evidence/redacted.json`, `evidence/outcomes.json`
+and `evidence/SHA256SUMS` are under `/var/tmp/lk-stock-b15-b16.3AjlWKmP/`.
+Manifest SHA-256
+`929207a51d5ab085c1a5e3c2beeb415897f17a84b706a35f53f6cff4fa88167a`.
+
+### Additional bundled baseline · `a14df2be`
+
+Two fresh clusters reused the verified server and shim from the
+[fourth checkpoint](#fourth-checkpoint). Each used three Ubuntu KVM
+guests with 1 vCPU, 512 MiB RAM, 8+8 GiB disks, crun 1.14.1, local-path
+as the default class and no external drivers. B06 returned 2 at 22:23 UTC.
+There was one other guest, 94.81% idle CPU and a ten-second CPU pressure
+average of 1.54. Neither rollout started.
+
+| Group | IDs | Observations | Driver / checker |
+| --- | --- | --- | --- |
+| B15 | 1120–1122 | All three hit five minutes. The first two Pods stayed unassigned. The third was correctly blocked but the event blamed topology or registration without naming the driver. | 1 / 1 |
+| B16 | 59 | In 305 seconds, 60 reads showed one claim and zero gold devices. | 1 / 1 |
+| B16 | 965–967 | 965 and 966 could not schedule in 82 seconds each and never reached the authorization check. 967 reserved its device on lk1, then got 422 for an immutable allocation on the first status PUT. | 1 / 1 |
+
+B15 kept the static volumes bound in all 448 active samples. There
+were no attachments or matching mounts. A separate Pod ran without a
+PVC. Four more Pods using a bound volume reproduced the generic event
+with no CSIDriver, empty spec, false and true. The first mirror poll
+failed and the next succeeded. The post-run inventory check failed.
+Three nondefault StorageClasses and three released PVs remained.
+Removing the six test objects by UID and resource version restored
+the original fixture. Private `REPORT.md`, `attempts/B15-01/b15-cases.json`
+and `CONTENTS.sha256` are in `/var/tmp/lk13a-b15-a14df2be.YNRnGkqZ/`.
+Manifest SHA-256
+`d9411d03b2cff6771fb74ac64f74ea780bf6f91488136e248f5a9d1d31017e90`.
+
+B16 independently accepted over-quota requests. Naming a node on
+the slice restored placement. The original 967 request body was
+unavailable. Two authorized identities each received 200 retaining
+`config[0].requests: []` and 422 omitting it. The wrong node received
+a distinct permission denial. Private `REPORT.md`,
+`attempts/controls-01/direct.jsonl`, `evidence/B16-*-01-results.json`
+and `CONTENTS.sha256` are in `/var/tmp/lk13a-b16-a14.mdAvlwbq/`.
+Manifest SHA-256
+`3e43a5aad840e9eaf18f378543cf579b66b65f2c1bb3b9dd98c0fb04656c2898`.
+
+Both teardowns succeeded and each released 11 ports. Including these
+attempts, `a14df2be` passed 43 of 50 distinct cases in 53 executions.
+
+### Fedora amd64 · `1f29e5da`
+
+The Rust 1.100.1 musl PGO release used tree
+`b99bd0aac99c22238059e48c9558dfcb5d0d4bab`. Three fresh bundled
+clusters used the baseline guest sizes, runtime and default integrations.
+Separate clusters used the CSI and proxy extensions below. Each checked the
+server and shim against the release. The private build receipt
+`/tmp/lk13a-1f29e5da-artifacts.location` has SHA-256
+`cab2421f42b2f575ee341913b20219f0c2eab88371081343bdffef104f04ff47`.
+
+```text
+litek8s   42de383598fbb799efcac61b188f271af681248582f422afd3fca3105b0694de
+shim      e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4
+```
+
+| Group | IDs | Observations | Driver / checker |
+| --- | --- | --- | --- |
+| B15 | 1120–1122 | Both permissive cases scheduled on lk1. The required event named the absent driver. The third Pod remained unassigned until deletion of the opt-in CSIDriver. All waited for attachment with no registration, attachment or mount. | 0 / 0 |
+| Scheduling | 131, 135, 137, 1089, 1090, 1093–1098 | All 11 passed on a second cluster. | 0 / 0 |
+| Storage | 155–158, 2567–2571 | All nine passed, including PVC protection and rejection of a second Pod using a deleting claim. | 0 / 0 |
+
+The upstream B15 test creates a class and a static volume for an absent
+driver. Three classes and three released volumes were still present
+after 180 seconds. The scheduling cases left one Retain volume. Teardown
+removed only the seven verified test objects using ownership and version
+checks. Storage left no resources. Both clusters and their client guests
+were removed and all ports released. Private `REPORT.md`,
+`evidence/results.json` and `CONTENTS.sha256` are under
+`/var/tmp/lk13a-1f29e5da.tsO7bRQY/`. Manifest SHA-256
+`d82bd92ff3642f7c008650059631f294a9be02c0513a18504c4d2b2ce67de998`.
+
+#### Device claims without plugins
+
+An interruption after offline selection occurred before any live case.
+The resumed run used the same verified release and four selections.
+
+| Group | IDs | Observations | Driver / checker |
+| --- | --- | --- | --- |
+| B16 | 59 | Both quota counters followed the claim lifecycle. | 0 / 0 |
+| B16 | 965–967 | The upstream node denial, controller and local node status assertions all passed. | 0 / 0 |
+| DRA | 968, 975, 978–982 | All seven passed. The [long-name case](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L3779-L3789) passed in 4.13 seconds after selector support, without changing name generation. | 0 / 0 |
+| B51 | 935, 964, 969, 970, 972–974, 976, 977, 988 | All ten remaining cases passed, including per-node permissions and object count quota. | 0 / 0 |
+
+Passing JUnit omits intermediate HTTP bodies and allocation details.
+The supplemental typed-client checks above cover those values.
+This cluster had no node driver and makes no device preparation claim.
+All workloads cleared, no OOM kills or service restarts occurred and
+teardown released all guests and 11 ports. Private `REPORT.md`,
+`evidence/case-results.csv` and `CONTENTS.sha256` are under
+`/var/tmp/lk13a-dra-1f29.FSW4m3RS/`. Manifest SHA-256
+`30dc598dc71df69eb9c533a011b1cc37d64cd3d17a5017c5acce98f68a0ccbce`.
+
+#### Registered CSI drivers
+
+The extension used three Ubuntu 24.04.5 KVM guests, 2 vCPU, 4 GiB RAM,
+48+8 GiB, crun 1.14.1 and no swap. The default hostpath 1.15.0 driver
+was registered on lk2. All seven PVs used the upstream tests’ own
+hostpath 1.17.1 drivers. Local-path was nondefault.
+
+| Group | IDs | Observations | Driver / checker |
+| --- | --- | --- | --- |
+| CSI lifecycle · E01 | 1309, 1311, 1329, 1330, 1339 | Directory and file subpaths, size and content verification, persistence and two-volume recreation passed. The same 51 bytes survived both Pods in 1330 with two publish and unpublish cycles. | 0 / 0 |
+| E02 control | 1299 | The second Pod received FailedMount while the first held the claim and started after deletion. The wrapper received SIGTERM during cleanup. | Interrupted |
+
+For 1299 both e2e and live verification exited zero. The wrapper exited
+143 without recording the harness exit, so retain this as an interrupted
+attempt. Its earlier pass remains useful for triage. Both offline replays
+matched. PVC cleanup took up to 86.054 seconds. All test resources,
+mounts, guests, disks, credentials and ports cleared. Private
+`evidence/redacted.json`, `evidence/csi-*/run/report/` and
+`evidence/SHA256SUMS` are under `/var/tmp/lk-e01-csi.lPmd3kQf/`.
+Manifest SHA-256
+`8ff257a18fb1af65e84d63b92cace1f252f86cf907adfbf2f1c15adbbda1e655`.
+
+#### External kube-proxy recovery
+
+| Group | IDs | Observations | Driver / checker |
+| --- | --- | --- | --- |
+| E31 | 468 | The [original test](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/service.go#L1207-L1238) created two Services and replaced all three kube-proxy Pods. Both Services recovered. Independent ClusterIP HTTP traffic worked from every node before and after replacement. | 0 / 0 |
+
+The prior skip required deletable kube-proxy Pods. Start three fresh
+small guests with crun and bundled networking, setting
+`--service-dataplane=external` everywhere from startup. Confirm the API,
+node annotations and absence of built-in Service chains. Run a
+`kube-system` DaemonSet labeled `k8s-app=kube-proxy` with the
+[external forwarding configuration](../kubernetes-integrations.md#external-service-forwarding),
+dedicated proxier permissions, direct API access, iptables mode and
+`10.42.0.0/16`. The v1.33.13 amd64 image manifest was
+`171a0f7b9dc6ee8887456ace20d2bd4a278ea1656c6d029d4d1a750d9af949dd`.
+All six proxy instances synchronized ServiceCIDRs. The driver labels
+the provisioning profile bundled. Credit this result only to E-proxy.
+
+The private LAN helper stopped during setup. Both it and the image
+mirror were restarted before checking traffic. The live test ran once in 36 runner
+seconds. Teardown removed guests, credentials and helpers and released
+all ports. Private `REPORT.md`, `proxy.yaml`, `evidence/replacement`,
+`attempts/test-01/out/report/` and `CONTENTS.sha256` are under
+`/var/tmp/lk468.ApORqfZ4/`. Manifest SHA-256
+`b02506cadec9408c68d469d0d10142128381b9676b6cbb158db6eec28a0f1ad9`.
+
+### P0 storage follow-up
+
+Run only failed or skipped cases and the specific controls needed to
+evaluate a change. Save the full suites for the final run. The following
+checks used the same v1.37.3 tools, seed 137003 and one worker. The
+individual selections for 1211, 1212, 1300 and 468 and the combined
+selection for 1211 and 1212 matched both dry JUnit phases.
+
+| Group | Reproduction and change | Shipping assessment |
+| --- | --- | --- |
+| E04 · 1211 | Two local regressions reproduced cleanup RPCs for an unstaged volume and a spurious second consumer. `ef400e19` retires the new journal entry only after a [definitive stage error](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/csi/csi_client.go#L899-L922). | Ship to avoid unnecessary driver calls and blocked cleanup. Moderate risk if a driver reports failure while still doing work. A previous intent, a visible mount, a failed inspection or an uncertain error preserves recovery. |
+| E02 · 1300 | An occupied claim returned early before the [priority handoff](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/readwriteoncepod.go#L134-L188) could be evaluated. `c6a54670` checks whether all lower-priority holders can be displaced on the same eligible node. | Ship to enable priority failover. Moderate risk of interrupting a running writer. Require driver registration, valid claim identities and confirmed release. Keep equal priority, Never, placement constraints and unrelated Pods protected. |
+
+The 25 CSI agent tests covered restart, shared staging and a successful
+stage after three timeouts. The 123 scheduler and CSI controller tests
+included a failed nomination before the fix. Two further regressions
+caught eviction despite a missing driver or stale claim UID during
+development. All 12 focused checks passed together on `c6a54670`.
+
+#### Single-writer baseline · `1f29e5da`
+
+| Group | IDs | Observations | Driver / checker |
+| --- | --- | --- | --- |
+| E02 | 1300 | The priority-1000 Pod with PreemptLowerPriority waited 300 seconds without nomination or disruption of the priority-0 owner. All 15 samples showed contention. | 1 / 1 |
+
+The fresh CSI extension used hostpath 1.17.1 on lk3 and the fixture
+driver on lk2. Cleanup deleted the owner after the assertion failed.
+The first mount was unpublished 61 ms before the second was published.
+The new Pod then ran. All test resources, mounts and guests were
+removed and ports released. Private `evidence/redacted.json`,
+`evidence/trace.json` and `evidence/SHA256SUMS` are under
+`/var/tmp/lk-e02-1300.afzaXrra/`. Manifest SHA-256
+`7b088c10f419db36ee2e6fb0c4cc6931eda571116fbeb4823491c75cc8320271`.
+
+#### Mock CSI baseline · `1f29e5da`
+
+The first capacity check returned 1 when a compiler appeared. A
+capacity-only wait ended with 143 after 45 samples. Neither launched
+the test. The next check passed. During the single live invocation the
+proxy failed its hostPath check. Creating the missing empty, root-owned
+`/var/lib/kubelet/pods` directory on the three disposable small guests
+allowed registration. The test used only the embedded upstream mock.
+
+| Group | IDs | Observations | Driver / checker |
+| --- | --- | --- | --- |
+| E04 | 1211, 1212 | 1211 returned InvalidArgument twice and then unexpectedly unstaged. In 1212 three DeadlineExceeded responses were followed by 146 successful stage and publish pairs. The Pod never reached Running in 300 seconds. | 1 / 1 |
+
+The 429 RPC records agreed between JUnit and the e2e log. In 1212 all
+1,220 journal samples showed directories without mounts at the staging
+or target paths. Cleanup successfully unpublished and unstaged. The
+[upstream mock](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/drivers/csi-test/mock/service/node.go#L200-L234)
+records a path. The [proxy manifest](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/testing-manifests/storage-csi/mock/csi-mock-proxy.yaml#L109-L114)
+explains why no mount appears. Retain the [node mount check](../../src/kube/agent/csi/subpath.rs#L37-L61).
+Allowing a workload to write into an ordinary directory could lose data.
+Revisit 1212 when the fixture can combine injected stage timeouts with
+an actual publish mount.
+
+The run cleared its resources and all guests and 11 ports. Private
+`REPORT.md`, `redacted.json`, `attempts/E04-03/out/report/` and
+`CONTENTS.sha256` are under `/var/tmp/lk13a-e04-1f29e5da.JpFNGepc/`.
+Manifest SHA-256
+`7e712143c397ed4af071da5b453ab02967af74bbaddc9d80f37e27227db6d751`.
+
+#### Mock CSI retest · `ef400e19`
+
+Two fresh small fixtures used the same profile and verified release
+tree `c54bae8ecf6b7787b4a294eb6a9c739ea90e661f`.
+
+```text
+litek8s   60505580dd47c43d503998fdf6879c29a7b8e05021bd85ec54662ae1b5329526
+shim      e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4
+```
+
+| Group | IDs | Observations | Driver / checker |
+| --- | --- | --- | --- |
+| E04 | 1211, 1212 | 1211 passed. 1212 repeated three deadlines, 146 successful stage and publish pairs, no visible mount and a 300-second wait for Running. The pair failed. | 1 / 1 |
+| E04 isolated | 1211 | Passed again. In both attempts two InvalidArgument responses triggered zero publish, unpublish or unstage calls. | 0 / 0 |
+
+The first observer failed during setup of the pair. Its replacement
+captured all workload volume RPCs and matched the upstream failure
+log. The independent observer exited zero. In 1212 the waiting message
+reported the mount error. Neither Events API showed FailedMount.
+Investigate event reporting separately with a driver that fails a
+real mount. This did not cause the wait for Running.
+
+Both fixtures and 22 port allocations were released. All 9,431 entries
+in the manifest verified. Private `REPORT.md`, `attempts/E04-01/out/report/`,
+`standalone/attempts/E04-01/out/report/` and `CONTENTS.sha256` are in
+`/var/tmp/lk13a-ef400e19.3oURnX3x/`. Manifest SHA-256
+`1130fe09081cb9f78a41bb015d7b08c9748f056d3e719dbe66fee6d98c725071`.
+
+#### Single-writer retest · `c6a54670`
+
+The Fedora release matched Git tree
+`5fef042898b3893c4280e6de17e0c892e4ea6905`, verified locally against
+`c6a54670`. The transfer included the source patch, without commit
+metadata. All three new guests matched the Rust 1.100.1 musl PGO server
+and the unchanged shim. The same CSI extension ran only the serial case.
+
+```text
+litek8s   bcad2bb278dd5c4c6b47cfc2ad95ece29647ba4b15d98ca6da3a15ccfe821215
+shim      e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4
+```
+
+| Group | IDs | Observations | Driver / checker |
+| --- | --- | --- | --- |
+| E02 | 1300 | Priority 1000 preempted priority 0. The recreated lower-priority Pod waited for the new owner to be deleted before running. | 0 / 0 |
+
+The test deployed its own driver on lk2. Three consecutive publish
+and unpublish cycles and guest mount observations showed no simultaneous
+writers. PVC deletion took 86.055 seconds. The PV was released and
+deleted. All resources and guests were removed. Private
+`evidence/audit.log`, `evidence/1300/run/report/` and `CONTENTS.sha256`
+are under `/var/tmp/lk13a-c6a54670.uMWMuHqd/`. Manifest SHA-256
+`8f4abb2a103dee84f5fddd45aee70fab60756ecc1ad905186d9a021a3cfcb6a0`.
+
+#### Rollout capacity
+
+At 23:43 UTC the B06 gate for 343 returned 2. Three other guests were
+present. Idle CPU was 93.48%, one-minute load 2.58 and ten-second CPU
+pressure 1.43. No guest was created for the rollout. Case 344 already
+has a historical pass and was left out of triage. Private
+`evidence/B06/initial/gate.json` and `CONTENTS.sha256` are in
+`/var/tmp/lk13a-b06-343.NiIg6466/`. Manifest SHA-256
+`e1d0b8e59a541b9e61712e296e3adccb45d5624ab8ec863ced135eacf24dc262`.
+
+### Checkpoint
+
+**906 of 2,744 cases have a verified pass across litek8s revisions.**
+Set those aside during diagnosis. The campaign has 158 distinct passes.
+Of these, 113 overlap the [861 credited historical passes](../../compat/NONCONFORMANCE.md)
+and 45 add new evidence. This includes 54 of the first 69 checks.
+Case 1534 remains unverified because its original run bypassed
+provisioning. The interrupted attempt at 1299 adds no campaign pass.
+
+| Scope | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 763 | 407 | 1,170 |
+| Extended | 143 | 156 | 299 |
+| Planned subtotal | 906 | 563 | 1,469 |
+| Review | 0 | 1,275 | 1,275 |
+
+Among cases without a pass, **89 planned P0 cases** previously failed.
+A further 99 P0 cases with failures or skips need review before
+selection, including 81 skips. These counts use the assessed amd64
+outcome and completed live campaign reports, counting each ID once.
+A capacity check, a stock comparison or a dry selection adds no pass.
+
+For build-specific verification, `1f29e5da` passed 50 cases, failed
+1211, 1212 and 1300 and had one interrupted attempt at 1299.
+`ef400e19` passed 1211 independently and still failed 1212.
+On `c6a54670` the only live case was 1300. It passed.
+**2,743 IDs remain unverified on that build.** No skips or exclusions
+have been accepted for release.
+
+**Next run** is 343 alone on idle Fedora. While that gate is blocked,
+investigate 169 with a real CSR approval, issuance and client request.
+Keep [the unresolved Service cases](#unresolved-service-behavior)
+448, 412, 415 and 417 visible. Select only high-priority failures
+or skips and the checks needed to verify each change. Defer the full
+test runs to the end. This triage count carries no credit into the
+final build or the separate 462-case conformance gate.

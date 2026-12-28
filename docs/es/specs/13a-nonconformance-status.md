@@ -1119,7 +1119,7 @@ credenciales y 11 puertos. Archivos privados `REPORT.md`,
 `CONTENTS.sha256` en `/var/tmp/lk13a-schpdb-a14.ep7EmqiG/`. SHA-256 del
 manifiesto `b0695544c2779dc9f9ca286df8dbf33c8a25726bc9d45ca48d1ba59c9b3b9cf7`.
 
-### Punto de control
+### Cuarto punto de control
 
 En `a14df2be` **pasaron 43 ID distintos en 46 ejecuciones** en dos
 clústeres con configuración integrada. Fueron los 19 casos de disponibilidad,
@@ -1131,26 +1131,396 @@ comparaciones con Kubernetes y los controles adicionales no suman éxitos.
 Los cuatro controles de conformidad se ejecutaron en `50e1cbd7`. Sigue
 pendiente la ejecución completa de los 462 casos de conformidad.
 
-La **siguiente ejecución** es B06 cuando Fedora esté en reposo.
-Ejecutar 343 (Cluster) y 344 (Local) por separado en invitados pequeños
-verificados. Medir el porcentaje de éxito de HTTP por despliegue frente
-al umbral del 95 %, la disponibilidad, la pertenencia a EndpointSlice,
-la presión de CPU y la latencia de la API.
+## 2026-12-28 · Volúmenes CSI vinculados y solicitudes de dispositivos
 
-Si la comprobación de capacidad sigue fallando, continuar con **B15**
-en invitados nuevos con la configuración integrada y sin instalar un
-controlador CSI. Los [casos de Kubernetes](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_volume_limit_scaling.go#L45-L145)
-usan un volumen vinculado. Verificar la asignación del Pod cuando el
-CSIDriver omite `preventPodSchedulingIfMissing` (1120) y cuando no hay
-objeto CSIDriver (1121). Con el campo en true (1122), comprobar el nombre
-del controlador ausente y el motivo en el evento `FailedScheduling`.
-El [planificador](../../../src/kube/controllers/scheduler.rs) exige
-actualmente el registro para cada volumen CSI vinculado. Comparar la
-asignación con Kubernetes y conservar las comprobaciones de topología,
-conexión y montaje.
+### Decisiones sobre asignación, cuota y estado
 
-Para **B16** empezar por 59 y verificar el consumo de cuota de dispositivos.
-En 965–967 comprobar la asignación antes de probar las escrituras de
-estado de cada identidad. Repetir B01–B11 en el candidato final, incluidas
-la batería recurrente de redimensionamiento y los [casos de Services
-pendientes](#comportamiento-de-services-pendiente) 412, 415, 417 y 448.
+| Grupo | Reproducción y cambio | Evaluación para la publicación |
+| --- | --- | --- |
+| B15 · 1120, 1121 | El planificador rechazaba cada nodo sin el controlador de un PV vinculado. En `1f29e5da` solo un CSIDriver con `preventPodSchedulingIfMissing: true` exige el registro. Las pruebas cubren la omisión, los valores false y true, el despliegue parcial, la afinidad del volumen y la conexión. | Incluir para cargas que se asignan antes del inicio del complemento. Riesgo moderado. Un Pod puede reservar capacidad mientras espera el montaje. Dar preferencia a nodos aptos con registro. Mantener el aprovisionamiento diferido y las comprobaciones de conexión y montaje. |
+| B15 · 1122 | Un controlador ausente y un conflicto de topología daban el mismo mensaje genérico. `267dd8a4` identifica el controlador que falta en el evento y la condición. Registrar el correcto desbloquea el Pod y crea una conexión. | Incluir para diagnosticar Pods bloqueados. Riesgo bajo para clientes que analizan el texto de eventos. Este cambio conserva los criterios de selección. |
+| B16 · 59 | Una solicitud consumía cero dispositivos. Otra podía superar la cuota de la clase. `344320c1` contabiliza las solicitudes hasta su eliminación, con el máximo por clase de las alternativas y 32 para `All`. | Incluir para aplicar las cuotas antes de asignar dispositivos. Riesgo moderado. Las solicitudes existentes pueden consumir cuota incluso de clases que una alternativa nunca use. |
+| B16 · 59 control de mutación | Una política de admisión elevaba de uno a dos los dispositivos tras comprobar un límite de uno. `ccf1cbff` comprueba la solicitud definitiva. El aumento devuelve 403 sin escribir. La reducción se acepta. | Incluir para impedir excesos y rechazos indebidos. Riesgo bajo. Los mutadores ven una creación que al principio excede el límite. Actualizar el estado no añade consumo. |
+| B16 · 965, 966 y control 982 | Un conjunto de red completo no ofrecía dispositivos porque el planificador exigía un nombre de nodo fijo. `9cc60272` calcula la intersección de los requisitos de los ResourceSlice elegidos por solicitud. Las pruebas cubren exclusiones no válidas, exclusividad, reutilización y vinculación a un nodo fijo. | Incluir para desbloquear consumidores aptos. Riesgo moderado por la mayor reutilización y el coste de evaluar selectores. Conservar el selector de red para la autorización. Este perfil de planificación sigue sin admitir topología para todos los nodos o por dispositivo. |
+| B16 · 967, 965, 966 | Un cliente tipado omitía listas vacías y el servidor interpretaba que la asignación había cambiado. `370c4bba` acepta la omisión de `devices.config` y `config[].requests` vacíos en la asignación y conserva el valor almacenado. | Incluir para que los controladores autorizados comuniquen el estado. Riesgo bajo. Las pruebas siguen rechazando cambios en los datos opacos y las solicitudes con nombre y verifican permisos y reservas. |
+
+Las [pruebas de CSI](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_volume_limit_scaling.go#L45-L145) ejercitan la [opción del planificador](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/scheduler/framework/plugins/nodevolumelimits/csi.go#L365-L390).
+La [prueba de cuota](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/apimachinery/resource_quota.go#L509-L551) usa el [evaluador de solicitudes](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/quota/v1/evaluator/core/resource_claims.go#L225-L294).
+Comparar el [generador de ResourceSlice](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/utils/builder.go#L745-L782) y los controles de
+permisos de [red](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L3844-L4068) y [nodo local](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L4219-L4293) con el
+[perfil DRA admitido](../dra.md).
+
+### Verificación local
+
+Las 11 pruebas de regresión que fallaron durante el desarrollo pasaron
+en la compilación conjunta. Con Rust 1.100.1, `dev/cargo build` terminó
+correctamente y `dev/cargo test` pasó 1.823 pruebas con cinco omisiones
+previas. Con `--features ui-client` pasaron 1.939 con seis omisiones previas.
+Clippy 1.99.0 con `--features ui-client --all-targets -- -D warnings`
+siguió fallando. Los 282 diagnósticos coincidieron con los anteriores
+por archivo, mensaje y frecuencia. Pasaron las pruebas de compatibilidad
+de Python del espacio de trabajo (42) y del archivo del commit (38).
+Ambas copias generaron filtros idénticos. La selección en modo de lista
+y las dos fases JUnit de la versión fijada coincidieron con las 85
+apariciones en 22 grupos, incluidos B06, B15, B16, B51, E01, E02,
+subconjuntos y baterías recurrentes.
+
+Una API aislada del repositorio con RBAC contabilizó una solicitud y
+dos dispositivos, rechazó la solicitud siguiente y volvió a cero tras
+la eliminación. El primer intento complementario usó entonces una
+versión obsoleta del Node de prueba. Tras obtener el Node actual, la
+repetición asignó dos Pods y reservó un dispositivo local y otro de red.
+El cliente Go v0.37.3 escribió y leyó ambos estados dos veces sin cambiar
+asignaciones ni reservas. Cinco escrituras no autorizadas devolvieron
+HTTP 422. Se usó un Node sintético sin preparar dispositivos.
+
+### Comparación con Kubernetes estándar en Fedora
+
+Tres máquinas KVM con Ubuntu 24.04.5 ejecutaron kubeadm v1.37.3
+(`f81a9c5f95912fd97b7c8aa4966301aeae84a253`), containerd 2.3.8,
+runc 1.5.3 y Calico v3.33.1 VXLAN. Cada una tenía 2 vCPU, 4 GiB de
+RAM y un disco de 32 GiB. El tamaño y el entorno de ejecución difieren
+de los del perfil integrado. Comparar solo el comportamiento. Los
+registros de controladores estaban vacíos. Las ejecuciones siguientes
+usaron los clientes fijados en v1.37.3, semilla 137003 y un proceso.
+
+| Grupo | IDs | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| B15 | 1120–1122 | Todos los volúmenes de 1 GiB se vincularon antes de crear los Pods. Omitir la opción dio el valor predeterminado false. Ambos casos permisivos se asignaron a lk2. El valor true produjo el evento esperado de controlador ausente en los tres nodos. | 0 / 0 |
+| B16 | 59 | El número de objetos y el uso de dispositivos gold pasaron de cero a uno y volvieron a cero. | 0 / 0 |
+| B16 | 965–967 | Los dispositivos de red en lk3 rechazaron con 422 las escrituras del nodo y las que solo tenían permiso de estado. El controlador escribió y leyó el estado con dos permisos. El nodo asociado en lk2 hizo lo mismo para su dispositivo local. | 0 / 0 |
+
+Los tres casos de estado alcanzaron la asignación y la reserva. La
+preparación informó de la falta de registro del controlador como se
+esperaba. La limpieza terminó con código cero y eliminó las máquinas,
+el túnel, los discos y las credenciales. Las tres verificaciones en vivo
+volvieron a pasar. Los archivos privados `evidence/redacted.json`,
+`evidence/outcomes.json` y `evidence/SHA256SUMS` están en
+`/var/tmp/lk-stock-b15-b16.3AjlWKmP/`. SHA-256 del manifiesto
+`929207a51d5ab085c1a5e3c2beeb415897f17a84b706a35f53f6cff4fa88167a`.
+
+### Comprobación adicional del perfil integrado · `a14df2be`
+
+Dos clústeres nuevos reutilizaron el servidor y el shim verificados del
+[cuarto punto de control](#cuarto-punto-de-control). Cada uno usó tres
+máquinas KVM Ubuntu con 1 vCPU, 512 MiB de RAM, discos de 8+8 GiB,
+crun 1.14.1, local-path como clase predeterminada y sin controladores
+externos. B06 devolvió 2 a las 22:23 UTC. Había otra máquina, un 94,81 %
+de CPU inactiva y una presión media de CPU de 1,54 en diez segundos.
+No comenzó ninguna de las dos actualizaciones.
+
+| Grupo | IDs | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| B15 | 1120–1122 | Los tres agotaron los cinco minutos. Los dos primeros Pods siguieron sin asignar. El tercero se bloqueó correctamente pero el evento mencionaba la topología o el registro sin identificar el controlador. | 1 / 1 |
+| B16 | 59 | En 305 segundos, 60 lecturas mostraron una solicitud y cero dispositivos gold. | 1 / 1 |
+| B16 | 965–967 | 965 y 966 no se pudieron planificar en 82 segundos cada uno y no alcanzaron la comprobación de autorización. 967 reservó el dispositivo en lk1 y recibió 422 por asignación inmutable en el primer PUT de estado. | 1 / 1 |
+
+B15 mantuvo los volúmenes estáticos vinculados en las 448 muestras
+activas. No hubo conexiones ni montajes correspondientes. Un Pod
+independiente se ejecutó sin PVC. Otros cuatro Pods con un volumen
+vinculado reprodujeron el evento genérico sin CSIDriver, con spec
+vacío, false y true. La primera consulta al espejo falló y la siguiente
+tuvo éxito. Falló la comprobación del inventario posterior. Quedaron
+tres StorageClasses no predeterminadas y tres PV liberados. Al eliminar
+los seis objetos de prueba por UID y versión del recurso se recuperó el
+entorno inicial. Los archivos privados `REPORT.md`, `attempts/B15-01/b15-cases.json`
+y `CONTENTS.sha256` están en `/var/tmp/lk13a-b15-a14df2be.YNRnGkqZ/`.
+SHA-256 del manifiesto
+`d9411d03b2cff6771fb74ac64f74ea780bf6f91488136e248f5a9d1d31017e90`.
+
+La comprobación independiente de B16 aceptó solicitudes por encima
+de la cuota. Fijar el nombre del nodo en el ResourceSlice restableció
+la asignación. No se capturó el cuerpo original de la petición de 967.
+Dos identidades autorizadas recibieron 200 al conservar
+`config[0].requests: []` y 422 al omitirlo. El nodo incorrecto recibió
+una denegación de permisos diferente. Los archivos privados `REPORT.md`,
+`attempts/controls-01/direct.jsonl`, `evidence/B16-*-01-results.json`
+y `CONTENTS.sha256` están en `/var/tmp/lk13a-b16-a14.mdAvlwbq/`.
+SHA-256 del manifiesto
+`3e43a5aad840e9eaf18f378543cf579b66b65f2c1bb3b9dd98c0fb04656c2898`.
+
+Ambas limpiezas terminaron correctamente y cada una liberó 11 puertos.
+Con estos intentos, `a14df2be` pasó 43 de 50 casos distintos en 53 ejecuciones.
+
+### Fedora amd64 · `1f29e5da`
+
+La compilación de publicación con Rust 1.100.1, musl y PGO usó el árbol
+`b99bd0aac99c22238059e48c9558dfcb5d0d4bab`. Tres clústeres integrados
+nuevos usaron los tamaños de máquina, el entorno de ejecución y las
+integraciones predeterminadas de la referencia. Otros clústeres usaron las
+extensiones CSI y de proxy descritas más adelante. En cada uno se comprobaron el
+servidor y el shim de la compilación. El comprobante privado
+`/tmp/lk13a-1f29e5da-artifacts.location` tiene SHA-256
+`cab2421f42b2f575ee341913b20219f0c2eab88371081343bdffef104f04ff47`.
+
+```text
+litek8s   42de383598fbb799efcac61b188f271af681248582f422afd3fca3105b0694de
+shim      e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4
+```
+
+| Grupo | IDs | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| B15 | 1120–1122 | Ambos casos permisivos se asignaron a lk1. El evento requerido identificó el controlador ausente. El tercer Pod siguió sin asignar hasta que se eliminó el CSIDriver que exigía el registro. Todos esperaron la conexión sin registro, conexión ni montaje. | 0 / 0 |
+| Planificación | 131, 135, 137, 1089, 1090, 1093–1098 | Pasaron los 11 en un segundo clúster. | 0 / 0 |
+| Almacenamiento | 155–158, 2567–2571 | Pasaron los nueve, incluidas la protección del PVC y la denegación a un segundo Pod que usaba una solicitud en proceso de eliminación. | 0 / 0 |
+
+La prueba original de B15 crea una clase y un volumen estático para un
+controlador ausente. Tras 180 segundos quedaban tres clases y tres
+volúmenes liberados. Las pruebas de planificación dejaron un volumen
+Retain. La limpieza eliminó únicamente los siete objetos de prueba tras
+comprobar su pertenencia y versión. Almacenamiento no dejó recursos.
+Se eliminaron ambos clústeres y las máquinas cliente y se liberaron los
+puertos. Los archivos privados `REPORT.md`, `evidence/results.json` y
+`CONTENTS.sha256` están en `/var/tmp/lk13a-1f29e5da.tsO7bRQY/`.
+SHA-256 del manifiesto
+`d82bd92ff3642f7c008650059631f294a9be02c0513a18504c4d2b2ce67de998`.
+
+#### Solicitudes de dispositivos sin complementos
+
+Hubo una interrupción tras la selección sin conexión, antes de ejecutar
+casos en vivo. Al reanudar se usaron la misma compilación verificada y
+las cuatro selecciones.
+
+| Grupo | IDs | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| B16 | 59 | Los dos contadores de cuota siguieron el ciclo de vida de la solicitud. | 0 / 0 |
+| B16 | 965–967 | Pasaron las comprobaciones originales de denegación al nodo y de escritura de estado por el controlador y el nodo local. | 0 / 0 |
+| DRA | 968, 975, 978–982 | Pasaron los siete. El [caso de nombres largos](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L3779-L3789) pasó en 4,13 segundos tras admitir selectores, sin cambiar la generación de nombres. | 0 / 0 |
+| B51 | 935, 964, 969, 970, 972–974, 976, 977, 988 | Pasaron los diez casos restantes, incluidos permisos por nodo y cuota por número de objetos. | 0 / 0 |
+
+JUnit omite los cuerpos HTTP intermedios y el detalle de la asignación
+cuando la prueba pasa. Las comprobaciones complementarias del cliente
+tipado cubren esos valores. El clúster no tenía controlador de nodo y
+no acredita la preparación de dispositivos. Se eliminaron las cargas,
+no hubo terminaciones por falta de memoria ni reinicios de servicios y
+la limpieza liberó las máquinas y 11 puertos. Los archivos privados
+`REPORT.md`, `evidence/case-results.csv` y `CONTENTS.sha256` están en
+`/var/tmp/lk13a-dra-1f29.FSW4m3RS/`. SHA-256 del manifiesto
+`30dc598dc71df69eb9c533a011b1cc37d64cd3d17a5017c5acce98f68a0ccbce`.
+
+#### Controladores CSI registrados
+
+La extensión usó tres máquinas KVM Ubuntu 24.04.5 con 2 vCPU, 4 GiB
+de RAM, 48+8 GiB, crun 1.14.1 y sin intercambio. El controlador hostpath
+1.15.0 predeterminado estaba registrado en lk2. Los siete PV usaron los
+controladores hostpath 1.17.1 de las propias pruebas originales.
+Local-path no era la opción predeterminada.
+
+| Grupo | IDs | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| Ciclo de vida CSI · E01 | 1309, 1311, 1329, 1330, 1339 | Pasaron los subpaths de directorio y archivo, la verificación de tamaño y contenido, la persistencia y la recreación de dos volúmenes. Los dos Pods de 1330 leyeron los mismos 51 bytes en dos ciclos de publicación y retirada. | 0 / 0 |
+| E02 control | 1299 | El segundo Pod recibió FailedMount mientras el primero tenía la solicitud y arrancó tras la eliminación. El proceso envolvente recibió SIGTERM durante la limpieza. | Interrumpido |
+
+En 1299 tanto e2e como la verificación en vivo terminaron con código
+cero. El proceso envolvente terminó con 143 sin registrar la salida del
+ejecutor, por lo que se conserva como intento interrumpido. Su éxito
+anterior sigue siendo útil para priorizar. Ambas verificaciones sin
+conexión coincidieron. La limpieza de PVC tardó hasta 86,054 segundos.
+Se liberaron los recursos, montajes, máquinas, discos, credenciales y
+puertos. Los archivos privados `evidence/redacted.json`,
+`evidence/csi-*/run/report/` y `evidence/SHA256SUMS` están en
+`/var/tmp/lk-e01-csi.lPmd3kQf/`. SHA-256 del manifiesto
+`8ff257a18fb1af65e84d63b92cace1f252f86cf907adfbf2f1c15adbbda1e655`.
+
+#### Recuperación con kube-proxy externo
+
+| Grupo | IDs | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| E31 | 468 | La [prueba original](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/service.go#L1207-L1238) creó dos Services y reemplazó los tres Pods de kube-proxy. Ambos Services se recuperaron. El tráfico HTTP independiente a la ClusterIP funcionó desde cada nodo antes y después del reemplazo. | 0 / 0 |
+
+La omisión anterior se debía a que hacían falta Pods de kube-proxy que
+se pudieran eliminar. Iniciar tres máquinas pequeñas nuevas con crun y
+red integrada, con `--service-dataplane=external` en todas desde el inicio.
+Comprobar la API, las anotaciones de los nodos y la ausencia de cadenas
+integradas de Services. Ejecutar en `kube-system` un DaemonSet con la
+etiqueta `k8s-app=kube-proxy`, la
+[configuración de reenvío externo](../kubernetes-integrations.md#reenvío-externo-de-tráfico-de-services),
+permisos específicos para el proxy, acceso directo a la API, modo
+iptables y `10.42.0.0/16`. El manifiesto de la imagen amd64 v1.33.13 fue
+`171a0f7b9dc6ee8887456ace20d2bd4a278ea1656c6d029d4d1a750d9af949dd`.
+Las seis instancias del proxy sincronizaron los ServiceCIDR. El ejecutor
+etiqueta el perfil de aprovisionamiento como integrado. Acreditar este
+resultado solo a E-proxy.
+
+El proceso auxiliar de LAN privada se detuvo durante la preparación.
+Se reiniciaron ese proceso y el espejo de imágenes antes de comprobar
+el tráfico. La única ejecución en vivo duró 36 segundos según el
+ejecutor. La limpieza retiró las máquinas, credenciales y procesos
+auxiliares y liberó todos los puertos. Los archivos privados
+`REPORT.md`, `proxy.yaml`, `evidence/replacement`,
+`attempts/test-01/out/report/` y `CONTENTS.sha256` están en
+`/var/tmp/lk468.ApORqfZ4/`. SHA-256 del manifiesto
+`b02506cadec9408c68d469d0d10142128381b9676b6cbb158db6eec28a0f1ad9`.
+
+### Seguimiento de almacenamiento P0
+
+Ejecutar solo casos fallidos u omitidos y los controles específicos para
+evaluar un cambio. Reservar las baterías completas para la ejecución
+final. Se usaron las mismas herramientas v1.37.3, la semilla 137003 y
+un proceso. Las selecciones individuales de 1211, 1212, 1300 y 468 y
+la conjunta de 1211 y 1212 coincidieron en las dos fases JUnit en seco.
+
+| Grupo | Reproducción y cambio | Evaluación para la publicación |
+| --- | --- | --- |
+| E04 · 1211 | Dos regresiones locales reprodujeron llamadas de limpieza para un volumen sin preparar y un segundo consumidor inexistente. `ef400e19` retira la nueva entrada del registro solo tras un [error definitivo de preparación](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/csi/csi_client.go#L899-L922). | Incluir para evitar llamadas innecesarias al controlador y bloqueos de limpieza. Riesgo moderado si el controlador informa de un fallo mientras sigue trabajando. Una entrada previa, un montaje visible, una inspección fallida o un error incierto conservan la recuperación. |
+| E02 · 1300 | Una solicitud ocupada provocaba un retorno anticipado antes de evaluar el [relevo por prioridad](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/readwriteoncepod.go#L134-L188). `c6a54670` comprueba si todos los titulares de menor prioridad pueden desalojarse en el mismo nodo apto. | Incluir para permitir el relevo por prioridad. Riesgo moderado de interrumpir un escritor en ejecución. Exigir registro del controlador, identidades de solicitudes válidas y liberación confirmada. Respetar la igualdad de prioridad, Never y las restricciones de asignación y proteger los Pods ajenos. |
+
+Las 25 pruebas del agente CSI cubrieron el reinicio, la preparación
+compartida y una preparación correcta tras tres tiempos de espera agotados.
+Las 123 pruebas del planificador y del controlador CSI incluyeron una
+nominación fallida antes de la corrección. Dos regresiones adicionales
+detectaron desalojos pese a la ausencia del controlador o a un UID de
+solicitud obsoleto durante el desarrollo. Las 12 comprobaciones específicas
+pasaron juntas en `c6a54670`.
+
+#### Referencia de escritura exclusiva · `1f29e5da`
+
+| Grupo | IDs | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| E02 | 1300 | El Pod de prioridad 1000 con PreemptLowerPriority esperó 300 segundos sin nominación ni desalojo del titular de prioridad 0. Las 15 muestras mostraron el conflicto. | 1 / 1 |
+
+La extensión CSI nueva usó hostpath 1.17.1 en lk3 y el controlador del
+entorno en lk2. La limpieza eliminó al titular tras fallar la comprobación.
+El primer montaje se retiró 61 ms antes de publicar el segundo. Entonces
+arrancó el nuevo Pod. Se retiraron los recursos de prueba, montajes y
+máquinas y se liberaron los puertos. Los archivos privados
+`evidence/redacted.json`, `evidence/trace.json` y `evidence/SHA256SUMS`
+están en `/var/tmp/lk-e02-1300.afzaXrra/`. SHA-256 del manifiesto
+`7b088c10f419db36ee2e6fb0c4cc6931eda571116fbeb4823491c75cc8320271`.
+
+#### Referencia de simulación CSI · `1f29e5da`
+
+La primera comprobación de capacidad devolvió 1 al aparecer un
+compilador. Una espera dedicada a la capacidad terminó con 143 tras
+45 muestras. Ninguna inició la prueba. La comprobación siguiente
+pasó. En la única ejecución en vivo, el proxy falló al comprobar
+hostPath. Crear el directorio vacío `/var/lib/kubelet/pods` propiedad
+de root que faltaba en las tres máquinas pequeñas desechables permitió
+el registro. La prueba solo usó el simulador integrado de Kubernetes.
+
+| Grupo | IDs | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| E04 | 1211, 1212 | En 1211 hubo dos respuestas InvalidArgument y luego una llamada inesperada para retirar la preparación. En 1212 hubo tres respuestas DeadlineExceeded y 146 pares correctos de preparación y publicación. El Pod no llegó a Running en 300 segundos. | 1 / 1 |
+
+Los 429 registros RPC coincidieron entre JUnit y el registro e2e.
+En 1212 las 1220 muestras del registro mostraron directorios sin montajes
+en las rutas de preparación y destino. La limpieza retiró la publicación
+y la preparación correctamente. El [simulador original](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/drivers/csi-test/mock/service/node.go#L200-L234)
+registra una ruta. El [manifiesto del proxy](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/testing-manifests/storage-csi/mock/csi-mock-proxy.yaml#L109-L114)
+explica por qué no aparece el montaje. Conservar la [comprobación de montaje del nodo](../../../src/kube/agent/csi/subpath.rs#L37-L61).
+Permitir que una carga escribiera en un directorio normal podría causar
+pérdida de datos. Revisar 1212 cuando el entorno permita combinar tiempos
+de espera inyectados en la preparación con un montaje de publicación real.
+
+Se eliminaron los recursos y las máquinas y se liberaron los 11 puertos.
+Los archivos privados `REPORT.md`, `redacted.json`,
+`attempts/E04-03/out/report/` y `CONTENTS.sha256` están en
+`/var/tmp/lk13a-e04-1f29e5da.JpFNGepc/`. SHA-256 del manifiesto
+`7e712143c397ed4af071da5b453ab02967af74bbaddc9d80f37e27227db6d751`.
+
+#### Repetición de simulación CSI · `ef400e19`
+
+Dos entornos pequeños nuevos usaron el mismo perfil y el árbol de
+publicación verificado `c54bae8ecf6b7787b4a294eb6a9c739ea90e661f`.
+
+```text
+litek8s   60505580dd47c43d503998fdf6879c29a7b8e05021bd85ec54662ae1b5329526
+shim      e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4
+```
+
+| Grupo | IDs | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| E04 | 1211, 1212 | 1211 pasó. En 1212 se repitieron los tres tiempos de espera agotados, 146 pares correctos de preparación y publicación, ningún montaje visible y 300 segundos esperando a Running. El conjunto falló. | 1 / 1 |
+| E04 aislado | 1211 | Volvió a pasar. En ambos intentos, tras dos respuestas InvalidArgument no hubo llamadas para publicar, retirar la publicación ni retirar la preparación. | 0 / 0 |
+
+El primer observador falló durante la preparación de la prueba conjunta.
+Su sustituto capturó todas las RPC de volumen de la carga y coincidió
+con el registro del fallo original. El observador independiente terminó
+con código cero. En 1212 el mensaje de espera indicó el error de montaje.
+Ninguna API de eventos mostró FailedMount. Investigar por separado la
+notificación de eventos con un controlador que falle en un montaje real.
+La falta del evento no causó la espera a Running.
+
+Se liberaron ambos entornos y 22 puertos. Se verificaron las 9431 entradas
+del manifiesto. Los archivos privados `REPORT.md`, `attempts/E04-01/out/report/`,
+`standalone/attempts/E04-01/out/report/` y `CONTENTS.sha256` están en
+`/var/tmp/lk13a-ef400e19.3oURnX3x/`. SHA-256 del manifiesto
+`1130fe09081cb9f78a41bb015d7b08c9748f056d3e719dbe66fee6d98c725071`.
+
+#### Repetición de escritura exclusiva · `c6a54670`
+
+La compilación de Fedora coincidió con el árbol Git
+`5fef042898b3893c4280e6de17e0c892e4ea6905`, verificado localmente
+con `c6a54670`. Se transfirió el parche de código sin los metadatos del
+commit. Las tres máquinas nuevas coincidieron con el servidor Rust
+1.100.1 musl PGO y el mismo shim. La misma extensión CSI ejecutó solo
+el caso en serie.
+
+```text
+litek8s   bcad2bb278dd5c4c6b47cfc2ad95ece29647ba4b15d98ca6da3a15ccfe821215
+shim      e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4
+```
+
+| Grupo | IDs | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| E02 | 1300 | El Pod de prioridad 1000 desalojó al de prioridad 0. El Pod de menor prioridad recreado esperó a que se eliminara el nuevo titular antes de ejecutarse. | 0 / 0 |
+
+La prueba desplegó su propio controlador en lk2. Tres ciclos consecutivos
+de publicación y retirada y las observaciones de los montajes en las
+máquinas no mostraron escritores simultáneos. La eliminación del PVC
+tardó 86,055 segundos. El PV se liberó y se eliminó. Se retiraron los
+recursos y las máquinas. Los archivos privados `evidence/audit.log`,
+`evidence/1300/run/report/` y `CONTENTS.sha256` están en
+`/var/tmp/lk13a-c6a54670.uMWMuHqd/`. SHA-256 del manifiesto
+`8f4abb2a103dee84f5fddd45aee70fab60756ecc1ad905186d9a021a3cfcb6a0`.
+
+#### Capacidad para la actualización
+
+A las 23:43 UTC la comprobación de B06 para 343 devolvió 2. Había
+otras tres máquinas. La CPU inactiva fue del 93,48 %, la carga de un
+minuto de 2,58 y la presión de CPU de diez segundos de 1,43. No se creó
+ninguna máquina para la actualización. El caso 344 ya tenía un éxito
+histórico y se dejó fuera del diagnóstico. Los archivos privados
+`evidence/B06/initial/gate.json` y `CONTENTS.sha256` están en
+`/var/tmp/lk13a-b06-343.NiIg6466/`. SHA-256 del manifiesto
+`e1d0b8e59a541b9e61712e296e3adccb45d5624ab8ec863ced135eacf24dc262`.
+
+### Punto de control
+
+**906 de 2744 casos tienen un éxito verificado entre revisiones de litek8s.**
+Reservarlos durante el diagnóstico. La campaña tiene 158 éxitos distintos.
+De ellos, 113 coinciden con los [861 éxitos históricos acreditados](../../../compat/NONCONFORMANCE.md)
+y 45 son nuevos. El total incluye 54 de las primeras 69 comprobaciones.
+El caso 1534 sigue sin verificar porque la ejecución original omitió el
+aprovisionamiento. El intento interrumpido de 1299 no suma un éxito a la
+campaña.
+
+| Ámbito | Con éxito | Sin éxito | Total |
+| --- | ---: | ---: | ---: |
+| Integrado | 763 | 407 | 1170 |
+| Ampliado | 143 | 156 | 299 |
+| Subtotal planificado | 906 | 563 | 1469 |
+| Revisión | 0 | 1275 | 1275 |
+
+Entre los casos sin éxito, **89 casos P0 del plan** fallaron previamente.
+Otros 99 casos P0 con fallos u omisiones requieren revisión antes de
+seleccionarlos, incluidas 81 omisiones. Estas cifras usan el resultado
+evaluado de amd64 y los informes de ejecuciones completas de la campaña,
+contando cada ID una vez. Las comprobaciones de capacidad, las comparaciones
+con Kubernetes estándar y las selecciones en seco no suman éxitos.
+
+Por compilación, en `1f29e5da` pasaron 50 casos, fallaron 1211, 1212
+y 1300 y hubo un intento interrumpido de 1299. En `ef400e19` pasó 1211
+por separado y siguió fallando 1212. En `c6a54670` se ejecutó en vivo
+únicamente 1300 y pasó. **Quedan 2743 IDs sin verificar en esa compilación.**
+No se han aceptado omisiones ni exclusiones para la publicación.
+
+La **siguiente ejecución** es 343 por separado con Fedora en reposo.
+Mientras la capacidad lo impida, investigar 169 con aprobación y emisión
+reales de un certificado a partir de una CSR y una petición del cliente.
+Mantener visibles los [casos de Services pendientes](#comportamiento-de-services-pendiente)
+448, 412, 415 y 417. Seleccionar solo fallos u omisiones de alta prioridad
+y las comprobaciones necesarias para verificar cada cambio. Reservar las
+ejecuciones completas para el final. Estas cifras no acreditan casos en
+la compilación final ni en la verificación separada de los 462 casos
+de conformidad.
