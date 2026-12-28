@@ -1,0 +1,30 @@
+{
+  "executed": false,
+  "manifest": {
+    "actors": "88795cb0f6c338893d6301fa161724934dfd43040e04aa9ddc47f14a02b3dc48",
+    "git": "97b262a6299313508bf8aab0bcad0f7251bd0aabfd6d27ba044a2c9b4a423433",
+    "openssl": "7280512cd6c663bb24559433318a333a27487ebdec8be33bb3328ec8546a44ca",
+    "recipe": {
+      "architecture": "x86_64",
+      "fixtures": {
+        "cancel": "be1627f24a532530e7513ef0d8d47123089af4b65f57505fbf93af0e4fef8f57",
+        "expire": "db04dbcdaff47dd65037e3300aa21c9a32cff8f40d8d3fd14191d7f8f5d573cc",
+        "fail": "90b9ce3ae1f958064fcb1cf3d2fdb2c83aba6ebbf13fd63c5aebe23d011ab9c0",
+        "missing": "ea4d93d5e06210aefbb90c721b9900ea0595e2d3a92be641482b9f2ff97c7e1f",
+        "partition": "f2436e7e33f47aec10ecaca4a3fcd148862c033f4ecc70e4c61342886244d2ea",
+        "pass": "19e4a0351dc3988d4e90afa2682454d70651840411e8bc34093199c3546bced5"
+      },
+      "guest": "4f4073c29ca667ab18738d7778a87996deb1307dd2fef1d6bb07903940477b01",
+      "host": "e65ca2356d6deeaf9f1c63fae44b1d2f0b0d7fb2ee0f93a324d6f5c1ff41c57d",
+      "initrd": "31e083fe5a0eac61618f10de3b6e718f7463fe600dbf34439a72c94e0ccb0adb",
+      "inventory": "77ef5c9ab303fc0cd5e87e66802d410f681fe6cb093b1e2f1b55537e11fb4c99",
+      "kernel": "873e0d21a2ab30d22e60529865381218d927cbf69c7b544eccc23b8dfd0bd279",
+      "runtime": "qemu-kvm/no-nic",
+      "stager": "5e94cc2bee63ca37fda611ec2ee880c36c19368f4c35c560e75f128417aa80b0",
+      "vmm": "c4f7078e00d65df738e446945417e44a1a7ed9d90e644c5298446581485fa508"
+    },
+    "supervisor": "7f224e9689423165632f43ecabbce59c8b9b879bcaf3e08640164cd3830af155"
+  },
+  "sha256": "77403f9a577a613a6261655813fd1fe97146a298e652cd646fd4e516bdbd5872",
+  "siteQualified": false
+}

@@ -1,0 +1,567 @@
+{
+  "executed": true,
+  "manifest": {
+    "architecture": "x86_64",
+    "fixtures": {
+      "cancel": "be1627f24a532530e7513ef0d8d47123089af4b65f57505fbf93af0e4fef8f57",
+      "expire": "db04dbcdaff47dd65037e3300aa21c9a32cff8f40d8d3fd14191d7f8f5d573cc",
+      "fail": "90b9ce3ae1f958064fcb1cf3d2fdb2c83aba6ebbf13fd63c5aebe23d011ab9c0",
+      "missing": "ea4d93d5e06210aefbb90c721b9900ea0595e2d3a92be641482b9f2ff97c7e1f",
+      "partition": "f2436e7e33f47aec10ecaca4a3fcd148862c033f4ecc70e4c61342886244d2ea",
+      "pass": "19e4a0351dc3988d4e90afa2682454d70651840411e8bc34093199c3546bced5"
+    },
+    "guest": "4f4073c29ca667ab18738d7778a87996deb1307dd2fef1d6bb07903940477b01",
+    "host": "e65ca2356d6deeaf9f1c63fae44b1d2f0b0d7fb2ee0f93a324d6f5c1ff41c57d",
+    "initrd": "31e083fe5a0eac61618f10de3b6e718f7463fe600dbf34439a72c94e0ccb0adb",
+    "inventory": "77ef5c9ab303fc0cd5e87e66802d410f681fe6cb093b1e2f1b55537e11fb4c99",
+    "kernel": "873e0d21a2ab30d22e60529865381218d927cbf69c7b544eccc23b8dfd0bd279",
+    "runtime": "qemu-kvm/no-nic",
+    "stager": "5e94cc2bee63ca37fda611ec2ee880c36c19368f4c35c560e75f128417aa80b0",
+    "vmm": "c4f7078e00d65df738e446945417e44a1a7ed9d90e644c5298446581485fa508"
+  },
+  "runs": [
+    {
+      "assignment": {
+        "architecture": "x86_64",
+        "attempt": "4343d77eb8178d74aa3725830c34b690",
+        "boot": "e7171cdb-f32e-4d77-aebd-3734761e3dd1",
+        "candidate": "19e4a0351dc3988d4e90afa2682454d70651840411e8bc34093199c3546bced5",
+        "dependencies": {
+          "lockfile": "dc1d4d3be0607a1371e082f03d41fd3ae0500f7807c7df368e16a606df93c5de",
+          "vendor": "85699e8f28241200e24b3eb5c80129f7c81e4c6c05dacc0d55f3a47de043656d"
+        },
+        "expiresAt": 1798448613,
+        "generation": 1,
+        "image": "81715d7795a0291b28b1255c5c25cbf6dc8918cab5fa4b75a614385c4e08da77",
+        "inventory": "77ef5c9ab303fc0cd5e87e66802d410f681fe6cb093b1e2f1b55537e11fb4c99",
+        "issuedAt": 1798448523,
+        "limits": {
+          "cpu": 2,
+          "maximumMicros": 1,
+          "memoryMiB": 3072,
+          "outputBytes": 32768,
+          "processes": 48,
+          "scratchMiB": 128,
+          "seconds": 90
+        },
+        "recipient": "user/disposable",
+        "runtimeQualification": "8b686a1ed4c020fc3449b96729b44d3edffa897633603cdcf7ff0d2c5a38d335"
+      },
+      "observation": {
+        "payload": {
+          "authorized": true,
+          "hostCpuAndMemory": "wait4",
+          "outcome": "passed",
+          "report": "20c9bf02ef830e955e28523b2d40bdfe3725f6e0a60cf2cf11261187d01121d1",
+          "scope": "synthetic-only",
+          "scratchAndProcessCounts": "upper-bounds",
+          "vmExit": 0
+        },
+        "signature": "a9d70905394e24361bd6c407f9d89c84f40fbed4004baeede14698c253f0c4d38069cf3ccc5bcd190711471c1c9b8a7bd3830291ec9c469c15cd4b735a4b0105"
+      },
+      "report": {
+        "payload": {
+          "assignment": "168d40bca901378556aa065c615a390ea11059a5f79a6754e238e81b1da3d154",
+          "boot": "e7171cdb-f32e-4d77-aebd-3734761e3dd1",
+          "cancelled": false,
+          "costMicros": 0,
+          "cpuMillis": 3841,
+          "credentials": 0,
+          "dedicatedMicrovm": true,
+          "destroyed": true,
+          "destroyedAt": 1798448527,
+          "exitCode": 0,
+          "hostLeaseEnforced": true,
+          "interfaces": 0,
+          "outboundBytes": 0,
+          "outputBytes": 409,
+          "peakMemoryBytes": 2239524864,
+          "peakProcesses": 48,
+          "peakScratchBytes": 134217728,
+          "privateScratch": true,
+          "readOnlyInputs": true,
+          "startedAt": 1798448523
+        },
+        "signature": "b365c0562f4a6e47a8cf6a841fc9256badd66e1b9184a876cba7693167535411ecc0debd8d9f3fe859a4a0435529340d333638807709f0b72dde74da7e6acd03"
+      },
+      "source": {
+        "payload": {
+          "case": "pass",
+          "files": {
+            "Cargo.lock": "dc1d4d3be0607a1371e082f03d41fd3ae0500f7807c7df368e16a606df93c5de",
+            "Cargo.toml": "23885b1ae68d7d76a0de8830a32b0447e12737cdbc98a1ec656164fee649ab65",
+            "prepare.rs": "e390c8066b25b9c3da2d34c6b995f94943a5416391705ebddc4fe92b3d30144b",
+            "src/lib.rs": "78cfee8b7b66ca9c1bc9b1ecafeed72b538669e3820c7f62de502c80c91c9d15",
+            "vendor/Cargo.toml": "28378d00ffa44c29cc145f90347402a968cf4887d1801f5dc9251fbdf7118fb5",
+            "vendor/src/lib.rs": "71e02a13f085c50e0b8da1f8940ec81c863828650a139779fed32a85b5db4e12"
+          },
+          "lockfile": "dc1d4d3be0607a1371e082f03d41fd3ae0500f7807c7df368e16a606df93c5de",
+          "patch": "e3e8ae4e32818f72bd07c5504262c77f389f43fcaf4afbf20487db0719d3e708",
+          "recipe": [
+            "cargo",
+            "test",
+            "--locked",
+            "--offline"
+          ],
+          "reviewed": "78cfee8b7b66ca9c1bc9b1ecafeed72b538669e3820c7f62de502c80c91c9d15",
+          "source": "40c9bd0475f6f662c0cb21ea7ff0ad2b58ae0dddb3c50280bb7da3e1798f8578",
+          "vendor": "85699e8f28241200e24b3eb5c80129f7c81e4c6c05dacc0d55f3a47de043656d"
+        },
+        "signature": "3d8b68298c76849532db9be39f7ad88b4254e8df6ab0cd500e481f028c92a269b37f05af86094a638399486e8f68baf901bf16c3995a441e29da695d4e9db00f"
+      }
+    },
+    {
+      "assignment": {
+        "architecture": "x86_64",
+        "attempt": "645ef436e089dc13649a0635876f2b27",
+        "boot": "bda7f3c9-f89e-4fde-895b-c900e2f9814c",
+        "candidate": "90b9ce3ae1f958064fcb1cf3d2fdb2c83aba6ebbf13fd63c5aebe23d011ab9c0",
+        "dependencies": {
+          "lockfile": "dc1d4d3be0607a1371e082f03d41fd3ae0500f7807c7df368e16a606df93c5de",
+          "vendor": "85699e8f28241200e24b3eb5c80129f7c81e4c6c05dacc0d55f3a47de043656d"
+        },
+        "expiresAt": 1798448622,
+        "generation": 1,
+        "image": "76bdc8bbe18d5e4589a93f0724202f0afdb69765e87b047054339bfafc6b0eef",
+        "inventory": "77ef5c9ab303fc0cd5e87e66802d410f681fe6cb093b1e2f1b55537e11fb4c99",
+        "issuedAt": 1798448532,
+        "limits": {
+          "cpu": 2,
+          "maximumMicros": 1,
+          "memoryMiB": 3072,
+          "outputBytes": 32768,
+          "processes": 48,
+          "scratchMiB": 128,
+          "seconds": 90
+        },
+        "recipient": "user/disposable",
+        "runtimeQualification": "8b686a1ed4c020fc3449b96729b44d3edffa897633603cdcf7ff0d2c5a38d335"
+      },
+      "observation": {
+        "payload": {
+          "authorized": true,
+          "hostCpuAndMemory": "wait4",
+          "outcome": "failed-test",
+          "report": "69a1942b4ac6110677c043e220249e99ea9681a5dec62f60f31f20ca4b8b414a",
+          "scope": "synthetic-only",
+          "scratchAndProcessCounts": "upper-bounds",
+          "vmExit": 0
+        },
+        "signature": "867955de9db777746adfe8a4077d3fa800497c6c698506d611d611db44161ef5c1d3d4447c3bb485bccfe1a0c6a84176abd845998c27d425511a44311eaeb404"
+      },
+      "report": {
+        "payload": {
+          "assignment": "fadf5593ad8badf2e2635c3e114197905a074b4baec7153085508d93ea344598",
+          "boot": "bda7f3c9-f89e-4fde-895b-c900e2f9814c",
+          "cancelled": false,
+          "costMicros": 0,
+          "cpuMillis": 2893,
+          "credentials": 0,
+          "dedicatedMicrovm": true,
+          "destroyed": true,
+          "destroyedAt": 1798448534,
+          "exitCode": 1,
+          "hostLeaseEnforced": true,
+          "interfaces": 0,
+          "outboundBytes": 0,
+          "outputBytes": 724,
+          "peakMemoryBytes": 2235375616,
+          "peakProcesses": 48,
+          "peakScratchBytes": 134217728,
+          "privateScratch": true,
+          "readOnlyInputs": true,
+          "startedAt": 1798448532
+        },
+        "signature": "889e3e8d7de0508d4222c1f24679d0c60ff0cbff087dc419ccc348a5aaa0a1eb84f60fabb0f86e5d0ea5a5a44a4543bc4962a854491c3ab03700b1c9dbabe70a"
+      },
+      "source": {
+        "payload": {
+          "case": "fail",
+          "files": {
+            "Cargo.lock": "dc1d4d3be0607a1371e082f03d41fd3ae0500f7807c7df368e16a606df93c5de",
+            "Cargo.toml": "23885b1ae68d7d76a0de8830a32b0447e12737cdbc98a1ec656164fee649ab65",
+            "prepare.rs": "e390c8066b25b9c3da2d34c6b995f94943a5416391705ebddc4fe92b3d30144b",
+            "src/lib.rs": "a8549f297a5f319228a1a275fe2b029a08eaf961f94e731a2ccd559bccf016d9",
+            "vendor/Cargo.toml": "28378d00ffa44c29cc145f90347402a968cf4887d1801f5dc9251fbdf7118fb5",
+            "vendor/src/lib.rs": "71e02a13f085c50e0b8da1f8940ec81c863828650a139779fed32a85b5db4e12"
+          },
+          "lockfile": "dc1d4d3be0607a1371e082f03d41fd3ae0500f7807c7df368e16a606df93c5de",
+          "patch": "23083c9a397cef37c773bf15f300e1530b82adfa2612e8c0a5331139933b4411",
+          "recipe": [
+            "cargo",
+            "test",
+            "--locked",
+            "--offline"
+          ],
+          "reviewed": "a8549f297a5f319228a1a275fe2b029a08eaf961f94e731a2ccd559bccf016d9",
+          "source": "40c9bd0475f6f662c0cb21ea7ff0ad2b58ae0dddb3c50280bb7da3e1798f8578",
+          "vendor": "85699e8f28241200e24b3eb5c80129f7c81e4c6c05dacc0d55f3a47de043656d"
+        },
+        "signature": "638512a5d4ce8134e8fc8f1689b22ed25bcb093667524e5375bc13ef3c312eb6cee3c2d82531dddb5dc27c965b50dab0216e5035d4ac6949982652247a5cb506"
+      }
+    },
+    {
+      "assignment": {
+        "architecture": "x86_64",
+        "attempt": "ba54ab66a35fc3f7387dfa7ea0a6e3b8",
+        "boot": "a8acffd4-2932-46e4-b7d4-a677c5fafbfd",
+        "candidate": "ea4d93d5e06210aefbb90c721b9900ea0595e2d3a92be641482b9f2ff97c7e1f",
+        "dependencies": {
+          "lockfile": "dc1d4d3be0607a1371e082f03d41fd3ae0500f7807c7df368e16a606df93c5de",
+          "vendor": "2cdd4bafc2726f7f463437679f941711e8b25ae682afbdb81738a97c14201db8"
+        },
+        "expiresAt": 1798448629,
+        "generation": 1,
+        "image": "912843258ed55f854f9c1957b6ccde90ad44675c5afeaaa75a475eb8b1b482cf",
+        "inventory": "77ef5c9ab303fc0cd5e87e66802d410f681fe6cb093b1e2f1b55537e11fb4c99",
+        "issuedAt": 1798448539,
+        "limits": {
+          "cpu": 2,
+          "maximumMicros": 1,
+          "memoryMiB": 3072,
+          "outputBytes": 32768,
+          "processes": 48,
+          "scratchMiB": 128,
+          "seconds": 90
+        },
+        "recipient": "user/disposable",
+        "runtimeQualification": "8b686a1ed4c020fc3449b96729b44d3edffa897633603cdcf7ff0d2c5a38d335"
+      },
+      "observation": {
+        "payload": {
+          "authorized": true,
+          "hostCpuAndMemory": "wait4",
+          "outcome": "missing-package",
+          "report": "59c803d4c74b7befd4c0b836fff18e803402bc45a3d05ca3cf6841c606692084",
+          "scope": "synthetic-only",
+          "scratchAndProcessCounts": "upper-bounds",
+          "vmExit": 0
+        },
+        "signature": "566094c107635497b8780b96453a63250dad49dd81746a642c7531e39826917bc4cf6b261fa54d74ede8553f694a9ce0b701860fb28e02c587d5c2a460eb560f"
+      },
+      "report": {
+        "payload": {
+          "assignment": "0b8d8927709e6550a39fb1eb0f15e111d1c70dfa6f171263ddc0b4a99cb6f525",
+          "boot": "a8acffd4-2932-46e4-b7d4-a677c5fafbfd",
+          "cancelled": false,
+          "costMicros": 0,
+          "cpuMillis": 3127,
+          "credentials": 0,
+          "dedicatedMicrovm": true,
+          "destroyed": true,
+          "destroyedAt": 1798448542,
+          "exitCode": 1,
+          "hostLeaseEnforced": true,
+          "interfaces": 0,
+          "outboundBytes": 0,
+          "outputBytes": 309,
+          "peakMemoryBytes": 2235232256,
+          "peakProcesses": 48,
+          "peakScratchBytes": 134217728,
+          "privateScratch": true,
+          "readOnlyInputs": true,
+          "startedAt": 1798448539
+        },
+        "signature": "8c43c7e9f5663cab7d25dc151fda157dc499e2d217d9cd63b725a1052b373930717a594c5e29ee5b0c7fd220dd0e282193d113eff3f23ec15e5bc85a6913e308"
+      },
+      "source": {
+        "payload": {
+          "case": "missing",
+          "files": {
+            "Cargo.lock": "dc1d4d3be0607a1371e082f03d41fd3ae0500f7807c7df368e16a606df93c5de",
+            "Cargo.toml": "23885b1ae68d7d76a0de8830a32b0447e12737cdbc98a1ec656164fee649ab65",
+            "prepare.rs": "e390c8066b25b9c3da2d34c6b995f94943a5416391705ebddc4fe92b3d30144b",
+            "src/lib.rs": "78cfee8b7b66ca9c1bc9b1ecafeed72b538669e3820c7f62de502c80c91c9d15",
+            "vendor/src/lib.rs": "71e02a13f085c50e0b8da1f8940ec81c863828650a139779fed32a85b5db4e12"
+          },
+          "lockfile": "dc1d4d3be0607a1371e082f03d41fd3ae0500f7807c7df368e16a606df93c5de",
+          "patch": "e3e8ae4e32818f72bd07c5504262c77f389f43fcaf4afbf20487db0719d3e708",
+          "recipe": [
+            "cargo",
+            "test",
+            "--locked",
+            "--offline"
+          ],
+          "reviewed": "78cfee8b7b66ca9c1bc9b1ecafeed72b538669e3820c7f62de502c80c91c9d15",
+          "source": "40c9bd0475f6f662c0cb21ea7ff0ad2b58ae0dddb3c50280bb7da3e1798f8578",
+          "vendor": "2cdd4bafc2726f7f463437679f941711e8b25ae682afbdb81738a97c14201db8"
+        },
+        "signature": "97d3323d0adaeb4fe8b44f223f046cf24479af8c628d43b4d513db0616e822dafd7d1ec2b06b802d5ecd1c2759d38154c4f5128c11c8b2a895e124e265223e04"
+      }
+    },
+    {
+      "assignment": {
+        "architecture": "x86_64",
+        "attempt": "f25863aac38ff99272976ceda2ff9343",
+        "boot": "360425f7-fa29-499d-8220-2926300f8595",
+        "candidate": "be1627f24a532530e7513ef0d8d47123089af4b65f57505fbf93af0e4fef8f57",
+        "dependencies": {
+          "lockfile": "dc1d4d3be0607a1371e082f03d41fd3ae0500f7807c7df368e16a606df93c5de",
+          "vendor": "85699e8f28241200e24b3eb5c80129f7c81e4c6c05dacc0d55f3a47de043656d"
+        },
+        "expiresAt": 1798448639,
+        "generation": 1,
+        "image": "bc59f89598f4720c0fd6bccf24c6f78aa731c510e5bc4cf814f940e80fd0f571",
+        "inventory": "77ef5c9ab303fc0cd5e87e66802d410f681fe6cb093b1e2f1b55537e11fb4c99",
+        "issuedAt": 1798448549,
+        "limits": {
+          "cpu": 2,
+          "maximumMicros": 1,
+          "memoryMiB": 3072,
+          "outputBytes": 32768,
+          "processes": 48,
+          "scratchMiB": 128,
+          "seconds": 90
+        },
+        "recipient": "user/disposable",
+        "runtimeQualification": "8b686a1ed4c020fc3449b96729b44d3edffa897633603cdcf7ff0d2c5a38d335"
+      },
+      "observation": {
+        "payload": {
+          "authorized": false,
+          "hostCpuAndMemory": "wait4",
+          "outcome": "cancelled",
+          "report": "1d3b3d3adb7ddf8c67049c3eddf6525fc65e598c300878c3a6f21f671c4b3030",
+          "scope": "synthetic-only",
+          "scratchAndProcessCounts": "upper-bounds",
+          "vmExit": -9
+        },
+        "signature": "e5f8a70141ad0e92a7eef58d7e6ac1cafbe501c0e0631319572a199fad6ee6079d3ae10fe57a49767a012f9e5b01aa2a58185c4849835f221a24194b985a0c0e"
+      },
+      "report": {
+        "payload": {
+          "assignment": "e3567234895f62d57e79ffeba6ea52a13ef012c512106ef95f2600d76e56e1a0",
+          "boot": "360425f7-fa29-499d-8220-2926300f8595",
+          "cancelled": true,
+          "costMicros": 0,
+          "cpuMillis": 3508,
+          "credentials": 0,
+          "dedicatedMicrovm": true,
+          "destroyed": true,
+          "destroyedAt": 1798448552,
+          "exitCode": 1,
+          "hostLeaseEnforced": true,
+          "interfaces": 0,
+          "outboundBytes": 0,
+          "outputBytes": 0,
+          "peakMemoryBytes": 2242174976,
+          "peakProcesses": 48,
+          "peakScratchBytes": 134217728,
+          "privateScratch": true,
+          "readOnlyInputs": true,
+          "startedAt": 1798448549
+        },
+        "signature": "2d0fa6be43aae1d12959a811eb76c86c83cf7def1001993d514cf9342ed86883f59e8a223c7f12d16dec9578a5d5307110bfb4b466632cff2ca8e652003e820b"
+      },
+      "source": {
+        "payload": {
+          "case": "cancel",
+          "files": {
+            "Cargo.lock": "dc1d4d3be0607a1371e082f03d41fd3ae0500f7807c7df368e16a606df93c5de",
+            "Cargo.toml": "23885b1ae68d7d76a0de8830a32b0447e12737cdbc98a1ec656164fee649ab65",
+            "prepare.rs": "e390c8066b25b9c3da2d34c6b995f94943a5416391705ebddc4fe92b3d30144b",
+            "src/lib.rs": "78cfee8b7b66ca9c1bc9b1ecafeed72b538669e3820c7f62de502c80c91c9d15",
+            "vendor/Cargo.toml": "28378d00ffa44c29cc145f90347402a968cf4887d1801f5dc9251fbdf7118fb5",
+            "vendor/src/lib.rs": "71e02a13f085c50e0b8da1f8940ec81c863828650a139779fed32a85b5db4e12"
+          },
+          "lockfile": "dc1d4d3be0607a1371e082f03d41fd3ae0500f7807c7df368e16a606df93c5de",
+          "patch": "e3e8ae4e32818f72bd07c5504262c77f389f43fcaf4afbf20487db0719d3e708",
+          "recipe": [
+            "cargo",
+            "test",
+            "--locked",
+            "--offline"
+          ],
+          "reviewed": "78cfee8b7b66ca9c1bc9b1ecafeed72b538669e3820c7f62de502c80c91c9d15",
+          "source": "40c9bd0475f6f662c0cb21ea7ff0ad2b58ae0dddb3c50280bb7da3e1798f8578",
+          "vendor": "85699e8f28241200e24b3eb5c80129f7c81e4c6c05dacc0d55f3a47de043656d"
+        },
+        "signature": "03a40f3810dcaf70f08b14fc9dfaae792f5f73482f1ba2a91bb1aff0b4482f6976329020f14303d0711e840c1d4b60254b426208af6fd35623b1eac388a1120f"
+      }
+    },
+    {
+      "assignment": {
+        "architecture": "x86_64",
+        "attempt": "1a5c06748a2ffc796fdcb49735728b17",
+        "boot": "252fe990-8ec4-4c00-812e-3b324749352c",
+        "candidate": "db04dbcdaff47dd65037e3300aa21c9a32cff8f40d8d3fd14191d7f8f5d573cc",
+        "dependencies": {
+          "lockfile": "dc1d4d3be0607a1371e082f03d41fd3ae0500f7807c7df368e16a606df93c5de",
+          "vendor": "85699e8f28241200e24b3eb5c80129f7c81e4c6c05dacc0d55f3a47de043656d"
+        },
+        "expiresAt": 1798448647,
+        "generation": 1,
+        "image": "873267d73182b39191b717d80e80c3e8a953e8cd225443bf2659811aa56f9eb2",
+        "inventory": "77ef5c9ab303fc0cd5e87e66802d410f681fe6cb093b1e2f1b55537e11fb4c99",
+        "issuedAt": 1798448557,
+        "limits": {
+          "cpu": 2,
+          "maximumMicros": 1,
+          "memoryMiB": 3072,
+          "outputBytes": 32768,
+          "processes": 48,
+          "scratchMiB": 128,
+          "seconds": 90
+        },
+        "recipient": "user/disposable",
+        "runtimeQualification": "8b686a1ed4c020fc3449b96729b44d3edffa897633603cdcf7ff0d2c5a38d335"
+      },
+      "observation": {
+        "payload": {
+          "authorized": false,
+          "hostCpuAndMemory": "wait4",
+          "outcome": "expired",
+          "report": "2d590d9cd7987952b049ccb375266f587c8f382c692ee43f6209b53d0aa9bad7",
+          "scope": "synthetic-only",
+          "scratchAndProcessCounts": "upper-bounds",
+          "vmExit": -9
+        },
+        "signature": "1dc8aecccb98499f18816c5ae08e34fbbbab4c067a1a5a1fa0b7a2f66e2e99116fec5798eed21766aac795ba6e60b3821fdf6e0ede61ec71de99b7ac474c1608"
+      },
+      "report": {
+        "payload": {
+          "assignment": "d3d1d1a61d6670e79d9a114799b8370866f158516132e96d9b83e169db6850cc",
+          "boot": "252fe990-8ec4-4c00-812e-3b324749352c",
+          "cancelled": true,
+          "costMicros": 0,
+          "cpuMillis": 2218,
+          "credentials": 0,
+          "dedicatedMicrovm": true,
+          "destroyed": true,
+          "destroyedAt": 1798448560,
+          "exitCode": 1,
+          "hostLeaseEnforced": true,
+          "interfaces": 0,
+          "outboundBytes": 0,
+          "outputBytes": 0,
+          "peakMemoryBytes": 2240745472,
+          "peakProcesses": 48,
+          "peakScratchBytes": 134217728,
+          "privateScratch": true,
+          "readOnlyInputs": true,
+          "startedAt": 1798448557
+        },
+        "signature": "d2d548a003f80a1ee166f22ad8a53abb352ef8a6eeb005848eaa0279cfa611737f739e8415a6c7b1a68204fb1b22e50d14fef96814b8531b2f4d5043ee25ee0c"
+      },
+      "source": {
+        "payload": {
+          "case": "expire",
+          "files": {
+            "Cargo.lock": "dc1d4d3be0607a1371e082f03d41fd3ae0500f7807c7df368e16a606df93c5de",
+            "Cargo.toml": "23885b1ae68d7d76a0de8830a32b0447e12737cdbc98a1ec656164fee649ab65",
+            "prepare.rs": "e390c8066b25b9c3da2d34c6b995f94943a5416391705ebddc4fe92b3d30144b",
+            "src/lib.rs": "78cfee8b7b66ca9c1bc9b1ecafeed72b538669e3820c7f62de502c80c91c9d15",
+            "vendor/Cargo.toml": "28378d00ffa44c29cc145f90347402a968cf4887d1801f5dc9251fbdf7118fb5",
+            "vendor/src/lib.rs": "71e02a13f085c50e0b8da1f8940ec81c863828650a139779fed32a85b5db4e12"
+          },
+          "lockfile": "dc1d4d3be0607a1371e082f03d41fd3ae0500f7807c7df368e16a606df93c5de",
+          "patch": "e3e8ae4e32818f72bd07c5504262c77f389f43fcaf4afbf20487db0719d3e708",
+          "recipe": [
+            "cargo",
+            "test",
+            "--locked",
+            "--offline"
+          ],
+          "reviewed": "78cfee8b7b66ca9c1bc9b1ecafeed72b538669e3820c7f62de502c80c91c9d15",
+          "source": "40c9bd0475f6f662c0cb21ea7ff0ad2b58ae0dddb3c50280bb7da3e1798f8578",
+          "vendor": "85699e8f28241200e24b3eb5c80129f7c81e4c6c05dacc0d55f3a47de043656d"
+        },
+        "signature": "e1210b0159ff9f0636c2a811a83d465847f4cc2bee5e4fabbbd12fb33e53d6ce768866d9632dc34a7e9d9b663333e7d0413780f71cc66ed90c5a223b44814406"
+      }
+    },
+    {
+      "assignment": {
+        "architecture": "x86_64",
+        "attempt": "b9d35efeb50dbd962ec83c57cca4112a",
+        "boot": "dd05039b-292f-48ac-81a9-66301ddadf9c",
+        "candidate": "f2436e7e33f47aec10ecaca4a3fcd148862c033f4ecc70e4c61342886244d2ea",
+        "dependencies": {
+          "lockfile": "dc1d4d3be0607a1371e082f03d41fd3ae0500f7807c7df368e16a606df93c5de",
+          "vendor": "85699e8f28241200e24b3eb5c80129f7c81e4c6c05dacc0d55f3a47de043656d"
+        },
+        "expiresAt": 1798448655,
+        "generation": 1,
+        "image": "fbf469a9517a1c1d7314acdd6cb1cf1b2534744c1c7ab4f87b608a0399dbeebc",
+        "inventory": "77ef5c9ab303fc0cd5e87e66802d410f681fe6cb093b1e2f1b55537e11fb4c99",
+        "issuedAt": 1798448565,
+        "limits": {
+          "cpu": 2,
+          "maximumMicros": 1,
+          "memoryMiB": 3072,
+          "outputBytes": 32768,
+          "processes": 48,
+          "scratchMiB": 128,
+          "seconds": 90
+        },
+        "recipient": "user/disposable",
+        "runtimeQualification": "8b686a1ed4c020fc3449b96729b44d3edffa897633603cdcf7ff0d2c5a38d335"
+      },
+      "observation": {
+        "payload": {
+          "authorized": true,
+          "hostCpuAndMemory": "wait4",
+          "outcome": "lost-channel",
+          "report": "928cdeeaec89be434c5b1caa3ae4f3c853bf6db1e5bac26d8a90936fb2fe0dd2",
+          "scope": "synthetic-only",
+          "scratchAndProcessCounts": "upper-bounds",
+          "vmExit": -9
+        },
+        "signature": "d5a646dfd194e3b55832ea1da955c837f504782cae39cb2a7e6eacba3d82c9e9fbcb047af36de5cdc1a59067a6310ed433e75db0330748f2e62feb045a1fde0f"
+      },
+      "report": {
+        "payload": {
+          "assignment": "9514c084b657dc57d041e0d654193b85631241ed2f71be8dd86af5751dd71c63",
+          "boot": "dd05039b-292f-48ac-81a9-66301ddadf9c",
+          "cancelled": true,
+          "costMicros": 0,
+          "cpuMillis": 1983,
+          "credentials": 0,
+          "dedicatedMicrovm": true,
+          "destroyed": true,
+          "destroyedAt": 1798448567,
+          "exitCode": 1,
+          "hostLeaseEnforced": true,
+          "interfaces": 0,
+          "outboundBytes": 0,
+          "outputBytes": 0,
+          "peakMemoryBytes": 2236489728,
+          "peakProcesses": 48,
+          "peakScratchBytes": 134217728,
+          "privateScratch": true,
+          "readOnlyInputs": true,
+          "startedAt": 1798448565
+        },
+        "signature": "8721a16f9e516a1f4b082ba567e60b22bec91d6818caab2b38cdf952bd501f0e53b88dc418968a59463b7c6c409260943ca076891d40b487df1f62e188755306"
+      },
+      "source": {
+        "payload": {
+          "case": "partition",
+          "files": {
+            "Cargo.lock": "dc1d4d3be0607a1371e082f03d41fd3ae0500f7807c7df368e16a606df93c5de",
+            "Cargo.toml": "23885b1ae68d7d76a0de8830a32b0447e12737cdbc98a1ec656164fee649ab65",
+            "prepare.rs": "e390c8066b25b9c3da2d34c6b995f94943a5416391705ebddc4fe92b3d30144b",
+            "src/lib.rs": "78cfee8b7b66ca9c1bc9b1ecafeed72b538669e3820c7f62de502c80c91c9d15",
+            "vendor/Cargo.toml": "28378d00ffa44c29cc145f90347402a968cf4887d1801f5dc9251fbdf7118fb5",
+            "vendor/src/lib.rs": "71e02a13f085c50e0b8da1f8940ec81c863828650a139779fed32a85b5db4e12"
+          },
+          "lockfile": "dc1d4d3be0607a1371e082f03d41fd3ae0500f7807c7df368e16a606df93c5de",
+          "patch": "e3e8ae4e32818f72bd07c5504262c77f389f43fcaf4afbf20487db0719d3e708",
+          "recipe": [
+            "cargo",
+            "test",
+            "--locked",
+            "--offline"
+          ],
+          "reviewed": "78cfee8b7b66ca9c1bc9b1ecafeed72b538669e3820c7f62de502c80c91c9d15",
+          "source": "40c9bd0475f6f662c0cb21ea7ff0ad2b58ae0dddb3c50280bb7da3e1798f8578",
+          "vendor": "85699e8f28241200e24b3eb5c80129f7c81e4c6c05dacc0d55f3a47de043656d"
+        },
+        "signature": "ecb52252bfac6bc54c222e0cea892d60eeb3b1138c159dfd104d4be0a2dde408d1730ceb4f3058b90c2309b49f111e372329896d9e451382f387e7b712ee0802"
+      }
+    }
+  ],
+  "sha256": "8b686a1ed4c020fc3449b96729b44d3edffa897633603cdcf7ff0d2c5a38d335",
+  "siteQualified": false,
+  "sourceKey": "0936cc2dbcdb06b645a38ec4c99339ebbf3e8d95e0a90f593acb8c0465445b0d",
+  "supervisorKey": "9e3dfc64ee3504b2958f55f7a3495d70ae4638cade41eec9c62a2f1ab524f174"
+}

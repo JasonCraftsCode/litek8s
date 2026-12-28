@@ -1,0 +1,36 @@
+{
+  "verifiedHistoricalTrials": [
+    {
+      "case": "pass",
+      "boot": "e7171cdb-f32e-4d77-aebd-3734761e3dd1",
+      "outcome": "passed"
+    },
+    {
+      "case": "fail",
+      "boot": "bda7f3c9-f89e-4fde-895b-c900e2f9814c",
+      "outcome": "failed-test"
+    },
+    {
+      "case": "missing",
+      "boot": "a8acffd4-2932-46e4-b7d4-a677c5fafbfd",
+      "outcome": "missing-package"
+    },
+    {
+      "case": "cancel",
+      "boot": "360425f7-fa29-499d-8220-2926300f8595",
+      "outcome": "cancelled"
+    },
+    {
+      "case": "expire",
+      "boot": "252fe990-8ec4-4c00-812e-3b324749352c",
+      "outcome": "expired"
+    },
+    {
+      "case": "partition",
+      "boot": "dd05039b-292f-48ac-81a9-66301ddadf9c",
+      "outcome": "lost-channel"
+    }
+  ],
+  "siteQualified": false,
+  "publicationAuthorized": false
+}
