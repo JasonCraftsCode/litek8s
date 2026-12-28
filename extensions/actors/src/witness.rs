@@ -260,21 +260,28 @@ impl Mirror {
     }
 }
 
+fn read_key(path: &Path) -> Result<SigningKey> {
+    let mut seed = [0; 32];
+    hex::decode_to_slice(fs::read_to_string(path)?.trim(), &mut seed)
+        .map_err(|_| anyhow::anyhow!("invalid Ed25519 witness seed"))?;
+    Ok(SigningKey::from_bytes(&seed))
+}
+
+/// Enroll from a restricted file without exposing the seed in process arguments.
+pub fn public_key(path: &Path) -> Result<Value> {
+    Ok(json!({"publicKey":hex::encode(read_key(path)?.verifying_key().as_bytes())}))
+}
+
 /// Run one bounded collection cycle, or verify and export the local snapshot.
 /// A failed call may leave committed requests. The next call retries only
 /// the evidence delivery and cannot call an inventory endpoint.
 pub async fn run(config: &Path, export: bool) -> Result<Value> {
     let cfg: Settings = serde_json::from_value(parse_object(&fs::read(config)?)?)?;
     let base = config.parent().context("configuration directory")?;
-    let mut seed = [0; 32];
-    hex::decode_to_slice(
-        fs::read_to_string(base.join(cfg.signing_key))?.trim(),
-        &mut seed,
-    )?;
     let mut mirror = Mirror::open(
         &base.join(cfg.database),
         cfg.tenant,
-        SigningKey::from_bytes(&seed),
+        read_key(&base.join(cfg.signing_key))?,
     )?;
     if export {
         return Ok(json!(mirror.export()?));

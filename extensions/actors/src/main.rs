@@ -81,6 +81,11 @@ enum Command {
         #[arg(long)]
         evidence: PathBuf,
     },
+    /// Print only the public verification key for an existing private witness seed.
+    WitnessKey {
+        #[arg(long)]
+        signing_key: PathBuf,
+    },
     /// Mirror one evidence page and acknowledge reservations, or verify a local export.
     Witness {
         #[arg(long)]
@@ -181,6 +186,7 @@ async fn run() -> Result<()> {
         Command::Relay { config, evidence } => {
             litek8s_actors::relay::run(&config, &evidence).await?
         }
+        Command::WitnessKey { signing_key } => litek8s_actors::witness::public_key(&signing_key)?,
         Command::Witness { config, export } => {
             litek8s_actors::witness::run(&config, export).await?
         }

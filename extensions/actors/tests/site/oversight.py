@@ -8,6 +8,7 @@ import hashlib
 import http.client
 import json
 from pathlib import Path
+import secrets
 import socket
 import sqlite3
 import ssl
@@ -99,11 +100,10 @@ def configure(t):
     t.enroll("adviser", "supervisor", 75)
     t.pins["adviser"].update(subject="agent/watch")
     t.pins["adviser"].pop("verifiedAt")
-    t.openssl("genpkey", "-algorithm", "ED25519", "-out", "witness.key")
-    args = ("pkey", "-in", "witness.key", "-outform", "DER")
-    (t.root / "witness.hex").write_text(t.openssl(*args)[-32:].hex())
-    (t.root / "witness.hex").chmod(0o600)
-    public = t.openssl(*args, "-pubout")[-32:].hex()
+    seed = t.root / "witness.hex"
+    seed.touch(mode=0o600, exist_ok=False)
+    seed.write_text(secrets.token_hex(32))
+    public = json.loads(cli(t, "witness-key", "--signing-key", "witness.hex"))["publicKey"]
     config["auditKey"] = public
     config["oversight"] = dict(route="critical-on-call", supervisors=[
         dict(id=SUPERVISOR, owner="user/mira", revision="sha256:" + "3" * 64, permissions=PERMISSIONS),
