@@ -1,5 +1,6 @@
 //! CRI v1 runtime with containerd-owned Pod sandboxes and CNI.
 
+mod exits;
 mod logs;
 mod streaming;
 mod volumes;
@@ -1432,57 +1433,7 @@ impl PodRuntime for CriPods {
     }
 
     fn exits(&self) -> BoxStream<'static, String> {
-        let (tx, rx) = mpsc::channel(128);
-        let events = self.clone();
-        self.inner.reconcile_exits.notify_one();
-        tokio::spawn(async move { events.watch_exits(tx).await });
-        let mut tick = tokio::time::interval(Duration::from_secs(3));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let state = (self.clone(), VecDeque::new(), tick, rx);
-        stream::unfold(state, |(rt, mut pending, mut tick, mut rx)| async move {
-            loop {
-                if let Some(id) = pending.pop_front() {
-                    return Some((id, (rt, pending, tick, rx)));
-                }
-                let tracking = rt.inner.known.lock().unwrap().values().any(|c| c.awaiting_exit);
-                tokio::select! {
-                    _ = tick.tick(), if tracking => {}
-                    _ = rt.inner.reconcile_exits.notified() => {}
-                    Some(id) = rx.recv() => {
-                        // Scope the fast path to this attempt. Uncertain status,
-                        // sandbox hints and lost events still get a full relist.
-                        if !rt.inner.known.lock().unwrap().get(&id).is_some_and(|item| item.awaiting_exit) {
-                            continue;
-                        }
-                        if rt.known_role(&id) == Some(false)
-                            && let Ok(status) = rt.container_status(&id).await
-                        {
-                            if status.as_ref().is_some_and(|s| s.id != id || container_state(s.state).is_active()) {
-                                continue;
-                            }
-                            let mut known = rt.inner.known.lock().unwrap();
-                            if let Some(item) = known.get_mut(&id) && item.confirm_exit() {
-                                if status.is_none() { known.remove(&id); }
-                                pending.push_back(id);
-                            }
-                            continue;
-                        }
-                    }
-                }
-                let before = rt
-                    .inner
-                    .known
-                    .lock()
-                    .unwrap()
-                    .keys()
-                    .cloned()
-                    .collect::<HashSet<_>>();
-                let Ok(items) = rt.list().await else { continue };
-                let mut known = rt.inner.known.lock().unwrap();
-                pending.extend(reconcile_polled_exits(&mut known, &before, &items));
-            }
-        })
-        .boxed()
+        self.exit_stream()
     }
 
     fn reaches_pods_directly(&self) -> bool {
@@ -1522,7 +1473,7 @@ impl CriPods {
         can_remove_log(listed, removed, log)
     }
 
-    async fn watch_exits(&self, tx: mpsc::Sender<String>) {
+    async fn watch_exits(&self, tx: mpsc::Sender<String>, online: tokio::sync::watch::Sender<bool>) {
         const PATH: &str = "/runtime.v1.RuntimeService/GetContainerEvents";
         let mut delay = Duration::from_secs(1);
         loop {
@@ -1532,6 +1483,7 @@ impl CriPods {
             };
             match stream {
                 Ok(mut stream) => {
+                    online.send_replace(true);
                     self.inner.reconcile_exits.notify_one();
                     loop {
                     let message = tokio::select! {
@@ -1562,6 +1514,9 @@ impl CriPods {
                     return;
                 }
                 Err(_) => {}
+            }
+            if online.send_replace(false) {
+                self.inner.reconcile_exits.notify_one();
             }
             tokio::select! {
                 _ = tx.closed() => return,

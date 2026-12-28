@@ -34,7 +34,7 @@ async fn read_file(
     tx: &mpsc::Sender<Result<(u8, Bytes)>>,
 ) -> Result<()> {
     // Subscribe before opening the file. An attempt's exit is confirmed by
-    // the shared CRI tracker, including its 3 s recovery list. Only readers
+    // the shared CRI tracker, including its recovery checks. Only readers
     // outside the tracker (for example during adoption) need status RPCs.
     let mut final_read = false;
     let mut exit = None;
