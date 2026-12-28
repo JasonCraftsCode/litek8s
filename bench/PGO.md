@@ -23,13 +23,13 @@ fresh profiles at the same level to isolate the effect of retraining.
 
 ## Verify a benchmark binary
 
-Use the [native release records](results/2026-12-27-cgu-pgo/README.md)
+Use the [native release records](results/2026-12-28-plugin-pgo/README.md)
 and diagnostic replay to check the Rust 1.100.1 binary before launching a VM.
 
 ```sh
 python3 bench/verify_retail.py target/musl/aarch64-unknown-linux-musl/release/litek8s \
-  --receipt bench/results/2026-12-27-cgu-pgo/arm64/receipt.json \
-  --revision df4bedf1b22d52a05faf072cb06cd3d75024dc15
+  --receipt bench/results/2026-12-28-plugin-pgo/arm64/receipt.json \
+  --revision 3ca9ac3262e73af30bbed2a4c04b6adb9530850c
 ```
 
 For x86_64, pass `--target x86_64-unknown-linux-musl` and an explicit
@@ -41,8 +41,8 @@ accepts historical level 3 records.
 ```sh
 python3 bench/verify_retail.py target/musl/x86_64-unknown-linux-musl/release/litek8s \
   --target x86_64-unknown-linux-musl \
-  --receipt bench/results/2026-12-27-cgu-pgo/amd64/receipt.json \
-  --revision df4bedf1b22d52a05faf072cb06cd3d75024dc15
+  --receipt bench/results/2026-12-28-plugin-pgo/amd64/receipt.json \
+  --revision 3ca9ac3262e73af30bbed2a4c04b6adb9530850c
 ```
 
 For the historical full-feature Spec 14 ARM64 release, run
@@ -232,9 +232,20 @@ toolchain used by [release.yml](../.github/workflows/release.yml).
 ## What runs
 
 The warm pass caches a BusyBox image on each node. Every case starts with
-fresh data directories and retains the image cache. The runner checks that
-Pod network namespaces drain and removes old Pod network interfaces so a
-change in a VM's Pod CIDR cannot carry stale routes into the next case.
+fresh data directories and retains the image cache. The service bind-mounts
+that case's private kubelet directory at `/var/lib/kubelet`. Its plugin
+ownership records belong to the matching node directory. Reusing only the
+kubelet directory can leave the next agent unable to claim the plugin paths.
+
+Before training, the runner checks the policy and negotiated CSI, DRA and
+device plugin capabilities of every Ready node, including peers. Each
+training result records `plugin_capabilities` by node name. A missing or
+inactive integration fails the case before the runner collects counters.
+Use a new output directory when retraining to exclude old raw profiles.
+
+The runner waits for Pod network namespaces to drain and removes old Pod
+network interfaces so a change in a VM's Pod CIDR cannot carry stale routes
+into the next case.
 
 Training and comparison run the same five cases in this order.
 
@@ -278,6 +289,10 @@ The leader comparison runs an additional crash-recovery check after
 sampling memory. It kills the leader, verifies a committed write and a
 resumed watch, and restarts the server. It waits for API readiness and the
 local probe's log stream to recover before checking Service traffic.
+The probe and log reader share the leader guest's clock. The runner uses
+timestamped replies from the recovery window to verify DNS and ClusterIP
+traffic to all backends. It records whether the probe container restarted.
+In that case the replacement's log only covers part of the outage.
 Training uses a normal shutdown to write LLVM counters.
 
 The runner collects the measured server profile by systemd MainPID.

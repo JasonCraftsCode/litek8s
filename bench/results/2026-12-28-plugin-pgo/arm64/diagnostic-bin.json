@@ -1,0 +1,11 @@
+{
+  "missing": 0,
+  "mismatched": 1,
+  "nonzero_mismatches": 1,
+  "probe": [
+    "_RNCNvNtNtCsi0mRzag7sd7_7litek8s4kube5agent28node_agent_with_integrations0CsbhuhQHzBJNv_7litek8s"
+  ],
+  "accepted": 48900,
+  "name": "_RNCNvNtNtCsi0mRzag7sd7_7litek8s4kube5agent28node_agent_with_integrations0CsbhuhQHzBJNv_7litek8s",
+  "record": "- : float = 1.0, int = 18014398509481984, count = 48900"
+}

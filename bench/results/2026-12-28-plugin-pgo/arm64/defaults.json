@@ -1,0 +1,272 @@
+{
+  "guest": "aarch64",
+  "sha256": "20169b2363d507849ea6cceba595ef46dd73f95e2448c22646e057678f5a91a9",
+  "shim_sha256": "f0351fe1f2ff907f711fda9ba247eddeb70b947a1dcc251c9486e0634206e00c",
+  "os_image_sha256": "50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e",
+  "vcpus": 1,
+  "memory_mib": 512,
+  "os_gib": 8,
+  "data_gib": 8,
+  "pods": 0,
+  "watches": 0,
+  "settle_s": 15,
+  "idle_s": 30,
+  "trial_order": [
+    "cost-0-0",
+    "cost-0-1",
+    "cost-1-1",
+    "cost-1-0",
+    "cost-2-0",
+    "cost-2-1",
+    "cost-3-1",
+    "cost-3-0",
+    "cost-4-0",
+    "cost-4-1",
+    "cost-5-1",
+    "cost-5-0",
+    "cost-6-0",
+    "cost-6-1",
+    "cost-7-1",
+    "cost-7-0"
+  ],
+  "runs": {
+    "cost-0-0": {
+      "defaults": true,
+      "core_kib": 13854.0,
+      "file_kib": 11864.0,
+      "anon_kib": 1990.0,
+      "idle_cpu_pct": 0.0309458,
+      "available_kib": 317648,
+      "cgroup_bytes": 9560064.0
+    },
+    "cost-0-1": {
+      "defaults": true,
+      "core_kib": 13784.0,
+      "file_kib": 11800.0,
+      "anon_kib": 1984.0,
+      "idle_cpu_pct": 0.0681299,
+      "available_kib": 316380,
+      "cgroup_bytes": 9551872.0
+    },
+    "cost-1-1": {
+      "defaults": true,
+      "core_kib": 13748.0,
+      "file_kib": 11800.0,
+      "anon_kib": 1948.0,
+      "idle_cpu_pct": 0.0532504,
+      "available_kib": 316160,
+      "cgroup_bytes": 9635840.0
+    },
+    "cost-1-0": {
+      "defaults": true,
+      "core_kib": 13752.0,
+      "file_kib": 11800.0,
+      "anon_kib": 1952.0,
+      "idle_cpu_pct": 0.0415107,
+      "available_kib": 316888,
+      "cgroup_bytes": 9590784.0
+    },
+    "cost-2-0": {
+      "defaults": true,
+      "core_kib": 13740.0,
+      "file_kib": 11800.0,
+      "anon_kib": 1940.0,
+      "idle_cpu_pct": 0.0323177,
+      "available_kib": 317080,
+      "cgroup_bytes": 9594880.0
+    },
+    "cost-2-1": {
+      "defaults": true,
+      "core_kib": 13838.0,
+      "file_kib": 11928.0,
+      "anon_kib": 1910.0,
+      "idle_cpu_pct": 0.0349151,
+      "available_kib": 317624,
+      "cgroup_bytes": 9584640.0
+    },
+    "cost-3-1": {
+      "defaults": true,
+      "core_kib": 13772.0,
+      "file_kib": 11800.0,
+      "anon_kib": 1972.0,
+      "idle_cpu_pct": 0.0217174,
+      "available_kib": 315880,
+      "cgroup_bytes": 9590784.0
+    },
+    "cost-3-0": {
+      "defaults": false,
+      "core_kib": 14070.0,
+      "file_kib": 12120.0,
+      "anon_kib": 1950.0,
+      "idle_cpu_pct": 0.025585,
+      "available_kib": 319080,
+      "cgroup_bytes": 9363456.0
+    },
+    "cost-4-0": {
+      "defaults": false,
+      "core_kib": 14066.0,
+      "file_kib": 12184.0,
+      "anon_kib": 1882.0,
+      "idle_cpu_pct": 0.0228937,
+      "available_kib": 318548,
+      "cgroup_bytes": 9201664.0
+    },
+    "cost-4-1": {
+      "defaults": true,
+      "core_kib": 13818.0,
+      "file_kib": 11864.0,
+      "anon_kib": 1954.0,
+      "idle_cpu_pct": 0.049868,
+      "available_kib": 316660,
+      "cgroup_bytes": 9625600.0
+    },
+    "cost-5-1": {
+      "defaults": true,
+      "core_kib": 13798.0,
+      "file_kib": 11864.0,
+      "anon_kib": 1934.0,
+      "idle_cpu_pct": 0.0637659,
+      "available_kib": 317120,
+      "cgroup_bytes": 9449472.0
+    },
+    "cost-5-0": {
+      "defaults": false,
+      "core_kib": 14000.0,
+      "file_kib": 12120.0,
+      "anon_kib": 1880.0,
+      "idle_cpu_pct": 0.0228336,
+      "available_kib": 314572,
+      "cgroup_bytes": 9392128.0
+    },
+    "cost-6-0": {
+      "defaults": false,
+      "core_kib": 14016.0,
+      "file_kib": 12120.0,
+      "anon_kib": 1896.0,
+      "idle_cpu_pct": 0.0214615,
+      "available_kib": 312892,
+      "cgroup_bytes": 9324544.0
+    },
+    "cost-6-1": {
+      "defaults": true,
+      "core_kib": 13814.0,
+      "file_kib": 11800.0,
+      "anon_kib": 2014.0,
+      "idle_cpu_pct": 0.0591562,
+      "available_kib": 316336,
+      "cgroup_bytes": 9580544.0
+    },
+    "cost-7-1": {
+      "defaults": true,
+      "core_kib": 13714.0,
+      "file_kib": 11800.0,
+      "anon_kib": 1914.0,
+      "idle_cpu_pct": 0.063925,
+      "available_kib": 315552,
+      "cgroup_bytes": 9469952.0
+    },
+    "cost-7-0": {
+      "defaults": false,
+      "core_kib": 14284.0,
+      "file_kib": 12312.0,
+      "anon_kib": 1972.0,
+      "idle_cpu_pct": 0.0960314,
+      "available_kib": 311168,
+      "cgroup_bytes": 9584640.0
+    }
+  },
+  "summaries": {
+    "core_kib": {
+      "noise_deltas": [
+        -70.0,
+        -4.0,
+        98.0
+      ],
+      "paired_deltas": [
+        -298.0,
+        -248.0,
+        -202.0,
+        -202.0,
+        -570.0
+      ],
+      "median_delta": -248.0,
+      "max_abs_noise": 98.0
+    },
+    "file_kib": {
+      "noise_deltas": [
+        -64.0,
+        0.0,
+        128.0
+      ],
+      "paired_deltas": [
+        -320.0,
+        -320.0,
+        -256.0,
+        -320.0,
+        -512.0
+      ],
+      "median_delta": -320.0,
+      "max_abs_noise": 128.0
+    },
+    "anon_kib": {
+      "noise_deltas": [
+        -6.0,
+        -4.0,
+        -30.0
+      ],
+      "paired_deltas": [
+        22.0,
+        72.0,
+        54.0,
+        118.0,
+        -58.0
+      ],
+      "median_delta": 54.0,
+      "max_abs_noise": 30.0
+    },
+    "idle_cpu_pct": {
+      "noise_deltas": [
+        0.0371841,
+        0.0117397,
+        0.0025974
+      ],
+      "paired_deltas": [
+        -0.0038676,
+        0.0269743,
+        0.0409323,
+        0.0376947,
+        -0.0321064
+      ],
+      "median_delta": 0.0269743,
+      "max_abs_noise": 0.0371841
+    }
+  },
+  "kernel": "6.8.0-147-generic",
+  "crun": "crun version 1.14.1",
+  "longer_pair": {
+    "settle_s": 60,
+    "idle_s": 300,
+    "order": [
+      "off",
+      "default"
+    ],
+    "arms": {
+      "off": {
+        "core_kib": 14376,
+        "file_kib": 12376,
+        "anon_kib": 1996,
+        "idle_cpu_pct": 0.0704929,
+        "available_kib": 316236,
+        "cgroup_bytes": 9674752
+      },
+      "default": {
+        "core_kib": 13876,
+        "file_kib": 11864,
+        "anon_kib": 2012,
+        "idle_cpu_pct": 0.0424198,
+        "available_kib": 316316,
+        "cgroup_bytes": 9654272
+      }
+    }
+  }
+}

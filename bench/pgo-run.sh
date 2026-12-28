@@ -210,8 +210,13 @@ if [[ "$stage" == train && "$vm" == "$measured" ]]; then
         profile="Environment=LLVM_PROFILE_FILE=$dir/raw/$topology-%%p.profraw"
     fi
 fi
+# Plugin ownership is tied to --node-dir. Keep the kubelet tree private
+# to the same case even when the next workload reuses this VM.
+sudo mkdir -m 0755 "$dir/kubelet"
 sudo tee "/etc/systemd/system/$unit.service" >/dev/null <<UNIT
 [Service]
+BindPaths=$dir/kubelet:/var/lib/kubelet
+ExecStartPre=/usr/bin/test $dir/kubelet -ef /var/lib/kubelet
 Environment=LITEK8S_HOME=$dir/home
 $join_env
 $profile

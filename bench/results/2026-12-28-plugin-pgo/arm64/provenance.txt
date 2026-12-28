@@ -1,0 +1,25 @@
+3ca9ac3262e73af30bbed2a4c04b6adb9530850c  source revision
+20169b2363d507849ea6cceba595ef46dd73f95e2448c22646e057678f5a91a9  target/musl/aarch64-unknown-linux-musl/release/litek8s
+f0351fe1f2ff907f711fda9ba247eddeb70b947a1dcc251c9486e0634206e00c  target/musl/aarch64-unknown-linux-musl/release/litek8s-shim
+0dc80dd8ceebf0a3dd2a94ff1db39ff062719d862ae0d5d0cdf2f476978c0058  aarch64-unknown-linux-musl.profdata
+58fd56b917da73ae9f3a4b3a54fba4e5a0e652faa59bc07592c2f59581fcbcbc  dev/pgo/roles/0dc80dd8ceebf0a3dd2a94ff1db39ff062719d862ae0d5d0cdf2f476978c0058.gz
+rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8
+opt-level=s
+codegen-units=1
+CARGO_PROFILE_RELEASE_STRIP=symbols
+train lib  -C opt-level=s -C codegen-units=1 -Cprofile-generate=/results/raw
+train bin  -C opt-level=s -C codegen-units=1 -Cprofile-generate=/results/raw
+rustc 1.100.1 (20ddd0171 2026-11-25)
+host: aarch64-unknown-linux-musl
+LLVM version: 23.1.5
+Independent shim PGO: 26594 counts
+PGO worker: 3422358 counts × 1956
+PGO follower: 81780090 counts × 61
+PGO single: 98827798 counts × 34
+PGO leader: 167373715 counts × 10
+Using PGO profile for litek8s aarch64-unknown-linux-musl (0dc80dd8ceebf0a3dd2a94ff1db39ff062719d862ae0d5d0cdf2f476978c0058)
+Ordering litek8s functions with rust-lld
+release lib  -C opt-level=s -C codegen-units=1 -Cprofile-use=/work/target/musl/pgo-profiles/0dc80dd8ceebf0a3dd2a94ff1db39ff062719d862ae0d5d0cdf2f476978c0058.profdata
+release bin  -C opt-level=s -C codegen-units=1 -Cprofile-use=/work/target/musl/pgo-profiles/0dc80dd8ceebf0a3dd2a94ff1db39ff062719d862ae0d5d0cdf2f476978c0058.profdata
+replay lib  -C opt-level=s -C codegen-units=1 -Cprofile-use=/work/target/musl/pgo-profiles/0dc80dd8ceebf0a3dd2a94ff1db39ff062719d862ae0d5d0cdf2f476978c0058.profdata
+replay bin  -C opt-level=s -C codegen-units=1 -Cprofile-use=/work/target/musl/pgo-profiles/0dc80dd8ceebf0a3dd2a94ff1db39ff062719d862ae0d5d0cdf2f476978c0058.profdata

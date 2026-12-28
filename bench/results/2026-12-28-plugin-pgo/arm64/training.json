@@ -1,0 +1,85 @@
+[
+  {
+    "topology": "shim",
+    "plugin_capabilities": {
+      "pgo1": {
+        "csi": true,
+        "devicePlugins": true,
+        "dra": true
+      }
+    }
+  },
+  {
+    "topology": "worker",
+    "plugin_capabilities": {
+      "pgo1": {
+        "csi": true,
+        "devicePlugins": true,
+        "dra": true
+      },
+      "pgo2": {
+        "csi": true,
+        "devicePlugins": true,
+        "dra": true
+      }
+    },
+    "service_requests": 666,
+    "service_errors": 0
+  },
+  {
+    "topology": "follower",
+    "plugin_capabilities": {
+      "pgo1": {
+        "csi": true,
+        "devicePlugins": true,
+        "dra": true
+      },
+      "pgo2": {
+        "csi": true,
+        "devicePlugins": true,
+        "dra": true
+      },
+      "pgo3": {
+        "csi": true,
+        "devicePlugins": true,
+        "dra": true
+      }
+    },
+    "service_requests": 454,
+    "service_errors": 0
+  },
+  {
+    "topology": "single",
+    "plugin_capabilities": {
+      "pgo1": {
+        "csi": true,
+        "devicePlugins": true,
+        "dra": true
+      }
+    },
+    "service_requests": 724,
+    "service_errors": 0
+  },
+  {
+    "topology": "leader",
+    "plugin_capabilities": {
+      "pgo1": {
+        "csi": true,
+        "devicePlugins": true,
+        "dra": true
+      },
+      "pgo2": {
+        "csi": true,
+        "devicePlugins": true,
+        "dra": true
+      },
+      "pgo3": {
+        "csi": true,
+        "devicePlugins": true,
+        "dra": true
+      }
+    },
+    "service_requests": 488,
+    "service_errors": 0
+  }
+]

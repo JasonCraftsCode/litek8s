@@ -2,11 +2,13 @@
 
 import base64
 import contextlib
+from datetime import datetime, timezone
 import hashlib
 import http.client
 import json
 import math
 import pathlib
+import re
 import ssl
 import statistics
 import subprocess
@@ -54,14 +56,16 @@ class Workload:
     def in_namespace(self, *args, **kwargs):
         return self.k(*self.ns, *args, **kwargs)
 
-    def wait_for_nodes(self, count):
+    def wait_for_nodes(self, count, *, training=False):
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
             nodes = json.loads(self.k("get", "nodes", "-o", "json"))["items"]
             ready = {node["metadata"]["name"] for node in nodes
                      if any(c["type"] == "Ready" and c["status"] == "True"
                             for c in node["status"].get("conditions", []))}
-            if len(ready) == count:
+            if len(ready) == len(nodes) == count:
+                if training:
+                    self.plugin_capabilities = training_capabilities(nodes)
                 return sorted(ready)
             time.sleep(1)
         raise RuntimeError(f"expected {count} ready nodes, got {ready}")
@@ -205,12 +209,27 @@ class Workload:
             else:
                 raise RuntimeError("the original leader did not restore its API and probe log stream")
 
-    def wait_for_service(self, version, replicas):
+    def probe_logs(self, since=None):
+        if since is None:
+            return self.in_namespace("logs", "probe").splitlines()
+        # Both this process and the probe's crun log writer run on pgo1.
+        # A restart can replace the log, so a pre-crash line count is not a cursor.
+        lines = self.in_namespace("logs", "probe", "--timestamps=true").splitlines()
+        replies = []
+        for line in lines:
+            stamp, reply = line.split(" ", 1)
+            # Python 3.9 accepts microseconds, while crun emits nanoseconds.
+            stamp = re.sub(r"(\.\d{6})\d+", r"\1", stamp)
+            if datetime.fromisoformat(stamp.replace("Z", "+00:00")) >= since:
+                replies.append(reply)
+        return replies
+
+    def wait_for_service(self, version, replicas, *, since=None):
         deadline = time.monotonic() + 25
         while time.monotonic() < deadline:
             pods = json.loads(self.in_namespace("get", "pods", "-l", "app=web", "-o", "json"))["items"]
             expected = {pod["metadata"]["name"] for pod in pods if not pod["metadata"].get("deletionTimestamp")}
-            messages = [line.split() for line in self.in_namespace("logs", "probe").splitlines()]
+            messages = [line.split() for line in self.probe_logs(since)]
             slices = json.loads(self.in_namespace("get", "endpointslices", "-l",
                                                   "kubernetes.io/service-name=web", "-o", "json"))["items"]
             ready = {endpoint["targetRef"]["name"] for item in slices for endpoint in item["endpoints"]
@@ -562,14 +581,40 @@ wait
     if topology in ("leader", "follower"):
         work.verify_leader()
     if topology == "leader" and stage != "train":
+        probe_id = ("get", "pod", "probe", "-o", "jsonpath={.status.containerStatuses[0].containerID}")
+        before_id = work.in_namespace(*probe_id)
+        recovery_start = datetime.now(timezone.utc)
         results["leader_failover_ms"] = work.failover()
-        work.wait_for_service("v2", count + 1)
-        after = work.in_namespace("logs", "probe").splitlines()[len(logs):]
+        work.wait_for_service("v2", count + 1, since=recovery_start)
+        after = work.probe_logs(recovery_start)
+        after_id = work.in_namespace(*probe_id)
+        if not before_id or not after_id:
+            raise RuntimeError("missing probe container identity during recovery")
+        results["failover_probe_restarted"] = before_id != after_id
         results["failover_service_requests"] = len(after)
         results["failover_service_errors"] = service_errors(after)
         if len(after) == results["failover_service_errors"]:
             raise RuntimeError("Service probe recorded no successful request during recovery")
     return results
+
+
+def training_capabilities(nodes):
+    """Check what each agent negotiated, including the unmeasured peers."""
+    observed = {}
+    for node in nodes:
+        name = node["metadata"]["name"]
+        annotations = node["metadata"].get("annotations", {})
+        raw = annotations.get("litek8s.dev/plugin-capabilities")
+        policy = annotations.get("litek8s.dev/plugin-policy")
+        try:
+            enabled = json.loads(raw)
+        except (TypeError, ValueError) as error:
+            raise RuntimeError(f"{name}: invalid or missing plugin capabilities {raw!r}") from error
+        if (policy != "configured" or not isinstance(enabled, dict)
+                or not all(enabled.get(key) is True for key in ("csi", "dra", "devicePlugins"))):
+            raise RuntimeError(f"{name}: expected CSI, DRA and device plugins, got {enabled!r}, policy {policy!r}")
+        observed[name] = enabled
+    return observed
 
 
 def main():
@@ -588,7 +633,7 @@ def main():
         "shim": ["pgo1"], "worker": ["pgo1", "pgo2"], "single": ["pgo1"], "capacity": ["pgo1"],
         "leader": ["pgo1", "pgo2", "pgo3"], "follower": ["pgo1", "pgo2", "pgo3"],
     }
-    nodes = work.wait_for_nodes(len(expected_nodes[topology]))
+    nodes = work.wait_for_nodes(len(expected_nodes[topology]), training=stage == "train")
     if nodes != expected_nodes[topology]:
         raise RuntimeError(f"unexpected Kubernetes Nodes for {topology}: {nodes}")
     work.k("create", "namespace", NAMESPACE)
@@ -603,6 +648,8 @@ def main():
         work.in_namespace("delete", "deployments", "--all", "--cascade=foreground", "--timeout=90s")
         work.in_namespace("delete", "pods", "--all", "--timeout=90s")
         work.k("delete", "namespace", NAMESPACE, "--timeout=90s")
+    if stage == "train":
+        result["plugin_capabilities"] = work.plugin_capabilities
     if verify_binary:
         result["binary_sha256"] = work.command("sha256sum", work.directory / "litek8s").split()[0]
     print(json.dumps(result), flush=True)

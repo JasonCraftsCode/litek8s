@@ -635,7 +635,7 @@ def main():
     work.vmm_profiles = VmmProfiles(args.vmm_profile_name) if args.vmm_profile_name else None
     if work.vmm_profiles and (args.runtime == "crun" or args.stage != "stock"):
         parser.error("VMM training requires a stock server and a VM workload")
-    if work.wait_for_nodes(1) != [NODE]:
+    if work.wait_for_nodes(1, training=args.stage == "train") != [NODE]:
         raise RuntimeError(f"expected a disposable {NODE} kubeconfig")
     exits = work.directory / "vmm-exits"
     if args.runtime != "crun" and any(exits.iterdir()):
@@ -692,6 +692,7 @@ def main():
         if work.vmm_profiles:
             result["vmm_profiles"] = work.vmm_profiles.collect(vms, work.directory / "vmm-profiles")
     if args.stage == "train":
+        result["plugin_capabilities"] = work.plugin_capabilities
         result["guest_profiles"] = profile_receipts(profiles, result["evidence"])
     print(json.dumps(result, sort_keys=True), flush=True)
 

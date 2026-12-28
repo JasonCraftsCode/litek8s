@@ -7,7 +7,7 @@ executable in its guest image.
 
 ## Server builds
 
-The [native training and verification records](../bench/results/2026-12-27-cgu-pgo/README.md)
+The [native training and verification records](../bench/results/2026-12-28-plugin-pgo/README.md)
 cover ARM64 and AMD64 with Rust 1.100.1 and LLVM 23.1.5. Both training
 and release builds use `opt-level = "s"` and `codegen-units = 1` from
 [Cargo.toml](../Cargo.toml). Retrain on each target when these settings or
@@ -27,13 +27,13 @@ digest. Verify each release executable against its native LLVM replay.
 
 ## Linux ARM64
 
-The [ARM64 profile](../bench/results/2026-12-27-cgu-pgo/arm64/receipt.json)
+The [ARM64 profile](../bench/results/2026-12-28-plugin-pgo/arm64/receipt.json)
 weights the worker, Raft follower, single node and Raft leader in the ratio
 4:3:2:1. The monitor profiles merge separately.
 
 ## Linux AMD64
 
-The [AMD64 profile](../bench/results/2026-12-27-cgu-pgo/amd64/receipt.json)
+The [AMD64 profile](../bench/results/2026-12-28-plugin-pgo/amd64/receipt.json)
 weights the guest service, worker, follower, single node and leader in the ratio
 9:8:6:4:2. The guest service runs inside a dedicated KVM Pod during training.
 

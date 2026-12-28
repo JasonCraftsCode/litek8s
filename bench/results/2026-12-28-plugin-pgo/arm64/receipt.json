@@ -1,0 +1,15 @@
+{
+  "source_revision": "3ca9ac3262e73af30bbed2a4c04b6adb9530850c",
+  "target": "aarch64-unknown-linux-musl",
+  "cargo_profile": "release",
+  "opt_level": "s",
+  "codegen_units": 1,
+  "binary_sha256": "20169b2363d507849ea6cceba595ef46dd73f95e2448c22646e057678f5a91a9",
+  "shim_sha256": "f0351fe1f2ff907f711fda9ba247eddeb70b947a1dcc251c9486e0634206e00c",
+  "profile_sha256": "0dc80dd8ceebf0a3dd2a94ff1db39ff062719d862ae0d5d0cdf2f476978c0058",
+  "role_map_sha256": "58fd56b917da73ae9f3a4b3a54fba4e5a0e652faa59bc07592c2f59581fcbcbc",
+  "release_provenance": "provenance.txt",
+  "replay_identity": "replay.sha256",
+  "hot_symbol": "_RNCNvNtNtCsi0mRzag7sd7_7litek8s4kube5agent28node_agent_with_integrations0CsbhuhQHzBJNv_7litek8s",
+  "llvm_probe": "diagnostic-bin.txt"
+}

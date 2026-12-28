@@ -1,6 +1,7 @@
 """Regression checks for profile generation, release identity and the busy API workload."""
 
 import gzip
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -17,6 +18,63 @@ retail = runpy.run_path(str(HERE / "verify_retail.py"))
 identity = retail["benchmark_identity"]
 AMD64 = retail["AMD64"]
 workload = runpy.run_path(str(HERE / "node/pgo_workload.py"))
+
+
+class PluginTraining(unittest.TestCase):
+    def setUp(self):
+        self.enabled = {"csi": True, "dra": True, "devicePlugins": True}
+        self.work = object.__new__(workload["Workload"])
+        self.nodes = [{
+            "metadata": {"name": name, "annotations": {
+                "litek8s.dev/plugin-policy": "configured",
+                "litek8s.dev/plugin-capabilities": json.dumps(self.enabled),
+            }},
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+        } for name in ("pgo1", "pgo2")]
+        self.work.k = Mock(side_effect=lambda *args: json.dumps({"items": self.nodes}))
+
+    def test_records_all_training_nodes(self):
+        self.assertEqual(self.work.wait_for_nodes(2, training=True), ["pgo1", "pgo2"])
+        self.assertEqual(self.work.plugin_capabilities, {"pgo1": self.enabled, "pgo2": self.enabled})
+
+    def test_rejects_inactive_peer_even_when_ready(self):
+        annotations = self.nodes[1]["metadata"]["annotations"]
+        for key in self.enabled:
+            for value in (False, 1, "true", None):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(RuntimeError, "pgo2"):
+                    annotations["litek8s.dev/plugin-capabilities"] = json.dumps({**self.enabled, key: value})
+                    self.work.wait_for_nodes(2, training=True)
+        annotations["litek8s.dev/plugin-capabilities"] = json.dumps(self.enabled)
+        annotations["litek8s.dev/plugin-policy"] = "CSI/DRA inactive: unowned plugin directory"
+        with self.assertRaisesRegex(RuntimeError, "unowned plugin directory"):
+            self.work.wait_for_nodes(2, training=True)
+
+    def test_training_requires_capabilities_even_for_a_single_node(self):
+        del self.nodes[1]
+        annotations = self.nodes[0]["metadata"]["annotations"]
+        for raw in ("{", "[]", "{}", None):
+            with self.subTest(raw=raw), self.assertRaisesRegex(RuntimeError, "pgo1"):
+                annotations["litek8s.dev/plugin-capabilities"] = raw
+                self.work.wait_for_nodes(1, training=True)
+        annotations.clear()
+        with self.assertRaisesRegex(RuntimeError, "pgo1"):
+            self.work.wait_for_nodes(1, training=True)
+        # Historical baselines predate the annotations.
+        self.assertEqual(self.work.wait_for_nodes(1), ["pgo1"])
+
+
+class RecoveryLogs(unittest.TestCase):
+    def test_only_count_new_replies_even_if_the_log_was_replaced(self):
+        work = object.__new__(workload["Workload"])
+        before = "2026-12-28T17:58:01.999999999Z dns v2 old\n"
+        after = ("2026-12-28T17:58:02.000000000Z dns error\n"
+                 "2026-12-28T17:58:02.123456789Z cluster-ip v2 new\n")
+        since = datetime(2026, 12, 28, 17, 58, 2, tzinfo=timezone.utc)
+        work.in_namespace = Mock(side_effect=[before, before + after, after])
+        self.assertEqual(work.probe_logs(since), [])
+        for _ in range(2):
+            self.assertEqual(work.probe_logs(since), ["dns error", "cluster-ip v2 new"])
+        work.in_namespace.assert_called_with("logs", "probe", "--timestamps=true")
 
 
 class RoleMap(unittest.TestCase):
@@ -191,6 +249,24 @@ class Receipt(unittest.TestCase):
                 self.assertEqual((record["opt_level"], record["codegen_units"]), ("s", 1))
                 binary = record["binary_sha256"]
                 self.assertEqual(binary, identity(binary, path, target=target))
+
+    def test_bundled_profiles_match_native_receipts(self):
+        for arch, target in (("arm64", retail["ARM64"]), ("amd64", AMD64)):
+            with self.subTest(target=target):
+                path = HERE / "results/2026-12-28-plugin-pgo" / arch / "receipt.json"
+                record = json.loads(path.read_text())
+                binary = identity(record["binary_sha256"], path, target=target)
+                pgo = HERE.parent / "pgo"
+                self.assertEqual((pgo / f"{target}.binary.sha256").read_text().split()[0], binary)
+                digest = record["profile_sha256"]
+                self.assertEqual((pgo / f"{target}.profdata.sha256").read_text().split()[0], digest)
+                profile = hashlib.sha256()
+                with gzip.open(pgo / f"{target}.profdata.gz", "rb") as source:
+                    for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                        profile.update(chunk)
+                self.assertEqual(profile.hexdigest(), digest)
+                roles = HERE.parent / "dev/pgo/roles" / f"{digest}.gz"
+                self.assertEqual(hashlib.sha256(roles.read_bytes()).hexdigest(), record["role_map_sha256"])
 
 
 class Batch(unittest.TestCase):

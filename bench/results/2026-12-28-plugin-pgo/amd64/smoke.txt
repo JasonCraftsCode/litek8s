@@ -1,0 +1,11 @@
+litek8s: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, stripped
+c5b1766ff78816af6e324528c4edcf939ddd25e365bf1f5e12c58f4453dfd1a4  litek8s
+37828920 bytes
+litek8s 0.2.29 (LITEK8S_HOME=<isolated>)
+litek8s-shim: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, BuildID[sha1]=f234db3f03f6b7372e25ea8e0f3fbbc6c2b6aa6d, stripped
+e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4  litek8s-shim
+647976 bytes
+litek8s-shim 0.2.29
+Usage: litek8s <COMMAND>
+Usage: litek8s apiserver [OPTIONS]
+Usage: litek8s agent [OPTIONS] --join <JOIN> --token <TOKEN>

@@ -1,0 +1,47 @@
+{
+  "CSI": {
+    "symbols": 89,
+    "roles": [
+      "follower",
+      "leader",
+      "single",
+      "worker"
+    ]
+  },
+  "DRA": {
+    "symbols": 29,
+    "roles": [
+      "follower",
+      "leader",
+      "single",
+      "worker"
+    ]
+  },
+  "device_plugin": {
+    "symbols": 89,
+    "roles": [
+      "follower",
+      "leader",
+      "single",
+      "worker"
+    ]
+  },
+  "registry": {
+    "symbols": 15,
+    "roles": [
+      "follower",
+      "leader",
+      "single",
+      "worker"
+    ]
+  },
+  "device_listener": {
+    "symbols": 25,
+    "roles": [
+      "follower",
+      "leader",
+      "single",
+      "worker"
+    ]
+  }
+}
