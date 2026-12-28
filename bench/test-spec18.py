@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 import spec18
+from node import spec18_diagnostics as diag
 
 
 class Paired(unittest.TestCase):
@@ -78,6 +79,8 @@ class Paired(unittest.TestCase):
         self.assertEqual(item["build"], "B")
         record = json.loads((self.root / "007/spec18.json").read_text())
         item["diagnostic"] = record["config"]["diagnostic"] = True
+        record["observers"] = {"registry": {"opens": 1, "closes": 1},
+                               "scheduler": {"unavailable": "no tracefs"}}
         record["counters"] = [{}, {}]
         with self.assertRaisesRegex(ValueError, "missing diagnostic"):
             spec18.validate(item, record)
@@ -90,6 +93,19 @@ class Paired(unittest.TestCase):
         record["counters"][1]["registry_scans"] = 0
         with self.assertRaisesRegex(ValueError, "counter reset"):
             spec18.validate(item, record)
+
+    def test_observers_reject_loss_and_ignore_child_opens(self):
+        data = diag.EVENT.pack(1, diag.OPEN, 0, 0) + diag.EVENT.pack(1, diag.CLOSE_NOWRITE, 0, 0)
+        child = diag.EVENT.pack(1, diag.OPEN, 0, 4) + b"foo\x00"
+        self.assertEqual(diag.directory_events(data + child), (1, 1))
+        with self.assertRaises(RuntimeError):
+            diag.directory_events(data + diag.EVENT.pack(-1, 0x4000, 0, 0))
+        histogram = "Totals:\n    Hits: 34\n    Entries: 3\n    Dropped: 0\n"
+        self.assertEqual(diag.histogram_counts(histogram), 34)
+        with self.assertRaises(RuntimeError):
+            diag.histogram_counts(histogram.replace("Dropped: 0", "Dropped: 1"))
+        with self.assertRaises(ValueError):
+            diag.histogram_counts("error")
 
     def test_invalid_samples(self):
         path = self.root / "000/spec18.json"

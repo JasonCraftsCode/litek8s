@@ -237,6 +237,7 @@ phase_kube() {
     [[ "$rt" == crun && -z ${BENCH_HOST_kubecrun:-} ]] || return 2
     "$VM" scp "$vm" "$HERE/node/capacity.py" /tmp/capacity.py
     "$VM" scp "$vm" "$HERE/node/spec18.py" /tmp/spec18.py
+    "$VM" scp "$vm" "$HERE/node/spec18_diagnostics.py" /tmp/spec18_diagnostics.py
     "$VM" scp "$vm" "$BENCH_SPEC18_INPUT" /tmp/spec18-input.json
     if [[ -n ${BENCH_SPEC18_SEED:-} ]]; then
       # Seed both sides with an actual pre-policy cluster. Stop it before

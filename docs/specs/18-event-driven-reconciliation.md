@@ -167,7 +167,12 @@ the trials. Run driver fixtures separately with `SPEC18_VERIFY_DEFAULTS=1`
 on the candidate. The bundled trial alone cannot establish driver operation.
 Use `--diagnostic` in a separate run to collect per-trial counter deltas in
 `diagnostics.json`. An empty baseline counter set means instrumentation was
-unavailable. The `defaults` scenario uses fresh data on both sides.
+unavailable. The guest independently counts registry directory opens and
+closes on both builds. Concurrent opens can coalesce, so report these apart
+from the application's scan counter. A private tracefs histogram counts
+`sched_wakeup` events for the service threads. When the guest lacks tracing
+or its thread membership changes, the report includes the reason instead of
+a rate. The `defaults` scenario uses fresh data on both sides.
 
 Run `--scenario upgrade` separately. Both sides start A without flags and
 persist a marker. One restarts A and the other switches to B, also without

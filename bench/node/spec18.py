@@ -1,6 +1,7 @@
 """Guest side of the paired reconciliation benchmark. Disposable VM only."""
 import hashlib
 import http.client
+from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
@@ -170,11 +171,17 @@ def main():
     readers = watch(config["watches"], config["seconds"] + config["settle"])
     time.sleep(config["settle"])
     readings = [counters()] if config["diagnostic"] else []
-    samples = [snapshot()]
-    start = samples[0]["time"]
-    for offset in config["offsets"]:
-        time.sleep(max(0, start + offset - time.monotonic()))
-        samples.append(snapshot())
+    observers = {}
+    with ExitStack() as stack:
+        if config["diagnostic"]:
+            import spec18_diagnostics as diag
+            stack.enter_context(diag.registry(observers))
+            stack.enter_context(diag.wakeups(observers, pid))
+        samples = [snapshot()]
+        start = samples[0]["time"]
+        for offset in config["offsets"]:
+            time.sleep(max(0, start + offset - time.monotonic()))
+            samples.append(snapshot())
     if config["diagnostic"]:
         readings.append(counters())
     latencies = deliver(readers)
@@ -190,7 +197,8 @@ def main():
     print(json.dumps(dict(config=config, observed=observed, seed=seed, kernel=platform.release(),
                           arch=platform.machine(), image=cap.IMAGE, ready_s=ready, api_s=api,
                           crun=subprocess.check_output(["crun", "--version"], text=True).splitlines()[0],
-                          watch_s=latencies, pre=pre, post=post, samples=samples, counters=readings)))
+                          watch_s=latencies, pre=pre, post=post, samples=samples, counters=readings,
+                          observers=observers)))
 
 
 if __name__ == "__main__":

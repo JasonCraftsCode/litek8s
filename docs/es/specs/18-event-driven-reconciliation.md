@@ -167,8 +167,13 @@ por separado con `SPEC18_VERIFY_DEFAULTS=1` en el candidato. Los resultados
 del ensayo básico no demuestran el funcionamiento de los controladores.
 Usa `--diagnostic` en una ejecución separada para registrar en
 `diagnostics.json` la variación de los contadores de cada ensayo. Si la base
-no ofrece instrumentación, el conjunto queda vacío. El escenario `defaults`
-usa datos nuevos para ambas versiones.
+no ofrece instrumentación, el conjunto queda vacío. La máquina cuenta las
+aperturas y cierres del directorio de registro en ambas versiones. Varias
+aperturas simultáneas pueden agruparse. Informa de ellas por separado del
+contador de exploraciones de la aplicación. Un histograma privado de tracefs
+cuenta los eventos `sched_wakeup` de los hilos del servicio. Si el sistema
+no admite trazas o cambia el conjunto de hilos, el informe recoge el motivo
+en lugar de una tasa. El escenario `defaults` usa datos nuevos en ambas versiones.
 
 Ejecuta `--scenario upgrade` por separado. Ambas máquinas arrancan A sin
 opciones y guardan un marcador. Una reinicia A y la otra cambia a B, también

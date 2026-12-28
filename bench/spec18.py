@@ -91,7 +91,8 @@ def run(args):
     save(root / "manifest.json", dict(plan=plan, image=args.sha256, binaries=hashes,
                                      host=platform.uname()._asdict(),
                                      revisions=[args.a_revision, args.b_revision],
-                                     recipe=args.recipe, scheduler_tracing="unavailable in primary runs"))
+                                     recipe=args.recipe, scheduler_tracing=(
+                                         "see diagnostics.json" if args.diagnostic else "disabled for primary runs")))
     env.update(BENCH_IMAGE_SHA256=args.sha256, BENCH_DISK="8G", BENCH_DATA_DISK="8G",
                VM_MEM="512", VM_CPUS="1", LITEK8S_ARCH="amd64", PORT_KUBECRUN=str(args.port),
                IDLE_SECS=str(args.seconds), SETTLE_SECS=str(args.settle))
@@ -133,6 +134,14 @@ def validate(item, record):
     for group in ("watch_s", "api_s"):
         require(all(math.isfinite(v) and v >= 0 for v in record[group]), "invalid latency")
     if item.get("diagnostic"):
+        observers = record["observers"]
+        registry, scheduler = observers["registry"], observers["scheduler"]
+        if item["bits"]["csi"] or "unavailable" not in registry:
+            require(registry.get("opens", -1) >= 0 and registry.get("closes", -1) >= 0,
+                    "missing registry observation")
+        if "unavailable" not in scheduler:
+            require(scheduler["wakeups"] >= 0 and scheduler["threads"] > 0 and
+                    abs(scheduler["elapsed_s"] - item["seconds"]) < 1, "invalid scheduler observation")
         before, after = record["counters"]
         require(before.keys() == after.keys(), "counter inventory changed")
         if item["build"] == "B":
@@ -200,6 +209,7 @@ def report(root):
         if item.get("diagnostic"):
             before, after = record["counters"]
             diagnostics.append(dict(n=n, scenario=item["scenario"], build=item["build"],
+                                    pair=item["pair"], side=item["side"], **record["observers"],
                                     deltas={k: after[k] - before[k] for k in before}))
     summary = {}
     noise = {}
