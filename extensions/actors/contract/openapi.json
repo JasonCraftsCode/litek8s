@@ -504,7 +504,7 @@
         ]
       },
       "ActorChange": {
-        "description": "Use the current ownership revision. Succession is restricted to agent/support and requires recent independent assurance. The operator must supply a signed directory statement for a confirmed departure.",
+        "description": "Use the current ownership revision. Succession is restricted to agent/support and requires recent independent assurance. The operator must supply a signed directory statement for a confirmed departure. Child reservation changes are opt-in for management only. Accept a template against the current ownership revision, then use its own revision when independently reviewing or allocating. No command conveys execution rights.",
         "oneOf": [
           {
             "type": "object",
@@ -617,6 +617,126 @@
               "change",
               "evidence",
               "signature"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "change": {
+                "const": "acceptChildTemplate"
+              },
+              "revision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "template": {
+                "$ref": "#/components/schemas/ChildTemplate"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "change",
+              "revision",
+              "template"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "change": {
+                "const": "inspectChildTemplate"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "change"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "change": {
+                "const": "reviewChildTemplate"
+              },
+              "revision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "digest": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "change",
+              "revision",
+              "digest"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "change": {
+                "const": "childCommand"
+              },
+              "revision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "requestKey": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "command": {
+                "$ref": "#/components/schemas/ChildCommand"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "change",
+              "revision",
+              "requestKey",
+              "command"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "change": {
+                "const": "settleChild"
+              },
+              "child": {
+                "type": "string",
+                "pattern": "^child/[a-f0-9]{64}$"
+              },
+              "receipt": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "computeMs": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "micros": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "change",
+              "child",
+              "receipt",
+              "computeMs",
+              "micros"
             ]
           }
         ]
@@ -913,6 +1033,212 @@
           "trigger"
         ],
         "description": "Sign the complete JCS-encoded object with the independent Ed25519 directory key. The observation must be less than 60 seconds old. Use null for no eligible successor."
+      },
+      "ChildTemplate": {
+        "type": "object",
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "expires": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "maxLifetimeSecs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "maxDepth": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 32
+          },
+          "maxDescendants": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4294967295
+          },
+          "maxLive": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4294967295
+          },
+          "computeMs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "micros": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "prompts": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[0-9a-fA-F]{64}$"
+            },
+            "uniqueItems": true
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "uniqueItems": true
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "uniqueItems": true
+          },
+          "persistent": {
+            "type": "boolean",
+            "default": false
+          },
+          "onward": {
+            "type": "boolean",
+            "default": false
+          },
+          "replace": {
+            "type": "boolean",
+            "default": false
+          },
+          "retire": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "revision",
+          "expires",
+          "maxLifetimeSecs",
+          "maxDepth",
+          "maxDescendants",
+          "maxLive",
+          "computeMs",
+          "micros"
+        ]
+      },
+      "ChildAllocation": {
+        "type": "object",
+        "properties": {
+          "expires": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "computeMs": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "micros": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "promptDigest": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[0-9a-fA-F]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "uniqueItems": true
+          },
+          "persistent": {
+            "type": "boolean",
+            "default": false
+          },
+          "onward": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "expires",
+          "computeMs",
+          "micros"
+        ]
+      },
+      "ChildCommand": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "create": {
+                "$ref": "#/components/schemas/ChildAllocation"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "create"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "replace": {
+                "type": "string",
+                "pattern": "^child/[a-f0-9]{64}$"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "replace"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "retire": {
+                "type": "string",
+                "pattern": "^child/[a-f0-9]{64}$"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "retire"
+            ]
+          }
+        ]
       }
     },
     "securitySchemes": {
