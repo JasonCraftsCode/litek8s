@@ -1,0 +1,20 @@
+# Private external clients
+
+This optional profile exposes one read-only operation, `support.availability@1`, on a private management site with a local SQLite journal and an organizational directory. The response says whether this API can describe the support actor. It grants no access to orders, actor credentials, work requests, decisions, MCP, Jobs, cluster APIs or provider routes. It cannot establish control of local files, internet access, spending elsewhere or shutdown.
+
+## Enroll a client
+
+1. Configure the [management directory](GOVERNANCE.md). Keep the local actor CA private. Issue different client certificates and keys for the laptop and the caller. Add one TLS identity per client with the site's tenant, the SHA-256 of the exact leaf DER, a unique subject such as `external/laptop` or `external/observer`, and role `externalAgent` or `externalCaller` respectively. Omit `verifiedAt`. Enable the profile in the coordinator JSON with `"external":{"verifierKey":"<32-byte Ed25519 public key as hex>"}`. Keep the corresponding private key with an independent execution verifier. Do not reuse the departure, retirement or audit key. Preflight rejects issuer, personal, PostgreSQL, policy catalog and execution profiles here.
+2. Invite the human owner and complete the normal ownership acceptance for `agent/support`. As the operator, POST `/v1alpha1/external/enroll` with `{"clientId":"external/laptop","binarySha256":"<lowercase executable SHA-256>","expiresAt":<Unix seconds>}`. For an external caller omit the executable digest. The grant lasts at most one hour. Verify the returned owner, route, certificate enrollment, digest and expiry before approval.
+3. The accepted owner uses a freshly verified owner certificate to POST `{"clientId":"external/laptop","grantId":"<returned grantId>"}` to `/v1alpha1/external/accept`. The operator cannot approve. Each caller needs a separate grant. A revoked or expired grant requires a new proposal and acceptance.
+4. As an external caller POST only `{"action":"support.availability@1"}` to `/v1alpha1/external/preview`. An agent must also supply the observation and signature described below. The API takes the principal exclusively from mTLS.
+
+## Laptop evidence
+
+An approved verifier must independently identify the actual process and certificate, measure the executable and verify the approved client, tenant and grant. The [OpenAPI contract](../contract/openapi.json) defines `LaptopObservation`. Sign the UTF-8 JCS encoding of `["litek8s-actors/external-laptop/v1", observation]` with Ed25519. Put that object in `observation` and the hex signature in `signature` alongside `action`. The audience is exactly `POST /v1alpha1/external/preview`. Sequence starts at one and increments once per successful check. Issue each observation after approval, for no more than 30 seconds and within the grant. An unobserved or unverifiable environment must receive no signature.
+
+The operator can GET `/v1alpha1/external` to reconcile the last consumed sequence and registration status. An active grant alone never proves current execution. The operator or current owner can POST the acceptance body to `/v1alpha1/external/revoke`. Revocation and proof consumption serialize in the journal. Changing a registered client or owner certificate, verifier or authority invalidates the old binding. Audit retains observation digests, scope and outcomes. Remote execution and cleanup stay unknown. Remote termination remains unconfirmed.
+
+## Qualification boundary
+
+Run `dev/cargo test --locked --manifest-path extensions/actors/Cargo.toml --test tenants external::` from the checkout root. The disposable test verifier launches a separate local client process, measures its executable, pins its certificate and signs observed process metadata. The fixture exercises loopback mTLS, wrong and expired evidence, replay races, restart, revocation and denial of sensitive decisions. No production verifier, remote host isolation, teardown or second runtime adapter is qualified. Assignment, lease, cancellation and cleanup parity still require a separate runtime trial.
