@@ -25,7 +25,6 @@ impl Run {
             || self.deadline > now + 3600
             || self.request_key.is_empty()
             || self.request_key.len() > 128
-            || self.proposal.action == "inventory.lookup@1"
         {
             return Ok(None);
         }
@@ -39,6 +38,49 @@ impl Run {
         Ok(Some((run_id, attempt, launch)))
     }
 }
+/// Only a verified active assignment reaches this point. Keep reads
+/// outside the dispatch ledger, even on replay of an existing proposal.
+fn stock(s: &Site<'_>, launch: &Operation, mut op: Operation) -> Result<Reply> {
+    if s.locked
+        || s.a.suspended
+        || !launch.valid_review(&s.a, s.now)
+        || launch.cancelled
+        || launch.generation != s.generation
+        || launch.intent["approvedInput"] != json!(op.proposal)
+        || launch.attempt != op.attempt
+        || launch.subject != op.subject
+        || op.proposal.action != "inventory.lookup@1"
+        || op.cancelled
+        || op.generation != s.generation
+        || s.now >= op.expiry
+        || !matches!(op.status.as_str(), "pending" | "read_authorized")
+        || op.intent["authority"] != s.a.basis(op.proposal.mode())
+        || op.intent["account"] != s.a.account
+        || digest(&op.intent)? != op.digest
+    {
+        return Ok(denied());
+    }
+    let mut sources = s.sources(&launch.attempt)?;
+    sources.insert("catalog".into());
+    let evidence =
+        s.a.evaluate(&op.proposal, &op.subject, &sources, &op.attempt, s.now);
+    if !evidence.active || evidence.result["decision"] != "allow" {
+        return Ok(if evidence.result["decision"] == "unavailable" {
+            refuse(503, "unavailable")
+        } else {
+            denied()
+        });
+    }
+    s.read(&launch.attempt, "catalog", SUPPORT)?;
+    op.status = "read_authorized".into();
+    op.evidence = evidence;
+    s.save(&op, "stockRead")?;
+    Ok((
+        200,
+        json!({"operationId":op.id,"digest":op.digest,"status":op.status,"lookup":op.order()}),
+    ))
+}
+
 impl Coordinator {
     pub(super) fn activate(&self, s: &Site<'_>, o: &Operation) -> Result<()> {
         let run = &o.intent["run"];
@@ -216,7 +258,13 @@ impl Coordinator {
                         return Ok(denied());
                     }
                     let o = s.propose(&id()?, &launch.subject, p, &launch.attempt)?;
+                    if o.proposal.action == "inventory.lookup@1" {
+                        return stock(s, &launch, o);
+                    }
                     return Ok(result(&o, false));
+                }
+                if p.action == "inventory.lookup@1" {
+                    return Ok(denied());
                 }
                 let id = parts[1];
                 if body["operationId"] != id || body.as_object().is_none_or(|b| b.len() != 3) {
@@ -241,5 +289,67 @@ impl Coordinator {
             }
             _ => Ok(denied()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stock_requires_the_reviewed_read_and_live_scope_without_a_write_claim() -> Result<()> {
+        let f = &verify_cases(CASES)?["fixture"];
+        let a = Authority::fixture(f, Engine::Cel)?;
+        let mut p = crate::rehearsal::proposal(f)?;
+        p.action = "inventory.lookup@1".into();
+        let run = Run {
+            request_key: "rq".into(),
+            actor: SUPPORT.into(),
+            actor_version: 1,
+            profile: "trusted".into(),
+            deadline: 100,
+            proposal: p.clone(),
+        };
+        let (id, attempt, launch) = run
+            .launch(&a.tenant, "user/ana", 1)?
+            .context("lookup launch")?;
+        let mut db = Journal::open(Path::new(":memory:"))?;
+        db.enroll(&a)?;
+        db.write(&a.tenant, 1, |s| {
+            let mut start = s.propose(&id, "user/ana", launch, &attempt)?;
+            start.intent["approvedInput"] = json!(p);
+            start.digest = digest(&start.intent)?;
+            let digest = start.digest.clone();
+            assert!(s.decide(&mut start, "user/lee", 1, &digest, "approve", true)?);
+            let op = s.propose("lookup", "user/ana", p.clone(), &attempt)?;
+            let mut changed = op.clone();
+            changed.proposal.action = "inventory.reserve@1".into();
+            assert_eq!(stock(s, &start, changed)?.0, 403);
+            assert!(s.sources(&attempt)?.is_empty());
+            let (code, read) = stock(s, &start, op)?;
+            assert_eq!(code, 200);
+            assert_eq!(read["status"], "read_authorized");
+            assert_eq!(read["lookup"]["operationId"], "lookup");
+            assert!(s.sources(&attempt)?.contains("catalog"));
+            Ok(())
+        })?;
+        db.write(&a.tenant, 2, |s| {
+            let start = s.get(&id)?;
+            s.a.permit_warehouse(STOCK, "West", false, 28);
+            assert_eq!(stock(s, &start, s.get("lookup")?)?.0, 403);
+            let mut op = s.get("lookup")?;
+            assert!(!s.claim(&mut op, &p, &attempt, Gate::Immediate)?);
+            let balance = s.balance("lookup")?;
+            for dim in [
+                "heldMicros",
+                "spentMicros",
+                "heldUnits",
+                "settledUnits",
+                "claims",
+            ] {
+                assert_eq!(balance[dim], 0);
+            }
+            Ok(())
+        })
     }
 }
