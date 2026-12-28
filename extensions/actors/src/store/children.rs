@@ -499,6 +499,28 @@ impl Site<'_> {
         Ok(Outcome::Reserved(id))
     }
 
+    /// Cross-check the latest audited charge with its independent payer row.
+    /// Recovery must not release a reservation if either row disappears.
+    pub(super) fn child_accounting(&self, id: &str) -> Result<Value> {
+        let (compute, micros, held, spent, payer): (i64, i64, i64, i64, String) = self
+            .db
+            .query_row(
+                "SELECT c.compute_ms,c.micros,b.held,b.spent,b.payer
+             FROM child_instances c JOIN balances b ON b.tenant=c.tenant AND b.op=c.id
+             WHERE c.tenant=?1 AND c.id=?2 AND b.issued=0 AND b.units=0 AND b.settled=0",
+                params![self.a.tenant, id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .context("missing child ledger")?;
+        ensure!(
+            held.checked_add(spent) == Some(micros),
+            "child ledger mismatch"
+        );
+        Ok(
+            json!({"child":id,"computeMs":compute,"heldMicros":held,"spentMicros":spent,"payer":payer}),
+        )
+    }
+
     /// The authenticated parent determines the subtree. Commit capacity
     /// denials too, so retrying a lost response cannot acquire a later slot.
     pub fn child_command(
@@ -543,10 +565,14 @@ impl Site<'_> {
                 serde_json::to_string(&outcome)?
             ],
         )?;
+        let accounting = match &outcome {
+            Outcome::Reserved(id) => self.child_accounting(id)?,
+            _ => Value::Null,
+        };
         self.event(
             "childLifecycle",
             json!({"parent":parent,"revision":revision,"method":scope,"requestDigest":request,
-            "templateDigest":pin,"keyDigest":digest(&key)?,"outcome":outcome}),
+            "templateDigest":pin,"keyDigest":digest(&key)?,"outcome":outcome,"childAccounting":accounting}),
         )?;
         Ok(outcome)
     }
@@ -601,7 +627,7 @@ impl Site<'_> {
         self.event(
             "childSettled",
             json!({"child":id,"verifier":caller.subject,"receiptDigest":fingerprint,
-            "computeMs":compute_ms,"spentMicros":micros}),
+            "computeMs":compute_ms,"spentMicros":micros,"childAccounting":self.child_accounting(id)?}),
         )?;
         Ok(true)
     }
@@ -692,6 +718,55 @@ mod tests {
     fn publish(journal: &mut Journal, t: Template) -> Result<()> {
         let pin = journal.write(TENANT, 100, |s| s.accept_child_template(&owner(), t))?;
         journal.write(TENANT, 100, |s| s.review_child_template(&reviewer(), &pin))
+    }
+
+    #[test]
+    fn recovery_rejects_missing_or_changed_child_balances() -> Result<()> {
+        use crate::{inventory::Inventory, store::recovery::Custody};
+        use ed25519_dalek::SigningKey;
+        for damage in [
+            "",
+            "DELETE FROM balances",
+            "UPDATE balances SET held=1",
+            "DELETE FROM child_instances",
+        ] {
+            let dir = tempfile::tempdir()?;
+            let mut src = enroll(&dir.path().join("live"))?;
+            let mut backup = enroll(&dir.path().join("backup"))?;
+            let inventory = Inventory::open(&dir.path().join("inventory"))?;
+            let mut custody = Custody::open(&dir.path().join("custody"))?;
+            let key = SigningKey::from_bytes(&[17; 32]);
+            publish(&mut src, template())?;
+            let (live, id) = src.write(TENANT, 102, |s| {
+                let id = reserved(s.child_command(&root(), 1, "first", &create())?)?;
+                let other = reserved(s.child_command(&root(), 1, "next", &create())?)?;
+                s.child_command(&root(), 1, "retire", &Command::Retire(other.clone()))?;
+                assert!(s.settle_child(&recovery(), &other, "terminal", 10, 5)?);
+                Ok((s.a.clone(), id))
+            })?;
+            src.db.execute_batch(damage)?;
+            custody.seal(&mut src, TENANT, 103, &inventory, &key)?;
+            let result = custody.recover(
+                &mut backup,
+                TENANT,
+                104,
+                &inventory,
+                &key.verifying_key(),
+                &live,
+            );
+            if damage.is_empty() {
+                result?;
+                backup.write(TENANT, 105, |s| {
+                    assert_eq!(s.child_accounting(&id)?["heldMicros"], 20);
+                    assert!(s.child_reservation_live(&caller("service", &id)).is_err());
+                    Ok(())
+                })?;
+            } else {
+                assert!(result.is_err());
+                assert!(backup.write(TENANT, 105, |s| Ok(s.locked))?);
+            }
+        }
+        Ok(())
     }
 
     #[test]

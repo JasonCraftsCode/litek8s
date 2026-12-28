@@ -452,6 +452,7 @@ impl Archive {
     // Inventory alone cannot reveal a missing row for that operation.
     fn check_state(&self, site: &Site<'_>) -> Result<()> {
         let mut seen = BTreeSet::new();
+        let mut children = BTreeSet::new();
         let mut authority_checked = false;
         for event in self.evidence.events.iter().rev() {
             let entry = &event["evidence"];
@@ -461,6 +462,20 @@ impl Archive {
                     "authority history gap"
                 );
                 authority_checked = true;
+            }
+            if matches!(
+                event["kind"].as_str(),
+                Some("childLifecycle" | "childSettled")
+            ) && !entry["childAccounting"].is_null()
+            {
+                let record = &entry["childAccounting"];
+                let id = record["child"].as_str().context("missing child id")?;
+                if children.insert(id) {
+                    ensure!(
+                        *record == site.child_accounting(id)?,
+                        "child reservation history gap"
+                    );
+                }
             }
             if entry["balances"].is_null() {
                 continue;
@@ -488,6 +503,15 @@ impl Archive {
             |r| r.get(0),
         )?;
         ensure!(count == i64::try_from(seen.len())?, "unaudited operation");
+        let child_count: i64 = site.db.query_row(
+            "SELECT count(*) FROM child_instances WHERE tenant=?1",
+            [&site.a.tenant],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            child_count == i64::try_from(children.len())?,
+            "unaudited child"
+        );
         Ok(())
     }
 
