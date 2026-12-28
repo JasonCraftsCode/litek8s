@@ -2127,6 +2127,166 @@
               "id",
               "params"
             ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "jsonrpc": {
+                "type": "string",
+                "enum": [
+                  "2.0"
+                ]
+              },
+              "method": {
+                "type": "string",
+                "enum": [
+                  "CreateTaskPushNotificationConfig"
+                ]
+              },
+              "id": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "params": {
+                "type": "object",
+                "properties": {
+                  "taskId": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,128}$"
+                  },
+                  "url": {
+                    "type": "string",
+                    "format": "uri",
+                    "pattern": "^https://[^/?#@]+/v1alpha1/a2a/notifications$",
+                    "description": "Exact HTTPS origin selected by the administrator plus the fixed status callback path. Only the enrolled requester can subscribe."
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "taskId",
+                  "url"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "jsonrpc",
+              "method",
+              "id",
+              "params"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "jsonrpc": {
+                "type": "string",
+                "enum": [
+                  "2.0"
+                ]
+              },
+              "method": {
+                "type": "string",
+                "enum": [
+                  "ListTaskPushNotificationConfigs"
+                ]
+              },
+              "id": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "params": {
+                "type": "object",
+                "properties": {
+                  "taskId": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,128}$"
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "taskId"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "jsonrpc",
+              "method",
+              "id",
+              "params"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "jsonrpc": {
+                "type": "string",
+                "enum": [
+                  "2.0"
+                ]
+              },
+              "method": {
+                "type": "string",
+                "enum": [
+                  "GetTaskPushNotificationConfig",
+                  "DeleteTaskPushNotificationConfig"
+                ]
+              },
+              "id": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "params": {
+                "type": "object",
+                "properties": {
+                  "taskId": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{1,128}$"
+                  },
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{64}$"
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "taskId",
+                  "id"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "jsonrpc",
+              "method",
+              "id",
+              "params"
+            ]
           }
         ]
       },
@@ -2516,6 +2676,112 @@
           "available",
           "role",
           "boundary"
+        ]
+      },
+      "AgentPushConfig": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,128}$"
+          },
+          "id": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^https://[^/?#@]+/v1alpha1/a2a/notifications$",
+            "description": "Exact HTTPS origin selected by the administrator plus the fixed status callback path. Only the enrolled requester can subscribe."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "taskId",
+          "id",
+          "url"
+        ]
+      },
+      "AgentPushPage": {
+        "type": "object",
+        "properties": {
+          "configs": {
+            "type": "array",
+            "maxItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/AgentPushConfig"
+            }
+          },
+          "nextPageToken": {
+            "const": ""
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "configs",
+          "nextPageToken"
+        ]
+      },
+      "AgentStatusNotice": {
+        "type": "object",
+        "properties": {
+          "statusUpdate": {
+            "type": "object",
+            "properties": {
+              "taskId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,128}$"
+              },
+              "contextId": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              "status": {
+                "type": "object",
+                "properties": {
+                  "state": {
+                    "enum": [
+                      "TASK_STATE_CANCELED",
+                      "TASK_STATE_INPUT_REQUIRED",
+                      "TASK_STATE_COMPLETED",
+                      "TASK_STATE_REJECTED",
+                      "TASK_STATE_WORKING",
+                      "TASK_STATE_FAILED"
+                    ]
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "state"
+                ]
+              },
+              "metadata": {
+                "type": "object",
+                "properties": {
+                  "deliveryId": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{64}$"
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "deliveryId"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "taskId",
+              "contextId",
+              "status",
+              "metadata"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "statusUpdate"
         ]
       }
     },
@@ -4323,7 +4589,7 @@
       "post": {
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "JSON-RPC result or error. For push methods, Create and Get return AgentPushConfig, List returns AgentPushPage and Delete returns an empty object. A missing push capability returns error -32003."
           },
           "202": {
             "description": "Pending"
@@ -4392,14 +4658,54 @@
             "in": "header"
           }
         ],
-        "description": "Private A2A review inbox. A message can never approve or issue a claim."
+        "description": "Private A2A review inbox. An administrator may bind one requester to a fixed mutual TLS receiver. Push subscription requires a pending review. No message or callback can vote or issue a claim.",
+        "callbacks": {
+          "statusHint": {
+            "{$request.body#/params/url}": {
+              "post": {
+                "description": "Only CreateTaskPushNotificationConfig can register the approved endpoint. The receiver authenticates the notifier certificate and deduplicates deliveryId. Fetch the current task to confirm its state.",
+                "parameters": [
+                  {
+                    "name": "A2A-Version",
+                    "required": true,
+                    "schema": {
+                      "type": "string",
+                      "enum": [
+                        "1.0"
+                      ]
+                    },
+                    "in": "header"
+                  }
+                ],
+                "requestBody": {
+                  "required": true,
+                  "content": {
+                    "application/a2a+json": {
+                      "schema": {
+                        "$ref": "#/components/schemas/AgentStatusNotice"
+                      }
+                    }
+                  }
+                },
+                "responses": {
+                  "2XX": {
+                    "description": "Status notification accepted"
+                  },
+                  "default": {
+                    "description": "Unconfirmed delivery. The notifier rechecks authority before retrying."
+                  }
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/a2a/card": {
       "get": {
         "responses": {
           "200": {
-            "description": "Authorized private inventory agent card"
+            "description": "Private inventory card. capabilities.pushNotifications reflects the current requester and callback enrollment."
           },
           "403": {
             "description": "Denied",

@@ -52,7 +52,25 @@ Cada persona revisora obtiene la solicitud vigente y envía una decisión por se
 ## Usar los protocolos privados
 
 - La ruta de gestión es `POST /mcp`. Admite las versiones 2025-06-18 y 2025-11-25 y las [solicitudes sin sesión de 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http). En esta última, usa `server/discover` y envía `MCP-Protocol-Version`, `MCP-Method` y el `MCP-Name` correspondiente para las llamadas con nombre. Acepta JSON y flujos de eventos. Incluye en cada `params._meta` la versión del protocolo, la información del cliente y sus capacidades. La [prueba de transporte](tests/transport.rs) construye las solicitudes exactas. Mantén desactivada la [ruta de herramientas](gateway/README.es.md) hasta habilitarla por separado en el conector y el firmante.
-- Para habilitar la bandeja privada de revisión [A2A 1.0](https://a2a-protocol.org/v1.0.0/specification/), añade `"a2a":{"authority":"127.0.0.1:8443","requesters":["user/ana"]}` a la configuración TLS de gestión. Indica un host permitido exacto y una identidad solicitante registrada. El perfil requiere certificados de cliente y es incompatible con el modo de emisor. Usa `GET /v1alpha1/a2a/card` y `POST /v1alpha1/a2a` con `A2A-Version: 1.0` en POST. La [prueba de gestión](tests/site/management.py) muestra `SendMessage`, `ListTasks` para solicitudes pendientes, `GetTask` y `CancelTask`. Usa la clave de propuesta como identificador del mensaje y conserva juntos los identificadores de tarea y contexto que recibas. Finalizar la revisión por sí solo no demuestra que se haya ejecutado la acción. Solo un recibo válido confirma el efecto. Se deshabilitan los mensajes arbitrarios, las notificaciones automáticas, los flujos y los votos por A2A.
+- Para habilitar la bandeja privada de revisión [A2A 1.0](https://a2a-protocol.org/v1.0.0/specification/), añade `"a2a":{"authority":"127.0.0.1:8443","requesters":["user/ana"]}` a la configuración TLS de gestión. Indica un host permitido exacto y una identidad solicitante registrada. El perfil requiere certificados de cliente y es incompatible con el modo de emisor. Usa `GET /v1alpha1/a2a/card` y `POST /v1alpha1/a2a` con `A2A-Version: 1.0` en POST. La [prueba de gestión](tests/site/management.py) muestra `SendMessage`, `ListTasks` para solicitudes pendientes, `GetTask` y `CancelTask`. Usa la clave de propuesta como identificador del mensaje y conserva juntos los identificadores de tarea y contexto que recibas. Finalizar la revisión por sí solo no demuestra que se haya ejecutado la acción. Solo un recibo válido confirma el efecto. Se deshabilitan los mensajes arbitrarios, los flujos y los votos por A2A.
+
+### Avisos opcionales de revisión por A2A
+
+Con el perfil TLS de gestión estándar, el administrador puede añadir el siguiente `callback` dentro de `a2a`. El PEM de identidad contiene un certificado y una clave independientes para el notificador. El receptor debe verificar esa identidad de cliente. En la configuración del administrador usa un origen HTTPS canónico sin ruta.
+
+```json
+{"tenant":"shop-8","subject":"user/ana","destination":{"url":"https://127.0.0.1:9444","ca":"receiver-ca.pem","identity":"notifier.pem"}}
+```
+
+Comprueba `capabilities.pushNotifications` en la ficha privada del solicitante. Los [métodos JSON-RPC de A2A 1.0](https://a2a-protocol.org/v1.0.0/specification/) opcionales usan el mismo extremo autenticado. Este perfil limita los [campos de configuración](https://raw.githubusercontent.com/a2aproject/A2A/v1.0.0/specification/a2a.proto) a las siguientes combinaciones.
+
+| Método | Ejemplo de `params` |
+| --- | --- |
+| `CreateTaskPushNotificationConfig` | `{"taskId":"review-41","url":"https://127.0.0.1:9444/v1alpha1/a2a/notifications"}` |
+| `ListTaskPushNotificationConfigs` | `{"taskId":"review-41"}` |
+| `GetTaskPushNotificationConfig` y `DeleteTaskPushNotificationConfig` | `{"taskId":"review-41","id":"<identificador de configuración devuelto>"}` |
+
+Suscríbete mientras la revisión esté pendiente. La URL debe coincidir exactamente con el origen registrado y la ruta fija. El servicio permite una suscripción por tarea y hasta 32 para esta asignación. Rechaza los tokens del cliente y las redirecciones. La suscripción caduca con la operación. La [prueba de avisos](tests/site/callback.py) verifica el reinicio, la revocación y la actualización mínima de estado con `application/a2a+json`. Elimina duplicados con `statusUpdate.metadata.deliveryId` y consulta el estado actual mediante `GetTask`. Estos avisos son independientes de las [notificaciones de guardia](NOTIFICATIONS.es.md).
 
 ## Transferir Soporte y reservar capacidad para hijos
 

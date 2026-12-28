@@ -52,7 +52,25 @@ Each reviewer fetches the current request and submits a separate decision agains
 ## Use the private protocols
 
 - The management endpoint is `POST /mcp`. It accepts the existing 2025-06-18 and 2025-11-25 bindings and [sessionless 2026-07-28 requests](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http). For the latter, use `server/discover`, then send `MCP-Protocol-Version`, `MCP-Method`, the matching `MCP-Name` for named calls, and accept both JSON and event streams. Bind the protocol version, client information and capabilities in every request's `params._meta`. The [transport test](tests/transport.rs) builds the exact envelopes. Keep the [downstream tool route](gateway/README.md) disabled unless separately enabled at the connector and signer.
-- To enable the private [A2A 1.0](https://a2a-protocol.org/v1.0.0/specification/) review inbox, add `"a2a":{"authority":"127.0.0.1:8443","requesters":["user/ana"]}` to the management TLS configuration. Substitute an exact allowed host and pinned requester. The profile requires client certificates and is incompatible with issuer mode. Use `GET /v1alpha1/a2a/card` and `POST /v1alpha1/a2a` with `A2A-Version: 1.0` on POST. The [management trial](tests/site/management.py) demonstrates `SendMessage`, `ListTasks` for pending requests, `GetTask` and `CancelTask`. Use the proposal key as the message ID and retain the returned task and context IDs together. Review completion alone says nothing about execution. Only a matching receipt confirms an effect. Arbitrary messages, push, streaming and votes through A2A are disabled.
+- To enable the private [A2A 1.0](https://a2a-protocol.org/v1.0.0/specification/) review inbox, add `"a2a":{"authority":"127.0.0.1:8443","requesters":["user/ana"]}` to the management TLS configuration. Substitute an exact allowed host and pinned requester. The profile requires client certificates and is incompatible with issuer mode. Use `GET /v1alpha1/a2a/card` and `POST /v1alpha1/a2a` with `A2A-Version: 1.0` on POST. The [management trial](tests/site/management.py) demonstrates `SendMessage`, `ListTasks` for pending requests, `GetTask` and `CancelTask`. Use the proposal key as the message ID and retain the returned task and context IDs together. Review completion alone says nothing about execution. Only a matching receipt confirms an effect. Arbitrary messages, streaming and votes through A2A are disabled.
+
+### Optional A2A review callbacks
+
+With the standard management TLS profile, an administrator can add the following `callback` inside `a2a`. The identity PEM holds a separate notifier certificate and key. The receiver must check that client identity. Use a canonical HTTPS origin with no path in the administrator configuration.
+
+```json
+{"tenant":"shop-8","subject":"user/ana","destination":{"url":"https://127.0.0.1:9444","ca":"receiver-ca.pem","identity":"notifier.pem"}}
+```
+
+Check `capabilities.pushNotifications` on the caller's private card. The optional [A2A 1.0 JSON-RPC methods](https://a2a-protocol.org/v1.0.0/specification/) use the same authenticated endpoint. This profile restricts [configuration fields](https://raw.githubusercontent.com/a2aproject/A2A/v1.0.0/specification/a2a.proto) to the following combinations.
+
+| Method | Example `params` |
+| --- | --- |
+| `CreateTaskPushNotificationConfig` | `{"taskId":"review-41","url":"https://127.0.0.1:9444/v1alpha1/a2a/notifications"}` |
+| `ListTaskPushNotificationConfigs` | `{"taskId":"review-41"}` |
+| `GetTaskPushNotificationConfig` and `DeleteTaskPushNotificationConfig` | `{"taskId":"review-41","id":"<returned configuration ID>"}` |
+
+Subscribe during pending review. The URL must exactly match the enrolled origin and fixed path. The service permits one subscription per task and up to 32 for this binding. It rejects caller-supplied tokens and redirects. A subscription expires with the operation. The [callback test](tests/site/callback.py) verifies restart, revocation and the minimal `application/a2a+json` status update. Deduplicate on `statusUpdate.metadata.deliveryId` and use `GetTask` for current status. These hints are independent of [on-call notifications](NOTIFICATIONS.md).
 
 ## Transfer Support and reserve children
 
