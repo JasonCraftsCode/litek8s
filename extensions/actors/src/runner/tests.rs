@@ -741,3 +741,47 @@ fn management_proof_requires_exact_live_grant_and_controller() -> Result<()> {
     assert_eq!(send(&db, &a, changed, 1003)?.outcome, Some(Outcome::Fenced));
     Ok(())
 }
+
+#[tokio::test]
+async fn cancellation_before_activation_is_durable_and_cannot_be_inferred_from_api_absence()
+-> Result<()> {
+    for lost_reply in [false, true] {
+        let fixture = Fixture::new()?;
+        fixture.lose_reply.set(lost_reply);
+        if lost_reply {
+            assert!(fixture.step().await.is_err());
+        } else {
+            assert_eq!(fixture.step().await?.phase, Phase::Registered);
+        }
+        let old = fixture.current()?;
+        Queue::cancel(&fixture.db, "tenant", "run-1")?;
+        let stopped = fixture.current()?;
+        assert!(stopped.activation_withheld);
+        assert!(send(&fixture.db, &old, Event::Starting, 1001).is_err());
+        fixture.guard.set(false);
+        fixture.objects.borrow_mut().get_mut(JOB).unwrap()["spec"]["suspend"] = json!(false);
+        assert!(fixture.step().await.is_err());
+        {
+            let mut objects = fixture.objects.borrow_mut();
+            let job = objects.get_mut(JOB).unwrap();
+            job["spec"]["suspend"] = json!(true);
+            // Simulate a crash just after the finalizer patch.
+            job["metadata"]["finalizers"] = json!([]);
+        }
+        assert_eq!(fixture.step().await?.phase, Phase::Stopping);
+        assert_eq!(fixture.step().await?.phase, Phase::Cleaned);
+    }
+    let f = Fixture::new()?;
+    f.step().await?;
+    assert_eq!(f.step().await?.phase, Phase::Starting);
+    Queue::cancel(&f.db, "tenant", "run-1")?;
+    assert!(!f.current()?.activation_withheld);
+    f.guard.set(false);
+    f.objects.borrow_mut().remove(JOB);
+    f.objects
+        .borrow_mut()
+        .remove(&format!("{NS}/serviceaccounts/agent-a"));
+    assert!(f.step().await.is_err());
+    assert_eq!(f.current()?.phase, Phase::Stopping);
+    Ok(())
+}

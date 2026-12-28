@@ -71,12 +71,7 @@ impl Assignment {
         let job = s.get(job_path).await?;
         let account = s.get(account_path).await?;
         if let Some(j) = &job {
-            self.owned(j)?;
-            if self.job_uid.is_none() {
-                // Cancellation may overtake the registration reply. Only
-                // recover an unregistered object if it never ran.
-                self.verify_job(j, true)?;
-            }
+            self.verify_cleanup_job(j)?;
         }
         let suspended = job.as_ref().is_some_and(|j| j["spec"]["suspend"] == true);
         if let Some(sa) = &account {
@@ -115,7 +110,10 @@ impl Assignment {
             s.delete(job_path, &job).await?;
         } else if account.is_none() && empty {
             // API absence is not proof that a disconnected worker stopped.
-            if self.job_uid.is_some() {
+            // A committed cancellation that won before Starting means
+            // no activation permit ever existed. Never infer that fact
+            // from a missing Pod, a lost PATCH reply or API absence.
+            if !self.activation_withheld {
                 s.guard(self, self.pod_uid.as_deref(), "destroyed").await?;
             }
             s.report(self, Event::Cleaned).await?;

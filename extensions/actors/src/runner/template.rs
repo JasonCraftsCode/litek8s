@@ -86,6 +86,22 @@ impl Assignment {
         Ok(())
     }
 
+    pub(super) fn verify_cleanup_job(&self, job: &Value) -> Result<()> {
+        ensure!(self.phase == Phase::Stopping, "unexpected cleanup");
+        if self.activation_withheld || self.job_uid.is_none() {
+            // A finalizer removal can commit just before a crash. Still
+            // require the exact suspended Job before resuming its deletion.
+            let mut candidate = job.clone();
+            let finalizers = &mut candidate["metadata"]["finalizers"];
+            if finalizers.is_null() || *finalizers == json!([]) {
+                *finalizers = self.job()["metadata"]["finalizers"].take();
+            }
+            self.verify_job(&candidate, true)
+        } else {
+            self.owned(job)
+        }
+    }
+
     pub(super) fn verify_job(&self, job: &Value, suspended: bool) -> Result<()> {
         self.owned(job)?;
         let expected = self.job();

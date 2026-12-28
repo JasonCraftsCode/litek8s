@@ -53,6 +53,7 @@ impl Assignment {
     }
     fn stop(&mut self, reason: Outcome) {
         if !matches!(self.phase, Phase::Stopping | Phase::Cleaned) {
+            self.activation_withheld = matches!(self.phase, Phase::Assigned | Phase::Registered);
             self.phase = Phase::Stopping;
             self.outcome = Some(reason);
             self.valid_until = 0;
@@ -224,6 +225,7 @@ impl Queue {
             pod_uid: None,
             pod_name: None,
             grant_revision: None,
+            activation_withheld: false,
             observed_at: now,
             valid_until: 0,
             outcome: None,

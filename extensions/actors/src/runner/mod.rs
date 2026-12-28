@@ -153,6 +153,10 @@ pub struct Assignment {
     pub pod_name: Option<String>,
     #[serde(default)]
     pub grant_revision: Option<u64>,
+    // Set only by a journal transition that preempted Starting. Existing
+    // records without this proof must still establish runtime destruction.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    activation_withheld: bool,
     pub observed_at: i64,
     pub valid_until: i64,
     pub outcome: Option<Outcome>,
@@ -170,6 +174,15 @@ impl Assignment {
                 && self.deadline > 0
                 && self.revision > 0,
             "invalid assignment"
+        );
+        ensure!(
+            !self.activation_withheld
+                || (matches!(self.phase, Phase::Stopping | Phase::Cleaned)
+                    && self.pod_uid.is_none()
+                    && self.pod_name.is_none()
+                    && self.grant_revision.is_none()
+                    && self.outcome.is_some()),
+            "invalid pre-activation cancellation"
         );
         ensure!(
             self.digest()? == self.template_digest,

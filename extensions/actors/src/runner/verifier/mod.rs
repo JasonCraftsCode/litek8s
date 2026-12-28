@@ -327,15 +327,10 @@ impl Verifier {
         let account = sa.as_ref().map(|s| resource(s, "uid")).transpose()?;
         let stopping = a.phase == Phase::Stopping;
         if let Some(job) = &job {
-            a.owned(job)?;
-            if !stopping || a.job_uid.is_none() {
-                a.verify_job(
-                    job,
-                    matches!(
-                        a.phase,
-                        Phase::Registered | Phase::Assigned | Phase::Stopping
-                    ),
-                )?;
+            if stopping {
+                a.verify_cleanup_job(job)?;
+            } else {
+                a.verify_job(job, matches!(a.phase, Phase::Registered | Phase::Assigned))?;
             }
         } else {
             ensure!(stopping || a.phase == Phase::Assigned, "Job lost");
