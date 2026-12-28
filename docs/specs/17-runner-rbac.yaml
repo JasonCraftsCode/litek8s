@@ -1,0 +1,65 @@
+# Example for pre-provisioned namespaces, with one illustrative managed Pod.
+# The cluster administrator owns all RBAC. This illustrates permissions only.
+# Direct Pod binding requires the UID and revocation checks in Spec 17c.
+# For mediated access bind the Pod Role only to the trusted cluster adapter.
+# The runner Pod explicitly projects a short-lived API token. No workload inherits it.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: litek8s-actors-runner
+  namespace: actors-system
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: litek8s-actors-runner
+  namespace: actors-jobs
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list", "watch", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["create", "get", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: litek8s-actors-runner
+  namespace: actors-jobs
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: litek8s-actors-runner
+subjects:
+  - kind: ServiceAccount
+    name: litek8s-actors-runner
+    namespace: actors-system
+---
+# Example of the names granted by the cluster after verifying the assignments.
+# Remove the rule when no Pods remain. An empty resourceNames means all names.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: litek8s-actors-managed-pods
+  namespace: actors-jobs
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    resourceNames: ["example-managed"]
+    verbs: ["get", "list", "watch", "patch", "update", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: litek8s-actors-managed-pods
+  namespace: actors-jobs
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: litek8s-actors-managed-pods
+subjects:
+  - kind: ServiceAccount
+    name: litek8s-actors-runner
+    namespace: actors-system

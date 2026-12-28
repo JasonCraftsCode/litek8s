@@ -37,7 +37,9 @@ Cluster clients ──► Kubernetes API ◄── Runner (scoped identity)
                     Trusted Job ──► Gateway ──► Connector ──► App
 ```
 
-The lower part shows optional execution. The runner pulls typed assignments and reports observations over an authenticated internal interface. Only the runner needs Kubernetes API access at runtime. The connector obtains permission from the coordinator for each protected call. Provider payloads and keys stay out of the Kubernetes API.
+**Deploying Pods requires access to the litek8s Kubernetes API.** In the execution profile, the `litek8s-actors` runner takes an approved assignment from the coordinator and uses its own scoped ServiceAccount to create and manage the Job. litek8s creates, schedules and runs its Pods. The runner verifies their identity, reports status and handles cancellation and cleanup. The optional [SaaS installer](17c-actor-components.md#saas-integration-levels) uses a separate identity for approved Deployments and Services.
+
+The coordinator and agent workloads receive no Kubernetes API credentials. Management alone can operate without a runner. A protected call goes through the connector, which obtains permission from the coordinator. Provider payloads and keys stay out of the Kubernetes API.
 
 | Owner | Sole responsibility and default | Boundary when replaced |
 | --- | --- | --- |
@@ -68,7 +70,8 @@ In both profiles keep recovery custody independent. Treat prompts, tool output, 
 | --- | --- | --- |
 | Cluster | [litek8s authentication](../auth.md) and Kubernetes RBAC | Kubernetes verbs on cluster resources, including calls from the cluster MCP server. No actor role or approval rights. |
 | Actors | Actor enrollment, configured policies and current grants | Tenant-scoped operations through the actor API and MCP. No kubeconfig, Kubernetes impersonation or permission to apply arbitrary manifests. |
-| Workload execution | Operator-installed runner with its own ServiceAccount | Only the preapproved Job lifecycle in assigned namespaces. It never passes a Kubernetes credential to an actor or acts as a generic cluster proxy. |
+| Workload execution | Operator-installed runner with its own ServiceAccount | Run approved Jobs in dedicated namespaces and manage only assigned Pods. It never passes a Kubernetes credential to an actor or acts as a generic cluster proxy. |
+| Application lifecycle | Separately authorized installer or Helm adapter | Deploy approved applications in designated namespaces. Access to an existing external release requires its own grant. |
 
 **Example.** Ana can approve an inventory request with no cluster access. Ben can operate the cluster without seeing Ana's inbox through the actor API. If Ana also maintains the cluster, grant each role explicitly and audit it in its own system. Removing her cluster binding leaves her actor grant unchanged. A verified suspension of her identity at the shared issuer affects both systems according to their own refresh and revocation bounds.
 
@@ -77,6 +80,35 @@ Reuse a compatible identity provider where one exists. For sites adding self-hos
 A site may use different identity sources or the same [OpenID Connect issuer](17b-actor-evidence.md#published-interfaces-and-guidance). Give the cluster and actor clients separate registrations, audiences, consent and credential stores. Each system maps verified issuer and subject independently. A pairwise subject may differ between clients. Never join identities by email or copy Kubernetes groups into actor roles automatically.
 
 For federated access, use distinct resource audiences for the actor API and MCP. Each accepts only its intended access tokens. Reject ID tokens, cluster credentials and tokens spanning these resources. Configure the issuer to prevent combined cluster and actor audiences. The [cluster audience check](../../src/kube/token_auth.rs) accepts a list containing its client ID. If issuance cannot be separated, use a different issuer or separate certificate trust roots. Never forward the caller's token to the other system.
+
+### Pod management
+
+The **litek8s cluster administrator** retains full Kubernetes access to every workload and Helm release record, including those hidden from `litek8s-actors`. Only the administrator can bring an existing Pod under actor management, change its access level or take it back. Use the cluster administration interface even when the actor service is offline. Neither the service nor an actor can grant itself access. Cluster administration alone grants no actor approval rights.
+
+| How a Pod enters the cluster | Initial access for `litek8s-actors` |
+| --- | --- |
+| Created by the service within an approved assignment | Automatic `fullControl` for the lifetime of management. Include Pods created through a verified Job or Deployment controller chain. No manual grant per replica. |
+| Created elsewhere, including by a direct Helm install | `none`. The administrator may grant `readOnly` or `fullControl` for a selected Pod. This grants no access to sibling Pods, the controller or the Helm release. |
+
+`readOnly` permits viewing, listing and watching the selected Pods. `fullControl` adds editing (`patch`, `update`) and deletion (`delete`), subject to Kubernetes validation and admission. Check the requesting actor's permissions on each operation and renew approval for changes to the approved plan. Neither mode grants shell access or logs. For a lasting change to a controller's desired state, require separate authority over that controller. It can replace a deleted Pod.
+
+**Handoff.** Record the administrator, cluster, namespace and Pod UIDs, tenant, human owner, old and new access, reason and grant revision. Require accepted ownership before enabling control. Changing management does not transfer business ownership or rewrite `ownerReferences`. An explicit downgrade or removal overrides automatic enrollment for that UID, including after restart. Reinstatement requires a fresh administrator grant.
+
+**Removal means `none`.** Leave the Pod running. Never delete, restart or uninstall it as part of removal. Block new actions and queued cleanup, close watches, clear cached views and reconcile operations already sent. If a controller could still replace or delete the Pod on the service's behalf, require a separate controller handoff or narrower authority before confirming removal. The administrator chooses whether to include future replicas. Preserve restricted audit evidence. See [Kubernetes permissions](17c-actor-components.md#kubernetes-permissions) and [handoff tests](17a-actor-implementation.md#pod-handoff-tests).
+
+### Helm releases installed directly
+
+A Helm install against the litek8s control plane grants `litek8s-actors` **no visibility or control**. Apply this to existing and future releases, including those installed by a person who also administers actors. The [node worker](../../src/kube/node_authz.rs) still runs assigned Pods. Its credentials and observations are never an actor discovery feed.
+
+Only the cluster administrator can share a specific release with an actor tenant. Use a separate, revocable grant per installation. A shared login, namespace membership, chart label or permission to call the application cannot create that grant. The grant sets the maximum access. Check the individual actor's current rights and approvals on every read or action.
+
+| Access | What the actor service can do |
+| --- | --- |
+| Hidden (`none`, default) | Receive no release inventory or workload access through the release. An independent Pod grant covers only that Pod. Omit it from API and MCP discovery, searches, counts, events, telemetry and caches. A guessed identifier gives the same response as an absent release. |
+| Read-only (`readOnly`) | Show approved metadata, revision, health and redacted status for that release. No changes, reconciliation, exec, raw values, manifests or credentials. |
+| Full control (`fullControl`) | Add approved lifecycle operations for that release, including upgrade, rollback and uninstall. Require accepted human ownership and the normal action checks. No general cluster access, unrelated resources or authority to expand the grant. |
+
+Require a new explicit grant to increase access. On downgrade, expiry or revocation, block new disallowed operations, invalidate cached views and close affected streams. Preserve restricted audit evidence and reconcile any issued operation. Removing access never uninstalls the release. See [cluster-side enforcement](17c-actor-components.md#helm-release-access) and [verification](17a-actor-implementation.md#helm-release-isolation-tests).
 
 ## The authorization contract
 
@@ -373,6 +405,7 @@ Start with the public API, then configuration, then an external adapter. Bring a
 | --- | --- |
 | Workload binding for Deployments | Ordinary Kubernetes observations cannot safely bind a rolling revision to a restricted route. Extend [16i](16i-egress.md) with verified owner UIDs and lifecycle checks for general workloads. Never disguise a Deployment as a Job. |
 | Worker-enforced expiry or VM TAP control | A disconnected node can keep using local resources beyond the promised limit, or traffic can leave outside the protected path. Enforce expiry and interface rules at the worker before enabling the affected profile. |
+| Revocable access to selected objects | An external adapter cannot prevent name reuse, close a revoked watch or fence a conflicting write. Consider an opt-in API server check on object UID and grant revision, with stream cancellation. Keep administrator selection and actor policy outside that check. |
 | Compact assignment observation | Measured repeated reads or watches dominate memory or API load after external batching and caching. Compare a scoped, versioned read-only projection with the external baseline. |
 
 Each addition must remain opt-in, preserve Kubernetes behavior for unrelated workloads, have independent tests and expose support before use. No new resident timers, watchers or processes when disabled. Changes that fail these criteria stay external or the dependent feature remains unavailable.

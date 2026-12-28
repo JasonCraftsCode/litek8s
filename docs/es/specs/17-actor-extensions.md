@@ -37,7 +37,9 @@ Clientes del clúster ──► API Kubernetes ◄────── Ejecutor (i
                          Job de confianza ──► Pasarela ──► Conector ──► App
 ```
 
-La parte inferior muestra la ejecución opcional. El ejecutor obtiene asignaciones tipadas e informa de observaciones por una interfaz interna autenticada. Solo el ejecutor necesita acceder a la API de Kubernetes en tiempo de ejecución. El conector obtiene permiso del coordinador para cada llamada protegida. Los datos y claves del proveedor quedan fuera de la API de Kubernetes.
+**Desplegar Pods requiere acceso a la API de Kubernetes de litek8s.** En el perfil de ejecución, el ejecutor de `litek8s-actors` recibe una asignación aprobada del coordinador y usa su propia ServiceAccount con permisos acotados para crear y gestionar el Job. litek8s crea, planifica y ejecuta sus Pods. El ejecutor verifica su identidad, informa del estado y gestiona la cancelación y la limpieza. El [instalador SaaS](17c-actor-components.md#niveles-de-integración-saas) opcional usa una identidad independiente para Deployments y Services aprobados.
+
+El coordinador y las cargas de los agentes no reciben credenciales de la API de Kubernetes. El perfil de solo gestión puede funcionar sin ejecutor. Las llamadas protegidas pasan por el conector, que obtiene el permiso del coordinador. Los datos y claves del proveedor quedan fuera de la API de Kubernetes.
 
 | Responsable | Función exclusiva y opción predeterminada | Límite al sustituirlo |
 | --- | --- | --- |
@@ -68,7 +70,8 @@ En ambos perfiles mantener la recuperación bajo custodia independiente. Tratar 
 | --- | --- | --- |
 | Clúster | [Autenticación de litek8s](../auth.md) y RBAC de Kubernetes | Verbos de Kubernetes sobre recursos del clúster, incluidas llamadas del servidor MCP del clúster. Sin funciones de actor ni derechos de aprobación. |
 | Actores | Registro de actores, políticas configuradas y concesiones vigentes | Operaciones limitadas al inquilino mediante la API de actores y MCP. Sin kubeconfig, suplantación en Kubernetes ni permiso para aplicar manifiestos arbitrarios. |
-| Ejecución de cargas | Ejecutor instalado por el operador con ServiceAccount propia | Solo el ciclo de vida de Jobs aprobados en espacios de nombres asignados. Nunca pasa credenciales de Kubernetes a un actor ni sirve de proxy genérico del clúster. |
+| Ejecución de cargas | Ejecutor instalado por el operador con ServiceAccount propia | Ejecutar Jobs aprobados en espacios dedicados y gestionar solo los Pods asignados. Nunca pasa credenciales de Kubernetes a un actor ni sirve de proxy genérico del clúster. |
+| Ciclo de vida de aplicaciones | Instalador o adaptador de Helm autorizado por separado | Desplegar aplicaciones aprobadas en espacios de nombres designados. Acceder a una instalación externa existente exige una concesión propia. |
 
 **Ejemplo.** Ana puede aprobar una solicitud de inventario sin acceso al clúster. Ben puede operar el clúster sin ver la bandeja de Ana mediante la API de actores. Si Ana también mantiene el clúster, conceder cada función explícitamente y auditarla en su propio sistema. Retirar su vinculación del clúster deja intacta su concesión de actor. La suspensión verificada de su identidad en el emisor compartido afecta a ambos sistemas según sus propios límites de actualización y revocación.
 
@@ -77,6 +80,35 @@ Reutilizar el proveedor de identidad existente si es compatible. Para las sedes 
 Una sede puede utilizar fuentes de identidad distintas o el mismo [emisor de OpenID Connect](17b-actor-evidence.md#interfaces-y-orientaciones-publicadas). Separar registros de clientes, audiencias, consentimiento y almacenes de credenciales del clúster y de los actores. Cada sistema asocia de forma independiente emisor y sujeto verificados. El identificador de sujeto por pares puede diferir entre clientes. Nunca unir identidades por correo electrónico ni copiar automáticamente los grupos de Kubernetes a funciones de actor.
 
 Para el acceso federado, usar audiencias de recurso distintas para la API de actores y MCP. Cada uno acepta solo los tokens de acceso que le corresponden. Rechazar tokens de identidad, credenciales del clúster y tokens que abarquen varios de estos recursos. Configurar el emisor para impedir que se combinen audiencias del clúster y de actores. La [comprobación del clúster](../../../src/kube/token_auth.rs) acepta una lista que contenga el ID de su cliente. Si no puede separarse la emisión, usar otro emisor o raíces de confianza de certificados independientes. Nunca reenviar el token del solicitante al otro sistema.
+
+### Gestión de Pods
+
+El **administrador del clúster litek8s** conserva acceso completo mediante Kubernetes a todas las cargas y registros de Helm, incluso los ocultos para `litek8s-actors`. Solo el administrador puede incorporar un Pod existente a la gestión de actores, cambiar su nivel de acceso o retirarlo. Usar la interfaz de administración del clúster incluso si el servicio de actores está inactivo. Ni el servicio ni un actor pueden concederse acceso. Administrar el clúster no otorga por sí solo derechos de aprobación de actores.
+
+| Cómo llega un Pod al clúster | Acceso inicial de `litek8s-actors` |
+| --- | --- |
+| Creado por el servicio dentro de una asignación aprobada | `fullControl` automático mientras dure la gestión. Incluir Pods creados mediante una cadena verificada de controladores de Job o Deployment. No se exige una concesión manual por réplica. |
+| Creado por otra vía, incluida una instalación directa con Helm | `none`. El administrador puede conceder `readOnly` o `fullControl` para un Pod concreto. El permiso no incluye los demás Pods, el controlador ni la instalación de Helm. |
+
+`readOnly` permite ver, listar y observar los Pods seleccionados. `fullControl` añade edición (`patch`, `update`) y eliminación (`delete`), sujetas a validación y admisión de Kubernetes. Comprobar los permisos del actor solicitante en cada operación y renovar la aprobación al cambiar el plan aprobado. Ningún modo da acceso a la consola ni a los registros del Pod. Para cambiar de forma duradera el estado deseado de un controlador se necesita autoridad independiente sobre él. El controlador puede sustituir un Pod eliminado.
+
+**Traspaso.** Registrar administrador, UID de clúster, espacio de nombres y Pod, inquilino, responsable humano, acceso anterior y nuevo, motivo y revisión de la concesión. Exigir que el responsable acepte antes de habilitar el control. Cambiar la gestión no transfiere la responsabilidad empresarial ni modifica `ownerReferences`. Una reducción o retirada explícita prevalece sobre la incorporación automática para ese UID, incluso tras reiniciar. La reincorporación requiere una nueva concesión del administrador.
+
+**La retirada implica `none`.** Mantener el Pod en ejecución. Nunca eliminarlo, reiniciarlo ni desinstalarlo al retirarlo. Bloquear acciones nuevas y tareas de limpieza pendientes, cerrar observaciones, limpiar vistas en caché y conciliar operaciones ya enviadas. Si un controlador aún puede sustituir o eliminar el Pod en nombre del servicio, exigir un traspaso independiente del controlador o permisos más limitados antes de confirmar la retirada. El administrador decide si incluye las réplicas futuras. Conservar las pruebas de auditoría restringidas. Ver [permisos de Kubernetes](17c-actor-components.md#permisos-de-kubernetes) y [pruebas de traspaso](17a-actor-implementation.md#pruebas-de-traspaso-de-pods).
+
+### Instalaciones directas con Helm
+
+Instalar un chart de Helm directamente en el plano de control de litek8s no otorga a `litek8s-actors` **visibilidad ni control**. Aplicar esta regla a las instalaciones existentes y futuras, incluso si las realiza una persona que también administra actores. El [agente del nodo](../../../src/kube/node_authz.rs) sigue ejecutando los Pods asignados. Nunca usar sus credenciales ni observaciones como fuente de descubrimiento para los actores.
+
+Solo el administrador del clúster puede compartir una instalación concreta con un inquilino de actores. Usar una concesión revocable por instalación. Compartir inicio de sesión, pertenecer al espacio de nombres, añadir una etiqueta al chart o tener permiso para invocar la aplicación no crea esa concesión. La concesión fija el acceso máximo. Comprobar los permisos y aprobaciones vigentes de cada actor en cada lectura o acción.
+
+| Acceso | Facultades del servicio de actores |
+| --- | --- |
+| Oculto (`none`, predeterminado) | No recibir inventario ni acceso a las cargas a través de la instalación. Una concesión independiente para un Pod solo cubre ese Pod. Omitirla del descubrimiento por API y MCP, búsquedas, recuentos, eventos, telemetría y cachés. Consultar un identificador supuesto da la misma respuesta que consultar una instalación inexistente. |
+| Solo lectura (`readOnly`) | Mostrar metadatos aprobados, revisión, salud y estado depurado de esa instalación. Sin cambios, reconciliación, exec, valores en bruto, manifiestos ni credenciales. |
+| Control total (`fullControl`) | Añadir operaciones autorizadas del ciclo de vida de esa instalación, incluidas actualización, reversión y desinstalación. Exigir titularidad humana aceptada y los controles habituales de la acción. Sin acceso general al clúster, a recursos ajenos ni facultad para ampliar la concesión. |
+
+Exigir una nueva concesión explícita para ampliar el acceso. Al reducirlo, caducar o revocar la concesión, bloquear nuevas operaciones no permitidas, invalidar vistas en caché y cerrar los flujos afectados. Conservar evidencias de auditoría restringidas y conciliar las operaciones ya emitidas. Retirar el acceso nunca desinstala la aplicación. Ver [controles del clúster](17c-actor-components.md#acceso-a-instalaciones-de-helm) y [validación](17a-actor-implementation.md#pruebas-de-aislamiento-de-instalaciones-de-helm).
 
 ## Contrato de autorización
 
@@ -373,6 +405,7 @@ Empezar por la API pública, después la configuración y después un adaptador 
 | --- | --- |
 | Vinculación de cargas de Deployments | Las observaciones ordinarias de Kubernetes no pueden vincular de forma segura una revisión en despliegue gradual a una ruta restringida. Ampliar [16i](16i-egress.md) con UID de propietarios verificados y controles de ciclo de vida para cargas generales. Nunca hacer pasar un Deployment por un Job. |
 | Caducidad impuesta por el nodo o control TAP de VM | Un nodo desconectado puede seguir usando recursos locales pasado el límite prometido o puede salir tráfico fuera de la ruta protegida. Aplicar caducidad y reglas de interfaz en el nodo antes de habilitar el perfil afectado. |
+| Acceso revocable a objetos concretos | Un adaptador externo no puede impedir que se herede acceso al reutilizar un nombre, cerrar una observación revocada o bloquear una escritura en conflicto. Evaluar una comprobación opcional de UID del objeto y revisión de la concesión en el servidor de API, con cancelación de flujos. Mantener la selección del administrador y la política de actores fuera de esa comprobación. |
 | Observación compacta de asignaciones | Las mediciones muestran que las lecturas u observadores repetidos dominan la memoria o la carga de la API tras agrupar y almacenar en caché externamente. Comparar una proyección acotada, versionada y de solo lectura con la referencia externa. |
 
 Cada adición debe ser opcional, conservar el comportamiento de Kubernetes para cargas ajenas, tener pruebas independientes y anunciar su disponibilidad antes del uso. Sin nuevos temporizadores, observadores ni procesos residentes al desactivar. Los cambios que no cumplan estos criterios permanecen fuera o se mantiene inhabilitada la función dependiente.
