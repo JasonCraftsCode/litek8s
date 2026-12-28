@@ -141,6 +141,7 @@ async fn private_inventory_limits_dispatch_and_recovery_to_their_own_credentials
     for request in [
         stranger.post(&deliver),
         recover.post(&deliver),
+        recover.post(format!("{base}/stock")),
         dispatch.post(&deliver).header("x-actor-id", "dispatch"),
         dispatch.post(format!("{base}/close")),
     ] {
@@ -231,7 +232,10 @@ struct Bridge {
 
 impl Bridge {
     fn new() -> Result<Self> {
-        let db = Connection::open_in_memory()?;
+        Self::with_assignment(Connection::open_in_memory()?)
+    }
+
+    fn with_assignment(db: Connection) -> Result<Self> {
         let time = now();
         Queue::migrate(&db)?;
         let mut a = Queue::enqueue(
@@ -283,7 +287,11 @@ impl Bridge {
     }
 
     fn signed(&self, continuation: bool) -> Result<Value> {
-        let mut body = json!({"attempt":"a","proposal":{"requestKey":"original","action":"inventory.reserve@1",
+        self.action("inventory.reserve@1", continuation)
+    }
+
+    fn action(&self, action: &str, continuation: bool) -> Result<Value> {
+        let mut body = json!({"attempt":"a","proposal":{"requestKey":"original","action":action,
             "target":{"order":"R-17","revision":6,"warehouse":"West"},
             "arguments":{"sku":"SKU-42","quantity":3},"purpose":{"id":"fulfil-R-17","revision":1}}});
         if continuation {
@@ -304,6 +312,17 @@ impl Bridge {
 }
 
 impl Site {
+    fn coordinator_tls(&self) -> Result<(SocketAddr, SocketAddr, PathBuf)> {
+        let mgmt = free_port()?;
+        let internal = free_port()?;
+        let cfg=self.config("coordinator-tls.json",json!({
+            "listen":mgmt,"internalListen":internal,"allowedHosts":[mgmt.to_string(),internal.to_string()],
+            "allowedOrigins":[],"enrollmentDb":"owners.db","serverCert":"server.pem","serverKey":"key.pem",
+            "clientCa":"ca.pem","identities":[self.enroll("operator","operator")?,self.enroll("owner","owner")?,
+                self.enroll("claims","connector")?,self.enroll("close","recovery")?]}))?;
+        Ok((mgmt, internal, cfg))
+    }
+
     /// The coordinator double injects responses at the claim boundary. Use the
     /// real enrollment, private listener, live assignment and nonce verifier.
     async fn protected(
@@ -312,13 +331,7 @@ impl Site {
         inventory: &str,
         respond: impl Fn(&str, Value) -> Result<(u16, Value)> + Send + Sync + 'static,
     ) -> Result<String> {
-        let mgmt = free_port()?;
-        let internal = free_port()?;
-        let cfg=self.config("coordinator.json",json!({
-            "listen":mgmt,"internalListen":internal,"allowedHosts":[mgmt.to_string(),internal.to_string()],
-            "allowedOrigins":[],"enrollmentDb":"owners.db","serverCert":"server.pem","serverKey":"key.pem",
-            "clientCa":"ca.pem","identities":[self.enroll("operator","operator")?,self.enroll("owner","owner")?,
-                self.enroll("claims","connector")?,self.enroll("close","recovery")?]}))?;
+        let (mgmt, internal, cfg) = self.coordinator_tls()?;
         let db = bridge.db.clone();
         let keys = bridge.keys.clone();
         let task = tokio::spawn(async move {
@@ -347,6 +360,18 @@ impl Site {
             })
             .await
         });
+        self.connector(bridge, inventory, mgmt, internal, task)
+            .await
+    }
+
+    async fn connector(
+        &self,
+        bridge: &Bridge,
+        inventory: &str,
+        mgmt: SocketAddr,
+        internal: SocketAddr,
+        task: JoinHandle<Result<()>>,
+    ) -> Result<String> {
         let management = wait_ready(mgmt, task).await?;
         let invite = format!("{management}/v1alpha1/invitations");
         let token: Value = self
@@ -774,5 +799,204 @@ fn quantity_only_then_duplicate_final_usage_and_reordered_evidence_settle_once()
         );
     }
     assert_eq!(provider.counts("shop-8", "inventory/shop-8")?, (1, 0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn protected_stock_read_requires_a_committed_attempt_source() -> Result<()> {
+    use litek8s_actors::{
+        contract::{Proposal, digest},
+        coordinator,
+    };
+
+    let site = Site::new()?;
+    let inventory = site.inventory().await?;
+    let path = site.dir.path().join("journal.db");
+    let mut journal = Journal::open(&path)?;
+    let fixture = &serde_json::from_str::<Value>(CASES)?["fixture"];
+    journal.enroll(&Authority::fixture(fixture, Engine::Cel)?)?;
+    let bridge = Bridge::with_assignment(Connection::open(&path)?)?;
+    let lookup = |continuation| bridge.action("inventory.lookup@1", continuation);
+    // Seed an approved lookup launch and verified Pod. All subsequent requests
+    // traverse the three real mTLS listeners, including coordinator policy.
+    journal.write("shop-8", now(), |s| {
+        let original = lookup(false)?["proposal"].clone();
+        let mut launch: Proposal = serde_json::from_value(original.clone())?;
+        launch.request_key = "launch".into();
+        let mut op = s.propose("r", "user/ana", launch, "a")?;
+        op.intent["approvedInput"] = original;
+        op.digest = digest(&op.intent)?;
+        let expected = op.digest.clone();
+        ensure!(
+            s.decide(&mut op, "user/lee", 1, &expected, "approve", true)?,
+            "launch review refused"
+        );
+        Ok(())
+    })?;
+    drop(journal);
+    let (mgmt, internal, tls) = site.coordinator_tls()?;
+    let keys = site.config("gateway.json", bridge.keys.clone())?;
+    let cfg = site.config(
+        "coordinator.json",
+        json!({"tenant":"shop-8","profile":"trusted-http","database":path,
+            "tlsConfig":tls,"gatewayKeys":keys,"placement":bridge.assignment.placement}),
+    )?;
+    let task = tokio::spawn(async move { coordinator::run(&cfg).await });
+    let url = site
+        .connector(&bridge, &inventory, mgmt, internal, task)
+        .await?;
+    let client = site.client("gateway")?;
+    assert_eq!(
+        client
+            .post(&url)
+            .json(&lookup(true)?)
+            .send()
+            .await?
+            .status(),
+        403
+    );
+
+    // Even a valid signed request cannot release stock if its source fails to persist.
+    let fault = Connection::open(&path)?;
+    fault.execute_batch(
+        "CREATE TRIGGER fail_source BEFORE INSERT ON sources
+        BEGIN SELECT RAISE(ABORT,'source storage unavailable'); END;",
+    )?;
+    let failed = client.post(&url).json(&lookup(false)?).send().await?;
+    assert_eq!(failed.status(), 503);
+    assert!(failed.json::<Value>().await?.get("stock").is_none());
+    assert_eq!(
+        fault.query_row("SELECT count(*) FROM sources", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
+    fault.execute_batch("DROP TRIGGER fail_source")?;
+    drop(fault);
+
+    let signed = lookup(false)?;
+    let response: Value = client
+        .post(&url)
+        .json(&signed)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let id = response["operationId"]
+        .as_str()
+        .context("no operation ID")?;
+    let mut reopened = Journal::open(&path)?;
+    reopened.write("shop-8", now(), |s| {
+        assert!(s.sources("a")?.contains("catalog"));
+        assert!(s.sources("other-attempt")?.is_empty());
+        let op = s.get(id)?;
+        assert_eq!(op.status, "read_authorized");
+        assert_eq!(
+            response,
+            json!({"operationId":id,"digest":op.digest,"status":"completed",
+            "stock":{"order":"R-17","revision":6,"sku":"SKU-42","warehouse":"West","available":3}})
+        );
+        assert_eq!(
+            s.balance(id)?,
+            json!({"claims":0,"heldUnits":0,"settledUnits":0,"heldMicros":0,"spentMicros":0})
+        );
+        Ok(())
+    })?;
+    assert_eq!(client.post(&url).json(&signed).send().await?.status(), 403);
+    let provider = Inventory::open(&site.dir.path().join("inventory.db"))?;
+    assert_eq!(provider.counts("shop-8", "inventory/shop-8")?, (0, 0));
+
+    // A fresh assertion for the same authorized read observes current stock.
+    let mut sibling = order();
+    sibling["quantity"] = json!(1);
+    provider.deliver(&sibling)?;
+    let updated: Value = client
+        .post(&url)
+        .json(&lookup(false)?)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(updated["operationId"], id);
+    assert_eq!(updated["stock"]["available"], 2);
+    assert_eq!(provider.counts("shop-8", "inventory/shop-8")?, (1, 0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn stock_rejects_substituted_orders_and_mismatched_provider_results() -> Result<()> {
+    let site = Site::new()?;
+    let bridge = Bridge::new()?;
+    let addr = free_port()?;
+    let tls = site.tls(
+        "inventory",
+        addr,
+        json!([
+            site.enroll("dispatch", "connector")?,
+            site.enroll("reconciler", "connector")?
+        ]),
+    )?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let provider = wait_ready(
+        addr,
+        tokio::spawn(async move {
+            api::serve(&tls, move |_, _, path, mut body| {
+                let n = observed.fetch_add(1, SeqCst);
+                ensure!(
+                    path == "/v1alpha1/inventory/stock",
+                    "unexpected provider route"
+                );
+                body["available"] = json!(3);
+                match n {
+                    0 => body["warehouse"] = json!("East"),
+                    1 => body["available"] = json!(4),
+                    _ => body["unreviewed"] = json!("private"),
+                }
+                Ok((200, body))
+            })
+            .await
+        }),
+    )
+    .await?;
+    let authorized = json!({"operationId":"op41","digest":"c".repeat(64),
+        "status":"read_authorized","lookup":order()});
+    let mut bad = vec![(202, authorized.clone())];
+    for (field, value) in [
+        ("/status", json!("pending")),
+        ("/operationId", json!("op42")),
+        ("/digest", json!("f".repeat(64))),
+        ("/lookup/generation", json!(2)),
+        ("/lookup/warehouse", json!("East")),
+        ("/lookup/quantity", json!(1)),
+        ("/lookup/providerAccount", json!("inventory/other")),
+    ] {
+        let mut changed = authorized.clone();
+        *changed.pointer_mut(field).unwrap() = value;
+        bad.push((200, changed));
+    }
+    let count = bad.len();
+    let replies = Mutex::new(bad);
+    let url = site
+        .protected(&bridge, &provider, move |path, _| {
+            ensure!(path == OP, "unexpected claim or settlement");
+            Ok(replies
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap_or_else(|| (200, authorized.clone())))
+        })
+        .await?;
+    let client = site.client("gateway")?;
+    for expected_calls in std::iter::repeat_n(0, count).chain(1..=3) {
+        let response = client
+            .post(&url)
+            .json(&bridge.action("inventory.lookup@1", false)?)
+            .send()
+            .await?;
+        assert!(matches!(response.status().as_u16(), 403 | 503));
+        assert!(response.json::<Value>().await?.get("stock").is_none());
+        assert_eq!(calls.load(SeqCst), expected_calls);
+    }
     Ok(())
 }

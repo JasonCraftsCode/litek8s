@@ -236,3 +236,31 @@ fn abrupt_exit_after_commit_does_not_lose_either_final_outcome() -> Result<()> {
     assert_eq!(recovered.counts(TENANT, ACCOUNT)?, (1, 1));
     Ok(())
 }
+
+#[test]
+fn stock_counts_only_committed_reservations_at_the_selected_warehouse() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("inventory.db");
+    let db = Inventory::open(&path)?;
+    let mut read = order("read");
+    assert_eq!(db.stock(&read)?["available"], 3);
+    db.close(&order("closed"))?;
+    let mut reserve = order("reservation");
+    reserve["quantity"] = json!(2);
+    db.deliver(&reserve)?;
+    let start = db.snapshot(TENANT, ACCOUNT)?;
+    assert_eq!(db.stock(&read)?["available"], 1);
+    read["warehouse"] = json!("East");
+    assert_eq!(db.stock(&read)?["available"], 3);
+    let mut other = order("read");
+    other["tenant"] = json!("shop-9");
+    other["providerAccount"] = json!("inventory/shop-9");
+    assert_eq!(db.stock(&other)?["available"], 3);
+    assert_eq!(db.snapshot(TENANT, ACCOUNT)?, start);
+    assert!(db.lookup(&read)?.is_none());
+    read["revision"] = json!(5);
+    assert!(db.stock(&read).is_err());
+    Inventory::open(&path)?.fence(TENANT, ACCOUNT, 2)?;
+    assert!(db.stock(&order("read")).is_err());
+    Ok(())
+}

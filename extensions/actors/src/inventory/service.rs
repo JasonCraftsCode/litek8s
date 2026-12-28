@@ -1,6 +1,5 @@
-//! Private provider listener. The dispatch credential can look up its outcome
-//! but cannot close IDs or obtain a full recovery export. For those operations
-//! enroll a second, independently held connector certificate.
+//! The dispatch credential can read stock and reservation outcomes. Closing
+//! IDs and exporting inventory history require a separate recovery identity.
 
 use super::{Cursor, Inventory, Order};
 use crate::api::{self, Caller};
@@ -106,6 +105,7 @@ impl Service {
                     return Ok(error(StatusCode::CONFLICT, "inventory_precondition"));
                 }
                 let response = match path {
+                    "/v1alpha1/inventory/stock" if dispatch => self.inventory.stock(&body),
                     "/v1alpha1/inventory/deliver" if dispatch => self.inventory.deliver(&body),
                     "/v1alpha1/inventory/close" if recovery => self.inventory.close(&body),
                     "/v1alpha1/inventory/lookup" => match self.inventory.lookup(&body) {

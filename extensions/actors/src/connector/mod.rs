@@ -6,7 +6,7 @@ use self::https::{Endpoint, Peer};
 use crate::{
     api::{self, Caller},
     contract::Proposal,
-    inventory::{Order, valid_id},
+    inventory::{INITIAL_STOCK, Order, valid_id},
     runner::gateway,
 };
 use anyhow::{Context, Result, ensure};
@@ -207,13 +207,15 @@ impl Connector {
         let Ok(proposal) = Proposal::deserialize(&body["proposal"]) else {
             return denied();
         };
-        if proposal.validate().is_err()
-            || !matches!(
-                proposal.action.as_str(),
-                "inventory.reserve@1" | "support.reserveOwnOrder@1"
-            )
-        {
+        if proposal.validate().is_err() {
             return denied();
+        }
+        match proposal.action.as_str() {
+            "inventory.lookup@1" if body.get("operationId").is_none() => {
+                return self.stock(&proposal, &body).await;
+            }
+            "inventory.reserve@1" | "support.reserveOwnOrder@1" => {}
+            _ => return denied(),
         }
         let Some(id) = body.get("operationId") else {
             return match self.coordinator.post(OPERATIONS, &body).await {
@@ -236,14 +238,8 @@ impl Connector {
         let Ok(order) = Order::parse(&reply["order"]) else {
             return unknown(id);
         };
-        if order.tenant != self.tenant
+        if !self.matches_proposal(&order, &proposal)
             || order.operation_id != id
-            || order.generation != self.generation
-            || order.order != proposal.target.order
-            || order.revision != proposal.target.revision
-            || order.warehouse != proposal.target.warehouse
-            || order.sku != proposal.arguments.sku
-            || u64::from(order.quantity) != proposal.arguments.quantity
             || reply.get("digest").is_some_and(|v| v != order.digest)
             || reply.get("operationId").is_some_and(|v| v != id)
             || self.verify(&body).is_err()
@@ -252,6 +248,64 @@ impl Connector {
         }
         self.reconcile(&self.inventory, &reply["order"], &order, false)
             .await
+    }
+
+    fn matches_proposal(&self, order: &Order<'_>, proposal: &Proposal) -> bool {
+        order.tenant == self.tenant
+            && order.generation == self.generation
+            && order.order == proposal.target.order
+            && order.revision == proposal.target.revision
+            && order.warehouse == proposal.target.warehouse
+            && order.sku == proposal.arguments.sku
+            && u64::from(order.quantity) == proposal.arguments.quantity
+    }
+
+    async fn stock(&self, proposal: &Proposal, body: &Value) -> Reply {
+        // Only a committed source record permits a read. Never turn a stock
+        // request into a claim, reservation, receipt lookup, or settlement.
+        let Ok((code, reply)) = self.coordinator.post(OPERATIONS, body).await else {
+            return unavailable();
+        };
+        if code >= 400 {
+            return status((code, reply), None);
+        }
+        let original = &reply["lookup"];
+        let Ok(order) = Order::parse(original) else {
+            return unavailable();
+        };
+        if code != 200
+            || reply["status"] != "read_authorized"
+            || reply["operationId"] != order.operation_id
+            || reply["digest"] != order.digest
+            || !self.matches_proposal(&order, proposal)
+            || self.verify(body).is_err()
+        {
+            return denied();
+        }
+        let Ok((200, mut result)) = self
+            .inventory
+            .post("/v1alpha1/inventory/stock", original)
+            .await
+        else {
+            return unavailable();
+        };
+        let Some(available) = result
+            .as_object_mut()
+            .and_then(|v| v.remove("available"))
+            .and_then(|v| v.as_u64())
+            .filter(|n| *n <= u64::from(INITIAL_STOCK))
+        else {
+            return unavailable();
+        };
+        if result != *original || self.verify(body).is_err() {
+            return unavailable();
+        }
+        (
+            200,
+            json!({"operationId":order.operation_id,"digest":order.digest,"status":"completed",
+            "stock":{"order":order.order,"revision":order.revision,"sku":order.sku,
+                "warehouse":order.warehouse,"available":available}}),
+        )
     }
 
     async fn close(&self, subject: &str, path: &str, body: &Value) -> Reply {

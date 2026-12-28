@@ -19,6 +19,9 @@ use sha2::{Digest, Sha256};
 
 pub struct Inventory(Mutex<Connection>);
 
+/// Initial on-hand quantity of the synthetic SKU in each warehouse.
+pub(crate) const INITIAL_STOCK: u32 = 3;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Order<'a> {
@@ -101,7 +104,9 @@ impl Inventory {
                  PRIMARY KEY(tenant,account,operation),
                  UNIQUE(tenant,account,position),
                  FOREIGN KEY(tenant,account) REFERENCES inventory_accounts(tenant,account)
-             ) STRICT;",
+             ) STRICT;
+             CREATE INDEX IF NOT EXISTS inventory_allocated
+               ON reservations(tenant,account,warehouse,quantity) WHERE quantity>0;",
         )
         .context("initialize inventory ledger")?;
         Ok(Self(Mutex::new(db)))
@@ -138,6 +143,33 @@ impl Inventory {
     }
 
     pub fn lookup(&self, order: &Value) -> Result<Option<Value>> {
+        self.read(order, Self::existing)
+    }
+
+    /// Stock is local to one warehouse. The separate order limit applies
+    /// across warehouses. A stock query never occupies a reservation ID.
+    pub fn stock(&self, body: &Value) -> Result<Value> {
+        self.read(body, |db, order| {
+            let reserved: u32 = db.query_row(
+                "SELECT coalesce(sum(quantity),0) FROM reservations
+                 WHERE tenant=?1 AND account=?2 AND warehouse=?3 AND quantity>0",
+                params![order.tenant, order.provider_account, order.warehouse],
+                |row| row.get(0),
+            )?;
+            let available = INITIAL_STOCK
+                .checked_sub(reserved)
+                .context("inconsistent inventory")?;
+            let mut result = body.clone();
+            result["available"] = json!(available);
+            Ok(result)
+        })
+    }
+
+    fn read<T>(
+        &self,
+        order: &Value,
+        query: impl FnOnce(&Connection, &Order<'_>) -> Result<T>,
+    ) -> Result<T> {
         let mut db = self.connection()?;
         let tx = db.transaction()?;
         let order = Order::parse(order)?;
@@ -146,7 +178,7 @@ impl Inventory {
             state.generation == order.generation,
             "stale inventory generation"
         );
-        Self::existing(&tx, &order)
+        query(&tx, &order)
     }
 
     fn existing(db: &Connection, order: &Order<'_>) -> Result<Option<Value>> {
@@ -199,7 +231,8 @@ impl Inventory {
         if !close {
             // This provider has one order and SKU. Both warehouses count.
             let used: u32 = tx.query_row(
-                "SELECT coalesce(sum(quantity),0) FROM reservations WHERE tenant=?1 AND account=?2",
+                "SELECT coalesce(sum(quantity),0) FROM reservations
+                 WHERE tenant=?1 AND account=?2 AND quantity>0",
                 (tenant, account),
                 |r| r.get(0),
             )?;
