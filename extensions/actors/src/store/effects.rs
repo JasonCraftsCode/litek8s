@@ -81,9 +81,10 @@ impl Site<'_> {
     pub fn consequences(&self, o: &Operation) -> Result<Value> {
         let (units, money) = self.aggregate(&o.proposal)?;
         let mut view = o.preview();
+        let (unit_limit, budget_limit) = self.a.limits(&o.attempt);
         view["balances"] = self.balance(&o.id)?;
-        view["cumulative"] = json!({"committedOrHeldUnits":units, "unitLimit":self.a.units,
-            "spentOrHeldMicros":money,"budgetMicros":self.a.budget});
+        view["cumulative"] = json!({"committedOrHeldUnits":units, "unitLimit":unit_limit,
+            "spentOrHeldMicros":money,"budgetMicros":budget_limit});
         let mut stmt = self.db.prepare("SELECT id,evidence FROM receipts WHERE tenant=?1 AND account=?2 AND op=?3 ORDER BY rowid LIMIT 32")?;
         let receipts = stmt.query_map(params![self.a.tenant,o.intent["account"].as_str(),o.id], |row| {
             Ok(json!({"receiptId":row.get::<_, String>(0)?, "digest":row.get::<_, String>(1)?}))
@@ -96,13 +97,17 @@ impl Site<'_> {
         let a = &self.a;
         let p = &o.proposal;
         let (units, money) = self.aggregate(p)?;
+        let (unit_limit, budget_limit) = a.limits(&o.attempt);
         if units
             .checked_add(p.arguments.quantity)
-            .is_none_or(|n| n > a.units)
+            .is_none_or(|n| n > unit_limit)
         {
             return Ok(Some("limit_exceeded"));
         }
-        if money.checked_add(a.ceiling).is_none_or(|n| n > a.budget) {
+        if money
+            .checked_add(a.ceiling)
+            .is_none_or(|n| n > budget_limit)
+        {
             return Ok(Some("budget_exceeded"));
         }
         self.db.execute(
@@ -197,12 +202,14 @@ impl Site<'_> {
         if (o.evidence.result["decision"] != "allow" || o.exception.is_some()) && !exception {
             return self.block(o, "denied");
         }
+        let (unit_limit, budget_limit) = a.limits(&o.attempt);
         if o.intent["authority"] != a.basis(p.mode())
             || o.intent["sources"] != json!(sources)
             || o.intent["ceiling"] != a.ceiling
             || o.intent["payer"] != a.payer
             || o.intent["account"] != a.account
-            || o.intent["units"] != a.units
+            || o.intent["units"] != unit_limit
+            || o.intent["budgetMicros"] != budget_limit
         {
             return self.block(o, "conflict");
         }

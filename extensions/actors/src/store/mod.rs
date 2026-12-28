@@ -469,10 +469,11 @@ impl Site<'_> {
             }
         };
         let expiry = self.now + 300;
+        let (units, budget) = self.a.limits(attempt);
         let intent = json!({"tenant":self.a.tenant,"operation":id,"actor":SUPPORT,"version":1,"schema":"v1alpha1",
             "initiator":who,"represented":self.a.represented(who,attempt),"proposal":p,"attempt":attempt,"generation":self.generation,
             "destination":INVENTORY,"account":self.a.account,"payer":self.a.payer,"ceiling":self.a.ceiling,
-            "units":self.a.units,"sources":sources,"expires":expiry,"authority":self.a.basis(p.mode()),
+            "units":units,"budgetMicros":budget,"sources":sources,"expires":expiry,"authority":self.a.basis(p.mode()),
             "reversible":false,"exception":null});
         Ok(Operation {
             id: id.into(),
