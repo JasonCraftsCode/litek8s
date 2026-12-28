@@ -14,6 +14,7 @@ fn registration() -> Registration {
         tenant: "shop".into(),
         issuer: ISSUER.into(),
         actor_client: "actor-login".into(),
+        scope_format: ScopeFormat::Dot,
         api_audience: API.into(),
         mcp_audience: MCP.into(),
         cluster_client: "kubernetes".into(),
@@ -443,5 +444,32 @@ fn authorization_context_cannot_cross_tenant_or_reuse_stale_issuer_data() -> Res
     other.resync(snapshot, now)?;
     let proof = verifier.verify(&issuer.sign(now, json!({}))?, Api, Read, None, now)?;
     assert!(other.recheck(&proof, Api, Read, None, now).is_err());
+    Ok(())
+}
+
+#[test]
+fn scope_dialect_is_pinned_to_the_registration() -> Result<()> {
+    let issuer = Issuer::new("key")?;
+    let now = get_current_timestamp();
+    let standard = issuer.load(registration(), now)?;
+    let colon = issuer.load(
+        Registration {
+            scope_format: ScopeFormat::Colon,
+            ..registration()
+        },
+        now,
+    )?;
+    let login = |s: &str| issuer.sign(now, json!({"scope":s}));
+    let token = login("openid profile groups actors:read actors:propose")?;
+    assert!(standard.verify(&token, Api, Read, None, now).is_err());
+    assert!(colon.verify(&token, Api, Propose, None, now).is_ok());
+    for scope in [
+        "actors.read",
+        "actors:read actors.read",
+        "actors:read admin",
+        "actors:propose",
+    ] {
+        assert!(colon.verify(&login(scope)?, Api, Read, None, now).is_err());
+    }
     Ok(())
 }

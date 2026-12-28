@@ -45,12 +45,30 @@ pub enum Action {
 }
 
 impl Action {
-    fn scope(self) -> &'static str {
-        match self {
-            Self::Read => "actors.read",
-            Self::Propose => "actors.propose",
-            Self::Review => "actors.review",
+    fn scope(self, format: ScopeFormat) -> &'static str {
+        match (format, self) {
+            (ScopeFormat::Dot, Self::Read) => "actors.read",
+            (ScopeFormat::Dot, Self::Propose) => "actors.propose",
+            (ScopeFormat::Dot, Self::Review) => "actors.review",
+            (ScopeFormat::Colon, Self::Read) => "actors:read",
+            (ScopeFormat::Colon, Self::Propose) => "actors:propose",
+            (ScopeFormat::Colon, Self::Review) => "actors:review",
         }
+    }
+}
+
+/// Match the reviewed issuer registration exactly. Rauthy 0.38.5 requires
+/// colon-separated actor scopes. Never infer the dialect from a token.
+#[derive(Clone, Copy, Debug, Default, Deserialize, serde::Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ScopeFormat {
+    #[default]
+    Dot,
+    Colon,
+}
+impl ScopeFormat {
+    fn standard(&self) -> bool {
+        *self == Self::Dot
     }
 }
 
@@ -67,6 +85,8 @@ pub struct Registration {
     pub mcp_audience: String,
     pub cluster_client: String,
     pub actor_client: String,
+    #[serde(default, skip_serializing_if = "ScopeFormat::standard")]
+    pub scope_format: ScopeFormat,
     pub exchange_client: Option<String>,
     pub assurance_context: String,
     pub max_fact_age: u64,

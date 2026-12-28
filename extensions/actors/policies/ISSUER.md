@@ -8,6 +8,8 @@ Keep issuer acquisition and actor authorization separate. Register a public auth
 
 Every requester and reviewer call requires both its own pinned client certificate and a signed `Authorization: Bearer` access token of type `at+jwt` or `application/at+jwt`. The verified issuer subject must map to the same person, tenant and role as the client certificate. Email and token group claims supply no permissions. The API and MCP require separate, single-audience tokens, including MCP initialization. Use `actors.read` for reads, `actors.propose` for previews and proposals and `actors.review` for review decisions. A reviewer also needs the configured `acr`, a `webauthn` method and `auth_time` less than 300 seconds ago. Existing local assurance, independence and review rules still apply. Operator, owner, recovery and audit credentials remain separately pinned mTLS credentials.
 
+For a provider that restricts scope punctuation, set `scopeFormat` to `colon` in the registration. This selects `actors:read`, `actors:propose` and `actors:review` and permits the standard `groups` scope. Group claims still grant nothing. The default remains `dot`. A token combining both formats fails verification.
+
 ## Publish a full snapshot
 
 A trusted site component obtains the issuer's current public JWKS and the complete, authoritative enrollment list. Authenticate its source independently. Replace `snapshotFile` atomically in an operator-only directory. Its path is relative to the coordinator configuration. Do not place private keys, access tokens or client secrets in that file. The following shape uses placeholders for the actual key set and Unix times.

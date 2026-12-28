@@ -210,16 +210,14 @@ impl Keys {
         );
         let scopes: BTreeSet<_> = claims.scope.split(' ').collect();
         ensure!(
-            scopes.contains(action.scope())
-                && scopes.iter().all(|scope| matches!(
-                    *scope,
-                    "openid"
-                        | "profile"
-                        | "email"
-                        | "actors.read"
-                        | "actors.propose"
-                        | "actors.review"
-                )),
+            scopes.contains(action.scope(config.scope_format))
+                && scopes.iter().all(|scope| {
+                    matches!(*scope, "openid" | "profile" | "email")
+                        || config.scope_format == ScopeFormat::Colon && *scope == "groups"
+                        || [Action::Read, Action::Propose, Action::Review]
+                            .iter()
+                            .any(|action| action.scope(config.scope_format) == *scope)
+                }),
             "scope_denied"
         );
         if let Some(actor) = &claims.act {
