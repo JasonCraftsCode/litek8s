@@ -1,0 +1,102 @@
+{
+  "platform": "macOS arm64",
+  "build": "Rust 1.99.0 release",
+  "ratePerSecond": 10,
+  "preapproved": true,
+  "scope": "Paired loopback inventory writes through separate clients. Real ingress, signer, connector, durable claim and receipt. Synthetic Job observations.",
+  "cpuScope": "Combined process time includes fixture preparation, both clients, listener, provider and checks.",
+  "upstream": {
+    "inputs": {
+      "tests/connector.rs": "6344e449f9861a49aba32465535a0bbf64753550409bdc19864354223c3e42a7",
+      "tests/common/agentgateway.rs": "c03fc2658a3f4df9b2713184fed1e7828f8d2f92d8ba6b96bd499b37bc996894",
+      "tests/common/direct_gateway.rs": "2059310e1761417fe585d135325bab929aa6603add1701a90f6a45615e0eccf8",
+      "tests/common/gateway_measurements.rs": "ec181de1ce31db445bd2cb4b0aa837e72a42ab942823f27c8601d1016dd3e817",
+      "tests/common/throughput.rs": "8348148d9b2cddfde9a461016c825434618d1a46cad3ead03846febf39ce09ab"
+    },
+    "agentgatewaySha256": "90351959e1d9ebf8f78eec915ea15100ef1d90eac2cbae5bb764e55aba5ce945",
+    "measurement": {
+      "ingress": "agentgateway-1.8.1",
+      "requests": 3000,
+      "seconds": 300.001696333,
+      "rate": 9.999943455886394,
+      "failures": 0,
+      "claims": 3000,
+      "settledMicros": 126000,
+      "settledUnits": 9000,
+      "lateByOneInterval": 0,
+      "gatewayToSettlementUs": {
+        "p50": 13281,
+        "p95": 20317,
+        "p99": 22854,
+        "max": 190519
+      },
+      "directInventoryUs": {
+        "p50": 1810,
+        "p95": 2754,
+        "p99": 3547,
+        "max": 139967
+      },
+      "scheduleLagUs": {
+        "p50": 1723,
+        "p95": 1798,
+        "p99": 1960,
+        "max": 19942
+      },
+      "combinedCpuSeconds": 70.71000000000001,
+      "ingressCpuSeconds": 5.39,
+      "combinedCpuUsPerPair": 23570.000000000004
+    }
+  },
+  "direct": {
+    "inputs": {
+      "tests/connector.rs": "6344e449f9861a49aba32465535a0bbf64753550409bdc19864354223c3e42a7",
+      "tests/common/agentgateway.rs": "c03fc2658a3f4df9b2713184fed1e7828f8d2f92d8ba6b96bd499b37bc996894",
+      "tests/common/direct_gateway.rs": "cd5d49f0cf6f5f255ed5f3adfaf060c13b61e66708a6a3549f4da6f87bdc67cc",
+      "tests/common/gateway_measurements.rs": "ec181de1ce31db445bd2cb4b0aa837e72a42ab942823f27c8601d1016dd3e817",
+      "tests/common/throughput.rs": "8348148d9b2cddfde9a461016c825434618d1a46cad3ead03846febf39ce09ab"
+    },
+    "poolFix": "38c107a0",
+    "measurement": {
+      "ingress": "direct-rust-test",
+      "requests": 3000,
+      "seconds": 300.002417084,
+      "rate": 9.999919431182471,
+      "failures": 0,
+      "claims": 3000,
+      "settledMicros": 126000,
+      "settledUnits": 9000,
+      "lateByOneInterval": 0,
+      "gatewayToSettlementUs": {
+        "p50": 10197,
+        "p95": 26711,
+        "p99": 72809,
+        "max": 131741
+      },
+      "directInventoryUs": {
+        "p50": 1554,
+        "p95": 3878,
+        "p99": 12888,
+        "max": 32239
+      },
+      "scheduleLagUs": {
+        "p50": 1445,
+        "p95": 2478,
+        "p99": 6787,
+        "max": 47459
+      },
+      "combinedCpuSeconds": 60.54,
+      "ingressCpuSeconds": 3.72,
+      "combinedCpuUsPerPair": 20180.0
+    }
+  },
+  "earlierFailures": [
+    {
+      "before": "70f8dcd7",
+      "error": "TLS close without close_notify"
+    },
+    {
+      "before": "38c107a0",
+      "error": "connection closed before response completed"
+    }
+  ]
+}
