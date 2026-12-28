@@ -223,6 +223,9 @@ impl Coordinator {
             }
             ("GET", ["assignments"], "runner") => {
                 let items = Queue::assignments(s.db, tenant, s.now)?;
+                // At most one bounded feed read per poll. A missing or stale
+                // feed cannot prevent a different attempt's cancellation.
+                let feed = std::cell::OnceCell::new();
                 for a in items["items"].as_array().context("assignments")? {
                     let run = a["run"].as_str().context("run")?;
                     let o = s.get(run)?;
@@ -234,6 +237,27 @@ impl Coordinator {
                         || !o.valid_review(&s.a, s.now)
                     {
                         Queue::cancel(s.db, tenant, run)?;
+                    }
+                    if a["phase"] == "stopping"
+                        && a["podUid"].is_null()
+                        && a["activationWithheld"] != true
+                        && a["placement"] == json!(placement)
+                        && let Some(attempt) = a["attempt"].as_str()
+                        && let Some((keys, proofs)) = feed.get_or_init(|| {
+                            Some((
+                                self.cfg.verification_keys().ok()?.1,
+                                self.cfg.proofs().ok()?,
+                            ))
+                        })
+                        && let Some(proof) = proofs[attempt]["management"].as_str()
+                        && let Some(bound) =
+                            Queue::bind_stopping(s.db, tenant, attempt, proof, keys, s.now)?
+                    {
+                        s.event(
+                            "cleanupPodBound",
+                            json!({"attempt":attempt,"pod":bound.pod_uid,
+                            "grantRevision":bound.grant_revision,"revision":bound.revision}),
+                        )?;
                     }
                 }
                 Ok((200, Queue::assignments(s.db, tenant, s.now)?))

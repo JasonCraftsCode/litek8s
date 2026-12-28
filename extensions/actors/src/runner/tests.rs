@@ -690,6 +690,101 @@ async fn withdrawal_fences_dispatch_and_blocks_queued_or_partial_cleanup() -> Re
     Ok(())
 }
 
+fn management_claims(a: &Assignment) -> Value {
+    json!({
+        "iss":"litek8s.dev/site-verifier","aud":["litek8s.dev/actors/runner"],"iat":1000,"nbf":1000,"exp":1010,
+        "subject":{"tenant":a.tenant,"placement":a.placement,"attempt":a.attempt,"generation":a.generation,
+            "templateDigest":a.template_digest,"jobUid":a.job_uid,"accountUid":a.account_uid,"podUid":null},
+        "check":"management","runner":"system:serviceaccount:actors-system:litek8s-actors-runner",
+        "controllerAuthorized":true,"exclusiveController":true,"noDirectPodAccess":true,"ownerAccepted":true,
+        "checkedDenials":true,"revisionEnforced":true,"cleanupAuthorized":false,
+        "pods":[{"pod":admitted_pod(a),"receipt":{"clusterUid":"cluster-1","namespaceUid":"ns-1",
+        "namespace":"actors-jobs","name":"agent-a-123","uid":"p","controllerUid":"j","tenant":"tenant",
+        "attempt":"a","revision":1,"access":"fullControl","verbs":["get","list","watch","patch","update","delete"]}}]
+    })
+}
+
+#[tokio::test]
+async fn early_exit_or_cancellation_can_bind_only_for_verified_cleanup() -> Result<()> {
+    use jsonwebtoken::{Algorithm, Header, encode};
+    let (signer, keys) = signing_key("site")?;
+    let mut header = Header::new(Algorithm::ES256);
+    header.kid = Some("site".into());
+    for cancelled in [false, true] {
+        let f = Fixture::new()?;
+        f.step().await?;
+        let starting = f.step().await?;
+        assert_eq!(starting.phase, Phase::Starting);
+        let mut proof = management_claims(&starting);
+        let pod = &mut proof["pods"][0]["pod"];
+        if !cancelled {
+            pod["status"] = json!({"phase":"Failed","containerStatuses":[{"name":"agent","state":{"terminated":{"exitCode":1}}}]});
+        }
+        f.pods.borrow_mut().push(pod.clone());
+        let bind = |value: &Value, now: i64| -> Result<Option<Assignment>> {
+            let jwt = encode(&header, value, &signer)?;
+            Queue::bind_stopping(&f.db, "tenant", "a", &jwt, &keys, now)
+        };
+        proof["stoppingRevision"] = json!(starting.revision);
+        assert!(bind(&proof, 1001)?.is_none());
+        if cancelled {
+            Queue::cancel(&f.db, "tenant", "run-1")?;
+        } else {
+            f.step().await?;
+        }
+        let stopped = f.current()?;
+        assert_eq!(stopped.phase, Phase::Stopping);
+        assert_eq!(
+            stopped.outcome,
+            Some(if cancelled {
+                Outcome::Cancelled
+            } else {
+                Outcome::Failed
+            })
+        );
+        assert!(stopped.pod_uid.is_none());
+        assert!(bind(&proof, 1001)?.is_none());
+        proof["stoppingRevision"] = json!(stopped.revision);
+        assert!(bind(&proof, 1010)?.is_none());
+        for (ptr, value) in [
+            ("/cleanupAuthorized", json!(true)),
+            ("/pods/0/receipt/revision", json!(3)),
+            ("/pods/0/receipt/access", json!("readOnly")),
+            ("/pods/0/receipt/uid", json!("replacement")),
+            ("/pods/0/pod/spec/serviceAccountName", json!("other")),
+            ("/pods/0/pod/metadata/ownerReferences/0/uid", json!("other")),
+            ("/pods", json!([])),
+            ("/pods", json!([proof["pods"][0], proof["pods"][0]])),
+        ] {
+            let mut bad = proof.clone();
+            *bad.pointer_mut(ptr).unwrap() = value;
+            assert!(bind(&bad, 1001)?.is_none(), "{ptr}");
+        }
+        assert_eq!(f.current()?, stopped);
+        let bound = bind(&proof, 1001)?.context("cleanup binding")?;
+        assert_eq!(bound.phase, Phase::Stopping);
+        assert_eq!(bound.valid_until, 0);
+        assert_eq!(bound.outcome, stopped.outcome);
+        assert_eq!(bound.pod_uid.as_deref(), Some("p"));
+        assert_eq!(bound.grant_revision, Some(1));
+        assert!(bind(&proof, 1001)?.is_none());
+        assert!(send(&f.db, &bound, running("p"), 1001).is_err());
+        assert!(Queue::ready(&f.db, "tenant", "a", 1001).is_err());
+        f.cleanup.set(false);
+        assert!(f.step().await.is_err());
+        assert!(f.objects.borrow().contains_key(JOB));
+        f.cleanup.set(true);
+        f.step().await?;
+        assert!(!f.objects.borrow().contains_key(JOB));
+        f.pods.borrow_mut().clear();
+        f.guard.set(false);
+        assert!(f.step().await.is_err());
+        f.guard.set(true);
+        assert_eq!(f.step().await?.phase, Phase::Cleaned);
+    }
+    Ok(())
+}
+
 #[test]
 fn management_proof_requires_exact_live_grant_and_controller() -> Result<()> {
     use jsonwebtoken::{Algorithm, Header, encode};
@@ -698,17 +793,7 @@ fn management_proof_requires_exact_live_grant_and_controller() -> Result<()> {
     let (signer, keys) = signing_key("site")?;
     let mut header = Header::new(Algorithm::ES256);
     header.kid = Some("site".into());
-    let proof = json!({
-        "iss":"litek8s.dev/site-verifier","aud":["litek8s.dev/actors/runner"],"iat":1000,"nbf":1000,"exp":1010,
-        "subject":{"tenant":a.tenant,"placement":a.placement,"attempt":a.attempt,"generation":a.generation,
-            "templateDigest":a.template_digest,"jobUid":a.job_uid,"accountUid":a.account_uid,"podUid":null},
-        "check":"management","runner":"system:serviceaccount:actors-system:litek8s-actors-runner",
-        "controllerAuthorized":true,"exclusiveController":true,"noDirectPodAccess":true,"ownerAccepted":true,
-        "checkedDenials":true,"revisionEnforced":true,"cleanupAuthorized":false,
-        "pods":[{"pod":admitted_pod(&a),"receipt":{"clusterUid":"cluster-1","namespaceUid":"ns-1",
-        "namespace":"actors-jobs","name":"agent-a-123","uid":"p","controllerUid":"j","tenant":"tenant",
-        "attempt":"a","revision":1,"access":"fullControl","verbs":["get","list","watch","patch","update","delete"]}}]
-    });
+    let proof = management_claims(&a);
     let check = |value: &Value, now: i64| -> Result<()> {
         let jwt = encode(&header, value, &signer)?;
         verify_management(&a, &jwt, &keys, now)?;

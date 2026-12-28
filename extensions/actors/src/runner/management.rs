@@ -67,6 +67,46 @@ pub fn verify_management(a: &Assignment, proof: &str, keys: &Value, now: i64) ->
     grant(a, &c)?.verify_assignment(a)
 }
 
+// A process can exit (or its launch can be cancelled) between admission
+// and the first Running report. Recover only the original automatic grant
+// from a new verifier snapshot for the exact, already stopped revision.
+// This is evidence of identity only. Deletion requires a later, separate
+// cleanup authorization from admission and the current signed feed.
+pub(super) fn stopped_receipt(
+    a: &Assignment,
+    proof: &str,
+    keys: &Value,
+    now: i64,
+) -> Result<Receipt> {
+    ensure!(
+        a.phase == Phase::Stopping
+            && !a.activation_withheld
+            && a.outcome.is_some()
+            && a.valid_until == 0
+            && a.job_uid.is_some()
+            && a.account_uid.is_some()
+            && a.pod_uid.is_none()
+            && a.pod_name.is_none()
+            && a.grant_revision.is_none(),
+        "not an unbound stopped assignment"
+    );
+    a.validate()?;
+    let c = claims(a, proof, keys, now)?;
+    let receipt = grant(a, &c)?;
+    let pod = &c["pods"][0]["pod"];
+    ensure!(
+        c["stoppingRevision"] == a.revision
+            && c["cleanupAuthorized"] == false
+            && receipt.revision == 1
+            && identifier(&receipt.uid)
+            && identifier(&receipt.name),
+        "not a current original grant"
+    );
+    receipt.verify_job(a, pod)?;
+    a.verify_pod(pod)?;
+    Ok(receipt)
+}
+
 pub(super) fn snapshot(a: &Assignment, proof: &str, keys: &Value, now: i64) -> Result<Management> {
     let mut c = claims(a, proof, keys, now)?;
     let mut snapshot = Management {

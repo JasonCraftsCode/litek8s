@@ -287,6 +287,27 @@ impl Queue {
         Ok(serde_json::to_value(a)?)
     }
 
+    /// Bind a previously observed Pod for destruction checks only. Missing
+    /// or unverifiable evidence leaves the assignment stopped and unbound.
+    pub(crate) fn bind_stopping(
+        db: &Connection,
+        tenant: &str,
+        attempt: &str,
+        proof: &str,
+        keys: &Value,
+        now: i64,
+    ) -> Result<Option<Assignment>> {
+        let mut a = load(db, tenant, attempt)?;
+        let Ok(receipt) = management::stopped_receipt(&a, proof, keys, now) else {
+            return Ok(None);
+        };
+        a.pod_uid = Some(receipt.uid);
+        a.pod_name = Some(receipt.name);
+        a.grant_revision = Some(receipt.revision);
+        a.save(db)?;
+        Ok(Some(a))
+    }
+
     pub fn ready(db: &Connection, tenant: &str, attempt: &str, now: i64) -> Result<Assignment> {
         let a = load(db, tenant, attempt)?;
         ensure!(a.is_ready(now), "attempt unready");

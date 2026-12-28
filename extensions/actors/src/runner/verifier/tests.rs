@@ -64,6 +64,18 @@ fn producer_signs_redacted_exact_receipts_accepted_by_runner_and_coordinator() -
     let claims = json!({"runner":pods::RUNNER,"ownerAccepted":true,"controllerAuthorized":true,
         "exclusiveController":true,"checkedDenials":true,"revisionEnforced":true,
         "noDirectPodAccess":true,"cleanupAuthorized":false,"pods":[{"receipt":receipt,"pod":admitted}]});
+    let mut stopped = a.clone();
+    stopped.phase = Phase::Stopping;
+    stopped.outcome = Some(Outcome::Failed);
+    let mut initial = claims.clone();
+    initial["pods"][0]["receipt"]["revision"] = json!(1);
+    let proof = signer.issue(&stopped, "management", None, initial, 1000)?;
+    assert_eq!(
+        management::stopped_receipt(&stopped, &proof, &signer.public, 1001)?.uid,
+        "p"
+    );
+    stopped.revision += 1;
+    assert!(management::stopped_receipt(&stopped, &proof, &signer.public, 1001).is_err());
     let proof = signer.issue(&a, "management", None, claims, 1000)?;
     let snapshot = management::snapshot(&a, &proof, &signer.public, 1001)?;
     assert_eq!(snapshot.revision, Some(7));

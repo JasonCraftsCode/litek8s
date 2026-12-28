@@ -106,6 +106,9 @@ impl Signer {
         claims["subject"] = json!({"tenant":a.tenant,"placement":a.placement,"attempt":a.attempt,
             "generation":a.generation,"templateDigest":a.template_digest,"jobUid":a.job_uid,
             "accountUid":a.account_uid,"podUid":pod});
+        if check == "management" && a.phase == Phase::Stopping {
+            claims["stoppingRevision"] = json!(a.revision);
+        }
         let token = encode(&self.header, &claims, &self.key)?;
         if check == "management" {
             management::snapshot(a, &token, &self.public, start)?;
