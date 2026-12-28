@@ -120,10 +120,19 @@ impl Tenant {
         for &(role, subject) in external {
             let (cert, key) = leaf(&issuer, ExtendedKeyUsagePurpose::ClientAuth)?;
             let pem = cert.pem() + &key.serialize_pem();
-            clients.insert(role, client(&ca, &pem)?);
-            fs::write(root.join(format!("{role}.pem")), pem)?;
-            identities.push(json!({"tenant":name,"subject":subject,"role":role,
-                "sha256":hex::encode(Sha256::digest(cert.der()))}));
+            clients.insert(
+                if role == "supervisor" { subject } else { role },
+                client(&ca, &pem)?,
+            );
+            if role == "externalAgent" {
+                fs::write(root.join("externalAgent.pem"), pem)?;
+            }
+            let mut entry = json!({"tenant":name,"subject":subject,"role":role,
+                "sha256":hex::encode(Sha256::digest(cert.der()))});
+            if subject.starts_with("user/") {
+                entry["verifiedAt"] = json!(now);
+            }
+            identities.push(entry);
         }
         let tls = json!({"purpose":"management","listen":addr,
             "serverCert":"server.pem","serverKey":"key.pem","clientCa":"ca.pem",
@@ -402,6 +411,8 @@ async fn preflight_validates_every_credential_and_restart_rejects_directory_repl
 mod external;
 #[path = "tenants/issuer.rs"]
 mod issuer;
+#[path = "tenants/oversight.rs"]
+mod oversight;
 
 #[cfg(all(unix, feature = "rauthy-trial"))]
 #[path = "tenants/rauthy.rs"]
