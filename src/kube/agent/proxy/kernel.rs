@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 
-use super::{CHAIN, LOCAL_EXTERNAL_CHAIN};
+use super::{CHAIN, LOCAL_EXTERNAL_CHAIN, LOCAL_LB_CHAIN};
 
 #[derive(PartialEq, Eq, Hash)]
 struct PortMatch {
@@ -27,7 +27,7 @@ fn port_match(rule: &str) -> Option<PortMatch> {
     let chain = rule.strip_prefix("-A ")?.split_ascii_whitespace().next()?;
     if !matches!(
         chain,
-        CHAIN | LOCAL_EXTERNAL_CHAIN | super::transparent::CHAIN
+        CHAIN | LOCAL_EXTERNAL_CHAIN | LOCAL_LB_CHAIN | super::transparent::CHAIN
     ) {
         return None;
     }

@@ -46,6 +46,7 @@ pub(crate) type InPodDial = Arc<dyn Fn(String, u16) -> futures_util::future::Box
 
 pub(crate) const CHAIN: &str = "LITEK8S-SERVICES";
 pub(super) const LOCAL_EXTERNAL_CHAIN: &str = "LITEK8S-LOCAL-EXTERNAL";
+pub(super) const LOCAL_LB_CHAIN: &str = "LITEK8S-LOCAL-LB";
 const PROXY_SYNC_DEADLINE: Duration = Duration::from_secs(60);
 
 pub(super) const HAIRPIN_CHAIN: &str = "LITEK8S-SERVICE-SNAT";
@@ -74,7 +75,7 @@ pub(super) fn check_external_host() -> anyhow::Result<()> {
 /// `iptables -S` still defines a bundled Service chain. Exact chain name:
 /// a longer name is a different chain.
 pub(super) fn bundled_service_chain(table: &str, rules: &str) -> anyhow::Result<()> {
-    for chain in [CHAIN, HAIRPIN_CHAIN, LOCAL_EXTERNAL_CHAIN, transparent::CHAIN] {
+    for chain in [CHAIN, HAIRPIN_CHAIN, LOCAL_EXTERNAL_CHAIN, LOCAL_LB_CHAIN, transparent::CHAIN] {
         if rules.lines().any(|line| line.strip_prefix("-N ") == Some(chain)) {
             return Err(super::ExternalTakeover {
                 message: format!("bundled Service chain {chain} remains in iptables {table}; stop bundled forwarding and clean its rules before switching owners"),
@@ -765,7 +766,7 @@ impl Proxy {
 
     fn service_rules(&self, services: &Services, external_ports: Option<&BTreeMap<u16, PortKind>>) -> String {
         // Flush the external rules as well when a runtime stops using them.
-        let mut out = format!("*nat\n:{CHAIN} - [0:0]\n:{LOCAL_EXTERNAL_CHAIN} - [0:0]\n");
+        let mut out = format!("*nat\n:{CHAIN} - [0:0]\n:{LOCAL_EXTERNAL_CHAIN} - [0:0]\n:{LOCAL_LB_CHAIN} - [0:0]\n");
         let mut filter = String::new();
         for ((ns, name), (svc, eps)) in &services.entries {
             // Pods reach the API server at its own address (what
@@ -852,18 +853,18 @@ impl Proxy {
                         .filter(Backend::is_ipv4)
                         .collect();
                     let matching = format!("-p tcp -m tcp --dport {published}");
-                    // Direct DNAT bypasses the TCP listener. Qualify both the
-                    // affinity lookups and new mappings by the original source.
-                    let mut route = |rule: &str| {
-                        dnat_backends(out, LOCAL_EXTERNAL_CHAIN, rule, ("external", u64::from(published)), &backends, affinity_seconds(svc));
-                    };
-                    if Some(published) == load_balancer && let Some(ranges) = load_balancer_source_ranges(svc) {
+                    // Direct DNAT bypasses the listener. Gate the jump by
+                    // source and port, then select a backend for that same
+                    // port once, without repeating its rules for every CIDR.
+                    let chain = if Some(published) == load_balancer && let Some(ranges) = load_balancer_source_ranges(svc) {
                         for cidr in ranges.filter(|cidr| cidr.family == Family::V4) {
-                            route(&format!("-s {cidr} {matching}"));
+                            let _ = writeln!(out, "-A {LOCAL_EXTERNAL_CHAIN} -s {cidr} {matching} -j {LOCAL_LB_CHAIN}");
                         }
+                        LOCAL_LB_CHAIN
                     } else {
-                        route(&matching);
-                    }
+                        LOCAL_EXTERNAL_CHAIN
+                    };
+                    dnat_backends(out, chain, &matching, ("external", u64::from(published)), &backends, affinity_seconds(svc));
                 }
             }
         }
@@ -1229,6 +1230,7 @@ mod tests {
         assert!(stale.to_string().contains("LITEK8S-SERVICES"));
         let hairpin = bundled_service_chain("filter", "-N LITEK8S-SERVICE-SNAT\n").unwrap_err();
         assert!(super::super::is_external_takeover(&hairpin));
+        assert!(bundled_service_chain("nat", "-N LITEK8S-LOCAL-LB\n").is_err());
         assert!(bundled_service_chain("nat", "-N LITEK8S-SERVICES-EXTRA\n-N KUBE-SERVICES\n").is_ok());
     }
 
@@ -1613,6 +1615,22 @@ mod tests {
     }
 
     #[test]
+    fn local_source_ranges_do_not_multiply_affinity_rules_by_client_count() {
+        let proxy = Proxy::new("local".into(), "192.0.2.10", None);
+        let ranges: Vec<_> = (1..=64).map(|i| format!("192.0.2.{i}/32")).collect();
+        let addresses: Vec<_> = (1..=10).map(|i| json!({"ip": format!("10.42.1.{i}"), "nodeName": "local"})).collect();
+        let svc = json!({"spec": {
+            "type": "LoadBalancer", "externalTrafficPolicy": "Local", "sessionAffinity": "ClientIP",
+            "loadBalancerSourceRanges": ranges, "ports": [{"port": 80}]
+        }});
+        let endpoints = json!({"subsets": [{"addresses": addresses, "ports": [{"port": 8080}]}]});
+        proxy.update("ns".into(), "web".into(), Some(svc), Some(endpoints));
+        let rules = proxy.rules(Some(&BTreeMap::from([(80, PortKind::LoadBalancer)])));
+        assert_eq!(rules.matches("-j DNAT").count(), 2 * addresses.len());
+        assert_eq!(rules.matches("-s 192.0.2.").count(), ranges.len());
+    }
+
+    #[test]
     fn load_balancer_source_ranges_cover_local_dnat_and_relay() {
         let proxy = Proxy::new("local".into(), "192.0.2.10", None);
         let bound = BTreeMap::from([(80, PortKind::LoadBalancer), (30080, PortKind::NodePort)]);
@@ -1627,9 +1645,9 @@ mod tests {
         proxy.update("ns".into(), "web".into(), Some(svc), Some(endpoints));
         let rules = proxy.rules(Some(&bound));
         let lb: Vec<_> = rules.lines().filter(|line| line.starts_with("-A LITEK8S-LOCAL-EXTERNAL ")
-            && line.contains("--dport 80 ") && line.contains("-j DNAT")).collect();
-        assert_eq!(lb.len(), 2, "{rules}");
-        assert!(lb.iter().all(|line| line.contains("-s 192.0.2.16/28 ")), "{rules}");
+            && line.contains("--dport 80 ")).collect();
+        assert_eq!(lb, ["-A LITEK8S-LOCAL-EXTERNAL -s 192.0.2.16/28 -p tcp -m tcp --dport 80 -j LITEK8S-LOCAL-LB"]);
+        assert_eq!(rules.matches("-A LITEK8S-LOCAL-LB -p tcp -m tcp --dport 80 -m recent").count(), 2);
         assert!(!rules.contains("2001:db8") && !rules.contains("bad-cidr"));
         assert!(rules.contains("-A LITEK8S-LOCAL-EXTERNAL -p tcp -m tcp --dport 30080 -m recent"));
         assert!(rules.contains("-A LITEK8S-SERVICES -d 10.43.0.4/32 -p tcp -m tcp --dport 80 -m recent"));
@@ -1817,8 +1835,9 @@ mod tests {
         let rt = Arc::new(FakeRuntime::with_bundled_pods("10.42.1.0/24"));
         let stale = format!("-A {LOCAL_EXTERNAL_CHAIN} -p tcp -m tcp --dport 8080 -j DNAT --to-destination 10.42.1.9:8080");
         let bypass = stale.replace("--dport 8080", &format!("--dport {conflict}"));
+        let backend = stale.replace(LOCAL_EXTERNAL_CHAIN, LOCAL_LB_CHAIN);
         rt.service_rules.lock().unwrap().restore(&format!(
-            "*nat\n:{CHAIN} - [0:0]\n:{LOCAL_EXTERNAL_CHAIN} - [0:0]\n{RETAINED_NAT}\n{stale}\n{bypass}\nCOMMIT\n"
+            "*nat\n:{CHAIN} - [0:0]\n:{LOCAL_EXTERNAL_CHAIN} - [0:0]\n:{LOCAL_LB_CHAIN} - [0:0]\n{RETAINED_NAT}\n{stale}\n{bypass}\n{backend}\nCOMMIT\n"
         ));
         proxy.welcome(None);
         proxy.sync_done();
@@ -1835,6 +1854,7 @@ mod tests {
         let installed = rt.service_rules.lock().unwrap().save();
         assert!(installed.contains(RETAINED_NAT) && !installed.contains(&stale), "{installed}");
         assert!(!installed.contains(&bypass), "{installed}");
+        assert!(!installed.contains(&backend), "{installed}");
         task.abort();
     }
 

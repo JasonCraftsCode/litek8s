@@ -931,8 +931,10 @@ fn host_iptables() -> bool {
 /// and OUTPUT (the node) for the REJECT of ports without endpoints.
 fn service_chains_setup(chain: &str) -> String {
     let external = super::proxy::LOCAL_EXTERNAL_CHAIN;
+    let lb = super::proxy::LOCAL_LB_CHAIN;
     format!(
-        "iptables -t nat -N {external} 2>/dev/null; iptables -t nat -N {chain} 2>/dev/null; for c in PREROUTING OUTPUT; do \
+        "iptables -t nat -N {lb} 2>/dev/null; iptables -t nat -N {external} 2>/dev/null; \
+         iptables -t nat -N {chain} 2>/dev/null; for c in PREROUTING OUTPUT; do \
          iptables -t nat -C $c -j {chain} 2>/dev/null || iptables -t nat -I $c 1 -j {chain}; done; \
          iptables -t filter -N {chain} 2>/dev/null; for c in FORWARD OUTPUT; do \
          iptables -t filter -C $c -j {chain} 2>/dev/null || iptables -t filter -I $c 1 -j {chain}; done"
