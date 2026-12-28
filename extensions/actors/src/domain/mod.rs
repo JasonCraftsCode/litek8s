@@ -621,6 +621,7 @@ impl Authority {
         let parents = self.graph.restrictive(SUPPORT);
         let active = !self.suspended
             && !self.governance_due(now)
+            && self.delegators_valid()
             && self.graph.validate(SUPPORT).is_ok()
             && parents.contains(STOCK)
             && (service || parents.contains(subject))

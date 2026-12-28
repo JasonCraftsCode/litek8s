@@ -198,3 +198,90 @@ fn self_promotion_unsupported_grants_and_emergency_widening_are_denied() -> Resu
     assert_eq!(inspect(&c)?["revision"], 1);
     Ok(())
 }
+
+fn parents() -> Value {
+    json!([{"id":ANA,"role":"restrictive","duties":[]},{"id":STOCK,"role":"restrictive","duties":[]}])
+}
+#[test]
+fn reviewed_parents_fence_old_grants_and_oversight_does_not_confer_other_rights() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("journal");
+    let c = site(&path)?;
+    let mut edges = parents();
+    edges.as_array_mut().unwrap().extend([
+        json!({"id":ANA,"role":"delegating","duties":[]}),
+        json!({"id":BEN,"role":"supervising","duties":["pause"]}),
+    ]);
+    grant(&c, json!({"type":"parents","parents":edges}))?;
+    drop(c);
+    let c = site(&path)?;
+    c.db.lock().unwrap().write(TENANT, now()?, |s| {
+        assert!(!s.a.can_invoke(BEN) && !s.a.reviewers.contains(BEN));
+        assert!(!s.a.rights[SUPPORT].contains("agentMayPerform"));
+        assert!(s.a.graph.oversight(SUPPORT, BEN, "pause"));
+        assert!(!s.a.graph.oversight(SUPPORT, BEN, "revoke"));
+        Ok(())
+    })?;
+    grant(
+        &c,
+        json!({"type":"grant","principal":SUPPORT,"right":"agentMayPerform","enabled":true,"expiresAt":now()?+300}),
+    )?;
+    post(
+        &c,
+        peer(BEN, "requester"),
+        json!({"change":"inspectGovernance"}),
+        403,
+    )?;
+    post(
+        &c,
+        peer(BEN, "requester"),
+        json!({"change":"oversight","revision":3,"duty":"revoke"}),
+        403,
+    )?;
+    let answer = post(
+        &c,
+        peer(BEN, "requester"),
+        json!({"change":"oversight","revision":3,"duty":"pause"}),
+        200,
+    )?;
+    assert!(answer.get("cleanup").is_none());
+    assert!(
+        c.db.lock()
+            .unwrap()
+            .write(TENANT, now()?, |s| Ok(s.a.suspended))?
+    );
+    Ok(())
+}
+
+#[test]
+fn parent_validation_refuses_cycles_duplicate_roles_unproved_delegation_and_root_removal()
+-> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let c = site(&tmp.path().join("journal"))?;
+    for extra in [
+        json!({"id":SUPPORT,"role":"restrictive","duties":[]}),
+        json!({"id":STOCK,"role":"restrictive","duties":[]}),
+        json!({"id":BEN,"role":"delegating","duties":[]}),
+        json!({"id":BEN,"role":"supervising","duties":["view"]}),
+        json!({"id":ANA,"role":"delegating","duties":["pause"]}),
+    ] {
+        let mut edges = parents();
+        edges.as_array_mut().unwrap().push(extra);
+        post(
+            &c,
+            peer(MIRA, "owner"),
+            json!({"change":"proposeGovernance","revision":1,"reason":"extra role",
+            "amendment":{"type":"parents","parents":edges}}),
+            403,
+        )?;
+    }
+    post(
+        &c,
+        peer(MIRA, "owner"),
+        json!({"change":"proposeGovernance","revision":1,"reason":"root",
+        "amendment":{"type":"parents","parents":[]}}),
+        403,
+    )?;
+    assert_eq!(inspect(&c)?["revision"], 1);
+    Ok(())
+}

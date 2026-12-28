@@ -66,6 +66,9 @@ impl Right {
     deny_unknown_fields
 )]
 pub(crate) enum Amendment {
+    Parents {
+        parents: Vec<Parent>,
+    },
     Membership {
         group: String,
         human: String,
@@ -95,6 +98,9 @@ pub(crate) enum Amendment {
 impl Amendment {
     pub fn beneficiary(&self, human: &str, a: &Authority) -> bool {
         match self {
+            Self::Parents { parents } => parents
+                .iter()
+                .any(|edge| edge.id == human && edge.role != Role::Restrictive),
             Self::Grant {
                 principal,
                 enabled: true,
@@ -155,6 +161,59 @@ impl Amendment {
             }
         }
         Ok(match self {
+            Self::Parents { parents } => {
+                ensure!(
+                    enable && !parents.is_empty() && parents.len() <= 32,
+                    "invalid parent set"
+                );
+                let mut edges = Set::new();
+                for parent in parents {
+                    let id = &parent.id;
+                    ensure!(
+                        id != SUPPORT && edges.insert((id.clone(), digest(&parent.role)?)),
+                        "duplicate or cyclic parent"
+                    );
+                    ensure!(
+                        a.human(id) && a.person(id) == id || a.accepted(id),
+                        "unenrolled parent"
+                    );
+                    if parent.role != Role::Supervising {
+                        ensure!(parent.duties.is_empty(), "unexpected oversight");
+                    }
+                    match parent.role {
+                        Role::Restrictive => {
+                            ensure!(a.warehouses.contains_key(id), "unmapped restrictive parent")
+                        }
+                        Role::Delegating => ensure!(
+                            a.can_delegate_inventory(id),
+                            "issuer lacks a complete grant"
+                        ),
+                        Role::Supervising => ensure!(
+                            a.human(id)
+                                && !parent.duties.is_empty()
+                                && parent
+                                    .duties
+                                    .iter()
+                                    .all(|v| matches!(v.as_str(), "pause" | "revoke")),
+                            "invalid oversight"
+                        ),
+                    }
+                    if a.human(id) {
+                        a.graph.roots.insert(id.clone());
+                    }
+                }
+                ensure!(
+                    parents
+                        .iter()
+                        .any(|e| e.id == STOCK && e.role == Role::Restrictive),
+                    "missing platform restriction"
+                );
+                let changed = digest(&a.graph.parents.get(SUPPORT))? != digest(parents)?;
+                a.graph.parents.insert(SUPPORT.into(), parents.clone());
+                a.graph.validate(SUPPORT)?;
+                a.withdraw_execution();
+                changed
+            }
             Self::Membership { group, human, .. } => {
                 ensure!(
                     !enable || a.human(human) && a.person(human) == human,
@@ -188,14 +247,21 @@ impl Amendment {
                     },
                     "invalid grant subject"
                 );
+                if enable && *right == Right::AgentMayPerform {
+                    ensure!(a.delegators_valid(), "unavailable delegation");
+                }
                 if *right == Right::MayInvoke {
                     set(&mut a.users, principal, enable);
                 }
-                set(
+                let changed = set(
                     a.rights.entry(principal.clone()).or_default(),
                     right.name(),
                     enable,
-                )
+                );
+                if !enable && !a.delegators_valid() {
+                    a.withdraw_execution();
+                }
+                changed
             }
         })
     }
@@ -227,7 +293,7 @@ impl Amendment {
                 ensure!(changed, "already revoked");
                 a.governance.standing.remove(&key);
             }
-            None => ensure!(changed, "unchanged membership"),
+            None => ensure!(changed, "unchanged governance"),
             _ => anyhow::bail!("missing or unexpected deadline"),
         }
         Ok(())
@@ -235,6 +301,31 @@ impl Amendment {
 }
 
 impl Authority {
+    fn can_delegate_inventory(&self, id: &str) -> bool {
+        self.human(id)
+            && self.warehouses.contains_key(id)
+            && self.rights.get(id).is_some_and(|rights| {
+                rights.contains("representedSubjectMayPerform")
+                    && rights.contains("representedSubjectMayDelegate")
+            })
+    }
+    pub(crate) fn delegators_valid(&self) -> bool {
+        self.graph
+            .parents
+            .get(SUPPORT)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.role == Role::Delegating)
+            .all(|edge| self.can_delegate_inventory(&edge.id))
+    }
+    pub(crate) fn withdraw_execution(&mut self) {
+        if let Some(rights) = self.rights.get_mut(SUPPORT) {
+            rights.remove("agentMayPerform");
+        }
+        self.governance
+            .standing
+            .remove(&format!("grant/{SUPPORT}/agentMayPerform"));
+    }
     pub(crate) fn governance_basis(&self, generation: i64) -> Result<String> {
         let mut snapshot = self.clone();
         snapshot.governance.pending = None;

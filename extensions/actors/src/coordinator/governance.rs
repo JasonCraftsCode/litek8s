@@ -12,6 +12,10 @@ use std::collections::BTreeSet;
     deny_unknown_fields
 )]
 enum Command {
+    Oversight {
+        revision: u64,
+        duty: String,
+    },
     #[serde(rename = "inspectGovernance")]
     Inspect {},
     #[serde(rename = "proposeGovernance")]
@@ -42,7 +46,13 @@ enum Decision {
 pub(super) fn matches(body: &Value) -> bool {
     matches!(
         body["change"].as_str(),
-        Some("inspectGovernance" | "proposeGovernance" | "revokeGovernance" | "reviewGovernance")
+        Some(
+            "oversight"
+                | "inspectGovernance"
+                | "proposeGovernance"
+                | "revokeGovernance"
+                | "reviewGovernance"
+        )
     )
 }
 fn author(a: &Authority, c: &Caller) -> bool {
@@ -293,6 +303,32 @@ fn review(
 pub(super) fn apply(s: &mut Site<'_>, c: &Caller, body: Value) -> Result<Reply> {
     let command: Command = parse(body)?;
     match command {
+        Command::Oversight { revision, duty } => {
+            check_request(s, c, revision)?;
+            ensure!(
+                c.role == "requester"
+                    && s.a.human(&c.subject)
+                    && s.a.person(&c.subject) == c.subject
+                    && s.a.graph.oversight(SUPPORT, &c.subject, &duty),
+                "no oversight grant"
+            );
+            match duty.as_str() {
+                "pause" => s.a.suspended = true,
+                "revoke" => s.a.withdraw_execution(),
+                _ => anyhow::bail!("invalid duty"),
+            }
+            let cleanup = invalidate(s)?;
+            s.event(
+                "supervisorIntervened",
+                json!({"subject":c.subject,"duty":duty,"before":revision,
+                "revision":s.a.revision_of_grants,"stopping":cleanup.len()}),
+            )?;
+            // An oversight-only principal receives no workload identifiers.
+            Ok((
+                200,
+                json!({"status":"fenced","revision":s.a.revision_of_grants}),
+            ))
+        }
         Command::Inspect {} => {
             ensure!(author(&s.a, c) || reviewer(&s.a, c), "not authorized");
             Ok((
