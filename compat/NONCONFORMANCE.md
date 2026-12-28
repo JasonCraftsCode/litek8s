@@ -7,6 +7,10 @@ have SHA-256 `239fa63b35ff8f5c64475ec04cebabc025f5e050c7de5df331d7e3acba1bb258`.
 The [runner](../CONTRIBUTING.md#upstream-cases-outside-conformance) checks
 that digest against the pinned binary on every named run.
 
+For the current investigation, see the [Spec 13a run record](../docs/specs/13a-nonconformance-status.md)
+([Español](../docs/es/specs/13a-nonconformance-status.md)). The historical
+totals below combine multiple builds and fixtures.
+
 ## Complete inventory and Fedora coverage
 
 The [catalog](nonconformance-catalog-v1.37.3.csv) has one row per
