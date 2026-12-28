@@ -46,12 +46,13 @@ impl Channel {
                 ensure!(
                     e["route"] == "critical-on-call"
                         && valid_hash(&e["episode"])
+                        && valid_hash(&e["bindingDigest"])
                         && ((e["state"] == "open" && e["episodeRevision"] == 1)
                             || (e["state"] == "resolved" && e["episodeRevision"] == 2)),
                     "invalid incident"
                 );
                 json!({"kind":"oversight.incident","severity":"critical","episode":e["episode"],
-                    "revision":e["episodeRevision"],"state":e["state"]})
+                    "revision":e["episodeRevision"],"state":e["state"],"bindingDigest":e["bindingDigest"]})
             }
             Self::Health
                 if kind == "oversight"

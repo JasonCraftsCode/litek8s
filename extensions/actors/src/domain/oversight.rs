@@ -17,6 +17,8 @@ pub struct Assignment {
     pub mode: String,
     pub purpose: String,
     pub route: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_digest: Option<String>,
     pub sources: Set<String>,
     pub fields: Set<String>,
     pub permissions: Set<String>,

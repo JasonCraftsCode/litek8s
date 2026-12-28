@@ -147,6 +147,7 @@ impl<'a> Replay<'a> {
                     | "episode"
                     | "route"
                     | "notificationAuthorized"
+                    | "bindingDigest"
                     | "reviewBy"
                     | "state"
                     | "episodeRevision"
@@ -428,6 +429,8 @@ impl<'a> Replay<'a> {
                 && decision["reasonCode"] == reason
                 && e["route"] == g.route
                 && e["notificationAuthorized"] == g.permissions.contains("notify")
+                && e["bindingDigest"] == json!(g.binding_digest)
+                && (e["notificationAuthorized"] != true || hash(e, "bindingDigest").is_ok())
                 && episode
                     == digest(&(
                         "oversight@1",
@@ -489,6 +492,7 @@ impl<'a> Replay<'a> {
             ensure!(
                 origin["notificationAuthorized"] == true
                     && origin["route"] == e["route"]
+                    && origin["bindingDigest"] == e["bindingDigest"]
                     && (open || resolved),
                 "unlinked notification"
             );

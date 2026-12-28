@@ -12,6 +12,8 @@ const ROUTE: &str = "critical-on-call";
 #[serde(deny_unknown_fields)]
 pub(super) struct Config {
     route: String,
+    #[serde(rename = "routePlan")]
+    route_plan: Option<RoutePlan>,
     supervisors: Vec<Registration>,
     #[serde(skip)]
     bindings: BTreeMap<String, String>,
@@ -46,28 +48,21 @@ impl Registration {
     }
 }
 
-/// Project only references from this component and tenant. Channel credentials
-/// and contact addresses stay with the separately operated sender. A referenced
-/// route is not proof that a sender is live or that delivery succeeded.
-fn notification(tenant: &str) -> Result<Option<Value>> {
-    let definition: Value =
-        serde_yaml::from_str(include_str!("../../contract/17-notification-route.yaml"))?;
-    let route = &definition["route"];
-    ensure!(route["id"] == ROUTE, "unexpected notification route");
-    let binding = definition["bindings"]
-        .as_array()
-        .context("notification bindings")?
-        .iter()
-        .find(|v| {
-            v["component"] == "transfer-oversight"
-                && v["routeRef"] == ROUTE
-                && v["scope"] == format!("tenant/{tenant}")
-        });
-    Ok(binding.map(|b| {
-        json!({"component":b["component"],"route":ROUTE,"routeRevision":route["revision"],
-        "bindingRevision":b["revision"],"recipients":b["destinations"],"stages":route["stages"],
-        "ackDeadlineSeconds":route["ackDeadlineSeconds"],"delivery":"unverified"})
-    }))
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoutePlan {
+    path: PathBuf,
+    sha256: String,
+}
+
+impl Config {
+    fn binding_for(&self, permissions: &BTreeSet<String>) -> Option<String> {
+        self.notification
+            .as_ref()
+            .filter(|_| permissions.contains("notify"))
+            .and_then(|v| v["bindingDigest"].as_str())
+            .map(String::from)
+    }
 }
 
 impl Settings {
@@ -93,7 +88,13 @@ impl Settings {
             "unsupported oversight enrollment"
         );
         config.execution = self.placement.is_some();
-        config.notification = notification(&a.tenant)?;
+        config.notification = match &config.route_plan {
+            None => crate::notifications::oversight_binding(&a.tenant)?,
+            Some(plan) => {
+                ensure!(plan.path.is_absolute(), "expected absolute route plan path");
+                crate::notifications::reviewed_oversight(&a.tenant, &plan.path, &plan.sha256)?
+            }
+        };
         for r in &config.supervisors {
             let pin = |role: &str, id: &str| {
                 let mut matches = entries
@@ -528,6 +529,8 @@ impl Config {
                 || pending_digest(&proposal)? != review.digest
                 || proposal.basis != basis
                 || proposal.binding != *binding
+                || proposal.assignment.binding_digest
+                    != self.binding_for(&proposal.assignment.permissions)
                 || proposal.owner != reg.owner
                 || proposal.proposed_at > s.now
                 || proposal.deadline <= s.now
@@ -612,6 +615,7 @@ impl Config {
                     mode: draft.mode,
                     purpose: "preventUnauthorizedTransfers".into(),
                     route: self.route.clone(),
+                    binding_digest: self.binding_for(&draft.permissions),
                     sources: draft.sources,
                     fields: draft.fields,
                     permissions: draft.permissions,
@@ -622,7 +626,9 @@ impl Config {
             }
             _ => return Ok(refuse(400, "invalid_input")),
         };
-        if !reg.permits(s, &assignment)? {
+        if !reg.permits(s, &assignment)?
+            || assignment.binding_digest != self.binding_for(&assignment.permissions)
+        {
             return Ok(denied());
         }
         let notify = assignment.permissions.contains("notify");

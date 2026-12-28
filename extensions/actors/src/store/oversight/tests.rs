@@ -22,7 +22,7 @@ fn setup(path: &Path) -> Result<(Journal, Workload)> {
     let grant: Assignment = serde_json::from_value(
         json!({"tenant":SHOP,"id":"watch","revision":1,
         "supervisor":"service/watch","supervisorRevision":"image","kind":"service","owner":"user/mira","actor":SUPPORT,
-        "mode":"contain","purpose":"test","route":"critical-on-call","sources":["logs","monitoring","denials"],
+        "mode":"contain","purpose":"test","route":"critical-on-call","bindingDigest":"a".repeat(64),"sources":["logs","monitoring","denials"],
         "fields":["marker","reason"],"permissions":["report","notify","pause","cancel"],"expiresAt":1000,
         "escalationSeconds":300,"rule":"denial_threshold"}),
     )?;

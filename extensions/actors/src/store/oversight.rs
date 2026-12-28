@@ -301,6 +301,13 @@ impl Site<'_> {
         decision["episode"] = json!(episode);
         decision["route"] = json!(g.route);
         decision["notificationAuthorized"] = json!(g.permissions.contains("notify"));
+        if g.permissions.contains("notify") {
+            decision["bindingDigest"] = json!(
+                g.binding_digest
+                    .as_deref()
+                    .context("missing approved notification binding")?
+            );
+        }
         decision["reviewBy"] = json!(
             self.now
                 .saturating_add(i64::try_from(g.escalation_seconds)?)

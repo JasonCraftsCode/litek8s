@@ -30,6 +30,7 @@ fn authorise(s: &mut Site<'_>, notify: bool) -> Result<()> {
         json!({"tenant":TENANT,"id":digest(&("watch@1",TENANT,WATCH))?,
         "revision":1,"supervisor":WATCH,"supervisorRevision":"pinned","kind":"service","owner":"user/mira",
         "actor":SUPPORT,"mode":"contain","purpose":"preventUnauthorizedTransfers","route":"critical-on-call",
+        "bindingDigest":notify.then(|| "a".repeat(64)),
         "sources":["logs","monitoring","denials"],"fields":["marker","reason"],"permissions":permissions,
         "expiresAt":900,"escalationSeconds":300,"rule":"blocked-transfers@1"}),
     )?;

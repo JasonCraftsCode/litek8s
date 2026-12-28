@@ -303,3 +303,51 @@ async fn grant_envelopes_bound_coverage_operators_and_images() -> Result<()> {
     assert_eq!(view["items"][0]["revision"], 2);
     site.stop().await
 }
+
+#[tokio::test]
+async fn changing_the_recipient_plan_invalidates_approval_and_keeps_unrelated_reads() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let mut site = new(dir.path(), "shop-8").await?;
+    site.start().await?;
+    site.enroll(site.invite().await?).await?;
+    let mut alert = draft(SERVICE)?;
+    alert["mode"] = json!("alert");
+    alert["permissions"] = json!(["report", "notify"]);
+    let active = activate(&site, alert.clone()).await?;
+    let human = activate(&site, draft(HUMAN)?).await?;
+    let pin = active["bindingDigest"]
+        .as_str()
+        .context("missing schedule digest")?;
+    assert_eq!(pin.len(), 64);
+    assert!(human.get("bindingDigest").is_none());
+    site.stop().await?;
+    let file = site.root.join("route.yaml");
+    let definition = include_str!("../../contract/17-notification-route.yaml")
+        .replacen("revision: 1", "revision: 2", 1)
+        .replace("afterSeconds: 120", "afterSeconds: 90");
+    fs::write(&file, &definition)?;
+    let mut config = read(site.path())?;
+    let plan = &mut config["oversight"]["routePlan"];
+    *plan = json!({"path":file,"sha256":"0".repeat(64)});
+    write(&site.path(), &config)?;
+    assert!(coordinator::preflight(&site.path()).is_err());
+    config["oversight"]["routePlan"]["sha256"] = json!(hex::encode(Sha256::digest(definition)));
+    write(&site.path(), &config)?;
+    site.start().await?;
+    site.call(SERVICE, "events", Value::Null, 403).await?;
+    assert_eq!(
+        site.call(HUMAN, "events", Value::Null, 200).await?["assignment"],
+        human["id"]
+    );
+    alert["revision"] = json!(2);
+    let view = site.call("owner", PREVIEW, alert.clone(), 200).await?;
+    assert_eq!(view["notification"]["stages"][1]["afterSeconds"], 90);
+    assert_ne!(view["notification"]["bindingDigest"], pin);
+    let replacement = activate(&site, alert).await?;
+    assert_eq!(
+        view["notification"]["bindingDigest"],
+        replacement["bindingDigest"]
+    );
+    site.stop().await
+}

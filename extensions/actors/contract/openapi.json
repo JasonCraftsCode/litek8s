@@ -3113,6 +3113,11 @@
               }
             ]
           },
+          "bindingDigest": {
+            "description": "Approved sender schedule, component and recipients when notification is granted.",
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
           "sources": {
             "type": "array",
             "items": {
