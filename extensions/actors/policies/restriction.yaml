@@ -1,0 +1,4 @@
+name: warehouse-restriction
+rule:
+  match:
+    - output: "!('prohibit' in principal.rights)"

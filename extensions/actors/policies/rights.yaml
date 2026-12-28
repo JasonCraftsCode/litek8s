@@ -1,0 +1,4 @@
+name: inventory-permission
+rule:
+  match:
+    - output: "context.check in principal.rights"

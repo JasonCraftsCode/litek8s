@@ -1,0 +1,9 @@
+name: parent-warehouse
+rule:
+  variables:
+    - name: allowed
+      expression: "principal.warehouses"
+  match:
+    - condition: "resource.warehouse in variables.allowed"
+      output: "true"
+    - output: "false"

@@ -1,0 +1,25 @@
+entity Subject {
+    "type": String,
+    id: String,
+    warehouses: Set<String>
+};
+entity Warehouse {
+    "type": String,
+    id: String,
+    warehouse: String,
+    order: String,
+    revision: Long
+};
+action "inventory.reserve@1" appliesTo {
+    principal: [Subject],
+    resource: [Warehouse],
+    context: {
+        tenant: String,
+        check: String,
+        caller: String,
+        initiator: String,
+        actingFor: { "type": String, id: String },
+        workload: String,
+        arguments: { sku: String, quantity: Long }
+    }
+};
