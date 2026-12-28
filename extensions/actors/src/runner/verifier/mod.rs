@@ -1,6 +1,6 @@
-//! Single-server verifier. Run under the cluster administrator, either
-//! separately or inside the opt-in site server. No Kubernetes credential,
-//! admission key or signing key crosses into a Job.
+//! Verification runs inside the opt-in site server under the cluster
+//! administrator. No Kubernetes credential, admission key or signing key
+//! crosses into a Job.
 mod admission;
 mod control;
 #[cfg(test)]
