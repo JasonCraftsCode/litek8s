@@ -235,9 +235,14 @@ impl Coordinator {
             }
             ("POST", ["requests", id, "decisions"], "reviewer" | "requester" | "owner") => {
                 let op = s.get(id)?;
+                let sponsor = body["decision"] == "sponsor";
                 ensure!(
                     visible(s, c, &op)
-                        && op.status == "pending"
+                        && (if sponsor {
+                            can_sponsor(s, c, &op)
+                        } else {
+                            op.status == "pending"
+                        })
                         && !op.cancelled
                         && s.now < op.expiry
                         && body["revision"] == op.revision
@@ -245,7 +250,9 @@ impl Coordinator {
                     "ineligible decision"
                 );
                 let mut additional = Vec::new();
-                if matches!(body["decision"].as_str(), Some("approve" | "refuse")) {
+                if sponsor {
+                    additional.push(("maySponsor", who.as_str()));
+                } else if matches!(body["decision"].as_str(), Some("approve" | "refuse")) {
                     ensure!(
                         c.fresh && c.role == "reviewer" && op.reviewable(&s.a, who),
                         "ineligible reviewer"

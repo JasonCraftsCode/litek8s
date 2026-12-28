@@ -234,7 +234,10 @@ impl Coordinator {
         match response {
             Err(e) if e.to_string() == "invalid_input" => Ok(refuse(400, "invalid_input")),
             Err(e)
-                if e.to_string() == "unknown operation" || e.to_string() == "invocation denied" =>
+                if matches!(
+                    e.to_string().as_str(),
+                    "unknown operation" | "invocation denied" | "sponsorship denied"
+                ) =>
             {
                 Ok(denied())
             }
@@ -400,13 +403,22 @@ impl Coordinator {
                 Ok(result(&o, true))
             }
             ("GET", ["requests"], "requester" | "reviewer" | "owner") => {
-                let mut stmt=s.db.prepare("SELECT data FROM operations WHERE tenant=?1 AND state='pending' AND (?2 OR subject=?3) ORDER BY rowid DESC LIMIT 100")?;
+                let mut stmt=s.db.prepare("SELECT data FROM operations WHERE tenant=?1 AND (state='pending' OR (state='denied' AND ?4)) AND (?2 OR subject=?3) ORDER BY rowid DESC LIMIT 100")?;
                 let mut items = vec![];
-                for row in stmt.query_map(params![tenant, role == "reviewer", who], |r| {
-                    r.get::<_, String>(0)
-                })? {
+                for row in stmt.query_map(
+                    params![
+                        tenant,
+                        role == "reviewer",
+                        who,
+                        role == "reviewer" && s.a.sponsors.contains(who)
+                    ],
+                    |r| r.get::<_, String>(0),
+                )? {
                     let o: Operation = serde_json::from_str(&row?)?;
-                    if visible(s, c, &o) && s.now < o.expiry {
+                    if visible(s, c, &o)
+                        && s.now < o.expiry
+                        && (o.status == "pending" || can_sponsor(s, c, &o))
+                    {
                         items.push(o.preview())
                     }
                 }
@@ -457,6 +469,16 @@ impl Coordinator {
                 if !visible(s, c, &o) {
                     return Ok(denied());
                 }
+                if d.decision == "sponsor" {
+                    if !can_sponsor(s, c, &o) {
+                        return Ok(denied());
+                    }
+                    if d.revision != o.revision || d.digest != o.digest {
+                        return Ok(conflict());
+                    }
+                    s.sponsor(&mut o, who)?;
+                    return Ok((200, o.preview()));
+                }
                 if !s.decide(
                     &mut o,
                     who,
@@ -497,11 +519,26 @@ impl Coordinator {
         }
     }
 }
+fn can_sponsor(s: &Site<'_>, c: &Caller, o: &Operation) -> bool {
+    c.fresh
+        && c.role == "reviewer"
+        && o.status == "denied"
+        && !s.locked
+        && !o.cancelled
+        && o.claim_revision.is_none()
+        && s.now < o.expiry
+        && o.evidence.may_request
+        && o.exception.is_none()
+        && s.a.human(&c.subject)
+        && s.a.sponsors.contains(&c.subject)
+        && s.a.person(&c.subject) != o.subject
+}
 fn visible(s: &Site<'_>, c: &Caller, o: &Operation) -> bool {
     match c.role.as_str() {
         "requester" | "service" | "owner" => {
             s.a.person(&c.subject) == o.subject && s.a.can_invoke(&c.subject)
         }
+        "reviewer" if o.status == "denied" => can_sponsor(s, c, o),
         "reviewer" => o.reviewable(&s.a, &c.subject),
         _ => false,
     }

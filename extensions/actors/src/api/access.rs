@@ -210,7 +210,9 @@ impl App {
             }
             if path.ends_with("/decisions") {
                 let permitted = match body["decision"].as_str() {
-                    Some("approve" | "refuse") => caller.role == "reviewer" && caller.fresh,
+                    Some("approve" | "refuse" | "sponsor") => {
+                        caller.role == "reviewer" && caller.fresh
+                    }
                     Some("confirm") => caller.role == "owner" && caller.fresh,
                     Some("answer") => matches!(caller.role.as_str(), "requester" | "reviewer"),
                     _ => false,

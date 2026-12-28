@@ -231,3 +231,69 @@ fn launch_review_and_effect_review_are_not_interchangeable() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn sponsorship_rechecks_the_ordinary_denial_and_cannot_count_as_a_vote() -> Result<()> {
+    let c = Coordinator::management(Path::new(":memory:"), "shop-8")?;
+    accept(&c)?;
+    let mut p = proposal(&verify_cases(CASES)?["fixture"])?;
+    p.target.warehouse = "East".into();
+    let east = call(&c, "requester", "operations", json!(p), 403)?;
+    assert_eq!(east["mayRequestException"], true);
+    let decision =
+        json!({"revision":east["revision"],"digest":east["digest"],"decision":"sponsor"});
+    let path = format!(
+        "/v1alpha1/requests/{}/decisions",
+        east["requestId"].as_str().unwrap()
+    );
+    let pat = |fresh| Caller {
+        tenant: "shop-8".into(),
+        role: "reviewer".into(),
+        subject: "user/pat".into(),
+        fresh,
+    };
+    assert_eq!(
+        c.handle(pat(false), "POST", &path, decision.clone())?.0,
+        403
+    );
+    assert_eq!(
+        c.handle(pat(true), "GET", "/v1alpha1/requests", json!({}))?
+            .1["items"][0]["digest"],
+        east["digest"]
+    );
+    assert_eq!(
+        call(&c, "reviewer", "requests", Value::Null, 200)?["items"],
+        json!([])
+    );
+    let mut stale = decision.clone();
+    stale["revision"] = json!(2);
+    assert_eq!(c.handle(pat(true), "POST", &path, stale)?.0, 409);
+    let (code, sponsored) = c.handle(pat(true), "POST", &path, decision.clone())?;
+    assert_eq!(code, 200);
+    assert_ne!(sponsored["digest"], east["digest"]);
+    assert_eq!(sponsored["status"], "pending");
+    assert_eq!(sponsored["intent"]["exception"]["sponsor"], "user/pat");
+    assert_eq!(sponsored["ordinaryDecision"]["decision"], "deny");
+    assert_eq!(c.handle(pat(true), "POST", &path, decision)?.0, 403);
+    let vote =
+        json!({"revision":sponsored["revision"],"digest":sponsored["digest"],"decision":"approve"});
+    assert_eq!(c.handle(pat(true), "POST", &path, vote)?.0, 403);
+    approve(&c, &sponsored)?;
+
+    p.request_key = "another".into();
+    let blocked = call(&c, "requester", "operations", json!(p), 403)?;
+    let path = format!(
+        "/v1alpha1/requests/{}/decisions",
+        blocked["requestId"].as_str().unwrap()
+    );
+    c.db.lock()
+        .unwrap()
+        .write("shop-8", i64::try_from(identity::now()?)?, |s| {
+            s.a.restrictions.insert("East".into());
+            Ok(())
+        })?;
+    let decision =
+        json!({"revision":blocked["revision"],"digest":blocked["digest"],"decision":"sponsor"});
+    assert_eq!(c.handle(pat(true), "POST", &path, decision)?.0, 403);
+    Ok(())
+}

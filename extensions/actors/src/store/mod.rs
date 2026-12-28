@@ -107,6 +107,10 @@ impl Operation {
     }
     pub fn permits_exception(&self, a: &Authority, who: &str, now: i64, operation: &str) -> bool {
         !a.personal
+            && !a.suspended
+            && a.human(who)
+            && a.can_invoke(&self.subject)
+            && self.intent["authority"] == a.basis(self.proposal.mode())
             && self.evidence.may_request
             && who != self.subject
             && a.sponsors.contains(who)
@@ -510,11 +514,27 @@ impl Site<'_> {
 
     pub fn sponsor(&self, o: &mut Operation, who: &str) -> Result<()> {
         ensure!(
-            o.exception.is_none()
+            !self.locked
+                && !o.cancelled
+                && o.generation == self.generation
+                && o.exception.is_none()
+                && o.vote.is_none()
                 && o.status == "denied"
                 && o.permits_exception(&self.a, who, self.now, &o.id),
             "sponsorship denied"
         );
+        let sources = self.sources(&o.attempt)?;
+        let live = self
+            .a
+            .evaluate(&o.proposal, &o.subject, &sources, &o.attempt, self.now);
+        ensure!(
+            live.may_request
+                && o.intent["sources"] == json!(sources)
+                && o.intent["payer"] == self.a.payer
+                && o.intent["ceiling"] == self.a.ceiling,
+            "sponsorship denied"
+        );
+        o.evidence = live;
         let trace = self.human_record(o, who, "maySponsor");
         o.evidence.records.push(trace);
         let ex = Exception {
