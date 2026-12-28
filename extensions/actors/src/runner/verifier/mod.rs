@@ -4,6 +4,8 @@ mod admission;
 mod control;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod transport;
 use super::*;
 use crate::pods::{
     self, Controller, Ownership, Pod, Registry, Scope,
