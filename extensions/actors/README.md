@@ -1,0 +1,44 @@
+# litek8s-actors
+
+[Español](README.es.md) · [Spec 17](../../docs/specs/17-actor-extensions.md) · [Qualification record](../../docs/spec17-qualification.md) · [OpenAPI](contract/openapi.json)
+
+This Rust 2024 package has its own workspace, dependency lock, migrations, tests and image. It implements the synthetic `shop-8` trial. No changes to the Kubernetes binary or credentials from an existing cluster are needed for rehearsal. Production execution and real development work remain unqualified.
+
+## Run a disposable trial
+
+From the repository root, with Rust 1.99, a native compiler, Python with TLS 1.3 support and OpenSSL available, run the following. On Linux use the matching musl target and compiler.
+
+```sh
+dev/cargo build --locked --manifest-path extensions/actors/Cargo.toml
+dev/cargo test --locked --manifest-path extensions/actors/Cargo.toml
+dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml -- contract
+dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml -- rehearse
+dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml --example policy-shadow
+extensions/actors/ci/check.sh
+```
+
+The last script also runs formatting, Clippy, deployment checks and a [standalone management trial](tests/site/management.py). It uses Cargo directly so it can run after a repository split. Set `CARGO_BUILD_TARGET` and the matching compiler variables to test a specific target. Rehearsal needs a writable temporary directory. The site trial creates private files, uses loopback only and destroys its own processes and state.
+
+- `contract` checks the case manifest and schema hashes. `rehearse` runs all 52 cases with each native policy engine, then the scripted harness cases and development pilot. A missing case or different result fails the command.
+- `policy-shadow` compares decisions and reasons across the two local catalogs, then checks a rollback revision. See [policy enrollment](policies/README.md) for custom catalogs and a separately authenticated external check.
+- The [process trial](tests/site/management.py) starts Cedar management with an empty kubeconfig. It enrolls Mira, registers three actors, proposes through MCP as Ana, rejects self-approval and accepts Lee's API review. It interrupts the process, rejects a mismatched TLS key, rotates Lee's certificate and verifies persistent cancellation after another restart.
+
+## Start a private coordinator
+
+Use the [deployment guide](deploy/README.md) to prepare separate transport and service settings. For management the latter can be as small as this file. Relative paths resolve from the containing configuration file.
+
+```json
+{"tenant":"shop-8","profile":"management","engine":"cel","tlsConfig":"tls.json","database":"journal.db"}
+```
+
+Run `litek8s-actors preflight --config site.json` and then `litek8s-actors coordinator --config site.json`. Preflight validates configuration, credentials and the selected policy. It can read capabilities from an explicitly configured policy service. It does not create the journal or prove host enforcement. Compare the report with the operator's `GET /v1alpha1/integrations` result. That response also contains current ownership and lock state.
+
+1. Pin distinct operator, owner, requester and reviewer leaves in the actor trust domain. Use `user/mira`, `user/ana` and `user/lee` for the three human roles. Set `verifiedAt` only from independent assurance. Sensitive reviews require it to be less than five minutes old. The operator issues a single-use invitation and the owner accepts through a separate connection. The invitation alone assigns no business permissions.
+2. The operator proposes ownership for `agent/support`, `service/stock` and `service/inventory`. The human accepts each revision. Follow the exact [API and MCP sequence](tests/transport.rs). MCP accepts only the configured origins and exposes `access_preview`, `operation_propose`, `request_get` and `operation_get` according to role. Use the HTTPS API for human decisions.
+3. Use one proposal key across retries. Review the exact digest and revision, destination, sources, payer, cost ceiling and cumulative holds. Correcting a request or sponsoring an eligible exception changes the digest. Pat can sponsor the East exception but cannot approve it too. Management approval never launches a Job or sends a provider request.
+4. Enable trusted execution separately. The runner, connector, synthetic inventory, trusted worker and optional gateway signing adapter use different identities. Only the runner has a Kubernetes API credential. Keep dispatch disabled until independent Pod management, host controls and gateway enforcement are qualified. Neither cluster-side grant library exposes an actor-controlled enrollment route.
+5. An uncertain write retains its holds. Reconcile through the separately authenticated connector close route under the original operation ID. A missing lookup never releases funds. Inspect the receipt and per-dimension balances on the operation and follow the audit cursor. See [recovery](src/store/recovery.rs) for signed evidence, fencing and locked restores.
+
+## Packaging
+
+The [workflow](../../.github/workflows/actors.yml) tests the independent package. Manual and matching version-tag builds package static Linux binaries, checksums and saved scratch images. The [Dockerfile](Dockerfile) expects `dist/litek8s-actors-linux-amd64` or `dist/litek8s-actors-linux-arm64`. No release is published by a local build. A trusted Job uses a separately pinned image with its immutable synthetic task and public gateway CA.
