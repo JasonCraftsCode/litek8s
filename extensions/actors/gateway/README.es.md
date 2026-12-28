@@ -30,3 +30,31 @@ Activa `--execution-mcp` en el generador y `"executionMcp": true` en la configur
 - Con [Streamable HTTP de 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http), usa el [descubrimiento sin sesión](https://modelcontextprotocol.io/specification/2026-07-28/server/discover) y la versión, método, nombre de herramienta y metadatos correspondientes. Tras `input_required`, sigue el [protocolo de varias rondas](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr). Espera la revisión independiente, usa otro ID JSON-RPC, conserva los argumentos y devuelve el valor opaco `params.requestState`. El estado firmado caduca en cinco minutos o antes si vence el Job o la operación. No confiere autoridad. Si caduca, repite el descubrimiento y usa la clave de solicitud original.
 
 La pasarela reenvía las solicitudes HTTP al firmante sin traducir MCP. Ninguno de los perfiles anuncia tareas MCP ni OAuth. La [prueba del binario original](../tests/common/agentgateway.rs) usa Jobs separados para comprobar repeticiones, cantidades alteradas, estado falsificado, degradación de versión, retirada de claves, pérdida de pertenencia entre rondas, cancelación y recuperación por HTTP. Verifica una sola emisión en caso de éxito y cero tras la revocación.
+
+## Comparar los dos procesos de entrada de forma aislada
+
+El [servidor directo en Rust](../tests/common/direct_gateway.rs) solo existe en el binario de pruebas de integración opcionales. El despliegue, el generador de configuración y los comandos instalados siguen requiriendo Agentgateway. La comparación crea identidades temporales de prueba y dos puertos de bucle local para el servidor de entrada y el firmante. Nunca lee la configuración de un clúster. Inicia un único proceso de entrada por sitio desechable y lo destruye antes de crear el siguiente sitio.
+
+Desde la raíz del repositorio, asigna a `ACTORS_AGENTGATEWAY` la ruta del ejecutable verificado y ejecuta
+
+```sh
+export ACTORS_AGENTGATEWAY
+dev/cargo test --release --locked --manifest-path extensions/actors/Cargo.toml \
+  --features agentgateway-trial --test connector \
+  agentgateway::compare_gateway_routes -- --exact --nocapture
+```
+
+Exige una prueba superada y el registro `ACTORS_GATEWAY_COMPARISON`. El mismo [controlador](../tests/common/agentgateway.rs) comprueba ambos servidores. Cada uno acepta TLS 1.3 y el token proyectado en dos rutas POST exactas. El firmante privado verifica la carga de trabajo vigente y emite una declaración de corta duración vinculada a la solicitud. El conector comprueba la declaración antes de registrar el envío y entregarlo al inventario. Las dos pruebas rechazan una segunda audiencia, un Pod o una ruta incorrectos, la identidad y el estado falsificados, las claves retiradas, la pérdida de pertenencia a grupos, los intentos obsoletos y el acceso directo al firmante y al conector. El caso satisfactorio exige un único envío, tres unidades liquidadas y un único cargo de 42 microunidades. La revocación debe dejar cero envíos y cero gasto.
+
+La prueba de rechazo limita HTTP a 12 solicitudes con una reposición por minuto. La prueba de carga sintética normal admite 64 y repone 32 por segundo. MCP utiliza siempre estos últimos límites. Solo se aprovisionan las credenciales TLS y las claves públicas de las cargas de trabajo en el directorio del servidor de entrada. La clave de firma y la identidad de cliente del conector permanecen con el firmante.
+
+### Mediciones locales
+
+La [ejecución guardada de macOS arm64](comparison-macos-arm64.json) usó macOS 27.3.1 y una compilación optimizada del binario de pruebas con Rust 1.99. La tabla recoge las medianas de tres pares de pruebas con orden alterno. Cada prueba usó un proceso y un sitio nuevos. Otros dos sitios comprobaron la retirada de pertenencia al grupo. Los tiempos incluyen el transporte de bucle local, la comprobación vigente de identidad y autorización, la transacción del diario y la respuesta. La finalización por MCP incluye además la escritura en el inventario y el recibo.
+
+| Entrada | RSS antes / después (KiB) | Disponibilidad (ms) | HTTP pendiente (ms) | Finalización aprobada por MCP (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Agentgateway 1.8.1 | 29 120 / 34 672 | 4,064 | 8,650 | 13,682 |
+| Prueba directa en Rust | 10 128 / 14 432 | 4,115 | 7,421 | 12,961 |
+
+La primera muestra de memoria se toma 120 ms después de abrir el socket. La última se toma tras la cancelación y la limitación de solicitudes. La mediana del tiempo de CPU del proceso de entrada fue de 0,04 segundos entre muestras en ambos perfiles. El tiempo de inicio del JSON incluye la generación de la configuración y la validación del binario de Agentgateway. El firmante y el resto del sitio se ejecutan fuera de los procesos medidos. Linux también registra PSS mediante `smaps_rollup`. macOS solo registra RSS. Estas pruebas breves no demuestran el cumplimiento de los objetivos de cinco minutos en reposo ni de rendimiento sostenido, y no autorizan ningún despliegue.

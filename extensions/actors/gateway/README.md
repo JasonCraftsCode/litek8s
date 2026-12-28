@@ -30,3 +30,31 @@ Enable both `--execution-mcp` on the renderer and `"executionMcp": true` in the 
 - With [2026-07-28 Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http), use [sessionless discovery](https://modelcontextprotocol.io/specification/2026-07-28/server/discover) and the matching version, method, tool name and request metadata. After `input_required`, follow the [multi-round protocol](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr). Wait for independent review, use a new JSON-RPC ID, keep the arguments unchanged and echo the opaque `params.requestState`. The signed state expires within five minutes or earlier at the Job or operation deadline. It carries no authority. A stale state requires fresh discovery and the original request key.
 
 The gateway passes these HTTP requests to the signer without MCP translation. Neither profile advertises MCP tasks or OAuth. The [upstream binary trial](../tests/common/agentgateway.rs) uses separate Jobs to check replay, a changed quantity, forged state, a downgrade, key withdrawal, membership loss between rounds, cancellation and HTTP recovery. Verify exactly one claim on success and zero after withdrawal.
+
+## Compare the two ingress processes in isolation
+
+The [direct Rust listener](../tests/common/direct_gateway.rs) exists only in the opt-in integration test binary. The deployment, configuration renderer and installed commands still require Agentgateway. The comparison creates temporary test identities and two loopback ports for the listener and signer. It never reads a cluster configuration. It starts exactly one ingress process per disposable site and destroys it before creating the next site.
+
+From the checkout root, set `ACTORS_AGENTGATEWAY` to the verified release executable and run
+
+```sh
+export ACTORS_AGENTGATEWAY
+dev/cargo test --release --locked --manifest-path extensions/actors/Cargo.toml \
+  --features agentgateway-trial --test connector \
+  agentgateway::compare_gateway_routes -- --exact --nocapture
+```
+
+Require one passing test and the `ACTORS_GATEWAY_COMPARISON` record. The same [driver](../tests/common/agentgateway.rs) exercises both listeners. Each accepts TLS 1.3 and the projected bearer on two exact POST paths. The private signer verifies the live workload and emits a short-lived request assertion. The connector checks the assertion before a durable claim and inventory delivery. Both trials reject a second audience, wrong Pod, wrong route, forged identity and request state, withdrawn keys, lost group membership, stale attempts and direct access to the signer and connector. The success case requires one claim, three settled units and a single charge of 42 micro-units. Withdrawal must leave zero claims and zero spend.
+
+The denial test sets the HTTP bucket to 12 tokens with one refill per minute. The normal synthetic load profile uses 64 tokens and refills 32 each second. MCP always uses the latter limits. Only the TLS credentials and public workload keys are provisioned in the listener directory. The signing key and the connector's client identity stay with the signer.
+
+### Local measurements
+
+The [saved macOS arm64 run](comparison-macos-arm64.json) used macOS 27.3.1 and a Rust 1.99 release build of the test binary. The table gives medians from three paired trials with alternating order. Every trial used a new process and site. Two additional sites tested group withdrawal. Times include loopback transport, live identity and authorization checks, the journal transaction and the reply. The MCP completion also includes the inventory write and receipt.
+
+| Ingress | RSS before / after (KiB) | Readiness (ms) | Pending HTTP (ms) | Approved MCP completion (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Agentgateway 1.8.1 | 29,120 / 34,672 | 4.064 | 8.650 | 13.682 |
+| Direct Rust test | 10,128 / 14,432 | 4.115 | 7.421 | 12.961 |
+
+The first memory sample occurs 120 ms after the socket opens. The last comes after cancellation and throttling. The listener used a median 0.04 CPU seconds between samples in each profile. Startup time in the JSON includes rendering and binary validation for Agentgateway. Both the signer and the rest of the site run outside these child-process samples. Linux also reports PSS from `smaps_rollup`. macOS reports RSS only. These short trials do not establish the five-minute idle or sustained throughput targets and confer no deployment approval.

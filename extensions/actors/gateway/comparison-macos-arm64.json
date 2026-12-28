@@ -1,0 +1,137 @@
+{
+  "os": "macos",
+  "arch": "aarch64",
+  "debugAssertions": false,
+  "profile": "isolated-ingress-smoke",
+  "scope": "listener-child",
+  "siteQualified": false,
+  "withdrawalChecks": 2,
+  "medians": {
+    "agentgateway-1.8.1": {
+      "startupMicros": 399343,
+      "readinessMicros": 4064,
+      "pendingHttpMicros": 8650,
+      "settledMcpMicros": 13682,
+      "beforeRssKiB": 29120,
+      "afterRssKiB": 34672,
+      "beforePssKiB": null,
+      "afterPssKiB": null,
+      "cpuCentiseconds": 4
+    },
+    "direct-rust-test": {
+      "startupMicros": 22484,
+      "readinessMicros": 4115,
+      "pendingHttpMicros": 7421,
+      "settledMcpMicros": 12961,
+      "beforeRssKiB": 10128,
+      "afterRssKiB": 14432,
+      "beforePssKiB": null,
+      "afterPssKiB": null,
+      "cpuCentiseconds": 4
+    }
+  },
+  "trials": [
+    {
+      "mode": "agentgateway-1.8.1",
+      "startupMicros": 399343,
+      "readinessMicros": 4329,
+      "pendingHttpMicros": 9285,
+      "settledMcpMicros": 13682,
+      "beforeRssKiB": 28976,
+      "afterRssKiB": 34672,
+      "beforePssKiB": null,
+      "afterPssKiB": null,
+      "cpuCentiseconds": 3,
+      "claims": 1,
+      "settledUnits": 3,
+      "spentMicros": 42
+    },
+    {
+      "mode": "direct-rust-test",
+      "startupMicros": 22554,
+      "readinessMicros": 4115,
+      "pendingHttpMicros": 7706,
+      "settledMcpMicros": 12518,
+      "beforeRssKiB": 10112,
+      "afterRssKiB": 14512,
+      "beforePssKiB": null,
+      "afterPssKiB": null,
+      "cpuCentiseconds": 4,
+      "claims": 1,
+      "settledUnits": 3,
+      "spentMicros": 42
+    },
+    {
+      "mode": "direct-rust-test",
+      "startupMicros": 22484,
+      "readinessMicros": 4144,
+      "pendingHttpMicros": 7213,
+      "settledMcpMicros": 12961,
+      "beforeRssKiB": 10128,
+      "afterRssKiB": 14384,
+      "beforePssKiB": null,
+      "afterPssKiB": null,
+      "cpuCentiseconds": 4,
+      "claims": 1,
+      "settledUnits": 3,
+      "spentMicros": 42
+    },
+    {
+      "mode": "agentgateway-1.8.1",
+      "startupMicros": 397102,
+      "readinessMicros": 4064,
+      "pendingHttpMicros": 8650,
+      "settledMcpMicros": 16347,
+      "beforeRssKiB": 29152,
+      "afterRssKiB": 34656,
+      "beforePssKiB": null,
+      "afterPssKiB": null,
+      "cpuCentiseconds": 4,
+      "claims": 1,
+      "settledUnits": 3,
+      "spentMicros": 42
+    },
+    {
+      "mode": "agentgateway-1.8.1",
+      "startupMicros": 426993,
+      "readinessMicros": 3978,
+      "pendingHttpMicros": 8499,
+      "settledMcpMicros": 12435,
+      "beforeRssKiB": 29120,
+      "afterRssKiB": 34928,
+      "beforePssKiB": null,
+      "afterPssKiB": null,
+      "cpuCentiseconds": 4,
+      "claims": 1,
+      "settledUnits": 3,
+      "spentMicros": 42
+    },
+    {
+      "mode": "direct-rust-test",
+      "startupMicros": 21900,
+      "readinessMicros": 4062,
+      "pendingHttpMicros": 7421,
+      "settledMcpMicros": 13320,
+      "beforeRssKiB": 10144,
+      "afterRssKiB": 14432,
+      "beforePssKiB": null,
+      "afterPssKiB": null,
+      "cpuCentiseconds": 4,
+      "claims": 1,
+      "settledUnits": 3,
+      "spentMicros": 42
+    }
+  ],
+  "trialInputs": {
+    "agentgatewaySha256": "90351959e1d9ebf8f78eec915ea15100ef1d90eac2cbae5bb764e55aba5ce945",
+    "sourceSha256": {
+      "agentgateway.rs": "c03fc2658a3f4df9b2713184fed1e7828f8d2f92d8ba6b96bd499b37bc996894",
+      "direct_gateway.rs": "2059310e1761417fe585d135325bab929aa6603add1701a90f6a45615e0eccf8",
+      "gateway_measurements.rs": "ec181de1ce31db445bd2cb4b0aa837e72a42ab942823f27c8601d1016dd3e817"
+    },
+    "gatewayConfigurationSha256": "0c56177a334c8d2638b63fa98b6cd3207c2c0868bacc01287f8cbfc36fc20ef4",
+    "macOS": "27.3.1",
+    "rustc": "1.99.0",
+    "testProfile": "release"
+  }
+}
