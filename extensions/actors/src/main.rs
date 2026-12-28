@@ -41,6 +41,13 @@ enum Command {
         #[arg(long)]
         goose_sha256: String,
     },
+    /// Run the pinned, separately built Rig SDK worker in isolation.
+    RigTrial {
+        #[arg(long)]
+        worker: PathBuf,
+        #[arg(long)]
+        worker_sha256: String,
+    },
     /// Inventory a local Pi SDK or run the isolated scripted-provider trial with both pins.
     PiTrial {
         #[arg(long)]
@@ -112,6 +119,10 @@ async fn run() -> Result<()> {
             goose,
             goose_sha256,
         } => harness::goose::trial(&goose, &goose_sha256)?,
+        Command::RigTrial {
+            worker,
+            worker_sha256,
+        } => harness::rig::trial(&worker, &worker_sha256)?,
         Command::PiTrial {
             node,
             sdk,
