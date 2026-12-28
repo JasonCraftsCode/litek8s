@@ -331,15 +331,24 @@ pub(super) async fn run() -> Result<()> {
                 .max_buf_size(16 * 1024)
                 .timer(TokioTimer::new())
                 .header_read_timeout(Duration::from_secs(2));
+            let connected = Instant::now();
             let session = http.serve_connection(
                 TokioIo::new(conn),
                 service_fn(move |r| {
                     let front = front.clone();
                     async move {
-                        let reply = front
+                        let mut reply = front
                             .forward(r)
                             .await
                             .unwrap_or_else(|_| response(403, vec![]));
+                        // Give a pooled client notice on a completed exchange
+                        // before the hard connection lifetime expires.
+                        if connected.elapsed() >= Duration::from_secs(10) {
+                            reply.headers_mut().insert(
+                                http::header::CONNECTION,
+                                http::HeaderValue::from_static("close"),
+                            );
+                        }
                         Ok::<_, Infallible>(reply)
                     }
                 }),
