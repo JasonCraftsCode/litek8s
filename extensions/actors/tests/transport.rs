@@ -737,6 +737,10 @@ async fn coordinator_rehearsal_enroll_propose_correct_review_track_and_export() 
     assert_eq!(review["intent"]["proposal"], proposal);
     assert_eq!(review["digest"], corrected["digest"]);
     let vote = decision(&review);
+    let mut stale_digest = vote.clone();
+    stale_digest["digest"] = old["digest"].clone();
+    site.api_json(site.post("lee", &decisions).json(&stale_digest), 409)
+        .await?;
     site.api_json(site.post("ana", &decisions).json(&vote), 403)
         .await?;
     let approved = site
@@ -763,6 +767,19 @@ async fn coordinator_rehearsal_enroll_propose_correct_review_track_and_export() 
         )
         .await?;
     assert_eq!(cancelled["status"], "cancelled");
+    proposal["requestKey"] = "second-request".into();
+    let second = site.tool("operation_propose", proposal).await?;
+    let second_id = second["requestId"].as_str().unwrap();
+    let mut refusal = decision(&second);
+    refusal["decision"] = "refuse".into();
+    site.api_json(
+        site.post("lee", &format!("requests/{second_id}/decisions"))
+            .json(&refusal),
+        200,
+    )
+    .await?;
+    let refused = site.tool("request_get", json!({"id":second_id})).await?;
+    assert_eq!(refused["status"], "refused");
     let revoked = site
         .api_json(
             site.post("ops", "actors/support/changes").json(&json!({
@@ -783,5 +800,42 @@ async fn coordinator_rehearsal_enroll_propose_correct_review_track_and_export() 
         )
         .await?;
     assert_eq!(next["items"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn router_requires_a_verified_leaf_and_rejects_ambiguous_configuration() -> Result<()> {
+    use hyper::service::Service;
+    use hyper_util::service::TowerToHyperService;
+
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("transport.json");
+    let base = json!({
+        "listen":"127.0.0.1:9443", "serverCert":"unused","serverKey":"unused","clientCa":"unused",
+        "allowedHosts":["actors.example"],"allowedOrigins":[ORIGIN],"enrollmentDb":"owners.db",
+        "identities":[{"sha256":"aa".repeat(32),"tenant":"shop-8","subject":"ops","role":"operator"}]
+    });
+    let make = |config: &Value| -> Result<_> {
+        fs::write(&path, serde_json::to_vec(config)?)?;
+        api::router(&path, |_, _, _, _| anyhow::bail!("unexpected handler call"))
+    };
+    let service = TowerToHyperService::new(make(&base)?);
+    let request = http::Request::get("/v1alpha1/integrations")
+        .header("host", "actors.example")
+        .body(axum::body::Body::empty())?;
+    assert_eq!(service.call(request).await?.status(), 403);
+    for (field, value) in [
+        ("allowedOrigins", json!(["https://*.example"])),
+        ("allowedOrigins", json!(["https://app.example/path"])),
+        ("allowedOrigins", json!(["https://name@app.example"])),
+        ("allowedHosts", json!([])),
+        ("internalListen", base["listen"].clone()),
+        ("purpose", json!("internal")),
+        ("allowAnonymous", json!(true)),
+    ] {
+        let mut config = base.clone();
+        config[field] = value;
+        assert!(make(&config).is_err(), "{field}");
+    }
     Ok(())
 }
