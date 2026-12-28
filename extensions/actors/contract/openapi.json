@@ -504,25 +504,121 @@
         ]
       },
       "ActorChange": {
-        "type": "object",
-        "properties": {
-          "revision": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 9007199254740991
+        "description": "Use the current ownership revision. Succession is restricted to agent/support and requires recent independent assurance. The operator must supply a signed directory statement for a confirmed departure.",
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "revision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "change": {
+                "type": "string",
+                "enum": [
+                  "suspend",
+                  "revoke"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "revision",
+              "change"
+            ]
           },
-          "change": {
-            "type": "string",
-            "enum": [
-              "suspend",
-              "revoke"
+          {
+            "type": "object",
+            "properties": {
+              "revision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "change": {
+                "const": "nominate"
+              },
+              "successor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "trigger": {
+                "enum": [
+                  "planned",
+                  "confirmedDeparture"
+                ]
+              },
+              "expiresAt": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "revision",
+              "change",
+              "successor",
+              "trigger",
+              "expiresAt"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "revision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "change": {
+                "enum": [
+                  "acceptSuccession",
+                  "withdrawSuccession"
+                ]
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "revision",
+              "change",
+              "id"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "revision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "change": {
+                "const": "confirmDeparture"
+              },
+              "evidence": {
+                "$ref": "#/components/schemas/DepartureEvidence"
+              },
+              "signature": {
+                "type": "string",
+                "pattern": "^[0-9a-fA-F]{128}$"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "revision",
+              "change",
+              "evidence",
+              "signature"
             ]
           }
-        },
-        "additionalProperties": false,
-        "required": [
-          "revision",
-          "change"
         ]
       },
       "Correction": {
@@ -765,6 +861,58 @@
             "$ref": "#/components/schemas/Environment"
           }
         ]
+      },
+      "DepartureEvidence": {
+        "type": "object",
+        "properties": {
+          "tenant": {
+            "const": "shop-8"
+          },
+          "actor": {
+            "const": "agent/support"
+          },
+          "owner": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "issuedAt": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "eligibleSuccessor": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "trigger": {
+            "const": "confirmedDeparture"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "tenant",
+          "actor",
+          "owner",
+          "revision",
+          "issuedAt",
+          "eligibleSuccessor",
+          "trigger"
+        ],
+        "description": "Sign the complete JCS-encoded object with the independent Ed25519 directory key. The observation must be less than 60 seconds old. Use null for no eligible successor."
       }
     },
     "securitySchemes": {
