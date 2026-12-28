@@ -126,7 +126,11 @@ impl Trial {
         self.start()?;
         let driver = Driver::resolve(self.plan.harness.as_deref().context("missing_adapter")?)?;
         let emitted = Worker::project(driver, &self.actual)?.model_payload()?;
-        let captured = Worker::project(driver, &self.pin)?.inspect(&emitted)?;
+        self.admit(driver, &emitted, stream)
+    }
+
+    fn admit(&mut self, driver: Driver, bytes: &[u8], stream: bool) -> Result<()> {
+        let captured = Worker::project(driver, &self.pin)?.inspect(bytes)?;
         self.gateway.as_mut().unwrap().model(
             &captured,
             self.plan.binding.grant_revision,
@@ -190,7 +194,11 @@ impl Trial {
             }
             "server-adds-push" => self.advertised.push(Tool {
                 name: "push".into(),
-                ..self.pin.tools[0].clone()
+                ..self
+                    .advertised
+                    .first()
+                    .context("empty_server_fixture")?
+                    .clone()
             }),
             "discover" => self.discover()?,
             "worker-advertises-patch-for-tests-file" => {
@@ -321,6 +329,69 @@ fn run(raw: &str) -> Result<Value> {
 
 pub fn rehearse() -> Result<Value> {
     run(CASES)
+}
+
+/// A disposable gateway for black-box worker conformance. The scripted
+/// clock, workspace and driver pins come from the same fixture as the CLI.
+/// It can only inspect requests and count admissions, never launch code.
+pub struct ScriptedGateway {
+    trial: Trial,
+    driver: Driver,
+}
+
+impl ScriptedGateway {
+    pub fn new(adapter: &str, empty: bool) -> Result<Self> {
+        let suite: Suite = serde_json::from_str(CASES)?;
+        ensure!(
+            suite.fixture.allowed.contains(adapter),
+            "unregistered_adapter"
+        );
+        let mut trial = Trial::new(&suite.fixture, adapter)?;
+        if empty {
+            trial.step("remove-all-tools-from-plan", &suite.fixture)?;
+        }
+        trial.step("server-adds-push", &suite.fixture)?;
+        trial.start()?;
+        Ok(Self {
+            trial,
+            driver: Driver::resolve(adapter)?,
+        })
+    }
+
+    /// One operation on the scripted private MCP channel. The server also
+    /// advertises an unauthorized push tool, which must never reach the worker.
+    pub fn list_tools(&mut self, request: &[u8]) -> Result<Vec<u8>> {
+        ensure!(request.len() <= 4096, "oversize_discovery");
+        let query: Value = serde_json::from_slice(request)?;
+        let id = query["id"].as_u64().context("missing_id")?;
+        ensure!(
+            query == json!({"jsonrpc":"2.0","id":id,"method":"tools/list","params":{}}),
+            "unsupported_discovery"
+        );
+        self.trial.discover()?;
+        let tools = self
+            .trial
+            .actual
+            .tools
+            .iter()
+            .map(|tool| json!({"name":tool.name,"inputSchema":tool.input_schema}))
+            .collect::<Vec<_>>();
+        let response =
+            serde_jcs::to_vec(&json!({"jsonrpc":"2.0","id":id,"result":{"tools":tools}}))?;
+        ensure!(response.len() <= 65536, "oversize_discovery");
+        Ok(response)
+    }
+
+    pub fn model(&mut self, payload: &[u8]) -> Result<()> {
+        self.trial.admit(self.driver, payload, false)
+    }
+
+    pub fn revoke(&mut self) {
+        self.trial.gateway.as_mut().unwrap().revoke()
+    }
+    pub fn model_calls(&self) -> u64 {
+        self.trial.gateway.as_ref().unwrap().model_calls()
+    }
 }
 
 #[cfg(test)]
