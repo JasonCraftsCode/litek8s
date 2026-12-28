@@ -10,6 +10,9 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from builds import verify
+
 CORE = {"coordinator", "runner", "connector", "gateway"}
 # The host verifier is mandatory in both mediated execution profiles.
 SITE = CORE | {"verifier", "inventory"}
@@ -116,9 +119,20 @@ def summary(rows, hz):
     return result
 
 
-def window(pids, seconds=300):
+def verify_processes(pids, builds, root=Path("/proc")):
+    records = {}
+    for role, pid in pids.items():
+        stamp = stat(root, pid)[0]
+        path = root / str(pid) / "exe"
+        records[role] = {"startTicks": stamp, **verify(role, path, builds)}
+    return records
+
+
+def window(pids, seconds=300, *, builds):
     if sys.platform != "linux" or seconds < 1:
         raise ValueError("requires a Linux fixture and a positive interval")
+    # Keep executable hashing outside the measured CPU and memory windows.
+    records = verify_processes(pids, builds)
     start = time.monotonic()
     rows = []
     for second in range(seconds + 1):
@@ -127,9 +141,12 @@ def window(pids, seconds=300):
         if row["elapsed"] - second >= 1:
             raise ValueError("missed scheduled sample")
         rows.append(row)
+    if (verify_processes(pids, builds) != records
+            or any(rows[0]["roles"][role]["startTicks"] != record["startTicks"] for role, record in records.items())):
+        raise ValueError("process or executable changed during measurement")
     report = summary(rows, os.sysconf("SC_CLK_TCK"))
     return {"machine": platform.machine(), "kernel": platform.release(),
-            "pids": pids, "measurements": rows, "summary": report}
+            "pids": pids, "builds": records, "measurements": rows, "summary": report}
 
 
 def main():
@@ -137,10 +154,11 @@ def main():
     parser.add_argument("profile", choices=ROLES)
     parser.add_argument("pids", nargs="+", help="role=PID for every mandatory resident role")
     parser.add_argument("--extra", action="append", default=[], help="additional distinct resident role=PID")
+    parser.add_argument("--builds", type=Path, required=True, help="verified release manifest from builds.py")
     parser.add_argument("--seconds", type=int, default=300)
     args = parser.parse_args()
     pids = parse_pids(args.profile, args.pids, args.extra)
-    report = window(pids, args.seconds)
+    report = window(pids, args.seconds, builds=json.loads(args.builds.read_bytes()))
     print(json.dumps({"profile": args.profile, **report}))
 
 

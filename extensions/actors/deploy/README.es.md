@@ -103,15 +103,26 @@ El puente debe validar la proyección con las claves del clúster inscrito y obs
 
 Ejecuta las comprobaciones de acceso desde un cliente con conectividad privada. El directorio de certificados contiene `server-ca.pem` y los PEM combinados independientes `operator.pem`, `requester.pem` y `unassigned.pem`. El último enlaza con la CA de actores y carece de permiso para la bandeja de entrada. La prueba requiere kubectl, acceso de lectura y suplantación para verificar los permisos del ejecutor. Nunca lee Secrets.
 
+Para medir memoria o rendimiento, genera el manifiesto en el equipo de compilación antes de instalar los binarios. Desde la raíz del repositorio, usa un directorio privado existente en `$TRIAL` y ejecuta los siguientes comandos.
+
+```sh
+dev/cargo build --release --locked --manifest-path extensions/actors/Cargo.toml --bins \
+  --message-format=json > "$TRIAL/cargo.jsonl" &&
+python3 -IB extensions/actors/tests/site/builds.py < "$TRIAL/cargo.jsonl" > "$TRIAL/builds.json"
+```
+
+Conserva el manifiesto junto a los artefactos de confianza y cópialo al entorno de prueba. La herramienta comprueba el perfil de publicación, la optimización y las aserciones de depuración. El muestreador verifica el SHA-256 de cada `/proc/PID/exe` antes y después de la medición. Para Agentgateway 1.8.1 usa la suma oficial fijada por arquitectura. Sin evidencia de compilación, usa el ensayo solo para comprobar el comportamiento. Ejecuta los comandos siguientes desde `extensions/actors`.
+
 ```sh
 python3 tests/site/live.py management --site "$SITE" --url "$ACTOR_URL" \
   --operator-certs "$CERTS" --kubeconfig "$FIXTURE_CONFIG" --context "$FIXTURE_CONTEXT" \
   --cluster-uid "$CLUSTER_UID"
 python3 tests/site/cost.py trusted-http-adapter coordinator="$C" runner="$R" connector="$A" \
-  gateway="$G" verifier="$V" inventory="$I" bridge="$B" > "$TRIAL/idle.json"
+  gateway="$G" verifier="$V" inventory="$I" bridge="$B" \
+  --builds "$TRIAL/builds.json" > "$TRIAL/idle.json"
 ```
 
-Repite la comprobación con `trusted-http` solo tras preparar la ejecución. En Linux indica los PID distintos del coordinador, el ejecutor, el conector, la pasarela, el verificador independiente y el inventario. El proceso de firma independiente requiere `trusted-http-adapter` y `bridge="$B"` como en el ejemplo. Usa `trusted-http` sin `bridge` solo cuando la firma se realiza dentro de la pasarela. Añade `--extra monitor="$M"` para cada supervisor residente adicional. En gestión usa `management coordinator="$C"`.
+Repite la comprobación con `trusted-http` solo tras preparar la ejecución. En Linux indica los PID distintos del coordinador, el ejecutor, el conector, la pasarela, el verificador independiente y el inventario. El proceso de firma independiente requiere `trusted-http-adapter` y `bridge="$B"` como en el ejemplo. Usa `trusted-http` sin `bridge` solo cuando la firma se realiza dentro de la pasarela. Cada proceso adicional necesita una entrada de compilación verificada con el nombre del rol, por ejemplo `--extra notify="$M"` para el emisor. En gestión usa `management coordinator="$C"`.
 
 El muestreador lee los contadores de cada proceso y del host cada segundo durante cinco minutos. Publica el subtotal de cuatro roles, el de la extensión con el verificador y el firmante, y el global con el inventario y los procesos adicionales. Calcula la mediana de las sumas simultáneas, cuenta la pasarela completa una vez y separa el tiempo de CPU de los hijos ya recogidos, como las sondas. La prueba falla si falta un proceso, cambia el PID o se pierde un intervalo. Mide por separado los Jobs breves y los auxiliares de ejecución. La memoria del host es la total menos la disponible e incluye actividad ajena. Registra una base comparable para estimar el coste adicional cuando la pasarela ya existía. Una sola muestra no acredita el sitio.
 
@@ -123,13 +134,13 @@ Desde `extensions/actors`, ejecuta `python3 -IB tests/site/saas.py "$BINARY"` co
 
 ## Ensayar la habilitación y la reversión en privado
 
-Desde `extensions/actors`, ejecuta `python3 -IB tests/site/lifecycle.py "$BINARY"` con OpenSSL y Python enlazado con TLS 1.3. Usa `--candidate "$CANDIDATE"` para probar otra compilación compatible. De forma predeterminada se prueba un cambio de configuración con el mismo binario. La prueba solo utiliza credenciales temporales, diarios SQLite, un kubeconfig vacío y conexiones locales.
+Desde `extensions/actors`, ejecuta `python3 -IB tests/site/lifecycle.py "$BINARY"` con OpenSSL y Python enlazado con TLS 1.3. Para medir el arranque, añade `--builds "$TRIAL/builds.json"` y, si cambia el binario, `--candidate-builds "$TRIAL/candidate-builds.json"`. Usa `--candidate "$CANDIDATE"` para probar otra compilación compatible. De forma predeterminada se prueba un cambio de configuración con el mismo binario. La prueba solo utiliza credenciales temporales, diarios SQLite, un kubeconfig vacío y conexiones locales.
 
 El ensayo registra los actores en gestión, rechaza el arranque si se comparten claves de firma o faltan pruebas y después habilita el servicio interno HTTP de confianza. Comprueba la separación de roles y el rechazo de peticiones sin firma. Cancela un lanzamiento revisado antes de activar el Job, interrumpe el drenado, comprueba el rechazo de una reversión prematura, reinicia el perfil de ejecución y simula únicamente la confirmación del ejecutor de que no hay recursos. Verifica que no quedan operaciones abiertas antes de revertir. Los certificados de servicio anteriores deben perder acceso y el puerto interno debe cerrarse. La decisión y el historial deben conservarse al revertir y restaurar una copia actualizada tras el drenado. La retirada verifica el cierre de puertos y la eliminación de la instalación temporal. Se prueba un servicio local independiente en ocho etapas. El informe indica los requisitos de disponibilidad y clúster sin medir. Nunca uses este procedimiento para restaurar una copia antigua sobre un diario activo.
 
 ## Medir el perfil de gestión local en Linux
 
-Ejecuta `python3 -IB tests/site/matrix.py "$BINARY" --output "$TRIAL/new-management-results"` en cada arquitectura Linux aislada, con un binario de publicación y acceso de lectura a `/proc/*/smaps_rollup`. El directorio debe ser nuevo. Reserva unos 46 minutos. Tres ensayos independientes miden el inicio del proceso hasta la primera respuesta autenticada, cinco minutos en reposo, 1, 5 y 20 tareas simultáneas de propuesta y lectura, cinco minutos tras la cancelación y cinco minutos de contadores del host después de retirar el proceso. Cada ensayo verifica que no haya envíos ni recibos. El servicio admite 16 peticiones normales simultáneas, por lo que el informe incluye cada rechazo explícito `429 busy` previo a la admisión y el tiempo de reintento de la misma petición. Los errores de transporte y resultados inciertos hacen fallar la prueba.
+Ejecuta `python3 -IB tests/site/matrix.py "$BINARY" --builds "$TRIAL/builds.json" --output "$TRIAL/new-management-results"` en cada arquitectura Linux aislada, con un binario de publicación y acceso de lectura a `/proc/*/smaps_rollup`. El directorio debe ser nuevo. Reserva unos 46 minutos. Tres ensayos independientes miden el inicio del proceso hasta la primera respuesta autenticada, cinco minutos en reposo, 1, 5 y 20 tareas simultáneas de propuesta y lectura, cinco minutos tras la cancelación y cinco minutos de contadores del host después de retirar el proceso. Cada ensayo verifica que no haya envíos ni recibos. El servicio admite 16 peticiones normales simultáneas, por lo que el informe incluye cada rechazo explícito `429 busy` previo a la admisión y el tiempo de reintento de la misma petición. Los errores de transporte y resultados inciertos hacen fallar la prueba.
 
 Cada archivo de ensayo contiene las muestras sincronizadas originales. Solo se genera `summary.json` si se completa toda la matriz en condiciones comparables. Las mediciones del host incluyen el cliente de prueba y el muestreador. El ensayo excluye el coste de la imagen de contenedor, las operaciones del clúster, el envío protegido y los complementos. El binario arranca con estado nuevo de la aplicación sin vaciar las cachés del sistema operativo. Conserva mediciones independientes de los perfiles instalados y de la pasarela.
 

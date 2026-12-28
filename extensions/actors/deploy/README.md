@@ -103,15 +103,26 @@ The bridge must validate the projection against the enrolled cluster keys and fr
 
 Run the access checks from a client with private reachability. The certificate directory contains `server-ca.pem` and separate combined PEMs `operator.pem`, `requester.pem` and `unassigned.pem`. The latter chains to the actor CA and has no inbox grant. The test requires kubectl, read access and impersonation for the runner permission checks. It never reads Secrets.
 
+For memory or performance measurements, generate a manifest on the builder before installing the binaries. Run these commands from the repository root with an existing private directory in `$TRIAL`.
+
+```sh
+dev/cargo build --release --locked --manifest-path extensions/actors/Cargo.toml --bins \
+  --message-format=json > "$TRIAL/cargo.jsonl" &&
+python3 -IB extensions/actors/tests/site/builds.py < "$TRIAL/cargo.jsonl" > "$TRIAL/builds.json"
+```
+
+Keep the manifest with the trusted build artifacts and copy it to the test fixture. The generator checks the release profile, optimization level and debug assertions. The sampler verifies the SHA-256 of each `/proc/PID/exe` before and after the window. Agentgateway 1.8.1 uses the pinned upstream checksum for the architecture. Without build evidence, use the trial for functional checks only. Run the following commands from `extensions/actors`.
+
 ```sh
 python3 tests/site/live.py management --site "$SITE" --url "$ACTOR_URL" \
   --operator-certs "$CERTS" --kubeconfig "$FIXTURE_CONFIG" --context "$FIXTURE_CONTEXT" \
   --cluster-uid "$CLUSTER_UID"
 python3 tests/site/cost.py trusted-http-adapter coordinator="$C" runner="$R" connector="$A" \
-  gateway="$G" verifier="$V" inventory="$I" bridge="$B" > "$TRIAL/idle.json"
+  gateway="$G" verifier="$V" inventory="$I" bridge="$B" \
+  --builds "$TRIAL/builds.json" > "$TRIAL/idle.json"
 ```
 
-Repeat the access check with `trusted-http` only after execution setup. On Linux, supply distinct PIDs for the coordinator, runner, connector, gateway, independent verifier and inventory. The separate signing process requires `trusted-http-adapter` and `bridge="$B"` as shown. Use `trusted-http` only with an in-process signer and omit `bridge`. Add `--extra monitor="$M"` for an additional resident monitor. For management use `management coordinator="$C"`.
+Repeat the access check with `trusted-http` only after execution setup. On Linux, supply distinct PIDs for the coordinator, runner, connector, gateway, independent verifier and inventory. The separate signing process requires `trusted-http-adapter` and `bridge="$B"` as shown. Use `trusted-http` only with an in-process signer and omit `bridge`. Each extra process needs a verified build entry keyed by role, for example `--extra notify="$M"` for the sender. For management use `management coordinator="$C"`.
 
 The sampler reads each process and host counters once per second for five minutes. It reports the four-role subtotal, extension total including the verifier and signer, and overall total including inventory and any extras. It takes the median of the simultaneous sums, counts the full gateway once, and separates CPU time for reaped children such as probe processes. A missing process, replacement or missed interval fails the sample. Account for short-lived Jobs and runtime helpers separately. Host memory is total minus available, including unrelated activity. Record a matched baseline to estimate incremental cost when the gateway already existed. One sample does not qualify the site.
 
@@ -123,13 +134,13 @@ From `extensions/actors`, run `python3 -IB tests/site/saas.py "$BINARY"` with th
 
 ## Rehearse enablement and rollback privately
 
-From `extensions/actors`, run `python3 -IB tests/site/lifecycle.py "$BINARY"` with OpenSSL and Python linked to TLS 1.3. Use `--candidate "$CANDIDATE"` for a separate compatible build. The default tests a configuration change on the same binary. The fixture uses temporary credentials, SQLite journals, an empty kubeconfig and loopback listeners only.
+From `extensions/actors`, run `python3 -IB tests/site/lifecycle.py "$BINARY"` with OpenSSL and Python linked to TLS 1.3. For startup timing, add `--builds "$TRIAL/builds.json"` and, if the binary changes, `--candidate-builds "$TRIAL/candidate-builds.json"`. Use `--candidate "$CANDIDATE"` for a separate compatible build. The default tests a configuration change on the same binary. The fixture uses temporary credentials, SQLite journals, an empty kubeconfig and loopback listeners only.
 
 The trial enrolls the actors in management, rejects startup with shared signing keys or missing evidence, then enables the private trusted HTTP listener. It verifies role separation and refusal of unsigned requests. It cancels a reviewed launch before activation, interrupts the drain, verifies that a premature downgrade fails, restarts the execution profile and simulates only the runner's empty-set acknowledgment. It checks for outstanding work before rollback. The old service pins must lose access, the internal listener must close and the decision and audit trail must survive both rollback and restore from an up-to-date, drained copy. Removal verifies socket closure and disposal of the temporary installation. A separate localhost service is checked at eight stages. The report identifies unmeasured cluster and availability requirements. Never use this procedure to restore an older backup over an active journal.
 
 ## Measure the local management profile on Linux
 
-Run `python3 -IB tests/site/matrix.py "$BINARY" --output "$TRIAL/new-management-results"` on each isolated Linux architecture with a release binary and readable `/proc/*/smaps_rollup`. The directory must be new. Allow about 46 minutes. Three fresh trials measure process start through the first authenticated reply, five minutes idle, 1, 5 and 20 simultaneous proposal and read tasks, five minutes after cancellation and five minutes of host counters after removal. Each trial verifies zero claims and receipts. The normal listener has 16 admission slots, so the report includes every explicit pre-admission `429 busy` and time spent retrying the same request. Transport errors and unknown outcomes fail the trial.
+Run `python3 -IB tests/site/matrix.py "$BINARY" --builds "$TRIAL/builds.json" --output "$TRIAL/new-management-results"` on each isolated Linux architecture with a release binary and readable `/proc/*/smaps_rollup`. The directory must be new. Allow about 46 minutes. Three fresh trials measure process start through the first authenticated reply, five minutes idle, 1, 5 and 20 simultaneous proposal and read tasks, five minutes after cancellation and five minutes of host counters after removal. Each trial verifies zero claims and receipts. The normal listener has 16 admission slots, so the report includes every explicit pre-admission `429 busy` and time spent retrying the same request. Transport errors and unknown outcomes fail the trial.
 
 Each trial file includes the raw synchronized samples. Only a complete matched matrix produces `summary.json`. The host measurements include the test client and sampler. The trial excludes container image cost, cluster operations, protected dispatch and plugins. The binary starts with fresh application state and no attempt to clear OS caches. Keep separate measurements for the installed profiles and the gateway.
 

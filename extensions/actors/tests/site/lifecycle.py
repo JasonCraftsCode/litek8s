@@ -5,7 +5,6 @@ import base64
 from contextlib import contextmanager
 import copy
 import errno
-import hashlib
 import http.client
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -19,6 +18,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from builds import digest, verify
 from management import Trial, require
 
 IP = "127.0.0.1"
@@ -26,14 +26,6 @@ PROPOSAL = {"requestKey": "west-demo-1", "action": "inventory.reserve@1",
             "target": {"order": "R-17", "revision": 6, "warehouse": "West"},
             "arguments": {"sku": "SKU-42", "quantity": 3},
             "purpose": {"id": "fulfil-R-17", "revision": 1}}
-
-
-def digest(path):
-    sha = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            sha.update(block)
-    return sha.hexdigest()
 
 
 def closed(port):
@@ -284,8 +276,13 @@ def exercise(t, candidate, probe, startup):
     return key
 
 
-def run(current, candidate):
+def run(current, candidate, builds=None, candidate_builds=None):
+    timing = {}
     starts = {}
+    if builds is not None:
+        timing["builds"] = {"baseline": verify("coordinator", current, builds),
+                            "candidate": verify("coordinator", candidate, candidate_builds if candidate_builds is not None else builds)}
+        timing["startupSeconds"] = starts
     with unrelated() as (probe, observed):
         probe("before")
         with tempfile.TemporaryDirectory(prefix="actors-rollout-") as directory:
@@ -296,10 +293,13 @@ def run(current, candidate):
         closed(t.port)
         probe("removed")
     baseline, upgrade = digest(current), digest(candidate)
+    if timing:
+        require(baseline == timing["builds"]["baseline"]["sha256"] and upgrade == timing["builds"]["candidate"]["sha256"],
+                "release changed during rollout")
     return {"scope": "private coordinator profile lifecycle", "baselineSha256": baseline,
             "candidateSha256": upgrade, "binaryUpgrade": baseline != upgrade,
             "failedStarts": 3, "prematureDowngradeDenied": True, "cleanedRun": key, "activationWithheld": True, "claims": 0,
-            "startupSeconds": starts, "sentinelChecks": observed, "restored": "latest drained SQLite copy",
+            **timing, "sentinelChecks": observed, "restored": "latest drained SQLite copy",
             "removed": True, "unsupported": ["cluster installation and removal", "cluster DNS and API downtime",
                 "Job execution", "historical or unplanned restore", "continuous availability"]}
 
@@ -308,5 +308,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--candidate", type=Path, help="separately built compatible candidate binary")
+    parser.add_argument("--builds", type=Path, help="enable startup timing with verified optimized releases")
+    parser.add_argument("--candidate-builds", type=Path, help="release manifest for a different candidate")
     args = parser.parse_args()
-    print(json.dumps(run(args.binary.resolve(strict=True), (args.candidate or args.binary).resolve(strict=True))))
+    if args.candidate_builds and not (args.builds and args.candidate):
+        parser.error("--candidate-builds requires --builds and --candidate")
+    print(json.dumps(run(args.binary.resolve(strict=True), (args.candidate or args.binary).resolve(strict=True),
+                         json.loads(args.builds.read_bytes()) if args.builds else None,
+                         json.loads(args.candidate_builds.read_bytes()) if args.candidate_builds else None)))

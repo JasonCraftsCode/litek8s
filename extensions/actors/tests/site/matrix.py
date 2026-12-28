@@ -14,6 +14,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from builds import verify
 from cost import frame, stat, summary, window
 from lifecycle import PROPOSAL, coordinator, digest, enroll, manager, require
 
@@ -93,7 +94,7 @@ def load(t, pids, count):
             "summary": summary(rows, os.sysconf("SC_CLK_TCK"))}
 
 
-def trial(binary):
+def trial(binary, builds):
     with tempfile.TemporaryDirectory(prefix="actors-cost-") as directory:
         root = Path(directory)
         t = manager(binary, root)
@@ -105,9 +106,9 @@ def trial(binary):
             before = journal_bytes(root)
             pids = {"coordinator": pid}
             stamp = stat(Path("/proc"), pid)[0]
-            idle = window(pids, SECONDS)
+            idle = window(pids, SECONDS, builds=builds)
             workloads = [load(t, pids, count) for count in CONCURRENCY]
-            drained = window(pids, SECONDS)
+            drained = window(pids, SECONDS, builds=builds)
             after = journal_bytes(root)
             require(stat(Path("/proc"), pid)[0] == stamp, "coordinator replaced between windows")
         require(not Path(f"/proc/{pid}").exists() or stat(Path("/proc"), pid)[0] != stamp,
@@ -115,7 +116,7 @@ def trial(binary):
     require(not root.exists(), "fixture retained")
     # No role exists to sample after removal. Publish actual host counters
     # only, never zeros that could look like measured per-process values.
-    removed = window({}, SECONDS)
+    removed = window({}, SECONDS, builds={})
     return {"startupToAuthenticatedReadSeconds": startup, "journalAndEnrollmentBytes": [before, after],
             "idle": idle, "workloads": workloads, "drained": drained,
             "removed": {"host": removed["summary"]["host"], "measurements": removed["measurements"]}}
@@ -151,22 +152,25 @@ def compare(trials):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--builds", type=Path, required=True, help="verified release manifest from builds.py")
     parser.add_argument("--output", required=True, type=Path, help="new result directory")
     args = parser.parse_args()
     if sys.platform != "linux":
         parser.error("requires an isolated Linux fixture with /proc and smaps_rollup")
     binary = args.binary.resolve(strict=True)
-    pin = digest(binary)
+    builds = json.loads(args.builds.read_bytes())
+    release = verify("coordinator", binary, builds)
+    pin = release["sha256"]
     args.output.mkdir(mode=0o700)
     trials = []
     for i in range(1, TRIALS + 1):
         require(digest(binary) == pin, "actor binary changed between trials")
-        result = trial(binary)
+        result = trial(binary, builds)
         require(digest(binary) == pin, "actor binary changed during trial")
         trials.append(result)
         (args.output / f"trial-{i}.json").write_text(json.dumps(result) + "\n")
     report = {"profile": "management", "platform": platform.machine(), "kernel": platform.release(),
-              "trials": TRIALS, "secondsPerWindow": SECONDS, "sha256": pin, "binaryBytes": binary.stat().st_size,
+              "build": release, "trials": TRIALS, "secondsPerWindow": SECONDS, "sha256": pin, "binaryBytes": binary.stat().st_size,
               "concurrency": CONCURRENCY, "medians": compare(trials),
               "unsupported": ["cold OS caches", "container image size", "cluster and Job costs",
                               "protected HTTP dispatch", "full gateway site", "plugin comparison"]}
