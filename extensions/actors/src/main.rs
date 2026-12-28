@@ -91,6 +91,11 @@ enum Command {
         #[command(subcommand)]
         action: litek8s_actors::store::recovery::operator::Action,
     },
+    /// Retire one suspended SQLite tenant using independent, signed authorization.
+    Retirement {
+        #[command(subcommand)]
+        action: litek8s_actors::store::retirement::Action,
+    },
     /// Insert one new tenant with a separate provisioning credential.
     #[cfg(feature = "postgres")]
     ProvisionPostgres(Config),
@@ -177,6 +182,7 @@ async fn run() -> Result<()> {
             litek8s_actors::witness::run(&config, export).await?
         }
         Command::Custody { action } => action.run()?,
+        Command::Retirement { action } => action.run()?,
         #[cfg(feature = "postgres")]
         Command::ProvisionPostgres(c) => coordinator::provision_postgres(&c.config)?,
         Command::Preflight(c) => coordinator::preflight(&c.config)?,
