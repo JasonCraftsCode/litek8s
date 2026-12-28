@@ -4,7 +4,7 @@
 
 Install a separate application on top of litek8s to govern what people, SaaS services and agents can do. A small site should be able to run a private service, delegate one task, review a proposed change and account for its cost without a cloud account. Removing the application must leave a working Kubernetes cluster.
 
-This spec defines the behavior of **enrolled** actors. The [actor access discussion](actor-access.md) gives the use cases, alternatives and standards behind it. Spec 17 governs where the two differ. The [current qualification record](../spec16-qualification.md) describes what has actually run. No new interface or guarantee below ships with this proposal.
+This spec defines the behavior of **enrolled** actors. The [actor access discussion](actor-access.md) gives the use cases, alternatives and standards behind it. Spec 17 governs where the two differ. The [actor qualification record](../spec17-qualification.md) distinguishes experimental extension tests from outstanding controls. See the [cluster results](../spec16-qualification.md) separately. Production guarantees remain proposed.
 
 Use synthetic inventory to test the contracts. The [first real application](17a-actor-implementation.md#governed-development-pilot) takes a development agent from a scoped repository read through isolated tests to a reviewed pull request. litek8s is the primary runtime. Keep the same actor contract when replacing the runner.
 

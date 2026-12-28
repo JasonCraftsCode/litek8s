@@ -4,7 +4,7 @@
 
 Instalar una aplicación independiente sobre litek8s para controlar qué pueden hacer las personas, los servicios SaaS y los agentes. Una sede pequeña debería poder ejecutar un servicio privado, delegar una tarea, revisar un cambio propuesto y contabilizar su coste sin una cuenta en la nube. Tras retirar la aplicación, el clúster de Kubernetes debe seguir funcionando.
 
-Esta especificación define el comportamiento de los actores **registrados**. El [debate sobre el acceso de los actores](actor-access.md) recoge los casos de uso, las alternativas y los estándares que la fundamentan. En caso de discrepancia prevalece la especificación 17. El [registro de validación actual](../spec16-qualification.md) indica qué se ha ejecutado realmente. Esta propuesta no incorpora aún las nuevas interfaces ni las garantías descritas.
+Esta especificación define el comportamiento de los actores **registrados**. El [debate sobre el acceso de los actores](actor-access.md) recoge los casos de uso, las alternativas y los estándares que la fundamentan. En caso de discrepancia prevalece la especificación 17. El [registro de validación de los actores](../spec17-qualification.md) distingue las pruebas de la extensión experimental de los controles pendientes. Consulta por separado los [resultados del clúster](../spec16-qualification.md). Las garantías de producción siguen en fase de propuesta.
 
 Usar inventario sintético para probar los contratos. La [primera aplicación real](17a-actor-implementation.md#piloto-de-desarrollo-gobernado) lleva a un agente de desarrollo desde la lectura limitada de un repositorio hasta una solicitud de cambios revisada, pasando por pruebas aisladas. litek8s es el entorno principal. Conservar el contrato de actores al sustituir el ejecutor.
 
