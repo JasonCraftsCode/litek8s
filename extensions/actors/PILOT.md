@@ -81,3 +81,17 @@ The worker drives Rig's `CallModel`, `CallTools` and `Done` states with four tur
 On Apple arm64 with macOS 27.3.1, Git 2.54.0 passed nine repository tests. The CLI recovered both lost replies and opened one local review. Node 24.21.0 and Pi 1.12.0 passed seven SDK cases and the registry case. The review admitted four model calls, one patch and one pending request with zero test starts. The empty catalog exposed no tools. Missing tools and a wider schema admitted zero model calls. Revocation and cancellation each stopped after one admission. The command confirmed cleanup.
 
 The sandbox probe only supports this local trial. A site still needs independent runner verification, a qualified image and isolation profile, a dedicated offline VM for arbitrary code, trusted host observations, real owner and reviewer authorization, and a separately enrolled publication connector. The results establish no production qualification, live-model quality, cost or performance ranking.
+
+## Verify model streaming and accounting
+
+```sh
+dev/cargo test --locked --manifest-path extensions/actors/Cargo.toml --lib pilot::model
+```
+
+The [model adapter](src/pilot/model/mod.rs) exposes a separate, optional library. Its coordinator owns a private SQLite journal. The enrollment service must verify the human owner, current grant and every parent before supplying a session and budget path. The session pins the model, route, region, data policy, price revision, provider account, trust roots, signing key and evidence that the upstream can enforce the exact token maxima. The cache key changes with the subject, rights, model and attempt. New attempts never inherit history.
+
+Each successful issue reserves the worst-case integer charge, token count, request and outgoing body size against every ancestor. Only the connector receives a provider credential. It sends one text-only chat request with TLS 1.3, no redirects, fallback or automatic retries. It rechecks the session before each text delivery and at 100 ms intervals during network waits. Tool calls, unexpected metering dimensions and unapproved models fail closed. The journal stores digests and quantities without prompts, model output or provider secrets.
+
+Stream counters are provisional. A final invoice must be signed over the canonical JSON pair `["litek8s.actors/model-invoice/v1", payload]` with the enrolled Ed25519 key. Accounting verifies the operation, request digest, account, model, price revision, provider request, receipt, usage and integer charge. It keeps reasoning and cache inclusion rules explicit. Unknown counters preserve the full hold until signed evidence arrives, including after cancellation or restart.
+
+Six tests exercised the local TLS provider, stalled and interrupted streams, account and route changes, concurrent siblings and duplicate or delayed invoices. The tests use synthetic data and ephemeral trust roots. No external model, site route, production invoice feed or shared production budget has been qualified.
