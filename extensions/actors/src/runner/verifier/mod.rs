@@ -521,13 +521,9 @@ impl Verifier {
     }
 }
 
-pub fn serve(path: &Path) -> Result<()> {
-    serve_while(&fs::File::open(path)?, || true)
-}
-
 /// Host the verifier while the administrator's enrollment remains current.
 /// The site server can withdraw and replace its verifier without restarting
-/// the Kubernetes API. As on a standalone restart, old leases expire.
+/// the Kubernetes API. Old leases expire across restarts.
 pub fn serve_while(file: &fs::File, active: impl Fn() -> bool) -> Result<()> {
     let cfg: Config = serde_json::from_value(read_object(file)?)?;
     cfg.placement.validate()?;

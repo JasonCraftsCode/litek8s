@@ -12,11 +12,6 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Validate host and cluster state, serve admission and renew evidence.
-    Serve {
-        #[arg(long)]
-        config: PathBuf,
-    },
     /// Send one administrator request to the private local control socket.
     Control {
         #[arg(long)]
@@ -28,7 +23,6 @@ enum Command {
 
 fn main() -> Result<()> {
     match Args::parse().cmd {
-        Command::Serve { config } => verifier::serve(&config),
         Command::Control { socket, request } => {
             println!(
                 "{}",
