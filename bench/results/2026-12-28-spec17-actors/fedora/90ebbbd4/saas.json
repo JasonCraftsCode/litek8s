@@ -1,0 +1,31 @@
+{
+  "inventory": {
+    "closureVerified": true,
+    "deploymentEgressQualified": false,
+    "directActorWriteDenied": true,
+    "duplicateEffects": 0,
+    "level": "native",
+    "objectDecision": true,
+    "receiptVerified": true,
+    "restartVerified": true,
+    "syntheticMicros": 42
+  },
+  "unmodified": {
+    "alternatePath": true,
+    "cost": null,
+    "evidence": [
+      {
+        "access": true,
+        "status": 200
+      },
+      {
+        "access": false,
+        "status": 403
+      }
+    ],
+    "level": "unmodified",
+    "objectDecision": null,
+    "protectedRouteEnabled": false,
+    "receipt": null
+  }
+}

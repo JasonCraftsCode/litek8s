@@ -1,0 +1,12 @@
+{
+  "profile": "management",
+  "engine": "cedar",
+  "starts": 3,
+  "claims": 0,
+  "sharing": "reviewed then revoked",
+  "rotation": "old pin refused",
+  "status": "cancelled",
+  "supportOwner": "user/ren",
+  "childReservations": 1,
+  "childExecutions": 0
+}

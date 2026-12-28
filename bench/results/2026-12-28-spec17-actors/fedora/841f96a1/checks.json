@@ -1,0 +1,76 @@
+{
+  "f5e729e3": {
+    "sourceSha256": "4f3f2f26164c211b8da168995d4ad4189edc154eda258de80636c238515eb1f7",
+    "files": 229,
+    "deltaSha256": "f38509fdb513ea6559fb50325549a0e6673a7393f43df4419c5ae1a52d0b6bd6",
+    "tested": false
+  },
+  "841f96a1": {
+    "sourceSha256": "910a7f97a24e268cb15eb48b7cdca7509de41a8f3809280912434c14c81c6bcb",
+    "files": 242,
+    "deltaSha256": "ec0f88b12b40fe62ef848fbdad8b5f1d409e70eb1caba5a513df94d7d1bf1c38",
+    "rust": "1.99.0",
+    "target": "x86_64-unknown-linux-musl",
+    "os": "Fedora 45",
+    "kernel": "7.3.9-300.fc45.x86_64",
+    "locked": true,
+    "defaultProfile": "debug",
+    "defaultPassed": 248,
+    "sitePassed": 21,
+    "releaseNotificationsPassed": 3,
+    "releaseBinarySha256": {
+      "litek8s-actors": "b433993be7d0d0d88674f93475ad518923cd9f3a729aa3e7e62f240f49aba76d",
+      "notify": "043c4d06dbcedf5f72777fd16b573b0110b21760140b933181fd875e26b4d9bd",
+      "timeline": "dee2e74a670395bbed91aa6625a3429e2579c5e54a1fd8fd033ca9fe45817749",
+      "site-verifier": "854a8f48f5cc37a5ed8c2e80472845dbc7b1d2f36092d31b7a8b8f92cf32dbd0",
+      "agentgateway-linux-amd64": "69ed119d794b772eaeab84e7384043a8557c3b336c7a1988284ad682549bb191"
+    },
+    "releaseTestHashes": {
+      "notifications": "eff728162058e3047dc5f19b94fe05837f212fade570ddcf7d35832ed5581228",
+      "connector": "548c3874c27568514a3abc4487a9563e60d151cbca6f7de197d549989cb22724"
+    },
+    "releaseConnectorPassed": 14,
+    "timingsUTC": {
+      "connector-compile": [
+        "2026-12-28T09:47:03Z",
+        "2026-12-28T09:56:28Z"
+      ],
+      "connector": [
+        "2026-12-28T09:58:13Z",
+        "2026-12-28T09:58:38Z"
+      ],
+      "default-compile": [
+        "2026-12-28T09:51:19Z",
+        "2026-12-28T09:52:39Z"
+      ],
+      "default": [
+        "2026-12-28T09:56:51Z",
+        "2026-12-28T09:58:11Z"
+      ],
+      "load-direct": [
+        "2026-12-28T10:03:42Z",
+        "2026-12-28T10:08:43Z"
+      ],
+      "load-gateway": [
+        "2026-12-28T09:58:38Z",
+        "2026-12-28T10:03:42Z"
+      ],
+      "notifications": [
+        "2026-12-28T09:50:55Z",
+        "2026-12-28T09:56:51Z"
+      ],
+      "oversight": [
+        "2026-12-28T09:50:48Z",
+        "2026-12-28T09:50:55Z"
+      ],
+      "release": [
+        "2026-12-28T09:46:35Z",
+        "2026-12-28T09:50:48Z"
+      ],
+      "site-tests": [
+        "2026-12-28T09:58:11Z",
+        "2026-12-28T09:58:11Z"
+      ]
+    }
+  }
+}

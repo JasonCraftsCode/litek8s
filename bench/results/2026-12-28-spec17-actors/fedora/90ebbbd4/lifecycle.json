@@ -1,0 +1,37 @@
+{
+  "scope": "private coordinator profile lifecycle",
+  "baselineSha256": "a9d121e9dbd896994f7355ef7159daabb31168e268be7aadf6e4fd24f795620b",
+  "candidateSha256": "a9d121e9dbd896994f7355ef7159daabb31168e268be7aadf6e4fd24f795620b",
+  "binaryUpgrade": false,
+  "failedStarts": 3,
+  "prematureDowngradeDenied": true,
+  "cleanedRun": "6b8a60814e9997adb12e599f1226b54e0071e8c79ab9ff68796047b1f8433acf",
+  "activationWithheld": true,
+  "claims": 0,
+  "startupSeconds": {
+    "management": 0.13313182299316395,
+    "trustedHttp": 0.12405134599248413,
+    "drainRestart": 0.12393416900886223,
+    "rollback": 0.12526379300106782,
+    "restore": 0.12517601400031708
+  },
+  "sentinelChecks": [
+    "before",
+    "management",
+    "failedStartup",
+    "trustedHttp",
+    "drainRestart",
+    "rollback",
+    "restore",
+    "removed"
+  ],
+  "restored": "latest drained SQLite copy",
+  "removed": true,
+  "unsupported": [
+    "cluster installation and removal",
+    "cluster DNS and API downtime",
+    "Job execution",
+    "historical or unplanned restore",
+    "continuous availability"
+  ]
+}

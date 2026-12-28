@@ -1,0 +1,32 @@
+{
+  "ingress": "agentgateway-1.8.1",
+  "requests": 3000,
+  "seconds": 300.001237267,
+  "rate": 9.999958757936758,
+  "failures": 0,
+  "claims": 3000,
+  "settledMicros": 126000,
+  "settledUnits": 9000,
+  "lateByOneInterval": 61,
+  "gatewayToSettlementUs": {
+    "p50": 37736,
+    "p95": 43933,
+    "p99": 62251,
+    "max": 1287170
+  },
+  "directInventoryUs": {
+    "p50": 4667,
+    "p95": 6798,
+    "p99": 12014,
+    "max": 1239083
+  },
+  "scheduleLagUs": {
+    "p50": 1135,
+    "p95": 1605,
+    "p99": 681317,
+    "max": 1527022
+  },
+  "combinedCpuSeconds": 179.0,
+  "ingressCpuSeconds": 8.0,
+  "combinedCpuUsPerPair": 59666.666666666664
+}

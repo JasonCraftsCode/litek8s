@@ -1,0 +1,94 @@
+{
+  "90ebbbd4": {
+    "sourceSha256": "4ec278d7f0cbe8a9e1d5ed21c563cb1f07bcf3a1dc76ca005da4a864ea4d6081",
+    "files": 248,
+    "deltaSha256": "7292c15ef229c54644a66c870421c25ab3cd898518df32fde295eb28de2b4c1c",
+    "rust": "1.99.0",
+    "target": "x86_64-unknown-linux-musl",
+    "os": "Fedora 45",
+    "kernel": "7.3.9-300.fc45.x86_64",
+    "locked": true,
+    "defaultProfile": "debug",
+    "defaultPassed": 261,
+    "sitePassed": 24,
+    "releaseConnectorPassed": 15,
+    "debugBinarySha256": {
+      "agentgateway-linux-amd64": "69ed119d794b772eaeab84e7384043a8557c3b336c7a1988284ad682549bb191",
+      "helm-adapter": "190339e8471fe39be717fa729b3bea8e1097fdb06144aa8804ed40bd76fb6c43",
+      "litek8s-actors": "a9d121e9dbd896994f7355ef7159daabb31168e268be7aadf6e4fd24f795620b",
+      "notify": "9dee3d3793fb22d6e49705ba48625b1a4296b49848df0e61125af36f4590e55b",
+      "site-verifier": "2ab2f452e33c490563ff6f000d9eacc93b7886eecaa585106c1fe227e706f214",
+      "timeline": "1c1541db00b9325c80eb1a1a324ddf99255b9d5e248f3800abbf82a08af02493"
+    },
+    "releaseConnectorSha256": "cb7196de704013c70d30c35fdfb2335df14606cd03f9a57bfce7606a1b926056",
+    "releaseTestBuiltBinariesSha256": {
+      "litek8s-actors": "8e662a5bb0c0b8df12590b8b2a79c5a439ba8cdf91366da53fa930eb79b7c371",
+      "timeline": "41d533e6f2139180df1dc11184264fc7209f62437e9581ad279949549242ed63",
+      "notify": "91828b198889bb62acc1567965c4fdbea58de4419112d824b9da0121907412f7",
+      "site-verifier": "45c7b23e04f8422f94f9501900de030cc2afe21537e642ec08b4af43b6920c12",
+      "helm-adapter": "e5a183d585a150c2aaafc90687e12d0eaf449bf42ab3dd495a4a6123435ca899"
+    },
+    "rustcWarnings": [
+      "unused import anyhow::Context in src/runner/standalone.rs:4:14 on Linux, included in tests/standalone.rs"
+    ],
+    "timingsUTC": {
+      "build": [
+        "2026-12-28T10:11:20Z",
+        "2026-12-28T10:11:21Z"
+      ],
+      "callback": [
+        "2026-12-28T10:11:48Z",
+        "2026-12-28T10:12:00Z"
+      ],
+      "connector": [
+        "2026-12-28T10:09:04Z",
+        "2026-12-28T10:12:48Z"
+      ],
+      "default": [
+        "2026-12-28T10:08:56Z",
+        "2026-12-28T10:11:20Z"
+      ],
+      "direct-smoke": [
+        "2026-12-28T10:12:48Z",
+        "2026-12-28T10:12:51Z"
+      ],
+      "fmt": [
+        "2026-12-28T10:09:56Z",
+        "2026-12-28T10:09:57Z"
+      ],
+      "lifecycle": [
+        "2026-12-28T10:11:43Z",
+        "2026-12-28T10:11:48Z"
+      ],
+      "management": [
+        "2026-12-28T10:11:39Z",
+        "2026-12-28T10:11:41Z"
+      ],
+      "oversight": [
+        "2026-12-28T10:11:22Z",
+        "2026-12-28T10:11:31Z"
+      ],
+      "saas": [
+        "2026-12-28T10:11:41Z",
+        "2026-12-28T10:11:43Z"
+      ],
+      "site-tests": [
+        "2026-12-28T10:08:56Z",
+        "2026-12-28T10:08:56Z"
+      ]
+    },
+    "exitCodes": {
+      "build": 0,
+      "callback": 0,
+      "connector": 0,
+      "default": 0,
+      "direct-smoke": 0,
+      "fmt": 0,
+      "lifecycle": 0,
+      "management": 0,
+      "oversight": 0,
+      "saas": 0,
+      "site-tests": 0
+    }
+  }
+}

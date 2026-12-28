@@ -1,0 +1,113 @@
+{
+  "core": "841f96a1",
+  "date": "2026-12-28",
+  "adapter": "private-unix-socket",
+  "observations": [
+    {
+      "target": "x86_64",
+      "os": "linux",
+      "debug": false,
+      "bindingEnabled": false,
+      "submitted": 25,
+      "received": 0,
+      "idle": {
+        "sender": {
+          "rssKiB": 8864,
+          "pssKiB": 6292
+        },
+        "receiver": {
+          "rssKiB": 5708,
+          "pssKiB": 3136
+        },
+        "senderBytes": 73728,
+        "receiverBytes": 12288
+      },
+      "during": {
+        "sender": {
+          "rssKiB": 8864,
+          "pssKiB": 6292
+        },
+        "receiver": {
+          "rssKiB": 5708,
+          "pssKiB": 3136
+        },
+        "senderBytes": 73728,
+        "receiverBytes": 12288
+      },
+      "after": {
+        "sender": {
+          "rssKiB": 8868,
+          "pssKiB": 6296
+        },
+        "receiver": {
+          "rssKiB": 5708,
+          "pssKiB": 3136
+        },
+        "senderBytes": 73728,
+        "receiverBytes": 12288
+      },
+      "submitMicros": 95634,
+      "receiptAndStatusMicros": 101750,
+      "pendingPages": 0,
+      "reservedUnits": {
+        "total": 0,
+        "sms": 0,
+        "voice": 0
+      },
+      "paidMicros": 0
+    },
+    {
+      "target": "x86_64",
+      "os": "linux",
+      "debug": false,
+      "bindingEnabled": true,
+      "submitted": 25,
+      "received": 25,
+      "idle": {
+        "sender": {
+          "rssKiB": 8856,
+          "pssKiB": 6284
+        },
+        "receiver": {
+          "rssKiB": 5708,
+          "pssKiB": 3136
+        },
+        "senderBytes": 73728,
+        "receiverBytes": 12288
+      },
+      "during": {
+        "sender": {
+          "rssKiB": 8968,
+          "pssKiB": 6320
+        },
+        "receiver": {
+          "rssKiB": 5860,
+          "pssKiB": 3212
+        },
+        "senderBytes": 159744,
+        "receiverBytes": 12288
+      },
+      "after": {
+        "sender": {
+          "rssKiB": 9116,
+          "pssKiB": 6468
+        },
+        "receiver": {
+          "rssKiB": 5864,
+          "pssKiB": 3216
+        },
+        "senderBytes": 270336,
+        "receiverBytes": 28672
+      },
+      "submitMicros": 125523,
+      "receiptAndStatusMicros": 175600,
+      "pendingPages": 100,
+      "reservedUnits": {
+        "total": 25,
+        "sms": 0,
+        "voice": 0
+      },
+      "paidMicros": 0
+    }
+  ]
+}

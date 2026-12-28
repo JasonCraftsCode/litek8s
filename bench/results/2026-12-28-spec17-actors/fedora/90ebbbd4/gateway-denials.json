@@ -1,0 +1,12 @@
+{
+  "invalidProjectionsPerProtocol": 21,
+  "pendingProposals": 6,
+  "plainJobPrivateHopsRejected": 3,
+  "wrongPeerPrivateHopsRejected": 3,
+  "clusterRotation": true,
+  "assertionRotation": true,
+  "inFlightDisconnect": true,
+  "staleJobRejected": true,
+  "claims": 0,
+  "providerEffects": 0
+}
