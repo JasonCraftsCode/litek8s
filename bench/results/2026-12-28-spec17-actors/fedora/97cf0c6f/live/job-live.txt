@@ -1,0 +1,36 @@
+pod 1a8f9d44-4a9c-4943-863e-2cf578348ebd Running None
+state True ['running'] [None]
+jobs [('agent-a-4af6391ac5162714754170f241b0dbca', None)]
+serviceaccounts [('agent-a-4af6391ac5162714754170f241b0dbca', None), ('default', None)]
+feed 495 1798447465
+a-4af6391ac5162714754170f241b0dbca ['running', 'management']
+running {'iat': 1798447460, 'exp': 1798447470, 'check': 'running'}
+management {'iat': 1798447460, 'exp': 1798447470, 'check': 'management'}
+inspect ['receipt', 'owner', 'expires', 'deadline']
+{'expires': 1798447474, 'deadline': 1798448210}
+namespace private-client actual Pod network 10.42.0.3 name echo
+requester ['v1alpha1', 'runs'] 200
+launch approved assignment {'phase': 'ready', 'attempt': 'a-4af6391ac5162714754170f241b0dbca', 'outcome': None, 'deadline': 1798448210, 'generation': 1}
+reviewer ['v1alpha1', 'requests'] 200
+inbox [('items', 'list')]
+row None 6649297a526e91f391fdcc481b35ba0d pending
+2026-12-28T08:44:25.896513Z	info	request gateway=default/default listener=actors route=default/inventory endpoint=127.0.0.1:19444 src.addr=10.42.0.10:35446 http.method=POST http.host=10.42.0.1 http.path=/v1alpha1/operations http.version=HTTP/1.1 http.status=202 protocol=http duration=101ms
+[removed]
+2026-12-28T08:44:27.007174Z	info	request gateway=default/default listener=actors route=default/inventory endpoint=127.0.0.1:19444 src.addr=10.42.0.10:35460 http.method=POST http.host=10.42.0.1 http.path=/v1alpha1/operations http.version=HTTP/1.1 http.status=202 protocol=http duration=104ms
+verifier
+site observations unavailable, permissions withdrawn
+site observations unavailable, permissions withdrawn
+site observations unavailable, permissions withdrawn
+site observations unavailable, permissions withdrawn
+site observations unavailable, permissions withdrawn
+site observations unavailable, permissions withdrawn
+actors-inventory-5f544b8857-khc6n
+agent-a-4af6391ac5162714754170f241b0dbca-275n7
+actors-connector-59bfdc6b6f-s9vjz
+actors-coordinator-6b7bdbb54b-xdtj6
+actors-runner-58cf7c8c4f-fwrxn
+assignment source unavailable, no lease renewal
+assignment source unavailable, no lease renewal
+assignment source unavailable, no lease renewal
+assignment reconciliation incomplete
+assignment reconciliation incomplete

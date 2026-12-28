@@ -1,0 +1,34 @@
+namespace private-client actual Pod network 10.42.0.3 name echo
+owner ['v1alpha1', 'integrations'] 200
+owner status {'profile': 'trusted-http', 'dispatch': True, 'ownershipRevision': 5, 'suspended': True}
+requester ['v1alpha1', 'runs'] 403
+operation 4af6391ac51627 a-4af6391ac5162714754170f241b0dbca cancelled action None keys ['id', 'subject', 'attempt', 'proposal', 'revision', 'intent', 'digest', 'status', 'evidence', 'expiry', 'vote', 'exception', 'claim_revision', 'cancelled', 'quarantined', 'witness']
+operation 6649297a526e91 a-4af6391ac5162714754170f241b0dbca completed action None keys ['id', 'subject', 'attempt', 'proposal', 'revision', 'intent', 'digest', 'status', 'evidence', 'expiry', 'vote', 'exception', 'claim_revision', 'cancelled', 'quarantined', 'witness']
+operation c9e523a6a24e13 a-c9e523a6a24e133da00acaad9be91463 cancelled action None keys ['id', 'subject', 'attempt', 'proposal', 'revision', 'intent', 'digest', 'status', 'evidence', 'expiry', 'vote', 'exception', 'claim_revision', 'cancelled', 'quarantined', 'witness']
+operation 7466167e2cc5a9 a-c9e523a6a24e133da00acaad9be91463 read_authorized action None keys ['id', 'subject', 'attempt', 'proposal', 'revision', 'intent', 'digest', 'status', 'evidence', 'expiry', 'vote', 'exception', 'claim_revision', 'cancelled', 'quarantined', 'witness']
+operation 722b625e064747 a-722b625e064747d2046e5fc666d1ad7a cancelled action None keys ['id', 'subject', 'attempt', 'proposal', 'revision', 'intent', 'digest', 'status', 'evidence', 'expiry', 'vote', 'exception', 'claim_revision', 'cancelled', 'quarantined', 'witness']
+operation 158da84532c210 a-722b625e064747d2046e5fc666d1ad7a read_authorized action None keys ['id', 'subject', 'attempt', 'proposal', 'revision', 'intent', 'digest', 'status', 'evidence', 'expiry', 'vote', 'exception', 'claim_revision', 'cancelled', 'quarantined', 'witness']
+operation 30e902ce9dfed5 a-30e902ce9dfed542dfe8ad46ea47408a suspended action None keys ['id', 'subject', 'attempt', 'proposal', 'revision', 'intent', 'digest', 'status', 'evidence', 'expiry', 'vote', 'exception', 'claim_revision', 'cancelled', 'quarantined', 'witness']
+receipts 1
+audit 70 ['tenant', 'position', 'previous', 'at', 'kind', 'evidence'] ['proposed', 'launchRequested', 'approve', 'assignment', 'observed', 'observed', 'refused', 'refused', 'refused', 'refused', 'observed', 'proposed', 'read', 'stockRead', 'observed', 'observed', 'cancelled', 'cancelled', 'cancelled', 'revoked', 'authority', 'proposed', 'launchRequested', 'refused']
+event Created agent-a-4af6391ac
+event Started agent-a-4af6391ac
+event Pulled agent-a-4af6391ac
+event Scheduled agent-a-4af6391ac
+event Pulled agent-a-722b625e0
+event Scheduled agent-a-722b625e0
+event Started agent-a-722b625e0
+event Created agent-a-722b625e0
+event Started agent-a-c9e523a6a
+event Scheduled agent-a-c9e523a6a
+event Created agent-a-c9e523a6a
+event Pulled agent-a-c9e523a6a
+event Started agent-nft17-9kvkp
+event Created agent-nft17-9kvkp
+event Scheduled agent-nft17-9kvkp
+event Pulled agent-nft17-9kvkp
+reservations [('West', 3, 3)]
+jobs []
+serviceaccounts [('default', None)]
+feed 945 1798447912
+kubectl-unavailable

@@ -1,0 +1,91 @@
+{
+  "sourceLabel": "196859fd",
+  "fileCount": 122,
+  "sourceSHA256": "09a99c35d2ddeeb79e6177e9f21ac20c6d2d91de0b0483ee43e9786df4e56a29",
+  "host": "fedora",
+  "target": "x86_64-unknown-linux-musl",
+  "cargoLockedDefaultTests": {
+    "passed": 166,
+    "failed": 0,
+    "ignored": 0,
+    "library": 144,
+    "boundaries": 3,
+    "cli": 1,
+    "connector": 9,
+    "harness": 1,
+    "transport": 8,
+    "countRule": "Top-level runs only. Excludes nested 1-test subprocess with 143 filtered out."
+  },
+  "build": "dev/cargo build --locked --bin site-verifier --bin litek8s-actors",
+  "debugBinaries": {
+    "litek8s-actors": "8a9a027ee2fcda7936971440d79a6930dd031804a4b24e88ceb2c7af54169e88",
+    "site-verifier": "07081781b14a58d69e61fdf68d106f403f4fa12d6792dcb50cb4f45b6b732b68"
+  },
+  "management": {
+    "profile": "management",
+    "engine": "cedar",
+    "starts": 3,
+    "claims": 0,
+    "sharing": "reviewed then revoked",
+    "rotation": "old pin refused",
+    "status": "cancelled",
+    "supportOwner": "user/ren",
+    "childReservations": 1,
+    "childExecutions": 0
+  },
+  "pythonTests": 7,
+  "agentgateway": {
+    "version": "1.8.1",
+    "revision": "b22a72a024a29699b559ea8df2deb32c7bcb4ccf",
+    "sha256": "69ed119d794b772eaeab84e7384043a8557c3b336c7a1988284ad682549bb191",
+    "verifiedBeforeChmod": true,
+    "connectorTestsWithFeature": 10,
+    "realGatewayToPrivateInventory": "passed",
+    "network": "isolated network namespace, loopback only, synthetic local inventory"
+  },
+  "guest": {
+    "mode": "fresh one-vCPU 512 MiB KVM guest, no NIC, crun, unmodified litek8s 3ca9ac3262e7, no external endpoints",
+    "kubeSystemUid": "f74de939-8430-4e87-98b1-0f977fd0df05",
+    "task": "digest-pinned static trusted echo Job in actors-jobs, shared restricted route, no worker dispatch or gateway listener",
+    "fixtureCorrection": "Guest rejected policy UID 1000, mode 0600. Reassigned to guest server UID 0 with 0600 and restarted guest server.",
+    "nft": "1.1.6 JSON supported, both hooks dry-run succeeded, real netdev 3 rules, ip 5 rules",
+    "packetTests": "Restricted UDP and TCP DNS return NXDOMAIN. Direct Pod, Service and port 1053 timed out from Job and succeeded from control. Missing bridge listener returned TCP refusal.",
+    "runningVerifier": "FAILED. check_table at deploy/verify_host.py:142 rejects netdev. Exact ip table passed. Only netdev difference is the explicit ether type arp prefix absent from JSON. Kernel netlink still compares EtherType. No edits to verifier.",
+    "observedFirstNetdevRule": [
+      {
+        "match": {
+          "op": "==",
+          "left": {
+            "payload": {
+              "protocol": "arp",
+              "field": "saddr ip"
+            }
+          },
+          "right": "10.42.0.4"
+        }
+      },
+      {
+        "match": {
+          "op": "==",
+          "left": {
+            "payload": {
+              "protocol": "arp",
+              "field": "daddr ip"
+            }
+          },
+          "right": "10.42.0.1"
+        }
+      },
+      {
+        "accept": null
+      }
+    ],
+    "destroyedVerifier": "passed. Tables absent after deletion.",
+    "evidence": "nft/"
+  },
+  "limits": [
+    "Management live trial used source cebec1cb, not the new overlay. New management ran from the debug binary on loopback.",
+    "Live worker, runner, connector, gateway and independent verifier together remain unqualified. No external actions or untrusted workloads.",
+    "No execution release build, independent key custody, alternate route and loss matrix, performance and concurrency qualification."
+  ]
+}

@@ -1,0 +1,22 @@
+created Job agent-nft17
+created ServiceAccount agent-nft17
+unsuspended one digest-pinned trusted static echo Job
+actors-jobs agent-nft17-fr7lq Running 10.42.0.5 [(True, 0, "{'running': {'startedAt': '2026-12-28T08:21:59Z'}}")]
+ordinary echo Running 10.42.0.2 [(True, 0, "{'running': {'startedAt': '2026-12-28T08:17:21Z'}}")]
+private-client echo Running 10.42.0.3 [(True, 0, "{'running': {'startedAt': '2026-12-28T08:17:21Z'}}")]
+Pulled Container image "127.0.0.1:5117/echo@sha256:e38e8dd7cdc129a96d03a60811c540c32c012c69037efd17ec42b8dea5d5c950" already present on machine
+Created Created container: agent
+Scheduled Successfully assigned actors-jobs/agent-nft17-mzktf to site17
+Started Started container agent
+Created Created container: agent
+Pulled Container image "127.0.0.1:5117/echo@sha256:e38e8dd7cdc129a96d03a60811c540c32c012c69037efd17ec42b8dea5d5c950" already present on machine
+guard tables [('netdev', 'lkeg_6334516c277895d2829e4a7c'), ('ip', 'lkeg_6334516c277895d2829e4a7c')]
+Background Job deletion with UID and resourceVersion 2026-12-28T08:22:03Z
+API count Job 0 Pod 0 time 2026-12-28T08:22:33Z
+verify_host.runtime destroyed passed and sandbox nft tables absent
+remaining ServiceAccounts ['default']
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.ordinary.svc.cluster.local 10.43.0.11
+namespace ordinary actual Pod network 10.42.0.2 name echo
+DNS + independent HTTP 200 echo.private-client.svc.cluster.local 10.43.0.12
+API ok kube-system f74de939-8430-4e87-98b1-0f977fd0df05

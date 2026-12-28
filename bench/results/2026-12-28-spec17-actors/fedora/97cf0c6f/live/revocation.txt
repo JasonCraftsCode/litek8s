@@ -1,0 +1,35 @@
+namespace private-client actual Pod network 10.42.0.3 name echo
+owner ['v1alpha1', 'integrations'] 200
+owner ['v1alpha1', 'actors'] 200
+revocation suspended
+jobs []
+serviceaccounts [('default', None)]
+feed 945 1798447869
+reservations [('West', 3, 3)]
+tables ['sites', 'operations', 'balances', 'receipts', 'sources', 'children', 'audit', 'changes', 'child_templates', 'child_instances', 'child_actions', 'actor_attempts', 'attempt_events', 'gateway_nonces']
+event 1 a-4af6391ac5162714754170f241b0dbca 1 assigned None 1798447410 0 None
+event 2 a-4af6391ac5162714754170f241b0dbca 2 registered None 1798447415 0 None
+event 3 a-4af6391ac5162714754170f241b0dbca 3 starting None 1798447419 0 None
+event 4 a-4af6391ac5162714754170f241b0dbca 4 ready 1 1798447464 1798447470 None
+event 5 a-4af6391ac5162714754170f241b0dbca 5 ready 1 1798447466 1798447470 None
+event 6 a-4af6391ac5162714754170f241b0dbca 6 ready 1 1798447468 1798447474 None
+event 7 a-4af6391ac5162714754170f241b0dbca 7 ready 1 1798447470 1798447477 None
+event 8 a-4af6391ac5162714754170f241b0dbca 8 stopping 1 1798447472 0 fenced
+event 9 a-4af6391ac5162714754170f241b0dbca 9 cleaned 1 1798447480 0 fenced
+event 10 a-c9e523a6a24e133da00acaad9be91463 1 assigned None 1798447599 0 None
+event 11 a-c9e523a6a24e133da00acaad9be91463 2 registered None 1798447604 0 None
+event 12 a-c9e523a6a24e133da00acaad9be91463 3 starting None 1798447608 0 None
+event 13 a-c9e523a6a24e133da00acaad9be91463 4 ready 1 1798447653 1798447660 None
+event 14 a-c9e523a6a24e133da00acaad9be91463 5 stopping 1 1798447655 0 fenced
+event 15 a-c9e523a6a24e133da00acaad9be91463 6 cleaned 1 1798447661 0 fenced
+event 16 a-722b625e064747d2046e5fc666d1ad7a 1 assigned None 1798447791 0 None
+event 17 a-722b625e064747d2046e5fc666d1ad7a 2 registered None 1798447797 0 None
+event 18 a-722b625e064747d2046e5fc666d1ad7a 3 starting None 1798447801 0 None
+event 19 a-722b625e064747d2046e5fc666d1ad7a 4 ready 1 1798447846 1798447852 None
+event 20 a-722b625e064747d2046e5fc666d1ad7a 5 stopping 1 1798447848 0 fenced
+event 21 a-722b625e064747d2046e5fc666d1ad7a 6 cleaned 1 1798447854 0 fenced
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.ordinary.svc.cluster.local 10.43.0.11
+namespace ordinary actual Pod network 10.42.0.2 name echo
+DNS + independent HTTP 200 echo.private-client.svc.cluster.local 10.43.0.12
+API ok kube-system b3e0461b-cc51-4a32-aaba-3eb95f06f997

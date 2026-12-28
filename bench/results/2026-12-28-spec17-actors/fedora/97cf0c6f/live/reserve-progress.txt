@@ -1,0 +1,15 @@
+namespace private-client actual Pod network 10.42.0.3 name echo
+requester ['v1alpha1', 'runs'] 200
+launch approved assignment {'phase': 'starting', 'attempt': 'a-4af6391ac5162714754170f241b0dbca', 'outcome': None, 'deadline': 1798448210, 'generation': 1}
+reviewer ['v1alpha1', 'requests'] 200
+inbox [('items', 'list')]
+actors-inventory actors-inventory-5f544b8857-khc6n Running 10.42.0.6 [(True, 0, "{'running': {'startedAt': '2026-12-28T08:39:29Z'}}")]
+actors-jobs agent-a-4af6391ac5162714754170f241b0dbca-275n7 Pending 10.42.0.10 [(False, 0, '{\'waiting\': {\'message\': \'Pulling image "127.0.0.1:5117/worker@sha256:c9c9def38fba44c8ad1982eaa9b67578331e8b150e293b3cff33d7a5a8f109f0"\', \'reason\': \'ContainerCreating\'}}')]
+actors-system actors-connector-59bfdc6b6f-s9vjz Running 10.42.0.9 [(True, 0, "{'running': {'startedAt': '2026-12-28T08:40:07Z'}}")]
+actors-system actors-coordinator-6b7bdbb54b-xdtj6 Running 10.42.0.7 [(True, 0, "{'running': {'startedAt': '2026-12-28T08:40:07Z'}}")]
+actors-system actors-runner-58cf7c8c4f-fwrxn Running 10.42.0.8 [(True, 0, "{'running': {'startedAt': '2026-12-28T08:40:07Z'}}")]
+ordinary echo Running 10.42.0.2 [(True, 0, "{'running': {'startedAt': '2026-12-28T08:35:19Z'}}")]
+private-client echo Running 10.42.0.3 [(True, 0, "{'running': {'startedAt': '2026-12-28T08:35:19Z'}}")]
+host evidence ConfigMap ['proofs.json']
+proofs.json [('a-4af6391ac5162714754170f241b0dbca', 'dict')]
+Mon Dec 28 08:43:44 UTC 2026

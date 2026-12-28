@@ -1,0 +1,17 @@
+fedora
+7.3.9-300.fc45.x86_64 x86_64
+Fedora release 45 (Forty Five)
+rustc 1.99.0 (b940084d7 2026-09-28)
+cargo 1.99.0 (5f94df478 2026-08-27)
+x86_64-unknown-linux-gnu
+x86_64-unknown-linux-musl
+QEMU emulator version 11.1.3 (qemu-11.1.3-1.fc45)
+873e0d21a2ab30d22e60529865381218d927cbf69c7b544eccc23b8dfd0bd279  /usr/lib/modules/7.3.9-300.fc45.x86_64/vmlinuz
+c4f7078e00d65df738e446945417e44a1a7ed9d90e644c5298446581485fa508  /usr/bin/qemu-system-x86_64
+90ddbb74f4e8c6eb1c7526eb9aaad1da53ab9ea4fd6cce6298b0bf7391ff9fbf  root/init
+0d4074c28ddde818d28a0e4efb33a8cca56383f433910271a2079936bd7541d0  tools/boot.sh
+d1dcd44c10a93e25e0a770ee64ed51769142185e37107556afd8585d388679c9  root/usr/bin/helm
+9c4eabd3339b20f3d54e7be0c2930ca005f0acad276bf301d0b5d162632c74cb  root/usr/bin/helm-adapter
+e2758dd5986816b491a829c65ec0c9bb17fc363031994b1269d5e176ae08f870  root/fixture/deploy/verify_host.py
+22d5ad443e49917159a28c0a853a7948a1ba618766bacc7db319d2b63aab094b  preboot-root-tree-files-only
+bab693923e13dbebbe6b3dc54c7883394e56e139da4d985dd015ebd86fa7f1bd  os.img-after-shutdown

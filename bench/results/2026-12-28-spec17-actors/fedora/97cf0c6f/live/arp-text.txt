@@ -1,0 +1,56 @@
+family 5 __set0 lkeg_4425c03483c68f0066bf0a20 3 backend nft_set_bitmap_type [nf_tables] count 2
+netdev lkeg_4425c03483c68f0066bf0a20 @__set0
+	element 00003500  : 0 [end]
+	element 0000e324  : 0 [end]
+netdev lkeg_4425c03483c68f0066bf0a20 from_pod 2
+  [ meta load iiftype => reg 1 ]
+  [ cmp eq reg 1 0x00000001 ]
+  [ payload load 2b @ link header + 12 => reg 1 ]
+  [ cmp eq reg 1 0x00000608 ]
+  [ payload load 4b @ network header + 14 => reg 1 ]
+  [ cmp eq reg 1 0x04002a0a ]
+  [ payload load 4b @ network header + 24 => reg 1 ]
+  [ cmp eq reg 1 0x01002a0a ]
+  [ immediate reg 0 accept ]
+netdev lkeg_4425c03483c68f0066bf0a20 from_pod 4 2
+  [ meta load protocol => reg 1 ]
+  [ cmp eq reg 1 0x00000008 ]
+  [ payload load 4b @ network header + 12 => reg 1 ]
+  [ cmp eq reg 1 0x04002a0a ]
+  [ payload load 4b @ network header + 16 => reg 1 ]
+  [ cmp eq reg 1 0x01002a0a ]
+  [ payload load 2b @ network header + 6 => reg 1 ]
+  [ bitwise reg 1 = ( reg 1 & 0x0000ff3f ) ^ 0x00000000 ]
+  [ cmp eq reg 1 0x00000000 ]
+  [ meta load l4proto => reg 1 ]
+  [ cmp eq reg 1 0x00000006 ]
+  [ payload load 2b @ transport header + 2 => reg 1 ]
+  [ lookup reg 1 set __set0 0x0 ]
+  [ immediate reg 1 0x14425c03 ]
+  [ meta set mark with reg 1 ]
+  [ immediate reg 0 accept ]
+netdev lkeg_4425c03483c68f0066bf0a20 from_pod 5 4
+  [ meta load protocol => reg 1 ]
+  [ cmp eq reg 1 0x00000008 ]
+  [ payload load 4b @ network header + 12 => reg 1 ]
+  [ cmp eq reg 1 0x04002a0a ]
+  [ payload load 4b @ network header + 16 => reg 1 ]
+  [ cmp eq reg 1 0x01002a0a ]
+  [ payload load 2b @ network header + 6 => reg 1 ]
+  [ bitwise reg 1 = ( reg 1 & 0x0000ff3f ) ^ 0x00000000 ]
+  [ cmp eq reg 1 0x00000000 ]
+  [ meta load l4proto => reg 1 ]
+  [ cmp eq reg 1 0x00000011 ]
+  [ payload load 2b @ transport header + 2 => reg 1 ]
+  [ cmp eq reg 1 0x00003500 ]
+  [ immediate reg 1 0x14425c03 ]
+  [ meta set mark with reg 1 ]
+  [ immediate reg 0 accept ]
+table netdev lkeg_4425c03483c68f0066bf0a20 {
+	chain from_pod {
+		type filter hook ingress device "lk26089c434d06" priority -500; policy drop;
+		arp saddr ip 10.42.0.4 arp daddr ip 10.42.0.1 accept
+		ip saddr 10.42.0.4 ip daddr 10.42.0.1 ip frag-off & 0x3fff == 0x0 tcp dport { 53, 9443 } meta mark set 0x14425c03 accept
+		ip saddr 10.42.0.4 ip daddr 10.42.0.1 ip frag-off & 0x3fff == 0x0 udp dport 53 meta mark set 0x14425c03 accept
+	}
+}

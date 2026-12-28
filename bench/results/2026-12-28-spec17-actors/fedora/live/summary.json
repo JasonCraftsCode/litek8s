@@ -1,0 +1,52 @@
+{
+  "site": "Fresh private offline QEMU/KVM guest, one vCPU, 512 MiB, no NIC, only guest-local networking, no external services",
+  "actorSourceLabel": "cebec1cb",
+  "actorSourceManifestSHA256": "12096980340216e118e87862a531d4127f088fe3d144d98c9bc60912575ce203",
+  "coreRevision": "3ca9ac3262e73af30bbed2a4c04b6adb9530850c",
+  "coreVersion": "litek8s 0.2.29 DEV, Kubernetes v1.37.3+litek8s, crun 1.31",
+  "kubeSystemUid": "b140cb46-f8f4-4c6e-b079-70a4c4e09c63",
+  "image": "127.0.0.1:5117/actors@sha256:b4c1bf317fe8ad62ef035f3dbbd0909fefd559f43d67f2eb15bd26aba87ad11a",
+  "executableSHA256": "ad0c22024dfa2581914b9e4983def45748e796928c9534ecc2d28651a2891bb4",
+  "profile": "management",
+  "policy": "cel",
+  "dispatch": false,
+  "permissions": [],
+  "checks": [
+    "Fresh isolated context and UID checked with TLS from Python and curl",
+    "Rendered List and mounted management identity Secret deployed through real API",
+    "live.check_pod, live.actor_read and direct API assertions for Deployment, Service and persistent storage",
+    "Private mTLS operator access, requester internal method denied, unassigned inbox refused, missing client certificate refused",
+    "Unlabelled Pod and Service access timed out. Coordinator egress to separate Pod and Service timed out",
+    "Owner invitations, three actor registrations, MCP operation proposal, requester self-approval denied, reviewer approval",
+    "Stopped writer, replaced reviewer leaf, verified old 403 and new 200, matching approved digest, no receipts or charges, cancelled",
+    "Stale owner nomination denied. New owner leaves required fresh invitation acceptance. Self-acceptance denied",
+    "Stopped writer. SQLite integrity on cold copies, hash-checked restoration of current journal, enrollment DB and sidecars into empty local PV directory",
+    "Scoped succession after restore, replay 409, former-owner revocation 403, cancelled digest unchanged, successor revoked, 23 audit events",
+    "Stopped workload, verified zero Jobs. Removed dedicated objects except namespace and retained storage, verified DNS withdrawal",
+    "Two unrelated DNS and HTTP 200 checks at seven milestones. Pod UIDs stable, no restarts. ConfigMap write, read and delete after removal",
+    "VM exited with status 0"
+  ],
+  "volume": "Static local Retain PV, 1 GiB RWO claim with backing path on 8 GiB QEMU LUKS AES-256-XTS disk. Same-volume snapshots and test identities remain private outside evidence.",
+  "exploratoryCoordinatorIdleOnly": {
+    "seconds": 35.00015772199998,
+    "medianPssKiB": 18597.0,
+    "peakPssKiB": 18597,
+    "medianByRoleKiB": {
+      "coordinator": 18597.0
+    },
+    "corePercentByRole": {
+      "coordinator": 0.0
+    },
+    "corePercent": 0.0
+  },
+  "fixtureNotes": [
+    "Initial helper duplicate apiVersion fixed. First coordinator Pod hit a test transport filename mismatch. Corrected the fixture mount references and replaced the Pod.",
+    "The before capture ended with missing nproc after both successful application probes. machine.txt uses a direct CPU count.",
+    "after-rotate and reenrollment include refused owner calls before fresh enrollment. nomination, restore and post contain the successful follow-through."
+  ],
+  "limits": [
+    "Direct API and supplied live helpers instead of kubectl CLI, no impersonation tests. Synthetic identities and trusted guest clients entered Pod network namespaces.",
+    "No real external clients or credentials. Same-volume restore, no independent escrow or rollback to older backup. No runner, bridge, connector or production qualification in this trial.",
+    "Debug core. No matched cost or performance qualification."
+  ]
+}

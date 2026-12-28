@@ -1,0 +1,143 @@
+{
+  "executed": true,
+  "manifest": {
+    "architecture": "x86_64",
+    "compiler": "f3834d26669b03f6855fa54bd2381443123e860167bc0c7a8dd137e5cf6e5e4f",
+    "controller": {
+      "resources.py": "33b8d96e0e697e2b08d0e2d8ab9bbceacdb5b57c296dcf3772706ab2c4fdeaac",
+      "stage.py": "5e94cc2bee63ca37fda611ec2ee880c36c19368f4c35c560e75f128417aa80b0",
+      "trial.py": "e65ca2356d6deeaf9f1c63fae44b1d2f0b0d7fb2ee0f93a324d6f5c1ff41c57d"
+    },
+    "guest": "e3ce2dc01bea627ee5adf0ec04732c4e3f4d8618917658d285140ae5be151032",
+    "kernel": "873e0d21a2ab30d22e60529865381218d927cbf69c7b544eccc23b8dfd0bd279",
+    "probes": {
+      "cpu": "1s-cpu-sigkill",
+      "disk": "128mib-tmpfs-enospc",
+      "memory": "2gib-address-space-rejected",
+      "output": "32769-bytes-discarded",
+      "processes": "48-processes-eagain",
+      "restart": "fresh-scratch-readonly-input",
+      "time": "1s-host-lease-expired"
+    },
+    "runtime": "qemu-kvm/no-nic",
+    "source": "eef8abd7ae2287ae18de7fc3740c5316c8157fefbc976b218cb393659e99681f",
+    "vmm": "c4f7078e00d65df738e446945417e44a1a7ed9d90e644c5298446581485fa508"
+  },
+  "runs": [
+    {
+      "payload": {
+        "attempt": "d01aacff33db363f3f8af2522ed12280",
+        "boot": "bc13cb67-d7c6-437f-9f24-85486889782c",
+        "destroyed": true,
+        "elapsedMillis": 1161,
+        "hostCpuMillis": 1143,
+        "hostPeakBytes": 264306688,
+        "initrd": "3f051ecd3add910a7663c59ae28feb593c174e48f579b41144da8317d29cf450",
+        "manifest": "2c07c455f0a09b8c89efef1618581c3a1d585144ba3e31e683e85a55342bd1d9",
+        "outcome": "48-processes-eagain",
+        "probe": "processes",
+        "vmExit": 0
+      },
+      "signature": "36a9314d3d01a571d565d3899c03b54a58a18d83ddfbcb8fbef85c708de94babe3cc371f8ab73f86650eb8e73eb2dcbf8e41330714c008a314642624c40d9a07"
+    },
+    {
+      "payload": {
+        "attempt": "3ac230eac413e2e3258e5c5754322b7f",
+        "boot": "31287ecf-b159-46e3-ba47-715f39e0ad7e",
+        "destroyed": true,
+        "elapsedMillis": 1190,
+        "hostCpuMillis": 1156,
+        "hostPeakBytes": 260845568,
+        "initrd": "4fbada0a4d4b361e8de38560677051a8331da76ad017820df5a87fe459c3890e",
+        "manifest": "2c07c455f0a09b8c89efef1618581c3a1d585144ba3e31e683e85a55342bd1d9",
+        "outcome": "2gib-address-space-rejected",
+        "probe": "memory",
+        "vmExit": 0
+      },
+      "signature": "4c9f96d4290881b078e6da604c7373a4190e3c7e198bb0d8d24c5a77c52119dc054e4915290fd2dcc0e8c2924f5e2fcfae9193e9501d29099979c98c96f7af06"
+    },
+    {
+      "payload": {
+        "attempt": "417a4a447defc5210d2ecd2faf991960",
+        "boot": "291561d7-9fc2-4883-bd06-b2e5f0dc43d6",
+        "destroyed": true,
+        "elapsedMillis": 1206,
+        "hostCpuMillis": 1163,
+        "hostPeakBytes": 373907456,
+        "initrd": "9f7675152098c4e3835c1bb32b57598d91b4c37625014e9288f6095c1f87aa10",
+        "manifest": "2c07c455f0a09b8c89efef1618581c3a1d585144ba3e31e683e85a55342bd1d9",
+        "outcome": "128mib-tmpfs-enospc",
+        "probe": "disk",
+        "vmExit": 0
+      },
+      "signature": "0100f5c3fc2aff5622cfd01fbc8510b418d3c51efe86070aadbdef6715b0dd2c3ac3f43c5d697b393913b01a458a6fd301372fa435ca278b16ea7516dc6fae01"
+    },
+    {
+      "payload": {
+        "attempt": "c2521688de8b99468675b727863db460",
+        "boot": "c5848196-cf71-487d-8f65-b41f10d16837",
+        "destroyed": true,
+        "elapsedMillis": 2170,
+        "hostCpuMillis": 2157,
+        "hostPeakBytes": 258584576,
+        "initrd": "4705f3aa438908ef2ca4b4aeab2cdd460a2c4f081a0b67a57eb41c55db1698ba",
+        "manifest": "2c07c455f0a09b8c89efef1618581c3a1d585144ba3e31e683e85a55342bd1d9",
+        "outcome": "1s-cpu-sigkill",
+        "probe": "cpu",
+        "vmExit": 0
+      },
+      "signature": "51b19f36907f095b471186a736693b3babea1a89de7f33c7e150968b3a2d36def3ae0800100455668c4cbd7b9b8966aa779daf9d4e3c0301d1be41f58f2bfe0b"
+    },
+    {
+      "payload": {
+        "attempt": "41869e03fb955809c631c6a7d7e73193",
+        "boot": "1b6376be-a8eb-4c86-8672-71c207a3cfaa",
+        "destroyed": true,
+        "elapsedMillis": 1198,
+        "hostCpuMillis": 1169,
+        "hostPeakBytes": 260481024,
+        "initrd": "a2d54408e76c9e70565f85f822c7548ed33700dfd5efc341ac22aaec2a8b78ff",
+        "manifest": "2c07c455f0a09b8c89efef1618581c3a1d585144ba3e31e683e85a55342bd1d9",
+        "outcome": "32769-bytes-discarded",
+        "probe": "output",
+        "vmExit": 0
+      },
+      "signature": "a0b3393ffdca47d6eab6f26ac6859add47492342e4e88b2297cdf27691cfe705881cde098e4a2ea035490cd0def7eea47508c6ee28cbcddc4d7d9a39a655350c"
+    },
+    {
+      "payload": {
+        "attempt": "e64fe3c363fe8ed7a4682251e31fe4cc",
+        "boot": "5b1f2f8d-6bc2-47ce-9a19-a7ce6a0aa195",
+        "destroyed": true,
+        "elapsedMillis": 2150,
+        "hostCpuMillis": 1136,
+        "hostPeakBytes": 259133440,
+        "initrd": "8d87255773fc07a67b1792842865cd7b0272a59284ed31c252aff8f663a4cc21",
+        "manifest": "2c07c455f0a09b8c89efef1618581c3a1d585144ba3e31e683e85a55342bd1d9",
+        "outcome": "1s-host-lease-expired",
+        "probe": "time",
+        "vmExit": -9
+      },
+      "signature": "f0765fd43f4fdef4b743dce8f42dc445b5058b78de3d15fd6af79b0c0e2993179de81cf07bd9d1264a6f667a04340e510cd8302486fdb89a28df19c73c3dad02"
+    },
+    {
+      "payload": {
+        "attempt": "d7e124889efcbc2d63316f704cc4967b",
+        "boot": "c241b52a-ddc4-4a71-9ab0-29e9142e7912",
+        "destroyed": true,
+        "elapsedMillis": 1159,
+        "hostCpuMillis": 1126,
+        "hostPeakBytes": 262684672,
+        "initrd": "54a15d40035481e02a7df9c9daf39297bcd7ea73cde64242ae9d7aa27b85142f",
+        "manifest": "2c07c455f0a09b8c89efef1618581c3a1d585144ba3e31e683e85a55342bd1d9",
+        "outcome": "fresh-scratch-readonly-input",
+        "probe": "restart",
+        "vmExit": 0
+      },
+      "signature": "f10e2133da815acc0ffbf9716494abdbb1e2c77f0d6b8aa17d3cfa17cc95a3349404928de46869f027fc265c15071960990ce8f36da420f86dc33f37e26ffb07"
+    }
+  ],
+  "sha256": "2c07c455f0a09b8c89efef1618581c3a1d585144ba3e31e683e85a55342bd1d9",
+  "siteQualified": false,
+  "supervisorKey": "a5e68d5b217e1e4d674ea8bf757707c024dfdb44e83726f31cdf0aec7acfbff7"
+}

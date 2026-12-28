@@ -1,0 +1,22 @@
+all writers fenced
+fenced inventory
+created Namespace actors-helm-trial
+cluster b3e0461b-cc51-4a32-aaba-3eb95f06f997 app 90b0ca3f-3e24-4951-af90-19bfe3a5262e runner 9c47491f-4ef7-4caa-9841-15ec3fb4a905
+reviewed plan [('Role', 'actor-helm.actors-helm-trial.west'), ('RoleBinding', 'actor-helm.actors-helm-trial.west'), ('ClusterRole', 'actor-helm.actors-helm-trial.west'), ('ClusterRoleBinding', 'actor-helm.actors-helm-trial.west'), ('ValidatingAdmissionPolicy', 'actor-helm.actors-helm-trial.west'), ('ValidatingAdmissionPolicyBinding', 'actor-helm.actors-helm-trial.west')]
+west installed with verified Helm 4.0.0
+created Secret sh.helm.release.v1.west.v2
+created Secret sh.helm.release.v1.west.v3
+created Secret sh.helm.release.v1.west.v4
+created Secret sh.helm.release.v1.west.v5
+created Secret sh.helm.release.v1.west.v6
+created Secret sh.helm.release.v1.west.v7
+created Secret sh.helm.release.v1.west.v8
+created Role actor-helm.actors-helm-trial.west
+created RoleBinding actor-helm.actors-helm-trial.west
+created ClusterRole actor-helm.actors-helm-trial.west
+created ClusterRoleBinding actor-helm.actors-helm-trial.west
+created ValidatingAdmissionPolicy actor-helm.actors-helm-trial.west
+created ValidatingAdmissionPolicyBinding actor-helm.actors-helm-trial.west
+east installed with verified Helm 4.0.0
+admin dry-run Failure 403 Forbidden ValidatingAdmissionPolicy 'actor-helm.actors-helm-trial.west' with binding 'actor-helm.actors-helm-trial.west' denied request: exclusive Helm release handoff
+checked 96 named and namespace access reviews

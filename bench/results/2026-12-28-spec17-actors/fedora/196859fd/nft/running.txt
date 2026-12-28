@@ -1,0 +1,41 @@
+trusted echo Pod 1af42219-7097-4b95-8996-2e0c660e9d88 IP 10.42.0.4 table lkeg_45aecf9de43690c990145b94
+netdev verify_host.check_table failed site observation missing or inconsistent
+--- expected
+
++++ live
+
+@@ -8,16 +8,4 @@
+
+     [
+       [
+-        {
+-          "match": {
+-            "left": {
+-              "payload": {
+-                "field": "type",
+-                "protocol": "ether"
+-              }
+-            },
+-            "op": "==",
+-            "right": "arp"
+-          }
+-        },
+         {
+           "match": {
+ip verify_host.check_table identical
+Traceback (most recent call last):
+  File "nftcheck.py", line 39, in <module>
+    if __name__=='__main__':globals()[sys.argv[1]]()
+                            ~~~~~~~~~~~~~~~~~~~~~~^^
+  File "nftcheck.py", line 32, in check
+    v.runtime(cfg,placement,'running',uid,status)
+    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "verify_host.py", line 181, in runtime
+    check_table(table(config["nft"], family, name), name, family, policy)
+    ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "verify_host.py", line 142, in check_table
+    require(chains == policy)
+    ~~~~~~~^^^^^^^^^^^^^^^^^^
+  File "verify_host.py", line 23, in require
+    raise ValueError("site observation missing or inconsistent")
+ValueError: site observation missing or inconsistent

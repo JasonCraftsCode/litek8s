@@ -1,0 +1,28 @@
+{
+  "executed": false,
+  "manifest": {
+    "architecture": "x86_64",
+    "compiler": "f3834d26669b03f6855fa54bd2381443123e860167bc0c7a8dd137e5cf6e5e4f",
+    "controller": {
+      "resources.py": "33b8d96e0e697e2b08d0e2d8ab9bbceacdb5b57c296dcf3772706ab2c4fdeaac",
+      "stage.py": "5e94cc2bee63ca37fda611ec2ee880c36c19368f4c35c560e75f128417aa80b0",
+      "trial.py": "e65ca2356d6deeaf9f1c63fae44b1d2f0b0d7fb2ee0f93a324d6f5c1ff41c57d"
+    },
+    "guest": "e3ce2dc01bea627ee5adf0ec04732c4e3f4d8618917658d285140ae5be151032",
+    "kernel": "873e0d21a2ab30d22e60529865381218d927cbf69c7b544eccc23b8dfd0bd279",
+    "probes": {
+      "cpu": "1s-cpu-sigkill",
+      "disk": "128mib-tmpfs-enospc",
+      "memory": "2gib-address-space-rejected",
+      "output": "32769-bytes-discarded",
+      "processes": "48-processes-eagain",
+      "restart": "fresh-scratch-readonly-input",
+      "time": "1s-host-lease-expired"
+    },
+    "runtime": "qemu-kvm/no-nic",
+    "source": "eef8abd7ae2287ae18de7fc3740c5316c8157fefbc976b218cb393659e99681f",
+    "vmm": "c4f7078e00d65df738e446945417e44a1a7ed9d90e644c5298446581485fa508"
+  },
+  "sha256": "2c07c455f0a09b8c89efef1618581c3a1d585144ba3e31e683e85a55342bd1d9",
+  "siteQualified": false
+}

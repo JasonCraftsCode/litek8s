@@ -1,0 +1,80 @@
+coord keys dict_keys(['url', 'ca', 'identity']) cluster keys dict_keys(['url', 'ca', 'identity'])
+verifier 200
+['cursor', 'items']
+namespace private-client actual Pod network 10.42.0.3 name echo
+operator ['v1alpha1', 'integrations'] 200
+profile trusted-http dispatch True permissions ['runner:Jobs', 'runner:ServiceAccounts', 'runner:SelfSubjectAccessReview', 'verifier:assignedPod']
+requester ['v1alpha1', 'assignments'] 403
+unassigned ['v1alpha1', 'requests'] 403
+namespace private-client actual Pod network 10.42.0.3 name echo
+requester ['v1alpha1', 'runs'] 202
+launch c9e523a6a24e133da00acaad9be914636de6732f196224bfc6d260211ba6f40c status pending
+reviewer ['v1alpha1', 'requests'] 200
+requester ['v1alpha1', 'requests'] 403
+reviewer ['v1alpha1', 'requests'] 200
+review matched 308261b65b0bb5545a3398fdadc0ec01819c68295f60caeb273e6c1ad9029ac1
+requester ['v1alpha1', 'runs'] 200
+launch approved assignment {'phase': 'assigned', 'attempt': 'a-c9e523a6a24e133da00acaad9be91463', 'outcome': None, 'deadline': 1798448399, 'generation': 1}
+reviewer ['v1alpha1', 'requests'] 200
+inbox [('items', 'list')]
+1798447599.53 assigned 0 None [] [] []
+1798447599.79 assigned 0 None [] [] [(['management'], 1798447599, 1798447609, None)]
+1798447600.85 assigned 0 None [] [] [(['management'], 1798447600, 1798447610, None)]
+1798447601.91 assigned 0 None [] [] [(['management'], 1798447601, 1798447611, None)]
+1798447602.18 assigned 0 None [] ['active'] [(['management'], 1798447601, 1798447611, None)]
+1798447602.98 assigned 0 None [] ['active'] [(['management'], 1798447602, 1798447612, None)]
+1798447604.04 assigned 0 None [] ['active'] [(['management'], 1798447603, 1798447613, None)]
+1798447604.3 registered 0 None [] ['active'] [(['management'], 1798447603, 1798447613, None)]
+1798447607.73 registered 0 None [] ['active'] [(['activate', 'management'], 1798447605, 1798447615, None)]
+1798447608.53 starting 0 None [] ['active'] [(['activate', 'management'], 1798447605, 1798447615, None)]
+1798447608.8 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447608, 1798447618, 'Pending')]
+1798447610.13 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447609, 1798447619, 'Pending')]
+1798447611.19 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447610, 1798447620, 'Pending')]
+1798447612.52 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447612, 1798447622, 'Pending')]
+1798447613.58 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447613, 1798447623, 'Pending')]
+1798447614.91 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447614, 1798447624, 'Pending')]
+1798447615.97 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447615, 1798447625, 'Pending')]
+1798447617.29 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447616, 1798447626, 'Pending')]
+1798447618.35 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447618, 1798447628, 'Pending')]
+1798447619.42 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447619, 1798447629, 'Pending')]
+1798447620.75 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447620, 1798447630, 'Pending')]
+1798447621.81 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447621, 1798447631, 'Pending')]
+1798447623.14 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447622, 1798447632, 'Pending')]
+1798447624.2 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447624, 1798447634, 'Pending')]
+1798447625.52 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447625, 1798447635, 'Pending')]
+1798447626.58 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447626, 1798447636, 'Pending')]
+1798447627.9 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447627, 1798447637, 'Pending')]
+1798447628.96 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447628, 1798447638, 'Pending')]
+1798447630.29 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447629, 1798447639, 'Pending')]
+1798447631.35 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447631, 1798447641, 'Pending')]
+1798447632.67 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447632, 1798447642, 'Pending')]
+1798447633.73 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447633, 1798447643, 'Pending')]
+1798447635.06 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447634, 1798447644, 'Pending')]
+1798447636.12 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447635, 1798447645, 'Pending')]
+1798447637.45 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447637, 1798447647, 'Pending')]
+1798447638.51 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447638, 1798447648, 'Pending')]
+1798447639.83 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447639, 1798447649, 'Pending')]
+1798447640.9 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447640, 1798447650, 'Pending')]
+1798447641.97 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447641, 1798447651, 'Pending')]
+1798447643.3 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447643, 1798447653, 'Pending')]
+1798447644.37 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447644, 1798447654, 'Pending')]
+1798447645.7 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447645, 1798447655, 'Pending')]
+1798447646.76 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447646, 1798447656, 'Pending')]
+1798447648.09 starting 0 None [('Pending', [None])] ['active'] [(['management'], 1798447647, 1798447657, 'Pending')]
+1798447649.16 starting 0 None [('Running', [None])] ['active'] [(['management'], 1798447648, 1798447658, 'Pending')]
+1798447652.6 starting 0 None [('Running', [None])] ['active'] [(['running', 'management'], 1798447650, 1798447660, 'Running')]
+1798447653.4 ready 1798447660 None [('Running', [None])] ['active'] [(['running', 'management'], 1798447650, 1798447660, 'Running')]
+1798447653.95 ready 1798447660 None [('Succeeded', [0])] ['2026-12-28T08:47:33Z'] [(['running', 'management'], 1798447650, 1798447660, 'Running')]
+1798447655.54 stopping 0 fenced [('Succeeded', [0])] ['2026-12-28T08:47:33Z'] [(['running', 'management'], 1798447650, 1798447660, 'Running')]
+1798447656.07 stopping 0 fenced [('Succeeded', [0])] ['2026-12-28T08:47:33Z'] []
+1798447657.13 stopping 0 fenced [('Succeeded', [0])] ['2026-12-28T08:47:33Z'] [(['management'], 1798447657, 1798447667, 'Succeeded')]
+1798447657.67 stopping 0 fenced [] [] [(['management'], 1798447657, 1798447667, 'Succeeded')]
+1798447660.58 stopping 0 fenced [] [] [(['destroyed', 'management'], 1798447658, 1798447668, None)]
+1798447661.64 cleaned 0 fenced [] [] [(['destroyed', 'management'], 1798447658, 1798447668, None)]
+1798447664.02 cleaned 0 fenced [] [] [(['destroyed', 'management'], 1798447661, 1798447671, None)]
+1798447665.09 cleaned 0 fenced [] [] []
+namespace private-client actual Pod network 10.42.0.3 name echo
+requester ['v1alpha1', 'runs'] 200
+launch approved assignment {'phase': 'cleaned', 'attempt': 'a-c9e523a6a24e133da00acaad9be91463', 'outcome': 'fenced', 'deadline': 1798448399, 'generation': 1}
+reviewer ['v1alpha1', 'requests'] 200
+inbox [('items', 'list')]

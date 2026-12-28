@@ -1,0 +1,27 @@
+operation 4af6391ac51627 a-4af6391ac5162714754170f241b0dbca approved action None keys ['id', 'subject', 'attempt', 'proposal', 'revision', 'intent', 'digest', 'status', 'evidence', 'expiry', 'vote', 'exception', 'claim_revision', 'cancelled', 'quarantined', 'witness']
+operation 6649297a526e91 a-4af6391ac5162714754170f241b0dbca completed action None keys ['id', 'subject', 'attempt', 'proposal', 'revision', 'intent', 'digest', 'status', 'evidence', 'expiry', 'vote', 'exception', 'claim_revision', 'cancelled', 'quarantined', 'witness']
+operation c9e523a6a24e13 a-c9e523a6a24e133da00acaad9be91463 approved action None keys ['id', 'subject', 'attempt', 'proposal', 'revision', 'intent', 'digest', 'status', 'evidence', 'expiry', 'vote', 'exception', 'claim_revision', 'cancelled', 'quarantined', 'witness']
+operation 7466167e2cc5a9 a-c9e523a6a24e133da00acaad9be91463 read_authorized action None keys ['id', 'subject', 'attempt', 'proposal', 'revision', 'intent', 'digest', 'status', 'evidence', 'expiry', 'vote', 'exception', 'claim_revision', 'cancelled', 'quarantined', 'witness']
+receipts 1
+audit 46 ['tenant', 'position', 'previous', 'at', 'kind', 'evidence'] ['observed', 'observed', 'approve', 'issued', 'receipt', 'settled', 'observed', 'observed', 'proposed', 'launchRequested', 'approve', 'assignment', 'observed', 'observed', 'refused', 'refused', 'refused', 'refused', 'observed', 'proposed', 'read', 'stockRead', 'observed', 'observed']
+event Created agent-a-4af6391ac
+event Started agent-a-4af6391ac
+event Pulled agent-a-4af6391ac
+event Scheduled agent-a-4af6391ac
+event Started agent-a-c9e523a6a
+event Scheduled agent-a-c9e523a6a
+event Created agent-a-c9e523a6a
+event Pulled agent-a-c9e523a6a
+event Started agent-nft17-9kvkp
+event Created agent-nft17-9kvkp
+event Scheduled agent-nft17-9kvkp
+event Pulled agent-nft17-9kvkp
+reservations [('West', 3, 3)]
+jobs []
+serviceaccounts [('default', None)]
+feed 730 1798447666
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.ordinary.svc.cluster.local 10.43.0.11
+namespace ordinary actual Pod network 10.42.0.2 name echo
+DNS + independent HTTP 200 echo.private-client.svc.cluster.local 10.43.0.12
+API ok kube-system b3e0461b-cc51-4a32-aaba-3eb95f06f997

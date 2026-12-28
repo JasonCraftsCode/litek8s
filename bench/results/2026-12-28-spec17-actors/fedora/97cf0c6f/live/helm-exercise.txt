@@ -1,0 +1,13 @@
+UIDs and installation independently checked c97448f3-7970-4abf-a93b-35243ac97a46.5ac334e0-9013-4415-9442-b47f1cf2b774
+admin dry-run Failure 403 Forbidden ValidatingAdmissionPolicy 'actor-helm.actors-helm-trial.west' with binding 'actor-helm.actors-helm-trial.west' denied request: exclusive Helm release handoff
+checked 96 named and namespace access reviews
+initial actor access denied
+readOnly status verified, wrong tenant and sibling denied
+exclusive handoff and fullControl grant accepted
+upgrade applied at revision 2 stable UID and sibling resourceVersions
+rollback applied at revision 3 stable UID and sibling resourceVersions
+queued uninstall denied after downgrade
+none grant acknowledged
+checked 96 named and namespace access reviews
+admin dry-run Failure 403 Forbidden ValidatingAdmissionPolicy 'actor-helm.actors-helm-trial.west' with binding 'actor-helm.actors-helm-trial.west' denied request: exclusive Helm release handoff
+live VAP, RBAC, handoff, revocation, upgrade and rollback checks complete via guest direct API

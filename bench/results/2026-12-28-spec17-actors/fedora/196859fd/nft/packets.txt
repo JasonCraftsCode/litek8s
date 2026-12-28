@@ -1,0 +1,17 @@
+namespace private-client actual Pod network 10.42.0.3 name echo
+ordinary DNS resolves kubernetes.default.svc.cluster.local to 10.43.0.1
+control Pod reached 10.42.0.2 8080
+control Pod reached 10.43.0.11 8080
+control Pod reached 10.42.0.1 1053
+namespace actors-jobs actual Pod network 10.42.0.4 name agent-nft17-mzktf
+UDP routed Pod received restricted NXDOMAIN for kubernetes.default.svc.cluster.local over 10.42.0.1:53
+TCP routed Pod received restricted NXDOMAIN for kubernetes.default.svc.cluster.local over 10.42.0.1:53
+routed Pod timed out as expected 10.42.0.2 8080
+routed Pod timed out as expected 10.43.0.11 8080
+routed Pod timed out as expected 10.42.0.1 1053
+gateway TCP refused, no listener installed
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.ordinary.svc.cluster.local 10.43.0.11
+namespace ordinary actual Pod network 10.42.0.2 name echo
+DNS + independent HTTP 200 echo.private-client.svc.cluster.local 10.43.0.12
+API ok kube-system f74de939-8430-4e87-98b1-0f977fd0df05

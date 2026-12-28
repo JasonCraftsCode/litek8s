@@ -1,0 +1,14 @@
+jobs []
+serviceaccounts [('default', None)]
+feed 945 1798448059
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.ordinary.svc.cluster.local 10.43.0.11
+namespace ordinary actual Pod network 10.42.0.2 name echo
+DNS + independent HTTP 200 echo.private-client.svc.cluster.local 10.43.0.12
+API ok kube-system b3e0461b-cc51-4a32-aaba-3eb95f06f997
+active assignments 0
+stockRead,settlement,revocation counts [('stockRead', 2), ('settled', 1), ('receipt', 1), ('revoked', 1)]
+retired trial roles [('actors-inventory', 0), ('actors-connector', 0), ('actors-coordinator', 0), ('actors-runner', 0)]
+reservations [('West', 3, 3)]
+site17
+7.3.9-300.fc45.x86_64 x86_64
