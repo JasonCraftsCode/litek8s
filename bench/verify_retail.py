@@ -24,7 +24,8 @@ def verify(binary_sha, receipt, revision=None, target=ARM64):
     source = record["source_revision"]
     if not re.fullmatch(r"[0-9a-f]{40}", source) or (revision and source != revision):
         raise ValueError(f"release source revision {source} differs from the requested revision")
-    if (record["cargo_profile"] != "release" or record["opt_level"] != 3
+    size_release = record["opt_level"] == "s" and record.get("codegen_units") == 1
+    if (record["cargo_profile"] != "release" or (record["opt_level"] != 3 and not size_release)
             or target not in (ARM64, AMD64) or record["target"] != target):
         raise ValueError(f"qualification must identify the optimized {target} release configuration")
 
@@ -37,9 +38,12 @@ def verify(binary_sha, receipt, revision=None, target=ARM64):
     if not re.fullmatch(r"[0-9a-f]{64}", profile):
         raise ValueError("missing PGO profile identity")
     provenance = evidence("release_provenance")
-    if target == AMD64 and (f"host: {target}" not in provenance.splitlines()
-                            or f"{profile}  {target}.profdata" not in provenance.splitlines()):
-        raise ValueError("missing native x86_64 compiler or profile identity")
+    lines = set(provenance.splitlines())
+    if (target == AMD64 or size_release) and not {
+            f"host: {target}", f"{profile}  {target}.profdata"}.issubset(lines):
+        raise ValueError(f"missing native {target} compiler or profile identity")
+    if size_release and not {"opt-level=s", "codegen-units=1"}.issubset(lines):
+        raise ValueError("release provenance lacks the size-optimized code generation settings")
     for value in (source, approved, profile):
         if not re.search(r"^" + value + r"(?:\s|$)", provenance, re.M):
             raise ValueError(f"release provenance lacks {value}")

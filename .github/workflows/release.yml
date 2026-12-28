@@ -92,6 +92,7 @@ jobs:
           test -s "pgo/$RUST_TARGET.binary.sha256"
           gzip -dc "pgo/$profile.gz" >"pgo/$profile"
           (cd pgo && sha256sum --check "$profile.sha256")
+          test -s "dev/pgo/roles/$(cut -d ' ' -f1 "pgo/$profile.sha256").gz"
           python3 dev/pgo/test_order.py
 
           for helper in litek8s-shim litek8s-microvm-vmm; do

@@ -128,10 +128,10 @@ harness = false
 name = "api_load"
 harness = false
 
-# lto/codegen-units=1 give a few % more for a much slower build; opt-level 3
-# already autovectorizes.
+# Train and apply the Linux server profiles with the same code generation settings.
 [profile.release]
-opt-level = 3
+opt-level = "s"
+codegen-units = 1
 
 [build-dependencies]
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }

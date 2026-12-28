@@ -1,0 +1,24 @@
+The native Fedora KVM run used the supplied, unmodified training scripts.
+The stock and training builds ran in separate clean, pinned Alpine containers.
+    bash bench/pgo-build.sh stock /work/target/training
+    bash bench/pgo-build.sh train /work/target/training
+Each disposable Ubuntu guest had 2 vCPUs, 3072 MiB RAM and two 8 GiB disks.
+BENCH_VM_ARCH=amd64, BENCH_DISK_CACHE=none, PGO_FIXTURE set to the checked offline fixture.
+The nested guest used the supplied guest-assets.py with the training server,
+the matching unprofiled stock shim and the separately cached VMM.
+    bench/pgo-run.sh up
+    bench/pgo-run.sh warm PAYLOAD prepare
+    bench/pgo-run.sh train-with-microvm PAYLOAD train
+    bench/pgo-run.sh down
+An initial attempt timed out during guest counter export and was discarded.
+All final profiles came from a single fresh run. The post-workload CPU allowance
+was increased from 0.25 to 1 CPU for counter export when Pod deletion started.
+The workload checks and timing were complete at that point.
+Only the guest profile identified by the verified guest boot ID was included
+for the microVM role. The VMM was not instrumented. Eight detached shim profiles
+were checked independently and excluded from the server profile and role map.
+    bash bench/pgo-build.sh merge-microvm /work/training
+The uncompressed merged profile and its original role map were installed in
+clean release and replay source trees. No manual role path was passed.
+The diagnostic replay adds LLVM reporting and writes an order summary after
+the linker's own final layout check. Each build used the default features.

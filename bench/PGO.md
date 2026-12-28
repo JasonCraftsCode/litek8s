@@ -12,10 +12,10 @@ any stale decompressed profile from the build checkout. The release
 wrapper selects an existing `.profdata` file automatically. Keep the
 previous executable and its sibling shim for comparisons.
 
-For a new optimization level, train and build with the same flags on the
-same architecture. For example, set `CARGO_PROFILE_RELEASE_OPT_LEVEL=s` for
-both the instrumentation and profile-use builds. Keep a separate output
-directory and merged profile per target and level. [Rust's PGO guide](https://doc.rust-lang.org/rustc/profile-guided-optimization.html)
+The release profile sets `opt-level = "s"` and `codegen-units = 1` for both
+instrumentation and profile use. No environment overrides are needed. When
+testing other settings, apply the same overrides to both builds and keep a
+separate output directory and merged profile per target and configuration. [Rust's PGO guide](https://doc.rust-lang.org/rustc/profile-guided-optimization.html)
 recommends matching code generation flags. [LLVM checks each function](https://llvm.org/doxygen/PGOInstrumentation_8cpp_source.html)
 and can discard counters when the control flow changes. A successful link
 with a reused profile does not establish coverage. Compare the reused and
@@ -23,25 +23,26 @@ fresh profiles at the same level to isolate the effect of retraining.
 
 ## Verify a benchmark binary
 
-Use the [native release measurements](results/2026-12-26-native-pgo/README.md)
+Use the [native release records](results/2026-12-27-cgu-pgo/README.md)
 and diagnostic replay to check the Rust 1.100.1 binary before launching a VM.
 
 ```sh
 python3 bench/verify_retail.py target/musl/aarch64-unknown-linux-musl/release/litek8s \
-  --receipt bench/results/2026-12-26-spec16-arm64/qualification/receipt.json \
-  --revision fe9723ca1ee161cd34f0a9caa1eff42a7b0b0810
+  --receipt bench/results/2026-12-27-cgu-pgo/arm64/receipt.json \
+  --revision df4bedf1b22d52a05faf072cb06cd3d75024dc15
 ```
 
 For x86_64, pass `--target x86_64-unknown-linux-musl` and an explicit
 receipt with a native compiler host and matching profile in its provenance.
-The default target is ARM64. Size-optimization experiments are separate
-from the release gate, which checks optimization level 3.
+The default target is ARM64. The verifier checks the native compiler,
+profile, `opt-level=s` and `codegen-units=1` for the new receipts. It still
+accepts historical level 3 records.
 
 ```sh
 python3 bench/verify_retail.py target/musl/x86_64-unknown-linux-musl/release/litek8s \
   --target x86_64-unknown-linux-musl \
-  --receipt bench/results/2026-12-26-spec16-amd64/qualification/receipt.json \
-  --revision fe9723ca1ee161cd34f0a9caa1eff42a7b0b0810
+  --receipt bench/results/2026-12-27-cgu-pgo/amd64/receipt.json \
+  --revision df4bedf1b22d52a05faf072cb06cd3d75024dc15
 ```
 
 For the historical full-feature Spec 14 ARM64 release, run
@@ -78,15 +79,33 @@ alone cannot establish how the compiler optimized the binary.
 
 ## Build and measure releases
 
-Place the merged `kubernetes.profdata` in `pgo/<Rust target>.profdata` in
-the checkout. For example, the ARM64 Linux path is
-`pgo/aarch64-unknown-linux-musl.profdata`. The Linux release workflow,
-`dev/cargo build --release`, and `bench/build-linux.sh` use that profile
-automatically. A clean CI checkout needs the profile in its `pgo/` directory
-before it builds. An explicit profile generation or usage flag takes
-precedence. The `stock` command uses the default server profile and an unprofiled shim.
-`bench/pgo-build.sh merge "$out"` writes `kubernetes.profdata` for the
-server and `shim.profdata` for the monitor. Release builds
+On the native build host, merge the training data and install both outputs.
+Use `merge` and `kubernetes` for ARM64, or `merge-microvm` and
+`kubernetes-microvm` for AMD64. Run from the checkout with an absolute
+`$out` path and the same toolchain used for training.
+
+```sh
+set -eu
+target=$(dev/cargo --print-target)
+case "$target" in
+  aarch64-unknown-linux-musl) mode=merge; name=kubernetes ;;
+  x86_64-unknown-linux-musl) mode=merge-microvm; name=kubernetes-microvm ;;
+  *) exit 1 ;;
+esac
+bench/pgo-build.sh "$mode" "$out"
+cp "$out/$name.profdata" "pgo/$target.profdata"
+(cd pgo && sha256sum "$target.profdata" > "$target.profdata.sha256")
+digest=$(cut -d ' ' -f1 "pgo/$target.profdata.sha256")
+mkdir -p dev/pgo/roles
+cp "$out/$name.roles.gz" "dev/pgo/roles/$digest.gz"
+gzip -nc "pgo/$target.profdata" > "pgo/$target.profdata.gz"
+```
+
+The release workflow decompresses and verifies the profile. Local
+`dev/cargo build --release` and `bench/build-linux.sh` use the decompressed
+profile automatically. Explicit profiling flags take precedence. Update
+the qualified source and executable checksums after verifying the build.
+The merge also creates a separate `shim.profdata` for experiments. Release builds
 use a stock monitor because the [trained shim](results/2026-12-15-standalone-pgo/shim.md)
 increased PSS. To reproduce the trained arm set
 `LITEK8S_SHIM_PROFILE="$out/shim.profdata"` on a release build. Use
@@ -119,15 +138,18 @@ a path can match a single surviving implementation. Ambiguous paths are
 skipped. The build checks the final link map against the requested order.
 An empty match or a layout mismatch fails the build.
 
-The ARM64 server also has a [small list of additional functions](../dev/pgo/coverage)
-keyed by the SHA-256 of the selected compiler profile. After the existing
-ranked functions, the linker groups their LLVM-promoted copies, then new
-hits from a paced three-voter run and finally the uninstrumented helpers.
-Measured cold functions retain LLD's order. The list affects only link
-order. It adds no runtime collector. A different profile, including the
-current AMD64 profile, uses the original ordering until it has its own
-measurements. Set `LITEK8S_PGO_ORDER=profile` to reproduce that control
-without disabling compiler PGO or the existing function ranking.
+Both server profiles ship with a [role map](../dev/pgo/roles) keyed by the
+uncompressed profile SHA-256. The linker groups hot functions shared by
+workers and servers first, followed by worker functions, follower functions
+and the remaining functions. It preserves frequency order within each group.
+The `optimize*` modes use the freshly generated map. Use
+`LITEK8S_PGO_ROLES=off` to measure frequency ordering alone or set the
+variable to an explicit map path.
+
+Older profiles can also have a [list of additional functions](../dev/pgo/coverage)
+measured during a paced three-voter run. These hints apply only to the exact
+profile used to collect them. Set `LITEK8S_PGO_ORDER=profile` to suppress
+those hints independently of the role map.
 
 To refresh the list, use the [native fixture](../docs/spec16-qualification.md#repeating-a-trial)
 and a fresh build from `bench/pgo-build.sh train`. Put the instrumented

@@ -106,8 +106,8 @@ PY
         if [[ "$mode" == merge || "$mode" == merge-microvm ]]; then exit 0; fi
         # Use the release wrapper's content-addressed profile and link order.
         export LITEK8S_PGO_PROFILE="$out/$profile"
-        # Keep release ordering unless the caller requests this map or supplies a path.
-        if [[ ${LITEK8S_PGO_ROLES:-} == auto ]]; then
+        # Match release ordering unless the caller disables roles or supplies a path.
+        if [[ ${LITEK8S_PGO_ROLES:-auto} == auto ]]; then
             export LITEK8S_PGO_ROLES="$roles"
         fi
         ;;

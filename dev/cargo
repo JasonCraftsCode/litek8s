@@ -112,6 +112,11 @@ add_pgo_profile() {
     fi
     command -v python3 >/dev/null || { echo "PGO ordering requires Python 3.9+" >&2; exit 1; }
     export LITEK8S_ORDER_PROFILE=$profile
+    # Only use a bundled role map for the exact profile it was trained with.
+    local roles="$root/dev/pgo/roles/${checksum%% *}.gz"
+    if [[ -z ${LITEK8S_PGO_ROLES:-} && -s $roles ]]; then
+      export LITEK8S_PGO_ROLES="$roles"
+    fi
     # Target linker environment variables also affect host proc macros on
     # native musl. With --target, Cargo applies these flags only to target crates.
     export CARGO_ENCODED_RUSTFLAGS="$CARGO_ENCODED_RUSTFLAGS"$'\037'"-Clinker=$root/dev/pgo/rust-lld"

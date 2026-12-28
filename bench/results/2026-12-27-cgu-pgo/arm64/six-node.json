@@ -1,0 +1,72 @@
+{
+  "binary_sha256": "1d6a9286f35c0eafb653920bcadf04fafacbb396b59e4fcb01a026b9b05fa001",
+  "shim_sha256": "f0351fe1f2ff907f711fda9ba247eddeb70b947a1dcc251c9486e0634206e00c",
+  "trials": [
+    {
+      "start_utc_ns": 1798424009670652000,
+      "end_utc_ns": 1798424102075606000,
+      "status": "completed",
+      "teardown": "completed",
+      "idle": {
+        "pss_mib": 91.087890625,
+        "file_mib": 72.43359375,
+        "anon_mib": 18.654296875,
+        "cpu_pct": 1.6663150488831366,
+        "shims_at_end": 6
+      },
+      "peak": {
+        "pss_mib": 97.16796875,
+        "file_mib": 73.875,
+        "anon_mib": 23.29296875,
+        "cpu_pct": 2.7501403994843776,
+        "shims_at_end": 12
+      },
+      "requests": 720,
+      "ready_s": 0.295105952
+    },
+    {
+      "start_utc_ns": 1798424114910134000,
+      "end_utc_ns": 1798424208326507000,
+      "status": "completed",
+      "teardown": "completed",
+      "idle": {
+        "pss_mib": 90.4765625,
+        "file_mib": 71.37109375,
+        "anon_mib": 19.10546875,
+        "cpu_pct": 1.6002344955519523,
+        "shims_at_end": 6
+      },
+      "peak": {
+        "pss_mib": 96.5234375,
+        "file_mib": 72.99609375,
+        "anon_mib": 23.52734375,
+        "cpu_pct": 2.6248486059695364,
+        "shims_at_end": 12
+      },
+      "requests": 720,
+      "ready_s": 0.303505883
+    },
+    {
+      "start_utc_ns": 1798424209867953000,
+      "end_utc_ns": 1798424301531675000,
+      "status": "completed",
+      "teardown": "completed",
+      "idle": {
+        "pss_mib": 91.01953125,
+        "file_mib": 72.125,
+        "anon_mib": 18.89453125,
+        "cpu_pct": 1.5334065076360153,
+        "shims_at_end": 6
+      },
+      "peak": {
+        "pss_mib": 97.21875,
+        "file_mib": 73.765625,
+        "anon_mib": 23.453125,
+        "cpu_pct": 2.7083238315253384,
+        "shims_at_end": 12
+      },
+      "requests": 720,
+      "ready_s": 0.339824786
+    }
+  ]
+}

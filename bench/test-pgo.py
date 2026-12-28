@@ -1,6 +1,7 @@
 """Regression checks for profile generation, release identity and the busy API workload."""
 
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,39 @@ workload = runpy.run_path(str(HERE / "node/pgo_workload.py"))
 
 
 class RoleMap(unittest.TestCase):
+    def test_wrapper_selects_roles_by_profile_content(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            roles = root / "dev/pgo/roles"
+            roles.mkdir(parents=True)
+            wrapper = root / "dev/cargo"
+            wrapper.symlink_to(HERE.parent / "dev/cargo")
+            profile = root / "custom.profdata"
+            profile.write_bytes(b"original")
+            bundled = roles / (hashlib.sha256(profile.read_bytes()).hexdigest() + ".gz")
+            bundled.write_bytes(b"map")
+            tools = root / "lib/rustlib/test/bin"
+            tools.mkdir(parents=True)
+            for path, body in [
+                    (root / "rustc", 'if [ "$1" = -vV ]; then echo "host: test"; else pwd; fi'),
+                    (root / "cargo", 'echo "${LITEK8S_PGO_ROLES-unset}"'),
+                    (tools / "llvm-profdata", "exit 1"), (tools / "rust-lld", "exit 1")]:
+                path.write_text("#!/bin/sh\n" + body + "\n")
+                path.chmod(0o755)
+
+            def selected(**overrides):
+                env = dict(PATH=f"{root}{os.pathsep}{os.environ['PATH']}", CARGO_BUILD_TARGET=AMD64,
+                           LITEK8S_PGO_PROFILE=str(profile), **overrides)
+                return subprocess.run(["bash", wrapper, "install"], cwd=root, env=env,
+                                      check=True, capture_output=True, text=True).stdout.strip()
+
+            self.assertEqual(selected(), str(bundled))
+            self.assertEqual(selected(LITEK8S_PGO_ROLES="off"), "off")
+            self.assertEqual(selected(LITEK8S_PGO_ROLES="custom.gz"), "custom.gz")
+            self.assertEqual(selected(RUSTFLAGS="-Cprofile-generate=raw"), "unset")
+            profile.write_bytes(b"retrained")
+            self.assertEqual(selected(), "unset")
+
     def build_fixture(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -55,10 +89,10 @@ echo "${CARGO_PROFILE_RELEASE_CODEGEN_UNITS-unset} ${CARGO_PROFILE_RELEASE_LTO-u
         (root / "dev/pgo").symlink_to(HERE.parent / "dev/pgo")
         return script, out, f"{root}{os.pathsep}{os.environ['PATH']}"
 
-    def test_optimize_generates_roles_but_only_uses_them_on_request(self):
+    def test_optimize_uses_fresh_roles_unless_overridden(self):
         script, out, path = self.build_fixture()
         roles = out / "kubernetes.roles.gz"
-        for value, expected in [(None, "unset"), ("off", "off"), ("auto", str(roles)), ("custom.gz", "custom.gz")]:
+        for value, expected in [(None, str(roles)), ("off", "off"), ("auto", str(roles)), ("custom.gz", "custom.gz")]:
             with self.subTest(value=value):
                 env = {"PATH": path}
                 if value is not None:
@@ -144,6 +178,19 @@ class Receipt(unittest.TestCase):
             test.write_text(json.dumps(record))
             with self.assertRaisesRegex(ValueError, "release configuration"):
                 identity(binary, test, target=AMD64)
+            record["codegen_units"] = 1
+            test.write_text(json.dumps(record))
+            with self.assertRaisesRegex(ValueError, "code generation settings"):
+                identity(binary, test, target=AMD64)
+
+    def test_size_optimized_native_releases(self):
+        for arch, target in (("arm64", retail["ARM64"]), ("amd64", AMD64)):
+            with self.subTest(target=target):
+                path = HERE / "results/2026-12-27-cgu-pgo" / arch / "receipt.json"
+                record = json.loads(path.read_text())
+                self.assertEqual((record["opt_level"], record["codegen_units"]), ("s", 1))
+                binary = record["binary_sha256"]
+                self.assertEqual(binary, identity(binary, path, target=target))
 
 
 class Batch(unittest.TestCase):

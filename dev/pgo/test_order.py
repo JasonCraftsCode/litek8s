@@ -19,6 +19,16 @@ from order import (
 
 
 class Ordering(unittest.TestCase):
+    def test_release_role_maps_match_native_workloads(self):
+        here = Path(__file__).resolve().parent
+        core = {"worker", "follower", "single", "leader"}
+        for arch, expected in (("aarch64", core), ("x86_64", core | {"microvm"})):
+            with self.subTest(arch=arch):
+                checksum = here.parents[1] / "pgo" / f"{arch}-unknown-linux-musl.profdata.sha256"
+                digest = checksum.read_text().split()[0]
+                roles = read_roles(here / "roles" / f"{digest}.gz")
+                self.assertEqual(set().union(*roles.values()), expected)
+
     def link_map(self, symbols):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
