@@ -197,3 +197,69 @@ impl Runtime {
         self.connector.handle(caller, "POST", path, body).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn in_process_calls_require_enrollment_and_cannot_cross_roles() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut site = Coordinator::management(&dir.path().join("journal.db"), "shop-8")?;
+        site.cfg.profile = "trusted-http".into();
+        site.cfg.placement = Some(serde_json::from_value(json!({
+            "clusterUid":"cluster-1","namespace":"actors-jobs","namespaceUid":"ns-1",
+            "image":format!("registry.test/job@sha256:{}", "a".repeat(64)),
+            "route":"inventory","node":"worker","bridge":"10.42.0.1:9443"
+        }))?);
+        let pin = |role: &str| {
+            serde_json::from_value(json!({
+                "tenant":"shop-8", "role":role, "subject":format!("user/{role}"),
+                "sha256":hex::encode(Sha256::digest(role.as_bytes()))
+            }))
+        };
+        let directory = Arc::new(Directory::open(
+            vec![pin("operator")?, pin("owner")?],
+            Some(&dir.path().join("enrollment.db")),
+        )?);
+        let mut call = Local {
+            site: Arc::new(site),
+            directory: directory.clone(),
+            caller: Caller {
+                tenant: "shop-8".into(),
+                subject: "service/runner".into(),
+                role: "runner".into(),
+                fresh: false,
+            },
+        };
+        let assignments = "/v1alpha1/assignments";
+        assert_eq!(call.call("GET", assignments, Value::Null)?.0, 403);
+        let owner = directory.resolve(b"owner", 1).unwrap();
+        let operator = directory.resolve(b"operator", 1).unwrap();
+        let (token, _) = directory.invite(&operator, &owner.subject, 1)?.unwrap();
+        assert!(directory.accept(&owner, b"owner", &token, 2)?);
+        let (code, response) = call.call("GET", assignments, Value::Null)?;
+        assert_eq!(code, 200);
+        assert_eq!(response["items"], json!([]));
+        for role in ["runner", "connector", "gateway", "recovery"] {
+            call.caller.role = role.into();
+            call.caller.subject = format!("service/{role}");
+            if role != "runner" {
+                assert_eq!(call.call("GET", assignments, Value::Null)?.0, 403);
+            }
+            for path in ["requests/id/decisions", "invitations", "actors", "runs"] {
+                assert_eq!(
+                    call.call(
+                        "POST",
+                        &format!("/v1alpha1/{path}"),
+                        json!({"role":"owner"})
+                    )?
+                    .0,
+                    403
+                );
+            }
+        }
+        Ok(())
+    }
+}
