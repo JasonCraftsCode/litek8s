@@ -1,5 +1,7 @@
 //! Actor permission checks. These do not replace the coordinator's ownership,
 //! grant-chain, review, workload or accounting checks.
+mod catalog;
+pub use catalog::*;
 mod cedar;
 mod cel;
 mod input;

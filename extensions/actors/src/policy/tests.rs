@@ -229,3 +229,283 @@ fn precedence_is_independent_of_input_order() {
     }
     assert_eq!(combine(&[]), Reason::InvalidResult.normalized());
 }
+
+use crate::identity::Caller;
+use std::collections::{BTreeMap, BTreeSet};
+
+fn starter(engine: Engine, revision: u64) -> CatalogSpec {
+    CatalogSpec::starter(
+        "shop-8",
+        revision,
+        engine,
+        BTreeSet::from(["user/lee".into()]),
+    )
+}
+
+fn external() -> Binding {
+    Binding::External {
+        config_ref: "parent-authorization".into(),
+        evaluator_version: "1.0".into(),
+    }
+}
+
+fn qualified() -> BTreeMap<String, String> {
+    BTreeMap::from([("parent-authorization".into(), "1.0".into())])
+}
+
+#[test]
+fn activation_is_reviewed_under_the_old_catalog_and_never_falls_back() -> Result<()> {
+    let mut active = Catalog::compile(starter(Engine::Cel, 27), &BTreeMap::new())?;
+    let proposed = || Catalog::compile(starter(Engine::Cedar, 28), &BTreeMap::new());
+    let evidence = Evidence::default();
+    let compare = |active: &Catalog, new: Catalog| {
+        let operator = Caller {
+            tenant: "shop-8".into(),
+            subject: "user/operator".into(),
+            role: "operator".into(),
+            fresh: true,
+        };
+        Change::preview(
+            &Prepared {
+                catalog: active,
+                evidence: &evidence,
+            },
+            new,
+            &evidence,
+            &operator,
+            &[sample()],
+            27,
+            1000,
+        )
+    };
+    let view = |active: &Catalog| {
+        Prepared {
+            catalog: active,
+            evidence: &evidence,
+        }
+        .record(&sample(), 27, 1000)
+    };
+    let mut reviewer = Caller {
+        tenant: "shop-8".into(),
+        subject: "user/lee".into(),
+        role: "reviewer".into(),
+        fresh: true,
+    };
+    let original = active.digest().to_owned();
+    for mutation in 0..7 {
+        let mut spec = starter(Engine::Cedar, 28);
+        match mutation {
+            0 => {
+                spec.assignments.pop();
+            }
+            1 => spec.assignments.push(spec.assignments[0].clone()),
+            2 => spec.assignments[0].schema = "other".into(),
+            3 => spec.assignments[0].kind = "restriction".into(),
+            4 => {
+                spec.assignments[0].binding = Binding::Cel {
+                    format: Format::CedarText,
+                    source: "true".into(),
+                }
+            }
+            5 => spec.assignments[0].binding = external(),
+            _ => {
+                spec.assignments[0].binding = Binding::Cel {
+                    format: Format::CelExpression,
+                    source: "resource.nonexistent".into(),
+                }
+            }
+        }
+        assert!(Catalog::compile(spec, &BTreeMap::new()).is_err());
+        assert_eq!(active.digest(), original);
+        assert_eq!(view(&active)["result"], Reason::Granted.normalized());
+    }
+    let pending = compare(&active, proposed()?)?;
+    assert_eq!(pending.comparison()[0]["after"]["authority"], "cedar");
+    assert_eq!(view(&active)["authority"], "cel");
+    assert!(
+        active
+            .activate(pending, "changed", &reviewer, 1001)
+            .is_err()
+    );
+    let mut candidate = starter(Engine::Cedar, 28);
+    candidate.reviewers.insert("user/new".into());
+    let pending = compare(&active, Catalog::compile(candidate, &BTreeMap::new())?)?;
+    let hash = pending.digest().to_owned();
+    reviewer.subject = "user/new".into();
+    assert!(active.activate(pending, &hash, &reviewer, 1001).is_err());
+    reviewer.subject = "user/lee".into();
+    let competing = compare(&active, proposed()?)?;
+    for (catalog, engine) in [
+        (proposed()?, "cedar"),
+        (
+            Catalog::compile(starter(Engine::Cel, 29), &BTreeMap::new())?,
+            "cel",
+        ),
+    ] {
+        let change = compare(&active, catalog)?;
+        let hash = change.digest().to_owned();
+        active.activate(change, &hash, &reviewer, 1001)?;
+        assert_eq!(view(&active)["authority"], engine);
+    }
+    let stale = competing.digest().to_owned();
+    assert!(active.activate(competing, &stale, &reviewer, 1001).is_err());
+    assert_eq!(active.revision(), 29);
+    Ok(())
+}
+
+struct Double {
+    answer: Value,
+    calls: std::cell::Cell<usize>,
+}
+
+impl Double {
+    fn new(answer: Value) -> Self {
+        Self {
+            answer,
+            calls: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl Provider for Double {
+    fn evaluate(
+        &self,
+        name: &str,
+        req: &ProviderRequest<'_>,
+    ) -> Result<ProviderReply, ProviderError> {
+        assert_eq!(name, "parent-authorization");
+        self.calls.set(self.calls.get() + 1);
+        if self.answer == "timeout" {
+            return Err(ProviderError::Timeout);
+        }
+        Ok(ProviderReply {
+            version: req.version.into(),
+            digest: if self.answer == "changed" {
+                "other"
+            } else {
+                req.digest
+            }
+            .into(),
+            policy_revision: req.policy_revision,
+            evaluator_version: "1.0".into(),
+            expires: 100,
+            result: self.answer.clone(),
+        })
+    }
+}
+
+#[test]
+fn mixed_checks_preserve_scope_and_revision_and_do_not_rescue_failures() -> Result<()> {
+    let mut spec = starter(Engine::Cel, 27);
+    for a in &mut spec.assignments {
+        if a.check == PARENT && a.subject_type == "service" {
+            a.binding = external();
+        }
+        if a.check == Check::RepresentedSubjectMayDelegate {
+            a.binding = Binding::Cedar {
+                format: Format::CedarText,
+                source: "forbid(principal,action,resource);".into(),
+            };
+        }
+    }
+    let catalog = Catalog::compile(spec, &qualified())?;
+    let input = sample();
+    let mut delegate = input.clone();
+    delegate["context"]["check"] = json!(Check::RepresentedSubjectMayDelegate);
+    delegate["principal"] =
+        json!({"type":"human","id":"user/ana","rights":["representedSubjectMayDelegate"]});
+    for (answer, reason) in [
+        (json!(false), Reason::UnclassifiedDenial),
+        (Reason::MissingGrant.normalized(), Reason::MissingGrant),
+        (json!(null), Reason::InvalidResult),
+        (json!("changed"), Reason::InvalidResult),
+        (json!("timeout"), Reason::Timeout),
+        (Reason::Granted.normalized(), Reason::Granted),
+    ] {
+        let provider = Double::new(answer);
+        let evidence = catalog.prefetch(
+            &[input.clone(), delegate.clone(), input.clone()],
+            27,
+            1,
+            &provider,
+        );
+        let policy = Prepared {
+            catalog: &catalog,
+            evidence: &evidence,
+        };
+        assert_eq!(policy.record(&input, 27, 2)["result"], reason.normalized());
+        let refused = policy.record(&delegate, 27, 2);
+        assert_eq!(refused["authority"], "cedar");
+        assert_eq!(refused["result"], Reason::Prohibited.normalized());
+        assert_eq!(provider.calls.get(), 1);
+        assert_eq!(
+            policy.record(&input, 27, 31)["result"],
+            Reason::StaleEvidence.normalized()
+        );
+        assert_eq!(
+            policy.record(&input, 28, 2)["result"],
+            Reason::InvalidResult.normalized()
+        );
+        for pointer in [
+            "/context/tenant",
+            "/resource/id",
+            "/context/workload",
+            "/principal/id",
+        ] {
+            let mut changed = input.clone();
+            *changed.pointer_mut(pointer).unwrap() = json!("other");
+            assert_eq!(
+                policy.record(&changed, 27, 2)["result"]["decision"],
+                "unavailable"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn external_all_allow_cannot_grant_missing_local_rights_or_bypass_ownership() -> Result<()> {
+    use crate::{
+        contract::CASES,
+        domain::{Authority, SUPPORT},
+    };
+    let f = &serde_json::from_str::<Value>(CASES)?["fixture"];
+    let p = serde_json::from_value(
+        json!({"requestKey":"trial","target":f["target"],"arguments":f["arguments"],
+        "action":f["action"],"purpose":f["purpose"]}),
+    )?;
+    let mut a = Authority::fixture(f, Engine::Cel)?;
+    let mut spec = starter(Engine::Cel, 27);
+    for assignment in &mut spec.assignments {
+        assignment.binding = external();
+    }
+    let catalog = Catalog::compile(spec, &qualified())?;
+    let evaluate = |authority: &Authority| {
+        let inputs = authority.policy_inputs(&p, "user/ana", &BTreeSet::new(), "pod/p7");
+        let provider = Double::new(Reason::Granted.normalized());
+        let evidence = catalog.prefetch(&inputs, authority.revision, 1, &provider);
+        let policy = Prepared {
+            catalog: &catalog,
+            evidence: &evidence,
+        };
+        let result =
+            authority.evaluate_prepared(&p, "user/ana", &BTreeSet::new(), "pod/p7", 2, &policy);
+        assert_eq!(provider.calls.get(), inputs.len());
+        assert!(
+            result
+                .records
+                .iter()
+                .all(|record| record["authority"] != "cel" && record["authority"] != "cedar")
+        );
+        result
+    };
+    assert_eq!(evaluate(&a).result, Reason::Granted.normalized());
+    a.minimum += 1;
+    assert_eq!(evaluate(&a).result, Reason::StaleEvidence.normalized());
+    a.minimum -= 1;
+    a.rights.remove(SUPPORT);
+    assert_eq!(evaluate(&a).result, Reason::Prohibited.normalized());
+    a.owners.remove(SUPPORT);
+    assert!(!evaluate(&a).active);
+    Ok(())
+}

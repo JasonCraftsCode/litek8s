@@ -2,7 +2,7 @@
 //! its own invocation scope, execution grant, reviewer and result projection.
 use crate::{
     contract::{Proposal, digest},
-    policy::{Engine, combine},
+    policy::{Engine, Prepared, Reason, combine},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -333,6 +333,21 @@ impl Authority {
             "independent":self.independent,"authority":self.engine,"grantor":if mode=="service" {STOCK}else{"user/ana"},
             "review":"warehouse-manager","audit":"essential"})
     }
+    pub fn policy_input(
+        &self,
+        p: &Proposal,
+        subject: &str,
+        check: &str,
+        principal: Value,
+        attempt: &str,
+    ) -> Value {
+        json!({"version":"v1alpha1","principal":principal,"action":"inventory.reserve@1",
+          "resource":{"type":"warehouse","id":format!("warehouse/{}",p.target.warehouse.to_ascii_lowercase()),
+           "warehouse":p.target.warehouse,"order":p.target.order,"revision":p.target.revision},
+          "context":{"tenant":self.tenant,"check":check,"caller":SUPPORT,"initiator":subject,
+          "actingFor":{"type":"person","id":subject},"workload":attempt,"arguments":p.arguments}})
+    }
+
     pub fn check(
         &self,
         p: &Proposal,
@@ -341,11 +356,7 @@ impl Authority {
         principal: Value,
         attempt: &str,
     ) -> Value {
-        let input = json!({"version":"v1alpha1","principal":principal,"action":"inventory.reserve@1",
-          "resource":{"type":"warehouse","id":format!("warehouse/{}",p.target.warehouse.to_ascii_lowercase()),
-           "warehouse":p.target.warehouse,"order":p.target.order,"revision":p.target.revision},
-          "context":{"tenant":self.tenant,"check":check,"caller":SUPPORT,"initiator":subject,
-          "actingFor":{"type":"person","id":subject},"workload":attempt,"arguments":p.arguments}});
+        let input = self.policy_input(p, subject, check, principal, attempt);
         if check == "parentWarehouseAccess" {
             self.engine.warehouse(&input)
         } else {
@@ -375,40 +386,24 @@ impl Authority {
         )["decision"]
             == "allow"
     }
-    pub fn evaluate(
+    /// Build the exact checks from coordinator state. An external check can
+    /// be prefetched on this snapshot before opening a write transaction.
+    pub fn policy_inputs(
         &self,
         p: &Proposal,
         subject: &str,
         sources: &Set<String>,
         attempt: &str,
-        now: i64,
-    ) -> Evaluation {
+    ) -> Vec<Value> {
+        let mut inputs = Vec::new();
         let service = p.mode() == "service";
-        let mut results = vec![];
-        let mut records = vec![];
-        let mut record = |id: &str, check: &str, result: Value| {
-            records.push(json!({"subject":id,"check":check,"result":result,"revision":self.revision,
-                "authority":self.engine.authority(),"format":self.engine.format(),"schema":"v1alpha1","observedAt":now}));
-            results.push(result);
-        };
-        let parents = self.graph.restrictive(SUPPORT);
-        let active = !self.suspended
-            && self.graph.validate(SUPPORT).is_ok()
-            && parents.contains(STOCK)
-            && (service || parents.contains(subject))
-            && [SUPPORT, INVENTORY, STOCK].iter().all(|a| self.accepted(a))
-            && parents.iter().all(|id| self.human(id) || self.accepted(id));
-        for id in &parents {
+        for id in self.graph.restrictive(SUPPORT) {
             if service && id == subject {
                 continue;
             }
             let principal = json!({"type":if id.starts_with("user/"){"human"}else{"service"},
-                "id":id,"warehouses":self.warehouses.get(id)});
-            record(
-                id,
-                "parentWarehouseAccess",
-                self.check(p, subject, "parentWarehouseAccess", principal, attempt),
-            );
+                "id":id,"warehouses":self.warehouses.get(&id)});
+            inputs.push(self.policy_input(p, subject, "parentWarehouseAccess", principal, attempt));
         }
         for (id, check) in [
             (subject, "mayInvoke"),
@@ -420,17 +415,15 @@ impl Authority {
                 continue;
             }
             let rights = self.rights.get(id).cloned().unwrap_or_default();
-            record(
-                id,
+            inputs.push(self.policy_input(
+                p,
+                subject,
                 check,
-                self.check(
-                    p,
-                    subject,
-                    check,
-                    json!({"type":if id==SUPPORT{"agent"}else{"human"},"id":id,"rights":rights}),
-                    attempt,
-                ),
-            );
+                json!({
+                    "type":if id==SUPPORT{"agent"}else{"human"},"id":id,"rights":rights
+                }),
+                attempt,
+            ));
         }
         let restricted = self.restrictions.contains(&p.target.warehouse)
             || !self.can_invoke(subject)
@@ -445,24 +438,100 @@ impl Authority {
                 .iter()
                 .any(|s| !self.sources.get(s).is_some_and(|d| d.contains(INVENTORY)));
         let rights = if restricted { vec!["prohibit"] } else { vec![] };
-        record(
-            SUPPORT,
+        inputs.push(self.policy_input(
+            p,
+            subject,
             "warehouseRestriction",
-            self.check(
-                p,
-                subject,
-                "warehouseRestriction",
-                json!({"type":"agent","id":SUPPORT,"rights":rights}),
-                attempt,
-            ),
-        );
-        if self.minimum > self.revision || now >= self.expires {
-            record(
-                SUPPORT,
-                "freshness",
-                json!({"decision":"unavailable","reason":"stale_evidence"}),
-            );
+            json!({"type":"agent","id":SUPPORT,"rights":rights}),
+            attempt,
+        ));
+        inputs
+    }
+
+    pub fn check_prepared(&self, input: &Value, now: i64, policy: &Prepared<'_>) -> Value {
+        if input["context"]["tenant"] != self.tenant {
+            return Reason::InvalidInput.normalized();
         }
+        if self.minimum > self.revision || now >= self.expires {
+            return Reason::StaleEvidence.normalized();
+        }
+        policy.record(input, self.revision, now)["result"].take()
+    }
+
+    pub fn evaluate(
+        &self,
+        p: &Proposal,
+        subject: &str,
+        sources: &Set<String>,
+        attempt: &str,
+        now: i64,
+    ) -> Evaluation {
+        self.decide(p, subject, sources, attempt, now, None)
+    }
+
+    /// Recompute the full input at issue. A change of catalog, facts, target,
+    /// tenant or generation invalidates previously fetched evidence.
+    pub fn evaluate_prepared(
+        &self,
+        p: &Proposal,
+        subject: &str,
+        sources: &Set<String>,
+        attempt: &str,
+        now: i64,
+        policy: &Prepared<'_>,
+    ) -> Evaluation {
+        self.decide(p, subject, sources, attempt, now, Some(policy))
+    }
+
+    fn decide(
+        &self,
+        p: &Proposal,
+        subject: &str,
+        sources: &Set<String>,
+        attempt: &str,
+        now: i64,
+        policy: Option<&Prepared<'_>>,
+    ) -> Evaluation {
+        let service = p.mode() == "service";
+        let parents = self.graph.restrictive(SUPPORT);
+        let active = !self.suspended
+            && self.graph.validate(SUPPORT).is_ok()
+            && parents.contains(STOCK)
+            && (service || parents.contains(subject))
+            && [SUPPORT, INVENTORY, STOCK].iter().all(|a| self.accepted(a))
+            && parents.iter().all(|id| self.human(id) || self.accepted(id));
+        let mut records = Vec::new();
+        for input in self.policy_inputs(p, subject, sources, attempt) {
+            let record = match policy {
+                Some(prepared) => prepared.record(&input, self.revision, now),
+                None => self.engine.record(&input, self.revision, now),
+            };
+            // An all-allow provider cannot manufacture a grant, remove a
+            // source restriction or widen the catalog's object boundary.
+            if record["result"]["decision"] == "allow"
+                && let Some(rights) = input["principal"]["rights"].as_array()
+            {
+                let name = &input["context"]["check"];
+                let blocked = if name == "warehouseRestriction" {
+                    !rights.is_empty()
+                } else {
+                    !rights.contains(name)
+                };
+                if blocked {
+                    records.push(
+                        json!({"subject":input["principal"]["id"],"check":"localBoundary",
+                        "revision":self.revision,"authority":"coordinator","observedAt":now,
+                        "result":Reason::Prohibited.normalized()}),
+                    );
+                }
+            }
+            records.push(record);
+        }
+        if self.minimum > self.revision || now >= self.expires {
+            records.push(json!({"subject":SUPPORT,"check":"freshness","authority":"coordinator",
+                "revision":self.revision,"observedAt":now,"result":Reason::StaleEvidence.normalized()}));
+        }
+        let results: Vec<_> = records.iter().map(|r| r["result"].clone()).collect();
         let result = combine(&results);
         let may_request = active
             && !self.personal
@@ -550,5 +619,57 @@ mod tests {
             ..g.clone()
         }];
         assert!(!workflow(&[g, g2], &steps, Some(&digest(&steps).unwrap()), 1).unwrap());
+    }
+
+    #[test]
+    fn removing_warehouse_rights_never_expands_ordinary_access() -> Result<()> {
+        // Generate all 8 DAGs over three additional restrictive ancestors
+        // and independently toggle each grant. The stock path stays live.
+        let fixture = &serde_json::from_str::<Value>(crate::contract::CASES)?["fixture"];
+        let proposal: Proposal = serde_json::from_value(json!({
+            "requestKey":"trial","action":fixture["action"],"arguments":fixture["arguments"],
+            "target":fixture["target"],"purpose":fixture["purpose"]
+        }))?;
+        let ids = ["user/sam", "user/jo", "user/ren"];
+        for edges in 0..8 {
+            let mut a = Authority::fixture(fixture, Engine::Cel)?;
+            for (i, id) in ids.iter().enumerate() {
+                a.graph.roots.insert(id.to_string());
+                let source = if edges & (1 << i) != 0 {
+                    STOCK
+                } else {
+                    SUPPORT
+                };
+                a.graph
+                    .parents
+                    .entry(source.to_owned())
+                    .or_default()
+                    .push(Parent {
+                        id: id.to_string(),
+                        role: Role::Restrictive,
+                        duties: Set::new(),
+                    });
+            }
+            let mut allowed = [false; 8];
+            for (mask, result) in allowed.iter_mut().enumerate() {
+                for (i, id) in ids.iter().enumerate() {
+                    let rights = a.warehouses.entry(id.to_string()).or_default();
+                    rights.clear();
+                    if mask & (1 << i) != 0 {
+                        rights.insert("West".to_string());
+                    }
+                }
+                let d = a.evaluate(&proposal, "user/ana", &Set::new(), "pod/p7", 1);
+                assert!(d.active);
+                *result = d.result["decision"] == "allow";
+                assert_eq!(*result, mask == 7);
+            }
+            for mask in 0..8 {
+                for bit in 0..3 {
+                    assert!(allowed[mask] || !allowed[mask & !(1 << bit)]);
+                }
+            }
+        }
+        Ok(())
     }
 }
