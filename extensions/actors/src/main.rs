@@ -1,0 +1,63 @@
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use litek8s_actors::{
+    connector, contract, coordinator, harness, inventory, pilot, rehearsal, runner,
+};
+use serde_json::json;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Run one independent actor component or a disposable offline trial"
+)]
+struct Args {
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(clap::Args)]
+struct Config {
+    #[arg(long)]
+    config: PathBuf,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Check fixture and schema integrity. Does not open a journal.
+    Contract,
+    /// Run both policy catalogs, all harness fixtures and the scripted D1–D4 pilot.
+    Rehearse,
+    /// Inspect the selected coordinator profile without starting services.
+    Preflight(Config),
+    /// Private actor HTTPS and MCP endpoints.
+    Coordinator(Config),
+    /// Reconcile assignments in one dedicated Job namespace.
+    Runner(Config),
+    /// One request-bound inventory route.
+    Connector(Config),
+    /// Trusted gateway-side projection verifier and request signer.
+    Bridge(Config),
+    /// Synthetic inventory with a separate receipt database.
+    Inventory(Config),
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn main() -> Result<()> {
+    let output = match Args::parse().command {
+        Command::Contract => {
+            let suite = contract::verify_cases(contract::CASES)?;
+            json!({"version":suite["version"],"cases":suite["cases"].as_array().unwrap().len()})
+        }
+        Command::Rehearse => {
+            json!({"actors":rehearsal::rehearse()?,"harness":harness::rehearse()?,"pilot":pilot::rehearse()?})
+        }
+        Command::Preflight(c) => coordinator::preflight(&c.config)?,
+        Command::Coordinator(c) => return coordinator::run(&c.config).await,
+        Command::Runner(c) => return runner::run(&c.config).await,
+        Command::Connector(c) => return connector::run(&c.config).await,
+        Command::Bridge(c) => return runner::gateway::run(&c.config).await,
+        Command::Inventory(c) => return inventory::run(&c.config).await,
+    };
+    println!("{}", serde_json::to_string_pretty(&output)?);
+    Ok(())
+}
