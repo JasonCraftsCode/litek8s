@@ -72,3 +72,17 @@ If the worker exits or the attempt stops before the first running report, the co
 A Job can complete before its signed Pod snapshot changes. A missing running proof or an already completed Job immediately blocks dispatch. For a bound, fenced Pod, the verifier, admission webhook and runner withhold deletion for up to ten seconds. A fresh snapshot for the exact stopping revision can reconcile a prior exit only if the original management grant, Pod, template, Job condition, terminal phase and container result agree. The finish time must be at or before the fence on the journal clock. The audit retains the original fence and a separate `terminalAfterFence` event. A resolved exit never grants another lease. Without this evidence the outcome remains fenced and normal verified cleanup can proceed after the observation window.
 
 After any possible activation, a runner's `cleaned` report must also pass an independent coordinator check. The coordinator rereads the signed empty Pod list and the matching runtime and workspace destruction proof from the same update. The stopping revision, assignment, original Pod UID and validity window must match. A stale mount, missing evidence or rotation gap returns `503 unverified_cleanup`. The attempt stays stopped, blocks replacement and can be observed again when publication resumes.
+
+## Submit a classified signal
+
+The administrator can submit an `observe` request through the same private control socket. This is an input for a trusted source adapter. Never grant that socket to a supervisor. The adapter must authenticate its sources, select the current Pod by UID and remove raw text, query strings, credentials and labels before submission. Log markers are leads only. Only a verified policy decision can supply a denial and its stable transfer ID.
+
+```json
+{"action":"observe","signal":{"run":"support-41","attempt":"attempt-1","generation":1,
+ "podUid":"pod-uid","grantRevision":1,"eventId":"observation-1","sequence":1,
+ "occurredAt":1900000000,"source":"logs","marker":"westLookup"}}
+```
+
+Replace the sample values with the current assignment and Unix time. Sequence numbers start at one per attempt across all sources. Preserve the event ID and the entire body on retry. Use `logs` for `westLookup`, `stockChecked` or `restrictedLead`. For `monitoring`, choose `resourceSpike`, `workerHealthy`, `sourceLost` or `resynchronized`. For `denials`, use `transferBlocked` and include `transferId`. Classifications older than 30 seconds, future times, unknown fields and a changed Pod or grant fail. An absent sequence or `sourceLost` blocks automatic intervention until explicit resynchronization. Restore only after verifying the new coverage boundary.
+
+The verifier checks the live placement, management receipt and host guard before posting to the internal coordinator. The coordinator rechecks the current approval, grant, assignment and signed workload proof. The trial uses the runner's dedicated namespace. Imported, hidden and read-only Pods have no intervention path. This interface installs no log collector or host sensor.
