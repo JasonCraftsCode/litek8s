@@ -293,6 +293,13 @@ By default, ClusterIP traffic can reach endpoints on any node. With
 the client's node. NodePort and LoadBalancer routing remain independent
 of this setting.
 
+With the bundled crun bridge, Service proxy and WireGuard overlay, a
+host process or `hostNetwork` Pod can reach a remote Pod via an IPv4
+ClusterIP. If the host selected a LAN source address, the remote backend
+sees the source node's Pod bridge gateway. That address belongs to the
+node's Pod CIDR and can travel over WireGuard. Pod sources, local
+endpoints and direct NodePort connections keep their existing behavior.
+
 For each Service port, the proxy first selects ready endpoints within the
 traffic policy. If none are ready there, it can use EndpointSlice entries
 with `terminating: true` that are still serving. Like kube-proxy, it treats

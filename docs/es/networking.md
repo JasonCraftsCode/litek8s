@@ -305,6 +305,14 @@ cualquier nodo. Con `internalTrafficPolicy: Local`, el proxy integrado usa
 solo los endpoints del nodo del cliente. Este ajuste no afecta al
 enrutamiento de NodePort ni de LoadBalancer.
 
+Con el puente de crun, el proxy de Services y la red WireGuard integrados,
+un proceso del host o un Pod con `hostNetwork` puede acceder a un Pod
+remoto mediante una ClusterIP IPv4. Si el host eligió una dirección de
+origen de la LAN, el destino remoto ve la puerta de enlace del puente de
+Pods del nodo de origen. Esa dirección pertenece al CIDR de Pods del nodo
+y puede circular por WireGuard. Se conserva el comportamiento de los
+orígenes de Pod, los destinos locales y las conexiones directas a NodePort.
+
 Para cada puerto del Service, el proxy elige primero los endpoints listos
 permitidos por la política de tráfico. Si ninguno está listo en ese ámbito,
 puede usar entradas de EndpointSlice con `terminating: true` que aún

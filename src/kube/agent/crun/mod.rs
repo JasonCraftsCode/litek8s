@@ -444,7 +444,9 @@ impl CrunPods {
     /// Set up the runtime under `node_dir`: directories, the bridge for the
     /// node's `pod_cidr` (a block of `cluster_cidr`) and its rules, and
     /// watches on containers that kept running while the agent was away.
-    pub(super) async fn new(node_dir: &Path, pod_cidr: &str, cluster_cidr: &str, mtu: u32, cni: Option<cni::Network>) -> Result<Self> {
+    pub(super) async fn new(
+        node_dir: &Path, pod_cidr: &str, cluster_cidr: &str, mtu: u32, cni: Option<cni::Network>, overlay_services: bool,
+    ) -> Result<Self> {
         available().map_err(anyhow::Error::msg)?;
         let root = node_dir.join("crun");
         std::fs::create_dir_all(root.join("volumes"))?;
@@ -460,7 +462,7 @@ impl CrunPods {
             let _ = std::fs::write(format!("/proc/sys/net/ipv6/conf/{}/disable_ipv6", net::BRIDGE), "1");
             let filter = tokio::process::Command::new("iptables-save").args(["-t", "filter"]).output().await.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
             let legacy_netpol = filter.lines().any(|l| l.starts_with(&format!(":{} ", crate::kube::agent::netpol::CHAIN)));
-            run_quiet("iptables-restore", &["--noflush"], Some(&net::base_rules(&subnet, &cluster, legacy_netpol))).await?;
+            run_quiet("iptables-restore", &["--noflush"], Some(&net::base_rules(&subnet, &cluster, legacy_netpol, overlay_services))).await?;
             run_quiet("sh", &["-c", crate::kube::agent::netpol::HOOKS], None).await?;
             run_quiet("sh", &["-c", net::HOOKS], None).await?;
             Some(Mutex::new(net::Ipam::open(&root.join("ipam"), subnet)?))

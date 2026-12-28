@@ -2686,7 +2686,8 @@ pub async fn node_agent_with_integrations(
         } else {
             None
         };
-        NodeRuntime::Crun(crun::CrunPods::new(&root_dir, &network.pod_cidr, &network.cluster_cidr, mtu, cni).await?)
+        let overlay_services = wireguard.is_some() && options.service_dataplane.is_builtin();
+        NodeRuntime::Crun(crun::CrunPods::new(&root_dir, &network.pod_cidr, &network.cluster_cidr, mtu, cni, overlay_services).await?)
     } else {
         let docker = runtime::connect_docker()?;
         docker.ping().await.context("failed to ping the Docker daemon")?;

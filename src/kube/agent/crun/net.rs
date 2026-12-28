@@ -171,16 +171,28 @@ impl Ipam {
 /// `legacy_netpol`: an older agent's NetworkPolicy chains are still in the
 /// filter table (`crate::kube::agent::netpol` moves them to mangle on its
 /// first load); until then forwarded pod traffic keeps going through them.
-pub(crate) fn base_rules(subnet: &Subnet, cluster: &Subnet, legacy_netpol: bool) -> String {
+pub(crate) fn base_rules(subnet: &Subnet, cluster: &Subnet, legacy_netpol: bool, overlay_services: bool) -> String {
     let cidr = subnet.cidr();
     let cluster = cluster.cidr();
+    // OUTPUT DNAT changes the destination after a host socket has selected
+    // its LAN source for the ClusterIP. WireGuard peers accept Pod CIDRs.
+    // Use the bridge gateway that a direct route to a remote Pod selects.
+    let host_service = if overlay_services {
+        format!(
+            "-A LITEK8S-POSTROUTING -o {} ! -s {cluster} -d {cluster} -m addrtype --src-type LOCAL \
+             -m conntrack --ctstate DNAT --ctdir ORIGINAL --ctorigdst {} -j SNAT --to-source {}\n",
+            super::super::overlay::IFACE, crate::kube::join::SERVICE_CIDR, subnet.gateway(),
+        )
+    } else {
+        String::new()
+    };
     let legacy = if legacy_netpol { format!("-A LITEK8S-FORWARD -j {}\n", crate::kube::agent::netpol::CHAIN) } else { String::new() };
     format!(
         "*nat\n\
 :LITEK8S-POSTROUTING - [0:0]\n\
 -A LITEK8S-POSTROUTING -s {cidr} ! -d {cluster} ! -o {BRIDGE} -j MASQUERADE\n\
 -A LITEK8S-POSTROUTING -s {cidr} -o {BRIDGE} -m conntrack --ctstate DNAT -j MASQUERADE\n\
-COMMIT\n\
+{host_service}COMMIT\n\
 *filter\n\
 :LITEK8S-FORWARD - [0:0]\n\
 {legacy}\
@@ -372,15 +384,35 @@ mod tests {
     }
 
     #[test]
+    fn host_clusterip_to_remote_pods_uses_the_local_pod_gateway() {
+        let subnet = Subnet::parse("10.42.7.0/24").unwrap();
+        let cluster = Subnet::parse("10.42.0.0/16").unwrap();
+        let rules = base_rules(&subnet, &cluster, false, true);
+        assert!(!base_rules(&subnet, &cluster, false, false).contains("-j SNAT"));
+        let snat = rules.lines().filter(|rule| rule.contains("-j SNAT")).collect::<Vec<_>>();
+        assert_eq!(snat.len(), 1, "host Service DNAT needs a routable return address");
+        // Keep original Pod sources, remote LAN clients, ordinary traffic
+        // and local endpoints out of the translation.
+        let rule = snat[0];
+        for part in [
+            "-A LITEK8S-POSTROUTING ", "-o litek8s-wg ", "! -s 10.42.0.0/16 ", "-d 10.42.0.0/16 ",
+            "-m addrtype --src-type LOCAL ", "--ctstate DNAT ", "--ctdir ORIGINAL ",
+            "--ctorigdst 10.43.0.0/16 ", "-j SNAT --to-source 10.42.7.1",
+        ] {
+            assert!(rule.contains(part), "missing {part:?} in {rule}");
+        }
+    }
+
+    #[test]
     fn rules_render() {
         let s = Subnet::parse("10.42.0.0/24").unwrap();
         let cluster = Subnet::parse("10.42.0.0/16").unwrap();
-        assert!(base_rules(&s, &cluster, false).contains("-A LITEK8S-POSTROUTING -s 10.42.0.0/24 ! -d 10.42.0.0/16 ! -o litek8s0 -j MASQUERADE\n"));
+        assert!(base_rules(&s, &cluster, false, false).contains("-A LITEK8S-POSTROUTING -s 10.42.0.0/24 ! -d 10.42.0.0/16 ! -o litek8s0 -j MASQUERADE\n"));
         // Policies live in the mangle table; an older agent's chain in this
         // one keeps its jump (and is not declared: that would flush it).
-        assert!(base_rules(&s, &cluster, false).contains(":LITEK8S-FORWARD - [0:0]\n-A LITEK8S-FORWARD -i litek8s0 -j ACCEPT\n"));
-        assert!(base_rules(&s, &cluster, true).contains(":LITEK8S-FORWARD - [0:0]\n-A LITEK8S-FORWARD -j LITEK8S-NETPOL\n-A LITEK8S-FORWARD -i litek8s0 -j ACCEPT\n"));
-        assert!(!base_rules(&s, &cluster, true).contains(":LITEK8S-NETPOL"));
+        assert!(base_rules(&s, &cluster, false, false).contains(":LITEK8S-FORWARD - [0:0]\n-A LITEK8S-FORWARD -i litek8s0 -j ACCEPT\n"));
+        assert!(base_rules(&s, &cluster, true, false).contains(":LITEK8S-FORWARD - [0:0]\n-A LITEK8S-FORWARD -j LITEK8S-NETPOL\n-A LITEK8S-FORWARD -i litek8s0 -j ACCEPT\n"));
+        assert!(!base_rules(&s, &cluster, true, false).contains(":LITEK8S-NETPOL"));
         let r = hostport_rules(&[(8080, "TCP".into(), "10.42.0.5".into(), 80, String::new()), (53, "UDP".into(), "10.42.0.6".into(), 53, "192.168.1.7".into())]);
         assert!(r.contains("-A LITEK8S-HOSTPORTS -p tcp -m tcp --dport 8080 -j DNAT --to-destination 10.42.0.5:80\n"));
         assert!(r.contains("-A LITEK8S-HOSTPORTS -d 192.168.1.7/32 -p udp -m udp --dport 53 -j DNAT --to-destination 10.42.0.6:53\n"));
