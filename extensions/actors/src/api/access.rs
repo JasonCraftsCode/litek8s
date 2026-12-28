@@ -164,6 +164,18 @@ impl App {
         }
     }
 
+    fn enrollment<T>(
+        &self,
+        tenant: &str,
+        now: u64,
+        action: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        match &self.handler {
+            Endpoint::Local(_) => action(),
+            Endpoint::Site(site) => site.enrollment(tenant, now, action),
+        }
+    }
+
     fn apply(
         &self,
         purpose: Purpose,
@@ -185,7 +197,9 @@ impl App {
                 let Some(subject) = single_string(&body, "subject") else {
                     return Ok(forbidden());
                 };
-                let Some((token, expires_at)) = self.directory.invite(&caller, subject, now)?
+                let Some((token, expires_at)) = self.enrollment(&caller.tenant, now, || {
+                    self.directory.invite(&caller, subject, now)
+                })?
                 else {
                     return Ok(forbidden());
                 };
@@ -198,7 +212,9 @@ impl App {
                 let Some(token) = single_string(&body, "token") else {
                     return Ok(forbidden());
                 };
-                if !self.directory.accept(&caller, leaf, token, now)? {
+                if !self.enrollment(&caller.tenant, now, || {
+                    self.directory.accept(&caller, leaf, token, now)
+                })? {
                     return Ok(forbidden());
                 }
                 return Ok((StatusCode::OK, json!({"accepted":true})));

@@ -82,6 +82,8 @@ struct Settings {
     departure_key: Option<ed25519_dalek::VerifyingKey>,
     #[serde(default, deserialize_with = "succession::verification_key")]
     audit_key: Option<ed25519_dalek::VerifyingKey>,
+    #[serde(default, deserialize_with = "succession::verification_key")]
+    retirement_key: Option<ed25519_dalek::VerifyingKey>,
     capture: Option<audit::Capture>,
     #[serde(default)]
     child_rights: std::collections::BTreeSet<String>,
@@ -102,6 +104,12 @@ impl Settings {
         let remote = cfg.postgres.is_some();
         #[cfg(not(feature = "postgres"))]
         let remote = false;
+        if let Some(key) = cfg.retirement_key {
+            ensure!(
+                !remote && cfg.audit_key != Some(key) && cfg.departure_key != Some(key),
+                "retirement requires independent custody and a local journal"
+            );
+        }
         ensure!(
             (cfg.database == Path::new("@postgres")) == remote,
             "PostgreSQL requires both the @postgres selector and connection settings"
@@ -281,7 +289,7 @@ impl Settings {
         let mut view = json!({"version":"v1alpha1","profile":self.profile,"tenant":self.tenant,
             "governance":if self.governance.is_some(){"personal"}else{"organizational"},"trust":"standard","audit":self.capture.as_ref().map(|v|json!(v.policy.level)).unwrap_or_else(||json!("essential")),"independentAcknowledgment":self.audit_key.is_some(),
             "authentication":"actor-mtls","policy":policy,"transport":self.transport,
-            "journal":"sqlite","placement":self.placement,
+            "retirementEnabled":self.retirement_key.is_some(),"journal":"sqlite","placement":self.placement,
             "permissions":if self.placement.is_some(){vec!["runner:Jobs","runner:ServiceAccounts","runner:SelfSubjectAccessReview","verifier:assignedPod"]}else{vec![]},
             "podManagement":self.pod_capabilities(),
             "childReservations":{"rights":self.child_rights,"execution":false},
@@ -365,6 +373,7 @@ impl Coordinator {
             engine: None,
             departure_key: None,
             audit_key: None,
+            retirement_key: None,
             capture: None,
             child_rights: Default::default(),
             policy_config: None,
@@ -392,7 +401,7 @@ impl Coordinator {
             None
         };
         if db.is_local() {
-            db.enroll(&a)?;
+            db.enroll_with_retirement_key(&a, cfg.retirement_key.as_ref())?;
         }
         db.write(&cfg.tenant, i64::try_from(identity::now()?)?, |s| {
             ensure!(
@@ -445,6 +454,26 @@ impl Coordinator {
             db: Mutex::new(db),
             cfg,
         })
+    }
+    // Invitations are held in the separate identity database. Serialize
+    // their issuance and acceptance with retirement under the journal lock.
+    pub(crate) fn enrollment<T>(
+        &self,
+        tenant: &str,
+        now: u64,
+        action: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        ensure!(self.cfg.tenant == tenant, "unknown enrollment tenant");
+        if self.cfg.retirement_key.is_none() {
+            return action();
+        }
+        self.db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal unavailable"))?
+            .write(tenant, i64::try_from(now)?, |s| {
+                ensure!(!s.locked, "enrollment locked");
+                action()
+            })
     }
     pub fn handle(&self, c: Caller, method: &str, path: &str, body: Value) -> Result<Reply> {
         self.handle_authenticated(c, method, path, body, None)

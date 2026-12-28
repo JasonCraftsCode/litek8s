@@ -384,3 +384,44 @@ fn sponsorship_rechecks_the_ordinary_denial_and_cannot_count_as_a_vote() -> Resu
     assert_eq!(c.handle(pat(true), "POST", &path, decision)?.0, 403);
     Ok(())
 }
+
+#[test]
+fn retired_or_fenced_enrollment_never_reaches_the_identity_store() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("site.json");
+    let key = hex::encode(
+        ed25519_dalek::SigningKey::from_bytes(&[33; 32])
+            .verifying_key()
+            .to_bytes(),
+    );
+    let mut site = json!({"tenant":"shop-8","profile":"management","database":"db","tlsConfig":"unused","retirementKey":key});
+    std::fs::write(&file, site.to_string())?;
+    let coordinator = Coordinator::open(Settings::load(&file)?)?;
+    assert_eq!(coordinator.cfg.integrations()["retirementEnabled"], true);
+    let now = identity::now()?;
+    assert!(coordinator.enrollment("shop-8", now, || Ok(true))?);
+    assert!(
+        coordinator
+            .enrollment("other", now, || -> Result<()> {
+                panic!("foreign enrollment")
+            })
+            .is_err()
+    );
+    let conn = rusqlite::Connection::open(dir.path().join("db"))?;
+    conn.execute("UPDATE sites SET locked=1 WHERE tenant='shop-8'", [])?;
+    assert!(
+        coordinator
+            .enrollment("shop-8", now, || -> Result<()> {
+                panic!("fenced enrollment")
+            })
+            .is_err()
+    );
+    site["auditKey"] = json!(key);
+    std::fs::write(&file, site.to_string())?;
+    assert!(Settings::load(&file).is_err());
+    site.as_object_mut().unwrap().remove("auditKey");
+    site.as_object_mut().unwrap().remove("retirementKey");
+    std::fs::write(&file, site.to_string())?;
+    assert!(Coordinator::open(Settings::load(&file)?).is_err());
+    Ok(())
+}
