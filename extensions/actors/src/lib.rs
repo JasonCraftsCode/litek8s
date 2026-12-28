@@ -20,4 +20,5 @@ pub mod rehearsal;
 pub mod relay;
 pub mod runner;
 pub mod store;
+pub mod timeline;
 pub mod witness;
