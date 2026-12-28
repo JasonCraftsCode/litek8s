@@ -54,6 +54,20 @@ impl Channel {
                 json!({"kind":"oversight.incident","severity":"critical","episode":e["episode"],
                     "revision":e["episodeRevision"],"state":e["state"],"bindingDigest":e["bindingDigest"]})
             }
+            // These are independently routed changes to monitoring authority.
+            // Never forward the registration, operator, actor or reason text.
+            Self::Health
+                if (kind == "oversightChanged"
+                    && matches!(
+                        e["reasonCode"].as_str(),
+                        Some("approved" | "revoked" | "paused" | "registration_changed")
+                    ))
+                    || (kind == "oversight" && e["action"] == "expired") =>
+            {
+                json!({"kind":"actors.alert","severity":"critical",
+                    "episode":digest(&("oversight/change@1",tenant,digest(event)?))?,
+                    "revision":1,"state":"open"})
+            }
             Self::Health
                 if kind == "oversight"
                     && matches!(
@@ -276,6 +290,12 @@ impl Outbox {
 pub async fn run(config: &Path, evidence: &Path) -> Result<Value> {
     let cfg: Config = serde_json::from_value(parse_object(&fs::read(config)?)?)?;
     ensure!(valid_id(&cfg.tenant), "invalid tenant");
+    if matches!(cfg.channel, Channel::Health | Channel::Oversight) {
+        ensure!(
+            crate::notifications::oversight_binding(&cfg.tenant)?.is_some(),
+            "no notification profile for tenant"
+        );
+    }
     let base = config.parent().context("missing configuration directory")?;
     let key = VerifyingKey::from_bytes(
         &hex::decode(&cfg.witness_key)?

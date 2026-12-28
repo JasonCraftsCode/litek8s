@@ -50,7 +50,7 @@ The `billing` channel posts final inventory units and integer millionths to `/v1
 
 ### Oversight and coverage notices
 
-Use distinct databases and client certificates for two channels into the [private sender](NOTIFICATIONS.md). The `oversight` channel publishes authorized incident openings and resolutions as `oversight.incident`. The `health` channel publishes coverage loss, restoration and overdue reviews as `actors.alert` to an independent responder. The sender selects the destination from the certificate and approved plan. The relay omits workload details, log text and contact information.
+Use distinct databases and client certificates for two channels into the [private sender](NOTIFICATIONS.md). The `oversight` channel publishes authorized incident openings and resolutions as `oversight.incident`. The `health` channel publishes changes and expiry of monitoring permissions, coverage loss, restoration and overdue reviews as `actors.alert` to an independent responder. The sender selects the destination from the certificate and approved plan. The relay omits workload details, log text and contact information.
 
 ```json
 {"tenant":"shop-8","channel":"oversight","database":"incidents.db",

@@ -267,3 +267,27 @@ fn overdue_review_has_one_independent_alert_even_after_supervisor_withdrawal() -
     }
     Ok(())
 }
+
+#[test]
+fn expiration_emits_one_change_notice_without_reauthorizing_a_supervisor() -> Result<()> {
+    let (mut db, _) = setup(Path::new(":memory:"))?;
+    for now in [999, 1000, 1100] {
+        db.write(SHOP, now, |s| {
+            s.escalate_oversight()?;
+            let count = s.events(0)?["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["event"]["evidence"]["action"] == "expired")
+                .count();
+            assert_eq!(count, usize::from(now >= 1000));
+            assert_eq!(
+                s.a.oversight_for("service/watch", s.generation, now)
+                    .is_none(),
+                now >= 1000
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}

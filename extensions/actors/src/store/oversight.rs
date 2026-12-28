@@ -78,6 +78,25 @@ impl Site<'_> {
         if self.a.oversight.is_empty() {
             return Ok(());
         }
+        for entry in self.a.oversight.values() {
+            let Some(active) = &entry.current else {
+                continue;
+            };
+            let grant = &active.proposal.assignment;
+            if self.now < grant.expires_at {
+                continue;
+            }
+            let already:bool=self.db.query_row("SELECT EXISTS(SELECT 1 FROM audit WHERE tenant=?1
+                AND json_extract(payload,'$.kind')='oversight'
+                AND json_extract(payload,'$.evidence.assignment')=?2 AND json_extract(payload,'$.evidence.revision')=?3
+                AND json_extract(payload,'$.evidence.action')='expired')",
+                params![self.a.tenant,grant.id,i64::try_from(grant.revision)?],|r|r.get(0))?;
+            if !already {
+                self.event("oversight",json!({"action":"expired","by":"coordinator","assignment":grant.id,
+                  "supervisor":grant.supervisor,"revision":grant.revision,"reasonCode":"assignment_expired",
+                  "explanation":"The monitoring grant expired. Existing holds still require review."}))?;
+            }
+        }
         let mut query=self.db.prepare("SELECT h.payload FROM audit h WHERE h.tenant=?1
             AND json_extract(h.payload,'$.kind')='oversight'
             AND json_extract(h.payload,'$.evidence.action')='held'

@@ -165,6 +165,21 @@ impl<'a> Replay<'a> {
         );
         let who = token(e, "by")?;
         match action {
+            "expired" => {
+                let id = hash(e, "assignment")?;
+                let grant = self.grants.remove(id).context("expiry without a grant")?;
+                ensure!(
+                    who == "coordinator"
+                        && reason == "assignment_expired"
+                        && at >= grant.expires_at
+                        && e["supervisor"] == grant.supervisor
+                        && e["revision"] == grant.revision,
+                    "invalid expiry"
+                );
+                return Ok(
+                    "Monitoring access expired. Independent review of outstanding holds is still required.",
+                );
+            }
             "refused" if refused(reason) => {
                 ensure!(
                     matches!(

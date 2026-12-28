@@ -50,7 +50,7 @@ El canal `billing` envía las unidades finales y millonésimas enteras a `/v1alp
 
 ### Avisos de supervisión y cobertura
 
-Usa dos bases y dos certificados de cliente distintos para [el emisor privado](NOTIFICATIONS.es.md). El canal `oversight` publica el inicio y cierre de incidentes autorizados como `oversight.incident`. El canal `health` envía pérdidas y recuperaciones de cobertura y revisiones vencidas como `actors.alert` al responsable independiente. El emisor resuelve el destino a partir del certificado y el plan aprobado. El relé omite los datos de la carga, el texto de los registros y los datos de contacto.
+Usa dos bases y dos certificados de cliente distintos para [el emisor privado](NOTIFICATIONS.es.md). El canal `oversight` publica el inicio y cierre de incidentes autorizados como `oversight.incident`. El canal `health` envía cambios y vencimientos de permisos de supervisión, pérdidas y recuperaciones de cobertura y revisiones vencidas como `actors.alert` al responsable independiente. El emisor resuelve el destino a partir del certificado y el plan aprobado. El relé omite los datos de la carga, el texto de los registros y los datos de contacto.
 
 ```json
 {"tenant":"shop-8","channel":"oversight","database":"incidents.db",

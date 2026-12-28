@@ -403,7 +403,8 @@ def recovery(binary):
                 send(i)
             require(not t.request("lee", "requests").get("incidents"), "hold during loss of evidence")
             export(t)
-            publish(t, "health", 1)
+            # Three independent notices about the approved observers plus the coverage alert.
+            publish(t, "health", 4)
             publish(t, "oversight", 0)
             send(5, "resynchronized")
             send(6)
@@ -428,7 +429,7 @@ def recovery(binary):
             publish(t, "health", 1)
             publish(t, "health", 0)
             with sqlite3.connect(t.root / "health.db") as db:
-                require(db.execute("SELECT count(*),count(DISTINCT deliveryRef) FROM receipts").fetchone() == (2, 1),
+                require(db.execute("SELECT count(*),count(DISTINCT deliveryRef) FROM receipts").fetchone() == (5, 4),
                         "restoration failed to close original health episode")
         report = reconstruct(t, public)
         gap, = report["gaps"]
