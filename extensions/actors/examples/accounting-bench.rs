@@ -123,11 +123,12 @@ fn wait(deadline: Instant) {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    ensure!(
+        cfg!(all(actors_optimized_release, not(debug_assertions))),
+        "measurements require an optimized --release build"
+    );
     let n = match args.as_slice() {
-        [] => {
-            ensure!(!cfg!(debug_assertions), "use --release for a full run");
-            COUNT
-        }
+        [] => COUNT,
         [flag] if flag == "--smoke" => 10,
         _ => anyhow::bail!("expected no options or --smoke"),
     };

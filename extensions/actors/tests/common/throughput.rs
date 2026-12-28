@@ -232,6 +232,10 @@ fn cpu_seconds(pid: u32) -> Result<f64> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn protected_write_and_direct_inventory() -> Result<()> {
+    ensure!(
+        cfg!(all(actors_optimized_release, not(debug_assertions))),
+        "measurements require an optimized --release build"
+    );
     let _guard = agentgateway::SITES.lock().await;
     let count = match std::env::var_os("ACTORS_LOAD") {
         None => 25,

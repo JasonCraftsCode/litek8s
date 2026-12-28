@@ -178,6 +178,10 @@ fn ready(value: &Value, pod: &Value) -> bool {
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn run() -> Result<()> {
+    ensure!(
+        cfg!(all(actors_optimized_release, not(debug_assertions))),
+        "measurements require an optimized --release build"
+    );
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut args = std::env::args().skip(1);
     let port: u16 = args.next().context("loopback port")?.parse()?;

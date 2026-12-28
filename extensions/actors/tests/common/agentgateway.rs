@@ -139,6 +139,10 @@ async fn real_gateway_to_private_inventory() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compare_gateway_routes() -> Result<()> {
+    ensure!(
+        cfg!(all(actors_optimized_release, not(debug_assertions))),
+        "measurements require an optimized --release build"
+    );
     if std::env::var_os(direct::CHILD).is_some() {
         return direct::run().await;
     }

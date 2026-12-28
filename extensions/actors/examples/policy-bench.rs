@@ -253,7 +253,10 @@ fn idle(seconds: u64) -> Result<Value> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    ensure!(!cfg!(debug_assertions), "run policy-bench with --release");
+    ensure!(
+        cfg!(all(actors_optimized_release, not(debug_assertions))),
+        "measurements require an optimized --release build"
+    );
     // Match the coordinator and shadow trial. Cedar checks the available
     // stack, which can be too small on the initial thread of a musl process.
     thread::Builder::new()

@@ -358,8 +358,11 @@ fn measure(
             "senderBytes":fs::metadata(d.join("sender.db"))?.len(),"receiverBytes":fs::metadata(d.join("sink.db"))?.len()}),
         )
     };
-    let idle = sample()?;
-    let start = Instant::now();
+    // Exercise both binding states on all builds. Only release runs collect
+    // memory and latency or emit a benchmark record.
+    let measure = cfg!(all(actors_optimized_release, not(debug_assertions)));
+    let idle = measure.then(sample).transpose()?;
+    let start = measure.then(Instant::now);
     let mut midway = json!(null);
     for i in 0..COUNT {
         publisher.request(
@@ -368,18 +371,21 @@ fn measure(
             "severity":"critical","revision":1,"state":"open"}),
             if enabled { 200 } else { 403 },
         )?;
-        if i == COUNT / 2 {
+        if measure && i == COUNT / 2 {
             midway = sample()?;
         }
     }
-    let submitted = start.elapsed().as_micros();
+    let submitted = start.map(|t| t.elapsed().as_micros());
     let sent = if enabled { COUNT } else { 0 };
     receipts(d, sent)?;
     let status = admin.request("status", &json!({}), 200)?;
-    let finished = start.elapsed().as_micros();
+    let finished = start.map(|t| t.elapsed().as_micros());
     let queued = status["health"]["queued"].as_u64().context("queue depth")?;
     assert_eq!(queued, 4 * sent as u64);
     assert_eq!(status["spentUnits"]["total"], sent);
+    if !measure {
+        return Ok(());
+    }
     let report = json!({"target":std::env::consts::ARCH,"os":std::env::consts::OS,
         "debug":cfg!(debug_assertions),"bindingEnabled":enabled,"submitted":COUNT,"received":sent,
         "idle":idle,"during":midway,"after":sample()?,"submitMicros":submitted,"receiptAndStatusMicros":finished,
