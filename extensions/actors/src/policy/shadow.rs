@@ -9,8 +9,7 @@ use super::{Binding, Catalog, CatalogSpec, Check, Engine, Evidence, Prepared};
 use crate::{
     api::parse_object,
     contract::{CASES, digest, verify_cases},
-    domain::Authority,
-    rehearsal::proposal,
+    domain::{Authority, STOCK, SUPPORT},
 };
 
 /// Parse the same closed catalog file used by the coordinator.
@@ -23,12 +22,23 @@ pub fn local_catalog(bytes: &[u8]) -> Result<CatalogSpec> {
 /// subject type, granted and missing rights, both warehouses and two amounts.
 pub fn shadow_report(current: CatalogSpec, candidate: CatalogSpec) -> Result<Value> {
     let suite = verify_cases(CASES)?;
-    let f = &suite["fixture"];
+    let authority = Authority::fixture(&suite["fixture"], Engine::Cel)?;
+    shadow_for(&authority, current, candidate)
+}
+
+/// Compare both engines and a rollback with tenant-local customer, owner,
+/// reviewer and inventory identifiers from the journal. A negative probe can
+/// exercise an ungranted right even when no sponsor is installed.
+pub(crate) fn shadow_for(
+    authority: &Authority,
+    current: CatalogSpec,
+    candidate: CatalogSpec,
+) -> Result<Value> {
     ensure!(
-        current.tenant == f["tenant"]
+        current.tenant == authority.tenant
             && current.tenant == candidate.tenant
             && candidate.revision > current.revision,
-        "expected the same synthetic tenant and a newer revision"
+        "expected the enrolled tenant and a newer revision"
     );
     let mut rollback = current.clone();
     rollback.revision = candidate
@@ -51,8 +61,13 @@ pub fn shadow_report(current: CatalogSpec, candidate: CatalogSpec) -> Result<Val
         catalog,
         evidence: &evidence,
     });
-    let authority = Authority::fixture(f, Engine::Cel)?;
-    let mut p = proposal(f)?;
+    let mut p = authority.catalog_probe()?;
+    let customer = authority.customer();
+    let reviewer = authority
+        .reviewers
+        .first()
+        .context("no eligible reviewer")?;
+    let owner = authority.owners.get(SUPPORT).context("no accepted owner")?;
     let mut coverage = Vec::new();
     let mut mismatches = Vec::new();
     let mut probes = 0;
@@ -65,12 +80,12 @@ pub fn shadow_report(current: CatalogSpec, candidate: CatalogSpec) -> Result<Val
             .find(|r| r.subject_type == kind && r.check == check)
             .context("missing candidate assignment")?;
         let subject = match (kind, check) {
-            ("human", Check::MayReview) => &f["reviewer"],
-            ("human", Check::MaySponsor) => &f["sponsor"],
-            ("human", Check::MayAcceptOwnership) => &f["owner"],
-            ("human", _) => &f["initiator"],
-            ("agent", _) => &f["actor"],
-            ("service", _) => &f["parents"][1],
+            ("human", Check::MayReview) => reviewer.as_str(),
+            ("human", Check::MaySponsor) => authority.sponsors.first().unwrap_or(reviewer).as_str(),
+            ("human", Check::MayAcceptOwnership) => owner.as_str(),
+            ("human", _) => customer,
+            ("agent", _) => SUPPORT,
+            ("service", _) => STOCK,
             _ => anyhow::bail!("unknown subject type"),
         };
         let sets = match check {
@@ -87,7 +102,7 @@ pub fn shadow_report(current: CatalogSpec, candidate: CatalogSpec) -> Result<Val
                 for set in &sets {
                     let principal = json!({"type":kind,"id":subject,(check.collection()):set});
                     let input =
-                        authority.policy_input(&p, "user/ana", check.name(), principal, "shadow");
+                        authority.policy_input(&p, customer, check.name(), principal, "shadow");
                     let results = policies.each_ref().map(|policy| {
                         policy.record(&input, authority.revision, 0)["result"].take()
                     });
@@ -174,6 +189,38 @@ mod tests {
                     .all(|a| a["probes"] == 12)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn management_probes_use_the_enrolled_tenant_and_order() -> Result<()> {
+        let site: crate::domain::directory::SiteDirectory =
+            serde_json::from_slice(include_bytes!("../../policies/directory.example.json"))?;
+        let mut authority = site.enroll("north", Engine::Cel)?;
+        authority.owners.insert(SUPPORT.into(), "user/owner".into());
+        let current = CatalogSpec::starter("north", 1, Engine::Cel, authority.reviewers.clone());
+        let mut next = CatalogSpec::starter("north", 2, Engine::Cel, authority.reviewers.clone());
+        let row = next
+            .assignments
+            .iter_mut()
+            .find(|row| row.check == Check::MayReview)
+            .unwrap();
+        row.binding = Binding::Cel {
+            format: Format::CelExpression,
+            source: r#"resource.order == "R-north" && context.tenant == "north" && context.initiator == "user/customer" && principal.id == "user/reviewer""#.into(),
+        };
+        assert!(shadow_report(current.clone(), next.clone()).is_err());
+        let report = shadow_for(&authority, current, next)?;
+        assert_eq!(report["tenant"], "north");
+        assert!(
+            report["mismatches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["check"] == "mayReview"
+                    && v["candidate"]["decision"] == "allow"
+                    && v["current"]["decision"] == "deny")
+        );
         Ok(())
     }
 

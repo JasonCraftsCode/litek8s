@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     domain::governance::Installed,
-    policy::{Catalog, CatalogSpec, Change, Checkpoint, Evidence, Prepared, shadow_report},
+    policy::{Catalog, CatalogSpec, Change, Checkpoint, Evidence, Prepared, shadow_for},
 };
 use std::collections::BTreeMap;
 
@@ -52,7 +52,7 @@ fn compare(
     );
     let current = runtime.active(&s.a)?;
     let proposed = Catalog::compile(candidate.clone(), &BTreeMap::new())?;
-    let shadow = shadow_report(prior.clone(), candidate.clone())?;
+    let shadow = shadow_for(&s.a, prior.clone(), candidate.clone())?;
     let evidence = Evidence::default();
     let active = Prepared {
         catalog: &current,

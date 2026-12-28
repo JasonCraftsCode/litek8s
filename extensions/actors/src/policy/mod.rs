@@ -271,4 +271,5 @@ mod tests;
 mod replacement;
 
 mod shadow;
+pub(crate) use shadow::shadow_for;
 pub use shadow::{local_catalog, shadow_report};
