@@ -1720,6 +1720,53 @@ mod tests {
         Ok((claim, pv))
     }
 
+    fn bound_consumer(driver_spec: Option<Value>) -> anyhow::Result<ApiState> {
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.test_enable_csi();
+        let (claim, pv) = claim_and_volume(&api, "ReadWriteOnce")?;
+        bind(&api, &claim, pv)?;
+        if let Some(spec) = driver_spec {
+            api.create_object(GROUP, "csidrivers", None, json!({
+                "metadata": {"name": "test.csi"}, "spec": spec
+            }))?;
+        }
+        let node = api.create_object("", "nodes", None, json!({"metadata": {"name": "work"}}))?;
+        util::write_status(&api, "", "nodes", &node, json!({
+            "conditions": [{"type": "Ready", "status": "True"}]
+        }))?;
+        api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "consumer"},
+            "spec": {"containers": [{"name": "app", "image": "busybox"}],
+                "volumes": [{"name": "disk", "persistentVolumeClaim": {"claimName": "data"}}]}
+        }))?;
+        Ok(api)
+    }
+
+    #[test]
+    fn bound_csi_volume_opt_in_names_the_missing_driver_until_registration() -> anyhow::Result<()> {
+        use super::super::scheduler::{Outcome, schedule};
+        let api = bound_consumer(Some(json!({"preventPodSchedulingIfMissing": true})))?;
+        let mut node = api.create_object(GROUP, "csinodes", None, json!({
+            "metadata": {"name": "work"}, "spec": {"drivers": [{"name": "other.csi", "nodeID": "work"}]}
+        }))?;
+        assert!(matches!(schedule(&api, "default", "consumer")?, Outcome::Unschedulable));
+        let pod = api.get_object("", "pods", "default", "consumer").unwrap();
+        assert!(s(&pod, "/spec/nodeName").is_empty());
+        let events = api.store().list("", "events", Some("default")).0;
+        assert!(events.iter().any(|event| event["reason"] == "FailedScheduling"
+            && event["involvedObject"]["uid"] == pod["metadata"]["uid"]
+            && s(event, "/message").contains("test.csi CSI driver is not installed on the node")), "{events:?}");
+
+        node["spec"]["drivers"][0]["name"] = json!("test.csi");
+        api.update_object(GROUP, "csinodes", node)?;
+        assert!(matches!(schedule(&api, "default", "consumer")?, Outcome::Done));
+        reconcile_volume(&api, "disk")?;
+        let attachments = api.store().list(GROUP, "volumeattachments", None).0;
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0]["spec"]["nodeName"], "work");
+        Ok(())
+    }
+
     #[test]
     fn a_stale_local_provisioner_annotation_does_not_override_the_class() -> anyhow::Result<()> {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;

@@ -827,19 +827,25 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         claims: Vec<Value>,
     }
     let mut best: Option<Placement> = None;
-    let volume_constraints = |node: &Value| {
+    let volume_constraints = |node: &Value| -> Result<(), String> {
         let node_name = util::name(node);
         if local_volumes.iter().any(|pv| local_volume::backing(pv).is_none_or(|source| !source.fits_node(pv, node))) {
-            return Err("node(s) had volume node affinity conflict");
+            return Err("node(s) had volume node affinity conflict".into());
         }
         if delayed.plan(node).is_none() {
-            return Err("node(s) did not find available persistent volumes to bind");
+            return Err("node(s) did not find available persistent volumes to bind".into());
         }
         if unbound.iter().any(|(_, class)| !local_provisioning_fits_node(class, node)) {
-            return Err("node did not support local provisioning topology");
+            return Err("node did not support local provisioning topology".into());
         }
-        if external_bound.iter().any(|pv| !volume_fits_node(pv, node) || !super::csi::driver_on_node(api, &node_name, super::csi::driver(pv))) {
-            return Err("node did not support the bound CSI volume's topology or driver");
+        for pv in &external_bound {
+            if !volume_fits_node(pv, node) {
+                return Err("node(s) had volume node affinity conflict".into());
+            }
+            let driver = super::csi::driver(pv);
+            if !super::csi::driver_on_node(api, &node_name, driver) {
+                return Err(format!("{driver} CSI driver is not installed on the node"));
+            }
         }
         if external_waiting.iter().any(|(claim, class)| {
             let selected = super::csi::selected_node(claim);
@@ -847,7 +853,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
                 || !storage_topology_fits(class, node)
                 || !super::csi::driver_on_node(api, &node_name, s(class, "/provisioner"))
         }) {
-            return Err("node did not support delayed CSI provisioning");
+            return Err("node did not support delayed CSI provisioning".into());
         }
         Ok(())
     };
@@ -858,7 +864,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             continue;
         }
         if let Err(reason) = volume_constraints(node) {
-            reasons.push(reason.into());
+            reasons.push(reason);
             continue;
         }
         if let Err(reason) = node_fits_constraints(&spec, node, daemon) {
