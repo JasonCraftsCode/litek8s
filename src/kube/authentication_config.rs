@@ -130,6 +130,8 @@ pub(super) struct Active {
 pub(super) struct Configuration {
     active: RwLock<Arc<Active>>,
     failed: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    checks: std::sync::atomic::AtomicUsize,
 }
 
 impl Configuration {
@@ -137,6 +139,8 @@ impl Configuration {
         Ok(Arc::new(Self {
             active: RwLock::new(Arc::new(Active::parse(&read_config(path)?)?)),
             failed: false.into(),
+            #[cfg(test)]
+            checks: Default::default(),
         }))
     }
 
@@ -165,6 +169,8 @@ impl Configuration {
                 // A link may have changed between resolution and subscription.
                 continue;
             }
+            #[cfg(test)]
+            self.checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let current = std::fs::metadata(&path).ok().map(|m|
                 (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec(), m.mtime(), m.mtime_nsec()));
             if current.is_some() && stamp == current && previous.is_some() {
@@ -483,6 +489,37 @@ fn strings(value: Val) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn spec18_quiet_auth() -> Result<()> {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("auth.yaml");
+        let yaml = "apiVersion: apiserver.config.k8s.io/v1beta1\nkind: AuthenticationConfiguration\nanonymous:\n  enabled: true\n";
+        std::fs::write(&path, yaml)?;
+        let config = Configuration::load(&path)?;
+        let task = tokio::spawn(config.clone().follow(path.clone()));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while config.checks.load(Ordering::Relaxed) == 0 { tokio::task::yield_now().await; }
+        }).await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        config.checks.store(0, Ordering::Relaxed);
+        tokio::time::sleep(crate::kube::agent::quiet_tests::window()).await;
+        let checks = config.checks.load(Ordering::Relaxed);
+        let start = std::time::Instant::now();
+        let next = path.with_extension("next");
+        std::fs::write(&next, yaml.replace("true", "false"))?;
+        std::fs::rename(next, &path)?;
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while config.snapshot().anonymous.as_ref().unwrap().enabled {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }).await?;
+        println!("spec18-quiet {}", json!({"case":"auth","metadata_checks":checks,"reload_us":start.elapsed().as_micros()}));
+        task.abort();
+        Ok(())
+    }
 
     #[test]
     fn reload_watches_the_missing_target_of_a_relative_link_chain() -> Result<()> {

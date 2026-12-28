@@ -2069,6 +2069,7 @@ mod tests {
 
 #[cfg(test)]
 mod observed_state_tests {
+    mod quiet;
     use super::*;
 
     #[test]

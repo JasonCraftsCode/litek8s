@@ -173,12 +173,24 @@ fn scan(registry: &Path, entries: &Inventory) -> Result<BTreeMap<PathBuf, Socket
 }
 
 pub(in crate::kube::agent) async fn run<R: PodRuntime>(agent: Arc<Agent<R>>) {
-    let mut link_changes = agent.subscribe_link();
+    follow_registry(
+        agent.subscribe_link(),
+        agent.csi.as_ref(),
+        agent.dra.as_ref(),
+        Path::new("/var/lib/kubelet/plugins_registry"),
+    ).await;
+}
+
+async fn follow_registry(
+    mut link_changes: tokio::sync::watch::Receiver<Option<Arc<super::super::Link>>>,
+    volumes: Option<&NodeVolumes>,
+    resources: Option<&dra::NodeResources>,
+    registry: &Path,
+) {
     let mut entries = Inventory::new();
     let mut mode = (false, false);
     let mut reports = Vec::new();
     let mut sent = None;
-    let registry = Path::new("/var/lib/kubelet/plugins_registry");
     let mut watch = Changes::default();
     let mut endpoints = Changes::default();
     let mut rescan = true;
@@ -188,13 +200,9 @@ pub(in crate::kube::agent) async fn run<R: PodRuntime>(agent: Arc<Agent<R>>) {
     let mut checked = Instant::now();
     'serve: loop {
         let link = link_changes.borrow_and_update().clone();
-        let csi = agent
-            .csi
-            .as_ref()
+        let csi = volumes
             .filter(|v| link.is_some() && v.enabled_by_server.load(Ordering::Acquire));
-        let dra = agent
-            .dra
-            .as_ref()
+        let dra = resources
             .filter(|v| v.enabled.load(Ordering::Acquire));
         let next = (csi.is_some(), dra.is_some());
         if next != mode {
@@ -385,3 +393,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod quiet;

@@ -22,6 +22,8 @@ pub(crate) mod crun;
 pub mod cdi;
 mod cni;
 mod cri;
+#[cfg(test)]
+pub(crate) mod quiet_tests;
 mod csi;
 mod device_plugin;
 mod dra;
