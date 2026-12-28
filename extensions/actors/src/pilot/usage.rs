@@ -170,6 +170,9 @@ impl Ledger {
         self.settled.insert(operation.into(), evidence);
         Ok(true)
     }
+    pub fn receipt(&self, operation: &str) -> Option<&str> {
+        self.settled.get(operation).map(|e| e.receipt.as_str())
+    }
     pub fn reserved(&self, operation: &str) -> bool {
         self.held.contains_key(operation)
     }
