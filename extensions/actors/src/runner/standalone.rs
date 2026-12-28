@@ -1,7 +1,7 @@
 //! Standalone lifecycle adapter for the fixed private-pipe probe. Included
 //! only by tests/standalone.rs. There is no runtime selector, configurable
 //! executable, protected credential, proxy listener or Kubernetes client.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use litek8s_actors::{
     contract::digest,
@@ -302,6 +302,7 @@ fn executable(pid: u32) -> Result<PathBuf> {
 }
 #[cfg(target_os = "macos")]
 fn executable(pid: u32) -> Result<PathBuf> {
+    use anyhow::Context;
     use std::os::unix::ffi::OsStrExt;
     let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     // SAFETY: a writable buffer of the exact length supplied is live until
