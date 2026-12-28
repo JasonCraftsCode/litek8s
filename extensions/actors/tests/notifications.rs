@@ -84,7 +84,7 @@ impl Peer {
     }
 }
 
-fn exercise(https: bool) -> Result<()> {
+fn exercise(https: bool, sample: Option<bool>) -> Result<()> {
     let dir = tempfile::tempdir_in("/tmp")?;
     let d = dir.path();
     fs::set_permissions(d, fs::Permissions::from_mode(0o700))?;
@@ -143,7 +143,7 @@ fn exercise(https: bool) -> Result<()> {
         {"component":"runner-health","subject":"service","role":"provider","pin":provider.pin}]);
     config["db"] = json!(d.join("sender.db"));
     drop(second);
-    let _sink = if https {
+    let sink = if https {
         let mut webhook = base;
         webhook["listen"] = json!(receive);
         webhook["sender"] = json!(delivery.pin);
@@ -170,6 +170,9 @@ fn exercise(https: bool) -> Result<()> {
     drop(first);
     let sender = start("serve", d)?;
     wait(|| TcpStream::connect(addr).is_ok())?;
+    if let Some(enabled) = sample {
+        return measure(d, enabled, &sender, &sink, &ops, &admin);
+    }
     let empty = json!({});
     let event = json!({"kind":"actors.alert","episode":"same","revision":1,"state":"open","severity":"critical"});
     peer("unregistered")?.request("events", &event, 403)?;
@@ -249,9 +252,97 @@ fn exercise(https: bool) -> Result<()> {
 
 #[test]
 fn independent_private_sender_and_unix_receiver() -> Result<()> {
-    exercise(false)
+    exercise(false, None)
 }
 #[test]
 fn independent_private_sender_and_https_receiver() -> Result<()> {
-    exercise(true)
+    exercise(true, None)
+}
+
+fn memory(pid: u32) -> Result<Value> {
+    #[cfg(target_os = "linux")]
+    {
+        let data = fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))?;
+        let read = |key: &str| -> Result<u64> {
+            let row = data
+                .lines()
+                .find_map(|line| line.strip_prefix(key))
+                .context("missing memory metric")?;
+            ensure!(row.ends_with(" kB"), "unknown memory units");
+            Ok(row
+                .split_whitespace()
+                .next()
+                .context("missing KiB")?
+                .parse()?)
+        };
+        Ok(json!({"rssKiB":read("Rss:")?,"pssKiB":read("Pss:")?}))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("/bin/ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .env_clear()
+            .output()?;
+        ensure!(output.status.success(), "sender sampling failed");
+        let rss: u64 = std::str::from_utf8(&output.stdout)?.trim().parse()?;
+        Ok(json!({"rssKiB":rss,"pssKiB":null}))
+    }
+}
+
+fn measure(
+    d: &Path,
+    enabled: bool,
+    sender: &Running,
+    sink: &Running,
+    publisher: &Peer,
+    admin: &Peer,
+) -> Result<()> {
+    const COUNT: usize = 25;
+    let change = json!({"action":"disable","disabled":!enabled});
+    let preview = admin.request("preview", &change, 200)?;
+    admin.request(
+        "apply",
+        &json!({"change":change,"review":preview["review"],"reason":"local-burst"}),
+        200,
+    )?;
+    let sample = || -> Result<Value> {
+        Ok(
+            json!({"sender":memory(sender.0.id())?,"receiver":memory(sink.0.id())?,
+            "senderBytes":fs::metadata(d.join("sender.db"))?.len(),"receiverBytes":fs::metadata(d.join("sink.db"))?.len()}),
+        )
+    };
+    let idle = sample()?;
+    let start = Instant::now();
+    let mut midway = json!(null);
+    for i in 0..COUNT {
+        publisher.request(
+            "events",
+            &json!({"kind":"actors.alert","episode":format!("burst-{i}"),
+            "severity":"critical","revision":1,"state":"open"}),
+            if enabled { 200 } else { 403 },
+        )?;
+        if i == COUNT / 2 {
+            midway = sample()?;
+        }
+    }
+    let submitted = start.elapsed().as_micros();
+    let sent = if enabled { COUNT } else { 0 };
+    receipts(d, sent)?;
+    let status = admin.request("status", &json!({}), 200)?;
+    let finished = start.elapsed().as_micros();
+    let queued = status["health"]["queued"].as_u64().context("queue depth")?;
+    assert_eq!(queued, 4 * sent as u64);
+    assert_eq!(status["spentUnits"]["total"], sent);
+    let report = json!({"target":std::env::consts::ARCH,"os":std::env::consts::OS,
+        "debug":cfg!(debug_assertions),"bindingEnabled":enabled,"submitted":COUNT,"received":sent,
+        "idle":idle,"during":midway,"after":sample()?,"submitMicros":submitted,"receiptAndStatusMicros":finished,
+        "pendingPages":queued,"reservedUnits":status["spentUnits"],"paidMicros":0});
+    println!("NOTIFY_SAMPLE {report}");
+    Ok(())
+}
+
+#[test]
+fn sender_cost_with_and_without_the_binding() -> Result<()> {
+    exercise(false, Some(false))?;
+    exercise(false, Some(true))
 }
