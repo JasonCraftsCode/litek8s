@@ -34,6 +34,17 @@ enum Command {
         #[arg(long)]
         git_sha256: String,
     },
+    /// Inventory a local Pi SDK or run the isolated scripted-provider trial with both pins.
+    PiTrial {
+        #[arg(long)]
+        node: PathBuf,
+        #[arg(long)]
+        sdk: PathBuf,
+        #[arg(long, requires = "sdk_sha256")]
+        node_sha256: Option<String>,
+        #[arg(long, requires = "node_sha256")]
+        sdk_sha256: Option<String>,
+    },
     /// Inspect the selected coordinator profile without starting services.
     Preflight(Config),
     /// Private actor HTTPS and MCP endpoints.
@@ -83,6 +94,12 @@ async fn run() -> Result<()> {
         Command::RepositoryTrial { git, git_sha256 } => {
             pilot::repository::trial(&git, &git_sha256)?
         }
+        Command::PiTrial {
+            node,
+            sdk,
+            node_sha256,
+            sdk_sha256,
+        } => harness::pi::trial(&node, &sdk, node_sha256.as_deref(), sdk_sha256.as_deref())?,
         Command::Preflight(c) => coordinator::preflight(&c.config)?,
         Command::Coordinator(c) => return coordinator::run(&c.config).await,
         Command::Worker {
