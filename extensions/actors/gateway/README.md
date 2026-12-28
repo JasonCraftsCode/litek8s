@@ -21,3 +21,12 @@ ACTORS_AGENTGATEWAY="$GATEWAY" cargo test --locked --features agentgateway-trial
 ```
 
 Check the output for one passing test. This verifies the proxy and TLS hops. A site still needs current host, admission, projection and bypass proofs. Withdraw the route and drain workers before changing credentials. Rotate the signer and gateway trust independently and repeat the denial tests.
+
+## Optional private MCP execution
+
+Enable both `--execution-mcp` on the renderer and `"executionMcp": true` in the signing adapter's configuration. Keep the same tenant, Job placement, cluster JWKS, connector and review path as HTTP. Send a projected token and JSON via `POST /v1alpha1/mcp` with `Accept: application/json, text/event-stream`. No browser origin or session header is accepted here. The signer checks the live Job before discovery and again before submission. It offers only `inventory_action`, with the exact action selected by the reviewed run. Its arguments must match the digest of the approved proposal.
+
+- With `MCP-Protocol-Version: 2025-06-18`, initialize, list tools and submit the proposal. For a pending write, repeat the same proposal with the returned `operationId` after independent review.
+- With [2026-07-28 Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http), use [sessionless discovery](https://modelcontextprotocol.io/specification/2026-07-28/server/discover) and the matching version, method, tool name and request metadata. After `input_required`, follow the [multi-round protocol](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr). Wait for independent review, use a new JSON-RPC ID, keep the arguments unchanged and echo the opaque `params.requestState`. The signed state expires within five minutes or earlier at the Job or operation deadline. It carries no authority. A stale state requires fresh discovery and the original request key.
+
+The gateway passes these HTTP requests to the signer without MCP translation. Neither profile advertises MCP tasks or OAuth. The [upstream binary trial](../tests/common/agentgateway.rs) uses separate Jobs to check replay, a changed quantity, forged state, a downgrade, key withdrawal, membership loss between rounds, cancellation and HTTP recovery. Verify exactly one claim on success and zero after withdrawal.

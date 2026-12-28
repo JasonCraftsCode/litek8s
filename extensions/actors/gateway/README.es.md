@@ -21,3 +21,12 @@ ACTORS_AGENTGATEWAY="$GATEWAY" cargo test --locked --features agentgateway-trial
 ```
 
 Comprueba que haya pasado una prueba. Se verifican el proxy y los saltos TLS. El sitio aún necesita pruebas vigentes del host, la admisión, la proyección y el bloqueo de accesos directos. Retira la ruta y detén los trabajadores antes de cambiar credenciales. Rota por separado la confianza del firmante y de la pasarela y repite las pruebas de rechazo.
+
+## Ejecución MCP privada opcional
+
+Activa `--execution-mcp` en el generador y `"executionMcp": true` en la configuración del firmante. Conserva el inquilino, la ubicación del Job, las claves JWKS del clúster, el conector y la revisión de HTTP. Envía el token proyectado y JSON mediante `POST /v1alpha1/mcp` con `Accept: application/json, text/event-stream`. Esta ruta rechaza orígenes de navegador y cabeceras de sesión. El firmante comprueba el Job vigente antes del descubrimiento y de nuevo al enviar. Solo ofrece `inventory_action` para la acción elegida en la ejecución revisada. Los argumentos deben coincidir con el resumen de la propuesta aprobada.
+
+- Con `MCP-Protocol-Version: 2025-06-18`, inicializa, enumera las herramientas y envía la propuesta. Si la escritura queda pendiente, tras la revisión independiente repite la propuesta con el `operationId` recibido.
+- Con [Streamable HTTP de 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http), usa el [descubrimiento sin sesión](https://modelcontextprotocol.io/specification/2026-07-28/server/discover) y la versión, método, nombre de herramienta y metadatos correspondientes. Tras `input_required`, sigue el [protocolo de varias rondas](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/mrtr). Espera la revisión independiente, usa otro ID JSON-RPC, conserva los argumentos y devuelve el valor opaco `params.requestState`. El estado firmado caduca en cinco minutos o antes si vence el Job o la operación. No confiere autoridad. Si caduca, repite el descubrimiento y usa la clave de solicitud original.
+
+La pasarela reenvía las solicitudes HTTP al firmante sin traducir MCP. Ninguno de los perfiles anuncia tareas MCP ni OAuth. La [prueba del binario original](../tests/common/agentgateway.rs) usa Jobs separados para comprobar repeticiones, cantidades alteradas, estado falsificado, degradación de versión, retirada de claves, pérdida de pertenencia entre rondas, cancelación y recuperación por HTTP. Verifica una sola emisión en caso de éxito y cero tras la revocación.
