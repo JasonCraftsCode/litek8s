@@ -1,0 +1,207 @@
+{
+  "revision": "dffd0594c9d05cf68d8f5d8e5f1f942886a9be1b",
+  "sourceFiles": 255,
+  "sourceManifestSha256": "7c0ea27d217986fde991dfb3a7fa917f98b39be6111799d7e098e5aca20bec4e",
+  "platform": "macOS arm64",
+  "rust": "1.99.0",
+  "tests": {
+    "defaultRust": 262,
+    "rustExample": 2,
+    "sitePython": 24,
+    "connectorWithAgentgateway": 15,
+    "kvmFixturePython": 11,
+    "failed": 0,
+    "ignored": 0
+  },
+  "additional": {
+    "allFeaturesAllTargetsClippyWithDeniedWarnings": true,
+    "postgres": "17.11",
+    "agentgateway": "1.8.1"
+  },
+  "processTrials": [
+    {
+      "profile": "management",
+      "engine": "cedar",
+      "starts": 3,
+      "claims": 0,
+      "sharing": "reviewed then revoked",
+      "rotation": "old pin refused",
+      "status": "cancelled",
+      "supportOwner": "user/ren",
+      "childReservations": 1,
+      "childExecutions": 0
+    },
+    {
+      "inventory": {
+        "closureVerified": true,
+        "deploymentEgressQualified": false,
+        "directActorWriteDenied": true,
+        "duplicateEffects": 0,
+        "level": "native",
+        "objectDecision": true,
+        "receiptVerified": true,
+        "restartVerified": true,
+        "syntheticMicros": 42
+      },
+      "unmodified": {
+        "alternatePath": true,
+        "cost": null,
+        "evidence": [
+          {
+            "access": true,
+            "status": 200
+          },
+          {
+            "access": false,
+            "status": 403
+          }
+        ],
+        "level": "unmodified",
+        "objectDecision": null,
+        "protectedRouteEnabled": false,
+        "receipt": null
+      }
+    },
+    {
+      "scope": "private coordinator profile lifecycle",
+      "baselineSha256": "d8994cd3b3bb1ea6b161fef73f3b445e67fac736b291bdce0ffe031b3b13fe77",
+      "candidateSha256": "d8994cd3b3bb1ea6b161fef73f3b445e67fac736b291bdce0ffe031b3b13fe77",
+      "binaryUpgrade": false,
+      "failedStarts": 3,
+      "prematureDowngradeDenied": true,
+      "cleanedRun": "6b8a60814e9997adb12e599f1226b54e0071e8c79ab9ff68796047b1f8433acf",
+      "activationWithheld": true,
+      "claims": 0,
+      "startupSeconds": {
+        "management": 0.055752916960045695,
+        "trustedHttp": 0.05434233299456537,
+        "drainRestart": 0.0557485839817673,
+        "rollback": 0.055218417022842914,
+        "restore": 0.05608800001209602
+      },
+      "sentinelChecks": [
+        "before",
+        "management",
+        "failedStartup",
+        "trustedHttp",
+        "drainRestart",
+        "rollback",
+        "restore",
+        "removed"
+      ],
+      "restored": "latest drained SQLite copy",
+      "removed": true,
+      "unsupported": [
+        "cluster installation and removal",
+        "cluster DNS and API downtime",
+        "Job execution",
+        "historical or unplanned restore",
+        "continuous availability"
+      ]
+    },
+    {
+      "afterRevocation": 0,
+      "redirectFollowed": false,
+      "restart": true,
+      "uniqueUpdates": 3
+    },
+    {
+      "advisory": [
+        "human",
+        "pinned-agent"
+      ],
+      "thresholdToMs": {
+        "detection": 16.579,
+        "syntheticResponderAck": 190.872,
+        "cancelApplied": 264.84,
+        "stopVerified": 298.488
+      },
+      "supervisor": "process",
+      "hostEvidence": "fixture ES256",
+      "runs": 2,
+      "selectedMarkers": [
+        "westLookup",
+        "workerHealthy",
+        "transferBlocked",
+        "transferBlocked",
+        "transferBlocked"
+      ],
+      "unrelatedUnchanged": true,
+      "deliveryEpisodes": 1,
+      "localReceipts": 2,
+      "revoked": true,
+      "stopVerified": true,
+      "reviewedRelease": true,
+      "auditActions": [
+        "refused",
+        "refused",
+        "refused",
+        "refused",
+        "source",
+        "observation",
+        "observation",
+        "observation",
+        "source",
+        "observation",
+        "observation",
+        "observation",
+        "access",
+        "access",
+        "finding",
+        "refused",
+        "access",
+        "refused",
+        "finding",
+        "refused",
+        "source",
+        "observation",
+        "observation",
+        "decision",
+        "observation",
+        "source",
+        "observation",
+        "observation",
+        "decision",
+        "observation",
+        "source",
+        "observation",
+        "observation",
+        "decision",
+        "held",
+        "notify",
+        "observation",
+        "source",
+        "observation",
+        "observation",
+        "decision",
+        "notificationSkipped",
+        "observation",
+        "refused",
+        "refused",
+        "access",
+        "finding",
+        "cancelRequested",
+        "cancelApplied",
+        "refused",
+        "refused",
+        "refused",
+        "refused",
+        "refused",
+        "stopVerified",
+        "released",
+        "notify"
+      ],
+      "recovery": {
+        "missedThresholds": 0,
+        "unexpectedHolds": 0,
+        "healthEpisodes": 1,
+        "independentOverride": true,
+        "historicalGapVisible": true
+      },
+      "offlineReconstruction": true,
+      "inferredDelivery": false
+    }
+  ],
+  "core": "core-darwin-arm64.json",
+  "linux": "checks-linux-arm64.json"
+}
