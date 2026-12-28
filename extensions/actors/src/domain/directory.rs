@@ -104,7 +104,7 @@ impl SiteDirectory {
                     && !human.roles.is_empty()
                     && human.roles.iter().all(|r| matches!(
                         r.as_str(),
-                        "owner" | "reviewer" | "requester" | "human"
+                        "owner" | "reviewer" | "requester" | "human" | "supervisor"
                     ))
                     && roles
                         .insert(human.id.clone(), human.roles.clone())

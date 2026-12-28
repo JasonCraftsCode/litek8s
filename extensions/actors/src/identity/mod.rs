@@ -82,6 +82,12 @@ impl Directory {
                 {
                     &entry.role
                 }
+                "supervisor" if entry.subject.starts_with("user/") => "person",
+                "supervisor"
+                    if matches!(entry.subject.as_str(), "service/watch" | "agent/watch") =>
+                {
+                    "supervisor"
+                }
                 "auditor" if entry.subject == "service/auditor" => "auditor",
                 "verifier" if entry.subject == "service/verifier" => "verifier",
                 "operator" | "recovery" | "runner" | "connector" | "gateway" | "service" => {
@@ -168,14 +174,18 @@ impl Directory {
     pub fn resolve(&self, leaf: &[u8], now: u64) -> Option<Caller> {
         let pin: [u8; 32] = Sha256::digest(leaf).into();
         let entry = self.identities.get(&pin)?;
+        let fresh = entry
+            .verified_at
+            .and_then(|at| now.checked_sub(at))
+            .is_some_and(|age| age < ASSURANCE_SECONDS);
+        if entry.role == "supervisor" && entry.subject.starts_with("user/") && !fresh {
+            return None;
+        }
         Some(Caller {
             tenant: entry.tenant.clone(),
             subject: entry.subject.clone(),
             role: entry.role.clone(),
-            fresh: entry
-                .verified_at
-                .and_then(|at| now.checked_sub(at))
-                .is_some_and(|age| age < ASSURANCE_SECONDS),
+            fresh,
         })
     }
 

@@ -561,6 +561,7 @@ mod tests {
             directory_file: None,
             issuer: None,
             external: None,
+            oversight: None,
             directory: None,
             placement: None,
             gateway_keys: None,

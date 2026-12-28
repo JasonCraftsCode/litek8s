@@ -8,6 +8,7 @@ mod execution;
 mod external;
 mod governance;
 mod issuer;
+mod oversight_grants;
 pub(crate) use issuer::Proof;
 mod policies;
 mod succession;
@@ -74,6 +75,7 @@ struct Settings {
     directory_file: Option<PathBuf>,
     issuer: Option<issuer::Config>,
     external: Option<external::Config>,
+    oversight: Option<oversight_grants::Config>,
     #[serde(skip)]
     directory: Option<crate::domain::directory::SiteDirectory>,
     placement: Option<Placement>,
@@ -244,6 +246,7 @@ impl Settings {
         )?;
         cfg.validate_pins(&transport)?;
         cfg.validate_external(&transport)?;
+        cfg.validate_oversight(&transport)?;
         if cfg.review_quorum.unwrap_or(1) > 1 {
             let authority = cfg.initial_authority()?;
             let eligible = transport
@@ -337,6 +340,9 @@ impl Settings {
             view["directoryDigest"] = json!(digest(dir).ok());
             view["limits"] = json!({"maxMicros":dir.inventory.maximum_micros,"budgetMicros":dir.inventory.budget_micros,"units":dir.inventory.quantity_limit,"reviewSeconds":300});
         }
+        if let Some(config) = &self.oversight {
+            view["oversight"] = config.report();
+        }
         if let Some(config) = &self.external {
             view["external"] = config.report();
         }
@@ -395,6 +401,7 @@ impl Coordinator {
             directory_file: None,
             issuer: None,
             external: None,
+            oversight: None,
             directory: None,
             tenant: tenant.into(),
             profile: "management".into(),
@@ -468,6 +475,7 @@ impl Coordinator {
             }
             audit::enroll(s, cfg.audit_key.as_ref())?;
             external::reconcile(s, cfg.external.as_ref())?;
+            oversight_grants::reconcile(s, cfg.oversight.as_ref())?;
             ensure!(
                 s.a.governance.enrollment == cfg.governance,
                 "governance enrollment differs from journal"
@@ -571,7 +579,14 @@ impl Coordinator {
             if self.cfg.audit_key.is_some() && !s.locked {
                 audit::sweep(s)?;
             }
-            let out = if parts.first() == Some(&"external") {
+            let out = if method == "POST" && oversight_grants::matches(&parts, &body) {
+                match (&self.cfg.oversight, directory) {
+                    (Some(config), Some(directory)) => {
+                        config.handle(s, directory, &c, &parts, body)?
+                    }
+                    _ => denied(),
+                }
+            } else if parts.first() == Some(&"external") {
                 match (&self.cfg.external, directory) {
                     (Some(config), Some(directory)) => {
                         config.handle(s, directory, &c, method, &parts, body)?
