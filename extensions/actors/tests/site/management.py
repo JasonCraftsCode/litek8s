@@ -35,7 +35,10 @@ class Trial:
         host = f"127.0.0.1:{self.port}"
         self.pins = {}
         self.contexts = {}
-        self.openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        (root / "ca.cnf").write_text("[req]\ndistinguished_name=dn\nx509_extensions=ca\n"
+                                    "[dn]\nCN=trial\n[ca]\nbasicConstraints=critical,CA:TRUE,pathlen:0\n"
+                                    "keyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n")
+        self.openssl("req", "-config", "ca.cnf", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                      "-keyout", "ca.key", "-out", "ca.pem", "-subj", "/CN=trial")
         self.certificate("server", 1, "serverAuth")
         for n, (name, role) in enumerate([("ops", "operator"), ("mira", "owner"),
@@ -58,6 +61,8 @@ class Trial:
         self.openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", name + ".key",
                      "-out", "req.csr", "-subj", "/CN=" + name)
         (self.root / "ext").write_text("basicConstraints=critical,CA:FALSE\n"
+                                       "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n"
+                                       "keyUsage=critical,digitalSignature\n"
                                        "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=" + usage + "\n")
         self.openssl("x509", "-req", "-in", "req.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
                      "-set_serial", str(serial), "-days", "1", "-extfile", "ext", "-out", name + ".pem")
@@ -69,6 +74,7 @@ class Trial:
                            "verifiedAt": int(time.time()), "sha256": hashlib.sha256(der).hexdigest()}
         ctx = ssl.create_default_context(cafile=str(self.root / "ca.pem"))
         ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.verify_flags |= ssl.VERIFY_X509_STRICT
         ctx.load_cert_chain(self.root / (name + ".pem"), self.root / (name + ".key"))
         self.contexts[name] = ctx
 
