@@ -228,6 +228,16 @@ fn forged_ack_and_revocation_cannot_consume_a_hold() -> Result<()> {
         assert!(!s.claim(&mut o, &p, "job", Gate::Acknowledge(&public, &sig))?);
         assert_eq!(s.balance(OP)?["heldMicros"], 0);
         assert_eq!(s.balance(OP)?["claims"], 0);
+        s.a.suspended = false;
+        Ok(())
+    })?;
+    db.write(TENANT, NOW + 1, |s| {
+        let mut o = s.get(OP)?;
+        let p = o.proposal.clone();
+        assert!(!o.valid_review(&s.a, s.now));
+        assert!(!s.claim(&mut o, &p, "job", Gate::Immediate)?);
+        assert_eq!(o.status, "pending");
+        assert_eq!(s.balance(OP)?["claims"], 0);
         Ok(())
     })
 }

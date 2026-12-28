@@ -102,6 +102,14 @@ impl Site<'_> {
     }
     fn block(&self, o: &mut Operation, status: &str) -> Result<bool> {
         self.release(o)?;
+        // Preserve the review revision in evidence. Once the live recheck
+        // fails, restoring a grant cannot resurrect this approval or ack.
+        if let Some(vote) = &mut o.vote
+            && vote.expires > self.now
+        {
+            vote.expires = self.now;
+            o.revision += 1;
+        }
         o.status = status.into();
         self.save(o, "blocked")?;
         Ok(false)
@@ -244,8 +252,7 @@ impl Site<'_> {
             || r.provider_account != o.intent["account"]
             || r.operation_id != o.id
             || r.digest != o.digest
-            || r.receipt_id.is_empty()
-            || r.receipt_id.len() > 128
+            || !crate::api::valid_id(&r.receipt_id)
             || balance["claims"] != 1
             || r.micros
                 .is_some_and(|n| n > o.intent["ceiling"].as_u64().unwrap_or(0))

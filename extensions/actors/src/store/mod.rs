@@ -564,7 +564,7 @@ impl Site<'_> {
             || !fresh
             || self.now >= o.expiry
             || o.status != "pending"
-            || o.vote.is_some()
+            || o.vote.as_ref().is_some_and(|vote| self.now < vote.expires)
             || o.intent["authority"] != self.a.basis(o.proposal.mode())
         {
             self.event(
