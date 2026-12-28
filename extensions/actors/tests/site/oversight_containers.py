@@ -68,7 +68,7 @@ def run(args):
     require(len(networks) == 1 and json.loads(docker("network", "inspect", networks[0]))[0]["Internal"]
             and not config["Mounts"] and config["Config"]["Image"] == IMAGE, "builder must be private and unmounted")
     require(re.fullmatch("[a-z0-9_-]+", args.target), "invalid target")
-    binary = WORK + "/target/" + args.target + "/debug/litek8s-actors"
+    binary = WORK + "/target/" + args.target + "/release/litek8s-actors"
     prefix = "actors17-" + secrets.token_hex(5)
     created = []
     trial = stream = None
@@ -90,7 +90,7 @@ def run(args):
                     host["CapDrop"] == ["ALL"] and snapshot["Config"]["User"] == "65532:65532"
                     and "no-new-privileges" in host["SecurityOpt"], "unexpected container privilege")
         trial = subprocess.Popen(["docker", "exec", "-i", "-w", WORK, base, "python3", "-IB",
-                                  "tests/site/oversight.py", "--binary", binary, "--containers"],
+                                  "tests/site/oversight.py", "--binary", binary, "--builds", WORK + "/target/builds.json", "--containers"],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         while True:
             require(select.select([trial.stdout], [], [], 45)[0], "fixture timed out")

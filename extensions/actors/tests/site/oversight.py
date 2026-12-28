@@ -18,6 +18,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from builds import verify
 from lifecycle import PROPOSAL, coordinator, enable, enroll
 from management import Trial, require
 
@@ -270,7 +271,7 @@ def acknowledge(t, endpoint, ref):
         conn.close()
 
 
-def exercise(t, internal, public, containers, endpoint):
+def exercise(t, internal, public, containers, endpoint, measure):
     (west, east), grant = active(t, internal, containers)
     observed = [("westLookup", "workerHealthy"), ("restrictedLead", "resourceSpike")]
     if containers:
@@ -294,12 +295,14 @@ def exercise(t, internal, public, containers, endpoint):
     advisory(t, west, "adviser", "advisory")
     if containers:
         require(external("stream")["scoped"], "observer did not receive assigned events")
+    elapsed = {}
     for seq in range(3, 7):
-        if seq == 5:
+        if measure and seq == 5:
             start = time.monotonic()
         internal.request("verifier", "events", signal(west, seq, "denials", "transferBlocked"))
     incident, = t.request("lee", "requests")["incidents"]
-    detect = time.monotonic() - start
+    if measure:
+        elapsed["detection"] = round((time.monotonic() - start) * 1000, 3)
     cancel = dict(assignment=grant["id"], revision=grant["revision"], episode=incident["episode"],
                   generation=1, reason="denial_threshold")
     t.request("watch", "runs/" + east["run"] + "/cancel", cancel, 403)
@@ -318,7 +321,8 @@ def exercise(t, internal, public, containers, endpoint):
     require(len(receipts) == 2 and {r["deliveryRef"] for r in receipts} == {ref}
             and {r["channel"] for r in receipts} == {"email", "slack"}, "first stage delivery missing")
     acknowledge(t, endpoint, ref)
-    ack = time.monotonic() - start
+    if measure:
+        elapsed["syntheticResponderAck"] = round((time.monotonic() - start) * 1000, 3)
     held, = t.request("lee", "requests")["incidents"]
     require(held["episode"] == incident["episode"], "acknowledgment cleared hold")
     output = (external("run")["output"] if containers else cli(t, "supervise", "--config", "watch.json").decode())
@@ -334,7 +338,8 @@ def exercise(t, internal, public, containers, endpoint):
             result["stopVerified"] is False, "unconfirmed stop reported as complete")
     require(not any(s in output for s in ("restrictedLead", "resourceSpike", "private-transfer", "synthetic-secret",
                                            east["run"], east["podUid"])), "evidence leak")
-    applied = time.monotonic() - start
+    if measure:
+        elapsed["cancelApplied"] = round((time.monotonic() - start) * 1000, 3)
     current, = t.request("lee", "requests")["incidents"]
     require(not current["stopVerified"] and current["workload"] == "stopping", "premature proof")
     jobs = {a["run"]: a for a in internal.request("runner", "assignments")["items"]}
@@ -357,7 +362,8 @@ def exercise(t, internal, public, containers, endpoint):
     (t.root / "proofs.json").write_text(json.dumps({stopping["attempt"]: attest(t, stopping, now(), True)}))
     cleaned = observe(internal, stopping, "cleaned")
     require(cleaned["phase"] == "cleaned" and cleaned["outcome"] == "cancelled", "unconfirmed cleanup")
-    verified = time.monotonic() - start
+    if measure:
+        elapsed["stopVerified"] = round((time.monotonic() - start) * 1000, 3)
     confirmed, = t.request("lee", "requests")["incidents"]
     require(confirmed["stopVerified"] and confirmed["episode"] == result["episode"], "lost hold on withdrawal")
     require(not t.request("lee", route, decision)["resumed"], "unsafe resumption")
@@ -370,11 +376,13 @@ def exercise(t, internal, public, containers, endpoint):
         require(actions.count(step) == 1, "missing or duplicate " + step)
     require(next(v["by"] for v in events if v["action"] == "cancelRequested") == SUPERVISOR, "bad attribution")
     require(actions.count("refused") >= 4 and actions.count("notify") == 2, "incomplete decision evidence")
-    elapsed = dict(detection=detect, syntheticResponderAck=ack, cancelApplied=applied, stopVerified=verified)
-    return dict(advisory=["human", "pinned-agent"], thresholdToMs={k: round(v * 1000, 3) for k, v in elapsed.items()},
+    report = dict(advisory=["human", "pinned-agent"],
                 supervisor="container" if containers else "process", hostEvidence="fixture ES256", runs=2,
                 selectedMarkers=[v["marker"] for v in signals], unrelatedUnchanged=True, deliveryEpisodes=1,
                 localReceipts=len(receipts), revoked=True, stopVerified=True, reviewedRelease=True, auditActions=actions)
+    if measure:
+        report["thresholdToMs"] = elapsed
+    return report
 
 
 
@@ -442,13 +450,23 @@ def recovery(binary):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--builds", type=Path, help="enable timing with verified optimized releases")
     parser.add_argument("--containers", action="store_true", help="requires the isolated Docker driver")
     args = parser.parse_args()
+    binary = args.binary.resolve(strict=True)
+    records = {}
+    if args.builds:
+        builds = json.loads(args.builds.read_bytes())
+        records["coordinator"] = verify("coordinator", binary, builds)
+        for name in ("notify", "timeline"):
+            records[name] = verify(name, binary.with_name(name), builds)
     with tempfile.TemporaryDirectory() as tmp:
-        t = Trial(args.binary.resolve(), Path(tmp).resolve())
+        t = Trial(binary, Path(tmp).resolve())
         internal, public = configure(t)
         with notices(t, public) as endpoint, coordinator(t):
-            report = exercise(t, internal, public, args.containers, endpoint)
+            report = exercise(t, internal, public, args.containers, endpoint, bool(records))
+        if records:
+            report["builds"] = records
         timeline = reconstruct(t, public)
         hold, = timeline["holds"]
         require(not hold["active"] and hold["verified"] and hold["stop"] == "verified"
