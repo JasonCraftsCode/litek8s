@@ -587,6 +587,25 @@ async fn route(app: Arc<App>, purpose: Purpose, request: Request) -> Result<Resp
         ));
     }
     if mcp {
+        // Static discovery and initialization do not dispatch to the
+        // coordinator. They still require a live enrollment, even on a
+        // stale listener. Tool mutations check again in their transaction.
+        if let Endpoint::Site(site) = &app.handler {
+            let permit = app
+                .normal
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| error(StatusCode::TOO_MANY_REQUESTS, "busy"))?;
+            let site = site.clone();
+            let tenant = caller.tenant.clone();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                site.enrollment(&tenant, now()?, || Ok(()))
+            })
+            .await
+            .map_err(|_| unavailable())?
+            .map_err(|_| unavailable())?;
+        }
         return crate::mcp::handle(
             app,
             caller,

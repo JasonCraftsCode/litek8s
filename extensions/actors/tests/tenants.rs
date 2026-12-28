@@ -63,6 +63,9 @@ impl Drop for Tenant {
 
 impl Tenant {
     async fn new(dir: &Path, name: &str) -> Result<Self> {
+        Self::provision(dir, name, false).await
+    }
+    async fn provision(dir: &Path, name: &str, alternate: bool) -> Result<Self> {
         let root = dir.join(name);
         fs::create_dir(&root)?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -95,6 +98,17 @@ impl Tenant {
                 reviewer = pem;
             }
         }
+        if alternate {
+            let (cert, key) = leaf(&issuer, ExtendedKeyUsagePurpose::ClientAuth)?;
+            clients.insert(
+                "alternate",
+                client(&ca, &(cert.pem() + &key.serialize_pem()))?,
+            );
+            identities.push(
+                json!({"tenant":name,"subject":"user/alternate","role":"owner",
+                "verifiedAt":now,"sha256":hex::encode(Sha256::digest(cert.der()))}),
+            );
+        }
         let tls = json!({"purpose":"management","listen":addr,
             "serverCert":"server.pem","serverKey":"key.pem","clientCa":"ca.pem",
             "allowedHosts":[addr.to_string()],"allowedOrigins":[],
@@ -103,6 +117,12 @@ impl Tenant {
         let mut directory: Value =
             serde_json::from_slice(include_bytes!("../policies/directory.example.json"))?;
         directory["tenant"] = json!(name);
+        if alternate {
+            directory["people"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id":"user/alternate","displayName":"Alex","roles":["owner"]}));
+        }
         directory["inventory"]["order"] = json!(format!("R-{name}"));
         directory["inventory"]["purpose"] = json!(format!("fulfil-{name}"));
         write(&root.join("directory.json"), &directory)?;
@@ -368,3 +388,125 @@ mod issuer;
 #[cfg(all(unix, feature = "rauthy-trial"))]
 #[path = "tenants/rauthy.rs"]
 mod rauthy;
+
+#[tokio::test]
+async fn a_stale_listener_cannot_redeem_invitations_or_reopen_a_retired_tenant() -> Result<()> {
+    use ed25519_dalek::{Signer, SigningKey};
+    use litek8s_actors::store::retirement::Action;
+    let dir = tempfile::tempdir()?;
+    let mut north = Tenant::provision(dir.path(), "north", true).await?;
+    let mut south = Tenant::new(dir.path(), "south").await?;
+    let signing = SigningKey::from_bytes(&[31; 32]);
+    let mut settings: Value = serde_json::from_slice(&fs::read(north.path())?)?;
+    settings["retirementKey"] = json!(hex::encode(signing.verifying_key().to_bytes()));
+    settings["auditKey"] = settings["retirementKey"].clone();
+    write(&north.path(), &settings)?;
+    assert!(coordinator::preflight(&north.path()).is_err());
+    settings.as_object_mut().unwrap().remove("auditKey");
+    write(&north.path(), &settings)?;
+    assert_eq!(
+        coordinator::preflight(&north.path())?["retirementEnabled"],
+        true
+    );
+    let path = north.root.join("tls.json");
+    let mut tls: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    tls["allowedOrigins"] = json!(["https://client.example"]);
+    write(&path, &tls)?;
+    let discovery = |site: &Tenant, method: &str| {
+        let params = if method == "initialize" {
+            json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}})
+        } else {
+            json!({})
+        };
+        site.clients["requester"]
+            .post(format!("{}/mcp", site.base.trim_end_matches("/v1alpha1")))
+            .header("origin", "https://client.example")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2025-06-18")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+    };
+    north.start().await?;
+    south.start().await?;
+    north.enroll(north.invite().await?).await?;
+    south.enroll(south.invite().await?).await?;
+    for method in ["initialize", "tools/list"] {
+        assert!(
+            discovery(&north, method)
+                .send()
+                .await?
+                .status()
+                .is_success()
+        );
+    }
+    let pending = north.propose().await?;
+    south.propose().await?;
+    let invite = json!({"subject":"user/alternate"});
+    let token = north
+        .call("operator", "invitations", invite.clone(), 200)
+        .await?["token"]
+        .take();
+    let revision = north
+        .call("operator", "integrations", Value::Null, 200)
+        .await?["ownershipRevision"]
+        .take();
+    north
+        .call(
+            "operator",
+            "actors/support/changes",
+            json!({"change":"suspend","revision":revision}),
+            200,
+        )
+        .await?;
+    let journal = dir.path().join("journal.sqlite");
+    let plan = Action::Plan {
+        journal: journal.clone(),
+        tenant: "north".into(),
+    }
+    .run()?;
+    let authorization = dir.path().join("approval.json");
+    let signed = signing.sign(plan["signingInput"].as_str().unwrap().as_bytes());
+    write(
+        &authorization,
+        &json!({"request":plan["request"],"signature":hex::encode(signed.to_bytes())}),
+    )?;
+    Action::Apply {
+        journal,
+        tenant: "north".into(),
+        authorization,
+    }
+    .run()?;
+    for method in ["initialize", "tools/list"] {
+        let refused = discovery(&north, method).send().await?;
+        assert_eq!(refused.status(), 503);
+        let body = refused.json::<Value>().await?;
+        assert!(body.get("result").is_none());
+    }
+    north
+        .call(
+            "alternate",
+            "invitations/accept",
+            json!({"token":token}),
+            503,
+        )
+        .await?;
+    north.call("operator", "invitations", invite, 503).await?;
+    north
+        .call("requester", "operations", north.proposal("new"), 503)
+        .await?;
+    north
+        .call(
+            "reviewer",
+            &format!("operations/{}", pending["operationId"].as_str().unwrap()),
+            Value::Null,
+            503,
+        )
+        .await?;
+    south.propose().await?;
+    north.stop().await?;
+    south.stop().await?;
+    let err = timeout(Duration::from_secs(3), coordinator::run(&north.path()))
+        .await?
+        .unwrap_err();
+    assert!(err.to_string().contains("retired"), "{err}");
+    Ok(())
+}
