@@ -1,0 +1,71 @@
+{
+  "platform": "macOS arm64",
+  "rust": "1.99.0",
+  "tests": {
+    "command": "dev/cargo test --locked -j 4 -- --test-threads=8",
+    "environment": "Private empty HOME and client configuration. The first library run set LITEK8S_HOME, which changes context names and failed names_and_paths. Reran from scratch with the default naming convention.",
+    "passed": 1723,
+    "ignored": 5,
+    "failed": 0,
+    "suites": {
+      "src/lib.rs": {
+        "passed": 1616,
+        "ignored": 5
+      },
+      "src/main.rs": {
+        "passed": 1,
+        "ignored": 0
+      },
+      "tests/audit.rs": {
+        "passed": 11,
+        "ignored": 0
+      },
+      "tests/ha.rs": {
+        "passed": 14,
+        "ignored": 0
+      },
+      "tests/kube_apiserver.rs": {
+        "passed": 74,
+        "ignored": 0
+      },
+      "tests/mcp.rs": {
+        "passed": 4,
+        "ignored": 0
+      },
+      "tests/obs_api.rs": {
+        "passed": 2,
+        "ignored": 0
+      },
+      "tests/ui_launcher.rs": {
+        "passed": 1,
+        "ignored": 0
+      }
+    }
+  },
+  "build": {
+    "command": "CARGO_INCREMENTAL=0 LITEK8S_RELEASE=1 dev/cargo build --offline --locked --bin litek8s -j 2",
+    "profile": "dev, unstripped",
+    "method": "Same path and target. Archive of dabba892 excluding bench/results. Added extensions/actors and its independent workflow from 90ebbbd4, built again with unchanged inputs. Then overlaid docs from the same revision, touched docs/observability.md and rebuilt. Checked the embedded text in each binary.",
+    "results": {
+      "base": {
+        "bytes": 233398856,
+        "sha256": "d8355f15521a8fb75b2a9dace54d2e1cdd02528f6642abb1604e53b4870aed1b"
+      },
+      "installed-source": {
+        "bytes": 233398856,
+        "sha256": "d8355f15521a8fb75b2a9dace54d2e1cdd02528f6642abb1604e53b4870aed1b"
+      },
+      "with-docs": {
+        "bytes": 233398856,
+        "sha256": "63ba9c0cc3c9976bf6fc2f28aad5903bbe72c21a21b3b04567d200bfe404894e"
+      }
+    },
+    "inputsInTree": 289,
+    "changedCoreInputs": [
+      "docs/observability.md"
+    ],
+    "embeddedGuideBeforeBytes": 25118,
+    "embeddedGuideAfterBytes": 25392
+  },
+  "limits": "Developer build only. Does not measure production PGO parity or before and after core CPU, PSS and API latency on Linux."
+}
