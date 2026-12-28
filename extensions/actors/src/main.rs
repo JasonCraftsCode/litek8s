@@ -66,6 +66,11 @@ enum Command {
         #[arg(long)]
         export: bool,
     },
+    /// Offline snapshot, writer fencing and recovery for the synthetic site.
+    Custody {
+        #[command(subcommand)]
+        action: litek8s_actors::store::recovery::operator::Action,
+    },
     /// Inspect the selected coordinator profile without starting services.
     Preflight(Config),
     /// Private actor HTTPS and MCP endpoints.
@@ -132,6 +137,7 @@ async fn run() -> Result<()> {
         Command::Witness { config, export } => {
             litek8s_actors::witness::run(&config, export).await?
         }
+        Command::Custody { action } => action.run()?,
         Command::Preflight(c) => coordinator::preflight(&c.config)?,
         Command::Coordinator(c) => return coordinator::run(&c.config).await,
         Command::Worker {

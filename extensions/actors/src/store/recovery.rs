@@ -1,6 +1,7 @@
 //! Offline evidence for the synthetic inventory trial. Signing keys and
 //! checkpoint custody belong outside the coordinator's rollback domain.
 
+pub mod operator;
 use super::{Journal, Site};
 use crate::{
     contract::digest,

@@ -241,3 +241,123 @@ fn forged_ack_and_revocation_cannot_consume_a_hold() -> Result<()> {
         Ok(())
     })
 }
+
+#[test]
+fn operator_recovers_a_late_effect_and_revocation_into_a_locked_copy() -> Result<()> {
+    use std::fs;
+    let root = tempfile::tempdir()?;
+    let dir = root.path();
+    let run = |args: &[&str], expected: bool| -> Result<Value> {
+        let output = Command::new(env!("CARGO_BIN_EXE_litek8s-actors"))
+            .env_clear()
+            .env("HOME", dir)
+            .current_dir(dir)
+            .arg("custody")
+            .args(args)
+            .output()?;
+        ensure!(
+            output.status.success() == expected,
+            "unexpected custody result: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if expected {
+            Ok(serde_json::from_slice(&output.stdout)?)
+        } else {
+            Ok(Value::Null)
+        }
+    };
+    let f = &verify_cases(CASES)?["fixture"];
+    let mut journal = Journal::open(&dir.join("writer"))?;
+    journal.enroll(&Authority::fixture(f, Engine::Cel)?)?;
+    let backup = ["snapshot", "--journal", "writer", "--output", "backup"];
+    assert_eq!(run(&backup, true)?["lockedTenants"], 1);
+    run(&backup, false)?;
+    let mut copy = Journal::open(&dir.join("backup"))?;
+    copy.write(TENANT, NOW, |s| {
+        assert!(s.locked && s.get(OP).is_err());
+        Ok(())
+    })?;
+    drop(copy);
+    let order = journal.write(TENANT, NOW, |s| {
+        let p = proposal(f)?;
+        s.propose(OP, "user/ana", p.clone(), "job")?;
+        approve(s, OP)?;
+        let mut o = s.get(OP)?;
+        assert!(s.claim(&mut o, &p, "job", Gate::Immediate)?);
+        Ok(o.order())
+    })?;
+    let inventory = Inventory::open(&dir.join("inventory"))?;
+    let receipt = inventory.deliver(&order)?;
+    let live = journal.write(TENANT, NOW + 1, |s| {
+        assert!(s.receipt(&mut s.get(OP)?, &receipt)?);
+        s.a.suspended = true;
+        s.a.revision_of_grants += 1;
+        Ok(s.a.clone())
+    })?;
+    drop(journal);
+    fs::write(dir.join("current"), serde_json::to_vec(&live)?)?;
+    let key = SigningKey::from_bytes(&[19; 32]);
+    fs::write(dir.join("key"), hex::encode(key.to_bytes()))?;
+    fs::write(
+        dir.join("public"),
+        hex::encode(key.verifying_key().to_bytes()),
+    )?;
+    let seal = [
+        "seal",
+        "--journal",
+        "writer",
+        "--inventory",
+        "inventory",
+        "--tenant",
+        TENANT,
+        "--generation",
+        "1",
+        "--custody",
+        "archive",
+        "--signing-key",
+        "key",
+    ];
+    assert!(run(&seal, true)?["position"].as_u64().unwrap() > 1);
+    run(&seal, false)?;
+    assert!(inventory.deliver(&order).is_err());
+    let restore = [
+        "recover",
+        "--backup",
+        "backup",
+        "--inventory",
+        "inventory",
+        "--custody",
+        "archive",
+        "--tenant",
+        TENANT,
+        "--public-key",
+        "public",
+        "--live-authority",
+        "current",
+    ];
+    fs::write(
+        dir.join("public"),
+        hex::encode(SigningKey::from_bytes(&[28; 32]).verifying_key().to_bytes()),
+    )?;
+    run(&restore, false)?;
+    Journal::open(&dir.join("backup"))?.write(TENANT, NOW + 2, |s| {
+        assert!(s.locked && s.get(OP).is_err());
+        Ok(())
+    })?;
+    fs::write(
+        dir.join("public"),
+        hex::encode(key.verifying_key().to_bytes()),
+    )?;
+    assert_eq!(run(&restore, true)?["writerGeneration"], 3);
+    run(&restore, false)?;
+    Journal::open(&dir.join("backup"))?.write(TENANT, NOW + 3, |s| {
+        assert!(!s.locked && s.a.suspended);
+        assert_eq!(s.balance(OP)?["claims"], 1);
+        assert_eq!(s.balance(OP)?["spentMicros"], 42);
+        assert_eq!(s.balance(OP)?["settledUnits"], 3);
+        assert_eq!(s.get(OP)?.status, "completed");
+        Ok(())
+    })?;
+    assert_eq!(inventory.counts(TENANT, "inventory/shop-8")?, (1, 0));
+    Ok(())
+}
