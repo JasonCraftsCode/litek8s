@@ -2,6 +2,7 @@
 //! Operator settings select a deployment profile. A proposal cannot select a
 //! runner, policy implementation, account or tenant.
 mod execution;
+mod policies;
 use crate::{
     api::{self, Caller},
     contract::{CASES, Proposal, digest, verify_cases},
@@ -63,6 +64,9 @@ struct Settings {
     placement: Option<Placement>,
     gateway_keys: Option<PathBuf>,
     engine: Option<Engine>,
+    policy_config: Option<policies::Config>,
+    #[serde(skip)]
+    active_policy: Option<policies::Runtime>,
 }
 impl Settings {
     fn load(path: &Path) -> Result<Self> {
@@ -87,6 +91,7 @@ impl Settings {
             ),
             "trusted-http" => {
                 let place = cfg.placement.as_ref().context("placement required")?;
+                place.validate()?;
                 ensure!(
                     !place.cluster_uid.starts_with("replace-")
                         && !place.namespace_uid.starts_with("replace-"),
@@ -102,12 +107,24 @@ impl Settings {
             }
             _ => anyhow::bail!("unsupported profile"),
         }
+        if let Some(config) = cfg.policy_config.take() {
+            ensure!(
+                cfg.engine.is_none(),
+                "choose either the starter engine or a policy catalog"
+            );
+            cfg.active_policy = Some(config.load(base, &cfg.tenant)?);
+        }
         Ok(cfg)
     }
     fn integrations(&self) -> Value {
+        let policy = self
+            .active_policy
+            .as_ref()
+            .map(policies::Runtime::summary)
+            .unwrap_or_else(|| json!(self.engine.unwrap_or(Engine::Cel)));
         json!({"version":"v1alpha1","profile":self.profile,"tenant":self.tenant,
             "governance":"organizational","trust":"standard","audit":"essential",
-            "authentication":"actor-mtls","policy":self.engine.unwrap_or(Engine::Cel),
+            "authentication":"actor-mtls","policy":policy,
             "journal":"sqlite","placement":self.placement,
             "permissions":if self.placement.is_some(){vec!["runner:Jobs","runner:ServiceAccounts","runner:observePods"]}else{vec![]},
             "saas":if self.placement.is_some(){"synthetic-native-inventory"}else{"disabled"},
@@ -141,6 +158,8 @@ impl Coordinator {
             gateway_keys: None,
             tls_config: PathBuf::new(),
             engine: None,
+            policy_config: None,
+            active_policy: None,
         })
     }
     fn open(cfg: Settings) -> Result<Self> {
@@ -151,10 +170,13 @@ impl Coordinator {
         // The synthetic roles are installed explicitly. None of the three
         // actors starts with an accepted owner, including after first setup.
         a.owners.clear();
+        if let Some(runtime) = &cfg.active_policy {
+            a.configure_catalog(&runtime.catalog)?;
+        }
         db.enroll(&a)?;
         db.write(&cfg.tenant, 0, |s| {
             ensure!(
-                s.a.engine == a.engine,
+                s.a.engine == a.engine && s.a.mapping() == a.mapping(),
                 "review a policy change before switching engines"
             );
             Ok(())
@@ -172,12 +194,19 @@ impl Coordinator {
             return Ok(denied());
         };
         let parts: Vec<_> = path.split('/').collect();
+        let prepared = match &self.cfg.active_policy {
+            Some(runtime) => Some(runtime.prepare(self, &c, method, &parts, &body)?),
+            None => None,
+        };
         let mut db = self
             .db
             .lock()
             .map_err(|_| anyhow::anyhow!("journal unavailable"))?;
         let now = i64::try_from(identity::now()?)?;
         let response = db.write(&c.tenant, now, |s| {
+            if let Some((catalog, evidence)) = prepared {
+                s.bind_policy(catalog, evidence)?;
+            }
             let out = self.route(s, &c, method, &parts, body)?;
             if out.0 >= 400 {
                 s.event(

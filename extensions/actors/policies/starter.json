@@ -1,0 +1,240 @@
+{
+  "version": "v1alpha1",
+  "tenant": "shop-8",
+  "action": "inventory.reserve@1",
+  "resourceType": "warehouse",
+  "revision": 27,
+  "reviewers": [
+    "user/lee"
+  ],
+  "assignments": [
+    {
+      "check": "parentWarehouseAccess",
+      "subjectType": "human",
+      "kind": "grant",
+      "schema": "17-warehouse-input.schema.json",
+      "policyRevision": 27,
+      "binding": {
+        "authority": "cel",
+        "format": "cel-policy-yaml",
+        "source": "name: parent-warehouse\nrule:\n  variables:\n    - name: allowed\n      expression: \"principal.warehouses\"\n  match:\n    - condition: \"resource.warehouse in variables.allowed\"\n      output: \"true\"\n    - output: \"false\"\n"
+      }
+    },
+    {
+      "check": "parentWarehouseAccess",
+      "subjectType": "service",
+      "kind": "grant",
+      "schema": "17-warehouse-input.schema.json",
+      "policyRevision": 27,
+      "binding": {
+        "authority": "cel",
+        "format": "cel-policy-yaml",
+        "source": "name: parent-warehouse\nrule:\n  variables:\n    - name: allowed\n      expression: \"principal.warehouses\"\n  match:\n    - condition: \"resource.warehouse in variables.allowed\"\n      output: \"true\"\n    - output: \"false\"\n"
+      }
+    },
+    {
+      "check": "mayAcceptOwnership",
+      "subjectType": "human",
+      "kind": "grant",
+      "schema": "inventory-rights-v1alpha1.schema.json",
+      "policyRevision": 27,
+      "binding": {
+        "authority": "cel",
+        "format": "cel-policy-yaml",
+        "source": "name: inventory-permission\nrule:\n  match:\n    - output: \"context.check in principal.rights\"\n"
+      }
+    },
+    {
+      "check": "mayInvoke",
+      "subjectType": "human",
+      "kind": "grant",
+      "schema": "inventory-rights-v1alpha1.schema.json",
+      "policyRevision": 27,
+      "binding": {
+        "authority": "cel",
+        "format": "cel-policy-yaml",
+        "source": "name: inventory-permission\nrule:\n  match:\n    - output: \"context.check in principal.rights\"\n"
+      }
+    },
+    {
+      "check": "mayInvoke",
+      "subjectType": "agent",
+      "kind": "grant",
+      "schema": "inventory-rights-v1alpha1.schema.json",
+      "policyRevision": 27,
+      "binding": {
+        "authority": "cel",
+        "format": "cel-policy-yaml",
+        "source": "name: inventory-permission\nrule:\n  match:\n    - output: \"context.check in principal.rights\"\n"
+      }
+    },
+    {
+      "check": "mayInvoke",
+      "subjectType": "service",
+      "kind": "grant",
+      "schema": "inventory-rights-v1alpha1.schema.json",
+      "policyRevision": 27,
+      "binding": {
+        "authority": "cel",
+        "format": "cel-policy-yaml",
+        "source": "name: inventory-permission\nrule:\n  match:\n    - output: \"context.check in principal.rights\"\n"
+      }
+    },
+    {
+      "check": "representedSubjectMayPerform",
+      "subjectType": "human",
+      "kind": "grant",
+      "schema": "inventory-rights-v1alpha1.schema.json",
+      "policyRevision": 27,
+      "binding": {
+        "authority": "cel",
+        "format": "cel-policy-yaml",
+        "source": "name: inventory-permission\nrule:\n  match:\n    - output: \"context.check in principal.rights\"\n"
+      }
+    },
+    {
+      "check": "representedSubjectMayPerform",
+      "subjectType": "agent",
+      "kind": "grant",
+      "schema": "inventory-rights-v1alpha1.schema.json",
+      "policyRevision": 27,
+      "binding": {
+        "authority": "cel",
+        "format": "cel-policy-yaml",
+        "source": "name: inventory-permission\nrule:\n  match:\n    - output: \"context.check in principal.rights\"\n"
+      }
+    },
+    {
+      "check": "representedSubjectMayPerform",
+      "subjectType": "service",
+      "kind": "grant",
+      "schema": "inventory-rights-v1alpha1.schema.json",
+      "policyRevision": 27,
+      "binding": {
+        "authority": "cel",
+        "format": "cel-policy-yaml",
+        "source": "name: inventory-permission\nrule:\n  match:\n    - output: \"context.check in principal.rights\"\n"
+      }
+    },
+    {
+      "check": "representedSubjectMayDelegate",
+      "subjectType": "human",
+      "kind": "grant",
+      "schema": "inventory-rights-v1alpha1.schema.json",
+      "policyRevision": 27,
+      "binding": {
+        "authority": "cel",
+        "format": "cel-policy-yaml",
+        "source": "name: inventory-permission\nrule:\n  match:\n    - output: \"context.check in principal.rights\"\n"
+      }
+    },
+    {
+      "check": "representedSubjectMayDelegate",
+      "subjectType": "agent",
+      "kind": "grant",
+      "schema": "inventory-rights-v1alpha1.schema.json",
+      "policyRevision": 27,
+      "binding": {
+        "authority": "cel",
+        "format": "cel-policy-yaml",
+        "source": "name: inventory-permission\nrule:\n  match:\n    - output: \"context.check in principal.rights\"\n"
+      }
+    },
+    {
+      "check": "representedSubjectMayDelegate",
+      "subjectType": "service",
+      "kind": "grant",
+      "schema": "inventory-rights-v1alpha1.schema.json",
+      "policyRevision": 27,
+      "binding": {
+        "authority": "cel",
+        "format": "cel-policy-yaml",
+        "source": "name: inventory-permission\nrule:\n  match:\n    - output: \"context.check in principal.rights\"\n"
+      }
+    },
+    {
+      "check": "agentMayPerform",
+      "subjectType": "agent",
+      "kind": "grant",
+      "schema": "inventory-rights-v1alpha1.schema.json",
+      "policyRevision": 27,
+      "binding": {
+        "authority": "cel",
+        "format": "cel-policy-yaml",
+        "source": "name: inventory-permission\nrule:\n  match:\n    - output: \"context.check in principal.rights\"\n"
+      }
+    },
+    {
+      "check": "agentMayPerform",
+      "subjectType": "service",
+      "kind": "grant",
+      "schema": "inventory-rights-v1alpha1.schema.json",
+      "policyRevision": 27,
+      "binding": {
+        "authority": "cel",
+        "format": "cel-policy-yaml",
+        "source": "name: inventory-permission\nrule:\n  match:\n    - output: \"context.check in principal.rights\"\n"
+      }
+    },
+    {
+      "check": "mayReview",
+      "subjectType": "human",
+      "kind": "grant",
+      "schema": "inventory-rights-v1alpha1.schema.json",
+      "policyRevision": 27,
+      "binding": {
+        "authority": "cel",
+        "format": "cel-policy-yaml",
+        "source": "name: inventory-permission\nrule:\n  match:\n    - output: \"context.check in principal.rights\"\n"
+      }
+    },
+    {
+      "check": "maySponsor",
+      "subjectType": "human",
+      "kind": "grant",
+      "schema": "inventory-rights-v1alpha1.schema.json",
+      "policyRevision": 27,
+      "binding": {
+        "authority": "cel",
+        "format": "cel-policy-yaml",
+        "source": "name: inventory-permission\nrule:\n  match:\n    - output: \"context.check in principal.rights\"\n"
+      }
+    },
+    {
+      "check": "warehouseRestriction",
+      "subjectType": "human",
+      "kind": "restriction",
+      "schema": "inventory-rights-v1alpha1.schema.json",
+      "policyRevision": 27,
+      "binding": {
+        "authority": "cel",
+        "format": "cel-policy-yaml",
+        "source": "name: warehouse-restriction\nrule:\n  match:\n    - output: \"!('prohibit' in principal.rights)\"\n"
+      }
+    },
+    {
+      "check": "warehouseRestriction",
+      "subjectType": "agent",
+      "kind": "restriction",
+      "schema": "inventory-rights-v1alpha1.schema.json",
+      "policyRevision": 27,
+      "binding": {
+        "authority": "cel",
+        "format": "cel-policy-yaml",
+        "source": "name: warehouse-restriction\nrule:\n  match:\n    - output: \"!('prohibit' in principal.rights)\"\n"
+      }
+    },
+    {
+      "check": "warehouseRestriction",
+      "subjectType": "service",
+      "kind": "restriction",
+      "schema": "inventory-rights-v1alpha1.schema.json",
+      "policyRevision": 27,
+      "binding": {
+        "authority": "cel",
+        "format": "cel-policy-yaml",
+        "source": "name: warehouse-restriction\nrule:\n  match:\n    - output: \"!('prohibit' in principal.rights)\"\n"
+      }
+    }
+  ]
+}

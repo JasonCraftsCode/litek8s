@@ -62,6 +62,10 @@ fn request<T: serde::de::DeserializeOwned>(
 }
 
 impl HttpProvider {
+    pub fn supports(&self, check: Check) -> bool {
+        self.capabilities.checks.contains(&check)
+    }
+
     /// Each instance has an operator-pinned tenant, HTTPS origin, CA roots,
     /// client key and version. Discovery can only narrow the catalog checks.
     pub fn connect(

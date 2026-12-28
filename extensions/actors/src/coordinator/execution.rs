@@ -3,13 +3,41 @@ use crate::{runner::gateway, store::Gate};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Run {
+pub(super) struct Run {
     request_key: String,
     actor: String,
     actor_version: u64,
     profile: String,
     deadline: i64,
     proposal: Proposal,
+}
+impl Run {
+    pub(super) fn launch(
+        &self,
+        tenant: &str,
+        subject: &str,
+        now: i64,
+    ) -> Result<Option<(String, String, Proposal)>> {
+        if self.actor != SUPPORT
+            || self.actor_version != 1
+            || self.profile != "trusted"
+            || self.deadline <= now
+            || self.deadline > now + 3600
+            || self.request_key.is_empty()
+            || self.request_key.len() > 128
+            || self.proposal.action == "inventory.lookup@1"
+        {
+            return Ok(None);
+        }
+        self.proposal.validate().context("invalid_input")?;
+        let run_id = digest(&(tenant, subject, "runs", &self.request_key))?;
+        let attempt = format!("a-{}", &run_id[..32]);
+        let mut launch = self.proposal.clone();
+        // Launch and the connector's later effect must never reuse
+        // one approval or collide in the logical method key space.
+        launch.request_key = digest(&("launch", &run_id))?;
+        Ok(Some((run_id, attempt, launch)))
+    }
 }
 impl Coordinator {
     pub(super) fn activate(&self, s: &Site<'_>, o: &Operation) -> Result<()> {
@@ -29,7 +57,7 @@ impl Coordinator {
             json!({"run":o.id,"attempt":o.attempt,"digest":o.digest}),
         )
     }
-    fn gateway_keys(&self) -> Result<Value> {
+    pub(super) fn gateway_keys(&self) -> Result<Value> {
         let keys = std::fs::read(
             self.cfg
                 .gateway_keys
@@ -54,24 +82,9 @@ impl Coordinator {
         match (method, parts, c.role.as_str()) {
             ("POST", ["runs"], "requester") => {
                 let req: Run = parse(body)?;
-                if req.actor != SUPPORT
-                    || req.actor_version != 1
-                    || req.profile != "trusted"
-                    || req.deadline <= s.now
-                    || req.deadline > s.now + 3600
-                    || req.request_key.is_empty()
-                    || req.request_key.len() > 128
-                    || req.proposal.action == "inventory.lookup@1"
-                {
+                let Some((run_id, attempt, launch)) = req.launch(tenant, &c.subject, s.now)? else {
                     return Ok(denied());
-                }
-                req.proposal.validate().context("invalid_input")?;
-                let run_id = digest(&(tenant, &c.subject, "runs", &req.request_key))?;
-                let attempt = format!("a-{}", &run_id[..32]);
-                let mut launch = req.proposal.clone();
-                // Launch and the connector's later effect must never reuse
-                // one approval or collide in the logical method key space.
-                launch.request_key = digest(&("launch", &run_id))?;
+                };
                 let mut o = s.propose(&run_id, &c.subject, launch, &attempt)?;
                 let assignment = json!({"run":run_id,"attempt":attempt,"generation":1,"deadline":req.deadline,"placement":placement});
                 if let Some(old) = o.intent.get("run") {
@@ -98,6 +111,28 @@ impl Coordinator {
                     view["assignment"] = Queue::get(s.db, tenant, id)?;
                 }
                 Ok((200, view))
+            }
+            ("POST", ["attempts", attempt, "readiness"], "gateway") => {
+                if s.locked || s.a.suspended || body.as_object().is_none_or(|v| v.len() != 1) {
+                    return Ok(denied());
+                }
+                let Some(projection) = body["projection"].as_str() else {
+                    return Ok(denied());
+                };
+                match gateway::readiness(
+                    s.db,
+                    tenant,
+                    attempt,
+                    projection,
+                    &self.gateway_keys()?,
+                    s.now,
+                ) {
+                    Ok(Some(assignment)) if assignment.placement == *placement => {
+                        Ok((200, json!(assignment)))
+                    }
+                    Ok(None) => Ok(refuse(503, "unready")),
+                    _ => Ok(denied()),
+                }
             }
             ("GET", ["assignments"], "runner") => {
                 let items = Queue::assignments(s.db, tenant, s.now)?;
