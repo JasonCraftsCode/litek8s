@@ -204,8 +204,15 @@ Las cifras siguen las definiciones de metrics-server. [Configurar HPA](kubernete
 El servicio compatible con kubelet usa HTTPS en el puerto 10250. El
 ConfigMap `kube-system/litek8s-kubelet-ca` publica la CA del servidor. Usa
 un nombre de host del Node incluido en el certificado o una IP del Node
-verificada en la conexión de su agente. Para acceder a `/metrics/resource`,
-concede al recolector el permiso `get` sobre `nodes/metrics`. Para `/pods`
+verificada en la conexión de su agente. Para acceder a `/metrics/resource`
+y `/metrics`, concede al recolector el permiso `get` sobre `nodes/metrics`.
+La segunda ruta ofrece dos indicadores, `kubelet_node_name` y
+`kubelet_running_pods`, a partir de la identidad del nodo y los entornos
+activos de los Pods del agente. Usa GET para recopilar métricas. Como en
+Kubernetes 1.37, el autorizador de kubelet deja vacío el verbo para HEAD,
+así que un permiso limitado a `get` devuelve 403 para HEAD.
+
+Para `/pods`
 se requiere `get` sobre `nodes/pods` o `nodes/proxy`. Las sondas de
 `/healthz` en el puerto 10250 necesitan un token de portador con permiso
 `get` sobre `nodes/healthz` o `nodes/proxy` para ese nodo. Usa `nodes/healthz`

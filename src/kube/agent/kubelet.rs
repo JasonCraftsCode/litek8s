@@ -1,5 +1,5 @@
 //! The slice of the kubelet's own HTTPS API that cluster add-ons scrape:
-//! `/metrics/resource` (what metrics-server reads), `/healthz` and `/pods`.
+//! `/metrics`, `/metrics/resource` (what metrics-server reads), `/healthz` and `/pods`.
 
 use std::convert::Infallible;
 use std::fmt::Write as _;
@@ -115,10 +115,17 @@ fn text(code: StatusCode, content_type: &'static str, body: String) -> Response<
 
 async fn handle<R: PodRuntime, B>(agent: Arc<Agent<R>>, req: Request<B>) -> Response<Full<Bytes>> {
     let path = req.uri().path();
-    if req.method() != hyper::Method::GET {
-        return text(StatusCode::METHOD_NOT_ALLOWED, "text/plain", "GET required".into());
+    let head = req.method() == hyper::Method::HEAD;
+    if req.method() != hyper::Method::GET && !head {
+        return text(StatusCode::METHOD_NOT_ALLOWED, "text/plain", "GET or HEAD required".into());
     }
-    if matches!(path, "/healthz" | "/metrics/resource" | "/pods") {
+    let content_type = match path {
+        "/metrics" | "/metrics/resource" => "text/plain; version=0.0.4",
+        "/pods" => "application/json",
+        "/healthz" => "text/plain",
+        _ => return text(StatusCode::NOT_FOUND, "text/plain", "404 page not found".into()),
+    };
+    {
         let auth = req.headers().get(hyper::header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok()).unwrap_or_default();
         let Some(token) = crate::kube::authn::bearer_token(auth).filter(|token| token.len() <= 32 * 1024) else {
@@ -127,7 +134,7 @@ async fn handle<R: PodRuntime, B>(agent: Arc<Agent<R>>, req: Request<B>) -> Resp
         let Some(link) = agent.link() else {
             return text(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "authorization unavailable".into());
         };
-        let review = json!({"token": token, "path": path}).to_string();
+        let review = json!({"token": token, "path": path, "method": req.method().as_str()}).to_string();
         let code = match tokio::time::timeout(std::time::Duration::from_secs(4), link.get("kubelet-access-review", "", &review)).await {
             Ok(Ok(Some(reply))) => match reply["code"].as_u64() {
                 Some(200) => StatusCode::OK,
@@ -141,22 +148,38 @@ async fn handle<R: PodRuntime, B>(agent: Arc<Agent<R>>, req: Request<B>) -> Resp
             return text(code, "text/plain", code.canonical_reason().unwrap_or("request refused").into());
         }
     }
-    match req.uri().path() {
-        "/healthz" => text(StatusCode::OK, "text/plain", "ok".into()),
-        "/metrics/resource" => text(StatusCode::OK, "text/plain; version=0.0.4", resource_metrics(&agent).await),
+    if head {
+        return text(StatusCode::OK, content_type, String::new());
+    }
+    let body = match path {
+        "/healthz" => "ok".into(),
+        "/metrics" => kubelet_metrics(&agent),
+        "/metrics/resource" => resource_metrics(&agent).await,
         "/pods" => {
             let views = agent.views.lock().unwrap().clone();
             let items: Vec<_> = views
                 .iter()
                 .map(|(uid, v)| json!({"metadata": {"name": v.name, "namespace": v.namespace, "uid": uid}, "status": {"podIP": v.ip}}))
                 .collect();
-            text(StatusCode::OK, "application/json", json!({"kind": "PodList", "apiVersion": "v1", "items": items}).to_string())
+            json!({"kind": "PodList", "apiVersion": "v1", "items": items}).to_string()
         }
-        other => {
-            eprintln!("node-agent: kubelet endpoint: no handler for {} {other}", req.method());
-            text(StatusCode::NOT_FOUND, "text/plain", "404 page not found".into())
-        }
-    }
+        _ => unreachable!("checked kubelet path"),
+    };
+    text(StatusCode::OK, content_type, body)
+}
+
+/// Node identity and the number of Pods with a live sandbox on this agent.
+fn kubelet_metrics<R: PodRuntime>(agent: &Agent<R>) -> String {
+    let node = agent.config().node_name.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+    let running = agent.views.lock().unwrap().values().filter(|v| v.sandbox.is_some() && !v.terminal).count();
+    format!(
+        "# HELP kubelet_node_name Name of this node.\n\
+         # TYPE kubelet_node_name gauge\n\
+         kubelet_node_name{{node=\"{node}\"}} 1\n\
+         # HELP kubelet_running_pods Pods with a running sandbox.\n\
+         # TYPE kubelet_running_pods gauge\n\
+         kubelet_running_pods {running}\n"
+    )
 }
 
 /// The kubelet's `/metrics/resource` in Prometheus text format.
@@ -228,25 +251,75 @@ async fn resource_metrics<R: PodRuntime>(agent: &Agent<R>) -> String {
     out
 }
 
-#[tokio::test]
-async fn kubelet_healthz_reviews_bearer_access_for_the_serving_node() -> anyhow::Result<()> {
+#[cfg(test)]
+fn grant_token(api: &crate::kube::server::ApiState, name: &str, verb: &str, resource: &str, node: &str) -> anyhow::Result<String> {
     use crate::kube::rbac::GROUP;
+
+    api.create_object("", "serviceaccounts", Some("default"), json!({"metadata": {"name": name}}))?;
+    api.create_object(GROUP, "clusterroles", None, json!({
+        "metadata": {"name": name},
+        "rules": [{"apiGroups": [""], "verbs": [verb], "resources": [resource], "resourceNames": [node]}]
+    }))?;
+    api.create_object(GROUP, "clusterrolebindings", None, json!({
+        "metadata": {"name": name},
+        "roleRef": {"apiGroup": GROUP, "kind": "ClusterRole", "name": name},
+        "subjects": [{"kind": "ServiceAccount", "namespace": "default", "name": name}]
+    }))?;
+    Ok(api.mint_token("default", name, vec![], 600, None)?.0)
+}
+
+#[tokio::test]
+async fn kubelet_metrics_reviews_the_request_method_before_dispatch() -> anyhow::Result<()> {
+    use http_body_util::BodyExt;
+    use hyper::Method;
 
     let root = tempfile::tempdir()?;
     let (api, agent) = super::podcert_e2e::connected_agent(root.path()).await;
-    let grant = |name: &str, resource: &str, node: &str| -> anyhow::Result<String> {
-        api.create_object("", "serviceaccounts", Some("default"), json!({"metadata": {"name": name}}))?;
-        api.create_object(GROUP, "clusterroles", None, json!({
-            "metadata": {"name": name},
-            "rules": [{"apiGroups": [""], "verbs": ["get"], "resources": [resource], "resourceNames": [node]}]
-        }))?;
-        api.create_object(GROUP, "clusterrolebindings", None, json!({
-            "metadata": {"name": name},
-            "roleRef": {"apiGroup": GROUP, "kind": "ClusterRole", "name": name},
-            "subjects": [{"kind": "ServiceAccount", "namespace": "default", "name": name}]
-        }))?;
-        Ok(api.mint_token("default", name, vec![], 600, None)?.0)
+    let metrics = grant_token(&api, "scraper", "get", "nodes/metrics", "n1")?;
+    let all_verbs = grant_token(&api, "all-verbs", "*", "nodes/metrics", "n1")?;
+    let other = grant_token(&api, "other", "get", "nodes/metrics", "n2")?;
+    let proxy = grant_token(&api, "proxy", "get", "nodes/proxy", "n1")?;
+    let request = |path: &str, method: Method, token: &str| {
+        let mut req = Request::builder().method(method).uri(path);
+        if !token.is_empty() {
+            req = req.header(hyper::header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        handle(agent.clone(), req.body(()).unwrap())
     };
+    for path in ["/metrics", "/metrics/resource"] {
+        for method in [Method::HEAD, Method::GET] {
+            for token in ["", "invalid"] {
+                assert_eq!(request(path, method.clone(), token).await.status(), StatusCode::UNAUTHORIZED);
+            }
+            for token in [&other, &proxy] {
+                assert_eq!(request(path, method.clone(), token).await.status(), StatusCode::FORBIDDEN);
+            }
+        }
+        assert_eq!(request(path, Method::GET, &metrics).await.status(), StatusCode::OK);
+        assert_eq!(request(path, Method::HEAD, &metrics).await.status(), StatusCode::FORBIDDEN);
+        let head = request(path, Method::HEAD, &all_verbs).await;
+        assert_eq!(head.status(), StatusCode::OK);
+        assert!(head.into_body().collect().await?.to_bytes().is_empty());
+    }
+    assert_eq!(request("/pods", Method::GET, &metrics).await.status(), StatusCode::FORBIDDEN);
+    assert_eq!(request("/metrics", Method::POST, &all_verbs).await.status(), StatusCode::METHOD_NOT_ALLOWED);
+    agent.views.lock().unwrap().insert("active".into(), super::PodView {
+        sandbox: Some("runtime-id".into()), ..Default::default()
+    });
+    agent.views.lock().unwrap().insert("pending".into(), super::PodView::default());
+    let response = request("/metrics", Method::GET, &metrics).await;
+    let body = response.into_body().collect().await?.to_bytes();
+    let text = std::str::from_utf8(&body)?;
+    assert!(text.contains("kubelet_node_name{node=\"n1\"} 1\n"), "{text}");
+    assert!(text.contains("kubelet_running_pods 1\n"), "{text}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn kubelet_healthz_reviews_bearer_access_for_the_serving_node() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (api, agent) = super::podcert_e2e::connected_agent(root.path()).await;
+    let grant = |name: &str, resource: &str, node: &str| grant_token(&api, name, "get", resource, node);
     let get = |path: &str, token: &str| {
         let mut req = Request::builder().uri(path);
         if !token.is_empty() {

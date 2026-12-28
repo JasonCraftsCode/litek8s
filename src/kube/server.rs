@@ -7104,10 +7104,17 @@ impl ApiState {
         Ok(())
     }
 
-    pub(super) async fn check_kubelet_access(&self, node: &str, token: &str, endpoint: &str) -> u16 {
+    pub(super) async fn check_kubelet_access(&self, node: &str, token: &str, endpoint: &str, method: &str) -> u16 {
+        // Kubelet's GetRequestAttributes leaves HEAD's verb empty. A grant
+        // limited to get does not cover it, but an all-verbs grant can.
+        let verb = match method {
+            "GET" => "get",
+            "HEAD" => "",
+            _ => return 403,
+        };
         let subresource = match endpoint {
             "/healthz" => "healthz",
-            "/metrics/resource" => "metrics",
+            "/metrics" | "/metrics/resource" => "metrics",
             "/pods" => "pods",
             _ => return 403,
         };
@@ -7119,7 +7126,7 @@ impl ApiState {
         }
         let identity = super::authn::authenticate_bearer(self, token, None, None).await;
         let Ok(identity) = identity else { return 401 };
-        let mut attrs = super::rbac::Attributes::resource("get", "", "nodes", "", node);
+        let mut attrs = super::rbac::Attributes::resource(verb, "", "nodes", "", node);
         attrs.subresource = subresource.into();
         let policy = self.rbac.policy(self);
         let allowed = |attrs: &super::rbac::Attributes| super::isolation::decide(self, &identity.user, attrs)

@@ -568,7 +568,9 @@ impl AgentHub {
                         access_reviews.spawn(async move {
                             let code = tokio::time::timeout(std::time::Duration::from_secs(5), async {
                                 let Ok(review) = serde_json::from_str::<Value>(&name) else { return 401 };
-                                api.check_kubelet_access(&node_name, util::s(&review, "/token"), util::s(&review, "/path")).await
+                                // Older agents only reviewed GET requests.
+                                let method = review.get("method").map_or("GET", |v| v.as_str().unwrap_or_default());
+                                api.check_kubelet_access(&node_name, util::s(&review, "/token"), util::s(&review, "/path"), method).await
                             }).await.unwrap_or(503);
                             if credential_is_current(&api, credential.as_ref()) && current_node(&api, &node_name, &node_uid).is_some() {
                                 let _ = tx.send(kubelet_review_result(id, code)).await;

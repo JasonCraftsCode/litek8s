@@ -197,7 +197,13 @@ The kubelet-compatible listener serves HTTPS on port 10250. The
 `kube-system/litek8s-kubelet-ca` ConfigMap publishes the serving CA.
 Use a Node hostname covered by the certificate or a Node IP that was
 verified on its agent connection. Grant a scraper `get` on
-`nodes/metrics` for `/metrics/resource`. `/pods` requires `get` on
+`nodes/metrics` for `/metrics/resource` and `/metrics`. The latter exposes
+two gauges, `kubelet_node_name` and `kubelet_running_pods`, from the
+agent's node identity and active Pod sandboxes. Use GET for a scrape.
+As in Kubernetes 1.37, the kubelet authorizer leaves the verb empty
+for HEAD, so a grant limited to `get` returns 403 for HEAD.
+
+`/pods` requires `get` on
 `nodes/pods` or `nodes/proxy`. Probes of `/healthz` on port 10250 need a
 bearer token with `get` on `nodes/healthz` or `nodes/proxy` for that node.
 Use `nodes/healthz` for a probe that only needs the health check. The API
