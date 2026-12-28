@@ -1,0 +1,15 @@
+{
+  "tenant": "shop-8",
+  "image": "registry.example/actors@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "encryptedStorageClass": "encrypted-retain",
+  "writerGeneration": 1,
+  "placement": {
+    "clusterUid": "replace-with-kube-system-uid",
+    "namespace": "actors-jobs",
+    "namespaceUid": "replace-after-bootstrap",
+    "image": "registry.example/worker@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "route": "inventory",
+    "node": "server",
+    "bridge": "10.42.0.1:9443"
+  }
+}
