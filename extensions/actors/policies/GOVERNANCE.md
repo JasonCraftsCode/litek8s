@@ -1,6 +1,6 @@
 # Review changes to Support
 
-[Español](GOVERNANCE.es.md) · [Enrollment](../README.md) · [Catalog setup](README.md) · [Request schemas](../contract/openapi.json) · [Issuer credentials](ISSUER.md)
+[Español](GOVERNANCE.es.md) · [Enrollment](../README.md) · [Catalog setup](README.md) · [Request schemas](../contract/openapi.json) · [Issuer credentials](ISSUER.md) · [Retire a tenant](RETIREMENT.md)
 
 Send each request below to `POST /v1alpha1/actors/support/changes` over the private management listener. Authenticate with the participant's pinned certificate. The service obtains the tenant, identity and role from the connection. Changes require independent human assurance less than five minutes old. Use the current grant revision, which is separate from the ownership revision.
 

@@ -1,6 +1,6 @@
 # Revisar los cambios de Support
 
-[English](GOVERNANCE.md) · [Inscripción](../README.es.md) · [Configuración del catálogo](README.es.md) · [Esquemas de solicitudes](../contract/openapi.json) · [Credenciales del emisor](ISSUER.es.md)
+[English](GOVERNANCE.md) · [Inscripción](../README.es.md) · [Configuración del catálogo](README.es.md) · [Esquemas de solicitudes](../contract/openapi.json) · [Credenciales del emisor](ISSUER.es.md) · [Retirar un inquilino](RETIREMENT.es.md)
 
 Envía cada solicitud a `POST /v1alpha1/actors/support/changes` por el servicio privado de gestión. Usa el certificado registrado de la persona correspondiente. El servicio obtiene el inquilino, la identidad y la función de la conexión. Los cambios requieren verificación humana independiente de menos de cinco minutos. Usa la revisión de permisos vigente, distinta de la revisión de propiedad.
 
