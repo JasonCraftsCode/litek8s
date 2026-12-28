@@ -138,7 +138,15 @@ def check_table(items, name, family, policy):
                 m = expr.get("match", {})
                 if isinstance(m.get("right"), dict) and set(m["right"]) == {"set"}:
                     m["right"]["set"].sort()
-            chains[record["chain"]][-1].append(rules)
+            # nft 1.1.6 suppresses the implicit EtherType dependency in
+            # JSON when decoding the two ARP payload fields. Accept only
+            # that exact first rule, including both addresses and verdict.
+            chain = record["chain"]
+            if family == "netdev" and chain == "from_pod" and not chains[chain][-1]:
+                arp = policy[chain][-1][0]
+                if rules == arp[1:]:
+                    rules = [arp[0], *rules]
+            chains[chain][-1].append(rules)
     require(chains == policy)
 
 

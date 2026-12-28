@@ -95,6 +95,19 @@ class Verifier(unittest.TestCase):
                                               policy=mode, dev=device)})
                 records.extend({"rule": dict(base, chain=chain, expr=expr)} for expr in rules)
             check_table(records, name, family, policy)
+            if family == "netdev":
+                implicit = copy.deepcopy(records)
+                implicit[1]["rule"]["expr"].pop(0)
+                check_table(implicit, name, family, policy)
+                for index in (0, 1):
+                    wrong = copy.deepcopy(implicit)
+                    wrong[1]["rule"]["expr"][index]["match"]["right"] = "10.42.0.200"
+                    with self.assertRaises(ValueError):
+                        check_table(wrong, name, family, policy)
+                wrong = copy.deepcopy(records)
+                wrong[1]["rule"]["expr"][0]["match"]["right"] = "ip"
+                with self.assertRaises(ValueError):
+                    check_table(wrong, name, family, policy)
             broken = copy.deepcopy(records)
             broken[-1]["rule"]["expr"] = [{"accept": None}]
             for bad in (broken, records[:-1], records + [records[-1]]):

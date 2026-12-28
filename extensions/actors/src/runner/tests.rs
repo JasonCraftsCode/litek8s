@@ -451,6 +451,7 @@ impl Site for Fixture {
                 if self.withdraw_on_delete.get() {
                     self.management.set(false);
                 }
+                assert_eq!(body["propagationPolicy"], "Background");
                 assert_eq!(body["preconditions"]["uid"], o["metadata"]["uid"]);
                 assert_eq!(
                     body["preconditions"]["resourceVersion"],
