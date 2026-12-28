@@ -5,6 +5,76 @@ use super::*;
 use crate::store::Gate;
 use ed25519_dalek::{Signature, VerifyingKey};
 
+/// Run only while optional evidence or independent holds are enabled.
+/// Journal::write also runs retention on each request, including reads.
+pub(super) async fn maintain(coordinator: std::sync::Arc<Coordinator>) -> Result<()> {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        let service = coordinator.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut db = service
+                .db
+                .lock()
+                .map_err(|_| anyhow::anyhow!("audit journal unavailable"))?;
+            db.write(&service.cfg.tenant, i64::try_from(identity::now()?)?, |s| {
+                if !s.locked && service.cfg.audit_key.is_some() {
+                    sweep(s)?;
+                }
+                Ok(())
+            })
+        })
+        .await?;
+        if result.is_err() {
+            eprintln!("actor evidence maintenance unavailable");
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(super) struct Capture {
+    database: PathBuf,
+    encryption_key: PathBuf,
+    pub policy: crate::store::capture::Policy,
+}
+impl Capture {
+    pub fn validate(&mut self, base: &Path, journal: &Path, tenant: &str) -> Result<()> {
+        self.policy.validate(tenant)?;
+        self.encryption_key = base.join(&self.encryption_key);
+        self.database = base.join(&self.database);
+        let path = |p: &Path| -> Result<PathBuf> {
+            if p.exists() {
+                return Ok(p.canonicalize()?);
+            }
+            Ok(p.parent()
+                .context("database directory")?
+                .canonicalize()?
+                .join(p.file_name().context("database name")?))
+        };
+        ensure!(
+            path(&self.database)? != path(journal)?
+                && path(&self.database)? != path(&self.encryption_key)?,
+            "capture requires a separate database and key"
+        );
+        let mut key = [0; 32];
+        hex::decode_to_slice(
+            std::fs::read_to_string(&self.encryption_key)?.trim(),
+            &mut key,
+        )?;
+        Ok(())
+    }
+    pub fn open(&self, tenant: &str) -> Result<crate::store::capture::Vault> {
+        crate::store::capture::Vault::open(
+            &self.database,
+            &self.encryption_key,
+            tenant,
+            self.policy.clone(),
+        )
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Acknowledgment {

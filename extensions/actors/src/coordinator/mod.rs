@@ -77,6 +77,7 @@ struct Settings {
     departure_key: Option<ed25519_dalek::VerifyingKey>,
     #[serde(default, deserialize_with = "succession::verification_key")]
     audit_key: Option<ed25519_dalek::VerifyingKey>,
+    capture: Option<audit::Capture>,
     #[serde(default)]
     child_rights: std::collections::BTreeSet<String>,
     governance: Option<crate::domain::governance::Enrollment>,
@@ -102,6 +103,9 @@ impl Settings {
             *file = base.join(&*file);
         }
         cfg.load_directory(base)?;
+        if let Some(v) = &mut cfg.capture {
+            v.validate(base, &cfg.database, &cfg.tenant)?;
+        }
         if let Some(rule) = &cfg.governance {
             ensure!(
                 cfg.profile == "management" && cfg.child_rights.is_empty(),
@@ -227,7 +231,7 @@ impl Settings {
             .map(policies::Runtime::summary)
             .unwrap_or_else(|| json!(self.engine.unwrap_or(Engine::Cel)));
         let mut view = json!({"version":"v1alpha1","profile":self.profile,"tenant":self.tenant,
-            "governance":if self.governance.is_some(){"personal"}else{"organizational"},"trust":"standard","audit":"essential","independentAcknowledgment":self.audit_key.is_some(),
+            "governance":if self.governance.is_some(){"personal"}else{"organizational"},"trust":"standard","audit":self.capture.as_ref().map(|v|json!(v.policy.level)).unwrap_or_else(||json!("essential")),"independentAcknowledgment":self.audit_key.is_some(),
             "authentication":"actor-mtls","policy":policy,"transport":self.transport,
             "journal":"sqlite","placement":self.placement,
             "permissions":if self.placement.is_some(){vec!["runner:Jobs","runner:ServiceAccounts","runner:SelfSubjectAccessReview","verifier:assignedPod"]}else{vec![]},
@@ -250,10 +254,17 @@ pub fn preflight(config: &Path) -> Result<Value> {
 }
 pub async fn run(config: &Path) -> Result<()> {
     let (cfg, transport) = Settings::inspect(config)?;
-    let coordinator = Coordinator::open(cfg)?;
-    transport
-        .serve(move |c, m, p, b| coordinator.handle(c, m, p, b))
-        .await
+    let maintenance = cfg.capture.is_some() || cfg.audit_key.is_some();
+    let coordinator = std::sync::Arc::new(Coordinator::open(cfg)?);
+    let service = coordinator.clone();
+    let serving = transport.serve(move |c, m, p, b| service.handle(c, m, p, b));
+    if !maintenance {
+        return serving.await;
+    }
+    tokio::select! {
+        result=serving=>result,
+        result=audit::maintain(coordinator)=>result,
+    }
 }
 
 pub struct Coordinator {
@@ -277,6 +288,7 @@ impl Coordinator {
             engine: None,
             departure_key: None,
             audit_key: None,
+            capture: None,
             child_rights: Default::default(),
             policy_config: None,
             active_policy: None,
@@ -285,6 +297,9 @@ impl Coordinator {
     }
     fn open(cfg: Settings) -> Result<Self> {
         let mut db = Journal::open(&cfg.database)?;
+        if let Some(v) = &cfg.capture {
+            db.attach_vault(v.open(&cfg.tenant)?)?;
+        }
         let mut a = cfg.initial_authority()?;
         if let Some(rule) = &cfg.governance {
             ensure!(
@@ -430,6 +445,13 @@ impl Coordinator {
         let who = c.subject.as_str();
         let role = c.role.as_str();
         let tenant = &c.tenant;
+        if let ("GET", ["operations", id, "evidence"], "owner" | "reviewer") = (method, parts, role)
+        {
+            return Ok(match s.evidence_for(c, id)? {
+                Some(values) => (200, json!({"operationId":id,"items":values})),
+                None => denied(),
+            });
+        }
         if role == "auditor" {
             let Some(key) = self
                 .cfg

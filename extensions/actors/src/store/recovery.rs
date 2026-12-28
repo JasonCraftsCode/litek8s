@@ -374,6 +374,7 @@ impl Custody {
                     generation,
                     locked: true,
                     activated: None,
+                    vault: None,
                 };
                 archive.check_state(&site)?;
                 reconcile(&site, inventory, start.clone())?;

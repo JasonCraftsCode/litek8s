@@ -1,5 +1,6 @@
 //! All mutable authority and accounting decisions pass through one immediate
 //! SQLite transaction. An issued row is permanent, even if its caller dies.
+pub mod capture;
 pub mod children;
 mod effects;
 pub use effects::Gate;
@@ -50,6 +51,8 @@ pub struct Operation {
     pub claim_revision: Option<u64>,
     pub cancelled: bool,
     pub quarantined: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    captures: Vec<String>,
     pub witness: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) acknowledgment: Option<String>,
@@ -131,9 +134,11 @@ impl Operation {
     }
 }
 pub struct Journal {
+    vault: Option<capture::Vault>,
     pub(crate) db: Connection,
 }
 pub struct Site<'a> {
+    vault: Option<&'a capture::Vault>,
     pub db: &'a Connection,
     pub a: Authority,
     pub now: i64,
@@ -161,7 +166,7 @@ impl Journal {
         crate::runner::Queue::migrate(&tx)?;
         recovery::check_schema(&tx)?;
         tx.commit()?;
-        Ok(Self { db })
+        Ok(Self { db, vault: None })
     }
     pub fn enroll(&self, a: &Authority) -> Result<()> {
         ensure!(
@@ -198,7 +203,14 @@ impl Journal {
             generation,
             locked,
             activated: None,
+            vault: self.vault.as_ref(),
         };
+        if let Some(vault) = site.vault.filter(|v| v.policy.tenant == tenant) {
+            // Retention cannot block reconciliation or cancellation.
+            if vault.purge(now).is_err() {
+                site.event("retentionAlert", json!({"level":vault.policy.level}))?;
+            }
+        }
         let out = apply(&mut site)?;
         ensure!(
             site.a.mapping() == site.activated.as_deref().or(original_mapping.as_deref()),
@@ -298,7 +310,20 @@ impl Site<'_> {
         Ok(next)
     }
 
-    pub fn event(&self, kind: &str, evidence: Value) -> Result<()> {
+    pub fn event(&self, kind: &str, mut evidence: Value) -> Result<()> {
+        // Human-entered justifications and executable policy sources belong
+        // in the authorized review object, never in the export stream.
+        if matches!(
+            kind,
+            "governanceProposed" | "governanceRevoked" | "governanceActivated"
+        ) {
+            if let Some(reason) = evidence.as_object_mut().and_then(|m| m.remove("reason")) {
+                evidence["reasonDigest"] = json!(digest(&reason)?);
+            }
+            if let Some(catalog) = evidence["amendment"].get("catalog") {
+                evidence["amendment"] = json!({"type":"catalog","revision":catalog["revision"],"digest":digest(catalog)?});
+            }
+        }
         let (pos, prev): (i64, String) = self
             .db
             .query_row(
@@ -477,7 +502,7 @@ impl Site<'_> {
             "initiator":who,"represented":self.a.represented(who,attempt),"proposal":p,"attempt":attempt,"generation":self.generation,
             "destination":INVENTORY,"account":self.a.account,"payer":self.a.payer,"ceiling":self.a.ceiling,
             "units":units,"budgetMicros":budget,"sources":sources,"expires":expiry,"authority":self.a.basis(p.mode()),
-            "reversible":false,"exception":null});
+            "capture":self.capture_terms(),"reversible":false,"exception":null});
         Ok(Operation {
             id: id.into(),
             subject: who.into(),
@@ -494,6 +519,7 @@ impl Site<'_> {
             claim_revision: None,
             cancelled: false,
             quarantined: false,
+            captures: vec![],
             witness: None,
             acknowledgment: None,
             generation: self.generation,

@@ -203,7 +203,8 @@ impl Site<'_> {
             return self.block(o, "denied");
         }
         let (unit_limit, budget_limit) = a.limits(&o.attempt);
-        if o.intent["authority"] != a.basis(p.mode())
+        if o.intent["capture"] != self.capture_terms()
+            || o.intent["authority"] != a.basis(p.mode())
             || o.intent["sources"] != json!(sources)
             || o.intent["ceiling"] != a.ceiling
             || o.intent["payer"] != a.payer
@@ -245,6 +246,7 @@ impl Site<'_> {
                 }
             }
         }
+        self.capture(o, false)?;
         ensure!(
             self.db.execute(
                 "UPDATE balances SET issued=1 WHERE tenant=?1 AND op=?2 AND issued=0",
@@ -333,6 +335,7 @@ impl Site<'_> {
         }
         .into();
         o.revision += 1;
+        self.capture(o, true)?;
         self.event(
             "receipt",
             json!({"operation":o.id,"receiptId":r.receipt_id,"digest":hash}),

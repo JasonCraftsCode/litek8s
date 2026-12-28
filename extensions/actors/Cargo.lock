@@ -1993,6 +1993,7 @@ dependencies = [
  "kube",
  "rcgen",
  "reqwest",
+ "ring",
  "rmcp",
  "rusqlite",
  "rustls",

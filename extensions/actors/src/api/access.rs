@@ -86,6 +86,9 @@ pub(super) fn allowed(purpose: Purpose, caller: &Caller, method: &str, path: &st
         (Purpose::Management | Purpose::Connector, "POST", ["operations", _, "close"]) => {
             role == "recovery"
         }
+        (Purpose::Management, "GET", ["operations", _, "evidence"]) => {
+            caller.fresh && matches!(role, "owner" | "reviewer")
+        }
         (Purpose::Management, "GET", ["events"])
         | (Purpose::Management, "POST", ["operations", _, "acknowledge"])
             if role == "auditor" =>
