@@ -59,6 +59,8 @@ dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml -- \
 
 La comprobación inicia `goose run --no-profile --no-session` en un directorio limpio con el acceso al llavero y la asignación automática de nombres de sesión desactivados. El aislamiento de macOS solo permite el puerto local de prueba. Un token efímero autentica al proceso ante un proveedor simulado privado. El proveedor captura la primera solicitud serializada sin devolver una respuesta del modelo. En el binario probado, el catálogo que debía estar vacío contenía `load_skill`. Por tanto, la [observación registrada](tests/evidence/native-harness.json) indica `unavailable` y cero llamadas admitidas al modelo. El perfil sigue deshabilitado. Nunca elimines una herramienta de una solicitud capturada para superar la comprobación.
 
+Goose 1.64.0 [registra la operación de habilidades por separado de la aprobación](https://github.com/aaif-goose/goose/blob/v1.64.0/crates/goose/src/agents/state_machine_builder.rs#L135-L183). Su [lista de herramientas incluye el cargador incluso sin habilidades](https://github.com/aaif-goose/goose/blob/v1.64.0/crates/oi-kit-agent/src/skills/operation.rs#L285-L295). Exigir aprobación autenticada para ejecutarlo seguiría exponiendo su nombre al modelo. Ninguna configuración admitida que probamos lo eliminó. Antes de activar el perfil hay que superar la prueba completa con un cambio en el proyecto original o una revisión del proceso evaluada por separado.
+
 ## Probar el proceso independiente de Rig en macOS
 
 El [manifiesto del proceso](src/harness/rig/Cargo.toml) fija los SDK de Rust `rig-agent` y `rig-core` 0.47.2 con un archivo de bloqueo independiente. Compílalo en un equipo de confianza. La prueba acepta el resumen de un ejecutable revisado y usa el mismo controlador privado y la misma pasarela que Pi.
@@ -75,6 +77,35 @@ dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml -- \
 ```
 
 El proceso recorre los estados de Rig `CallModel`, `CallTools` y `Done` con un máximo de cuatro turnos. El controlador comprueba las definiciones de herramientas serializadas y la llamada pendiente exacta antes de entregar cada resultado. El proceso no tiene herramientas locales, credenciales de modelo, búsqueda de proyectos ni conexión de red. La [ejecución observada](tests/evidence/native-harness.json) coincidió con los siete casos del proceso y con el caso independiente del registro. Esta prueba del SDK usa entradas simuladas y límites explícitos. Aún se necesitan una imagen cualificada para producción y un proveedor real.
+
+## Comparar las pruebas registradas de los SDK
+
+```sh
+dev/cargo test --locked --manifest-path extensions/actors/Cargo.toml --test harness_evidence
+```
+
+Las [observaciones guardadas](tests/evidence/native-harness.json) identifican el binario de Node y el árbol del SDK preparado o el ejecutable de Rig y su archivo de bloqueo de dependencias. Los dos procesos usaron entrada y salida privadas, el mismo modelo simulado, presupuesto y perfil de aislamiento en el mismo anfitrión Apple arm64. Pi envió el cuerpo de la solicitud de OpenAI a un interceptor local de fetch. Rig serializó su llamada nativa al modelo para el controlador. La captura conserva los recuentos de bytes, resúmenes SHA-256, alias y resúmenes normalizados de esquemas. La prueba recalcula los esquemas a partir del catálogo MCP privado. Nunca guarda instrucciones, respuestas ni credenciales.
+
+| Acceso | Pi 1.12.0 | Rig 0.47.2 | Goose 1.64.0 |
+| --- | --- | --- | --- |
+| Identidad y ruta | Sesión nueva, clave de prueba, sin sockets | Proceso nuevo, canal privado, sin sockets | Token efímero local para un puerto simulado |
+| Espacio de trabajo | Alias con prefijo `workspace_` para las tres herramientas aprobadas | Tres alias sin prefijo | Sin acceso concedido |
+| Lectura y edición | Leer cualquiera de los dos archivos aprobados, proponer un parche solo para `src/lib.rs` | Mismo alcance | Bloqueado al inicio |
+| Pruebas, publicación e intérprete | Solo solicitar `rust-test@3`, sin ejecución ni envío | Mismo alcance | Bloqueado al inicio |
+| Catálogo vacío | Sin herramientas | Sin herramientas | `load_skill` inesperado, cero admisiones |
+| Tras revocar la concesión superior | Se rechazan la solicitud obsoleta al modelo, `tools/list` y la solicitud directa de prueba | Mismos rechazos | Sin probar |
+| Durante la cancelación | Se rechazan el descubrimiento y el parche directo, se detiene el proceso | Mismos rechazos | Sin probar |
+
+El cambio del registro conservó la revisión publicada. Los agentes usaron el espacio de prueba independientemente de los ensayos de Git y de la máquina virtual. ZeroClaw, la implementación independiente de Pi en Rust con licencia restringida y los perfiles conectados siguen sin cualificar.
+
+| Tarea de revisión medida | Archivos preparados | Bytes preparados | Primera herramienta, inicial / repetición (ms) | CPU del proceso, inicial / repetición (ms) | Memoria física máxima del proceso, inicial / repetición (bytes) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pi con Node 24.21.0 | 16 294 | 192 340 051 | 883,469 / 479,560 | 607,075 / 591,161 | 144 886 336 / 141 724 224 |
+| Proceso de Rig | 1 | 4 218 864 | 76,230 / 8,299 | 9,086 / 7,369 | 1 655 120 / 1 622 352 |
+
+El reloj comienza al lanzar el proceso tras la preparación. Cada repetición inicia un proceso nuevo después de los demás casos y conserva las cachés del anfitrión. Darwin midió el tiempo de CPU y la memoria física máxima hasta el último mensaje privado. Ninguna ejecución usó una imagen OCI ni una máquina virtual, por lo que faltan las mediciones de imagen y memoria de la máquina invitada. Estas dos muestras no permiten determinar el percentil 95 en frío y en caliente ni clasificar el rendimiento.
+
+Ambos SDK produjeron dos revisiones pendientes con ocho procesos nuevos. Cada turno simulado completo registra 40 tokens de entrada, incluidos 8 en caché, y 8 de salida, incluidos 2 de razonamiento. Las tarifas sintéticas de 2, 1, 4 y 6 microunidades para entrada ordinaria, entrada en caché, salida visible y razonamiento dan 108 por turno y 432 por revisión de cuatro turnos. Incluidos los casos negativos, 11 turnos completos cuestan 1188 y el flujo interrumpido mantiene otras 224 en reserva. Al dividir entre las dos revisiones pendientes se obtienen 594 por revisión y 706 incluyendo la reserva. Estos precios de prueba excluyen la infraestructura y no permiten estimar una factura de proveedor.
 
 ## Evidencia y requisitos pendientes
 

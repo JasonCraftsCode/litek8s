@@ -59,6 +59,8 @@ dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml -- \
 
 The preflight starts `goose run --no-profile --no-session` in a clean directory with keyring access and session naming disabled. The macOS sandbox allows only the local fixture port. An ephemeral bearer authenticates the worker to a private provider stub. The stub captures the first serialized request and supplies no completion. On the tested binary, the expected empty catalog contained `load_skill`. The [captured observation](tests/evidence/native-harness.json) therefore records `unavailable` and zero admitted model calls. The profile remains disabled. Never remove a tool from a captured request to pass the check.
 
+Goose 1.64.0 [registers the skills operation separately from approval](https://github.com/aaif-goose/goose/blob/v1.64.0/crates/goose/src/agents/state_machine_builder.rs#L135-L183). Its [tool list includes the loader even without any skills](https://github.com/aaif-goose/goose/blob/v1.64.0/crates/oi-kit-agent/src/skills/operation.rs#L285-L295). Requiring authenticated approval for execution would still expose the name to the model. No supported configuration we tested removed it. An upstream change or a separately reviewed worker revision must pass the full trial before enabling the profile.
+
 ## Exercise the separate Rig worker on macOS
 
 The [worker manifest](src/harness/rig/Cargo.toml) pins the Rust `rig-agent` and `rig-core` 0.47.2 SDKs with a separate lockfile. Build it on a trusted build host. The trial accepts a reviewed executable digest and uses the same private controller and gateway as Pi.
@@ -75,6 +77,35 @@ dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml -- \
 ```
 
 The worker drives Rig's `CallModel`, `CallTools` and `Done` states with four turns at most. The controller verifies the serialized tool definitions and exact pending call before sending any result. The worker has no local tool, model credential, project discovery or network connection. The [observed run](tests/evidence/native-harness.json) matched all seven worker cases and the separate registry case. This is a bounded test of the SDK with scripted input. A qualified production worker image and a live provider are still required.
+
+## Compare the captured SDK trials
+
+```sh
+dev/cargo test --locked --manifest-path extensions/actors/Cargo.toml --test harness_evidence
+```
+
+The [saved observations](tests/evidence/native-harness.json) identify the Node binary and staged SDK tree or Rig executable and dependency lockfile. Both workers used private stdio and the same scripted model, budget and sandbox profile on the same Apple arm64 host. Pi sent the OpenAI request body to a local fetch interceptor. Rig serialized its native model call to the controller. The capture stores byte counts and SHA-256 digests, aliases and normalized schema digests. The test recomputes the schemas from the private MCP catalog. It never stores prompts, responses or credentials.
+
+| Access | Pi 1.12.0 | Rig 0.47.2 | Goose 1.64.0 |
+| --- | --- | --- | --- |
+| Identity and route | Fresh session, fixture key, no sockets | Fresh process, private pipe, no sockets | Ephemeral local bearer to one stub port |
+| Workspace | `workspace_` aliases for the three approved tools | Three unprefixed aliases | No access granted |
+| Read and edit | Read either approved file, propose a patch only to `src/lib.rs` | Same scope | Blocked at preflight |
+| Test, publish and shell | Request `rust-test@3` only, no execution or push | Same scope | Blocked at preflight |
+| Empty catalog | No tools | No tools | Unexpected `load_skill`, zero admissions |
+| After parent revocation | Stale model request, `tools/list` and direct test request denied | Same denials | Untested |
+| During cancellation | Discovery and direct patch denied, worker stopped | Same denials | Untested |
+
+The registry switch preserved the published revision. The harnesses used the fixture workspace independently of the Git and VM trials. ZeroClaw, the separate restricted-license Rust Pi implementation and connected profiles remain unqualified.
+
+| Measured review task | Staged files | Staged bytes | First tool, initial / repeat (ms) | Worker CPU, initial / repeat (ms) | Peak worker footprint, initial / repeat (bytes) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pi with Node 24.21.0 | 16,294 | 192,340,051 | 883.469 / 479.560 | 607.075 / 591.161 | 144,886,336 / 141,724,224 |
+| Rig worker | 1 | 4,218,864 | 76.230 / 8.299 | 9.086 / 7.369 | 1,655,120 / 1,622,352 |
+
+The clock starts at process launch after staging. Each repeat starts a fresh process after the other cases, with host caches left intact. Darwin supplied CPU and peak physical footprint through the last private frame. Neither run used an OCI image or VM, so image and guest memory measurements are absent. These two samples cannot establish cold and warm p95 or a performance ranking.
+
+Both SDKs produced two pending reviews from eight fresh processes. Each complete scripted turn reports 40 input tokens including 8 cached, and 8 output tokens including 2 reasoning. Synthetic rates of 2, 1, 4 and 6 micro-units for ordinary input, cached input, visible output and reasoning give 108 per turn and 432 per four-turn review. Including the negative cases, 11 complete turns cost 1,188 and the interrupted stream holds another 224. Dividing by the two pending reviews gives 594 charged per review and 706 with the hold. These fixture prices exclude infrastructure and cannot estimate a provider bill.
 
 ## Evidence and remaining gates
 
