@@ -2129,6 +2129,394 @@
             ]
           }
         ]
+      },
+      "ExternalBoundary": {
+        "type": "object",
+        "properties": {
+          "enforcement": {
+            "const": "actorApi"
+          },
+          "managedWorkload": {
+            "const": false
+          },
+          "execution": {
+            "const": false
+          },
+          "remoteState": {
+            "const": "unknown"
+          },
+          "remoteTermination": {
+            "const": "unconfirmed"
+          },
+          "remoteCleanup": {
+            "const": "unknown"
+          },
+          "localFilesControlled": {
+            "const": false
+          },
+          "internetControlled": {
+            "const": false
+          },
+          "externalSpendingControlled": {
+            "const": false
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "enforcement",
+          "managedWorkload",
+          "execution",
+          "remoteState",
+          "remoteTermination",
+          "remoteCleanup",
+          "localFilesControlled",
+          "internetControlled",
+          "externalSpendingControlled"
+        ]
+      },
+      "ExternalEnrollment": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "clientId": {
+                "type": "string",
+                "pattern": "^external/[A-Za-z0-9_-]{1,128}$"
+              },
+              "expiresAt": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "clientId",
+              "expiresAt"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "clientId": {
+                "type": "string",
+                "pattern": "^external/[A-Za-z0-9_-]{1,128}$"
+              },
+              "expiresAt": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "binarySha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "clientId",
+              "expiresAt",
+              "binarySha256"
+            ]
+          }
+        ]
+      },
+      "ExternalChange": {
+        "type": "object",
+        "properties": {
+          "clientId": {
+            "type": "string",
+            "pattern": "^external/[A-Za-z0-9_-]{1,128}$"
+          },
+          "grantId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "clientId",
+          "grantId"
+        ]
+      },
+      "ExternalGrant": {
+        "type": "object",
+        "properties": {
+          "clientId": {
+            "type": "string",
+            "pattern": "^external/[A-Za-z0-9_-]{1,128}$"
+          },
+          "grantId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          },
+          "role": {
+            "enum": [
+              "externalAgent",
+              "externalCaller"
+            ]
+          },
+          "owner": {
+            "type": "string",
+            "pattern": "^user/[A-Za-z0-9_-]{1,96}$"
+          },
+          "action": {
+            "const": "support.availability@1"
+          },
+          "issuedAt": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "expiresAt": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "binarySha256": {
+            "oneOf": [
+              {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "active",
+              "revoked"
+            ]
+          },
+          "boundary": {
+            "$ref": "#/components/schemas/ExternalBoundary"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "clientId",
+          "grantId",
+          "role",
+          "owner",
+          "action",
+          "issuedAt",
+          "expiresAt",
+          "binarySha256",
+          "status",
+          "boundary"
+        ]
+      },
+      "ExternalStatus": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "object",
+              "properties": {
+                "clientId": {
+                  "type": "string",
+                  "pattern": "^external/[A-Za-z0-9_-]{1,128}$"
+                },
+                "grantId": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{32}$"
+                },
+                "role": {
+                  "enum": [
+                    "externalAgent",
+                    "externalCaller"
+                  ]
+                },
+                "owner": {
+                  "type": "string",
+                  "pattern": "^user/[A-Za-z0-9_-]{1,96}$"
+                },
+                "expiresAt": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "status": {
+                  "enum": [
+                    "pending",
+                    "active",
+                    "revoked",
+                    "inactive",
+                    "expired"
+                  ]
+                },
+                "lastSequence": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "lastObservedAt": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "clientId",
+                "grantId",
+                "role",
+                "owner",
+                "expiresAt",
+                "status",
+                "lastSequence",
+                "lastObservedAt"
+              ]
+            }
+          },
+          "boundary": {
+            "$ref": "#/components/schemas/ExternalBoundary"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "items",
+          "boundary"
+        ]
+      },
+      "LaptopObservation": {
+        "type": "object",
+        "properties": {
+          "audience": {
+            "const": "POST /v1alpha1/external/preview"
+          },
+          "action": {
+            "const": "support.availability@1"
+          },
+          "tenant": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,96}$"
+          },
+          "grantId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          },
+          "clientId": {
+            "type": "string",
+            "pattern": "^external/[A-Za-z0-9_-]{1,128}$"
+          },
+          "leafSha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "owner": {
+            "type": "string",
+            "pattern": "^user/[A-Za-z0-9_-]{1,96}$"
+          },
+          "environment": {
+            "const": "laptop"
+          },
+          "binarySha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "processId": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4294967295
+          },
+          "sequence": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "issuedAt": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "expiresAt": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "audience",
+          "action",
+          "tenant",
+          "grantId",
+          "clientId",
+          "leafSha256",
+          "owner",
+          "environment",
+          "binarySha256",
+          "processId",
+          "sequence",
+          "issuedAt",
+          "expiresAt"
+        ]
+      },
+      "ExternalCheck": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "action": {
+                "const": "support.availability@1"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "action"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "action": {
+                "const": "support.availability@1"
+              },
+              "observation": {
+                "$ref": "#/components/schemas/LaptopObservation"
+              },
+              "signature": {
+                "type": "string",
+                "pattern": "^[0-9A-Fa-f]{128}$"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "action",
+              "observation",
+              "signature"
+            ]
+          }
+        ]
+      },
+      "ExternalPreview": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "const": "support.availability@1"
+          },
+          "actor": {
+            "const": "agent/support"
+          },
+          "available": {
+            "const": true
+          },
+          "role": {
+            "enum": [
+              "externalAgent",
+              "externalCaller"
+            ]
+          },
+          "boundary": {
+            "$ref": "#/components/schemas/ExternalBoundary"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "action",
+          "actor",
+          "available",
+          "role",
+          "boundary"
+        ]
       }
     },
     "securitySchemes": {
@@ -4015,6 +4403,381 @@
           },
           "403": {
             "description": "Denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/external": {
+      "get": {
+        "description": "List external grants and last accepted observations for this tenant, operator only.",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExternalStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Limit reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/external/enroll": {
+      "post": {
+        "description": "Operator requests one availability grant for at most one hour. A laptop requires an executable digest. The current owner must accept separately.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExternalEnrollment"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Pending owner acceptance",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExternalGrant"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Limit reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/external/accept": {
+      "post": {
+        "description": "The current responsible owner accepts the exact grant with fresh assurance.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExternalChange"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExternalGrant"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Limit reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/external/revoke": {
+      "post": {
+        "description": "The operator or current responsible owner revokes access at the actor API. Remote termination remains unconfirmed.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExternalChange"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExternalGrant"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Limit reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/external/preview": {
+      "post": {
+        "description": "Preview support availability only. An external caller sends only the action. A laptop agent must include a one-use observation valid for up to 30 seconds and its Ed25519 signature over JCS([\"litek8s-actors/external-laptop/v1\", observation]).",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExternalCheck"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExternalPreview"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Limit reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable",
             "content": {
               "application/json": {
                 "schema": {
