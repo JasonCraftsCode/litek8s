@@ -12617,7 +12617,7 @@ mod tests {
             }
             let req = Req::for_test(Method::POST, "", "application/json", br#"{"metadata":{"name":"web"}}"#);
             let path = ["namespaces", "default", "pods", "web", "eviction"];
-            let error = resource_request(&api, &req, "", "v1", &path, None).await.err().expect("pending budget");
+            let error = resource_request(&api, &req, "", "v1", &path, None).await.expect_err("pending budget");
             assert_eq!(error.code, StatusCode::TOO_MANY_REQUESTS);
             let details = error.details.unwrap_or_default();
             assert_eq!(details["causes"][0]["reason"], "DisruptionBudget");
