@@ -244,6 +244,11 @@ impl Coordinator {
         let tenant = &c.tenant;
         let who = &c.subject;
         match (method, parts, c.role.as_str()) {
+            ("POST", ["actors", "support", "changes"], _)
+                if oversight_grants::matches(parts, body) =>
+            {
+                oversight_grants::inputs(s, c, body)
+            }
             ("POST", ["actors", "support", "changes"], _) if governance::matches(body) => {
                 governance::inputs(s, c, body)
             }

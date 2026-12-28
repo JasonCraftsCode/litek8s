@@ -1,7 +1,7 @@
 //! The operator pins the supervisor and sets maximum response permissions.
 //! Only an accepted, independently reviewed assignment enables observation.
 use super::*;
-use crate::domain::oversight::Record;
+use crate::domain::oversight::{Approved, Assignment, Candidate, Record};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,6 +15,8 @@ pub(super) struct Config {
     supervisors: Vec<Registration>,
     #[serde(skip)]
     bindings: BTreeMap<String, String>,
+    #[serde(skip)]
+    execution: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -58,6 +60,7 @@ impl Settings {
                 && self.review_quorum.unwrap_or(1) == 1,
             "unsupported oversight enrollment"
         );
+        config.execution = self.placement.is_some();
         for r in &config.supervisors {
             let pin = |role: &str, id: &str| {
                 let mut matches = entries
@@ -111,6 +114,7 @@ impl Settings {
                 &a.tenant,
                 &config.route,
                 r,
+                config.execution,
                 leaf,
                 owner,
             ))?;
@@ -221,6 +225,422 @@ impl Config {
             }
             return Ok((200, json!({"items":items,"route":self.route})));
         }
-        Ok(denied())
+        self.change(s, directory, c, parts == ["access", "preview"], body)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Draft {
+    mode: String,
+    run: Option<String>,
+    sources: BTreeSet<String>,
+    fields: BTreeSet<String>,
+    permissions: BTreeSet<String>,
+    expires_at: i64,
+    escalation_seconds: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Review {
+    decision: String,
+    digest: String,
+}
+
+fn reason_valid(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 512 && !value.contains(char::is_control)
+}
+
+fn pending_digest(p: &Candidate) -> Result<String> {
+    let mut unsigned = p.clone();
+    unsigned.digest.clear();
+    digest(&("oversight-proposal@1", unsigned))
+}
+
+/// A change is checked by the current policy with the exact proposed grant
+/// as its workload. Remote policy reads run in the same prefetch as governance.
+pub(super) fn inputs(s: &Site<'_>, c: &Caller, body: &Value) -> Result<Vec<Value>> {
+    if !c.fresh || !s.a.human(&c.subject) || s.a.person(&c.subject) != c.subject {
+        return Ok(vec![]);
+    }
+    let (check, subject, scope) = match (body["change"].as_str(), c.role.as_str()) {
+        (Some("proposeOversight" | "restoreOversight"), "owner")
+            if s.a.owners.get(SUPPORT) == Some(&c.subject) =>
+        {
+            ("mayAcceptOwnership", &c.subject, digest(body)?)
+        }
+        (Some("reviewOversight"), "reviewer") if s.a.reviewers.contains(&c.subject) => {
+            let Some(p) = body["supervisor"]
+                .as_str()
+                .and_then(|id| s.a.oversight.get(id))
+                .and_then(|r| r.pending.as_ref())
+            else {
+                return Ok(vec![]);
+            };
+            if body["digest"] != p.digest
+                || c.subject == p.owner
+                || c.subject == p.assignment.supervisor
+            {
+                return Ok(vec![]);
+            }
+            ("mayReview", &p.owner, p.digest.clone())
+        }
+        _ => return Ok(vec![]),
+    };
+    let proposal = s.a.catalog_probe()?;
+    Ok(vec![s.a.policy_input(
+        &proposal,
+        subject,
+        check,
+        json!({"type":"human","id":c.subject,"rights":[check]}),
+        &format!("oversight/{scope}"),
+    )])
+}
+
+fn live_run(s: &Site<'_>, run: &str) -> Result<bool> {
+    if !api::valid_id(run) {
+        return Ok(false);
+    }
+    let attempts = Queue::snapshot(s.db, &s.a.tenant)?;
+    let Some(attempt) = attempts["items"]
+        .as_array()
+        .context("assignments")?
+        .iter()
+        .find(|entry| entry["run"] == run && entry["tenant"] == s.a.tenant)
+    else {
+        return Ok(false);
+    };
+    let launch = s.get(run)?;
+    Ok(launch.intent["actor"] == SUPPORT
+        && launch.intent["run"]["run"] == run
+        && launch.intent["run"]["generation"] == attempt["generation"]
+        && launch.intent["tenant"] == s.a.tenant
+        && launch.generation == s.generation
+        && launch.attempt == attempt["attempt"]
+        && !launch.cancelled
+        && launch.valid_review(&s.a, s.now)
+        && digest(&launch.intent)? == launch.digest
+        && attempt["deadline"].as_i64().is_some_and(|t| t > s.now)
+        && attempt["outcome"].is_null())
+}
+
+impl Registration {
+    fn permits(&self, s: &Site<'_>, a: &Assignment) -> Result<bool> {
+        let sources = |v: &str| a.sources.contains(v);
+        let allows = |v: &str| a.permissions.contains(v);
+        let responds = allows("pause") || allows("cancel");
+        let valid = self.id == a.supervisor
+            && self.owner == a.owner
+            && a.tenant == s.a.tenant
+            && a.actor == SUPPORT
+            && a.supervisor_revision == self.revision
+            && self.kind() == a.kind
+            && s.a.owners.get(SUPPORT) == Some(&self.owner)
+            && s.a.person(&self.owner) == self.owner
+            && [SUPPORT, STOCK, INVENTORY]
+                .iter()
+                .all(|id| s.a.accepted(id))
+            && !s.a.suspended
+            && !s.a.personal
+            && s.a.revision >= s.a.minimum
+            && !s.a.governance_due(s.now)
+            && (a.kind != "human"
+                || (s.a.human(&a.supervisor) && s.a.person(&a.supervisor) == a.supervisor))
+            && a.expires_at > s.now
+            && a.expires_at <= s.now.saturating_add(86400)
+            && a.expires_at <= s.a.expires
+            && (30..=900).contains(&a.escalation_seconds)
+            && !a.sources.is_empty()
+            && a.sources
+                .iter()
+                .all(|v| matches!(v.as_str(), "logs" | "monitoring" | "denials"))
+            && !a.fields.is_empty()
+            && a.fields
+                .iter()
+                .all(|v| matches!(v.as_str(), "marker" | "reason"))
+            && a.permissions.is_subset(&self.permissions)
+            && a.route == ROUTE
+            && match a.mode.as_str() {
+                "observe" => !responds && !allows("notify"),
+                "alert" => !responds && allows("notify") && sources("denials"),
+                "contain" => {
+                    responds && sources("denials") && sources("monitoring") && a.kind != "agent"
+                }
+                _ => false,
+            };
+        if !valid {
+            return Ok(false);
+        }
+        if let Some(run) = &a.run {
+            return live_run(s, run);
+        }
+        Ok(true)
+    }
+}
+
+fn changed(
+    s: &mut Site<'_>,
+    c: &Caller,
+    id: &str,
+    before: &Record,
+    next: Record,
+    reason: &str,
+    outcome: (&str, &str),
+) -> Result<()> {
+    let (code, explanation) = outcome;
+    s.event(
+        "oversightChanged",
+        json!({"supervisor":id,"by":c.subject,"role":c.role,"actor":SUPPORT,
+        "before":before,"after":next,"revision":next.revision,"reasonCode":code,
+        "explanation":explanation,"reasonDigest":digest(&reason)?,"route":ROUTE}),
+    )?;
+    s.a.oversight.insert(id.into(), next);
+    Ok(())
+}
+
+impl Config {
+    fn change(
+        &self,
+        s: &mut Site<'_>,
+        directory: &identity::Directory,
+        c: &Caller,
+        preview: bool,
+        body: Value,
+    ) -> Result<Reply> {
+        let (Some(command), Some(who), Some(revision), Some(reason)) = (
+            body["change"].as_str(),
+            body["supervisor"].as_str(),
+            body["revision"].as_u64(),
+            body["reason"].as_str().filter(|r| reason_valid(r)),
+        ) else {
+            return Ok(refuse(400, "invalid_input"));
+        };
+        let Some(reg) = self.supervisors.iter().find(|v| v.id == who) else {
+            return Ok(denied());
+        };
+        let before = s.a.oversight.get(who).cloned().unwrap_or_default();
+        if before.revision != revision {
+            return Ok(conflict());
+        }
+        let mut next = before.clone();
+        let mut args = body.clone();
+        for key in ["change", "supervisor", "revision", "reason"] {
+            args.as_object_mut().context("invalid_input")?.remove(key);
+        }
+        let owner = c.role == "owner" && reg.owner == c.subject;
+        if matches!(command, "revokeOversight" | "pauseOversight") {
+            if preview || !(owner || c.role == "operator") || args != json!({}) {
+                return Ok(denied());
+            }
+            let pause = command == "pauseOversight";
+            if (pause && before.current.is_none())
+                || (before.current.is_none()
+                    && before.pending.is_none()
+                    && before.previous.is_none())
+            {
+                return Ok(conflict());
+            }
+            next.revision = revision.checked_add(1).context("oversight revision")?;
+            next.previous = next
+                .current
+                .take()
+                .filter(|_| pause)
+                .map(|current| current.proposal.assignment);
+            next.pending = None;
+            let status = if pause { "paused" } else { "revoked" };
+            let result = json!({"status":status,"revision":next.revision,"holdsReleased":false});
+            changed(
+                s,
+                c,
+                who,
+                &before,
+                next,
+                reason,
+                (
+                    status,
+                    "New observation and intervention stopped. Existing holds and evidence were preserved.",
+                ),
+            )?;
+            return Ok((200, result));
+        }
+        if !directory.enrolled_owner(&c.tenant, &reg.owner) {
+            return Ok(denied());
+        }
+        let binding = self.bindings.get(who).context("registration")?;
+        let basis = s.a.oversight_basis(s.generation)?;
+        let checks = inputs(s, c, &body)?;
+        let policy_ok = || {
+            checks.len() == 1
+                && s.a.check_record(&checks[0], s.now)["result"]["decision"] == "allow"
+        };
+        if command == "reviewOversight" {
+            if preview || c.role != "reviewer" || !policy_ok() {
+                return Ok(denied());
+            }
+            let Ok(review) = serde_json::from_value::<Review>(args) else {
+                return Ok(refuse(400, "invalid_input"));
+            };
+            let Some(proposal) = next.pending.take() else {
+                return Ok(conflict());
+            };
+            if proposal.digest != review.digest
+                || pending_digest(&proposal)? != review.digest
+                || proposal.basis != basis
+                || proposal.binding != *binding
+                || proposal.owner != reg.owner
+                || proposal.proposed_at > s.now
+                || proposal.deadline <= s.now
+                || !reg.permits(s, &proposal.assignment)?
+                || revision.checked_add(1) != Some(proposal.assignment.revision)
+            {
+                return Ok(conflict());
+            }
+            if review.decision == "refuse" {
+                changed(
+                    s,
+                    c,
+                    who,
+                    &before,
+                    next,
+                    reason,
+                    (
+                        "refused",
+                        "The reviewer refused the proposed assignment. Existing permissions did not change.",
+                    ),
+                )?;
+                return Ok((200, json!({"status":"refused","revision":revision})));
+            }
+            if review.decision != "approve"
+                || (proposal.assignment.mode == "contain" && !self.execution)
+            {
+                return Ok(denied());
+            }
+            let assignment = &proposal.assignment;
+            let result =
+                json!({"status":"active","revision":assignment.revision,"assignment":assignment});
+            next.revision = assignment.revision;
+            next.previous = next
+                .current
+                .take()
+                .map(|previous| previous.proposal.assignment);
+            next.current = Some(Approved {
+                proposal,
+                reviewer: c.subject.clone(),
+                approved_at: s.now,
+            });
+            changed(
+                s,
+                c,
+                who,
+                &before,
+                next,
+                reason,
+                (
+                    "approved",
+                    "An independent reviewer approved the exact owner-accepted assignment.",
+                ),
+            )?;
+            return Ok((200, result));
+        }
+        if !preview && (!owner || !policy_ok()) {
+            return Ok(denied());
+        }
+        let new_revision = revision.checked_add(1).context("oversight revision")?;
+        let assignment = match command {
+            "restoreOversight" if args == json!({}) => {
+                let Some(mut old) = before.previous.clone() else {
+                    return Ok(conflict());
+                };
+                old.revision = new_revision;
+                old
+            }
+            "proposeOversight" => {
+                let Ok(draft) = serde_json::from_value::<Draft>(args) else {
+                    return Ok(refuse(400, "invalid_input"));
+                };
+                Assignment {
+                    tenant: c.tenant.clone(),
+                    id: digest(&("watch@1", &c.tenant, who))?,
+                    revision: new_revision,
+                    supervisor: who.into(),
+                    kind: reg.kind().into(),
+                    supervisor_revision: reg.revision.clone(),
+                    owner: reg.owner.clone(),
+                    actor: SUPPORT.into(),
+                    run: draft.run,
+                    mode: draft.mode,
+                    purpose: "preventUnauthorizedTransfers".into(),
+                    route: self.route.clone(),
+                    sources: draft.sources,
+                    fields: draft.fields,
+                    permissions: draft.permissions,
+                    expires_at: draft.expires_at,
+                    escalation_seconds: draft.escalation_seconds,
+                    rule: "blocked-transfers@1".into(),
+                }
+            }
+            _ => return Ok(refuse(400, "invalid_input")),
+        };
+        if !reg.permits(s, &assignment)? {
+            return Ok(denied());
+        }
+        if preview {
+            let missing: Vec<_> = ["logs", "monitoring", "denials"]
+                .into_iter()
+                .filter(|v| !self.execution || !assignment.sources.contains(*v))
+                .collect();
+            let view = json!({"assignment":assignment,"status":"preview","missingSources":missing,
+                "pauseAvailable":self.execution && assignment.permissions.contains("pause"),
+                "runCancellationAvailable":self.execution && assignment.permissions.contains("cancel"),
+                "coverage":"unverified","requiresIndependentReview":true,"dispatch":false,
+                "notificationComponent":"transfer-oversight","automaticReview":false,
+                "sample":{"mode":"observe","reasonCode":"denial_threshold","distinctTransfers":3,"windowSeconds":60,"effects":[]}
+            });
+            return Ok((200, view));
+        }
+        if assignment.mode == "contain" && !self.execution {
+            return Ok(denied());
+        }
+        let reason_digest = digest(&reason)?;
+        if let Some(old) = &before.pending
+            && old.deadline > s.now
+            && old.basis == basis
+        {
+            if old.assignment != assignment || old.reason_digest != reason_digest {
+                return Ok(conflict());
+            }
+            return Ok((
+                202,
+                json!({"status":"pending","revision":revision,"digest":old.digest,"assignment":assignment}),
+            ));
+        }
+        let mut p = Candidate {
+            owner: c.subject.clone(),
+            deadline: assignment.expires_at.min(s.now.saturating_add(300)),
+            assignment,
+            nonce: id()?,
+            reason_digest,
+            proposed_at: s.now,
+            binding: binding.clone(),
+            basis,
+            digest: String::new(),
+        };
+        p.digest = pending_digest(&p)?;
+        let view = json!({"status":"pending","revision":revision,"digest":p.digest,"assignment":p.assignment});
+        next.pending = Some(p);
+        changed(
+            s,
+            c,
+            who,
+            &before,
+            next,
+            reason,
+            (
+                "proposed",
+                "The responsible owner accepted the scope. Independent review is required before activation.",
+            ),
+        )?;
+        Ok((202, view))
     }
 }

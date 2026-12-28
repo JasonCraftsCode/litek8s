@@ -31,6 +31,8 @@ pub(crate) struct Candidate {
     pub assignment: Assignment,
     pub owner: String,
     pub proposed_at: i64,
+    pub nonce: String,
+    pub reason_digest: String,
     pub deadline: i64,
     pub binding: String,
     pub basis: String,
