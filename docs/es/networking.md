@@ -227,6 +227,13 @@ balanceador dale los mismos nombres a todos. Un cluster creado por un
 litek8s sin `--tls-san` no guardó la clave de su CA y no puede recibir más
 nombres; su servidor registra en el log que `--tls-san` no se aplicó.
 
+## Nombres de Services y DNS
+
+El nombre de un Service puede comenzar con un dígito, como en `1gateway`.
+Usa una sola etiqueta RFC 1123 en minúsculas de hasta 63 caracteres.
+Un Pod puede resolver `1gateway.default.svc.cluster.local` a la ClusterIP
+del Service.
+
 ## Services LoadBalancer en servidores y nodos
 
 Estos puertos forman parte del plano de datos integrado de Services. Para

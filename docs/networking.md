@@ -216,6 +216,12 @@ every server the same names. A cluster made by a litek8s without `--tls-san` did
 not keep its CA's key and cannot be given more names; its server logs that
 `--tls-san` was not applied.
 
+## Service names and DNS
+
+A Service name can start with a digit, as in `1gateway`. Use a single
+lowercase RFC 1123 label of up to 63 characters. A Pod can resolve
+`1gateway.default.svc.cluster.local` to the Service's ClusterIP.
+
 ## LoadBalancer Services on servers and nodes
 
 These listeners are part of the bundled Service dataplane. See

@@ -636,6 +636,17 @@ mod tests {
     }
 
     #[test]
+    fn service_names_starting_with_a_digit_resolve_to_their_cluster_ip() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let service = api.create_object("", "services", Some("default"), serde_json::json!({
+            "metadata": {"name": "1gateway"}, "spec": {"ports": [{"port": 443}]},
+        }))?;
+        let ip = util::s(&service, "/spec/clusterIP").parse()?;
+        assert_eq!(resolve(&api, "1gateway.default.svc.cluster.local", TYPE_A), Some(vec![Record::A(ip)]));
+        Ok(())
+    }
+
+    #[test]
     fn dual_stack_dns_answers_vips_and_headless_slices_by_query_type() {
         let mut api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
         api.network.service_cidr_v6 = Some("fd43:43:43::/112".into());

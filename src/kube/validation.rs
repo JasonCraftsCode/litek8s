@@ -353,8 +353,8 @@ fn go_map(map: Option<&Value>) -> String {
 /// the path-segment check in `prepare_create`.
 fn name_rule(group: &str, kind: &str) -> Option<fn(&str) -> Vec<String>> {
     Some(match (group, kind) {
-        ("", "Namespace") => is_dns1123_label,
-        ("", "Service") => is_dns1035_label,
+        // RelaxedServiceNameValidation is GA and always on in Kubernetes 1.37.
+        ("", "Namespace" | "Service") => is_dns1123_label,
         ("rbac.authorization.k8s.io" | "apiextensions.k8s.io" | "apiregistration.k8s.io", _)
         | ("certificates.k8s.io" | "authentication.k8s.io" | "authorization.k8s.io", _)
         | ("autoscaling", "HorizontalPodAutoscaler")
@@ -1397,8 +1397,14 @@ mod tests {
             vec!["metadata.name: Invalid value: \"Bad_Name\": a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')"]
         );
         assert!(validate("", "ConfigMap", &json!({"metadata": {"name": "a.b-c"}}), None).is_empty());
-        let svc = json!({"metadata": {"name": "a.b"}, "spec": {"ports": [{"port": 80, "protocol": "TCP"}]}});
-        assert!(validate("", "Service", &svc, None)[0].contains("a DNS-1035 label"));
+        let mut svc = json!({"metadata": {"name": "a.b"}, "spec": {"ports": [{"port": 80, "protocol": "TCP"}]}});
+        assert!(validate("", "Service", &svc, None)[0].contains("must not contain dots"));
+        for name in ["-web", "1web-", "1Foo", "1_bad", &"1".repeat(64)] {
+            svc["metadata"]["name"] = json!(name);
+            assert!(validate("", "Service", &svc, None)[0].starts_with("metadata.name:"), "{name}");
+        }
+        svc["metadata"] = json!({"name": "123-abcde", "generateName": "123-"});
+        assert!(validate("", "Service", &svc, None).is_empty());
         assert_eq!(validate("", "Namespace", &json!({"metadata": {"name": "a.b"}}), None), vec!["metadata.name: Invalid value: \"a.b\": must not contain dots"]);
         assert!(validate("", "Namespace", &json!({"metadata": {"name": "A"}}), None)[0].contains("RFC 1123 label"));
         // RBAC names are path segments.
