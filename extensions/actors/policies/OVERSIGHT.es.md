@@ -57,3 +57,18 @@ Las rutas siguientes usan `/v1alpha1`. Como propietario, revisor u operador, env
 Usa la revisión actual de asignación para cada cambio. Propón un alcance menor mediante la misma revisión. Para suspender la cobertura inmediatamente, el operador o propietario envía por POST `{"change":"pauseOversight","supervisor":"service/watch","revision":1,"reason":"Investigación de pérdida de señal"}` a la ruta de cambios. Usa `revokeOversight` para eliminar el permiso y la configuración anterior. Ninguna de las dos acciones levanta bloqueos. El propietario puede proponer `restoreOversight` con el motivo y la revisión actual para volver a autorizar el alcance anterior aún válido después de una pausa o edición. La restauración siempre exige otra revisión independiente. La caducidad nunca elimina un bloqueo.
 
 Ejecuta `dev/cargo test --locked --manifest-path extensions/actors/Cargo.toml --test tenants oversight::` desde la raíz del repositorio. Estas pruebas cubren mTLS privado, los tres tipos de supervisor y ciclos de autorización independientes. No certifican una imagen de producción, un productor de señales, la entrega externa ni el aislamiento del clúster.
+
+## Reconstruir un incidente sin conexión
+
+Recopila las páginas del testigo hasta la última limpieza y el último recibo pertinente. Ejecuta `litek8s-actors witness --config <witness.json> --export` en el entorno independiente del testigo. Entrega a un investigador autorizado la exportación JSON protegida y la clave pública fijada de forma independiente. El lector no necesita clave de firma ni supervisor activo.
+
+```sh
+dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml --bin timeline -- \
+  --evidence witness-export.json --tenant shop-8 --public-key "$WITNESS_PUBLIC_KEY_HEX"
+```
+
+El lector verifica la firma, el inquilino, la cadena de resúmenes, las aprobaciones, los vínculos entre fuentes y observaciones, las ventanas de transferencias distintas, la identidad del intento bloqueado y las decisiones de recuperación. Si la exportación es incorrecta o incoherente, la comprobación falla. El informe omite explicaciones originales, contenido de registros y credenciales. Cada evento incluye un resumen estable, una posición en el diario, un código de motivo y una explicación de vocabulario fijo.
+
+Compara la posición firmada con el último punto de control conservado de forma independiente. Un prefijo válido no demuestra la ausencia de evidencia posterior. La lista `holds` distingue las solicitudes de parada de las paradas aplicadas y verificadas. La observación de limpieza y la verificación de parada pueden llegar después de revocar el acceso. Solo una resolución independiente cierra el bloqueo seleccionado. `unresolved` conserva los recibos ausentes y la facturación pendiente. Los huecos históricos de `gaps` se conservan tras la resincronización. Una notificación en cola deja sin verificar tanto la entrega como la confirmación humana. Consulta la evidencia independiente del remitente para comprobarlas. `complete: false` señala incertidumbre y nunca autoriza trabajo ni recuperación.
+
+Las pruebas sin conexión usan claves de firma desechables y la proyección real de señales del diario. Ejecuta `dev/cargo test --locked --manifest-path extensions/actors/Cargo.toml --lib timeline::`. Cubren una intervención denegada, una notificación omitida, bloqueos independientes, un recibo ausente, la corrección de un falso positivo, un UID de Pod incorrecto, una laguna y registros firmados deliberadamente incoherentes.

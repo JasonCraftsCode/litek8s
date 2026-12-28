@@ -57,3 +57,18 @@ All paths below use `/v1alpha1`. As an owner, reviewer or operator, POST the fol
 Use the current assignment revision for every change. Propose narrower settings through the same review. To suspend coverage immediately, the operator or owner posts `{"change":"pauseOversight","supervisor":"service/watch","revision":1,"reason":"Investigating source loss"}` to the changes endpoint. Use `revokeOversight` to remove access and the rollback candidate. Neither action releases a hold. The owner can propose `restoreOversight` with a reason and current revision to reauthorize the previous still-valid scope after a pause or edit. Restoration always requires new independent review. Expiry never clears a hold.
 
 Run `dev/cargo test --locked --manifest-path extensions/actors/Cargo.toml --test tenants oversight::` from the checkout root. These tests exercise private mTLS, all three supervisor kinds and independent grant lifecycles. They do not certify a production image, a signal producer, external delivery or cluster isolation.
+
+## Reconstruct an incident offline
+
+Collect the witness pages through the latest relevant cleanup and receipt. Use `litek8s-actors witness --config <witness.json> --export` in the separate witness environment. Give an authorized investigator the protected JSON export and the independently pinned public key. No signing key or live supervisor is needed for the reader.
+
+```sh
+dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml --bin timeline -- \
+  --evidence witness-export.json --tenant shop-8 --public-key "$WITNESS_PUBLIC_KEY_HEX"
+```
+
+The reader verifies the signature, tenant, hash chain, grant approvals, source and observation links, distinct transfer windows, held attempt identity and recovery decisions. A malformed or inconsistent export fails. The report omits raw explanations, log payloads and credentials. Each event has a stable digest, a journal position, a reason code and an explanation from a fixed vocabulary.
+
+Check the signed position against the latest independently retained checkpoint. A valid prefix cannot establish that no later evidence exists. The `holds` array distinguishes requested, applied and verified stops. A matching cleanup observation and stop verification can arrive after revocation. Only an independent resolution closes the selected hold. `unresolved` retains missing receipts and pending billing. Historical `gaps` survive resynchronization. A queued notification leaves both delivery and human acknowledgment unverified. Review separate sender evidence for those outcomes. `complete: false` flags uncertainty and never authorizes work or recovery.
+
+The offline tests use disposable signing keys and the journal's actual signal projection. Run `dev/cargo test --locked --manifest-path extensions/actors/Cargo.toml --lib timeline::`. They include a refused intervention, skipped notification, independent holds, a missing receipt, a false-positive override, a wrong Pod UID, a gap and deliberately inconsistent signed records.
