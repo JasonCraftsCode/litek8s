@@ -6777,7 +6777,7 @@ impl ApiState {
         self.enforce_crd_schema(rt, obj, None)?;
         if !is_service(rt) {
             validate_builtin(rt, obj, None, &name_of(obj))?;
-            if let (true, Some(ns)) = (rt.namespaced && !is_pods(rt), ns) {
+            if let (true, Some(ns)) = (rt.namespaced && !is_pods(rt) && !is_dra_claim(rt), ns) {
                 self.check_create_quota(rt, ns, obj)?;
             }
         }
@@ -10119,7 +10119,8 @@ impl ApiState {
         }
         if matches!(attrs.operation, "CREATE" | "UPDATE") {
             self.settle_service_write(attrs, obj, allocation)?;
-            if attrs.operation == "CREATE" && is_service(attrs.rt) {
+            // Admission can change the requested DeviceClass or count.
+            if attrs.operation == "CREATE" && (is_service(attrs.rt) || is_dra_claim(attrs.rt)) {
                 self.check_create_quota(attrs.rt, attrs.namespace, obj)?;
             }
         }

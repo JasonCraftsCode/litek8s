@@ -564,6 +564,34 @@ async fn pod_create_enforces_limit_range_after_policy_injects_sidecar() {
 }
 
 #[tokio::test]
+async fn resource_claim_quota_uses_the_device_count_after_mutation() -> anyhow::Result<()> {
+    use crate::kube::controllers::dra::{CLAIMS, GROUP};
+
+    let mut state = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+    state.enable_dra_for_test();
+    let api = Arc::new(state);
+    create(&api, "/api/v1/namespaces/default/resourcequotas", json!({
+        "metadata": {"name": "devices"},
+        "spec": {"hard": {"gold.deviceclass.resource.k8s.io/devices": "1"}},
+    })).await?;
+    let config = policy("size", rules(GROUP, CLAIMS), vec![json_patch(
+        "[JSONPatch{op: 'replace', path: '/spec/devices/requests/0/exactly/count', value: object.metadata.name == 'grow' ? 2 : 1}]",
+    )]);
+    install(&api, config, binding("size", "size")).await;
+    let claims = "/apis/resource.k8s.io/v1/namespaces/default/resourceclaims";
+    let claim = |name, count| json!({
+        "metadata": {"name": name},
+        "spec": {"devices": {"requests": [{"name": "gpu", "exactly": {"deviceClassName": "gold", "count": count}}]}},
+    });
+    let denied = create(&api, claims, claim("grow", 1)).await.expect_err("mutation exceeds the device quota");
+    assert!(denied.is_forbidden() && denied.message.contains("gold.deviceclass.resource.k8s.io/devices=2"), "{denied}");
+    assert!(api.get_object(GROUP, CLAIMS, "default", "grow").is_none());
+    let accepted = create(&api, claims, claim("shrink", 2)).await?;
+    assert_eq!(accepted["spec"]["devices"]["requests"][0]["exactly"]["count"], 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn pod_create_counts_defaulted_sidecar_resources_against_quota() {
     let api = api();
     create(&api, "/api/v1/namespaces/default/limitranges", json!({
