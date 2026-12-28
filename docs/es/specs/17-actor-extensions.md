@@ -265,6 +265,12 @@ Vincular cada versión protegida de un objeto a la revisión mínima de polític
 
 **Consecuencia acumulada.** Para R-17, reservar como máximo tres unidades entre todas las operaciones, incluidas las de hijos y las de resultado incierto. Usar la misma clave de límite por inquilino, pedido y artículo aunque cambien la sesión o el protocolo. La aplicación comprueba también el límite al escribir por cualquier vía. Mostrar al revisor el objetivo original, efecto acumulado, fuentes, destinatario real, coste máximo, reversibilidad y cambios desde la última revisión. Exigir autenticación reciente resistente al phishing en aprobaciones sensibles. Permitir corregir la tarea sin aprobarla. Invalidar la propuesta anterior al cambiar la finalidad. La conciliación sigue disponible.
 
+### Supervisión y alertas
+
+Asignar la [supervisión](17f-actor-oversight.md) a una persona, un servicio de reglas en un contenedor ordinario o un agente de IA. Delimitar por separado la observación, los avisos, la intervención, la recuperación y la revisión de solicitudes. Empezar por detectar y alertar. Una regla de respuesta verificada puede pausar un intento. Un historial sin incidentes nunca concede permisos.
+
+Reutilizar [rutas de notificación](17g-notification-routes.md) para el clúster, la salud de los actores y la supervisión. Cada componente selecciona sus propios canales, direcciones de correo, números de teléfono, destinos de Slack y contactos de reserva. Compartir el calendario de avisos no da acceso a los eventos de origen.
+
 ## Interfaces y consistencia
 
 Estos nombres definen el contrato `v1alpha1` propuesto. Autenticar cada solicitud. Obtener inquilino e identidad del contexto verificado. Acotar cada clave de creación del cliente por inquilino, iniciador autenticado, actor ejecutor, sujeto representado y método lógico entre protocolos. Exigir una clave al crear y una revisión esperada al modificar. Los reintentos idénticos devuelven el resultado existente tras comprobar el acceso. Reutilizar una clave con otro contenido o escribir con una revisión obsoleta devuelve un conflicto.

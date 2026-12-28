@@ -353,6 +353,11 @@ spec:
   repeatInterval: 1h
 ```
 
+The proposed [shared notification routes](specs/17g-notification-routes.md)
+use this webhook to share escalation schedules with actor monitoring.
+Each component selects its own channels and contacts. The proposal leaves
+existing receivers independent of the actor service.
+
 ### Silences and acks
 
 A `Silence` mutes the alerts its matchers (`name`, `value`, `isRegex`,

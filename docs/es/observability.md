@@ -371,6 +371,11 @@ spec:
   repeatInterval: 1h
 ```
 
+La propuesta de [rutas de notificación compartidas](specs/17g-notification-routes.md)
+usa este webhook para compartir calendarios de escalado con la monitorización
+de actores. Cada componente elige sus canales y contactos. Los receptores
+actuales siguen siendo independientes del servicio de actores.
+
 ### Silences y acks
 
 Un `Silence` silencia las alertas con las que coinciden sus matchers (`name`,
