@@ -151,6 +151,7 @@ impl Registry {
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Catalog {
+    pub scope: String,
     pub run: String,
     pub attempt: String,
     pub generation: u64,
@@ -178,6 +179,7 @@ impl Catalog {
             "unsupported_catalog"
         );
         Ok(Self {
+            scope: digest(binding)?,
             run: binding.run.clone(),
             attempt: binding.attempt.clone(),
             generation: binding.generation,
@@ -188,9 +190,22 @@ impl Catalog {
         })
     }
 
-    pub fn bind(&self, plan: &mut Plan) -> Result<()> {
+    fn verify(&self, plan: &Plan) -> Result<()> {
+        let mut names = BTreeSet::new();
+        for tool in &self.tools {
+            let properties = &tool.input_schema["properties"];
+            let bounds = Bounds {
+                paths: serde_json::from_value(properties["path"]["enum"].clone())?,
+                recipes: serde_json::from_value(properties["recipe"]["enum"].clone())?,
+            };
+            ensure!(
+                names.insert(&tool.name) && *tool == Tool::bounded(&tool.name, &bounds)?,
+                "invalid_schema"
+            );
+        }
         ensure!(
-            plan.profile == Profile::Review
+            self.scope == digest(&plan.binding)?
+                && plan.profile == Profile::Review
                 && plan.binding.run == self.run
                 && plan.binding.attempt == self.attempt
                 && plan.binding.generation == self.generation
@@ -200,6 +215,11 @@ impl Catalog {
                 && self.tools.iter().map(|t| &t.name).eq(plan.mcp_tools.iter()),
             "plan_mismatch"
         );
+        Ok(())
+    }
+
+    pub fn bind(&self, plan: &mut Plan) -> Result<()> {
+        self.verify(plan)?;
         plan.catalog_digest = Some(digest(self)?);
         Ok(())
     }
@@ -268,6 +288,12 @@ impl Gateway {
             plan.catalog_digest == Some(digest(&pin)?),
             "unreviewed_catalog"
         );
+        pin.verify(plan)?;
+        let driver = worker::Driver::resolve(plan.harness.as_deref().context("missing_adapter")?)?;
+        ensure!(
+            plan.inventory.iter().any(|item| item == driver.inventory()),
+            "worker_image_mismatch"
+        );
         resolve(&pin.tools, adapter)?;
         resolve(&pin.tools, discovery)?;
         Ok(Self {
@@ -325,7 +351,10 @@ impl Gateway {
         now: i64,
     ) -> Result<String> {
         self.check(actual, revision, now)?;
-        ensure!(workspace.base() == self.base, "snapshot_changed");
+        ensure!(
+            workspace.scope == self.pin.scope && workspace.base() == self.base,
+            "snapshot_changed"
+        );
         ensure!(self.pin.tools.contains(tool), "tool_not_approved");
         tool.validate(args)?;
         match tool.name.as_str() {

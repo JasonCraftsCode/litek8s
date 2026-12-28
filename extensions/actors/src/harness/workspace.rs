@@ -1,6 +1,6 @@
 //! Private snapshot service for the rehearsal. Only regular source blobs
 //! enter the map. No checkout, filesystem resolver or shell is reachable.
-use crate::environment::digest;
+use crate::environment::{Binding, digest};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -34,6 +34,7 @@ pub fn validate_path(path: &str) -> Result<()> {
 /// links or executable hooks. Narrowing the catalog limits access even to
 /// blobs already held at the service.
 pub struct Workspace {
+    pub(super) scope: String,
     snapshot: BTreeMap<String, String>,
     base: String,
     patches: Vec<Patch>,
@@ -42,7 +43,7 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn new(snapshot: BTreeMap<String, String>) -> Result<Self> {
+    pub fn new(binding: &Binding, snapshot: BTreeMap<String, String>) -> Result<Self> {
         ensure!(
             !snapshot.is_empty() && snapshot.len() <= 32,
             "invalid_snapshot"
@@ -55,6 +56,7 @@ impl Workspace {
             );
         }
         Ok(Self {
+            scope: digest(binding)?,
             base: digest(&snapshot)?,
             snapshot,
             patches: vec![],
@@ -79,7 +81,7 @@ impl Workspace {
     // The worker route never holds this capability. Only the separate build
     // supervisor can record a launch against the exact outstanding request.
     pub(crate) fn record_start(&mut self, recipe: &str, attempt: &str) -> Result<()> {
-        let key = digest(&(recipe, &self.base, &self.patches))?;
+        let key = digest(&(&self.scope, recipe, &self.base, &self.patches))?;
         ensure!(
             self.requests.contains_key(&key) && !self.test_attempts.contains_key(&key),
             "invalid_launch"
@@ -102,18 +104,19 @@ impl Workspace {
                 && patch.before.len() <= CHANGE_LIMIT
                 && patch.after.len() <= CHANGE_LIMIT
                 && !patch.after.contains('\0')
-                && contents.matches(&patch.before).count() == 1
+                && contents.contains(&patch.before)
+                && contents.find(&patch.before) == contents.rfind(&patch.before)
                 && contents.len() - patch.before.len() + patch.after.len() <= FILE_LIMIT,
             "invalid_patch"
         );
-        let reference = digest(&(&self.base, &patch))?;
+        let reference = digest(&(&self.scope, &self.base, &patch))?;
         self.patches.push(patch);
         Ok(reference)
     }
 
     pub(crate) fn request(&mut self, recipe: &str) -> Result<String> {
         ensure!(!self.patches.is_empty(), "missing_patch");
-        let key = digest(&(recipe, &self.base, &self.patches))?;
+        let key = digest(&(&self.scope, recipe, &self.base, &self.patches))?;
         self.requests
             .entry(key.clone())
             .or_insert_with(|| recipe.to_owned());
@@ -138,16 +141,21 @@ mod tests {
         ] {
             assert!(validate_path(invalid).is_err());
         }
-        let mut workspace = Workspace::new(BTreeMap::from([("a".into(), "aa!".into())]))?;
+        let mut workspace = Workspace::new(
+            &crate::environment::demo_binding(),
+            BTreeMap::from([("a".into(), "aaa!".into())]),
+        )?;
         let mut patch = Patch {
             path: "a".into(),
             before: "a".into(),
             after: "b".into(),
         };
         assert!(workspace.propose(patch.clone()).is_err());
+        patch.before = "aa".into();
+        assert!(workspace.propose(patch.clone()).is_err());
         patch.before = "!".into();
         workspace.propose(patch.clone())?;
-        assert_eq!(workspace.read("a")?, "aa!");
+        assert_eq!(workspace.read("a")?, "aaa!");
         assert!(workspace.propose(patch).is_err());
         assert_eq!(workspace.request("recipe")?, workspace.request("recipe")?);
         assert_eq!(workspace.inbox_len(), 1);

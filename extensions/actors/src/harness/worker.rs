@@ -110,7 +110,7 @@ impl Worker {
                 parameters: t.input_schema.clone(),
             })
             .collect();
-        Ok(serde_json::to_vec(&Payload {
+        Ok(serde_jcs::to_vec(&Payload {
             model: self.pin.model.clone(),
             tools,
         })?)
@@ -120,6 +120,9 @@ impl Worker {
     pub fn inspect(&self, bytes: &[u8]) -> Result<Catalog> {
         ensure!(bytes.len() <= 65536, "oversize_payload");
         let request: Payload = serde_json::from_slice(bytes)?;
+        // The scripted channel requires JCS at the boundary. In particular,
+        // a repeated property in a nested schema cannot survive normalization.
+        ensure!(serde_jcs::to_vec(&request)? == bytes, "ambiguous_payload");
         ensure!(
             request.model == self.pin.model && request.tools.len() == self.aliases.len(),
             "model_surface_changed"

@@ -45,10 +45,13 @@ impl Development {
         let binding = demo_binding();
         let now = binding.expires_at - 300;
         let parent_revision = binding.grant_revision;
-        let workspace = Workspace::new(BTreeMap::from([
-            (SOURCE.into(), "pub const STOCK: u8 = 2;".into()),
-            (TEST.into(), "assert_eq!(STOCK, 3);".into()),
-        ]))?;
+        let workspace = Workspace::new(
+            &binding,
+            BTreeMap::from([
+                (SOURCE.into(), "pub const STOCK: u8 = 2;".into()),
+                (TEST.into(), "assert_eq!(STOCK, 3);".into()),
+            ]),
+        )?;
         let base = digest(&(REPO, workspace.base()))?;
         let bounds: BTreeMap<String, Bounds> = serde_json::from_value(json!({
             "read_file":{"paths":[SOURCE,TEST]},

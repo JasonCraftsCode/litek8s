@@ -80,7 +80,7 @@ impl Trial {
             },
             binding,
         )?;
-        let workspace = Workspace::new(f.snapshot.clone())?;
+        let workspace = Workspace::new(&plan.binding, f.snapshot.clone())?;
         plan.inputs
             .insert("snapshot".into(), workspace.base().to_owned());
         pin.bind(&mut plan)?;
@@ -386,6 +386,26 @@ mod tests {
         assert!(trial.discover().is_err());
         trial.now += 30;
         assert!(trial.model(false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cross_tenant_workspace_and_invalid_schema_are_rejected_before_dispatch() -> Result<()> {
+        let mut trial = fixture()?;
+        let mut invalid = trial.pin.clone();
+        invalid.tools[0].input_schema["additionalProperties"] = json!(true);
+        assert!(invalid.bind(&mut trial.plan).is_err());
+        trial.discover()?;
+        let suite: Suite = serde_json::from_str(CASES)?;
+        let mut other = trial.plan.binding.clone();
+        other.tenant = "other".into();
+        trial.workspace = Workspace::new(&other, suite.fixture.snapshot)?;
+        assert_eq!(trial.workspace.base(), trial.plan.inputs["snapshot"]);
+        assert!(
+            trial
+                .call("read_file", json!({"path":"src/lib.rs"}))
+                .is_err()
+        );
         Ok(())
     }
 
