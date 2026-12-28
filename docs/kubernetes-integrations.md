@@ -436,6 +436,12 @@ published RBAC. Use the registrar socket directory
 between its container and the node. Driver registration publishes
 `CSINode`, including the driver node IDs and topology keys.
 
+For a bound CSI volume, the built-in scheduler prefers a node where the
+driver is registered. If none is eligible, a Pod can be assigned while
+registration is pending. To require registration before placement, set
+`spec.preventPodSchedulingIfMissing: true` on the CSIDriver. Volume node
+affinity still applies. Placement alone cannot attach or mount a volume.
+
 The local provisioner handles `litek8s.dev/local-path` StorageClasses.
 External CSI provisioners handle their matching provisioner names.
 For `WaitForFirstConsumer`, litek8s selects a node using the driver and

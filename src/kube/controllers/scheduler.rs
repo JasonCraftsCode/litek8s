@@ -3,7 +3,8 @@
 //! Filters: node Ready and schedulable, taints tolerated, `nodeSelector` and
 //! required node affinity, host ports, cpu/memory/storage/pod-count requests fitting allocatable,
 //! bound volume placement, required inter-pod affinity and anti-affinity, and
-//! hard topology spread. Rank candidates by their combined preference score,
+//! hard topology spread. Prefer nodes with the bound CSI drivers installed.
+//! Rank candidates by their combined preference score,
 //! then by owner replica count, requested CPU load, and total Pod count.
 //! WaitForFirstConsumer claims are provisioned on the selected node.
 
@@ -720,7 +721,9 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
                 {
                     return blocked_by_prerequisite(api, &pod, "pod has an unbound CSI persistentvolumeclaim");
                 }
-                external_bound.push(pv.clone());
+                let required = api.get_object(super::csi::GROUP, "csidrivers", "", super::csi::driver(pv))
+                    .is_some_and(|driver| driver["spec"]["preventPodSchedulingIfMissing"] == true);
+                external_bound.push((pv.clone(), required));
                 continue;
             }
             if let Some(class) = class.as_ref().filter(|class| super::csi::external_class(class)) {
@@ -822,12 +825,13 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     let mut reasons: Vec<String> = Vec::new();
     let owner = controller_uid(&pod);
     struct Placement<'a> {
+        waiting_for_driver: bool,
         score: (usize, f64, usize),
         node: &'a Value,
         claims: Vec<Value>,
     }
     let mut best: Option<Placement> = None;
-    let volume_constraints = |node: &Value| -> Result<(), String> {
+    let volume_constraints = |node: &Value| -> Result<bool, String> {
         let node_name = util::name(node);
         if local_volumes.iter().any(|pv| local_volume::backing(pv).is_none_or(|source| !source.fits_node(pv, node))) {
             return Err("node(s) had volume node affinity conflict".into());
@@ -838,13 +842,19 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         if unbound.iter().any(|(_, class)| !local_provisioning_fits_node(class, node)) {
             return Err("node did not support local provisioning topology".into());
         }
-        for pv in &external_bound {
+        // A bound volume may be scheduled before registration unless the
+        // driver opts into filtering. Attachment and mount still require it.
+        let mut waiting_for_driver = false;
+        for (pv, required) in &external_bound {
             if !volume_fits_node(pv, node) {
                 return Err("node(s) had volume node affinity conflict".into());
             }
             let driver = super::csi::driver(pv);
             if !super::csi::driver_on_node(api, &node_name, driver) {
-                return Err(format!("{driver} CSI driver is not installed on the node"));
+                if *required {
+                    return Err(format!("{driver} CSI driver is not installed on the node"));
+                }
+                waiting_for_driver = true;
             }
         }
         if external_waiting.iter().any(|(claim, class)| {
@@ -855,7 +865,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         }) {
             return Err("node did not support delayed CSI provisioning".into());
         }
-        Ok(())
+        Ok(waiting_for_driver)
     };
     for node in &nodes {
         let node_name = s(node, "/metadata/name");
@@ -863,10 +873,13 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             reasons.push("node did not report the required workload guard".into());
             continue;
         }
-        if let Err(reason) = volume_constraints(node) {
-            reasons.push(reason);
-            continue;
-        }
+        let waiting_for_driver = match volume_constraints(node) {
+            Ok(waiting) => waiting,
+            Err(reason) => {
+                reasons.push(reason);
+                continue;
+            }
+        };
         if let Err(reason) = node_fits_constraints(&spec, node, daemon) {
             reasons.push(reason);
             continue;
@@ -912,11 +925,17 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
                 return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", reason));
             }
         };
+        let candidate = Placement { waiting_for_driver, score, node, claims: plan };
         if score_preferences {
-            candidates.push(Placement { score, node, claims: plan });
-        } else if best.as_ref().is_none_or(|placement| score < placement.score) {
-            best = Some(Placement { score, node, claims: plan });
+            candidates.push(candidate);
+        } else if best.as_ref().is_none_or(|p| (waiting_for_driver, score) < (p.waiting_for_driver, p.score)) {
+            best = Some(candidate);
         }
+    }
+    // On a partially installed fleet, keep working placements ahead of
+    // nodes that would wait indefinitely for a driver.
+    if candidates.iter().any(|p| !p.waiting_for_driver) {
+        candidates.retain(|p| !p.waiting_for_driver);
     }
     if candidates.len() > 1 {
         let candidate_nodes = || candidates.iter().map(|placement| placement.node);

@@ -1743,6 +1743,55 @@ mod tests {
     }
 
     #[test]
+    fn bound_csi_volume_can_schedule_before_registration_but_cannot_attach() -> anyhow::Result<()> {
+        use super::super::scheduler::{Outcome, schedule};
+        for spec in [None, Some(json!({})), Some(json!({"preventPodSchedulingIfMissing": false}))] {
+            let api = bound_consumer(spec.clone())?;
+            assert!(matches!(schedule(&api, "default", "consumer")?, Outcome::Done), "{spec:?}");
+            let pod = api.get_object("", "pods", "default", "consumer").unwrap();
+            assert_eq!(pod["spec"]["nodeName"], "work");
+            reconcile_volume(&api, "disk")?;
+            assert!(api.store().list(GROUP, "volumeattachments", None).0.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bound_csi_volume_prefers_a_registered_node_and_still_requires_topology() -> anyhow::Result<()> {
+        use super::super::scheduler::{Outcome, schedule};
+        for required in [None, Some("work"), Some("unavailable")] {
+            let api = bound_consumer(None)?;
+            node_and_driver(&api, "registered")?;
+            let node = api.get_object("", "nodes", "", "registered").unwrap();
+            util::write_status(&api, "", "nodes", &node, json!({
+                "conditions": [{"type": "Ready", "status": "True"}]
+            }))?;
+            // The registered node is busier, but can start serving the claim.
+            api.create_object("", "pods", Some("default"), json!({
+                "metadata": {"name": "resident"},
+                "spec": {"nodeName": "registered", "containers": [{"name": "app", "image": "busybox"}]}
+            }))?;
+            if let Some(name) = required {
+                let mut pv = api.get_object("", "persistentvolumes", "", "disk").unwrap();
+                pv["spec"]["nodeAffinity"] = json!({"required": {"nodeSelectorTerms": [{
+                    "matchFields": [{"key": "metadata.name", "operator": "In", "values": [name]}]
+                }]}});
+                api.update_object("", "persistentvolumes", pv)?;
+            }
+            let outcome = schedule(&api, "default", "consumer")?;
+            let pod = api.get_object("", "pods", "default", "consumer").unwrap();
+            if required == Some("unavailable") {
+                assert!(matches!(outcome, Outcome::Unschedulable));
+                assert!(s(&pod, "/spec/nodeName").is_empty());
+            } else {
+                assert!(matches!(outcome, Outcome::Done), "{required:?}");
+                assert_eq!(pod["spec"]["nodeName"], required.unwrap_or("registered"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn bound_csi_volume_opt_in_names_the_missing_driver_until_registration() -> anyhow::Result<()> {
         use super::super::scheduler::{Outcome, schedule};
         let api = bound_consumer(Some(json!({"preventPodSchedulingIfMissing": true})))?;
