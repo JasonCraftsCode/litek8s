@@ -1,0 +1,17 @@
+platform,target,passed,failed,ignored,filtered
+linux-arm64,src/lib.rs,1472,0,6,0
+linux-arm64,src/main.rs,1,0,0,0
+linux-arm64,tests/audit.rs,11,0,0,0
+linux-arm64,tests/ha.rs,10,0,0,0
+linux-arm64,tests/kube_apiserver.rs,63,0,0,0
+linux-arm64,tests/mcp.rs,2,0,0,0
+linux-arm64,tests/obs_api.rs,2,0,0,0
+linux-arm64,doc,0,0,0,0
+macos-arm64,src/lib.rs,1465,0,6,0
+macos-arm64,src/main.rs,1,0,0,0
+macos-arm64,tests/audit.rs,11,0,0,0
+macos-arm64,tests/ha.rs,10,0,0,0
+macos-arm64,tests/kube_apiserver.rs,63,0,0,0
+macos-arm64,tests/mcp.rs,2,0,0,0
+macos-arm64,tests/obs_api.rs,2,0,0,0
+macos-arm64,doc,0,0,0,0

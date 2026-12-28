@@ -1,7 +1,7 @@
 //! Log search across every pod and node, without a log store of its own.
 //!
 //! Each node agent already writes container output to CRI-format files
-//! (`<time> <stream> <F|P> <text>`, rotated at 10 MiB, see
+//! (`<time> <stream> <F|P> <text>`, rotated at 10 MiB by default, see
 //! [`crate::kube::agent::crun::logs`]). A query goes to every node; each
 //! agent filters its own files (namespace, pod label selector, pod name
 //! regex, container, time range, a regex on the text), keeps the newest
@@ -14,8 +14,10 @@
 //! archive (`<node dir>/logs/<namespace>/<pod>/`), which is searched too and
 //! kept within a retention time and a size cap ([`sweep`]).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use crate::kube::agent::crun::log_reader::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -32,6 +34,11 @@ pub const LABEL_POD_LABELS: &str = "litek8s.pod.labels";
 pub const DEFAULT_LIMIT: usize = 1000;
 /// Largest `limit` a query may ask for.
 pub const MAX_LIMIT: usize = 100_000;
+/// Keep the first 64 KiB of a logical line, then discard until its end.
+/// A CRI writer can produce arbitrarily many 16 KiB partial records.
+pub(crate) const MAX_LINE_BYTES: usize = 64 * 1024;
+/// Allow room for the timestamp, stream and CRI flags before the text.
+pub(crate) const MAX_RECORD_BYTES: usize = MAX_LINE_BYTES + 128;
 
 /// What to search for (the query string of `GET /litek8s/v1/logs`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -166,19 +173,17 @@ impl Lines {
     pub fn feed(&mut self, data: &[u8], mut f: impl FnMut(&str, u8, &str)) {
         for rec in data.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
             let Some(r) = cri::parse(rec) else { continue };
-            if !r.full {
-                self.partial.extend_from_slice(r.content);
-                continue;
-            }
-            let text = if self.partial.is_empty() {
-                String::from_utf8_lossy(r.content).into_owned()
+            let keep = r.content.len().min(MAX_LINE_BYTES - self.partial.len());
+            let content = &r.content[..keep];
+            if r.full && self.partial.is_empty() {
+                f(r.time, r.stream, &String::from_utf8_lossy(content));
             } else {
-                self.partial.extend_from_slice(r.content);
-                let t = String::from_utf8_lossy(&self.partial).into_owned();
-                self.partial.clear();
-                t
-            };
-            f(r.time, r.stream, &text);
+                self.partial.extend_from_slice(content);
+                if r.full {
+                    f(r.time, r.stream, &String::from_utf8_lossy(&self.partial));
+                    self.partial.clear();
+                }
+            }
         }
     }
 }
@@ -204,81 +209,123 @@ impl Source {
     pub fn search(&self, q: &Compiled, node: &str) -> VecDeque<LogLine> {
         let mut out = VecDeque::new();
         let mut lines = Lines::default();
+        let mut record = Vec::new();
         for f in &self.files {
-            let Ok(data) = std::fs::read(f) else { continue };
-            let complete = data.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
-            // Records are in time order: skip straight to the first one in
-            // the range (a recent window of a big file reads little of it).
-            let start = q.since.as_deref().map_or(0, |since| first_record_at_or_after(&data[..complete], since));
-            if start > 0 {
-                lines = Lines::default();
-            }
-            lines.feed(&data[start..complete], |ts, stream, text| {
-                let Some(ts) = normalize_ts(ts) else { return };
-                if q.wants_line(&ts, text) {
-                    if out.len() == q.limit {
-                        out.pop_front();
-                    }
-                    out.push_back(self.line(node, ts, stream, text));
+            let Ok(file) = std::fs::File::open(f) else { continue };
+            let Ok(len) = file.metadata().map(|m| m.len()) else { continue };
+            let mut reader = BufReader::new(file);
+            let mut start = 0;
+            if let Some(since) = &q.since {
+                let Ok(offset) = first_record_at_or_after(&mut reader, len, since) else { continue };
+                start = offset;
+                if start > 0 {
+                    lines.partial.clear();
                 }
-            });
+            }
+            // Take a snapshot of the length so an active writer cannot
+            // extend the history indefinitely.
+            let mut history = reader.take(len - start);
+            while let Ok(true) = read_record(&mut history, &mut record) {
+                lines.feed(&record, |ts, stream, text| {
+                    let Some(ts) = normalize_ts(ts) else { return };
+                    if q.wants_line(&ts, text) {
+                        if out.len() == q.limit {
+                            out.pop_front();
+                        }
+                        out.push_back(self.line(node, ts, stream, text));
+                    }
+                });
+            }
         }
         out
     }
 }
 
-/// The offset of the first record whose time is at or after `since` (a
-/// normalized time), by bisection over line starts; records are in time
-/// order. A partial (`P`) record found there starts its line anyway: the
-/// line's earlier part was before `since`.
-fn first_record_at_or_after(data: &[u8], since: &str) -> usize {
-    let line_start = |pos: usize| -> usize {
-        if pos == 0 {
-            return 0;
+/// Ignore an incomplete final record. Never allocate its unbounded suffix,
+/// even if a malformed file has no record separators at all.
+fn read_record(reader: &mut impl BufRead, record: &mut Vec<u8>) -> io::Result<bool> {
+    record.clear();
+    loop {
+        let bytes = reader.fill_buf()?;
+        if bytes.is_empty() {
+            return Ok(false);
         }
-        data[pos - 1..].iter().position(|b| *b == b'\n').map_or(data.len(), |i| pos + i)
-    };
-    let time_at = |start: usize| -> Option<String> {
-        let end = data[start..].iter().position(|b| *b == b' ').map(|i| start + i)?;
-        normalize_ts(std::str::from_utf8(&data[start..end]).ok()?)
-    };
-    let before = |start: usize| time_at(start).is_some_and(|t| t.as_str() < since);
-    // Bisect while the range is big (every record before `lo` is before
-    // `since`), then walk the few lines left.
-    let (mut lo, mut hi) = (0usize, data.len());
+        let end = bytes.iter().position(|b| *b == b'\n');
+        let n = end.unwrap_or(bytes.len());
+        record.extend_from_slice(&bytes[..n.min(MAX_RECORD_BYTES - record.len())]);
+        reader.consume(n + usize::from(end.is_some()));
+        if end.is_some() {
+            return Ok(true);
+        }
+    }
+}
+
+/// Bisect by record start, leaving the reader at the first record in
+/// range. A partial record before `since` is excluded even if its line
+/// finishes later. Only probe a bounded prefix for the timestamp.
+fn first_record_at_or_after(reader: &mut (impl BufRead + Seek), len: u64, since: &str) -> io::Result<u64> {
+    let mut record = Vec::new();
+    let before = |record: &[u8]| cri::parse(record).and_then(|r| normalize_ts(r.time)).is_some_and(|t| t.as_str() < since);
+    let (mut lo, mut hi) = (0, len);
     while hi - lo > 4096 {
-        let mid = line_start(lo + (hi - lo) / 2);
+        let probe = lo + (hi - lo) / 2 - 1;
+        reader.seek(SeekFrom::Start(probe))?;
+        let mid = probe + reader.take(hi - probe).skip_until(b'\n')? as u64;
         if mid >= hi {
             break;
         }
-        if before(mid) {
-            lo = line_start(mid + 1);
+        if read_record(&mut reader.take(hi - mid), &mut record)? && before(&record) {
+            lo = reader.stream_position()?;
         } else {
             hi = mid;
         }
     }
-    while lo < data.len() && before(lo) {
-        lo = line_start(lo + 1);
+    reader.seek(SeekFrom::Start(lo))?;
+    while lo < hi && read_record(&mut reader.take(hi - lo), &mut record)? && before(&record) {
+        lo = reader.stream_position()?;
     }
-    lo
+    reader.seek(SeekFrom::Start(lo))
 }
 
-/// Merge per-source results (each sorted) into the newest `limit`, oldest
-/// first.
-pub fn merge(parts: Vec<VecDeque<LogLine>>, limit: usize) -> Vec<LogLine> {
-    let mut all: Vec<LogLine> = parts.into_iter().flatten().collect();
-    all.sort_by(|a, b| a.ts.cmp(&b.ts));
-    if all.len() > limit {
-        all.drain(..all.len() - limit);
+/// The oldest retained line is at the top. The sequence number preserves
+/// the previous stable ordering for equal timestamps, including at cutoff.
+#[derive(Default)]
+pub(crate) struct Newest {
+    heap: BinaryHeap<Reverse<(String, usize, LogLine)>>,
+    next: usize,
+}
+
+impl Newest {
+    pub(crate) fn extend(&mut self, lines: impl IntoIterator<Item = LogLine>, limit: usize) {
+        for line in lines {
+            if self.heap.len() == limit {
+                if self.heap.peek().is_none_or(|Reverse((ts, _, _))| line.ts < *ts) {
+                    continue;
+                }
+                self.heap.pop();
+            }
+            self.heap.push(Reverse((line.ts.clone(), self.next, line)));
+            self.next += 1;
+        }
     }
-    all
+
+    pub(crate) fn finish(self) -> Vec<LogLine> {
+        self.heap.into_sorted_vec().into_iter().rev().map(|Reverse((_, _, line))| line).collect()
+    }
+}
+
+/// Merge per-source results into the newest `limit`, oldest first.
+pub fn merge(parts: impl IntoIterator<Item = VecDeque<LogLine>>, limit: usize) -> Vec<LogLine> {
+    let mut newest = Newest::default();
+    newest.extend(parts.into_iter().flatten(), limit);
+    newest.finish()
 }
 
 /// Tails the live file of each followed source.
 #[derive(Default)]
 pub struct Follower {
-    /// live file → (offset, line joiner)
-    files: HashMap<PathBuf, (u64, Lines)>,
+    /// live file → (file cursor, line joiner)
+    files: HashMap<PathBuf, (Cursor, Lines)>,
 }
 
 impl Follower {
@@ -287,8 +334,7 @@ impl Follower {
     pub fn start(&mut self, sources: &[Source]) {
         for s in sources.iter().filter(|s| s.live) {
             if let Some(f) = s.files.last() {
-                let len = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
-                self.files.insert(f.clone(), (len, Lines::default()));
+                self.files.insert(f.clone(), (Cursor::at_end(f), Lines::default()));
             }
         }
     }
@@ -300,23 +346,9 @@ impl Follower {
         for s in sources.iter().filter(|s| s.live) {
             let Some(f) = s.files.last() else { continue };
             seen.push(f.clone());
-            let (offset, lines) = self.files.entry(f.clone()).or_insert_with(|| (0, Lines::default()));
-            let Ok(mut file) = std::fs::File::open(f) else { continue };
-            let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-            if len < *offset {
-                // Rotated: the old file became `log.1`; read the new one.
-                *offset = 0;
-            }
-            if len == *offset {
-                continue;
-            }
-            let mut data = Vec::new();
-            if file.seek(SeekFrom::Start(*offset)).is_err() || file.take(len - *offset).read_to_end(&mut data).is_err() {
-                continue;
-            }
-            let complete = data.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
-            *offset += complete as u64;
-            lines.feed(&data[..complete], |ts, stream, text| {
+            let (cursor, lines) = self.files.entry(f.clone()).or_default();
+            let data = cursor.read(f);
+            lines.feed(&data, |ts, stream, text| {
                 let Some(ts) = normalize_ts(ts) else { return };
                 if q.grep.as_ref().is_none_or(|g| g.is_match(text)) {
                     out.push(s.line(node, ts, stream, text));
@@ -486,6 +518,41 @@ mod tests {
     }
 
     #[test]
+    fn partial_lines_keep_a_bounded_prefix_and_resume_at_the_next_record() {
+        let mut lines = Lines::default();
+        let ts = "2026-10-19T10:00:00Z";
+        let part = rec(ts, "stdout", false, &"x".repeat(16 * 1024));
+        for _ in 0..256 {
+            lines.feed(part.as_bytes(), |_, _, _| panic!("unfinished line"));
+            assert!(lines.partial.len() <= MAX_LINE_BYTES);
+        }
+        let mut got = Vec::new();
+        let end = rec(ts, "stdout", true, "discard") + &rec(ts, "stdout", true, "next");
+        lines.feed(end.as_bytes(), |_, _, text| got.push(text.to_owned()));
+        assert_eq!(got, ["x".repeat(MAX_LINE_BYTES), "next".into()]);
+        assert!(lines.partial.is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let huge = rec(ts, "stdout", true, &"y".repeat(4 * MAX_LINE_BYTES));
+        let data = huge.clone() + &rec(ts, "stdout", true, "after") + huge.trim_end();
+        let s = source(dir.path(), "big", "p", &[], &data);
+        let got = s.search(&Compiled::new(LogQuery::default()).unwrap(), "n");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].line, "y".repeat(MAX_LINE_BYTES));
+        assert_eq!(got[1].line, "after");
+    }
+
+    #[test]
+    fn merge_bounds_history_across_sources_and_keeps_ties_stable() {
+        let parts = (0..100).map(|pod| {
+            (0..20).map(|t| LogLine { ts: format!("{t:02}"), pod: pod.to_string(), ..Default::default() }).collect()
+        });
+        let got = merge(parts, 3);
+        assert_eq!(got.iter().map(|l| (l.ts.as_str(), l.pod.as_str())).collect::<Vec<_>>(), [("19", "97"), ("19", "98"), ("19", "99")]);
+        assert!(merge([VecDeque::from([LogLine::default()])], 0).is_empty());
+    }
+
+    #[test]
     fn searches_filters_and_merges() {
         let dir = tempfile::tempdir().unwrap();
         let a = source(
@@ -525,7 +592,7 @@ mod tests {
         let data: String = (0..1000).map(|i| rec(&format!("2026-10-19T10:{:02}:{:02}.000000000Z", i / 60, i % 60), "stdout", true, &format!("n{i}"))).collect();
         let b = data.as_bytes();
         for (since, want) in [("2026-10-19T10:00:00.000000000Z", 0), ("2026-10-19T10:05:00.000000000Z", 300), ("2026-10-19T10:05:00.500000000Z", 301), ("2026-10-19T11:00:00.000000000Z", 1000)] {
-            let off = first_record_at_or_after(b, since);
+            let off = first_record_at_or_after(&mut io::Cursor::new(b), b.len() as u64, since).unwrap() as usize;
             let line = data[off..].lines().next().unwrap_or("");
             assert_eq!(line.rsplit(' ').next().unwrap_or(""), if want < 1000 { format!("n{want}") } else { String::new() }, "since {since}");
         }

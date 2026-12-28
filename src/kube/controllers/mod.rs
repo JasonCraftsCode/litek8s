@@ -131,9 +131,45 @@ impl BoundClaims {
     }
 }
 
+/// Preserve the first enqueue time across duplicate notifications. Retain
+/// deterministic kind ordering (e.g. owners before their dependents).
+#[derive(Default)]
+struct WorkQueue(BTreeMap<WorkKey, Instant>);
+
+impl WorkQueue {
+    fn insert(&mut self, key: WorkKey) {
+        self.0.entry(key).or_insert_with(Instant::now);
+    }
+
+    fn extend(&mut self, keys: impl IntoIterator<Item = WorkKey>) {
+        for key in keys {
+            self.insert(key);
+        }
+    }
+
+    #[cfg(test)]
+    fn contains(&self, key: &WorkKey) -> bool {
+        self.0.contains_key(key)
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
 pub(crate) struct Manager {
     pub(crate) api: Arc<ApiState>,
-    queue: BTreeSet<WorkKey>,
+    queue: WorkQueue,
     timers: BTreeMap<Instant, Vec<WorkKey>>,
     /// uids of objects deleted since the last garbage collection pass, by
     /// the namespace they lived in.
@@ -162,6 +198,7 @@ pub(crate) struct Manager {
     /// Another resync came while it ran: scan again when it is done.
     gc_rescan: bool,
     hpa: hpa::Controller,
+    rollout_jobs: rollout::Jobs,
 }
 
 /// Run the controllers until the store goes away.
@@ -180,16 +217,22 @@ pub async fn run(api: Arc<ApiState>) {
         };
         manager.resync();
         'feed: loop {
-            let next_timer = if manager.api.storage_ready() {
-                manager.process().await;
-                manager.timers.keys().next().copied()
-            } else {
-                Some(Instant::now() + Duration::from_secs(1))
-            };
+            // While fenced, let the bounded feed buffer changes. Unbounded
+            // observation here would accumulate distinct keys we can't run.
+            if !manager.api.storage_ready() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            manager.process().await;
+            let next_timer = manager.timers.keys().next().copied();
             let mut scanned = None;
             let received = tokio::select! {
                 r = live.recv() => Some(r),
                 _ = sleep_until(next_timer) => None,
+                keys = manager.hpa.completions() => {
+                    for (ns,name) in keys { manager.enqueue(Kind::Hpa,&ns,&name); }
+                    None
+                }
                 pending = gc_scan_done(&mut manager.gc_scan) => {
                     scanned = Some(pending);
                     None
@@ -209,7 +252,12 @@ pub async fn run(api: Arc<ApiState>) {
             // An empty channel does not close the open revision: its sibling
             // may not have been broadcast yet. Only a quiescent receiver,
             // checked under the store lock, has consumed that revision.
-            while !lagged {
+            // A continuously writable namespace must not prevent us from
+            // ever reaching process(). Leave the revision open at the cap.
+            for _ in 1..256 {
+                if lagged {
+                    break;
+                }
                 match live.try_recv() {
                     Ok(event) => manager.observe_at(&event, skip_through, &mut completed_rv, &mut pending_rv),
                     Err(TryRecvError::Empty) => {
@@ -275,7 +323,7 @@ impl Manager {
     fn new(api: Arc<ApiState>) -> Self {
         Self {
             api,
-            queue: BTreeSet::new(),
+            queue: WorkQueue::default(),
             timers: BTreeMap::new(),
             deleted: BTreeMap::new(),
             unschedulable: BTreeSet::new(),
@@ -288,6 +336,7 @@ impl Manager {
             gc_scan: None,
             gc_rescan: false,
             hpa: Default::default(),
+            rollout_jobs: Default::default(),
         }
     }
 
@@ -295,32 +344,33 @@ impl Manager {
         self.queue.insert(WorkKey::new(kind, namespace, name));
     }
 
+    fn cancel_timer(&mut self, key: &WorkKey) {
+        if let Some(at) = self.pending.remove(key)
+            && let Some(keys) = self.timers.get_mut(&at)
+        {
+            keys.retain(|k| k != key);
+            if keys.is_empty() {
+                self.timers.remove(&at);
+            }
+        }
+    }
+
     fn after(&mut self, delay: Duration, key: WorkKey) {
         let at = Instant::now() + delay;
-        match self.pending.get(&key) {
-            Some(pending) if *pending <= at => return,
-            Some(pending) => {
-                let pending = *pending;
-                if let Some(keys) = self.timers.get_mut(&pending) {
-                    keys.retain(|k| *k != key);
-                    if keys.is_empty() {
-                        self.timers.remove(&pending);
-                    }
-                }
-            }
-            None => {}
+        if self.pending.get(&key).is_some_and(|pending| *pending <= at) {
+            return;
         }
+        self.cancel_timer(&key);
         self.pending.insert(key.clone(), at);
         self.timers.entry(at).or_default().push(key);
     }
 
     fn lease_renewed(&mut self, name: &str, lease: &Value) {
-        let renew = util::s(lease, "/spec/renewTime").to_string();
+        let renew = util::s(lease, "/spec/renewTime");
         let changed = self.health.get(name).is_none_or(|h| h.renew_time != renew);
-        if changed {
-            self.health.insert(name.to_string(), node_lifecycle::Health { renew_time: renew, seen: Instant::now() });
-            let ready = self.api.get_object("", "nodes", "", name).is_some_and(|n| util::condition_true(&n, "Ready"));
-            if ready {
+        if changed && let Some(node) = self.api.get_object("", "nodes", "", name) {
+            self.health.insert(name.to_string(), node_lifecycle::Health { renew_time: renew.to_owned(), seen: Instant::now() });
+            if util::condition_true(&node, "Ready") {
                 self.after(self.api.lifecycle.grace, WorkKey::new(Kind::Node, "", name));
             } else {
                 self.enqueue(Kind::Node, "", name);
@@ -331,8 +381,12 @@ impl Manager {
     /// Queue every object a controller owns, and garbage-collect anything
     /// whose owners vanished while we were not looking.
     fn resync(&mut self) {
+        self.api.metrics.controller_relist();
         self.unschedulable.clear();
         self.affinity_blocked.clear();
+        // A missed deletion has no object to list. Reconcile delayed keys
+        // against current state too, so only live work keeps its timer.
+        self.queue.extend(self.pending.keys().cloned());
         let api = self.api.clone();
         let store = api.store();
         for (group, plural, kind) in [
@@ -389,27 +443,34 @@ impl Manager {
                 self.enqueue(Kind::DraClaim, &key.namespace, &key.name);
             }
         }
-        self.enqueue(Kind::EventTtl, "", "");
+        let old: Vec<_> = self.pending.keys().filter(|key| key.kind==Kind::EventTtl).cloned().collect();
+        for key in old { self.cancel_timer(&key); }
         if api.integrations().enable_csi {
             self.csi_node_labels = store.list("", "nodes", None).0.into_iter()
                 .map(|node| (util::name(&node), node["metadata"]["labels"].clone())).collect();
         }
         for group in EVENT_GROUPS {
             let (events, _) = store.list(group, "events", None);
-            for event in events.iter().filter(|event| util::is_deleting(event)) {
+            for event in &events {
                 let (ns, name) = util::ns_name(event);
-                self.enqueue(Kind::EventCleanup, &ns, &name);
+                self.enqueue(if util::is_deleting(event) {Kind::EventCleanup} else {Kind::EventTtl}, &ns, &name);
             }
         }
-        // Heartbeat clocks start now: a restart must not expire anyone.
+        // Catch up on missed renewals without treating a relist or a
+        // missing Lease as a heartbeat. Drop clocks for deleted nodes.
+        let mut previous = std::mem::take(&mut self.health);
         for key in store.keys_of_resource("", "nodes") {
-            if !self.health.contains_key(&key.name) {
-                let renew = api
-                    .get_object("coordination.k8s.io", "leases", "kube-node-lease", &key.name)
-                    .map(|l| util::s(&l, "/spec/renewTime").to_string())
-                    .unwrap_or_default();
-                self.health.insert(key.name.clone(), node_lifecycle::Health { renew_time: renew, seen: Instant::now() });
+            let mut health = previous.remove(&key.name).unwrap_or_else(|| {
+                node_lifecycle::Health { renew_time: String::new(), seen: Instant::now() }
+            });
+            if let Some(lease) = api.get_object("coordination.k8s.io", "leases", "kube-node-lease", &key.name)
+                && let Some(renew) = lease.pointer("/spec/renewTime").and_then(Value::as_str)
+                && renew != health.renew_time
+            {
+                health.renew_time = renew.to_owned();
+                health.seen = Instant::now();
             }
+            self.health.insert(key.name.clone(), health);
             self.enqueue(Kind::Node, "", &key.name);
         }
         if api.integrations().scheduler == crate::integrations::Scheduler::Builtin {
@@ -475,6 +536,20 @@ impl Manager {
         {
             self.enqueue(Kind::Foreground, ns, &format!("{}|{}|{}", key.group, key.resource, name));
         }
+        // A policy change can unblock placement without changing the Pod.
+        if !self.unschedulable.is_empty() && key.group.is_empty()
+            && matches!(key.resource.as_str(), "namespaces" | "resourcequotas" | "secrets" | "configmaps")
+        {
+            let scope = if key.resource == "namespaces" { name } else { ns };
+            if self.api.store().isolated(Some(scope)) {
+                for (namespace, pod) in self.unschedulable.range((scope.to_owned(), String::new())..) {
+                    if namespace != scope {
+                        break;
+                    }
+                    self.queue.insert(WorkKey::new(Kind::Schedule, namespace, pod));
+                }
+            }
+        }
         if !ns.is_empty() && key.resource != "events" {
             if key.group.is_empty() && key.resource == "resourcequotas" {
                 if event.event != EventType::Deleted {
@@ -491,8 +566,12 @@ impl Manager {
             (CRD_GROUP, CRD_RESOURCE) if event.event != EventType::Deleted && util::is_deleting(obj) => {
                 self.enqueue(Kind::CrdCleanup, "", name);
             }
-            ("" | "events.k8s.io", "events") if event.event != EventType::Deleted && util::is_deleting(obj) => {
-                self.enqueue(Kind::EventCleanup, ns, name);
+            ("" | "events.k8s.io", "events") => {
+                self.cancel_timer(&WorkKey::new(Kind::EventTtl, ns, name));
+                self.enqueue(Kind::EventTtl, ns, name);
+                if event.event != EventType::Deleted && util::is_deleting(obj) {
+                    self.enqueue(Kind::EventCleanup, ns, name);
+                }
             }
             ("apps", "deployments") => {
                 self.enqueue(Kind::Deployment, ns, name);
@@ -503,6 +582,9 @@ impl Manager {
             ("autoscaling", "horizontalpodautoscalers") if self.api.integrations().hpa_controller == crate::integrations::HpaController::Builtin => {
                 if event.event == EventType::Deleted {
                     self.hpa.forget(ns, name);
+                    if self.api.store().resource_version_of(key).is_none() {
+                        self.cancel_timer(&WorkKey::new(Kind::Hpa, ns, name));
+                    }
                 } else if obj.pointer("/status/observedGeneration") != obj.pointer("/metadata/generation")
                     || !self.pending.contains_key(&WorkKey::new(Kind::Hpa, ns, name))
                 {
@@ -524,11 +606,17 @@ impl Manager {
             ("", "replicationcontrollers") => self.enqueue(Kind::ReplicationController, ns, name),
             ("apps", "statefulsets") => self.enqueue(Kind::StatefulSet, ns, name),
             ("apps", "daemonsets") => self.enqueue(Kind::DaemonSet, ns, name),
-            ("batch", "jobs") => {
-                self.enqueue(Kind::Job, ns, name);
-                self.enqueue_owner(ns, obj);
+            ("batch", "jobs" | "cronjobs") => {
+                let kind = if key.resource == "jobs" { Kind::Job } else { Kind::CronJob };
+                let work = WorkKey::new(kind, ns, name);
+                if event.event == EventType::Deleted && self.api.store().resource_version_of(key).is_none() {
+                    self.cancel_timer(&work);
+                }
+                self.queue.insert(work);
+                if kind == Kind::Job {
+                    self.enqueue_owner(ns, obj);
+                }
             }
-            ("batch", "cronjobs") => self.enqueue(Kind::CronJob, ns, name),
             ("policy", "poddisruptionbudgets") if event.event != EventType::Deleted => self.enqueue(Kind::Pdb, ns, name),
             ("", "pods") => {
                 if self.api.integrations().enable_dra {
@@ -546,10 +634,7 @@ impl Manager {
                 if !node.is_empty() && event.event != EventType::Deleted {
                     self.enqueue(Kind::Taints, "", &node);
                 }
-                for pdb in self.api.store().list("policy", "poddisruptionbudgets", Some(ns)).0 {
-                    let pname = util::name(&pdb);
-                    self.enqueue(Kind::Pdb, ns, &pname);
-                }
+                self.enqueue_pod_consumers(event);
                 self.enqueue_owner(ns, obj);
                 if util::controller_of(obj).is_none() {
                     self.enqueue_adopters(ns);
@@ -567,9 +652,10 @@ impl Manager {
                     || (event.event == EventType::Modified
                         && !(self.unschedulable.is_empty() && self.topology_blocked.is_empty() && self.affinity_blocked.is_empty())
                         && self.api.store().previous_object(event).is_none_or(|old| {
-                            scheduler::nominated_node(&self.api, &old).is_some_and(|node| {
-                                Some(node) != scheduler::nominated_node(&self.api, obj)
-                            })
+                            (!node.is_empty() && scheduler::released_resources(&old, obj))
+                                || scheduler::nominated_node(&self.api, &old).is_some_and(|node| {
+                                    Some(node) != scheduler::nominated_node(&self.api, obj)
+                                })
                         }));
                 if freed {
                     self.retry_unschedulable();
@@ -590,7 +676,6 @@ impl Manager {
                         self.retry_affinity_blocked();
                     }
                 }
-                self.enqueue_services_for(ns);
             }
             ("coordination.k8s.io", "leases") if ns == "kube-node-lease" && event.event != EventType::Deleted => {
                 self.lease_renewed(name, obj);
@@ -630,6 +715,17 @@ impl Manager {
                 }
                 if !self.affinity_blocked.is_empty() && self.changed(event, &["/metadata/labels"]) {
                     self.retry_affinity_blocked();
+                }
+            }
+            ("node.k8s.io", "runtimeclasses") if super::microvm_shared::is_shared(obj)
+                && (event.event != EventType::Modified || self.changed(event, &["/scheduling/nodeSelector", "/metadata/deletionTimestamp"])) =>
+            {
+                for (namespace, pod) in self.unschedulable.iter().chain(&self.topology_blocked).chain(&self.affinity_blocked) {
+                    if self.api.get_object("", "pods", namespace, pod).is_some_and(|pod| {
+                        util::s(&pod, "/spec/runtimeClassName") == name && scheduler::needs_scheduling(&self.api, &pod)
+                    }) {
+                        self.queue.insert(WorkKey::new(Kind::Schedule, namespace, pod));
+                    }
                 }
             }
             // Deleted or edited: put the CA bundle back.
@@ -744,12 +840,53 @@ impl Manager {
         }
     }
 
-    fn enqueue_services_for(&mut self, ns: &str) {
-        let (services, _) = self.api.store().list("", "services", Some(ns));
-        for svc in services {
-            if svc.pointer("/spec/selector").is_some_and(|s| s.as_object().is_some_and(|m| !m.is_empty())) {
-                let name = util::name(&svc);
-                self.enqueue(Kind::Service, ns, &name);
+    /// Both controllers scan the namespace's Pods when queued. A restart
+    /// count or an image ID alone cannot affect either controller. Use the
+    /// existing watch history so no second copy of Pod labels is retained.
+    fn enqueue_pod_consumers(&mut self, event: &WatchEvent) {
+        let ns = &event.key.namespace;
+        let store = self.api.store();
+        let services = store.has_resource_in_namespace("", "services", ns);
+        let budgets = store.has_resource_in_namespace("policy", "poddisruptionbudgets", ns);
+        if !services && !budgets {
+            return;
+        }
+        let old = (event.event == EventType::Modified).then(|| store.previous_object(event)).flatten();
+        self.enqueue_selected(ns, &event.object, old.as_ref(), event.event, services, budgets);
+    }
+
+    fn enqueue_selected(&mut self, ns: &str, pod: &Value, old: Option<&Value>, event: EventType, services: bool, budgets: bool) {
+        // A relabel must also remove the Pod from its previous selections.
+        // If eviction has discarded that version, reconcile all selectors.
+        let unknown = event == EventType::Modified && old.is_none();
+        let membership = old.is_none_or(|p| {
+            p["metadata"]["labels"] != pod["metadata"]["labels"]
+                || util::is_deleting(p) != util::is_deleting(pod)
+                || util::is_terminal(p) != util::is_terminal(pod)
+                || util::condition_true(p, "Ready") != util::condition_true(pod, "Ready")
+        });
+        if budgets && membership {
+            for pdb in self.api.store().values("policy", "poddisruptionbudgets", Some(ns)).0 {
+                if let Some(selector) = super::selector::LabelSelector::from_object(pdb.pointer("/spec/selector"))
+                    && (unknown || selector.matches(pod) || old.is_some_and(|p| selector.matches(p)))
+                {
+                    self.enqueue(Kind::Pdb, ns, &util::name(&pdb));
+                }
+            }
+        }
+        if !services || !membership && old.is_some_and(|p| {
+            p["spec"] == pod["spec"] && p["status"]["podIP"] == pod["status"]["podIP"]
+                && p["status"]["podIPs"] == pod["status"]["podIPs"]
+        }) {
+            return;
+        }
+        for svc in self.api.store().values("", "services", Some(ns)).0 {
+            let Some(selector) = svc["spec"]["selector"].as_object().filter(|m| !m.is_empty()) else { continue };
+            let selects = |p: &Value| selector.iter().all(|(k, v)| {
+                p["metadata"]["labels"].get(k).and_then(Value::as_str) == Some(v.as_str().unwrap_or_default())
+            });
+            if unknown || selects(pod) || old.is_some_and(selects) {
+                self.enqueue(Kind::Service, ns, &util::name(&svc));
             }
         }
     }
@@ -866,10 +1003,22 @@ impl Manager {
             let deleted = std::mem::take(&mut self.deleted);
             self.queue.extend(gc::collect(&self.api, &deleted));
         }
-        while let Some(key) = self.queue.pop_first() {
+        self.api.metrics.controller_depth(self.queue.len());
+        let mut processed = 0;
+        while let Some((key, queued)) = self.queue.0.pop_first() {
+            self.api.metrics.controller_depth(self.queue.len());
+            let started = Instant::now();
             let requeue = self.reconcile(&key).await;
+            self.api.metrics.controller_reconciled(started - queued, started.elapsed());
+            processed += 1;
+            if processed == 64 {
+                tokio::task::yield_now().await;
+                processed = 0;
+            }
             if let Some(delay) = requeue {
                 self.after(delay, key);
+            } else {
+                self.cancel_timer(&key);
             }
         }
     }
@@ -880,7 +1029,7 @@ impl Manager {
         let result = match key.kind {
             Kind::Deployment => deployment::reconcile(&api, ns, name),
             Kind::Hpa => self.hpa.reconcile(&api, ns, name).await,
-            Kind::Rollout => rollout::reconcile(&api, ns, name),
+            Kind::Rollout => self.rollout_jobs.reconcile(&api, ns, name),
             Kind::ReplicaSet => replicaset::reconcile(&api, ns, name),
             Kind::ReplicationController => replicaset::reconcile_rc(&api, ns, name),
             Kind::StatefulSet => statefulset::reconcile(&api, ns, name),
@@ -934,7 +1083,7 @@ impl Manager {
             Kind::DraClaim => dra::reconcile_claim(&api, ns, name),
             Kind::CsiVolume => csi::reconcile_volume(&api, name),
             Kind::Node => node_lifecycle::reconcile(&api, name, self.health.get(name)),
-            Kind::EventTtl => misc::expire_events(&api),
+            Kind::EventTtl => api.expire_event(ns, name),
             Kind::EventCleanup => api.reconcile_event_delete(ns, name),
             Kind::Quota => misc::reconcile_quota(&api, ns, name),
             Kind::Pdb => misc::reconcile_pdb(&api, ns, name),
@@ -967,6 +1116,147 @@ mod tests {
 
     use super::*;
     use crate::kube::store::ObjectKey;
+
+    #[tokio::test]
+    async fn batch_timers_follow_current_objects_after_deletion() -> anyhow::Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let mut manager = Manager::new(api.clone());
+        let job = WorkKey::new(Kind::Job, "default", "run");
+        let cron = WorkKey::new(Kind::CronJob, "default", "run");
+        let at = Instant::now() + Duration::from_secs(3600);
+        manager.timers.insert(at, vec![job.clone(), cron.clone()]);
+        manager.pending.extend([(job.clone(), at), (cron.clone(), at)]);
+        let deleted = |resource| WatchEvent {
+            rv: 1, key: ObjectKey::new("batch", resource, "default", "run"),
+            event: EventType::Deleted, object: json!({}),
+        };
+        manager.observe(&deleted("jobs"));
+        assert!(!manager.pending.contains_key(&job));
+        assert_eq!(manager.timers[&at], [cron.clone()]);
+
+        // A late deletion of a previous incarnation must not stop a new schedule.
+        let event = deleted("cronjobs");
+        api.store().create(event.key.clone(), json!({
+            "metadata":{"name":"run","namespace":"default","uid":"new"},
+            "spec":{"schedule":"* * * * *","suspend":true}
+        })).unwrap();
+        manager.observe(&event);
+        assert_eq!(manager.pending[&cron], at);
+        manager.process().await;
+        let next = manager.pending[&cron];
+        assert!(next < at);
+        assert_eq!(manager.timers.len(), 1);
+        assert_eq!(manager.timers[&next], [cron.clone()]);
+        api.store().delete(&event.key, None).unwrap();
+        manager.queue.insert(cron);
+        manager.process().await;
+        assert!(manager.pending.is_empty() && manager.timers.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resync_keeps_only_live_node_clocks_and_rechecks_missed_deletes() -> anyhow::Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let mut manager = Manager::new(api.clone());
+        let lease = json!({"spec":{"renewTime":"now"}});
+        manager.lease_renewed("orphan", &lease);
+        assert!(manager.health.is_empty() && manager.queue.is_empty());
+        for name in ["live", "gone"] {
+            api.store().create(ObjectKey::new("", "nodes", "", name), json!({"metadata":{"name":name}})).unwrap();
+            manager.lease_renewed(name, &lease);
+        }
+        let seen = manager.health["live"].seen;
+        api.store().delete(&ObjectKey::new("", "nodes", "", "gone"), None).unwrap();
+        let missed = WorkKey::new(Kind::Job, "default", "missed");
+        manager.after(Duration::from_secs(3600), missed.clone());
+        manager.resync();
+        assert_eq!(manager.health.len(), 1);
+        assert_eq!(manager.health["live"].seen, seen);
+        assert_eq!(manager.health["live"].renew_time, "now");
+        manager.process().await;
+        assert!(!manager.pending.contains_key(&missed));
+        assert!(manager.timers.values().all(|keys| !keys.contains(&missed)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resync_refreshes_node_clock_only_on_a_new_lease_renewal() -> anyhow::Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let mut manager = Manager::new(api.clone());
+        let key = ObjectKey::new("coordination.k8s.io", "leases", "kube-node-lease", "live");
+        let lease = |renew| json!({"spec":{"renewTime":renew}});
+        api.store().create(ObjectKey::new("", "nodes", "", "live"), json!({"metadata":{"name":"live"}})).unwrap();
+        api.store().create(key.clone(), lease("first")).unwrap();
+        manager.resync();
+        assert_eq!(manager.health["live"].renew_time, "first");
+        let stale = Instant::now() - Duration::from_secs(120);
+        manager.health.get_mut("live").unwrap().seen = stale;
+        manager.resync();
+        assert_eq!(manager.health["live"].seen, stale);
+
+        api.store().update(key, lease("next"), None).unwrap();
+        let before = Instant::now();
+        manager.resync();
+        assert_eq!(manager.health["live"].renew_time, "next");
+        assert!(manager.health["live"].seen >= before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn noisy_namespace_overflows_history_but_both_namespaces_converge() {
+        use crate::kube::defaults::ROOT_CA_CONFIGMAP;
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let ca = api.tls().unwrap().ca_pem().to_string();
+        let controllers = tokio::spawn(run(api.clone()));
+        let key = |ns| ObjectKey::new("", "configmaps", ns, ROOT_CA_CONFIGMAP);
+        let wait = |ns: &'static str| {
+            let api = api.clone();
+            let ca = ca.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !api.store().get(&key(ns)).is_some_and(|cm| cm["data"]["ca.crt"] == ca) {
+                        tokio::task::yield_now().await;
+                    }
+                }).await.expect("namespace bootstrap stalled");
+            }
+        };
+        for ns in ["busy", "quiet"] {
+            api.create_object("", "namespaces", None, json!({"metadata":{"name":ns}})).unwrap();
+            wait(ns).await;
+        }
+        // One runtime thread makes this burst deterministic: the controller
+        // cannot drain its channel until both the feed and history overflow.
+        api.store().delete(&key("quiet"), None).unwrap();
+        let mut cm = api.store().get(&key("busy")).unwrap();
+        for i in 0..4200 {
+            cm["data"] = json!({"n": i.to_string()});
+            api.store().update(key("busy"), cm.clone(), None).unwrap();
+        }
+        let writer = tokio::spawn({
+            let api = api.clone();
+            async move {
+                loop {
+                    api.store().update(key("busy"), cm.clone(), None).unwrap();
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+        wait("quiet").await;
+        assert!(!writer.is_finished());
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+        wait("busy").await;
+        for ns in ["busy", "quiet"] {
+            let (fresh, _) = api.store().list("", "configmaps", Some(ns));
+            assert_eq!(fresh, [api.store().get(&key(ns)).unwrap()]);
+            assert_eq!(fresh[0]["data"], json!({"ca.crt":ca}));
+        }
+        let metrics = api.render_metrics();
+        assert!(metrics.contains("litek8s_controller_relists_total 2\n"), "{metrics}");
+        assert!(metrics.contains("litek8s_controller_queue_age_seconds_count "));
+        assert!(metrics.contains("litek8s_controller_reconcile_seconds_count "));
+        controllers.abort();
+    }
 
     #[test]
     fn pvc_volume_index_removes_only_the_departed_claim() {
@@ -1330,6 +1620,40 @@ mod tests {
         assert!(restore["metadata"].get("deletionTimestamp").is_some());
         assert_eq!(restore["metadata"]["finalizers"], json!(["example.com/restore"]));
         assert!(api.get_object("", "namespaces", "", namespace).is_some());
+    }
+
+    #[test]
+    fn pod_consumer_fanout_tracks_selectors_and_handles_evicted_history() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        for n in 0..100 {
+            let name = format!("app-{n}");
+            let labels = json!({"app": name});
+            for (group, resource, selector) in [
+                ("", "services", labels.clone()),
+                ("policy", "poddisruptionbudgets", json!({"matchLabels":labels})),
+            ] {
+                api.store().create(ObjectKey::new(group, resource, "web", &name),
+                    json!({"metadata":{"name":name,"namespace":"web"},"spec":{"selector":selector}})).unwrap();
+            }
+        }
+        let mut manager = Manager::new(api);
+        let before = json!({"metadata":{"labels":{"app":"app-1"}}});
+        let mut after = before.clone();
+        after["status"] = json!({"containerStatuses":[{"restartCount": 1}]});
+        let mut queued = |pod: &Value, old: Option<&Value>, event| {
+            manager.enqueue_selected("web", pod, old, event, true, true);
+            std::mem::take(&mut manager.queue.0).into_keys().collect::<BTreeSet<_>>()
+        };
+        assert!(queued(&after, Some(&before), EventType::Modified).is_empty());
+        after["status"]["podIP"] = json!("10.0.0.5");
+        let service = WorkKey::new(Kind::Service, "web", "app-1");
+        assert_eq!(queued(&after, Some(&before), EventType::Modified), BTreeSet::from([service.clone()]));
+        after["metadata"]["labels"]["app"] = json!("app-2");
+        let both = |name| [WorkKey::new(Kind::Service, "web", name), WorkKey::new(Kind::Pdb, "web", name)];
+        assert_eq!(queued(&after, Some(&before), EventType::Modified),
+            both("app-1").into_iter().chain(both("app-2")).collect());
+        assert_eq!(queued(&after, None, EventType::Deleted), BTreeSet::from(both("app-2")));
+        assert_eq!(queued(&after, None, EventType::Modified).len(), 200);
     }
 
     #[test]

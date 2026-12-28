@@ -1,0 +1,14 @@
+fe9723ca1ee161cd34f0a9caa1eff42a7b0b0810  source revision
+60992a534f3a89980af50ea6e34a6063406fb39215d469b397042187376aa43f  qualified source inputs
+8704ee5d3267dafa457d978c63dca1a6bb111890d5863eaa9835d2858be29394  target/musl/aarch64-unknown-linux-musl/release/litek8s
+5bd42926c4268ff48a0a8260aa22644203737029298d917d5a6ae8d9fb153b99  target/musl/aarch64-unknown-linux-musl/release/litek8s-shim
+ddd0df12d92f1ac15fc2466500d849a2f305d32f94cb7e211335fe7a81cda928  aarch64-unknown-linux-musl.profdata
+Existing level 3 profile trained on 992f4ff91f5567b9cefd72309518f158361aa5ad, reused for the rollout comparison
+rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8
+opt-level=3
+CARGO_PROFILE_RELEASE_STRIP=symbols
+rustc 1.100.1 (20ddd0171 2026-11-25)
+host: aarch64-unknown-linux-musl
+LLVM version: 23.1.5
+Using PGO profile for litek8s aarch64-unknown-linux-musl (ddd0df12d92f1ac15fc2466500d849a2f305d32f94cb7e211335fe7a81cda928)
+Ordering litek8s functions with rust-lld

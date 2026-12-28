@@ -9,10 +9,7 @@ use serde_json::{Value, json};
 
 use crate::ui::client::Endpoint;
 
-/// Whether a `/version` answer is litek8s's (`v1.33.0+litek8s`).
-pub fn is_litek8s_version(v: &Value) -> bool {
-    v["gitVersion"].as_str().is_some_and(|g| g.split('+').skip(1).any(|meta| meta == "litek8s"))
-}
+pub use crate::ui::client::is_litek8s_version;
 
 /// Whether a Docker `/version` answer is litek8s's engine.
 pub fn is_litek8s_docker(v: &Value) -> bool {

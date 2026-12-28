@@ -36,6 +36,9 @@ const SEGMENT_BYTES: u64 = 16 << 20;
 const HEADER: usize = 8;
 const SEALED_ENTRY_V1: &[u8] = b"\xfflitek8s:raft:entry:v1:";
 
+mod index;
+use index::LogIndex;
+
 type NodeId = u64;
 
 fn io_err(subject: ErrorSubject<NodeId>, verb: ErrorVerb, e: impl std::error::Error + 'static) -> StorageError<NodeId> {
@@ -192,7 +195,7 @@ struct Segment {
     len: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Loc {
     /// First index of the segment.
     segment: u64,
@@ -212,7 +215,7 @@ struct Pending {
 struct Inner {
     dir: PathBuf,
     segments: BTreeMap<u64, Segment>,
-    index: BTreeMap<u64, Loc>,
+    index: LogIndex,
     pending: BTreeMap<u64, Pending>,
     seq: u64,
     last_purged: Option<LogId<NodeId>>,
@@ -287,10 +290,14 @@ pub struct LogReader {
 }
 
 impl LogReader {
+    pub(super) fn last_index(&self) -> Option<u64> {
+        let inner = self.inner.lock().unwrap();
+        inner.index.last().map(|loc| loc.log_id.index).or_else(|| inner.last_purged.map(|id| id.index))
+    }
+
     /// The last retained entry an older learner cannot replay.
     pub fn last_incompatible(&self, generation: u32) -> Option<u64> {
-        self.inner.lock().unwrap().index.iter().rev()
-            .find_map(|(index, loc)| (loc.generation > generation).then_some(*index))
+        self.inner.lock().unwrap().index.last_incompatible(generation)
     }
 }
 
@@ -305,7 +312,7 @@ pub(super) struct RecoveredLog {
 }
 
 fn validate_committed_replay(
-    index: &BTreeMap<u64, Loc>,
+    index: &LogIndex,
     committed: Option<LogId<NodeId>>,
     snapshot: Option<LogId<NodeId>>,
 ) -> anyhow::Result<()> {
@@ -324,7 +331,7 @@ fn validate_committed_replay(
     let start = snapshot.map_or(0, |id| id.index + 1);
     let mut entries = index.range(start..=committed.index);
     for expected in start..=committed.index {
-        let (_, loc) = entries.next().filter(|(i, _)| **i == expected).with_context(|| {
+        let loc = entries.next().filter(|loc| loc.log_id.index == expected).with_context(|| {
             format!("Raft log is missing committed entry at index {expected} (stored commit {committed})")
         })?;
         if expected == committed.index {
@@ -342,7 +349,7 @@ impl LogStore {
     /// Open (or create) the log in `dir`, dropping a torn tail.
     /// The caller coordinates snapshot durability before purging.
     pub fn open(dir: &Path) -> anyhow::Result<Self> {
-        Self::recover(dir, None, None)?.start_flusher(false)
+        Self::recover(dir, None, None, || Ok(()))?.start_flusher(false)
     }
 
     #[cfg(test)]
@@ -351,13 +358,14 @@ impl LogStore {
         encryption: Option<Arc<Encryption>>,
         durable_snapshot: Option<LogId<NodeId>>,
     ) -> anyhow::Result<Self> {
-        Self::recover(dir, encryption, durable_snapshot)?.start()
+        Self::recover(dir, encryption, durable_snapshot, || Ok(()))?.start()
     }
 
     pub(super) fn recover(
         dir: &Path,
         encryption: Option<Arc<Encryption>>,
         durable_snapshot: Option<LogId<NodeId>>,
+        before_repair: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<RecoveredLog> {
         std::fs::create_dir_all(dir)?;
         let last_purged: Option<LogId<NodeId>> = read_json(&dir.join("purged.json"))?;
@@ -374,7 +382,7 @@ impl LogStore {
         }
         firsts.sort_unstable();
         let mut segments = BTreeMap::new();
-        let mut index = BTreeMap::new();
+        let mut index = LogIndex::default();
         let mut torn_tail = None;
         for (segment_number, &first) in firsts.iter().enumerate() {
             let path = segment_path(dir, first);
@@ -399,7 +407,7 @@ impl LogStore {
                 let entry = decode_entry(payload, encryption.as_deref())
                     .with_context(|| format!("read Raft log {} at byte {pos}", path.display()))?;
                 next_index = entry.log_id.index.saturating_add(1);
-                index.insert(entry.log_id.index, Loc {
+                index.insert(Loc {
                     segment: first,
                     offset: pos as u64,
                     len: len as u32,
@@ -419,10 +427,13 @@ impl LogStore {
             segments.insert(first, Segment { path, file: Some(Arc::new(file)), len: pos as u64 });
         }
         if let Some(purged) = last_purged {
-            index.retain(|i, _| *i > purged.index);
+            index.purge(purged.index);
         }
         // Validate the range Raft will replay before changing any log bytes.
         validate_committed_replay(&index, committed, durable_snapshot)?;
+        // Report missing committed data even for an unindexed seed, but
+        // never repair the tail when this startup mode cannot use it.
+        before_repair()?;
         if let Some((first, end)) = torn_tail {
             let segment = &segments[&first];
             let file = segment.file.as_ref().unwrap();
@@ -496,7 +507,7 @@ impl LogStore {
                 seg.len += bytes.len() as u64;
                 inner.seq += 1;
                 let seq = inner.seq;
-                inner.index.insert(log_id.index, loc);
+                inner.index.insert(loc);
                 inner.pending.insert(
                     log_id.index,
                     Pending {
@@ -724,9 +735,9 @@ impl Inner {
     fn read_range(&self, start: Bound<u64>, end: Bound<u64>) -> Vec<Source> {
         self.index
             .range((start, end))
-            .map(|(i, loc)| match self.pending.get(i) {
+            .map(|loc| match self.pending.get(&loc.log_id.index) {
                 Some(p) => Source::Memory(p.payload.clone(), loc.log_id),
-                None => Source::File(self.segments.get(&loc.segment).and_then(|s| s.file.clone()), *loc),
+                None => Source::File(self.segments.get(&loc.segment).and_then(|s| s.file.clone()), loc),
             })
             .collect()
     }
@@ -793,7 +804,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
 
     async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, StorageError<NodeId>> {
         let inner = self.inner.lock().unwrap();
-        let last = inner.index.values().next_back().map(|l| l.log_id).or(inner.last_purged);
+        let last = inner.index.last().map(|l| l.log_id).or(inner.last_purged);
         Ok(LogState { last_purged_log_id: inner.last_purged, last_log_id: last })
     }
 
@@ -878,8 +889,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     async fn truncate(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
         let job = {
             let mut inner = self.inner.lock().unwrap();
-            let Some(first_loc) = inner.index.range(log_id.index..).next().map(|(_, l)| *l) else { return Ok(()) };
-            inner.index.retain(|i, _| *i < log_id.index);
+            let Some(first_loc) = inner.index.truncate(log_id.index) else { return Ok(()) };
             inner.pending.retain(|i, _| *i < log_id.index);
             let doomed: Vec<u64> = inner.segments.range(first_loc.segment + 1..).map(|(k, _)| *k).collect();
             let remove = doomed.into_iter().filter_map(|first| inner.segments.remove(&first)).map(|seg| seg.path).collect();
@@ -893,7 +903,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         let job = {
             let mut inner = self.inner.lock().unwrap();
             inner.last_purged = Some(log_id);
-            inner.index.retain(|i, _| *i > log_id.index);
+            inner.index.purge(log_id.index);
             inner.pending.retain(|i, _| *i > log_id.index);
             // A segment goes once the next one starts at or before the first
             // entry still needed. Retire the active segment too if the snapshot
@@ -1254,8 +1264,8 @@ mod tests {
 
         let mut log = LogStore::open(&log_dir).unwrap();
         append(&mut log, (1..=3).map(|i| entry(1, i)).collect()).await;
-        let second = log.inner.lock().unwrap().index[&2].offset as usize;
-        let third = log.inner.lock().unwrap().index[&3].offset as usize;
+        let second = log.inner.lock().unwrap().index.range(2..=2).next().unwrap().offset as usize;
+        let third = log.inner.lock().unwrap().index.range(3..=3).next().unwrap().offset as usize;
         drop(log);
         write_json_atomic(&log_dir.join("purged.json"), &entry(1, 0).log_id, true).unwrap();
         let segment = segment_path(&log_dir, 1);
@@ -1296,8 +1306,8 @@ mod tests {
 
         let segment = segment_path(dir.path(), 1);
         let original = std::fs::read(&segment).unwrap();
-        let second = locations[&2];
-        let third = locations[&3];
+        let second = locations.range(2..=2).next().unwrap();
+        let third = locations.range(3..=3).next().unwrap();
         let file = OpenOptions::new().write(true).open(&segment).unwrap();
         let crc_fault = |loc: Loc| {
             let at = (loc.offset + 4) as usize;

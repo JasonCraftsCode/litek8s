@@ -1,0 +1,47 @@
+Sun Dec 27 02:02:12 UTC 2026
+Fedora release 45 (Forty Five)
+Linux 7.3.9-300.fc45.x86_64 x86_64 GNU/Linux
+Architecture:                            x86_64
+CPU(s):                                  28
+Vendor ID:                               GenuineIntel
+Model name:                              Intel(R) Xeon(R) CPU E5-2697 v3 @ 2.60GHz
+Thread(s) per core:                      2
+Core(s) per socket:                      14
+Socket(s):                               1
+Virtualization:                          VT-x
+NUMA node(s):                            1
+MemTotal:       65719928 kB
+MemAvailable:   60465564 kB
+SwapTotal:       8388604 kB
+SwapFree:        8388604 kB
+Logical CPUs available to caller = 28
+Host load averages before tests = 9.96 16.58 11.61
+Scratch filesystem available = 600G
+KVM character device accessible R/W, kvm_intel nested = Y
+QEMU emulator version 11.1.3 (qemu-11.1.3-1.fc45)
+podman version 6.2.1
+Python 3.15.3
+Guest image URL https://cloud-images.ubuntu.com/releases/noble/release/ubuntu-24.04-server-cloudimg-amd64.img
+Ubuntu 24.04 amd64 and offline fixture digests successfully rechecked.
+Three independent KVM voter groups, 3 x 1 vCPU 512 MiB, root 8 GiB + data 8 GiB, no swap. No disk cache override.
+TCP+UDP port 47101 free
+TCP+UDP port 47102 free
+TCP+UDP port 47103 free
+TCP+UDP port 47150 free
+TCP+UDP port 47202 free
+TCP+UDP port 47203 free
+TCP+UDP port 47204 free
+TCP+UDP port 47301 free
+TCP+UDP port 47302 free
+TCP+UDP port 47303 free
+TCP+UDP port 47350 free
+TCP+UDP port 47402 free
+TCP+UDP port 47403 free
+TCP+UDP port 47404 free
+TCP+UDP port 47501 free
+TCP+UDP port 47502 free
+TCP+UDP port 47503 free
+TCP+UDP port 47550 free
+TCP+UDP port 47602 free
+TCP+UDP port 47603 free
+TCP+UDP port 47604 free

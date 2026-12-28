@@ -1,0 +1,11 @@
+<slog[a6164c98d4e93f0e]::Fuse<litek8s_microvm_vmm[9085156f1c208075]::StderrDrain> as slog[a6164c98d4e93f0e]::Drain>::log
+define internal void @_RNvXsr_Cseg4OWDXGKKM_4slogINtB5_4FuseNtCscph6ellFIwr_19litek8s_microvm_vmm11StderrDrainENtB5_5Drain3logBB_(ptr noalias nonnull readonly captures(none) %0, ptr noalias noundef readonly align 8 captures(none) dereferenceable(32) %1, ptr noalias readonly align 8 captures(none) %2) unnamed_addr #4 !prof !7126 !PGOFuncName !7168 {
+!7126 = !{!"function_entry_count", i64 817}
+
+<&core[57bcf5bae857821d]::fmt::Arguments as core[57bcf5bae857821d]::fmt::Display>::fmt
+define internal noundef zeroext i1 @_RNvXs1i_NtCs7x1JxYRm7tp_4core3fmtRNtB6_9ArgumentsNtB6_7Display3fmtCscph6ellFIwr_19litek8s_microvm_vmm(ptr noalias noundef readonly align 8 captures(none) dereferenceable(8) %0, ptr noalias noundef align 8 dereferenceable(24) %1) unnamed_addr #4 !prof !7126 !PGOFuncName !7127 {
+!7126 = !{!"function_entry_count", i64 817}
+
+core[57bcf5bae857821d]::ptr::drop_glue::<alloc[f2938bf7b92e8d99]::vec::Vec<u8>>
+define internal fastcc void @_RINvNtCs7x1JxYRm7tp_4core3ptr9drop_glueINtNtCskPe9mFtgPYj_5alloc3vec3VechEECscph6ellFIwr_19litek8s_microvm_vmm(ptr noalias noundef nonnull align 8 dereferenceable(24) %0) unnamed_addr #4 personality ptr @rust_eh_personality !prof !1225 !PGOFuncName !1226 {
+!1225 = !{!"function_entry_count", i64 244}

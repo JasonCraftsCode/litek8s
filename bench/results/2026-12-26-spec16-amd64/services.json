@@ -1,0 +1,29 @@
+{
+  "services": {
+    "bao": "5c89a3f9548bcde54f33f2c55b7eb378814d100c63a7ce8f332ba9330f9ec04a",
+    "registry": "a092ba5c339ca67b1f4559bea355c27c63a76c6883042ed04bc81c49dc5af62d",
+    "kubectl": "316d712726d857c20744c57cb36aa47cfc79bc0af7e82cebf3780244b654c073"
+  },
+  "litek8s": "67174ff2299ce082e60e1b2fd31935e534708fc277b757b96df923079d8f0157",
+  "manifests": [
+    "sha256:3dbf21d4d286eee42f18c540d40b88d6f85b9617984ed0dc94a4cc1ea2004599",
+    "sha256:5544a432e206b6f4d5ec184f243eccb37485e54caa16d6ceeb93b6a6c71f8d95"
+  ],
+  "server": {
+    "before": {
+      "pid": 2721,
+      "start_ticks": 6249,
+      "cpu_ticks": 8,
+      "pss_kib": 23392
+    },
+    "after": {
+      "pid": 2721,
+      "start_ticks": 6249,
+      "cpu_ticks": 13,
+      "pss_kib": 31588
+    },
+    "clock_ticks_per_second": 100
+  },
+  "registry_auth": "bcrypt",
+  "snapshot_restore": true
+}

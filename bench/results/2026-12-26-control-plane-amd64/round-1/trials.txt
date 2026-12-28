@@ -1,0 +1,12 @@
+measure invocation 1
+control starting Sun Dec 27 02:02:12 UTC 2026
+watch-only starting Sun Dec 27 02:02:12 UTC 2026
+combined-index starting Sun Dec 27 02:02:12 UTC 2026
+control passed Sun Dec 27 02:13:11 UTC 2026
+watch-only passed Sun Dec 27 02:13:17 UTC 2026
+measure exit 1 from combined-index setup (no samples), observer exit 1 (7/9 VMs)
+combined-index recovery in fresh scratch
+combined-index starting Sun Dec 27 02:04:18 UTC 2026
+combined-index passed Sun Dec 27 02:15:22 UTC 2026
+lane exit 0
+All 3 completed lanes passed, 9 native KVM guests observed in successful runs, 3 x 13 phases, 18 bursts at 4096 history entries, 86400 updates.

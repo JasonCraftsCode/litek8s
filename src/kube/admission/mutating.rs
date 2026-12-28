@@ -412,7 +412,8 @@ fn apply_mutation(
     } else {
         (a.rt.group.as_str(), a.rt.version.as_str(), a.rt.kind.as_str())
     };
-    let builtin = openapi::builtin_schema(group, version, kind);
+    // Applying a CRD's own schema need not initialize the built-in index.
+    let builtin = std::cell::LazyCell::new(|| openapi::builtin_schema(group, version, kind));
     let ty = if let Some(schema) = schema.as_deref().filter(|_| a.sub != Some("scale")) {
         managed::Ty::CrdRoot(schema)
     } else {

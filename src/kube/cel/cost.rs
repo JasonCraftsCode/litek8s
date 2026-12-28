@@ -73,6 +73,9 @@ impl Coster<'_> {
             Kind::Lit(Val::Str(s)) => return Est::n(s.chars().count() as u64),
             Kind::Lit(Val::Bytes(b)) => return Est::n(b.len() as u64),
             Kind::Lit(Val::Null | Val::Bool(_) | Val::Int(_) | Val::Uint(_) | Val::Double(_)) => return Est::ONE,
+            // has(self.field) returns a boolean without reading the field.
+            // The schema bound on the field does not size that result.
+            Kind::Select { test: true, .. } => return Est::ONE,
             Kind::List(items) => return Est::n(items.len() as u64),
             Kind::Map(entries) => return Est::n(entries.len() as u64),
             _ => {}
@@ -80,7 +83,13 @@ impl Coster<'_> {
         if let Some(s) = self.computed.get(&e.id) {
             return *s;
         }
-        // Values of scalar types have a constant size.
+        // cel-go consults the schema's size estimator before the type
+        // fallback. A declared integer has zero traversable elements.
+        // Its lookup is still charged, just not an extra traversal for
+        // equality. Cardinality multiplies this cost for nested rules.
+        if let Some(d) = self.checked.decls.get(&e.id) {
+            return Est { min: 0, max: d.max_elements };
+        }
         if matches!(self.ty(e), Ty::Bool | Ty::Double | Ty::Duration | Ty::Int | Ty::Timestamp | Ty::Uint | Ty::Opt(_)) {
             return Est::ONE;
         }
@@ -89,10 +98,7 @@ impl Coster<'_> {
                 return *s;
             }
         }
-        match self.checked.decls.get(&e.id) {
-            Some(d) => Est { min: 0, max: d.max_elements },
-            None => Est::UNKNOWN,
-        }
+        Est::UNKNOWN
     }
 
     fn elem_size(&self, e: &Expr) -> Option<Est> {

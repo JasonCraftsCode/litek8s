@@ -44,9 +44,17 @@ dev/cargo build                      # depuración
 dev/cargo build --release            # perfil de release
 ```
 
+Las compilaciones de release usan Rust 1.100.1. La [imagen de Linux](../../dev/release/rust-musl-image)
+fija ambas arquitecturas del servidor. Los binarios de release para Linux usan
+`codegen-units = 1` y `opt-level = "s"`. El [script de compilación de Dragonball](../../dev/microvm/build-vmm.sh)
+fija estos valores por separado porque compila en el workspace de Kata.
+
 Los builds de release, benchmarks y del guest de Linux usan
-`pgo/<target de Rust>.profdata` si el archivo está en el repositorio. Genera
-el perfil con la misma revisión, target y toolchain de Rust que el release.
+`pgo/<target de Rust>.profdata` si el archivo está en el repositorio.
+Para ordenar las funciones más usadas del servidor al enlazar, instala Python
+3.9 o posterior y ejecuta `rustup component add llvm-tools-preview`. Los
+contenedores de compilación instalan estas herramientas automáticamente.
+Genera el perfil con la misma revisión, target y toolchain de Rust que el release.
 La [guía de PGO](../../bench/PGO.md) describe cómo medir el consumo de
 recursos entre revisiones.
 
@@ -60,13 +68,42 @@ dev/lk build-vm                      # needs a Docker API for the musl build
 Para eso no necesitas Docker ni OrbStack: un litek8s fijado puede proveer la
 API de Docker ([docs/develop-without-docker.md](develop-without-docker.md)).
 
+### Componentes opcionales
+
+El binario `litek8s` incluye por defecto MCP, la API Docker Engine y un
+comando `ui` que ejecuta `litek8s-ui` desde el mismo directorio. Los paquetes
+de distribución incluyen ambos ejecutables. Compílalos por separado para
+mantener las dependencias de terminal fuera de la compilación del servidor.
+
+```bash
+dev/cargo build --release --bin litek8s
+dev/cargo build --release --features ui-client --bin litek8s-ui
+```
+
+Usa `--no-default-features` para obtener un servidor mínimo, o selecciona
+`docker`, `mcp` y `ui-launcher` según lo que necesites. Añade `--features tui`
+para integrar la TUI en el ejecutable principal. Ejecuta
+`dev/cargo test --features ui-client` para incluir las pruebas de la TUI.
+
+En Linux, `dev/cargo` compila el monitor de contenedores como un ejecutable
+independiente llamado `litek8s-shim`. En AMD64, `litek8s` también se ejecuta
+dentro de las microVM como servicio del invitado. El monitor de máquinas
+virtuales se ejecuta por separado en el host como `litek8s-microvm-vmm`.
+
+La TUI independiente acepta las mismas opciones que `litek8s ui`. Para operar
+los clústeres de desarrollo locales, busca el ejecutable `litek8s` en su
+propio directorio y luego en `PATH`. La opción `docker` controla el servidor
+de la API. Los clientes pueden seguir usando un motor Docker externo. Para
+una VM de desarrollo en macOS, pasa las mismas opciones de Cargo a
+`dev/vm/build-guest-binary.sh` al compilar su binario Linux.
+
 ## Pruebas
 
 ```bash
 dev/cargo test                       # pruebas unitarias y de API
-dev/cargo nextest run --profile ci   # pruebas en paralelo, como en CI
+dev/cargo nextest run --features ui-client --profile ci   # pruebas en paralelo, como en CI
 dev/cargo test discovery_and_default_objects    # una prueba
-dev/cargo clippy --all-targets -- -D warnings
+dev/cargo clippy --features ui-client --all-targets -- -D warnings
 cargo fmt
 ```
 
@@ -124,8 +161,8 @@ Las [selecciones de v1.37.3](../../compat/conformance-data/nonconformance-v1.37.
 fijan los nombres exactos de las pruebas originales. P0 cubre el control de
 acceso, el aislamiento, la retención de datos, la disponibilidad y las
 regresiones confirmadas. P1 cubre el uso habitual de la API y la CLI, las
-sondas, el tráfico de Services, la planificación y la asignación opcional
-de dispositivos. Los casos que fallan siguen en la selección mientras se
+sondas, el tráfico de Services, la planificación y la asignación de
+dispositivos. Los casos que fallan siguen en la selección mientras se
 investigan. Mantén los resultados de cada perfil separados de los
 [462 casos de conformidad](../../compat/CONFORMANCE.md) y del corpus de Helm.
 
@@ -161,12 +198,17 @@ antes de empezar. Este ejemplo de Bash ejecuta la suite de acceso.
 | `bundled-*` | `SPEC12_PROFILE=bundled`, nodos pequeños, crun, red y almacenamiento local integrados |
 | `containerd` | `SPEC12_PROFILE=containerd`, CRI y CNI externos, sin pruebas del proveedor de políticas |
 | `csi`, `csi-lifecycle`, `csi-conflict` | `SPEC12_PROFILE=csi SPEC12_CSI_DEFAULT=1`, controlador hostpath registrado como único aprovisionador predeterminado |
-| `dra` | `SPEC12_PROFILE=bundled SPEC12_ENABLE_DRA=1`, asignación y liberación en el plano de control con dispositivos simulados y sin plugin de nodo |
+| `dra` | `SPEC12_PROFILE=bundled`, asignación y liberación en el plano de control con dispositivos simulados y sin plugin de nodo |
+| `csi-absent` | `SPEC12_PROFILE=bundled`, conserva local-path como predeterminado y deja sin instalar el controlador CSI de la prueba |
 
-Las ejecuciones reales requieren el `KUBECONFIG` explícito del cluster de
-prueba. Comprueban la configuración de integración, el estado de los nodos,
-el runtime y la clase de almacenamiento predeterminada. La suite falla
-si falta un requisito, se omite un caso, falta un resultado, se duplica
+Usa nodos Linux nuevos y compatibles con la configuración predeterminada
+de CSI, DRA y plugins de dispositivos. Las ejecuciones reales requieren el
+`KUBECONFIG` explícito del cluster de prueba. Comprueban las capacidades
+negociadas, el estado de los nodos, el runtime, la clase de almacenamiento
+predeterminada y los inventarios de controladores. Para comparar con un
+binario anterior al cambio, consulta la [especificación 18](specs/18-event-driven-reconciliation.md).
+La suite falla si falta un requisito, se omite un caso, falta un
+resultado, se duplica
 un resultado o falla una prueba o proceso. Guarda `report/cases.csv`,
 `report/run.json`, `report/selection.json` y los archivos JUnit de cada
 intento. Usa una ruta de salida nueva para cada repetición. Conserva los
@@ -192,9 +234,10 @@ original con cualquier resultado. Usa `--setup` para agrupar por despliegue y
 puede formar parte del entorno sin ser imprescindible para el comportamiento.
 Un fallo puede requerir una corrección en litek8s.
 
-El CSV marca `bundled_pass` como `yes` o `unproven`. El grupo `opt-in`
-separa las opciones integradas como DRA con inventario sintético de las
-pruebas que cargan un complemento de nodo. `--status` y el resumen conservan
+El CSV marca `bundled_pass` como `yes` o `unproven`. Usa `--setup bundled`
+para las pruebas con componentes incluidos, entre ellas las de DRA sin
+plugin de nodo y las de CSI con controlador ausente. Las que requieren un
+controlador siguen en `--setup extension`. `--status` y el resumen conservan
 el resultado original de `x86_64`. Usa `assessed_outcome` al exportar para
 excluir el éxito local sin verificar del caso de aprovisionamiento 1534.
 Los filtros solo se aplican a consultas del catálogo. Usa identificadores
@@ -203,7 +246,7 @@ explícitos para seleccionar pruebas en vivo y comprobar los informes.
 ```bash
 python3 compat/nonconformance_catalog.py
 python3 compat/nonconformance_catalog.py --bundled-pass --priority P0 --csv
-python3 compat/nonconformance_catalog.py --setup opt-in --csv
+python3 compat/nonconformance_catalog.py --setup bundled --csv
 python3 compat/nonconformance_catalog.py --extension 'CSI hostpath' --csv
 python3 compat/nonconformance_catalog.py --profile bundled --priority P0 --status failed --csv
 python3 compat/nonconformance_catalog.py --sig storage --csv
@@ -254,7 +297,7 @@ consulta las [pruebas de rendimiento](../../bench/PERF.md).
 ## Pull requests
 
 - Limita cada PR a un solo cambio, con pruebas donde el código las tenga.
-- Ejecuta `cargo fmt`, `dev/cargo clippy --all-targets -- -D warnings` y
+- Ejecuta `cargo fmt`, `dev/cargo clippy --features ui-client --all-targets -- -D warnings` y
   `dev/cargo test`. [CI](ci.md#ci-del-propio-litek8s) usa nextest en Linux
   y macOS, y prueba L0/L1 y los ejemplos de GitHub Actions en Linux.
 - Las afirmaciones sobre rendimiento vienen con números y con cómo se midieron;

@@ -139,7 +139,7 @@ pub struct GuestStats {
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum CellRequest {
     /// Start a cluster's nodes. On Linux the message carries the API
-    /// listener, the Docker socket's listener, the host-port broker and
+    /// listener, the optional Docker socket listener, the host-port broker and
     /// the log file, in that order (SCM_RIGHTS).
     Start {
         name: String,

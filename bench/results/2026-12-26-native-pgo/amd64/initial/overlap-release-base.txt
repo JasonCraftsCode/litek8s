@@ -1,0 +1,22 @@
+12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286  /work/pgo/x86_64-unknown-linux-musl.profdata
+2a9b9ecefd20ab22b034900156d9caeb4e50db9f15de322c6da2dafc268930cc  /tmp/control.XXdFGgmB
+Profile overlap information for base_profile: /work/pgo/x86_64-unknown-linux-musl.profdata and test_profile: /tmp/control.XXdFGgmB
+Program level:
+  # of functions overlap: 126275
+  # of functions mismatch: 1032
+  # of functions only in test_profile: 32502
+  Edge profile overlap: 65.931%
+  Mismatched count percentage (Edge): 7.296%
+  Percentage of Edge profile only in test_profile: 17.410%
+  Edge profile base count sum: 24080971415
+  Edge profile test count sum: 23809082444
+  IndirectCall profile overlap: 77.608%
+  Mismatched count percentage (IndirectCall): 0.524%
+  Percentage of IndirectCall profile only in test_profile: 10.448%
+  IndirectCall profile base count sum: 62283127
+  IndirectCall profile test count sum: 61748017
+  MemOP profile overlap: 56.052%
+  Mismatched count percentage (MemOP): 5.403%
+  Percentage of MemOP profile only in test_profile: 31.634%
+  MemOP profile base count sum: 796331563
+  MemOP profile test count sum: 744662304

@@ -14,8 +14,11 @@
 //!   `exit.json`, then exits.
 //!
 //! So containers keep running, and their exit codes are kept, while the
-//! agent restarts (or is upgraded). It is a plain single-threaded process
-//! (no async runtime) of a few hundred KiB of private memory.
+//! agent restarts (or is upgraded). It uses a single poll loop and starts a short-lived
+//! worker only when syncing dirty logs on exit.
+
+#[cfg(target_os = "linux")]
+use super::logs::MAX_PAYLOAD;
 
 /// `litek8s crun-pause`: the PID 1 of a pod's shared PID namespace
 /// (`shareProcessNamespace`), what the pause container is in that mode in
@@ -24,8 +27,7 @@
 /// orphans holds it. Only pods that share their PID namespace get one.
 ///
 /// It unshares a PID namespace and forks; the child (PID 1 there) detaches
-/// and stays; the parent prints the child's PID (as the node sees it) and
-/// exits.
+/// and stays; the child reports its node PID before detaching stdio.
 pub fn pause_main(args: &[String]) -> ! {
     #[cfg(target_os = "linux")]
     linux::pause(args);
@@ -49,6 +51,31 @@ pub fn main(args: &[String]) -> ! {
     }
 }
 
+/// Publish the startup result and close the pipe before monitoring the container.
+#[cfg(any(target_os = "linux", test))]
+fn report_startup(ready: &mut Option<std::fs::File>, message: &str) {
+    use std::io::Write;
+    if let Some(mut pipe) = ready.take() {
+        let _ = writeln!(pipe, "{message}");
+    }
+}
+
+#[test]
+fn startup_report_closes_the_pipe_after_success_or_failure() {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+
+    for message in ["ok", "crun failed"] {
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let mut ready = Some(std::fs::File::from(OwnedFd::from(writer)));
+        report_startup(&mut ready, message);
+        assert!(ready.is_none());
+        let mut result = String::new();
+        reader.read_to_string(&mut result).unwrap();
+        assert_eq!(result, format!("{message}\n"));
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::io::{BufRead, Read, Write};
@@ -56,11 +83,17 @@ mod linux {
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
 
-    use super::super::logs::{self, LineSplitter};
+    use super::super::log_writer::{self as logs, LineSplitter};
 
-    const MAX_LOG: u64 = 10 * 1024 * 1024;
+    use std::time::{Duration, Instant};
+    use super::super::log_policy::Policy;
+    use super::super::shim_io::{LogFile, OomWatch, Reopen, report};
+
+    use super::super::monitor_state::{Launch, Monitor, Owner, Process};
 
     struct Opts {
+        launch: Option<String>,
+        policy: Option<String>,
         id: String,
         bundle: PathBuf,
         crun: String,
@@ -88,6 +121,8 @@ mod linux {
 
     fn parse(args: &[String]) -> Opts {
         let mut o = Opts {
+            launch: None,
+            policy: None,
             id: String::new(),
             bundle: PathBuf::new(),
             crun: "crun".into(),
@@ -106,7 +141,9 @@ mod linux {
         while let Some(a) = it.next() {
             let mut val = || it.next().cloned().unwrap_or_default();
             match a.as_str() {
-                "--id" => o.id = val(),
+                "--log-policy" => o.policy = Some(val()),
+                "--id" | "--monitor-id" => o.id = val(),
+                "--monitor-v1" => o.launch = Some(val()),
                 "--bundle" => o.bundle = val().into(),
                 "--crun" => o.crun = val(),
                 "--root" => o.root = val(),
@@ -141,7 +178,7 @@ mod linux {
 
     pub fn main(args: &[String]) -> ! {
         let opts = parse(args);
-        // Started as /proc/self/exe; give it a name `ps` and top can show.
+        // Give the monitor a name `ps` and top can show.
         // SAFETY: PR_SET_NAME reads a NUL-terminated string.
         unsafe { libc::prctl(libc::PR_SET_NAME, c"litek8s-shim".as_ptr(), 0, 0, 0) };
         if opts.id.is_empty() || opts.bundle.as_os_str().is_empty() {
@@ -154,11 +191,11 @@ mod linux {
             -1 => fail_early("fork failed"),
             0 => {
                 drop(ready_r);
-                let mut ready = std::fs::File::from(ready_w);
+                let mut ready = Some(std::fs::File::from(ready_w));
                 let code = match run(&opts, &mut ready) {
                     Ok(()) => 0,
                     Err(e) => {
-                        let _ = writeln!(ready, "{e}");
+                        super::report_startup(&mut ready, &e);
                         1
                     }
                 };
@@ -166,8 +203,7 @@ mod linux {
             }
             _ => {
                 drop(ready_w);
-                // The child keeps its end open while it runs: "ok" comes
-                // as a line, an error as everything up to its exit.
+                // "ok" comes as a line, an error as everything up to EOF.
                 let mut reader = std::io::BufReader::new(std::fs::File::from(ready_r));
                 let mut msg = String::new();
                 let _ = reader.read_line(&mut msg);
@@ -186,10 +222,27 @@ mod linux {
         unsafe { libc::_exit(0) }
     }
 
-    extern "C" fn ignore(_: libc::c_int) {}
+    fn publish(o: &Opts, pause: bool) -> Result<i32, String> {
+        // /proc is still mounted in the agent's PID namespace, including
+        // for the child that sees itself as PID 1 after unshare.
+        let pid = std::fs::read_link("/proc/self").map_err(|e| e.to_string())?
+            .to_string_lossy().parse::<i32>().map_err(|e| e.to_string())?;
+        if let Some(raw) = &o.launch {
+            let launch: Launch = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            match &launch {
+                Launch::Container { id, .. } if !pause && id == &o.id => {}
+                Launch::Pause { .. } if pause => {}
+                _ => return Err("monitor launch identity mismatch".into()),
+            }
+            let process = Process::read(pid).map_err(|e| e.to_string())?;
+            Owner { monitor: Monitor::CURRENT, launch, process }
+                .publish(&o.bundle).map_err(|e| format!("publish monitor owner: {e}"))?;
+        }
+        Ok(pid)
+    }
 
     pub fn pause(args: &[String]) -> ! {
-        let cgroup = args.iter().position(|a| a == "--shim-cgroup").and_then(|i| args.get(i + 1)).map(PathBuf::from);
+        let opts = parse(args);
         // SAFETY: single-threaded process; plain syscalls.
         unsafe {
             libc::prctl(libc::PR_SET_NAME, c"litek8s-pause".as_ptr(), 0, 0, 0);
@@ -199,12 +252,28 @@ mod linux {
             match libc::fork() {
                 -1 => fail_early("fork failed"),
                 0 => {}
-                child => {
-                    println!("{child}");
-                    std::process::exit(0);
-                }
+                _ => std::process::exit(0),
             }
             libc::setsid();
+            libc::signal(libc::SIGTERM, exit_now as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGINT, exit_now as *const () as libc::sighandler_t);
+            // Block before reaping so a child exiting between waitpid
+            // and sigwait cannot be left as a zombie indefinitely.
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGCHLD);
+            libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            if let Some(cg) = &opts.shim_cgroup {
+                let _ = std::fs::create_dir_all(cg);
+                let _ = std::fs::write(cg.join("cgroup.procs"), "0");
+            }
+            let pid = publish(&opts, true).unwrap_or_else(|e| {
+                eprintln!("crun-pause: {e}");
+                std::process::exit(1)
+            });
+            // The agent waits for EOF on the pipes even if the launcher
+            // already exited. Losing that agent must not kill PID 1.
+            let _ = writeln!(std::io::stdout(), "{pid}");
             let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
             for fd in 0..3 {
                 libc::dup2(null, fd);
@@ -212,20 +281,10 @@ mod linux {
             if null > 2 {
                 libc::close(null);
             }
-        }
-        if let Some(cg) = cgroup {
-            let _ = std::fs::create_dir_all(&cg);
-            let _ = std::fs::write(cg.join("cgroup.procs"), "0");
-        }
-        // SAFETY: installing handlers; the loop only sleeps and reaps.
-        unsafe {
-            libc::signal(libc::SIGTERM, exit_now as libc::sighandler_t);
-            libc::signal(libc::SIGINT, exit_now as libc::sighandler_t);
-            // A handler (not SIG_IGN) so SIGCHLD wakes pause() up.
-            libc::signal(libc::SIGCHLD, ignore as libc::sighandler_t);
             loop {
                 while libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) > 0 {}
-                libc::pause();
+                let mut signal = 0;
+                libc::sigwait(&set, &mut signal);
             }
         }
     }
@@ -252,7 +311,23 @@ mod linux {
         }
     }
 
-    fn run(o: &Opts, ready: &mut std::fs::File) -> Result<(), String> {
+    fn run(o: &Opts, ready: &mut Option<std::fs::File>) -> Result<(), String> {
+        let policy = match &o.policy {
+            Some(raw) => Policy::decode(serde_json::from_str(raw).map_err(|e| e.to_string())?)?,
+            None => Policy::node()?,
+        };
+        // Publish before creating any workload. The launcher holds the
+        // agent's inherited directory lock until it reports readiness.
+        if o.launch.is_some() {
+            let pid = publish(o, false)?;
+            std::fs::write(o.bundle.join("shim.pid"), pid.to_string())
+                .map_err(|e| format!("write shim.pid: {e}"))?;
+        }
+        let log_dir = super::super::logs::directory(&o.bundle);
+        let _ = std::fs::remove_file(log_dir.join("oom.json"));
+        let _ = std::fs::remove_file(o.bundle.join("shim.error"));
+        let log = LogFile::open(log_dir, policy).map_err(|e| format!("open CRI log: {e}"))?;
+        let reopen = Reopen::bind(&o.bundle).map_err(|e| format!("bind log control: {e}"))?;
         // SAFETY: detaching this process; no memory arguments.
         unsafe {
             libc::setsid();
@@ -325,7 +400,16 @@ mod linux {
         }
         if let Some(l) = listener {
             match super::super::sys::receive_fd(&l, 10_000) {
-                Ok(master) => outputs.push((master, "stdout")),
+                Ok(master) => {
+                    if o.attach.is_some() {
+                        // SAFETY: fcntl on the owned pty. A client must not block the shim's output and exit handling.
+                        unsafe {
+                            let flags = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
+                            libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+                        }
+                    }
+                    outputs.push((master, "stdout"));
+                }
                 Err(e) => {
                     let _ = crun(o).arg("delete").arg("-f").arg(&o.id).status();
                     return Err(format!("no terminal from crun: {e}"));
@@ -342,6 +426,7 @@ mod linux {
         if let Some(a) = attach.as_mut() {
             a.wait_for(o.attach_wait, std::time::Duration::from_secs(15));
         }
+        let mut oom = OomWatch::start(o.cgroup.as_deref());
         let start = crun(o).arg("start").arg(&o.id).status().map_err(|e| e.to_string())?;
         if !start.success() {
             let err = crun_error(o);
@@ -352,12 +437,17 @@ mod linux {
             .ok()
             .and_then(|s| s.trim().parse().ok())
             .ok_or("crun did not write the container's pid")?;
+        if oom.fd() < 0 && o.cgroup.is_some() {
+            report(&o.bundle, "watch memory.events", &std::io::Error::other("cgroup counters unavailable"));
+        }
         let _ = std::fs::write(o.bundle.join("started"), logs::now());
-        let _ = std::fs::write(o.bundle.join("shim.pid"), std::process::id().to_string());
-        let _ = ready.write_all(b"ok\n");
+        if o.launch.is_none() {
+            let _ = std::fs::write(o.bundle.join("shim.pid"), std::process::id().to_string());
+        }
+        super::report_startup(ready, "ok");
 
-        let status = pump(o, &sigfd, init, outputs, keep_stdin, attach.as_mut());
-        let code = finish(o, status);
+        let status = pump(o, &sigfd, init, outputs, keep_stdin, attach.as_mut(), policy, log, reopen, &mut oom);
+        let code = finish(o, status, oom.result());
         if let Some(a) = attach.as_mut() {
             a.broadcast(3, code.to_string().as_bytes());
             a.flush_all(std::time::Duration::from_secs(2));
@@ -381,6 +471,8 @@ mod linux {
     }
 
     struct Client {
+        activity: Instant,
+        blocked: Option<Instant>,
         stream: std::os::unix::net::UnixStream,
         inbuf: Vec<u8>,
         outbuf: Vec<u8>,
@@ -415,9 +507,13 @@ mod linux {
         }
 
         fn accept(&mut self) {
-            while let Ok((stream, _)) = self.listener.accept() {
+            for _ in 0..64 {
+                let Ok((stream, _)) = self.listener.accept() else { break };
+                if self.clients.len() == 64 {
+                    continue;
+                }
                 let _ = stream.set_nonblocking(true);
-                self.clients.push(Client { stream, inbuf: Vec::new(), outbuf: Vec::new(), wrote_stdin: false, read_closed: false, closed: false });
+                self.clients.push(Client { activity: Instant::now(), blocked: None, stream, inbuf: Vec::new(), outbuf: Vec::new(), wrote_stdin: false, read_closed: false, closed: false });
             }
         }
 
@@ -427,6 +523,9 @@ mod linux {
                     // A client that does not read is dropped, not waited for.
                     c.closed = true;
                     continue;
+                }
+                if c.outbuf.is_empty() {
+                    c.blocked = Some(Instant::now());
                 }
                 c.outbuf.push(kind);
                 c.outbuf.extend_from_slice(&(data.len() as u32).to_be_bytes());
@@ -459,10 +558,17 @@ mod linux {
         }
 
         /// Handle poll results; returns what clients sent.
-        fn handle(&mut self, pfds: &[libc::pollfd], stdin_once: bool) -> Vec<Input> {
+        fn handle(&mut self, pfds: &[libc::pollfd], stdin_once: bool, idle: Option<Duration>) -> Vec<Input> {
             let mut inputs = Vec::new();
             for (c, p) in self.clients.iter_mut().zip(pfds.iter().skip(1)) {
-                if c.closed || p.revents == 0 {
+                c.closed |= c.deadline(idle).is_some_and(|t| t <= Instant::now());
+                if c.closed {
+                    if c.wrote_stdin && stdin_once {
+                        inputs.push(Input::Close);
+                    }
+                    continue;
+                }
+                if p.revents == 0 {
                     continue;
                 }
                 if p.revents & libc::POLLOUT != 0 {
@@ -475,12 +581,19 @@ mod linux {
                     let mut buf = [0u8; 32 * 1024];
                     match c.stream.read(&mut buf) {
                         Ok(0) => c.read_closed = true,
-                        Ok(n) => c.inbuf.extend_from_slice(&buf[..n]),
+                        Ok(n) => {
+                            c.activity = Instant::now();
+                            c.inbuf.extend_from_slice(&buf[..n]);
+                        }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                         Err(_) => c.closed = true,
                     }
                     while c.inbuf.len() >= 5 {
                         let len = u32::from_be_bytes([c.inbuf[1], c.inbuf[2], c.inbuf[3], c.inbuf[4]]) as usize;
+                        if len > super::MAX_PAYLOAD {
+                            c.closed = true;
+                            break;
+                        }
                         if c.inbuf.len() < 5 + len {
                             break;
                         }
@@ -503,10 +616,15 @@ mod linux {
                             _ => {}
                         }
                     }
-                    if (c.closed || c.read_closed) && c.wrote_stdin && stdin_once {
-                        c.wrote_stdin = false;
-                        inputs.push(Input::Close);
-                    }
+                }
+                // POLLHUP is a full disconnect; a write-half close is read as EOF
+                // above and the client can still receive output.
+                if p.revents & libc::POLLHUP != 0 {
+                    c.closed = true;
+                }
+                if (c.closed || c.read_closed) && c.wrote_stdin && stdin_once {
+                    c.wrote_stdin = false;
+                    inputs.push(Input::Close);
                 }
             }
             if self.clients.iter().any(|c| c.wrote_stdin) {
@@ -521,6 +639,14 @@ mod linux {
     }
 
     impl Client {
+        fn deadline(&self, idle: Option<Duration>) -> Option<Instant> {
+            if self.closed {
+                return Some(Instant::now());
+            }
+            idle.map(|d| self.activity + d).into_iter()
+                .chain(self.blocked.map(|t| t + Duration::from_secs(60))).min()
+        }
+
         fn flush(&mut self) {
             while !self.outbuf.is_empty() {
                 match self.stream.write(&self.outbuf) {
@@ -530,6 +656,8 @@ mod linux {
                     }
                     Ok(n) => {
                         self.outbuf.drain(..n);
+                        self.activity = Instant::now();
+                        self.blocked = (!self.outbuf.is_empty()).then_some(self.activity);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -538,34 +666,6 @@ mod linux {
                         return;
                     }
                 }
-            }
-        }
-    }
-
-    struct LogFile {
-        path: PathBuf,
-        file: std::fs::File,
-        size: u64,
-    }
-
-    impl LogFile {
-        fn open(path: PathBuf) -> std::io::Result<Self> {
-            let file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
-            let size = file.metadata()?.len();
-            Ok(Self { path, file, size })
-        }
-
-        fn write(&mut self, data: &[u8]) {
-            if self.size + data.len() as u64 > MAX_LOG {
-                // Rotate like the kubelet (one old file kept).
-                let _ = std::fs::rename(&self.path, self.path.with_extension("1"));
-                if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&self.path) {
-                    self.file = f;
-                    self.size = 0;
-                }
-            }
-            if self.file.write_all(data).is_ok() {
-                self.size += data.len() as u64;
             }
         }
     }
@@ -579,12 +679,25 @@ mod linux {
         outputs: Vec<(OwnedFd, &'static str)>,
         mut stdin: Option<OwnedFd>,
         mut attach: Option<&mut Attach>,
+        policy: Policy,
+        mut log: LogFile,
+        reopen: Reopen,
+        oom: &mut OomWatch,
     ) -> Option<i32> {
         // With a terminal, input goes to the pty master (the only output).
         let pty = if o.tty { outputs.first().map(|(fd, _)| fd.as_raw_fd()) } else { None };
-        let mut log = match LogFile::open(o.bundle.join("log")) {
-            Ok(l) => Some(l),
-            Err(_) => None,
+        let mut deadlines = [None::<Instant>; 2];
+        let mut failed = false;
+        let mut write = |log: &mut LogFile, data: &[u8]| {
+            if data.is_empty() { return; }
+            match log.write(data) {
+                Ok(()) => failed = false,
+                Err(e) if !failed => {
+                    report(&o.bundle, "write CRI log", &e);
+                    failed = true;
+                }
+                Err(_) => {}
+            }
         };
         let mut streams: Vec<(Option<OwnedFd>, &'static str, LineSplitter)> =
             outputs.into_iter().map(|(fd, name)| (Some(fd), name, LineSplitter::default())).collect();
@@ -602,11 +715,19 @@ mod linux {
             for (fd, _, _) in &streams {
                 pfds.push(libc::pollfd { fd: fd.as_ref().map_or(-1, |f| f.as_raw_fd()), events: libc::POLLIN, revents: 0 });
             }
+            let control = pfds.len();
+            pfds.push(libc::pollfd { fd: reopen.fd(), events: libc::POLLIN, revents: 0 });
+            pfds.push(libc::pollfd { fd: oom.fd(), events: libc::POLLPRI, revents: 0 });
             let attach_at = pfds.len();
             if let Some(a) = attach.as_ref() {
                 pfds.extend(a.pollfds());
             }
-            let timeout = if exited_at.is_some() { 200 } else { -1 };
+            let clients = attach.iter().flat_map(|a| a.clients.iter()).filter_map(|c| c.deadline(policy.idle));
+            let next = deadlines.iter().copied().flatten().chain(clients)
+                .chain(exited_at.map(|t| t + Duration::from_secs(2))).min();
+            let timeout = next.map_or(-1, |t| {
+                t.saturating_duration_since(Instant::now()).as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
+            });
             // SAFETY: pfds is a valid array of pollfds.
             let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, timeout) };
             if n < 0 {
@@ -614,6 +735,12 @@ mod linux {
                     continue;
                 }
                 break;
+            }
+            if pfds[control].revents != 0 && let Err(e) = reopen.handle(&mut log) {
+                report(&o.bundle, "reopen CRI log", &e);
+            }
+            if pfds[control + 1].revents != 0 {
+                oom.sample(&log.dir);
             }
             if pfds[0].revents != 0 {
                 let mut info = [0u8; 128];
@@ -633,7 +760,7 @@ mod linux {
                 }
             }
             if let Some(a) = attach.as_mut() {
-                for input in a.handle(&pfds[attach_at..], o.stdin_once) {
+                for input in a.handle(&pfds[attach_at..], o.stdin_once, policy.idle) {
                     match input {
                         Input::Data(data) => {
                             let target = pty.or(stdin.as_ref().map(|f| f.as_raw_fd()));
@@ -662,6 +789,12 @@ mod linux {
                 }
             }
             for (i, (fd, name, splitter)) in streams.iter_mut().enumerate() {
+                if deadlines[i].is_some_and(|t| t <= Instant::now()) {
+                    let mut out = Vec::new();
+                    let _ = splitter.finish(name, &logs::now(), &mut out);
+                    write(&mut log, &out);
+                    deadlines[i] = None;
+                }
                 let revents = pfds[i + 1].revents;
                 if revents == 0 || fd.is_none() {
                     continue;
@@ -672,19 +805,17 @@ mod linux {
                 if r > 0 {
                     let mut out = Vec::new();
                     let _ = splitter.feed(&buf[..r as usize], name, &logs::now(), &mut out);
-                    if let Some(l) = log.as_mut() {
-                        l.write(&out);
-                    }
+                    write(&mut log, &out);
+                    deadlines[i] = policy.partial.filter(|_| splitter.has_pending()).map(|d| Instant::now() + d);
                     if let Some(a) = attach.as_mut() {
                         a.broadcast(if *name == "stderr" { 2 } else { 1 }, &buf[..r as usize]);
                     }
-                } else if r == 0 || (r < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted) {
+                } else if r == 0 || (r < 0 && !matches!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock)) {
                     // EOF (or EIO from a pty whose other side closed).
                     let mut out = Vec::new();
                     let _ = splitter.finish(name, &logs::now(), &mut out);
-                    if let Some(l) = log.as_mut() {
-                        l.write(&out);
-                    }
+                    write(&mut log, &out);
+                    deadlines[i] = None;
                     *fd = None;
                 }
             }
@@ -693,10 +824,13 @@ mod linux {
             if fd.take().is_some() {
                 let mut out = Vec::new();
                 let _ = splitter.finish(name, &logs::now(), &mut out);
-                if let Some(l) = log.as_mut() {
-                    l.write(&out);
-                }
+                write(&mut log, &out);
             }
+        }
+        oom.sample(&log.dir);
+        drop(reopen);
+        if let Err(e) = log.sync() {
+            report(&o.bundle, "sync CRI log", &e);
         }
         status
     }
@@ -719,15 +853,8 @@ mod linux {
         }
     }
 
-    fn finish(o: &Opts, status: Option<i32>) -> i64 {
+    fn finish(o: &Opts, status: Option<i32>, (oom, oom_local): (bool, bool)) -> i64 {
         let finished_at = logs::now();
-        let events = o.cgroup.as_ref().and_then(|cg| std::fs::read_to_string(cg.join("memory.events")).ok()).unwrap_or_default();
-        let counted = |key: &str| events.lines().any(|l| l.strip_prefix(key).is_some_and(|n| n.trim() != "0"));
-        // Killed by the OOM killer; `oom` counts the container reaching its
-        // own limit (else an ancestor's: a compose project's budget, the
-        // node's memory).
-        let oom = counted("oom_kill ");
-        let oom_local = oom && counted("oom ");
         let _ = crun(o).arg("delete").arg("-f").arg(&o.id).stdout(Stdio::null()).stderr(Stdio::null()).status();
         super::super::sys::unmount(&o.bundle.join("rootfs"));
         if !o.keep_rootfs {
@@ -740,7 +867,10 @@ mod linux {
             Some(st) if libc::WIFSIGNALED(st) => 128 + libc::WTERMSIG(st) as i64,
             _ => 255,
         };
-        let record = serde_json::json!({"exitCode": exit_code, "finishedAt": finished_at, "oomKilled": oom, "oomLocal": oom_local});
+        // A worker can be killed while init survives and later exits normally.
+        // Keep that history in oom.json without mislabelling a successful exit.
+        let oom = oom && status.is_some_and(|s| libc::WIFSIGNALED(s) && libc::WTERMSIG(s) == libc::SIGKILL);
+        let record = serde_json::json!({"exitCode": exit_code, "finishedAt": finished_at, "oomKilled": oom, "oomLocal": oom && oom_local});
         let path = o.bundle.join("exit.json");
         let tmp = o.bundle.join("exit.json.tmp");
         if std::fs::write(&tmp, record.to_string()).is_ok() {

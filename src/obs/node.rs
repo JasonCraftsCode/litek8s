@@ -82,6 +82,22 @@ impl Collector {
         Collector { node: node.to_string(), root: root.to_path_buf(), disk: None, volumes: HashMap::new() }
     }
 
+    pub fn microvm_metrics(&self, vms: &[(String, PathBuf)], out: &mut Vec<(Labels, f64)>) {
+        for (id, dir) in vms {
+            let mut push = |metric, value| out.push((l(&[("__name__", metric), ("node", &self.node), ("vm_id", id)]), value));
+            if let Some(cpu) = read(&dir.join("cpu.stat")).and_then(|data| kv(&data, "usage_usec")) {
+                push("litek8s_microvm_cpu_usage_seconds_total", cpu as f64 / 1e6);
+            }
+            if let Some(memory) = read_u64(&dir.join("memory.current")) {
+                let inactive = read(&dir.join("memory.stat")).and_then(|data| kv(&data, "inactive_file")).unwrap_or_default();
+                push("litek8s_microvm_memory_working_set_bytes", memory.saturating_sub(inactive) as f64);
+            }
+            if let Some(oom) = read(&dir.join("memory.events")).and_then(|data| kv(&data, "oom_kill")) {
+                push("litek8s_microvm_oom_kills_total", oom as f64);
+            }
+        }
+    }
+
     /// One sample of everything (blocking: reads files; run it off the
     /// async workers).
     pub fn sample(&mut self, pods: &[PodRef], claims: &[ClaimRef]) -> Vec<(Labels, f64)> {
@@ -387,6 +403,13 @@ impl SeriesIds {
 
     /// (new series to announce, values).
     pub fn encode(&mut self, samples: Vec<(Labels, f64)>) -> (Vec<(u32, Labels)>, Vec<(u32, f64)>) {
+        let (new, values, _) = self.encode_with_retired(samples);
+        (new, values)
+    }
+
+    /// Also return the IDs actually evicted this tick. A missing sample
+    /// alone does not retire an ID: it may return without an announcement.
+    pub fn encode_with_retired(&mut self, samples: Vec<(Labels, f64)>) -> (Vec<(u32, Labels)>, Vec<(u32, f64)>, Vec<u32>) {
         let mut new = Vec::new();
         let mut values = Vec::with_capacity(samples.len());
         let mut live = HashSet::with_capacity(samples.len());
@@ -412,11 +435,20 @@ impl SeriesIds {
         }
         // Forget series that are gone (a deleted pod's), so the map stays
         // as big as what is running.
+        let mut retired = Vec::new();
         if self.ids.len() > live.len() * 2 + 64 {
-            self.ids.retain(|_, id| live.contains(id));
+            self.ids.retain(|_, id| {
+                if live.contains(id) {
+                    return true;
+                }
+                retired.push(*id);
+                false
+            });
             self.sent.retain(|id| live.contains(id));
+            self.ids.shrink_to(live.len() * 2);
+            self.sent.shrink_to(live.len() * 2);
         }
-        (new, values)
+        (new, values, retired)
     }
 }
 
@@ -462,6 +494,32 @@ mod tests {
     }
 
     #[test]
+    fn host_vm_samples_do_not_add_to_guest_container_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut collector = Collector::new("worker", dir.path());
+        std::fs::write(dir.path().join("cpu.stat"), "usage_usec 3200000\n").unwrap();
+        std::fs::write(dir.path().join("memory.current"), "10240\n").unwrap();
+        std::fs::write(dir.path().join("memory.stat"), "inactive_file 2048\n").unwrap();
+        std::fs::write(dir.path().join("memory.events"), "oom_kill 1\n").unwrap();
+        let mut samples = Vec::new();
+        collector.microvm_metrics(&[("vm".into(), dir.path().into())], &mut samples);
+        assert_eq!(samples.len(), 3);
+        for (name, value) in [("cpu_usage_seconds_total", 3.2), ("memory_working_set_bytes", 8192.0), ("oom_kills_total", 1.0)] {
+            let metric = format!("litek8s_microvm_{name}");
+            assert!(samples.contains(&(l(&[("__name__", &metric), ("node", "worker"), ("vm_id", "vm")]), value)));
+        }
+        let pods = [PodRef {
+            namespace: "default".into(), name: "web".into(),
+            containers: vec![ContainerRef { name: "app".into(), runtime_stats: Some((1_000_000_000, 512)), ..Default::default() }],
+            ..Default::default()
+        }];
+        samples.extend(collector.sample(&pods, &[]));
+        let usage: Vec<_> = samples.iter().filter(|(labels, _)| labels.iter().any(|(key, value)|
+            key == "__name__" && value == "container_memory_working_set_bytes")).map(|(_, value)| *value).collect();
+        assert_eq!(usage, [512.0]);
+    }
+
+    #[test]
     fn unreadable_container_usage_is_missing() {
         let dir = tempfile::tempdir().unwrap();
         let mut collector = Collector::new("n1", dir.path());
@@ -488,6 +546,29 @@ mod tests {
         let idle = collector.sample(&pods, &[]);
         assert_eq!(usage(&idle, "container_cpu_usage_seconds_total"), Some(0.0));
         assert_eq!(usage(&idle, "container_memory_working_set_bytes"), Some(0.0));
+    }
+
+    #[test]
+    fn only_evicted_ids_retire_and_returning_series_get_fresh_ids() {
+        let mut ids = SeriesIds::default();
+        let sample = |i: u32| (l(&[("__name__", &format!("m{i}"))]), 1.);
+        let (_, _, retired) = ids.encode_with_retired((0..66).map(sample).collect());
+        assert!(retired.is_empty());
+        let (_, _, retired) = ids.encode_with_retired(vec![sample(0)]);
+        assert!(retired.is_empty(), "at the threshold we keep missing IDs");
+        let (new, values, retired) = ids.encode_with_retired(vec![sample(1), sample(66)]);
+        assert_eq!(new.len(), 1);
+        assert_eq!(values, [(1, 1.), (66, 1.)]);
+        assert!(retired.is_empty());
+        let (new, _, mut retired) = ids.encode_with_retired(vec![sample(0)]);
+        assert!(new.is_empty());
+        retired.sort_unstable();
+        assert_eq!(retired, (1..67).collect::<Vec<_>>());
+        assert_eq!(ids.sent, HashSet::from([0]));
+        let (new, values, retired) = ids.encode_with_retired(vec![sample(1)]);
+        assert_eq!(new[0].0, 67);
+        assert_eq!(values, [(67, 1.)]);
+        assert!(retired.is_empty());
     }
 
     #[test]

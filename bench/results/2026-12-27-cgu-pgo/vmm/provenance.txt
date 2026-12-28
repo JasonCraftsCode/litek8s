@@ -1,0 +1,61 @@
+Native Fedora AMD64 VMM qualification
+Source supplied as 21ebbb52 with the updated VMM wrapper.
+406786b2b22f34e797808cce11c1ff2701fa14a4ab548d94d0e1e2f90deab01e  input.tgz
+e003b11dfd5004677d05c60704db63f5d64f66f3c3d4a089672c4c61c3aa8d7a  work/bin/litek8s
+e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4  work/bin/litek8s-shim
+70d17ef3831f187ad5964edf4b4369f25c56d5015c38aa68a53ebf0056712298  work/dev/microvm/build-vmm.sh
+85d631d7108ca2e250cd9686639da4865a398195216e2ea1d797d37b9d4e7eab  work/.github/workflows/release.yml
+6e62fa70ac7e37874243a508e5b8802f7e7a94011192c6d8be24272142ee4cb8  train/kata/Cargo.lock
+f9cbda4d235b345340bf461e4aaba8c89e841d8d  Kata revision
+docker.io/library/rust@sha256:b4b54b176a74db7e5c68fdfe6029be39a02ccbcfe72b6e5a3e18e2c61b57ae26 release
+Mon Dec 28 03:08:06 UTC 2026
+dev/microvm/build-vmm.sh /work/target/litek8s-microvm-vmm /work/kata
+rustc 1.97.1 (8bab26f4f 2026-07-14)
+binary: rustc
+commit-hash: 8bab26f4f68e0e26f0bb7960be334d5b520ea452
+commit-date: 2026-07-14
+host: x86_64-unknown-linux-musl
+release: 1.97.1
+LLVM version: 22.1.6
+Rootless local Podman, pinned native Alpine image and cached Rust toolchain, offline Cargo registry, local Kata checkout.
+CARGO_TARGET_DIR=/work/target/dragonball CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=14
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_OPT_LEVEL=s CARGO_PROFILE_RELEASE_STRIP=symbols SOURCE_DATE_EPOCH=0 set by supplied wrapper.
+Separate clean target directories for instrumented, release and diagnostic builds.
+env RUSTFLAGS=-Cprofile-generate=/run LITEK8S_VMM_PROFILE=off dev/microvm/build-vmm.sh /work/target/litek8s-microvm-vmm /work/kata
+Profile pattern probed using --version in a disposable container with an empty /run tmpfs. Its profile was discarded.
+/run/default_%m.profraw
+default_8940069246688611142_0.profraw
+Two isolated Ubuntu KVM guests per phase. Each had 2 vCPUs, 2048 MiB RAM, no swap, 8 GiB OS and 8 GiB data disks. QEMU external networking disabled.
+Offline PGO_FIXTURE with the existing BusyBox digest tagged as 1.36.1 inside each guest before the standard single-node warm-up. Service CIDR route via the QEMU gateway.
+One warm replica with a 128 MiB limit. The shared RuntimeClass has a 1 CPU, 512 MiB group and zero idle retention.
+bench/pgo-run.sh run PAYLOAD stock microvm TAG and microvm-shared with PGO_VMM_PROFILE_NAME only during training.
+The unmodified harness collected the profiles after clean helper exits. A separate LLVM 22.1.6 merge used only the two dedicated and one shared profiles, all equally weighted.
+b56ccb38c58a516253f69d300b91e70e3dc19623bbb16bbecc9c9d403bb953e0 training-dedicated-290ad3da05696df4ba229a6d7cba152c.profraw
+3d5caa7c82e4a2a678c8c6a65b8a54bbdec5fecdf93b344fd47ffcade91e6592 training-dedicated-f3345dc368ded2104452bd206823a13d.profraw
+training-dedicated KVM generations 2 clean helper exits 2 requests 86 errors 0 surge successes 16 min ready 1
+9227caf195d32fb27c44f752957249de41142095ba548f4b3a030e1bc9b11edc training-shared-3bcbdc30d9bd88e04f29d08cf47a2820.profraw
+training-shared KVM generations 1 clean helper exits 1 requests 48 errors 0 surge successes 17 min ready 1
+Individual training profile counts [122965879, 106480541, 109572046] merged total 339018466
+profile symbol substring dragonball records 5193 nonzero 944
+profile symbol substring dbs_virtio_devices records 1487 nonzero 378
+profile symbol substring kvm_ioctls records 274 nonzero 50
+profile symbol substring litek8s_microvm_vmm records 416 nonzero 81
+profile symbol substring virtio_fs records 18 nonzero 0
+dragonball optimized LLVM IR annotated entries 4256 positive 824 positive with crate substring 803 max count 2758580
+litek8s_microvm_vmm optimized LLVM IR annotated entries 298 positive 75 positive with crate substring 68 max count 817
+45f5ca4283fd7d184ac36f72024cc2defcf34b45b7cf5d5db8957609999062cd  target/litek8s-microvm-vmm
+a734407de5f6d4ddbd162ecc2a394f79500a71f2f0867a97e1d6a7105e5c2179  litek8s-microvm-vmm-x86_64-unknown-linux-musl.profdata
+45f5ca4283fd7d184ac36f72024cc2defcf34b45b7cf5d5db8957609999062cd  release/target/litek8s-microvm-vmm
+45f5ca4283fd7d184ac36f72024cc2defcf34b45b7cf5d5db8957609999062cd  replay/target/litek8s-microvm-vmm
+45f5ca4283fd7d184ac36f72024cc2defcf34b45b7cf5d5db8957609999062cd  replay/target/diagnostic
+The replay saved optimized LLVM bitcode from both crates with -Csave-temps and mismatch warnings enabled. Both were subsequently recompiled through the unmodified wrapper with diagnostics removed.
+results/target/litek8s-microvm-vmm: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, BuildID[sha1]=7011b74b9308ad255b904ffa771e9dd95a6c92c4, stripped
+No ELF interpreter or dynamic dependencies.
+12989568 bytes
+litek8s-microvm-vmm 1 f9cbda4d235b345340bf461e4aaba8c89e841d8d
+smoke-dedicated KVM generations 2 clean helper exits 2 requests 82 errors 0 surge successes 18 min ready 1
+smoke-shared KVM generations 1 clean helper exits 1 requests 49 errors 0 surge successes 16 min ready 1
+Single smoke rollout per topology. No performance comparison is implied.
+All four disposable hosts were torn down. No local VM disks, keys, fixture listeners or build containers remained.
+Verified 63,985 profile records and 339,018,466 total counts. No LLVM control-flow hash mismatch warnings were observed. The Cargo workspace warning concerns Kata agent profile settings. See verification.txt for the effective flags.
+d931b90cf06534b7c4aeb25176587d87e6391499044435f64f50dd0ec66fafc6  qualified VMM source inputs

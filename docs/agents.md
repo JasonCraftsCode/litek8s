@@ -36,6 +36,7 @@ per line), protocol versions 2025-06-18, 2025-03-26 and 2024-11-05:
 
 | tool | what | changes things |
 |---|---|---|
+| `agent_run_*` | [Simulated and trusted Jobs](#isolated-agent-runs), status, logs, reports and cleanup | start, step, retry, cancel (with `confirm`) |
 | `clusters_list`, `cluster_status` | dev clusters: running, server, context, Docker socket, nodes, pods, memory | |
 | `cluster_up` | start/create a dev cluster (`nodes`, or one stopped worker with `node`), wait for Ready; adds context `litek8s-<name>` without switching | yes |
 | `cluster_down`, `cluster_delete` | stop / delete a dev cluster (or stop one worker) | yes, `confirm` |
@@ -101,6 +102,89 @@ litek8s records the kubelet's container events (Pulled, Created, Started,
 `Unhealthy` with what the probe checks, `Killing`, `BackOff`, `Failed` for
 pulls; repeats counted on one Event), and the diagnosis also reads
 container states, last terminations and probe specs, which say more.
+
+## Isolated agent runs
+
+Use `litek8s agent-run` to rehearse one operation, publishing a synthetic report. **Choose `mock` for a simulation.** The separate `trusted-oci` profile launches a real Job. In mock mode the client submits a dedicated ServiceAccount and suspended Job with `dryRun=All`. It never starts a Pod, pulls the placeholder image, calls a provider or creates a credential. The simulated worker advances only on `step`. No controller, poller or daemon is installed.
+
+Use a disposable context. In the following shell example set `CTX` and `NS` to its context and namespace. Keep the same kubeconfig, litek8s home and principal for the CLI and MCP server.
+
+```sh
+agent_demo() { litek8s agent-run --context "$CTX" -n "$NS" "$@"; }
+queued=$(agent_demo start --profile mock --seconds 900)
+id=$(echo "$queued" | jq -r .run_id)
+attempt=$(echo "$queued" | jq -r .attempt_id)
+agent_demo template "$id"
+agent_demo step "$id" "$attempt"   # running
+agent_demo step "$id" "$attempt"   # waiting_for_approval
+agent_demo status "$id"
+```
+
+Review the principal, action, arguments and expiry. To authorize that exact operation, set `DIGEST` to the reviewed `approval_digest` and continue in the CLI.
+
+```sh
+agent_demo approve "$id" "$DIGEST"
+agent_demo step "$id" "$attempt"   # reserve, dispatch and lose the reply
+next=$(agent_demo retry "$id" "$attempt")
+attempt=$(echo "$next" | jq -r .attempt_id)
+agent_demo step "$id" "$attempt"   # start the replacement
+agent_demo step "$id" "$attempt"   # reconcile by operation ID
+agent_demo step "$id" "$attempt"   # clean up
+agent_demo logs "$id"
+agent_demo export "$id"            # JSON report on stdout
+```
+
+To stop early use `agent_demo cancel "$id"`. This immediately fences the attempt. Run `step` with the current IDs to reconcile any receipt and finish cleanup. The deadline also invalidates the lease. Check `phase` and `cleanup_pending` separately. Only lifecycle events are logged. The manifest hashes the compact JSON report. An unknown outcome without a receipt pauses in `review` with funds reserved. Do not replay it.
+
+MCP exposes `agent_run_start` (send `namespace` and `profile`), `agent_run_status`, `agent_run_template`, `agent_run_logs`, `agent_run_export`, `agent_run_step`, `agent_run_retry` and `agent_run_cancel`. Pass `namespace` and `run_id` after start, plus `attempt_id` for step and retry. Cancellation requires `confirm: true`. Approval is CLI only. Use a separate human-controlled terminal. The mock assumes a trusted local account. Read-only MCP hides start, step, retry and cancel. Read tools can refresh the local journal, including observed expiry, Job status and the saved result. They never change cluster resources.
+
+Each call uses SelfSubjectReview, SelfSubjectAccessReview and reads the target and `kube-system` namespaces for their UIDs. Grant namespace Job create and update plus ServiceAccount create to start the mock. Mock approval requires a human principal with Job update. A ServiceAccount cannot start or approve a mock run. Use Job get for inspection and export, get and create for active mock steps, create for retries, get and delete for cancellation and cleanup, and Pod list plus Pod log get for logs. Use RBAC for separate identities. AlwaysAllow identifies unauthenticated clients as the development administrator.
+
+Both profiles share two slots per local namespace journal. Trusted Jobs keep a slot through cleanup, even after expiry. The mock allows three retries per run. The template requests and limits 250m CPU, 128 MiB of memory and 64 MiB of ephemeral storage with a fresh `emptyDir`. There is no PVC reuse. Runtime is 1–3600 seconds. Defaults for `--cost-micros`, `--tokens`, `--requests` and `--outbound-bytes` are 100, 128, 1 and 1024. These are also the minimum reservation for the single operation. Actual use is 42, 64, 1 and 256. Retries retain the original budget and deadline. Keep the journal in the data directory under `agent-runs/` until all runs are terminal and cleaned up. To roll back, stop using the command and archive the directory. The mock creates no cluster state to migrate.
+
+**Qualification boundary.** Hardened Pod, gVisor, dedicated VM and dedicated node requests fail closed. Local verification with `LITEK8S_HOST_TRUST` alone cannot attest a worker. On a worker using `LITEK8S_IMAGE_TRUST`, authorize the digest for the new ServiceAccount UID, namespace UID and cluster UID. An untrusted backend needs verified host and image policy, the live ServiceAccount and Pod UIDs, and enforceable resource, storage and gateway leases. The mock template carries the route, run and attempt annotations and a single 600-second token projection for `litek8s.dev/egress`. The IPv4 crun guard does not qualify VM TAP traffic. Live providers, VM isolation, browser profiles, partitioned node cleanup and cross-host accounting remain untested. Run `dev/cargo test --lib agent_runs` and `dev/cargo test --test mcp agent_runs` for the simulation and in-process API tests.
+
+### Trusted OCI Jobs
+
+**This profile runs a real image.** In a trusted namespace, an administrator can set the Namespace annotation `litek8s.dev/trusted-agent-image` to an approved immutable image such as `registry.example/team/batch@sha256:<64 lowercase hex digits>`. Specify a registry hostname with a dot, localhost or an explicit port, such as `registry:5000/team/batch`. Use a trusted registry and an image whose default entrypoint runs as UID 65532 with a read-only root and writes only to `/workspace`. Restrict Namespace writes and admission changes to trusted administrators. Choose an image safe to execute more than once because Kubernetes can replace a Pod even with Job retries disabled.
+
+If `LITEK8S_HOST_TRUST` is set on the client, submission requires a verified local release and records its revision. To check [signed image grants](registries.md#authorize-pod-images) before activating the Job, also set `LITEK8S_IMAGE_TRUST` on the client. Start then returns `waiting_for_approval` with the new `job.account_uid`. Provision a signed grant for that UID, `owner.cluster_uid`, `owner.namespace_uid`, the exact repository and digest. Use `step` to verify it and release the Job. A missing or invalid grant keeps the Job suspended. Keep image authorization enabled independently on each worker.
+
+With the same shell function and an explicitly selected trusted context, use the following commands.
+
+```sh
+job=$(agent_demo start --profile trusted-oci --seconds 300)
+id=$(echo "$job" | jq -r .run_id)
+attempt=$(echo "$job" | jq -r .attempt_id)
+agent_demo status "$id"
+agent_demo logs "$id"
+agent_demo step "$id" "$attempt"
+agent_demo export "$id"
+```
+
+Repeat `step` until a terminal phase and `cleanup_pending: false`. Use `cancel` to request deletion early. A suspended Job owns a fresh ServiceAccount. The client checks the approval again before activation. By default the Pod gets the same resource limits, no token, no provider grant and no gateway route. Ordinary namespace networking applies. There is no isolation guarantee for untrusted code. The client refuses untrusted or isolated namespaces, provider dispatch, mock action approval and retries on this profile. The Job deadline remains active without the client.
+
+An administrator can also pin `litek8s.dev/trusted-agent-route` on that Namespace for the experimental single-node IPv4 crun proxy. With this setting the Job projects a 600-second `litek8s.dev/egress` token at `/var/run/litek8s/egress/token`. Enforce restricted Pod security and configure a route with the actual `run`, `attempt` and `jobUid` in addition to the cluster, namespace, ServiceAccount and Pod bindings. Naming a route grants no access by itself. The proxy checks live ownership and approvals on each request.
+
+To share an external **Agentgateway** across trusted Jobs, use RBAC, crun and the built-in single-server IPv4 network. Set `LITEK8S_EGRESS_CONFIG` before server startup. Use a server-owned mode `0600` file and the actual bridge IPv4 address. For example, use `{"listen":"10.42.0.1:8444","agentGatewayRoute":"tools","routes":{}}` for the `tools` route. Run your own TLS gateway at that address. This mode excludes fixed routes.
+
+Alongside the approved image, set the Namespace annotations `litek8s.dev/trusted-agent-route=tools` and `litek8s.dev/trusted-agent-gateway=agentgateway`. The projected token lasts 600 seconds and has audience `litek8s.dev/agentgateway`. The gateway must validate signature, issuer, audience, expiry and attempt identity on each request. It also owns provider credentials, quotas and upstream selection. litek8s restricts Pod traffic and removes the network sandbox on loss of approval or ownership. Withdrawing access cannot undo a request already accepted by the provider. This mode remains limited to trusted Jobs.
+
+Status records the terminal result and manifest. Export returns a JSON execution report with the image, Job UID, phase and counts. A successful image may write a small JSON object such as `{"items":7,"errors":0}` to `/dev/termination-log`. Only those two unsigned 32-bit counts are exported in `output`. The workspace is disposable. Logs show lifecycle events and, before cleanup, only the exact container lines `agent: started`, `agent: finished` and `agent: failed`. Other lines are redacted. Trusted start requires Job and ServiceAccount create plus the permissions for step and cancel. Those two commands require Job get, patch and delete, ServiceAccount get and delete and Pod list. They can finish cleanup after create access is revoked. Cancellation remains `cancelling` until the API confirms the Job, owned Pods and ServiceAccount are gone. Explicit provider budget flags are rejected for trusted Jobs. A result finalizer retains the Job past its TTL until the client saves the report and runs cleanup. If submission is interrupted, use the IDs from the error with status and step. Finish cleanup before removing the client or journal. If the journal is lost, an administrator must inspect the Job and its owner UIDs, save any needed result and remove the `litek8s.dev/agent-result` finalizer before deletion.
+
+### Signed Job fixture
+
+On a fresh disposable Linux ARM64 [small host](../CONTRIBUTING.md#small-host-fixture)
+with crun, kubectl, Python and OpenSSL, run
+`sudo python3 bench/node/agent_runs.py --disposable-vm PAIR CACHE`.
+Use a directory containing `litek8s` and `litek8s-shim` for PAIR and the
+pinned BusyBox resource image archive for CACHE. The fixture creates a local
+signing key, verifies both executables, checks that a missing grant holds
+the Job, signs the new account's grant, runs BusyBox and verifies export
+and removal of the Job, Pod and account. Destroy the guest after the test.
+The ephemeral key tests enforcement only. It provides no release provenance.
+
+Copy `bench/node/resource-sample.py` beside the fixture to use `--evidence FILE`. It records the server and observed monitors every 10 ms and accounts for short-lived litek8s CLI CPU separately. Add `--restricted` in a separate fresh guest with the IPv4 workload guard to check a route and 600-second token projection with no upstream grants. The BusyBox Job makes no provider request.
 
 ## `-o json`
 

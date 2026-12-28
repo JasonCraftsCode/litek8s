@@ -1,0 +1,84 @@
+{
+  "training": {
+    "base": {
+      "server_profraw_sha256": "7de6a6faf904bfa671e66e9a42061c6c73105208beb71e23a7ab02659c03e1b6",
+      "profile_sha256": "568275c6ea452e39bee9e318c9da687b0433f7bdabbed03f48b586c224b26a9e",
+      "instrumented_sha256": "2480d71d8a8080de7cf7fa6b289f85adcba33f07d4721843cb60937ea748af6a"
+    },
+    "head": {
+      "server_profraw_sha256": "fd531fbe50f6e6a76ac63e14c9fcb9cc65f9e5eb20f312ac8113e20c47d2412c",
+      "profile_sha256": "6e29b6fc36a7d7fdb49df4c5e98bebce1f7141ba7a18b68e69d699579d84a657",
+      "instrumented_sha256": "724d29c2c78a87ab7d6778259b2a705b416ea27645b370116073d92a62ebb4eb"
+    }
+  },
+  "release": {
+    "base": {
+      "revision": "28fdd56c6d751122850a211ed547d6d3c8c6973b",
+      "sha256": {
+        "litek8s": "ddb9a278e11db17a8d1e19e04324dcce047daf0be7b325743193683b2fbea425",
+        "litek8s-shim": "2e29e3df020032cd99b6b59515a134dea93ebb52bd7c61e2bec9f64e9bbd0960"
+      },
+      "size_bytes": {
+        "litek8s": 43554808,
+        "litek8s-shim": 542696
+      },
+      "probe": "_RNvNtNtCsimru7GnEmt1_7litek8s4kube6fields10drop_nulls",
+      "positive_probe_counts": [
+        8007
+      ],
+      "hash_mismatch_warnings": 739
+    },
+    "head": {
+      "revision": "ede75e21f8137cbf74eebb1478dcc6521c834abc",
+      "sha256": {
+        "litek8s": "fdb003b30d3a0fd0f7ec24922529c7de8b62fe70ca9c73b416f8cb9fdf17d307",
+        "litek8s-shim": "7986a42095bfd354abecdf3b899939be54ece16447f89aac12b242feeb8b1f9c"
+      },
+      "size_bytes": {
+        "litek8s": 44865440,
+        "litek8s-shim": 572952
+      },
+      "probe": "_RNvNtNtCsimru7GnEmt1_7litek8s4kube6fields10drop_nulls",
+      "positive_probe_counts": [
+        7972
+      ],
+      "hash_mismatch_warnings": 1733
+    },
+    "base-ordered": {
+      "revision": "28fdd56c6d751122850a211ed547d6d3c8c6973b",
+      "sha256": {
+        "litek8s": "2f7de5e04e3c8cade3d114f7ac7d67b2e83093034706d955add4d98c173f2bea",
+        "litek8s-shim": "2e29e3df020032cd99b6b59515a134dea93ebb52bd7c61e2bec9f64e9bbd0960"
+      },
+      "size_bytes": {
+        "litek8s": 43554776,
+        "litek8s-shim": 542696
+      },
+      "probe": "_RNvNtNtCsimru7GnEmt1_7litek8s4kube6fields10drop_nulls",
+      "positive_probe_counts": [
+        8007
+      ],
+      "hash_mismatch_warnings": 739,
+      "order_sha256": "250a67b7c1d5879eb0da940cbe0e6f6a0dd1fc212f821579c21d3de6778ba03c",
+      "ordered_symbols": 9905
+    },
+    "head-ordered": {
+      "revision": "ede75e21f8137cbf74eebb1478dcc6521c834abc",
+      "sha256": {
+        "litek8s": "4d7de9fd72fe8a1c0f3eefd7f930d03626a016d3ff7accb34812e78d6ff5d7cb",
+        "litek8s-shim": "7986a42095bfd354abecdf3b899939be54ece16447f89aac12b242feeb8b1f9c"
+      },
+      "size_bytes": {
+        "litek8s": 44865440,
+        "litek8s-shim": 572952
+      },
+      "probe": "_RNvNtNtCsimru7GnEmt1_7litek8s4kube6fields10drop_nulls",
+      "positive_probe_counts": [
+        7972
+      ],
+      "hash_mismatch_warnings": 1733,
+      "order_sha256": "07268dd4f513f54714fd35470fbe7e11853a777f8572ee295b643d9fe12076c0",
+      "ordered_symbols": 10099
+    }
+  }
+}

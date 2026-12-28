@@ -50,6 +50,21 @@ kubectl label node my-cloud-vm litek8s.dev/relay=true
 kubectl label node my-server litek8s.dev/relay=false
 ```
 
+Para usar una topología fija, actualiza primero todos los agentes y servidores.
+Asigna la etiqueta `litek8s.dev.node-restriction.kubernetes.io/wireguard-role`
+con el valor `hub` a los nodos de tránsito y después el valor `spoke` a los
+extremos. Sin etiqueta se mantiene la malla normal. Un valor desconocido se
+trata como `spoke`. Un extremo solo establece sesiones WireGuard con los
+hubs. Para alcanzar otro nodo que no sea hub, ambos lados usan el primer
+hub por nombre con conectividad directa confirmada en ambos sentidos.
+`litek8s.dev/relay=false` impide el tránsito por un hub. Si ninguno sirve,
+se retira el prefijo (`no-hub`), incluso si hay un camino directo. Para
+volver a la malla, quita primero la etiqueta de los extremos.
+
+Una sesión directa que antes respondía puede declararse inaccesible tras
+dos ecos perdidos y 20 s sin recibir tráfico. Durante el arranque o al
+usar un relay se mantiene la ventana de 40 s.
+
 El camino de datos se queda en el kernel. Cuando `a` y `b` no tienen camino
 directo y el relay `s` llega a ambos:
 
@@ -449,8 +464,17 @@ La protección permite el DNS del cluster, bloquea los destinos de nodo y de
 enlace local y exige una política de red explícita para los destinos privados.
 El perfil rechaza el uso de la red del host. Se filtran las direcciones
 visibles en el punto de filtrado. El tráfico NodePort puede llevar una
-dirección de origen traducida según la ruta. Los perfiles con CRI o CNI
-externos o doble pila aún necesitan un proveedor de protección validado.
+dirección de origen traducida según la ruta. En la prueba IPv4 integrada,
+el NodePort del nodo que alojaba el Pod siguió accesible desde otro nodo.
+El reenvío a través de un nodo distinto requirió una regla de entrada para
+el puerto del Pod. Al eliminarla se bloquearon las conexiones nuevas por
+esa ruta. Ten en cuenta ambas rutas antes de exponer un Pod no confiable
+mediante NodePort.
+
+Los perfiles con CRI externo, CNI externo o doble pila carecen de una
+protección validada. Sus nodos pueden estar Ready para cargas ordinarias
+mientras los Pods no confiables siguen Pending. Asignar directamente uno
+de estos Pods a esos nodos devuelve HTTP 403.
 
 Los clusters nuevos creados con `litek8s install server` aplican baseline
 a los namespaces ordinarios sin etiqueta de aplicación explícita. El valor
@@ -461,6 +485,131 @@ Antes de activarlo en un cluster existente, usa las etiquetas de namespace
 `pod-security.kubernetes.io/warn` y `audit` para detectar cargas afectadas.
 Para una excepción, usa una etiqueta de aplicación explícita en el namespace.
 Los namespaces del sistema conservan sus políticas explícitas.
+
+Pod Security usa v1.37 para `latest`. Fija una versión anterior con
+`pod-security.kubernetes.io/enforce-version` en el namespace. Por ejemplo,
+Baseline desde v1.34 rechaza hosts explícitos en sondas y acciones de ciclo
+de vida HTTP y TCP. Las reglas de algunas versiones permiten admitir Pods
+de Windows o con namespaces de usuario. El agente de Linux indica
+`CreateContainerConfigError` si se solicita alguno de esos entornos sin soporte.
+
+## Experimento de salida restringida
+
+Usa un servidor Linux desechable con RBAC en modo obligatorio, crun IPv4
+integrado, Services y políticas integrados y nftables con entrada netdev
+y DNAT. Solo participan los Pods con la anotación `litek8s.dev/egress-route`.
+Usa un namespace administrado por el operador con la etiqueta `untrusted`
+descrita arriba. Quien pueda crear otros Pods puede omitir la anotación.
+El primer perfil permite clientes de salida en el nodo servidor. Los Pods
+con `litek8s.dev/run-id` o `litek8s.dev/attempt-id` no pueden usar una ruta
+restringida hasta verificar el filtrado de la interfaz TAP de la microVM.
+
+1. Busca la dirección del puente `litek8s0` del servidor. Guarda
+   `{"listen":"10.42.0.1:8443","routes":{}}` en un archivo JSON privado
+   del propietario, sustituyendo la IP del puente. Asigna su ruta absoluta
+   a `LITEK8S_EGRESS_CONFIG` en el entorno del servidor. Incluye la IP del
+   puente en los SAN del certificado TLS del servidor. Reserva TCP 8443 y
+   TCP/UDP 1053 en esa dirección.
+2. Reinicia el servidor y crea un Pod en ese namespace con una ServiceAccount
+   propia. Incorpora estos campos al Pod. Monta el volumen en modo de solo
+   lectura en `/run/egress` dentro del contenedor cliente.
+
+```yaml
+metadata:
+  annotations:
+    litek8s.dev/egress-route: inventory
+spec:
+  serviceAccountName: reader
+  automountServiceAccountToken: false
+  dnsPolicy: ClusterFirst
+  volumes:
+    - name: gateway
+      projected:
+        sources:
+          - serviceAccountToken:
+              audience: litek8s.dev/egress
+              expirationSeconds: 600
+              path: token
+          - configMap:
+              name: kube-root-ca.crt
+              items: [{key: ca.crt, path: ca.crt}]
+```
+
+3. Verifica el Pod, el namespace, la cuenta y la identidad del solicitante.
+   Configura `routes.inventory` en el archivo privado según el ejemplo.
+   Sustituye los marcadores por los valores vigentes y pon en `expires` una
+   fecha futura en segundos Unix. `clusterUid` es el UID de `kube-system`.
+   Sustituye el archivo de forma atómica con modo 0600. Mantén la credencial
+   del servicio de destino fuera de la carga.
+
+```json
+{
+  "clusterUid": "<cluster>", "namespace": "demo", "namespaceUid": "<namespace>",
+  "serviceAccount": "reader", "serviceAccountUid": "<account>",
+  "pod": "client", "podUid": "<pod>", "principal": "<operator>", "expires": 0,
+  "dns": ["inventory.demo.svc.cluster.local"],
+  "upstream": "192.0.2.10:443", "tlsName": "inventory.example.org",
+  "path": "/v1/stock", "bearer": "<backend credential>",
+  "requestsPerMinute": 12, "tokensPerMinute": 0, "concurrency": 1
+}
+```
+
+4. Envía un GET a `https://10.42.0.1:8443/v1/inventory`. Verifica TLS con
+   `/run/egress/ca.crt` y lee el token de `/run/egress/token` para cada
+   petición. La pasarela se conecta a la IP configurada y valida `tlsName`.
+   Un servidor simulado en loopback puede omitir `tlsName` para usar HTTP.
+   La pasarela crea cabeceras nuevas, rechaza redirecciones y almacena hasta
+   1 MiB de respuesta. Usa un destino de confianza que nunca devuelva las
+   cabeceras. Elimina el permiso o sustituye la credencial para revocar o
+   rotar el acceso. Las respuestas pendientes se revisan cada 250 ms.
+   La revocación no deshace efectos ya producidos en el destino.
+
+Una ruta con `model` solo acepta POST con `model`, `prompt` y `max_tokens`.
+Se cobran los bytes de la entrada y los tokens de salida solicitados.
+Los límites se aplican por ruta y proceso de pasarela y se restablecen al
+reiniciar. Al agotarse se devuelve HTTP 429. No se admiten límites estrictos
+de flota, transmisión continua, herramientas arbitrarias ni CONNECT. Esta
+es la implementación de comparación con rutas fijas.
+
+Para comparar [Agentgateway independiente](https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/backend-authn/),
+ejecuta `python3 bench/egress-agentgateway.py /ruta/a/agentgateway`
+con un binario 1.8.1 verificado en un host desechable. La prueba abre un
+puerto temporal en todas las interfaces, protegido con una clave aleatoria,
+y usa un destino simulado en loopback. Comprueba la sustitución de claves,
+las peticiones sin autorización, las respuestas 429 y los registros. Para
+colocarlo detrás de la pasarela de cargas en un laboratorio, apunta la ruta
+a la dirección de loopback de Agentgateway, usa una clave de cliente distinta
+como `bearer` y guarda la clave del destino en Agentgateway. Aísla el puerto
+de otros hosts. Falta validar la ruta combinada.
+
+El host comprueba la interfaz del sandbox antes de traducir y el destino
+después de traducir. Una NetworkPolicy puede restringir los puertos de la
+pasarela y DNS. El DNS restringido solo responde con registros A de Pods y
+Services del clúster autorizados de forma explícita. Consulta el almacén
+en vivo sin recursión ni caché compartida. Elimina los permisos, detén los
+Pods dependientes y confirma la limpieza antes de liberar los puertos o
+quitar la variable de entorno y reiniciar. Nunca vuelvas a una versión
+anterior del nodo o servidor con Pods restringidos activos. Prueba la
+pasarela, DNS y las reglas generadas con `dev/cargo test --lib egress`.
+
+Para una prueba en vivo, instala crun, nftables, iptables, Python 3.12,
+nsenter y kubectl en una [VM ARM64 pequeña](contributing.md#nodos-pequeños)
+nueva y desechable. Copia [la prueba](../../bench/node/egress.py), el par
+de binarios de Linux y la [caché de BusyBox](../../bench/results/2026-12-04-matched-resource/raw/fixture.json)
+de la versión indicada en la VM. Ejecuta lo siguiente dentro de esa VM y
+descártala después.
+
+```sh
+sudo python3 egress.py --disposable-vm /tmp/pair /tmp/resource-images.tar.gz
+```
+
+La prueba ejecuta un cliente HTTPS en el namespace de red del Pod y un
+destino simulado en loopback. Comprueba la identidad, la rotación de claves,
+los límites, DNS por UDP y TCP, políticas permisivas y restrictivas, un
+reinicio abrupto de la pasarela y del agente, el bloqueo del tráfico
+directo y la limpieza. El agente comprueba ambos puntos de filtrado de
+nftables antes de anunciar su compatibilidad. Al arrancar y en la limpieza
+periódica, elimina las tablas `lkeg_*` huérfanas según el inventario del runtime.
 
 ## Cómo probarlo
 

@@ -13,7 +13,7 @@ corresponden al orquestador anterior a 0.2.0.
 | [11 · Integraciones de Kubernetes](11-kubernetes-integrations.md) | Por definir | Implementado | [Perfiles probados](../kubernetes-integrations.md#combinaciones-probadas) |
 | [`docs/specs/12-kubernetes-workflow-coverage.md`](12-kubernetes-workflow-coverage.md) | P1 | Completado en `main` (`5e3332f`) | La validación ARM64 pasó los 419 casos de conformidad y los 85 casos básicos. Se conservaron las mediciones con y sin PGO. [Seguimiento de Spec 12](12-workflow-status.md#traspaso). [Estado por pieza](12-workflow-status.md#avance-por-pieza) · [Referencia de cobertura y rendimiento](12-workflow-baseline.md) |
 | [13 · Conformidad](13-kubernetes-1.37-conformance.md) | Por definir | 462/462 en Linux ARM64 con crun | [Resultados de v1.37.3](13-conformance-status.md#versión-candidata-tras-la-revisión) |
-| [14 · Seguridad](14-security-hardening.md) | P0 inicial | Implementado, con validación pendiente | [Estado por pieza](14-security-status.md) |
+| [14 · Seguridad](14-security-hardening.md) | P0 inicial | Completada y validada | [Estado por pieza](14-security-status.md) |
 | [`docs/specs/15-bundled-microvm-pods.md`](15-bundled-microvm-pods.md) | Por definir | Borrador | Integrar el runtime interno y los artefactos de release en Linux con KVM. Validar recuperación, compatibilidad y consumo de memoria. |
 
 ## Registro histórico de las propuestas 01–08

@@ -2,7 +2,7 @@
 
 `litek8s ui` es la respuesta de litek8s a las ventanas de OrbStack y Docker
 Desktop: ver, configurar y operar el entorno de desarrollo local sin tener que
-recordar comandos. Es parte del mismo binario, se maneja con el teclado, cabe en
+recordar comandos. Se maneja con el teclado, cabe en
 una terminal de 80x24 y funciona igual en local que por SSH:
 
 ```bash
@@ -10,6 +10,8 @@ litek8s ui                  # los clusters de desarrollo de esta máquina
 litek8s ui --cluster ci     # empezando en el cluster local `ci`
 ssh -t box litek8s ui       # los de otra máquina, en tu terminal
 ```
+
+Los paquetes de distribución y el instalador incluyen `litek8s-ui` junto a `litek8s`. El comando `litek8s ui` ejecuta ese binario. Ambas formas aceptan las mismas opciones. Por ejemplo, `litek8s-ui --context staging` abre el contexto de Kubernetes llamado `staging`. Para iniciar, detener o borrar clústeres de desarrollo locales, el ejecutable `litek8s` debe estar junto a `litek8s-ui` o en `PATH`. Consulta las [opciones de compilación](contributing.md#componentes-opcionales).
 
 Nueve vistas, `1`-`9` (o `tab`) para cambiar entre ellas, y una décima, `0`, en
 los clusters que corren Argo CD o litecd; `?` para las teclas de cada una:

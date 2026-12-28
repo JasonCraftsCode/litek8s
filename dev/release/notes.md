@@ -6,7 +6,7 @@ litek8s {{VERSION}}: a lightweight Kubernetes in one binary (the real API) for l
 curl -fsSL https://raw.githubusercontent.com/jairoFernandez/litek8s/main/install.sh | LITEK8S_VERSION={{VERSION}} sh
 ```
 
-or download the archive for your platform below, check it against `SHA256SUMS` (`shasum -a 256 -c SHA256SUMS --ignore-missing`) and its signed build provenance (`gh attestation verify <archive> --repo jairoFernandez/litek8s`, or `LITEK8S_VERIFY=1` with install.sh), and put `bin/litek8s` on your PATH (on macOS keep `share/litek8s/vm` next to it: `<prefix>/bin/litek8s` + `<prefix>/share/litek8s/vm`).
+or download the archive for your platform below, check it against `SHA256SUMS` (`shasum -a 256 -c SHA256SUMS --ignore-missing`) and its signed build provenance (`gh attestation verify <archive> --repo jairoFernandez/litek8s`, or `LITEK8S_VERIFY=1` with install.sh), and put `bin/litek8s` and `bin/litek8s-ui` together on your PATH (on macOS keep `share/litek8s/vm` next to it: `<prefix>/bin/litek8s` + `<prefix>/share/litek8s/vm`).
 
 | archive | for |
 |---|---|

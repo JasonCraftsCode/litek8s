@@ -1,24 +1,74 @@
 # Estado de implementación de la especificación 14
 
-3 de diciembre de 2026. Spec 14 fue desarrollado en `spec14/security-hardening`, basado en `48377ee3` y actualizado con `main` a través de `84fa782a`. Los cambios finales del producto se registran a través de `30949bd8`.
+**13 de diciembre de 2026.** Especificación 14 completada. Se validaron las ocho piezas incluidas.
+La firma con Developer ID y la notarización en macOS (antes pieza 9) quedan fuera del alcance.
 
 [Especificación 14](14-security-hardening.md) · [Evidencia de línea de base para la Especificación 12](12-workflow-status.md)
 
 ## Estado por pieza
 
-| Pieza | Comportamiento de los candidatos | Se requiere trabajo y pruebas adicionales. |
+| Pieza | Comportamiento | Resultado de la validación |
 | --- | --- | --- |
-| 1. Autorización para agente privado | Las búsquedas de trabajadores están limitadas al Nodo actual y al UID del Pod asignado. Los tokens proyectados utilizan la Cuenta de Servicio, el público objetivo y la duración declarados. Las búsquedas heredadas derivan el alcance de una carga de trabajo activa. Las auditorías de denegación utilizan metadatos limitados. | Ampliar la calificación de versión mixta para la sustitución de trabajadores durante el fallo. |
-| 2. Transport API configurable y desarrollador autenticado. | La conexión HTTPS está habilitada de forma predeterminada. La sobreescritura explícita de HTTP genera una advertencia en Kubernetes. Tanto los perfiles de desarrollo crean un cluster de dos nodos y mantienen los datos al cambiar entre perfiles. | Evaluar las rutas de solicitud, tanto las reenviadas como las mejoradas, frente a las interfaces externas. |
-| 3. Cargas de trabajo no confiables y Pod de Seguridad. | El scheduler y el agente requieren la protección IPv4 integrada de crun. El control de seguridad de los pods admite etiquetas de advertencia, auditoría y versión. Los clusters recién instalados con systemd mantienen la Baseline como la configuración predeterminada a nivel de cluster. Los clusters existentes conservan sus políticas al actualizar. | Evaluar el NodePort para cargas de trabajo protegidas, lograr la paridad de políticas con los componentes upstream y el entorno externo, así como la matriz CNI y dual-stack. |
-| 4. Advertencias de seguridad | Un punto final de estado autenticado, registros de inicio, eventos de advertencia de Kubernetes y una indicación TUI revelan la configuración activa. Los miembros de Raft integrados y las interfaces externas de etcd muestran entradas de estado. | Verifique la vista de Headlamp y la fecha de caducidad de las alertas, así como la detección y rediscovery después del reinicio. |
-| 5. Autenticación y autorización dirigidas a Kubernetes | El acceso HTTP a los nodos abarca los objetos asignados, colecciones de Pod limitadas al nodo actual, su propio Lease, revisiones de tokens delegados y de sujetos, y escrituras de estado protegidas. La configuración de emisor JWT estructurada incluye la asignación de CEL, comprobaciones de audiencia y recarga atómica. | Compare el comportamiento más amplio de Node y NodeRestriction, y los casos de listado/observación contra la referencia upstream fijada. Practicar la agregación durante la rotación de CA. |
-| 6. Registro, credenciales de usuarios, y credenciales de administradores. | Los certificados administrativos estándar tienen una validez de siete días. La recuperación local dura una hora. Los nuevos grupos utilizan un CA (Autoridad de Certificación) humano independiente. Los operadores pueden combinar CAs de clientes externos y revocar certificados de clientes individuales a través de un ConfigMap compartido. Los trabajadores pueden registrarse con un token de uso limitado, vinculado a su nombre, y reconectar con una contraseña por nodo revocable que se renueva automáticamente. El Raft integrado tiene mTLS en etapas, invitaciones de servidor vinculadas a certificados, y eliminación autenticada de la membresía. La rotación integrada del CA de administrador incluye la superposición de la confianza antes de cambiar los emisores. | Reforzar y revocar la renovación de usuarios en todas las interfaces. |
-| 7. Métricas y acceso al socket de Docker | El kubelet utiliza certificados y el control de acceso basado en roles específico para los endpoints para proteger las métricas y las lecturas de los pods. Se publica explícitamente el socket de Docker con acceso al propietario o al grupo de confianza. Un socket de resumen distinto expone información de contenedores y motores de solo lectura. | Evaluar y determinar la renovación automática de certificados de servicio a lo largo de su ciclo de vida completo. |
-| 8. Verificación de configuraciones predeterminadas y estado de cifrado. | Las instalaciones recientes de systemd utilizan la auditoría de metadatos limitada. El estado de seguridad revela la salud de los sinks y la política efectiva de escritura de Secret. | Implementa diferentes políticas de escritura secretas durante un despliegue de alta disponibilidad autorizado. |
-| 9. Firma y notarización en macOS | El flujo de trabajo de publicación admite la firma con ID de desarrollador, la notarización y el sellado de un instalador firmado, así como el cálculo de hashes y la autenticación de los artefactos finales. El payload del instalador creado localmente preservó la firma del ejecutable y el archivo “guest” integrado. | Proporcionar credenciales de acceso. Verificar Gatekeeper y ejecutar `dev up` desde un instalador notificado. |
+| 1. Autorización del agente privado | Las búsquedas de trabajadores están limitadas al Nodo actual y al UID del Pod asignado. Los tokens proyectados utilizan la Cuenta de Servicio, el público objetivo y la duración declarados. Las búsquedas heredadas derivan el alcance de una carga de trabajo activa. Las auditorías de denegación utilizan metadatos limitados. | Tras el cambio de servidor escritor, el agente y el Pod de reemplazo reutilizaron sus nombres con UID nuevos. Ambos servidores rechazaron la credencial anterior. |
+| 2. Transporte configurable de la API y entorno de desarrollo autenticado | La conexión HTTPS está habilitada de forma predeterminada. La sobreescritura explícita de HTTP genera una advertencia en Kubernetes. Tanto los perfiles de desarrollo crean un cluster de dos nodos y mantienen los datos al cambiar entre perfiles. | Se verificaron las escrituras reenviadas, los registros, exec y el reenvío de puertos. HTTP y HTTPS aplicaron las mismas decisiones RBAC. |
+| 3. Cargas de trabajo no confiables y Pod Security | El scheduler y el agente requieren la protección IPv4 integrada de crun. El control de seguridad de los pods admite etiquetas de advertencia, auditoría y versión. Los clusters recién instalados con systemd mantienen la Baseline como la configuración predeterminada a nivel de cluster. Los clusters existentes conservan sus políticas al actualizar. | Las 4.537 decisiones de admisión coincidieron con v1.37.3. Se probaron los cambios de política de NodePort y el rechazo en tres perfiles sin protección compatible. |
+| 4. Advertencias de seguridad | Un punto final de estado autenticado, registros de inicio, eventos de advertencia de Kubernetes y una indicación TUI revelan la configuración activa. Los miembros de Raft integrados y las interfaces externas de etcd muestran entradas de estado. | Headlamp mostró la advertencia. Se verificaron la caducidad del Event, el estado activo tras reiniciar, la desactivación y la reactivación. |
+| 5. Autenticación y autorización dirigidas a Kubernetes | El acceso HTTP a los nodos abarca los objetos asignados, colecciones de Pod limitadas al nodo actual, su propio Lease, revisiones de tokens delegados y de sujetos, y escrituras de estado protegidas. La configuración de emisor JWT estructurada incluye la asignación de CEL, comprobaciones de audiencia y recarga atómica. | Se compararon 46 controles de Node, incluidos list y watch con selector. Una escritura de etiqueta fue más restrictiva. Se verificó la identidad durante la rotación de la CA de la API agregada. |
+| 6. Credenciales de registro, de pares y de administración | Los certificados administrativos estándar tienen una validez de siete días. La recuperación local dura una hora. Los nuevos grupos utilizan un CA (Autoridad de Certificación) humano independiente. Los operadores pueden combinar CAs de clientes externos y revocar certificados de clientes individuales a través de un ConfigMap compartido. Los trabajadores pueden registrarse con un token de uso limitado, vinculado a su nombre, y reconectar con una contraseña por nodo revocable que se renueva automáticamente. El Raft integrado tiene mTLS en etapas, invitaciones de servidor vinculadas a certificados, y eliminación autenticada de la membresía. La rotación integrada del CA de administrador incluye la superposición de la confianza antes de cambiar los emisores. | Ambos servidores aceptaron la contraseña renovada y rechazaron las anteriores y las revocadas. |
+| 7. Métricas y acceso al socket de Docker | El kubelet utiliza certificados y el control de acceso basado en roles específico para los endpoints para proteger las métricas y las lecturas de los pods. Se publica explícitamente el socket de Docker con acceso al propietario o al grupo de confianza. Un socket de resumen distinto expone información de contenedores y motores de solo lectura. | Las comprobaciones TLS de salud siguieron funcionando después de caducar el primer certificado del servidor. |
+| 8. Auditoría predeterminada y estado del cifrado | Las instalaciones recientes de systemd utilizan la auditoría de metadatos limitada. El estado de seguridad revela la salud de los sinks y la política efectiva de escritura de Secret. | Se verificaron las políticas de escritura distintas, el relevo del escritor, los formatos almacenados y las lecturas exclusivamente cifradas tras la migración. |
 
-## Evidencias de validación
+## Validación del 13 de diciembre
+
+La [evidencia de ARM64](../../../bench/results/2026-12-13-spec14-arm64/README.md) identifica las compilaciones,
+los perfiles y las pruebas de regresión. La versión candidata de Linux se
+compiló sobre `2bc6fdd4` con los cambios locales de seguridad. Las pruebas
+de duración usaron la compilación anterior 0.2.29. Los tiempos se registraron en UTC.
+
+- **Agentes y alta disponibilidad.** Dos servidores de API en máquinas distintas
+  compartieron un quórum de tres miembros de etcd 3.6.5. Un agente 0.2.26
+  y otro 0.2.29 montaron sus propios Secrets y tokens proyectados. Se adelantó
+  la renovación del segundo ajustando la fecha del archivo de contraseña.
+  El mismo proceso la renovó automáticamente. Tras revocar al primero, se
+  interrumpió el escritor y se volvió a registrar el agente con la versión
+  nueva. Se comprobaron los [permisos en ambos servidores](../../../bench/results/2026-12-13-spec14-arm64/worker.csv).
+- **Transporte y almacenamiento.** El servidor en espera reenvió escrituras,
+  registros, exec y port-forward. Solo HTTP emitió la advertencia 299.
+  Ambos servidores [mostraron políticas distintas](../../../bench/results/2026-12-13-spec14-arm64/frontends.txt).
+  La escritura reenviada al primer escritor quedó en texto plano y la del
+  nuevo escritor tenía el prefijo AES-GCM en etcd. Con los servidores detenidos,
+  dos pasadas de migración reescribieron cuatro y cero objetos. Tras compactar,
+  ambos leyeron los tres Secrets sin permitir lecturas en texto plano.
+- **Admisión y aislamiento.** De las [4.537 solicitudes de prueba](../../../bench/results/2026-12-13-spec14-arm64/pod-security.csv)
+  de Baseline y Restricted para v1.0 a v1.37, se aceptaron 1.051 y se rechazaron
+  3.486. Kubernetes rechazó 12 casos de `procMount` con 422 antes de la admisión.
+  litek8s devolvió 403. La [prueba de NodePort](../../../bench/results/2026-12-13-spec14-arm64/guard.txt) comprobó
+  el acceso por el nodo del Pod y el bloqueo, permiso y nuevo bloqueo a través
+  de otro nodo. CRI, crun con CNI externo y doble pila ejecutaron cargas ordinarias.
+  Los Pods no confiables quedaron Pending y la asignación directa devolvió 403.
+- **Autorización y agregación.** Coincidieron 45 de los [46 controles](../../../bench/results/2026-12-13-spec14-arm64/node.csv).
+  Solo Kubernetes permitió al kubelet añadir `example.com/qualification` a su
+  propio Node. La API agregada verificó el certificado del proxy y recibió
+  la identidad autenticada durante el solapamiento y el cambio de CA. Tras
+  retirar la CA anterior, su certificado produjo 503 y el nuevo restableció el acceso.
+- **Advertencias y certificados.** [Headlamp 0.46.0](../../../bench/results/2026-12-13-spec14-arm64/headlamp.png)
+  mostró el motivo y la solución. El Event caducó al cabo de una hora en
+  ambas API. El estado siguió activo tras reiniciar sin duplicar el Event.
+  Al desactivar y reactivar HTTP apareció un Event nuevo. Se verificaron
+  la CA, el nombre del nodo, el PID y HTTP 200 cada 30 segundos durante
+  la [renovación del certificado](../../../bench/results/2026-12-13-spec14-arm64/kubelet.csv).
+  Las 121 conexiones se completaron con éxito y se observaron dos renovaciones.
+- **Regresión.** Pasaron 1.561 pruebas en Linux y 1.554 en macOS, con seis
+  pruebas ya ignoradas en cada plataforma. Pasaron 85/85 casos de compatibilidad
+  y se obtuvieron 100/100 puntos en los flujos de la especificación 12.
+  Se repitieron ambos resultados con Baseline activado.
+  La [prueba de conformidad de Kubernetes v1.37.3](../../../bench/results/2026-12-13-spec14-arm64/conformance.md)
+  pasó los 462 casos sin omisiones.
+
+## Evidencias anteriores
+
+La implementación original en `spec14/security-hardening` partió de
+`48377ee3`, incorporó `main` hasta `84fa782a` y registró cambios hasta `30949bd8`.
 
 [Medidas emparejadas de ARM64 y muestras crudas](../../../bench/results/2026-12-03-spec14-arm64/README.md)
 
@@ -78,6 +128,6 @@
 
 ## Requisitos de publicación
 
-Registre el candidato final y combine las revisiones, asociando cada ejecución de verificación con su build, repositorio de almacenamiento, entorno de ejecución y perfil de red. Utilice la API de prueba emparejada del repositorio y el conjunto de cargas de trabajo PGO para la validación de recursos. La calificación de macOS firmada se pospone de la combinación al entorno de lanzamiento, donde el editor puede utilizar credenciales Developer ID y notarización. Verifique Gatekeeper y `dev up` con el artefacto de distribución resultante.
+Registre el candidato final y combine las revisiones, asociando cada ejecución de verificación con su build, repositorio de almacenamiento, entorno de ejecución y perfil de red. Utilice la API de prueba emparejada del repositorio y el conjunto de cargas de trabajo PGO para la validación de recursos.
 
 [Calificación Spec 14](14-security-hardening.md#orden-validación-y-traspaso)

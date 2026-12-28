@@ -50,7 +50,7 @@
 //! the agent restarts; they are only rewritten once the server has sent
 //! the full set again.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
@@ -66,6 +66,7 @@ use tokio::sync::Notify;
 pub(crate) const FEATURE: &str = "network-policy";
 /// The agent renders [`Guard`]s; the server sends them to no other.
 pub(crate) const GUARD_FEATURE: &str = "network-policy-guard";
+pub(super) const ISOLATION_FEATURE: &str = "namespace-isolation-v1";
 pub(super) const REQUIRED_GUARD_FEATURE: &str = "required-network-guard-v1";
 const TABLE: &str = "mangle";
 pub(crate) const CHAIN: &str = "LITEK8S-NETPOL";
@@ -129,6 +130,14 @@ pub struct Guard {
     pub private: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed: bool,
+    /// Recheck original-direction packets against current grants. Only
+    /// reply traffic can bypass the policy after an allow is revoked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub recheck: bool,
+    /// Only the exact endpoint and restricted DNS pairs, pre-intersected
+    /// with NetworkPolicy. They are the only allowed LOCAL destinations.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gateway: bool,
 }
 
 impl PodRules {
@@ -215,12 +224,18 @@ fn render_allows<'a>(out: &mut String, chain: &str, allows: impl Iterator<Item =
     }
 }
 
-fn render_chain(out: &mut String, chain: &str, allows: &[Allow], peer_flag: &str, dns: &[Ipv4Addr], guard: Option<&Guard>) {
+fn render_chain(out: &mut String, chain: &str, allows: &[Allow], peer_flag: &str, dns: &[Ipv4Addr], guard: Option<&Guard>, recheck: bool) {
     if guard.is_some_and(|guard| guard.closed) {
         let _ = writeln!(out, "-A {chain} -j DROP");
         return;
     }
-    let _ = writeln!(out, "-A {chain} -m conntrack --ctstate RELATED,ESTABLISHED -j RETURN");
+    if guard.is_some_and(|guard| guard.gateway) {
+        render_allows(out, chain, allows.iter(), peer_flag, dns, false);
+        let _ = writeln!(out, "-A {chain} -j DROP");
+        return;
+    }
+    let direction = if recheck { " --ctdir REPLY" } else { "" };
+    let _ = writeln!(out, "-A {chain} -m conntrack --ctstate RELATED,ESTABLISHED{direction} -j RETURN");
     match guard {
         None => render_allows(out, chain, allows.iter(), peer_flag, dns, false),
         Some(guard) => {
@@ -257,7 +272,8 @@ pub(crate) fn render(names: &Names, pods: &BTreeMap<Ipv4Addr, PodRules>, dns: &[
             let _ = writeln!(decl, ":{chain} - [0:0]");
             let _ = writeln!(rules, "-A {dispatcher} {dir} {ip}/32 -j {chain}");
             // The guard is about where the pod connects to.
-            render_chain(&mut rules, &chain, allows, flag, dns, r.guard.as_ref().filter(|guard| guard.closed || dir == "-s"));
+            render_chain(&mut rules, &chain, allows, flag, dns, r.guard.as_ref().filter(|guard| guard.closed || dir == "-s"),
+                r.guard.as_ref().is_some_and(|guard| guard.recheck));
             wanted.push(chain);
         }
     }
@@ -451,6 +467,11 @@ impl NetPol {
         if isolated { self.apply().await } else { Ok(()) }
     }
 
+    pub(super) fn gateway_ready(&self, uid: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        state.rules.get(uid).and_then(|rules| rules.guard.as_ref()).is_some_and(|g| g.gateway && !g.closed)
+    }
+
     pub(super) fn guard_ready(&self, uid: &str) -> bool {
         let state = self.state.lock().unwrap();
         state.synced && !state.guard_failed
@@ -612,6 +633,122 @@ impl NetPol {
     }
 }
 
+/// Scope the two tables to the complete runtime identity. The recorded
+/// host link is only needed on install, so cleanup works after a VM dies.
+fn sandbox_table(id: &str) -> String {
+    format!("lkeg_{}", hex::encode(&Sha256::digest(id.as_bytes())[..12]))
+}
+
+fn egress_batch(id: &str, device: &str, ip: Ipv4Addr, endpoint: std::net::SocketAddrV4) -> Result<String> {
+    let suffix = device.strip_prefix("lkv").or_else(|| device.strip_prefix("lk")).unwrap_or_default();
+    anyhow::ensure!(suffix.len() == 12 && suffix.bytes().all(|b| b.is_ascii_hexdigit()), "invalid sandbox interface");
+    Ok(egress_rules(id, device, ip, endpoint))
+}
+
+fn egress_rules(id: &str, device: &str, ip: Ipv4Addr, endpoint: std::net::SocketAddrV4) -> String {
+    let table = sandbox_table(id);
+    // Carry a per-sandbox cookie from the exclusive ingress device
+    // through bridge routing and clear it before INPUT. A stale IP table
+    // cannot claim traffic from an ordinary Pod reusing the address.
+    let cookie = format!("0x1{}", &table[5..12]);
+    let host = endpoint.ip();
+    let port = endpoint.port();
+    let dns = crate::kube::egress::DNS_PORT;
+    // Replace both tables atomically. The netdev hook runs before IP
+    // routing or Service translation. The INPUT/FORWARD guard checks
+    // the translated destination and port. DNS must never fall through
+    // to a recursive listener, including during an agent restart.
+    format!("add table netdev {table}
+delete table netdev {table}
+table netdev {table} {{
+    chain from_pod {{
+        type filter hook ingress device \"{device}\" priority -500; policy drop;
+        ether type arp arp saddr ip {ip} arp daddr ip {host} accept
+        ip saddr {ip} ip daddr {host} ip frag-off & 0x3fff == 0 tcp dport {{ 53, {port} }} meta mark set {cookie} accept
+        ip saddr {ip} ip daddr {host} ip frag-off & 0x3fff == 0 udp dport 53 meta mark set {cookie} accept
+    }}
+}}
+add table ip {table}
+delete table ip {table}
+table ip {table} {{
+    chain restricted_dns {{
+        type nat hook prerouting priority -110; policy accept;
+        meta mark {cookie} ip saddr {ip} ip daddr {host} udp dport 53 dnat to {host}:{dns}
+        meta mark {cookie} ip saddr {ip} ip daddr {host} tcp dport 53 dnat to {host}:{dns}
+    }}
+    chain translated {{
+        type filter hook prerouting priority -80; policy accept;
+        meta mark {cookie} ip saddr {ip} ip daddr {host} tcp dport {{ {port}, {dns} }} meta mark set 0 accept
+        meta mark {cookie} ip saddr {ip} ip daddr {host} udp dport {dns} meta mark set 0 accept
+        meta mark {cookie} ip saddr {ip} drop
+    }}
+}}
+")
+}
+
+/// Dry-run both hook types and DNAT in this network namespace. A
+/// userspace binary alone doesn't establish kernel or privilege support.
+pub(super) async fn egress_capable() -> bool {
+    let batch = egress_rules("probe", "litek8s0", Ipv4Addr::new(10, 42, 0, 2),
+        std::net::SocketAddrV4::new(Ipv4Addr::new(10, 42, 0, 1), 8443));
+    matches!(tokio::time::timeout(Duration::from_secs(3), run("nft", &["-c", "-f", "-"], Some(&batch))).await, Ok(Ok(())))
+}
+
+pub(super) async fn protect_egress(pod: &serde_json::Value, id: &str, device: Option<String>, ip: &str) -> Result<()> {
+    let endpoint = crate::kube::egress::endpoint(pod).context("missing restricted gateway")?;
+    let device = device.context("no exclusive host interface for restricted egress")?;
+    let batch = egress_batch(id, &device, ip.parse()?, endpoint)?;
+    tokio::time::timeout(Duration::from_secs(3), run("nft", &["-f", "-"], Some(&batch))).await
+        .context("timeout installing sandbox egress")??;
+    Ok(())
+}
+
+pub(super) async fn release_egress(id: &str) -> Result<()> {
+    drop_tables([sandbox_table(id)]).await
+}
+
+async fn drop_tables(tables: impl IntoIterator<Item = String>) -> Result<()> {
+    let mut batch = String::new();
+    for table in tables {
+        for family in ["netdev", "ip"] {
+            writeln!(batch, "add table {family} {table}\ndelete table {family} {table}")?;
+        }
+    }
+    if !batch.is_empty() {
+        tokio::time::timeout(Duration::from_secs(3), run("nft", &["-f", "-"], Some(&batch))).await??;
+    }
+    Ok(())
+}
+
+fn owned_tables(list: &str) -> BTreeSet<String> {
+    list.lines().filter_map(|line| {
+        let name = line.strip_prefix("table netdev ").or_else(|| line.strip_prefix("table ip "))?;
+        let hash = name.strip_prefix("lkeg_")?;
+        (hash.len() == 24 && hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| name.to_owned())
+    }).collect()
+}
+
+/// List tables *before* runtime objects. A concurrently created sandbox
+/// publishes its ID before installing its guard. Never use desired Pods as
+/// the inventory: a workload may still be running while disconnected.
+pub(super) async fn prune_egress(rt: &impl super::runtime::PodRuntime) -> Result<()> {
+    if rt.scheme() != "crun" {
+        return Ok(());
+    }
+    let mut nft = tokio::process::Command::new("nft");
+    nft.kill_on_drop(true).args(["list", "tables"]);
+    let list = tokio::time::timeout(Duration::from_secs(3), nft.output()).await??;
+    anyhow::ensure!(list.status.success(), "failed to inventory egress tables");
+    let mut tables = owned_tables(std::str::from_utf8(&list.stdout)?);
+    if !tables.is_empty() {
+        for c in rt.list().await? {
+            tables.remove(&sandbox_table(&c.id));
+        }
+        drop_tables(tables).await?;
+    }
+    Ok(())
+}
+
 async fn output(program: &str, args: &[&str]) -> Result<String> {
     let out = tokio::process::Command::new(program).args(args).output().await.with_context(|| format!("failed to run {program}"))?;
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
@@ -620,6 +757,7 @@ async fn output(program: &str, args: &[&str]) -> Result<String> {
 async fn run(program: &str, args: &[&str], stdin: Option<&str>) -> Result<()> {
     use tokio::io::AsyncWriteExt;
     let mut child = tokio::process::Command::new(program)
+        .kill_on_drop(true)
         .args(args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -641,6 +779,29 @@ async fn run(program: &str, args: &[&str], stdin: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn egress_batch_is_bound_to_the_sandbox_and_checks_both_sides_of_nat() {
+        let ip = "10.42.0.2".parse().unwrap();
+        let endpoint = "10.42.0.1:8443".parse().unwrap();
+        assert!(egress_batch("test", "bad-device", ip, endpoint).is_err());
+        let script = egress_batch("test", "lk0123456789ab", ip, endpoint).unwrap();
+        assert!(script.contains(r#"hook ingress device "lk0123456789ab" priority -500; policy drop;"#));
+        assert!(script.contains("ip saddr 10.42.0.2 ip daddr 10.42.0.1 ip frag-off & 0x3fff == 0 tcp dport { 53, 8443 } meta mark set 0x1"));
+        assert_eq!(script.matches("dnat to 10.42.0.1:1053").count(), 2);
+        let cookie = format!("0x1{}", &sandbox_table("test")[5..12]);
+        assert_eq!(script.matches(&cookie).count(), 7);
+        assert!(script.contains(&format!("udp dport 1053 meta mark set 0 accept\n        meta mark {cookie} ip saddr 10.42.0.2 drop")));
+        assert!(!script.contains("ip6 ") && !script.contains("established"));
+    }
+
+    #[test]
+    fn egress_cleanup_selects_only_complete_reserved_table_names() {
+        let name = sandbox_table("old-sandbox");
+        let other = sandbox_table("foreign-family");
+        let list = format!("table netdev {name}\ntable ip {name}\ntable inet {other}\ntable ip lkeg_bad\ntable ip {name};");
+        assert_eq!(owned_tables(&list), BTreeSet::from([name]));
+    }
 
     fn tcp(p: u16) -> PortRange {
         PortRange { protocol: "tcp".into(), port: Some((p, p)) }
@@ -802,7 +963,7 @@ COMMIT
     #[test]
     fn guard_drops_before_the_allow_rules() {
         let dns53 = vec![PortRange { protocol: "udp".into(), port: Some((53, 53)) }, tcp(53)];
-        let guard = Guard { never: vec!["169.254.0.0/16".into(), "2.31.142.12/32".into()], private: vec!["10.0.0.0/8".into(), "100.64.0.0/10".into()], closed: false };
+        let guard = Guard { never: vec!["169.254.0.0/16".into(), "2.31.142.12/32".into()], private: vec!["10.0.0.0/8".into(), "100.64.0.0/10".into()], ..Default::default() };
         let rules = PodRules {
             ingress: Some(vec![]),
             egress: Some(vec![
@@ -834,6 +995,18 @@ COMMIT
         // The ingress chain has no guard rules.
         let ingress: Vec<&str> = out.lines().filter(|l| l.starts_with("-A LITEK8S-NPI-")).collect();
         assert_eq!(ingress.len(), 2, "{ingress:?}");
+    }
+
+    #[test]
+    fn isolated_flows_recheck_original_direction_on_both_chains() {
+        let rules = PodRules {
+            ingress: Some(Vec::new()), egress: Some(Vec::new()),
+            guard: Some(Guard { recheck: true, ..Default::default() }),
+        };
+        let pods = BTreeMap::from([("10.42.1.82".parse().unwrap(), rules)]);
+        let out = render(&Names::node(), &pods, &[], &[]);
+        assert_eq!(out.matches("--ctdir REPLY -j RETURN").count(), 2);
+        assert!(!out.contains("ESTABLISHED -j RETURN"));
     }
 
     #[test]

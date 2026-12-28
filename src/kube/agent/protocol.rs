@@ -30,6 +30,8 @@ pub const PROTOCOL_VERSION: &str = "litek8s-agent/v1";
 
 /// The agent answers [`Message::MachineReport`].
 pub const MACHINE_FEATURE: &str = "machine";
+/// One bounded, sandbox-local application sample for a rollout.
+pub const ROLLOUT_SAMPLE_FEATURE: &str = "rollout-sample-v1";
 /// The agent sends [`Message::PodEvent`]s.
 pub const POD_EVENTS_FEATURE: &str = "pod-events";
 /// The agent applies [`Message::ServiceSnapshot`] before rebuilding a container environment.
@@ -101,11 +103,19 @@ pub enum Message {
     CsiNode { drivers: Vec<super::csi::DriverReport> },
     /// The complete set of extended resources supplied by device plugins.
     DevicePluginResources { resources: super::device_plugin::Resources },
+    NodeResources { report: Box<super::pressure::Report> },
     /// Sent every few seconds: renews the node's Lease. The server answers
     /// each with `HeartbeatAck`, so both ends notice a dead connection.
     Heartbeat,
     /// Selected runtimes report dependency health independently of the Lease.
-    RuntimeHeartbeat { ready: bool },
+    RuntimeHeartbeat {
+        ready: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        microvm_ready: Option<bool>,
+        /// None retains the previous report. An empty map releases all groups.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shared_reservations: Option<crate::kube::microvm_shared::Reservations>,
+    },
     /// A batch of samples (see `crate::obs::node`): series not sent on this
     /// connection before come with their labels, then only by id.
     Metrics {
@@ -113,6 +123,9 @@ pub enum Message {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         series: Vec<(u32, Vec<(String, String)>)>,
         values: Vec<(u32, f64)>,
+        /// IDs evicted by the agent, distinct from series missing for one tick.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        retired: Vec<u32>,
     },
     /// How this node's WireGuard peers get through (peer name → state;
     /// `crate::kube::agent::relay`), sent when it changes and after each
@@ -173,12 +186,17 @@ pub enum Message {
         pod_events: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         csi_enabled: bool,
+        /// The server repairs empty CSINode state from its change feed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        csi_empty_repair: bool,
         /// A [`Message::ServiceSnapshot`] replaces the Service list before pods are sent.
         /// Absent on older servers: the agent keeps the incremental [`Message::ServiceUpdate`] flow.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         service_snapshot: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         device_plugin_reports: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resource_reports: bool,
         /// Cluster-wide owner of classless LoadBalancers. Absent on older servers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         loadbalancer_owner: Option<crate::integrations::LoadBalancerOwner>,
@@ -280,6 +298,12 @@ pub enum Message {
         limit_bytes: Option<i64>,
     },
     PortForward { stream: u32, pod_uid: String, port: u16 },
+    RolloutSample {
+        stream: u32,
+        pod_uid: String,
+        port: u16,
+        signal: crate::obs::application::Signal,
+    },
     /// Search this node's container logs; matching lines come back as JSON
     /// lines on the stream (`crate::obs::logs`).
     LogQuery { stream: u32, query: crate::obs::logs::LogQuery },
@@ -360,29 +384,26 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, frame: &Frame) -> Res
         }
         Frame::CloseInput { stream } => (2, *stream, Vec::new()),
     };
+    write_wire_frame(w, kind, stream, &payload).await
+}
+
+async fn write_wire_frame<W: AsyncWrite + Unpin>(w: &mut W, kind: u8, stream: u32, payload: &[u8]) -> Result<()> {
     let len = (payload.len() + 5) as u32;
     let mut header = [0u8; 9];
     header[..4].copy_from_slice(&len.to_be_bytes());
     header[4] = kind;
     header[5..9].copy_from_slice(&stream.to_be_bytes());
     w.write_all(&header).await?;
-    w.write_all(&payload).await?;
+    w.write_all(payload).await?;
     Ok(())
 }
 
 pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Frame>> {
-    let mut len = [0u8; 4];
-    match r.read_exact(&mut len).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e.into()),
-    }
-    let len = u32::from_be_bytes(len) as usize;
-    if !(5..=MAX_FRAME).contains(&len) {
-        bail!("invalid frame length {len}");
-    }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf).await.context("truncated frame")?;
+    read_frame_limited(r, MAX_FRAME).await
+}
+
+pub(super) async fn read_frame_limited<R: AsyncRead + Unpin>(r: &mut R, max_frame: usize) -> Result<Option<Frame>> {
+    let Some(buf) = read_wire_frame(r, max_frame).await? else { return Ok(None) };
     let kind = buf[0];
     let stream = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]);
     let payload = &buf[5..];
@@ -395,6 +416,38 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> Result<Option<Frame>
         2 => Frame::CloseInput { stream },
         other => bail!("unknown frame kind {other}"),
     }))
+}
+
+async fn read_wire_frame<R: AsyncRead + Unpin>(r: &mut R, max_frame: usize) -> Result<Option<Vec<u8>>> {
+    let mut len = [0u8; 4];
+    match r.read_exact(&mut len).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let len = u32::from_be_bytes(len) as usize;
+    if !(5..=max_frame).contains(&len) {
+        bail!("invalid frame length {len}");
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf).await.context("truncated frame")?;
+    Ok(Some(buf))
+}
+
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
+pub(super) async fn read_control<R, M>(r: &mut R, max_frame: usize) -> Result<M>
+where
+    R: AsyncRead + Unpin,
+    M: serde::de::DeserializeOwned,
+{
+    let buf = read_wire_frame(r, max_frame).await?.context("missing control frame")?;
+    anyhow::ensure!(buf.starts_with(&[0; 5]), "expected a control frame on stream 0");
+    serde_json::from_slice(&buf[5..]).context("invalid control message")
+}
+
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
+pub(super) async fn write_control<W: AsyncWrite + Unpin>(w: &mut W, msg: &impl Serialize) -> Result<()> {
+    write_wire_frame(w, 0, 0, &serde_json::to_vec(msg)?).await
 }
 
 #[cfg(test)]
@@ -425,14 +478,36 @@ mod tests {
     }
 
     #[test]
+    fn metrics_retirements_are_backward_compatible() {
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum LegacyMessage {
+            Metrics { ts: i64, values: Vec<(u32, f64)> },
+        }
+
+        let legacy = serde_json::json!({"type": "metrics", "ts": 10, "values": [[2, 1.5]]});
+        let msg: Message = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(matches!(&msg, Message::Metrics { retired, .. } if retired.is_empty()));
+        assert_eq!(serde_json::to_value(msg).unwrap(), legacy);
+
+        let msg = Message::Metrics { ts: 20, series: vec![], values: vec![(2, 3.5)], retired: vec![1, 3] };
+        let bytes = serde_json::to_vec(&msg).unwrap();
+        assert!(matches!(serde_json::from_slice::<Message>(&bytes).unwrap(),
+            Message::Metrics { retired, .. } if retired == [1, 3]));
+        let LegacyMessage::Metrics { ts, values } = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(ts, 20);
+        assert_eq!(values, [(2, 3.5)]);
+    }
+
+    #[test]
     fn older_welcome_omits_the_service_snapshot_flag() {
         let raw = r#"{"type":"welcome","node":"n1","api_host":"10.0.0.1","api_port":6443}"#;
-        let Message::Welcome { service_snapshot, service_dataplane, csi_enabled, .. } = serde_json::from_str(raw).unwrap() else {
+        let Message::Welcome { service_snapshot, service_dataplane, csi_enabled, csi_empty_repair, .. } = serde_json::from_str(raw).unwrap() else {
             panic!("welcome");
         };
         assert!(!service_snapshot);
         assert!(service_dataplane.is_builtin());
-        assert!(!csi_enabled);
+        assert!(!csi_enabled && !csi_empty_repair);
     }
 
     #[test]

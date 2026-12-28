@@ -56,3 +56,16 @@ Written offer: for three years from the date of a release that contains
 that release, is available on request from the contact in
 [SECURITY.md](SECURITY.md) (or an issue on this repository), for no more
 than the cost of providing it.
+
+## The Linux amd64 microVM guest and helper
+
+The Linux amd64 release includes `bin/litek8s-microvm-vmm`, built with the
+Apache-2.0 Dragonball VMM from Kata Containers 4.4.0 and its locked workspace.
+The bundled build uses `tgkill` for vCPU wakeups so the VMM jail can restrict
+signals to the same process with musl.
+[Pinned source](https://github.com/kata-containers/kata-containers/tree/f9cbda4d235b345340bf461e4aaba8c89e841d8d/src/dragonball)
+
+`share/litek8s/microvm/PACKAGES.txt` records the Alpine package versions,
+licenses, SHA-256 digests, and corresponding source locations of the guest
+kernel, modules, BusyBox, crun, iproute2, and libraries. The guest bootstrap
+and `/sbin/litek8s` are included under the litek8s project's license.

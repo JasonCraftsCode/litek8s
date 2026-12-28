@@ -1,0 +1,6 @@
+The supplied code has different release and training paths.
+src/main.rs line 50 selects the training-only signal handler for an orderly counter flush.
+src/kube/agent/microvm/host.rs lines 477 and 516 gate the guest profile export in Host::cleanup.
+src/kube/agent/microvm/guest.rs line 82 calls training::snapshot in Guest::command.
+src/kube/agent/microvm/training.rs lines 69 and 151 select the instrumented snapshot implementation or the release stub.
+The diagnostic counts are LLVM upper bounds. They do not measure actual discarded executions.

@@ -42,10 +42,18 @@ dev/cargo build                      # debug
 dev/cargo build --release            # release profile
 ```
 
+Release builds use Rust 1.100.1. The [Linux image](dev/release/rust-musl-image)
+pins both server architectures. Linux release binaries use `codegen-units = 1`
+and `opt-level = "s"`. The [Dragonball build script](dev/microvm/build-vmm.sh)
+sets these defaults separately because it builds in Kata's workspace.
+
 Linux release, benchmark, and guest builds use `pgo/<Rust target>.profdata`
-when present in the checkout. Train the profile with the same revision,
-target, and Rust toolchain as the release. See the [PGO guide](bench/PGO.md)
-for training and comparing resource usage across revisions.
+when present in the checkout. For these builds, install Python 3.9+ and
+run `rustup component add llvm-tools-preview` to order the server's hot
+functions at link time. The container builds install these tools automatically.
+Train the profile with the same revision, target, and Rust toolchain as the
+release. See the [PGO guide](bench/PGO.md) for training and comparing
+resource usage across revisions.
 
 On macOS, `litek8s dev up` also needs the dev VM's guest (a static Linux
 build of litek8s plus an Alpine kernel and userland):
@@ -57,13 +65,41 @@ dev/lk build-vm                      # needs a Docker API for the musl build
 You do not need Docker or OrbStack for that: a pinned litek8s can provide
 the Docker API ([docs/develop-without-docker.md](docs/develop-without-docker.md)).
 
+### Optional components
+
+The default `litek8s` binary includes MCP, the Docker Engine API and a small
+`ui` command that launches `litek8s-ui` beside it. Release archives ship both
+executables. Build them separately to keep the terminal dependencies out of
+the server build.
+
+```bash
+dev/cargo build --release --bin litek8s
+dev/cargo build --release --features ui-client --bin litek8s-ui
+```
+
+Use `--no-default-features` for a minimal server, or select any of
+`docker`, `mcp` and `ui-launcher` explicitly. Add `--features tui` to
+embed the UI in the main executable. Run `dev/cargo test --features ui-client`
+to include the standalone UI tests.
+
+On Linux, `dev/cargo` builds the container monitor as a separate
+`litek8s-shim` executable. On AMD64, `litek8s` also runs inside microVMs
+as the guest service. The virtual machine monitor runs separately on the
+host as `litek8s-microvm-vmm`.
+
+The standalone TUI accepts the same options as `litek8s ui`. Local dev
+cluster actions use the `litek8s` executable beside it or on `PATH`. The
+`docker` feature controls serving the API. Clients can still connect to an
+external Docker engine. For a macOS dev VM, pass the same Cargo feature
+options to `dev/vm/build-guest-binary.sh` when building its Linux binary.
+
 ## Test
 
 ```bash
 dev/cargo test                       # unit and API tests, no Docker needed
-dev/cargo nextest run --profile ci   # the same, in parallel processes, as CI runs them
+dev/cargo nextest run --features ui-client --profile ci   # server and UI tests, in parallel as in CI
 dev/cargo test discovery_and_default_objects    # one test
-dev/cargo clippy --all-targets -- -D warnings
+dev/cargo clippy --features ui-client --all-targets -- -D warnings
 cargo fmt
 ```
 
@@ -119,7 +155,7 @@ See [conformance results](compat/CONFORMANCE.md).
 The [v1.37.3 selections](compat/conformance-data/nonconformance-v1.37.3.json)
 pin exact upstream names. P0 covers access control, isolation, data retention,
 availability and confirmed regressions. P1 covers everyday API and CLI use,
-probes, service routing, scheduling and opt-in device allocation. A failure
+probes, service routing, scheduling and device allocation. A failure
 stays selected while it is investigated. Keep each profile's result separate
 from the [462 conformance cases](compat/CONFORMANCE.md) and the Helm corpus.
 
@@ -152,10 +188,14 @@ The driver checks the cluster UID before running. The following Bash example run
 | `bundled-*` | `SPEC12_PROFILE=bundled`, small nodes, crun, built-in networking and local storage |
 | `containerd` | `SPEC12_PROFILE=containerd`, external CRI and CNI, no policy-provider tests |
 | `csi`, `csi-lifecycle`, `csi-conflict` | `SPEC12_PROFILE=csi SPEC12_CSI_DEFAULT=1`, registered hostpath driver as the only default provisioner |
-| `dra` | `SPEC12_PROFILE=bundled SPEC12_ENABLE_DRA=1`, control-plane allocation and release with synthetic devices and no node plugin |
+| `dra` | `SPEC12_PROFILE=bundled`, control-plane allocation and release with synthetic devices and no node plugin |
+| `csi-absent` | `SPEC12_PROFILE=bundled`, keep local-path as default and the tested CSI driver absent |
 
-Live runs need the fixture's explicit `KUBECONFIG`. They verify the
-integration settings, node readiness, runtime and default storage class.
+Use fresh eligible Linux nodes with the default CSI, DRA and device plugin
+settings. Live runs require the fixture's explicit `KUBECONFIG`. They check
+the negotiated capabilities, node readiness, runtime, default storage class
+and driver inventories. See [Spec 18](docs/specs/18-event-driven-reconciliation.md#fedora-runner)
+for matching a pre-default binary.
 A missing prerequisite, runtime skip, missing or duplicate result, failed
 spec or failed process fails the suite. Keep `report/cases.csv`,
 `report/run.json`, `report/selection.json` and JUnit for each attempt.
@@ -179,9 +219,11 @@ or proposed integration. Read `setup_note` and `requirement` before running.
 An extension can be part of the fixture without being necessary for the
 behavior. A failure can still require a product fix.
 
-The CSV marks `bundled_pass` as `yes` or `unproven`. The `opt-in` group
-separates built-in options such as DRA with synthetic inventory from
-tests that load a node plugin. `--status` and the summary retain the original
+The CSV marks `bundled_pass` as `yes` or `unproven`. Use `--setup bundled`
+for tests that use built-in capabilities, including DRA without a node
+plugin and CSI with a deliberately absent driver. Tests that need a
+driver stay under `--setup extension`.
+`--status` and the summary retain the original
 `x86_64` result. Use `assessed_outcome` in exports to exclude the unverified
 local provisioning pass at ID 1534. The filters apply only to catalog
 queries. Keep live selection and report checks on explicit IDs.
@@ -189,7 +231,7 @@ queries. Keep live selection and report checks on explicit IDs.
 ```bash
 python3 compat/nonconformance_catalog.py
 python3 compat/nonconformance_catalog.py --bundled-pass --priority P0 --csv
-python3 compat/nonconformance_catalog.py --setup opt-in --csv
+python3 compat/nonconformance_catalog.py --setup bundled --csv
 python3 compat/nonconformance_catalog.py --extension 'CSI hostpath' --csv
 python3 compat/nonconformance_catalog.py --profile bundled --priority P0 --status failed --csv
 python3 compat/nonconformance_catalog.py --sig storage --csv
@@ -239,7 +281,7 @@ and in-process API load tests, see [speed benchmarks](bench/PERF.md).
 ## Pull requests
 
 - Keep each PR to one change, with tests where the code has them.
-- Run `cargo fmt`, `dev/cargo clippy --all-targets -- -D warnings` and
+- Run `cargo fmt`, `dev/cargo clippy --features ui-client --all-targets -- -D warnings` and
   `dev/cargo test`. [CI](docs/ci.md#ci-of-litek8s-itself) runs nextest on
   Linux and macOS, plus L0/L1 and the GitHub Actions examples on Linux.
 - Performance claims come with numbers and how they were measured; the

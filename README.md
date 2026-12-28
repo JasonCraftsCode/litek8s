@@ -39,9 +39,9 @@ kubectl get nodes     # your kubectl, Helm and Argo CD work unchanged
 
 - **A cluster before you finish blinking.** `litek8s dev up` has a node
   Ready in 0.17 s on Linux and 1.28 s on macOS; kind takes 31.6 s and 34.3 s.
-- **Small enough to forget it's running.** In the [v0.2.1 Linux benchmark](docs/numbers.md),
-  the control plane used 23 MiB at idle and 33.5 MiB with five nginx pods.
-  The same tests on k3s used 567 MiB and 579 MiB. On macOS, Activity
+- **Small enough to forget it's running.** In the [v0.2.29 Linux benchmark](docs/numbers.md),
+  the control plane used 28.4 MiB at idle and 40.1 MiB with five nginx pods.
+  The same tests on k3s used 637.5 MiB and 594.1 MiB. On macOS, Activity
   Monitor includes the Linux VM that runs a dev cluster, about 240 MiB
   fresh, more once it has pulled and run images.
 - **Real Kubernetes, not a look-alike.** It serves the Kubernetes API, so
@@ -129,8 +129,8 @@ Other options (cargo, releases, servers and nodes):
 | | litek8s | reference |
 |---|---|---|
 | `dev up` to node Ready, Linux / macOS | **0.17 s / 1.28 s** | kind 31.6 s / 34.3 s, k3d 11.1 s / 10.4 s |
-| Whole control plane, idle (v0.2.1) | **23.2 MiB** | k3s minimal 567 MiB |
-| Whole orchestrator, 5 nginx pods (v0.2.1) | **33.5 MiB** | k3s minimal 579 MiB |
+| Whole control plane, idle (v0.2.29) | **28.4 MiB** | k3s minimal 637.5 MiB |
+| Whole orchestrator, 5 nginx pods (v0.2.29) | **40.1 MiB** | k3s minimal 594.1 MiB |
 | Dev cluster idle memory, Linux | **47 MiB** | kind 526 MiB, k3d 398 MiB |
 | Metrics, logs and alerts | **+1.8 MiB** | kube-prometheus-stack + Loki 1,371 MiB |
 | Kubernetes v1.37.3 conformance (bundled Linux ARM64) | **462/462** | Stock Kubernetes 462/462 |

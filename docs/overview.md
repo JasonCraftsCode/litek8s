@@ -3,8 +3,8 @@
 **A lightweight Kubernetes in one binary**, for local development, home
 labs and the edge. It serves the real Kubernetes API, so `kubectl`, Helm
 and Argo CD work unchanged. The control plane, scheduler, controllers,
-DNS, service proxy and node agent run in one Rust process. It used 23 MiB
-at idle in the [v0.2.1 Linux benchmark](numbers.md).
+DNS, service proxy and node agent run in one Rust process. It used 28.4 MiB
+at idle in the [v0.2.29 Linux benchmark](numbers.md).
 
 ```bash
 litek8s dev up        # a local cluster: ~0.2 s on Linux, ~1.3 s on macOS

@@ -1,0 +1,6 @@
+src/lib.rs
+opt-level=s
+metadata=3aa26efa41dabf8e
+strip=symbols
+-Cprofile-use=/work/target/musl/pgo-profiles/416c9c1f44d8a32401f116b771ae92ff154b2f48d0fc78551fa7d7cef3c751ae.profdata
+-Clinker=/work/dev/pgo/rust-lld

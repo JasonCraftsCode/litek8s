@@ -1,0 +1,42 @@
+{
+  "binary": "8704ee5d3267dafa457d978c63dca1a6bb111890d5863eaa9835d2858be29394",
+  "leader": "pgo1",
+  "pid": 2453,
+  "unit": "KiB",
+  "source": "smaps and smaps_rollup",
+  "samples": [
+    {
+      "completed_bursts": 0,
+      "threads": 8,
+      "exe_code": 16690,
+      "exe_ro": 2360,
+      "exe_rw": 974,
+      "other": 4016,
+      "pss_anon": 4044,
+      "pss_file": 19996,
+      "pss": 24040
+    },
+    {
+      "completed_bursts": 6,
+      "threads": 10,
+      "exe_code": 20894,
+      "exe_ro": 2360,
+      "exe_rw": 974,
+      "other": 13380,
+      "pss_anon": 13408,
+      "pss_file": 24200,
+      "pss": 37608
+    },
+    {
+      "completed_bursts": 12,
+      "threads": 10,
+      "exe_code": 21142,
+      "exe_ro": 2360,
+      "exe_rw": 974,
+      "other": 13464,
+      "pss_anon": 13492,
+      "pss_file": 24448,
+      "pss": 37940
+    }
+  ]
+}

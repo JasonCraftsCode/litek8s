@@ -634,6 +634,7 @@ impl Memory {
 /// A running cluster: its forwarders on the Mac.
 struct Running {
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    #[cfg(feature = "docker")]
     socket: PathBuf,
 }
 
@@ -675,7 +676,7 @@ impl Shared {
             publish: env.publish.clone(),
             name: Some(name.into()),
             nodes: Some(nodes),
-            docker_socket: Some(socket.to_path_buf()),
+            docker_socket: cfg!(feature = "docker").then(|| socket.to_path_buf()),
         }
     }
 
@@ -690,6 +691,7 @@ impl Shared {
         let listener = super::bind_api(port, preferred)?;
         let port = listener.local_addr()?.port();
         let socket = cluster.docker_socket();
+        #[cfg(feature = "docker")]
         if tokio::net::UnixStream::connect(&socket).await.is_ok() {
             bail!("{} is in use (another litek8s dev?)", socket.display());
         }
@@ -730,12 +732,19 @@ impl Shared {
             tokio::spawn(forward_accepts(listener, vm, Some(cell.clone()), CELL_API_PORT, false)),
             tokio::spawn(expose_services(vm, cell.clone(), chome.clone(), port, security_profile, self.publish, integrations.loadbalancer_owner)),
             tokio::spawn(follow_credentials(vm, cell.clone(), chome.clone())),
+            #[cfg(feature = "docker")]
             tokio::spawn(serve_docker_socket(socket.clone(), vm, cell.clone())),
+            #[cfg(feature = "docker")]
             tokio::spawn(expose_docker_ports(vm, cell.clone(), self.publish)),
+            #[cfg(feature = "docker")]
             tokio::spawn(forward_fs_events(vm, cell.clone())),
         ];
         write_state(&chome, &self.cluster_state(name, port, nodes, &socket, security_profile))?;
-        self.clusters.lock().unwrap().insert(name.into(), Running { tasks, socket });
+        self.clusters.lock().unwrap().insert(name.into(), Running {
+            tasks,
+            #[cfg(feature = "docker")]
+            socket,
+        });
         eprintln!("dev-vm: cluster {name} started, API on 127.0.0.1:{port}");
         Ok(port)
     }
@@ -749,6 +758,7 @@ impl Shared {
         if let Ok(c) = Cluster::new(name) {
             let _ = std::fs::remove_file(super::state_path(&c.home(&self.home)));
         }
+        #[cfg(feature = "docker")]
         if let Some(r) = running {
             let _ = std::fs::remove_file(&r.socket);
         }
@@ -990,6 +1000,7 @@ impl Host {
         for name in shared.names() {
             if let Ok(c) = Cluster::new(&name) {
                 let _ = std::fs::remove_file(super::state_path(&c.home(&self.config.home)));
+                #[cfg(feature = "docker")]
                 let _ = std::fs::remove_file(c.docker_socket());
             }
         }
@@ -1050,6 +1061,7 @@ async fn forward_accepts(listener: std::net::TcpListener, vm: VmHandle, cell: Op
 
 /// A cluster's Docker API on the Mac (`~/.litek8s/docker.sock` for the
 /// default one), each connection relayed to the engine in its cell.
+#[cfg(feature = "docker")]
 async fn serve_docker_socket(path: PathBuf, vm: VmHandle, cell: Arc<str>) {
     use std::os::unix::fs::PermissionsExt;
     if let Some(dir) = path.parent() {
@@ -1095,6 +1107,7 @@ impl Drop for Task {
 
 /// Keep a localhost listener (IPv4 and IPv6) for every port Docker
 /// containers publish, following the engine's port list.
+#[cfg(feature = "docker")]
 async fn expose_docker_ports(vm: VmHandle, cell: Arc<str>, publish: super::config::Publish) {
     use http_body_util::BodyExt;
     let listeners: Arc<Mutex<HashMap<u16, Vec<Task>>>> = Arc::default();
@@ -1151,6 +1164,7 @@ async fn expose_docker_ports(vm: VmHandle, cell: Arc<str>, publish: super::confi
 }
 
 /// One request to the Docker engine in the VM; the response body.
+#[cfg(feature = "docker")]
 async fn docker_request(vm: VmHandle, cell: &str, method: hyper::Method, path: &str, body: Vec<u8>) -> Result<hyper::Response<hyper::body::Incoming>> {
     let stream = vm.dial(crate::docker::GUEST_PORT, Some(cell), None).await?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await?;
@@ -1168,6 +1182,7 @@ async fn docker_request(vm: VmHandle, cell: &str, method: hyper::Method, path: &
 
 /// Mac file changes under the directories running containers bind-mount,
 /// passed to the guest (see [`super::fsevents`]).
+#[cfg(feature = "docker")]
 async fn forward_fs_events(vm: VmHandle, cell: Arc<str>) {
     use http_body_util::BodyExt;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<(String, u32)>>();
@@ -1230,7 +1245,7 @@ async fn forward_fs_events(vm: VmHandle, cell: Arc<str>) {
 fn wanted_ports(services: &Value, owner: crate::integrations::LoadBalancerOwner) -> Vec<u16> {
     crate::kube::service::listener_ports(services["items"].as_array().into_iter().flatten(), owner, true)
         .into_keys()
-        .filter(|port| !matches!(*port, CELL_API_PORT | crate::docker::GUEST_PORT))
+        .filter(|port| *port != CELL_API_PORT && !(cfg!(feature = "docker") && *port == crate::docker::GUEST_PORT))
         .collect()
 }
 
@@ -1353,7 +1368,11 @@ mod tests {
                 "spec": {"type": "LoadBalancer", "ports": [{"port": 8082}]}},
             {"spec": {"type": "LoadBalancer", "ports": [{"port": CELL_API_PORT}, {"port": crate::docker::GUEST_PORT}]}},
         ]});
-        assert_eq!(wanted_ports(&list, Bundled), vec![8080, 30080, 31000, 32000]);
+        let mut bundled = vec![8080, 30080, 31000, 32000];
+        if !cfg!(feature = "docker") {
+            bundled.insert(0, crate::docker::GUEST_PORT);
+        }
+        assert_eq!(wanted_ports(&list, Bundled), bundled);
         assert_eq!(wanted_ports(&list, External), vec![30080, 31000, 32000]);
         assert!(wanted_ports(&serde_json::json!({"items": []}), Bundled).is_empty());
     }

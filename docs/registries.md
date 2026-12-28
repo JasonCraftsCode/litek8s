@@ -164,3 +164,51 @@ Failed to pull image "...": gitea.platform.lan refused the credentials the regis
 `bench/registry-e2e.sh` runs a registry:2 with TLS from a private CA and
 Basic auth in a dev cluster and checks that a pod pulls from it only with
 the configuration.
+
+## Authorize Pod images
+
+By default any Pod can use the node cache. To enforce grants, set
+`LITEK8S_IMAGE_TRUST=/etc/litek8s/images/root.json` on **every** agent
+and server running Pods, then restart those processes. Use a separate
+[root and signed policy](install.md#pin-an-offline-host-policy). Here is an
+image-only example with placeholders.
+
+```json
+{
+  "revision": "site-15",
+  "expires": 1800000000,
+  "signer": "<PUBLIC_KEY_HEX>",
+  "grants": [{
+    "cluster": "<KUBE_SYSTEM_UID>",
+    "namespace_uid": "<NAMESPACE_UID>",
+    "service_account_uid": "<SERVICE_ACCOUNT_UID>",
+    "repository": "registry.example.com/team/app",
+    "digest": "sha256:<MANIFEST_HASH>",
+    "revision": "site-15",
+    "expires": 1799999900,
+    "preloaded": true
+  }]
+}
+```
+
+Read the UIDs from `metadata.uid` of the kube-system Namespace, the target
+Namespace and the Pod's ServiceAccount. Restrict who may select that account.
+Each start, including init, sidecar and ephemeral debug containers, checks
+the live identities and the exact repository and digest. Image volumes need
+grants too. A cached image, a shared pull and registry credentials confer no
+grant. The worker checks again after pulling and before starting a created
+container. An API outage, missing identity, stale revision, expired grant or
+revocation blocks new use. Updates are read on demand. Running processes are
+not evicted. This policy covers Kubernetes workloads, excluding direct Docker
+API clients and runtime infrastructure images.
+
+For tags, even with `IfNotPresent`, the node resolves the current platform
+manifest using the built-in registry settings and sends only the immutable
+reference to the runtime. Explicit digest references require that exact
+digest. For sites without a registry, preload images, grant the local manifest
+digest with `preloaded: true` and use `Never`. The bundled store can also
+resolve a local tag with `Never`. Docker and CRI require a digest for that
+mode. The local API server must still be reachable. The bundled store checks
+manifest and config bytes and layer IDs on digest lookup. Protect extracted
+layer directories against host writes. External runtimes own their content
+verification. Do not include pull credentials in grants or scanner output.

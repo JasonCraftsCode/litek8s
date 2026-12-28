@@ -31,7 +31,7 @@ pub mod gorilla;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::hash::{Hash, Hasher};
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -257,7 +257,10 @@ impl Symbols {
         if let Some(id) = self.ids.get(s) {
             return *id;
         }
-        let a: Arc<str> = Arc::from(s);
+        self.insert(Arc::from(s))
+    }
+
+    fn insert(&mut self, a: Arc<str>) -> u32 {
         let id = self.strs.len() as u32;
         self.strs.push(a.clone());
         self.ids.insert(a, id);
@@ -285,6 +288,9 @@ struct Series {
     last_t: i64,
     /// Last sample already in a block (WAL replay skips up to here).
     flushed_t: i64,
+    /// A downsampled bucket can start at the epoch, so last_t == 0
+    /// alone cannot identify a definition with no samples on replay.
+    has_samples: bool,
     /// The last sample is a stale marker.
     ended: bool,
     counter: bool,
@@ -312,12 +318,25 @@ impl Tier {
 struct State {
     /// resolution (ms) → watermark (ms)
     watermarks: BTreeMap<i64, i64>,
+    /// Lower bound after compacting away even the highest series ID.
+    #[serde(default)]
+    next_series_id: u64,
 }
 
 struct Inner {
     syms: Symbols,
-    series: Vec<Option<Series>>,
-    live: usize,
+    /// Blocks, the WAL and connected agents keep persistent IDs. Only
+    /// populated IDs consume space, and iteration stays in ID order.
+    series: BTreeMap<u32, Series>,
+    next_series_id: u64,
+    removed_since_rebuild: usize,
+    /// Only definitions from intact logs can be reclaimed without ever
+    /// seeing a sample. Newly allocated IDs may still be in flight.
+    replayed_until: u64,
+    offline: OfflineBlocks,
+    /// Preserve progress for disabled tiers across state writes so their
+    /// samples are queryable as soon as the tiers are re-enabled.
+    offline_watermarks: BTreeMap<i64, i64>,
     by_hash: HashMap<u64, u32>,
     collisions: HashMap<u64, Vec<u32>>,
     postings: HashMap<(u32, u32), Vec<u32>>,
@@ -379,32 +398,36 @@ fn write_framed(file: &mut File, payload: &[u8]) -> std::io::Result<u64> {
     Ok(rec.len() as u64)
 }
 
-/// The framed records of a log file; a torn tail is cut off.
-fn read_framed(path: &Path) -> Result<Vec<Vec<u8>>> {
-    let mut data = Vec::new();
-    match File::open(path) {
-        Ok(mut f) => {
-            f.read_to_end(&mut data)?;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
-    }
-    let mut out = Vec::new();
+/// Visit the intact prefix, borrowing a single reusable payload buffer.
+/// Return whether the log was intact *before* repairing its torn tail.
+fn for_each_framed(path: &Path, mut visit: impl FnMut(&[u8]) -> Result<()>) -> Result<bool> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let size = file.metadata()?.len();
+    let mut reader = BufReader::new(file);
+    let mut payload = Vec::new();
     let mut pos = 0;
-    while pos + 8 <= data.len() {
-        let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-        let crc = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
-        if pos + 8 + len > data.len() || block::crc(&[&data[pos + 8..pos + 8 + len]]) != crc {
+    while size - pos >= 8 {
+        let mut header = [0; 8];
+        reader.read_exact(&mut header)?;
+        let len = u32::from_le_bytes(header[..4].try_into().unwrap());
+        let crc = u32::from_le_bytes(header[4..].try_into().unwrap());
+        // A torn length field must not cause a multi-gigabyte allocation.
+        if u64::from(len) > size - pos - 8 {
             break;
         }
-        out.push(data[pos + 8..pos + 8 + len].to_vec());
-        pos += 8 + len;
+        payload.resize(len as usize, 0);
+        reader.read_exact(&mut payload)?;
+        if block::crc(&[&payload]) != crc {
+            break;
+        }
+        visit(&payload)?;
+        pos += 8 + u64::from(len);
     }
-    if pos < data.len() {
-        eprintln!("obs: {}: cutting off {} bytes of a torn write", path.display(), data.len() - pos);
-        OpenOptions::new().write(true).open(path)?.set_len(pos as u64)?;
+    if pos < size {
+        eprintln!("obs: {}: cutting off {} bytes of a torn write", path.display(), size - pos);
+        OpenOptions::new().write(true).open(path)?.set_len(pos)?;
     }
-    Ok(out)
+    Ok(pos == size)
 }
 
 fn encode_series(id: u32, labels: &Labels) -> Vec<u8> {
@@ -472,6 +495,84 @@ pub fn downsample(samples: &[(i64, f64)], res: i64, counter: bool) -> Vec<(i64, 
     out
 }
 
+/// Blocks that replay couldn't account for, including temporarily disabled
+/// tiers. Cache one union of IDs so GC needn't reread a large .open file
+/// every maintenance tick. Never cache an incomplete scan.
+#[derive(Default)]
+struct OfflineBlocks {
+    unindexed: HashSet<PathBuf>,
+    files: BTreeMap<PathBuf, (u64, std::time::SystemTime)>,
+    ids: HashSet<u32>,
+}
+
+impl OfflineBlocks {
+    fn refresh(&mut self, dir: &Path, tiers: &[Tier]) -> Result<()> {
+        let loaded: HashSet<_> = tiers.iter().flat_map(|tier| {
+            tier.open.values().map(|b| &b.path).chain(tier.sealed.iter().map(|b| &b.path))
+        }).collect();
+        let mut files = BTreeMap::new();
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if !path.metadata()?.is_dir() {
+                continue;
+            }
+            for entry in std::fs::read_dir(path)? {
+                let path = entry?.path();
+                if loaded.contains(&path) && !self.unindexed.contains(&path) {
+                    continue;
+                }
+                if matches!(path.extension().and_then(|s| s.to_str()), Some("blk" | "open")) {
+                    let metadata = path.metadata()?;
+                    files.insert(path, (metadata.len(), metadata.modified()?));
+                }
+            }
+        }
+        if self.files != files {
+            let mut ids = HashSet::new();
+            for path in files.keys() {
+                if path.extension().is_some_and(|s| s == "open") {
+                    Self::open_ids(path, &mut ids).with_context(|| format!("read {}", path.display()))?;
+                } else {
+                    let block = SealedBlock::parse(path).with_context(|| format!("invalid block {}", path.display()))?;
+                    ids.extend(block.index()?.into_iter().map(|(id, _, _)| id));
+                }
+            }
+            self.files = files;
+            self.ids = ids;
+        }
+        Ok(())
+    }
+
+    /// OpenBlock::open would create a missing file or truncate a torn
+    /// record. Inspect the record headers and checksums read-only instead.
+    fn open_ids(path: &Path, ids: &mut HashSet<u32>) -> Result<()> {
+        let file = File::open(path)?;
+        let mut remaining = file.metadata()?.len();
+        let mut reader = BufReader::new(file);
+        let mut chunk = Vec::new();
+        while remaining != 0 {
+            let mut header = [0; 16];
+            reader.read_exact(&mut header)?;
+            let id = u32::from_le_bytes(header[..4].try_into().unwrap());
+            let len = u32::from_le_bytes(header[12..].try_into().unwrap());
+            let size = u64::from(len) + 20;
+            if size > remaining {
+                bail!("incomplete block record");
+            }
+            chunk.resize(len as usize, 0);
+            reader.read_exact(&mut chunk)?;
+            let mut crc = [0; 4];
+            reader.read_exact(&mut crc)?;
+            if block::crc(&[&header, &chunk]) != u32::from_le_bytes(crc) {
+                bail!("block record checksum mismatch");
+            }
+            ids.insert(id);
+            remaining -= size;
+        }
+        Ok(())
+    }
+}
+
 impl Db {
     pub fn open(config: Config) -> Result<Self> {
         let (dir, temp) = match &config.dir {
@@ -489,7 +590,7 @@ impl Db {
                 (temp.path().to_owned(), Some(temp))
             }
         };
-        let state: State = std::fs::read(dir.join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut state: State = std::fs::read(dir.join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let mut tiers = Vec::new();
         let mut prev_window = 0i64;
         for (i, tc) in config.tiers.iter().enumerate() {
@@ -509,17 +610,20 @@ impl Db {
                 dir: tdir,
                 open: BTreeMap::new(),
                 sealed: Vec::new(),
-                watermark: state.watermarks.get(&res).copied().unwrap_or(0),
+                watermark: state.watermarks.remove(&res).unwrap_or(0),
             });
         }
         let series_path = dir.join("series.log");
-        let series_records = read_framed(&series_path)?;
         let wal_path = dir.join("wal.log");
-        let wal_records = read_framed(&wal_path)?;
+        let mut clean_replay = true;
         let mut inner = Inner {
             syms: Symbols::default(),
-            series: Vec::new(),
-            live: 0,
+            series: BTreeMap::new(),
+            next_series_id: state.next_series_id,
+            removed_since_rebuild: 0,
+            replayed_until: 0,
+            offline: OfflineBlocks::default(),
+            offline_watermarks: state.watermarks,
             by_hash: HashMap::new(),
             collisions: HashMap::new(),
             postings: HashMap::new(),
@@ -535,77 +639,119 @@ impl Db {
             metadata: BTreeMap::new(),
             stats: Stats::default(),
         };
-        for rec in &series_records {
+        let series_intact = for_each_framed(&series_path, |rec| {
             if let Some((id, labels)) = decode_series(rec) {
                 inner.insert_series(id, &labels);
+            } else {
+                clean_replay = false;
             }
-        }
+            Ok(())
+        })?;
+        clean_replay &= series_intact;
         // Blocks: sealed ones, open ones (a stale open file next to its
         // sealed block is the leftover of an interrupted seal).
         for tier in &mut inner.tiers {
             let mut opens = Vec::new();
-            for entry in std::fs::read_dir(&tier.dir)?.flatten() {
+            for entry in std::fs::read_dir(&tier.dir)? {
+                // OfflineBlocks rescans for any files missed here.
+                let Ok(entry) = entry else { continue };
                 let path = entry.path();
                 let name = entry.file_name().to_string_lossy().to_string();
                 if let Some(b) = SealedBlock::parse(&path) {
                     tier.sealed.push(b);
                 } else if let Some(start) = name.strip_suffix(".open").and_then(|s| s.parse::<i64>().ok()) {
-                    opens.push(start);
+                    opens.push((start, entry.metadata()?.len()));
                 } else if name.ends_with(".tmp") {
                     let _ = std::fs::remove_file(&path);
                 }
             }
             tier.sealed.sort_by_key(|b| b.start);
-            for start in opens {
+            for (start, original_size) in opens {
                 let end = start + tier.window;
                 if tier.sealed.iter().any(|b| b.start == start) {
                     let _ = std::fs::remove_file(OpenBlock::path_for(&tier.dir, start));
                     continue;
                 }
-                tier.open.insert(start, OpenBlock::open(&tier.dir, start, end)?);
+                let block = OpenBlock::open(&tier.dir, start, end)?;
+                clean_replay &= block.size() == original_size;
+                tier.open.insert(start, block);
             }
         }
-        // Times of each series from block indexes.
-        let mut times: Vec<(u32, i64, i64, bool)> = Vec::new();
         for (ti, tier) in inner.tiers.iter().enumerate() {
+            let mut note = |id: u32, mint: i64, maxt: i64| {
+                // Even a torn series log must not make a persisted block
+                // ID available to a new definition.
+                inner.next_series_id = inner.next_series_id.max(u64::from(id) + 1);
+                if let Some(s) = inner.series.get_mut(&id) {
+                    s.has_samples = true;
+                    s.first_t = if s.first_t == 0 { mint } else { s.first_t.min(mint) };
+                    s.last_t = s.last_t.max(maxt);
+                    if ti == 0 {
+                        s.flushed_t = s.flushed_t.max(maxt);
+                    }
+                }
+            };
             for b in tier.open.values() {
-                times.extend(b.chunks.iter().map(|c| (c.id, c.mint, c.maxt, ti == 0)));
+                for chunk in &b.chunks {
+                    note(chunk.id, chunk.mint, chunk.maxt);
+                }
             }
             for b in &tier.sealed {
                 match b.index() {
-                    Ok(index) => times.extend(index.into_iter().map(|(id, mint, maxt)| (id, mint, maxt, ti == 0))),
-                    Err(e) => eprintln!("obs: {e:#}"),
-                }
-            }
-        }
-        for (id, mint, maxt, raw) in times {
-            if let Some(Some(s)) = inner.series.get_mut(id as usize) {
-                s.first_t = if s.first_t == 0 { mint } else { s.first_t.min(mint) };
-                s.last_t = s.last_t.max(maxt);
-                if raw {
-                    s.flushed_t = s.flushed_t.max(maxt);
+                    Ok(index) => {
+                        for (id, mint, maxt) in index {
+                            note(id, mint, maxt);
+                        }
+                    }
+                    Err(e) => {
+                        inner.offline.unindexed.insert(b.path.clone());
+                        eprintln!("obs: {e:#}");
+                    }
                 }
             }
         }
         // Replay the WAL into heads.
         let mut replayed = 0usize;
-        for rec in &wal_records {
+        let wal_intact = for_each_framed(&wal_path, |rec| {
             if rec.len() < 12 {
-                continue;
+                clean_replay = false;
+                return Ok(());
             }
             let ts = i64::from_le_bytes(rec[0..8].try_into().unwrap());
             let n = u32::from_le_bytes(rec[8..12].try_into().unwrap()) as usize;
+            clean_replay &= rec.len() == 12 + n * 12;
             for i in 0..n {
                 let at = 12 + i * 12;
                 let Some(s) = rec.get(at..at + 12) else { break };
                 let id = u32::from_le_bytes(s[0..4].try_into().unwrap());
                 let v = f64::from_bits(u64::from_le_bytes(s[4..12].try_into().unwrap()));
-                let flushed = inner.series.get(id as usize).and_then(|s| s.as_ref()).map(|s| s.flushed_t);
+                inner.next_series_id = inner.next_series_id.max(u64::from(id) + 1);
+                let flushed = inner.series.get(&id).map(|s| s.flushed_t);
                 if flushed.is_some_and(|f| ts > f) {
                     inner.push(id, ts, v)?;
                     replayed += 1;
                 }
             }
+            Ok(())
+        })?;
+        clean_replay &= wal_intact;
+        // Retention can remove the last block well before series.log is
+        // rewritten. Only a complete replay proves a definition has no data.
+        if clean_replay {
+            inner.replayed_until = inner.next_series_id;
+        }
+        match inner.offline.refresh(&dir, &inner.tiers) {
+            Ok(()) => {
+                if let Some(&id) = inner.offline.ids.iter().max() {
+                    inner.next_series_id = inner.next_series_id.max(u64::from(id) + 1);
+                }
+                if clean_replay {
+                    let dead = inner.series.iter()
+                        .filter_map(|(&id, s)| (!s.has_samples && !inner.offline.ids.contains(&id)).then_some(id)).collect();
+                    inner.remove_series(dead);
+                }
+            }
+            Err(e) => eprintln!("obs: deferring series cleanup: {e:#}"),
         }
         inner.wal_bytes = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
         if replayed > 0 {
@@ -656,7 +802,7 @@ impl Db {
         if let Some(prev) = inner.sources.get(source) {
             for id in prev {
                 if ids.binary_search(id).is_err() {
-                    let gone = inner.series.get(*id as usize).and_then(|s| s.as_ref()).is_some_and(|s| !s.ended && s.last_t > 0);
+                    let gone = inner.series.get(id).is_some_and(|s| !s.ended && s.last_t > 0);
                     if gone {
                         batch.push((*id, stale()));
                     }
@@ -718,8 +864,8 @@ impl Db {
     pub fn stats(&self) -> Stats {
         let inner = self.inner.lock().unwrap();
         let mut st = inner.stats.clone();
-        st.series = inner.live;
-        st.head_bytes = inner.series.iter().flatten().map(|s| s.head.as_ref().map_or(0, |h| h.heap_bytes() + 80)).sum();
+        st.series = inner.series.len();
+        st.head_bytes = inner.series.values().map(|s| s.head.as_ref().map_or(0, |h| h.heap_bytes() + 80)).sum();
         st.index_bytes = inner.index_bytes();
         st.wal_bytes = inner.wal_bytes;
         st.tiers = inner
@@ -772,10 +918,10 @@ impl Db {
                 cand = Some(ids);
             }
         }
-        let cand = cand.unwrap_or_else(|| (0..inner.series.len() as u32).collect());
+        let cand = cand.unwrap_or_else(|| inner.series.keys().copied().collect());
         cand.into_iter()
             .filter(|id| {
-                let Some(Some(s)) = inner.series.get(*id as usize) else { return false };
+                let Some(s) = inner.series.get(id) else { return false };
                 if s.last_t < mint || (s.first_t > maxt && s.first_t != 0) {
                     return false;
                 }
@@ -788,8 +934,7 @@ impl Db {
     }
 
     fn labels_of(inner: &Inner, id: u32) -> Labels {
-        inner.series[id as usize]
-            .as_ref()
+        inner.series.get(&id)
             .map(|s| s.labels.iter().map(|(n, v)| (inner.syms.str(*n).to_string(), inner.syms.str(*v).to_string())).collect())
             .unwrap_or_default()
     }
@@ -840,7 +985,7 @@ impl Db {
             let set: HashSet<u32> = ids.iter().copied().collect();
             let plan = inner.plan(tier, &set, mint, maxt);
             let labels: Vec<Labels> = ids.iter().map(|id| Self::labels_of(&inner, *id)).collect();
-            let counters: Vec<bool> = ids.iter().map(|id| inner.series[*id as usize].as_ref().is_some_and(|s| s.counter)).collect();
+            let counters: Vec<bool> = ids.iter().map(|id| inner.series[id].counter).collect();
             (plan, ids, labels, counters)
         };
         let mut budget = self.config.max_query_samples;
@@ -926,17 +1071,20 @@ impl Plan {
 
 impl Inner {
     fn insert_series(&mut self, id: u32, labels: &Labels) {
-        let pairs: Box<[(u32, u32)]> = labels.iter().map(|(n, v)| (self.syms.intern(n), self.syms.intern(v))).collect();
-        let h = hash_labels(&pairs);
-        let name = labels.iter().find(|(n, _)| n == "__name__").map(|(_, v)| v.as_str()).unwrap_or("");
-        let counter = self.metadata.get(name).map(|(k, _)| k == "counter" || k == "histogram" || k == "summary").unwrap_or_else(|| counter_name(name));
-        if self.series.len() <= id as usize {
-            self.series.resize_with(id as usize + 1, || None);
-        }
-        if self.series[id as usize].is_some() {
+        if self.series.contains_key(&id) {
             return;
         }
-        for (n, v) in pairs.iter() {
+        let pairs: Box<[(u32, u32)]> = labels.iter().map(|(n, v)| (self.syms.intern(n), self.syms.intern(v))).collect();
+        let name = labels.iter().find(|(n, _)| n == "__name__").map(|(_, v)| v.as_str()).unwrap_or("");
+        let counter = self.metadata.get(name).map(|(k, _)| k == "counter" || k == "histogram" || k == "summary").unwrap_or_else(|| counter_name(name));
+        self.next_series_id = self.next_series_id.max(u64::from(id) + 1);
+        self.index_labels(id, &pairs);
+        self.series.insert(id, Series { labels: pairs, head: None, first_t: 0, last_t: 0, flushed_t: 0, has_samples: false, ended: false, counter });
+    }
+
+    fn index_labels(&mut self, id: u32, pairs: &[(u32, u32)]) {
+        let h = hash_labels(pairs);
+        for (n, v) in pairs {
             let p = self.postings.entry((*n, *v)).or_default();
             if let Err(pos) = p.binary_search(&id) {
                 p.insert(pos, id);
@@ -952,14 +1100,12 @@ impl Inner {
             }
             Some(_) => self.collisions.entry(h).or_default().push(id),
         }
-        self.series[id as usize] = Some(Series { labels: pairs, head: None, first_t: 0, last_t: 0, flushed_t: 0, ended: false, counter });
-        self.live += 1;
     }
 
     fn find(&self, labels: &Labels) -> Option<u32> {
         let pairs: Vec<(u32, u32)> = labels.iter().map(|(n, v)| Some((self.syms.get(n)?, self.syms.get(v)?))).collect::<Option<_>>()?;
         let h = hash_labels(&pairs);
-        let check = |id: u32| self.series.get(id as usize).and_then(|s| s.as_ref()).is_some_and(|s| *s.labels == pairs[..]);
+        let check = |id: u32| self.series.get(&id).is_some_and(|s| *s.labels == pairs[..]);
         if let Some(id) = self.by_hash.get(&h).copied().filter(|id| check(*id)) {
             return Some(id);
         }
@@ -970,11 +1116,11 @@ impl Inner {
         if let Some(id) = self.find(labels) {
             return Some(id);
         }
-        if self.live >= max_series || labels.is_empty() {
+        if self.series.len() >= max_series || self.next_series_id > u64::from(u32::MAX) || labels.is_empty() {
             self.stats.series_refused += 1;
             return None;
         }
-        let id = self.series.len() as u32;
+        let id = self.next_series_id as u32;
         if let Err(e) = write_framed(&mut self.series_log, &encode_series(id, labels)) {
             eprintln!("obs: cannot record a new series: {e}");
             return None;
@@ -984,8 +1130,56 @@ impl Inner {
         Some(id)
     }
 
-    fn remove_series(&mut self, id: u32) {
-        let Some(s) = self.series.get_mut(id as usize).and_then(Option::take) else { return };
+    /// Small batches update postings in place. After enough churn, rebuild
+    /// the symbol-dependent indexes once, avoiding quadratic removals from
+    /// shared posting lists. Only symbol IDs change, never series IDs.
+    fn remove_series(&mut self, dead: Vec<u32>) {
+        if dead.is_empty() {
+            return;
+        }
+        self.series_log_garbage += dead.len();
+        self.stats.series_removed += dead.len() as u64;
+        self.removed_since_rebuild += dead.len();
+        let rebuild = self.removed_since_rebuild * 4 >= self.series.len();
+        for id in dead {
+            if let Some(series) = self.series.remove(&id) {
+                if !rebuild {
+                    self.unindex_labels(id, &series);
+                }
+            }
+        }
+        if rebuild {
+            // Reuse the Arc backing each surviving string. A dense remap
+            // also avoids re-hashing common labels for every series.
+            let old = std::mem::take(&mut self.syms).strs;
+            let mut remap = vec![None; old.len()];
+            self.by_hash = HashMap::new();
+            self.collisions = HashMap::new();
+            self.postings = HashMap::new();
+            self.values = HashMap::new();
+            let mut series = std::mem::take(&mut self.series);
+            for (&id, s) in &mut series {
+                for (name, value) in &mut s.labels {
+                    for symbol in [name, value] {
+                        let i = *symbol as usize;
+                        *symbol = *remap[i].get_or_insert_with(|| self.syms.insert(old[i].clone()));
+                    }
+                }
+                self.index_labels(id, &s.labels);
+            }
+            self.series = series;
+            self.removed_since_rebuild = 0;
+        }
+        self.sources.retain(|_, ids| {
+            ids.retain(|id| self.series.contains_key(id));
+            if ids.capacity() > ids.len() * 4 {
+                ids.shrink_to_fit();
+            }
+            !ids.is_empty()
+        });
+    }
+
+    fn unindex_labels(&mut self, id: u32, s: &Series) {
         for (n, v) in s.labels.iter() {
             if let Some(p) = self.postings.get_mut(&(*n, *v)) {
                 if let Ok(pos) = p.binary_search(&id) {
@@ -1013,13 +1207,11 @@ impl Inner {
         } else if let Some(c) = self.collisions.get_mut(&h) {
             c.retain(|x| *x != id);
         }
-        self.live -= 1;
-        self.series_log_garbage += 1;
-        self.stats.series_removed += 1;
     }
 
     fn index_bytes(&self) -> usize {
-        let series: usize = self.series.iter().map(|s| 8 + s.as_ref().map_or(0, |s| 64 + s.labels.len() * 8)).sum();
+        let series = self.series.len() * std::mem::size_of::<(u32, Series)>()
+            + self.series.values().map(|s| std::mem::size_of_val(&*s.labels)).sum::<usize>();
         let postings: usize = self.postings.values().map(|p| 48 + p.capacity() * 4).sum();
         let values: usize = self.values.values().map(|v| 40 + v.capacity() * 4).sum();
         series + postings + values + self.by_hash.len() * 24 + self.syms.bytes()
@@ -1044,7 +1236,7 @@ impl Inner {
 
     fn push(&mut self, id: u32, ts: i64, v: f64) -> Result<()> {
         let window = self.tiers[0].window;
-        let Some(Some(s)) = self.series.get_mut(id as usize) else { return Ok(()) };
+        let Some(s) = self.series.get_mut(&id) else { return Ok(()) };
         if ts <= s.last_t {
             self.stats.samples_out_of_order += 1;
             return Ok(());
@@ -1053,15 +1245,18 @@ impl Inner {
             Some(h) => h.count() >= HEAD_MAX || h.first_t().div_euclid(window) != ts.div_euclid(window),
             None => false,
         };
-        if cut {
+        let s = if cut {
             self.cut_head(id)?;
-        }
-        let Some(Some(s)) = self.series.get_mut(id as usize) else { return Ok(()) };
+            self.series.get_mut(&id).context("series missing after cutting its head")?
+        } else {
+            s
+        };
         s.head.get_or_insert_with(Default::default).push(ts, v);
         if s.first_t == 0 {
             s.first_t = ts;
         }
         s.last_t = ts;
+        s.has_samples = true;
         s.ended = is_stale(v);
         self.stats.samples_appended += 1;
         Ok(())
@@ -1069,7 +1264,7 @@ impl Inner {
 
     /// Move a series' head chunk into its window's open block.
     fn cut_head(&mut self, id: u32) -> Result<()> {
-        let Some(Some(s)) = self.series.get_mut(id as usize) else { return Ok(()) };
+        let Some(s) = self.series.get_mut(&id) else { return Ok(()) };
         let Some(head) = s.head.take() else { return Ok(()) };
         if head.count() == 0 {
             return Ok(());
@@ -1093,7 +1288,7 @@ impl Inner {
     }
 
     fn checkpoint(&mut self, now: i64) -> Result<()> {
-        let ids: Vec<u32> = self.series.iter().enumerate().filter(|(_, s)| s.as_ref().is_some_and(|s| s.head.is_some())).map(|(i, _)| i as u32).collect();
+        let ids: Vec<u32> = self.series.iter().filter_map(|(&id, s)| s.head.is_some().then_some(id)).collect();
         for id in ids {
             self.cut_head(id)?;
         }
@@ -1111,7 +1306,9 @@ impl Inner {
     }
 
     fn save_state(&self, dir: &Path) -> Result<()> {
-        let state = State { watermarks: self.tiers.iter().skip(1).map(|t| (t.res, t.watermark)).collect() };
+        let mut watermarks = self.offline_watermarks.clone();
+        watermarks.extend(self.tiers.iter().skip(1).map(|t| (t.res, t.watermark)));
+        let state = State { watermarks, next_series_id: self.next_series_id };
         let tmp = dir.join("state.json.tmp");
         let mut f = File::create(&tmp)?;
         f.write_all(&serde_json::to_vec(&state)?)?;
@@ -1122,6 +1319,13 @@ impl Inner {
     }
 
     fn seal_and_downsample(&mut self, now: i64, dir: &Path) -> Result<()> {
+        // An unreadable block may have been removed manually while still
+        // awaiting downsampling. Don't let that stale path block maintenance.
+        if !self.offline.unindexed.is_empty() {
+            for tier in &mut self.tiers {
+                tier.sealed.retain(|b| !self.offline.unindexed.contains(&b.path) || b.path.try_exists().unwrap_or(true));
+            }
+        }
         for ti in 0..self.tiers.len() {
             loop {
                 let tier = &self.tiers[ti];
@@ -1170,7 +1374,7 @@ impl Inner {
                 }
                 i += 1;
             }
-            let counter = self.series.get(id as usize).and_then(|s| s.as_ref()).is_some_and(|s| s.counter);
+            let counter = self.series.get(&id).is_some_and(|s| s.counter);
             samples.sort_by_key(|s| s.0);
             samples.dedup_by_key(|s| s.0);
             let points = downsample(&samples, res, counter);
@@ -1212,10 +1416,7 @@ impl Inner {
             let cutoff = now - tier.retention;
             tier.sealed.retain(|b| {
                 let expired = b.end <= cutoff && b.end <= next_wm;
-                if expired {
-                    let _ = std::fs::remove_file(&b.path);
-                }
-                !expired
+                !expired || std::fs::remove_file(&b.path).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
             });
         }
     }
@@ -1224,24 +1425,47 @@ impl Inner {
     /// a quarter of it is garbage.
     fn gc_series(&mut self, now: i64, dir: &Path) -> Result<()> {
         let longest = self.tiers.iter().map(|t| t.retention + t.window).max().unwrap_or(0);
-        let dead: Vec<u32> = self
-            .series
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.as_ref().is_some_and(|s| s.head.is_none() && s.last_t > 0 && s.last_t < now - longest))
-            .map(|(i, _)| i as u32)
+        let cutoff = now - longest;
+        let mut dead: HashSet<_> = self.series.iter()
+            .filter_map(|(&id, s)| {
+                let eligible = if s.has_samples { s.last_t < cutoff } else { u64::from(id) < self.replayed_until };
+                (s.head.is_none() && eligible).then_some(id)
+            })
             .collect();
-        for id in dead {
-            self.remove_series(id);
+        if !dead.is_empty() {
+            // Retry unreadable indexes until repaired or removed by retention.
+            if self.offline.refresh(dir, &self.tiers).is_err() {
+                return Ok(());
+            }
+            dead.retain(|id| !self.offline.ids.contains(id));
+            // Normally retention has removed every such block. A coarse
+            // window can still await its watermark, or an unlink can fail.
+            for tier in &self.tiers {
+                for (_, block) in tier.open.range(..cutoff) {
+                    for chunk in &block.chunks {
+                        dead.remove(&chunk.id);
+                    }
+                }
+                for block in tier.sealed.iter().take_while(|b| b.start < cutoff) {
+                    if self.offline.unindexed.contains(&block.path) {
+                        continue; // Accounted for by the scan above if still on disk.
+                    }
+                    for (id, _, _) in block.index()? {
+                        dead.remove(&id);
+                    }
+                }
+            }
+            self.remove_series(dead.into_iter().collect());
         }
-        if self.series_log_garbage > 1000 && self.series_log_garbage * 4 > self.live {
+        if self.series_log_garbage > 1000 && self.series_log_garbage * 4 > self.series.len() {
+            // Persist the high-water mark before removing the old log, so
+            // a restart cannot recycle an ID even when no series survive.
+            self.save_state(dir)?;
             let tmp = dir.join("series.log.tmp");
             let mut f = File::create(&tmp)?;
-            for id in 0..self.series.len() as u32 {
-                if self.series[id as usize].is_some() {
-                    let labels = Db::labels_of(self, id);
-                    write_framed(&mut f, &encode_series(id, &labels))?;
-                }
+            for &id in self.series.keys() {
+                let labels = Db::labels_of(self, id);
+                write_framed(&mut f, &encode_series(id, &labels))?;
             }
             f.sync_all()?;
             std::fs::rename(&tmp, dir.join("series.log"))?;
@@ -1286,7 +1510,7 @@ impl Inner {
             let heads = if ti == 0 {
                 ids.iter()
                     .filter_map(|id| {
-                        let h = self.series.get(*id as usize)?.as_ref()?.head.as_ref()?;
+                        let h = self.series.get(id)?.head.as_ref()?;
                         (h.last_t() >= mint && h.first_t() <= maxt).then(|| (*id, h.encode()))
                     })
                     .collect()
@@ -1408,6 +1632,338 @@ mod tests {
         let db = Db::open(config(dir.path())).unwrap();
         let got = db.select(&[Matcher::eq("pod", "a")], t0, t0 + 3_100_000, 10_000).unwrap();
         assert_eq!(got[0].samples.len(), 301);
+    }
+
+    #[test]
+    fn clean_restart_frees_expired_definitions_without_reusing_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.tiers.truncate(1);
+        cfg.max_series = 2;
+        let db = Db::open(cfg.clone()).unwrap();
+        let now = now_ms();
+        db.append("old", now - 86_400_000, vec![(labels("g", "old"), 1.)]).unwrap();
+        db.flush().unwrap();
+        db.maintain(now).unwrap();
+        assert_eq!(db.stats().series, 0);
+        db.append("new", now, vec![(labels("g", "live"), 2.)]).unwrap();
+        drop(db);
+
+        let db = Db::open(cfg).unwrap();
+        assert_eq!(db.stats().series, 1);
+        assert_eq!(db.series_id(labels("g", "live")), Some(1));
+        assert_eq!(db.series_id(labels("g", "other")), Some(2));
+        assert_eq!(db.series_id(labels("g", "old")), None);
+    }
+
+    #[test]
+    fn temporarily_disabling_a_tier_preserves_its_series_and_samples() {
+        const HOUR: i64 = 3_600_000;
+        const COUNT: usize = 1001; // Enough garbage to trigger a series.log rewrite.
+        let midnight = now_ms() / (24 * HOUR) * (24 * HOUR);
+        let now = midnight + 8 * HOUR;
+        // The final raw window of yesterday seals the 1m block. Today's
+        // first raw window leaves the corresponding 1m block open.
+        for ts in [midnight - HOUR, midnight + HOUR] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = config(dir.path());
+            cfg.tiers.truncate(2);
+            let db = Db::open(cfg.clone()).unwrap();
+            let samples = (0..COUNT).map(|i| (labels("g", &i.to_string()), i as f64)).collect();
+            db.append("n", ts, samples).unwrap();
+            db.flush().unwrap();
+            db.maintain(now).unwrap();
+            let stats = db.stats();
+            assert_eq!(stats.tiers[0].blocks, 0);
+            assert_eq!(stats.tiers[1].blocks, 1);
+            drop(db);
+
+            let mut short = cfg.clone();
+            short.tiers.truncate(1);
+            let db = Db::open(short).unwrap();
+            db.maintain(now).unwrap();
+            assert_eq!(db.stats().series, COUNT);
+            drop(db);
+
+            let db = Db::open(cfg).unwrap();
+            let rows = db.select(&[], ts, now, 60_000).unwrap();
+            assert_eq!(rows.len(), COUNT);
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(row.labels, labels("g", &i.to_string()));
+                assert_eq!(row.samples, [(ts, i as f64)]);
+            }
+        }
+    }
+
+    #[test]
+    fn dropping_the_third_tier_still_reclaims_ephemeral_series() {
+        const HOUR: i64 = 3_600_000;
+        const DAY: i64 = 24 * HOUR;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.max_series = 4;
+        let db = Db::open(cfg.clone()).unwrap();
+        // Last raw window on either side of a 10-day boundary. Only a
+        // sealed and an open 600s block survive the shorter retentions.
+        let boundary = (now_ms() / (10 * DAY) - 1) * (10 * DAY);
+        let sealed = boundary - HOUR;
+        let open = boundary + DAY - HOUR;
+        db.append("a", sealed, vec![(labels("g", "sealed"), 1.)]).unwrap();
+        db.append("b", open, vec![(labels("g", "open"), 2.)]).unwrap();
+        db.flush().unwrap();
+        db.maintain(boundary + 5 * DAY).unwrap();
+        assert_eq!(db.stats().tiers.iter().map(|t| t.blocks).collect::<Vec<_>>(), [0, 0, 2]);
+        drop(db);
+
+        let mut short = cfg.clone();
+        short.tiers.truncate(2);
+        let db = Db::open(short).unwrap();
+        for i in 0..5 {
+            let ts = boundary + (6 + i * 4) * DAY - HOUR;
+            // Also age new samples of both protected IDs out of the active tiers.
+            db.append("n", ts, vec![
+                (labels("g", "sealed"), 3.), (labels("g", "open"), 4.), (labels("g", &format!("pod-{i}")), 5.),
+            ]).unwrap();
+            db.flush().unwrap();
+            db.maintain(ts + 4 * DAY).unwrap();
+            let stats = db.stats();
+            assert_eq!((stats.blocks, stats.series, stats.series_refused), (0, 2, 0));
+            assert_eq!(stats.series_removed, (i + 1) as u64);
+        }
+        drop(db);
+
+        let db = Db::open(cfg).unwrap();
+        assert_eq!(db.select(&[], sealed, open, 600_000).unwrap(), [
+            SeriesData { labels: labels("g", "sealed"), samples: vec![(sealed, 1.)] },
+            SeriesData { labels: labels("g", "open"), samples: vec![(open, 2.)] },
+        ]);
+    }
+
+    #[test]
+    fn gc_resumes_when_an_unreadable_block_disappears() {
+        const DAY: i64 = 86_400_000;
+        let now = now_ms();
+        for path in ["raw/0-7200000.blk", "600s/0-864000000.blk", "600s/0.open"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = config(dir.path());
+            cfg.tiers.truncate(1);
+            let db = Db::open(cfg.clone()).unwrap();
+            db.append("n", now - 2 * DAY, vec![(labels("g", "old"), 1.)]).unwrap();
+            db.flush().unwrap();
+            drop(db);
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"torn").unwrap();
+            let db = Db::open(cfg).unwrap();
+            if path.parent().unwrap().ends_with("600s") {
+                db.maintain(now).unwrap();
+                assert_eq!(db.stats().series, 1);
+                assert_eq!(std::fs::read(&path).unwrap(), b"torn");
+                std::fs::remove_file(&path).unwrap();
+            }
+            // Retention itself removes the expired configured block.
+            db.maintain(now).unwrap();
+            assert!(!path.exists());
+            assert_eq!(db.stats().series, 0);
+        }
+    }
+
+    #[test]
+    fn removing_an_unreadable_pending_block_releases_only_replayed_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path());
+        let db = Db::open(cfg.clone()).unwrap();
+        assert_eq!(db.series_id(labels("g", "old")), Some(0));
+        drop(db);
+        let path = dir.path().join("raw/0-7200000.blk");
+        std::fs::write(&path, b"torn").unwrap();
+        let db = Db::open(cfg).unwrap();
+        assert_eq!(db.stats().series, 1);
+        assert_eq!(db.series_id(labels("g", "new")), Some(1));
+        std::fs::remove_file(path).unwrap();
+        db.maintain(now_ms()).unwrap();
+        assert_eq!(db.stats().series, 1);
+        assert_eq!(db.series_id(labels("g", "new")), Some(1));
+    }
+
+    #[test]
+    fn gc_waits_for_an_old_downsampled_block_to_leave_the_store() {
+        const HOUR: i64 = 3_600_000;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.tiers.truncate(2);
+        let midnight = now_ms() / (24 * HOUR) * (24 * HOUR) - 6 * 24 * HOUR;
+        let ts = midnight + HOUR;
+        let now = midnight + 5 * 24 * HOUR;
+        let db = Db::open(cfg.clone()).unwrap();
+        db.append("old", ts, vec![(labels("g", "old"), 42.)]).unwrap();
+        db.flush().unwrap();
+        db.maintain(now).unwrap();
+        // The raw window is gone but the 1m tier has not reached midnight.
+        assert_eq!(db.stats().series, 1);
+        assert_eq!(db.inner.lock().unwrap().tiers[1].open.len(), 1);
+        drop(db);
+
+        let db = Db::open(cfg).unwrap();
+        assert_eq!(db.select(&[], ts, now, 60_000).unwrap(), [
+            SeriesData { labels: labels("g", "old"), samples: vec![(ts, 42.)] }
+        ]);
+        db.append("end", midnight + 23 * HOUR, vec![(labels("g", "end"), 1.)]).unwrap();
+        db.flush().unwrap();
+        db.maintain(now).unwrap();
+        assert_eq!(db.stats().blocks, 0);
+        assert_eq!(db.stats().series, 0);
+        assert!(db.inner.lock().unwrap().syms.strs.is_empty());
+    }
+
+    #[test]
+    fn restart_preserves_a_downsampled_bucket_at_the_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path());
+        let db = Db::open(cfg.clone()).unwrap();
+        db.append("n", 1, vec![(labels("g", "a"), 1.)]).unwrap();
+        db.flush().unwrap();
+        db.maintain(8 * 3_600_000).unwrap();
+        assert_eq!(db.stats().tiers[0].blocks, 0);
+        drop(db);
+        let db = Db::open(cfg).unwrap();
+        assert_eq!(db.stats().series, 1);
+        assert_eq!(db.inner.lock().unwrap().series[&0].last_t, 0);
+    }
+
+    #[test]
+    fn damaged_replay_preserves_definitions_without_visible_samples() {
+        for damaged in ["raw/0-7200000.blk", "raw/0.open", "wal.log"] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Db::open(config(dir.path())).unwrap();
+            assert_eq!(db.series_id(labels("g", "a")), Some(0));
+            drop(db);
+            std::fs::write(dir.path().join(damaged), b"torn").unwrap();
+            let db = Db::open(config(dir.path())).unwrap();
+            assert_eq!(db.stats().series, 1, "{damaged}");
+            assert_eq!(db.series_id(labels("g", "a")), Some(0));
+        }
+    }
+
+    #[test]
+    fn index_counts_live_series_storage_without_allocating_empty_slots() {
+        let db = Db::open(Config::default()).unwrap();
+        let mut inner = db.inner.lock().unwrap();
+        inner.insert_series(1_000_000, &labels("g", "first"));
+        let bytes = inner.index_bytes();
+        assert!((std::mem::size_of::<(u32, Series)>()..4096).contains(&bytes));
+        inner.insert_series(u32::MAX, &labels("g", "last"));
+        assert!(inner.index_bytes() >= bytes + std::mem::size_of::<(u32, Series)>());
+        assert_eq!(inner.get_or_create(&labels("g", "overflow"), 10), None);
+        assert_eq!(inner.find(&labels("g", "last")), Some(u32::MAX));
+    }
+
+    #[test]
+    fn streaming_frames_repair_only_the_torn_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames");
+        let good = [vec![1; 32 * 1024], vec![], vec![2; 16]];
+        for tail in [b"short".to_vec(), vec![0xff; 8], vec![3, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3]] {
+            let mut file = File::create(&path).unwrap();
+            for payload in &good {
+                write_framed(&mut file, payload).unwrap();
+            }
+            let prefix = file.metadata().unwrap().len();
+            file.write_all(&tail).unwrap();
+            drop(file);
+            for intact in [false, true] {
+                let mut count = 0;
+                let clean = for_each_framed(&path, |rec| {
+                    assert_eq!(rec, good[count]);
+                    count += 1;
+                    Ok(())
+                }).unwrap();
+                assert_eq!(clean, intact);
+                assert_eq!(count, good.len());
+                assert_eq!(path.metadata().unwrap().len(), prefix);
+            }
+        }
+    }
+
+    #[test]
+    fn torn_series_log_cannot_alias_block_or_wal_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(dir.path());
+        let db = Db::open(cfg.clone()).unwrap();
+        let now = now_ms();
+        assert_eq!(db.series_id(labels("g", "unused")), Some(0));
+        let path = dir.path().join("series.log");
+        let prefix = path.metadata().unwrap().len();
+        db.append("block", now - 10_000, vec![(labels("g", "block"), 1.)]).unwrap();
+        db.flush().unwrap();
+        db.append("wal", now, vec![(labels("g", "wal"), 2.)]).unwrap();
+        drop(db);
+        OpenOptions::new().write(true).open(&path).unwrap().set_len(prefix + 2).unwrap();
+
+        let db = Db::open(cfg.clone()).unwrap();
+        assert_eq!(path.metadata().unwrap().len(), prefix);
+        assert_eq!(db.stats().series, 1, "unclean replay preserves the unused definition");
+        let id = db.series_id(labels("g", "new")).unwrap();
+        assert_eq!(id, 3);
+        db.append_ids("new", now + 10_000, &[(id, 3.)]).unwrap();
+        drop(db);
+        let db = Db::open(cfg).unwrap();
+        assert_eq!(db.select(&[], now - 10_000, now + 10_000, 10_000).unwrap(), [
+            SeriesData { labels: labels("g", "new"), samples: vec![(now + 10_000, 3.)] }
+        ]);
+    }
+
+    #[test]
+    fn churn_reclaims_slots_and_symbols_without_renumbering_blocks_or_wal() {
+        const HOUR: i64 = 3_600_000;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.tiers.truncate(1);
+        let now = now_ms() / (2 * HOUR) * (2 * HOUR) + HOUR;
+        let sealed = now - 2 * HOUR;
+        let open = now - 10_000;
+        let db = Db::open(cfg.clone()).unwrap();
+        let churn = |batch: usize| {
+            let old = (0..1100).map(|i| (labels("discard", &format!("gone-{batch}-{i}")), i as f64)).collect();
+            db.append("old", now - 48 * HOUR + batch as i64 * 10_000, old).unwrap();
+        };
+        churn(0);
+        db.append("keep", sealed, vec![(labels("g", "first"), 1.)]).unwrap();
+        db.append("keep", open, vec![(labels("g", "first"), 2.), (labels("g", "second"), 3.)]).unwrap();
+        let first = db.series_id(labels("g", "first")).unwrap();
+        let second = db.series_id(labels("g", "second")).unwrap();
+        assert_eq!((first, second), (1100, 1101));
+        db.flush().unwrap();
+        let full = db.stats().index_bytes;
+        db.maintain(now).unwrap();
+        for batch in 1..=3 {
+            churn(batch);
+            db.flush().unwrap();
+            db.maintain(now).unwrap();
+            let inner = db.inner.lock().unwrap();
+            assert_eq!(inner.series.len(), 2);
+            assert_eq!(inner.series_log_garbage, 0);
+            assert!(inner.index_bytes() < full / 10);
+            assert!(inner.syms.get("discard").is_none());
+            assert_eq!(inner.syms.strs.len(), 5);
+            assert_eq!(inner.find(&labels("g", "first")), Some(first));
+            assert_eq!(inner.find(&labels("g", "second")), Some(second));
+            assert_eq!(inner.tiers[0].sealed.len(), 1);
+            assert_eq!(inner.tiers[0].open.len(), 1);
+        }
+        db.append_ids("keep", now, &[(first, 4.), (second, 5.)]).unwrap();
+        let matcher = Matcher::new("pod", MatchOp::Re, "first|second").unwrap();
+        let expected = [
+            SeriesData { labels: labels("g", "first"), samples: vec![(sealed, 1.), (open, 2.), (now, 4.)] },
+            SeriesData { labels: labels("g", "second"), samples: vec![(open, 3.), (now, 5.)] },
+        ];
+        assert_eq!(db.select(std::slice::from_ref(&matcher), sealed, now, 10_000).unwrap(), expected);
+        drop(db);
+        let db = Db::open(cfg).unwrap();
+        assert_eq!(db.select(&[matcher], sealed, now, 10_000).unwrap(), expected);
+        assert_eq!(db.series_id(labels("g", "first")), Some(first));
+        assert_eq!(db.series_id(labels("g", "second")), Some(second));
+        assert_eq!(db.series_id(labels("g", "next")), Some(4402));
     }
 
     #[test]

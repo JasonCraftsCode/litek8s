@@ -4,6 +4,170 @@ The built-in runtime, networking and policy remain the default. Privileged Linux
 
 The API server and its agents must use the same Pod network and policy profile. Litek8s assigns each node its Pod CIDR. Configure the selected network to allocate only from that CIDR and route between nodes. Litek8s continues to serve Kubernetes DNS and manage its Service proxy. Keep external Service proxies disabled with these profiles.
 
+## Standalone crun monitor
+
+Linux release archives and guest images place `litek8s-shim` beside
+`litek8s`. Install the matching pair together on crun nodes and Docker API
+hosts. A controller without local workloads can run by itself. The agent
+starts one monitor per container for logs, attach and exit status. Missing
+or non-executable monitors cause a launch error. The agent never searches
+`PATH` or runs the full server as a substitute.
+
+Running monitors survive agent restarts and upgrades. New containers use
+the installed executable. To check a running monitor, read `shim.pid` in
+the container bundle and run `readlink /proc/<pid>/exe`. An old monitor can
+show a deleted inode after an atomic upgrade.
+
+For crun Pods, new sandbox and container metadata selects the standalone
+monitor with state version 1. Before creating the workload the helper
+publishes `monitor.json` in its bundle. This binds the sandbox, container
+ID and attempt to a PID, boot ID, process start time and executable device
+and inode. In a shared PID namespace the sandbox directory holds the
+corresponding record for PID 1. Keep these records with the bundles.
+The agent rejects unknown versions and mismatched attempts. Restore a
+compatible binary pair before retrying. Never delete a record to force a
+restart.
+
+While the helper publishes its owner, the attempt stays in inventory and
+blocks duplicate starts. After a lost launch reply the agent reuses the
+attempt only if its labels and resolved image digest still match. Moving
+a tag to another image invalidates the retry even if the Pod spec is unchanged.
+
+The agent can still adopt older PID-only monitors. Replacing or rolling back
+the installed pair changes future starts. Running helpers keep their original
+executable until they exit. Drain the node to replace them immediately.
+A v1 monitor owns log and exit collection. If it dies, the agent stops the
+remaining workload, waits for its cgroup to empty, removes stale crun state
+and releases the root filesystem and subPath mounts. Logs remain available.
+An attempt with no recorded status reports exit code 255. Live attach and
+TTY resize use the v1 socket. Older host monitors provide log follow only.
+
+### Container logs and attach sessions
+
+Set these environment variables on the node agent or built-in Docker service.
+They apply when a container starts, including in bundled microVM guests.
+Invalid settings fail the launch. Running monitors keep their settings.
+
+| Variable | Default | Range |
+|---|---|---|
+| `LITEK8S_CONTAINER_LOG_MAX_SIZE` | `10Mi` | 64 KiB to 64 MiB, in bytes or with `Ki` or `Mi` |
+| `LITEK8S_CONTAINER_LOG_MAX_FILES` | `2` | 1–32 including the active file, up to 64 MiB total |
+| `LITEK8S_CONTAINER_LOG_PARTIAL_FLUSH_INTERVAL` | `500ms` | 100 ms to 60 s, or `0s` to disable |
+| `LITEK8S_ATTACH_IDLE_TIMEOUT` | `4h` | 1 s to 168 h, or `0s` to disable |
+
+Use whole numbers with `ms`, `s`, `m` or `h` for durations. Each output stream
+flushes a partial CRI record after the configured pause. Newlines and live
+attach output remain immediate. A client that cannot receive queued output
+for 60 seconds is disconnected even if idle expiry is disabled. Attach
+deadlines apply to the monitor socket, including Docker and guest attach.
+They do not change exec timeouts.
+
+The monitor rotates `log` to `log.1`, then `log.2` and so on. On exit it
+waits up to five seconds to sync the active log before writing `exit.json`.
+The latest monitor error is recorded in `shim.error` in the bundle.
+
+For external rotation on a Linux node, rename the active file from the
+container bundle directory, then connect to the owner-only socket in that
+directory. For example, with `socat` installed and a unique archive name,
+
+```sh
+mv log "archived-$(date +%s)" && test "$(socat -T 5 - UNIX-CONNECT:reopen.sock </dev/null)" = ok
+```
+
+Only compress or delete the renamed file after receiving `ok`. A failed
+reopen leaves the original descriptor active. External archives are outside
+the built-in retention policy and log history. Guest sockets are inside the
+VM. A node-side rotator cannot directly reopen guest logs.
+
+On cgroup v2 the monitor records increases in `oom_kill` in `oom.json` beside
+the log, even when the main process survives. The node's ten-second pressure
+sample reports increases for active containers as `OOMKill` Pod warnings
+when events are enabled. A short-lived attempt may exit between samples.
+The counters identify a cgroup and cannot identify the exact victim.
+
+## RuntimeClass
+
+A Pod without `runtimeClassName` uses the node's configured default runtime. A named `RuntimeClass` passes its `handler` to a CRI node, where that handler must be configured in the external runtime. Nodes running crun or Docker accept `crun` or `docker`, respectively. If the handler is unavailable on the assigned node, sandbox creation fails and the agent emits `FailedCreatePodSandBox`. Set `scheduling.nodeSelector` on the class to select nodes that offer its handler. The agent checks the selectors before creating a sandbox, including for directly bound Pods.
+
+The scheduler includes CPU, memory, and extended-resource overhead in fit checks. ResourceQuota charges fixed overhead for the Pod resources the quota tracks.
+
+### Dedicated microVM test profile
+
+On privileged Linux amd64, install the matching guest assets and Dragonball helper, then start the agent with `--enable-microvm` and the built-in crun network, policy, and Service dataplane. The agent verifies the installed assets and checks KVM, TAP, and cgroup v2 before it enables the `microvm` handler. For development artifacts, `--microvm-assets` and `--microvm-helper` accept absolute paths.
+
+After preflight succeeds, an administrator can set the protected Node label `litek8s.dev.node-restriction.kubernetes.io/microvm=true`. Use that label in the `scheduling.nodeSelector` of the RuntimeClass whose handler is `microvm`. The agent checks the live label before launching a new sandbox, including on directly bound Pods. The control plane removes the label when the agent disables microVM support or reports that preflight is no longer valid. After the node recovers, an administrator can grant eligibility again.
+
+On a fresh server with the Linux amd64 package installed, enable the local agent.
+
+```sh
+sudo litek8s install server --enable-microvm
+```
+
+In the test cluster’s admin context, set `NODE` to the name of the node that passed preflight. Create the class and add `runtimeClassName: microvm` to the Pod spec or a Deployment’s `spec.template.spec`.
+
+```sh
+kubectl label node "$NODE" litek8s.dev.node-restriction.kubernetes.io/microvm=true
+kubectl apply -f - <<'YAML'
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: microvm
+handler: microvm
+scheduling:
+  nodeSelector:
+    litek8s.dev.node-restriction.kubernetes.io/microvm: "true"
+YAML
+```
+
+Check that the container ID starts with `microvm://` and the boot ID differs from the host’s. For an image with `cat`, use `kubectl exec "$POD" -- cat /proc/sys/kernel/random/boot_id`. If the class is unavailable, check the Pod events and node label. The agent never substitutes a process container for the VM.
+
+The test profile uses one VM per Pod. It accepts disk-backed and memory-backed `emptyDir`, projected Pod files, and filesystem claims with built-in local storage. Memory-backed volumes are guest tmpfs mounts shared by the Pod's containers across container restarts. Their size is capped by the guest memory budget, the effective Pod memory limit, and the volume's `sizeLimit` when set. The profile rejects host namespaces, privileged containers, host devices, custom sysctls, AppArmor and SELinux settings, `Localhost` seccomp profiles, mount propagation, `hostPath`, CSI, image volumes, and generic ephemeral volumes. In-place resize is outside this test profile. Drain the microVM Pods before disabling the backend or replacing its release assets.
+
+Admission records the dedicated handler. Deleting the RuntimeClass or recreating it with another handler cannot move a replacement sandbox to that handler. A dedicated guest keeps its first sandbox ID and Pod UID for the entire boot, including after a failed setup.
+
+Either `litek8s.dev/run-id` or `litek8s.dev/attempt-id` marks a Pod as an [agent run](specs/16j-agent-runs.md). It requires a dedicated RuntimeClass with handler `microvm`. The node also requires the bundled backend and the untrusted workload guard. The annotations grant no authority. Real untrusted agent runs still require qualification of host policy and TAP egress enforcement.
+
+### Shared microVM test profile
+
+The `microvm-shared` handler assigns separate Pod sandboxes to one guest per eligible node and group. Shared mode is for trusted services. Use the protected microVM node label in the class selector, and pin both revisions of a Deployment to the same node for a rollout in the existing guest.
+
+An administrator defines a group by creating a RuntimeClass with `handler: microvm-shared` and these annotations.
+
+| Annotation | Value |
+| --- | --- |
+| `litek8s.dev/microvm-shared-namespace-uid` | The UID from the authorized Namespace's `metadata.uid`. |
+| `litek8s.dev/microvm-shared-cpu` | A positive CPU quantity in whole millicores up to 255 CPUs, such as `1500m`. |
+| `litek8s.dev/microvm-shared-memory` | A positive memory quantity in whole bytes, such as `512Mi`. |
+| `litek8s.dev/microvm-shared-idle-seconds` | The idle retention period in seconds. Use `0` to reap a guest as soon as it is empty. |
+
+The guest enforces the group’s CPU and memory limits on all member containers together. The guest supervisor and shims run outside that pool. A member can consume unused capacity up to its own limits, so set per-container limits to protect neighboring workloads.
+
+The RuntimeClass UID and Namespace UID identify the group. The grant and limits are immutable. Changing them requires a new RuntimeClass. Recreating the Namespace requires a new grant, even when its name stays the same. Admission denies shared microVM Pods in namespaces labeled `litek8s.dev/isolation: untrusted` or `litek8s.dev/isolation: isolated`.
+
+The shared guest network uses one IPv4 VEPA macvlan per Pod. It requires MAC learning and hairpin forwarding on the host TAP bridge port, delivery for member MAC addresses through virtio-net, and host NetworkPolicy enforcement for bridged traffic between Pods on the same TAP.
+
+Size the group for active replicas plus the Deployment's surge. If a Pod has no effective workload request for CPU or memory, it reserves 25m CPU or 16 MiB memory for the omitted resource, plus any fixed overhead. The scheduler charges the group once per node, including while the guest stays warm. The host CPU reservation is the group capacity with a minimum of 250m. Round the memory capacity up to a whole MiB, add 64 MiB for the guest system with a minimum guest size of 256 MiB, then add 64 MiB for the host helper. For example, a 96 MiB group reserves 320 MiB on the node. The node agent reports live reservations in the Node annotation `litek8s.dev/microvm-shared-reservations`. After guest teardown, allow one heartbeat for the scheduler to see released capacity. A VM failure affects every Pod in that group on the node.
+
+### Inspect and maintain microVM nodes
+
+Guest protocol v2 checks the guest boot ID on every sandbox operation, including streams. The VMM control protocol remains at version 1. Drain v1 guests before upgrading. If the agent refuses a live VM after an asset change, restore the original package and drain that VM. For ownership errors, preserve the journal and IPAM leases. Check the Pod UID, VM generation and reserved address before retrying. A disconnected control socket alone does not establish VM loss.
+
+For a dedicated VM, the agent sizes guest memory from the higher of the effective Pod request and limit, rounded up to MiB, plus 64 MiB for the guest system. The guest minimum is 256 MiB. If neither value is set the guest gets 256 MiB. The VMM cgroup adds another 64 MiB. Steady CPU capacity is at least 250m. These are allocation rules for the test profile. Set RuntimeClass overhead from measurements on your node before planning workload density.
+
+Each dedicated VM reserves at least 320 MiB on the host. Use nodes with at least 2 GiB of RAM for microVM testing. On a fresh disposable KVM node, use [the capacity check](../bench/spec15-dedicated.sh) with `SPEC15_CAPACITY_ONLY=1` to reserve all but 480 MiB of allocatable memory and verify that a second Pod waits until the first VM is removed. Run the two-guest workflow on a fresh node without that reservation. Run shared-mode checks separately with `SPEC15_SHARED_ONLY=1`.
+
+The bundled scheduler reserves the dedicated VM’s host CPU and memory budget before binding. Direct assignment requires a registered node. To change a bound VM’s budget, replace the Pod. RuntimeClass overhead is fixed when the Pod is admitted.
+
+For a cross-node check, run [the overlay test](../bench/spec15-overlay.sh) from an isolated driver with a dedicated kubeconfig, the expected kube-system UID, a private SSH configuration, two eligible node names and a new results directory. It checks guest identity, WireGuard transfers, Service DNS, NetworkPolicy and cleanup.
+
+Check `kubectl describe pod` for sandbox errors and `kubectl top pod --containers` for guest container usage. The host reports `litek8s_microvm_cpu_usage_seconds_total`, `litek8s_microvm_memory_working_set_bytes`, and `litek8s_microvm_oom_kills_total` by node and VM ID. The host working set already includes resident guest memory. Adding container working sets to that value would count memory twice.
+
+The Linux amd64 release archive places the helper in `bin/litek8s-microvm-vmm` and the guest in `share/litek8s/microvm`. The packager checks the executable inside the read-only guest image. The agent checks the installed files and its own executable against the package manifest. A failed startup reports `FailedCreatePodSandBox`. Check the node-agent logs for the KVM, cgroup, TAP, asset, or guest startup error. To upgrade or roll back, cordon the node, drain its microVM Pods, and let idle shared guests exit. Install the binary, helper, and guest from the same archive, restart the agent with `--enable-microvm`, verify preflight, and restore the eligibility label before uncordoning. Keep the node data directory and local PV data across this procedure.
+
+The bundled Linux amd64 test profile uses Alpine kernel `6.18.67-0-virt`. In the 2026-12-14 upstream comparison, Kubernetes v1.37.3 with containerd v2.3.8 and Kata 4.4.0 Dragonball ran kernel `6.18.62`. Ten of twelve reference cases passed. The two failures involved a memory-backed subPath and port forwarding to guest loopback. These results apply only to the reference fixture.
+
+The upstream Kubernetes and Kata comparison uses a disposable KVM fixture and verifies Kata sandbox, KVM process, and guest boot identity. [Pinned comparison procedure](../bench/SPEC15-KATA.md)
+
 ## Containerd
 
 Use a dedicated containerd 2.x instance with CRI v1, a local Unix socket, cgroup v2 and a configured CNI network. The reference configuration uses containerd 2.1.6, runc 1.3.4 and CNI plugins 1.8.0. Run the containerd HTTP streaming server on a fixed loopback address. The default litek8s streaming address is `127.0.0.1:10010`. Set `--cri-stream-address` to the address you configured on containerd if it differs. [Containerd CRI configuration](https://github.com/containerd/containerd/blob/v2.1.6/docs/cri/config.md)

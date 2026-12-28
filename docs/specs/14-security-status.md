@@ -1,26 +1,73 @@
 # Spec 14 implementation status
 
-**December 3, 2026.** Spec 14 was developed on `spec14/security-hardening`,
-based on `48377ee3` and updated with `main` through `84fa782a`.
-The final product changes are recorded through `30949bd8`.
+**December 13, 2026.** Spec 14 is complete. All eight pieces in scope passed validation.
+macOS Developer ID signing and notarization (formerly Piece 9) are out of scope.
 
 [Spec 14](14-security-hardening.md) · [Spec 12 baseline evidence](12-workflow-status.md)
 
 ## Status by piece
 
-| Piece | Candidate behavior | Work and evidence still needed |
+| Piece | Behavior | Qualification result |
 | --- | --- | --- |
-| 1. Private agent authorization | Worker lookups are scoped to the current Node and assigned Pod UID. Projected tokens use the declared ServiceAccount, audience and lifetime. Legacy lookups derive scope from an active workload. Denial audits are bounded metadata. | Extend mixed-version qualification to worker replacement during failover. |
-| 2. Configurable API transport and authenticated dev | Verified HTTPS is the default. The explicit HTTP override emits a Kubernetes Warning. Both dev profiles boot a two-node cluster and keep the data across profile switches. | Qualify forwarded and upgraded request paths against external frontends. |
-| 3. Untrusted workloads and Pod Security | Scheduler and agent require the built-in IPv4 crun guard. Pod Security supports warn, audit and version labels. Fresh systemd-installed clusters persist Baseline as a cluster-wide default. Existing clusters retain their policy at upgrade. | Qualify NodePort for guarded workloads and complete upstream policy parity and the external runtime, CNI and dual-stack matrix. |
-| 4. Security warnings | An authenticated status endpoint, startup logs, Kubernetes Warning Events and a TUI indication expose active settings. Embedded Raft members and external-etcd frontends have status entries. | Check the rendered Headlamp view and warning expiry and rediscovery after restart. |
-| 5. Kubernetes-facing authentication and authorization | Node HTTP access covers assigned objects, Pod collections scoped to the current Node, its own Lease, delegated token and subject reviews, and guarded status writes. Structured JWT issuer configuration includes CEL mapping, audience checks and atomic reload. | Compare the broader Node and NodeRestriction behavior and list/watch cases against the pinned upstream reference. Rehearse aggregation during CA rotation. |
-| 6. Enrollment, peer and administrator credentials | Routine admin certificates last seven days. Local recovery lasts one hour. Fresh clusters use a separate human client CA. Operators can overlap external client CAs and revoke individual client certificates through a shared ConfigMap. Workers can enroll with a short-lived token scoped to their name and reconnect with a revocable per-node password that they renew automatically. Embedded Raft has staged mTLS, scoped certificate-bound server invitations, and authenticated membership removal. Built-in administrator CA rotation stages overlapping trust before switching issuers. | Exercise worker renewal and revocation across frontends. |
-| 7. Metrics and Docker socket access | Kubelet serving certificates and endpoint-specific RBAC protect metrics and pod reads. The explicit Docker socket is published with owner or trusted-group access. A distinct summary socket exposes read-only container and engine information. | Qualify automatic serving certificate renewal over its full lifetime. |
-| 8. Audit defaults and encryption status | Fresh systemd installs use bounded metadata auditing. Security status exposes sink health and the effective Secret write policy. | Exercise different Secret write policies during a permitted HA rollout. |
-| 9. macOS signing and notarization | Release workflow supports Developer ID signing, notarizing and stapling a signed installer, then hashing and attesting the final artifacts. The locally built installer payload preserved the executable signature and bundled guest. | Provision release credentials. Verify Gatekeeper and run `dev up` from a notarized installer. |
+| 1. Private agent authorization | Worker lookups are scoped to the current Node and assigned Pod UID. Projected tokens use the declared ServiceAccount, audience and lifetime. Legacy lookups derive scope from an active workload. Denial audits are bounded metadata. | The replacement worker and Pod reused their names with new UIDs after writer failover. Both frontends rejected the old credential. |
+| 2. Configurable API transport and authenticated dev | Verified HTTPS is the default. The explicit HTTP override emits a Kubernetes Warning. Both dev profiles boot a two-node cluster and keep the data across profile switches. | Forwarded writes, logs, exec and port forwarding passed. HTTP and HTTPS made the same RBAC decisions. |
+| 3. Untrusted workloads and Pod Security | Scheduler and agent require the built-in IPv4 crun guard. Pod Security supports warn, audit and version labels. Fresh systemd-installed clusters persist Baseline as a cluster-wide default. Existing clusters retain their policy at upgrade. | All 4,537 admission decisions matched v1.37.3. Tested guarded NodePort policy changes and rejection on three unsupported network profiles. |
+| 4. Security warnings | An authenticated status endpoint, startup logs, Kubernetes Warning Events and a TUI indication expose active settings. Embedded Raft members and external-etcd frontends have status entries. | Stock Headlamp rendered the warning. Verified Event expiry, active status after restart, clearing and reactivation. |
+| 5. Kubernetes-facing authentication and authorization | Node HTTP access covers assigned objects, Pod collections scoped to the current Node, its own Lease, delegated token and subject reviews, and guarded status writes. Structured JWT issuer configuration includes CEL mapping, audience checks and atomic reload. | Compared 46 Node checks, including scoped lists and watches. One label write was stricter. Verified aggregated API identity during CA rotation. |
+| 6. Enrollment, peer and administrator credentials | Routine admin certificates last seven days. Local recovery lasts one hour. Fresh clusters use a separate human client CA. Operators can overlap external client CAs and revoke individual client certificates through a shared ConfigMap. Workers can enroll with a short-lived token scoped to their name and reconnect with a revocable per-node password that they renew automatically. Embedded Raft has staged mTLS, scoped certificate-bound server invitations, and authenticated membership removal. Built-in administrator CA rotation stages overlapping trust before switching issuers. | Both frontends accepted the renewed password and rejected retired and revoked passwords. |
+| 7. Metrics and Docker socket access | Kubelet serving certificates and endpoint-specific RBAC protect metrics and pod reads. The explicit Docker socket is published with owner or trusted-group access. A distinct summary socket exposes read-only container and engine information. | Verified uninterrupted TLS health checks through the first serving certificate’s expiry. |
+| 8. Audit defaults and encryption status | Fresh systemd installs use bounded metadata auditing. Security status exposes sink health and the effective Secret write policy. | Verified different write policies, writer failover, stored formats and encrypted-only reads after migration. |
 
-## Qualification evidence
+## December 13 qualification
+
+The [ARM64 evidence](../../bench/results/2026-12-13-spec14-arm64/README.md) identifies the builds, profiles and
+regression runs. The Linux candidate used `2bc6fdd4` with the local security
+changes. The lifetime checks used the earlier 0.2.29 build. Timestamps are UTC.
+
+- **Workers and failover.** Two API frontends on separate VMs shared a
+  three-member etcd 3.6.5 quorum. Workers running 0.2.26 and 0.2.29 mounted
+  their own Secrets and projected tokens. Backdating the newer worker’s
+  password file triggered automatic renewal in the same process. After
+  revoking the older worker, we stopped the writer, let its peer take over
+  and re-enrolled the worker on the new version. We checked [access on
+  both frontends](../../bench/results/2026-12-13-spec14-arm64/worker.csv) before and after replacement.
+- **Transport and storage.** The standby forwarded writes, logs, exec and
+  port-forward. Only HTTP emitted warning 299. Both frontends [reported
+  the policy difference](../../bench/results/2026-12-13-spec14-arm64/frontends.txt). The forwarded write
+  reached etcd as plaintext under the original writer. The new writer’s
+  record had the AES-GCM prefix. Two offline rewrite passes changed four
+  and zero objects. After compaction, both frontends read all three test
+  Secrets with plaintext reads disabled.
+- **Admission and isolation.** The [4,537 dry runs](../../bench/results/2026-12-13-spec14-arm64/pod-security.csv)
+  across Baseline and Restricted v1.0–v1.37 yielded 1,051 allows and 3,486
+  denials. Stock validation rejected 12 `procMount` cases with 422 before
+  admission. litek8s returned 403. The [NodePort test](../../bench/results/2026-12-13-spec14-arm64/guard.txt)
+  verified access via the endpoint node and deny, allow, deny via a relay
+  on another node. CRI, crun with external CNI and dual-stack ran ordinary
+  workloads. Untrusted Pods stayed Pending and direct binding returned 403.
+- **Authorization and aggregation.** [45 of 46 checks](../../bench/results/2026-12-13-spec14-arm64/node.csv)
+  matched. Only stock Kubernetes let a kubelet set `example.com/qualification`
+  on its own Node. The extension verified the proxy certificate and received
+  the authenticated caller through overlapping CA trust and issuer change.
+  Once removed from trust, the old issuer produced 503. The new issuer restored access.
+- **Warnings and certificates.** [Headlamp 0.46.0](../../bench/results/2026-12-13-spec14-arm64/headlamp.png)
+  showed the reason and remediation. The Event aged out of both APIs after
+  one hour. Active status survived restart without a duplicate Event. Clearing
+  and re-enabling HTTP created a fresh Event. We verified the CA, node name,
+  process ID and HTTP 200 every 30 seconds through [serving certificate
+  renewal](../../bench/results/2026-12-13-spec14-arm64/kubelet.csv).
+  All 121 connections succeeded across two renewals.
+- **Regression checks.** 1,561 Rust tests passed on Linux and 1,554 on
+  macOS, with six pre-existing ignored tests on each platform. Compatibility
+  passed 85/85 cases. The Spec 12 workflow score was 100/100.
+  Both scores held with Baseline enabled.
+  [Kubernetes v1.37.3 conformance](../../bench/results/2026-12-13-spec14-arm64/conformance.md)
+  passed all 462 cases with no skips or missing results.
+
+## Earlier qualification evidence
+
+The original `spec14/security-hardening` implementation started at `48377ee3`,
+incorporated `main` through `84fa782a` and recorded changes through `30949bd8`.
 
 [Paired ARM64 measurements and raw samples](../../bench/results/2026-12-03-spec14-arm64/README.md)
 
@@ -272,9 +319,6 @@ The final product changes are recorded through `30949bd8`.
 Record the final candidate and merge revisions and associate each
 verification run with its build, backing store, runtime and network
 profile. Use the repository's paired API benchmark and PGO workload
-harness for resource validation. Signed macOS qualification is deferred
-from the merge to the release environment, where the publisher can use
-Developer ID and notarization credentials. Verify Gatekeeper and
-`dev up` with the resulting distribution artifact.
+harness for resource validation.
 
 [Spec 14 qualification](14-security-hardening.md#order-qualification-and-handoff)

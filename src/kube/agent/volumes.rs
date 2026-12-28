@@ -3,8 +3,8 @@
 //! - `emptyDir`, bundled PVs, and legacy local PVs with a runtime backing
 //!   are runtime volumes (they live where
 //!   the containers run, keep ownership semantics, and work the same on a
-//!   Linux host and on a VM-backed Docker); `medium: Memory` is a
-//!   tmpfs-backed one (with Docker), shared by the pod's containers.
+//!   Linux host and on a VM-backed Docker). A microVM's `medium: Memory`
+//!   emptyDir is a guest-local tmpfs shared by the Pod's containers.
 //! - `configMap`, `secret`, `downwardAPI` and `projected` (which carries the
 //!   service account token, pod certificates and trust bundles, see
 //!   `podcert.rs`) are files written under the agent's directory and
@@ -29,12 +29,13 @@ use crate::kube::quantity;
 pub(crate) enum Prepared {
     /// Files on the node, bind-mounted.
     Dir(PathBuf),
-    Image(PathBuf),
+    Image(PathBuf, Option<super::image_trust::Approved>),
     /// A runtime volume; `fresh` when just created (needs `chmod 0777`).
     /// `read_only` is the inline CSI source flag kept for a legacy scratch
     /// volume. The container mount honors it; the sandbox mount stays
     /// writable so the directory can still be prepared.
     Named { volume: String, fresh: bool, claim: Option<ClaimMount>, read_only: bool },
+    GuestMemory { size_limit: Option<u64>, fs_group: Option<u32> },
     HostPath(String),
     Static { path: String, host_path_type: Option<String>, claim: ClaimMount },
     Csi {
@@ -135,6 +136,73 @@ fn empty_dir_labels(labels: &mut HashMap<String, String>, source: &Value, group:
         }
     }
     Ok(())
+}
+
+pub(super) fn microvm_empty_dir_volume(uid: &str, name: &str) -> String {
+    // A separate prefix keeps even a process Pod with a crafted volume
+    // name from selecting a VM's backing directory.
+    format!("litek8s-vm-ed-{uid}-{name}")
+}
+
+pub(super) fn retain_scratch<'a>(volume: &str, mut owners: impl Iterator<Item = &'a String>) -> bool {
+    if volume.starts_with("litek8s-vm-ed-") {
+        owners.any(|uid| volume.starts_with(&microvm_empty_dir_volume(uid, "")))
+    } else if volume.starts_with("litek8s-ed-") {
+        owners.any(|uid| volume.starts_with(&empty_dir_volume(uid, "")))
+    } else {
+        true
+    }
+}
+
+#[test]
+fn scratch_collection_checks_live_and_new_owners() {
+    let live = ["12345678-older".to_string()];
+    let new = ["12345678-newer".to_string()];
+    let owners = || live.iter().chain(new.iter());
+    assert!(retain_scratch("litek8s-vm-ed-12345678-newer-data", owners()));
+    assert!(retain_scratch("litek8s-vm-ed-12345678-older-data", owners()));
+    assert!(!retain_scratch("litek8s-vm-ed-12345678-gone-data", owners()));
+    assert!(retain_scratch("litek8s-ed-12345678-data", owners()));
+    assert!(retain_scratch("unrelated", owners()));
+}
+
+/// Unsupported sources must never fall through to process-runtime scratch storage.
+pub(super) fn validate_microvm_volume(index: usize, volume: &Value) -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+
+    let path = format!("spec.volumes[{index}]");
+    let fields = volume.as_object().with_context(|| format!("invalid microVM {path}"))?;
+    let mut sources = 0;
+    for (key, value) in fields {
+        if key == "name" || value.is_null() {
+            continue;
+        }
+        ensure!(matches!(key.as_str(), "emptyDir" | "persistentVolumeClaim" | "configMap" | "secret" | "downwardAPI" | "projected"),
+            "microVM runtime does not support {path}.{key}");
+        ensure!(value.is_object(), "invalid microVM {path}.{key}");
+        sources += 1;
+    }
+    ensure!(sources == 1, "microVM runtime requires exactly one volume source at {path}");
+    let name = s(volume, "/name");
+    ensure!(!name.is_empty() && name.len() <= 63 && !name.starts_with('-') && !name.ends_with('-')
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+        "invalid microVM {path}.name");
+    let medium = &volume["emptyDir"]["medium"];
+    ensure!(medium.is_null() || matches!(medium.as_str(), Some("" | "Memory")),
+        "microVM runtime does not support {path}.emptyDir.medium={medium}");
+    Ok(())
+}
+
+fn memory_empty_dir_limit(pod_spec: &Value, empty_dir: &Value) -> Result<Option<u64>, String> {
+    use crate::kube::resources::{limit_nanos, nanos_of, units};
+
+    let size_limit = empty_dir.get("sizeLimit").filter(|v| !v.is_null()).map(|value| {
+        nanos_of(value).ok_or_else(|| format!("invalid memory emptyDir sizeLimit {value}"))
+    }).transpose()?.unwrap_or_default();
+    Ok([size_limit, limit_nanos(pod_spec, "memory")].into_iter()
+        .filter(|limit| *limit > 0)
+        .map(|limit| u64::try_from(units(limit)).unwrap_or(u64::MAX))
+        .min())
 }
 
 /// Filesystems and block devices requested by init, app, or ephemeral containers.
@@ -383,9 +451,15 @@ impl<R: PodRuntime> Agent<R> {
                 }
                 pull_secrets::credentials_for(image, secrets.as_deref().unwrap_or_default())
             };
+            let grant = self.approve_image(pod, image, policy, &auth).await.map_err(|e| e.to_string())?;
+            let image = grant.as_ref().map_or(image, |g| &g.image);
             let path = self.runtime().prepare_image_volume(uid, name, image, policy, auth).await
-                .map_err(|error| format!("image volume {name:?}: {error:#}"))?;
-            prepared.insert(name.to_owned(), Prepared::Image(path));
+                .map_err(|error| if grant.is_some() {
+                    format!("could not prepare approved image volume {name:?}")
+                } else {
+                    format!("image volume {name:?}: {error:#}")
+                })?;
+            prepared.insert(name.to_owned(), Prepared::Image(path, grant));
         }
         Ok(prepared)
     }
@@ -477,12 +551,15 @@ impl<R: PodRuntime> Agent<R> {
 
     /// Refresh only the affected claim. Keep the old preparation if lookup
     /// or setup fails, and let pod teardown retire any previous CSI mounts.
-    pub(super) async fn refresh_claim_mount(&self, pod: &Value, name: &str, prepared: &mut Prepared) -> Result<(), String> {
+    pub(super) async fn refresh_claim_mount(&self, pod: &Value, name: &str, prepared: &mut Prepared, microvm: bool) -> Result<(), String> {
+        if microvm && prepared.claim().is_some() && !matches!(prepared, Prepared::Named { .. }) {
+            return Err(format!("microVM volume {name:?} requires a managed local filesystem PVC"));
+        }
         if self.verify_claim_mount(prepared, pod).await.is_err() {
             let volume = pod["spec"]["volumes"].as_array().into_iter().flatten()
                 .find(|volume| s(volume, "/name") == name).ok_or_else(|| format!("volume {name:?} not found"))?;
             let claim = s(volume, "/persistentVolumeClaim/claimName");
-            *prepared = self.prepare_claim_volume(pod, volume, claim).await?;
+            *prepared = self.prepare_claim_volume(pod, volume, claim, microvm).await?;
         }
         Ok(())
     }
@@ -504,22 +581,29 @@ impl<R: PodRuntime> Agent<R> {
         Ok(())
     }
 
-    async fn prepare_claim_volume(&self, pod: &Value, volume: &Value, claim: &str) -> Result<Prepared, String> {
+    async fn prepare_claim_volume(&self, pod: &Value, volume: &Value, claim: &str, microvm: bool) -> Result<Prepared, String> {
         let ns = s(pod, "/metadata/namespace");
         let uid = s(pod, "/metadata/uid");
         let (pvc, pv_obj) = self.claim_volume(pod, claim).await?;
         let pv = s(&pvc, "/spec/volumeName");
+        let has_csi = csi::has_csi_source(&pv_obj);
+        if microvm && (has_csi || csi::volume_mode(&pvc) != "Filesystem"
+            || !matches!(local_volume::backing(&pv_obj), Some(Backing::Managed(_) | Backing::LegacyRuntime)))
+        {
+            return Err(format!("microVM volume {:?} requires a managed local filesystem PVC; claim {claim:?} uses volume {pv:?}",
+                s(volume, "/name")));
+        }
         let capacity = pv_obj.pointer("/spec/capacity/storage").and_then(Value::as_str).and_then(crate::kube::quantity::parse_units);
         let read_only = volume.pointer("/persistentVolumeClaim/readOnly").and_then(Value::as_bool) == Some(true);
         let block = csi::volume_mode(&pv_obj) == "Block";
-        if !csi::has_csi_source(&pv_obj) && (block || csi::volume_mode(&pvc) == "Block") {
+        if !has_csi && (block || csi::volume_mode(&pvc) == "Block") {
             return Err(format!("raw block volume {pv:?} requires a CSI driver"));
         }
         let mut binding = ClaimMount {
             name: claim.to_string(), claim_uid: s(&pvc, "/metadata/uid").to_string(),
             pv_uid: s(&pv_obj, "/metadata/uid").to_string(), read_only, csi_source: None,
         };
-        if csi::has_csi_source(&pv_obj) {
+        if has_csi {
             self.validate_csi_binding(ns, claim, &pvc, &pv_obj).await?;
             binding.csi_source = Some((s(&pv_obj, "/spec/csi/driver").into(), s(&pv_obj, "/spec/csi/volumeHandle").into()));
             let csi = self.csi.as_ref().ok_or("CSI is disabled on this node")?;
@@ -583,8 +667,8 @@ impl<R: PodRuntime> Agent<R> {
         Ok(prepared)
     }
 
-    /// The named scratch volume inline CSI used before publication existed.
-    async fn legacy_inline_scratch(&self, uid: &str, volume: &str) -> Result<Option<String>, String> {
+    /// Only retain a short-name scratch volume for its recorded full UID.
+    async fn legacy_scratch(&self, uid: &str, volume: &str) -> Result<Option<String>, String> {
         let expected = empty_dir_volume(uid, volume);
         let names = match self.runtime().list_volumes(&format!("{LABEL_POD_UID}={uid}")).await {
             Ok(names) => names,
@@ -594,9 +678,21 @@ impl<R: PodRuntime> Agent<R> {
         Ok(names.into_iter().find(|name| name == &expected))
     }
 
+    async fn scratch_volume(&self, uid: &str, name: &str, microvm: bool) -> Result<String, String> {
+        if !microvm {
+            return Ok(empty_dir_volume(uid, name));
+        }
+        // Avoid scanning every volume's labels on a node with no legacy entry.
+        if let Some(old) = self.runtime().volume_path(&empty_dir_volume(uid, name))
+            && !old.try_exists().map_err(|error| error.to_string())? {
+            return Ok(microvm_empty_dir_volume(uid, name));
+        }
+        Ok(self.legacy_scratch(uid, name).await?.unwrap_or_else(|| microvm_empty_dir_volume(uid, name)))
+    }
+
     /// Make every volume of `pod` available; errors read like the kubelet's
     /// (they end up in the pod's waiting reason).
-    pub(crate) async fn prepare_volumes(&self, pod: &Value, pod_dir: &Path, node: &Value) -> Result<HashMap<String, Prepared>, String> {
+    pub(crate) async fn prepare_volumes(&self, pod: &Value, pod_dir: &Path, node: &Value, microvm: bool) -> Result<HashMap<String, Prepared>, String> {
         let ns = s(pod, "/metadata/namespace");
         let uid = s(pod, "/metadata/uid");
         let fs_group = pod.pointer("/spec/securityContext/fsGroup").and_then(Value::as_u64).map(|g| g as u32);
@@ -619,11 +715,15 @@ impl<R: PodRuntime> Agent<R> {
             }
             let dir = pod_dir.join("volumes").join(&name);
             let default_mode = |src: &Value| src.get("defaultMode").and_then(Value::as_u64).map(|m| m as u32).unwrap_or(0o644);
-            let prepared = if let Some(ed) = volume.get("emptyDir").filter(|v| !v.is_null()) {
-                {
-                    let v = empty_dir_volume(uid, &name);
+            let prepared = if let Some(ed) = volume.get("emptyDir").filter(|source| !source.is_null()) {
+                if microvm && s(ed, "/medium") == "Memory" {
+                    Prepared::GuestMemory { size_limit: memory_empty_dir_limit(&pod["spec"], ed)?, fs_group }
+                } else {
+                    let v = self.scratch_volume(uid, &name, microvm).await?;
                     let mut labels = HashMap::from([(LABEL_POD_UID.to_string(), uid.to_string()), (super::runtime::LABEL_NODE.to_string(), self.config().node_name.clone())]);
-                    empty_dir_labels(&mut labels, ed, fs_group)?;
+                    if !microvm {
+                        empty_dir_labels(&mut labels, ed, fs_group)?;
+                    }
                     let fresh = self
                         .runtime()
                         .ensure_volume(&v, labels)
@@ -632,14 +732,14 @@ impl<R: PodRuntime> Agent<R> {
                     Prepared::Named { volume: v, fresh, claim: None, read_only: false }
                 }
             } else if let Some(claim) = volume.pointer("/persistentVolumeClaim/claimName").and_then(Value::as_str) {
-                self.prepare_claim_volume(pod, volume, claim).await?
+                self.prepare_claim_volume(pod, volume, claim, microvm).await?
             } else if let Some(source) = volume.get("csi").filter(|source| !source.is_null()) {
                 // A Pod that already has the pre-publication scratch volume keeps
                 // that one store until teardown. Publishing beside it would split
                 // the same UID onto new storage at the next container start.
                 // `fsGroup` is not applied: the driver owns CSI mount contents,
                 // the same limit as persistent volumes.
-                if let Some(volume) = self.legacy_inline_scratch(uid, &name).await? {
+                if let Some(volume) = self.legacy_scratch(uid, &name).await? {
                     // The lookup above is the Pod UID label plus the legacy
                     // name. Carry the source readOnly into the same store so
                     // a later container does not mount it writable.
@@ -661,7 +761,7 @@ impl<R: PodRuntime> Agent<R> {
                     host_path_type(Path::new(path), s(volume, "/hostPath/type"))?;
                 }
                 Prepared::HostPath(path.to_string())
-            } else if let Some(src) = volume.get("configMap").filter(|v| !v.is_null()) {
+            } else if let Some(src) = volume.get("configMap").filter(|source| !source.is_null()) {
                 let stage = begin_write(&dir)?;
                 let cm_name = s(src, "/name");
                 let optional = src.get("optional").and_then(Value::as_bool) == Some(true);
@@ -672,7 +772,7 @@ impl<R: PodRuntime> Agent<R> {
                 }
                 publish(&dir, &stage, fs_group)?;
                 Prepared::Dir(dir)
-            } else if let Some(src) = volume.get("secret").filter(|v| !v.is_null()) {
+            } else if let Some(src) = volume.get("secret").filter(|source| !source.is_null()) {
                 let stage = begin_write(&dir)?;
                 let secret_name = s(src, "/secretName");
                 let optional = src.get("optional").and_then(Value::as_bool) == Some(true);
@@ -683,15 +783,18 @@ impl<R: PodRuntime> Agent<R> {
                 }
                 publish(&dir, &stage, fs_group)?;
                 Prepared::Dir(dir)
-            } else if let Some(src) = volume.get("downwardAPI").filter(|v| !v.is_null()) {
+            } else if let Some(src) = volume.get("downwardAPI").filter(|source| !source.is_null()) {
                 let stage = begin_write(&dir)?;
                 self.write_downward(&stage, pod, src.get("items"), default_mode(src), node)?;
                 publish(&dir, &stage, fs_group)?;
                 Prepared::Dir(dir)
-            } else if let Some(src) = volume.get("projected").filter(|v| !v.is_null()) {
+            } else if let Some(src) = volume.get("projected").filter(|source| !source.is_null()) {
                 self.prepare_projected(pod, pod_dir, &name, src, node, fs_group).await?;
                 Prepared::Dir(dir)
             } else {
+                if microvm {
+                    return Err(format!("microVM volume {name:?} requires a supported filesystem source"));
+                }
                 // Only a volume with no source defaults to emptyDir. Never let
                 // a successful local write stand in for a requested backend.
                 if let Some((source, _)) = volume.as_object().and_then(|fields| {
@@ -975,6 +1078,81 @@ fn apply_fs_group(dir: &Path, gid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_empty_dir_uses_the_smaller_volume_or_effective_pod_limit() {
+        use serde_json::json;
+
+        const MIB: u64 = 1_048_576;
+        let pod = json!({
+            "initContainers": [
+                {"restartPolicy": "Always", "resources": {"limits": {"memory": "8Mi"}}},
+                {"resources": {"limits": {"memory": "40Mi"}}}
+            ],
+            "containers": [{"resources": {"limits": {"memory": "32Mi"}}}]
+        });
+        assert_eq!(memory_empty_dir_limit(&pod, &json!({"sizeLimit": "20Mi"})), Ok(Some(20 * MIB)));
+        assert_eq!(memory_empty_dir_limit(&pod, &json!({"sizeLimit": "60Mi"})), Ok(Some(48 * MIB)));
+        assert_eq!(memory_empty_dir_limit(&pod, &json!({"sizeLimit": "0"})), Ok(Some(48 * MIB)));
+        assert_eq!(memory_empty_dir_limit(&json!({}), &json!({})), Ok(None));
+        assert!(memory_empty_dir_limit(&pod, &json!({"sizeLimit": "-10Mi"})).is_err());
+    }
+
+    #[tokio::test]
+    async fn memory_empty_dir_in_a_microvm_never_allocates_a_host_volume() -> anyhow::Result<()> {
+        use serde_json::json;
+        use crate::kube::agent::{AgentConfig, podcert_e2e::FakeRuntime};
+
+        let dir = tempfile::tempdir()?;
+        let node = json!({"metadata": {"name": "worker"}});
+        let pod = json!({
+            "metadata": {"uid": "pod-uid", "name": "app", "namespace": "default"},
+            "spec": {
+                "securityContext": {"fsGroup": 123},
+                "volumes": [
+                    {"name": "scratch", "emptyDir": {"medium": "Memory", "sizeLimit": "4Mi"}},
+                    {"name": "disk", "emptyDir": {}}
+                ]
+            }
+        });
+        let agent = Agent::new(FakeRuntime::default(), AgentConfig {
+            node_name: "worker".into(), root_dir: dir.path().to_owned(), node: node.clone(), node_ip: "10.0.0.5".into(),
+            devices: Default::default(), enable_csi: false, enable_dra: false, service_dataplane: Default::default(),
+        });
+        let pod_dir = dir.path().join("pods/pod-uid");
+        let prepared = agent.prepare_volumes(&pod, &pod_dir, &node, true).await.map_err(anyhow::Error::msg)?;
+        assert!(matches!(prepared["scratch"], Prepared::GuestMemory { size_limit: Some(4_194_304), fs_group: Some(123) }));
+        assert_eq!(*agent.runtime().ensured.lock().unwrap(), [microvm_empty_dir_volume("pod-uid", "disk")]);
+        let prepared = agent.prepare_volumes(&pod, &pod_dir, &node, false).await.map_err(anyhow::Error::msg)?;
+        assert!(matches!(prepared["scratch"], Prepared::Named { .. }));
+        assert!(agent.runtime().ensured.lock().unwrap().contains(&empty_dir_volume("pod-uid", "scratch")));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn microvm_disk_scratch_preserves_owned_legacy_volumes_and_separates_uid_prefixes() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = agent_with(Default::default(), &root);
+        let first = "81136c6b-afa5-4f0d-992b-da9b52f8c179";
+        let second = "81136c6b-0887-48f0-b46b-a924ade07df1";
+        let pod = |uid: &str| json!({
+            "metadata": {"uid": uid, "name": "app", "namespace": "demo"},
+            "spec": {"volumes": [{"name": "data", "emptyDir": {}}]}
+        });
+        assert_eq!(empty_dir_volume(first, "data"), empty_dir_volume(second, "data"));
+        for uid in [first, second] {
+            let volumes = agent.prepare_volumes(&pod(uid), root.path(), &json!({}), true).await.unwrap();
+            assert!(matches!(&volumes["data"], Prepared::Named { volume, fresh: true, .. } if *volume == microvm_empty_dir_volume(uid, "data")));
+        }
+        assert_ne!(microvm_empty_dir_volume(first, "data"), microvm_empty_dir_volume(second, "data"));
+
+        let agent = agent_with(Default::default(), &root);
+        let old = empty_dir_volume(first, "data");
+        agent.runtime().volumes.lock().unwrap().push(old.clone());
+        let volumes = agent.prepare_volumes(&pod(first), root.path(), &json!({}), true).await.unwrap();
+        assert!(matches!(&volumes["data"], Prepared::Named { volume, fresh: false, .. } if *volume == old));
+        assert_eq!(agent.runtime().volume_queries.lock().unwrap().as_slice(), [format!("{LABEL_POD_UID}={first}")]);
+    }
 
     #[test]
     fn docker_checks_bound_hostpath_on_the_daemon() {
@@ -1264,7 +1442,7 @@ mod tests {
                 {"matchExpressions": [{"key": "zone", "operator": "In", "values": ["west"]}]}
             ]}}
         }}))?;
-        let prepare = || agent.prepare_volumes(&pod, root.path(), &agent.config().node);
+        let prepare = || agent.prepare_volumes(&pod, root.path(), &agent.config().node, false);
         assert!(prepare().await.unwrap_err().contains("does not match the bound claim"));
 
         pv["spec"]["claimRef"].as_object_mut().unwrap().remove("uid");
@@ -1349,18 +1527,18 @@ mod tests {
             ("flexVolume", json!({"driver": "example.com/storage"})),
         ] {
             pod["spec"]["volumes"] = json!([{"name": "data", "emptyDir": null, (source): spec}]);
-            let err = agent.prepare_volumes(&pod, root.path(), &json!({})).await.unwrap_err();
+            let err = agent.prepare_volumes(&pod, root.path(), &json!({}), false).await.unwrap_err();
             assert!(err.contains("data") && err.contains(source), "{err}");
         }
         pod["spec"]["volumes"] = json!([{"name": "spare", "nfs": {"server": "storage", "path": "/share"}}]);
         pod["spec"]["containers"][0]["volumeMounts"] = json!([]);
-        assert!(agent.prepare_volumes(&pod, root.path(), &json!({})).await.unwrap().is_empty());
+        assert!(agent.prepare_volumes(&pod, root.path(), &json!({}), false).await.unwrap().is_empty());
         assert!(agent.runtime().ensured.lock().unwrap().is_empty());
 
         pod["spec"]["containers"][0]["volumeMounts"] = json!([{"name": "data", "mountPath": "/data"}]);
         for volume in [json!({"name": "data"}), json!({"name": "data", "emptyDir": {}})] {
             pod["spec"]["volumes"] = json!([volume]);
-            let prepared = agent.prepare_volumes(&pod, root.path(), &json!({})).await.unwrap();
+            let prepared = agent.prepare_volumes(&pod, root.path(), &json!({}), false).await.unwrap();
             assert!(matches!(prepared.get("data"), Some(Prepared::Named { claim: None, .. })));
         }
     }
@@ -1392,7 +1570,7 @@ mod tests {
                 ],
             },
         });
-        let prepared = agent.prepare_volumes(&scratch, root.path(), &json!({})).await.unwrap();
+        let prepared = agent.prepare_volumes(&scratch, root.path(), &json!({}), false).await.unwrap();
         match prepared.get("data") {
             Some(Prepared::Named { volume, fresh: false, claim: None, read_only: false }) => assert_eq!(volume.as_str(), legacy),
             other => panic!("legacy scratch was replaced: {other:?}"),
@@ -1402,7 +1580,7 @@ mod tests {
         assert!(!agent.runtime().ensured.lock().unwrap().iter().any(|name| name == &legacy), "keeping the scratch volume must not create another one");
         let queries = agent.runtime().volume_queries.lock().unwrap().clone();
         assert!(queries.iter().any(|query| query == &format!("{LABEL_POD_UID}={uid}")), "legacy lookup must use the full Pod UID, got {queries:?}");
-        let again = agent.prepare_volumes(&scratch, root.path(), &json!({})).await.unwrap();
+        let again = agent.prepare_volumes(&scratch, root.path(), &json!({}), false).await.unwrap();
         assert!(matches!(again.get("data"), Some(Prepared::Named { volume, .. }) if volume.as_str() == legacy));
 
         let fresh = json!({
@@ -1415,7 +1593,7 @@ mod tests {
                 "volumes": [{"name": "data", "csi": {"driver": "inline.test.csi"}}],
             },
         });
-        let error = agent.prepare_volumes(&fresh, root.path(), &json!({})).await.unwrap_err();
+        let error = agent.prepare_volumes(&fresh, root.path(), &json!({}), false).await.unwrap_err();
         assert!(error.contains("not connected"), "{error}");
         let created = empty_dir_volume("fd197ab1-3162-46be-96c5-2536c6103de0", "data");
         assert!(!agent.runtime().ensured.lock().unwrap().iter().any(|name| name == &created));
@@ -1432,7 +1610,7 @@ mod tests {
                     "volumes": [{"name": "data", "csi": {"driver": "inline.test.csi"}}],
                 },
             });
-            let error = agent.prepare_volumes(&pod, root.path(), &json!({})).await.unwrap_err();
+            let error = agent.prepare_volumes(&pod, root.path(), &json!({}), false).await.unwrap_err();
             assert!(error.contains("not connected"), "{field}: {error}");
         }
 
@@ -1446,7 +1624,7 @@ mod tests {
                 "volumes": [{"name": "data", "csi": {"driver": "inline.test.csi", "readOnly": true}}],
             },
         });
-        match agent.prepare_volumes(&readonly, root.path(), &json!({})).await.unwrap().get("data") {
+        match agent.prepare_volumes(&readonly, root.path(), &json!({}), false).await.unwrap().get("data") {
             Some(Prepared::Named { volume, fresh: false, claim: None, read_only: true }) => assert_eq!(volume.as_str(), legacy),
             other => panic!("source readOnly was dropped: {other:?}"),
         }

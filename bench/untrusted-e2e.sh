@@ -36,6 +36,8 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WORK="${BENCH_WORK:-$HERE/.work}"
 VM="$HERE/vm.sh"
+# shellcheck source=stage-shim.sh
+source "$HERE/stage-shim.sh"
 STATE="$WORK/untrusted-e2e"
 KPORT="${E2E_KUBE_PORT:-16481}"
 PPORT="${E2E_PROXY_PORT:-16482}"
@@ -117,6 +119,7 @@ install_bin() { # binary: on both machines, the agent joined
   local bin="$1" out join
   for vm in "$SERVER" "$AGENT"; do
     "$VM" scp "$vm" "$bin" /tmp/litek8s.new
+    bench_stage_shim "$VM" "$vm" "$bin" /tmp
     r "$vm" 'sudo install -m 755 /tmp/litek8s.new /tmp/litek8s-install'
   done
   out="$(r "$SERVER" "sudo /tmp/litek8s-install install server --node-ip $SERVER_IP" 2>&1)" || { echo "$out" >&2; fail "server install"; }
@@ -333,6 +336,7 @@ phase_upgrade() {
   log "upgrading both machines in place"
   for vm in "$SERVER" "$AGENT"; do
     "$VM" scp "$vm" "$BIN" /tmp/litek8s.new
+    bench_stage_shim "$VM" "$vm" "$BIN" /tmp
     r "$vm" 'sudo install -m 755 /tmp/litek8s.new /tmp/litek8s-install'
   done
   r "$SERVER" "sudo /tmp/litek8s-install install server --node-ip $SERVER_IP" >/dev/null

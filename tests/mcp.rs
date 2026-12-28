@@ -175,6 +175,7 @@ fn spawn(dir: &std::path::Path, extra: &[&str]) -> Result<Mcp> {
     let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_litek8s"))
         .arg("mcp")
         .args(extra)
+        .env("LITEK8S_HOME", dir)
         .env("KUBECONFIG", dir.join("kubeconfig"))
         .env("LITEK8S_DEV_HOME", dir.join("dev"))
         .env("LITEK8S_DOCKER_SOCKET", dir.join("docker.sock"))
@@ -419,5 +420,110 @@ async fn read_only_hides_mutating_tools() -> Result<()> {
     // The current context of $KUBECONFIG when none is given.
     let r = m.request("tools/call", json!({"name": "get", "arguments": {"kind": "namespaces"}})).await?;
     assert_eq!(r["result"]["isError"], false, "{r}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_runs_share_approval_and_receipts_between_cli_and_mcp() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let api = start_api().await?;
+    let config = dir.path().join("kubeconfig");
+    std::fs::write(&config, format!("apiVersion: v1\nkind: Config\ncurrent-context: t\nclusters:\n- name: t\n  cluster: {{server: 'http://{api}'}}\ncontexts:\n- name: t\n  context: {{cluster: t, user: u}}\nusers:\n- name: u\n  user: {{}}\n"))?;
+    let mut m = spawn(dir.path(), &[])?;
+    m.request("initialize", json!({"protocolVersion":"2025-06-18"})).await?;
+    let (err, reason) = m.call("agent_run_start", json!({"namespace":"default","profile":"dedicated-vm"})).await?;
+    assert!(err && reason.as_str().unwrap().contains("no qualified dedicated VM"), "{reason}");
+    let start = json!({"namespace":"default","profile":"mock"});
+    let queued = m.ok("agent_run_start", start.clone()).await?;
+    assert_eq!(queued["phase"], "queued");
+    assert_eq!(queued["runtime"], "mock");
+    let id = queued["run_id"].as_str().unwrap();
+    let query = json!({"namespace":"default","run_id":id});
+    let mut step = json!({"namespace":"default","run_id":id,"attempt_id":queued["attempt_id"]});
+    let template = m.ok("agent_run_template", query.clone()).await?;
+    let name = &template["job"]["metadata"]["name"];
+    for kind in ["job","serviceaccount"] {
+        assert!(m.call("get", json!({"kind":kind,"namespace":"default","name":name})).await?.0, "dry run created {kind}");
+    }
+    assert!(m.call("agent_run_status", json!({"namespace":"kube-system","run_id":id})).await?.0);
+    assert_eq!(m.ok("agent_run_step", step.clone()).await?["phase"],"running");
+    let waiting = m.ok("agent_run_step", step.clone()).await?;
+    assert_eq!(waiting["phase"],"waiting_for_approval");
+    let denied = m.request("tools/call", json!({"name":"agent_run_approve","arguments":query})).await?;
+    assert_eq!(denied["error"]["code"], -32602);
+    let approved = tokio::process::Command::new(env!("CARGO_BIN_EXE_litek8s"))
+        .env("LITEK8S_HOME",dir.path()).env("KUBECONFIG",&config)
+        .args(["agent-run","-n","default","approve",id,waiting["approval_digest"].as_str().unwrap()])
+        .output().await?;
+    assert!(approved.status.success(),"{}", String::from_utf8_lossy(&approved.stderr));
+    let lost = m.ok("agent_run_step",step.clone()).await?;
+    assert_eq!(lost["reserved"]["requests"],1);
+    let retried = m.ok("agent_run_retry",step.clone()).await?;
+    assert!(m.call("agent_run_step",step.clone()).await?.0);
+    step["attempt_id"] = retried["attempt_id"].clone();
+    m.ok("agent_run_step",step.clone()).await?;
+    let done = m.ok("agent_run_step",step.clone()).await?;
+    assert_eq!(done["phase"],"succeeded");
+    assert_eq!(done["spent"]["requests"],1);
+    assert!(done["reserved"].is_null());
+    assert!(done["manifest"]["sha256"].is_string());
+    assert_eq!(m.ok("agent_run_step",step).await?["cleanup_pending"],false);
+    let mut reader = spawn(dir.path(), &["--read-only"])?;
+    reader.request("initialize",json!({"protocolVersion":"2025-06-18"})).await?;
+    let report = reader.ok("agent_run_export",query.clone()).await?;
+    assert_eq!(report["operation_id"],lost["operation"]["operation_id"]);
+    let logs = reader.ok("agent_run_logs",query).await?;
+    assert!(!logs.to_string().contains("token"));
+    let other = m.ok("agent_run_start",start).await?;
+    let mut cancel = json!({"namespace":"default","run_id":other["run_id"]});
+    assert_eq!(m.ok("agent_run_cancel",cancel.clone()).await?["confirmed"],false);
+    assert_eq!(reader.ok("agent_run_status",cancel.clone()).await?["phase"],"queued");
+    cancel["confirm"] = json!(true);
+    assert_eq!(m.ok("agent_run_cancel",cancel).await?["phase"],"cancelling");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_runs_trusted_job_creates_a_tokenless_pod_and_cancels() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let api = start_api().await?;
+    std::fs::write(dir.path().join("kubeconfig"), format!("apiVersion: v1\nkind: Config\ncurrent-context: t\nclusters:\n- name: t\n  cluster: {{server: 'http://{api}'}}\ncontexts:\n- name: t\n  context: {{cluster: t, user: u}}\nusers:\n- name: u\n  user: {{}}\n"))?;
+    let mut m = spawn(dir.path(), &[])?;
+    m.request("initialize", json!({"protocolVersion":"2025-06-18"})).await?;
+    let start = json!({"namespace":"default","profile":"trusted-oci"});
+    assert!(m.call("agent_run_start",start.clone()).await?.0);
+    let image = format!("example.invalid/job@sha256:{}", "a".repeat(64));
+    let ns = json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":"default",
+        "annotations":{"litek8s.dev/trusted-agent-image":image}}});
+    m.ok("apply",json!({"manifest":ns.to_string()})).await?;
+    let queued = m.ok("agent_run_start",start).await?;
+    let ids = json!({"namespace":"default","run_id":queued["run_id"],"attempt_id":queued["attempt_id"]});
+    let query = json!({"namespace":"default","run_id":queued["run_id"]});
+    let template = m.ok("agent_run_template",query.clone()).await?;
+    let name = template["job"]["metadata"]["name"].as_str().unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let status = m.ok("agent_run_status",query.clone()).await?;
+        if status["phase"] == "running" { break; }
+        assert!(Instant::now() < until, "no active Pod: {status}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let list = m.ok("get",json!({"kind":"pods","namespace":"default","label_selector":format!("job-name={name}"),"full":true})).await?;
+    let pod = &list["items"][0]["spec"];
+    assert_eq!(pod["containers"][0]["image"],image,"{list}");
+    assert_eq!(pod["automountServiceAccountToken"],false);
+    assert_eq!(pod["volumes"].as_array().unwrap().len(),1);
+    assert!(m.call("agent_run_retry",ids.clone()).await?.0);
+    let mut cancel = query.clone();
+    cancel["confirm"] = json!(true);
+    let mut result = m.ok("agent_run_cancel",cancel).await?;
+    let until = Instant::now() + Duration::from_secs(10);
+    while result["cleanup_pending"] == true {
+        assert!(Instant::now() < until,"cleanup did not converge: {result}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        result = m.ok("agent_run_step",ids.clone()).await?;
+    }
+    assert_eq!(result["phase"],"cancelled");
+    assert_eq!(m.ok("agent_run_export",query).await?["phase"],"cancelled");
     Ok(())
 }

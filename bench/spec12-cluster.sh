@@ -5,6 +5,8 @@ set -euo pipefail
 umask 077
 here=$(cd "$(dirname "$0")" && pwd)
 vm="$here/vm.sh"
+# shellcheck source=stage-shim.sh
+source "$here/stage-shim.sh"
 # shellcheck source=spec12-vm-state.sh
 source "$here/spec12-vm-state.sh"
 # shellcheck source=bundled-vm-defaults.sh
@@ -85,9 +87,11 @@ start_node() {
     kubeconfig="$guest/kubeconfig"
     if [[ $profile == etcd || $profile == delegated ]]; then token_file=agent-token; fi
     token_path="$guest/api/$token_file"
-    if [[ "$i" == 1 ]]; then
+    if [[ $i == 1 || ( $profile == bundled && ${SPEC12_BUNDLED_HA:-0} == 1 ) ]]; then
         args="apiserver --listen=0.0.0.0:6443 --cluster-dns=$ip:53 --data-dir=$guest/api --kubeconfig=$kubeconfig ${SPEC12_BUNDLED_OPTIONS:-}"
-        if [[ $profile == etcd || $profile == delegated ]]; then
+        if [[ $profile == bundled && ${SPEC12_BUNDLED_HA:-0} == 1 ]]; then
+            if [[ $i == 1 ]]; then args+=" --cluster-init"; else args+=" --server=https://$server_ip:6443"; fi
+        elif [[ $profile == etcd || $profile == delegated ]]; then
             args+=" --storage-backend=etcd --etcd-prefix=/spec12 --etcd-endpoints=https://$(node_ip 1):2379,https://$(node_ip 2):2379,https://$(node_ip 3):2379"
             args+=" --etcd-ca-file=$guest/etcd/ca.crt --etcd-cert-file=$guest/etcd/client.crt --etcd-key-file=$guest/etcd/client.key"
         fi
@@ -100,15 +104,19 @@ start_node() {
     else
         args+=" --runtime=crun"
     fi
-    if uses_csi; then
-        args+=" --enable-csi"
+    # The default path exercises late registration without enable flags.
+    # Use explicit settings for a matched pre-policy binary.
+    if [[ ${SPEC12_REQUIRE_PLUGINS:-0} == 1 ]]; then
+        args+=" --enable-csi --enable-dra --enable-device-plugins"
+    elif [[ ${SPEC12_ENABLE_DRA:-0} == 1 ]]; then
+        args+=" --enable-dra"
     fi
     if [[ $profile == delegated && $i == 1 ]]; then args+=" --enable-rollout-policy"; fi
     args+=" --node-name=$name --node-ip=$ip --node-dir=$guest/node"
-    if [[ "${SPEC12_ENABLE_DRA:-0}" == 1 ]]; then args+=" --enable-dra"; fi
 
     "$vm" scp "$name" "$LITEK8S_BIN" /tmp/spec12-kube
     r "$name" "sudo install -d -m 0700 '$guest' && sudo install -m 0755 /tmp/spec12-kube '$guest/kube' && rm /tmp/spec12-kube"
+    bench_stage_shim "$vm" "$name" "$LITEK8S_BIN" "$guest"
     local env_file=""
     if [[ "$i" != 1 ]]; then
         r lk1 "sudo awk '{print \"LITEK8S_TOKEN=\" \$0}' '$token_path'" |

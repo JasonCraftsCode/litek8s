@@ -29,7 +29,10 @@ class DeploymentTests(unittest.TestCase):
             if row["setup"] == "extension":
                 self.assertTrue(row["extensions"], i)
             native = row["profile"] in ("bundled", "zones") or i in (732, 733)
-            expected = native and row["x86_64"] == "passed"
+            driver_free = i in (59, 934, 935) or 955 <= i <= 988 or 999 <= i <= 1001 or 1120 <= i <= 1122
+            if driver_free:
+                self.assertEqual((row["setup"], row["extensions"]), ("bundled", ""), i)
+            expected = (native or driver_free) and row["x86_64"] == "passed"
             self.assertEqual(row["bundled_pass"], "yes" if expected else "unproven", i)
             if expected:
                 self.assertEqual((row["setup"], row["extensions"]), ("bundled", ""), i)
@@ -48,12 +51,13 @@ class DeploymentTests(unittest.TestCase):
         rows = self.query("--ids", "59,198,732,980,1039,1087,1121,1299,1534,1543,1773,2085,2709")
         self.assertEqual(rows[198]["setup"], "fixture")
         self.assertEqual(rows[198]["bundled_pass"], "unproven")
-        for i in (732, 1087, 1543):
+        for i in (732, 980, 1087, 1543):
             self.assertEqual(rows[i]["bundled_pass"], "yes")
         self.assertIn("containerd", rows[1543]["prior_other"])
-        for i in (59, 980, 1121):
-            self.assertEqual(rows[i]["setup"], "opt-in")
-            self.assertFalse(rows[i]["extensions"])
+        for i in (59, 1121):
+            self.assertEqual(rows[i]["setup"], "bundled")
+            self.assertEqual(rows[i]["bundled_pass"], "unproven")
+        self.assertEqual(rows[1121]["suites"], "csi-absent")
         self.assertIn("DRA test driver", rows[1039]["extensions"])
         self.assertIn("CSI hostpath", rows[1299]["extensions"])
         self.assertEqual(rows[1534]["x86_64"], "passed")
@@ -99,7 +103,14 @@ class CatalogTests(unittest.TestCase):
                 for key in row["suites"].split():
                     with self.subTest(suite=key, case=row["id"]):
                         profile = groups[key]["profile"]
-                        self.assertIn(evidence.get(profile), {"passed", "failed", "mixed"})
+                        # These negative controls were recorded before CSI became
+                        # a default. Keep the csi-mock failures on their original fixture.
+                        if key == "csi-absent" and profile not in evidence:
+                            self.assertEqual(profile, "bundled")
+                            self.assertIn(row["id"], {"1120", "1121", "1122"})
+                            self.assertEqual(evidence.get("csi-mock"), "failed")
+                        else:
+                            self.assertIn(evidence.get(profile), {"passed", "failed", "mixed"})
 
     def test_focus_is_explicit_and_requires_one_compatible_fixture(self):
         for ids in ("", "181,181", "2744", "181,1299", "316"):

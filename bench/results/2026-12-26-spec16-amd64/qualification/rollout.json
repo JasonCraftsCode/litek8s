@@ -1,0 +1,32 @@
+{
+  "raw_sha256": "3c2da1a5d62705f9f1b86c623ce850242b8c4340da3ac5db4362740821aa01ce",
+  "history": [],
+  "inconclusive": 0,
+  "panics": 0,
+  "stopped_raft_timeouts": 0,
+  "over_60s": 0,
+  "exit_code": 0,
+  "passed": 19,
+  "ok": true,
+  "tests": [
+    "kube::controllers::rollout::application::tests::independent_app_intervals_and_legacy_gauge",
+    "kube::controllers::rollout::application::tests::application_requires_explicit_private_unambiguous_tcp_port",
+    "kube::controllers::rollout::application::tests::increase_uses_one_healthy_window_and_keeps_the_absolute_limit",
+    "kube::controllers::rollout::application::tests::increase_requires_a_failure_ratio_and_comparable_traffic",
+    "kube::controllers::rollout::application::tests::counter_pairs_are_weighted_after_resets_and_need_coverage",
+    "ui::kube::ops::tests::rollout_status_reads_like_kubectl",
+    "obs::application::tests::rollout_rejects_partial_or_ambiguous_samples",
+    "kube::controllers::rollout::tests::policy_schema_rejects_an_unbounded_observation_or_unknown_mode",
+    "kube::controllers::deployment::tests::new_rollout_sets_progressing_and_a_timer_at_the_deadline",
+    "kube::controllers::deployment::tests::a_finished_rollout_has_no_deadline",
+    "kube::controllers::rollout::tests::upgrade_extends_only_the_old_builtin_observation_schema_once",
+    "kube::controllers::rollout::tests::bounded_observation_uses_fresh_owned_pod_samples",
+    "kube::controllers::rollout::tests::missing_telemetry_is_inconclusive_by_default",
+    "kube::controllers::rollout::tests::observation_is_default_preserves_budget_and_deduplicates_events",
+    "kube::controllers::rollout::tests::scaling_during_observation_does_not_count_as_missing_telemetry",
+    "kube::controllers::rollout::tests::automatic_rollback_requires_retained_history",
+    "kube::controllers::rollout::tests::a_concurrent_deployment_update_supersedes_pending_rollback",
+    "kube::controllers::rollout::tests::unsuccessful_rollback_stops_at_a_failed_recovery",
+    "kube::controllers::rollout::tests::rollback_survives_restart_and_preserves_replicas"
+  ]
+}

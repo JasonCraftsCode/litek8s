@@ -5,8 +5,8 @@ enlazados tienen la configuración, los datos crudos y las salvedades.
 
 | | litek8s | referencia | fuente |
 |---|---|---|---|
-| Control plane completo, en reposo, sin pods (PSS, v0.2.1, VM x86_64 de 1 GiB) | **23.2 MiB** | k3s mínimo: 567 MiB | [bench/RESULTS.md](../../bench/RESULTS.md#footprint-of-the-v021-release-2026-10-21-x86_64kvm) |
-| Orquestador completo, 5 pods de nginx (igual) | **33.5 MiB** | k3s mínimo: 579 MiB | igual |
+| Control plane completo, en reposo, sin pods (PSS, 0.2.29, VM x86_64 de 1 GiB) | **28.4 MiB** | k3s mínimo: 637.5 MiB | [bench/RESULTS.md](../../bench/RESULTS.md#footprint-of-the-0229-release-2026-12-13-x86_64kvm-in-ci) |
+| Orquestador completo, 5 pods de nginx (igual) | **40.1 MiB** | k3s mínimo: 594.1 MiB | igual |
 | Argo CD + una app sincronizada, memoria del orquestador | **90 MiB** | k3s mínimo: 900 MiB | [bench/RESULTS.md](../../bench/RESULTS.md#argo-cd-on-k3s-and-on-litek8s-2026-10-19-x86_64kvm) |
 | `dev up` → nodo Ready, Linux / macOS | **0.17 s / 1.28 s** | kind 31.6 s / 34.3 s, k3d 11.1 s / 10.4 s | [bench/RESULTS.md](../../bench/RESULTS.md#local-dev-cluster-litek8s-dev-vs-kind-and-k3d-2026-10-18) |
 | Memoria en reposo de un cluster de desarrollo, Linux | **47 MiB** | kind 526 MiB, k3d 398 MiB | igual |

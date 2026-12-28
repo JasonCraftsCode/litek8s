@@ -202,12 +202,15 @@ class ProfileTests(unittest.TestCase):
         self.settings = {
             "storageReady": True, "storageBackend": "wal", "scheduler": "builtin",
             "networkProfile": "builtin/builtin", "serviceDataplane": "builtin",
-            "hpaController": "builtin", "enableCsi": False, "enableDra": False,
+            "hpaController": "builtin", "enableCsi": True, "enableDra": True,
         }
         self.node = {"status": {
             "nodeInfo": {"operatingSystem": "linux", "containerRuntimeVersion": "crun://1.14"},
             "conditions": [{"type": "Ready", "status": "True"}],
         }}
+        self.node["metadata"] = {"annotations": {"litek8s.dev/plugin-capabilities": json.dumps({
+            "csi": True, "dra": True, "devicePlugins": True})}}
+        self.slices = []
         self.nodes = [self.node] * 3
         self.sc = {"metadata": {"annotations": {"storageclass.kubernetes.io/is-default-class": "true"}},
                    "provisioner": "litek8s.dev/local-path"}
@@ -215,6 +218,7 @@ class ProfileTests(unittest.TestCase):
 
     def get(self, resource, *args):
         return {"--raw": self.settings, "storageclass": {"items": [self.sc]},
+                "resourceslices.resource.k8s.io": {"items": self.slices},
                 "csinode": {"items": self.registrations}}[resource]
 
     def test_bundled_requires_ready_linux_nodes_and_builtin_networking(self):
@@ -233,12 +237,16 @@ class ProfileTests(unittest.TestCase):
             nonconformance.check_fixture("containerd", self.nodes, self.get)
 
     def test_plugins_must_be_provisioned(self):
+        self.settings["enableDra"] = False
         for profile in ["dra", "csi"]:
             with self.assertRaisesRegex(ValueError, "enable"):
                 nonconformance.check_fixture(profile, self.nodes, self.get)
         self.settings["enableDra"] = True
         nonconformance.check_fixture("dra", self.nodes, self.get)
-        self.settings.update(enableDra=False, enableCsi=True)
+        self.slices.append({"spec": {"driver": "unrelated"}})
+        with self.assertRaisesRegex(ValueError, "DRA inventory"):
+            nonconformance.check_fixture("dra", self.nodes, self.get)
+        self.slices.clear()
         with self.assertRaisesRegex(ValueError, "default provisioner"):
             nonconformance.check_fixture("csi", self.nodes, self.get)
         self.sc["provisioner"] = "hostpath.csi.k8s.io"
@@ -246,6 +254,54 @@ class ProfileTests(unittest.TestCase):
             nonconformance.check_fixture("csi", self.nodes, self.get)
         self.registrations.append({"spec": {"drivers": [{"name": self.sc["provisioner"]}]}})
         nonconformance.check_fixture("csi", self.nodes, self.get)
+
+    def test_absent_driver_requires_empty_inventory_and_capable_nodes(self):
+        self.assertEqual(len(nonconformance.suite("v1.37.3", "csi-absent")["specs"]), 3)
+        self.registrations.append({"spec": {"drivers": [{"name": "unexpected"}]}})
+        with self.assertRaisesRegex(ValueError, "CSINode"):
+            nonconformance.check_fixture("bundled", self.nodes, self.get)
+        self.registrations.clear()
+        self.node["metadata"]["annotations"].clear()
+        with self.assertRaisesRegex(ValueError, "capabilities"):
+            nonconformance.check_fixture("bundled", self.nodes, self.get)
+
+    def test_unexpected_device_resource_fails_the_empty_inventory(self):
+        self.node["status"]["allocatable"] = {"example.com/resource": "2"}
+        with self.assertRaisesRegex(ValueError, "extended resource"):
+            nonconformance.check_fixture("bundled", self.nodes, self.get)
+
+    def test_spec18_baseline_checks_binary_node_uids_and_csi_reports(self):
+        ids = {f"lk{n}": f"node-{n}" for n in range(1, 4)}
+        nodes = [{"status": self.node["status"], "metadata": {
+            "name": name, "uid": uid, "annotations": {"resource.litek8s.dev/dra-node": "true"},
+        }} for name, uid in ids.items()]
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"BENCH_WORK": tmp}, clear=True):
+            root = Path(tmp)
+            binary = root / "litek8s"
+            binary.write_bytes(b"test")
+            (root / "spec12-profile").write_text("bundled\n")
+            (root / "spec12-cluster.uid").write_text("cluster\n")
+            args = ("bundled", nodes, lambda *_: {"metadata": {"uid": "cluster"}},
+                    root / "spec12.kubeconfig", binary, root)
+            with patch.object(nonconformance.subprocess, "check_output", return_value="stale"):
+                with self.assertRaisesRegex(ValueError, "binary"):
+                    nonconformance.baseline_nodes(*args)
+            with patch.object(nonconformance.subprocess, "check_output", return_value=runner.sha256(binary)) as ssh:
+                self.assertEqual(nonconformance.baseline_nodes(*args), ids)
+                self.assertEqual(ssh.call_count, 3)
+            (root / "spec12-cluster.uid").write_text("other\n")
+            with self.assertRaisesRegex(ValueError, "cluster identity"):
+                nonconformance.baseline_nodes(*args)
+        with self.assertRaisesRegex(ValueError, "CSINode"):
+            nonconformance.check_fixture("bundled", nodes, self.get, ids)
+        self.registrations = [{"metadata": {"name": name, "ownerReferences": [{"kind": "Node", "uid": uid}]},
+                               "spec": {"drivers": []}} for name, uid in ids.items()]
+        nonconformance.check_fixture("bundled", nodes, self.get, ids)
+        with self.assertRaisesRegex(ValueError, "capabilities"):
+            nonconformance.check_fixture("bundled", nodes, self.get)
+        nodes[0]["metadata"]["uid"] = "replaced"
+        with self.assertRaisesRegex(ValueError, "baseline node identity"):
+            nonconformance.check_fixture("bundled", nodes, self.get, ids)
 
     def test_requires_explicit_cluster_and_immutable_selection(self):
         base = ["runner", "--non-conformance", "bundled-regressions"]

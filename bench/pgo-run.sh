@@ -12,6 +12,9 @@ export BENCH_LAN_PORT=${BENCH_LAN_PORT:-47851}
 guest=/home/bench/core-pgo
 unit=litek8s-core-pgo
 nodes=(pgo1 pgo2 pgo3)
+if [[ ${1:-} == up && ${2:-} == four ]] || [[ ${1:-} == down && -f "$BENCH_WORK/pgo-four" ]]; then
+    nodes+=(pgo4)
+fi
 topologies=(shim worker follower single leader)
 
 for vm in "${nodes[@]}"; do
@@ -24,7 +27,12 @@ done
 
 r() { "$vm_tool" ssh "$@"; }
 ip_of() { echo "192.168.77.$((51 + ${1#pgo}))"; }
-port_of() { echo "$((22441 + ${1#pgo}))"; }
+PGO_PORT=${PGO_PORT:-22441}
+if [[ ! $PGO_PORT =~ ^[1-9][0-9]{0,4}$ ]] || (( PGO_PORT > 65531 )); then
+    echo "PGO_PORT must be a base port between 1 and 65531" >&2
+    exit 2
+fi
+port_of() { echo "$((PGO_PORT + ${1#pgo}))"; }
 log() { echo "pgo: $*" >&2; }
 
 up() {
@@ -33,7 +41,9 @@ up() {
     case "${1:-all}" in
         all) ;;
         single) guests=(pgo1) ;;
-        *) echo "up expects single or all" >&2; return 2 ;;
+        worker) guests=(pgo1 pgo2) ;;
+        four) touch "$BENCH_WORK/pgo-four" ;;
+        *) echo "up expects single, worker, all or four" >&2; return 2 ;;
     esac
     "$vm_tool" key >/dev/null
     for vm in "${guests[@]}"; do
@@ -44,8 +54,36 @@ up() {
             r "$vm" "sudo install -d -o bench -g bench /var/lib/litek8s/core-pgo &&
                 ln -sfnT /var/lib/litek8s/core-pgo '$guest'"
         fi
-        r "$vm" "mkdir -p '$guest' && command -v crun >/dev/null && command -v iptables >/dev/null" ||
-            r "$vm" 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq crun iptables'
+        if [[ -n ${PGO_FIXTURE:-} && ${BENCH_VM_ARCH:-} == amd64 ]]; then
+            # Native Fedora runs use the same Ubuntu crun and libyajl versions as ARM64.
+            for f in kubectl crun_1.14.1-1_amd64.deb libyajl2_2.1.0-5build1_amd64.deb resource-images.tar; do
+                "$vm_tool" scp "$vm" "$PGO_FIXTURE/$f" "$guest/$f"
+            done
+            r "$vm" "set -e; cd '$guest'; test \"\$(uname -m)\" = x86_64
+                echo '316d712726d857c20744c57cb36aa47cfc79bc0af7e82cebf3780244b654c073  kubectl
+2263368dabe3d126189dffd9da7cc31159d8766c9a9a2e3ca8231ad3fcc11109  crun_1.14.1-1_amd64.deb
+faa268c632f7d2931509cf7b8b7ddd810aa775adc26ead88ea158e2ede5208f8  libyajl2_2.1.0-5build1_amd64.deb
+5e29458e50f6795993fcb77249659ec25f7d35dba4c417815370f29f5d721737  resource-images.tar' | sha256sum -c
+                chmod +x kubectl; sudo install kubectl /usr/local/bin
+                sudo dpkg -i libyajl2_2.1.0-5build1_amd64.deb crun_1.14.1-1_amd64.deb
+                mkdir images; sudo tar xf resource-images.tar -C images
+                command -v crun; command -v iptables"
+        elif [[ -n ${PGO_FIXTURE:-} ]]; then
+            # Reproduce the offline ARM64 runtime and resident BusyBox workload.
+            for f in kubectl runtime-debs.tar.gz resource-images.tar.gz; do
+                "$vm_tool" scp "$vm" "$PGO_FIXTURE/$f" "$guest/$f"
+            done
+            r "$vm" "set -e; cd '$guest'; test \"\$(uname -m)\" = aarch64
+                echo '9fe8aadd5aab9421978c7ac95de6fad304a3c4c0ce9dbf4127579779e0699080  kubectl' | sha256sum -c
+                echo '05fe930b6c15f94fcd87d010616203ccdfb5d3ef595eb3a9a1d769b87d1dcc5b  runtime-debs.tar.gz' | sha256sum -c
+                echo '22b4eae1be55907aa238863921e0294aef130c79014901c3f95dd8d358eabe37  resource-images.tar.gz' | sha256sum -c
+                chmod +x kubectl; sudo install kubectl /usr/local/bin
+                tar xzf runtime-debs.tar.gz; sudo dpkg -i ./*.deb; mkdir images; sudo tar xzf resource-images.tar.gz -C images
+                command -v crun; command -v iptables"
+        else
+            r "$vm" "mkdir -p '$guest' && command -v crun >/dev/null && command -v iptables >/dev/null" ||
+                r "$vm" 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq crun iptables'
+        fi
         r "$vm" "cd '$guest' && bash -s -- '$(ip_of "$vm")'" <<'SH'
 set -euo pipefail
 ip=$1
@@ -128,9 +166,9 @@ wait_for_netns_cleanup() {
 
 start_node() {
     local vm=$1
-    r "$vm" "bash -s -- '$case_dir' '$guest' '$unit' '$vm' '$(ip_of "$vm")' '$topology' '$stage' '$measured'" <<'SH'
+    r "$vm" "bash -s -- '$case_dir' '$guest' '$unit' '$vm' '$(ip_of "$vm")' '$topology' '$stage' '$measured' '$tag'" <<'SH'
 set -euo pipefail
-dir=$1 guest=$2 unit=$3 vm=$4 ip=$5 topology=$6 stage=$7 measured=$8
+dir=$1 guest=$2 unit=$3 vm=$4 ip=$5 topology=$6 stage=$7 measured=$8 tag=$9
 if ! df -P "$dir" | awk 'NR == 2 { sub(/%/, "", $5); exit !($5 + 0 < 80) }'; then
     echo "$vm needs disk headroom to keep the workload image cached" >&2
     exit 1
@@ -150,12 +188,24 @@ if [[ "$vm" != pgo1 ]]; then
     join_env="EnvironmentFile=$dir/join.env"
 fi
 profile=
+microvm_profile=
+microvm_exits=
+if [[ "$topology" == microvm || "$topology" == microvm-shared ]]; then
+    sudo install -d -m 0700 "$dir/vmm-exits"
+    microvm_exits="Environment=LITEK8S_MICROVM_EXIT_DIR=$dir/vmm-exits"
+    prefix="/opt/litek8s-pgo/$tag"
+    args+=(--enable-microvm --microvm-assets="$prefix/assets" --microvm-helper="$prefix/litek8s-microvm-vmm")
+fi
 if [[ "$stage" == train && "$vm" == "$measured" ]]; then
     mkdir "$dir/raw"
     if [[ "$topology" == shim ]]; then
         # The launcher and detached shim inherit the same filename across fork.
         # LLVM's online merge keeps both processes' counters in that file.
         profile="Environment=LLVM_PROFILE_FILE=$dir/raw/shim-%%p-%%m.profraw"
+    elif [[ "$topology" == microvm ]]; then
+        sudo install -d -m 0700 "$dir/guest-profiles"
+        microvm_profile="Environment=LITEK8S_MICROVM_PROFILE_DIR=$dir/guest-profiles"
+        profile="Environment=LLVM_PROFILE_FILE=$dir/raw/host-%%p-%%m.profraw"
     else
         profile="Environment=LLVM_PROFILE_FILE=$dir/raw/$topology-%%p.profraw"
     fi
@@ -165,6 +215,8 @@ sudo tee "/etc/systemd/system/$unit.service" >/dev/null <<UNIT
 Environment=LITEK8S_HOME=$dir/home
 $join_env
 $profile
+$microvm_profile
+$microvm_exits
 ExecStart=$dir/litek8s ${args[*]} --runtime=crun --node-name=$vm --node-ip=$ip --node-dir=$dir/node
 Delegate=yes
 KillMode=process
@@ -211,7 +263,7 @@ SH
 }
 
 stage_binary() {
-    local vm=$1 source=$2 digest path
+    local vm=$1 source=$2 name=$3 digest path
     digest=$(shasum -a 256 "$source")
     digest=${digest%% *}
     path="$guest/bin/$digest"
@@ -220,8 +272,64 @@ stage_binary() {
         "$vm_tool" scp "$vm" "$source" "$path.tmp"
         r "$vm" "printf '%s  %s\n' '$digest' '$path.tmp' | sha256sum -c >/dev/null && chmod 0755 '$path.tmp' && mv '$path.tmp' '$path'"
     fi
-    r "$vm" "ln -s '$path' '$case_dir/litek8s'"
+    # current_exe() must resolve beside this trial's shim, not in the digest cache.
+    r "$vm" "ln '$path' '$case_dir/$name'"
 }
+
+stage_pair() {
+    local vm=$1 stage=$2 topology=$3 binary=$2 shim=$2
+    if [[ $stage == warm || ( $stage == train && $vm != "$measured" ) ]]; then
+        binary=stock
+        shim=stock
+    elif [[ $stage == train ]]; then
+        # The launcher inherits LLVM_PROFILE_FILE from the service. Only
+        # instrument the process whose counters this workload will consume.
+        if [[ $topology == shim ]]; then binary=stock; else shim=stock; fi
+    fi
+    stage_binary "$vm" "$build/$binary" litek8s
+    # A base/head pair may include an older, single-executable baseline.
+    if [[ $stage =~ ^(base|head)$ && ! -e $build/$shim.shim ]]; then return 0; fi
+    stage_binary "$vm" "$build/$shim.shim" litek8s-shim
+}
+
+stage_microvm_assets() {
+    local vm=$1 build=$2 stage=$3 tag=$4 file prefix release digest
+    local assets="$build/microvm-assets/$stage" helper="$build/litek8s-microvm-vmm"
+    local shim="$build/$stage.shim"
+    if [[ $stage == train ]]; then shim="$build/stock.shim"; fi
+    [[ -x "$helper" && -f "$assets/manifest.json" ]] || {
+        log "expected $helper and the matched $stage guest assets under $assets"
+        return 1
+    }
+    release=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["release"])' "$assets/manifest.json")
+    python3 "$here/../dev/microvm/guest-assets.py" verify "$assets" --release "$release" --litek8s "$build/$stage" --shim "$shim" >&2
+    prefix="/opt/litek8s-pgo/$tag"
+    r "$vm" "test \"\$(uname -m)\" = x86_64 && sudo test -c /dev/kvm && sudo mkdir -p /opt/litek8s-pgo && sudo mkdir '$prefix' && sudo install -d -m 0755 '$prefix/assets'"
+    for file in manifest.json PACKAGES.txt vmlinux root.img initrd.gz; do
+        digest=$(shasum -a 256 "$assets/$file")
+        "$vm_tool" scp "$vm" "$assets/$file" "$case_dir/$file"
+        r "$vm" "printf '%s  %s\n' '${digest%% *}' '$case_dir/$file' | sha256sum --check >/dev/null && sudo install -m 0644 '$case_dir/$file' '$prefix/assets/$file' && rm '$case_dir/$file'"
+    done
+    digest=$(shasum -a 256 "$helper")
+    "$vm_tool" scp "$vm" "$helper" "$case_dir/litek8s-microvm-vmm"
+    r "$vm" "printf '%s  %s\n' '${digest%% *}' '$case_dir/litek8s-microvm-vmm' | sha256sum --check >/dev/null && sudo install -m 0755 '$case_dir/litek8s-microvm-vmm' '$prefix/litek8s-microvm-vmm' && rm '$case_dir/litek8s-microvm-vmm'"
+}
+
+capture_guest_profiles() (
+    local vm=$1 output=$2 tag=$3 files file digest pending receipts
+    pending=$(mktemp -d "$output/.microvm-profiles.XXXXXXXX")
+    trap 'rm -rf "$pending"' EXIT
+    files=$(r "$vm" "sudo find '$case_dir/guest-profiles' -maxdepth 1 -type f -size +0c -name '*.profraw' -printf '%f\n'")
+    receipts=$(python3 -c 'import json,sys; rows=json.load(open(sys.argv[1]))["guest_profiles"]; print("\n".join("{}\t{}".format(row["name"], row["sha256"]) for row in rows))' "$output/results/$tag.tmp")
+    while IFS=$'\t' read -r file digest; do
+        [[ "$file" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\.profraw$ && "$digest" =~ ^[0-9a-f]{64}$ ]] || return 1
+        [[ $'\n'"$files"$'\n' == *$'\n'"$file"$'\n'* ]] || return 1
+        r "$vm" "sudo cat '$case_dir/guest-profiles/$file'" </dev/null > "$pending/microvm-$tag-$file"
+        test -s "$pending/microvm-$tag-$file"
+        printf '%s  %s\n' "$digest" "$pending/microvm-$tag-$file" | shasum -a 256 -c >/dev/null
+    done <<< "$receipts"
+    mv "$pending"/*.profraw "$output/raw/"
+)
 
 capture_shim_profiles() (
     local vm=$1 main_pid=$2 output=$3 tag=$4 profiles file count=0 pending
@@ -234,8 +342,8 @@ capture_shim_profiles() (
         test -s "$pending/shim-$tag-${file#shim-}"
         count=$((count + 1))
     done <<< "$profiles"
-    if (( count < 8 )); then
-        log "expected at least eight shim profiles, got $count"
+    if (( count != 8 )); then
+        log "expected exactly eight shim profiles, got $count"
         return 1
     fi
     mv "$pending"/*.profraw "$output/raw/"
@@ -244,21 +352,46 @@ capture_shim_profiles() (
 
 run_case() (
     [[ $# -eq 4 ]] || { echo "usage: $0 run BUILD_DIR STAGE TOPOLOGY TAG" >&2; exit 2; }
-    local build stage=$2 topology=$3 tag=$4 vm binary profile_pid profile rc=0
-    local measured=pgo1 join_token=join-token
+    local build stage=$2 topology=$3 tag=$4 vm profile_pid profile rc=0
+    local measured=pgo1 join_token=join-token microvm_case=0
+    local cache=${PGO_MICROVM_CACHE:-warm} replicas=${PGO_MICROVM_REPLICAS:-1} limit
     local -a active=(pgo1)
     [[ $tag =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "Invalid tag" >&2; exit 2; }
     case "$topology" in
         worker) active=(pgo1 pgo2); measured=pgo2; join_token=agent-token ;;
         single|shim) ;;
+        capacity)
+            [[ $stage == base || $stage == head ]] || { log "capacity requires base or head"; exit 2; } ;;
+        microvm|microvm-crun|microvm-shared) microvm_case=1 ;;
         leader) active=("${nodes[@]}") ;;
         follower) active=("${nodes[@]}"); measured=pgo2 ;;
-        *) echo "Expected shim, worker, follower, single, or leader" >&2; exit 2 ;;
+        *) echo "Invalid PGO topology" >&2; exit 2 ;;
     esac
     case "$stage" in
-        warm|stock|train|optimize|optimize-core|optimize-shim|base|head) ;;
+        warm|stock|train|optimize|optimize-core|optimize-shim|optimize-microvm|base|head) ;;
         *) echo "Invalid stage" >&2; exit 2 ;;
     esac
+    if (( microvm_case )); then
+        local default_limit=128Mi
+        if [[ $stage == train ]]; then default_limit=512Mi; fi
+        limit=${PGO_MICROVM_MEMORY_LIMIT:-$default_limit}
+        [[ $stage =~ ^(stock|train|optimize|optimize-microvm)$ && $cache =~ ^(warm|cold)$ && $replicas =~ ^[1-9][0-9]*$ && $limit =~ ^[1-9][0-9]*Mi$ ]] || {
+            log "invalid microVM stage, cache, replica count, or memory limit"; exit 2;
+        }
+        if [[ $stage == train && ( $topology != microvm || $cache != warm ) ]]; then
+            log "microVM PGO training uses the warm dedicated profile"; exit 2;
+        fi
+    fi
+    local batch=${PGO_LIST_BATCH:-0}
+    if [[ ! $batch =~ ^[0-9]{1,6}$ ]] || (( 10#$batch > 100000 )); then
+        log "Invalid PGO_LIST_BATCH"
+        exit 2
+    fi
+    local samples=${PGO_LIST_SAMPLES:-200}
+    if [[ ! $samples =~ ^[0-9]{3,5}$ ]] || (( 10#$samples < 200 || 10#$samples > 10000 )); then
+        log "Invalid PGO_LIST_SAMPLES"
+        exit 2
+    fi
     build=$(cd "$1" && pwd)
     local case_dir="$guest/$tag"
     mkdir -p "$build/results" "$build/raw"
@@ -269,12 +402,14 @@ run_case() (
     reset_pod_links
     if (( ${#active[@]} > 1 )); then prepare_lan; fi
     for vm in "${active[@]}"; do
-        r "$vm" "umask 077; mkdir -p '$guest/images'; mkdir '$case_dir' && mkdir -p '$case_dir/node/crun' && ln -s '$guest/images' '$case_dir/node/crun/images'"
-        binary=$stage
-        if [[ $stage == warm || ( $stage == train && $vm != "$measured" ) ]]; then
-            binary=stock
+        r "$vm" "umask 077; mkdir -p '$guest/images'; mkdir '$case_dir' && mkdir -p '$case_dir/node/crun'"
+        if (( !microvm_case )) || [[ $cache == warm ]]; then
+            r "$vm" "ln -s '$guest/images' '$case_dir/node/crun/images'"
         fi
-        stage_binary "$vm" "$build/$binary"
+        stage_pair "$vm" "$stage" "$topology"
+        if (( microvm_case )) && [[ $topology != microvm-crun ]]; then
+            stage_microvm_assets "$vm" "$build" "$stage" "$tag"
+        fi
         if [[ $vm != pgo1 ]]; then
             r pgo1 "sudo awk '{print \"LITEK8S_TOKEN=\" \$0}' '$case_dir/api/$join_token'" |
                 r "$vm" "umask 077; cat > '$case_dir/join.env'"
@@ -285,10 +420,27 @@ run_case() (
         r pgo1 "cat '$case_dir/client.kubeconfig'" |
             r "$measured" "umask 077; cat > '$case_dir/client.kubeconfig'"
     fi
-    "$vm_tool" scp "$measured" "$here/node/pgo_workload.py" "$case_dir/workload.py"
     profile_pid=$(r "$measured" "systemctl show -p MainPID --value '$unit'")
-    r "$measured" "python3 '$case_dir/workload.py' '$case_dir' '$guest/kubectl' '$unit' '$stage' '$topology' '$tag'" |
-        tee "$build/results/$tag.tmp" || rc=$?
+    if (( microvm_case )); then
+        local shared=""
+        "$vm_tool" scp "$measured" "$here/node/pgo_workload.py" "$case_dir/pgo_workload.py"
+        "$vm_tool" scp "$measured" "$here/node/microvm_pgo.py" "$case_dir/workload.py"
+        if [[ $topology == microvm-shared ]]; then
+            : "${PGO_MICROVM_SHARED_CLASS:?Set PGO_MICROVM_SHARED_CLASS to a RuntimeClass for an authorized group}"
+            "$vm_tool" scp "$measured" "$PGO_MICROVM_SHARED_CLASS" "$case_dir/shared.yaml"
+            shared="--runtime-class-file '$case_dir/shared.yaml'"
+        fi
+        if [[ -n ${PGO_VMM_PROFILE_NAME:-} ]]; then
+            [[ $PGO_VMM_PROFILE_NAME =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.profraw$ ]] || { echo "Invalid VMM profile name" >&2; exit 2; }
+            shared+=" --vmm-profile-name '$PGO_VMM_PROFILE_NAME'"
+        fi
+        r "$measured" "sudo -n python3 '$case_dir/workload.py' '$case_dir' '$guest/kubectl' '$unit' '$stage' '$topology' '$tag' '$cache' '$replicas' '$limit' $shared" |
+            tee "$build/results/$tag.tmp" || rc=$?
+    else
+        "$vm_tool" scp "$measured" "$here/node/pgo_workload.py" "$case_dir/workload.py"
+        r "$measured" "python3 '$case_dir/workload.py' '$case_dir' '$guest/kubectl' '$unit' '$stage' '$topology' '$tag' '$batch' '$samples'" |
+            tee "$build/results/$tag.tmp" || rc=$?
+    fi
     if [[ $rc != 0 ]]; then return "$rc"; fi
     wait_for_netns_cleanup
     if [[ "$topology" == shim && "$stage" != warm ]]; then
@@ -306,6 +458,8 @@ run_case() (
         r "$measured" "sudo systemctl stop '$unit'"
         if [[ "$topology" == shim ]]; then
             capture_shim_profiles "$measured" "$profile_pid" "$build" "$tag"
+        elif [[ "$topology" == microvm ]]; then
+            capture_guest_profiles "$measured" "$build" "$tag"
         else
             profile="$build/raw/$topology-$tag-$profile_pid.profraw"
             r "$measured" "sudo test -s '$case_dir/raw/$topology-$profile_pid.profraw' && sudo cat '$case_dir/raw/$topology-$profile_pid.profraw'" > "$profile.tmp"
@@ -313,6 +467,23 @@ run_case() (
             log "captured $topology profile from $measured PID $profile_pid"
         fi
         r "$measured" "sudo rm -rf '$case_dir/raw'"
+    fi
+    if (( microvm_case )) && [[ $topology != microvm-crun ]]; then
+        if [[ -n ${PGO_VMM_PROFILE_NAME:-} ]]; then
+            local generation digest receipts
+            receipts=$(python3 -c 'import json,sys; print("\n".join(k+" "+v for k,v in json.load(open(sys.argv[1]))["vmm_profiles"].items()))' "$build/results/$tag.tmp")
+            mkdir -p "$build/vmm-raw"
+            while read -r generation digest; do
+                [[ $generation =~ ^[0-9a-f]{32}$ && $digest =~ ^[0-9a-f]{64}$ ]] || exit 1
+                profile="$build/vmm-raw/$tag-$generation.profraw"
+                r "$measured" "sudo cat '$case_dir/vmm-profiles/$generation.profraw'" </dev/null > "$profile.tmp"
+                printf '%s  %s\n' "$digest" "$profile.tmp" | shasum -a 256 -c >/dev/null
+                mv "$profile.tmp" "$profile"
+            done <<< "$receipts"
+        fi
+        # Each successful workload verified every VMM exit. Retire only this
+        # case's files after stopping its unit so the next run fits on disk.
+        r "$measured" "sudo systemctl stop '$unit' && sudo rm -rf -- '/opt/litek8s-pgo/$tag'"
     fi
     mv "$build/results/$tag.tmp" "$build/results/$tag.json"
 )
@@ -357,6 +528,26 @@ train() {
     done
 }
 
+train_with_microvm() {
+    [[ $# -eq 2 ]] || { echo "usage: $0 train-with-microvm BUILD_DIR TAG" >&2; exit 2; }
+    local topology
+    for topology in shim microvm worker follower single leader; do
+        run_case "$1" train "$topology" "$2-$topology"
+    done
+}
+
+compare_microvm() {
+    [[ $# -eq 3 ]] || { echo "usage: $0 compare-microvm BUILD_DIR TAG crun|dedicated|shared" >&2; exit 2; }
+    local topology
+    case "$3" in
+        crun) topology=microvm-crun ;;
+        dedicated) topology=microvm ;;
+        shared) topology=microvm-shared ;;
+        *) log "unknown microVM comparison runtime $3"; return 2 ;;
+    esac
+    compare_cases "$1" "$2" optimize optimize-microvm "$topology"
+}
+
 warm() {
     [[ $# -eq 2 ]] || { echo "usage: $0 warm BUILD_DIR TAG" >&2; exit 2; }
     # Warm every guest under the same co-located server and worker layout.
@@ -368,14 +559,17 @@ case "${1:-}" in
     up) shift; up "$@" ;;
     run) shift; run_case "$@" ;;
     train) shift; train "$@" ;;
+    train-with-microvm) shift; train_with_microvm "$@" ;;
     warm) shift; warm "$@" ;;
     compare) shift; compare "$@" ;;
     compare-shim) shift; compare_shim "$@" ;;
+    compare-microvm) shift; compare_microvm "$@" ;;
     pair) shift; pair "$@" ;;
     pair-all) shift; pair_all "$@" ;;
     down)
         for vm in "${nodes[@]}"; do "$vm_tool" down "$vm"; done
+        rm -f "$BENCH_WORK/pgo-four"
         "$vm_tool" lanhub-stop
         ;;
-    *) echo "usage: $0 up [single|all] | run BUILD_DIR STAGE TOPOLOGY TAG | warm BUILD_DIR TAG | train BUILD_DIR TAG | compare BUILD_DIR TAG | compare-shim BUILD_DIR TAG | pair BUILD_DIR TAG | pair-all BUILD_DIR TAG | down" >&2; exit 2 ;;
+    *) echo "usage: $0 up [single|worker|all|four] | run BUILD_DIR STAGE TOPOLOGY TAG | warm BUILD_DIR TAG | train BUILD_DIR TAG | train-with-microvm BUILD_DIR TAG | compare BUILD_DIR TAG | compare-shim BUILD_DIR TAG | compare-microvm BUILD_DIR TAG crun|dedicated|shared | pair BUILD_DIR TAG | pair-all BUILD_DIR TAG | down" >&2; exit 2 ;;
 esac

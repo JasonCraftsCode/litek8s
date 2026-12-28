@@ -10,8 +10,11 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use prost::Message;
 use std::convert::Infallible;
 use std::fs::File;
+#[cfg(test)]
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+#[cfg(test)]
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use tokio::net::{UnixListener, UnixStream};
@@ -25,13 +28,40 @@ pub(in crate::kube::agent) struct Registration {
     pub manager: Arc<Manager>,
     task: JoinHandle<()>,
     socket: PathBuf,
-    identity: (u64, u64),
+    identity: Identity,
     _lock: File,
 }
 
+// Remember only sockets that successfully participated. A foreign endpoint
+// in the same directory must survive a restart, even at a recycled path.
+type Identity = (u64, u64, i64, i64);
+fn identity(m: &std::fs::Metadata) -> Identity {
+    (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
+}
+pub(super) fn remember(root: &Path, path: &Path, meta: &std::fs::Metadata) -> Result<()> {
+    let record = root.join("device-plugin-sockets.json");
+    let mut owned = read_owned(&record)?;
+    owned.retain(|path,id| std::fs::symlink_metadata(path).is_ok_and(|m|identity(&m)==*id));
+    owned.insert(path.to_owned(), identity(meta));
+    crate::kube::server::write_private(&record, &serde_json::to_vec(&owned)?)
+}
+pub(in crate::kube::agent) fn registration_owned(root: &Path, socket: &Path) -> Result<bool> {
+    let meta = std::fs::symlink_metadata(socket)?;
+    Ok(meta.file_type().is_socket()
+        && read_owned(&root.join("device-plugin-sockets.json"))?.get(socket)
+            == Some(&identity(&meta)))
+}
+fn read_owned(record: &Path) -> Result<std::collections::BTreeMap<PathBuf, Identity>> {
+    match std::fs::read(record) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 impl Registration {
+    #[cfg(test)]
     pub async fn start(dir: PathBuf, root: &Path, bundled: Arc<cdi::Devices>) -> Result<Self> {
-        let manager = Arc::new(Manager::new(root, bundled)?);
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o750)
@@ -50,6 +80,18 @@ impl Registration {
             unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
             "device plugin directory is already in use"
         );
+        Self::start_locked(dir, root, bundled, lock).await
+    }
+
+    pub async fn start_locked(
+        dir: PathBuf,
+        root: &Path,
+        bundled: Arc<cdi::Devices>,
+        lock: File,
+    ) -> Result<Self> {
+        let manager = Arc::new(Manager::new(root, bundled)?);
+        let saved = root.join("device-plugin-sockets.json");
+        let mut endpoints = read_owned(&saved)?;
         let socket = dir.join(SOCKET);
         match std::fs::symlink_metadata(&socket) {
             Ok(metadata) => {
@@ -63,34 +105,36 @@ impl Registration {
                     result.is_err_and(|err| err.kind() == std::io::ErrorKind::ConnectionRefused),
                     "device plugin registration socket is already in use"
                 );
+                ensure!(
+                    endpoints.get(&socket) == Some(&identity(&metadata))
+                        && identity(&std::fs::symlink_metadata(&socket)?) == identity(&metadata),
+                    "refusing to remove an unowned or replaced device plugin registration socket"
+                );
                 std::fs::remove_file(&socket)?;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err).context("inspect device plugin registration socket"),
         }
-        let mut endpoints = Vec::new();
-        for entry in std::fs::read_dir(&dir)? {
-            let path = entry?.path();
-            match std::fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.file_type().is_socket() => {
-                    endpoints.push((path, (metadata.dev(), metadata.ino())));
-                }
-                Ok(_) => (),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (),
-                Err(err) => return Err(err).context("inspect device plugin endpoint"),
-            }
-        }
+        endpoints.remove(&socket);
         let listener = UnixListener::bind(&socket)
             .with_context(|| format!("listen on {}", socket.display()))?;
         std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
         let metadata = std::fs::symlink_metadata(&socket)?;
-        let identity = (metadata.dev(), metadata.ino());
+        crate::kube::server::write_private(
+            &saved,
+            &serde_json::to_vec(&std::collections::BTreeMap::from([(
+                socket.clone(),
+                identity(&metadata),
+            )]))?,
+        )?;
+        let socket_identity = identity(&metadata);
         // Some plugins re-register when their own endpoint is removed. Make
         // the registrar reachable first, and preserve replacements created
         // by plugins that already saw the new registrar socket.
         for (path, old_identity) in endpoints {
-            if std::fs::symlink_metadata(&path)
-                .is_ok_and(|m| m.file_type().is_socket() && (m.dev(), m.ino()) == old_identity)
+            if path.parent() == Some(dir.as_path())
+                && std::fs::symlink_metadata(&path)
+                    .is_ok_and(|m| m.file_type().is_socket() && identity(&m) == old_identity)
             {
                 match std::fs::remove_file(&path) {
                     Ok(()) => (),
@@ -107,7 +151,7 @@ impl Registration {
             manager,
             task,
             socket,
-            identity,
+            identity: socket_identity,
             _lock: lock,
         })
     }
@@ -117,7 +161,7 @@ impl Drop for Registration {
     fn drop(&mut self) {
         self.task.abort();
         if std::fs::symlink_metadata(&self.socket)
-            .is_ok_and(|m| (m.dev(), m.ino()) == self.identity)
+            .is_ok_and(|m| identity(&m) == self.identity)
         {
             let _ = std::fs::remove_file(&self.socket);
         }

@@ -1,0 +1,5 @@
+[('vm-web-65c75d964c-99884', 'Pending', '0/1 nodes are available: Insufficient memory.'), ('vm-web-8f87d6dd9-9z8cx', 'Running', None)]
+446910464
+               total        used        free      shared  buff/cache   available
+Mem:             458         371          27         202         282          86
+Swap:              0           0           0

@@ -5,7 +5,8 @@ name: release
 # Running it by hand (workflow_dispatch) builds the same archives as workflow
 # artifacts, without a release: a dry run before tagging.
 #
-#   litek8s-<tag>-linux-x86_64.tar.gz   static (musl)
+#   litek8s-<tag>-linux-x86_64.tar.gz   static (musl), with the bundled microVM
+#                                       launcher and Linux amd64 guest assets
 #   litek8s-<tag>-linux-aarch64.tar.gz  static (musl)
 #   litek8s-<tag>-darwin-arm64.tar.gz   signed with the Virtualization
 #                                       entitlement, plus the dev VM's guest
@@ -39,8 +40,8 @@ env:
   CARGO_TERM_COLOR: always
   # build.rs: `--version` is the plain version, not `DEV <commit>`.
   LITEK8S_RELEASE: "1"
-  # Pin the Alpine toolchain used for release qualification.
-  RUST_MUSL_IMAGE: rust@sha256:b4b54b176a74db7e5c68fdfe6029be39a02ccbcfe72b6e5a3e18e2c61b57ae26
+  # Dragonball has its own qualified Alpine base and Rust toolchain.
+  VMM_BUILD_IMAGE: rust@sha256:b4b54b176a74db7e5c68fdfe6029be39a02ccbcfe72b6e5a3e18e2c61b57ae26
 
 jobs:
   version:
@@ -87,23 +88,38 @@ jobs:
           RUST_TARGET: ${{ matrix.arch }}-unknown-linux-musl
         run: |
           profile="$RUST_TARGET.profdata"
-          if [[ "$RUST_TARGET" == aarch64-* || -f "pgo/$profile.gz" ]]; then
-            test -s "pgo/$RUST_TARGET.source.sha256"
-            test -s "pgo/$RUST_TARGET.binary.sha256"
-            gzip -dc "pgo/$profile.gz" >"pgo/$profile"
-            (cd pgo && sha256sum --check "$profile.sha256")
-          fi
+          test -s "pgo/$RUST_TARGET.source.sha256"
+          test -s "pgo/$RUST_TARGET.binary.sha256"
+          gzip -dc "pgo/$profile.gz" >"pgo/$profile"
+          (cd pgo && sha256sum --check "$profile.sha256")
+          test -s "dev/pgo/roles/$(cut -d ' ' -f1 "pgo/$profile.sha256").gz"
+          python3 dev/pgo/test_order.py
+
+          for helper in litek8s-shim litek8s-microvm-vmm; do
+            stem="$helper-$RUST_TARGET"
+            if [[ -f "pgo/$stem.profdata.gz" ]]; then
+              gzip -dc "pgo/$stem.profdata.gz" >"pgo/$stem.profdata"
+              (cd pgo && sha256sum --check "$stem.profdata.sha256")
+              test -s "pgo/$stem.source.sha256"
+              test -s "pgo/$stem.binary.sha256"
+            fi
+          done
 
       # In an Alpine container on the native runner: a static musl binary
       # without cross toolchains (aws-lc and zstd build C code).
-      - name: Build (static musl, with PGO when available)
+      - name: Build (static musl, PGO and function ordering)
         run: |
           docker run --rm -v "$PWD:/work" -w /work \
             -e CARGO_TARGET_DIR=/work/target/musl \
             -e CARGO_PROFILE_RELEASE_STRIP=symbols \
             -e LITEK8S_RELEASE \
-            "$RUST_MUSL_IMAGE" \
-            sh -c 'apk add -q bash musl-dev gcc g++ make perl >/dev/null && dev/cargo build --release --locked'
+            "$(cat dev/release/rust-musl-image)" \
+            sh -ec '
+              apk add -q bash musl-dev gcc g++ make perl python3 >/dev/null
+              rustup component add llvm-tools-preview
+              dev/cargo build --release --locked --bin litek8s
+              dev/cargo build --release --locked --features ui-client --bin litek8s-ui
+            '
           sudo chown -R "$(id -u):$(id -g)" target
 
       - name: Check the binary
@@ -113,6 +129,8 @@ jobs:
           bin="target/musl/$RUST_TARGET/release/litek8s"
           file "$bin"
           file "$bin" | grep -Eq 'static(ally|-pie) linked' || { echo "::error::not a static binary"; exit 1; }
+          "$bin-ui" --version
+          file "$bin-ui" | grep -Eq 'static(ally|-pie) linked'
           "$bin" --version
           ls -l "$bin"
           qualification="pgo/$RUST_TARGET.source.sha256"
@@ -128,7 +146,30 @@ jobs:
         env:
           VERSION: ${{ needs.version.outputs.version }}
           TARGET: linux-${{ matrix.arch }}
-        run: dev/release/package.sh "$VERSION" "$TARGET" target/musl/${{ matrix.arch }}-unknown-linux-musl/release/litek8s
+        run: |
+          binary=target/musl/${{ matrix.arch }}-unknown-linux-musl/release/litek8s
+          assets=()
+          if [[ "$TARGET" == linux-x86_64 ]]; then
+            release=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+            python3 dev/microvm/guest-assets.py build target/microvm-assets --release "$release" --litek8s "$binary"
+            docker run --rm -v "$PWD:/work" -w /work "$VMM_BUILD_IMAGE" sh -ec '
+              apk add -q bash ca-certificates cmake gcc g++ git make musl-dev perl pkgconf >/dev/null
+              rustup toolchain install 1.97.1-x86_64-unknown-linux-musl --profile minimal
+              export RUSTUP_TOOLCHAIN=1.97.1-x86_64-unknown-linux-musl
+              CARGO_TARGET_DIR=/work/target/dragonball dev/microvm/build-vmm.sh /work/target/litek8s-microvm-vmm
+            '
+            file target/litek8s-microvm-vmm | grep -Eq 'static(ally|-pie) linked'
+            assets=(--microvm target/microvm-assets target/litek8s-microvm-vmm)
+          fi
+          "$binary-shim" --version
+          file "$binary-shim" | grep -Eq 'static(ally|-pie) linked'
+          for helper in litek8s-shim litek8s-microvm-vmm; do
+            stem="$helper-${{ matrix.arch }}-unknown-linux-musl"
+            if [[ -f "pgo/$stem.source.sha256" && $(bash dev/release/qualification-inputs.sh HEAD "$helper") == "$(cat "pgo/$stem.source.sha256")" ]]; then
+              sha256sum --check "pgo/$stem.binary.sha256"
+            fi
+          done
+          dev/release/package.sh "$VERSION" "$TARGET" "$binary" "${assets[@]}"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -141,7 +182,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: guest-binary
-          path: target/musl/aarch64-unknown-linux-musl/release/litek8s
+          path: |
+            target/musl/aarch64-unknown-linux-musl/release/litek8s
+            target/musl/aarch64-unknown-linux-musl/release/litek8s-shim
           if-no-files-found: error
 
   macos:
@@ -152,6 +195,8 @@ jobs:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -160,7 +205,9 @@ jobs:
       - name: Build
         env:
           CARGO_PROFILE_RELEASE_STRIP: symbols
-        run: cargo build --release --locked
+        run: |
+          dev/cargo build --release --locked --bin litek8s
+          dev/cargo build --release --locked --features ui-client --bin litek8s-ui
 
       # The dev VM needs com.apple.security.virtualization. An ad-hoc
       # signature carries it (the entitlement is not restricted, so no Apple
@@ -182,6 +229,9 @@ jobs:
           echo "$entitlements"
           grep -q com.apple.security.virtualization <<<"$entitlements"
           codesign --verify --verbose target/release/litek8s
+          codesign --force --sign - target/release/litek8s-ui
+          codesign --verify --verbose target/release/litek8s-ui
+          target/release/litek8s-ui --version
           target/release/litek8s --version
 
       - uses: actions/download-artifact@v4
@@ -191,7 +241,7 @@ jobs:
 
       - name: Build the dev VM guest (Alpine kernel + root image + initrd)
         run: |
-          chmod +x guest/litek8s
+          chmod +x guest/litek8s guest/litek8s-shim
           python3 dev/vm/build-guest.py --litek8s guest/litek8s --out vm
           cat vm/PACKAGES.txt
 
@@ -240,7 +290,7 @@ jobs:
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          cargo cyclonedx --format json --spec-version 1.5 --no-build-deps \
+          cargo cyclonedx --features ui-client --format json --spec-version 1.5 --no-build-deps \
             --override-filename "litek8s-$VERSION.cdx"
           mkdir -p dist
           mv "litek8s-$VERSION.cdx.json" dist/

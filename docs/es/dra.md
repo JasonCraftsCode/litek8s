@@ -1,7 +1,7 @@
 # Asignación dinámica de recursos
 
 litek8s sirve `resource.k8s.io/v1` por defecto para DeviceClass, DeviceTaintRule,
-ResourceClaim, ResourceClaimTemplate y ResourceSlice. El perfil opcional de
+ResourceClaim, ResourceClaimTemplate y ResourceSlice. El perfil de
 planificación DRA para Linux con crun o con un runtime CRI compatible con
 CDI también sirve `resource.k8s.io/v1beta1`. Usa las API de registro de
 plugins del kubelet y `v1beta1.DRAPlugin` de Kubernetes v1.33. El ejemplo usa
@@ -10,7 +10,7 @@ física. [Tutorial de DRA de Kubernetes v1.33](https://v1-33.docs.kubernetes.io/
 
 ## Activación y uso
 
-Inicie cada servidor API y cada nodo Linux que vaya a alojar el controlador con la opción `--enable-dra`. En un servidor con agente de nodo integrado, una sola opción habilita ambas funciones. Utilice `--runtime=crun` o configure `--runtime=cri` con containerd y CDI habilitados. Utilice un cluster de pruebas dedicado para el ejemplo. El controlador utiliza los directorios estándar: `/var/lib/kubelet/plugins_registry`, `/var/lib/kubelet/plugins` y `/var/run/cdi`. Proteja estas rutas de acceso de las cargas de trabajo normales.
+Los servidores y nodos Linux compatibles nuevos activan DRA automáticamente. Usa `--enable-dra` para exigir DRA o mantenerlo activo en instalaciones antiguas. Usa `--disable-dra` para desactivarlo en el servidor o en un agente independiente. Utilice `--runtime=crun` o configure `--runtime=cri` con containerd y CDI habilitados. Utilice un cluster de pruebas dedicado para el ejemplo. El controlador utiliza los directorios estándar: `/var/lib/kubelet/plugins_registry`, `/var/lib/kubelet/plugins` y `/var/run/cdi`. Proteja estas rutas de acceso de las cargas de trabajo normales.
 
 El controlador publica el inventario de `ResourceSlice`. Una `DeviceClass` y los selectores de la solicitud determinan los dispositivos elegibles. El scheduler integrado evalúa todas las solicitudes contra el mismo nodo elegible, registra la asignación y el UID del Pod en cada solicitud, y vincula el Pod. Una `ResourceClaimTemplate` crea una solicitud propiedad del Pod. Los contenedores reciben dispositivos CDI para sus entradas `resources.claims` y solicitan nombres. Los pods del controlador, las especificaciones CDI, los slices de recursos y el estado de la solicitud pueden ser inspeccionados con las herramientas estándar de Kubernetes.
 
@@ -28,7 +28,7 @@ El servidor de API mantiene el estado de asignación y reserva en el almacén de
 
 Antes de registrar una nueva preparación, el agente comprueba que estén registrados todos los controladores necesarios sin resultados en caché. Si falta uno, la preparación se bloquea sin crear un nuevo registro de limpieza. Si una solicitud de preparación pudo haber llegado al controlador, el agente conserva el registro incluso tras un reinicio. En ese caso, un Pod completado o eliminado puede seguir protegido hasta que el controlador se vuelva a conectar y confirme la limpieza.
 
-Para revertir, detén la creación de cargas de dispositivos y elimina los consumidores mientras el controlador y ambas banderas DRA estén activos. Confirme que las solicitudes no tengan asignaciones ni reservas antes de eliminarlas. Elimine el controlador, plantillas, clases e inventario, y luego reinicie con las banderas eliminadas. Mover los dispositivos preparados de una solicitud a un nodo de reemplazo requiere una nueva asignación una vez que el nodo original haya completado la limpieza.
+Para revertir, detén la creación de cargas de dispositivos y elimina los consumidores mientras el controlador y ambas banderas DRA estén activos. Confirme que las solicitudes no tengan asignaciones ni reservas antes de eliminarlas. Elimine el controlador, plantillas, clases e inventario, y luego reinicie con `--disable-dra`. Mover los dispositivos preparados de una solicitud a un nodo de reemplazo requiere una nueva asignación una vez que el nodo original haya completado la limpieza.
 
 ## Entorno de pruebas de compatibilidad en vivo
 
@@ -47,7 +47,7 @@ bench/spec12-upstream.sh down
 ```sh
 export BENCH_WORK=/absolute/path/to/dra-litek8s
 export LITEK8S_BIN=/absolute/path/to/committed-linux-litek8s
-SPEC12_ENABLE_DRA=1 bench/spec12-cluster.sh up
+bench/spec12-cluster.sh up
 KUBECONFIG="$BENCH_WORK/spec12.kubeconfig" DRA_NODE=lk2 \
   DRA_RESTART_HOOK="$PWD/bench/spec12-cluster.sh" bench/dra-e2e.sh litek8s
 bench/spec12-cluster.sh down

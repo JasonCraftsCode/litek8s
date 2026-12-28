@@ -85,6 +85,25 @@ impl Ipam {
             .collect()
     }
 
+    /// Look up a journaled owner before allocating another address for it.
+    /// The caller holds the same lock used to allocate and release leases.
+    #[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
+    pub(super) fn reservation(&self, owner: &str) -> Result<Option<Ipv4Addr>> {
+        let mut reservation = None;
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let Ok(ip) = entry.file_name().to_string_lossy().parse::<Ipv4Addr>() else { continue };
+            let held = std::fs::read_to_string(entry.path())?;
+            if held != owner {
+                continue;
+            }
+            let offset = u32::from(ip).wrapping_sub(self.subnet.base);
+            anyhow::ensure!((2..self.subnet.size() - 1).contains(&offset), "invalid address {ip} reserved by {owner}");
+            anyhow::ensure!(reservation.replace(ip).is_none(), "multiple Pod addresses reserved by {owner}");
+        }
+        Ok(reservation)
+    }
+
     /// Reserve an address for `owner`. Callers serialize allocations.
     pub fn allocate(&self, owner: &str) -> Result<Ipv4Addr> {
         let last = std::fs::read_to_string(self.dir.join("last"))
@@ -246,14 +265,21 @@ route add default via {gw} dev eth0\n",
     )
 }
 
+/// MAC address Docker derives from the IPv4 address.
+pub fn mac_for(ip: Ipv4Addr) -> String {
+    let o = ip.octets();
+    format!("02:42:{:02x}:{:02x}:{:02x}:{:02x}", o[0], o[1], o[2], o[3])
+}
+
 /// The bridge, its address and forwarding; idempotent. A fixed MAC, so a
-/// new pod's veth never changes the gateway's (see
-/// [`crate::docker::network::bridge_commands`]).
+/// new pod's veth never changes the gateway's address. Assign it on
+/// creation so udev cannot race us with its own persistent address and
+/// leave Pod ARP caches pointing to the wrong MAC on the next restart.
 pub(crate) fn bridge_commands(subnet: &Subnet) -> String {
     format!(
-        "ip link show {BRIDGE} >/dev/null 2>&1 || ip link add {BRIDGE} type bridge; \
+        "set -e; ip link show {BRIDGE} >/dev/null 2>&1 || ip link add {BRIDGE} address {mac} type bridge; \
 ip link set {BRIDGE} address {mac}; ip addr replace {gw}/{prefix} dev {BRIDGE}; ip link set {BRIDGE} up",
-        mac = crate::docker::network::mac_for(subnet.gateway()),
+        mac = mac_for(subnet.gateway()),
         gw = subnet.gateway(),
         prefix = subnet.prefix
     )
@@ -274,6 +300,13 @@ mod tests {
         assert_eq!(ping_group_range("         0          0 4294967295\n"), "0 2147483647");
         assert_eq!(ping_group_range("         0       1000      65536\n"), "0 65535");
         assert_eq!(ping_group_range(""), "0 2147483647");
+    }
+
+    #[test]
+    fn bridge_has_the_final_gateway_mac_at_creation() {
+        let script = bridge_commands(&Subnet::parse("10.42.0.0/24").unwrap());
+        assert!(script.contains("ip link add litek8s0 address 02:42:0a:2a:00:01 type bridge;"));
+        assert!(script.contains("ip link set litek8s0 address 02:42:0a:2a:00:01;"));
     }
 
     #[test]
@@ -316,6 +349,26 @@ mod tests {
         assert!(reopened.allocate("pod-g").is_err());
         reopened.release_unless(&HashSet::from(["pod-b".to_string()]));
         assert_eq!(reopened.used(), HashSet::from([3]));
+    }
+
+    #[test]
+    fn ipam_recovers_one_address_per_microvm_owner() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let subnet = Subnet::parse("10.42.0.0/29")?;
+        let owner = "microvm-0123456789abcdef0123456789abcdef";
+        let ipam = Ipam::open(root.path(), subnet)?;
+        let address = ipam.allocate(owner)?;
+        ipam.allocate("crun-pod")?;
+        let reopened = Ipam::open(root.path(), subnet)?;
+        assert_eq!(reopened.reservation(owner)?, Some(address));
+        assert_eq!(reopened.reservation("absent")?, None);
+
+        reopened.allocate(owner)?;
+        assert!(reopened.reservation(owner).unwrap_err().to_string().contains("multiple Pod addresses"));
+        reopened.release(owner)?;
+        assert_eq!(reopened.reservation(owner)?, None);
+        assert!(reopened.reservation("crun-pod")?.is_some());
+        Ok(())
     }
 
     #[test]

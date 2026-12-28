@@ -1,0 +1,3 @@
+pgo-view-counts: _RNvMs_NtNtNtNtCshmfdrxFz1jn_7litek8s4kube5agent4crun13monitor_stateNtB4_7Process4read
+block-frequency-info: _RNvMs_NtNtNtNtCshmfdrxFz1jn_7litek8s4kube5agent4crun13monitor_stateNtB4_7Process4read
+ - : float = 1.0, int = 18014398509481984, count = , count = 108055359130

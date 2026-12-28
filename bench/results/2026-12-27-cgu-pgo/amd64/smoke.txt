@@ -1,0 +1,19 @@
+results/bin/litek8s: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, stripped
+no INTERP or NEEDED
+e003b11dfd5004677d05c60704db63f5d64f66f3c3d4a089672c4c61c3aa8d7a  results/bin/litek8s
+37677880 bytes
+litek8s 0.2.29 (LITEK8S_HOME=<isolated>)
+results/bin/litek8s-shim: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, BuildID[sha1]=f234db3f03f6b7372e25ea8e0f3fbbc6c2b6aa6d, stripped
+no INTERP or NEEDED
+e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4  results/bin/litek8s-shim
+647976 bytes
+litek8s-shim 0.2.29
+Usage: litek8s <COMMAND>
+Usage: litek8s apiserver [OPTIONS]
+Usage: litek8s agent [OPTIONS] --join <JOIN> --token <TOKEN>
+Disposable KVM smoke guest, 1 vCPU, 512 MiB RAM, 8 GiB OS disk and 8 GiB data disk.
+The initial attempt skipped warm-up and timed out during the first Deployment.
+The fixture cache lists BusyBox by digest while the workload requires its tag and uses pull policy Never.
+A fresh guest with the standard warm-up passed. Release and shim digests matched the files staged in the guest.
+Deployment, Service, upgrade, scaling, Pod recovery and 178 service probes passed with zero service errors.
+No remaining fixture VM processes, disks, keys, port listeners, or build containers.

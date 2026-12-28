@@ -1,0 +1,73 @@
+{
+  "source": {
+    "point": {
+      "pv": "pvc-33c781cc-b24b-4c5d-8558-84c1675749cf",
+      "volume": "b5798fc8-f025-4948-b4e8-598a37680b31",
+      "claim": "33c781cc-b24b-4c5d-8558-84c1675749cf",
+      "secret": "dd3b3e4d-18c9-4372-a188-fc070ee4fdb2",
+      "digest": "1de56646cf5be90a56b30cd9310539ae0eae2bd795dd9a7326eed52133a5c985",
+      "writer": {
+        "pod": "ae441043-11a9-4485-b52b-219a4b816b67",
+        "container": "crun://c9dfa769768667665821a67f82b8b0bc",
+        "binary": "8704ee5d3267dafa457d978c63dca1a6bb111890d5863eaa9835d2858be29394",
+        "server": {
+          "pid": 2891,
+          "start_ticks": 4160,
+          "cpu_ticks": 7,
+          "pss_kib": 30068
+        },
+        "monitor": {
+          "pid": 2995,
+          "start_ticks": 4192,
+          "cpu_ticks": 0,
+          "pss_kib": 576
+        }
+      }
+    },
+    "revision": 113,
+    "ca": "d5e0ebbcbe4c69e765c83723b9004cd18113885e3b66321782ae42a40a3cd981"
+  },
+  "target": {
+    "reader": {
+      "pod": "4f55bb94-03d4-4f5a-93d9-e6ac14cebb54",
+      "container": "crun://139d704cb0c2ea5fb0232e9b806dae06",
+      "binary": "8704ee5d3267dafa457d978c63dca1a6bb111890d5863eaa9835d2858be29394",
+      "server": {
+        "pid": 3023,
+        "start_ticks": 2488,
+        "cpu_ticks": 5,
+        "pss_kib": 28904
+      },
+      "monitor": {
+        "pid": 3126,
+        "start_ticks": 2520,
+        "cpu_ticks": 0,
+        "pss_kib": 576
+      }
+    },
+    "resumed": {
+      "pod": "2387873e-b092-4068-88b5-52ac24b6a3f4",
+      "container": "crun://104b17c19cb9df94c7e4f59d9564c4a3",
+      "binary": "8704ee5d3267dafa457d978c63dca1a6bb111890d5863eaa9835d2858be29394",
+      "server": {
+        "pid": 3023,
+        "start_ticks": 2488,
+        "cpu_ticks": 8,
+        "pss_kib": 29428
+      },
+      "monitor": {
+        "pid": 3144,
+        "start_ticks": 2778,
+        "cpu_ticks": 0,
+        "pss_kib": 576
+      }
+    },
+    "restore_to_http_s": 0.7463974590000007,
+    "digest": "1de56646cf5be90a56b30cd9310539ae0eae2bd795dd9a7326eed52133a5c985",
+    "rejected_wrong_key": true,
+    "rejected_missing_policy": true,
+    "acknowledged": 1,
+    "recovered": 1
+  },
+  "fence_to_write_s": 4.491120332968421
+}

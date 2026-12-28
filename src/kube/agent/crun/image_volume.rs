@@ -68,10 +68,10 @@ pub(super) async fn prepare(
     let target = slot.join(ROOTFS);
     if let Some(pin) = read_pin(&slot)? {
         ensure!(pin.reference == canonical, "image volume reference changed after setup");
+        let image = store.image_of(&reference, &pin.image).context("pinned volume image is incomplete")?;
         if sys::image_volume_ready(&target)? {
             return Ok(target);
         }
-        let image = store.image_of(&reference, &pin.image).context("pinned volume image is incomplete")?;
         mount(&slot, &image.layers)?;
         return Ok(target);
     }

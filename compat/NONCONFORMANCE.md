@@ -77,8 +77,7 @@ that a failed test will pass after installing a plugin.
 
 | Setup | Cases | Credited passes | What the run establishes |
 | --- | ---: | ---: | --- |
-| bundled | 1,189 | 705 | 701 passes on the bundled profile, 732–733 on larger nodes and 1087–1088 across three zones |
-| opt-in | 43 | 16 | DRA API and control-plane checks without a registered node plugin account for all 16 passes |
+| bundled | 1,232 | 721 | 701 passes on the bundled profile, 16 DRA checks without a node driver, 732–733 on larger nodes and 1087–1088 across three zones |
 | extension | 397 | 124 | 73 hostpath CSI, 30 dual-stack, 12 CSI mock, 5 DRA driver and 4 containerd runtime checks passed |
 | fixture | 148 | 16 | Larger HPA tests passed using containerd and external CNI. Their dependency on those extensions is unproven |
 | feature | 284 | 0 | Missing functionality, including native volume sources that a CSI driver cannot replace in these tests |
@@ -86,7 +85,12 @@ that a failed test will pass after installing a plugin.
 | windows | 42 | 0 | Windows workers, including three node log queries outside sig-windows |
 | excluded | 114 | 0 | Upstream exclusions, unsupported driver combinations or mutually exclusive provider checks |
 
-The 705 passes used crun, built-in networking and local storage with no
+Batteries included now covers 40 DRA cases without a node driver and
+the three CSI scheduling cases that require an absent driver. Fresh eligible
+Linux nodes enable the interfaces by default. The catalog preserves the
+original profiles and verdicts from runs with explicit flags.
+
+The 721 passes used crun, built-in networking and local storage with no
 additional cluster plugin. They still require Linux host tools, images,
 test workloads and the indicated hardware or node topology. They span
 multiple revisions. Use `--bundled-pass --csv` for the exact names.
@@ -234,26 +238,30 @@ the same fixture. Retain them as regression tests after they pass.
 | P1 | `bundled-scheduling` | 11 | Jobs, topology, gates, affinity or taints change placement |
 | P1 | `bundled-hpa` | 2 | Small ReplicaSets cannot scale up or back down in response to CPU usage |
 | P1 | `dra` | 7 | Device claims cannot be allocated, shared or released |
+| P1 | `csi-absent` | 3 | Scheduling ignores the missing driver's volume limit policy |
 
-The bundled profile selects 204 names. The other profiles add 30
-case/profile combinations. Sixteen repeat bundled scenarios against a
-different runtime or storage provider, giving **218 distinct names**
-and **234 profile-specific checks**. A CSI result needs the hostpath
-provisioner to be the default. A local-path pass cannot establish CSI
-coverage. The seven DRA control-plane tests use synthetic devices and
-intentionally omit the node plugin. They wait for scheduling, allocation
-and release. Use [the example driver](../docs/dra.md) separately to
-exercise device preparation, CDI injection, restart and cleanup.
+Batteries included has 214 named checks across `bundled-*`, `dra` and
+`csi-absent`. The extended profiles add 23 checks with hostpath CSI or
+containerd. Sixteen repeat bundled scenarios against a different runtime
+or storage provider, giving **221 distinct names** and **237 profile-specific
+checks**. The hostpath suites require the CSI provisioner as the default.
+Keep local-path as the default for `csi-absent`. The seven DRA tests use
+synthetic devices without a node plugin. They wait for scheduling,
+allocation and release. Use [the example driver](../docs/dra.md)
+separately to exercise device preparation, CDI injection, restart and
+cleanup.
 
-The runner verified all 22 suite selections in a dry run. The catalog
-has 209 passes, eight failures (40, 64, 227, 231, 266, 267, 315 and
-982) and one mixed result (112) among the 218 distinct names on their
-primary fixtures. Of the 16 checks repeated on other profiles, 15
-passed and one failed. Case 1543 passed with crun and failed under
+The runner verified all 23 suite selections in a dry run. The catalog
+has 209 passes, 11 failures (40, 64, 227, 231, 266, 267, 315, 982 and
+1120–1122) and one mixed result (112) among the 221 distinct names on
+their primary fixtures. The three `csi-absent` failures were recorded
+under `csi-mock`. A live run on the new bundled defaults is still due.
+Of the 16 checks repeated on other profiles, 15 passed and one failed.
+Case 1543 passed with crun and failed under
 delegated CRI. The live results come from several revisions and
 individual case runs.
 
-The other 2,526 names remain outside these suites. These include driver
+The other 2,523 names remain outside these suites. These include driver
 matrices for cloud disks, iSCSI, NFS and local devices, mock CSI drivers,
 Windows workloads, disabled features and disruptive operations. The
 [catalog](nonconformance-catalog-v1.37.3.csv) records priorities and

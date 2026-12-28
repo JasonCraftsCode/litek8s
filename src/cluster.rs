@@ -21,6 +21,8 @@
 //! so `apply` finds the agents that left the file (drained, uninstalled and
 //! deleted with --prune) and only removes labels and taints it set itself.
 
+pub mod upgrade;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -624,14 +626,14 @@ async fn pods_on(ep: &Endpoint, node: &str) -> Result<Vec<Value>> {
     Ok(list["items"].as_array().into_iter().flatten().filter(|p| p.pointer("/spec/nodeName").and_then(Value::as_str) == Some(node)).cloned().collect())
 }
 
-/// Cordon `node` and delete its pods (but DaemonSets'), as `kubectl drain`.
+/// Cordon and request eviction. A refused budget stops removal.
 async fn drain(ep: &Endpoint, node: &str, timeout: Duration) -> Result<usize> {
     ep.json_typed(Method::PATCH, &format!("/api/v1/nodes/{node}"), "application/merge-patch+json", Some(&json!({"spec": {"unschedulable": true}}))).await?;
     let pods: Vec<Value> = pods_on(ep, node).await?.into_iter().filter(evictable).collect();
     for p in &pods {
-        let ns = p.pointer("/metadata/namespace").and_then(Value::as_str).unwrap_or("default");
-        let name = p.pointer("/metadata/name").and_then(Value::as_str).unwrap_or_default();
-        let _ = ep.json(Method::DELETE, &format!("/api/v1/namespaces/{ns}/pods/{name}"), None).await;
+        if !crate::kube::controllers::util::is_deleting(p) {
+            upgrade::evict(ep, p).await?;
+        }
     }
     let start = Instant::now();
     while pods_on(ep, node).await?.iter().any(evictable) {

@@ -1,0 +1,17 @@
+416c9c1f44d8a32401f116b771ae92ff154b2f48d0fc78551fa7d7cef3c751ae  results/size.profdata
+Profile overlap information for base_profile: /results/kubernetes.profdata and test_profile: /results/size.profdata
+Program level:
+  # of functions overlap: 1
+  # of functions only in test_profile: 166475
+  Edge profile overlap: 0.000%
+  Percentage of Edge profile only in test_profile: 100.000%
+  Edge profile base count sum: 15283796946
+  Edge profile test count sum: 18383486667
+  IndirectCall profile overlap: 0.000%
+  Percentage of IndirectCall profile only in test_profile: 100.000%
+  IndirectCall profile base count sum: 34111198
+  IndirectCall profile test count sum: 38627386
+  MemOP profile overlap: 0.000%
+  Percentage of MemOP profile only in test_profile: 100.000%
+  MemOP profile base count sum: 618528948
+  MemOP profile test count sum: 681565080

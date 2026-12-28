@@ -1,0 +1,7 @@
+trusted_ca,serving_ca,http,verified_proxy,forwarded_user,injected_identity_forwarded,bearer_forwarded
+old,old,200,True,system:admin,False,False
+both,old,200,True,system:admin,False,False
+both,new,200,True,system:admin,False,False
+new,new,200,True,system:admin,False,False
+new,old,503,,,,
+new,new,200,True,system:admin,False,False

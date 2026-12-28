@@ -76,7 +76,7 @@ dev/stable.sh status | down | reset
 ```
 
 `install` builds the macOS binary with your cargo (target dir
-`target/stable-host`) and the VM's Linux binary in a `rust:1.90-alpine`
+`target/stable-host`) and the VM's Linux binary in a `rust:1.100.1-alpine`
 container on whatever Docker API is current: the running stable cluster's,
 when there is one, so after the first install litek8s builds its own next
 version. Its cargo cache lives in the Docker volume `litek8s-guest-build`
@@ -172,8 +172,9 @@ dev/lk dev down && dev/lk dev up --cpus 4 --memory 4096
 # ... test against ~/.litek8s-dev; the stable cluster is untouched
 ```
 
-The guest build is the slow part of this loop: the `litek8s` crate alone
-at `opt-level=3` takes most of it, even incrementally.
+The guest build uses the release settings `opt-level = "s"` and
+`codegen-units = 1`. Rebuilding `litek8s` can dominate the loop even for
+an incremental change.
 
 ## The k3s reference
 
@@ -234,5 +235,5 @@ skip the Docker-backed tests.
   the sparse disk file on the Mac (55 GB after the corpus, the k3d reference
   and the builds). `dev/stable.sh reset` (deletes the cluster's data,
   images included) gives it back.
-- **Guest builds are long for a one-line change** (~3 min at 4 vCPUs):
-  the release profile at `opt-level=3` for the `litek8s` crate.
+- **Guest build times depend on the release settings.** The earlier
+  `opt-level=3` build took about 3 minutes on 4 vCPUs for a one-line change.

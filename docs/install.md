@@ -13,7 +13,7 @@ curl -fsSL https://raw.githubusercontent.com/jairoFernandez/litek8s/main/install
 ```
 
 The script downloads the latest release for your OS and architecture, checks its
-SHA-256, and installs `litek8s` to `~/.local/bin` (on macOS also the dev
+SHA-256, and installs `litek8s` and `litek8s-ui` to `~/.local/bin` (on macOS also the dev
 VM's guest kernel and root image to `~/.local/share/litek8s/vm`). Options:
 `LITEK8S_VERSION=v0.1.0`, `LITEK8S_INSTALL_DIR=/usr/local/bin`. Or
 download an archive from the [releases page](https://github.com/jairoFernandez/litek8s/releases)
@@ -76,5 +76,106 @@ completion zsh)` in `~/.zshrc`.
 To install from source on Linux, clone the repository, set up the
 [musl build prerequisites](../CONTRIBUTING.md#build), and run
 `dev/cargo install --path . --locked --target "$(dev/cargo --print-target)"`.
-On macOS, `cargo install litek8s --locked` builds the host binary. Set up
+On macOS, `cargo install litek8s --locked` builds the host binary. Add
+`--features ui-client` to either install command to include the separate TUI. Set up
 the VM guest for `litek8s dev` as described in [dev.md](dev.md).
+
+## Pin an offline host policy
+
+Use an independently verified installer script and a trusted build of litek8s
+with `trust-install` support. The site operator verifies release provenance
+and the SBOM first, then approves a particular archive and every file to
+install. The evidence fields record references. The offline verifier checks
+the operator's signature and hashes without fetching those references.
+
+For example, save this as `policy.json`. Replace all placeholders. Use Unix
+seconds for expiry and lowercase hexadecimal for SHA-256 and the raw 32-byte
+Ed25519 public key. Use the exact release platform (`linux-x86_64`,
+`linux-aarch64` or `darwin-arm64`). Include every file under `bin/` and
+`share/`, including the VMM helper, guest kernel, root image, initrd,
+package list and manifest when shipped.
+
+```json
+{
+  "revision": "release-7",
+  "expires": 1800000000,
+  "signer": "<PUBLIC_KEY_HEX>",
+  "host": {
+    "platform": "linux-x86_64",
+    "version": "v0.2.29",
+    "bundle": "sha256:<ARCHIVE_HASH>",
+    "provenance": "file:///evidence/release-7.intoto.jsonl",
+    "sbom": "file:///evidence/release-7.cdx.json",
+    "files": {
+      "bin/litek8s": "sha256:<BINARY_HASH>",
+      "bin/litek8s-ui": "sha256:<UI_HASH>",
+      "bin/litek8s-shim": "sha256:<SHIM_HASH>"
+    }
+  }
+}
+```
+
+Sign the exact bytes offline with OpenSSL 3. Keep the private key off the
+node. Deliver `policy.json` and its binary signature `policy.sig` together.
+
+```sh
+openssl pkeyutl -sign -rawin -inkey signing.pem -in policy.json -out policy.sig
+openssl dgst -sha256 policy.json
+```
+
+Provision a separate operator-controlled `root.json` with the pinned policy
+hash and trusted public keys. Relative policy paths start beside the root.
+Protect the root, verifier, installation directory and their ancestors from
+writes by workloads. Rotate by adding a key, signing a new policy revision,
+then atomically replacing the root with the new pin and retiring the old
+key. Entries in `revoked` override approval of a key, policy hash or artifact
+digest. Maintain an accurate clock, including at disconnected sites.
+
+```json
+{
+  "keys": ["<PUBLIC_KEY_HEX>"],
+  "policy": "policy.json",
+  "pin": "sha256:<POLICY_HASH>",
+  "revoked": []
+}
+```
+
+An optional `scanner` in the root names an absolute executable. It receives
+each staged file path and digest as arguments, with an empty environment.
+It must return zero and emit sanitized JSON to stdout. A failure blocks
+activation. The installed `.litek8s-current/trust.json` records the policy
+pin, release evidence and findings by digest.
+
+```sh
+LITEK8S_HOST_TRUST=/etc/litek8s/host/root.json \
+LITEK8S_TRUST_VERIFIER=/opt/bootstrap/litek8s \
+LITEK8S_VERSION=v0.2.29 LITEK8S_INSTALL_DIR=/opt/site/bin sh install.sh
+```
+
+For disconnected installs also set `LITEK8S_DOWNLOAD_URL=file:///media/releases`
+with the archive and `SHA256SUMS`. Start with an empty destination for the
+launchers. Subsequent updates can use the installed verifier. The installer
+checks the policy before extraction, verifies staged bytes and versions,
+then rechecks the bundle, files and current policy before switching one
+symlink. A failed check leaves the previous generation active. Old generations
+are retained for running processes. Never repoint the link manually. Any
+rollback needs a fresh policy approval and a compatible storage format.
+
+For a rolling update, keep the old signed policy and signature at their
+own paths. Atomically replace the operator root with the new primary pin,
+both trusted keys, the current revocations and an optional entry such as
+`"previous_host":{"policy":"previous.json","pin":"sha256:<OLD_HASH>"}`.
+An installed process whose receipt names this pin can keep verifying its
+own files while the candidate is staged or if activation fails. The old
+policy must still be signed, current and unrevoked. Only the primary pin
+can authorize installation or image grants. Remove the transition entry
+and retire old keys after all old processes have stopped. For older agents
+without transition support, leave their service root unchanged and use a
+separate candidate root until the restart.
+
+For systemd, install to `/usr/local/bin` and configure `LITEK8S_HOST_TRUST`
+in the service environment separately to recheck the running release on
+startup, shim launches and microVM boots. Use bundled VM paths. Only the
+managed installer performs this atomic release switch. Service restarts,
+host dependencies, SSH uploads and data migrations are separate operations.
+[Image grants](registries.md#authorize-pod-images) are independent.

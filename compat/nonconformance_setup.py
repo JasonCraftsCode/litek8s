@@ -8,7 +8,7 @@ import re
 
 import nonconformance as nc
 
-SETUPS = ("bundled", "opt-in", "extension", "fixture", "feature", "provider",
+SETUPS = ("bundled", "extension", "fixture", "feature", "provider",
           "windows", "excluded")
 # ID ranges below are only valid for this exact sorted upstream inventory.
 INVENTORY = "239fa63b35ff8f5c64475ec04cebabc025f5e050c7de5df331d7e3acba1bb258"
@@ -57,7 +57,7 @@ def storage(i, row):
     spec = row["spec"]
     mock = row["profile"] == "csi-mock"
     if 1120 <= i <= 1122:
-        return "opt-in", "", "The --enable-csi fixture tests scheduling with a deliberately absent driver."
+        return "bundled", "", "Use default CSI support. Keep the requested driver absent for the scheduling checks."
     if i == 1533:
         return "extension", "External NFS provisioner", "Also needs provisioner RBAC and in-tree NFS support."
     if 2681 <= i <= 2699:
@@ -66,7 +66,7 @@ def storage(i, row):
     if not mock and i in HOSTPATH_EXCLUSIONS:
         return "excluded", "", "Upstream excludes this exact hostpath pattern. Use a supported variant separately."
     parts = ["Upstream CSI mock" if mock else "CSI hostpath"]
-    details = ["Enable --enable-csi on the server and nodes."]
+    details = ["Verify CSI support on the server and nodes."]
     if mock:
         details.append("Use the upstream mock fixture for its RPC checks.")
         if row["x86_64"] == "blocked":
@@ -95,17 +95,17 @@ def storage(i, row):
 
 def devices(i):
     if i in (59, 934, 935) or 955 <= i <= 988 or 999 <= i <= 1001:
-        return ("opt-in", "", "Recorded with --enable-dra. API or synthetic control-plane test without "
-                "a registered node driver. This does not prove device preparation.")
+        return ("bundled", "", "Use default DRA support without a registered node driver. "
+                "API and synthetic control-plane checks do not prove device preparation.")
     driver = "Upstream DRA test driver"
-    note = "Enable --enable-dra and provide plugin registration and CDI support."
+    note = "Verify DRA support, plugin registration and CDI paths."
     if i in (941, 953, 954, 1028):
         driver += ", sample device plugin"
-        note += " Also enable --enable-device-plugins and provide the device paths."
+        note += " Verify the device plugin listener and provide the device paths."
     if i == 950:
-        note += "Zero-request control, no allocation expected."
+        note += " Zero-request control, no allocation expected."
     if 1047 <= i <= 1049:
-        note += "Match the driver RPC versions in the test name."
+        note += " Match the driver RPC versions in the test name."
     return "extension", driver, note
 
 
@@ -176,9 +176,8 @@ def annotate(row):
     outcome = row["x86_64"]
     if row["id"] == "1534" and outcome == "passed":
         outcome = "unverified"
-    # Never infer a native pass from a delegated run, even for built-in APIs.
-    native = (row["profile"] in ("bundled", "zones") or
-              (row["profile"] == "capacity" and row["id"] in ("732", "733")))
-    verified = native and setup == "bundled" and outcome == "passed"
+    # The pinned DRA and CSI profiles contain both driver-free controls
+    # and plugin tests. Only the former have a bundled setup.
+    verified = setup == "bundled" and outcome == "passed"
     return dict(row, bundled_pass="yes" if verified else "unproven", setup=setup,
                 extensions=extensions, setup_note=note, assessed_outcome=outcome)

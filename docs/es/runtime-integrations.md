@@ -4,6 +4,179 @@ El entorno de ejecución integrado, la red y las políticas permanecen como pred
 
 El servidor de API y sus agentes deben utilizar la misma red Pod y el mismo perfil de políticas. litek8s asigna a cada nodo su CIDR de Pod. Configure la red seleccionada para que solo se asignen direcciones desde ese CIDR y para establecer la comunicación entre los nodos. litek8s continúa sirviendo Kubernetes DNS y gestionando su proxy de servicios. Mantenga los proxies de servicios externos desactivados con estos perfiles.
 
+## Monitor independiente de crun
+
+Los paquetes de Linux y las imágenes de invitados colocan `litek8s-shim`
+junto a `litek8s`. Instale ambos archivos de la misma versión en los nodos
+crun y en los hosts de la API Docker. Un controlador sin cargas locales
+puede funcionar por sí solo. El agente inicia un monitor por contenedor
+para los registros, las conexiones y el estado de salida. Si el monitor
+falta o no se puede ejecutar, el inicio falla. El agente nunca busca en
+`PATH` ni ejecuta el servidor completo como sustituto.
+
+Los monitores activos sobreviven a reinicios y actualizaciones del agente.
+Los contenedores nuevos usan el ejecutable instalado. Para comprobar un
+monitor, consulte `shim.pid` en el directorio del contenedor y ejecute
+`readlink /proc/<pid>/exe`. Tras una actualización atómica, un monitor
+anterior puede mostrar un inodo eliminado.
+
+En los Pods de crun, los metadatos nuevos del sandbox y del contenedor
+seleccionan el monitor independiente con el formato de estado de versión 1.
+Antes de crear la carga, el auxiliar publica `monitor.json` en su directorio.
+El registro vincula el sandbox, el ID de contenedor y el intento con el PID,
+el ID de arranque, la hora de inicio del proceso y el dispositivo e inodo
+del ejecutable. Si el Pod comparte el espacio de PID, el directorio del
+sandbox guarda el registro de PID 1. Conserve los registros con sus
+directorios. El agente rechaza versiones desconocidas e intentos que no
+coincidan. Restaure un par de binarios compatible antes de reintentar.
+Nunca borre un registro para forzar un reinicio.
+
+Mientras el auxiliar publica su identidad, el intento permanece en el
+inventario e impide inicios duplicados. Si se pierde la respuesta de inicio,
+el agente solo reutiliza el intento si coinciden sus etiquetas y el digest
+de la imagen resuelta. Si la etiqueta de imagen apunta a otra imagen, el
+agente no reutiliza el intento aunque la especificación del Pod siga igual.
+
+El agente sigue adoptando monitores anteriores que solo guardaban el PID.
+Actualizar o revertir el par instalado afecta a los próximos inicios.
+Los auxiliares activos conservan el ejecutable original hasta que terminan.
+Drene el nodo para sustituirlos de inmediato. El monitor v1 recoge los
+registros y el estado de salida. Si muere, el agente detiene la carga
+restante, espera a que se vacíe el cgroup, elimina el estado residual de crun
+y libera el sistema de archivos raíz y los montajes subPath. Los registros
+siguen disponibles. Sin estado de salida, el intento devuelve el código 255.
+La conexión interactiva y el cambio de tamaño del TTY usan el socket v1.
+Los monitores anteriores del host solo permiten seguir los registros.
+
+### Registros de contenedores y sesiones de conexión
+
+Configure estas variables de entorno en el agente del nodo o en el servicio
+Docker integrado. Se aplican al iniciar cada contenedor, también en las
+microVM integradas. Una configuración no válida impide el inicio. Los
+monitores en ejecución conservan sus ajustes.
+
+| Variable | Valor inicial | Intervalo |
+|---|---|---|
+| `LITEK8S_CONTAINER_LOG_MAX_SIZE` | `10Mi` | De 64 KiB a 64 MiB, en bytes o con `Ki` o `Mi` |
+| `LITEK8S_CONTAINER_LOG_MAX_FILES` | `2` | De 1 a 32 incluido el archivo activo, hasta 64 MiB en total |
+| `LITEK8S_CONTAINER_LOG_PARTIAL_FLUSH_INTERVAL` | `500ms` | De 100 ms a 60 s, o `0s` para desactivarlo |
+| `LITEK8S_ATTACH_IDLE_TIMEOUT` | `4h` | De 1 s a 168 h, o `0s` para desactivarlo |
+
+Use números enteros con `ms`, `s`, `m` o `h` para las duraciones. Cada flujo de
+salida escribe un registro CRI parcial tras la pausa configurada. Los saltos
+de línea y la salida de attach siguen siendo inmediatos. Si un cliente no
+puede recibir la salida pendiente durante 60 segundos, se desconecta incluso
+si se desactiva la caducidad por inactividad. Los plazos se aplican al socket
+de attach del monitor, incluido Docker y el invitado. No cambian los de exec.
+
+El monitor rota `log` a `log.1`, después a `log.2` y así sucesivamente. Al
+terminar espera hasta cinco segundos para sincronizar el archivo activo
+antes de escribir `exit.json`. Guarda el último error en `shim.error` en
+el directorio del contenedor.
+
+Para la rotación externa en Linux, cambie el nombre del archivo activo desde
+el directorio del contenedor y conéctese al socket de uso exclusivo del
+propietario. Por ejemplo, con `socat` instalado y un nombre de archivo único,
+
+```sh
+mv log "archived-$(date +%s)" && test "$(socat -T 5 - UNIX-CONNECT:reopen.sock </dev/null)" = ok
+```
+
+Comprima o elimine el archivo únicamente después de recibir `ok`. Si falla
+la reapertura, el descriptor original sigue activo. Los archivos externos
+quedan fuera de la retención y del historial integrados. El socket del
+invitado está dentro de la VM y el nodo no puede reabrirlo directamente.
+
+Con cgroup v2, el monitor registra los incrementos de `oom_kill` en `oom.json`
+junto al registro aunque el proceso principal sobreviva. El nodo comprueba
+la presión cada diez segundos y, si los eventos están activos, informa de
+los incrementos en contenedores activos mediante avisos `OOMKill` del Pod.
+Un contenedor puede terminar entre muestras. Los contadores identifican el
+cgroup y no permiten identificar el proceso exacto.
+
+## RuntimeClass
+
+Un Pod sin `runtimeClassName` usa el runtime predeterminado del nodo. Si el Pod indica una `RuntimeClass`, el agente pasa su `handler` al runtime CRI externo, que debe tenerlo configurado. Los nodos con crun o Docker aceptan `crun` o `docker`, respectivamente. Si el handler no está disponible en el nodo asignado, falla la creación del sandbox y el agente emite `FailedCreatePodSandBox`. Define `scheduling.nodeSelector` en la clase para seleccionar los nodos que ofrecen ese handler. El agente comprueba los selectores antes de crear el sandbox, incluso para Pods vinculados directamente a un nodo.
+
+El planificador incluye la sobrecarga de CPU, memoria y recursos extendidos al comprobar la capacidad del nodo. ResourceQuota suma la sobrecarga fija de los recursos del Pod sujetos a la cuota.
+
+### Perfil de prueba de microVM dedicadas
+
+En Linux amd64 con privilegios, instala los recursos de invitado y el ejecutable auxiliar de Dragonball de la misma versión. Inicia el agente con `--enable-microvm` y usa la red de crun, las políticas y el plano de datos de Services integrados. El agente verifica los recursos instalados y comprueba KVM, TAP y cgroup v2 antes de habilitar el handler `microvm`. Para artefactos de desarrollo, `--microvm-assets` y `--microvm-helper` aceptan rutas absolutas.
+
+Después de superar la comprobación, un administrador puede asignar al Node la etiqueta protegida `litek8s.dev.node-restriction.kubernetes.io/microvm=true`. Usa esa etiqueta en `scheduling.nodeSelector` de la RuntimeClass con handler `microvm`. El agente comprueba la etiqueta actual antes de crear un sandbox, incluso para Pods vinculados directamente. El plano de control retira la etiqueta cuando el agente deshabilita las microVM o informa que ya no se cumplen las comprobaciones. Cuando el nodo se recupera, un administrador puede restablecer la etiqueta.
+
+Para probarlo en un servidor nuevo con el paquete de Linux amd64 instalado, habilita el agente local.
+
+```sh
+sudo litek8s install server --enable-microvm
+```
+
+En el contexto de administración del clúster de prueba, asigna a `NODE` el nombre del nodo que superó la comprobación. Crea la clase y añade `runtimeClassName: microvm` a la especificación del Pod o a `spec.template.spec` en un Deployment.
+
+```sh
+kubectl label node "$NODE" litek8s.dev.node-restriction.kubernetes.io/microvm=true
+kubectl apply -f - <<'YAML'
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: microvm
+handler: microvm
+scheduling:
+  nodeSelector:
+    litek8s.dev.node-restriction.kubernetes.io/microvm: "true"
+YAML
+```
+
+Comprueba que el identificador del contenedor empieza por `microvm://` y que el identificador de arranque difiere del del host. En una imagen con `cat`, usa `kubectl exec "$POD" -- cat /proc/sys/kernel/random/boot_id`. Si la clase no está disponible, revisa los eventos del Pod y la etiqueta del nodo. El agente nunca sustituye la VM por un contenedor de proceso.
+
+El perfil de prueba usa una VM por Pod. Acepta `emptyDir` en disco y en memoria, archivos proyectados del Pod y reclamaciones de sistemas de archivos con el almacenamiento local integrado. Los volúmenes en memoria son montajes tmpfs del invitado que los contenedores del Pod comparten y conservan al reiniciarse. Su tamaño está limitado por el presupuesto de memoria del invitado, el límite de memoria efectivo del Pod y el `sizeLimit` del volumen cuando se configura. El perfil rechaza los espacios de nombres y dispositivos del host, los contenedores con privilegios, los sysctls personalizados, los ajustes de AppArmor y SELinux, los perfiles seccomp `Localhost`, la propagación de montajes, `hostPath`, CSI, los volúmenes de imágenes y los volúmenes efímeros genéricos. El cambio de recursos en caliente queda fuera de este perfil de prueba. Drena los Pods de microVM antes de deshabilitar el backend o sustituir los recursos de la versión instalada.
+
+La admisión registra el handler dedicado. Si se elimina la RuntimeClass o se vuelve a crear con otro handler, el Pod no puede iniciar un sandbox de sustitución con ese handler. El invitado dedicado conserva el primer ID de sandbox y el UID del Pod durante todo el arranque, incluso después de un fallo de configuración.
+
+Las anotaciones `litek8s.dev/run-id` y `litek8s.dev/attempt-id` identifican [ejecuciones de agentes](specs/16j-agent-runs.md). Cualquiera de ellas exige una RuntimeClass dedicada con el handler `microvm`. El nodo exige además el backend integrado y la protección de red para cargas no confiables. Estas anotaciones no otorgan permisos. El perfil de prueba aún requiere validar la política del host y el control de salida por TAP antes de admitir ejecuciones reales de agentes no confiables.
+
+### Perfil de prueba de microVM compartidas
+
+El handler `microvm-shared` asigna sandboxes de Pod independientes a una microVM por nodo apto y grupo. Este perfil está pensado para servicios de confianza. Usa la etiqueta protegida de microVM en el selector de la clase y fija ambas revisiones de un Deployment al mismo nodo para realizar la actualización en la microVM existente.
+
+Un administrador define un grupo creando una RuntimeClass con `handler: microvm-shared` y estas anotaciones.
+
+| Anotación | Valor |
+| --- | --- |
+| `litek8s.dev/microvm-shared-namespace-uid` | El UID de `metadata.uid` del Namespace autorizado. |
+| `litek8s.dev/microvm-shared-cpu` | Una cantidad positiva de CPU en milinúcleos enteros, hasta 255 CPU, como `1500m`. |
+| `litek8s.dev/microvm-shared-memory` | Una cantidad positiva de memoria en bytes enteros, como `512Mi`. |
+| `litek8s.dev/microvm-shared-idle-seconds` | El periodo de retención en inactividad, en segundos. Usa `0` para eliminar una microVM en cuanto quede vacía. |
+
+El invitado aplica los límites de CPU y memoria del grupo al conjunto de contenedores de sus miembros. El supervisor del invitado y los procesos shim se ejecutan fuera de ese conjunto. Un miembro puede consumir la capacidad libre hasta sus propios límites. Configura límites por contenedor para proteger las demás cargas.
+
+Los UID de la RuntimeClass y del Namespace identifican el grupo. La autorización y los límites son inmutables. Para cambiarlos se requiere una RuntimeClass nueva. Volver a crear el Namespace requiere una autorización nueva, aunque conserve el mismo nombre. La admisión rechaza los Pods de microVM compartidas en los namespaces con las etiquetas `litek8s.dev/isolation: untrusted` o `litek8s.dev/isolation: isolated`.
+
+La red del invitado compartido usa una interfaz macvlan VEPA con IPv4 por Pod. Requiere aprendizaje de direcciones MAC y reenvío de retorno en el puerto TAP del puente del host, entrega mediante virtio-net para las direcciones MAC de los miembros y aplicación de NetworkPolicy en el host al tráfico entre Pods del mismo TAP.
+
+Dimensiona el grupo para las réplicas activas y las réplicas adicionales que permite el Deployment. Si un Pod carece de una solicitud efectiva de CPU o memoria para su carga, reserva 25m de CPU o 16 MiB de memoria para el recurso omitido, más la sobrecarga fija correspondiente. El planificador contabiliza el grupo una vez por nodo, incluso durante el periodo de inactividad de la VM. La reserva de CPU del host es la capacidad del grupo con un mínimo de 250m. Redondea la capacidad de memoria al siguiente MiB entero, añade 64 MiB para el sistema invitado con un tamaño mínimo de 256 MiB para el invitado y suma 64 MiB para el proceso auxiliar del host. Por ejemplo, un grupo de 96 MiB reserva 320 MiB en el nodo. El agente publica las reservas activas en la anotación `litek8s.dev/microvm-shared-reservations` del Node. Tras apagar la VM, el planificador puede tardar hasta el siguiente latido del agente en detectar la capacidad liberada. Un fallo de la VM afecta a todos los Pods del grupo en ese nodo.
+
+### Inspección y mantenimiento de nodos con microVM
+
+El protocolo de invitado v2 comprueba el ID de arranque en cada operación del sandbox, incluidos los flujos. El protocolo de control del VMM sigue en la versión 1. Drena los invitados v1 antes de actualizar. Si el agente rechaza una VM activa por un cambio de recursos, restaura el paquete original y drénala. Si falla la verificación de propiedad, conserva el diario y las reservas de IPAM. Comprueba el UID del Pod, la generación de la VM y la dirección reservada antes de reintentar. La pérdida de conexión por sí sola no confirma que la VM haya terminado.
+
+Para una VM dedicada, el agente toma el mayor valor entre la solicitud y el límite efectivos de memoria del Pod, lo redondea al MiB superior y añade 64 MiB para el sistema invitado. El mínimo del invitado es de 256 MiB. Si faltan ambos valores, el invitado recibe 256 MiB. El cgroup del VMM añade otros 64 MiB. La capacidad de CPU en régimen estable es de al menos 250m. Estas reglas de asignación corresponden al perfil de prueba. Usa mediciones del nodo para fijar la sobrecarga de RuntimeClass antes de planificar la densidad de las cargas.
+
+Cada VM dedicada reserva al menos 320 MiB en el host. Usa nodos con al menos 2 GiB de RAM para las pruebas de microVM. En un nodo KVM desechable recién creado, usa [la prueba de capacidad](../../bench/spec15-dedicated.sh) con `SPEC15_CAPACITY_ONLY=1` para reservar toda la memoria asignable salvo 480 MiB y comprobar que el segundo Pod espere hasta que se elimine la primera VM. Prueba los dos invitados en un nodo nuevo sin esa reserva. Ejecuta las pruebas del modo compartido por separado con `SPEC15_SHARED_ONLY=1`.
+
+El planificador integrado reserva el presupuesto de CPU y memoria del host de cada VM dedicada antes de asignar el Pod. La asignación directa requiere un nodo registrado. Para cambiar el presupuesto de una VM ya asignada, reemplaza el Pod. La sobrecarga de RuntimeClass se fija al admitir el Pod.
+
+Para comprobar la comunicación entre nodos, ejecuta [la prueba de red superpuesta](../../bench/spec15-overlay.sh) desde una máquina aislada con un kubeconfig exclusivo, el UID esperado de kube-system, una configuración SSH privada, los nombres de dos nodos aptos y un directorio de resultados nuevo. Comprueba la identidad de los invitados, las transferencias por WireGuard, el DNS de los Services, NetworkPolicy y la limpieza de recursos.
+
+Consulta los errores del sandbox con `kubectl describe pod` y el uso de los contenedores del invitado con `kubectl top pod --containers`. El host publica `litek8s_microvm_cpu_usage_seconds_total`, `litek8s_microvm_memory_working_set_bytes` y `litek8s_microvm_oom_kills_total` por nodo e identificador de VM. El conjunto de trabajo del host ya incluye la memoria residente del invitado. Sumar el de los contenedores a ese valor contabilizaría la memoria dos veces.
+
+El archivo de versión para Linux amd64 instala el ejecutable auxiliar en `bin/litek8s-microvm-vmm` y los recursos del invitado en `share/litek8s/microvm`. Al crear el paquete se comprueba el ejecutable de la imagen de solo lectura del invitado. El agente contrasta los archivos instalados y su propio ejecutable con el manifiesto del paquete. Un fallo al arrancar genera `FailedCreatePodSandBox`. Consulta los registros del agente para ver el error de KVM, cgroup, TAP, los recursos del invitado o su arranque. Para instalar otra versión, marca el nodo como no planificable, drena los Pods de microVM y espera a que salgan las microVM compartidas inactivas. Instala el binario, el ejecutable auxiliar y los recursos del mismo archivo de versión. Reinicia el agente con `--enable-microvm`, verifica las comprobaciones y restablece la etiqueta de aptitud antes de volver a admitir Pods en el nodo. Conserva los datos del nodo y de los volúmenes persistentes locales durante el procedimiento.
+
+El perfil de prueba incluido para Linux amd64 usa el kernel de Alpine `6.18.67-0-virt`. En la comparación del 14 de diciembre de 2026, Kubernetes v1.37.3 con containerd v2.3.8 y Kata 4.4.0 Dragonball ejecutó el kernel `6.18.62`. Pasaron diez de las doce pruebas de referencia. Fallaron el montaje de un subPath en memoria y el reenvío de puertos a la interfaz de bucle local del invitado. Estos resultados solo corresponden al entorno de referencia.
+
+La comparación con Kubernetes upstream y Kata utiliza un entorno de prueba KVM desechable y verifica la identidad del sandbox de Kata, del proceso KVM y del arranque del invitado. [Procedimiento de comparación con versiones fijadas](../../bench/SPEC15-KATA.md)
+
 ## containerd
 
 Utilice una instancia dedicada de containerd 2.x con CRI v1, un socket Unix local, cgroup v2 y una red CNI configurada. La configuración de referencia utiliza containerd 2.1.6, runc 1.3.4 y plugins CNI 1.8.0. Ejecute el servidor de streaming HTTP de containerd en una dirección de bucle de retorno fija. La dirección de streaming predeterminada de litek8s es `127.0.0.1:10010`. Establezca la opción `--cri-stream-address` con la dirección que haya configurado en containerd si difiere. [Configuración de containerd CRI](https://github.com/containerd/containerd/blob/v2.1.6/docs/cri/config.md)

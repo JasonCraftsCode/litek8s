@@ -352,3 +352,8 @@ mod tests {
         assert_eq!(enc(r#"{"label":["a=b"]}"#), "%7B%22label%22%3A%5B%22a%3Db%22%5D%7D");
     }
 }
+
+/// Whether a `/version` answer is litek8s's (`v1.33.0+litek8s`).
+pub fn is_litek8s_version(v: &Value) -> bool {
+    v["gitVersion"].as_str().is_some_and(|g| g.split('+').skip(1).any(|meta| meta == "litek8s"))
+}

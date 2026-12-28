@@ -251,6 +251,13 @@ prefijo explícito, que puede estar vacío para el emisor elegido. Si una regla
 de identidad puede leer el atributo de correo y este está presente, se
 exige `email_verified: true`.
 
+En Linux, las notificaciones del sistema de archivos activan la recarga.
+Para un archivo válido con ruta absoluta directa en un sistema de archivos
+local compatible, la pérdida de una notificación puede retrasar la detección
+hasta 30 segundos. Con enlaces simbólicos, varios enlaces físicos, sistemas
+de archivos desconocidos, fallos de recarga o sin notificaciones se conserva
+la comprobación cada cinco segundos. Usa la sustitución atómica del archivo.
+
 ## Actualizar un cluster creado con una versión anterior
 
 Un servidor actualizado a esta versión arranca en modo `RBAC`. Dos cosas pueden
@@ -364,5 +371,9 @@ del backend.
 
 La autorización Node y NodeRestriction cubren parte de las reglas de
 Kubernetes. Un kubelet puede listar u observar Pods con un selector exacto
-`spec.nodeName` para su propio Node. Todavía falta validar la equivalencia
-completa de las revisiones delegadas. Consulta las [limitaciones](limitations.md).
+`spec.nodeName` para su propio Node. En la [comparación con v1.37.3](specs/14-security-status.md),
+ambos servidores devolvieron solo los Pods de ese Node cuando se modificaron
+Pods en dos nodos. litek8s rechazó que el kubelet añadiera una etiqueta
+arbitraria como `example.com/qualification` a su propio Node. Kubernetes
+permitió la escritura. Usa una identidad de administrador para las etiquetas
+personalizadas de Node. Consulta las [limitaciones](limitations.md).

@@ -111,7 +111,7 @@ async fn identify(others: &[(String, Option<String>)]) -> std::collections::BTre
                 anon.headers.clear();
                 anon.creds = None;
                 match tokio::time::timeout(ASK_TIMEOUT, anon.json(hyper::Method::GET, "/version", None)).await {
-                    Ok(Ok(v)) => Some(crate::mcp::guard::is_litek8s_version(&v)),
+                    Ok(Ok(v)) => Some(crate::ui::client::is_litek8s_version(&v)),
                     // Answered, but wants credentials: litek8s has no client
                     // authentication, so it is not litek8s.
                     Ok(Err(e)) if is_auth_error(&e) => Some(false),

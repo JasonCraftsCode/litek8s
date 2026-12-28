@@ -5,7 +5,8 @@ be placed on a node. The PersistentVolume (PV) pins later Pods to that node.
 On crun, the data lives under `<node-dir>/crun/volumes/litek8s-pv-<pv-name>`.
 Keep the node directory across agent and server restarts. The API server's
 WAL or Raft backups contain Kubernetes objects. Back up the volume files
-separately to storage that survives loss of that node.
+separately to storage that survives loss of that node. Include the files and
+server identity in an [offline recovery set](recovery.md).
 
 ## Binding and backing
 

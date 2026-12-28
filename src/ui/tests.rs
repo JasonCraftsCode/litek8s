@@ -1363,8 +1363,8 @@ fn home_and_nodes_show_what_the_pods_reserve() {
 
 // ---- the Apps view (Argo CD Applications) ----
 
-fn argo_resources() -> Vec<crate::ui::kube_resources::Resource> {
-    use crate::ui::kube_resources::Resource;
+fn argo_resources() -> Vec<crate::ui::kube::resources::Resource> {
+    use crate::ui::kube::resources::Resource;
     vec![
         Resource { group: "argoproj.io".into(), version: "v1alpha1".into(), plural: "applications".into(), singular: "application".into(), kind: "Application".into(), namespaced: true, verbs: vec!["get".into(), "list".into(), "patch".into()], short: vec!["app".into(), "apps".into()] },
         Resource { group: "apps".into(), version: "v1".into(), plural: "deployments".into(), singular: "deployment".into(), kind: "Deployment".into(), namespaced: true, verbs: vec!["get".into(), "list".into()], short: vec!["deploy".into()] },

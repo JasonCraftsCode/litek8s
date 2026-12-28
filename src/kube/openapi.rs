@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -59,17 +59,62 @@ fn builtin_map(text: &str) -> BTreeMap<&str, &RawValue> {
     serde_json::from_str(text).expect("embedded OpenAPI definitions are a JSON object")
 }
 
-/// The schema used by structured admission patches, including referenced types.
-pub(super) fn builtin_definitions() -> &'static serde_json::Map<String, Value> {
-    static DEFINITIONS: std::sync::OnceLock<serde_json::Map<String, Value>> = std::sync::OnceLock::new();
-    DEFINITIONS.get_or_init(|| serde_json::from_str(&builtin_text()).expect("embedded OpenAPI definitions"))
+#[derive(Deserialize)]
+struct Gvks<'a> {
+    #[serde(rename = "x-kubernetes-group-version-kind", default, borrow)]
+    gvks: Vec<Gvk<'a>>,
+}
+
+#[derive(Deserialize)]
+struct Gvk<'a> {
+    #[serde(default)]
+    group: &'a str,
+    version: &'a str,
+    kind: &'a str,
+}
+
+/// Both indexes borrow the compact document. Only a type actually visited
+/// by structured admission (by GVK or by `$ref`) gets a parsed JSON tree.
+struct Builtins<'a> {
+    by_name: BTreeMap<&'a str, (&'a RawValue, OnceLock<Value>)>,
+    by_gvk: BTreeMap<(&'a str, &'a str, &'a str), &'a str>,
+}
+
+impl<'a> Builtins<'a> {
+    fn new(text: &'a str) -> Self {
+        let mut by_gvk = BTreeMap::new();
+        let mut by_name = BTreeMap::new();
+        for (name, raw) in builtin_map(text) {
+            let kinds: Gvks<'_> = serde_json::from_str(raw.get()).expect("embedded OpenAPI kinds");
+            for g in kinds.gvks {
+                by_gvk.entry((g.group, g.version, g.kind)).or_insert(name);
+            }
+            by_name.insert(name, (raw, OnceLock::new()));
+        }
+        Self { by_name, by_gvk }
+    }
+
+    fn definition(&self, name: &str) -> Option<&Value> {
+        let (raw, parsed) = self.by_name.get(name)?;
+        Some(parsed.get_or_init(|| serde_json::from_str(raw.get()).expect("embedded OpenAPI definition")))
+    }
+
+    fn schema(&self, group: &str, version: &str, kind: &str) -> Option<&Value> {
+        self.definition(self.by_gvk.get(&(group, version, kind))?)
+    }
+}
+
+static BUILTINS: LazyLock<Builtins<'static>> = LazyLock::new(|| {
+    static TEXT: LazyLock<Box<str>> = LazyLock::new(|| builtin_text().into_boxed_str());
+    Builtins::new(&TEXT)
+});
+
+pub(super) fn builtin_definition(name: &str) -> Option<&'static Value> {
+    BUILTINS.definition(name)
 }
 
 pub(super) fn builtin_schema(group: &str, version: &str, kind: &str) -> Option<&'static Value> {
-    let gvk = json!({"group": group, "version": version, "kind": kind});
-    builtin_definitions().values().find(|schema| {
-        schema.get("x-kubernetes-group-version-kind").and_then(Value::as_array).is_some_and(|kinds| kinds.contains(&gvk))
-    })
+    BUILTINS.schema(group, version, kind)
 }
 
 /// `group/version/Kind` as an OpenAPI definition name, the way the API
@@ -229,23 +274,12 @@ fn refs(raw: &str) -> impl Iterator<Item = &str> {
 /// they reference (plus ObjectMeta's closure when `meta`), as OpenAPI v3
 /// component schemas.
 fn builtin_schemas_v3(group: &str, version: &str, meta: bool) -> BTreeMap<String, Box<RawValue>> {
-    #[derive(Deserialize)]
-    struct Gvks {
-        #[serde(rename = "x-kubernetes-group-version-kind", default)]
-        gvks: Vec<Gvk>,
-    }
-    #[derive(Deserialize)]
-    struct Gvk {
-        #[serde(default)]
-        group: String,
-        version: String,
-    }
     let text = builtin_text();
     let defs = builtin_map(&text);
     let mut todo: Vec<&str> = defs
         .iter()
         .filter(|(_, raw)| {
-            serde_json::from_str::<Gvks>(raw.get()).is_ok_and(|g| g.gvks.iter().any(|x| x.group == group && x.version == version))
+            serde_json::from_str::<Gvks<'_>>(raw.get()).is_ok_and(|g| g.gvks.iter().any(|x| x.group == group && x.version == version))
         })
         .map(|(name, _)| *name)
         .collect();
@@ -354,6 +388,32 @@ mod tests {
     fn gvk(schema: &Value) -> Vec<(String, String, String)> {
         let s = |g: &Value, k: &str| g.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
         schema["x-kubernetes-group-version-kind"].as_array().into_iter().flatten().map(|g| (s(g, "group"), s(g, "version"), s(g, "kind"))).collect()
+    }
+
+    #[test]
+    fn admission_parses_only_requested_definitions() {
+        // An independent cache keeps the count deterministic across parallel tests.
+        let text = builtin_text();
+        let defs = Builtins::new(&text);
+        let parsed = || defs.by_name.values().filter(|(_, value)| value.get().is_some()).count();
+        assert!(defs.by_name.len() > 600);
+        assert!(defs.schema("apps", "v1", "Pod").is_none());
+        assert!(defs.definition("unknown").is_none());
+        assert_eq!(parsed(), 0);
+
+        let pod = defs.schema("", "v1", "Pod").unwrap();
+        let raw = defs.by_name["io.k8s.api.core.v1.Pod"].0;
+        assert_eq!(pod, &serde_json::from_str::<Value>(raw.get()).unwrap());
+        assert!(std::ptr::eq(pod, defs.definition("io.k8s.api.core.v1.Pod").unwrap()));
+        assert_eq!(parsed(), 1);
+
+        let meta = pod["properties"]["metadata"]["$ref"].as_str().unwrap().strip_prefix("#/definitions/").unwrap();
+        assert_eq!(meta, META_DEF);
+        assert!(defs.definition(meta).unwrap()["properties"]["labels"].is_object());
+        assert_eq!(parsed(), 2);
+        let deployment = defs.schema("apps", "v1", "Deployment").unwrap();
+        assert!(std::ptr::eq(deployment, defs.schema("apps", "v1", "Deployment").unwrap()));
+        assert_eq!(parsed(), 3);
     }
 
     #[test]

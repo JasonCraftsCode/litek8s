@@ -28,7 +28,7 @@ pub(crate) const GROUP: &str = "autoscaling";
 pub(crate) const PLURAL: &str = "horizontalpodautoscalers";
 const COMPONENT: &str = "horizontal-pod-autoscaler";
 const INTERVAL: Duration = Duration::from_secs(15);
-const AGGREGATE_POLL: Duration = Duration::from_millis(250);
+const RETRY: Duration = Duration::from_millis(250);
 const MAX_METRIC_COLLECTIONS: usize = 4;
 const MAX_EVENT_REQUESTS: usize = 4;
 const MAX_PENDING_EVENTS: usize = 64;
@@ -36,9 +36,57 @@ const EVENT_ATTEMPTS: u32 = 3;
 const EVENT_RETRY_DELAY: Duration = Duration::from_millis(250);
 const EVENT_RETRY_WINDOW: Duration = Duration::from_secs(60);
 
+type Key = (String, String);
+
+/// Register on JoinHandle itself. A notification from inside the future
+/// could race is_finished(), and would miss cancellation before first poll.
+struct Completion {
+    key: Key,
+    queue: tokio::sync::mpsc::Sender<Key>,
+    overflow: Arc<tokio::sync::Notify>,
+}
+impl std::task::Wake for Completion {
+    fn wake(self: Arc<Self>) {
+        if self.queue.try_send(self.key.clone()).is_err() {
+            self.overflow.notify_one();
+        }
+    }
+}
+
+enum Task<T> {
+    Running(JoinHandle<T>),
+    Ready(Result<T, tokio::task::JoinError>),
+}
+impl<T> Task<T> {
+    #[cfg(test)]
+    fn id(&self) -> Option<tokio::task::Id> {
+        match self {
+            Self::Running(t) => Some(t.id()),
+            Self::Ready(_) => None,
+        }
+    }
+    fn is_finished(&self) -> bool {
+        match self {
+            Self::Running(t) => t.is_finished(),
+            Self::Ready(_) => true,
+        }
+    }
+    fn abort(&self) {
+        if let Self::Running(t) = self {
+            t.abort();
+        }
+    }
+    async fn finish(self) -> Result<T, tokio::task::JoinError> {
+        match self {
+            Self::Running(t) => t.await,
+            Self::Ready(r) => r,
+        }
+    }
+}
+
 struct Request {
     plan: Arc<Plan>,
-    task: JoinHandle<()>,
+    task: Task<()>,
     received: oneshot::Receiver<Samples>,
     cancelled: bool,
 }
@@ -77,14 +125,14 @@ struct ScaleRead {
     hpa_rv: Option<u64>,
     /// `None` after the task has been taken to be awaited. Drop aborts only
     /// a handle that is still here, so awaiting does not cancel the result.
-    task: Option<JoinHandle<Result<ScaleSnapshot, ApiError>>>,
+    task: Option<Task<Result<ScaleSnapshot, ApiError>>>,
 }
 
 struct ScaleWrite {
     selection: ScaleSelection,
     hpa_rv: Option<u64>,
     target_uid: String,
-    task: Option<JoinHandle<Result<Status, ApiError>>>,
+    task: Option<Task<Result<Status, ApiError>>>,
     from: i64,
     desired: i64,
     reason: String,
@@ -222,6 +270,9 @@ struct Entry {
 /// Lives in the leader-owned work queue. Dropping that queue also cancels
 /// its pending extension API requests.
 pub(crate) struct Controller {
+    send: tokio::sync::mpsc::Sender<Key>,
+    ready: tokio::sync::mpsc::Receiver<Key>,
+    overflow: Arc<tokio::sync::Notify>,
     history: HashMap<(String, String), Entry>,
     requests: HashMap<(String, String), Request>,
     /// Conversion-webhook scale reads, so a slow webhook does not hold the
@@ -235,7 +286,9 @@ pub(crate) struct Controller {
 
 impl Default for Controller {
     fn default() -> Self {
+        let (send,ready)=tokio::sync::mpsc::channel(128);
         Self {
+            send,ready,overflow:Default::default(),
             history: HashMap::new(),
             requests: HashMap::new(),
             scale_reads: HashMap::new(),
@@ -248,6 +301,36 @@ impl Default for Controller {
 }
 
 impl Controller {
+    fn track<T>(&self, key: &Key, mut task: JoinHandle<T>) -> Task<T> {
+        use std::task::{Context, Poll, Waker};
+        let waker = Waker::from(Arc::new(Completion {
+            key: key.clone(),
+            queue: self.send.clone(),
+            overflow: self.overflow.clone(),
+        }));
+        match std::pin::Pin::new(&mut task).poll(&mut Context::from_waker(&waker)) {
+            Poll::Ready(value) => {
+                waker.wake();
+                Task::Ready(value)
+            }
+            Poll::Pending => Task::Running(task),
+        }
+    }
+
+    pub(super) async fn completions(&mut self) -> Vec<Key> {
+        tokio::select! {
+            Some(key)=self.ready.recv()=>{
+                let mut keys=vec![key];
+                while keys.len()<128 && let Ok(key)=self.ready.try_recv(){keys.push(key);}
+                keys
+            }
+            _=self.overflow.notified()=>{
+                tracing::warn!("HPA completion queue full, reconciling pending work");
+                self.requests.keys().chain(self.scale_reads.keys()).chain(self.scale_writes.keys()).cloned().collect()
+            }
+        }
+    }
+
     pub(crate) fn forget(&mut self, namespace: &str, name: &str) {
         let key = (namespace.into(), name.into());
         self.forget_scale_work(&key);
@@ -299,7 +382,7 @@ impl Controller {
             return None;
         }
         let task = write.task.take().unwrap();
-        let result = task.await.unwrap_or_else(|error| {
+        let result = task.finish().await.unwrap_or_else(|error| {
             Err(ApiError::new(hyper::StatusCode::INTERNAL_SERVER_ERROR, "InternalError", error.to_string()))
         });
         // If the decision's HPA revision changed, an unsuccessful write
@@ -317,7 +400,7 @@ impl Controller {
         let completion = &self.completed_scales[key];
         let Some((mut hpa, fence)) = completion.live_objects(api, &key.0, &key.1) else {
             self.completed_scales.remove(key);
-            return Ok(Some(AGGREGATE_POLL));
+            return Ok(Some(RETRY));
         };
         if hpa.get("status") != Some(&completion.status) {
             hpa["status"] = completion.status.clone();
@@ -329,7 +412,7 @@ impl Controller {
                     if completion.live_objects(api, &key.0, &key.1).is_none() {
                         self.completed_scales.remove(key);
                     }
-                    return Ok(Some(AGGREGATE_POLL));
+                    return Ok(Some(RETRY));
                 }
                 Err(error) => return Err(error),
             }
@@ -431,6 +514,7 @@ impl Controller {
                 let _slot = slot;
                 let _ = send.send(collect.await);
             });
+            let task=self.track(&key,task);
             self.requests.insert(
                 key,
                 Request {
@@ -478,7 +562,7 @@ impl Controller {
         let hpa_rv = crate::kube::store::resource_version(&hpa);
         self.retain_scale_work(&key, &selection, hpa_rv);
         if self.scale_busy(&key) {
-            return Ok(Some(AGGREGATE_POLL));
+            return Ok(None);
         }
         // A completed write needs only the stored target identity. Record
         // it even if conversion, metrics, or selector checks now fail.
@@ -506,12 +590,12 @@ impl Controller {
             if let Some(mut read) = self.scale_reads.remove(&key) {
                 if !read.task.as_ref().is_some_and(|task| task.is_finished()) {
                     self.scale_reads.insert(key, read);
-                    return Ok(Some(AGGREGATE_POLL));
+                    return Ok(None);
                 }
                 let task = read.task.take().unwrap();
-                match task.await {
+                match task.finish().await {
                     Ok(Ok(snapshot)) if !snapshot.is_deleting() && snapshot_is_current(api, &snapshot) => snapshot,
-                    Ok(Ok(snapshot)) if !snapshot.is_deleting() => return Ok(Some(AGGREGATE_POLL)),
+                    Ok(Ok(snapshot)) if !snapshot.is_deleting() => return Ok(Some(RETRY)),
                     Ok(result) => {
                         self.forget_scale_work(&key);
                         let message = match result {
@@ -528,8 +612,9 @@ impl Controller {
             } else {
                 let (state, rt, ns, target) = (api.clone(), resource.clone(), namespace.to_string(), target_name.to_string());
                 let task = crate::kube::ha::spawn_as_leader(async move { state.load_scale(&rt, Some(&ns), &target).await });
+                let task=self.track(&key,task);
                 self.scale_reads.insert(key, ScaleRead { selection, hpa_rv, task: Some(task) });
-                return Ok(Some(AGGREGATE_POLL));
+                return Ok(None);
             }
         } else {
             self.scale_reads.remove(&key);
@@ -684,7 +769,8 @@ impl Controller {
                 }
             }
             let Some(samples) = self.samples(api, namespace, name, &hpa, raw_selector) else {
-                return Ok(Some(AGGREGATE_POLL));
+                // Only slot exhaustion needs a retry. Started tasks wake us.
+                return Ok((!self.requests.contains_key(&key)).then_some(RETRY));
             };
             let entry = self.history.get_mut(&key).unwrap();
             entry.sampled_at = Some(Instant::now());
@@ -762,12 +848,12 @@ impl Controller {
         };
         if remote {
             let (state, rt, autoscaler) = (api.clone(), resource, hpa);
-            write.task = Some(crate::kube::ha::spawn_as_leader(async move {
+            write.task = Some(self.track(&key,crate::kube::ha::spawn_as_leader(async move {
                 state.update_hpa_scale(&rt, &snapshot, &autoscaler, desired, epoch).await?;
                 Ok(status)
-            }));
+            })));
             self.scale_writes.insert(key, write);
-            return Ok(Some(AGGREGATE_POLL));
+            return Ok(None);
         }
         match api.update_hpa_scale(&resource, &snapshot, &hpa, desired, epoch).await {
             Ok(()) => self.complete_scale(key, write, status, api, &hpa),
@@ -783,7 +869,7 @@ impl Controller {
     }
 }
 
-fn task_running<T>(task: &Option<JoinHandle<T>>) -> bool {
+fn task_running<T>(task: &Option<Task<T>>) -> bool {
     task.as_ref().is_some_and(|task| !task.is_finished())
 }
 
@@ -1414,7 +1500,7 @@ mod tests {
             selection,
             hpa_rv,
             target_uid,
-            task: Some(task),
+            task: Some(Task::Running(task)),
             from: 1,
             desired: 3,
             reason: "TooFewReplicas".into(),
@@ -1548,7 +1634,7 @@ mod tests {
                 api.delete_named("apps", "deployments", "default", "web")?;
                 deployment(&api, "web")?;
             }
-            assert_eq!(controller.reconcile(&api, "default", "web").await?, Some(AGGREGATE_POLL));
+            assert_eq!(controller.reconcile(&api, "default", "web").await?, Some(RETRY));
             assert!(controller.completed_scales.is_empty());
             let live = api.get_object(GROUP, PLURAL, "default", "web").unwrap();
             assert!(live["status"]["lastScaleTime"].is_null());
@@ -1587,6 +1673,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn completion_wakes_on_success_cancellation_and_early_finish() {
+        let mut controller = Controller::default();
+        let key = ("ns".into(), "name".into());
+        for cancel in [false, true] {
+            let handle = tokio::spawn(async move {
+                if cancel {
+                    std::future::pending::<()>().await;
+                }
+            });
+            if !cancel {
+                tokio::task::yield_now().await;
+            }
+            let task = controller.track(&key, handle);
+            if cancel {
+                task.abort();
+            }
+            let keys = tokio::time::timeout(Duration::from_secs(2), controller.completions())
+                .await
+                .unwrap();
+            assert_eq!(keys, [key.clone()]);
+            assert!(task.is_finished());
+            assert_eq!(task.finish().await.is_err(), cancel);
+        }
+    }
+
+    #[tokio::test]
     async fn dropping_the_controller_cancels_an_inflight_scale_write() {
         let (send, received) = oneshot::channel::<()>();
         let task = crate::kube::ha::spawn_as_leader(async move {
@@ -1610,7 +1722,7 @@ mod tests {
                 },
                 hpa_rv: None,
                 target_uid: String::new(),
-                task: Some(task),
+                task: Some(Task::Running(task)),
                 from: 1,
                 desired: 2,
                 reason: "test".into(),

@@ -3,6 +3,7 @@
 //! plugin's runtime edits.
 
 mod registration;
+pub(super) use registration::registration_owned;
 mod registration_io;
 #[cfg(test)]
 mod tests;
@@ -238,7 +239,8 @@ impl Manager {
             std::fs::symlink_metadata(&socket)?.file_type().is_socket(),
             "device plugin endpoint is not a Unix socket"
         );
-        let client = Arc::new(GrpcClient::unix(socket));
+        let metadata = std::fs::symlink_metadata(&socket)?;
+        let client = Arc::new(GrpcClient::unix(socket.clone()));
         // Stock kubelet applies its ten-second limit to dialing and calls
         // GetDevicePluginOptions with a background context.
         client
@@ -254,6 +256,7 @@ impl Manager {
         .await?;
 
         let mut state = self.state.lock().unwrap();
+        registration::remember(self.checkpoint.parent().context("device plugin checkpoint directory")?, &socket, &metadata)?;
         let capacity = state
             .plugins
             .get(&resource)

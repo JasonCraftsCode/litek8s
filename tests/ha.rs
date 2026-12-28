@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use litek8s::integrations::{HpaController, ServerIntegrations};
 use litek8s::kube::ha::lincheck::{self, http};
-use litek8s::kube::{ApiServerConfig, serve};
+use litek8s::kube::{ApiServerConfig, server::serve_until};
+use litek8s::obs::server::ObsConfig;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -29,30 +30,40 @@ impl Server {
     }
 
     fn start_with(name: &str, dir: &Path, port: u16, raft_port: u16, init: bool, join: Option<(&str, &str)>) -> Self {
-        Self::start_with_integrations(name, dir, port, raft_port, init, join, ServerIntegrations::default())
+        Self::start_with_integrations(name, dir, port, raft_port, init, join, (ServerIntegrations::default(), None))
     }
 
-    fn start_with_integrations(name: &str, dir: &Path, port: u16, raft_port: u16, init: bool, join: Option<(&str, &str)>, integrations: ServerIntegrations) -> Self {
-        // A killed server's sockets close as its runtimes wind down in the
-        // background: its Raft listener goes only once the main runtime's
-        // workers have dropped the task that owns the Raft runtime, and that
-        // runtime's workers then drop the listener. Instant on a laptop, even
-        // loaded, but over 5 s now and then on CI runners.
-        // A real server is a process: its exit frees the ports at once.
-        let bind = |p: u16| {
-            let deadline = Instant::now() + ELECTION;
-            loop {
-                match std::net::TcpListener::bind(("127.0.0.1", p)) {
-                    Ok(l) => return l,
-                    Err(e) if Instant::now() > deadline => panic!("cannot bind 127.0.0.1:{p}: {e}"),
-                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
+    fn start_with_integrations(name: &str, dir: &Path, port: u16, raft_port: u16, init: bool, join: Option<(&str, &str)>, (integrations, obs): (ServerIntegrations, Option<ObsConfig>)) -> Self {
+        let mut config = Self::config(name, dir, port, raft_port, init, join, integrations);
+        config.obs = obs;
+        let addr = config.listen.to_string();
+        let raft_port = config.raft_listener.as_ref().unwrap().local_addr().unwrap().port();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let label = name.to_string();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            rt.block_on(async {
+                if let Err(e) = serve_until(config, async { let _ = stopped.await; }).await {
+                    eprintln!("{label}: server failed: {e:#}");
                 }
+            });
+            rt.shutdown_background();
+        });
+        Self { name: name.to_string(), addr, raft_port, dir: dir.to_path_buf(), stop: Some(stop), thread: Some(thread) }
+    }
+
+    fn config(name: &str, dir: &Path, port: u16, raft_port: u16, init: bool, join: Option<(&str, &str)>, integrations: ServerIntegrations) -> ApiServerConfig {
+        // A restarted server comes back on its ports; `kill` returned once
+        // they were free.
+        let bind = |p: u16| {
+            if p == 0 {
+                return reserve_port();
             }
+            std::net::TcpListener::bind(("127.0.0.1", p)).unwrap_or_else(|e| panic!("cannot bind 127.0.0.1:{p}: {e}"))
         };
         let listener = bind(port);
         let raft_listener = bind(raft_port);
-        let addr = listener.local_addr().unwrap().to_string();
-        let raft_port = raft_listener.local_addr().unwrap().port();
+        let listen = listener.local_addr().unwrap();
         let audit_policy = dir.join("audit-policy.yaml");
         let audit = if audit_policy.is_file() {
             litek8s::kube::audit::Options {
@@ -65,13 +76,13 @@ impl Server {
         };
         let peer_tls_config = dir.join("peer-tls.yaml");
         let peer_tls_config = peer_tls_config.is_file().then_some(peer_tls_config);
-        let config = ApiServerConfig {
+        ApiServerConfig {
             allow_http: peer_tls_config.is_none(),
             pod_security_baseline: false,
             pod_security_baseline_on_install: false,
             integrations,
             node_integrations: Default::default(),
-            listen: addr.parse().unwrap(),
+            listen,
             data_dir: Some(dir.to_path_buf()),
             encryption_provider_config: None,
             kubeconfig_out: peer_tls_config.as_ref().map(|_| dir.join("admin.yaml")),
@@ -95,6 +106,7 @@ impl Server {
             extra_listen: None,
             disk_root: None,
             node_port_offset: 0,
+            #[cfg(feature = "docker")]
             docker: None,
             obs: None,
             prometheus_listen: None,
@@ -112,20 +124,7 @@ impl Server {
             additional_client_ca_file: None,
             audit,
             tls_sans: Vec::new(),
-        };
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let label = name.to_string();
-        let thread = std::thread::spawn(move || {
-            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-            rt.block_on(async {
-                tokio::select! {
-                    r = serve(config) => if let Err(e) = r { eprintln!("{label}: server failed: {e:#}") },
-                    _ = stopped => {}
-                }
-            });
-            rt.shutdown_background();
-        });
-        Self { name: name.to_string(), addr, raft_port, dir: dir.to_path_buf(), stop: Some(stop), thread: Some(thread) }
+        }
     }
 
     fn port(&self) -> u16 {
@@ -133,12 +132,29 @@ impl Server {
     }
 
     /// Kill it: every task and connection of the server goes at once.
+    /// Returns once its ports are free, which is when its runtimes have
+    /// dropped their tasks (the main runtime's workers drop the task that
+    /// owns the Raft runtime, whose workers drop the Raft listener). A
+    /// restarted server rebinds the ports, and must not find the killed
+    /// one still at work on the same data directory. A real server is a
+    /// process: its exit frees everything at once.
     fn kill(&mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        let Some(thread) = self.thread.take() else { return };
+        if let Err(panic) = thread.join() && !std::thread::panicking() {
+            std::panic::resume_unwind(panic);
+        }
+        if std::thread::panicking() {
+            return;
+        }
+        let deadline = Instant::now() + ELECTION;
+        for port in [self.port(), self.raft_port] {
+            while std::net::TcpListener::bind(("127.0.0.1", port)).is_err() {
+                assert!(Instant::now() < deadline, "{} still holds 127.0.0.1:{port} {ELECTION:?} after it was killed", self.name);
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 
@@ -151,6 +167,36 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.kill();
     }
+}
+
+/// A listener on a port outside the ephemeral range the kernel hands out
+/// (Linux 32768-60999, macOS 49152-65535), rather than `bind(0)`.
+///
+/// A restarted server has to come back on the port its peers know, so the
+/// test rebinds that port by number once the killed one has let it go. From
+/// the ephemeral range that races with the other test binaries nextest runs
+/// in parallel: theirs ask for port 0, and the kernel can hand one of them
+/// the port this test is waiting to rebind, which then fails after `ELECTION`
+/// with "Address already in use". Nothing takes a port from this band unless
+/// it asks for it by number.
+///
+/// The cursor starts from the process id, so two of these processes do not
+/// walk the band in step; each port is handed out already bound, so there is
+/// no gap between finding it free and taking it.
+fn reserve_port() -> std::net::TcpListener {
+    const BAND: std::ops::Range<u16> = 20_000..30_000;
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    let span = BAND.end - BAND.start;
+    if NEXT.load(Ordering::Relaxed) == 0 {
+        let _ = NEXT.compare_exchange(0, std::process::id() as u16 % span + 1, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    for _ in 0..span {
+        let i = NEXT.fetch_add(1, Ordering::Relaxed) % span;
+        if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", BAND.start + i)) {
+            return l;
+        }
+    }
+    panic!("no free port in {BAND:?}");
 }
 
 const T: Duration = Duration::from_secs(10);
@@ -196,18 +242,22 @@ async fn cluster(root: &Path) -> Vec<Server> {
 }
 
 async fn cluster_with_integrations(root: &Path, integrations: ServerIntegrations) -> Vec<Server> {
+    cluster_with(root, integrations, None).await
+}
+
+async fn cluster_with(root: &Path, integrations: ServerIntegrations, obs: Option<ObsConfig>) -> Vec<Server> {
     // SAFETY: set before the servers start; they only read it.
     unsafe {
         std::env::set_var("LITEK8S_HA_NO_EXIT", "1");
         // Loopback and a local disk: the fast timers (elections in ~2 s).
         std::env::set_var("LITEK8S_RAFT_HEARTBEAT_MS", "100");
     }
-    let s1 = Server::start_with_integrations("s1", &root.join("s1"), 0, 0, true, None, integrations.clone());
+    let s1 = Server::start_with_integrations("s1", &root.join("s1"), 0, 0, true, None, (integrations.clone(), obs.clone()));
     eventually("s1 ready", ELECTION, || async { matches!(http(&s1.addr, "GET", "/api/v1/namespaces/default", None, T).await, Ok((200, _))) }).await;
     let token = std::fs::read_to_string(root.join("s1/join-token")).unwrap();
     let url = format!("https://{}", s1.addr);
-    let s2 = Server::start_with_integrations("s2", &root.join("s2"), 0, 0, false, Some((&url, &token)), integrations.clone());
-    let s3 = Server::start_with_integrations("s3", &root.join("s3"), 0, 0, false, Some((&url, &token)), integrations);
+    let s2 = Server::start_with_integrations("s2", &root.join("s2"), 0, 0, false, Some((&url, &token)), (integrations.clone(), obs.clone()));
+    let s3 = Server::start_with_integrations("s3", &root.join("s3"), 0, 0, false, Some((&url, &token)), (integrations, obs));
     let all = vec![s1, s2, s3];
     eventually("three voters", Duration::from_secs(30), || async {
         servers(&all[0].addr).await.is_some_and(|v| v["servers"].as_array().is_some_and(|s| s.iter().filter(|s| s["voter"] == true).count() == 3))
@@ -346,6 +396,58 @@ async fn rolls_peer_mtls_then_enrolls_a_replacement() -> anyhow::Result<()> {
 
     let leader = peer_test_api(&all[0], Method::GET, membership, None, false, None).await?.1["servers"]
             .as_array().unwrap().iter().find(|peer| peer["leader"] == true).unwrap()["name"].as_str().unwrap().to_owned();
+    // A stale plan and an unauthenticated caller must leave leadership intact.
+    let current = all.iter().find(|s| s.name == leader).unwrap();
+    let status = peer_test_api(current, Method::GET, membership, None, true, None).await?.1;
+    let voters = status["servers"].as_array().unwrap();
+    let from = voters.iter().find(|s| s["leader"] == true).unwrap();
+    let to = voters.iter().find(|s| s["leader"] == false && s["voter"] == true).unwrap();
+    let transfer = "/apis/server.litek8s.dev/v1/handoff";
+    let mut request = json!({"leader":from["id"], "target":to["id"], "term":0});
+    assert_eq!(peer_test_api(current, Method::POST, transfer, Some(&request), false, None).await?.0, 401);
+    assert_eq!(peer_test_api(current, Method::POST, transfer, Some(&request), true, None).await?.0, 409);
+    request["term"] = status["term"].clone();
+    let observer = all.iter().find(|s| s.name != leader).unwrap();
+    let through_handoff = async {
+        let mut acknowledged = Vec::new();
+        let mut failures = 0;
+        let mut last = Instant::now();
+        let mut gap = Duration::ZERO;
+        for i in 0..8 {
+            let name = format!("handoff-{i}");
+            let object = cm(&name, json!({"sequence":i.to_string()}));
+            match peer_test_api(observer, Method::POST, maps, Some(&object), true, None).await {
+                Ok((201, result)) => {
+                    gap = gap.max(last.elapsed());
+                    last = Instant::now();
+                    acknowledged.push((name, result["metadata"]["uid"].clone()));
+                }
+                _ => failures += 1,
+            }
+            if !matches!(peer_test_api(observer, Method::GET, maps, None, true, None).await, Ok((200, _))) {
+                failures += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        (acknowledged, failures, gap)
+    };
+    let (answer, (acknowledged, failures, gap)) = tokio::join!(
+        peer_test_api(current, Method::POST, transfer, Some(&request), true, None), through_handoff);
+    let (code, handed) = answer?;
+    assert_eq!(code, 200, "{handed}");
+    assert!(!acknowledged.is_empty(), "no writes acknowledged during handoff");
+    let list = peer_test_api(current, Method::GET, maps, None, true, None).await?.1;
+    let observed = list["items"].as_array().unwrap();
+    let lost = acknowledged.iter().filter(|(name, uid)| !observed.iter()
+        .any(|cm| cm["metadata"]["name"] == *name && cm["metadata"]["uid"] == *uid)).count();
+    eprintln!("planned handoff: {lost} lost acknowledged writes, {failures} failed requests, longest write gap {gap:?}");
+    assert_eq!(lost, 0);
+    let leader = to["name"].as_str().unwrap().to_owned();
+    assert!(handed["servers"].as_array().unwrap().iter().any(|s| s["leader"] == true && s["name"] == leader));
+    // An acknowledged write from before the transfer survives and the old
+    // leader can immediately forward another write to the new leader.
+    assert_eq!(peer_test_api(current, Method::GET, &format!("{maps}/required"), None, true, None).await?.1["data"]["phase"], "required");
+    assert_eq!(peer_test_api(current, Method::POST, maps, Some(&cm("after-handoff", json!({}))), true, None).await?.0, 201);
     let old_leader = all.iter().position(|server| server.name == leader).unwrap();
     let (name, state, port, raft_port) = (leader.clone(), all[old_leader].dir.clone(), all[old_leader].port(), all[old_leader].raft_port);
     let survivor = (old_leader + 1) % all.len();
@@ -427,6 +529,26 @@ async fn rolls_peer_mtls_then_enrolls_a_replacement() -> anyhow::Result<()> {
     let attempted = Server::start("s3", &retired, 0, false, Some((&url, &retired_token)));
     eventually("a retired peer cannot enroll again", T, || async { attempted.thread.as_ref().unwrap().is_finished() }).await;
     assert!(!retired.join("sa.key").exists());
+
+    // Quorum still permits writes with a voter offline. A planned handoff
+    // must wait for *every* voter, fail closed and release the write gate.
+    all[2] = replacement;
+    let status = peer_test_api(&all[0], Method::GET, membership, None, true, None).await?.1;
+    let voters = status["servers"].as_array().unwrap();
+    let from = voters.iter().find(|s| s["leader"] == true).unwrap();
+    let mut others = voters.iter().filter(|s| s["leader"] == false && s["voter"] == true);
+    let to = others.next().unwrap();
+    let behind = others.next().unwrap();
+    all.iter_mut().find(|s| behind["name"] == s.name).unwrap().kill();
+    let current = all.iter().find(|s| from["name"] == s.name).unwrap();
+    let write = cm("past-stopped-voter", json!({}));
+    assert_eq!(peer_test_api(current, Method::POST, maps, Some(&write), true, None).await?.0, 201);
+    let transfer_request = json!({"leader":from["id"], "target":to["id"], "term":status["term"]});
+    let (code, refused) = peer_test_api(current, Method::POST, transfer, Some(&transfer_request), true, None).await?;
+    assert_eq!(code, 409, "{refused}");
+    assert!(refused["message"].as_str().unwrap().contains("replicated the handoff barrier"), "{refused}");
+    let resumed = cm("after-refusal", json!({}));
+    assert_eq!(peer_test_api(current, Method::POST, maps, Some(&resumed), true, None).await?.0, 201);
     Ok(())
 }
 
@@ -693,6 +815,17 @@ async fn failover_keeps_acknowledged_writes_and_watches_resume() {
     .await;
 }
 
+fn cluster_tls(dir: &Path) -> tokio_rustls::TlsConnector {
+    use rustls::pki_types::pem::PemObject;
+    let stored: Value = serde_json::from_slice(&std::fs::read(dir.join("tls.json")).unwrap()).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(rustls::pki_types::CertificateDer::from_pem_slice(stored["ca_pem"].as_str().unwrap().as_bytes()).unwrap()).unwrap();
+    tokio_rustls::TlsConnector::from(Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth(),
+    ))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn linearizable_under_leader_kills_and_partitions() {
     let _serial = SERIAL.lock().await;
@@ -716,14 +849,7 @@ async fn linearizable_under_leader_kills_and_partitions() {
     }));
 
     // Nemesis: partition the leader away, heal; kill the leader, restart it.
-    use rustls::pki_types::pem::PemObject;
-    let stored: Value = serde_json::from_slice(&std::fs::read(root.path().join("s1/tls.json")).unwrap()).unwrap();
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(rustls::pki_types::CertificateDer::from_pem_slice(stored["ca_pem"].as_str().unwrap().as_bytes()).unwrap()).unwrap();
-    let tls = tokio_rustls::TlsConnector::from(Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth(),
-    ));
+    let tls = cluster_tls(&root.path().join("s1"));
     let partition = |from: String, to: Vec<String>, blocked: bool| {
         let secret = secret.clone();
         let tls = tls.clone();
@@ -832,6 +958,37 @@ async fn big_objects_replicate() {
         assert_eq!(code, 200);
         let n = list["items"].as_array().unwrap().iter().filter(|o| o["metadata"]["name"].as_str().unwrap().starts_with("big-")).count();
         assert_eq!(n, 12, "on {a}");
+    }
+}
+
+/// Keep the caller's runtime alive. Its shutdown must not be what releases
+/// the ports, even if a connection is waiting for the first TLS bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopped_member_releases_both_listeners_before_runtime_teardown() {
+    let _serial = SERIAL.lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let config = Server::config("single", root.path(), 0, 0, true, None, ServerIntegrations::default());
+    let api = config.listen;
+    let raft = config.raft_listener.as_ref().unwrap().local_addr().unwrap();
+    let addr = api.to_string();
+    let mut peer = None;
+    let stop = async {
+        eventually("single member ready", ELECTION, || async { leader_name(&addr).await.is_some() }).await;
+        let stream = tokio::net::TcpStream::connect(raft).await.unwrap();
+        let tls = cluster_tls(root.path()).connect("kubernetes.default.svc".try_into().unwrap(), stream).await.unwrap();
+        peer = Some(tls.into_inner().0);
+    };
+    tokio::time::timeout(ELECTION + T, serve_until(config, stop)).await.unwrap().unwrap();
+    // A pooled connection must stop reaching the old member even while
+    // both runtimes are alive. Drain any TLS tickets before checking EOF.
+    let mut peer = peer.unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(2), peer.read_to_end(&mut Vec::new())).await
+        .expect("stopped Raft member kept a peer connection open");
+    if let Err(error) = closed {
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+    for address in [api, raft] {
+        std::net::TcpListener::bind(address).unwrap_or_else(|error| panic!("rebind {address}: {error}"));
     }
 }
 
@@ -1042,4 +1199,106 @@ async fn local_volume_reclaims_on_a_follower_across_leader_failover() -> anyhow:
         http(&follower, "GET", &volume, None, T).await.is_ok_and(|(code, _)| code == 404)
     }).await;
     Ok(())
+}
+
+/// CPU time this process has used, all threads.
+fn cpu_time() -> Duration {
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: getrusage only writes the struct it is given.
+    assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) }, 0);
+    let tv = |t: libc::timeval| Duration::from_secs(t.tv_sec as u64) + Duration::from_micros(t.tv_usec as u64);
+    tv(usage.ru_utime) + tv(usage.ru_stime)
+}
+
+/// A server left alone (the other two gone) waits for a leader that does
+/// not come without spinning: a write and a read through it used to keep a
+/// core busy until their deadlines, and lease renewals kept it busy for as
+/// long as it stayed alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lone_server_waits_for_a_leader_without_spinning() {
+    let _serial = SERIAL.lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let mut servers_ = cluster(root.path()).await;
+    let leader = leader_name(&servers_[0].addr).await;
+    let i = servers_.iter().position(|s| Some(&s.name) != leader.as_ref()).unwrap();
+    let alone = servers_.remove(i);
+    for s in &mut servers_ {
+        s.kill();
+    }
+    let write = tokio::spawn({
+        let addr = alone.addr.clone();
+        async move { http(&addr, "POST", "/api/v1/namespaces/default/configmaps", Some(&cm("lonely", json!({}))), Duration::from_secs(30)).await }
+    });
+    let read = tokio::spawn({
+        let addr = alone.addr.clone();
+        async move { http(&addr, "GET", "/api/v1/namespaces/default/configmaps", None, Duration::from_secs(30)).await }
+    });
+    // The killed servers' runtimes wind down meanwhile.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (cpu, wall) = (cpu_time(), Instant::now());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (cpu, wall) = (cpu_time() - cpu, wall.elapsed());
+    assert!(cpu < wall / 4, "{} alone used {cpu:?} of CPU in {wall:?}", alone.name);
+    for (what, r) in [("write", write.await.unwrap()), ("read", read.await.unwrap())] {
+        let (code, v) = r.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(code >= 500, "{what} without a leader answered {code}: {v}");
+    }
+}
+
+/// Each server stores the samples of what is connected to it; a query on
+/// any server reads every server's store, and object state, which every
+/// server collects, counts once. Alerts come from the leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn machine_reports_cover_every_server() {
+    let _serial = SERIAL.lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let servers_ = cluster(root.path()).await;
+    let nodes = |v: &Value| -> Vec<String> {
+        v.as_array().into_iter().flatten().filter(|r| r.get("error").is_none()).filter_map(|r| r["node"].as_str().map(str::to_string)).collect::<Vec<_>>()
+    };
+    for s in &servers_ {
+        for what in ["memory", "cpu", "disk"] {
+            let (code, v) = http(&s.addr, "GET", &format!("/litek8s/v1/{what}?node=*"), None, T).await.unwrap();
+            assert_eq!(code, 200, "{v}");
+            assert_eq!(nodes(&v), ["s1", "s2", "s3"], "{what} on {}: {v}", s.name);
+        }
+        // One node measured by another server.
+        let other = servers_.iter().find(|o| o.name != s.name).unwrap();
+        let (code, v) = http(&s.addr, "GET", &format!("/litek8s/v1/memory?node={}", other.name), None, T).await.unwrap();
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["node"], other.name.as_str(), "on {}: {v}", s.name);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metrics_queries_read_every_server() {
+    let _serial = SERIAL.lock().await;
+    let root = tempfile::tempdir().unwrap();
+    let obs = ObsConfig {
+        tiers: litek8s::obs::tsdb::parse_tiers("1s:1h").unwrap(),
+        interval: Duration::from_secs(1),
+        eval_interval: Duration::from_secs(1),
+        ..ObsConfig::default()
+    };
+    let servers_ = cluster_with(root.path(), ServerIntegrations::default(), Some(obs)).await;
+    let query = |q: &str| format!("/prometheus/api/v1/query?query={}", q.replace('{', "%7B").replace('}', "%7D").replace('"', "%22").replace('=', "%3D").replace(' ', "%20"));
+    let instances = |v: &Value| -> Vec<String> {
+        let mut out: Vec<String> = v["data"]["result"].as_array().into_iter().flatten().filter_map(|r| r["metric"]["instance"].as_str().map(str::to_string)).collect();
+        out.sort();
+        out
+    };
+    for s in &servers_ {
+        eventually(&format!("{} reads the metrics of every server", s.name), T, || async {
+            matches!(http(&s.addr, "GET", &query("up{job=\"apiserver\"}"), None, T).await, Ok((200, v)) if instances(&v) == ["s1", "s2", "s3"])
+        })
+        .await;
+        let (code, v) = http(&s.addr, "GET", &query("count(kube_namespace_status_phase{namespace=\"default\", phase=\"Active\"})"), None, T).await.unwrap();
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["data"]["result"][0]["value"][1], "1", "on {}: {v}", s.name);
+        // Only the leader evaluates the rules: the others ask it.
+        eventually(&format!("{} answers with the leader's alerts", s.name), T, || async {
+            matches!(http(&s.addr, "GET", "/litek8s/v1/alerts", None, T).await, Ok((200, v)) if v["rules"].as_u64().is_some_and(|n| n > 0))
+        })
+        .await;
+    }
 }

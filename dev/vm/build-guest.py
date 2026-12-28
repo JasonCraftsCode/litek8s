@@ -335,11 +335,16 @@ def unzboot(vmlinuz):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--litek8s", required=True, help="static linux/arm64 litek8s binary (becomes /init)")
+    ap.add_argument("--shim", help="static linux/arm64 litek8s-shim (defaults next to --litek8s)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--release", default="v3.22")
     ap.add_argument("--cache", default=None)
     ap.add_argument("--initramfs", action="store_true", help="the old layout: everything in one initramfs.gz")
     args = ap.parse_args()
+    shim = args.shim or os.path.join(os.path.dirname(args.litek8s), "litek8s-shim")
+    for binary in (args.litek8s, shim):
+        if not os.path.isfile(binary) or not os.path.getsize(binary):
+            ap.error(f"missing guest executable: {binary}")
     out = os.path.abspath(args.out)
     cache = args.cache or os.path.join(out, "build", "cache")
     os.makedirs(cache, exist_ok=True)
@@ -422,10 +427,12 @@ def main():
     }.items():
         with open(os.path.join(root, name), "w") as f:
             f.write(content)
-    init = os.path.join(root, "init")
-    with open(args.litek8s, "rb") as a, open(init, "wb") as b:
-        b.write(a.read())
-    os.chmod(init, 0o755)
+    # /proc/self/exe resolves to /init even when run via /bin/litek8s.
+    for source, name in ((args.litek8s, "init"), (shim, "litek8s-shim")):
+        destination = os.path.join(root, name)
+        with open(source, "rb") as a, open(destination, "wb") as b:
+            b.write(a.read())
+        os.chmod(destination, 0o755)
     os.symlink("/init", os.path.join(root, "bin", "litek8s"))
     packages = " ".join(n for n in names if n != "linux-virt")
     if args.initramfs:

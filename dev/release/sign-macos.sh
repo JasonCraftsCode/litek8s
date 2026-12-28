@@ -34,6 +34,10 @@ case "$action" in
             --options runtime --timestamp --entitlements dev/release/entitlements.plist "$artifact"
         codesign --verify --strict --verbose "$artifact"
         codesign -d --entitlements - "$artifact" 2>&1 | grep -q com.apple.security.virtualization
+        codesign --force --keychain "$keychain" --sign "$MACOS_APPLICATION_IDENTITY" \
+            --options runtime --timestamp "$artifact-ui"
+        codesign --verify --strict --verbose "$artifact-ui"
+        "$artifact-ui" --version
         "$artifact" --version
         ;;
     notarize)
@@ -53,6 +57,7 @@ case "$action" in
             mv "$stage/payload/$file" "$stage/payload/share/litek8s/$file"
         done
         codesign --verify --strict --verbose "$stage/payload/bin/litek8s"
+        codesign --verify --strict --verbose "$stage/payload/bin/litek8s-ui"
         pkg="${artifact%.tar.gz}.pkg"
         pkgbuild --root "$stage/payload" --install-location /usr/local \
             --identifier com.litek8s.install --version "${3:?numeric package version required}" \

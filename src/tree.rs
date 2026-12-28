@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::ui::theme::Health;
+use crate::ui::health::Health;
 
 use anyhow::Result;
 use hyper::Method;
@@ -190,7 +190,7 @@ pub struct Item {
     pub history: bool,
     /// A node's pod CIDR.
     pub cidr: String,
-    /// A node's overlay peers it does not reach directly: `b via s`.
+    /// Reported WireGuard routes, including any indirect or lost paths.
     pub overlay: String,
 }
 
@@ -305,12 +305,15 @@ impl Item {
                 it.detail = ready.into();
                 it.health = if ready == "Ready" { Health::Ok } else { Health::Bad };
                 it.cidr = s(o, "/spec/podCIDR").into();
-                let indirect: Vec<String> = crate::kube::agent::relay::routes_of(o)
-                    .into_iter()
-                    .filter(|(_, r)| *r != crate::kube::agent::relay::Route::Direct)
-                    .map(|(peer, r)| format!("{peer} {}", r.text()))
-                    .collect();
-                it.overlay = indirect.join(", ");
+                let routes = crate::kube::agent::relay::routes_of(o);
+                if !routes.is_empty() {
+                    it.overlay = format!("WireGuard, {} peers", routes.len());
+                    for (peer, route) in routes {
+                        if route != crate::kube::agent::relay::Route::Direct {
+                            it.overlay.push_str(&format!(", {peer} {}", route.text()));
+                        }
+                    }
+                }
             }
         }
         it
@@ -522,7 +525,7 @@ mod tests {
             "cluster http://127.0.0.1:6443
 ├─ nodes
 │  ├─ Node n1  Ready, 2 pods, pods 10.42.0.0/24
-│  └─ Node n2  Ready, 0 pods, pods 10.42.1.0/24, overlay: n3 via n1
+│  └─ Node n2  Ready, 0 pods, pods 10.42.1.0/24, overlay: WireGuard, 2 peers, n3 via n1
 └─ namespace web
    ├─ Deployment api  1/2 ready
    │  └─ ReplicaSet api-abc  1/2 ready

@@ -35,11 +35,7 @@ pub fn bridge_name(id: &str, name: &str) -> String {
     if name == "bridge" { DEFAULT_BRIDGE.to_string() } else { format!("br-{}", &id[..12]) }
 }
 
-/// MAC address Docker derives from the IPv4 address.
-pub fn mac_for(ip: Ipv4Addr) -> String {
-    let o = ip.octets();
-    format!("02:42:{:02x}:{:02x}:{:02x}:{:02x}", o[0], o[1], o[2], o[3])
-}
+pub use crate::kube::agent::crun::net::mac_for;
 
 pub(crate) fn ipam_for(root: &Path, network_id: &str, subnet: &str) -> Result<Ipam> {
     Ipam::open(&root.join("ipam").join(network_id), Subnet::parse(subnet)?)

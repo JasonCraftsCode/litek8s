@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Build a static Linux musl binary with the release image (rust:1.90-alpine).
+# Build a static Linux musl binary with the release image (rust:1.100.1-alpine).
 # Usage: bench/build-linux.sh [arm64|amd64]   -> prints the artifact path
 #
 # Any Docker API does, litek8s's own included (DOCKER_HOST=unix://$HOME/.litek8s/docker.sock,
 # docs/develop-without-docker.md; amd64 then runs under Rosetta in the dev VM).
 #   LITEK8S_BUILD_VOLUME=<name>  keep cargo's target dir and registry in that
 #       Docker volume instead of target/ in the bind-mounted checkout; only the
-#       binary is copied out (to the same path).
+#       binary and shim are copied out (to the same path).
 #   CARGO_BUILD_JOBS=<n>         passed to cargo in the container.
 #
 # With BENCH_BUILD_VM=<vm name> (a bench/vm.sh VM, e.g. `bench/vm.sh up lkbuild
@@ -26,9 +26,12 @@ if [[ -n "${BENCH_BUILD_VM:-}" ]]; then
     "$ROOT/" bench@127.0.0.1:litek8s/ >&2
   "$VM" ssh "$BENCH_BUILD_VM" 'cd litek8s && export PATH="$HOME/.cargo/bin:$PATH" && dev/cargo build --release --locked' >&2
   mkdir -p "$ROOT/$TARGET_DIR/release"
-  "$VM" ssh "$BENCH_BUILD_VM" 'cd litek8s && cat "target/$(dev/cargo --print-target)/release/litek8s"' >"$ROOT/$TARGET_DIR/release/litek8s.tmp"
-  chmod +x "$ROOT/$TARGET_DIR/release/litek8s.tmp"
-  mv "$ROOT/$TARGET_DIR/release/litek8s.tmp" "$ROOT/$TARGET_DIR/release/litek8s"
+  for artifact in litek8s-shim litek8s; do
+    dest="$ROOT/$TARGET_DIR/release/$artifact"
+    "$VM" ssh "$BENCH_BUILD_VM" 'cd litek8s && cat "target/$(dev/cargo --print-target)/release/'"$artifact"'"' >"$dest.tmp"
+    chmod +x "$dest.tmp"
+    mv "$dest.tmp" "$dest"
+  done
   echo "$ROOT/$TARGET_DIR/release/litek8s"
   exit 0
 fi
@@ -45,14 +48,23 @@ if [[ -n "${LITEK8S_BUILD_VOLUME:-}" ]]; then
 else
   args+=(-e "CARGO_TARGET_DIR=/work/$TARGET_DIR")
 fi
-docker run "${args[@]}" rust:1.90-alpine sh -ec '
+docker run "${args[@]}" "$(cat "$ROOT/dev/release/rust-musl-image")" sh -ec '
   if [ "$CARGO_TARGET_DIR" != /cache/target ]; then
     trap '\''chown -R "$1" "$2/.."'\'' EXIT
   fi
   apk add -q bash musl-dev gcc g++ make perl >/dev/null
+  if [ -f "pgo/$(dev/cargo --print-target).profdata" ]; then
+    apk add -q python3 >/dev/null
+    rustup component add llvm-tools-preview
+  fi
   dev/cargo build --release --locked
-  cp "$CARGO_TARGET_DIR/$(dev/cargo --print-target)/release/litek8s" "$2/litek8s.tmp"
-  chown "$1" "$2/litek8s.tmp"
+  release="$CARGO_TARGET_DIR/$(dev/cargo --print-target)/release"
+  for artifact in litek8s-shim litek8s; do
+    cp "$release/$artifact" "$2/$artifact.tmp"
+    chown "$1" "$2/$artifact.tmp"
+  done
 ' sh "$OWNER" "$OUT" >&2
-mv "$ROOT/$TARGET_DIR/release/litek8s.tmp" "$ROOT/$TARGET_DIR/release/litek8s"
+for artifact in litek8s-shim litek8s; do
+  mv "$ROOT/$TARGET_DIR/release/$artifact.tmp" "$ROOT/$TARGET_DIR/release/$artifact"
+done
 echo "${ROOT}/${TARGET_DIR}/release/litek8s"

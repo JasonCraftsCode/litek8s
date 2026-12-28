@@ -1,0 +1,46 @@
+--- a/bench/pgo-run.sh
++++ b/bench/pgo-run.sh
+@@ -24,7 +24,7 @@
+
+ r() { "$vm_tool" ssh "$@"; }
+ ip_of() { echo "192.168.77.$((51 + ${1#pgo}))"; }
+-port_of() { echo "$((22441 + ${1#pgo}))"; }
++port_of() { echo "$((${PGO_PORT:-22441} + ${1#pgo}))"; }
+ log() { echo "pgo: $*" >&2; }
+
+ up() {
+@@ -32,6 +32,7 @@
+     local -a guests=("${nodes[@]}")
+     case "${1:-all}" in
+         all) ;;
++        worker) guests=(pgo1 pgo2) ;;
+         single) guests=(pgo1) ;;
+         *) echo "up expects single or all" >&2; return 2 ;;
+     esac
+@@ -44,8 +45,13 @@
+             r "$vm" "sudo install -d -o bench -g bench /var/lib/litek8s/core-pgo &&
+                 ln -sfnT /var/lib/litek8s/core-pgo '$guest'"
+         fi
+-        r "$vm" "mkdir -p '$guest' && command -v crun >/dev/null && command -v iptables >/dev/null" ||
+-            r "$vm" 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq crun iptables'
++        for f in kubectl runtime-debs.tar.gz resource-images.tar.gz; do
++            "$vm_tool" scp "$vm" "$PGO_FIXTURE/$f" "$guest/$f"
++        done
++        r "$vm" "set -e; cd '$guest'; echo '9fe8aadd5aab9421978c7ac95de6fad304a3c4c0ce9dbf4127579779e0699080  kubectl' | sha256sum -c; chmod 755 kubectl
++           echo '05fe930b6c15f94fcd87d010616203ccdfb5d3ef595eb3a9a1d769b87d1dcc5b  runtime-debs.tar.gz' | sha256sum -c
++           echo '22b4eae1be55907aa238863921e0294aef130c79014901c3f95dd8d358eabe37  resource-images.tar.gz' | sha256sum -c
++           tar xzf runtime-debs.tar.gz; sudo dpkg -i ./*.deb; mkdir images; sudo tar xzf resource-images.tar.gz -C images; command -v iptables; nproc; free; lsblk -b"
+         r "$vm" "cd '$guest' && bash -s -- '$(ip_of "$vm")'" <<'SH'
+ set -euo pipefail
+ ip=$1
+--- a/bench/node/pgo_workload.py
++++ b/bench/node/pgo_workload.py
+@@ -15,7 +15,7 @@
+ import time
+ import urllib.parse
+
+-IMAGE = "docker.io/library/busybox:1.36.1"
++IMAGE = "docker.io/library/busybox@sha256:bd44eb136a95dcc8dc58995e43abc40a413f2e8e3d4a2aae6bccbe94686acb05"
+ NAMESPACE = "core-pgo"
+ LEADERS = "/apis/server.litek8s.dev/v1/servers"
+ PEER = "--server=https://192.168.77.53:6443"

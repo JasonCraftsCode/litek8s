@@ -1,4 +1,4 @@
-# Opt-in Kubernetes integrations
+# Kubernetes integrations
 
 A standalone server uses its WAL, or embedded Raft if configured for HA.
 The default agent selects crun on a supported Linux host and Docker
@@ -13,7 +13,9 @@ Each option below selects a specific external dependency or controller.
 | `--pod-network=builtin\|cni\|runtime` | apiserver, agent | builtin |
 | `--policy-provider=builtin\|external\|none` | apiserver, agent | builtin |
 | `--service-dataplane=builtin\|external` | apiserver, agent | builtin |
-| `--enable-csi` | apiserver and each participating agent | off |
+| `--enable-csi` / `--disable-csi` | server and agent | automatic |
+| `--enable-dra` / `--disable-dra` | server and agent | automatic |
+| `--enable-device-plugins` / `--disable-device-plugins` | local node | automatic |
 | `--local-provisioner=enabled\|disabled` | apiserver | enabled |
 | `--hpa-controller=builtin\|disabled` | apiserver | builtin |
 | `--scheduler=builtin\|external` | apiserver | builtin |
@@ -21,6 +23,25 @@ Each option below selects a specific external dependency or controller.
 | `--cloud-provider=none\|external` | apiserver | none |
 | `--pod-routes-owner=bundled\|external` | apiserver | bundled |
 | `--enable-rollout-policy` | apiserver | off |
+
+New API servers enable CSI and DRA even with `--no-node`. New privileged
+Linux nodes with cgroup v2, crun or CRI and private kubelet paths enable
+both and listen for device plugin registration. Registration installs no
+drivers and leaves local-path as the default StorageClass. Docker and
+rootless nodes keep the server APIs. Check the Node annotations
+`litek8s.dev/plugin-capabilities` and `litek8s.dev/plugin-policy` for
+negotiated capabilities and local restrictions. Check CSINode, ResourceSlice
+and Node allocatable separately for actual inventory.
+
+Unversioned data directories keep explicit opt-in behavior. Preserve the
+existing service flags during upgrades. Use the corresponding `--enable-*`
+flag to require a feature and fail startup if prerequisites are missing.
+Drain consumers and verify cleanup before disabling a feature.
+Service examples include `litek8s install server --disable-dra` and
+`litek8s install agent --disable-device-plugins`. Dev clusters accept
+`disableCsi`, `disableDra` and `disableDevicePlugins` under `integrations`.
+Keep plugin paths private to one node. A new node will decline an unowned
+registry. Check ownership before migrating an old plugin directory.
 
 Use the service flags with `litek8s install server|agent`. In cluster
 files, put shared flags in `serverArgs` and `agentArgs`, and node-specific
@@ -658,9 +679,7 @@ CSI_DRIVER_NODE=worker bench/csi-integration-e2e.sh "$KUBECONFIG" --setup-only
 bench/csi-storage-handoff-e2e.sh "$KUBECONFIG" /path/to/cluster-hook
 ```
 
-For the disposable Spec 12 VM fixture, start the bundled cluster with
-`SPEC12_BUNDLED_OPTIONS=--enable-csi` and
-`SPEC12_BUNDLED_AGENT_OPTIONS=--enable-csi`. Use `lk2` for
+For the disposable Spec 12 VM fixture, start a fresh bundled cluster with the defaults. Use `lk2` for
 `CSI_DRIVER_NODE` and pass `bench/spec12-csi-hook.sh` as the hook. The
 same hook also supports the reference fixture's kubelet stop and start.
 

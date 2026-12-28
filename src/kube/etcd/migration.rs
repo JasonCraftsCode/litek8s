@@ -184,15 +184,15 @@ impl Command {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Archive {
+pub(in crate::kube) struct Archive {
     version: u8,
-    revision: u64,
+    pub(in crate::kube) revision: u64,
     digest: String,
-    objects: Vec<(ObjectKey, Value)>,
+    pub(in crate::kube) objects: Vec<(ObjectKey, Value)>,
 }
 
 impl Archive {
-    fn new(revision: u64, objects: Vec<(ObjectKey, Value)>) -> Result<Self> {
+    pub(in crate::kube) fn new(revision: u64, objects: Vec<(ObjectKey, Value)>) -> Result<Self> {
         let mut archive = Self {
             version: 1,
             revision,
@@ -213,7 +213,7 @@ impl Archive {
         Ok(hex::encode(digest.finalize()))
     }
 
-    fn verify(&self) -> Result<()> {
+    pub(in crate::kube) fn verify(&self) -> Result<()> {
         ensure!(
             self.version == 1 && self.digest == self.digest()?,
             "invalid storage archive version or checksum"
@@ -247,7 +247,7 @@ impl Archive {
         Ok(())
     }
 
-    fn read(path: &Path) -> Result<Self> {
+    pub(in crate::kube) fn read(path: &Path) -> Result<Self> {
         let archive: Self = serde_json::from_reader(BufReader::new(File::open(path)?))?;
         archive.verify()?;
         Ok(archive)

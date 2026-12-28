@@ -1,0 +1,10 @@
+lib LLVM views 11815
+raw diagnostic occurrences including repeats: missing 0 hash mismatch 8
+diagnostic message counts 0 missing 4 hash mismatch
+raw view stream gzip sha256 c9bfc9c7061918728eb8500413be78e89e7fc3c4b649bb9d48bf903cb031b881
+intact nonzero views by symbol substring (groups may overlap) {'server': 712, 'agent': 3042, 'controller': 526, 'microvm': 173} peak block counts {'server': 964238, 'agent': 365591435, 'controller': 6635357, 'microvm': 8558146}
+bin LLVM views 153
+raw diagnostic occurrences including repeats: missing 0 hash mismatch 8
+diagnostic message counts 0 missing 4 hash mismatch
+raw view stream gzip sha256 4efe027821f255bbcd93f032195a22dd6e0997600ff0450655485b6f170fcbde
+intact nonzero views by symbol substring (groups may overlap) {'agent': 29, 'server': 3} peak block counts {'agent': 26585, 'server': 4780}

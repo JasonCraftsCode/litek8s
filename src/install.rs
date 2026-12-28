@@ -405,6 +405,20 @@ fn unit_active(role: Role) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+fn unit_runs_installed_binary(role: Role) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(output) = std::process::Command::new("systemctl")
+        .args(["show", "--property=MainPID", "--value", role.unit()]).output() else { return false };
+    let Ok(pid) = String::from_utf8_lossy(&output.stdout).trim().parse::<u32>() else { return false };
+    if !output.status.success() || pid <= 1 {
+        return false;
+    }
+    let running = std::fs::metadata(format!("/proc/{pid}/exe"));
+    let installed = std::fs::metadata(BIN);
+    matches!((running, installed), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
 fn check_host() -> Result<()> {
     if !cfg!(target_os = "linux") {
         bail!("`litek8s install` sets up a systemd service on a Linux server; on this machine use `litek8s dev up`");
@@ -435,28 +449,122 @@ fn write_file(path: &Path, contents: &str, mode: u32) -> Result<()> {
     std::fs::rename(&tmp, path).with_context(|| format!("failed to write {}", path.display()))
 }
 
-/// Put the running binary at /usr/local/bin/litek8s (the units run that
-/// path), unless it is already there. Whether it changed.
-fn ensure_binary() -> Result<bool> {
-    use std::os::unix::fs::PermissionsExt;
-    let exe = std::env::current_exe().context("cannot find the running binary")?.canonicalize()?;
-    let target = Path::new(BIN);
-    if target.canonicalize().ok().as_deref() == Some(exe.as_path()) {
+/// Stage beside the destination, close the writable descriptor before
+/// checking the shim, and replace the inode only when something changed.
+/// Existing monitors keep their old mappings across service upgrades.
+fn install_executable(source: &Path, target: &Path, shim: bool) -> Result<bool> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let mut input = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(source).with_context(|| format!("open {} (install litek8s and litek8s-shim together)", source.display()))?;
+    let metadata = input.metadata()?;
+    if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
+        bail!("{} must be a regular executable", source.display());
+    }
+    let check_version = |path: &Path| -> Result<()> {
+        if shim {
+            let output = std::process::Command::new(path).arg("--version").output()
+                .with_context(|| format!("check the litek8s-shim from {}", source.display()))?;
+            let expected = concat!("litek8s-shim ", env!("CARGO_PKG_VERSION"));
+            if !output.status.success() || output.stdout.trim_ascii() != expected.as_bytes() {
+                bail!("{} must report {expected}", source.display());
+            }
+        }
+        Ok(())
+    };
+    if let Ok(installed) = target.symlink_metadata()
+        && installed.is_file() && installed.uid() == unsafe { libc::geteuid() }
+        && installed.mode() & 0o7777 == 0o755 && metadata.len() == installed.len()
+        && ((metadata.dev(), metadata.ino()) == (installed.dev(), installed.ino()) || std::fs::read(source)? == std::fs::read(target)?) {
+        check_version(target)?;
         return Ok(false);
     }
-    if let (Ok(a), Ok(b)) = (std::fs::metadata(&exe), std::fs::metadata(target)) {
-        if a.len() == b.len() && std::fs::read(&exe)? == std::fs::read(target)? {
-            return Ok(false);
+    let dir = target.parent().expect("installation directory");
+    std::fs::create_dir_all(dir)?;
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::copy(&mut input, &mut staged)?;
+    staged.as_file().set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    let staged = staged.into_temp_path();
+    check_version(&staged)?;
+    staged.persist(target)?;
+    println!("installed {} (from {})", target.display(), source.display());
+    Ok(true)
+}
+
+/// Do not discover executable code beside a loose binary in a writable
+/// directory (including for --binary uploads from another platform).
+pub(crate) fn check_companion_source(exe: &Path, companion: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = exe.parent().expect("binary directory").metadata()?;
+    let metadata = companion.symlink_metadata().with_context(|| format!("expected {} next to {}", companion.display(), exe.display()))?;
+    let owner = exe.metadata()?.uid();
+    if !metadata.is_file() || dir.mode() & 0o022 != 0 || (dir.uid() != owner && dir.uid() != 0)
+        || metadata.uid() != owner || metadata.mode() & 0o022 != 0 {
+        bail!("unsafe ownership or permissions for {}", companion.display());
+    }
+    Ok(())
+}
+
+fn ensure_binary(needs_shim: bool) -> Result<bool> {
+    let exe = std::env::current_exe().context("cannot find the running binary")?.canonicalize()?;
+    let target = Path::new(BIN);
+    if crate::trust::managed(target.parent().unwrap()) {
+        anyhow::ensure!(target.canonicalize()? == exe, "use trust-install to update a managed release");
+        return Ok(false);
+    }
+    let mut changed = false;
+    if needs_shim {
+        let shim = exe.with_file_name("litek8s-shim");
+        check_companion_source(&exe, &shim)?;
+        changed = install_executable(&shim, &target.with_file_name("litek8s-shim"), true)?;
+    }
+    // A release archive may be staged temporarily by the SSH installer.
+    // Install its optional UI without restarting a service for UI-only changes.
+    if package_prefix(&exe).is_some() && exe != target {
+        let ui = exe.with_file_name("litek8s-ui");
+        if ui.try_exists()? {
+            check_companion_source(&exe, &ui)?;
+            install_executable(&ui, &target.with_file_name("litek8s-ui"), false)?;
         }
     }
-    std::fs::create_dir_all(target.parent().expect("has a parent"))?;
-    // A new inode: a running litek8s and its shims keep the old one.
-    let tmp = target.with_file_name(".litek8s.new");
-    std::fs::copy(&exe, &tmp).with_context(|| format!("failed to copy {} to {}", exe.display(), tmp.display()))?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
-    std::fs::rename(&tmp, target)?;
-    println!("installed {} (from {})", target.display(), exe.display());
-    Ok(true)
+    Ok(install_executable(&exe, target, false)? || changed)
+}
+
+/// Only a release layout has a sibling share tree. A standalone binary
+/// staged in a user's home must never pick up unrelated files there.
+pub(crate) fn package_prefix(executable: &Path) -> Option<&Path> {
+    let bin = executable.parent()?;
+    if bin.file_name()? != "bin" {
+        return None;
+    }
+    bin.parent()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+async fn prepare_microvm(svc: &ServiceArgs) -> Result<bool> {
+    use crate::kube::agent::microvm::assets;
+
+    let executable = std::env::current_exe().context("locate the staged installer executable")?;
+    let mut install_bin = Path::new(BIN).parent().expect("installation bin directory");
+    if crate::trust::managed(install_bin) {
+        anyhow::ensure!(Path::new(BIN).canonicalize()? == executable, "use trust-install to update a managed release");
+        install_bin = executable.parent().context("missing release directory")?;
+    }
+    let (directory, helper) = assets::install_paths(install_bin)?;
+    let mut changed = false;
+    if let Some(prefix) = package_prefix(&executable) {
+        let (staged_directory, staged_helper) = assets::install_paths(&prefix.join("bin"))?;
+        if staged_directory != directory && staged_directory.try_exists()? {
+            changed = assets::stage_package(&staged_directory, &staged_helper, &directory, &helper)?;
+        }
+    }
+    if let Some((runtime, options)) = &svc.node_runtime
+        && options.enable_microvm {
+        assets::preflight(*runtime, options,
+            Some(options.microvm_assets.as_deref().unwrap_or(&directory)),
+            Some(options.microvm_helper.as_deref().unwrap_or(&helper))).await?;
+    }
+    Ok(changed)
 }
 
 pub struct InstallOptions {
@@ -510,6 +618,9 @@ pub async fn install(mut o: InstallOptions) -> Result<()> {
         parse_args.extend(["--token".to_string(), token.clone()]);
     }
     let svc = crate::cli::parse_service_args(role, &parse_args)?;
+    if role == Role::Server && let Some(dir) = &svc.data_dir {
+        crate::compatibility::check_data_dir(dir)?;
+    }
     if !o.skip_checks {
         let problems = preflight(role, &svc, !unit_active(role));
         if !problems.is_empty() {
@@ -521,10 +632,16 @@ pub async fn install(mut o: InstallOptions) -> Result<()> {
     let same_unit = std::fs::read_to_string(role.unit_path()).ok().as_deref() == Some(unit.as_str());
     let same_env = std::fs::read_to_string(role.env_file()).ok() == env_file;
     let same_registries = registries.as_ref().is_none_or(|text| std::fs::read_to_string(crate::registries::DEFAULT_PATH).ok().as_ref() == Some(text));
-    let new_binary = ensure_binary()?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let new_assets = prepare_microvm(&svc).await.context("check and stage the bundled microVM installation")?;
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let new_assets = false;
+    let new_binary = ensure_binary((role == Role::Agent || svc.run_node) && svc.crun)?;
     // Nothing to do when the same binary already runs the same flags: a
     // re-run (`litek8s cluster apply`) leaves the service alone.
-    let changed = new_binary || !same_unit || !same_env || !same_registries || !unit_active(role);
+    // The shell installer can already have replaced BIN, leaving the active
+    // service on its original executable inode even with identical flags.
+    let changed = new_binary || new_assets || !same_unit || !same_env || !same_registries || !unit_runs_installed_binary(role);
     if changed {
         std::fs::create_dir_all(ETC_DIR)?;
         if let Some(text) = &registries {
@@ -755,25 +872,45 @@ async fn wait_agent(svc: &ServiceArgs, token: &str, timeout: Duration) -> Result
 }
 
 /// `litek8s uninstall`.
-pub fn uninstall(purge: bool) -> Result<()> {
+pub async fn uninstall(purge: bool) -> Result<()> {
     check_host()?;
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut found = false;
+    let mut units = Vec::new();
+    let mut nodes = Vec::new();
     for role in [Role::Server, Role::Agent] {
         let path = role.unit_path();
         let Ok(unit) = std::fs::read_to_string(&path) else { continue };
-        found = true;
         let args = unit_args(&unit);
-        for flag in ["--data-dir", "--node-dir"] {
+        for (flag, locations) in [("--data-dir", &mut dirs), ("--node-dir", &mut nodes)] {
             if let Some(i) = args.iter().position(|a| a == flag) {
                 if let Some(dir) = args.get(i + 1) {
-                    dirs.push(PathBuf::from(dir));
+                    locations.push(PathBuf::from(dir));
                 }
             } else if let Some(v) = args.iter().find_map(|a| a.strip_prefix(&format!("{flag}="))) {
-                dirs.push(PathBuf::from(v));
+                locations.push(PathBuf::from(v));
             }
         }
         let _ = systemctl(&["disable", "--now", "--quiet", role.unit()]);
+        units.push(role);
+    }
+    if units.is_empty() {
+        println!("no litek8s service installed; cleaning up what is left");
+    }
+    if dirs.is_empty() && nodes.is_empty() {
+        dirs.push(PathBuf::from(DATA_DIR));
+        nodes.push(PathBuf::from(NODE_DIR));
+    }
+    stop_pods();
+    // Keep the unit (including any custom node directory) and ownership
+    // journals available for retry until every VM export and TAP is gone.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    for node in &nodes {
+        crate::kube::agent::microvm::uninstall(node).await
+            .with_context(|| format!("remove microVM resources for {}", node.display()))?;
+    }
+    dirs.extend(nodes);
+    for role in units {
+        let path = role.unit_path();
         std::fs::remove_file(&path).with_context(|| format!("failed to remove {}", path.display()))?;
         let _ = std::fs::remove_file(role.env_file());
         println!("removed {}", role.unit());
@@ -783,13 +920,6 @@ pub fn uninstall(purge: bool) -> Result<()> {
         .args(["reset-failed", "litek8s-server.service", "litek8s-agent.service"])
         .stderr(std::process::Stdio::null())
         .status();
-    if !found {
-        println!("no litek8s service installed; cleaning up what is left");
-    }
-    if dirs.is_empty() {
-        dirs = vec![PathBuf::from(DATA_DIR), PathBuf::from(NODE_DIR)];
-    }
-    stop_pods();
     unmount_under(&dirs);
     clean_network();
     let _ = std::fs::remove_file(KUBECONFIG);
@@ -810,7 +940,7 @@ pub fn uninstall(purge: bool) -> Result<()> {
     } else {
         println!("kept the data in {} (`litek8s uninstall --purge` deletes it)", dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", "));
     }
-    println!("{BIN} stays; delete it to remove litek8s entirely");
+    println!("{BIN} and installed companion binaries stay; delete them to remove litek8s entirely");
     Ok(())
 }
 
@@ -962,6 +1092,24 @@ mod tests {
 
     fn ip() -> Option<String> {
         Some("192.168.1.10".into())
+    }
+
+    #[test]
+    fn shim_install_checks_version_before_replacement_and_preserves_matching_inode() -> Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("litek8s-shim");
+        let target = root.path().join("bin/litek8s-shim");
+        std::fs::write(&source, concat!("#!/bin/sh\necho litek8s-shim ", env!("CARGO_PKG_VERSION"), "\n"))?;
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755))?;
+        assert!(install_executable(&source, &target, true)?);
+        let inode = target.metadata()?.ino();
+        assert!(!install_executable(&source, &target, true)?);
+        std::fs::write(&source, "#!/bin/sh\necho litek8s-shim 0.0.0\n")?;
+        assert!(install_executable(&source, &target, true).is_err());
+        assert_eq!(target.metadata()?.ino(), inode);
+        assert_eq!(target.metadata()?.mode() & 0o7777, 0o755);
+        Ok(())
     }
 
     #[test]

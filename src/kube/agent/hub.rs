@@ -14,14 +14,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::{Context, Result, bail};
 use hyper::body::Bytes;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncWrite, BufReader, BufWriter};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use super::device_plugin::{self, Resources};
 use super::netpol::{self, PodRules};
@@ -32,12 +32,16 @@ use super::overlay::{
 use crate::kube::store::{CommitFence, RevisionGuard};
 use super::protocol::{Frame, Message, PodIdentity, read_frame, write_frame};
 use super::relay::{self, MeshNode, Route};
+use super::runtime::SharedVmSpec;
 use crate::integrations::CloudProvider;
 use crate::kube::certificates;
 use crate::kube::controllers::{local_volume, util};
+use crate::kube::microvm_shared;
 use crate::kube::server::{ApiError, ApiState};
 use crate::kube::service::endpoint_slice_service;
 use crate::kube::store::EventType;
+use crate::obs::server::Obs;
+use crate::obs::tsdb::Labels;
 
 /// What a relayed stream delivers to the API handler.
 #[derive(Debug)]
@@ -51,6 +55,7 @@ struct NodeConn {
     /// What the agent announced it can do beyond the base protocol.
     features: Vec<String>,
     tx: mpsc::Sender<Frame>,
+    cancels: Weak<PendingCancels>,
     replaced: tokio::sync::oneshot::Sender<()>,
     streams: Arc<Mutex<HashMap<u32, mpsc::Sender<StreamEvent>>>>,
 }
@@ -66,6 +71,7 @@ pub struct AgentHub {
 pub struct StreamHandle {
     pub id: u32,
     tx: mpsc::Sender<Frame>,
+    cancels: Weak<PendingCancels>,
     pub events: mpsc::Receiver<StreamEvent>,
     streams: Arc<Mutex<HashMap<u32, mpsc::Sender<StreamEvent>>>>,
 }
@@ -107,7 +113,7 @@ impl StreamHandle {
                 }
             }
         });
-        StreamHandle { id: 1, tx, events, streams: Arc::default() }
+        StreamHandle { id: 1, tx, cancels: Weak::new(), events, streams: Arc::default() }
     }
 }
 
@@ -133,8 +139,59 @@ impl StreamInput {
 
 impl Drop for StreamHandle {
     fn drop(&mut self) {
-        self.streams.lock().unwrap().remove(&self.id);
-        let _ = self.tx.try_send(Frame::Control(Message::Cancel { stream: self.id }));
+        // Only the first removal of a live stream can queue a cancellation.
+        // StreamDone and connection teardown also remove these entries.
+        if self.streams.lock().unwrap().remove(&self.id).is_none() {
+            return;
+        }
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.tx.try_send(Frame::Control(Message::Cancel { stream: self.id }))
+            && let Some(cancels) = self.cancels.upgrade()
+        {
+            let mut ids = cancels.ids.lock().unwrap();
+            ids.push(self.id);
+            if ids.len() == 1 {
+                cancels.ready.notify_one();
+            }
+        }
+    }
+}
+
+/// Only the writer owns this queue. A handle outliving its connection can
+/// neither keep pending IDs alive nor cancel a stream on a new connection.
+#[derive(Default)]
+struct PendingCancels {
+    ids: Mutex<Vec<u32>>,
+    ready: Notify,
+}
+
+async fn write_frames<W: AsyncWrite + Unpin>(writer: W, mut rx: mpsc::Receiver<Frame>, cancels: Arc<PendingCancels>) -> Result<()> {
+    let mut writer = BufWriter::new(writer);
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancels.ready.notified() => {
+                let ids = std::mem::take(&mut *cancels.ids.lock().unwrap());
+                // The stream's opening request may still be queued. Drain
+                // this bounded prefix first, never waiting for new traffic
+                // to stop or letting Cancel overtake its own request.
+                for _ in 0..rx.len() {
+                    let Some(frame) = rx.recv().await else { break };
+                    write_frame(&mut writer, &frame).await?;
+                }
+                for stream in ids {
+                    write_frame(&mut writer, &Frame::Control(Message::Cancel { stream })).await?;
+                }
+            }
+            frame = rx.recv() => {
+                let Some(frame) = frame else { return Ok(()) };
+                write_frame(&mut writer, &frame).await?;
+                // Flush once the queue is drained, batching bursts.
+                if !rx.is_empty() {
+                    continue;
+                }
+            }
+        }
+        writer.flush().await.context("flush agent frames")?;
     }
 }
 
@@ -167,21 +224,35 @@ impl AgentHub {
     /// Open a stream on `node`. `request` builds the opening message from
     /// the stream id.
     pub async fn open_stream(&self, node: &str, request: impl FnOnce(u32) -> Message) -> Result<StreamHandle> {
-        let (tx, streams) = {
+        self.open_optional_stream(node, None, request).await
+    }
+
+    /// Check the feature on the same connection that receives the request.
+    /// An older agent may have reconnected since the last feature lookup.
+    pub(crate) async fn open_optional_stream(&self, node: &str, feature: Option<&str>, request: impl FnOnce(u32) -> Message) -> Result<StreamHandle> {
+        let tx = {
             let nodes = self.nodes.lock().unwrap();
             let conn = nodes.get(node).with_context(|| format!("node \"{node}\" is not connected"))?;
-            (conn.tx.clone(), conn.streams.clone())
+            if let Some(feature) = feature {
+                anyhow::ensure!(conn.features.iter().any(|f| f == feature), "node does not support {feature}");
+            }
+            conn.tx.clone()
         };
+        // A cancelled wait for capacity must never create a stream or grow
+        // the cancellation queue while the writer is blocked.
+        let permit = tx.reserve().await.with_context(|| format!("node \"{node}\" disconnected"))?;
         let id = self.next_stream.fetch_add(1, Ordering::Relaxed) + 1;
+        let frame = Frame::Control(request(id));
         let (events_tx, events) = mpsc::channel(64);
-        streams.lock().unwrap().insert(id, events_tx);
-        let handle = StreamHandle { id, tx, events, streams };
-        handle
-            .tx
-            .send(Frame::Control(request(id)))
-            .await
-            .map_err(|_| anyhow::anyhow!("node \"{node}\" disconnected"))?;
-        Ok(handle)
+        let (streams, cancels) = {
+            // Don't insert into a disconnected stream table after waiting.
+            let nodes = self.nodes.lock().unwrap();
+            let conn = nodes.get(node).filter(|c| c.tx.same_channel(&tx)).with_context(|| format!("node \"{node}\" disconnected"))?;
+            conn.streams.lock().unwrap().insert(id, events_tx);
+            (conn.streams.clone(), conn.cancels.clone())
+        };
+        permit.send(frame);
+        Ok(StreamHandle { id, tx, cancels, events, streams })
     }
 
     /// Serve one agent connection until it ends. `authenticated` is the
@@ -210,6 +281,7 @@ impl AgentHub {
             _ => bail!("agent did not say hello"),
         };
         let (mut node, features) = node;
+        let microvm_health = features.iter().any(|feature| feature == super::MICROVM_HEALTH_FEATURE);
         let local_backing = features.iter().any(|feature| feature == super::protocol::LOCAL_BACKING_FEATURE);
         let node_name = util::name(&node);
         if node_name.is_empty() {
@@ -261,6 +333,7 @@ impl AgentHub {
         let source_session = bundled_routes.then(|| host_source_session(&node)).flatten();
         if let Some(annotations) = node["metadata"]["annotations"].as_object_mut() {
             annotations.remove(ANNOTATION_HOST_SOURCES_APPLIED);
+            annotations.remove(microvm_shared::NODE_GROUPS);
         }
         // Publish the negotiated capability with the fenced registration.
         // An older agent can replace a newer one on the same Node.
@@ -274,7 +347,16 @@ impl AgentHub {
             && expected == super::DEFAULT_NETWORK_PROFILE
             && !api.network_dual_stack();
         node["metadata"]["annotations"][crate::kube::podsecurity::NODE_GUARD] = json!(guarded_runtime.to_string());
+        let isolated_runtime = guarded_runtime && service_dataplane.is_builtin()
+            && features.iter().any(|feature| feature == netpol::ISOLATION_FEATURE);
+        node["metadata"]["annotations"][crate::kube::isolation::NODE_READY] = json!(isolated_runtime.to_string());
         let dra_enabled = api.integrations().enable_dra && features.iter().any(|feature| feature == super::dra::FEATURE);
+        let capabilities = json!({
+            "csi": api.integrations().enable_csi && features.iter().any(|f| f == super::csi::FEATURE),
+            "dra": dra_enabled,
+            "devicePlugins": features.iter().any(|f| f == super::device_plugin::FEATURE),
+        });
+        node["metadata"]["annotations"]["litek8s.dev/plugin-capabilities"] = json!(capabilities.to_string());
         if api.integrations().enable_dra {
             node["metadata"]["annotations"][crate::kube::controllers::dra::NODE_ENABLED] = json!(if dra_enabled { "true" } else { "false" });
         }
@@ -285,11 +367,24 @@ impl AgentHub {
         } else {
             register_node(&api, &node, authenticated.as_ref().map(|(_, uid, _, _)| uid.as_str()), &credential_fence)?;
         }
+        // The initial Pod inventory authorizes force-deleting orphans. Fence
+        // its reads before publishing the session or starting the feed.
+        api.confirm_worker_reads().await?;
+        // Readiness recovery needs the announced status. Keep only the initial
+        // extended resource names separate as device reports mutate that status.
+        let mut status = node.get_mut("status").map(Value::take).unwrap_or_else(|| json!({}));
+        drop(node);
+        let initial_capacity: HashSet<_> = status.get("capacity").and_then(Value::as_object).into_iter()
+            .flat_map(|capacity| capacity.keys()).filter(|name| device_plugin::valid_resource(name)).cloned().collect();
         let trusted_ip = authenticated.as_ref().and_then(|(_, _, peer, _)| *peer).map(|ip| ip.to_canonical()).filter(|ip| !ip.is_loopback());
         let local = authenticated.is_none();
         let node_uid = authenticated.map(|(_, uid, _, _)| uid).or_else(|| {
             api.get_object("", "nodes", "", &node_name).map(|node| util::uid(&node).to_owned())
         }).context("Node disappeared during agent registration")?;
+        if !microvm_health {
+            record_shared_reservations(&api, &node_name, &node_uid, &Default::default(), &credential_fence);
+            withdraw_microvm_eligibility(&api, &node_name, &node_uid, &credential_fence);
+        }
         let mut changes = api.store().subscribe(None).map_err(|err| anyhow::anyhow!("Node change feed: {err:?}"))?.live;
         let authorized = || {
             current_node(&api, &node_name, &node_uid).is_some()
@@ -298,33 +393,24 @@ impl AgentHub {
         anyhow::ensure!(authorized(), "Node credential changed during agent registration");
         renew_agent_lease(&api, &node_name, &node_uid, &credential_fence);
 
-        let (tx, mut rx) = mpsc::channel::<Frame>(1024);
+        let (tx, rx) = mpsc::channel::<Frame>(1024);
+        let cancels = Arc::new(PendingCancels::default());
         let streams: Arc<Mutex<HashMap<u32, mpsc::Sender<StreamEvent>>>> = Arc::default();
         let conn_id = hub.next_conn.fetch_add(1, Ordering::Relaxed);
         let (replaced, replacement) = tokio::sync::oneshot::channel();
         if let Some(old) = hub.nodes.lock().unwrap().insert(
             node_name.clone(),
-            NodeConn { id: conn_id, features: features.clone(), tx: tx.clone(), replaced, streams: streams.clone() },
+            NodeConn { id: conn_id, features: features.clone(), tx: tx.clone(), cancels: Arc::downgrade(&cancels), replaced, streams: streams.clone() },
         ) {
             let _ = old.replaced.send(());
         }
         eprintln!("apiserver: node {node_name} connected");
 
-        let writer_task = tokio::spawn(async move {
-            let mut writer = BufWriter::new(writer);
-            while let Some(frame) = rx.recv().await {
-                if write_frame(&mut writer, &frame).await.is_err() {
-                    break;
-                }
-                // Flush once the queue is drained, batching bursts.
-                if rx.is_empty() && tokio::io::AsyncWriteExt::flush(&mut writer).await.is_err() {
-                    break;
-                }
-            }
-        });
+        let mut writer_task = tokio::spawn(write_frames(writer, rx, cancels));
         let service_snapshot = !service_dataplane.is_builtin()
             && features.iter().any(|f| f == super::protocol::SERVICE_SNAPSHOT_BATCHES_FEATURE);
         let dns_ip = api.cluster_dns.get().copied();
+        let resource_reports = features.iter().any(|f| f == super::pressure::FEATURE);
         let device_plugin_reports = features.iter().any(|f| f == device_plugin::FEATURE);
         let _ = tx
             .send(Frame::Control(Message::Welcome {
@@ -340,8 +426,10 @@ impl AgentHub {
                 network_policy: features.iter().any(|f| f == netpol::FEATURE),
                 pod_events: features.iter().any(|f| f == super::protocol::POD_EVENTS_FEATURE),
                 csi_enabled: api.integrations().enable_csi && features.iter().any(|f| f == super::csi::FEATURE),
+                csi_empty_repair: api.integrations().enable_csi,
                 service_snapshot,
                 device_plugin_reports,
+                resource_reports,
                 loadbalancer_owner: Some(api.integrations().loadbalancer_owner),
                 dra_enabled,
             }))
@@ -352,13 +440,16 @@ impl AgentHub {
         let volume_reclaim = features.iter().any(|f| f == super::protocol::VOLUME_RECLAIM_FEATURE);
         let snapshot_frame_limit = service_snapshot.then_some(super::protocol::MAX_FRAME);
         let feed_task = tokio::spawn(feed_pods(
-            api.clone(), node_name.clone(), tx.clone(), policies.then_some(guards), volume_reclaim, snapshot_frame_limit, csi, guarded_runtime,
+            api.clone(), node_name.clone(), tx.clone(), policies.then_some(guards), volume_reclaim, snapshot_frame_limit, csi, guarded_runtime, isolated_runtime,
         ));
 
-        let mut status = node.get("status").cloned().unwrap_or_else(|| json!({}));
         let mut devices = Resources::new();
         // This connection's metric series ids → the store's.
         let mut metric_ids: HashMap<u32, Option<u32>> = HashMap::new();
+        // Keep the empty-inventory assertion scoped to its authenticated
+        // session. Never infer it from the absence of a report.
+        let empty_csi = std::sync::atomic::AtomicBool::new(false);
+        let retry_empty = Notify::new();
         let messages = async {
             let mut access_reviews = tokio::task::JoinSet::new();
             loop {
@@ -379,11 +470,23 @@ impl AgentHub {
                     bail!("agent Node identity has changed");
                 }
                 match frame {
+                    Frame::Control(Message::NodeResources { report }) if resource_reports => {
+                        for attempt in 0..5 {
+                            let Some(current) = current_node(&api, &node_name, &node_uid) else { break };
+                            let mut next = current["status"].clone();
+                            report.apply(&mut next);
+                            match write_node_status(&api, current, next, &credential_fence) {
+                                Err(e) if e.is_conflict() && attempt < 4 => continue,
+                                Err(e) => bail!("node resources for {node_name}: {e}"),
+                                Ok(()) => { report.apply(&mut status); break }
+                            }
+                        }
+                    }
                     Frame::Control(Message::DevicePluginResources { resources }) if device_plugin_reports => {
                         if hub.nodes.lock().unwrap().get(&node_name).is_some_and(|c| c.id == conn_id) {
                             let resources = resources.into_iter().filter(|(name, r)| {
                                 device_plugin::valid_resource(name) && r.allocatable <= r.capacity
-                                    && !node.pointer("/status/capacity").is_some_and(|cap| cap.get(name).is_some())
+                                    && !initial_capacity.contains(name)
                             }).collect();
                             write_device_resources(&api, &node_name, &node_uid, &devices, &resources, &credential_fence)?;
                             set_device_resources(&mut status, &devices, &resources);
@@ -397,8 +500,14 @@ impl AgentHub {
                         }
                         let _ = tx.send(Frame::Control(Message::HeartbeatAck)).await;
                     }
-                    Frame::Control(Message::RuntimeHeartbeat { ready }) => {
+                    Frame::Control(Message::RuntimeHeartbeat { ready, microvm_ready, shared_reservations }) => {
                         renew_agent_lease(&api, &node_name, &node_uid, &credential_fence);
+                        if microvm_health && let Some(groups) = shared_reservations {
+                            record_shared_reservations(&api, &node_name, &node_uid, &groups, &credential_fence);
+                        }
+                        if microvm_health && microvm_ready == Some(false) {
+                            withdraw_microvm_eligibility(&api, &node_name, &node_uid, &credential_fence);
+                        }
                         if ready && ensure_ready(&api, &node_name, &node_uid, &status, &credential_fence) {
                             let _ = tx.send(Frame::Control(Message::Resync)).await;
                         } else if !ready {
@@ -406,9 +515,9 @@ impl AgentHub {
                         }
                         let _ = tx.send(Frame::Control(Message::HeartbeatAck)).await;
                     }
-                    Frame::Control(Message::Metrics { ts, series, values }) => {
+                    Frame::Control(Message::Metrics { ts, series, values, retired }) => {
                         if let Some(obs) = api.obs.get() {
-                            obs.ingest_node(&node_name, ts, series, values, &mut metric_ids);
+                            ingest_metrics(obs, &node_name, &mut metric_ids, ts, series, values, &retired);
                         }
                     }
                     Frame::Control(Message::OverlayStatus { peers }) => {
@@ -478,7 +587,9 @@ impl AgentHub {
                         let _ = tx.send(Frame::Control(Message::GetResult { id, object })).await;
                     }
                     Frame::Control(Message::CsiNode { drivers }) if api.integrations().enable_csi => {
+                        empty_csi.store(drivers.is_empty(), Ordering::Relaxed);
                         if let Err(error) = super::csi::server::update_node(&api, &node_name, Some(&node_uid), &drivers, &credential_fence) {
+                            if drivers.is_empty() { retry_empty.notify_one(); }
                             api.audit_agent_denial(&node_name, "csi-registration");
                             eprintln!("apiserver: CSI registration on {node_name}: {error}");
                         }
@@ -499,16 +610,36 @@ impl AgentHub {
             Ok::<_, anyhow::Error>(())
         };
         let node_changed = async {
+            let mut retry = None;
             loop {
-                match changes.recv().await {
-                    Ok(event) if event.key != credential_key
-                        && (event.key.group != "" || event.key.resource != "nodes" || event.key.name != node_name) => continue,
-                    Ok(_) | Err(RecvError::Lagged(_)) => {
-                        if !authorized() {
-                            break;
+                let repair = tokio::select! {
+                    event = changes.recv() => match event {
+                        Ok(event) if event.key.name == node_name && event.key.group == crate::kube::controllers::csi::GROUP
+                            && event.key.resource == "csinodes" => true,
+                        Ok(event) if event.key == credential_key => false,
+                        Ok(event) if event.key.group.is_empty() && event.key.resource == "nodes" && event.key.name == node_name => {
+                            super::csi::server::has_owned_topology(&event.object)
                         }
+                        Ok(_) => continue,
+                        Err(RecvError::Lagged(_)) => true,
+                        Err(RecvError::Closed) => break,
+                    },
+                    _ = retry_empty.notified() => {
+                        retry = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
+                        continue;
                     }
-                    Err(RecvError::Closed) => break,
+                    _ = async { tokio::time::sleep_until(retry.unwrap()).await }, if retry.is_some() => {
+                        retry = None;
+                        true
+                    }
+                };
+                if !authorized() { break; }
+                if repair && empty_csi.load(Ordering::Relaxed) {
+                    if !hub.nodes.lock().unwrap().get(&node_name).is_some_and(|c| c.id == conn_id) { break; }
+                    if let Err(error) = super::csi::server::update_node(&api, &node_name, Some(&node_uid), &[], &credential_fence) {
+                        tracing::warn!(%error, %node_name, "retrying empty CSI inventory repair");
+                        retry = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
+                    }
                 }
             }
         };
@@ -517,6 +648,7 @@ impl AgentHub {
             _ = replacement => Ok(()),
             _ = lost_writer() => Ok(()),
             _ = node_changed => Ok(()),
+            result = &mut writer_task => result.context("agent writer task").and_then(|result| result),
             result = messages => result,
         };
 
@@ -541,6 +673,15 @@ impl AgentHub {
         eprintln!("apiserver: node {node_name} disconnected");
         result
     }
+}
+
+fn ingest_metrics(
+    obs: &Obs, node: &str, metric_ids: &mut HashMap<u32, Option<u32>>,
+    ts: i64, series: Vec<(u32, Labels)>, values: Vec<(u32, f64)>, retired: &[u32],
+) {
+    // Resolve this batch first, even if an agent also retires an ID it just used.
+    obs.ingest_node(node, ts, series, values, metric_ids);
+    Obs::retire_node_ids(metric_ids, retired);
 }
 
 fn kubelet_review_result(id: u64, code: u16) -> Frame {
@@ -581,6 +722,53 @@ fn current_node(api: &ApiState, name: &str, uid: &str) -> Option<Value> {
     api.get_object("", "nodes", "", name).filter(|node| util::uid(node) == uid && !util::is_deleting(node))
 }
 
+/// Keep the reservation visible to every scheduler until guest teardown
+/// completes, including when no Pod references the group during a rollout.
+fn record_shared_reservations(api: &ApiState, name: &str, uid: &str, groups: &microvm_shared::Reservations, credential: &CommitFence) {
+    if !microvm_shared::valid_reservations(groups) {
+        eprintln!("apiserver: invalid shared microVM reservations from node {name}");
+        return;
+    }
+    let key = microvm_shared::NODE_GROUPS;
+    let value = (!groups.is_empty()).then(|| serde_json::to_string(groups).unwrap());
+    for _ in 0..3 {
+        let Some(mut node) = current_node(api, name, uid) else { return };
+        if node["metadata"]["annotations"][key].as_str() == value.as_deref() {
+            return;
+        }
+        if let Some(value) = &value {
+            node["metadata"]["annotations"][key] = json!(value);
+        } else if let Some(annotations) = node["metadata"]["annotations"].as_object_mut() {
+            annotations.remove(key);
+        }
+        let Some(fence) = session_fence(api, name, Some(uid), credential) else { return };
+        match api.update_object_fenced("", "nodes", node, fence) {
+            Ok(_) => return,
+            Err(error) if error.is_conflict() => continue,
+            Err(error) => return eprintln!("apiserver: cannot record shared microVM reservations on {name}: {error}"),
+        }
+    }
+}
+
+fn withdraw_microvm_eligibility(api: &ApiState, name: &str, uid: &str, credential: &CommitFence) {
+    for _ in 0..3 {
+        let Some(mut node) = current_node(api, name, uid) else { return };
+        let Some(labels) = node.pointer_mut("/metadata/labels").and_then(Value::as_object_mut) else { return };
+        if labels.remove(super::MICROVM_NODE_LABEL).is_none() {
+            return;
+        }
+        let Some(fence) = session_fence(api, name, Some(uid), credential) else { return };
+        match api.update_object_fenced("", "nodes", node, fence) {
+            Ok(_) => return,
+            Err(error) if error.is_conflict() => continue,
+            Err(error) => {
+                eprintln!("apiserver: cannot withdraw microVM eligibility for node {name}: {error}");
+                return;
+            }
+        }
+    }
+}
+
 fn restrict_hello(node: &mut Value) {
     use crate::kube::{join::PROVIDED_NODE_IP, netpol::NODE_ADDRESSES};
     if let Some(labels) = node.pointer_mut("/metadata/labels").and_then(Value::as_object_mut) {
@@ -590,7 +778,7 @@ fn restrict_hello(node: &mut Value) {
     if let Some(annotations) = node.pointer_mut("/metadata/annotations").and_then(Value::as_object_mut) {
         annotations.retain(|key, value| value.is_string() && matches!(key.as_str(),
             ANNOTATION_PUBLIC_KEY | ANNOTATION_ENDPOINT | ANNOTATION_HOST_SOURCE | ANNOTATION_HOST_SOURCE_SESSION
-            | super::ANNOTATION_NETWORK_PROFILE | super::ANNOTATION_SERVICE_DATAPLANE | NODE_ADDRESSES | PROVIDED_NODE_IP));
+            | super::ANNOTATION_NETWORK_PROFILE | super::ANNOTATION_SERVICE_DATAPLANE | NODE_ADDRESSES | PROVIDED_NODE_IP | "litek8s.dev/plugin-policy"));
     }
     if let Some(spec) = node.get_mut("spec") {
         *spec = json!({});
@@ -918,6 +1106,11 @@ fn overlay_peers(api: &ApiState, node: &str) -> (Vec<NodePeer>, bool) {
     let (nodes, _) = api.store().list("", "nodes", None);
     let members: Vec<&Value> = nodes.iter().filter(|n| !util::s(n, "/spec/podCIDR").is_empty()).collect();
     let mesh: Vec<MeshNode> = members.iter().filter_map(|n| MeshNode::from_node(n)).collect();
+    // A reconnect can precede our own key or CIDR announcement. An empty
+    // route table in that window must not grant direct access to spokes.
+    if !mesh.iter().any(|m| m.name == node) && nodes.iter().any(|n| !n["metadata"]["labels"][relay::LABEL_ROLE].is_null()) {
+        return (Vec::new(), false);
+    }
     let routes = relay::routes_for(&mesh, node);
     let relays = mesh.iter().find(|m| m.name == node).is_some_and(|m| m.relay);
     let annotation = |n: &Value, k: &str| n.pointer("/metadata/annotations").and_then(|a| a.get(k)).and_then(Value::as_str).map(str::to_string);
@@ -927,18 +1120,21 @@ fn overlay_peers(api: &ApiState, node: &str) -> (Vec<NodePeer>, bool) {
         .iter()
         .filter_map(|n| {
             let name = util::name(n);
-            let via = match routes.get(&name) {
-                Some(Route::Via(r)) => Some(r.clone()),
-                _ => None,
+            let (via, prefix_only) = match routes.get(&name) {
+                Some(Route::Via(r)) => (Some(r.clone()), false),
+                Some(Route::Hub(hub)) => (hub.clone(), true),
+                _ => (None, false),
             };
             let node_ips = peer_node_ips(n);
             let host_source = annotation(n, ANNOTATION_HOST_SOURCE).and_then(|ip| ip.parse().ok())
                 .filter(|ip| node_ips.contains(ip) && super::overlay::usable_node_ip(*ip));
-            let public_key = annotation(n, ANNOTATION_PUBLIC_KEY)?;
-            let preshared_key = own_key.as_deref().filter(|_| takes_psk(n)).map(|own| pair_psk(api, own, &public_key));
+            // Retain node and Service metadata, but never send a direct
+            // endpoint or key for a spoke prefix, even to an older agent.
+            let public_key = if prefix_only { String::new() } else { annotation(n, ANNOTATION_PUBLIC_KEY)? };
+            let preshared_key = own_key.as_deref().filter(|_| !prefix_only && takes_psk(n)).map(|own| pair_psk(api, own, &public_key));
             Some(NodePeer {
                 public_key,
-                endpoint: annotation(n, ANNOTATION_ENDPOINT)?,
+                endpoint: if prefix_only { String::new() } else { annotation(n, ANNOTATION_ENDPOINT)? },
                 pod_cidr: util::s(n, "/spec/podCIDR").to_string(),
                 node_ips,
                 host_source,
@@ -947,7 +1143,8 @@ fn overlay_peers(api: &ApiState, node: &str) -> (Vec<NodePeer>, bool) {
                     let applied: AppliedHostSources = serde_json::from_str(&annotation(n, ANNOTATION_HOST_SOURCES_APPLIED)?).ok()?;
                     (applied.session == session).then(|| applied.sources.get(node).copied()).flatten()
                 }),
-                endpoints: relay::observed_endpoints(&mesh, &name),
+                endpoints: if prefix_only { Vec::new() } else { relay::observed_endpoints(&mesh, &name) },
+                prefix_only,
                 via,
                 server: mesh.iter().any(|m| m.name == name && m.server),
                 preshared_key,
@@ -1051,7 +1248,53 @@ fn pod_fingerprint(pod: &Value) -> Value {
     if crate::kube::controllers::dra::pod_protected(pod) {
         fingerprint["draProtected"] = json!(true);
     }
+    // Keep just the lookup key for routed Pods. A Job status event must
+    // not cause every Pod in a busy namespace to be deserialized.
+    if !fingerprint["annotations"][crate::kube::egress::BINDING].is_null() {
+        fingerprint["gatewayNamespace"] = pod["metadata"]["namespace"].clone();
+        fingerprint["gatewayPod"] = pod["metadata"]["name"].clone();
+    }
     fingerprint
+}
+
+/// The inputs to peer matching and named port resolution in
+/// `crate::kube::netpol::Snapshot`. Keep exact values, without a JSON tree
+/// for every pod on every connected node.
+#[derive(PartialEq)]
+struct PolicyPod {
+    labels: Box<[(Box<str>, Box<str>)]>,
+    ports: Box<[NamedPort]>,
+    ip: Option<Ipv4Addr>,
+    terminal: bool,
+    host_network: bool,
+}
+
+#[derive(PartialEq)]
+struct NamedPort {
+    name: Box<str>,
+    protocol: Box<str>,
+    port: Option<u16>,
+}
+
+impl PolicyPod {
+    fn new(pod: &Value) -> Self {
+        let labels = pod.pointer("/metadata/labels").and_then(Value::as_object).into_iter().flatten()
+            .filter_map(|(key, value)| Some((key.as_str().into(), value.as_str()?.into()))).collect();
+        let ports = pod.pointer("/spec/containers").and_then(Value::as_array).into_iter().flatten()
+            .flat_map(|c| c.get("ports").and_then(Value::as_array).into_iter().flatten())
+            .filter_map(|p| Some(NamedPort {
+                name: p.get("name")?.as_str()?.into(),
+                protocol: util::s(p, "/protocol").into(),
+                port: p.get("containerPort").and_then(Value::as_u64).and_then(|n| n.try_into().ok()),
+            })).collect();
+        Self {
+            labels,
+            ports,
+            ip: util::s(pod, "/status/podIP").parse().ok(),
+            terminal: util::is_terminal(pod),
+            host_network: pod.pointer("/spec/hostNetwork").and_then(Value::as_bool).unwrap_or(false),
+        }
+    }
 }
 
 /// The NetworkPolicy rules of a node's pods as last sent to its agent, and
@@ -1060,10 +1303,10 @@ fn pod_fingerprint(pod: &Value) -> Value {
 struct PolicyFeed {
     /// pod uid → rules (isolated pods of this node only).
     sent: HashMap<String, PodRules>,
-    /// pod uid → `crate::kube::netpol::fingerprint`, for every pod.
-    seen: HashMap<String, Value>,
-    /// node name → [`node_fingerprint`].
-    nodes: HashMap<String, Value>,
+    /// Peer changes only matter while at least one NetworkPolicy exists.
+    seen: Option<HashMap<String, PolicyPod>>,
+    /// Guard rules can depend on node addresses even without policies.
+    nodes: Option<HashMap<String, PolicyNode>>,
     /// The agent renders guards (`netpol::GUARD_FEATURE`).
     guards: bool,
     /// Something changed: recompute every pod's rules at this time.
@@ -1078,12 +1321,12 @@ const POLICY_BATCH: std::time::Duration = std::time::Duration::from_millis(100);
 fn policy_snapshot(api: &ApiState) -> Option<(crate::kube::netpol::Snapshot, Vec<Value>)> {
     let (policies, _) = api.store().list(crate::kube::netpol::GROUP, crate::kube::netpol::RESOURCE, None);
     let (namespaces, _) = api.store().list("", "namespaces", None);
-    let (pods, _) = api.store().list("", "pods", None);
     if policies.is_empty() && !namespaces.iter().any(|n| crate::kube::podsecurity::untrusted(Some(n)))
-        && !pods.iter().any(crate::kube::podsecurity::requires_guard)
+        && !api.store().any("", "pods", None, crate::kube::podsecurity::requires_guard)
     {
         return None;
     }
+    let (pods, _) = api.store().list("", "pods", None);
     let (nodes, _) = api.store().list("", "nodes", None);
     let snapshot = crate::kube::netpol::Snapshot::new(policies, namespaces, &pods).with_nodes(&nodes);
     Some((snapshot, pods))
@@ -1091,8 +1334,23 @@ fn policy_snapshot(api: &ApiState) -> Option<(crate::kube::netpol::Snapshot, Vec
 
 /// What of a Node matters to the rules: the addresses untrusted pods never
 /// reach.
-fn node_fingerprint(node: &Value) -> Value {
-    json!([node.pointer("/status/addresses"), node.pointer("/metadata/annotations").and_then(|a| a.get(crate::kube::netpol::NODE_ADDRESSES)), node.pointer("/spec/podCIDR")])
+#[derive(PartialEq)]
+struct PolicyNode {
+    addresses: Box<[Ipv4Addr]>,
+    pod_cidr: Box<str>,
+}
+
+impl PolicyNode {
+    fn new(node: &Value) -> Self {
+        let status = node.pointer("/status/addresses").and_then(Value::as_array).into_iter().flatten()
+            .filter_map(|a| a.get("address").and_then(Value::as_str));
+        let reported = node.pointer("/metadata/annotations").and_then(|a| a.get(crate::kube::netpol::NODE_ADDRESSES))
+            .and_then(Value::as_str).unwrap_or_default().split(',');
+        Self {
+            addresses: status.chain(reported).filter_map(|a| a.trim().parse().ok()).collect(),
+            pod_cidr: util::s(node, "/spec/podCIDR").into(),
+        }
+    }
 }
 
 impl PolicyFeed {
@@ -1102,15 +1360,22 @@ impl PolicyFeed {
         let snapshot = policy_snapshot(api);
         let mut now: HashMap<String, PodRules> = HashMap::new();
         if let Some((snapshot, pods)) = &snapshot {
+            self.nodes.get_or_insert_with(HashMap::new);
+            if !snapshot.has_policies() {
+                self.seen = None;
+            } else if full || self.seen.is_none() {
+                // The first policy can select a peer that has never emitted
+                // an event on this connection. Seed from this same snapshot.
+                self.seen = Some(pods.iter().map(|p| (util::uid(p), PolicyPod::new(p))).collect());
+            }
             for pod in pods.iter().filter(|p| util::s(p, "/spec/nodeName") == node) {
                 if let Some(r) = snapshot.rules_for(pod) {
                     now.insert(util::uid(pod), if self.guards { r } else { r.without_guard() });
                 }
             }
-        }
-        if full {
-            let (pods, _) = api.store().list("", "pods", None);
-            self.seen = pods.iter().map(|p| (util::uid(p), crate::kube::netpol::fingerprint(p))).collect();
+        } else {
+            self.seen = None;
+            self.nodes = None;
         }
         let mut changes = std::collections::BTreeMap::new();
         for (uid, r) in &now {
@@ -1146,23 +1411,41 @@ impl PolicyFeed {
     fn observe(&mut self, group: &str, resource: &str, event: EventType, object: &Value) {
         let changed = match (group, resource) {
             ("", "pods") => {
-                let uid = util::uid(object);
-                if event == EventType::Deleted {
-                    self.seen.remove(&uid).is_some()
+                let uid = util::s(object, "/metadata/uid");
+                if let Some(seen) = &mut self.seen {
+                    if event == EventType::Deleted {
+                        seen.remove(uid).is_some()
+                    } else {
+                        let pod = PolicyPod::new(object);
+                        if seen.get(uid) == Some(&pod) {
+                            return;
+                        }
+                        seen.insert(uid.into(), pod);
+                        true
+                    }
+                } else if event == EventType::Deleted {
+                    self.sent.contains_key(uid)
                 } else {
-                    let fp = crate::kube::netpol::fingerprint(object);
-                    self.seen.insert(uid, fp.clone()) != Some(fp)
+                    // Without policies, before_upsert handles local rules.
+                    // Only the first guarded Pod needs to start Node tracking.
+                    self.nodes.is_none() && crate::kube::podsecurity::requires_guard(object)
                 }
             }
             ("", "namespaces") => true,
             ("", "nodes") => {
-                let name = util::name(object);
+                let Some(nodes) = &mut self.nodes else { return };
+                let name = util::s(object, "/metadata/name");
                 if event == EventType::Deleted {
-                    self.nodes.remove(&name).is_some()
+                    // A node may have been present before the first event.
+                    nodes.remove(name);
                 } else {
-                    let fp = node_fingerprint(object);
-                    self.nodes.insert(name, fp.clone()) != Some(fp)
+                    let node = PolicyNode::new(object);
+                    if nodes.get(name) == Some(&node) {
+                        return;
+                    }
+                    nodes.insert(name.into(), node);
                 }
+                true
             }
             (crate::kube::netpol::GROUP, crate::kube::netpol::RESOURCE) => true,
             _ => false,
@@ -1222,6 +1505,15 @@ impl ReclaimFeed {
     }
 }
 
+fn remove_namespace_pod(namespaces: &mut HashMap<String, usize>, ns: &str) {
+    if let Some(count) = namespaces.get_mut(ns) {
+        *count -= 1;
+        if *count == 0 {
+            namespaces.remove(ns);
+        }
+    }
+}
+
 /// Push the node's pods: a full sync, then every relevant change.
 /// `policies`: the agent enforces NetworkPolicies, send their rules (with
 /// the guards of untrusted pods when `Some(true)`).
@@ -1234,19 +1526,27 @@ async fn feed_pods(
     snapshot_frame_limit: Option<usize>,
     csi: bool,
     guarded_runtime: bool,
+    isolated_runtime: bool,
 ) {
+    let blocked = |pod: &Value| {
+        !util::is_deleting(pod) && (!guarded_runtime && crate::kube::podsecurity::requires_guard(pod)
+            || !crate::kube::isolation::can_dispatch(&api, pod, isolated_runtime)
+            || !crate::kube::egress::can_dispatch(&api, pod, &node))
+    };
     let mut sent: HashMap<String, Value> = HashMap::new();
     let bundled_services = api.node_integrations.service_dataplane.is_builtin();
-    let track_services = bundled_services || api.integrations().storage_backend == crate::integrations::StorageBackend::Etcd;
+    // Only legacy updates need an explicit delete for each missing Service.
+    let track_services = snapshot_frame_limit.is_none()
+        && (bundled_services || api.integrations().storage_backend == crate::integrations::StorageBackend::Etcd);
     let mut service_names = HashSet::new();
     let mut observed_rv = api.store().current_rv();
     'resync: loop {
         let Ok(sub) = api.store().subscribe(None) else { return };
         let mut live = sub.live;
         // The initial list and subsequent refresh use one store revision.
-        let (services, _) = api.store().list("", "services", None);
+        let (mut services, _) = api.store().values("", "services", None);
         let (frames, links_pending) = if let Some(limit) = snapshot_frame_limit {
-            match super::protocol::service_snapshot_frames_limited(listed_service_links(&services), limit) {
+            match super::protocol::service_snapshot_frames_limited(listed_service_links(services.by_ref()), limit) {
                 Ok(frames) => (Some(frames), false),
                 Err(error) => {
                     eprintln!("apiserver: {error:#}");
@@ -1276,16 +1576,17 @@ async fn feed_pods(
         // Agents that understand snapshots get bounded batches of that
         // revision. Older agents still get one ServiceUpdate per Service,
         // in the same order, and no snapshot.
-        let mut previous_services = std::mem::take(&mut service_names);
         let mut slice_services = HashMap::new();
         let mut slice_revision = 0;
         if let Some(frames) = frames {
+            drop(services);
             for frame in frames {
                 if tx.send(Frame::Control(frame)).await.is_err() {
                     return;
                 }
             }
         } else {
+            let mut previous_services = std::mem::take(&mut service_names);
             let slices = if bundled_services {
                 let (slices, revision) = api.store().list("discovery.k8s.io", "endpointslices", None);
                 slice_revision = revision;
@@ -1301,15 +1602,15 @@ async fn feed_pods(
                     service_slices.entry((util::s(slice, "/metadata/namespace"), name)).or_default().push(slice);
                 }
             }
-            for svc in &services {
-                let (ns, name) = util::ns_name(svc);
+            for svc in services {
+                let (ns, name) = util::ns_name(&svc);
                 if name.is_empty() {
                     continue;
                 }
                 let update = Message::ServiceUpdate {
                     namespace: ns.clone(),
                     name: name.clone(),
-                    service: Some(svc.clone()),
+                    service: Some(svc),
                     endpoints: if bundled_services {
                         let slices = service_slices.get(&(ns.as_str(), name.as_str()));
                         bundled_endpoints(&api, &ns, &name, slices.into_iter().flatten().copied())
@@ -1330,10 +1631,10 @@ async fn feed_pods(
                 }
             }
         }
-        let (pods, listed_rv) = api.store().list("", "pods", None);
-        for pod in pods.iter().filter(|p| util::s(p, "/spec/nodeName") == node) {
-            let uid = util::uid(pod);
-            if !guarded_runtime && crate::kube::podsecurity::requires_guard(pod) && !util::is_deleting(pod) {
+        let (pods, listed_rv) = api.store().values("", "pods", None);
+        for pod in pods.filter(|p| util::s(p, "/spec/nodeName") == node) {
+            let uid = util::uid(&pod);
+            if blocked(&pod) {
                 previous_pods.remove(&uid);
                 if tx.send(Frame::Control(Message::PodDelete { uid, force: true })).await.is_err() {
                     return;
@@ -1343,12 +1644,12 @@ async fn feed_pods(
             let was_sent = previous_pods.remove(&uid).is_some();
             // A reconnect has no sent map. A terminating Pod may already
             // have a worker on the agent and still needs teardown.
-            if links_pending && !was_sent && !util::is_deleting(pod) {
+            if links_pending && !was_sent && !util::is_deleting(&pod) {
                 continue;
             }
-            sent.insert(uid, pod_fingerprint(pod));
-            *namespaces.entry(util::s(pod, "/metadata/namespace").to_string()).or_default() += 1;
-            if tx.send(Frame::Control(Message::PodUpsert { pod: pod.clone() })).await.is_err() {
+            sent.insert(uid, pod_fingerprint(&pod));
+            *namespaces.entry(util::s(&pod, "/metadata/namespace").to_string()).or_default() += 1;
+            if tx.send(Frame::Control(Message::PodUpsert { pod })).await.is_err() {
                 return;
             }
         }
@@ -1374,6 +1675,7 @@ async fn feed_pods(
                 return;
             }
         }
+        drop(forced_deletions);
         let sync = if links_pending {
             csi.then_some(Message::Resync)
         } else {
@@ -1427,6 +1729,23 @@ async fn feed_pods(
                 p.observe(&event.key.group, &event.key.resource, event.event, &event.object);
             }
             let msg = match (event.key.group.as_str(), event.key.resource.as_str()) {
+                // For an opted-in shared gateway, losing the approved
+                // owner must tear down the sandbox even when the Pod
+                // itself did not change. Reuse the existing event feed.
+                ("", "namespaces" | "serviceaccounts") | ("batch", "jobs")
+                    if crate::kube::egress::shared(&api) =>
+                {
+                    let ns = if event.key.resource == "namespaces" { &event.key.name } else { &event.key.namespace };
+                    if namespaces.contains_key(ns) && sent.iter().any(|(uid, fp)| {
+                        fp["gatewayNamespace"].as_str() == Some(ns.as_str())
+                            && (event.key.resource == "namespaces" || fp["spec"]["serviceAccountName"] == event.key.name)
+                            && api.get_object("", "pods", ns, fp["gatewayPod"].as_str().unwrap_or_default())
+                                .is_some_and(|pod| util::uid(&pod) == *uid && blocked(&pod))
+                    }) {
+                        continue 'resync;
+                    }
+                    continue;
+                }
                 ("", "services") if links_pending => continue 'resync,
                 ("", "persistentvolumes") if volume_reclaim => {
                     reclaim.observe(&node, event.event, &event.object);
@@ -1435,13 +1754,10 @@ async fn feed_pods(
                 ("", "pods") if util::s(&event.object, "/spec/nodeName") == node => {
                     let uid = util::uid(&event.object);
                     let ns = event.key.namespace.clone();
-                    let blocked = !guarded_runtime && crate::kube::podsecurity::requires_guard(&event.object)
-                        && !util::is_deleting(&event.object);
+                    let blocked = blocked(&event.object);
                     if event.event == EventType::Deleted || blocked {
                         if sent.remove(&uid).is_some() {
-                            if let Some(n) = namespaces.get_mut(&ns) {
-                                *n = n.saturating_sub(1);
-                            }
+                            remove_namespace_pod(&mut namespaces, &ns);
                         }
                         let force = blocked || event.object.pointer("/metadata/deletionGracePeriodSeconds").and_then(Value::as_i64) == Some(0);
                         Message::PodDelete { uid, force }
@@ -1526,7 +1842,7 @@ async fn feed_pods(
                     if resource == "persistentvolumeclaims" || event.event != EventType::Deleted =>
                 {
                     let ns = &event.key.namespace;
-                    let owns_namespace = namespaces.get(ns).is_some_and(|count| *count > 0);
+                    let owns_namespace = namespaces.contains_key(ns);
                     // A reconnect can have running workers whose ordinary Pod
                     // upserts are held by Service replay. Use the current
                     // assignment to deliver claim events to those workers.
@@ -1600,15 +1916,14 @@ fn host_port_conflict(api: &ApiState, node: &str, pod: &Value) -> bool {
 }
 
 /// The environment fields from one Service list revision, in list order.
-fn listed_service_links(services: &[Value]) -> Vec<super::protocol::ServiceLink> {
+fn listed_service_links(services: impl Iterator<Item = Value>) -> Vec<super::protocol::ServiceLink> {
     services
-        .iter()
         .filter_map(|service| {
-            let (namespace, name) = util::ns_name(service);
+            let (namespace, name) = util::ns_name(&service);
             if name.is_empty() {
                 return None;
             }
-            let service = service_link_object(service);
+            let service = service_link_object(&service);
             Some(super::protocol::ServiceLink { namespace, name, service })
         })
         .collect()
@@ -1717,13 +2032,19 @@ async fn handle_message(
             let _ = tx.send(Frame::Control(Message::GetResult { id, object })).await;
         }
         Message::Get { id, resource, namespace, name, pod } => {
-            // An agent needs current Node labels for mount affinity. A reclaim
-            // lookup also needs current state before the agent can remove data.
+            // Placement needs current RuntimeClasses and Node labels. Reclaim
+            // also needs current state before the agent can remove data.
             let needs_fresh = (resource == "nodes" && namespace.is_empty() && name == node)
+                || (resource == "runtimeclasses" && namespace.is_empty())
                 || matches!(resource.as_str(), "local-volume-reclaim" | "persistentvolumes");
-            let (mut object, denied) = if needs_fresh && let Some(cluster) = api.ha()
-                && cluster.read_barrier().await.is_err()
-            {
+            let stale_shared_group = matches!(resource.as_str(), microvm_shared::RESOURCE | super::image_trust::RESOURCE)
+                && api.confirm_worker_reads().await.is_err();
+            let stale_object = needs_fresh && if let Some(cluster) = api.ha() {
+                cluster.read_barrier().await.is_err()
+            } else {
+                false
+            };
+            let (mut object, denied) = if stale_shared_group || stale_object {
                 (None, false)
             } else {
                 lookup_for_session(api, node, uid, &resource, &namespace, &name, pod.as_ref(), credential_fence)
@@ -1768,6 +2089,15 @@ fn lookup_for_session(
     pod: Option<&PodIdentity>,
     credential_fence: &CommitFence,
 ) -> (Option<Value>, bool) {
+    if resource == super::image_trust::RESOURCE {
+        return super::image_trust::lookup(api, node, uid, name, pod, credential_fence);
+    }
+    if resource == microvm_shared::RESOURCE {
+        if !namespace.is_empty() {
+            return (None, true);
+        }
+        return lookup_shared_group(api, node, uid, name, pod, credential_fence);
+    }
     if let Some(result) = pod_input_lookup(api, node, uid, resource, namespace, name, pod, credential_fence.guard.as_ref()) {
         return result;
     }
@@ -1786,6 +2116,56 @@ fn lookup_for_session(
     }
     // Contention is transient and carries no authorization verdict.
     (None, false)
+}
+
+fn lookup_shared_group(
+    api: &ApiState, node: &str, uid: Option<&str>, name: &str, identity: Option<&PodIdentity>, credential: &CommitFence,
+) -> (Option<Value>, bool) {
+    use crate::kube::store::ObjectKey;
+
+    let (Some(uid), Some(identity)) = (uid, identity) else { return (None, true) };
+    if identity.uid.is_empty() || identity.namespace.is_empty() || identity.name.is_empty() || name.is_empty() {
+        return (None, true);
+    }
+    let keys = [
+        ObjectKey::new("", "nodes", "", node),
+        ObjectKey::new("", "pods", &identity.namespace, &identity.name),
+        ObjectKey::new("node.k8s.io", "runtimeclasses", "", name),
+        ObjectKey::new("", "namespaces", "", &identity.namespace),
+    ];
+    let Some([Some(current_node), Some(pod), class, namespace]) = api.store().guarded_snapshot(keys, credential.revisions())
+    else { return (None, true) };
+    if util::uid(&current_node) != uid || util::is_deleting(&current_node)
+        || !util::is_active(&pod) || util::uid(&pod) != identity.uid || util::s(&pod, "/spec/nodeName") != node
+        || util::s(&pod, "/spec/runtimeClassName") != name
+    {
+        return (None, true);
+    }
+    let descriptor = microvm_shared::for_pod(&pod, class.as_ref(), namespace.as_ref()).and_then(|group| {
+        let group = group.ok_or("Pod has no shared microVM group grant")?;
+        let config = group.config;
+        Ok(SharedVmSpec {
+            class_uid: group.class_uid.to_owned(),
+            namespace_uid: config.namespace_uid.to_owned(),
+            cpu_milli: config.cpu_milli.try_into().map_err(|_| "invalid shared microVM CPU budget")?,
+            memory_bytes: config.memory_bytes.try_into().map_err(|_| "invalid shared microVM memory budget")?,
+            idle_seconds: config.idle.as_secs(),
+        })
+    });
+    let object = match descriptor {
+        Ok(spec) => {
+            // Check the assignment, grant and published budget at the same
+            // revision. A stale or rejected heartbeat cannot authorize boot.
+            let budget = microvm_shared::HostBudget::new(spec.cpu_milli, spec.memory_bytes);
+            let reserved = microvm_shared::reservations(&current_node)
+                .is_ok_and(|groups| groups.get(&spec.class_uid) == Some(&budget));
+            let mut reply = json!(spec);
+            reply["reserved"] = json!(reserved);
+            reply
+        }
+        Err(error) => json!({"error": error}),
+    };
+    (Some(object), false)
 }
 
 fn pod_input_lookup(
@@ -1812,7 +2192,8 @@ fn pod_input_lookup(
         util::is_active(pod) && util::s(pod, "/spec/nodeName") == node && !util::uid(pod).is_empty()
             && identity.is_none_or(|identity| identity.uid == util::uid(pod))
             && match resource {
-                "configmaps" | "secrets" => references_object(pod, resource, name),
+                "configmaps" | "secrets" => references_object(pod, resource, name)
+                    && crate::kube::isolation::approved_input(pod, object.as_ref()),
                 "persistentvolumeclaims" => references_claim(pod, name),
                 "serviceaccounts" => service_account(pod) == name,
                 _ => false,
@@ -1941,7 +2322,7 @@ fn array_at<'a>(object: &'a Value, path: &str) -> &'a [Value] {
     object.pointer(path).and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
 
-fn projections<'a>(pod: &'a Value, field: &'a str) -> impl Iterator<Item = &'a Value> {
+pub(in crate::kube) fn projections<'a>(pod: &'a Value, field: &'a str) -> impl Iterator<Item = &'a Value> {
     array_at(pod, "/spec/volumes").iter()
         .flat_map(|volume| array_at(volume, "/projected/sources"))
         .filter_map(move |source| source.get(field))
@@ -2223,6 +2604,106 @@ fn apply_pod_status(api: &ApiState, node: &str, ns: &str, name: &str, uid: &str,
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn metrics_retire_evicted_ids_and_release_capacity_under_churn() -> Result<()> {
+        use crate::kube::agent::{Link, obs::MetricSender};
+        use crate::obs::tsdb::{Matcher, now_ms};
+
+        async fn receive(frame: Frame, obs: &Obs, ids: &mut HashMap<u32, Option<u32>>) -> Result<()> {
+            let mut wire = Vec::new();
+            write_frame(&mut wire, &frame).await?;
+            let Some(Frame::Control(Message::Metrics { ts, series, values, retired })) = read_frame(&mut wire.as_slice()).await? else {
+                bail!("missing metrics frame");
+            };
+            ingest_metrics(obs, "worker", ids, ts, series, values, &retired);
+            Ok(())
+        }
+
+        let obs = Obs::open(Default::default())?;
+        let mut ids = HashMap::new();
+        let mut sender = MetricSender::default();
+        let (tx, mut rx) = mpsc::channel(1);
+        let link = Arc::new(Link::new(tx));
+        let sample = |i, v| (vec![("__name__".into(), "load".into()), ("pod".into(), format!("p{i}"))], v);
+        let start = now_ms() - 60_000;
+        sender.send(link.clone(), start, (0..512).map(|i| sample(i, 1.)).collect()).await;
+        receive(rx.try_recv()?, &obs, &mut ids).await?;
+        assert_eq!(ids.len(), 512);
+        let capacity = ids.capacity();
+        let active = ids[&0];
+        assert!(active.is_some());
+
+        sender.send(link.clone(), start + 10_000, vec![sample(0, 2.)]).await;
+        receive(rx.try_recv()?, &obs, &mut ids).await?;
+        assert_eq!(ids, HashMap::from([(0, active)]));
+        assert!(ids.capacity() < capacity / 2);
+
+        // The surviving ID still works without its labels. A returning pod
+        // announces a fresh ID, leaving its old mapping retired.
+        sender.send(link, start + 20_000, vec![sample(0, 3.), sample(1, 4.)]).await;
+        receive(rx.try_recv()?, &obs, &mut ids).await?;
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[&0], active);
+        assert!(!ids.contains_key(&1));
+
+        // A malformed retirement must not discard the same batch's value.
+        ingest_metrics(&obs, "worker", &mut ids, start + 30_000, vec![], vec![(0, 5.)], &[0]);
+        assert!(!ids.contains_key(&0));
+        let live = obs.db.select(&[Matcher::eq("pod", "p0")], start, start + 30_000, 10_000)?;
+        assert_eq!(live[0].samples, [(start, 1.), (start + 10_000, 2.), (start + 20_000, 3.), (start + 30_000, 5.)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_streams_on_a_full_connection_delivers_each_cancel_after_its_open() -> Result<()> {
+        let hub = AgentHub::default();
+        let (tx, rx) = mpsc::channel(2);
+        let cancels = Arc::new(PendingCancels::default());
+        let (replaced, _replacement) = tokio::sync::oneshot::channel();
+        hub.nodes.lock().unwrap().insert("n1".into(), NodeConn {
+            id: 1, features: Vec::new(), tx, cancels: Arc::downgrade(&cancels), replaced, streams: Arc::default(),
+        });
+        let request = |stream| Message::PortForward { stream, pod_uid: "pod".into(), port: 80 };
+        let first = hub.open_stream("n1", request).await?;
+        let second = hub.open_stream("n1", request).await?;
+        assert_eq!(rx.capacity(), 0);
+        // Abandoning an open blocked on the same queue creates no extra ID.
+        tokio::select! {
+            biased;
+            _ = hub.open_stream("n1", request) => panic!("open did not wait for capacity"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(hub.stream_count(), 2);
+        let ids = [first.id, second.id];
+        drop((first, second));
+        assert_eq!(hub.stream_count(), 0);
+
+        let (mut agent, server) = tokio::io::duplex(1024);
+        let writer = tokio::spawn(write_frames(server, rx, cancels));
+        // Keep the connection open without any subsequent frames to wake it.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            for id in ids {
+                assert!(matches!(read_frame(&mut agent).await?, Some(Frame::Control(Message::PortForward { stream, .. })) if stream == id));
+            }
+            for id in ids {
+                assert!(matches!(read_frame(&mut agent).await?, Some(Frame::Control(Message::Cancel { stream })) if stream == id));
+            }
+            drop(hub);
+            writer.await??;
+            assert!(read_frame(&mut agent).await?.is_none());
+            Ok::<_, anyhow::Error>(())
+        }).await.context("waiting for queued stream cancellations")?
+    }
+
+    #[test]
+    fn only_namespaces_with_remaining_pods_stay_in_the_feed() {
+        let mut namespaces = HashMap::from([("shop".into(), 2), ("other".into(), 1)]);
+        remove_namespace_pod(&mut namespaces, "shop");
+        assert_eq!(namespaces["shop"], 1);
+        remove_namespace_pod(&mut namespaces, "shop");
+        assert_eq!(namespaces, HashMap::from([("other".into(), 1)]));
+    }
+
     #[test]
     fn readiness_gates_survive_node_reports_and_follow_status_patches() -> anyhow::Result<()> {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
@@ -2324,6 +2805,146 @@ mod tests {
         assert_eq!(advertised["metadata"]["labels"]["storage.example.com/disk"], Value::Null);
         assert!(lookup(&api, "worker", "nodes", "", "other", None).0.is_none());
         assert!(lookup(&api, "worker", "nodes", "default", "worker", None).0.is_none());
+    }
+
+    #[tokio::test]
+    async fn shared_microvm_group_lookup_uses_the_pods_live_grant() -> Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let worker = api.create_object("", "nodes", None, json!({"metadata": {"name": "worker", "labels": {
+            (super::super::MICROVM_NODE_LABEL): "true",
+        }}}))?;
+        util::write_status(&api, "", "nodes", &worker, json!({"allocatable": {"cpu": "750m", "memory": "640Mi"}}))?;
+        let other_worker = api.create_object("", "nodes", None, json!({"metadata": {"name": "other"}}))?;
+        let node_uid = util::uid(&worker);
+        let other_uid = util::uid(&other_worker);
+        let namespace = api.create_object("", "namespaces", None, json!({"metadata": {"name": "trusted"}}))?;
+        let definition = json!({"handler": "microvm-shared", "metadata": {"name": "shared", "annotations": {
+            "litek8s.dev/microvm-shared-namespace-uid": namespace["metadata"]["uid"],
+            "litek8s.dev/microvm-shared-cpu": "750m", "litek8s.dev/microvm-shared-memory": "512Mi",
+            "litek8s.dev/microvm-shared-idle-seconds": "90",
+        }}});
+        let class = api.create_object("node.k8s.io", "runtimeclasses", None, definition.clone())?;
+        let pod = api.create_object("", "pods", Some("trusted"), json!({
+            "metadata": {"name": "app"}, "spec": {"runtimeClassName": "shared", "nodeName": "worker",
+                "containers": [{"name": "app", "image": "busybox"}]},
+        }))?;
+        let identity = PodIdentity::of(&pod);
+        let mut stale_pod = identity.clone();
+        stale_pod.uid = "previous-incarnation".into();
+        let fence = CommitFence::default();
+        for (node, uid, name, identity) in [
+            ("worker", node_uid.as_str(), "shared", None),
+            ("worker", node_uid.as_str(), "shared", Some(&stale_pod)),
+            ("worker", "previous-node", "shared", Some(&identity)),
+            ("worker", node_uid.as_str(), "unrelated-class", Some(&identity)),
+            ("other", other_uid.as_str(), "shared", Some(&identity)),
+        ] {
+            assert_eq!(lookup_for_session(&api, node, Some(uid), microvm_shared::RESOURCE, "", name, identity, &fence), (None, true));
+        }
+        let stale_session = CommitFence {
+            guard: Some(RevisionGuard { key: ObjectKey::new("", "nodes", "", "worker"), rv: 0 }), ..Default::default()
+        };
+        assert_eq!(lookup_for_session(&api, "worker", Some(&node_uid), microvm_shared::RESOURCE, "", "shared", Some(&identity), &stale_session), (None, true));
+
+        let read_group = || async {
+            let (tx, mut rx) = mpsc::channel(1);
+            let streams = Arc::new(Mutex::new(HashMap::new()));
+            let request = Message::Get { id: 1, resource: microvm_shared::RESOURCE.into(), namespace: String::new(),
+                name: "shared".into(), pod: Some(identity.clone()) };
+            handle_message(&api, "worker", Some(&node_uid), &tx, &streams, true, request, &fence).await;
+            match rx.try_recv().expect("the hub should reply to the assigned Worker") {
+                Frame::Control(Message::GetResult { id: 1, object: Some(object) }) => object,
+                _ => panic!("expected a shared microVM descriptor or grant error"),
+            }
+        };
+        let grant = read_group().await;
+        assert_eq!(grant["reserved"], false);
+        let spec: SharedVmSpec = serde_json::from_value(grant)?;
+        let budget = microvm_shared::HostBudget::new(spec.cpu_milli, spec.memory_bytes);
+        let report = |budget| record_shared_reservations(&api, "worker", &node_uid,
+            &microvm_shared::Reservations::from([(spec.class_uid.clone(), budget)]), &fence);
+        report(microvm_shared::HostBudget::new(250, 1));
+        assert_eq!(read_group().await["reserved"], false);
+        report(budget);
+        assert_eq!(read_group().await["reserved"], true);
+        assert_eq!(spec, SharedVmSpec { class_uid: util::uid(&class), namespace_uid: util::uid(&namespace),
+            cpu_milli: 750, memory_bytes: 512 * 1024 * 1024, idle_seconds: 90 });
+
+        let ns_key = ObjectKey::new("", "namespaces", "", "trusted");
+        let mut untrusted = namespace.clone();
+        untrusted["metadata"]["labels"]["litek8s.dev/isolation"] = json!("untrusted");
+        api.store().update(ns_key.clone(), untrusted, None).expect("simulate a revoked grant");
+        assert!(read_group().await["error"].as_str().unwrap().contains("untrusted namespaces"));
+        api.store().update(ns_key, namespace, None).expect("restore the trusted Namespace");
+
+        let class_key = ObjectKey::new("node.k8s.io", "runtimeclasses", "", "shared");
+        api.store().delete(&class_key, None).expect("remove the granted RuntimeClass");
+        assert!(read_group().await["error"].as_str().unwrap().contains("unavailable"));
+        let replacement = api.create_object("node.k8s.io", "runtimeclasses", None, definition)?;
+        assert_ne!(util::uid(&replacement), spec.class_uid);
+        assert!(read_group().await["error"].as_str().unwrap().contains("was not admitted"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn runtime_class_lookup_requires_a_current_ha_read() -> Result<()> {
+        use crate::kube::{ha, sa_token::TokenSigner, tls::ServerTls};
+
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let worker = api.create_object("", "nodes", None, json!({"metadata": {"name": "worker"}}))?;
+        let uid = util::uid(&worker);
+        api.create_object("node.k8s.io", "runtimeclasses", None, json!({
+            "metadata": {"name": "class"}, "handler": "crun",
+        }))?;
+        let pod = api.store().create(ObjectKey::new("", "pods", "default", "app"), json!({
+            "metadata": {"namespace": "default", "name": "app", "uid": "pod"},
+            "spec": {"nodeName": "worker", "runtimeClassName": "class"},
+        })).expect("seed the assigned Pod");
+        let request = |id, resource: &str| Message::Get {
+            id,
+            resource: resource.into(),
+            namespace: String::new(),
+            name: "class".into(),
+            pod: Some(PodIdentity::of(&pod)),
+        };
+        let (tx, mut rx) = mpsc::channel(2);
+        let streams = Arc::new(Mutex::new(HashMap::new()));
+        let fence = CommitFence::default();
+        handle_message(&api, "worker", Some(&uid), &tx, &streams, true, request(1, "runtimeclasses"), &fence).await;
+        let Some(Frame::Control(Message::GetResult { object: Some(object), .. })) = rx.recv().await else {
+            panic!("the assigned worker could not read its RuntimeClass");
+        };
+        assert_eq!(object["handler"], "crun");
+
+        // A learner with cached objects and no leader cannot prove freshness.
+        let dir = tempfile::tempdir()?;
+        let tls = ServerTls::load_or_create(None, &TokenSigner::load_or_create(None)?)?;
+        let options = ha::Options {
+            data_dir: dir.path().into(),
+            name: "learner".into(),
+            advertise: "127.0.0.1:0".into(),
+            advertise_raft: "127.0.0.1:0".into(),
+            cluster_init: false,
+            join: None,
+            peer_tls: None,
+        };
+        api.attach_ha(ha::Cluster::start(&options, api.store_arc(), tls.ca_pem(), "test", None).await?);
+        assert!(api.get_object("node.k8s.io", "runtimeclasses", "", "class").is_some());
+        tokio::time::timeout(std::time::Duration::from_secs(12), async {
+            tokio::join!(
+                handle_message(&api, "worker", Some(&uid), &tx, &streams, true, request(1, "runtimeclasses"), &fence),
+                handle_message(&api, "worker", Some(&uid), &tx, &streams, true, request(2, microvm_shared::RESOURCE), &fence),
+            );
+            let mut ids = BTreeSet::new();
+            for _ in 0..2 {
+                let Some(Frame::Control(Message::GetResult { id, object: None })) = rx.recv().await else {
+                    panic!("a lookup without a fresh read must return no grant or revocation verdict");
+                };
+                ids.insert(id);
+            }
+            assert_eq!(ids, BTreeSet::from([1, 2]));
+        }).await?;
+        Ok(())
     }
 
     #[test]
@@ -2522,8 +3143,7 @@ mod tests {
         api.create_object("", "services", Some("app"), json!({"metadata": {"name": "web"}, "spec": {"clusterIP": "10.43.1.2", "ports": [{"port": 80}]}})).unwrap();
         api.create_object("", "services", Some("app"), json!({"metadata": {"name": "db"}, "spec": {"clusterIP": "10.43.1.3", "ports": [{"port": 5432}]}})).unwrap();
         let api = Arc::new(api);
-        let (listed, _) = api.store().list("", "services", None);
-        let listed = listed_service_links(&listed);
+        let listed = listed_service_links(api.store().values("", "services", None).0);
         let node = json!({"metadata": {"name": "n1", "annotations": {crate::kube::agent::ANNOTATION_SERVICE_DATAPLANE: "external"}}, "status": {}});
         let (mut agent_end, server_end) = tokio::io::duplex(1 << 16);
         let server = tokio::spawn(AgentHub::serve_agent(api, server_end, "10.8.0.5".into(), 6443, None));
@@ -2568,7 +3188,7 @@ mod tests {
             "spec": {"nodeName": "n1"},
         })).unwrap();
         let (tx, mut rx) = mpsc::channel(16);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, true, Some(512), false, true));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, true, Some(512), false, true, false));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if matches!(rx.recv().await.unwrap(), Frame::Control(Message::SyncDone)) {
@@ -2673,7 +3293,7 @@ mod tests {
             "status": {"phase": "Running"},
         })).unwrap();
         let (tx, mut rx) = mpsc::channel(16);
-        let mut feed = std::pin::pin!(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512), true, true));
+        let mut feed = std::pin::pin!(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512), true, true, false));
         assert!(futures_util::poll!(&mut feed).is_pending());
         assert!(matches!(rx.try_recv().unwrap(), Frame::Control(Message::Peers { .. })));
         assert!(matches!(rx.try_recv().unwrap(), Frame::Control(Message::ServiceSnapshot { more: true, .. })));
@@ -2714,7 +3334,7 @@ mod tests {
             "spec": {"nodeName": "n1"},
         })).unwrap();
         let (tx, mut rx) = mpsc::channel(16);
-        let mut feed = std::pin::pin!(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512), false, true));
+        let mut feed = std::pin::pin!(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512), false, true, false));
         assert!(futures_util::poll!(&mut feed).is_pending());
         let mut initial = Vec::new();
         while let Ok(frame) = rx.try_recv() {
@@ -2809,7 +3429,7 @@ mod tests {
         };
         let api = Arc::new(ApiState::open(Some(data.path()), "127.0.0.1:0".into(), false).unwrap());
         let (tx, mut rx) = mpsc::channel(32);
-        let feed = tokio::spawn(feed_pods(api.clone(), "worker".into(), tx, None, false, None, false, false));
+        let feed = tokio::spawn(feed_pods(api.clone(), "worker".into(), tx, None, false, None, false, false, false));
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             let expected = json!([{"ip": "10.42.1.4", "nodeName": "worker"}]);
             let mut synced = false;
@@ -2842,7 +3462,7 @@ mod tests {
         let old_pod = put_pod(&api, pod("web", "n1", "web", "10.42.0.5"));
         let uid = util::uid(&old_pod);
         let (tx, mut rx) = mpsc::channel(32);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, None, false, true));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, None, false, true, false));
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while let Some(frame) = rx.recv().await {
                 if matches!(frame, Frame::Control(Message::SyncDone)) {
@@ -2865,7 +3485,7 @@ mod tests {
     async fn an_empty_service_resync_is_bracketed_by_the_feed() {
         let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
         let (tx, mut rx) = mpsc::channel(32);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, None, false, true));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, None, false, true, false));
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             // Finish the first sync, then install a store snapshot without
             // Services. The same connection sends a new full sync.
@@ -2961,7 +3581,7 @@ mod tests {
         let mut pod = put_pod(&api, pod("web", "n1", "web", "10.42.0.5"));
         let uid = util::uid(&pod);
         let (tx, mut rx) = mpsc::channel(1);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512), false, true));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, Some(512), false, true, false));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if let Frame::Control(Message::PodUpsert { .. }) = rx.recv().await.unwrap() {
@@ -3007,7 +3627,7 @@ mod tests {
         let finished = put_pod(&api, finished);
         let cascaded = put_pod(&api, pod("cascaded", "n1", "web", "10.42.0.6"));
         let (tx, mut rx) = mpsc::channel(32);
-        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, None, false, true));
+        let feed = tokio::spawn(feed_pods(api.clone(), "n1".into(), tx, None, false, None, false, true, false));
         let server = tokio::spawn(crate::kube::serve_listener(api, listener));
         tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(frame) = rx.recv().await {
@@ -3099,6 +3719,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn csi_empty_report_repairs_deleted_inventory_until_a_driver_registers() -> Result<()> {
+        use crate::kube::{agent::csi, controllers::csi::GROUP};
+        use std::time::Duration;
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.test_enable_csi();
+        let api = Arc::new(api);
+        let (agent_end, server_end) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(AgentHub::serve_agent(api.clone(), server_end, "10.0.0.1".into(), 6443, None));
+        let (mut r, mut w) = tokio::io::split(agent_end);
+        let node = json!({"metadata": {"name":"n1"}, "status": {}});
+        write_frame(&mut w, &Frame::Control(Message::Hello { node, features: vec![csi::FEATURE.into()] })).await?;
+        let msgs = until(&mut r, |m| matches!(m, Message::Welcome { .. })).await;
+        assert!(matches!(msgs.last(), Some(Message::Welcome { csi_empty_repair: true, .. })));
+        let wait_for = async |count, old: &str| {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(object) = api.get_object(GROUP, "csinodes", "", "n1")
+                        && object["spec"]["drivers"].as_array().is_some_and(|a| a.len() == count)
+                        && util::uid(&object) != old
+                    {
+                        return util::uid(&object).to_owned();
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await
+        };
+        write_frame(&mut w, &Frame::Control(Message::CsiNode { drivers: vec![] })).await?;
+        let uid = wait_for(0, "").await?;
+        api.delete_named(GROUP, "csinodes", "", "n1")?;
+        wait_for(0, &uid).await?;
+        let driver = csi::DriverReport { name: "test.csi".into(), node_id: "n1".into(), max_volumes: 8, topology: Default::default() };
+        write_frame(&mut w, &Frame::Control(Message::CsiNode { drivers: vec![driver] })).await?;
+        wait_for(1, "").await?;
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn device_plugin_reports_preserve_bundled_capacity_and_survive_readiness_updates() {
         let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
         let (agent_end, server_end) = tokio::io::duplex(1 << 20);
@@ -3112,7 +3770,7 @@ mod tests {
                 "conditions": [{"type": "Ready", "status": "True"}]
             }
         });
-        let hello = Message::Hello { node, features: vec![device_plugin::FEATURE.into()] };
+        let hello = Message::Hello { node, features: vec![device_plugin::FEATURE.into(), super::super::MICROVM_HEALTH_FEATURE.into()] };
         write_frame(&mut w, &Frame::Control(hello)).await.unwrap();
         let msgs = until(&mut r, |m| matches!(m, Message::Welcome { .. })).await;
         assert!(matches!(msgs.last().unwrap(), Message::Welcome { device_plugin_reports: true, .. }));
@@ -3131,15 +3789,41 @@ mod tests {
             }).await.unwrap();
         };
         write_frame(&mut w, &Frame::Control(report)).await.unwrap();
-        write_frame(&mut w, &Frame::Control(Message::RuntimeHeartbeat { ready: false })).await.unwrap();
+        write_frame(&mut w, &Frame::Control(Message::RuntimeHeartbeat { ready: false, microvm_ready: None, shared_reservations: None })).await.unwrap();
         ack(&mut r).await;
-        write_frame(&mut w, &Frame::Control(Message::RuntimeHeartbeat { ready: true })).await.unwrap();
+        write_frame(&mut w, &Frame::Control(Message::RuntimeHeartbeat { ready: true, microvm_ready: None, shared_reservations: None })).await.unwrap();
         ack(&mut r).await;
 
         let current = || api.get_object("", "nodes", "", "n1").unwrap();
         assert!(util::condition_true(&current(), "Ready"));
         assert_eq!(current()["status"]["capacity"], json!({"cpu": "4", "example.com/bundled": "3", "example.com/device": "2"}));
         assert_eq!(current()["status"]["allocatable"], json!({"cpu": "4", "example.com/bundled": "3", "example.com/device": "1"}));
+
+        let groups = microvm_shared::Reservations::from([("class-uid".into(), microvm_shared::HostBudget::new(350, 96 * 1024 * 1024))]);
+        let mut invalid = groups.clone();
+        invalid.get_mut("class-uid").unwrap().cpu_milli = 0;
+        for (report, expected) in [
+            (Some(groups.clone()), groups.clone()), (None, groups.clone()), (Some(invalid), groups),
+            (Some(Default::default()), Default::default()),
+        ] {
+            write_frame(&mut w, &Frame::Control(Message::RuntimeHeartbeat {
+                ready: true, microvm_ready: Some(true), shared_reservations: report,
+            })).await.unwrap();
+            ack(&mut r).await;
+            assert_eq!(microvm_shared::reservations(&current()).unwrap(), expected);
+        }
+
+        let label = super::super::MICROVM_NODE_LABEL;
+        let mut granted = current();
+        granted["metadata"]["labels"][label] = json!("true");
+        api.update_object_fenced("", "nodes", granted, CommitFence::default()).unwrap();
+        write_frame(&mut w, &Frame::Control(Message::RuntimeHeartbeat { ready: true, microvm_ready: Some(false), shared_reservations: None })).await.unwrap();
+        ack(&mut r).await;
+        assert!(util::condition_true(&current(), "Ready"));
+        assert!(current()["metadata"]["labels"].get(label).is_none());
+        write_frame(&mut w, &Frame::Control(Message::RuntimeHeartbeat { ready: true, microvm_ready: Some(true), shared_reservations: None })).await.unwrap();
+        ack(&mut r).await;
+        assert!(current()["metadata"]["labels"].get(label).is_none());
 
         write_frame(&mut w, &Frame::Control(Message::DevicePluginResources { resources: Resources::new() })).await.unwrap();
         write_frame(&mut w, &Frame::Control(Message::Heartbeat)).await.unwrap();
@@ -3190,6 +3874,94 @@ mod tests {
         let back_off = |e: &[(String, String, u64)]| e.iter().find(|(r, _, _)| r == "BackOff").map(|(_, m, c)| (m.clone(), *c));
         let got = eventually(&api, |e| back_off(e).is_some_and(|(_, c)| c == 2)).await;
         assert_eq!(back_off(&got).unwrap().0, format!("Back-off restarting failed container c in pod web_shop({})", util::uid(&mine)));
+    }
+
+    #[test]
+    fn policy_feed_tracks_peers_only_between_first_and_last_policy() -> Result<()> {
+        use crate::kube::netpol::{GROUP, RESOURCE};
+
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.create_object("", "namespaces", None, json!({"metadata": {"name": "shop"}}))?;
+        let db = put_pod(&api, pod("db", "n1", "db", "10.42.0.5"));
+        let client = put_pod(&api, pod("api", "n2", "api", "10.42.1.7"));
+        let uid = util::uid(&db);
+        let mut feed = PolicyFeed::default();
+        assert!(matches!(feed.recompute(&api, "n1", true), Some(Message::NetPolicy { pods, full: true }) if pods.is_empty()));
+        feed.observe("", "pods", EventType::Modified, &client);
+        feed.observe("", "nodes", EventType::Added, &json!({"metadata":{"name":"n2"}}));
+        assert!(feed.due.is_none() && feed.seen.is_none() && feed.nodes.is_none() && feed.sent.is_empty());
+
+        let mut policy = api.create_object(GROUP, RESOURCE, Some("shop"), json!({
+            "metadata": {"name": "db"},
+            "spec": {"podSelector": {"matchLabels": {"app": "db"}},
+                     "ingress": [{"from": [{"podSelector": {"matchLabels": {"app": "api"}}}]}]}
+        }))?;
+        feed.observe(GROUP, RESOURCE, EventType::Added, &policy);
+        assert!(feed.due.is_some());
+        let added = feed.recompute(&api, "n1", false).unwrap();
+        let (changes, full) = rules_of(&added).unwrap();
+        assert!(!full && changes.len() == 1);
+        assert_eq!(changes[&uid].as_ref().unwrap().ingress.as_ref().unwrap()[0].peers.as_deref().unwrap(), ["10.42.1.7/32"]);
+        assert_eq!(feed.seen.as_ref().unwrap().len(), 2);
+        let mut noise = client.clone();
+        noise["status"]["conditions"] = json!([{"type":"Ready","status":"True"}]);
+        feed.observe("", "pods", EventType::Modified, &noise);
+        assert!(feed.due.is_none());
+
+        policy["spec"]["ingress"] = json!([]);
+        let policy = api.update_object(GROUP, RESOURCE, policy)?;
+        feed.observe(GROUP, RESOURCE, EventType::Modified, &policy);
+        assert!(feed.due.is_some());
+        let modified = feed.recompute(&api, "n1", false).unwrap();
+        let (changes, full) = rules_of(&modified).unwrap();
+        assert!(!full && changes.len() == 1);
+        assert_eq!(changes[&uid].as_ref().unwrap().ingress, Some(vec![]));
+
+        api.store().delete(&ObjectKey::new(GROUP, RESOURCE, "shop", "db"), None).unwrap();
+        feed.observe(GROUP, RESOURCE, EventType::Deleted, &policy);
+        assert!(feed.due.is_some());
+        let deleted = feed.recompute(&api, "n1", false).unwrap();
+        let (changes, full) = rules_of(&deleted).unwrap();
+        assert!(!full);
+        assert_eq!(changes, &BTreeMap::from([(uid, None)]));
+        feed.observe("", "pods", EventType::Added, &db);
+        assert!(feed.due.is_none() && feed.seen.is_none() && feed.nodes.is_none() && feed.sent.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn guarded_pods_still_follow_node_addresses_without_peer_tracking() -> Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let mut feed = PolicyFeed { guards: true, ..Default::default() };
+        feed.recompute(&api, "n1", true);
+        let mut guarded = pod("worker", "n1", "worker", "10.42.0.5");
+        guarded["metadata"]["uid"] = json!("worker-uid");
+        guarded["metadata"]["annotations"] = json!({"litek8s.dev/isolation": "untrusted"});
+        let key = ObjectKey::new("", "pods", "shop", "worker");
+        let guarded = api.store().create(key.clone(), guarded).unwrap();
+        feed.observe("", "pods", EventType::Added, &guarded);
+        assert!(feed.due.is_some());
+        feed.recompute(&api, "n1", false).unwrap();
+        assert!(feed.seen.is_none() && feed.sent["worker-uid"].guard.is_some());
+
+        let mut status_update = guarded.clone();
+        status_update["status"]["conditions"] = json!([{"type": "Ready", "status": "True"}]);
+        feed.observe("", "pods", EventType::Modified, &status_update);
+        assert!(feed.due.is_none());
+
+        let node = api.store().create(ObjectKey::new("", "nodes", "", "n2"), json!({
+            "metadata": {"name":"n2"}, "status": {"addresses":[{"address":"192.0.2.1"}]}
+        })).unwrap();
+        feed.observe("", "nodes", EventType::Added, &node);
+        assert!(feed.due.is_some());
+        feed.recompute(&api, "n1", false).unwrap();
+        assert!(feed.sent["worker-uid"].guard.as_ref().unwrap().never.iter().any(|cidr| cidr == "192.0.2.1/32"));
+        api.store().delete(&key, None).unwrap();
+        feed.observe("", "pods", EventType::Deleted, &guarded);
+        assert!(feed.due.is_some());
+        feed.recompute(&api, "n1", false).unwrap();
+        assert!(feed.nodes.is_none() && feed.seen.is_none() && feed.sent.is_empty());
+        Ok(())
     }
 
     #[tokio::test]
@@ -3285,6 +4057,19 @@ mod tests {
             annotations[ANNOTATION_PSK] = json!("true");
         }
         json!({"metadata": {"name": name, "annotations": annotations}, "spec": {"podCIDR": cidr}, "status": {}})
+    }
+
+    #[tokio::test]
+    async fn spoke_waits_for_its_own_announcement_before_receiving_peers() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let mut spoke = mesh_node("edge", "10.42.1.0/24", true);
+        spoke["metadata"]["labels"] = json!({relay::LABEL_ROLE: "spoke"});
+        api.create_object("", "nodes", None, spoke).unwrap();
+        assert!(overlay_peers(&api, "joining").0.is_empty());
+        api.create_object("", "nodes", None, mesh_node("joining", "10.42.2.0/24", true)).unwrap();
+        let peer = overlay_peers(&api, "joining").0.into_iter().find(|p| p.name == "edge").unwrap();
+        assert!(peer.prefix_only && peer.via.is_none() && peer.preshared_key.is_none());
+        assert!(peer.public_key.is_empty() && peer.endpoint.is_empty());
     }
 
     fn psk_of(api: &ApiState, node: &str, peer: &str) -> Option<String> {

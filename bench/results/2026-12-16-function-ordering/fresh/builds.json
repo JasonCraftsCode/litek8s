@@ -1,0 +1,16 @@
+{
+  "aarch64": {
+    "profile_sha256": "6e29b6fc36a7d7fdb49df4c5e98bebce1f7141ba7a18b68e69d699579d84a657",
+    "order_sha256": "c577c199ccfb2e051973f07d7f60a3518b68d119d2d61e0b883e6c04fd676072",
+    "requested_functions": 6511,
+    "base": {
+      "sha256": "fdb003b30d3a0fd0f7ec24922529c7de8b62fe70ca9c73b416f8cb9fdf17d307",
+      "bytes": 44865440
+    },
+    "order": {
+      "sha256": "aff23810d972c8ce890808590a024f8fc16373a83141dd7e518a5c79d542c3af",
+      "bytes": 44865440
+    },
+    "shim_sha256": "7986a42095bfd354abecdf3b899939be54ece16447f89aac12b242feeb8b1f9c"
+  }
+}

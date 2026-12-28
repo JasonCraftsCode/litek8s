@@ -1,0 +1,49 @@
+df4bedf1b22d52a05faf072cb06cd3d75024dc15  source revision
+opt-level=s
+codegen-units=1
+6524ecf1dc68635fbc8d5d74c65fd371bd8aaa8a base revision
+a2779db9d29ae999d630faf2c30bda0519f880b9537defb5ea18fc42cfcbfa0b  inputs.tgz
+a8bc506296f4a8b903fa55c4be34345a76e9914fb0835f3283695f3f80c20e26  tests.tgz
+bf50777d419350df60116f8d337df1d835dcb60490d18b82abbd22a8beb86910  x86_64-unknown-linux-musl.profdata
+e003b11dfd5004677d05c60704db63f5d64f66f3c3d4a089672c4c61c3aa8d7a  target/musl/x86_64-unknown-linux-musl/release/litek8s
+e003b11dfd5004677d05c60704db63f5d64f66f3c3d4a089672c4c61c3aa8d7a  bin/litek8s
+e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4  bin/litek8s-shim
+1511ba8aa252a66f4569c1c550f98d1000cfcccee4a6d53e8a4ecab2bec436b3  dev/pgo/roles/bf50777d419350df60116f8d337df1d835dcb60490d18b82abbd22a8beb86910.gz
+docker.io/library/rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8 jobs=13 mode=release
+command dev/cargo build --release --locked --bin litek8s
+rustc 1.100.1 (20ddd0171 2026-11-25)
+host: x86_64-unknown-linux-musl
+release: 1.100.1
+LLVM version: 23.1.5
+host: x86_64-unknown-linux-musl
+release: 1.100.1
+LLVM version: 23.1.5
+    Finished `shim` profile [optimized] target(s) in 26.68s
+Using PGO profile for litek8s x86_64-unknown-linux-musl (bf50777d419350df60116f8d337df1d835dcb60490d18b82abbd22a8beb86910)
+Ordering litek8s functions with rust-lld
+    Finished `release` profile [optimized] target(s) in 16m 51s
+LITEK8S_RELEASE=1 CARGO_PROFILE_RELEASE_STRIP=symbols CARGO_TARGET_DIR=/work/target/musl
+release and training server rustc -C opt-level=s -C codegen-units=1
+Training guests: 3 disposable Ubuntu amd64 KVM VMs, 2 vCPU and 3072 MiB each, 8 GiB OS and data disks, swap disabled.
+Unmodified bench/pgo-run.sh train-with-microvm. Guest VMM CPU allowance raised only during final profile transfer, after the workload.
+Stock shim verified byte-for-byte. Separate VMM and shim counts excluded from the server profile.
+Independent shim PGO: 27451 counts
+PGO microvm: 413992 counts × 16880
+PGO worker: 3037044 counts × 2045
+PGO follower: 80322196 counts × 58
+PGO single: 93296289 counts × 33
+PGO leader: 155293418 counts × 10
+Total count: 22489339025
+profile: bf50777d419350df60116f8d337df1d835dcb60490d18b82abbd22a8beb86910.profdata
+role map: /work/dev/pgo/roles/bf50777d419350df60116f8d337df1d835dcb60490d18b82abbd22a8beb86910.gz
+role map SHA256: 1511ba8aa252a66f4569c1c550f98d1000cfcccee4a6d53e8a4ecab2bec436b3
+role map entries: 15769
+hot profile names: 15769
+verified final order: 13471
+ordered names containing 7litek8s: 10066
+order SHA256: 8bdb65fd61b1b143fd3065176e351c7bbfe98eb3928b7d24d000781bd0167be6
+e003b11dfd5004677d05c60704db63f5d64f66f3c3d4a089672c4c61c3aa8d7a  replay/target/musl/x86_64-unknown-linux-musl/release/litek8s
+e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4  replay/target/musl/x86_64-unknown-linux-musl/release/litek8s-shim
+LLVM reported 8 control-flow hash mismatches across the server library and executable, with 0 missing-function diagnostics. See mismatches.txt.
+The full set matches the release warnings. LLVM reported nonzero block counts for server, agent, controller and microVM functions.
+f4569f1457a4053d3340794004e4979b05ed775452007b996e384561d27f7ed1  qualified source inputs including bundled role maps

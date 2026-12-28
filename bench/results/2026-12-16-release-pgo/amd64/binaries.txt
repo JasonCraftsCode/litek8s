@@ -1,0 +1,20 @@
+old/target/musl/x86_64-unknown-linux-musl/release/litek8s: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, stripped
+ec53d30152f3ab3d0764fe17535c3e8fdbbe44fe422387e036740ef2bed4613f  old/target/musl/x86_64-unknown-linux-musl/release/litek8s
+65450224
+litek8s 0.2.29 (LITEK8S_HOME=<isolated-home>)
+old/target/musl/x86_64-unknown-linux-musl/release/litek8s-shim: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, BuildID[sha1]=ab1e30ac8343a05d57c4e8f4dfcdb28490f1e06f, stripped
+a0aa70be5c40fdf358f05f96c2477ed2f4b38537d884fe8ef9bd6fe4f5c04519  old/target/musl/x86_64-unknown-linux-musl/release/litek8s-shim
+660128
+litek8s-shim 0.2.29
+pairset/microvm-assets/optimize
+checked pairset/microvm-assets/optimize against its local manifest. Supply a trusted --manifest-sha256 for release verification.
+release/target/musl/x86_64-unknown-linux-musl/release/litek8s: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, stripped
+3997741108262f6a2da77942e21aea3106b107a2c3a583d799a4f42e09de06e0  release/target/musl/x86_64-unknown-linux-musl/release/litek8s
+56764728
+litek8s 0.2.29 (LITEK8S_HOME=<isolated-home>)
+release/target/musl/x86_64-unknown-linux-musl/release/litek8s-shim: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, BuildID[sha1]=2eb6cabc44d0e2e37e8e3a33d9304aeaf8fdc4d5, stripped
+69ecac886e574e947be4149c50da190db8507221714d8006759aba6f2563239d  release/target/musl/x86_64-unknown-linux-musl/release/litek8s-shim
+647976
+litek8s-shim 0.2.29
+pairset/microvm-assets/optimize-microvm
+checked pairset/microvm-assets/optimize-microvm against its local manifest. Supply a trusted --manifest-sha256 for release verification.

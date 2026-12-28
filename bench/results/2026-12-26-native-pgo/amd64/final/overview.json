@@ -1,0 +1,268 @@
+{
+  "revision": "43941cf7efbf7a15beeb1dc2962fb810ee1fbe42",
+  "profile_revision": "992f4ff91f5567b9cefd72309518f158361aa5ad",
+  "release_inputs_sha256": "7e574425ffe13e8605dba529a88abe93a907af100aa6e6f0f6855d86f963d169",
+  "build": {
+    "source_revision": "43941cf7efbf7a15beeb1dc2962fb810ee1fbe42",
+    "source_input_digest": "7e574425ffe13e8605dba529a88abe93a907af100aa6e6f0f6855d86f963d169",
+    "target": "x86_64-unknown-linux-musl",
+    "cargo_profile": "release",
+    "opt_level": 3,
+    "compiler": "rustc 1.100.1",
+    "llvm": "23.1.5",
+    "rust_musl_image": "rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8",
+    "binary_sha256": "5474701f71ef8cfa1cc876aaaef2558f9df204b0af38ca179110ac45ddbbf2b3",
+    "binary_bytes": 57358904,
+    "shim_sha256": "69ecac886e574e947be4149c50da190db8507221714d8006759aba6f2563239d",
+    "shim_bytes": 647976,
+    "profile_sha256": "12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286",
+    "product_flags": {
+      "lib-litek8s": [
+        "-Cprofile-use=/work/target/musl/pgo-profiles/12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286.profdata",
+        "-Clinker=/work/dev/pgo/rust-lld"
+      ],
+      "bin-litek8s": [
+        "-Cprofile-use=/work/target/musl/pgo-profiles/12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286.profdata",
+        "-Clinker=/work/dev/pgo/rust-lld"
+      ],
+      "bin-litek8s-shim": []
+    },
+    "build_log_sha256": "3fd53ce31d2b0f724dcd8677b7a17365c741b069846f5efc71e85e851bd28c63",
+    "order_enabled": true,
+    "original_log_header": [
+      "docker.io/library/rust@sha256:b8769b1979dc43609b76fbdedeef1cf9eab05958d18dea18cf8a73e6f50a4ba8 jobs=13 mode=release",
+      "command dev/cargo build --release --locked --bin litek8s ",
+      "Sat Dec 26 21:46:42 UTC 2026"
+    ],
+    "mismatch_warnings": 3575,
+    "hot_symbol": "_RINvXs6_NtCs5j4cWkFq0qq_10serde_json2deQINtB6_12DeserializerNtNtB8_4read9SliceReadENtNtCsiVrCYslMKkb_10serde_core2de12Deserializer18deserialize_structNtNvXNvNvNtNtCsfkyvMohxHnt_7litek8s4kube6server15stored_selecteds_1__NtB2v_4MetaNtB1l_11Deserialize11deserialize9___VisitorEB2B_",
+    "release_provenance": "provenance.txt",
+    "replay_identity": "replay.sha256",
+    "llvm_probe": "lib-server.txt",
+    "llvm_bin_probe": "bin-server.txt"
+  },
+  "trials": [
+    {
+      "tag": "forced-leader-1",
+      "leader_failover_ms": 5014.258071,
+      "failover_requests": 129,
+      "failover_errors": 2,
+      "ordinary_requests": 197,
+      "ordinary_errors": 0,
+      "idle_pss_mib": 35.68359375,
+      "peak_pss_mib": 41.37890625,
+      "idle_cpu_pct": 0.40129328150250926,
+      "fixed_200_cpu_ms": 232.654,
+      "list_p99_ms": 4.836857,
+      "rollout_ms": 1013.3299249999936,
+      "pod_recovery_ms": 2479.400020000014
+    },
+    {
+      "tag": "forced-leader-2",
+      "leader_failover_ms": 5572.124398999989,
+      "failover_requests": 139,
+      "failover_errors": 2,
+      "ordinary_requests": 196,
+      "ordinary_errors": 0,
+      "idle_pss_mib": 35.984375,
+      "peak_pss_mib": 41.0078125,
+      "idle_cpu_pct": 0.4234083115494071,
+      "fixed_200_cpu_ms": 214.363,
+      "list_p99_ms": 3.613411,
+      "rollout_ms": 1012.8320169999938,
+      "pod_recovery_ms": 2465.5457549999937
+    },
+    {
+      "tag": "forced-leader-3",
+      "leader_failover_ms": 5705.394679999983,
+      "failover_requests": 131,
+      "failover_errors": 2,
+      "ordinary_requests": 196,
+      "ordinary_errors": 0,
+      "idle_pss_mib": 35.76953125,
+      "peak_pss_mib": 40.80859375,
+      "idle_cpu_pct": 0.4363881131896463,
+      "fixed_200_cpu_ms": 216.829,
+      "list_p99_ms": 3.407189,
+      "rollout_ms": 965.5786829999897,
+      "pod_recovery_ms": 2505.267315000026
+    }
+  ],
+  "medians": {
+    "leader_failover_ms": 5572.124398999989,
+    "failover_requests": 131,
+    "failover_errors": 2,
+    "ordinary_requests": 196,
+    "ordinary_errors": 0,
+    "idle_pss_mib": 35.76953125,
+    "peak_pss_mib": 41.0078125,
+    "idle_cpu_pct": 0.4234083115494071,
+    "fixed_200_cpu_ms": 216.829,
+    "list_p99_ms": 3.613411,
+    "rollout_ms": 1012.8320169999938,
+    "pod_recovery_ms": 2479.400020000014
+  },
+  "probes": {
+    "failover_requests": 399,
+    "failover_errors": 6,
+    "ordinary_requests": 589,
+    "ordinary_errors": 0
+  },
+  "ha": {
+    "label": "run3",
+    "exit_code": 0,
+    "panicked_at": 0,
+    "expected": 10,
+    "passed": 10,
+    "test_seconds": 62.56,
+    "tests": [
+      "forwarded_json_patch_uses_the_media_type_for_audit_capture",
+      "rolls_peer_mtls_then_enrolls_a_replacement",
+      "local_volume_reclaims_on_a_follower_across_leader_failover",
+      "raft_serializes_new_service_node_port_acquisitions",
+      "failover_keeps_acknowledged_writes_and_watches_resume",
+      "lone_server_elects_itself_with_slow_vote_saves",
+      "restarted_leader_serves_fresh_reads",
+      "hpa_resumes_scale_writes_after_leader_failover",
+      "big_objects_replicate",
+      "linearizable_under_leader_kills_and_partitions"
+    ],
+    "handoff": [
+      "planned handoff: 0 lost acknowledged writes, 0 failed requests, longest write gap 1.162943551s"
+    ],
+    "ok": true,
+    "raw_sha256": "5f1749ddacaeb3b4e675b8ab380ea4af825cb9b854ffd165685d05e2861e0414",
+    "history": [
+      "history: Summary { ops: 4223, ok: 1152, failed: 1359, unknown: 51, reads: 1661 }"
+    ],
+    "inconclusive": 0,
+    "lease_panic_frames": 0,
+    "panics": 0,
+    "stopped_raft_timeouts": 0,
+    "over_60s": 1,
+    "leadership_timeouts": 124
+  },
+  "ha_repetitions": [
+    {
+      "label": "run1",
+      "exit_code": 0,
+      "panicked_at": 0,
+      "expected": 10,
+      "passed": 10,
+      "test_seconds": 57.51,
+      "tests": [
+        "forwarded_json_patch_uses_the_media_type_for_audit_capture",
+        "rolls_peer_mtls_then_enrolls_a_replacement",
+        "lone_server_elects_itself_with_slow_vote_saves",
+        "failover_keeps_acknowledged_writes_and_watches_resume",
+        "big_objects_replicate",
+        "linearizable_under_leader_kills_and_partitions",
+        "hpa_resumes_scale_writes_after_leader_failover",
+        "raft_serializes_new_service_node_port_acquisitions",
+        "restarted_leader_serves_fresh_reads",
+        "local_volume_reclaims_on_a_follower_across_leader_failover"
+      ],
+      "handoff": [
+        "planned handoff: 0 lost acknowledged writes, 0 failed requests, longest write gap 1.161129862s"
+      ],
+      "ok": true,
+      "raw_sha256": "1f91c07392257366740e53cef03b6523f171047bd6bebabdf63e824135963944",
+      "history": [
+        "history: Summary { ops: 6749, ok: 1799, failed: 2182, unknown: 119, reads: 2649 }"
+      ],
+      "inconclusive": 0,
+      "lease_panic_frames": 0,
+      "panics": 0,
+      "stopped_raft_timeouts": 0,
+      "over_60s": 0,
+      "leadership_timeouts": 138
+    },
+    {
+      "label": "run2",
+      "exit_code": 0,
+      "panicked_at": 0,
+      "expected": 10,
+      "passed": 10,
+      "test_seconds": 57.88,
+      "tests": [
+        "forwarded_json_patch_uses_the_media_type_for_audit_capture",
+        "rolls_peer_mtls_then_enrolls_a_replacement",
+        "big_objects_replicate",
+        "restarted_leader_serves_fresh_reads",
+        "lone_server_elects_itself_with_slow_vote_saves",
+        "local_volume_reclaims_on_a_follower_across_leader_failover",
+        "hpa_resumes_scale_writes_after_leader_failover",
+        "failover_keeps_acknowledged_writes_and_watches_resume",
+        "raft_serializes_new_service_node_port_acquisitions",
+        "linearizable_under_leader_kills_and_partitions"
+      ],
+      "handoff": [
+        "planned handoff: 0 lost acknowledged writes, 0 failed requests, longest write gap 1.210854955s"
+      ],
+      "ok": true,
+      "raw_sha256": "262f3fc7aab2b61925500a57988b0d52e1d5a88a71cc1b9b28f83e501442f703",
+      "history": [
+        "history: Summary { ops: 8533, ok: 2375, failed: 2652, unknown: 125, reads: 3381 }"
+      ],
+      "inconclusive": 0,
+      "lease_panic_frames": 0,
+      "panics": 0,
+      "stopped_raft_timeouts": 0,
+      "over_60s": 0,
+      "leadership_timeouts": 71
+    },
+    {
+      "label": "run3",
+      "exit_code": 0,
+      "panicked_at": 0,
+      "expected": 10,
+      "passed": 10,
+      "test_seconds": 62.56,
+      "tests": [
+        "forwarded_json_patch_uses_the_media_type_for_audit_capture",
+        "rolls_peer_mtls_then_enrolls_a_replacement",
+        "local_volume_reclaims_on_a_follower_across_leader_failover",
+        "raft_serializes_new_service_node_port_acquisitions",
+        "failover_keeps_acknowledged_writes_and_watches_resume",
+        "lone_server_elects_itself_with_slow_vote_saves",
+        "restarted_leader_serves_fresh_reads",
+        "hpa_resumes_scale_writes_after_leader_failover",
+        "big_objects_replicate",
+        "linearizable_under_leader_kills_and_partitions"
+      ],
+      "handoff": [
+        "planned handoff: 0 lost acknowledged writes, 0 failed requests, longest write gap 1.162943551s"
+      ],
+      "ok": true,
+      "raw_sha256": "5f1749ddacaeb3b4e675b8ab380ea4af825cb9b854ffd165685d05e2861e0414",
+      "history": [
+        "history: Summary { ops: 4223, ok: 1152, failed: 1359, unknown: 51, reads: 1661 }"
+      ],
+      "inconclusive": 0,
+      "lease_panic_frames": 0,
+      "panics": 0,
+      "stopped_raft_timeouts": 0,
+      "over_60s": 1,
+      "leadership_timeouts": 124
+    }
+  ],
+  "llvm": {
+    "lib": {
+      "missing": 16668,
+      "mismatch": 2611,
+      "views": 6015,
+      "nonzero_discard_upper_bound": 497
+    },
+    "bin": {
+      "missing": 8479,
+      "mismatch": 964,
+      "views": 5336,
+      "nonzero_discard_upper_bound": 171
+    }
+  },
+  "link_order": [
+    "hot profile names: 17034",
+    "verified final order: 9920",
+    "ordered names containing 7litek8s: 7744"
+  ]
+}

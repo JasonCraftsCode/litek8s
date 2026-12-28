@@ -7,7 +7,8 @@ los siguientes Pods a ese nodo. Con crun, los datos se guardan en
 nodo al reiniciar el agente o el servidor. Las copias del WAL o de Raft
 contienen los objetos de Kubernetes. Guarda por separado una copia de
 los archivos del volumen en un almacenamiento que sobreviva a la pérdida
-del nodo.
+del nodo. Incluye los archivos y la identidad del servidor en un
+[conjunto de recuperación sin conexión](recovery.md).
 
 ## Vinculación y almacenamiento subyacente
 

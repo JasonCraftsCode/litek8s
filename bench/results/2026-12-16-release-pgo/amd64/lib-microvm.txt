@@ -1,0 +1,12 @@
+pgo-view-counts: _RNvNtNtNtNtCsfkyvMohxHnt_7litek8s4kube5agent7microvm5guest10checked_id
+block-frequency-info: _RNvNtNtNtNtCsfkyvMohxHnt_7litek8s4kube5agent7microvm5guest10checked_id
+ - : float = 1.0, int = 545890871803904, count = 401079
+ - : float = 0.00000000046566, int = 254200, count = 0
+ - : float = 1.0, int = 545890871549703, count = 401079
+ - : float = 33.0, int = 18014398509481984, count = 13235607
+ - : float = 32.0, int = 17468507646066688, count = 12834528
+ - : float = 0.000000014901, int = 8134407, count = 0
+ - : float = 1.0, int = 545890871549703, count = 401079
+ - : float = 1.0, int = 545890871295503, count = 401079
+ - : float = 0.00000000093132, int = 508400, count = 0
+ - : float = 1.0, int = 545890871803904, count = 401079

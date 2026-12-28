@@ -1,0 +1,16 @@
+lib LLVM views 6179 missing 14986.0 mismatch 2647.0 upper bounds 17633.0 nonzero 480.0
+Raw occurrences including rendered duplicates: 29972 5294
+Unique diagnostics by message prefix: 2647 14986
+4kube6server 209 intact positive views (groups overlap)
+4kube5agent 980 intact positive views (groups overlap)
+4kube11controllers 279 intact positive views (groups overlap)
+7microvm 98 intact positive views (groups overlap)
+7litek8s4main 0 intact positive views (groups overlap)
+bin LLVM views 5336 missing 8479.0 mismatch 964.0 upper bounds 9443.0 nonzero 171.0
+Raw occurrences including rendered duplicates: 16958 1928
+Unique diagnostics by message prefix: 964 8479
+4kube6server 323 intact positive views (groups overlap)
+4kube5agent 1440 intact positive views (groups overlap)
+4kube11controllers 92 intact positive views (groups overlap)
+7microvm 0 intact positive views (groups overlap)
+7litek8s4main 0 intact positive views (groups overlap)

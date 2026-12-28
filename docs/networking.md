@@ -45,6 +45,20 @@ kubectl label node my-cloud-vm litek8s.dev/relay=true
 kubectl label node my-server litek8s.dev/relay=false
 ```
 
+For a fixed topology, upgrade all agents and servers first. Set the Node
+label `litek8s.dev.node-restriction.kubernetes.io/wireguard-role` to `hub`
+on transit nodes, then to `spoke` on the endpoints. Unlabeled nodes keep
+the usual mesh. An unknown value acts as `spoke`. Spokes establish
+WireGuard sessions only with hubs. For a spoke to reach any other non-hub,
+both ends use the first hub by name with confirmed bidirectional direct
+reachability to both. Setting `litek8s.dev/relay=false` disables transit
+through a hub. With no eligible hub the prefix is withdrawn (`no-hub`),
+even if a direct path works. Remove the spoke labels first to restore the mesh.
+
+A previously responsive direct session can be declared unreachable after
+two missed echoes and 20 s without inbound traffic. Startup and relayed
+paths retain the 40 s window.
+
 The data path stays in the kernel. When `a` and `b` have no direct path and
 relay `s` reaches both:
 
@@ -432,8 +446,15 @@ The guard permits cluster DNS, blocks node and link-local destinations,
 and requires explicit network policy for private destinations. Host
 networking is rejected under the untrusted profile. The guard applies
 to addresses visible at its filter hook. NodePort traffic may carry
-a translated source address depending on the forwarding path. External
-CRI or CNI and dual-stack profiles still need a qualified guard provider.
+a translated source address depending on the forwarding path. In the bundled
+IPv4 test, the NodePort on the node hosting the Pod stayed reachable from
+another node. A relay through a different node needed an ingress rule for
+the Pod port. Removing that rule blocked new connections through the relay.
+Account for both paths before exposing an untrusted Pod through a NodePort.
+
+External CRI, external CNI and dual-stack profiles lack a qualified guard.
+Their nodes can be Ready for ordinary workloads while untrusted Pods remain
+Pending. Direct binding of an untrusted Pod to those nodes returns HTTP 403.
 
 Fresh clusters created with `litek8s install server` use baseline for
 ordinary namespaces without an explicit enforcement label. That default
@@ -444,6 +465,124 @@ existing cluster, use namespace `pod-security.kubernetes.io/warn` and
 `audit` labels to find affected workloads. Use an explicit namespace
 enforcement label for a workload exception. System namespaces retain
 their explicit policies.
+
+Pod Security `latest` uses v1.37. Pin a namespace with
+`pod-security.kubernetes.io/enforce-version` to keep an earlier policy.
+For example, Baseline v1.34 and later reject explicit hosts in HTTP and TCP
+probes and lifecycle handlers. Admission can allow Windows or user-namespace
+Pods under version-specific rules. The Linux worker reports
+`CreateContainerConfigError` if asked to run either unsupported sandbox.
+
+## Restricted egress experiment
+
+Use a disposable Linux server with enforcing RBAC, bundled IPv4 crun,
+built-in Services and policy, and nftables with netdev ingress and DNAT.
+Only Pods with the `litek8s.dev/egress-route` annotation opt in. Use an
+administrator-controlled namespace with the `untrusted` label described
+above. A user allowed to create other Pods could simply omit the annotation.
+The first profile supports outbound clients on the server node. Pods
+carrying either `litek8s.dev/run-id` or `litek8s.dev/attempt-id` cannot
+use a restricted route until microVM TAP enforcement is verified.
+
+1. Find the server's `litek8s0` bridge address. Put
+   `{"listen":"10.42.0.1:8443","routes":{}}` in an owner-only JSON file,
+   substituting the bridge address. Set `LITEK8S_EGRESS_CONFIG` to its
+   absolute path in the server environment. Include the bridge IP in the
+   server TLS SANs. Reserve TCP 8443 and TCP/UDP 1053 on that address.
+2. Restart the server and create a Pod in that namespace with a dedicated
+   ServiceAccount. Merge these fields into the Pod. Mount the volume
+   read-only at `/run/egress` in the client container.
+
+```yaml
+metadata:
+  annotations:
+    litek8s.dev/egress-route: inventory
+spec:
+  serviceAccountName: reader
+  automountServiceAccountToken: false
+  dnsPolicy: ClusterFirst
+  volumes:
+    - name: gateway
+      projected:
+        sources:
+          - serviceAccountToken:
+              audience: litek8s.dev/egress
+              expirationSeconds: 600
+              path: token
+          - configMap:
+              name: kube-root-ca.crt
+              items: [{key: ca.crt, path: ca.crt}]
+```
+
+3. Verify the Pod, namespace, account and initiating principal. Set
+   `routes.inventory` in the private file as below. Replace the placeholders
+   with live values and set `expires` to a future Unix time in seconds.
+   `clusterUid` is the UID of `kube-system`. Replace the file atomically
+   with mode 0600. Never put the upstream bearer in the workload.
+
+```json
+{
+  "clusterUid": "<cluster>", "namespace": "demo", "namespaceUid": "<namespace>",
+  "serviceAccount": "reader", "serviceAccountUid": "<account>",
+  "pod": "client", "podUid": "<pod>", "principal": "<operator>", "expires": 0,
+  "dns": ["inventory.demo.svc.cluster.local"],
+  "upstream": "192.0.2.10:443", "tlsName": "inventory.example.org",
+  "path": "/v1/stock", "bearer": "<backend credential>",
+  "requestsPerMinute": 12, "tokensPerMinute": 0, "concurrency": 1
+}
+```
+
+4. Send a GET to `https://10.42.0.1:8443/v1/inventory`. Verify TLS using
+   `/run/egress/ca.crt` and read the bearer from `/run/egress/token`
+   for each request. The gateway dials the configured IP and validates
+   `tlsName`. A local mock on loopback may omit `tlsName` for HTTP.
+   The gateway builds new headers, rejects redirects and buffers up to
+   1 MiB of response data. Use a trusted upstream that never reflects headers.
+   Remove the grant or replace its bearer to revoke or rotate access.
+   Pending responses are rechecked every 250 ms. Revocation cannot undo
+   an upstream effect that already happened.
+
+A route with `model` accepts only POST with `model`, `prompt` and
+`max_tokens`. The gateway charges prompt bytes plus requested output tokens.
+Limits are per route and gateway process and reset on restart. Exhaustion
+returns HTTP 429. Fleet-wide hard budgets, streaming, arbitrary tools and
+CONNECT are unsupported. This is the fixed-route comparison implementation.
+
+For the [standalone Agentgateway](https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/backend-authn/)
+comparison, run `python3 bench/egress-agentgateway.py /path/to/agentgateway`
+with a verified 1.8.1 binary on a disposable host. The fixture opens a
+temporary wildcard listener protected by a random key and uses a loopback
+mock. It checks key substitution, unauthorized requests, 429 responses and
+logs. To put it behind the workload gateway in a lab, bind the route to
+the Agentgateway loopback address, use a separate client key as `bearer`
+and keep the upstream key in Agentgateway. Isolate the listener from other
+hosts. The combined path still needs qualification.
+
+The host checks the sandbox interface before translation and its destination
+after translation. A NetworkPolicy can narrow the gateway and DNS ports.
+Restricted DNS answers only explicitly listed cluster Pod and Service A
+records, using the live store without recursion or a shared cache.
+Remove grants, stop dependent Pods and confirm teardown before freeing
+the ports or removing the environment variable and restarting. Never
+downgrade a node or server while restricted Pods remain. Test the proxy,
+DNS and generated rules with `dev/cargo test --lib egress`.
+
+For a live test, install crun, nftables, iptables, Python 3.12, nsenter
+and kubectl in a fresh disposable ARM64 [small-host guest](../CONTRIBUTING.md#small-host-fixture).
+Copy [the test](../bench/node/egress.py), the matching Linux binary pair
+and the pinned [BusyBox cache](../bench/results/2026-12-04-matched-resource/raw/fixture.json)
+into the guest. Run the following inside that VM and discard it afterward.
+
+```sh
+sudo python3 egress.py --disposable-vm /tmp/pair /tmp/resource-images.tar.gz
+```
+
+The test runs an HTTPS client in the Pod network namespace and a mock on
+loopback. It checks identity, key rotation, rate limits, UDP and TCP DNS,
+permissive and restrictive NetworkPolicies, an abrupt gateway and agent
+restart, direct traffic denial and cleanup. The agent dry-runs both nftables
+hooks before advertising support. It removes orphaned `lkeg_*` tables
+against runtime inventory at startup and during periodic cleanup.
 
 ## Testing it
 

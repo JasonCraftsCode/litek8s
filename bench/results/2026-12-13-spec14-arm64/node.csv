@@ -1,0 +1,47 @@
+check,kubernetes_v1.37.3,litek8s
+own pods,200,200
+own secrets,200,200
+own configmaps,200,200
+own serviceaccounts,200,200
+own node,200,200
+own lease,200,200
+own lease patch,200,200
+own pod status,200,200
+own node status,200,200
+own kubernetes.io/arch,200,200
+own node-restriction.kubernetes.io/qualification,403,403
+own example.com/qualification,200,403
+own taint,403,403
+own review,201,201
+own SAR decision,True,True
+peer pods,403,403
+peer secrets,403,403
+peer configmaps,403,403
+peer serviceaccounts,403,403
+peer node,403,403
+peer lease,403,403
+peer lease patch,403,403
+peer pod status,403,403
+peer node status,403,403
+peer kubernetes.io/arch,403,403
+peer node-restriction.kubernetes.io/qualification,403,403
+peer example.com/qualification,403,403
+peer taint,403,403
+peer review,201,201
+peer SAR decision,False,False
+unfiltered pods list,403,403
+unfiltered pods watch,403,403
+own pods list,200,200
+own pods watch,200,200
+peer pods list,403,403
+peer pods watch,403,403
+unfiltered nodes list,403,403
+unfiltered nodes watch,403,403
+own nodes list,200,200
+own nodes watch,200,200
+peer nodes list,403,403
+peer nodes watch,403,403
+secrets list,403,403
+secrets watch,403,403
+configmaps list,403,403
+configmaps watch,403,403

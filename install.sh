@@ -18,6 +18,8 @@
 # x86_64 or aarch64), checks it against the release's SHA256SUMS, and
 # installs:
 #   $LITEK8S_INSTALL_DIR/litek8s               (default ~/.local/bin)
+#   $LITEK8S_INSTALL_DIR/litek8s-ui            (terminal client)
+#   $LITEK8S_INSTALL_DIR/litek8s-shim          (Linux: crun monitor)
 #   <that dir>/../share/litek8s/vm/            (macOS: the dev VM's guest)
 #
 # Environment:
@@ -27,6 +29,8 @@
 #   LITEK8S_REPO         owner/name on GitHub (default: jairoFernandez/litek8s)
 #   LITEK8S_DOWNLOAD_URL where the archives and SHA256SUMS are (default: the
 #                        release's download URL on GitHub; for mirrors and tests)
+#   LITEK8S_HOST_TRUST   operator-provisioned root for a pinned signed release
+#   LITEK8S_TRUST_VERIFIER  trusted bootstrap executable (default: installed litek8s)
 #   LITEK8S_VERIFY=1     also check the archive's signed build provenance
 #                        (`gh attestation verify`: built by this repository's
 #                        release workflow from a tag). Needs the GitHub CLI,
@@ -135,6 +139,9 @@ else
   esac
 fi
 
+case "$version" in
+  *[!A-Za-z0-9.+_-]* | "") die "invalid version" ;;
+esac
 archive="litek8s-$version-$target.tar.gz"
 base="${LITEK8S_DOWNLOAD_URL:-https://github.com/$REPO/releases/download/$version}"
 tmp="$(mktemp -d)"
@@ -164,16 +171,91 @@ if [ "${LITEK8S_VERIFY:-}" = 1 ]; then
   say "Built by $REPO's release workflow from $version"
 fi
 
+if [ "${LITEK8S_HOST_TRUST+x}" = x ]; then
+  [ -n "$LITEK8S_HOST_TRUST" ] || die "missing host trust root"
+  verifier="${LITEK8S_TRUST_VERIFIER:-$BIN_DIR/litek8s}"
+  [ -x "$verifier" ] || die "set LITEK8S_TRUST_VERIFIER to an independently trusted litek8s executable"
+  $SUDO "$verifier" trust-install --root "$LITEK8S_HOST_TRUST" --archive "$tmp/$archive" --version "$version" --bin-dir "$BIN_DIR"
+  say "Activated verified $version for $target"
+else
+[ ! -L "$BIN_DIR/.litek8s-current" ] || die "managed release requires LITEK8S_HOST_TRUST"
 tar -xzf "$tmp/$archive" -C "$tmp"
 src="$tmp/litek8s-$version-$target"
 [ -x "$src/bin/litek8s" ] || die "unexpected archive layout"
 
 $SUDO mkdir -p "$BIN_DIR"
+# Releases predating the separate UI contain the embedded command.
+ui="$src/bin/litek8s-ui"
+if [ -e "$ui" ] || [ -L "$ui" ]; then
+  [ -f "$ui" ] && [ ! -L "$ui" ] && [ -x "$ui" ] || die "invalid litek8s-ui"
+  dest="$BIN_DIR/litek8s-ui"
+  [ ! -d "$dest" ] || die "cannot replace directory $dest"
+  if [ -L "$dest" ] || [ ! -x "$dest" ] || ! $SUDO cmp -s "$ui" "$dest"; then
+    staged="$($SUDO mktemp "$BIN_DIR/.litek8s-ui.XXXXXXXX")"
+    $SUDO install -m 755 "$ui" "$staged"
+    $SUDO mv -f "$staged" "$dest"
+    say "Installed $dest"
+  fi
+fi
+microvm="$src/share/litek8s/microvm"
+helper="$src/bin/litek8s-microvm-vmm"
+microvm_changed=0
+# Older releases include their own monitor and have no separate file.
+shim="$src/bin/litek8s-shim"
+if [ "$os" = Linux ] && { [ -e "$shim" ] || [ -L "$shim" ]; }; then
+  [ -f "$shim" ] && [ ! -L "$shim" ] && [ -x "$shim" ] || die "invalid litek8s-shim"
+  expected_version="$("$src/bin/litek8s" --version | awk 'NR == 1 { print $2 }')"
+  [ -n "$expected_version" ] && [ "$("$shim" --version)" = "litek8s-shim $expected_version" ] || die "litek8s-shim version mismatch"
+  dest="$BIN_DIR/litek8s-shim"
+  if [ -L "$dest" ] || [ ! -f "$dest" ] || [ "$($SUDO stat -c '%u:%a' "$dest")" != "$($SUDO id -u):755" ] || ! $SUDO cmp -s "$shim" "$dest"; then
+    staged="$($SUDO mktemp "$BIN_DIR/.litek8s-shim.XXXXXXXX")"
+    $SUDO install -m 755 "$shim" "$staged"
+    $SUDO mv -fT "$staged" "$dest"
+    say "Installed $dest"
+  fi
+fi
+if [ -d "$microvm" ] || [ -f "$helper" ]; then
+  [ -x "$helper" ] || die "missing microVM VMM helper"
+  share="$(cd "$BIN_DIR/.." && pwd)/share/litek8s"
+  microvm_files='vmlinux root.img initrd.gz PACKAGES.txt manifest.json'
+  if ! $SUDO cmp -s "$helper" "$BIN_DIR/litek8s-microvm-vmm" || [ ! -x "$BIN_DIR/litek8s-microvm-vmm" ]; then
+    microvm_changed=1
+  fi
+  for file in $microvm_files; do
+    [ -s "$microvm/$file" ] || die "missing microVM asset $file"
+    if ! $SUDO cmp -s "$microvm/$file" "$share/microvm/$file"; then
+      microvm_changed=1
+    fi
+  done
+  if [ "$microvm_changed" = 1 ]; then
+    # The parent includes idle shared guests. Leave their matching agent,
+    # VMM and guest files in place until the old release finishes draining.
+    vm_cgroup=/sys/fs/cgroup/litek8s/microvms
+    if $SUDO test -d "$vm_cgroup"; then
+      $SUDO grep -qx 'populated 0' "$vm_cgroup/cgroup.events" ||
+        die "drain microVM Pods and wait for idle guests to exit before replacing their release assets"
+    fi
+    $SUDO mkdir -p "$share"
+    asset_stage="$($SUDO mktemp -d "$share/.microvm.XXXXXXXX")"
+    for file in $microvm_files; do
+      $SUDO install -m 644 "$microvm/$file" "$asset_stage/$file"
+    done
+    $SUDO chmod 755 "$asset_stage"
+    $SUDO install -m 755 "$helper" "$BIN_DIR/.litek8s-microvm-vmm.new"
+    $SUDO rm -rf "$share/microvm"
+    $SUDO mv "$asset_stage" "$share/microvm"
+    $SUDO mv -f "$BIN_DIR/.litek8s-microvm-vmm.new" "$BIN_DIR/litek8s-microvm-vmm"
+    say "Installed the bundled microVM assets in $share/microvm"
+  fi
+fi
 # Replace, not overwrite in place: a running litek8s (a dev VM, a server)
-# keeps its old inode, and macOS keeps the new code signature valid.
-$SUDO cp "$src/bin/litek8s" "$BIN_DIR/.litek8s.new"
-$SUDO chmod 755 "$BIN_DIR/.litek8s.new"
-$SUDO mv -f "$BIN_DIR/.litek8s.new" "$BIN_DIR/litek8s"
+# keeps its old inode. The service installer detects that inode change even
+# when only the guest assets or helper changed.
+if [ "$microvm_changed" = 1 ] || ! $SUDO cmp -s "$src/bin/litek8s" "$BIN_DIR/litek8s" || [ ! -x "$BIN_DIR/litek8s" ]; then
+  $SUDO cp "$src/bin/litek8s" "$BIN_DIR/.litek8s.new"
+  $SUDO chmod 755 "$BIN_DIR/.litek8s.new"
+  $SUDO mv -f "$BIN_DIR/.litek8s.new" "$BIN_DIR/litek8s"
+fi
 say "Installed $BIN_DIR/litek8s"
 
 if [ -d "$src/share/litek8s/vm" ]; then
@@ -184,6 +266,7 @@ if [ -d "$src/share/litek8s/vm" ]; then
   rm -rf "$share/vm"
   mv "$share/vm.new" "$share/vm"
   say "Installed the dev VM guest in $share/vm"
+fi
 fi
 
 "$BIN_DIR/litek8s" --version >/dev/null 2>&1 || say "warning: $BIN_DIR/litek8s does not run on this machine"

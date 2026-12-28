@@ -233,7 +233,7 @@ pub trait Replicator: Send + Sync {
 #[derive(Clone)]
 struct HistoryEntry {
     rv: u64,
-    key: ObjectKey,
+    key: Arc<ObjectKey>,
     event: EventType,
     previous_rv: Option<u64>,
     /// Shared with the object map while this is the current version.
@@ -244,13 +244,13 @@ impl HistoryEntry {
     fn at<'a>(history: &'a VecDeque<Self>, key: &ObjectKey, rv: u64) -> Option<&'a Self> {
         let first = history.partition_point(|entry| entry.rv < rv);
         history.iter().skip(first).take_while(|entry| entry.rv == rv)
-            .find(|entry| &entry.key == key)
+            .find(|entry| entry.key.as_ref() == key)
     }
 
     fn to_event(&self) -> Arc<WatchEvent> {
         Arc::new(WatchEvent {
             rv: self.rv,
-            key: self.key.clone(),
+            key: (*self.key).clone(),
             event: self.event,
             object: serde_json::from_slice(&self.object).unwrap_or(Value::Null),
         })
@@ -303,6 +303,9 @@ struct Compaction {
 #[derive(Debug, Clone, Default)]
 pub struct StoreStats {
     pub objects: usize,
+    /// Current compact JSON and any separate API projections. History can
+    /// share these buffers, so the two gauges must not be added together.
+    pub object_bytes: usize,
     pub resource_version: u64,
     pub wal_records: usize,
     pub wal_bytes: u64,
@@ -329,6 +332,10 @@ struct Stored {
 }
 
 impl Stored {
+    fn bytes(&self) -> usize {
+        self.json.len() + self.api_json.as_ref().map_or(0, |json| json.len())
+    }
+
     fn new(key: &ObjectKey, obj: &Value) -> Self {
         Self::with_json(key, obj, resource_version(obj).unwrap_or(0), serde_json::to_vec(obj).unwrap_or_default().into())
     }
@@ -372,7 +379,16 @@ fn index_slices(objects: &BTreeMap<ObjectKey, Stored>) -> SliceIndex {
         .collect()
 }
 
+fn index_isolation(objects: &BTreeMap<ObjectKey, Stored>) -> HashSet<String> {
+    objects.range(range_start("", "namespaces", None)..)
+        .take_while(|(key, _)| key.group.is_empty() && key.resource == "namespaces")
+        .filter(|(_, stored)| super::isolation::isolated(&stored.value()))
+        .map(|(key, _)| key.name.clone()).collect()
+}
+
 struct Inner {
+    isolated: HashSet<String>,
+    object_bytes: usize,
     objects: BTreeMap<ObjectKey, Stored>,
     slices: SliceIndex,
     rv: u64,
@@ -455,6 +471,10 @@ pub struct Store {
     committed: tokio::sync::Notify,
     /// Local generation of the APF configuration snapshot.
     apf_changes: tokio::sync::watch::Sender<u64>,
+    pub(super) api_services: tokio::sync::watch::Sender<()>,
+    pub(super) api_backends: tokio::sync::watch::Sender<()>,
+    pub(super) delegated_services: Mutex<HashSet<(String,String)>>,
+    pub(super) server_endpoints: tokio::sync::watch::Sender<()>,
     rbac_generation: AtomicU64,
 }
 
@@ -490,6 +510,8 @@ impl Store {
         let (objects, rv, wal) = match data_dir {
             None => (BTreeMap::new(), 0, None),
             Some(dir) => {
+                use crate::compatibility::{self, Storage};
+                compatibility::check_data_dir(dir)?;
                 std::fs::create_dir_all(dir)
                     .with_context(|| format!("failed to create {}", dir.display()))?;
                 super::server::restrict_private_dir(dir);
@@ -510,13 +532,18 @@ impl Store {
                             .with_context(|| format!("failed to open {}", path.display()));
                     }
                 };
+                let storage = if encryption.is_some() { Storage::WalPolicy } else { Storage::Wal };
+                compatibility::record(dir, storage, false)?;
                 let wal = write_compacted(path, &objects, rv, encryption, lock)?;
+                compatibility::record(dir, storage, true)?;
                 (objects, rv, Some(wal))
             }
         };
         let (events, _) = broadcast::channel(FEED_CAPACITY);
         Ok(Self {
             inner: Mutex::new(Inner {
+                object_bytes: objects.values().map(Stored::bytes).sum(),
+                isolated: index_isolation(&objects),
                 slices: index_slices(&objects),
                 objects,
                 rv,
@@ -531,6 +558,10 @@ impl Store {
             replicator: OnceLock::new(),
             committed: tokio::sync::Notify::new(),
             apf_changes: tokio::sync::watch::Sender::new(0),
+            api_services: tokio::sync::watch::Sender::new(()),
+            api_backends: tokio::sync::watch::Sender::new(()),
+            delegated_services: Mutex::default(),
+            server_endpoints: tokio::sync::watch::Sender::new(()),
             rbac_generation: AtomicU64::new(0),
         })
     }
@@ -557,6 +588,7 @@ impl Store {
         let inner = self.inner.lock().unwrap();
         StoreStats {
             objects: inner.objects.len(),
+            object_bytes: inner.object_bytes,
             resource_version: inner.rv,
             wal_records: inner.wal.as_ref().map_or(0, |w| w.records),
             wal_bytes: inner.wal.as_ref().map_or(0, |w| w.bytes),
@@ -698,7 +730,7 @@ impl Store {
         let inner = self.inner.lock().unwrap();
         inner.objects.get(key)?;
         Some(inner.history.iter().rev()
-            .find(|entry| entry.key == *key && entry.event == EventType::Added)
+            .find(|entry| entry.key.as_ref() == key && entry.event == EventType::Added)
             .map_or(inner.history_floor, |entry| entry.rv.max(inner.history_floor)))
     }
 
@@ -706,7 +738,7 @@ impl Store {
         self.inner.lock().unwrap().history.iter()
             .rev()
             .take_while(|event| event.rv > after)
-            .find(|event| event.rv <= through && event.key == *key && event.event == EventType::Deleted)
+            .find(|event| event.rv <= through && event.key.as_ref() == key && event.event == EventType::Deleted)
             .map(|event| event.rv)
     }
 
@@ -785,6 +817,13 @@ impl Store {
         self.values(group, resource, namespace).0.any(|object| matches(&object))
     }
 
+    /// None checks a cluster-wide request. Never scan or decode every
+    /// Namespace to authorize a list or deliver a watch event.
+    pub(super) fn isolated(&self, namespace: Option<&str>) -> bool {
+        let inner = self.inner.lock().unwrap();
+        namespace.map_or_else(|| !inner.isolated.is_empty(), |ns| inner.isolated.contains(ns))
+    }
+
     pub(super) fn has_resource_in_namespace(&self, group: &str, resource: &str, namespace: &str) -> bool {
         self.inner.lock().unwrap().objects
             .range(range_start(group, resource, Some(namespace))..)
@@ -840,6 +879,20 @@ impl Store {
             inner.objects.get(key)?.json.clone()
         };
         serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Snapshot the requested keys and check the guards at one store revision.
+    pub(crate) fn guarded_snapshot<'a, const N: usize>(
+        &self, keys: [ObjectKey; N], guards: impl Iterator<Item = &'a RevisionGuard>,
+    ) -> Option<[Option<Value>; N]> {
+        let objects = {
+            let inner = self.inner.lock().unwrap();
+            if !guards_hold(&inner, guards) {
+                return None;
+            }
+            keys.map(|key| inner.objects.get(&key).map(|stored| stored.json.clone()))
+        };
+        Some(objects.map(|object| object.and_then(|bytes| serde_json::from_slice(&bytes).ok())))
     }
 
     /// Every key in a namespace, across all resources (namespace deletion).
@@ -1105,6 +1158,8 @@ impl Store {
             let stored = Stored::new(&k, &v);
             (k, stored)
         }).collect();
+        inner.object_bytes = inner.objects.values().map(Stored::bytes).sum();
+        inner.isolated = index_isolation(&inner.objects);
         inner.slices = index_slices(&inner.objects);
         inner.rv = rv;
         inner.external_crds_rv = rv;
@@ -1112,6 +1167,9 @@ impl Store {
         inner.history_floor = rv;
         inner.history_bytes = 0;
         inner.events = broadcast::channel(FEED_CAPACITY).0;
+        self.api_services.send_replace(());
+        self.api_backends.send_replace(());
+        self.server_endpoints.send_replace(());
         self.apf_changes.send_modify(|generation| *generation += 1);
         self.rbac_generation.fetch_add(1, Ordering::Release);
         drop(inner);
@@ -1160,16 +1218,13 @@ impl Store {
         event: EventType,
     ) -> Result<Value, StoreError> {
         let rv = inner.rv + 1;
-        let event_before = super::events::peer(&key).map(|peer| {
-            let before = Self::event_rows(inner, &key, &peer);
-            (peer, before)
-        });
+        let Some(peer) = super::events::peer(&key) else {
+            return self.commit_at(inner, key, object, event, rv);
+        };
+        let before = Self::event_rows(inner, &key, &peer);
         let stored = self.commit_at(inner, key.clone(), object, event, rv)?;
-        if let Some((peer, before)) = event_before {
-            let after = Self::event_rows(inner, &key, &peer);
-            Self::publish_logical_events(inner, rv, Self::logical_event_changes(&key, before, after, rv));
-        }
-        Self::trim_history(inner);
+        let after = Self::event_rows(inner, &key, &peer);
+        Self::publish_logical_events(inner, rv, Self::logical_event_changes(&key, before, after, rv));
         Ok(stored)
     }
 
@@ -1215,7 +1270,6 @@ impl Store {
             // in its watch can advertise this batch's revision.
             logical.sort_by_key(|(_, event, _)| *event != EventType::Invalidated);
             Self::publish_logical_events(&mut inner, revision, logical);
-            Self::trim_history(&mut inner);
         }
         let advanced = inner.rv > before;
         drop(inner);
@@ -1265,12 +1319,55 @@ impl Store {
                 }
             }
         }
-        let previous_rv = if event == EventType::Deleted {
-            inner.objects.remove(&key);
-            None
+        let previous = if event == EventType::Deleted {
+            inner.objects.remove(&key)
         } else {
-            inner.objects.insert(key.clone(), Stored::with_json(&key, &stored, rv, json.clone())).map(|old| old.rv)
+            let current = Stored::with_json(&key, &stored, rv, json.clone());
+            inner.object_bytes += current.bytes();
+            inner.objects.insert(key.clone(), current)
         };
+        match (key.group.as_str(), key.resource.as_str()) {
+            ("apiregistration.k8s.io", "apiservices") => {
+                if event != EventType::Modified || previous.as_ref().is_none_or(|old| {
+                    let old = old.value();
+                    old["spec"] != stored["spec"] || old["metadata"]["uid"] != stored["metadata"]["uid"]
+                }) {
+                    self.api_services.send_replace(());
+                }
+            }
+            ("", "services" | "endpoints") | ("discovery.k8s.io", "endpointslices") => {
+                if self.api_backends.receiver_count() != 0 {
+                    let services = self.delegated_services.lock().unwrap();
+                    let referenced = |name: &str| services.contains(&(key.namespace.clone(), name.to_owned()));
+                    let relevant = if key.resource == "endpointslices" {
+                        referenced(super::service::endpoint_slice_service(&stored))
+                            || previous.as_ref().is_some_and(|old| referenced(super::service::endpoint_slice_service(&old.value())))
+                    } else {
+                        referenced(&key.name)
+                    };
+                    if relevant { self.api_backends.send_replace(()); }
+                }
+                if key.namespace == "default" && key.name == "kubernetes" {
+                    self.server_endpoints.send_replace(());
+                }
+            }
+            ("coordination.k8s.io", "leases") if key.namespace == "kube-system"
+                && key.name.starts_with(super::server::SERVER_LEASE_PREFIX) => {
+                self.server_endpoints.send_replace(());
+            }
+            _ => {}
+        }
+        let previous_rv = previous.and_then(|old| {
+            inner.object_bytes -= old.bytes();
+            (event != EventType::Deleted).then_some(old.rv)
+        });
+        if key.group.is_empty() && key.resource == "namespaces" {
+            if event != EventType::Deleted && super::isolation::isolated(&stored) {
+                inner.isolated.insert(key.name.clone());
+            } else {
+                inner.isolated.remove(&key.name);
+            }
+        }
         if key.group == super::apf::GROUP {
             self.apf_changes.send_modify(|generation| *generation += 1);
         }
@@ -1306,17 +1403,30 @@ impl Store {
         Ok(stored)
     }
 
-    fn trim_history(inner: &mut Inner) {
-        while inner.history.len() > HISTORY_CAPACITY || inner.history_bytes > HISTORY_MAX_BYTES {
+    fn publish(inner: &mut Inner, key: ObjectKey, event: EventType, rv: u64, previous_rv: Option<u64>, object: &Value, json: Arc<[u8]>) {
+        // Evict before pushing. Pushing a 4097th entry would double the
+        // deque's allocation permanently, even for a short burst of writes.
+        while inner.history.len() >= HISTORY_CAPACITY || inner.history_bytes + json.len() > HISTORY_MAX_BYTES {
             let Some(old) = inner.history.pop_front() else { break };
             inner.history_bytes -= old.object.len();
             inner.history_floor = old.rv;
         }
-    }
-
-    fn publish(inner: &mut Inner, key: ObjectKey, event: EventType, rv: u64, previous_rv: Option<u64>, object: &Value, json: Arc<[u8]>) {
-        inner.history_bytes += json.len();
-        inner.history.push_back(HistoryEntry { rv, key: key.clone(), event, previous_rv, object: json });
+        if json.len() > HISTORY_MAX_BYTES {
+            inner.history_floor = rv;
+        } else {
+            // Normally each revision occupies one slot. External batches,
+            // skipped revisions and logical Events can invalidate the hint.
+            // Only share an exact match, with no scan or extra key cache.
+            let shared = previous_rv.and_then(|prev| {
+                let distance = usize::try_from(rv.checked_sub(prev)?).ok()?;
+                let prior = inner.history.get(inner.history.len().checked_sub(distance)?)?;
+                (prior.rv == prev && prior.key.as_ref() == &key).then(|| prior.key.clone())
+            });
+            inner.history_bytes += json.len();
+            inner.history.push_back(HistoryEntry {
+                rv, key: shared.unwrap_or_else(|| Arc::new(key.clone())), event, previous_rv, object: json,
+            });
+        }
         let _ = inner.events.send(Arc::new(WatchEvent { rv, key, event, object: object.clone() }));
     }
 
@@ -1906,6 +2016,27 @@ mod tests {
     }
 
     #[test]
+    fn compact_bytes_follow_replacement_replay_and_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(Some(dir.path())).unwrap();
+        store.create(key("a"), cm("a")).unwrap();
+        let mut changed = cm("a");
+        changed["data"] = json!({"message": "a longer payload"});
+        let updated = store.update(key("a"), changed, None).unwrap();
+        let size = serde_json::to_vec(&updated).unwrap().len();
+        assert_eq!(store.stats().object_bytes, size);
+        drop(store);
+        let store = Store::open(Some(dir.path())).unwrap();
+        assert_eq!(store.stats().object_bytes, size);
+        store.delete(&key("a"), None).unwrap();
+        assert_eq!(store.stats().object_bytes, 0);
+        assert_ne!(store.stats().history_bytes, 0);
+        store.restore(vec![(key("a"), updated)], 5);
+        assert_eq!(store.stats().object_bytes, size);
+        assert_eq!(store.stats().history_bytes, 0);
+    }
+
+    #[test]
     fn crud_and_resource_versions() {
         let store = Store::open(None).unwrap();
         let a = store.create(key("a"), cm("a")).unwrap();
@@ -1949,6 +2080,35 @@ mod tests {
         let only_a = store.subscribe_for(Some(0), |k| k.name == "a").unwrap();
         let names: Vec<_> = only_a.backlog.iter().map(|e| e.key.name.clone()).collect();
         assert_eq!(names, vec!["a"]);
+    }
+
+    #[test]
+    fn hot_keys_share_history_without_shortening_replay() {
+        let store = Store::open(None).unwrap();
+        for name in ["a", "b"] {
+            store.create(key(name), cm(name)).unwrap();
+        }
+        for i in 0..HISTORY_CAPACITY {
+            let name = if i % 2 == 0 { "a" } else { "b" };
+            store.update(key(name), cm(name), None).unwrap();
+        }
+        {
+            let inner = store.inner.lock().unwrap();
+            assert_eq!(inner.history.len(), HISTORY_CAPACITY);
+            assert_eq!(inner.history.capacity(), HISTORY_CAPACITY);
+            assert_eq!(inner.history_floor, 2);
+            for (i, entry) in inner.history.iter().enumerate() {
+                assert!(Arc::ptr_eq(&entry.key, &inner.history[i % 2].key));
+                assert_eq!(entry.rv, i as u64 + 3);
+            }
+        }
+        assert!(matches!(store.subscribe(Some(1)), Err(StoreError::Gone)));
+        let replay = store.subscribe_for(Some(2), |k| k.name == "b").unwrap();
+        assert_eq!(replay.backlog.len(), HISTORY_CAPACITY / 2);
+        for event in &replay.backlog {
+            assert_eq!(event.key, key("b"));
+            assert_eq!(resource_version(&event.object), Some(event.rv));
+        }
     }
 
     #[test]

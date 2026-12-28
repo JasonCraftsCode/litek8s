@@ -1,0 +1,77 @@
+{
+  "merged_sha256": "3a0e5d60bf29c7bc24003acf92a1890db4b90571d77a1a73d43778e12b423405",
+  "training": {
+    "base": {
+      "instrumented_sha256": "2480d71d8a8080de7cf7fa6b289f85adcba33f07d4721843cb60937ea748af6a",
+      "server_profraw_sha256": "7de6a6faf904bfa671e66e9a42061c6c73105208beb71e23a7ab02659c03e1b6",
+      "probe": "_RNvNtNtCsimru7GnEmt1_7litek8s4kube7managed12builtin_name",
+      "max_training_block_count": 62172
+    },
+    "candidate": {
+      "instrumented_sha256": "f7e1d83d5e0a3ef1d934fbdfc0bc06f9848466611967bfc547c2f89f570040d2",
+      "server_profraw_sha256": "9d23710b22bd689123be136bd596be3d6ede506f5d3b1b5715c3665ee00e004d",
+      "probe": "_RNvNtNtCsimru7GnEmt1_7litek8s4kube7managed12builtin_name",
+      "max_training_block_count": 61934
+    }
+  },
+  "candidate_training_tree": "ea974491281e37bb3ccefe69c39a677254f32384",
+  "release": {
+    "base": {
+      "revision": "28fdd56c6d751122850a211ed547d6d3c8c6973b",
+      "sha256": {
+        "litek8s": "2df9cf2e3f756f7434bd6d5f9527cc37ec4a63625a8ef1a0c9a96ce58b5a599d",
+        "litek8s-shim": "2e29e3df020032cd99b6b59515a134dea93ebb52bd7c61e2bec9f64e9bbd0960"
+      },
+      "size_bytes": {
+        "litek8s": 43220352,
+        "litek8s-shim": 542696
+      },
+      "probe": "_RNvNtNtCsimru7GnEmt1_7litek8s4kube7managed12builtin_name",
+      "positive_probe_counts": [
+        1892,
+        63917,
+        62172,
+        3946,
+        62025,
+        1892,
+        147,
+        1892
+      ],
+      "hash_mismatch_warnings": 754
+    },
+    "head": {
+      "revision": "ede75e21f8137cbf74eebb1478dcc6521c834abc",
+      "sha256": {
+        "litek8s": "0f850c27b7a9c6d487165750f145fa6cd817c98f96c2d3c4b3d9a983b6e296ad",
+        "litek8s-shim": "7986a42095bfd354abecdf3b899939be54ece16447f89aac12b242feeb8b1f9c"
+      },
+      "size_bytes": {
+        "litek8s": 46288616,
+        "litek8s-shim": 572952
+      },
+      "probe": "_RNvNtNtCsimru7GnEmt1_7litek8s4kube6fields10drop_nulls",
+      "positive_probe_counts": [
+        8007
+      ],
+      "hash_mismatch_warnings": 4671
+    }
+  },
+  "functional_binaries": {
+    "candidate-train": {
+      "litek8s": "f7e1d83d5e0a3ef1d934fbdfc0bc06f9848466611967bfc547c2f89f570040d2",
+      "litek8s-shim": "f9e0ac4505b50d3a8d7b7d7b691f73a9c3a54d791c081a321ec08bf0936b5f71"
+    },
+    "probe": {
+      "litek8s": "1658ef1d0acb1cbc777dfc4687b468b539456ec5ba80fcaee340697e5cafd872",
+      "litek8s-shim": "7986a42095bfd354abecdf3b899939be54ece16447f89aac12b242feeb8b1f9c"
+    },
+    "pre-mac": {
+      "litek8s": "68d895f0bfd1343eb3681df9be17091d2bb01e9487fc389b40e04acdfbeb6115",
+      "litek8s-shim": "7986a42095bfd354abecdf3b899939be54ece16447f89aac12b242feeb8b1f9c"
+    },
+    "latest": {
+      "litek8s": "742886bc2243f59f6742b899a949d4707194653460306c75c93151170ca6da70",
+      "litek8s-shim": "7986a42095bfd354abecdf3b899939be54ece16447f89aac12b242feeb8b1f9c"
+    }
+  }
+}

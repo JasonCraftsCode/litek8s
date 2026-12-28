@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import hashlib
 import http.client
 import json
 import math
@@ -22,11 +23,14 @@ TLS_NAME = "--tls-server-name=kubernetes.default.svc"
 PODS = f"/api/v1/namespaces/{NAMESPACE}/pods?labelSelector=app%3Dweb"
 SERVICE_NAME = f"web.{NAMESPACE}.svc.cluster.local"
 SERVICE_ROUTES = ("dns", "cluster-ip")
+DEFAULT_LIST_SAMPLES = 200
 
 
 class Workload:
-    def __init__(self, directory, kubectl, unit, topology):
+    def __init__(self, directory, kubectl, unit, topology, list_batch=0, list_samples=DEFAULT_LIST_SAMPLES):
         self.directory = pathlib.Path(directory)
+        self.list_batch = list_batch
+        self.list_samples = list_samples
         self.kubectl = [kubectl, "--kubeconfig", str(self.directory / "client.kubeconfig"),
                         "--cache-dir", str(self.directory / "kubectl-cache")]
         if topology == "worker":
@@ -73,7 +77,7 @@ class Workload:
         fields = {}
         for line in raw.splitlines():
             name, _, value = line.partition(":")
-            if name in ("Pss", "Pss_Anon", "Pss_File"):
+            if name in ("Pss", "Pss_Anon", "Pss_File", "Pss_Shmem"):
                 fields[name] = int(value.split()[0])
         return fields
 
@@ -83,6 +87,10 @@ class Workload:
         if len(pids) != count:
             raise RuntimeError(f"expected {count} shims, found {len(pids)}")
         snapshots = []
+        monitor = self.directory / "litek8s-shim"
+        proof = {}
+        if monitor.is_file():
+            proof["shim_sha256"] = hashlib.sha256(monitor.read_bytes()).hexdigest()
         for pid in pids:
             args = self.command("sudo", "cat", f"/proc/{pid}/cmdline").rstrip("\0").split("\0")
             if args[1:2] != ["crun-shim"] or "--bundle" not in args:
@@ -90,9 +98,12 @@ class Workload:
             bundle = pathlib.Path(args[args.index("--bundle") + 1])
             if not bundle.is_relative_to(self.directory / "node"):
                 raise RuntimeError(f"process {pid} belongs to another workload")
+            if proof:
+                # Compare inode identity without faulting executable pages into the monitor.
+                self.command("sudo", "test", f"/proc/{pid}/exe", "-ef", str(monitor))
             snapshots.append(self.pss(pid))
-        return {"count": count, **{field: sum(row[field] for row in snapshots)
-                                  for field in ("Pss", "Pss_File", "Pss_Anon")}}
+        return {"count": count, **proof, **{field: sum(row[field] for row in snapshots)
+                                  for field in ("Pss", "Pss_File", "Pss_Anon", "Pss_Shmem")}}
 
     def unit_cgroup(self):
         group = self.command("systemctl", "show", "-p", "ControlGroup", "--value", self.unit).strip()
@@ -100,7 +111,7 @@ class Workload:
             raise RuntimeError(f"missing systemd cgroup for {self.unit}")
         return pathlib.Path("/sys/fs/cgroup", group.lstrip("/"))
 
-    def latency(self):
+    def latency(self, batch_size=0, expected_items=None):
         config = json.loads(self.k("config", "view", "--minify", "--raw", "-o", "json"))
         cluster = config["clusters"][0]["cluster"]
         user = config["users"][0]["user"]
@@ -116,21 +127,38 @@ class Workload:
         key.unlink()
         api = urllib.parse.urlsplit(cluster["server"])
         samples = []
+        warmups = 20
+        paced = warmups + self.list_samples
+        batch = {}
+        if batch_size:
+            group = self.unit_cgroup()
         with contextlib.closing(http.client.HTTPSConnection(api.hostname, api.port, context=context,
                                                               timeout=5)) as connection:
-            for index in range(220):
+            for index in range(paced + batch_size):
+                if index == paced:
+                    cpu_start = server_cpu_usec(group, self.pid)
+                    batch_start = time.monotonic_ns()
                 start = time.monotonic_ns()
                 connection.request("GET", PODS)
                 response = connection.getresponse()
                 data = response.read()
                 elapsed = (time.monotonic_ns() - start) / 1_000_000
-                if response.status != 200 or not json.loads(data)["items"]:
+                if response.status != 200 or not (items := json.loads(data)["items"]):
                     raise RuntimeError(f"unexpected Pod LIST response: HTTP {response.status}")
-                if index >= 20:
+                if expected_items is not None and len(items) != expected_items:
+                    raise RuntimeError(f"expected {expected_items} Pods, got {len(items)}")
+                if warmups <= index < paced:
                     samples.append(elapsed)
-                time.sleep(0.01)
-        return {"samples": len(samples), "p50_ms": statistics.median(samples),
-                "p99_ms": sorted(samples)[math.ceil(0.99 * len(samples)) - 1]}
+                if index < paced:
+                    time.sleep(0.01)
+            if batch_size:
+                batch = {"batch_requests": batch_size, "batch_ms": (time.monotonic_ns() - batch_start) / 1e6,
+                         "batch_cpu_usec": server_cpu_usec(group, self.pid) - cpu_start}
+        result = {"samples": len(samples), "p50_ms": statistics.median(samples),
+                  "p99_ms": sorted(samples)[math.ceil(0.99 * len(samples)) - 1], **batch}
+        if self.list_samples != DEFAULT_LIST_SAMPLES:
+            result["paced_ms"] = samples
+        return result
 
     def failover(self):
         self.verify_leader()
@@ -203,6 +231,17 @@ class Workload:
                            f"ready={sorted(ready)}, missing={missing}, errors={errors}, converged={converged}")
 
 
+def cpu_usec(group):
+    counters = dict(line.split() for line in (group / "cpu.stat").read_text().splitlines())
+    return int(counters["usage_usec"])
+
+
+def server_cpu_usec(group, pid):
+    if (group / "cgroup.procs").read_text().split() != [str(pid)]:
+        raise RuntimeError("expected only the measured server in the LIST cgroup")
+    return cpu_usec(group)
+
+
 def service_errors(lines):
     return sum(line.endswith(" error") for line in lines)
 
@@ -249,6 +288,48 @@ def exercise_shims(work, node):
     one = work.shim_memory(1)
     launch(1, 8)
     return {"shims": {"one": one, "eight": work.shim_memory(8)}}
+
+
+def capacity(work):
+    """Measure one warm node at fixed Pod counts and after deletion."""
+    server = work.unit_cgroup()
+    shims = pathlib.Path("/sys/fs/cgroup/litek8s/shims")
+    samples = []
+    previous = 0
+    for count in (1, 5, 20):
+        started = time.monotonic()
+        work.apply(*(object_("Pod", f"idle-{n}", {
+            "terminationGracePeriodSeconds": 1,
+            "containers": [{"name": "idle", "image": IMAGE, "imagePullPolicy": "Never",
+                            "command": ["sleep", "900"]}],
+        }, namespace=NAMESPACE, labels={"app": "web"}) for n in range(previous, count)))
+        work.in_namespace("wait", "--for=condition=Ready", "pods", "--all", "--timeout=75s")
+        ready_ms = (time.monotonic() - started) * 1000
+        previous = count
+        time.sleep(3)
+        before = work.shim_memory(count)
+        started = time.monotonic()
+        server_before = server_cpu_usec(server, work.pid)
+        shims_before = cpu_usec(shims)
+        time.sleep(15)
+        shims_delta = cpu_usec(shims) - shims_before
+        server_delta = server_cpu_usec(server, work.pid) - server_before
+        duration = time.monotonic() - started
+        after = work.shim_memory(count)
+        if before.get("shim_sha256") != after.get("shim_sha256") or not after.get("shim_sha256"):
+            raise RuntimeError("capacity requires the same standalone monitor throughout")
+        if min(server_delta, shims_delta) < 0:
+            raise RuntimeError("CPU counter reset during idle window")
+        samples.append(dict(pods=count, ready_ms=ready_ms, idle_s=duration,
+                            server_cpu_us=server_delta, shim_cpu_us=shims_delta, server=work.pss(),
+                            shims=after, cgroup_bytes=int((server / "memory.current").read_text()),
+                            list_pods=work.latency(work.list_batch or 1000, expected_items=count)))
+    work.in_namespace("delete", "pods", "--all", "--timeout=75s")
+    time.sleep(15)
+    work.shim_memory(0)
+    if json.loads(work.in_namespace("get", "pods", "-o", "json"))["items"]:
+        raise RuntimeError("Pods remained after deletion")
+    return {"steps": samples, "after_delete": work.pss()}
 
 
 def install_training_policy(work):
@@ -351,17 +432,15 @@ def exercise(work, stage, topology, tag, nodes):
     time.sleep(8)
     group = work.unit_cgroup()
 
-    def cpu_usec():
-        counters = dict(line.split() for line in (group / "cpu.stat").read_text().splitlines())
-        return int(counters["usage_usec"])
-
     started = time.monotonic_ns()
-    cpu_before = cpu_usec()
+    cpu_before = cpu_usec(group)
     time.sleep(15)
-    cpu_after = cpu_usec()
+    cpu_after = cpu_usec(group)
     elapsed_ns = time.monotonic_ns() - started
     results = {
         "tag": tag, "stage": stage, "topology": topology, "nodes": nodes,
+        "mem_available_kib": int(next(row.split()[1] for row in pathlib.Path("/proc/meminfo").read_text().splitlines()
+                                      if row.startswith("MemAvailable:"))),
         "idle_pss_kib": work.pss(),
         "idle_cpu_core_pct": 100_000 * (cpu_after - cpu_before) / elapsed_ns,
         "idle_cgroup_bytes": int((group / "memory.current").read_text()),
@@ -444,7 +523,7 @@ wait
             results["admission_policy"] = NAMESPACE
             results["resized_pods"] = train_resize(work, pods)
         if topology != "worker":
-            results["list_pods"] = work.latency()
+            results["list_pods"] = work.latency(work.list_batch)
 
         def upgrade():
             work.in_namespace("set", "env", "deployment/web", "VERSION=v2")
@@ -494,10 +573,19 @@ wait
 
 
 def main():
-    directory, kubectl, unit, stage, topology, tag = sys.argv[1:]
-    work = Workload(directory, kubectl, unit, topology)
+    directory, kubectl, unit, stage, topology, tag, *extra = sys.argv[1:]
+    list_batch = int(extra[0]) if extra else 0
+    if not 0 <= list_batch <= 100_000:
+        raise ValueError("expected an optional Pod LIST batch size between 0 and 100000")
+    list_samples = int(extra[1]) if len(extra) > 1 else DEFAULT_LIST_SAMPLES
+    if len(extra) > 2 or not DEFAULT_LIST_SAMPLES <= list_samples <= 10_000:
+        raise ValueError("expected 200 to 10000 paced Pod LIST samples")
+    work = Workload(directory, kubectl, unit, topology, list_batch, list_samples)
+    verify_binary = list_batch or list_samples != DEFAULT_LIST_SAMPLES or topology == "capacity"
+    if verify_binary:
+        work.command("sudo", "test", f"/proc/{work.pid}/exe", "-ef", work.directory / "litek8s")
     expected_nodes = {
-        "shim": ["pgo1"], "worker": ["pgo1", "pgo2"], "single": ["pgo1"],
+        "shim": ["pgo1"], "worker": ["pgo1", "pgo2"], "single": ["pgo1"], "capacity": ["pgo1"],
         "leader": ["pgo1", "pgo2", "pgo3"], "follower": ["pgo1", "pgo2", "pgo3"],
     }
     nodes = work.wait_for_nodes(len(expected_nodes[topology]))
@@ -505,7 +593,9 @@ def main():
         raise RuntimeError(f"unexpected Kubernetes Nodes for {topology}: {nodes}")
     work.k("create", "namespace", NAMESPACE)
     try:
-        if topology == "shim" and stage != "warm":
+        if topology == "capacity":
+            result = {"tag": tag, "stage": stage, "topology": topology, "nodes": nodes, **capacity(work)}
+        elif topology == "shim" and stage != "warm":
             result = {"tag": tag, "stage": stage, "topology": topology, "nodes": nodes, **exercise_shims(work, nodes[0])}
         else:
             result = exercise(work, stage, topology, tag, nodes)
@@ -513,6 +603,8 @@ def main():
         work.in_namespace("delete", "deployments", "--all", "--cascade=foreground", "--timeout=90s")
         work.in_namespace("delete", "pods", "--all", "--timeout=90s")
         work.k("delete", "namespace", NAMESPACE, "--timeout=90s")
+    if verify_binary:
+        result["binary_sha256"] = work.command("sha256sum", work.directory / "litek8s").split()[0]
     print(json.dumps(result), flush=True)
 
 

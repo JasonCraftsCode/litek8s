@@ -36,6 +36,8 @@ def arguments():
     parser.add_argument("--seed", type=int, default=int(time.time()), help="Ginkgo random seed")
     parser.add_argument("--non-conformance", choices=nonconformance.suites(),
                         help="require every spec in this profile-specific suite to pass")
+    parser.add_argument("--spec18-baseline", type=Path, metavar="BINARY",
+                        help="verify the pre-policy A binary and explicit plugin flags in each Spec 12 VM")
     parser.add_argument("--focus", help="Ginkgo focus regex")
     parser.add_argument("--skip", default="", help="Ginkgo skip regex")
     parser.add_argument("--no-serial", action="store_true", help="omit the serial phase")
@@ -46,6 +48,9 @@ def arguments():
     for key in ("revision", "build-flags", "runtime", "network-profile"):
         parser.add_argument(f"--{key}", help="cluster build or profile metadata, required to qualify")
     args = parser.parse_args()
+    if args.spec18_baseline and (not args.non_conformance or args.list_only
+                                 or args.revision != nonconformance.BASELINE):
+        parser.error("--spec18-baseline requires live --non-conformance and the full Spec 18 A revision")
     if args.version not in RELEASES:
         parser.error(f"no pinned release for {args.version}")
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", args.target):
@@ -173,13 +178,13 @@ def preflight(binary, args, out):
     return selection
 
 
-def cluster_metadata(kubectl, kubeconfig, out, profile=None):
+def cluster_metadata(kubectl, kubeconfig, out, profile=None, baseline=None):
     command = [kubectl, f"--kubeconfig={kubeconfig}", "--request-timeout=20s", "get", "nodes", "-o", "json"]
     with (out / "nodes.stderr").open("wb") as err:
         data = subprocess.check_output(command, stderr=err)
     items = json.loads(data)["items"]
     if profile:
-        nonconformance.verify_fixture(profile, items, kubectl, kubeconfig, out)
+        nonconformance.verify_fixture(profile, items, kubectl, kubeconfig, out, baseline)
     nodes = []
     for item in items:
         info = item["status"].get("nodeInfo", {})
@@ -223,6 +228,7 @@ def main():
         "mode": "list-only" if args.list_only else "qualification" if args.qualify else "diagnostic",
         "suite_version": args.version,
         "non_conformance": args.non_conformance,
+        "spec18_baseline": bool(args.spec18_baseline),
         "checksums": RELEASES[args.version][client],
         "revision": args.revision,
         "build_flags": args.build_flags,
@@ -253,7 +259,7 @@ def main():
                            if args.non_conformance else None)
                 try:
                     run["node_count"], run["node_platforms"] = cluster_metadata(
-                        binary / "kubectl", kubeconfig, out, profile)
+                        binary / "kubectl", kubeconfig, out, profile, args.spec18_baseline)
                     if args.qualify and not run["node_count"]:
                         raise ValueError("qualification requires at least one registered Node")
                 except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as err:

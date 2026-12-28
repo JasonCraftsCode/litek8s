@@ -1,0 +1,239 @@
+--- source/bench/pgo-run.sh	2026-12-26 12:31:31.000000000 -0800
++++ bench/pgo-run.sh	2026-12-16 18:27:04.282793376 -0800
+@@ -37,15 +37,6 @@
+     esac
+     "$vm_tool" key >/dev/null
+     for vm in "${guests[@]}"; do
+-        BENCH_DISK="${BENCH_DISK:-$BUNDLED_VM_DISK}" BENCH_DATA_DISK="$data_disk" \
+-            "$vm_tool" up "$vm" "$(port_of "$vm")" "${PGO_VM_MEM:-$BUNDLED_VM_MEM_MIB}" \
+-            "${PGO_VM_CPUS:-$BUNDLED_VM_CPUS}" "$(ip_of "$vm")"
+-        if [[ $data_disk != none ]]; then
+-            r "$vm" "sudo install -d -o bench -g bench /var/lib/litek8s/core-pgo &&
+-                ln -sfnT /var/lib/litek8s/core-pgo '$guest'"
+-        fi
+-        r "$vm" "mkdir -p '$guest' && command -v crun >/dev/null && command -v iptables >/dev/null" ||
+-            r "$vm" 'sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq crun iptables'
+         r "$vm" "cd '$guest' && bash -s -- '$(ip_of "$vm")'" <<'SH'
+ set -euo pipefail
+ ip=$1
+@@ -149,6 +140,7 @@
+ if [[ "$vm" != pgo1 ]]; then
+     join_env="EnvironmentFile=$dir/join.env"
+ fi
++if [[ $stage == warm ]]; then sudo install -d -m700 /run/pgo-warm; args+=(--docker-socket=/run/pgo-warm/docker.sock); fi
+ profile=
+ microvm_profile=
+ microvm_exits=
+@@ -365,6 +357,11 @@
+                 r "$vm" "umask 077; cat > '$case_dir/join.env'"
+         fi
+         start_node "$vm"
++        r "$vm" "sudo test '$case_dir/litek8s' -ef /proc/\$(systemctl show '$unit' -p MainPID --value)/exe"
++        r "$vm" "cd '$case_dir' && sha256sum litek8s litek8s-shim" >> "$build/results/$tag.$vm.sha256"
++        if [[ $stage == warm ]]; then
++            r "$vm" "bash -s -- '$case_dir'" < "$here/../preload" >&2
++        fi
+     done
+     if [[ $topology == worker ]]; then
+         r pgo1 "cat '$case_dir/client.kubeconfig'" |
+--- source/bench/vm.sh	2026-12-26 12:31:31.000000000 -0800
++++ bench/vm.sh	2026-12-16 18:26:13.396107806 -0800
+@@ -228,7 +228,7 @@
+     -name "$name" -smp "$cpus" -m "$mem" \
+     "${root_drive[@]}" \
+     -drive if=virtio,format=raw,readonly=on,file="$dir/seed.iso" \
+-    -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:22" -device virtio-net-pci,netdev=n0,mac=52:54:00:12:34:56 \
++    -netdev "user,id=n0,restrict=on,hostfwd=tcp:127.0.0.1:$port-:22" -device virtio-net-pci,netdev=n0,mac=52:54:00:12:34:56 \
+     ${lan[@]+"${lan[@]}"} \
+     ${data_drive[@]+"${data_drive[@]}"} \
+     -device virtio-rng-pci \
+--- source/bench/node/microvm_pgo.py	2026-12-26 12:31:31.000000000 -0800
++++ bench/node/microvm_pgo.py	2026-12-16 18:57:13.167389230 -0800
+@@ -519,6 +519,13 @@
+     steady = idle_and_loaded(work, initial, vms)
+     address = work.in_namespace("get", "service", APP, "-o", "jsonpath={.spec.clusterIP}")
+     before_service = await_service(address, "v1", initial)
++    if args.runtime == "dedicated":
++        # A dedicated surge needs two 320 MiB reservations on one 512 MiB host.
++        return {"tag": args.tag, "stage": args.stage, "topology": args.topology, "cache": args.cache,
++                "replicas": args.replicas, "vm_count": len(vms), "image_pull_events": image_pull_events(work, args.cache),
++                **ready_summary(elapsed for _, elapsed in initial.values()), "evidence": rows,
++                "provenance": provenance(work, args, initial, vms), "baseline": baseline, **steady,
++                "before_service": before_service}
+     agent_cgroup = work.unit_cgroup()
+     initial_pods = [pod for pod, _ in initial.values()]
+     samples = [rollout_sample(agent_cgroup, initial_pods, [], 0)]
+@@ -674,6 +681,11 @@
+     finally:
+         try:
+             if args.stage == "train":
++                # Allow CPU for the LLVM counter export after all workload checks.
++                for quota in CGROUPS.glob("*/cpu.max"):
++                    print("training export", quota, quota.read_text().strip(), file=__import__("sys").stderr)
++                    quota.write_text("100000 100000")
++                    print("export quota", quota.read_text().strip(), file=__import__("sys").stderr)
+                 work.in_namespace("delete", "pods", "--all", "--timeout=150s", timeout=160)
+             else:
+                 work.in_namespace("delete", f"deployment/{APP}", "--ignore-not-found", "--cascade=foreground",
+--- source/bench/node/pgo_workload.py	2026-12-26 12:31:31.000000000 -0800
++++ bench/node/pgo_workload.py	2026-12-26 12:37:41.705198505 -0800
+@@ -108,7 +108,7 @@
+             raise RuntimeError(f"missing systemd cgroup for {self.unit}")
+         return pathlib.Path("/sys/fs/cgroup", group.lstrip("/"))
+
+-    def latency(self):
++    def latency(self, cpu_point, cpu_span):
+         config = json.loads(self.k("config", "view", "--minify", "--raw", "-o", "json"))
+         cluster = config["clusters"][0]["cluster"]
+         user = config["users"][0]["user"]
+@@ -127,6 +127,8 @@
+         with contextlib.closing(http.client.HTTPSConnection(api.hostname, api.port, context=context,
+                                                               timeout=5)) as connection:
+             for index in range(220):
++                if index == 20:
++                    fixed_start = cpu_point()
+                 start = time.monotonic_ns()
+                 connection.request("GET", PODS)
+                 response = connection.getresponse()
+@@ -137,7 +139,9 @@
+                 if index >= 20:
+                     samples.append(elapsed)
+                 time.sleep(0.01)
+-        return {"samples": len(samples), "p50_ms": statistics.median(samples),
++            fixed_end = cpu_point()
++        return {"fixed_cpu": {"kind": "LIST pods", "count": len(samples), **cpu_span(fixed_start, fixed_end)},
++                "samples": len(samples), "p50_ms": statistics.median(samples),
+                 "p99_ms": sorted(samples)[math.ceil(0.99 * len(samples)) - 1]}
+
+     def failover(self):
+@@ -229,7 +233,21 @@
+     return (time.monotonic() - start) * 1000
+
+
+-def exercise_shims(work, node):
++def exercise_shims(work, node, stage):
++    def steady(count):
++        result = work.shim_memory(count)
++        if stage != "train":
++            stats = pathlib.Path("/sys/fs/cgroup/litek8s/shims/cpu.stat")
++            def point():
++                return time.monotonic_ns(), int(dict(line.split() for line in stats.read_text().splitlines())["usage_usec"])
++            t, c = point()
++            time.sleep(15)
++            t1, c1 = point()
++            result.update(log_writer_cpu_usec=c1-c, log_writer_ns=t1-t,
++                          log_writer_cpu_core_pct=100000*(c1-c)/(t1-t))
++            work.shim_memory(count)
++        return result
++
+     def launch(start, stop):
+         work.apply(*(object_("Pod", f"shim-{n}", {
+             "nodeName": node,
+@@ -254,9 +272,9 @@
+                 raise RuntimeError(f"shim-{n} logs did not contain both output streams")
+
+     launch(0, 1)
+-    one = work.shim_memory(1)
++    one = steady(1)
+     launch(1, 8)
+-    return {"shims": {"one": one, "eight": work.shim_memory(8)}}
++    return {"shims": {"one": one, "eight": steady(8)}}
+
+
+ def install_training_policy(work):
+@@ -363,6 +381,18 @@
+         counters = dict(line.split() for line in (group / "cpu.stat").read_text().splitlines())
+         return int(counters["usage_usec"])
+
++    def cpu_point():
++        return time.monotonic_ns(), cpu_usec()
++
++    def cpu_span(begin, end):
++        ns, us = end[0] - begin[0], end[1] - begin[1]
++        assert ns > 0 and us >= 0
++        return {"elapsed_ns": ns, "cpu_usec": us, "cpu_core_pct": 100_000 * us / ns}
++
++    def available_kib():
++        return int(next(line for line in pathlib.Path("/proc/meminfo").read_text().splitlines()
++                        if line.startswith("MemAvailable:")).split()[1])
++
+     started = time.monotonic_ns()
+     cpu_before = cpu_usec()
+     time.sleep(15)
+@@ -373,6 +403,10 @@
+         "idle_pss_kib": work.pss(),
+         "idle_cpu_core_pct": 100_000 * (cpu_after - cpu_before) / elapsed_ns,
+         "idle_cgroup_bytes": int((group / "memory.current").read_text()),
++        "idle_memavailable_kib": available_kib(),
++        "idle_cpu_usec": cpu_after - cpu_before,
++        "idle_cpu_ns_window": elapsed_ns,
++        "unit_cgroup": str(group),
+     }
+     if (startup := work.directory / "startup-us").exists():
+         api_us, node_us = map(int, startup.read_text().split())
+@@ -397,8 +431,12 @@
+     samples = []
+     stop = threading.Event()
+
++    active_cpu = [cpu_point()]
++    available = []
+     def sample():
+         while not stop.is_set():
++            active_cpu.append(cpu_point())
++            available.append(available_kib())
+             samples.append(work.pss())
+             stop.wait(0.5)
+
+@@ -452,7 +490,8 @@
+             results["admission_policy"] = NAMESPACE
+             results["resized_pods"] = train_resize(work, pods)
+         if topology != "worker":
+-            results["list_pods"] = work.latency()
++            results["list_pods"] = work.latency(cpu_point, cpu_span)
++            results["fixed_cpu"] = results["list_pods"].pop("fixed_cpu")
+
+         def upgrade():
+             work.in_namespace("set", "env", "deployment/web", "VERSION=v2")
+@@ -482,6 +521,13 @@
+     finally:
+         stop.set()
+         thread.join()
++    active_cpu.append(cpu_point())
++    results["workload_cpu"] = cpu_span(active_cpu[0], active_cpu[-1])
++    results["cpu_samples"] = active_cpu
++    results["peak_cpu_core_pct"] = max(cpu_span(i, j)["cpu_core_pct"]
++                                        for i, j in zip(active_cpu, active_cpu[1:])
++                                        if j[0] - i[0] >= 400_000_000)
++    results["min_memavailable_kib"] = min(available)
+     results["settled_pss_kib"] = work.pss()
+     results["peak_pss_kib"] = max([*samples, results["settled_pss_kib"]], key=lambda s: s["Pss"])
+     results["peak_cgroup_bytes"] = int((group / "memory.peak").read_text())
+@@ -490,6 +536,19 @@
+         raise RuntimeError("a workload image pull entered the benchmark; warm the cache before measuring")
+     if topology in ("leader", "follower"):
+         work.verify_leader()
++    if topology == "worker" and stage != "train":
++        # Follow the local probe on pgo2 via the isolated API. The client
++        # and application containers run outside the measured node unit.
++        fixed_start = cpu_point()
++        times = []
++        for _ in range(40):
++            t0 = time.monotonic_ns()
++            if not work.in_namespace("logs", "probe", "--tail=1").strip():
++                raise RuntimeError("missing worker probe output")
++            times.append((time.monotonic_ns() - t0) / 1e6)
++        results["fixed_cpu"] = {"kind": "probe log tail", "count": len(times),
++                                **cpu_span(fixed_start, cpu_point()),
++                                "p50_ms": statistics.median(times), "p99_ms": max(times)}
+     if topology == "leader" and stage != "train":
+         results["leader_failover_ms"] = work.failover()
+         work.wait_for_service("v2", count + 1)
+@@ -514,7 +573,7 @@
+     work.k("create", "namespace", NAMESPACE)
+     try:
+         if topology == "shim" and stage != "warm":
+-            result = {"tag": tag, "stage": stage, "topology": topology, "nodes": nodes, **exercise_shims(work, nodes[0])}
++            result = {"tag": tag, "stage": stage, "topology": topology, "nodes": nodes, **exercise_shims(work, nodes[0], stage)}
+         else:
+             result = exercise(work, stage, topology, tag, nodes)
+     finally:

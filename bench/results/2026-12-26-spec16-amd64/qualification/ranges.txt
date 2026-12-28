@@ -1,0 +1,8 @@
+100 bytes passed 0 range requests
+4194304 bytes passed 0 range requests
+4194305 bytes passed 2 range requests
+8388608 bytes passed 2 range requests
+8388609 bytes passed 3 range requests
+Rejected truncated as expected
+Rejected offset as expected
+Rejected corrupt as expected

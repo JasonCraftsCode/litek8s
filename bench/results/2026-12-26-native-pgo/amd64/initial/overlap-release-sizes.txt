@@ -1,0 +1,18 @@
+12b7d9f835d72705a6c65e4f6d16eddde8441102c183ca4be57fae53ede2b286  /work/pgo/x86_64-unknown-linux-musl.profdata
+0ff885af7ae295be9716f2eaacda9988342f8129dfaaec86e6d2e558f73380ff  /tmp/control.XXKdBPAd
+Profile overlap information for base_profile: /work/pgo/x86_64-unknown-linux-musl.profdata and test_profile: /tmp/control.XXKdBPAd
+Program level:
+  # of functions overlap: 1
+  # of functions only in test_profile: 170943
+  Edge profile overlap: 0.000%
+  Percentage of Edge profile only in test_profile: 100.000%
+  Edge profile base count sum: 24080971415
+  Edge profile test count sum: 26824605794
+  IndirectCall profile overlap: 0.000%
+  Percentage of IndirectCall profile only in test_profile: 100.000%
+  IndirectCall profile base count sum: 62283127
+  IndirectCall profile test count sum: 59998826
+  MemOP profile overlap: 0.000%
+  Percentage of MemOP profile only in test_profile: 100.000%
+  MemOP profile base count sum: 796331563
+  MemOP profile test count sum: 984343937

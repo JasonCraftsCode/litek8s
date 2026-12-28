@@ -308,7 +308,7 @@ fn flag(s: &Value, k: &str) -> bool {
 impl<'a> Ty<'a> {
     pub(super) fn openapi(s: &'a Value) -> Self {
         let reference = s.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/definitions/"));
-        let schema = reference.and_then(|r| super::openapi::builtin_definitions().get(r)).unwrap_or(s);
+        let schema = reference.and_then(super::openapi::builtin_definition).unwrap_or(s);
         Self::OpenApi(schema)
     }
 
@@ -1302,6 +1302,20 @@ fn prune(merged: &Value, entries: &[Entry], last: &Set, ty: Ty) -> Result<Value,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn openapi_follows_builtin_refs_and_keeps_unknown_schemas() {
+        use crate::kube::openapi::{builtin_definition, builtin_schema};
+
+        let pod = Ty::openapi(builtin_schema("", "v1", "Pod").unwrap());
+        let meta = pod.field("metadata");
+        let expected = builtin_definition("io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta").unwrap();
+        assert!(std::ptr::eq(meta.schema().unwrap(), expected));
+        assert_eq!(meta.field("labels").shape(&json!({})), Shape::Map);
+        assert_eq!(pod.field("spec").field("containers").shape(&json!([])), Shape::Keyed(vec![("name".into(), None)]));
+        let unknown = json!({"$ref":"#/definitions/unknown", "type":"object"});
+        assert!(std::ptr::eq(Ty::openapi(&unknown).schema().unwrap(), &unknown));
+    }
 
     fn req<'a>(manager: &'a str, now: &'a str) -> Request<'a> {
         Request { manager, api_version: "v1", scope: Scope { subresource: "", has_status: false }, now }

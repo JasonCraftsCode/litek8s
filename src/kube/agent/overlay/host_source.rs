@@ -14,7 +14,10 @@ const MARK: &str = "0x20000000/0x20000000";
 pub(super) fn sources(own: Ipv4Addr, peers: &[NodePeer]) -> BTreeMap<Ipv4Addr, &NodePeer> {
     peers.iter().filter_map(|peer| {
         let (net, prefix) = parse_cidr(&peer.pod_cidr)?;
-        PublicKey::parse(&peer.public_key).ok()?;
+        // Spoke destinations have a prefix on the hub instead of a key.
+        if !peer.prefix_only {
+            PublicKey::parse(&peer.public_key).ok()?;
+        }
         ((8..=30).contains(&prefix) && net != own).then_some((net, peer))
     }).collect()
 }

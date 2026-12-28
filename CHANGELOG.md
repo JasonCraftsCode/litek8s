@@ -19,6 +19,81 @@
   to turn off built-in reconciliation. Existing multi-frontend etcd
   clusters keep their stored HPA mode.
 
+The 0.2.30 through 0.2.33 entries below describe upstream releases.
+This checkout includes their changes and keeps the 0.2.29 package version
+for the verified 0.2.28 to 0.2.29 upgrade path.
+
+## 0.2.33
+
+- **A server without a leader no longer spins a core** (#83, #84): the
+  loops that wait for a leader (a write, a linearizable read, a write
+  forwarded to the leader) waited on Raft's metrics channel through a
+  receiver cloned from one openraft never marks as seen, so each wait
+  returned at once. A server cut off from the others (its peers down, no
+  quorum) kept one core at 100% for as long as it stayed alone. It now
+  waits for Raft's state to change, or 200-300 ms, before trying again.
+
+## 0.2.32
+
+- **`litek8s ui` shows every node of a replicated control plane** (#80,
+  #81): the machine reports Home is drawn from
+  (`/litek8s/v1/{cpu,memory,disk}`) came from the answering server's own
+  machine and the agents connected to it, so behind a load balancer the
+  UI listed one node. A server now also asks the other servers for what
+  they measure, in node-name order whichever server answers; one that does
+  not answer is an error row for its node. `?node=<name>` reaches a node
+  connected to another server. Under HA a server's machine reports under
+  its member name.
+
+## 0.2.31
+
+- **Metrics from every server of a replicated control plane** (#75, #76,
+  #77): each API server stores the samples of the node agents connected to
+  it, and queries read only that store, so `litek8s top`, `kubectl top`,
+  PromQL and alert rules saw one node per server, depending on which one
+  answered. A query now asks the other servers for the matching series and
+  merges them with its own; object state, which every server collects from
+  the replicated store, counts once. A server that does not answer within
+  5 s is left out of queries for 15 s; one that answers with an error (its
+  store not open yet, while it starts) is asked again. Under HA a server's
+  own metrics carry its name as `instance`.
+- **Alerts are evaluated by the leader only** (#76): every server evaluated
+  the rules and could send the same notification more than once. Now only
+  the leader evaluates, notifies and writes `ALERTS`; the others forward
+  `/litek8s/v1/alerts` and `/prometheus/api/v1/{rules,alerts}` to it.
+
+## 0.2.30
+
+- **`imagePullPolicy: Always` checks the registry again** (#64): once an
+  image had been pulled, the node agent answered every later pod from the
+  images it had already pulled, so the registry check the runtime
+  implements never ran. A pod on a moving tag (`:main`, and `:latest`,
+  which defaults to `Always`) silently ran the digest cached when the
+  agent first pulled it, until the agent restarted: a `kubectl rollout
+  restart` on a tag that had moved brought up the old image. The check is
+  now made once per container start, so every (re)start picks up a digest
+  pushed since, and a failed check is retried instead of falling back to
+  the image on the node.
+- **The footprint is measured again on every release**: the `footprint`
+  workflow runs `bench/run.sh kube-crun k3s-minimal` in fresh 2 vCPU / 1 GiB
+  guests under qemu+KVM, measuring the release's own published binary
+  against k3s minimal, and weekly on `main`. The memory and CPU tables in
+  [bench/RESULTS.md](bench/RESULTS.md) were measured by hand on v0.2.1 and
+  stayed there while observability, HA, the overlay relay and the MCP server
+  landed in the same binary: CI compared API latency but nothing watched
+  what litek8s takes on a small node.
+- **The published figures are the 0.2.29 ones**: the whole control plane
+  idles at 28.4 MiB against k3s minimal's 637.5, 40.1 MiB with five nginx
+  pods (k3s: 594.1), measured by the workflow on the released binary.
+  README, the docs, the site and the hero all said 23 MiB, from v0.2.1. An
+  A/B with `--authorization-mode=AlwaysAllow` (28.3 MiB) rules out the
+  authn and RBAC that v0.2.1 lacked: the growth is the features since, and
+  a binary that went from 38.3 to 45.4 MiB, which PSS counts.
+- **The benchmark harness authenticates**, so it can measure any release
+  from 0.2.12 on: `bench/node/probe.py` sent no credentials and every
+  request it made was 401 once RBAC was on, and `bench/report.py` now
+  reports the phases that did finish when one dies mid-write.
+
 ## 0.2.29
 
 - **Post-quantum key exchange in TLS**: the TLS stack moves from ring to

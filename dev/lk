@@ -50,12 +50,12 @@ checkout() {
 
 # Let Cargo check freshness when the checkout has used a PGO profile.
 ensure_built() {
-  if [[ ! -x "$BIN" || -n "$(cd "$ROOT" && find src proto openapi build.rs Cargo.toml Cargo.lock dev/cargo -newer "$BIN" -print -quit 2>/dev/null)" ]]; then
+  if [[ ! -x "$BIN" || ! -x "$BIN-ui" || -n "$(cd "$ROOT" && find src proto openapi build.rs Cargo.toml Cargo.lock dev/cargo -newer "$BIN" -print -quit 2>/dev/null)" ]]; then
     echo "dev/lk: building $(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null) (release, $CARGO_BUILD_JOBS jobs)" >&2
   elif [[ ! -f "$ROOT/pgo/$CHECKOUT_TARGET.profdata" && ! -d "$TARGET/pgo-profiles" ]]; then
     return
   fi
-  (cd "$ROOT" && dev/cargo build --release --quiet)
+  (cd "$ROOT" && dev/cargo build --release --quiet --bin litek8s && dev/cargo build --release --quiet --features ui-client --bin litek8s-ui)
 }
 
 build_vm() {

@@ -327,6 +327,8 @@ impl Backend {
             let stream = if let Mode::Multi(options) = mode {
                 backend.snapshot().await?;
                 let base_revision = base.kvs.first().map_or(0, |kv| kv.mod_revision);
+                // Only stage after read-only checks, before creating shared identity.
+                crate::compatibility::record(dir, crate::compatibility::Storage::Etcd, false)?;
                 backend.multi = Some(
                     multi::Multi::open(
                         &backend,
@@ -357,6 +359,9 @@ impl Backend {
                 }
             };
             std::fs::create_dir_all(dir)?;
+            if reacquire {
+                crate::compatibility::record(dir, crate::compatibility::Storage::Etcd, false)?;
+            }
             if !marker_path.exists() {
                 use std::io::Write;
                 let mut file = std::fs::OpenOptions::new()

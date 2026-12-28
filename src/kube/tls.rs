@@ -918,9 +918,10 @@ impl<S> OneMessagePerRecord<S> {
         if !self.splitting {
             // Whatever follows the last record we looked at is passed on as is.
             self.out.extend_from_slice(&self.partial[pos..]);
-            pos = self.partial.len();
+            self.partial = Vec::new();
+        } else {
+            self.partial.drain(..pos);
         }
-        self.partial.drain(..pos);
     }
 }
 
@@ -959,7 +960,11 @@ impl<S: AsyncWrite + Unpin> OneMessagePerRecord<S> {
             }
             self.out_pos += n;
         }
-        self.out.clear();
+        if self.splitting {
+            self.out.clear();
+        } else if !self.out.is_empty() {
+            self.out = Vec::new();
+        }
         self.out_pos = 0;
         Poll::Ready(Ok(()))
     }
@@ -1318,6 +1323,23 @@ mod tests {
         let b64 = base64::engine::general_purpose::STANDARD;
         let stored = generate(&[]).unwrap();
         assert!(has_authority_key_identifier(&b64.decode(&stored.cert_der).unwrap()));
+    }
+
+    #[tokio::test]
+    async fn releases_handshake_buffers_as_the_last_record_drains() -> io::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (writer, mut reader) = tokio::io::duplex(3);
+        let mut wrapped = OneMessagePerRecord::new(writer);
+        let bytes = [record(22, &message(2, 40)), record(20, &[1]), record(23, &[7])].concat();
+        wrapped.write_all(&bytes).await?;
+        assert_eq!(wrapped.partial.capacity(), 0);
+        assert!(wrapped.out_pos > 0 && wrapped.out_pos < wrapped.out.len());
+        let mut received = vec![0; bytes.len()];
+        tokio::try_join!(wrapped.flush(), reader.read_exact(&mut received))?;
+        assert_eq!(received, bytes);
+        assert_eq!(wrapped.out.capacity(), 0);
+        Ok(())
     }
 
     #[tokio::test]

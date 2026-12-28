@@ -1,14 +1,30 @@
 #!/usr/bin/env bash
-# Run as root on the disposable Linux node whose agent (or kubelet) is restarted.
+# Run as root on the disposable Linux node, or target lk2 in a Spec 12 VM.
 set -euo pipefail
 KCFG=${1:?usage: device-plugin-e2e.sh isolated-kubeconfig node restart-command [args...]}
 NODE=${2:?node name is required}
 shift 2
-[[ $# -gt 0 && $EUID -eq 0 ]] || { echo "run as root with a node agent or kubelet restart command" >&2; exit 2; }
+[[ $# -gt 0 ]] || { echo "a restart command is required" >&2; exit 2; }
+if [[ ${SPEC18_VM_DEVICE:-0} == 1 ]]; then
+    here=$(cd "$(dirname "$0")" && pwd)
+    # shellcheck source=spec12-vm-state.sh
+    source "$here/spec12-vm-state.sh"
+    : "${BENCH_WORK:?set the Spec 12 scratch directory}"
+    [[ $NODE == lk2 && $KCFG == "$BENCH_WORK/spec12.kubeconfig" &&
+       -z ${BENCH_HOST_lk2:-} && ! -f $BENCH_WORK/vms/lk2/target ]]
+    spec12_litek8s_profile "$BENCH_WORK" >/dev/null
+    spec12_check_uid "$BENCH_WORK" "$KCFG"
+    on_node() { "$here/vm.sh" ssh "$NODE" sudo bash -se; }
+else
+    [[ $EUID -eq 0 ]] || { echo "run as root on the node" >&2; exit 2; }
+    on_node() { bash -se; }
+fi
+on_node <<'CHECK'
 [[ -S /var/lib/kubelet/device-plugins/kubelet.sock ]] || { echo "device plugin registration socket is missing" >&2; exit 2; }
 for id in Dev-1 Dev-2; do
     [[ ! -e /tmp/$id && ! -L /tmp/$id ]] || { echo "/tmp/$id already exists" >&2; exit 2; }
 done
+CHECK
 
 # Kubernetes v1.33.13 pins tag 1.7 in its sample-device-plugin e2e manifest.
 IMAGE=registry.k8s.io/e2e-test-images/sample-device-plugin:1.7@sha256:333840c95378b183bb004a858fd456a2db0116e285b45f57c42e25a17fe130b5
@@ -31,7 +47,7 @@ cleanup() {
         return 1
     fi
     k delete namespace "$NS" --timeout=40s >/dev/null
-    rm -f -- /tmp/Dev-1 /tmp/Dev-2
+    on_node <<< 'rm -f -- /tmp/Dev-1 /tmp/Dev-2'
 }
 trap cleanup EXIT
 k label namespace "$NS" pod-security.kubernetes.io/enforce=privileged >/dev/null
@@ -73,7 +89,7 @@ spec:
   terminationGracePeriodSeconds: 2
   containers:
   - name: app
-    image: busybox:1.36.1
+    image: docker.io/library/busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
     command: [sh, -ec]
     args:
     - |
@@ -135,6 +151,9 @@ wait_reregistered() {
     return 1
 }
 
+if [[ ${SPEC18_VERIFY_DEFAULTS:-0} == 1 ]]; then
+    k get node "$NODE" -o json | jq -e '.metadata.annotations["litek8s.dev/plugin-capabilities"] | fromjson | .devicePlugins' >/dev/null
+fi
 start=$SECONDS
 plugin
 resources 2 2

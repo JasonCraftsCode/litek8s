@@ -311,6 +311,12 @@ fn costs() {
     let bounded = json!({"type": "array", "maxItems": 10, "items": {"type": "string", "maxLength": 20}});
     assert_eq!(cost("self.all(t, t.size() > 1)", bounded.clone()), 62);
     assert!(cost("self.all(x, self.all(y, x == y))", bounded) < 10_000);
+    // Two presence checks and one boolean comparison, irrespective of
+    // whether the underlying fields have a large or zero size bound.
+    for ty in ["string", "integer"] {
+        let schema = json!({"type": "object", "properties": {"a": {"type": ty}, "b": {"type": ty}}});
+        assert_eq!(cost("has(self.a) != has(self.b)", schema), 3);
+    }
     // string(int) has no size bound, so concatenating it is unbounded.
     let obj = json!({"type": "object", "properties": {"min": {"type": "integer"}, "mode": {"type": "string", "maxLength": 10}}});
     assert!(cost("'min ' + string(self.min)", obj.clone()) > 1_000_000_000);

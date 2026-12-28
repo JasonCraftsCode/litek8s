@@ -213,6 +213,15 @@ pub(super) fn is_positive_quantity(value: &Value) -> bool {
 /// Kubernetes' MilliValue for non-negative quantities. Round up in exact
 /// decimal arithmetic so an integral millicore value stays integral.
 pub(super) fn nonnegative_milli_value(value: &Value) -> Option<i64> {
+    i64::try_from(nonnegative_scaled_value(value, 3)?).ok()
+}
+
+/// Retain sub-milli quantities until the accounting total is converted.
+pub(super) fn nonnegative_nano_value(value: &Value) -> Option<i128> {
+    nonnegative_scaled_value(value, 9)
+}
+
+fn nonnegative_scaled_value(value: &Value, scale: i64) -> Option<i128> {
     let text = quantity_text(value)?;
     let parts = QuantityParts::parse(text.trim())?;
     let digits = parts.digits();
@@ -224,16 +233,16 @@ pub(super) fn nonnegative_milli_value(value: &Value) -> Option<i64> {
     }
 
     let digit_count = parts.integer.len() + parts.fraction.len();
-    let point = parts.integer.len() as i64 + i64::from(parts.exponent) + 3;
+    let point = parts.integer.len() as i64 + i64::from(parts.exponent) + scale;
     let whole_count = point.clamp(0, digit_count as i64) as usize;
     let whole = digits
         .clone()
         .take(whole_count)
-        .try_fold(0u64, |acc, digit| acc.checked_mul(10)?.checked_add(digit))?;
+        .fold(0i128, |acc, digit| acc.saturating_mul(10).saturating_add(i128::from(digit)));
     let trailing_zeros = u32::try_from((point - digit_count as i64).max(0)).ok()?;
     let whole = whole
-        .checked_mul(10u64.checked_pow(trailing_zeros)?)?
-        .checked_mul(parts.factor)?;
+        .saturating_mul(10i128.checked_pow(trailing_zeros).unwrap_or(i128::MAX))
+        .saturating_mul(i128::from(parts.factor));
 
     // Multiply the fractional digits from right to left. Rounding the carry up
     // at each step gives the same ceiling as doing it once at the end.
@@ -246,7 +255,7 @@ pub(super) fn nonnegative_milli_value(value: &Value) -> Option<i64> {
     let leading_zeros = u32::try_from((-point).max(0)).ok()?;
     // A divisor larger than u64 has the same effect on this bounded carry.
     let fraction = fraction.div_ceil(10u64.checked_pow(leading_zeros).unwrap_or(u64::MAX));
-    i64::try_from(whole.checked_add(fraction)?).ok()
+    Some(whole.saturating_add(i128::from(fraction)))
 }
 
 /// Decimal units represented by the exact coefficient and power of ten.

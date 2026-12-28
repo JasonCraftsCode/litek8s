@@ -44,6 +44,28 @@ Utilice `AtMost` o `AtLeast` y especifique el umbral en las unidades nativas de 
 
 El incumplimiento de un umbral detiene el despliegue. La falta, la información obsoleta o la cantidad insuficiente de telemetría resultan en un resultado `Inconclusive` por defecto. Establecer `onMissing: Fail` permite explícitamente que la falta de telemetría detenga el despliegue, incluyendo las lagunas en la muestra después de un reinicio. Un cambio en los criterios de observación restablece la línea de base saludable. El estado contiene las identidades de revisión, el progreso de la ventana y la razón del fallo. Los eventos reportan las transiciones en el Despliegue, y `litek8s_rollout_policies{phase="…"}` reportan la cantidad de políticas por fase.
 
+## Comprobar las métricas de la aplicación
+
+Añade la anotación `rollouts.litek8s.dev/metrics: "true"` a la plantilla de Pods del Deployment y declara un único puerto TCP llamado `metrics`. Sirve texto de Prometheus en `GET /metrics` en la interfaz de bucle local del Pod. Añade esta observación a `spec` de la política para tolerar hasta un 5 % de solicitudes fallidas.
+
+```yaml
+observation:
+  windowSeconds: 90
+  metric: failed_total
+  comparison: AtMost
+  threshold: 0.05
+  applicationMetrics:
+    intervalSeconds: 30
+    totalMetric: requests_total
+    minimumRequests: 100
+```
+
+Omite `intervalSeconds` para usar 30 segundos o selecciona un valor de 1 a 3600 por aplicación. Deja al menos un intervalo completo para obtener dos muestras de contadores. Se conservan los 10 segundos predeterminados para las métricas de contenedores y el valor de `samplePeriodSeconds` de la métrica integrada. Los contadores no admiten etiquetas. El controlador suma las diferencias por Pod antes de dividir. Para medir latencia, usa un intervalo del histograma como `metric`, su recuento como `totalMetric` y, por ejemplo, `bucketLe: "0.5"` para calcular la fracción que supera medio segundo. Solo se permite la etiqueta `le`. Para una métrica instantánea sin etiquetas, omite el denominador y el intervalo del histograma.
+
+Configura `applicationMetrics.maxFailureRateIncrease: 0.02` para permitir un aumento de hasta dos puntos porcentuales respecto de la última ventana sana. Esta comprobación opcional se aplica a cocientes de contadores y colas de histogramas con `AtMost`. La primera revisión sana debe cumplir el umbral absoluto. Las siguientes deben respetar ambos límites y alcanzar `minimumRequests`. La política conserva solo los dos recuentos en `status.lastHealthyCounts` junto a la identidad de la revisión. Cambiar los ajustes de observación o sustituir el Deployment borra la referencia. Si faltan recuentos comparables de una revisión conocida, el resultado es `Inconclusive`. La reversión también requiere una ventana sana nueva. Un tráfico insuficiente durante la recuperación da lugar a `RecoveryFailed`.
+
+El nodo usa el entorno aislado vigente y rechaza la red del host, URL arbitrarias y redirecciones. Los límites son 32 Pods por observación, 64 KiB por respuesta y 100 series seleccionadas por Pod. Una muestra ausente o ambigua, un worker sin esta función o tráfico insuficiente dan lugar a `Inconclusive` incluso con `onMissing: Fail`. Consulta `status.observation` para ver los recuentos y el intervalo. La recogida termina con la observación. Ninguna serie de aplicación entra en el almacén de métricas de contenedores.
+
 ## Prueba de integración
 
 Ejecuta `HELM=/path/to/helm bench/rollout-policy-e2e.sh <isolated-kubeconfig>` con Helm v4.0.0, `kubectl` y Python 3. El cluster aislado requiere un nodo listo y la opción `--enable-rollout-policy`. El fixture instala `nginx:1.28.0-alpine` con Helm y ejecuta solicitudes HTTP desde `busybox:1.36.1` durante una actualización gradual. Posteriormente, verifica la reversión de una Helm release tras una comprobación de disponibilidad fallida y la reversión del template litek8s tras una imagen incorrecta.

@@ -40,7 +40,9 @@ use tokio::io::AsyncWriteExt;
 use super::spec::ImageConfig;
 use crate::registries::{Credentials, Endpoint, Registries};
 
+#[cfg(feature = "docker")]
 mod push;
+#[cfg(feature = "docker")]
 pub(crate) use push::PushOptions;
 
 const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, \
@@ -117,6 +119,13 @@ impl Reference {
     fn manifest_ref(&self) -> &str {
         self.digest.as_deref().or(self.tag.as_deref()).unwrap_or("latest")
     }
+}
+
+/// Resolve with the same mirrors, credentials and platform selection as a pull.
+/// Do not send a mutable tag to the runtime after the authorization decision.
+pub(in crate::kube::agent) async fn resolve_tag(reference: &Reference, auth: Option<(String, String)>) -> Result<(String, String)> {
+    let (_, resolved) = Session::resolve_any(reference, &PullOptions { auth, ..Default::default() }).await?;
+    Ok((resolved.top, resolved.digest))
 }
 
 /// This host's platform as image indexes name it.
@@ -336,11 +345,34 @@ impl ImageStore {
     }
 
     pub(super) fn image_of(&self, reference: &Reference, entry: &IndexEntry) -> Option<Image> {
+        let config_bytes = std::fs::read(self.blob_path(&entry.config)).ok()?;
+        let config: Value = serde_json::from_slice(&config_bytes).ok()?;
+        if let Some(digest) = &reference.digest {
+            // A mutable tag index is never evidence for digest-addressed use.
+            // Re-establish the chain from a pinned OCI index or manifest.
+            let checked = |expected: &str| -> Option<Value> {
+                let bytes = std::fs::read(self.blob_path(expected)).ok()?;
+                if expected != format!("sha256:{}", sha256_hex(&bytes)) {
+                    return None;
+                }
+                serde_json::from_slice(&bytes).ok()
+            };
+            if digest != &entry.manifest && (digest != &entry.top
+                || !checked(digest)?["manifests"].as_array()?.iter().any(|m| m["digest"] == entry.manifest))
+            {
+                return None;
+            }
+            if entry.config != format!("sha256:{}", sha256_hex(&config_bytes))
+                || checked(&entry.manifest)?["config"]["digest"] != entry.config
+                || config["rootfs"]["diff_ids"] != serde_json::json!(entry.layers)
+            {
+                return None;
+            }
+        }
         let layers: Vec<PathBuf> = entry.layers.iter().map(|d| self.layer_dir(d)).collect();
         if !layers.iter().all(|l| l.is_dir()) {
             return None;
         }
-        let config: Value = serde_json::from_slice(&std::fs::read(self.blob_path(&entry.config)).ok()?).ok()?;
         Some(Image {
             id: format!("{}/{}@{}", reference.registry, reference.repository, entry.manifest),
             layers,
@@ -463,10 +495,26 @@ impl ImageStore {
         Ok(entry)
     }
 
+    pub(in crate::kube::agent) fn cached_image_digests(&self, image: &str) -> Option<(String, String)> {
+        let mut reference = Reference::parse(image).ok()?;
+        let entry = self.volume_image(&reference)?.entry;
+        // Tag metadata alone cannot prove the relationship between a cached
+        // index and its selected child. Verify the complete chain on disk.
+        let top = if entry.top.is_empty() { entry.manifest.clone() } else { entry.top.clone() };
+        if reference.digest.as_ref() != Some(&top) {
+            reference.digest = Some(top.clone());
+            self.image_of(&reference, &entry)?;
+        }
+        Some((top, entry.manifest))
+    }
+
     /// The image if it is fully in the store.
     pub fn get(&self, image: &str) -> Option<Image> {
         let reference = Reference::parse(image).ok()?;
-        let entry = self.load_index().images.get(&reference.canonical()).cloned()?;
+        let Some(entry) = self.load_index().images.get(&reference.canonical()).cloned() else {
+            reference.digest.as_ref()?;
+            return self.volume_image(&reference);
+        };
         let found = self.image_of(&reference, &entry)?;
         let now = chrono::Utc::now().timestamp();
         if now - entry.last_used > 60 {
@@ -494,17 +542,19 @@ impl ImageStore {
             self.image_of(reference, entry)
         };
         let index = self.load_index();
-        index.images.get(&reference.canonical()).and_then(entry_for_host).or_else(|| {
-            let digest = reference.digest.as_deref()?;
-            index.images.iter().find_map(|(key, entry)| {
-                if entry.manifest != digest && entry.top != digest {
-                    return None;
-                }
-                let candidate = Reference::parse(key).ok()?;
-                (candidate.registry == reference.registry && candidate.repository == reference.repository)
-                    .then(|| entry_for_host(entry))
-                    .flatten()
-            })
+        index.images.get(&reference.canonical()).and_then(entry_for_host)
+            .or_else(|| self.digest_alias(&index, reference, entry_for_host))
+    }
+
+    fn digest_alias(
+        &self, index: &Index, reference: &Reference, select: impl Fn(&IndexEntry) -> Option<Image>,
+    ) -> Option<Image> {
+        let digest = reference.digest.as_deref()?;
+        index.images.iter().find_map(|(key, entry)| {
+            if entry.manifest != digest && entry.top != digest { return None; }
+            let candidate = Reference::parse(key).ok()?;
+            (candidate.registry == reference.registry && candidate.repository == reference.repository)
+                .then(|| select(entry)).flatten()
         })
     }
 
@@ -525,7 +575,8 @@ impl ImageStore {
                 p(id, msg);
             }
         };
-        let existing = self.load_index().images.get(&key).cloned();
+        let index = self.load_index();
+        let existing = index.images.get(&key).cloned();
         let platform_matches = |entry: &IndexEntry| match &opts.platform {
             None => true,
             Some((arch, _)) => self
@@ -533,6 +584,25 @@ impl ImageStore {
                 .and_then(|c| c["architecture"].as_str().map(|a| a == arch))
                 .unwrap_or(true),
         };
+        // An authorized tag becomes an immutable reference before the pull.
+        // A preloaded image can have only the original tag in refs.json.
+        if existing.is_none() && !always && !opts.check_registry
+            && let Some(mut found) = self.digest_alias(&index, &reference, |entry| {
+                if !platform_matches(entry) { return None; }
+                let config = self.config_blob(&entry.config)?;
+                let arch = opts.platform.as_ref().map_or_else(|| host_platform().0, |p| p.0.as_str());
+                if config["architecture"].as_str().is_some_and(|a| a != arch)
+                    || config["os"].as_str().is_some_and(|os| os != "linux") { return None; }
+                self.image_of(&reference, entry)
+            })
+        {
+            if opts.pinned {
+                found.entry.pinned = true;
+                self.set_key(&key, Some(found.entry.clone()))?;
+            }
+            return Ok(found);
+        }
+        drop(index);
         if let Some(entry) = &existing {
             if let Some(found) = self.image_of(&reference, entry).filter(|_| platform_matches(entry)) {
                 if !always || (!opts.check_registry && (reference.digest.is_some() || entry.loaded)) {
@@ -556,7 +626,11 @@ impl ImageStore {
                 }
             }
         }
-        let (mut session, (top, manifest_digest, manifest, manifest_bytes)) = Session::resolve_any(&reference, opts).await?;
+        let (mut session, ResolvedManifest { top, digest: manifest_digest, manifest, bytes: manifest_bytes, index }) =
+            Session::resolve_any(&reference, opts).await?;
+        if let Some(bytes) = index {
+            self.put_blob(&bytes, &top)?;
+        }
         progress("", &format!("Pulling from {}", reference.repository.trim_start_matches("library/")));
         let config_desc = &manifest["config"];
         let config_digest = config_desc["digest"].as_str().context("manifest has no config")?.to_string();
@@ -770,9 +844,12 @@ impl ImageStore {
     /// Drop layers no image uses and, when the disk is above 85 % full,
     /// images no container uses (least recently used first) until it is
     /// below 80 %, like the kubelet's image GC thresholds.
-    pub fn gc(&self, in_use: &HashSet<String>) -> Result<()> {
+    pub fn gc(&self, in_use: &HashSet<String>, disk_floor: Option<u64>) -> Result<()> {
+        // Hard byte and inode pressure may precede the usual high water
+        // mark. Check the image filesystem itself before removing images.
+        let low = || disk_floor.is_some_and(|floor| super::super::pressure::image_pressure(&self.root, floor));
         let mut removed = Vec::new();
-        if disk_usage(&self.root).is_some_and(|u| u > 0.85) {
+        if low() || disk_usage(&self.root).is_some_and(|u| u > 0.85) {
             let volume_images = self.volume_image_configs()?;
             let index = self.load_index();
             let mut candidates: Vec<(&String, &IndexEntry)> = index
@@ -788,7 +865,7 @@ impl ImageStore {
                 }
                 removed.push(key.clone());
                 self.sweep()?;
-                if disk_usage(&self.root).is_none_or(|u| u < 0.80) {
+                if !low() && disk_usage(&self.root).is_none_or(|u| u < 0.80) {
                     break;
                 }
             }
@@ -823,6 +900,9 @@ impl ImageStore {
     }
 
     pub(super) fn sweep_at(&self, now: i64) -> Result<()> {
+        // Hold the map lock across the count check and removal. A pull
+        // waiting to unpack a layer already owns its own Arc.
+        self.layer_locks.lock().unwrap().retain(|_, lock| Arc::strong_count(lock) > 1);
         let _guard = self.index.lock().unwrap();
         if self.busy.load(std::sync::atomic::Ordering::SeqCst) > 0 {
             return Ok(());
@@ -1561,6 +1641,14 @@ struct Session {
     scopes: Vec<String>,
 }
 
+struct ResolvedManifest {
+    top: String,
+    digest: String,
+    manifest: Value,
+    bytes: Bytes,
+    index: Option<Bytes>,
+}
+
 impl Session {
     fn new(reference: &Reference, endpoint: Endpoint, registries: Arc<Registries>, creds: Option<Credentials>) -> Self {
         Self { reference: reference.clone(), endpoint, registries, token: None, creds, basic: false, platform: None, scopes: Vec::new() }
@@ -1586,7 +1674,7 @@ impl Session {
     }
 
     /// The first endpoint that resolves the manifest, and what it resolved.
-    async fn resolve_any(reference: &Reference, opts: &PullOptions) -> Result<(Self, (String, String, Value, Bytes))> {
+    async fn resolve_any(reference: &Reference, opts: &PullOptions) -> Result<(Self, ResolvedManifest)> {
         let mut errors = Vec::new();
         for mut s in Self::all(reference, opts) {
             match s.resolve_manifest().await {
@@ -1755,9 +1843,8 @@ impl Session {
         Ok((digest, serde_json::from_slice(&body).context("invalid manifest")?, body))
     }
 
-    /// (digest the reference resolved to, image manifest digest, manifest,
-    /// its bytes)
-    async fn resolve_manifest(&mut self) -> Result<(String, String, Value, Bytes)> {
+    /// Keep the index bytes so cached digest lookups can verify membership.
+    async fn resolve_manifest(&mut self) -> Result<ResolvedManifest> {
         let r = self.reference.manifest_ref().to_string();
         let (top, manifest, bytes) = self.fetch_manifest(&r).await?;
         if manifest.get("manifests").is_some() {
@@ -1770,13 +1857,14 @@ impl Session {
                 .and_then(|m| m["digest"].as_str())
                 .with_context(|| format!("no linux/{arch} image for {}", self.reference.canonical()))?
                 .to_string();
-            let (digest, image, bytes) = self.fetch_manifest(&chosen).await?;
-            return Ok((top, digest, image, bytes));
+            let index = Some(bytes);
+            let (digest, manifest, bytes) = self.fetch_manifest(&chosen).await?;
+            return Ok(ResolvedManifest { top, digest, manifest, bytes, index });
         }
         if manifest.get("schemaVersion").and_then(Value::as_i64) == Some(1) {
             bail!("{}: schema 1 manifests are not supported", self.reference.canonical());
         }
-        Ok((top.clone(), top, manifest, bytes))
+        Ok(ResolvedManifest { digest: top.clone(), top, manifest, bytes, index: None })
     }
 
     /// The digest a tag points at now, without downloading the manifest.
@@ -1811,6 +1899,75 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Write;
+
+    #[test]
+    fn sweep_reclaims_only_unused_layer_locks() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = ImageStore::open(root.path())?;
+        let busy = store.busy();
+        let active = store.layer_locks.lock().unwrap().entry("active".into()).or_default().clone();
+        store.layer_locks.lock().unwrap().entry("idle".into()).or_default();
+        store.sweep()?;
+        {
+            let locks = store.layer_locks.lock().unwrap();
+            assert_eq!(locks.len(), 1);
+            assert!(Arc::ptr_eq(&active, &locks["active"]));
+        }
+        drop(active);
+        drop(busy);
+        store.sweep()?;
+        assert!(store.layer_locks.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn if_not_present_uses_verified_same_repository_digest_alias() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = ImageStore::open(root.path())?;
+        // Any attempt to consult this registry fails immediately.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let config = json!({"architecture":host_platform().0, "os":"linux", "rootfs":{"diff_ids":[]}});
+        let entry = store.register(&[format!("{addr}/team/app:v1")], &serde_json::to_vec(&config)?)?;
+        let pinned = format!("{addr}/team/app@{}", entry.manifest);
+        assert_eq!(store.pull_with(&pinned, &PullOptions::default()).await?.id, pinned);
+        for opts in [
+            PullOptions { platform: Some(("other".into(), None)), ..Default::default() },
+            PullOptions { always: true, check_registry: true, ..Default::default() },
+        ] {
+            assert!(store.pull_with(&pinned, &opts).await.is_err());
+        }
+        let other = format!("{addr}/other/app@{}", entry.manifest);
+        assert!(store.pull_with(&other, &PullOptions::default()).await.is_err());
+        std::fs::write(store.blob_path(&entry.config), b"{}")?;
+        assert!(store.pull_with(&pinned, &PullOptions::default()).await.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pressure_reclaims_only_unused_unpinned_images() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = ImageStore::open(root.path())?;
+        store.update_index(|index| {
+            for name in ["active", "pinned", "unused"] {
+                index.images.insert(name.into(), IndexEntry {
+                    manifest: format!("sha256:{name}"), config: format!("sha256:{name}-config"),
+                    pinned: name == "pinned", ..Default::default()
+                });
+            }
+        })?;
+        store.gc(&HashSet::from(["sha256:active".into()]), Some(u64::MAX))?;
+        let retained = store.load_index().images;
+        assert!(retained.contains_key("active"));
+        assert!(retained.contains_key("pinned"));
+        assert!(!retained.contains_key("unused"));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn rate_limited_requests_are_retried() {

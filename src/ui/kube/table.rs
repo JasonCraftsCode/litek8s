@@ -32,7 +32,7 @@ impl Column {
     }
 }
 
-pub use crate::ui::theme::Health;
+pub use crate::ui::health::Health;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Owner {

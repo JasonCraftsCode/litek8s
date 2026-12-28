@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use super::notify::{Note, Target};
 use super::promql::{self, Value as QValue};
-use super::tsdb::Db;
+use super::promql::eval::Source;
 use crate::kube::store::Store;
 
 pub const GROUP: &str = "observability.litek8s.dev";
@@ -252,13 +252,16 @@ fn secret(store: &Store, r: Option<&Value>) -> Option<String> {
     String::from_utf8(base64::engine::general_purpose::STANDARD.decode(b64).ok()?).ok().map(|s| s.trim().to_string())
 }
 
-/// `AlertReceiver` objects, secrets resolved. Errors name the receiver.
-pub fn receivers(store: &Store) -> (Vec<Receiver>, Vec<String>) {
+/// Resolved targets, all configured receiver names, and resolution errors.
+/// A missing Secret can prevent delivery without deleting the receiver.
+pub fn receivers(store: &Store) -> (Vec<Receiver>, BTreeSet<String>, Vec<String>) {
     let (objects, _) = store.list(GROUP, "alertreceivers", None);
     let mut out = Vec::new();
+    let mut configured = BTreeSet::new();
     let mut errors = Vec::new();
     for o in &objects {
         let name = o.pointer("/metadata/name").and_then(Value::as_str).unwrap_or_default().to_string();
+        configured.insert(name.clone());
         let spec = o.get("spec").cloned().unwrap_or_default();
         let target = if let Some(w) = spec.get("webhook") {
             w.get("url").and_then(Value::as_str).map(|url| Target::Webhook { url: url.into(), bearer: secret(store, w.get("bearerTokenSecretRef")) })
@@ -292,7 +295,7 @@ pub fn receivers(store: &Store) -> (Vec<Receiver>, Vec<String>) {
             repeat_ms: Some(duration_ms(spec.get("repeatInterval"))).filter(|d| *d > 0).unwrap_or(DEFAULT_REPEAT_MS),
         });
     }
-    (out, errors)
+    (out, configured, errors)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -395,8 +398,14 @@ pub struct Alerts {
     /// Rule (source/name) → its last evaluation error.
     errors: Mutex<BTreeMap<String, String>>,
     rules: Mutex<Vec<Rule>>,
+    delivery: Mutex<Delivery>,
+}
+
+#[derive(Default)]
+struct Delivery {
+    configured: BTreeSet<String>,
     /// receiver → (failures in a row, don't retry before (ms), last error)
-    backoff: Mutex<HashMap<String, (u32, i64, String)>>,
+    backoff: HashMap<String, (u32, i64, String)>,
 }
 
 /// One notification to send, and what to record once it went out.
@@ -414,7 +423,7 @@ impl Alerts {
     pub fn load(dir: &Path) -> Self {
         let path = dir.join("alerts.json");
         let state = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Alerts { path, state: Mutex::new(state), errors: Mutex::default(), rules: Mutex::default(), backoff: Mutex::default() }
+        Alerts { path, state: Mutex::new(state), errors: Mutex::default(), rules: Mutex::default(), delivery: Mutex::default() }
     }
 
     fn save(&self, state: &BTreeMap<String, Alert>) {
@@ -437,12 +446,12 @@ impl Alerts {
     }
 
     pub fn receiver_errors(&self) -> BTreeMap<String, String> {
-        self.backoff.lock().unwrap().iter().map(|(k, v)| (k.clone(), v.2.clone())).collect()
+        self.delivery.lock().unwrap().backoff.iter().map(|(k, v)| (k.clone(), v.2.clone())).collect()
     }
 
     /// Evaluate every rule at `now`; returns the silences to delete (acks
     /// whose alert resolved).
-    pub fn evaluate(&self, db: &Db, rules: Vec<Rule>, silences: &[Silence], now: i64) -> Vec<String> {
+    pub fn evaluate(&self, db: &dyn Source, rules: Vec<Rule>, silences: &[Silence], now: i64) -> Vec<String> {
         let mut seen: BTreeMap<String, (BTreeMap<String, String>, BTreeMap<String, String>, f64, i64)> = BTreeMap::new();
         let mut errors = BTreeMap::new();
         for r in &rules {
@@ -531,13 +540,25 @@ impl Alerts {
         done_acks
     }
 
-    /// What to send to each receiver now.
-    pub fn outgoing(&self, receivers: &[Receiver], now: i64) -> Vec<Outgoing> {
-        let state = self.state.lock().unwrap();
-        let backoff = self.backoff.lock().unwrap();
+    /// Send only to resolved targets, but prune state only for deleted receivers.
+    pub fn outgoing(&self, receivers: &[Receiver], configured: BTreeSet<String>, now: i64) -> Vec<Outgoing> {
+        let mut delivery = self.delivery.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
+        delivery.backoff.retain(|name, _| configured.contains(name));
+        let mut changed = false;
+        for a in state.values_mut() {
+            let before = a.notified.len() + a.notified_resolved.len();
+            a.notified.retain(|name, _| configured.contains(name));
+            a.notified_resolved.retain(|name| configured.contains(name));
+            changed |= before != a.notified.len() + a.notified_resolved.len();
+        }
+        if changed {
+            self.save(&state);
+        }
+        delivery.configured = configured;
         let mut out = Vec::new();
         for r in receivers {
-            if backoff.get(&r.name).is_some_and(|b| b.1 > now) {
+            if delivery.backoff.get(&r.name).is_some_and(|b| b.1 > now) {
                 continue;
             }
             let mut notes = Vec::new();
@@ -575,10 +596,14 @@ impl Alerts {
 
     /// Record the result of sending one [`Outgoing`].
     pub fn sent(&self, o: &Outgoing, result: Result<(), String>, now: i64) {
-        let mut backoff = self.backoff.lock().unwrap();
+        let mut delivery = self.delivery.lock().unwrap();
+        // A send may finish after the next evaluation removed its receiver.
+        if !delivery.configured.contains(&o.receiver.name) {
+            return;
+        }
         match result {
             Ok(()) => {
-                backoff.remove(&o.receiver.name);
+                delivery.backoff.remove(&o.receiver.name);
                 let mut state = self.state.lock().unwrap();
                 for (fp, firing) in &o.marks {
                     if let Some(a) = state.get_mut(fp) {
@@ -592,7 +617,7 @@ impl Alerts {
                 self.save(&state);
             }
             Err(e) => {
-                let b = backoff.entry(o.receiver.name.clone()).or_insert((0, 0, String::new()));
+                let b = delivery.backoff.entry(o.receiver.name.clone()).or_insert((0, 0, String::new()));
                 b.0 += 1;
                 b.1 = now + (30_000i64 << b.0.min(5)).min(600_000);
                 b.2 = e;
@@ -604,7 +629,7 @@ impl Alerts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::obs::tsdb::{Config, Labels};
+    use crate::obs::tsdb::{Config, Db, Labels};
 
     fn db(dir: &Path) -> Db {
         Db::open(Config { dir: Some(dir.to_path_buf()), ..Config::default() }).unwrap()
@@ -633,6 +658,105 @@ mod tests {
     }
 
     #[test]
+    fn rotating_a_telegram_secret_preserves_notifications() {
+        use crate::kube::store::ObjectKey;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = db(dir.path());
+        let alerts = Alerts::load(dir.path());
+        let store = Store::open(None).unwrap();
+        let key = ObjectKey::new("", "secrets", "default", "bot");
+        let set_token = |token: &str| {
+            store.create(key.clone(), json!({"metadata": {"name": "bot", "namespace": "default"}, "stringData": {"token": token}})).unwrap();
+        };
+        store.create(ObjectKey::new(GROUP, "alertreceivers", "", "chat"), json!({
+            "metadata": {"name": "chat"},
+            "spec": {"repeatInterval": "1h", "telegram": {
+                "botTokenSecretRef": {"namespace": "default", "name": "bot", "key": "token"},
+                "chatId": "42"
+            }}
+        })).unwrap();
+        let outgoing = |now, expected_errors| {
+            let (targets, configured, errors) = receivers(&store);
+            assert_eq!(errors.len(), expected_errors);
+            alerts.outgoing(&targets, configured, now)
+        };
+        let now = crate::obs::tsdb::now_ms();
+        let rules = vec![rule("Always", "1", 0, "warning", "still firing", "")];
+        set_token("first");
+        alerts.evaluate(&db, rules.clone(), &[], now);
+        let firing = outgoing(now, 0);
+        assert_eq!(firing.len(), 1);
+        assert!(firing[0].notes[0].firing);
+        alerts.sent(&firing[0], Ok(()), now);
+
+        store.delete(&key, None).unwrap();
+        alerts.evaluate(&db, rules.clone(), &[], now + 10_000);
+        assert!(outgoing(now + 10_000, 1).is_empty());
+        assert_eq!(Alerts::load(dir.path()).snapshot()[0].notified["chat"], now);
+        set_token("second");
+        alerts.evaluate(&db, rules, &[], now + 20_000);
+        assert!(outgoing(now + 20_000, 0).is_empty(), "no repeat after rotation");
+
+        alerts.evaluate(&db, vec![], &[], now + 30_000);
+        let resolved = outgoing(now + 30_000, 0);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].notes.len(), 1);
+        assert!(!resolved[0].notes[0].firing);
+        // Another rotation overlaps the in-flight resolved notification.
+        store.delete(&key, None).unwrap();
+        assert!(outgoing(now + 40_000, 1).is_empty());
+        alerts.sent(&resolved[0], Ok(()), now + 41_000);
+        assert!(outgoing(now + 50_000, 1).is_empty());
+        assert!(Alerts::load(dir.path()).snapshot()[0].notified_resolved.contains("chat"));
+        set_token("third");
+        assert!(outgoing(now + 60_000, 0).is_empty());
+    }
+
+    #[test]
+    fn receiver_churn_prunes_backoff_and_persisted_notifications() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db(dir.path());
+        let alerts = Alerts::load(dir.path());
+        let now = crate::obs::tsdb::now_ms();
+        alerts.evaluate(&db, vec![rule("Always", "1", 0, "warning", "still firing", "")], &[], now);
+        let receivers = ["gone", "keep"].map(|name| Receiver {
+            name: name.into(),
+            target: Target::Webhook { url: "http://x".into(), bearer: None },
+            matchers: vec![],
+            send_resolved: true,
+            repeat_ms: 1,
+        });
+        let both = BTreeSet::from(["gone".into(), "keep".into()]);
+        let sends = alerts.outgoing(&receivers, both.clone(), now);
+        assert_eq!(sends.len(), 2);
+        for send in &sends {
+            alerts.sent(send, Ok(()), now);
+            alerts.sent(send, Err("offline".into()), now + 1);
+        }
+        assert_eq!(alerts.receiver_errors().len(), 2);
+        assert!(alerts.outgoing(&[], both.clone(), now + 2).is_empty());
+        assert_eq!(alerts.receiver_errors().len(), 2, "unresolved receivers keep their backoff");
+        assert!(alerts.outgoing(&receivers[1..], ["keep".into()].into(), now + 2).is_empty());
+        alerts.sent(&sends[0], Err("late failure".into()), now + 3);
+        alerts.sent(&sends[0], Ok(()), now + 4);
+        assert_eq!(alerts.receiver_errors(), BTreeMap::from([("keep".into(), "offline".into())]));
+        let persisted = Alerts::load(dir.path()).snapshot();
+        assert_eq!(persisted[0].state, State::Firing);
+        assert_eq!(persisted[0].notified, BTreeMap::from([("keep".into(), now)]));
+
+        alerts.evaluate(&db, vec![], &[], now + 5);
+        let resolved = alerts.outgoing(&receivers, both, now + 100_000);
+        assert_eq!(resolved.len(), 1);
+        alerts.sent(&resolved[0], Ok(()), now + 100_000);
+        assert!(alerts.snapshot()[0].notified_resolved.contains("keep"));
+        alerts.outgoing(&[], BTreeSet::new(), now + 100_001);
+        let persisted = Alerts::load(dir.path()).snapshot();
+        assert!(persisted[0].notified.is_empty() && persisted[0].notified_resolved.is_empty());
+    }
+
+    #[test]
     fn pending_firing_resolved_and_notifications() {
         let dir = tempfile::tempdir().unwrap();
         let db = db(dir.path());
@@ -640,20 +764,21 @@ mod tests {
         let t0 = crate::obs::tsdb::now_ms() - 600_000;
         let rule = Rule { for_ms: 60_000, source: "test".into(), ..rule("Down", "up == 0", 0, "critical", "{{ $labels.instance }} down", "") };
         let receiver = Receiver { name: "r".into(), target: Target::Webhook { url: "http://x".into(), bearer: None }, matchers: vec![], send_resolved: true, repeat_ms: 3_600_000 };
+        let outgoing = |now| alerts.outgoing(std::slice::from_ref(&receiver), [receiver.name.clone()].into(), now);
         let up = |t: i64, v: f64| db.append("s", t, vec![(l(&[("__name__", "up"), ("instance", "a")]), v)]).unwrap();
         up(t0, 0.0);
         alerts.evaluate(&db, vec![rule.clone()], &[], t0);
         assert_eq!(alerts.snapshot()[0].state, State::Pending);
-        assert!(alerts.outgoing(&[receiver.clone()], t0).is_empty());
+        assert!(outgoing(t0).is_empty());
         up(t0 + 70_000, 0.0);
         alerts.evaluate(&db, vec![rule.clone()], &[], t0 + 70_000);
         let a = &alerts.snapshot()[0];
         assert_eq!(a.state, State::Firing);
         assert_eq!(a.annotations["summary"], "a down");
-        let out = alerts.outgoing(&[receiver.clone()], t0 + 70_000);
+        let out = outgoing(t0 + 70_000);
         assert_eq!(out[0].notes.len(), 1);
         alerts.sent(&out[0], Ok(()), t0 + 70_000);
-        assert!(alerts.outgoing(&[receiver.clone()], t0 + 80_000).is_empty(), "no repeat before the interval");
+        assert!(outgoing(t0 + 80_000).is_empty(), "no repeat before the interval");
         // A silence mutes it.
         let s = Silence { name: "s1".into(), matchers: vec![SilenceMatcher { name: "instance".into(), value: "a".into(), is_regex: false, is_equal: true }], starts_at: 0, ends_at: i64::MAX, until_resolved: true, comment: String::new() };
         up(t0 + 80_000, 0.0);
@@ -667,10 +792,10 @@ mod tests {
         alerts.evaluate(&db, vec![rule.clone()], &[], t0 + 90_000);
         let a = &alerts.snapshot()[0];
         assert_eq!(a.state, State::Resolved);
-        let out = alerts.outgoing(&[receiver.clone()], t0 + 90_000);
+        let out = outgoing(t0 + 90_000);
         assert!(!out[0].notes[0].firing);
         alerts.sent(&out[0], Err("boom".into()), t0 + 90_000);
-        assert!(alerts.outgoing(&[receiver.clone()], t0 + 95_000).is_empty(), "backoff");
+        assert!(outgoing(t0 + 95_000).is_empty(), "backoff");
         // State survives a restart.
         let again = Alerts::load(dir.path());
         assert_eq!(again.snapshot()[0].state, State::Resolved);

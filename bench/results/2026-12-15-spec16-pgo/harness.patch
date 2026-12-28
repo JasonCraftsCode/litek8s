@@ -1,0 +1,110 @@
+--- a/bench/resource-trial.py
++++ b/bench/resource-trial.py
+@@ -44,7 +44,11 @@
+         matrix_receipt = os.environ.get("BENCH_RESOURCE_BUILD_RECEIPT")
+         retail_receipt = os.environ.get("BENCH_RETAIL_PGO_RECEIPT")
+         measurement = os.environ.get("BENCH_RESOURCE_MEASUREMENT") == "1"
+-        if matrix_receipt:
++        if os.environ.get("LOCAL_BUILD_COMPARISON") == "1":
++            if any((matrix_receipt, retail_receipt, self.hpa, measurement)) or not self.expected_sha:
++                raise RuntimeError("local comparison needs an independently recorded build SHA and no release qualification mode")
++            self.sha = hashlib.sha256(binary.read_bytes()).hexdigest()
++        elif matrix_receipt:
+             from resource_summary import check_approval
+
+             receipt_path = Path(matrix_receipt)
+@@ -120,6 +124,13 @@
+                 printf '%s  %s\n' 2ac674525a9b20b1e0c97989c254c1054924f1e208da108aebe44d1e67b43689 /usr/bin/crun | sha256sum -c
+             """, stdout=log, stderr=log)
+         self.vm("scp", node, binary, "/tmp/litek8s")
++        shim = binary.with_name("litek8s-shim")
++        shim_sha = hashlib.sha256(shim.read_bytes()).hexdigest()
++        if shim_sha != os.environ["BENCH_EXPECTED_SHIM_SHA256"]:
++            raise RuntimeError("standalone monitor checksum mismatch")
++        self.vm("scp", node, shim, "/tmp/litek8s-shim")
++        self.ssh(node, f"set -e; sudo install /tmp/litek8s-shim /usr/local/bin/litek8s-shim; echo '{shim_sha}  /usr/local/bin/litek8s-shim' | sha256sum -c")
++        (self.output / f"{node}-shim.sha256").write_text(shim_sha+"\n")
+         for local, remote in [("probe.py", "probe.py"),
+                               ("resource-sample.py", "resource-sample.py"),
+                               ("resource-workload.py", "resource-workload.py")]:
+@@ -162,6 +173,8 @@
+                     f"--data-dir={STATE}/api --kubeconfig=/root/litek8s.kubeconfig")
+             if self.topology == "six":
+                 args += " --cluster-init" if node == first else f" --server=https://{self.ips[first]}:6443"
++        if os.environ.get("MEASURE_DOCKER_SOCKET") == "1":
++            args += " --docker-socket=/run/build-feature-docker/api.sock"
+         token_file = ""
+         if token is not None:
+             if not token.startswith("K10"):
+@@ -274,6 +287,28 @@
+             worker_token = self.token(first, "agent-token")
+             with ThreadPoolExecutor(max_workers=3) as pool:
+                 list(pool.map(lambda node: self.start(node, worker_token), self.nodes[3:]))
++        if os.environ.get("MEASURE_DOCKER_SOCKET") == "1":
++            response = self.ssh(first, "sudo curl -fsS --unix-socket /run/build-feature-docker/api.sock http://localhost/_ping", capture_output=True, text=True)
++            if response.stdout.strip() != "OK":
++                raise RuntimeError("Docker API failed its ping")
++        else:
++            self.ssh(first, "sudo test ! -S /run/build-feature-docker/api.sock")
++        self.verify_binary(first, "before-empty")
++        probe = """import runpy
++w = runpy.run_path("resource-workload.py")
++nodes = w["request"]("/api/v1/nodes")["items"]
++pods = w["request"](w["PODS"])["items"]
++print(sum(w["ready"](node) for node in nodes), len(pods))
++"""
++        for unused in range(90):
++            n = self.ssh(first, "cd /tmp && sudo python3 -c " + shlex.quote(probe), capture_output=True, text=True)
++            if n.stdout.strip() == "1 0":
++                break
++            time.sleep(1)
++        else:
++            raise RuntimeError("expected one Ready node and zero pods")
++        time.sleep(SETTLE_SECONDS)
++        self.sample("empty", {first:"single"}, IDLE_SECONDS)
+         prepare = self.workload("prepare", "Never" if self.cache.exists() else "IfNotPresent")
+         if not self.cache.exists():
+             pending = self.cache.with_suffix(".partial")
+--- a/bench/node/resource-sample.py
++++ b/bench/node/resource-sample.py
+@@ -21,22 +21,26 @@
+ def process(pid):
+     base = Path("/proc", str(pid))
+     stat = (base / "stat").read_text().rsplit(")", 1)[1].split()
++    rollup = fields(base / "smaps_rollup")
+     return {
++        "pss_anon_kib": int(rollup["Pss_Anon:"].split()[0]),
++        "pss_file_kib": int(rollup["Pss_File:"].split()[0]),
+         "pid": pid,
+         "start_ticks": int(stat[19]),
+         "cpu_ticks": int(stat[11]) + int(stat[12]),
+-        "pss_kib": int(fields(base / "smaps_rollup")["Pss:"].split()[0]),
++        "pss_kib": int(rollup["Pss:"].split()[0]),
+     }
+
+
+ def sample(unit, node, role, phase, duration, starts_at):
+     pid = int(property_of(unit, "MainPID"))
+     group = Path("/sys/fs/cgroup") / property_of(unit, "ControlGroup").lstrip("/")
+-    shims = Path("/sys/fs/cgroup/litek8s/shims/cgroup.procs").read_text().split()
+-    if pid <= 1 or len(shims) != 1:
++    shim_file = Path("/sys/fs/cgroup/litek8s/shims/cgroup.procs")
++    shims = shim_file.read_text().split() if shim_file.exists() else []
++    if pid <= 1 or len(shims) != (0 if phase == "empty" else 1):
+         raise RuntimeError(f"{node} expected one main process and one resident shim, got {pid=} {shims=}")
+-    shim = int(shims[0])
+-    if Path("/proc", str(shim), "cmdline").read_bytes().split(b"\0")[1:2] != [b"crun-shim"]:
++    shim = int(shims[0]) if shims else None
++    if shim and Path("/proc", str(shim), "cmdline").read_bytes().split(b"\0")[1:2] != [b"crun-shim"]:
+         raise RuntimeError(f"{node} expected a crun-shim process")
+     clock_ticks = os.sysconf("SC_CLK_TCK")
+     start = time.monotonic_ns() + (int(starts_at) - time.time_ns())
+@@ -50,7 +54,7 @@
+             "node": node, "role": role, "phase": phase, "tick": tick,
+             "utc_ns": time.time_ns(), "monotonic_ns": time.monotonic_ns(),
+             "clock_ticks_per_second": clock_ticks,
+-            "process": process(pid), "shim": process(shim),
++            "process": process(pid), "shim": process(shim) if shim else None,
+             "mem_available_kib": int(fields(Path("/proc/meminfo"))["MemAvailable:"].split()[0]),
+             "service": {
+                 "memory_bytes": int((group / "memory.current").read_text()),

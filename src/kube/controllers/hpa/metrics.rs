@@ -64,7 +64,7 @@ pub(super) fn builtin(api: &ApiState, namespace: &str) -> anyhow::Result<PodSamp
         anyhow::bail!("no resource metrics API is configured");
     };
     Ok(resource_metrics::container_samples(
-        &obs.db,
+        &obs.source(),
         tsdb::now_ms(),
         obs.config.interval.as_millis() as i64,
         Some(namespace),
@@ -651,12 +651,12 @@ mod tests {
                 std::future::pending::<()>().await;
                 drop(send);
             });
-            let old = task.id();
+            let old = Some(task.id());
             controller.requests.insert(
                 key.clone(),
                 Request {
                     plan: plan.clone(),
-                    task,
+                    task: controller.track(&key,task),
                     received,
                     cancelled: false,
                 },

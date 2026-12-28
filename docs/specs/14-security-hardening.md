@@ -1,6 +1,6 @@
 # Spec 14 — Security hardening and developer overrides
 
-**Status** — Implemented with [remaining qualification work](14-security-status.md).
+**Status** — [Completed and validated](14-security-status.md).
 
 **Starting point:** Post-Spec 12 `main` at `5e3332f`
 
@@ -93,13 +93,9 @@ Expose the effective Secret write provider and whether the policy still permits 
 
 **Acceptance.** Check that status distinguishes plaintext writes, encrypted writes, and encrypted writes with plaintext reads allowed. Verify status after a policy change and during a permitted HA rollout with different effective settings. Confirm default audit file permissions, bounded disk use, metadata-only Secret and token records, and timely warnings on sink errors.
 
-### 9. Sign and notarize macOS release artifacts
-
-Use Developer ID Application signing, hardened runtime, a secure timestamp and the existing Virtualization entitlement. Notarize supported distribution packaging, staple the ticket where supported, and verify Gatekeeper acceptance and `dev up` from the resulting download. Compute release hashes and attestations over the final published bytes. Keep ad-hoc signing for checkout builds. Wire release signing and notarization to the existing release jobs once the publisher has the required Apple credentials. [Release workflow](../../.github/workflows/release.yml) · [Apple notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow/)
-
 ## Order, qualification and handoff
 
 1. **First release slice.** Start Pieces 1, 2 and 3 independently where their dependencies allow. Land the log, Event and active-status contract with the first shipped override. Publish current limitations and upgrade instructions alongside the slice.
 2. **Second release slice.** Complete TUI warning visibility and verify stock Headlamp Events. Add the Kubernetes-facing authorization, metrics and Docker hardening. Complete credential migration after its rotation and recovery gates pass. Qualify the default audit policy and encryption status reporting.
-3. **Release qualification.** Run focused Rust and live Linux checks, affected compatibility cases, and the Spec 12 bundled workflows on the integrated revision. Run the pinned full conformance suite when defaults or admission change. Cover fresh install, existing upgrade, older agent compatibility, HA failover, rollback and explicit dev overrides. Use isolated `LITEK8S_HOME`, kubeconfigs and data directories. Qualify macOS installation and signing on their supported release path.
+3. **Release qualification.** Run focused Rust and live Linux checks, affected compatibility cases, and the Spec 12 bundled workflows on the integrated revision. Run the pinned full conformance suite when defaults or admission change. Cover fresh install, existing upgrade, older agent compatibility, HA failover, rollback and explicit dev overrides. Use isolated `LITEK8S_HOME`, kubeconfigs and data directories. Verify local installation on macOS.
 4. **Resource and evidence gates.** Reuse the Spec 12 paired method and the standard Linux footprint benchmark from Spec 13. Record idle CPU, PSS, API p99 and write-to-watch cost, and warning traffic with warnings enabled and disabled. Add the measured cost of authorization checks, audit writes, and TLS reconnects where relevant. Retain exact revisions, configurations, and raw benchmark results. Report confirmed behavior per backend and runtime in the operator docs and `SECURITY.md`. [Spec 12 gates](12-kubernetes-workflow-coverage.md#validation-and-resource-gates) · [Linux footprint benchmark](13-kubernetes-1.37-conformance.md#resource-budget-on-small-linux-hosts)

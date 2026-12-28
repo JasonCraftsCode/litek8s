@@ -1,0 +1,66 @@
+source
+rustc 1.100.1 (20ddd0171 2026-11-25)
+host: x86_64-unknown-linux-musl
+LLVM version: 23.1.5
+    Finished `shim` profile [optimized] target(s) in 31.34s
+    Finished `release` profile [optimized] target(s) in 21m 10s
+lib-litek8s ['--cfg', 'litek8s_pgo_training', '-Cprofile-generate=/work/target/training/raw']
+bin-litek8s ['--cfg', 'litek8s_pgo_training', '-Cprofile-generate=/work/target/training/raw']
+bin-litek8s-shim ['-Cprofile-generate=/work/target/training/raw']
+mismatch warnings 0 parsed 0 nonzero 0 discarded upper bound 0
+server dc4b67029b6791a46faac8846fbfb69a44e71876a165e5e714289ee95d05dae3 monitor 94b64a9216057e9b09f55f5d2ad8d3f4de1afd83f28413f7df147ee5e4966dcc
+stock
+rustc 1.100.1 (20ddd0171 2026-11-25)
+host: x86_64-unknown-linux-musl
+LLVM version: 23.1.5
+    Finished `shim` profile [optimized] target(s) in 26.79s
+    Finished `release` profile [optimized] target(s) in 20m 23s
+lib-litek8s []
+bin-litek8s []
+bin-litek8s-shim []
+mismatch warnings 0 parsed 0 nonzero 0 discarded upper bound 0
+server 28f3b37abefc5d29331248ef460de28686e00130bfbaf2e621b55195a819b701 monitor 69ecac886e574e947be4149c50da190db8507221714d8006759aba6f2563239d
+old
+rustc 1.90.0 (1159e78c4 2025-09-14)
+host: x86_64-unknown-linux-musl
+LLVM version: 20.1.8
+    Finished `shim` profile [optimized] target(s) in 2.42s
+Using PGO profile for litek8s x86_64-unknown-linux-musl (fae6d944877985458a4e05f473035e0faddd22056d1e18c558ca14649d3302e5)
+Ordering litek8s functions with rust-lld
+    Finished `release` profile [optimized] target(s) in 21m 39s
+lib-litek8s ['-Cprofile-use=/work/target/musl/pgo-profiles/fae6d944877985458a4e05f473035e0faddd22056d1e18c558ca14649d3302e5.profdata', '-Clinker=/work/dev/pgo/rust-lld']
+bin-litek8s ['-Cprofile-use=/work/target/musl/pgo-profiles/fae6d944877985458a4e05f473035e0faddd22056d1e18c558ca14649d3302e5.profdata', '-Clinker=/work/dev/pgo/rust-lld']
+bin-litek8s-shim []
+mismatch warnings 0 parsed 0 nonzero 0 discarded upper bound 0
+server ec53d30152f3ab3d0764fe17535c3e8fdbbe44fe422387e036740ef2bed4613f monitor a0aa70be5c40fdf358f05f96c2477ed2f4b38537d884fe8ef9bd6fe4f5c04519
+release
+rustc 1.100.1 (20ddd0171 2026-11-25)
+host: x86_64-unknown-linux-musl
+LLVM version: 23.1.5
+    Finished `shim` profile [optimized] target(s) in 25.85s
+Using PGO profile for litek8s x86_64-unknown-linux-musl (2a9b9ecefd20ab22b034900156d9caeb4e50db9f15de322c6da2dafc268930cc)
+Ordering litek8s functions with rust-lld
+    Finished `release` profile [optimized] target(s) in 19m 26s
+lib-litek8s ['-Cprofile-use=/work/target/musl/pgo-profiles/2a9b9ecefd20ab22b034900156d9caeb4e50db9f15de322c6da2dafc268930cc.profdata', '-Clinker=/work/dev/pgo/rust-lld']
+bin-litek8s ['-Cprofile-use=/work/target/musl/pgo-profiles/2a9b9ecefd20ab22b034900156d9caeb4e50db9f15de322c6da2dafc268930cc.profdata', '-Clinker=/work/dev/pgo/rust-lld']
+bin-litek8s-shim []
+mismatch warnings 3800 parsed 3800 nonzero 792 discarded upper bound 1937658781
+server 3997741108262f6a2da77942e21aea3106b107a2c3a583d799a4f42e09de06e0 monitor 69ecac886e574e947be4149c50da190db8507221714d8006759aba6f2563239d
+replay
+rustc 1.100.1 (20ddd0171 2026-11-25)
+host: x86_64-unknown-linux-musl
+LLVM version: 23.1.5
+    Finished `shim` profile [optimized] target(s) in 27.04s
+Using PGO profile for litek8s x86_64-unknown-linux-musl (2a9b9ecefd20ab22b034900156d9caeb4e50db9f15de322c6da2dafc268930cc)
+Ordering litek8s functions with rust-lld
+    Finished `release` profile [optimized] target(s) in 19m 38s
+lib-litek8s ['-Cprofile-use=/work/target/musl/pgo-profiles/2a9b9ecefd20ab22b034900156d9caeb4e50db9f15de322c6da2dafc268930cc.profdata', '-Clinker=/work/dev/pgo/rust-lld']
+bin-litek8s ['-Cprofile-use=/work/target/musl/pgo-profiles/2a9b9ecefd20ab22b034900156d9caeb4e50db9f15de322c6da2dafc268930cc.profdata', '-Clinker=/work/dev/pgo/rust-lld']
+bin-litek8s-shim []
+mismatch warnings 0 parsed 0 nonzero 0 discarded upper bound 0
+server 3997741108262f6a2da77942e21aea3106b107a2c3a583d799a4f42e09de06e0 monitor 69ecac886e574e947be4149c50da190db8507221714d8006759aba6f2563239d
+Diagnostic replay equals release: True
+lib views 5981 missing strings 36198 mismatch strings 5000
+peak block counts in intact sample records {'agent': 456616281, 'controller': 134672, 'server': 980002, 'microvm': 13235607}
+bin views 4993 missing strings 20140 mismatch strings 2600
+peak block counts in intact sample records {'server': 590320, 'agent': 1199474, 'controller': 39218}

@@ -31,6 +31,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 WORK="${BENCH_WORK:-$HERE/.work}"
 VM="$HERE/vm.sh"
+# shellcheck source=stage-shim.sh
+source "$HERE/stage-shim.sh"
 # shellcheck source=bundled-vm-defaults.sh
 source "$HERE/bundled-vm-defaults.sh"
 STATE="$WORK/ha"
@@ -51,6 +53,7 @@ rroot() { local vm="$1"; shift; "$VM" ssh "$vm" "sudo bash -c $(printf '%q' "$*"
 install_litek8s() { # vm
   local vm="$1"
   "$VM" scp "$vm" "$(binary)" /tmp/litek8s
+  bench_stage_shim "$VM" "$vm" "$(binary)"
   rroot "$vm" 'install -m 0755 /tmp/litek8s /usr/local/bin/litek8s && rm /tmp/litek8s'
 }
 

@@ -1,0 +1,26 @@
+head: OK
+release 0.2.28 client joined, decoded Welcome, received HeartbeatAck
+{
+  "reader": {
+    "max": 1,
+    "min": 1,
+    "release": "0.2.29",
+    "writer": 1
+  },
+  "storage": {
+    "format": 1,
+    "phase": "active",
+    "release": "0.2.29",
+    "storage": "wal"
+  },
+  "target": "0.2.28"
+}
+WAL upgrade, rollback and separate restore passed
+mixed control plane read-after-write passed
+in-place voter upgrade with quorum writes and catch-up passed
+{"storage": "wal", "restore_seconds": 0.1615038850000019, "members": 1, "volume_verified": true, "application_http": 200, "acknowledged": 7, "recovered": 7, "elapsed_seconds": 0.3610615519999101, "litek8s_cpu_seconds": 0.151551}
+{"storage": "raft", "handoff_seconds": 3.3254212419999476, "restore_seconds": 0.4012346649999472, "members": 3, "volume_verified": true, "application_http": 200, "acknowledged": 7, "recovered": 7, "elapsed_seconds": 4.177756015, "litek8s_cpu_seconds": 0.349101}
+Accept -> Warn Hold
+Accept -> Accept RequestDrain
+Refuse Hold
+Fleet assessment passed

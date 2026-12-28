@@ -20,6 +20,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 WORK="${BENCH_WORK:-$HERE/.work}"
 VM="$HERE/vm.sh"
+# shellcheck source=stage-shim.sh
+source "$HERE/stage-shim.sh"
 STATE="$WORK/install-e2e"
 HTTP_PORT="${E2E_HTTP_PORT:-18471}"
 KPORT="${E2E_KUBE_PORT:-16471}"
@@ -45,6 +47,7 @@ package() {
   bin="${LITEK8S_BIN:-$("$HERE/build-linux.sh" "$(arch)")}"
   rm -rf "$dl"; mkdir -p "$dl/$name/bin"
   cp "$bin" "$dl/$name/bin/litek8s"
+  bench_package_shim "$bin" "$dl/$name/bin"
   COPYFILE_DISABLE=1 tar -C "$dl" -czf "$dl/$name.tar.gz" "$name"
   rm -rf "${dl:?}/$name"
   (cd "$dl" && shasum -a 256 "$name.tar.gz" >SHA256SUMS)

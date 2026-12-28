@@ -33,6 +33,18 @@ CG = "/sys/fs/cgroup"
 TICK = os.sysconf("SC_CLK_TCK")
 SELF = {os.getpid(), os.getppid()}
 
+
+def busybox_image(machine):
+    """Linux child manifests of the same BusyBox 1.36.1 OCI index."""
+    if machine in ("aarch64", "arm64"):
+        digest = "bd44eb136a95dcc8dc58995e43abc40a413f2e8e3d4a2aae6bccbe94686acb05"
+    elif machine == "x86_64":
+        digest = "b7f3d86d6e84fc17718c48bcde1450807faa2d56704205c697b4bd5df7b9e29f"
+    else:
+        raise ValueError("unsupported BusyBox architecture " + machine)
+    return "docker.io/library/busybox@sha256:" + digest
+
+
 CATEGORY = {
     "litek8s-serve": "control-plane",
     "k3s-server": "control-plane",
@@ -356,9 +368,22 @@ def kube_tls():
     return context
 
 
+# Historical releases used HTTP on the guest loopback interface. Keep
+# their join token off the command line and out of requests to other hosts.
+@lru_cache(maxsize=1)
+def kube_token():
+    try:
+        with open(os.environ.get("LITEK8S_TOKEN_FILE", "/var/lib/litek8s/apiserver/join-token")) as token:
+            return token.read().strip()
+    except FileNotFoundError:
+        return ""
+
+
 def kube(url, method, path, body=None, raw=False):
     req = urllib.request.Request(url + path, method=method, data=None if body is None else json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
+    if url == "http://127.0.0.1:6443" and (token := kube_token()):
+        req.add_unredirected_header("Authorization", "Bearer " + token)
     with urllib.request.urlopen(req, timeout=10, context=kube_tls() if url.startswith("https:") else None) as r:
         return r.read() if raw else json.load(r)
 

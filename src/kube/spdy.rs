@@ -229,11 +229,6 @@ impl HeaderReader {
     }
 }
 
-enum Kind {
-    Error,
-    Data(mpsc::UnboundedSender<Option<Bytes>>),
-}
-
 /// Serve port-forward streams on `io` until the client goes away.
 pub async fn serve<S>(io: S, open: Opener) -> Result<()>
 where
@@ -241,7 +236,7 @@ where
 {
     let (mut reader, mut writer) = tokio::io::split(io);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let writer_task = tokio::spawn(async move {
+    let write = async move {
         while let Some(frame) = out_rx.recv().await {
             if writer.write_all(&frame).await.is_err() {
                 break;
@@ -250,18 +245,31 @@ where
                 break;
             }
         }
-    });
+    };
     let mut headers_out = HeaderWriter { started: false };
     let mut headers_in = HeaderReader::new();
-    let mut streams: HashMap<u32, Kind> = HashMap::new();
-    // requestid → error stream id, so a data stream can report failures.
+    let mut streams: HashMap<u32, mpsc::UnboundedSender<Option<Bytes>>> = HashMap::new();
+    // Only unpaired error streams live here. The client may half-close
+    // one before opening the data stream that will report errors on it.
     let mut error_streams: HashMap<String, u32> = HashMap::new();
-    let mut tasks = Vec::new();
+    let mut tasks = tokio::task::JoinSet::new();
 
-    let result = async {
+    let read = async {
         loop {
             let mut head = [0u8; 8];
-            match reader.read_exact(&mut head).await {
+            // Keep a partial header across relay completions: read_exact
+            // is not cancellation safe.
+            let read_head = reader.read_exact(&mut head);
+            tokio::pin!(read_head);
+            let result = loop {
+                tokio::select! {
+                    result = &mut read_head => break result,
+                    Some(done) = tasks.join_next(), if !tasks.is_empty() => {
+                        streams.remove(&done?);
+                    }
+                }
+            };
+            match result {
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(e) => return Err(e.into()),
@@ -272,7 +280,7 @@ where
             reader.read_exact(&mut payload).await?;
             if head[0] & 0x80 == 0 {
                 let sid = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) & 0x7fff_ffff;
-                if let Some(Kind::Data(tx)) = streams.get(&sid) {
+                if let Some(tx) = streams.get(&sid) {
                     if !payload.is_empty() {
                         let _ = tx.send(Some(Bytes::from(payload)));
                     }
@@ -298,14 +306,20 @@ where
                     match headers.get("streamtype").map(String::as_str) {
                         Some("error") => {
                             error_streams.insert(request, sid);
-                            streams.insert(sid, Kind::Error);
                         }
                         Some("data") => {
                             let port: u16 = headers.get("port").and_then(|p| p.parse().ok()).unwrap_or(0);
                             let (tx, rx) = mpsc::unbounded_channel();
-                            streams.insert(sid, Kind::Data(tx));
-                            let error_sid = error_streams.get(&request).copied();
-                            tasks.push(tokio::spawn(relay(open.clone(), port, sid, error_sid, rx, out_tx.clone())));
+                            if flags & FLAG_FIN != 0 {
+                                let _ = tx.send(None);
+                            }
+                            streams.insert(sid, tx);
+                            let error_sid = error_streams.remove(&request);
+                            let forward = relay(open.clone(), port, sid, error_sid, rx, out_tx.clone());
+                            tasks.spawn(async move {
+                                forward.await;
+                                sid
+                            });
                         }
                         _ => {
                             let mut rst = sid.to_be_bytes().to_vec();
@@ -320,9 +334,8 @@ where
                 TYPE_RST_STREAM => {
                     if payload.len() >= 4 {
                         let sid = u32::from_be_bytes(payload[0..4].try_into()?) & 0x7fff_ffff;
-                        if let Some(Kind::Data(tx)) = streams.remove(&sid) {
-                            let _ = tx.send(None);
-                        }
+                        streams.remove(&sid);
+                        error_streams.retain(|_, error_sid| *error_sid != sid);
                     }
                 }
                 TYPE_GOAWAY => return Ok(()),
@@ -330,13 +343,11 @@ where
                 _ => {}
             }
         }
+    };
+    tokio::select! {
+        result = read => result,
+        _ = write => Ok(()),
     }
-    .await;
-    for t in tasks {
-        t.abort();
-    }
-    writer_task.abort();
-    result
 }
 
 /// Which streams an exec client opens (from the request's query).
@@ -372,7 +383,7 @@ impl ExecStreams {
 /// there, the node's output goes to stdout/stderr, stdin and resizes go to
 /// the node, and the end is a Status on the error stream (JSON with
 /// `v4.channel.k8s.io`, the error text before it: `json_status` false).
-pub async fn serve_exec<S>(io: S, mut handle: StreamHandle, want: ExecStreams, json_status: bool) -> Result<()>
+pub async fn serve_exec<S>(io: S, mut handle: StreamHandle, want: ExecStreams, json_status: bool, cancel_on_disconnect: bool) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
@@ -393,7 +404,7 @@ where
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<HashMap<String, u32>>();
     let input = handle.input();
     let replies = out_tx.clone();
-    let reader_task = tokio::spawn(async move {
+    let mut reader_task = tokio::spawn(async move {
         let mut headers_out = HeaderWriter { started: false };
         let mut headers_in = HeaderReader::new();
         let mut by_type: HashMap<String, u32> = HashMap::new();
@@ -463,7 +474,9 @@ where
             }
         }
         .await;
-        input.close().await;
+        if !cancel_on_disconnect {
+            input.close().await;
+        }
         result
     });
     // The kubelet waits as long for the client's streams.
@@ -479,7 +492,16 @@ where
     let stderr = ids.get("stderr").copied().or(if want.tty { stdout } else { None });
     let error = ids["error"];
     let mut status = None;
-    while let Some(event) = handle.events.recv().await {
+    loop {
+        let event = tokio::select! {
+            event = handle.events.recv() => event,
+            _ = &mut reader_task, if cancel_on_disconnect => {
+                drop(handle);
+                writer_task.abort();
+                return Ok(());
+            }
+        };
+        let Some(event) = event else { break };
         match event {
             StreamEvent::Data { channel, bytes } => {
                 let target = if channel == 2 { stderr } else { stdout };
@@ -623,38 +645,42 @@ async fn relay(
         Err(e) => return fail(format!("{e:#}")),
     };
     let input = handle.input();
-    let pump = tokio::spawn(async move {
+    let pump = async move {
         while let Some(chunk) = from_client.recv().await {
             match chunk {
                 Some(bytes) => {
                     if !input.send(0, bytes).await {
-                        break;
+                        // The backend may still have a response and a final
+                        // error queued. Only a client reset can cancel them.
+                        while from_client.recv().await.is_some() {}
+                        return;
                     }
                 }
-                None => {
-                    input.close().await;
-                    break;
-                }
+                // FIN closes only input. Keep waiting for a reset or for
+                // the pod to finish sending its response.
+                None => input.close().await,
             }
         }
-    });
-    while let Some(event) = handle.events.recv().await {
-        match event {
-            // Channel 2 is the agent's stderr when it relays through the pod sandbox.
-            StreamEvent::Data { channel: 2, .. } => {}
-            StreamEvent::Data { bytes, .. } => {
-                for chunk in bytes.chunks(32 * 1024) {
-                    let _ = out.send(data(sid, 0, chunk));
+    };
+    let output = async {
+        while let Some(event) = handle.events.recv().await {
+            match event {
+                // Channel 2 is the agent's stderr when it relays through the pod sandbox.
+                StreamEvent::Data { channel: 2, .. } => {}
+                StreamEvent::Data { bytes, .. } => {
+                    for chunk in bytes.chunks(32 * 1024) {
+                        let _ = out.send(data(sid, 0, chunk));
+                    }
                 }
+                StreamEvent::Done { error, .. } => return error,
             }
-            StreamEvent::Done { error: Some(e), .. } => {
-                pump.abort();
-                return fail(e);
-            }
-            StreamEvent::Done { .. } => break,
         }
+        None
+    };
+    tokio::select! {
+        _ = pump => {}
+        error = output => if let Some(e) = error { return fail(e); }
     }
-    pump.abort();
     if let Some(e) = error_sid {
         let _ = out.send(data(e, FLAG_FIN, &[]));
     }
@@ -698,6 +724,75 @@ mod tests {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), fwd).await;
     }
 
+    #[tokio::test]
+    async fn relay_delivers_response_and_error_after_backend_input_closes() {
+        let open: Opener = Arc::new(|_| Box::pin(async {
+            let mut handle = StreamHandle::echo_upper_for_tests();
+            // A control frame stops the echo task and drops its input receiver.
+            handle.resize(80, 24).await;
+            assert!(handle.events.recv().await.is_none());
+            assert!(!handle.send(0, Bytes::new()).await);
+
+            // Supply the response only after the relay polls the queued upload.
+            let (events, rx) = mpsc::channel(2);
+            handle.events = rx;
+            tokio::spawn(async move {
+                events.send(StreamEvent::Data { channel: 1, bytes: Bytes::from_static(b"reply") }).await.unwrap();
+                events.send(StreamEvent::Done { exit_code: None, error: Some("backend failed".into()) }).await.unwrap();
+            });
+            Ok(handle)
+        }));
+        let (client, from_client) = mpsc::unbounded_channel();
+        let (out, mut frames) = mpsc::unbounded_channel();
+        client.send(Some(Bytes::from_static(b"upload"))).unwrap();
+        client.send(None).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), relay(open, 8080, 3, Some(1), from_client, out)).await.unwrap();
+        assert_eq!(frames.recv().await.unwrap(), data(3, 0, b"reply"));
+        assert_eq!(frames.recv().await.unwrap(), data(1, 0, b"backend failed"));
+        assert_eq!(frames.recv().await.unwrap(), data(1, FLAG_FIN, &[]));
+        assert_eq!(frames.recv().await.unwrap(), data(3, FLAG_FIN, &[]));
+        assert!(frames.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn completed_forward_releases_its_error_stream_on_a_live_session() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let open: Opener = Arc::new(|_| Box::pin(async { Ok(StreamHandle::echo_upper_for_tests()) }));
+        let server = tokio::spawn(serve(server, open));
+        let mut headers = HeaderWriter { started: false };
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            // The client half-closes the error stream before opening data.
+            // A second connection with the same request id has no error stream.
+            for (sid, kind) in [(1u32, "error"), (3, "data"), (5, "data")] {
+                let mut body = sid.to_be_bytes().to_vec();
+                body.extend_from_slice(&[0; 6]);
+                body.extend_from_slice(&headers.block(&[("streamtype", kind), ("requestid", "0")]));
+                client.write_all(&control(TYPE_SYN_STREAM, 0, &body)).await.unwrap();
+                client.write_all(&data(sid, FLAG_FIN, &[])).await.unwrap();
+                if kind == "error" {
+                    continue;
+                }
+                let mut finished = Vec::new();
+                loop {
+                    let mut head = [0; 8];
+                    client.read_exact(&mut head).await.unwrap();
+                    let len = u32::from_be_bytes([0, head[5], head[6], head[7]]) as usize;
+                    client.read_exact(&mut vec![0; len]).await.unwrap();
+                    if head[0] & 0x80 == 0 && head[4] & FLAG_FIN != 0 {
+                        let id = u32::from_be_bytes(head[..4].try_into().unwrap());
+                        finished.push(id);
+                        if id == sid {
+                            break;
+                        }
+                    }
+                }
+                assert_eq!(finished, if sid == 3 { vec![1, 3] } else { vec![5] });
+            }
+            drop(client);
+            server.await.unwrap().unwrap();
+        }).await.unwrap();
+    }
+
     /// client-go's SPDY executor: error, stdin, stdout and stderr streams;
     /// stdin goes to the command, its output comes back on stdout, and the
     /// v4 Status on the error stream ends it.
@@ -706,7 +801,7 @@ mod tests {
         use crate::kube::agent::hub::StreamHandle;
         let (client, server) = tokio::io::duplex(64 * 1024);
         let want = ExecStreams { stdin: true, stdout: true, stderr: true, tty: false };
-        let server = tokio::spawn(serve_exec(server, StreamHandle::echo_upper_for_tests(), want, true));
+        let server = tokio::spawn(serve_exec(server, StreamHandle::echo_upper_for_tests(), want, true, false));
         let (mut rd, mut wr) = tokio::io::split(client);
         let mut headers = HeaderWriter { started: false };
         for (sid, kind) in [(1u32, "error"), (3, "stdin"), (5, "stdout"), (7, "stderr")] {

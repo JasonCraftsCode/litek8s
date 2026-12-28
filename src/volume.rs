@@ -918,7 +918,7 @@ pub async fn run(args: MoveArgs) -> Result<()> {
     }
     let ep = crate::obs::cli::endpoint(args.context.as_deref())?;
     let version = ep.json(Method::GET, "/version", None).await?;
-    if !crate::mcp::guard::is_litek8s_version(&version) {
+    if !crate::ui::client::is_litek8s_version(&version) {
         bail!("volume move requires a litek8s API server");
     }
     let pvc_path = format!(

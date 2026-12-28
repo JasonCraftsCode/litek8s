@@ -22,17 +22,27 @@ pub(crate) mod crun;
 pub mod cdi;
 mod cni;
 mod cri;
+#[cfg(test)]
+pub(crate) mod quiet_tests;
 mod csi;
 mod device_plugin;
 mod dra;
 pub mod hub;
+#[cfg(test)]
+mod image_pull;
+pub(crate) mod image_trust;
 mod kube_router;
 mod kubelet;
+#[cfg(any(target_os = "linux", test))]
+pub mod microvm;
 pub mod netpol;
 mod obs;
+pub(crate) mod policy;
 pub mod overlay;
 mod pod;
 mod podcert;
+mod pressure;
+mod shared_starts;
 #[cfg(test)]
 mod podcert_e2e;
 pub(crate) mod probe;
@@ -76,19 +86,9 @@ pub(crate) const ANNOTATION_NETWORK_PROFILE: &str = "litek8s.dev/pod-network-pro
 pub(crate) const ANNOTATION_SERVICE_DATAPLANE: &str = "litek8s.dev/service-dataplane";
 pub(crate) const DEFAULT_NETWORK_PROFILE: &str = "builtin/builtin";
 
-/// `litek8s crun-shim ...`: the per-container shim of the crun runtime.
-pub fn crun_shim(args: &[String]) -> ! {
-    crun::shim::main(args)
-}
-
 /// The crun binary the crun runtime would use, if installed.
 pub fn crun_binary() -> Option<PathBuf> {
     crun::find_crun()
-}
-
-/// `litek8s crun-pause`: PID 1 of a pod's shared PID namespace.
-pub fn crun_pause(args: &[String]) -> ! {
-    crun::shim::pause_main(args)
 }
 
 /// Which container runtime a node runs pods with.
@@ -197,22 +197,55 @@ pub struct NodeIntegrationOptions {
     /// Name of the external NetworkPolicy implementation.
     #[arg(long)]
     pub external_policy_provider: Option<String>,
-    /// Enable CSI node driver registration and mounts on this node.
-    #[arg(long)]
+    /// Require CSI support (automatic on new eligible nodes and servers).
+    #[arg(long, conflicts_with = "disable_csi")]
     pub enable_csi: bool,
-    /// Enable Kubernetes v1beta1 device plugin registration on this node.
+    /// Disable CSI on this server or standalone node.
     #[arg(long)]
+    pub disable_csi: bool,
+    /// Require the device plugin listener (automatic on new eligible nodes).
+    #[arg(long, conflicts_with = "disable_device_plugins")]
     pub enable_device_plugins: bool,
-    /// Override /var/lib/kubelet/device-plugins for a dedicated node.
-    #[arg(long, requires = "enable_device_plugins")]
-    pub device_plugin_dir: Option<PathBuf>,
-    /// Let a device plugin advertise this resource even if a bundled CDI spec has that kind.
-    #[arg(long = "device-plugin-resource", requires = "enable_device_plugins")]
-    pub device_plugin_resources: Vec<String>,
-    /// Enable the Kubernetes v1beta1 Dynamic Resource Allocation profile.
+    /// Disable the node-local device plugin listener.
     #[arg(long)]
+    pub disable_device_plugins: bool,
+    /// Require device plugins in this dedicated directory.
+    #[arg(long, conflicts_with = "disable_device_plugins")]
+    pub device_plugin_dir: Option<PathBuf>,
+    /// Require device plugins and give this resource precedence over bundled CDI.
+    #[arg(long = "device-plugin-resource", conflicts_with = "disable_device_plugins")]
+    pub device_plugin_resources: Vec<String>,
+    /// Require DRA support (automatic on new eligible nodes and servers).
+    #[arg(long, conflicts_with = "disable_dra")]
     pub enable_dra: bool,
+    /// Disable DRA on this server or standalone node.
+    #[arg(long)]
+    pub disable_dra: bool,
+    /// Enable bundled dedicated microVM Pods alongside crun on Linux amd64.
+    #[arg(long)]
+    pub enable_microvm: bool,
+    /// Override the installed microVM guest asset directory.
+    #[arg(long, requires = "enable_microvm")]
+    pub microvm_assets: Option<PathBuf>,
+    /// Override the installed Dragonball VMM helper.
+    #[arg(long, requires = "enable_microvm")]
+    pub microvm_helper: Option<PathBuf>,
+    /// OS reservations, e.g. cpu=50m,memory=64Mi,ephemeral-storage=1Gi.
+    #[arg(long)]
+    pub system_reserved: Option<String>,
+    /// Orchestrator reservations, using the same format as --system-reserved.
+    #[arg(long)]
+    pub kube_reserved: Option<String>,
+    /// Hard eviction reserves (default memory=32Mi,ephemeral-storage=64Mi).
+    #[arg(long)]
+    pub eviction_reserved: Option<String>,
+    /// Reject runtimes without the requested per-container enforcement.
+    #[arg(long = "require-node-limit", value_delimiter = ',', value_parser = ["scratch", "pids", "io"])]
+    pub required_node_limits: Vec<String>,
 }
+
+pub(super) const MICROVM_NODE_LABEL: &str = "litek8s.dev.node-restriction.kubernetes.io/microvm";
+const MICROVM_HEALTH_FEATURE: &str = "microvm-health-v1";
 
 impl NodeIntegrationOptions {
     pub fn network_profile(&self) -> String {
@@ -225,7 +258,27 @@ impl NodeIntegrationOptions {
     }
 
     pub fn validate(&self, runtime: RuntimeChoice) -> Result<()> {
+        self.check_modes(false)?;
         self.validate_network_profile()?;
+        pressure::Reservations::parse(self)?;
+        if self.enable_microvm {
+            anyhow::ensure!(cfg!(all(target_os = "linux", target_arch = "x86_64")),
+                "--enable-microvm requires Linux amd64");
+            anyhow::ensure!(matches!(runtime, RuntimeChoice::Auto | RuntimeChoice::Crun)
+                    && self.pod_network == PodNetworkMode::Builtin
+                    && self.policy_provider == PolicyProvider::Builtin && self.service_dataplane.is_builtin(),
+                "--enable-microvm requires crun with built-in Pod networking, NetworkPolicy and Service forwarding");
+            anyhow::ensure!(self.microvm_assets.as_ref().is_none_or(|path| path.is_absolute())
+                    && self.microvm_helper.as_ref().is_none_or(|path| path.is_absolute()),
+                "--microvm-assets and --microvm-helper require absolute paths");
+        } else {
+            anyhow::ensure!(self.microvm_assets.is_none() && self.microvm_helper.is_none(),
+                "microVM asset overrides require --enable-microvm");
+        }
+        for control in &self.required_node_limits {
+            anyhow::ensure!(control == "pids" && matches!(runtime, RuntimeChoice::Crun | RuntimeChoice::Auto),
+                "{runtime:?} cannot guarantee {control} enforcement");
+        }
         match (runtime, self.pod_network) {
             (RuntimeChoice::Cri, PodNetworkMode::Runtime) => {
                 let endpoint = self.cri_endpoint.as_deref().context("--runtime=cri requires --cri-endpoint")?;
@@ -247,7 +300,7 @@ impl NodeIntegrationOptions {
             anyhow::ensure!(runtime == RuntimeChoice::Cri && address.ip().is_loopback() && address.port() != 0, "--cri-stream-address requires --runtime=cri and a fixed loopback address");
         }
         anyhow::ensure!(self.pod_network == PodNetworkMode::Cni || (self.cni_config.is_none() && self.cni_bin_dir.is_none()), "CNI plugin paths require --pod-network=cni");
-        if self.pod_network != PodNetworkMode::Builtin || self.enable_csi || self.enable_device_plugins || self.enable_dra {
+        if self.pod_network != PodNetworkMode::Builtin || self.enable_csi || self.device_required() || self.enable_dra {
             anyhow::ensure!(cfg!(target_os = "linux"), "external node integrations require Linux");
         }
         if self.enable_csi {
@@ -256,7 +309,7 @@ impl NodeIntegrationOptions {
         if !self.service_dataplane.is_builtin() {
             anyhow::ensure!(cfg!(target_os = "linux") && runtime != RuntimeChoice::Docker, "external Service forwarding requires Linux with crun or CRI");
         }
-        if self.enable_device_plugins {
+        if self.device_required() {
             anyhow::ensure!(runtime != RuntimeChoice::Docker, "device plugins require the crun or CRI runtime");
             anyhow::ensure!(self.device_plugin_dir.as_ref().is_none_or(|path| path.is_absolute()), "--device-plugin-dir must be an absolute path");
             for resource in &self.device_plugin_resources {
@@ -285,7 +338,21 @@ impl NodeIntegrationOptions {
     /// Check host prerequisites before installing or starting a selected node.
     pub fn check_node_host(&self, runtime: RuntimeChoice) -> Result<()> {
         use std::os::unix::fs::FileTypeExt;
-        if self.enable_csi || self.enable_device_plugins || self.enable_dra || self.pod_network != PodNetworkMode::Builtin {
+        if self.enable_microvm {
+            crun::available().map_err(anyhow::Error::msg).context("--enable-microvm requires the built-in crun runtime")?;
+        }
+        if !self.required_node_limits.is_empty() {
+            anyhow::ensure!(crun::available().is_ok() && std::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers")
+                .is_ok_and(|controllers| controllers.split_whitespace().any(|name| name == "pids")),
+                "--require-node-limit=pids requires crun and the cgroup v2 pids controller");
+        }
+        if self.enable_csi || self.device_required() || self.enable_dra {
+            anyhow::ensure!(!policy::rootless(), "node plugins require privileged Linux outside a rootless user namespace");
+            if runtime == RuntimeChoice::Auto {
+                crun::available().map_err(anyhow::Error::msg).context("node plugins cannot use the Docker fallback")?;
+            }
+        }
+        if self.enable_csi || self.device_required() || self.enable_dra || self.pod_network != PodNetworkMode::Builtin {
             anyhow::ensure!(cfg!(target_os = "linux") && unsafe { libc::geteuid() } == 0, "external node integrations require privileged Linux");
             anyhow::ensure!(std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").is_file(), "external node integrations require cgroup v2");
         }
@@ -336,12 +403,16 @@ pub(crate) struct ApiEndpoint {
 
 /// The live connection to the server, while there is one.
 pub(crate) struct Link {
+    /// Ask this session's single heartbeat writer to publish before a VM launch.
+    publish_groups: Option<mpsc::Sender<oneshot::Sender<()>>>,
     tx: mpsc::Sender<Frame>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Option<Value>>>>,
     next_id: AtomicU64,
     /// The nonce sent in this connection's Hello, before any server reply.
     host_source_session: Option<u64>,
     host_source_ack: std::sync::atomic::AtomicBool,
+    resource_reports: std::sync::atomic::AtomicBool,
+    csi_empty_repair: std::sync::atomic::AtomicBool,
 }
 
 struct PendingLookup<'a> {
@@ -359,10 +430,13 @@ impl Link {
     fn new(tx: mpsc::Sender<Frame>) -> Self {
         Self {
             tx,
+            publish_groups: None,
             pending: Mutex::default(),
             next_id: AtomicU64::new(1),
             host_source_session: None,
             host_source_ack: Default::default(),
+            resource_reports: Default::default(),
+            csi_empty_repair: Default::default(),
         }
     }
 
@@ -400,6 +474,7 @@ pub(crate) struct PodView {
     pub namespace: String,
     pub name: String,
     pub terminal: bool,
+    workload: pressure::Workload,
     pub ip: Option<String>,
     /// The pod sandbox's runtime id; it owns the pod's network namespace.
     pub sandbox: Option<String>,
@@ -423,19 +498,56 @@ struct OverlayUpdate {
     link: Arc<Link>,
 }
 
+/// A boot can block the worker before it drains its mailbox. Signal teardown
+/// immediately, keeping the original message for grace and deletion handling.
+/// This belongs to the Pod UID for the worker's lifetime, across HA sessions.
+#[derive(Clone)]
+struct WorkerMailbox {
+    tx: mpsc::UnboundedSender<pod::PodMsg>,
+    cancel_boot: Option<watch::Sender<bool>>,
+    // Force deletion must interrupt even a long-running replacement hook.
+    force_delete: watch::Sender<bool>,
+}
+
+impl WorkerMailbox {
+    fn send(&self, msg: pod::PodMsg) -> Result<(), mpsc::error::SendError<pod::PodMsg>> {
+        if matches!(&msg, pod::PodMsg::Delete { force: true })
+            || matches!(&msg, pod::PodMsg::Update(p) if crate::kube::controllers::util::is_deleting(p)
+                && p.pointer("/metadata/deletionGracePeriodSeconds").and_then(Value::as_i64) == Some(0))
+        {
+            self.force_delete.send_replace(true);
+        }
+        if let Some(cancel) = &self.cancel_boot {
+            let stopping = match &msg {
+                pod::PodMsg::Delete { .. } | pod::PodMsg::Evict(_) => true,
+                pod::PodMsg::Update(pod) => crate::kube::controllers::util::is_deleting(pod),
+                _ => false,
+            };
+            if stopping {
+                cancel.send_replace(true);
+            }
+        }
+        self.tx.send(msg)
+    }
+}
+
 pub struct Agent<R: PodRuntime> {
     rt: Arc<R>,
     config: AgentConfig,
     csi: Option<csi::NodeVolumes>,
     device_plugins: Option<device_plugin::Registration>,
+    plugin_locks: std::sync::OnceLock<Vec<std::fs::File>>,
     dra: Option<dra::NodeResources>,
     link: watch::Sender<Option<Arc<Link>>>,
     api: Mutex<Option<ApiEndpoint>>,
-    workers: Mutex<HashMap<String, mpsc::UnboundedSender<pod::PodMsg>>>,
+    workers: Mutex<HashMap<String, WorkerMailbox>>,
     views: Mutex<HashMap<String, PodView>>,
+    view_changes: watch::Sender<()>,
+    resources: Mutex<Option<pressure::Report>>,
     /// container id → pod uid, to route exits.
     containers: Mutex<HashMap<String, String>>,
     streams: Mutex<HashMap<u32, (mpsc::UnboundedSender<StreamInput>, JoinHandle<()>)>>,
+    image_trust: Option<PathBuf>,
     images: Mutex<HashMap<(String, ImagePullPolicy), ImageState>>,
     /// The address `host-gateway` stands for in pods (found once).
     gateway_ip: tokio::sync::OnceCell<Option<String>>,
@@ -454,6 +566,7 @@ pub struct Agent<R: PodRuntime> {
     /// pod uid → its persistent volume claims (volume metrics).
     claims: Mutex<HashMap<String, Vec<crate::obs::node::ClaimRef>>>,
     volume_reclaim: tokio::sync::Mutex<()>,
+    shared_starts: shared_starts::Starts,
     /// Observability settings from the server, and the sampler task.
     obs: Mutex<(Option<crate::obs::ObsSettings>, Option<JoinHandle<()>>)>,
 }
@@ -496,7 +609,7 @@ pub(crate) struct ImageError {
     pub message: String,
 }
 
-type ImageResult = Result<(), ImageError>;
+type ImageResult = Result<Option<image_trust::Approved>, ImageError>;
 pub(crate) type ImagePull = oneshot::Receiver<ImageResult>;
 
 struct ImageWaiter {
@@ -625,6 +738,55 @@ fn overlapping_worker_dir_stays_after_failed_removal_without_mounts() {
 }
 
 #[tokio::test]
+async fn microvm_boot_cancellation_follows_the_worker_across_sessions() {
+    use futures_util::FutureExt;
+    use pod::PodMsg;
+    use runtime::BootCancellation;
+
+    let root = tempfile::tempdir().unwrap();
+    let agent = Agent::new(podcert_e2e::FakeRuntime::default(), AgentConfig {
+        node_name: "node".into(), root_dir: root.path().into(),
+        node: json!({"metadata": {"name": "node"}}), node_ip: "10.0.0.1".into(),
+        devices: Default::default(), enable_csi: false, enable_dra: false, service_dataplane: Default::default(),
+    });
+    for kind in ["terminating", "deleted", "evicted"] {
+        let (tx, mut mailbox) = mpsc::unbounded_channel();
+        let (cancel, rx) = watch::channel(false);
+        let signal = BootCancellation(Some(rx));
+        agent.workers.lock().unwrap().insert("uid".into(), WorkerMailbox { tx, force_delete: watch::channel(false).0, cancel_boot: Some(cancel.clone()) });
+        let mut pod = json!({"metadata": {"uid": "uid"}});
+        agent.upsert(pod.clone());
+        let handshake = signal.wait(std::future::pending::<()>());
+        tokio::pin!(handshake);
+        assert!(handshake.as_mut().now_or_never().is_none());
+        let _old = agent.install_test_link();
+        agent.link.send_replace(None);
+        let _new = agent.install_test_link();
+        agent.tell("other", PodMsg::Delete { force: true });
+        assert!(handshake.as_mut().now_or_never().is_none());
+        match kind {
+            "terminating" => {
+                pod["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+                agent.upsert(pod);
+            }
+            "deleted" => agent.tell("uid", PodMsg::Delete { force: true }),
+            _ => agent.tell("uid", PodMsg::Evict("MemoryPressure")),
+        }
+        assert!(handshake.now_or_never().unwrap().is_err());
+        // Even a launch queued after the delete sees cancellation before
+        // it can acquire a free lock and start side effects.
+        let late = BootCancellation(Some(cancel.subscribe()));
+        assert!(late.wait(async { panic!("unexpected launch") }).await.is_err());
+        assert!(matches!(mailbox.try_recv(), Ok(PodMsg::Update(_))));
+        match kind {
+            "terminating" => assert!(matches!(mailbox.try_recv(), Ok(PodMsg::Update(p)) if crate::kube::controllers::util::is_deleting(&p))),
+            "deleted" => assert!(matches!(mailbox.try_recv(), Ok(PodMsg::Delete { force: true }))),
+            _ => assert!(matches!(mailbox.try_recv(), Ok(PodMsg::Evict("MemoryPressure")))),
+        }
+    }
+}
+
+#[tokio::test]
 async fn csi_expansion_resync_wakes_existing_workers() {
     let root = tempfile::tempdir().unwrap();
     let agent = Agent::new(
@@ -641,7 +803,7 @@ async fn csi_expansion_resync_wakes_existing_workers() {
         },
     );
     let (wake, mut messages) = mpsc::unbounded_channel();
-    agent.workers.lock().unwrap().insert("mounted-pod".into(), wake);
+    agent.workers.lock().unwrap().insert("mounted-pod".into(), WorkerMailbox { tx: wake, force_delete: watch::channel(false).0, cancel_boot: None });
     let (tx, _reply) = mpsc::channel(1);
     let link = Arc::new(Link::new(tx));
     agent.handle(&link, Message::SyncDone).await;
@@ -654,10 +816,17 @@ impl<R: PodRuntime> Agent<R> {
     }
 
     fn with_overlay(
+        rt: R, config: AgentConfig, overlay: Option<overlay::Overlay>, device_plugins: Option<device_plugin::Registration>,
+    ) -> Arc<Self> {
+        Self::with_trust(rt, config, overlay, device_plugins, std::env::var_os("LITEK8S_IMAGE_TRUST").map(PathBuf::from))
+    }
+
+    fn with_trust(
         rt: R,
         mut config: AgentConfig,
         overlay: Option<overlay::Overlay>,
         device_plugins: Option<device_plugin::Registration>,
+        image_trust: Option<PathBuf>,
     ) -> Arc<Self> {
         let (link, _) = watch::channel(None);
         let (overlay_updates, peer_updates) = watch::channel(None);
@@ -678,14 +847,18 @@ impl<R: PodRuntime> Agent<R> {
             rt: Arc::new(rt),
             csi: config.enable_csi.then(|| csi::NodeVolumes::new(&config.root_dir)),
             device_plugins,
+            plugin_locks: Default::default(),
             dra: config.enable_dra.then(|| dra::NodeResources::new(&config.root_dir)),
             config,
             link,
             api: Mutex::new(None),
             workers: Mutex::new(HashMap::new()),
             views: Mutex::new(HashMap::new()),
+            view_changes: watch::Sender::new(()),
+            resources: Mutex::default(),
             containers: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
+            image_trust,
             images: Mutex::new(HashMap::new()),
             gateway_ip: tokio::sync::OnceCell::new(),
             services,
@@ -698,6 +871,7 @@ impl<R: PodRuntime> Agent<R> {
             pod_events: Default::default(),
             claims: Mutex::default(),
             volume_reclaim: Default::default(),
+            shared_starts: Default::default(),
             obs: Mutex::default(),
         });
         if let Some(proxy) = &agent.proxy {
@@ -726,11 +900,8 @@ impl<R: PodRuntime> Agent<R> {
             ));
             tokio::spawn(overlay_loop(agent.clone()));
         }
-        if agent.csi.is_some() {
-            tokio::spawn(csi::run(agent.clone()));
-        }
-        if agent.dra.is_some() {
-            tokio::spawn(dra::run(agent.clone()));
+        if agent.csi.is_some() || agent.dra.is_some() {
+            tokio::spawn(csi::registry::run(agent.clone()));
         }
         if let Some(np) = agent.netpol.clone() {
             tokio::spawn(np.run());
@@ -876,6 +1047,7 @@ impl<R: PodRuntime> Agent<R> {
 
     pub(crate) fn set_view(&self, uid: &str, view: PodView) {
         self.views.lock().unwrap().insert(uid.to_string(), view);
+        self.view_changes.send_replace(());
     }
 
     pub(crate) fn track_container(&self, id: &str, uid: &str) {
@@ -924,7 +1096,7 @@ impl<R: PodRuntime> Agent<R> {
         tokio::spawn(async move {
             let result = if policy == ImagePullPolicy::Never {
                 match agent.rt.has_image(&image).await {
-                    Ok(true) => Ok(()),
+                    Ok(true) => Ok(None),
                     Ok(false) => Err(ImageError {
                         reason: "ErrImageNeverPull",
                         message: format!("Container image {image:?} is not present with pull policy Never"),
@@ -932,7 +1104,7 @@ impl<R: PodRuntime> Agent<R> {
                     Err(error) => Err(ImageError { reason: "ImageInspectError", message: format!("{error:#}") }),
                 }
             } else {
-                agent.rt.pull_image(&image, policy == ImagePullPolicy::Always, auth).await
+                agent.rt.pull_image(&image, policy == ImagePullPolicy::Always, auth).await.map(|_| None)
                     .map_err(|error| ImageError { reason: "ErrImagePull", message: format!("{error:#}") })
             };
             let previous = {
@@ -965,13 +1137,20 @@ impl<R: PodRuntime> Agent<R> {
             return;
         }
         let (tx, rx) = mpsc::unbounded_channel();
-        workers.insert(uid.clone(), tx.clone());
+        let vm_class = pod_obj["spec"]["runtimeClassName"].is_string()
+            && matches!(self.rt.runtime_handlers(), runtime::RuntimeHandlers::CrunWithMicrovm);
+        workers.insert(uid.clone(), WorkerMailbox {
+            tx: tx.clone(),
+            force_delete: watch::channel(false).0,
+            cancel_boot: vm_class.then(|| watch::channel(false).0),
+        });
         drop(workers);
         let agent = self.clone();
         tokio::spawn(async move {
             pod::run(agent.clone(), pod_obj, tx, rx).await;
             agent.workers.lock().unwrap().remove(&uid);
             agent.views.lock().unwrap().remove(&uid);
+            agent.view_changes.send_replace(());
             agent.claims.lock().unwrap().remove(&uid);
         });
     }
@@ -999,6 +1178,9 @@ impl<R: PodRuntime> Agent<R> {
         // state the runtime cannot confirm. Keep its devices until a relist
         // shows it stopped.
         let Ok(remaining) = self.rt.list().await else { return };
+        // Also recovers an interrupted removal between freeing a sandbox
+        // and committing the deletion of its host firewall tables.
+        let _ = netpol::prune_egress(&*self.rt).await;
         for c in &remaining {
             if c.labels.get(runtime::LABEL_NODE).is_some_and(|n| *n != node) {
                 continue;
@@ -1056,7 +1238,14 @@ impl<R: PodRuntime> Agent<R> {
         }
         if let Ok(volumes) = self.rt.list_volumes(&format!("{}={node}", runtime::LABEL_NODE)).await {
             for v in volumes {
-                if !known.iter().any(|uid| v.contains(&uid[..8.min(uid.len())])) {
+                // Workers may have started since the container listing.
+                // Only collect our own scratch names, including the legacy
+                // short-UID form still used by process Pods.
+                let retained = {
+                    let workers = self.workers.lock().unwrap();
+                    volumes::retain_scratch(&v, live.iter().chain(workers.keys()))
+                };
+                if !retained {
                     let _ = self.rt.remove_volume(&v).await;
                 }
             }
@@ -1094,7 +1283,12 @@ impl<R: PodRuntime> Agent<R> {
         let mut reader = BufReader::new(reader);
         let (tx, mut rx) = mpsc::channel::<Frame>(1024);
         let mut features: Vec<String> = crate::obs::AGENT_FEATURES.iter().map(|f| f.to_string()).collect();
+        features.push(protocol::ROLLOUT_SAMPLE_FEATURE.into());
         let mut node = self.config.node.clone();
+        if let Some(report) = self.resources.lock().unwrap().as_ref() {
+            features.push(pressure::FEATURE.into());
+            report.apply(&mut node["status"]);
+        }
         if self.overlay.is_some() {
             features.push(OVERLAY_STATUS_FEATURE.into());
             features.push(WIREGUARD_PSK_FEATURE.into());
@@ -1129,7 +1323,16 @@ impl<R: PodRuntime> Agent<R> {
                 .and_then(Value::as_array).is_none_or(|cidrs| cidrs.len() <= 1)
             {
                 features.push(netpol::REQUIRED_GUARD_FEATURE.into());
+                features.push(netpol::ISOLATION_FEATURE.into());
+                if std::env::var_os("LITEK8S_EGRESS_CONFIG").is_some()
+                    && netpol::egress_capable().await && netpol::prune_egress(&*self.rt).await.is_ok()
+                {
+                    features.push(crate::kube::egress::FEATURE.into());
+                }
             }
+        }
+        if self.rt.microvm_health().is_some() {
+            features.push(MICROVM_HEALTH_FEATURE.into());
         }
         tx.send(Frame::Control(Message::Hello { node, features }))
             .await
@@ -1146,7 +1349,8 @@ impl<R: PodRuntime> Agent<R> {
                 }
             }
         });
-        let link = Arc::new(Link { host_source_session, ..Link::new(tx.clone()) });
+        let (publish_groups, mut publications) = mpsc::channel::<oneshot::Sender<()>>(32);
+        let link = Arc::new(Link { host_source_session, publish_groups: Some(publish_groups), ..Link::new(tx.clone()) });
         let heartbeat_tx = tx.clone();
         let agent = self.clone();
         let heartbeat = tokio::spawn(async move {
@@ -1156,9 +1360,25 @@ impl<R: PodRuntime> Agent<R> {
             let external_policy = agent.external_policy_ready.as_ref();
             let dual_stack = agent.config.node.pointer("/spec/podCIDRs/1").is_some();
             let mut was_ready = true;
+            let mut vm_was_ready = true;
             loop {
-                tick.tick().await;
-                let message = if monitor_runtime || external_policy.is_some() {
+                let publication = tokio::select! {
+                    _ = tick.tick() => None,
+                    Some(request) = publications.recv() => Some(request),
+                };
+                let microvm_ready = agent.rt.microvm_health().map(|health| {
+                    let ready = health.is_ok();
+                    if vm_was_ready != ready {
+                        if let Err(error) = health {
+                            eprintln!("node-agent: microVM eligibility withdrawn: {error:#}");
+                        } else {
+                            eprintln!("node-agent: microVM preflight recovered");
+                        }
+                        vm_was_ready = ready;
+                    }
+                    ready
+                });
+                let message = if monitor_runtime || external_policy.is_some() || microvm_ready.is_some() {
                     let health = async {
                         if let Some(policy_ready) = external_policy {
                             let health = kube_router::health(dual_stack).await;
@@ -1176,27 +1396,45 @@ impl<R: PodRuntime> Agent<R> {
                         }
                         was_ready = ready;
                     }
-                    Message::RuntimeHeartbeat { ready }
+                    let shared_reservations = microvm_ready.and_then(|_| match agent.shared_starts.snapshot(|| agent.rt.shared_reservations()) {
+                        Ok(groups) => Some(groups),
+                        Err(error) => {
+                            eprintln!("node-agent: cannot report shared microVM reservations: {error:#}");
+                            None
+                        }
+                    });
+                    Message::RuntimeHeartbeat { ready, microvm_ready, shared_reservations }
                 } else {
                     Message::Heartbeat
                 };
+                let reported = matches!(&message, Message::RuntimeHeartbeat {
+                    ready: true, microvm_ready: Some(true), shared_reservations: Some(_),
+                });
                 if heartbeat_tx.send(Frame::Control(message)).await.is_err() {
                     return;
+                }
+                // The worker queues its authoritative grant lookup behind
+                // this report on the same ordered connection.
+                if reported && let Some(sent) = publication {
+                    let _ = sent.send(());
                 }
             }
         });
         // Containers can outlive their pod when the runtime fails mid-way
         // (a create that succeeded behind a timed-out start): sweep them.
-        let synced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (synced, mut ready) = watch::channel(false);
         let sweeper = {
             let agent = self.clone();
-            let synced = synced.clone();
+            let link = link.clone();
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
                 tick.tick().await;
                 loop {
-                    tick.tick().await;
-                    if synced.load(Ordering::Acquire) && agent.link().is_some() {
+                    tokio::select! {
+                        _ = tick.tick() => {}
+                        changed = ready.changed() => if changed.is_err() { break },
+                    }
+                    if *ready.borrow_and_update() && agent.link().is_some_and(|current| Arc::ptr_eq(&current, &link)) {
                         agent.cleanup_orphans().await;
                     }
                 }
@@ -1205,6 +1443,9 @@ impl<R: PodRuntime> Agent<R> {
 
         let _session = SessionGuard { agent: self, tasks: [heartbeat, sweeper, writer_task] };
         let mut device_reports = tokio::task::JoinSet::new();
+        // Only this connection's completed inventory can retire a worker.
+        // Dropping a partial feed discards its candidates, not the workers.
+        let mut unseen = None;
         loop {
             let frame = match tokio::time::timeout(SERVER_SILENCE, read_frame(&mut reader)).await {
                 Ok(frame) => frame?,
@@ -1216,9 +1457,37 @@ impl<R: PodRuntime> Agent<R> {
                     if let Message::Welcome { service_dataplane, .. } = &msg {
                         anyhow::ensure!(*service_dataplane == self.config.service_dataplane, "server Service dataplane does not match the agent's {}", self.config.service_dataplane.name());
                     }
-                    match msg {
-                        Message::SyncDone => synced.store(true, Ordering::Release),
-                        Message::ServiceSnapshot { more: true, .. } | Message::Peers { service_sync: true, .. } => synced.store(false, Ordering::Release),
+                    match &msg {
+                        // Welcome also covers older hubs without the Peers marker.
+                        // Resync requests a status replay, not a fresh inventory.
+                        Message::Welcome { .. } | Message::Peers { service_sync: true, .. } => {
+                            synced.send_replace(false);
+                            unseen = Some(self.workers.lock().unwrap().keys().cloned().collect::<HashSet<_>>());
+                        }
+                        Message::ServiceSnapshot { more: true, .. } => { synced.send_replace(false); }
+                        Message::PodUpsert { pod } => {
+                            if let Some(unseen) = &mut unseen {
+                                unseen.remove(crate::kube::controllers::util::s(pod, "/metadata/uid"));
+                            }
+                        }
+                        Message::PodDelete { uid, .. } => {
+                            // Honor an explicit deletion's own grace period.
+                            if let Some(unseen) = &mut unseen {
+                                unseen.remove(uid);
+                            }
+                        }
+                        Message::SyncDone => {
+                            if let Some(unseen) = unseen.take()
+                                && self.link.borrow().as_ref().is_some_and(|current| Arc::ptr_eq(current, &link))
+                            {
+                                // Keep the worker registered until normal teardown
+                                // has released its containers, mounts and devices.
+                                for uid in unseen {
+                                    self.tell(&uid, pod::PodMsg::Delete { force: true });
+                                }
+                                synced.send_replace(true);
+                            }
+                        }
                         _ => {}
                     }
                     if let Message::Welcome { device_plugin_reports: true, .. } = &msg
@@ -1269,7 +1538,7 @@ impl<R: PodRuntime> Agent<R> {
 
     async fn handle(self: &Arc<Self>, link: &Arc<Link>, msg: Message) {
         match msg {
-            Message::Welcome { api_host, api_port, cluster_dns, cluster_dns_ip, obs, overlay_status, host_source_ack, network_policy, pod_events, csi_enabled, dra_enabled, service_snapshot, loadbalancer_owner, .. } => {
+            Message::Welcome { api_host, api_port, resource_reports, cluster_dns, cluster_dns_ip, obs, overlay_status, host_source_ack, network_policy, pod_events, csi_enabled, csi_empty_repair, dra_enabled, service_snapshot, loadbalancer_owner, .. } => {
                 if let Some(proxy) = &self.proxy {
                     proxy.welcome(loadbalancer_owner);
                     if loadbalancer_owner.is_some() {
@@ -1302,6 +1571,8 @@ impl<R: PodRuntime> Agent<R> {
                 *self.api.lock().unwrap() = Some(ApiEndpoint { host: api_host, port: api_port, dns_host });
                 self.overlay_reports.store(overlay_status, Ordering::Relaxed);
                 link.host_source_ack.store(host_source_ack, Ordering::Relaxed);
+                link.resource_reports.store(resource_reports, Ordering::Release);
+                link.csi_empty_repair.store(csi_empty_repair, Ordering::Release);
                 self.pod_events.store(pod_events, Ordering::Relaxed);
                 if let Some(csi) = &self.csi {
                     csi.welcomed(csi_enabled);
@@ -1345,8 +1616,6 @@ impl<R: PodRuntime> Agent<R> {
                 if let Some(proxy) = &self.proxy {
                     proxy.sync_done();
                 }
-                let agent = self.clone();
-                tokio::spawn(async move { agent.cleanup_orphans().await });
                 // Lag restarts the feed with a pod list and no claim replay.
                 self.reconcile_mounted_expansions();
             }
@@ -1401,6 +1670,9 @@ impl<R: PodRuntime> Agent<R> {
             }
             Message::MachineReport { stream, what } => {
                 self.spawn_stream(link, stream, move |agent, link, _input| obs::machine_report(agent, link, stream, what));
+            }
+            Message::RolloutSample { stream, pod_uid, port, signal } => {
+                self.spawn_stream(link, stream, move |agent, link, _| obs::rollout_sample(agent, link, stream, pod_uid, port, signal));
             }
             Message::PortForward { stream, pod_uid, port } => {
                 let target = self.views.lock().unwrap().get(&pod_uid).and_then(|v| Some((v.sandbox.clone()?, v.ip.clone())));
@@ -1531,9 +1803,11 @@ fn service_welcome(
         network_policy: false,
         pod_events: false,
         csi_enabled: false,
+        csi_empty_repair: false,
         dra_enabled: false,
         service_snapshot,
         device_plugin_reports: false,
+        resource_reports: false,
     }
 }
 
@@ -1620,6 +1894,75 @@ async fn legacy_welcome_discards_an_interrupted_marked_service_sync() {
     let merged = [service_link("db", "10.43.1.3").service, service_link("web", "10.43.3.2").service];
     assert_eq!(agent.service_environment("app").unwrap().1, merged);
     assert_eq!(agent.proxy.as_ref().unwrap().namespace_services("app"), merged);
+}
+
+#[tokio::test]
+async fn reconnect_reaps_missing_pods_only_after_a_complete_inventory() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let agent = Agent::new(podcert_e2e::FakeRuntime::default(), AgentConfig {
+        node_name: "test".into(),
+        root_dir: root.path().to_owned(),
+        node: json!({"metadata": {"name": "test"}}),
+        node_ip: "10.0.0.1".into(),
+        devices: Default::default(),
+        enable_csi: false,
+        enable_dra: false,
+        service_dataplane: ServiceDataplane::External,
+    });
+    let pod = |uid: &str| Message::PodUpsert { pod: json!({
+        "metadata": {"uid": uid, "name": uid, "namespace": "demo"},
+        "spec": {"containers": [{"name": "app", "image": "cached:test"}]}
+    }) };
+    let feed = |messages: Vec<Message>| {
+        let agent = agent.clone();
+        async move {
+            let (client, mut server) = tokio::io::duplex(64 * 1024);
+            let welcome = service_welcome(ServiceDataplane::External, false, None);
+            write_frame(&mut server, &Frame::Control(welcome)).await?;
+            for msg in messages {
+                write_frame(&mut server, &Frame::Control(msg)).await?;
+            }
+            let task = tokio::spawn(async move { agent.session(client).await });
+            Ok::<_, anyhow::Error>((server, task))
+        }
+    };
+    let (mut server, session) = feed(vec![pod("gone"), pod("keep"), Message::SyncDone]).await?;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while agent.runtime().started.lock().unwrap().len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    }).await.context("starting both pods")?;
+    server.shutdown().await?;
+    session.await??;
+    let marker = Message::Peers { peers: vec![], relay: false, node_port_ips: vec![], service_sync: true };
+    // The hub can request status during a partial snapshot, then disconnect.
+    let (mut server, session) = feed(vec![marker.clone(), pod("gone"), Message::Resync]).await?;
+    server.shutdown().await?;
+    session.await??;
+    assert!(agent.link().is_none());
+    agent.cleanup_orphans().await;
+    assert!(agent.workers.lock().unwrap().values().all(|w| !*w.force_delete.borrow()));
+    assert!(agent.runtime().stops.lock().unwrap().is_empty());
+    assert_eq!(agent.runtime().containers.lock().unwrap().len(), 2);
+
+    // The interrupted feed's "gone" must not count towards this one.
+    let (mut server, session) = feed(vec![marker, Message::Resync, pod("keep"), Message::SyncDone]).await?;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while agent.has_worker("gone") {
+            tokio::task::yield_now().await;
+        }
+    }).await.context("reaping the missing pod")?;
+    assert!(!*agent.workers.lock().unwrap()["keep"].force_delete.borrow());
+    let remaining = agent.runtime().list().await?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].labels[runtime::LABEL_POD_UID], "keep");
+    let stops = agent.runtime().stops.lock().unwrap().clone();
+    assert_eq!(stops.len(), 1);
+    assert_eq!(stops[0].1, Duration::from_secs(2), "force delete must use minimum stop grace");
+    agent.tell("keep", pod::PodMsg::Delete { force: true });
+    server.shutdown().await?;
+    session.await??;
+    Ok(())
 }
 
 #[tokio::test]
@@ -1811,6 +2154,8 @@ async fn relay_runtime_stream<R: PodRuntime>(
             },
         }
     };
+    // Release the terminal before waiting for the exit code or a slow link.
+    drop((output, stdin_writer));
     let code = agent.rt.exec_exit_code(&exec_id).await.ok().flatten();
     finish(link, stream, code, error).await;
 }
@@ -1932,43 +2277,70 @@ async fn port_forward_stream<R: PodRuntime>(
         let command = vec!["nc".to_string(), "127.0.0.1".to_string(), port.to_string()];
         return exec_stream(agent, link, stream, Ok(sandbox), command, true, false, input).await;
     };
-    let mut input = input;
     let _ = conn.set_nodelay(true);
-    let (mut r, mut w) = conn.into_split();
-    let tx = link.tx.clone();
-    let reader = tokio::spawn(async move {
+    relay_socket(conn, link.tx.clone(), stream, input).await;
+    finish(&link, stream, None, None).await;
+}
+
+async fn relay_socket(
+    mut conn: tokio::net::TcpStream,
+    tx: mpsc::Sender<Frame>,
+    stream: u32,
+    mut input: mpsc::UnboundedReceiver<StreamInput>,
+) {
+    // Both directions belong to the stream. Cancelling it drops the socket
+    // even when the pod is silent or either write is backpressured.
+    let (mut r, mut w) = conn.split();
+    let reader = async {
         let mut buf = vec![0u8; 32 * 1024];
-        loop {
-            match tokio::io::AsyncReadExt::read(&mut r, &mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if tx.send(Frame::Data { stream, channel: 1, bytes: Bytes::copy_from_slice(&buf[..n]) }).await.is_err() {
-                        break;
-                    }
-                }
+        while let Ok(n) = tokio::io::AsyncReadExt::read(&mut r, &mut buf).await {
+            if n == 0 || tx.send(Frame::Data { stream, channel: 1, bytes: Bytes::copy_from_slice(&buf[..n]) }).await.is_err() {
+                break;
             }
         }
-    });
-    let mut reader = reader;
-    loop {
-        tokio::select! {
-            _ = &mut reader => break,
-            msg = input.recv() => match msg {
-                Some(StreamInput::Data(_, bytes)) => {
+    };
+    let writer = async {
+        while let Some(msg) = input.recv().await {
+            match msg {
+                StreamInput::Data(_, bytes) => {
                     if w.write_all(&bytes).await.is_err() {
                         break;
                     }
                 }
-                Some(StreamInput::Close) => {
+                StreamInput::Close => {
+                    // Only half-close: the pod may reply after seeing EOF.
                     let _ = w.shutdown().await;
                 }
-                Some(StreamInput::Resize(..)) => {}
-                None => break,
-            },
+                StreamInput::Resize(..) => {}
+            }
         }
+    };
+    tokio::select! {
+        _ = reader => {}
+        _ = writer => {}
     }
-    reader.abort();
-    finish(&link, stream, None, None).await;
+}
+
+#[tokio::test]
+async fn port_forward_socket_half_close_then_cancel_quiet_reader() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let conn = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (mut pod, _) = listener.accept().await.unwrap();
+    let (tx, mut frames) = mpsc::channel(1);
+    let (input, rx) = mpsc::unbounded_channel();
+    let relay = tokio::spawn(relay_socket(conn, tx, 7, rx));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        input.send(StreamInput::Close).unwrap();
+        assert_eq!(pod.read(&mut [0]).await.unwrap(), 0);
+        pod.write_all(b"x").await.unwrap();
+        assert!(matches!(frames.recv().await, Some(Frame::Data { stream: 7, bytes, .. }) if &bytes[..] == b"x"));
+        relay.abort();
+        assert!(relay.await.unwrap_err().is_cancelled());
+        assert!(frames.recv().await.is_none());
+    }).await.unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -2012,8 +2384,14 @@ pub(super) fn local_ipv4_addresses() -> std::collections::BTreeSet<std::net::Ipv
 }
 
 pub async fn describe_node<R: PodRuntime>(rt: &R, node_name: &str, network: &NodeNetwork) -> Result<Value> {
-    let runtime::MachineInfo { cpus, memory, arch, kernel, os, runtime_version } = rt.machine().await?;
-    let mem_ki = memory / 1024;
+    let info = rt.machine().await?;
+    let reserves = pressure::Reservations::parse(&Default::default())?;
+    let mut monitor = pressure::Monitor::new(&info, &default_root_dir(), rt.scheme(), reserves);
+    Ok(node_description(info, node_name, network, &monitor.sample()))
+}
+
+fn node_description(info: runtime::MachineInfo, node_name: &str, network: &NodeNetwork, report: &pressure::Report) -> Value {
+    let runtime::MachineInfo { arch, kernel, os, runtime_version, .. } = info;
     let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let condition = |t: &str, status: &str, reason: &str, message: &str| {
         json!({"type": t, "status": status, "reason": reason, "message": message, "lastHeartbeatTime": now, "lastTransitionTime": now})
@@ -2039,12 +2417,9 @@ pub async fn describe_node<R: PodRuntime>(rt: &R, node_name: &str, network: &Nod
         },
         "spec": {"podCIDR": network.pod_cidr, "podCIDRs": pod_cidrs},
         "status": {
-            "capacity": {"cpu": cpus.to_string(), "memory": format!("{mem_ki}Ki"), "pods": "110", "ephemeral-storage": "100Gi"},
-            "allocatable": {"cpu": cpus.to_string(), "memory": format!("{mem_ki}Ki"), "pods": "110", "ephemeral-storage": "100Gi"},
+            "capacity": {"pods": "110"},
+            "allocatable": {"pods": "110"},
             "conditions": [
-                condition("MemoryPressure", "False", "KubeletHasSufficientMemory", "kubelet has sufficient memory available"),
-                condition("DiskPressure", "False", "KubeletHasNoDiskPressure", "kubelet has no disk pressure"),
-                condition("PIDPressure", "False", "KubeletHasSufficientPID", "kubelet has sufficient PID available"),
                 condition("Ready", "True", "KubeletReady", "litek8s node agent is ready"),
             ],
             "addresses": addresses,
@@ -2052,7 +2427,7 @@ pub async fn describe_node<R: PodRuntime>(rt: &R, node_name: &str, network: &Nod
             "nodeInfo": {
                 "machineID": "",
                 "systemUUID": "",
-                "bootID": "",
+                "bootID": std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default().trim(),
                 "kernelVersion": kernel,
                 "osImage": os,
                 "containerRuntimeVersion": runtime_version,
@@ -2065,7 +2440,8 @@ pub async fn describe_node<R: PodRuntime>(rt: &R, node_name: &str, network: &Nod
     });
     let annotation = crate::kube::join::provided_node_ip_annotation(network.provided_node_ip, network.node_ip_v6);
     crate::kube::join::advertise_provided_node_ip(&mut node, annotation.as_deref());
-    Ok(node)
+    report.apply(&mut node["status"]);
+    node
 }
 
 #[tokio::test]
@@ -2195,7 +2571,7 @@ pub async fn node_agent_with_integrations(
     root_dir: Option<PathBuf>,
     network: NodeNetwork,
     grace_period: Option<Duration>,
-    options: NodeIntegrationOptions,
+    mut options: NodeIntegrationOptions,
 ) -> Result<Arc<Agent<NodeRuntime>>> {
     options.validate(choice)?;
     options.check_node_host(choice)?;
@@ -2208,6 +2584,28 @@ pub async fn node_agent_with_integrations(
         }
         RuntimeChoice::Docker | RuntimeChoice::Cri => false,
         RuntimeChoice::Auto => crun::available().is_ok(),
+    };
+    let (mut locks, inactive, new_policy) = options.activate(&root_dir, use_crun || choice == RuntimeChoice::Cri)?;
+    if !inactive.is_empty() { eprintln!("node-agent: plugin policy: {inactive}"); }
+    anyhow::ensure!(!options.enable_microvm || use_crun && network.pod_routes_owner.is_bundled()
+            && network.pod_cidr_v6.is_none(),
+        "--enable-microvm requires crun with built-in IPv4 Pod routing");
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let vm_ownership = if options.enable_microvm || root_dir.join("microvm").try_exists()? {
+        let ownership = microvm::host::Ownership::lock(&root_dir)?;
+        if !options.enable_microvm {
+            anyhow::ensure!(microvm::ipam_owners(&root_dir)?.is_empty() && !microvm::has_shared_vms(&root_dir)?,
+                "this node still owns microVM sandboxes; drain them before disabling --enable-microvm");
+        }
+        Some(ownership)
+    } else {
+        None
+    };
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let vm_assets = if options.enable_microvm {
+        Some(microvm::assets::preflight(choice, &options, options.microvm_assets.as_deref(), options.microvm_helper.as_deref()).await?)
+    } else {
+        None
     };
     anyhow::ensure!(!options.enable_csi || use_crun || choice == RuntimeChoice::Cri, "CSI requires the crun or CRI runtime");
     if !options.service_dataplane.is_builtin() {
@@ -2299,7 +2697,27 @@ pub async fn node_agent_with_integrations(
         },
         None => None,
     };
-    let mut node = describe_node(&rt, &node_name, &network).await?;
+    let info = rt.machine().await?;
+    let mut monitor = pressure::Monitor::new(&info, &root_dir, rt.scheme(), pressure::Reservations::parse(&options)?);
+    monitor.discover_storage(&rt).await;
+    let report = monitor.sample();
+    let mut node = node_description(info, &node_name, &network, &report);
+    node["metadata"]["annotations"]["litek8s.dev/plugin-policy"] = json!(if inactive.is_empty() { "configured" } else { &inactive });
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let rt = match (rt, vm_assets) {
+        (NodeRuntime::Crun(crun), Some(assets)) => {
+            let allocatable = &node["status"]["allocatable"];
+            let cpu_milli = crate::kube::quantity::milli_of(&allocatable["cpu"]).and_then(|value| u64::try_from(value).ok())
+                .context("microVM runtime needs allocatable node CPU")?;
+            let memory_bytes = crate::kube::quantity::milli_of(&allocatable["memory"]).and_then(|value| u64::try_from(value / 1000).ok())
+                .context("microVM runtime needs allocatable node memory")?;
+            let ownership = vm_ownership.context("microVM journal lock is unavailable")?;
+            let host = microvm::host::Host::open(&root_dir, crun.clone(), assets, ownership, memory_bytes, cpu_milli).await?;
+            NodeRuntime::Crun(crun.with_microvm(host).await?)
+        }
+        (runtime, None) => runtime,
+        (_, Some(_)) => bail!("microVM runtime requires crun"),
+    };
     if profile != DEFAULT_NETWORK_PROFILE {
         node["metadata"]["annotations"][ANNOTATION_NETWORK_PROFILE] = json!(profile);
     }
@@ -2334,6 +2752,7 @@ pub async fn node_agent_with_integrations(
         node["metadata"]["annotations"][ANNOTATION_GRACE_PERIOD] = json!(grace.as_secs().to_string());
     }
     let saved = crate::kube::join::JoinResponse {
+        compatibility: crate::compatibility::Reader::local(),
         pod_cidr: network.pod_cidr.clone(),
         pod_cidr_v6: network.pod_cidr_v6.clone(),
         cluster_cidr: network.cluster_cidr.clone(),
@@ -2348,20 +2767,27 @@ pub async fn node_agent_with_integrations(
         worker_password_renewal: false,
     };
     let _ = std::fs::write(root_dir.join("join.json"), serde_json::to_vec(&saved)?);
+    policy::record_node(&root_dir, new_policy)?;
     if !profile_path.exists() {
         std::fs::write(profile_path, runtime_profile).context("save node runtime and network profile")?;
     }
     eprintln!("node-agent: running pods with {}", node.pointer("/status/nodeInfo/containerRuntimeVersion").and_then(Value::as_str).unwrap_or("?"));
     let device_plugins = if options.enable_device_plugins {
         let dir = options.device_plugin_dir.unwrap_or_else(|| PathBuf::from(device_plugin::SOCKET_DIR));
-        Some(device_plugin::Registration::start(dir, &root_dir, devices.clone()).await?)
+        let lock = locks.pop().context("device directory lock missing")?;
+        Some(device_plugin::Registration::start_locked(dir, &root_dir, devices.clone(), lock).await?)
     } else {
         None
     };
     let agent = Agent::with_overlay(rt, AgentConfig { node_name, root_dir, node, node_ip, devices, enable_csi: options.enable_csi, enable_dra: options.enable_dra, service_dataplane: options.service_dataplane }, overlay, device_plugins);
+    let _ = agent.plugin_locks.set(locks);
     if let Some(proxy) = &agent.proxy {
         proxy.recognize_pod_networks([&network.pod_cidr, &network.cluster_cidr]);
         proxy.publish_lb.store(network.loadbalancer_ports, Ordering::Relaxed);
+    }
+    if !matches!(&*agent.rt, NodeRuntime::Docker(_)) {
+        agent.resources.lock().unwrap().replace(report);
+        tokio::spawn(pressure::run(agent.clone(), monitor));
     }
     tokio::spawn(kubelet::serve(agent.clone(), kubelet::PORT));
     Ok(agent)
@@ -2432,10 +2858,13 @@ async fn a_superseded_peer_apply_finishes_before_the_latest_and_cannot_confirm()
     let (tx, mut reports) = mpsc::channel(4);
     let link = Arc::new(Link {
         tx,
+        publish_groups: None,
         pending: Mutex::new(HashMap::new()),
         next_id: AtomicU64::new(1),
         host_source_session: None,
         host_source_ack: true.into(),
+        resource_reports: false.into(),
+        csi_empty_repair: false.into(),
     });
     let update = |session: u64| Arc::new(OverlayUpdate {
         peers: vec![serde_json::from_value(json!({

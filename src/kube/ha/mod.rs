@@ -27,12 +27,14 @@
 //! Servers talk HTTPS on the API port, pinned to the cluster CA and
 //! authenticated with the join secret (`net.rs`).
 
+mod handoff;
 pub mod lb;
 pub(crate) mod enrollment;
 pub mod lincheck;
 pub mod log;
 pub mod net;
 pub(crate) mod peer_tls;
+mod recovery;
 pub mod sm;
 pub mod types;
 
@@ -112,6 +114,10 @@ pub struct Cluster {
     service_writes: Arc<tokio::sync::Mutex<()>>,
     reads: ReadBatcher,
     leader: watch::Receiver<bool>,
+    draining: watch::Sender<bool>,
+    /// Raw proposals and read probes hold a shared permit through the Raft
+    /// reply. Guarded proposals are serialized by membership_lock instead.
+    transfer_gate: tokio::sync::RwLock<()>,
     /// Serialize membership changes with the submission of guarded entries.
     membership_lock: tokio::sync::Mutex<()>,
     #[cfg(test)]
@@ -128,11 +134,29 @@ pub struct Cluster {
     me: std::sync::Weak<Cluster>,
     /// Mirrors `runtime_config().elect(..)`, which openraft does not report.
     elections: std::sync::atomic::AtomicBool,
+    /// Set once the server stops (its [`StopGuard`] is dropped): no
+    /// [`wait_for`] blocks from then on.
+    stopping: watch::Sender<bool>,
+}
+
+/// Stops the server's waits on the cluster when dropped. `serve` holds
+/// it: a server dropped while a thread is blocked in [`wait_for`] would
+/// otherwise keep its runtime from shutting down.
+pub struct StopGuard(Arc<Cluster>);
+
+impl Drop for StopGuard {
+    fn drop(&mut self) {
+        self.0.stopping.send_replace(true);
+    }
 }
 
 /// What a joining server needs to be one of the cluster's servers.
 #[derive(Serialize, Deserialize)]
 struct BootstrapData {
+    #[serde(default)]
+    plugins: (bool,bool),
+    #[serde(default)]
+    compatibility: crate::compatibility::Reader,
     tls: String,
     /// base64 of the PKCS#8 key.
     sa_key: String,
@@ -158,6 +182,26 @@ struct ProposeAnswer {
 #[derive(Serialize, Deserialize)]
 struct CapabilityRequest {
     id: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Admission<T> {
+    #[serde(default)]
+    compatibility: crate::compatibility::Reader,
+    #[serde(flatten)]
+    request: T,
+}
+
+impl<T> Admission<T> {
+    fn local(request: T) -> Self {
+        Self { compatibility: crate::compatibility::Reader::local(), request }
+    }
+}
+
+fn compatible_request<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Response<Body>> {
+    let offer: Admission<T> = parse(bytes)?;
+    offer.compatibility.negotiate().map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(offer.request)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -248,16 +292,18 @@ pub fn authority(url: &str) -> String {
 /// Before a joining server opens its state: fetch the cluster's CA,
 /// serving certificate and keys from `server` (checked against the token's
 /// CA hash), so this server serves as the same cluster.
-pub(crate) async fn fetch_bootstrap(data_dir: &Path, server: &str, token: &str, peer_tls: Option<Arc<peer_tls::PeerTls>>) -> Result<()> {
+pub(crate) async fn fetch_bootstrap(data_dir: &Path, server: &str, token: &str, peer_tls: Option<Arc<peer_tls::PeerTls>>, options:&super::agent::NodeIntegrationOptions) -> Result<(bool,bool)> {
     let token = crate::kube::join::Token::parse(token)?;
     let addr = authority(server);
     let ca = crate::kube::join::fetch_ca(&addr, &token).await.with_context(|| format!("cannot reach {server}"))?;
     let mut peers = Peers::with_peer_tls(&ca, &token.secret, peer_tls)?;
     peers.allow_enrollment_dial();
     let data: BootstrapData = peers
-        .call_json(&addr, Method::POST, "/bootstrap", &json!({}), Duration::from_secs(30))
+        .call_json(&addr, Method::POST, "/bootstrap", &Admission::local(json!({})), Duration::from_secs(30))
         .await
         .context("the server refused to bootstrap this one (wrong token?)")?;
+    data.compatibility.negotiate()?;
+    anyhow::ensure!(options.server_modes(data.plugins)==data.plugins,"CSI or DRA selection differs from the cluster");
     let key = base64::engine::general_purpose::STANDARD.decode(&data.sa_key)?;
     if peers.uses_mtls() {
         anyhow::ensure!(token.ca_hash.is_some(), "server enrollment requires a pinned API CA");
@@ -283,7 +329,7 @@ pub(crate) async fn fetch_bootstrap(data_dir: &Path, server: &str, token: &str, 
     crate::kube::server::write_private(&data_file(data_dir, "tls.json"), data.tls.as_bytes())?;
     crate::kube::server::write_private(&data_file(data_dir, "sa.key"), &key)?;
     crate::kube::server::write_private(&data_file(data_dir, "join-token"), data.token.as_bytes())?;
-    Ok(())
+    Ok(data.plugins)
 }
 
 /// openraft's warnings and errors (or more: `LITEK8S_RAFT_LOG=info|debug`)
@@ -365,27 +411,33 @@ impl Cluster {
         };
         let _ = tracing::subscriber::set_global_default(RaftLog(level));
         let raft_dir = opts.data_dir.join("raft");
-        std::fs::create_dir_all(&raft_dir)?;
         let id_path = raft_dir.join("id");
-        let existing: Option<u64> = std::fs::read_to_string(&id_path).ok().and_then(|s| s.trim().parse().ok());
+        let existing = recovery::member_id(&id_path)?;
+        let pending_path = raft_dir.join("seed-pending");
+        let pending = recovery::member_id(&pending_path)?;
+        anyhow::ensure!(pending.is_none() || existing.is_none() || pending == existing, "seed and member IDs disagree");
         let fresh = existing.is_none();
+        let wal = opts.data_dir.join("objects.wal");
+        let wal_import = if fresh && opts.cluster_init && wal.try_exists()? {
+            // Validate before even creating raft/: a failed import must not
+            // strand an encrypted standalone WAL or change its reader marker.
+            let guard = super::recovery::lock_stopped_wal(&wal)?;
+            Some((guard, Store::read_wal(&wal)?))
+        } else {
+            None
+        };
         let snap_dir = raft_dir.join("snapshots");
         // Check the snapshot before the log can repair a torn tail or an
         // interrupted WAL import can replace its seed.
         let mut state_machine = sm::StateMachine::open_with_encryption(&snap_dir, store.clone(), encryption.clone())?;
         let snapshot = state_machine.snapshot_log_id();
-        let log = log::LogStore::recover(&raft_dir.join("log"), encryption.clone(), snapshot)?;
-        let wal = opts.data_dir.join("objects.wal");
-        let mut migrated = false;
-        if fresh && opts.cluster_init && wal.exists() {
-            anyhow::ensure!(snapshot.is_none(), "cannot replace an indexed Raft snapshot with a WAL seed");
-            let (objects, rv) = Store::read_wal(&wal)?;
-            eprintln!("apiserver: moving {} objects (resourceVersion {rv}) from {} into the cluster", objects.len(), wal.display());
-            store.restore(objects, rv);
-            sm::StateMachine::seed(&snap_dir, &store, Default::default(), encryption.as_deref())?;
-            std::fs::rename(&wal, opts.data_dir.join("objects.wal.pre-ha"))?;
-            migrated = true;
-        }
+        anyhow::ensure!(wal_import.is_none() || snapshot.is_none(), "cannot replace an indexed Raft snapshot with a WAL seed");
+        let seed = wal_import.is_some() || pending.is_some() || (snapshot.is_none() && sm::snapshot_stamp(&snap_dir)?.is_some());
+        let log = log::LogStore::recover(&raft_dir.join("log"), encryption.clone(), snapshot, || {
+            anyhow::ensure!(!seed || (opts.cluster_init && opts.join.is_none()), "a restored Raft seed requires --cluster-init");
+            anyhow::ensure!(pending.is_none() || sm::snapshot_stamp(&snap_dir)?.is_some(), "missing pending Raft seed");
+            Ok(())
+        })?;
         let guard_generation = state_machine.guard_generation();
         let peer_tls = opts.peer_tls.clone();
         if let Some(tls) = &peer_tls {
@@ -403,9 +455,21 @@ impl Cluster {
         } else {
             None
         };
-        let id = existing.or_else(|| peer_bootstrap.as_ref().map(|peer| peer.id)).unwrap_or_else(|| sm::rand_u64() >> 1 | 1);
+        let id = existing.or(pending).or_else(|| peer_bootstrap.as_ref().map(|peer| peer.id)).unwrap_or_else(|| sm::rand_u64() >> 1 | 1);
         let peers = Arc::new(Peers::with_peer_tls(ca_pem, secret, peer_tls)?);
         let config = Arc::new(raft_config()?);
+        crate::compatibility::record(&opts.data_dir, crate::compatibility::Storage::Raft, false)?;
+        if let Some((_guard, (objects, rv))) = wal_import {
+            eprintln!("apiserver: moving {} objects (resourceVersion {rv}) from {} into the cluster", objects.len(), wal.display());
+            store.restore(objects, rv);
+            sm::StateMachine::seed(&snap_dir, &store, Default::default(), encryption.as_deref())?;
+            std::fs::rename(&wal, opts.data_dir.join("objects.wal.pre-ha"))?;
+            std::fs::File::open(&opts.data_dir)?.sync_all()?;
+        }
+        if seed && pending.is_none() {
+            crate::kube::server::write_private(&pending_path, id.to_string().as_bytes())?;
+            std::fs::File::open(&raft_dir)?.sync_all()?;
+        }
         sm::clean_abandoned_staging(&snap_dir).context("clean abandoned Raft snapshot staging files")?;
         let log = log.start()?;
         let raft_slot = log.raft_slot();
@@ -445,15 +509,18 @@ impl Cluster {
         // The log store pauses ticks while it saves a vote.
         let _ = raft_slot.set(raft.clone());
         let me = ServerNode { name: opts.name.clone(), addr: opts.advertise.clone(), raft: opts.advertise_raft.clone(), mutation: types::MULTI_MUTATION_GUARD, single_guard_declared: false, enforces_precondition: true };
-        if fresh && opts.cluster_init {
-            raft.initialize(BTreeMap::from([(id, me.clone())])).await.context("failed to initialize the cluster")?;
+        if (fresh && opts.cluster_init) || seed {
+            if !seed || !raft.is_initialized().await? {
+                raft.initialize(BTreeMap::from([(id, me.clone())])).await.context("failed to initialize the cluster")?;
+            }
             raft.wait(Some(Duration::from_secs(30)))
                 .current_leader(id, "new cluster elects its first server")
                 .await
                 .context("the new cluster did not elect this server")?;
         }
         if fresh {
-            std::fs::write(&id_path, id.to_string())?;
+            crate::kube::server::write_private(&id_path, id.to_string().as_bytes())?;
+            std::fs::File::open(&raft_dir)?.sync_all()?;
         }
         if required && !require_marker.exists() {
             crate::kube::server::write_private(&require_marker, b"required\n")?;
@@ -461,11 +528,18 @@ impl Cluster {
         }
         let (leader_tx, leader_rx) = watch::channel(false);
         let mut metrics = raft.metrics();
+        let stopping = watch::channel(false).0;
+        let stop_requested = stopping.clone();
         tokio::spawn(async move {
             loop {
                 let leading = {
                     let m = metrics.borrow_and_update();
                     if let Err(fatal) = &m.running_state {
+                        // Only an explicit shutdown may stop the core normally.
+                        // A handoff also drains writes but must keep Raft alive.
+                        if matches!(fatal, openraft::error::Fatal::Stopped) && *stop_requested.borrow() {
+                            return;
+                        }
                         // A stopped Raft is a dead member: exit, so the
                         // service manager restarts it from its disk state.
                         eprintln!("apiserver: raft stopped: {fatal}");
@@ -501,6 +575,9 @@ impl Cluster {
             service_writes: Default::default(),
             reads: ReadBatcher::default(),
             leader: leader_rx,
+            draining: watch::channel(false).0,
+            stopping,
+            transfer_gate: Default::default(),
             membership_lock: Default::default(),
             #[cfg(test)]
             before_guarded_write: Default::default(),
@@ -513,18 +590,12 @@ impl Cluster {
             me: me.clone(),
             elections: std::sync::atomic::AtomicBool::new(true),
         });
-        if migrated {
-            // Members that join later must get the moved objects: they only
-            // travel in a snapshot.
-            let applied = cluster.raft.metrics().borrow().last_applied;
-            cluster.raft.trigger().snapshot().await?;
-            if let Some(applied) = applied {
-                cluster.raft.wait(Some(Duration::from_secs(60))).snapshot(applied, "seed snapshot").await.ok();
-                let _ = cluster.raft.trigger().purge_log(applied.index).await;
-            }
+        if seed {
+            tokio::time::timeout(Duration::from_secs(90), cluster.finish_seed())
+                .await.context("timed out publishing restored Raft state")??;
         }
         cluster.watch_membership();
-        if !(fresh && opts.cluster_init) {
+        if !seed && !(fresh && opts.cluster_init) {
             cluster.hold_elections_until_leader_heard();
         }
         {
@@ -563,7 +634,7 @@ impl Cluster {
                     .await.ok().and_then(|status| status.servers.into_iter().find(|peer| peer.leader).map(|peer| peer.addr))
                     .unwrap_or_else(|| target.to_string())
             } else { seed.clone() };
-            match self.peers.call_json::<Value>(&addr, Method::POST, "/members", &req, Duration::from_secs(900)).await {
+            match self.peers.call_json::<Value>(&addr, Method::POST, "/members", &Admission::local(&req), Duration::from_secs(900)).await {
                 Ok(_) => break,
                 Err(e) => {
                     eprintln!("apiserver: joining the cluster at {server}: {e:#}; retrying");
@@ -651,8 +722,32 @@ impl Cluster {
         *self.leader.borrow()
     }
 
+    /// Wait until Raft's state changes (an election ends, a leader is
+    /// heard) or `max` passes. `Raft::metrics()` clones a receiver openraft
+    /// never marks as seen, so its `changed()` returns at once: without
+    /// marking the current state seen first, a loop waiting for a leader
+    /// spins a core.
+    pub async fn raft_changed(&self, max: Duration) {
+        let mut m = self.raft.metrics();
+        m.borrow_and_update();
+        let _ = tokio::time::timeout(max, m.changed()).await;
+    }
+
     pub fn leader_id(&self) -> Option<u64> {
         self.raft.metrics().borrow().current_leader
+    }
+
+    // metrics() clones a receiver which may already have unseen updates.
+    // changed() on a fresh clone can therefore return immediately on every
+    // retry. Wait for a different leader, even if log or vote metrics change.
+    async fn wait_for_leader_change(&self, previous: Option<u64>, remaining: Duration) -> Result<(), String> {
+        let mut metrics = self.raft.metrics();
+        let change = metrics.wait_for(|m| m.current_leader != previous || m.running_state.is_err());
+        match tokio::time::timeout(Duration::from_millis(200).min(remaining), change).await {
+            Err(_) => Ok(()), // Retry the same leader after a transient failure.
+            Ok(Ok(m)) if m.running_state.is_ok() => Ok(()),
+            _ => Err("Raft stopped while waiting for a leader".into()),
+        }
     }
 
     pub(crate) fn accepts_legacy_peer(&self) -> bool {
@@ -709,6 +804,17 @@ impl Cluster {
         membership.nodes().find(|(_, n)| n.name == name).map(|(_, n)| n.addr.clone())
     }
 
+    /// The addresses of the other servers of the membership.
+    pub fn peer_addrs(&self) -> Vec<String> {
+        self.peer_servers().into_iter().map(|(_, addr)| addr).collect()
+    }
+
+    /// The other servers of the membership: (name, address).
+    pub fn peer_servers(&self) -> Vec<(String, String)> {
+        let metrics = self.raft.metrics().borrow().clone();
+        metrics.membership_config.membership().nodes().filter(|(id, _)| **id != self.id).map(|(_, n)| (n.name.clone(), n.addr.clone())).collect()
+    }
+
     pub fn last_applied(&self) -> u64 {
         self.raft.metrics().borrow().last_applied.map(|l| l.index).unwrap_or(0)
     }
@@ -724,6 +830,7 @@ impl Cluster {
     /// Ready to serve: a leader is known and this server has applied
     /// everything it has heard is committed.
     pub fn ready(&self) -> bool {
+        if *self.draining.borrow() { return false; }
         let m = self.raft.metrics().borrow().clone();
         // Twice the longest a follower waits before calling an election: a
         // slow disk flush is not being cut off.
@@ -790,6 +897,9 @@ impl Cluster {
     }
 
     async fn propose_command(&self, cmd: Command, leader_only: bool, service_write: Option<(u64, OwnedMutexGuard<()>)>) -> Result<Value, StoreError> {
+        if *self.draining.borrow() {
+            return Err(StoreError::Unavailable("leadership handoff in progress".into()));
+        }
         let expected_term = service_write.as_ref().map(|(term, _)| *term);
         let event_guarded = types::event_guard_generation(&cmd.mutation) != 0;
         let worker_guarded = Self::is_fenced_worker_write(&cmd.mutation);
@@ -831,6 +941,9 @@ impl Cluster {
             }
             let leader = self.leader_id();
             if leader == Some(self.id) {
+                if *self.draining.borrow() {
+                    return Err(StoreError::Unavailable("leadership handoff in progress".into()));
+                }
                 if event_guarded || worker_guarded {
                     let term = expected_term.unwrap_or_else(|| self.raft.metrics().borrow().current_term);
                     let guard = service_write.map(|(_, guard)| guard);
@@ -838,7 +951,11 @@ impl Cluster {
                         .await.map_err(|_| StoreError::Unavailable("timed out waiting for the write to commit".into()))??
                         .result;
                 }
-                match tokio::time::timeout(remaining, self.raft.client_write(cmd.clone().into())).await {
+                let result = {
+                    let _permit = self.transfer_permit().map_err(StoreError::Unavailable)?;
+                    tokio::time::timeout(remaining, self.raft.client_write(cmd.clone().into())).await
+                };
+                match result {
                     Err(_) => return Err(StoreError::Unavailable("timed out waiting for the write to commit".into())),
                     Ok(Ok(resp)) => return resp.data.0.unwrap_or_else(|| Err(StoreError::Unavailable("no result".into()))),
                     Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(_)))) => {
@@ -874,8 +991,7 @@ impl Cluster {
             };
             let Some(addr) = addr else {
                 // No leader (an election): wait for one.
-                let mut m = self.raft.metrics();
-                let _ = tokio::time::timeout(Duration::from_millis(200).min(remaining), m.changed()).await;
+                self.wait_for_leader_change(leader, remaining).await.map_err(StoreError::Unavailable)?;
                 continue;
             };
             let path = if worker_guarded { "/propose-worker" } else { "/propose" };
@@ -949,7 +1065,8 @@ impl Cluster {
     async fn read_index(&self) -> Result<u64, String> {
         let deadline = tokio::time::Instant::now() + READ_TIMEOUT - Duration::from_millis(500);
         loop {
-            let attempt = match self.leader_id() {
+            let leader = self.leader_id();
+            let attempt = match leader {
                 Some(l) if l == self.id => self.leader_read_index().await,
                 Some(l) => match self.raft_addr_of(l) {
                     Some(addr) => self
@@ -967,8 +1084,7 @@ impl Cluster {
                 Err(e) if tokio::time::Instant::now() >= deadline => return Err(e),
                 Err(_) => {}
             }
-            let mut m = self.raft.metrics();
-            let _ = tokio::time::timeout(Duration::from_millis(200), m.changed()).await;
+            self.wait_for_leader_change(leader, deadline.saturating_duration_since(tokio::time::Instant::now())).await?;
         }
     }
 
@@ -981,6 +1097,7 @@ impl Cluster {
     /// Every committed entry is in a leader's log, so waiting for its last
     /// one to apply covers them (at the price of waiting for writes in flight).
     async fn leader_read_index(&self) -> Result<u64, String> {
+        let _permit = self.transfer_permit()?;
         let last = self.raft.metrics().borrow().last_log_index.unwrap_or(0);
         let (read, _) = self.raft.get_read_log_id().await.map_err(|e| e.to_string())?;
         Ok(read.map(|l| l.index).unwrap_or(0).max(last))
@@ -995,7 +1112,9 @@ impl Cluster {
         Fut: Future<Output = ()>,
     {
         let mut leader = self.leader.clone();
+        let mut draining = self.drain_signal();
         loop {
+            if draining.wait_for(|draining| !*draining).await.is_err() { return; }
             if leader.wait_for(|l| *l).await.is_err() {
                 return;
             }
@@ -1014,8 +1133,10 @@ impl Cluster {
             }
             let work = LEADER_ONLY.scope((), make());
             tokio::select! {
-                _ = work => {}
+                biased;
+                _ = draining.wait_for(|d| *d) => eprintln!("apiserver: draining leader; controllers stopped"),
                 _ = leader.wait_for(|l| !*l) => eprintln!("apiserver: no longer the leader; controllers stopped"),
+                _ = work => {}
             }
         }
     }
@@ -1369,7 +1490,21 @@ impl Cluster {
     }
 
     pub async fn shutdown(&self) {
+        // Reject new proposals and retries before stopping the Raft core.
+        // A controller may otherwise retry each write for PROPOSE_TIMEOUT
+        // while its owner waits for that same controller to exit.
+        self.stopping.send_replace(true);
+        self.draining.send_replace(true);
         let _ = self.raft.shutdown().await;
+    }
+
+    pub(crate) fn stopping(&self) -> &watch::Sender<bool> {
+        &self.stopping
+    }
+
+    /// Held while the server runs; see [`StopGuard`].
+    pub fn stop_guard(self: &Arc<Self>) -> StopGuard {
+        StopGuard(self.clone())
     }
 
     pub fn runtime(&self) -> &tokio::runtime::Handle {
@@ -1422,7 +1557,7 @@ impl Replicator for Cluster {
         let Some(me) = self.me.upgrade() else {
             return Err(shutting_down());
         };
-        wait_for(async move {
+        wait_for(&self.stopping, async move {
             if mutation.key.group.is_empty() && mutation.key.resource == "services"
                 && let Some(object) = mutation.object.as_ref()
                     .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
@@ -1446,7 +1581,13 @@ fn mixed_cluster_guard_error() -> StoreError {
 /// Inside a runtime the future runs as a task of it, so a runtime that
 /// shuts down meanwhile cancels it (`None`): polled from this thread
 /// instead, its timers would panic once the runtime's timer is gone.
-fn wait_for<F>(f: F) -> Option<F::Output>
+///
+/// `None` too once `stopping` is set. A worker blocked here has handed
+/// its core to a new thread; once the runtime shuts down no new thread
+/// starts, and the task, queued on that core, never runs. With every
+/// worker blocked so, the runtime never finishes shutting down: its tasks
+/// (listeners, the Raft runtime) live on.
+pub(crate) fn wait_for<F>(stopping: &watch::Sender<bool>, f: F) -> Option<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
@@ -1456,11 +1597,28 @@ where
             panic!("a replicated store needs the multi-threaded tokio runtime")
         }
         Ok(handle) => {
+            let mut stop = stopping.subscribe();
+            if *stop.borrow_and_update() {
+                return None;
+            }
             let task = handle.spawn(f);
-            match tokio::task::block_in_place(|| handle.block_on(task)) {
-                Ok(out) => Some(out),
-                Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-                Err(_) => None,
+            let abort = task.abort_handle();
+            let done = tokio::task::block_in_place(|| {
+                handle.block_on(async {
+                    tokio::select! {
+                        r = task => Some(r),
+                        _ = stop.wait_for(|s| *s) => None,
+                    }
+                })
+            });
+            match done {
+                Some(Ok(out)) => Some(out),
+                Some(Err(e)) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                Some(Err(_)) => None,
+                None => {
+                    abort.abort();
+                    None
+                }
             }
         }
         // Outside the runtime (a plain thread): drive it on a small one;
@@ -1604,6 +1762,9 @@ pub(crate) async fn serve_peer(
         return error(StatusCode::UNAUTHORIZED, "peer certificate has expired");
     }
     let sender = if raft_rpc { peer.and_then(|peer| cluster.raft_sender(&peer.name)) } else { None };
+    if method == Method::POST && path == "/snapshot" {
+        return cluster.snapshot_request(state, &parts, conn, raft_listener).await;
+    }
     let auth = parts.headers.get(hyper::header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or_default();
     let bearer = auth.strip_prefix("Bearer ").unwrap_or_default().trim();
     let removal = method == Method::DELETE && path.starts_with("/servers/");
@@ -1613,14 +1774,15 @@ pub(crate) async fn serve_peer(
                 constant_time_eq(token.secret.as_bytes(), cluster.peers.secret().as_bytes())
             })
     };
-    if removal {
+    let transfer = method == Method::POST && path == "/handoff";
+    if removal || transfer {
         // Authenticate cluster administrators at the leader using the original
         // API credential. A peer certificate only authenticates replication.
         if !conn.encrypted || raft_listener || peer.is_some() {
-            return error(StatusCode::UNAUTHORIZED, "server removal requires an administrative API credential over TLS");
+            return error(StatusCode::UNAUTHORIZED, "server administration requires an administrative API credential over TLS");
         }
         if !cluster.is_leader() {
-            if legacy() && !cluster.peers.uses_mtls() && let Some(addr) = cluster.leader_addr() {
+            if removal && legacy() && !cluster.peers.uses_mtls() && let Some(addr) = cluster.leader_addr() {
                 return relay(&cluster, &addr, Method::DELETE, &path, Default::default(), Duration::from_secs(60)).await;
             }
             return not_leader(&cluster);
@@ -1628,14 +1790,15 @@ pub(crate) async fn serve_peer(
         if cluster.read_barrier().await.is_err() {
             return error(StatusCode::SERVICE_UNAVAILABLE, "cannot confirm server administration privileges");
         }
-        if !legacy() {
-            let attrs = crate::kube::rbac::Attributes::non_resource("delete", parts.uri.path());
+        if transfer || !legacy() {
+            let verb = if transfer { "post" } else { "delete" };
+            let attrs = crate::kube::rbac::Attributes::non_resource(verb, parts.uri.path());
             let user = crate::kube::authn::authenticate(state, &parts.headers, conn).await.ok().flatten();
             let Some(user) = user else {
                 return error(StatusCode::UNAUTHORIZED, "invalid administrative API credential");
             };
             if !state.rbac.policy(state).authorize(&user, &attrs).allowed {
-                return error(StatusCode::FORBIDDEN, "server removal requires administrative authorization");
+                return error(StatusCode::FORBIDDEN, "server administration requires authorization");
             }
         }
     } else if !public {
@@ -1650,7 +1813,8 @@ pub(crate) async fn serve_peer(
             return error(StatusCode::UNAUTHORIZED, "invalid control-plane credential");
         }
     }
-    let current_membership_required = matches!(path.as_str(), "/security" | "/tunnel" | "/status" | "/podcidr" | "/members/capability");
+    let current_membership_required = matches!(path.as_str(), "/security" | "/tunnel" | "/status" | "/podcidr" | "/members/capability"
+        | crate::obs::federate::SELECT_PATH | crate::kube::server::PEER_MACHINE_PATH);
     if let Some(peer) = peer && current_membership_required {
         if cluster.read_barrier().await.is_err() {
             return error(StatusCode::SERVICE_UNAVAILABLE, "cannot confirm peer membership");
@@ -1661,6 +1825,27 @@ pub(crate) async fn serve_peer(
     }
     match (method, path.as_str()) {
         (Method::GET, "/security") => json_reply(StatusCode::OK, &state.local_security()),
+        (Method::POST, "/handoff") => {
+            let request = match read_body(body, 4096).await.and_then(|b| parse(&b)) {
+                Ok(request) => request,
+                Err(response) => return response,
+            };
+            match tokio::time::timeout(Duration::from_secs(30), cluster.handoff(request)).await {
+                Ok(Ok(status)) => json_reply(StatusCode::OK, &status),
+                Ok(Err(e)) => error(StatusCode::CONFLICT, format!("{e:#}")),
+                Err(_) => error(StatusCode::GATEWAY_TIMEOUT, "handoff timed out, recheck leadership"),
+            }
+        }
+        (Method::POST, "/raft/handoff") if raft_listener => {
+            let request = match read_body(body, 4096).await.and_then(|b| parse(&b)) {
+                Ok(request) => request,
+                Err(response) => return response,
+            };
+            match cluster.campaign(request, sender).await {
+                Ok(()) => json_reply(StatusCode::OK, &json!({})),
+                Err(e) => error(StatusCode::CONFLICT, e.to_string()),
+            }
+        }
         (Method::POST, "/raft/append") => {
             let bytes = match read_body(body, MAX_RPC_BYTES).await {
                 Ok(b) => b,
@@ -1715,7 +1900,7 @@ pub(crate) async fn serve_peer(
             {
                 return error(StatusCode::BAD_REQUEST, "invalid proposal fence for this endpoint");
             }
-            if !cluster.is_leader() {
+            if !cluster.is_leader() || *cluster.draining.borrow() {
                 return not_leader(&cluster);
             }
             if worker || types::event_guard_generation(&cmd.mutation) != 0 {
@@ -1724,6 +1909,9 @@ pub(crate) async fn serve_peer(
                     .unwrap_or_else(|error| ProposeAnswer { result: Err(error), index: 0 });
                 return json_reply(StatusCode::OK, &answer);
             }
+            let Ok(_permit) = cluster.transfer_permit() else {
+                return not_leader(&cluster);
+            };
             match cluster.raft.client_write(cmd.into()).await {
                 Ok(resp) => {
                     let result = resp.data.0.unwrap_or_else(|| Err(StoreError::Unavailable("no result".into())));
@@ -1743,6 +1931,13 @@ pub(crate) async fn serve_peer(
             }
         }
         (Method::POST, "/bootstrap") => {
+            let bytes = match read_body(body, 1 << 20).await {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            if let Err(response) = compatible_request::<Value>(&bytes) {
+                return response;
+            }
             let bootstrap = if let Some(peer) = peer {
                 let invite = match enrollment::Invitation::verify(state.token_signer(), bearer, peer) {
                     Ok(invite) => invite,
@@ -1782,7 +1977,7 @@ pub(crate) async fn serve_peer(
                 .map_err(std::io::Error::other)), crate::kube::server::read_private(&dir.join("sa.key"))) {
                 (Ok(tls), Ok(sa_key)) => {
                     let sa_key = base64::engine::general_purpose::STANDARD.encode(sa_key);
-                    json_reply(StatusCode::OK, &BootstrapData { tls, sa_key, token: state.join_token(), peer: bootstrap, client_ca_state })
+                    json_reply(StatusCode::OK, &BootstrapData { plugins:(state.integrations().enable_csi,state.integrations().enable_dra), compatibility: crate::compatibility::Reader::local(), tls, sa_key, token: state.join_token(), peer: bootstrap, client_ca_state })
                 }
                 _ => error(StatusCode::INTERNAL_SERVER_ERROR, "this server has no TLS or service account keys to share"),
             }
@@ -1825,7 +2020,7 @@ pub(crate) async fn serve_peer(
                 Ok(b) => b,
                 Err(r) => return r,
             };
-            let req: MemberRequest = match parse(&bytes) {
+            let req: MemberRequest = match compatible_request(&bytes) {
                 Ok(r) => r,
                 Err(r) => return r,
             };
@@ -1863,6 +2058,36 @@ pub(crate) async fn serve_peer(
             json_reply(StatusCode::OK, &cluster.status())
         }
         (Method::POST, "/status") => json_reply(StatusCode::OK, &cluster.status()),
+        (Method::POST, crate::obs::federate::SELECT_PATH) => {
+            let Some(obs) = state.obs.get().cloned() else { return error(StatusCode::NOT_FOUND, "observability is off on this server") };
+            let bytes = match read_body(body, 1 << 20).await {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let req: crate::obs::federate::SelectRequest = match parse(&bytes) {
+                Ok(r) => r,
+                Err(r) => return r,
+            };
+            match tokio::task::spawn_blocking(move || crate::obs::federate::select_local(&obs.db, &req)).await {
+                Ok(Ok(answer)) => json_reply(StatusCode::OK, &answer),
+                Ok(Err(e)) => error(StatusCode::BAD_REQUEST, format!("{e:#}")),
+                Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            }
+        }
+        (Method::POST, crate::kube::server::PEER_MACHINE_PATH) => {
+            let bytes = match read_body(body, 1 << 16).await {
+                Ok(b) => b,
+                Err(r) => return r,
+            };
+            let req: crate::kube::server::MachineRequest = match parse(&bytes) {
+                Ok(r) => r,
+                Err(r) => return r,
+            };
+            if !matches!(req.what.as_str(), "cpu" | "memory" | "disk") {
+                return error(StatusCode::BAD_REQUEST, format!("unknown machine report {:?}", req.what));
+            }
+            json_reply(StatusCode::OK, &crate::kube::server::own_machine_reports(state, &req.what, req.node.as_deref()).await)
+        }
         (Method::POST, "/tunnel") => serve_tunnel(state, parts.uri.query(), upgrade).await,
         // Fault injection for tests (LITEK8S_HA_FAULTS=1): cut or restore
         // this server's links to the servers at `addrs`.
@@ -2003,7 +2228,11 @@ mod tests {
 
     #[test]
     fn an_old_join_request_has_no_guard_generation() {
-        let old: MemberRequest = serde_json::from_str(r#"{"id":1,"name":"old","addr":"10.0.0.2:6443"}"#).unwrap();
+        let old: MemberRequest = compatible_request(br#"{"id":1,"name":"old","addr":"10.0.0.2:6443"}"#).unwrap();
+        let mut offer = serde_json::to_value(Admission::local(&old)).unwrap();
+        assert!(compatible_request::<MemberRequest>(&serde_json::to_vec(&offer).unwrap()).is_ok());
+        offer["compatibility"]["min"] = json!(2);
+        assert!(compatible_request::<MemberRequest>(&serde_json::to_vec(&offer).unwrap()).is_err());
         assert_eq!(old.mutation, 0);
         let recorded = old.node();
         assert_eq!(recorded.mutation, 0);
@@ -2046,6 +2275,67 @@ mod tests {
         let mut update = Mutation::new(MutationKind::Update, key.clone(), Some(object(2)), Some(rv)).unwrap();
         update.guard = Some(RevisionGuard { key: key.clone(), rv });
         (key, update)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retries_ignore_old_raft_metrics_but_wake_on_a_new_leader() -> Result<()> {
+        let (_dir, _store, cluster) = test_cluster(true).await?;
+        let delay = Duration::from_millis(40);
+        let start = tokio::time::Instant::now();
+        cluster.wait_for_leader_change(Some(cluster.id), delay).await.map_err(anyhow::Error::msg)?;
+        assert!(start.elapsed() >= delay);
+        tokio::time::timeout(Duration::from_millis(100), cluster.wait_for_leader_change(None, READ_TIMEOUT))
+            .await?.map_err(anyhow::Error::msg)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_closes_proposal_gate_before_controller_join() -> Result<()> {
+        let (_dir, _store, cluster) = test_cluster(true).await?;
+        let signal = cluster.drain_signal();
+        let mut leader = cluster.leader.clone();
+        assert!(cluster.transfer_permit().is_ok());
+        let membership = cluster.membership_lock.lock().await;
+        let (drain, exclusive, _) = cluster.drain_barrier(&membership).await?;
+        cluster.shutdown().await;
+        drop((exclusive, drain, membership));
+        assert!(*signal.borrow());
+        assert!(cluster.transfer_permit().is_err());
+        // Wait for the watchdog to see the intentional stop before test teardown.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while leader.changed().await.is_ok() {}
+        }).await?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handoff_barrier_includes_writes_that_were_in_flight_at_drain() -> Result<()> {
+        use crate::kube::store::ObjectKey;
+        let (_dir, store, cluster) = test_cluster(true).await?;
+        let membership = cluster.membership_lock.lock().await;
+        let permit = cluster.transfer_permit().map_err(anyhow::Error::msg)?;
+        let mut signal = cluster.drain_signal();
+        let key = ObjectKey::new("", "configmaps", "default", "draining");
+        let submit = async {
+            signal.wait_for(|d| *d).await.unwrap();
+            assert!(cluster.transfer_permit().is_err());
+            let mutation = Mutation::new(MutationKind::Create, key.clone(), Some(json!({"metadata":{"name":"draining"}})), None).unwrap();
+            let command = Command { session: 123, seq: 1, acked: 1, mutation };
+            // The caller goes away after queueing. Its write still belongs
+            // to the handoff, even if no request is waiting for the reply.
+            drop(cluster.raft.client_write_ff(command.into()).await.unwrap());
+            drop(permit);
+        };
+        let (result, ()) = tokio::time::timeout(READ_TIMEOUT, async {
+            tokio::join!(cluster.drain_barrier(&membership), submit)
+        }).await?;
+        let (drain, exclusive, index) = result?;
+        assert!(store.get(&key).is_some());
+        assert_eq!(Some(index), cluster.log.last_index());
+        assert!(cluster.transfer_permit().is_err());
+        drop((exclusive, drain));
+        assert!(cluster.transfer_permit().is_ok());
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2093,6 +2383,86 @@ mod tests {
             id: cluster.id, name: cluster.name.clone(), addr: cluster.addr.clone(), raft: cluster.raft_addr.clone(),
             mutation, enforces_precondition: true,
         }
+    }
+
+    #[tokio::test]
+    async fn rejected_raft_seed_does_not_stage_a_storage_conversion() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let tls = crate::kube::tls::ServerTls::load_or_create(None, &crate::kube::sa_token::TokenSigner::load_or_create(None)?)?;
+        crate::compatibility::record(dir.path(), crate::compatibility::Storage::WalPolicy, true)?;
+        let marker = dir.path().join("compatibility.json");
+        let before = std::fs::read(&marker)?;
+        std::fs::write(dir.path().join("objects.wal"), b"invalid record\n")?;
+        let store = Arc::new(Store::open(None)?);
+        assert!(start_test_cluster(dir.path(), store, &tls, "127.0.0.1:0".into(), true).await.is_err());
+        assert_eq!(before, std::fs::read(marker)?);
+        assert!(!dir.path().join("raft").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn recovered_raft_seed_reaches_a_new_voter_and_retries_after_a_crash() -> Result<()> {
+        use crate::kube::{authn::Conn, rbac::UserInfo, store::ObjectKey, tls::ServerTls};
+
+        let identity = ServerTls::generate_identity()?;
+        let dir = tempfile::tempdir()?;
+        let raft = dir.path().join("raft");
+        let snapshots = raft.join("snapshots");
+        let data = Store::open(None)?;
+        let key = ObjectKey::new("", "secrets", "default", "restored");
+        let secret = data.create(key.clone(), json!({
+            "metadata":{"name":"restored", "namespace":"default", "uid":"retained"},
+            "data":{"value":"c2VlZA=="}
+        })).unwrap();
+        sm::StateMachine::seed(&snapshots, &data, Default::default(), None)?;
+        // Dropping the runtime models process loss without asking the
+        // production Raft supervisor to terminate the test process.
+        let runtime = || tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
+        let id = runtime()?.block_on(async {
+            let (leader, api, listener) = peer(dir.path(), "restored", &identity, true).await?;
+            let first_server = tokio::spawn(serve_raft_listener(api.clone(), listener));
+            let (old_id, index, counted) = sm::snapshot_stamp(&snapshots)?.unwrap();
+            assert!(counted && index.is_some());
+            assert!(leader.raft.metrics().borrow().purged.is_some_and(|p| Some(p.index) >= index));
+            assert!(!raft.join("seed-pending").exists());
+            assert_eq!(api.store().get(&key), Some(secret.clone()));
+
+            // No further application writes. A fresh counted snapshot requires
+            // admin access and leaves the Kubernetes resourceVersion unchanged.
+            let revision = api.store().current_rv();
+            let request = Request::post("/apis/server.litek8s.dev/v1/snapshot").body(())?.into_parts().0;
+            let mut conn = Conn { encrypted: true, ..Default::default() };
+            assert_eq!(leader.snapshot_request(&api, &request, &conn, false).await.status(), StatusCode::UNAUTHORIZED);
+            conn.cert_user = Some(UserInfo { username: "admin".into(), groups: vec!["system:masters".into()], ..Default::default() });
+            let response = leader.snapshot_request(&api, &request, &conn, false).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let (new_id, new_index, counted) = sm::snapshot_stamp(&snapshots)?.unwrap();
+            assert!(counted && old_id != new_id && new_index > index);
+            assert_eq!(revision, api.store().current_rv());
+
+            first_server.abort();
+            Ok::<_, anyhow::Error>(leader.id)
+        })?;
+
+        // Replay the window after the indexed snapshot has replaced the
+        // seed but the process has not yet cleared its retry marker.
+        runtime()?.block_on(async {
+            std::fs::write(raft.join("seed-pending"), id.to_string())?;
+            let (leader, api, listener) = peer(dir.path(), "restored", &identity, true).await?;
+            assert_eq!(leader.id, id);
+            assert!(!raft.join("seed-pending").exists());
+            let leader_server = tokio::spawn(serve_raft_listener(api, listener));
+            let other = tempfile::tempdir()?;
+            let (voter, api, listener) = peer(other.path(), "new", &identity, false).await?;
+            let store = api.store_arc();
+            let voter_server = tokio::spawn(serve_raft_listener(api, listener));
+            leader.add_member(member(&voter, types::MULTI_MUTATION_GUARD)).await?;
+            assert!(leader.status().servers.iter().any(|s| s.id == voter.id && s.voter));
+            assert_eq!(store.get(&key), Some(secret));
+            voter_server.abort();
+            leader_server.abort();
+            Ok(())
+        })
     }
 
     async fn elect(candidate: &Cluster, incumbent: &Cluster) -> Result<()> {
@@ -2757,5 +3127,51 @@ mod tests {
         });
         rt.shutdown_background();
         result
+    }
+
+    /// A runtime whose workers are all blocked in `wait_for` as it shuts
+    /// down still drops its tasks once the server stops. Without the stop
+    /// signal some of these runtimes never did (their listener task, here
+    /// `Sentinel`, lived on).
+    #[test]
+    fn wait_for_does_not_hold_a_runtime_that_shuts_down() {
+        struct Sentinel(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Sentinel {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let mut stuck = 0;
+        for _ in 0..300 {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let sentinel = Sentinel(dropped.clone());
+            rt.spawn(async move {
+                let _sentinel = sentinel;
+                std::future::pending::<()>().await
+            });
+            let stopping = Arc::new(watch::channel(false).0);
+            for _ in 0..8 {
+                let stopping = stopping.clone();
+                rt.spawn(async move {
+                    loop {
+                        wait_for(&stopping, tokio::time::sleep(Duration::from_micros(100)));
+                        tokio::task::yield_now().await;
+                    }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(3));
+            stopping.send_replace(true);
+            rt.shutdown_background();
+            let start = std::time::Instant::now();
+            while !dropped.load(Ordering::SeqCst) {
+                if start.elapsed() > Duration::from_secs(2) {
+                    stuck += 1;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(stuck, 0, "{stuck} of 300 runtimes kept their tasks after shutting down");
     }
 }

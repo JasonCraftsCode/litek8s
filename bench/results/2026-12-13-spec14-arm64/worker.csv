@@ -1,0 +1,17 @@
+stage,frontend,worker,node_get,assigned_secret_get,other_secret_get
+before renewal,1,lk2,200,200,403
+before renewal,2,lk2,200,200,403
+before renewal,1,lk3,200,200,403
+before renewal,2,lk3,200,200,403
+retired password,1,lk3,401,401,401
+retired password,2,lk3,401,401,401
+renewed password,1,lk3,200,200,403
+renewed password,2,lk3,200,200,403
+revoked before failover,1,lk2,401,401,401
+revoked before failover,2,lk2,401,401,401
+revoked after re-enrollment,1,lk2,401,401,401
+revoked after re-enrollment,2,lk2,401,401,401
+replacement,1,lk2,200,200,403
+replacement,2,lk2,200,200,403
+surviving worker,1,lk3,200,200,403
+surviving worker,2,lk3,200,200,403

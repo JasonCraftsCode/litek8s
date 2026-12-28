@@ -44,6 +44,28 @@ Use `AtMost` or `AtLeast` and specify the threshold in the metric's native units
 
 A threshold breach fails the rollout. Missing, stale or insufficient telemetry leaves its result `Inconclusive` by default. Set `onMissing: Fail` to explicitly allow missing telemetry to fail the rollout, including gaps in sampling after a restart. A change to the observation criteria resets the healthy baseline. Status contains the revision identities, window progress and failure reason. Events report transitions on the Deployment, and `litek8s_rollout_policies{phase="…"}` reports policy counts by phase.
 
+## Check the application's own metrics
+
+Annotate the Deployment Pod template with `rollouts.litek8s.dev/metrics: "true"` and declare exactly one TCP port named `metrics`. Serve Prometheus text at `GET /metrics` on the Pod's loopback interface. Set this observation under the policy's `spec` to tolerate up to 5% failed requests.
+
+```yaml
+observation:
+  windowSeconds: 90
+  metric: failed_total
+  comparison: AtMost
+  threshold: 0.05
+  applicationMetrics:
+    intervalSeconds: 30
+    totalMetric: requests_total
+    minimumRequests: 100
+```
+
+Omit `intervalSeconds` for 30 seconds or set 1–3600 independently for each application. Allow at least one full interval for a counter pair. This leaves the 10-second default for container metrics and the built-in gauge's `samplePeriodSeconds` unchanged. Counters must be unlabelled. The controller adds the per-Pod differences before dividing. For latency, use a histogram bucket as `metric`, its count as `totalMetric` and, for example, `bucketLe: "0.5"` to check the fraction above half a second. Only the `le` label is allowed. For an unlabelled gauge, omit the denominator and bucket.
+
+Set `applicationMetrics.maxFailureRateIncrease: 0.02` to allow an increase of up to two percentage points over the last healthy window. This optional check applies to counter ratios and histogram tails with `AtMost`. The first healthy revision must pass the absolute threshold. Later revisions must satisfy both limits and meet `minimumRequests`. The policy keeps only the two counts in `status.lastHealthyCounts` alongside the revision identity. Changing the observation settings or replacing the Deployment resets that baseline. If a known revision lacks comparable counts, the verdict is `Inconclusive`. Rollback also needs a fresh healthy window. Too little traffic during recovery gives `RecoveryFailed`.
+
+The node uses the current sandbox and refuses host networking, arbitrary URLs and redirects. Limits are 32 Pods per observation, 64 KiB per response and 100 selected series per Pod. A missing or ambiguous sample, a worker without the feature or too little traffic yields `Inconclusive` even with `onMissing: Fail`. Inspect `status.observation` for the counts and interval. Collection ends with the observation. No application series enter the container metrics store.
+
 ## Integration test
 
 Run `HELM=/path/to/helm bench/rollout-policy-e2e.sh <isolated-kubeconfig>` with Helm v4.0.0, `kubectl` and Python 3. The isolated cluster needs a Ready node and `--enable-rollout-policy`. The fixture installs `nginx:1.28.0-alpine` with Helm and runs HTTP requests from `busybox:1.36.1` during a rolling upgrade. It then verifies Helm release rollback after a failed readiness check and litek8s template rollback after a bad image.

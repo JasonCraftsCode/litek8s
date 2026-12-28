@@ -241,6 +241,7 @@ fn unbind_netns(file: &Path) {
 
 /// A cluster's Docker API socket on the host (`~/.litek8s/docker.sock` for
 /// the default one), only for this user.
+#[cfg(feature = "docker")]
 pub(super) fn bind_docker_socket(path: &Path) -> Result<std::os::unix::net::UnixListener> {
     use std::os::unix::fs::PermissionsExt;
     if let Some(dir) = path.parent() {
@@ -257,6 +258,7 @@ pub(super) fn bind_docker_socket(path: &Path) -> Result<std::os::unix::net::Unix
 
 /// A running cluster, as the supervisor tracks it.
 struct Running {
+    #[cfg(feature = "docker")]
     socket: PathBuf,
     credentials: tokio::task::JoinHandle<()>,
 }
@@ -306,13 +308,22 @@ impl Env {
         let listener = super::bind_api(port, preferred)?;
         let port = listener.local_addr()?.port();
         let socket = cluster.docker_socket();
+        #[cfg(feature = "docker")]
         let docker = bind_docker_socket(&socket)?;
         let (broker_host, broker_sandbox) = std::os::unix::net::UnixStream::pair()?;
         let log = std::fs::File::create(super::log_path(&chome))?;
         let data = cluster.data_dir(&self.home);
         std::fs::create_dir_all(&data)?;
         let req = CellRequest::Start { name: name.into(), nodes, data_dir: data, docker_alias: socket.to_string_lossy().into(), registries, integrations, security_profile };
-        if let Err(e) = self.cell_request(&req, &[listener.as_raw_fd(), docker.as_raw_fd(), broker_sandbox.as_raw_fd(), log.as_raw_fd()]) {
+        let fds = [
+            listener.as_raw_fd(),
+            #[cfg(feature = "docker")]
+            docker.as_raw_fd(),
+            broker_sandbox.as_raw_fd(),
+            log.as_raw_fd(),
+        ];
+        if let Err(e) = self.cell_request(&req, &fds) {
+            #[cfg(feature = "docker")]
             let _ = std::fs::remove_file(&socket);
             return Err(e);
         }
@@ -328,10 +339,13 @@ impl Env {
         })();
         if let Err(error) = export {
             let _ = self.cell_request(&CellRequest::Stop { name: name.into() }, &[]);
+            #[cfg(feature = "docker")]
             let _ = std::fs::remove_file(&socket);
             return Err(error);
         }
-        drop((listener, docker, broker_sandbox, log));
+        drop((listener, broker_sandbox, log));
+        #[cfg(feature = "docker")]
+        drop(docker);
         let ip = self.publish.ipv4();
         std::thread::spawn(move || super::broker::serve(broker_host, ip.into()));
         write_state(
@@ -351,7 +365,7 @@ impl Env {
                 publish: Some(self.publish.as_str().into()),
                 name: Some(name.into()),
                 nodes: Some(nodes),
-                docker_socket: Some(socket.clone()),
+                docker_socket: cfg!(feature = "docker").then(|| socket.clone()),
             },
         )?;
         let env = Arc::downgrade(self);
@@ -368,7 +382,11 @@ impl Env {
                 }
             }
         });
-        self.clusters.lock().unwrap().insert(name.into(), Running { socket, credentials });
+        self.clusters.lock().unwrap().insert(name.into(), Running {
+            credentials,
+            #[cfg(feature = "docker")]
+            socket,
+        });
         eprintln!("dev: cluster {name} started, API on 127.0.0.1:{port}");
         Ok(port)
     }
@@ -381,6 +399,7 @@ impl Env {
         }
         if let Some(r) = running {
             r.credentials.abort();
+            #[cfg(feature = "docker")]
             let _ = std::fs::remove_file(&r.socket);
         }
         eprintln!("dev: cluster {name} stopped");
@@ -604,6 +623,7 @@ pub async fn run(publish: super::config::Publish, cpus: Option<usize>, memory_mi
     for name in env.names() {
         if let Ok(c) = Cluster::new(&name) {
             let _ = std::fs::remove_file(super::state_path(&c.home(&home)));
+            #[cfg(feature = "docker")]
             let _ = std::fs::remove_file(c.docker_socket());
         }
     }

@@ -13,18 +13,31 @@ const HELP_TEMPLATE: &str = "\
 
 {all-args}{after-help}";
 
+// concat! needs literals, so choose optional help lines during macro expansion.
+macro_rules! feature_help {
+    ($name:ident, $feature:literal) => {
+        #[cfg(feature = $feature)]
+        macro_rules! $name { ($line:literal) => { $line }; }
+        #[cfg(not(feature = $feature))]
+        macro_rules! $name { ($line:literal) => { "" }; }
+    };
+}
+feature_help!(tui_help, "ui-launcher");
+feature_help!(mcp_help, "mcp");
+feature_help!(docker_help, "docker");
+
 /// `litek8s` with no arguments: commands grouped by what they talk to.
 /// Every visible subcommand is listed with its `about` (checked by
 /// `main_help_lists_every_command`).
-const MAIN_HELP_TEMPLATE: &str = "\
+const MAIN_HELP_TEMPLATE: &str = concat!("\
 {before-help}{name} {version}
 {about-with-newline}
 {usage-heading} {usage}
 
 Kubernetes:
   dev            Local Kubernetes clusters for development (like kind/k3d), no Docker needed
-  ui             Terminal UI: clusters, containers, images, volumes, Kubernetes, metrics and alerts
-  apiserver      Run the Kubernetes API server (kubectl and Helm talk to it)
+", tui_help!("  ui             Terminal UI: clusters, containers, images, volumes, Kubernetes, metrics and alerts
+"), "  apiserver      Run the Kubernetes API server (kubectl and Helm talk to it)
   agent          Run a node agent that joins a litek8s API server
   server         List or remove the API servers of a highly available control plane
   lb             A TCP load balancer in front of the API servers of an HA control plane
@@ -42,14 +55,15 @@ Observability (built into the API server):
   top            Live CPU and memory of nodes and pods (metrics.k8s.io)
 
 Agents:
-  mcp            MCP server for LLM agents on stdin/stdout (claude mcp add litek8s -- litek8s mcp)
-  skill          Print or install the litek8s agent skill (SKILL.md and references)
+  agent-run      Manage simulated and explicitly trusted agent Jobs
+", mcp_help!("  mcp            MCP server for LLM agents on stdin/stdout (claude mcp add litek8s -- litek8s mcp)
+"), "  skill          Print or install the litek8s agent skill (SKILL.md and references)
 
   completion     Print a shell completion script (bash, zsh, fish, powershell, elvish)
   help           Print this message or the help of the given subcommand(s)
 
 Options:
-{options}{after-help}";
+{options}{after-help}");
 
 const COMPLETION_AFTER_HELP: &str = "\
 Load it once per shell session, or install it:
@@ -59,17 +73,17 @@ Load it once per shell session, or install it:
   fish:  litek8s completion fish > ~/.config/fish/completions/litek8s.fish
 Homebrew installs them for you.";
 
-const MAIN_AFTER_HELP: &str = "\
+const MAIN_AFTER_HELP: &str = concat!("\
 Quickstart:
   litek8s dev up                    a local cluster; kubectl context litek8s-dev
   kubectl get nodes
-  litek8s ui                        clusters, containers, pods, logs, metrics
-  litek8s query 'sum by (namespace) (container_memory_working_set_bytes)'
+", tui_help!("  litek8s ui                        clusters, containers, pods, logs, metrics
+"), "  litek8s query 'sum by (namespace) (container_memory_working_set_bytes)'
   litek8s dev down
 
-Docker clients use the same cluster: export DOCKER_HOST=unix://$HOME/.litek8s/docker.sock
+", docker_help!("Docker clients use the same cluster: export DOCKER_HOST=unix://$HOME/.litek8s/docker.sock
 With buildx installed, `docker build` needs DOCKER_BUILDKIT=0 (compose: also COMPOSE_BAKE=false)
-for the image to land in litek8s, or `--load` to build in a BuildKit container instead.";
+for the image to land in litek8s, or `--load` to build in a BuildKit container instead."));
 
 const APISERVER_AFTER_HELP: &str = "\
 Examples:
@@ -169,6 +183,7 @@ macOS: a small Linux VM on Virtualization.framework; NodePorts and LoadBalancers
 on localhost and $HOME is shared at the same path for hostPath volumes. Every cluster
 runs in that one VM or sandbox, in namespaces of its own.";
 
+#[cfg(feature = "ui-launcher")]
 const UI_AFTER_HELP: &str = "\
 Examples:
   litek8s ui                     # the local dev cluster: Home, Containers, Images, Volumes, Free space, Kubernetes, Settings
@@ -214,6 +229,7 @@ Examples:
   litek8s cluster apply -f cluster.yaml
   litek8s cluster apply -f cluster.yaml --prune      also remove agents taken out of the file
   litek8s cluster status -f cluster.yaml
+  litek8s cluster upgrade -f cluster.yaml --node worker --release v0.2.29 --sequence 1
   litek8s cluster delete -f cluster.yaml --yes
 
 A cluster file:
@@ -279,6 +295,7 @@ Examples:
   litek8s query 'container_memory_working_set_bytes{namespace=\"default\"}' --range 1h --step 5m
 Grafana: add a Prometheus data source with URL http://<server>:6443/prometheus.";
 
+#[cfg(feature = "mcp")]
 const MCP_AFTER_HELP: &str = "\
 Add it to Claude Code:
   claude mcp add litek8s -- litek8s mcp
@@ -427,6 +444,8 @@ impl ObsArgs {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 enum Command {
+    #[command(hide = true)]
+    TrustInstall(crate::trust::Install),
     #[command(
         about = "Run the Kubernetes API server (kubectl and Helm talk to it)",
         help_template = HELP_TEMPLATE,
@@ -505,12 +524,16 @@ enum Command {
         node_external_ip: Option<std::net::IpAddr>,
         #[arg(long, help = "Disable node listeners on bundled LoadBalancer Service ports (NodePorts and health checks still listen)")]
         disable_loadbalancer_ports: bool,
+        #[cfg(feature = "docker")]
         #[arg(long, help = "Also serve the Docker Engine API on this Unix socket (crun runtime; published ports bind on 127.0.0.1)")]
         docker_socket: Option<PathBuf>,
+        #[cfg(feature = "docker")]
         #[arg(long, requires = "docker_socket", help = "Allow this Unix group to administer the Docker engine socket")]
         docker_socket_group: Option<String>,
+        #[cfg(feature = "docker")]
         #[arg(long, requires = "docker_socket", value_name = "PATH", help = "Expose a Docker container summary API on a separate Unix socket")]
         docker_read_only_socket: Option<PathBuf>,
+        #[cfg(feature = "docker")]
         #[arg(long, requires = "docker_read_only_socket", help = "Allow this Unix group to read container summaries")]
         docker_read_only_group: Option<String>,
         #[arg(long, value_name = "FILE", help = "Registry mirrors, credentials and TLS for image pulls (k3s registries.yaml format; default /etc/litek8s/registries.yaml when it exists); read at start")]
@@ -571,12 +594,15 @@ enum Command {
         #[command(subcommand)]
         command: crate::dev::DevCommand,
     },
+    #[cfg(feature = "mcp")]
     #[command(
         about = "MCP server for LLM agents on stdin/stdout (claude mcp add litek8s -- litek8s mcp)",
         help_template = HELP_TEMPLATE,
         after_help = MCP_AFTER_HELP
     )]
     Mcp(crate::mcp::McpArgs),
+    #[command(about = "Manage simulated and explicitly trusted agent Jobs", help_template = HELP_TEMPLATE)]
+    AgentRun(crate::agent_runs::Args),
     #[command(
         about = "Print a shell completion script (bash, zsh, fish, powershell, elvish)",
         help_template = HELP_TEMPLATE,
@@ -599,6 +625,7 @@ enum Command {
         #[arg(long, value_name = "DIR", help = "Write the skill into DIR/litek8s (e.g. ~/.claude/skills or .claude/skills)")]
         install: Option<PathBuf>,
     },
+    #[cfg(feature = "ui-launcher")]
     #[command(
         about = "Terminal UI: clusters, containers, images, volumes, Kubernetes, metrics and alerts",
         help_template = HELP_TEMPLATE,
@@ -818,6 +845,7 @@ pub(crate) fn parse_service_args(role: crate::install::Role, args: &[String]) ->
             if !no_node {
                 node_integrations.validate(runtime)?;
             } else {
+                node_integrations.check_modes(true)?;
                 node_integrations.validate_network_profile()?;
             }
             ServiceArgs {
@@ -857,6 +885,11 @@ pub(crate) fn parse_service_args(role: crate::install::Role, args: &[String]) ->
 
 #[derive(Debug, Subcommand)]
 enum ServerCommand {
+    #[command(about = "Inventory, export, verify or restore an offline recovery set")]
+    Recovery {
+        #[command(subcommand)]
+        command: crate::kube::recovery::Command,
+    },
     #[command(about = "List the API servers, the leader and how far behind each is")]
     List {
         #[arg(long, conflicts_with = "context", value_name = "URL", help = "An HTTPS API server with trust from the system or --ca-file")]
@@ -865,6 +898,13 @@ enum ServerCommand {
         context: Option<String>,
         #[arg(long, requires = "server", value_name = "PEM", help = "The litek8s cluster CA for --server")]
         ca_file: Option<PathBuf>,
+    },
+    #[command(about = "Check server data format and target release offline without changing storage")]
+    Compatibility {
+        #[arg(long, value_name = "DIR")]
+        data_dir: PathBuf,
+        #[arg(long, default_value = env!("CARGO_PKG_VERSION"))]
+        target: String,
     },
     #[command(about = "Renew an operator kubeconfig using local access to the server identity")]
     Credentials {
@@ -948,6 +988,8 @@ enum ClientCaCommand {
 
 #[derive(Debug, Subcommand)]
 enum ClusterCommand {
+    #[command(about = "Upgrade one managed node or drain it for a host reboot, resuming by sequence number", help_template = HELP_TEMPLATE)]
+    Upgrade(crate::cluster::upgrade::Options),
     #[command(about = "Install or update every machine of a cluster file over SSH; idempotent", help_template = HELP_TEMPLATE)]
     Apply {
         #[arg(short = 'f', long, value_name = "FILE", help = "The cluster file (kind: Cluster)")]
@@ -986,11 +1028,26 @@ fn command() -> clap::Command {
     Cli::command().version(Box::leak(crate::config::version_line().into_boxed_str()) as &'static str)
 }
 
-pub async fn run() -> Result<()> {
-    let matches = command().get_matches();
-    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+fn parse_command(mut matches: clap::ArgMatches) -> Result<Cli, clap::Error> {
+    let inherit_hpa_controller = matches.subcommand_matches("apiserver")
+        .and_then(|args| args.value_source("hpa_controller")) == Some(clap::parser::ValueSource::DefaultValue);
+    let mut cli = Cli::from_arg_matches_mut(&mut matches)?;
+    drop(matches);
+    if let Command::Apiserver { integrations, .. } = &mut cli.command {
+        integrations.inherit_hpa_controller = inherit_hpa_controller;
+    }
+    Ok(cli)
+}
 
+pub async fn run() -> Result<()> {
+    let cli = parse_command(command().get_matches()).unwrap_or_else(|e| e.exit());
+
+    if matches!(&cli.command, Command::Apiserver { .. } | Command::Agent { .. })
+        && std::env::var_os("LITEK8S_HOST_TRUST").is_some() {
+        crate::trust::verify_host()?;
+    }
     match cli.command {
+        Command::TrustInstall(options) => options.run(),
         Command::Apiserver {
             listen,
             allow_http,
@@ -1026,9 +1083,13 @@ pub async fn run() -> Result<()> {
             no_wireguard,
             node_external_ip,
             disable_loadbalancer_ports,
+            #[cfg(feature = "docker")]
             docker_socket,
+            #[cfg(feature = "docker")]
             docker_socket_group,
+            #[cfg(feature = "docker")]
             docker_read_only_socket,
+            #[cfg(feature = "docker")]
             docker_read_only_group,
             registry_config,
             cluster_init,
@@ -1040,8 +1101,6 @@ pub async fn run() -> Result<()> {
             audit,
             obs,
         } => {
-            integrations.inherit_hpa_controller = matches.subcommand_matches("apiserver")
-                .and_then(|args| args.value_source("hpa_controller")) == Some(clap::parser::ValueSource::DefaultValue);
             integrations.enable_csi = node_integrations.enable_csi;
             integrations.enable_dra = node_integrations.enable_dra;
             crate::kube::encryption::validate_backend(
@@ -1053,9 +1112,11 @@ pub async fn run() -> Result<()> {
                 node_integrations.validate(runtime)?;
                 node_integrations.check_node_host(runtime)?;
             } else {
+                node_integrations.check_modes(true)?;
                 node_integrations.validate_network_profile()?;
             }
             crate::registries::init(registry_config.as_deref())?;
+            #[cfg(feature = "docker")]
             let docker = match &docker_socket {
                 Some(path) => {
                     let listener = crate::docker::bind_private_socket(path, docker_socket_group.as_deref())?;
@@ -1116,6 +1177,7 @@ pub async fn run() -> Result<()> {
                 extra_listen: None,
                 disk_root: None,
                 node_port_offset: 0,
+                #[cfg(feature = "docker")]
                 docker,
                 cluster_init,
                 join_server: server,
@@ -1143,13 +1205,14 @@ pub async fn run() -> Result<()> {
             }
             crate::install::install(crate::install::InstallOptions { role, args, skip_checks, timeout }).await
         }
-        Command::Uninstall { purge, ssh: None, .. } => crate::install::uninstall(purge),
+        Command::Uninstall { purge, ssh: None, .. } => crate::install::uninstall(purge).await,
         Command::Uninstall { purge, ssh: Some(dest), identity_file, ssh_port, ssh_option } => {
             let ssh = crate::remote::Ssh { dest, port: ssh_port, identity_file, options: ssh_option };
             crate::remote::uninstall_cmd(ssh, purge).await
         }
         Command::Dev { command } => crate::dev::run(command).await,
         Command::Server { command } => match command {
+            ServerCommand::Recovery { command } => command.run(),
             ServerCommand::List { server, context, ca_file } => {
                 let endpoint = if let Some(server) = server {
                     anyhow::ensure!(server.starts_with("https://"), "--server requires HTTPS");
@@ -1160,6 +1223,10 @@ pub async fn run() -> Result<()> {
                     crate::ui::resolve_kube(context.as_deref())?.0
                 };
                 crate::kube::ha::lb::list(&endpoint).await
+            }
+            ServerCommand::Compatibility { data_dir, target } => {
+                println!("{}", serde_json::to_string_pretty(&crate::compatibility::preflight(&data_dir, &target)?)?);
+                Ok(())
             }
             ServerCommand::Credentials { data_dir, output, server, recovery } => {
                 crate::kube::tls::renew_kubeconfig(&data_dir, &output, &server, recovery)
@@ -1233,8 +1300,24 @@ pub async fn run() -> Result<()> {
                 Err(e) => anyhow::bail!("NOT linearizable: {e}"),
             }
         }
+        #[cfg(feature = "tui")]
         Command::Ui(args) => crate::ui::run(args).await,
+        #[cfg(all(feature = "ui-launcher", not(feature = "tui")))]
+        Command::Ui(_) => {
+            use std::os::unix::process::CommandExt;
+            let exe = std::env::current_exe()?;
+            let ui = exe.with_file_name("litek8s-ui");
+            let context = || format!("launch {} (install litek8s-ui beside litek8s)", ui.display());
+            if unsafe { libc::geteuid() } == 0 {
+                crate::install::check_companion_source(&exe, &ui).with_context(context)?;
+            }
+            let args = std::env::args_os().skip(1).skip_while(|arg| arg != "ui").skip(1);
+            let error = std::process::Command::new(&ui).args(args).exec();
+            Err(error).with_context(context)
+        }
+        #[cfg(feature = "mcp")]
         Command::Mcp(args) => crate::mcp::run(args).await,
+        Command::AgentRun(args) => crate::agent_runs::run(args).await,
         Command::Completion { shell } => {
             let mut script = Vec::new();
             clap_complete::generate(shell, &mut Cli::command(), "litek8s", &mut script);
@@ -1290,6 +1373,7 @@ pub async fn run() -> Result<()> {
         Command::Tree { watch, interval_secs, kube } => run_kube_tree(kube, watch, Duration::from_secs(interval_secs)).await,
         Command::Volume { command: VolumeCommand::Move(args) } => crate::volume::run(args).await,
         Command::Cluster { command } => match command {
+            ClusterCommand::Upgrade(options) => crate::cluster::upgrade::run(options).await,
             ClusterCommand::Apply { file, prune, purge, binary, release, skip_checks, timeout } => {
                 let f = crate::cluster::ClusterFile::load(&file)?;
                 crate::cluster::apply(&f, &crate::cluster::ApplyOptions { prune, purge, binary, release, skip_checks, timeout: Some(timeout) }).await
@@ -1480,7 +1564,7 @@ impl Drop for WatchDisplay {
 
 /// `litek8s skill`: the agent skill compiled into this binary.
 fn skill(reference: Option<String>, list: bool, install: Option<PathBuf>) -> Result<()> {
-    use crate::mcp::resources::{SKILL, skill_file};
+    use crate::skill::{SKILL, skill_file};
     if list {
         for d in SKILL {
             println!("{:<34} {}", d.path, d.description);
@@ -1552,6 +1636,17 @@ mod main_help_tests {
     }
 
     #[test]
+    fn command_surface_matches_the_build_features() {
+        let cmd = Cli::command();
+        assert_eq!(cmd.find_subcommand("ui").is_some(), cfg!(feature = "ui-launcher"));
+        assert_eq!(cmd.find_subcommand("mcp").is_some(), cfg!(feature = "mcp"));
+        let server = cmd.find_subcommand("apiserver").unwrap();
+        for flag in ["docker-socket", "docker-socket-group", "docker-read-only-socket", "docker-read-only-group"] {
+            assert_eq!(server.get_arguments().any(|arg| arg.get_long() == Some(flag)), cfg!(feature = "docker"), "{flag}");
+        }
+    }
+
+    #[test]
     fn main_help_renders_groups_and_options() {
         let help = Cli::command().render_help().to_string();
         for heading in ["Kubernetes:", "Observability", "Agents:", "Options:", "Quickstart:", "--version"] {
@@ -1581,7 +1676,7 @@ mod main_help_tests {
             Cli::try_parse_from_args(&args).unwrap_or_else(|e| panic!("{line}: {e}"));
             checked += 1;
         }
-        assert!(checked >= 4, "quickstart has litek8s commands");
+        assert!(checked >= 3 + usize::from(cfg!(feature = "ui-launcher")), "quickstart has litek8s commands");
     }
 
     impl Cli {
@@ -1601,6 +1696,44 @@ mod main_help_tests {
         // The legacy daemon's commands and global flags are gone.
         for args in [&["litek8s", "agent"][..], &["litek8s", "serve"], &["litek8s", "get", "deployments"], &["litek8s", "--server", "127.0.0.1:6443", "top"], &["litek8s", "--socket-path", "/tmp/s", "tree"], &["litek8s", "tensor", "multiply"]] {
             assert!(<Cli as clap::Parser>::try_parse_from(args).is_err(), "{args:?} still parses");
+        }
+    }
+
+    #[test]
+    fn plugin_modes_reject_conflicts_and_node_only_server_options() {
+        for flags in [
+            ["--enable-csi", "--disable-csi"],
+            ["--disable-dra", "--enable-dra"],
+            ["--enable-device-plugins", "--disable-device-plugins"],
+            ["--device-plugin-dir=/srv/sockets", "--disable-device-plugins"],
+            ["--device-plugin-resource=example.com/gpu", "--disable-device-plugins"],
+        ] {
+            assert!(<Cli as clap::Parser>::try_parse_from(["litek8s", "apiserver"].into_iter().chain(flags)).is_err());
+        }
+        for arg in [
+            "--device-plugin-dir=/srv/sockets",
+            "--device-plugin-resource=example.com/gpu",
+        ] {
+            let cli = <Cli as clap::Parser>::try_parse_from(["litek8s", "apiserver", arg]).unwrap();
+            let super::Command::Apiserver {
+                node_integrations: opts,
+                ..
+            } = cli.command
+            else {
+                unreachable!()
+            };
+            assert!(opts.check_modes(true).is_err());
+            assert!(opts.validate(crate::kube::agent::RuntimeChoice::Docker).is_err());
+        }
+    }
+
+    #[test]
+    fn only_an_omitted_hpa_controller_inherits_the_cluster_setting() {
+        for (args, inherit) in [(&[][..], true), (&["--hpa-controller", "builtin"][..], false), (&["--hpa-controller", "disabled"][..], false)] {
+            let matches = Cli::command().try_get_matches_from(["litek8s", "apiserver"].into_iter().chain(args.iter().copied())).unwrap();
+            let cli = super::parse_command(matches).unwrap();
+            let super::Command::Apiserver { integrations, .. } = cli.command else { panic!("expected apiserver") };
+            assert_eq!(integrations.inherit_hpa_controller, inherit);
         }
     }
 
