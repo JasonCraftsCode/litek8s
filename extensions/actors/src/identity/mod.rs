@@ -6,7 +6,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
-    sync::Mutex,
+    sync::{Mutex, RwLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -41,7 +41,10 @@ pub(crate) struct Identity {
 
 pub(crate) struct Directory {
     identities: HashMap<[u8; 32], Identity>,
-    enrollment: Mutex<Connection>,
+    enrollment: Option<Mutex<Connection>>,
+    // A single coordinator writes enrollment. Only pins still present in
+    // the operator's configuration count when rebuilding this index.
+    active: RwLock<HashMap<String, HashSet<String>>>,
 }
 
 pub(crate) fn now() -> Result<u64> {
@@ -53,7 +56,7 @@ fn valid_name(name: &str) -> bool {
 }
 
 impl Directory {
-    pub fn open(identities: Vec<Identity>, path: &Path) -> Result<Self> {
+    pub fn open(identities: Vec<Identity>, path: Option<&Path>) -> Result<Self> {
         ensure!(!identities.is_empty(), "no actor credentials enrolled");
         let mut pins = HashMap::new();
         let mut kinds = HashMap::new();
@@ -97,6 +100,14 @@ impl Directory {
                 "ambiguous certificate mapping"
             );
         }
+        let mut active: HashMap<String, HashSet<String>> = HashMap::new();
+        let Some(path) = path else {
+            return Ok(Self {
+                identities: pins,
+                enrollment: None,
+                active: RwLock::new(active),
+            });
+        };
         let db = Connection::open(path).context("open actor enrollment database")?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -108,9 +119,25 @@ impl Directory {
                  PRIMARY KEY (tenant, subject, leaf)
              ) STRICT;",
         )?;
+        for (pin, owner) in &pins {
+            if owner.role == "owner"
+                && db.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM owner_enrollment
+                 WHERE tenant=?1 AND subject=?2 AND leaf=?3 AND accepted_at IS NOT NULL)",
+                    params![owner.tenant, owner.subject, pin],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                active
+                    .entry(owner.tenant.clone())
+                    .or_default()
+                    .insert(owner.subject.clone());
+            }
+        }
         Ok(Self {
             identities: pins,
-            enrollment: Mutex::new(db),
+            enrollment: Some(Mutex::new(db)),
+            active: RwLock::new(active),
         })
     }
 
@@ -130,6 +157,8 @@ impl Directory {
 
     fn db(&self) -> Result<std::sync::MutexGuard<'_, Connection>> {
         self.enrollment
+            .as_ref()
+            .context("enrollment disabled")?
             .lock()
             .map_err(|_| anyhow!("enrollment unavailable"))
     }
@@ -188,22 +217,29 @@ impl Directory {
         }
         let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         let pin: [u8; 32] = Sha256::digest(leaf).into();
-        Ok(self.db()?.execute(
+        let changed = self.db()?.execute(
             "UPDATE owner_enrollment SET accepted_at=?1, token_hash=NULL
              WHERE tenant=?2 AND subject=?3 AND leaf=?4 AND token_hash=?5
                AND issued_at <= ?1 AND expires_at > ?1 AND accepted_at IS NULL",
             params![i64::try_from(now)?, owner.tenant, owner.subject, pin, hash],
-        )? == 1)
+        )?;
+        if changed == 1 {
+            self.active
+                .write()
+                .map_err(|_| anyhow!("enrollment unavailable"))?
+                .entry(owner.tenant.clone())
+                .or_default()
+                .insert(owner.subject.clone());
+        }
+        Ok(changed == 1)
     }
 
-    pub fn accepted(&self, owner: &Caller, leaf: &[u8]) -> Result<bool> {
-        let pin: [u8; 32] = Sha256::digest(leaf).into();
-        Ok(self.db()?.query_row(
-            "SELECT EXISTS (SELECT 1 FROM owner_enrollment
-             WHERE tenant=?1 AND subject=?2 AND leaf=?3 AND accepted_at IS NOT NULL)",
-            params![owner.tenant, owner.subject, pin],
-            |row| row.get(0),
-        )?)
+    pub fn enabled(&self, caller: &Caller) -> bool {
+        self.active.read().is_ok_and(|active| {
+            active
+                .get(&caller.tenant)
+                .is_some_and(|owners| caller.role != "owner" || owners.contains(&caller.subject))
+        })
     }
 }
 
@@ -223,7 +259,7 @@ mod tests {
 
     #[test]
     fn ambiguous_mappings_and_machine_assurance_fail_at_startup() {
-        let invalid = |ids| Directory::open(ids, Path::new(":memory:")).is_err();
+        let invalid = |ids| Directory::open(ids, None).is_err();
         let mut service = identity(b"bot", "service", "bot");
         service.verified_at = Some(100);
         assert!(invalid(vec![service]));
@@ -251,7 +287,7 @@ mod tests {
         let mut first = identity(b"first", "requester", "ana");
         first.verified_at = Some(100);
         let alias = identity(b"alias", "reviewer", "ana");
-        let directory = Directory::open(vec![first, alias], Path::new(":memory:"))?;
+        let directory = Directory::open(vec![first, alias], None)?;
         assert!(directory.resolve(b"foreign", 100).is_none());
         let caller = directory.resolve(b"first", 100).unwrap();
         let other = directory.resolve(b"alias", 100).unwrap();
@@ -272,7 +308,7 @@ mod tests {
                     identity(b"operator", "operator", "ops"),
                     identity(b"owner", "owner", "mira"),
                 ],
-                db.path(),
+                Some(db.path()),
             )
         };
         let directory = open()?;
@@ -290,8 +326,9 @@ mod tests {
         let reopened = open()?;
         assert!(!reopened.accept(&owner, b"owner", &new, end)?);
         assert!(reopened.invite(&operator, "mira", end)?.is_none());
-        assert!(reopened.accepted(&owner, b"owner")?);
-        assert!(!reopened.accepted(&owner, b"rotated")?);
+        assert!(reopened.enabled(&owner));
+        let rotated = Directory::open(vec![identity(b"new", "owner", "mira")], Some(db.path()))?;
+        assert!(!rotated.enabled(&owner));
         Ok(())
     }
 }
