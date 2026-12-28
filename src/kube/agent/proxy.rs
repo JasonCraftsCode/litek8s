@@ -986,18 +986,15 @@ pub(crate) async fn run<R: PodRuntime>(proxy: Arc<Proxy>, rt: Arc<R>) {
                 }).map(|(port, _)| *port).collect();
                 proxy.peer_node_port_rules(&services, cidr, &ports)
             });
-            // A Cluster policy update can claim a port without producing
-            // an external DNAT or peer TPROXY rule for it.
-            let mut claimed_node_ports: BTreeSet<_> = services.entries.values().map(|(svc, _)| svc)
-                .filter(|svc| has_node_ports(svc))
-                .flat_map(|svc| svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten())
-                .filter(|port| matches!(s(port, "/protocol"), "" | "TCP"))
-                .filter_map(|port| port_number(port, "/nodePort")).collect();
-            // A legacy sync retains unrelated rules. Retire any old path
-            // around a bound LoadBalancer listener even if no range matches.
-            if !services.authoritative && let Some(bound) = bound {
-                claimed_node_ports.extend(bound.into_iter().filter_map(|(port, kind)| (kind == PortKind::LoadBalancer).then_some(port)));
-            }
+            // Legacy syncs retain unrelated ports. Retire old paths for
+            // known ports even when publication is disabled, a bind fails
+            // or Cluster policy needs no new DNAT or TPROXY rule.
+            let claimed_node_ports = if services.authoritative {
+                BTreeSet::new()
+            } else {
+                service::listener_ports(services.entries.values().map(|(svc, _)| svc), services.owner, true)
+                    .into_keys().collect()
+            };
             (services.authoritative, rules, peer_rules, claimed_node_ports)
         };
         if let Some(update) = service_sync.update(&rules, authoritative, &claimed_node_ports) {
@@ -1815,10 +1812,13 @@ mod tests {
     async fn load_balancer_source_ranges_replace_stale_local_rules_on_legacy_sync() {
         let proxy = Arc::new(Proxy::new("local".into(), "192.0.2.10", None));
         proxy.publish_lb.store(true, std::sync::atomic::Ordering::Relaxed);
+        let occupied = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
+        let conflict = occupied.local_addr().unwrap().port();
         let rt = Arc::new(FakeRuntime::with_bundled_pods("10.42.1.0/24"));
         let stale = format!("-A {LOCAL_EXTERNAL_CHAIN} -p tcp -m tcp --dport 8080 -j DNAT --to-destination 10.42.1.9:8080");
+        let bypass = stale.replace("--dport 8080", &format!("--dport {conflict}"));
         rt.service_rules.lock().unwrap().restore(&format!(
-            "*nat\n:{CHAIN} - [0:0]\n:{LOCAL_EXTERNAL_CHAIN} - [0:0]\n{RETAINED_NAT}\n{stale}\nCOMMIT\n"
+            "*nat\n:{CHAIN} - [0:0]\n:{LOCAL_EXTERNAL_CHAIN} - [0:0]\n{RETAINED_NAT}\n{stale}\n{bypass}\nCOMMIT\n"
         ));
         proxy.welcome(None);
         proxy.sync_done();
@@ -1827,13 +1827,14 @@ mod tests {
             picker: BackendPicker::default(),
         });
         proxy.update("ns".into(), "web".into(), Some(json!({"spec": {
-            "type": "LoadBalancer", "externalTrafficPolicy": "Cluster", "ports": [{"port": 8080}],
+            "type": "LoadBalancer", "externalTrafficPolicy": "Cluster", "ports": [{"port": 8080}, {"port": conflict}],
             "loadBalancerSourceRanges": ["192.0.2.10/32"]
         }})), None);
         let task = tokio::spawn(run(proxy, rt.clone()));
         wait_for_rules(&rt.service_rules, 2).await;
         let installed = rt.service_rules.lock().unwrap().save();
         assert!(installed.contains(RETAINED_NAT) && !installed.contains(&stale), "{installed}");
+        assert!(!installed.contains(&bypass), "{installed}");
         task.abort();
     }
 
