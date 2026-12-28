@@ -16,6 +16,13 @@ const REVIEWER: &str = "StableUser00000000000002";
 async fn api(request: reqwest::RequestBuilder, token: &str, expected: u16) -> Result<Value> {
     let response = request.bearer_auth(token).send().await?;
     ensure!(
+        response
+            .headers()
+            .get("x-actor-tls-group")
+            .is_some_and(|v| v == "X25519MLKEM768"),
+        "unexpected actor HTTP key exchange"
+    );
+    ensure!(
         response.status().as_u16() == expected,
         "actor HTTP {} expected {expected}",
         response.status()
@@ -41,6 +48,7 @@ fn configure(site: &Tenant) -> Result<()> {
     let path = site.root.join("tls.json");
     let mut tls: Value = serde_json::from_slice(&fs::read(&path)?)?;
     tls["allowedOrigins"] = json!(["https://client.example"]);
+    tls["tlsProfile"] = json!("hybridOnly");
     write(&path, &tls)
 }
 
