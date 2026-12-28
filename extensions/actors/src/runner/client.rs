@@ -186,6 +186,25 @@ impl Site for Live {
         Ok(Some(serde_json::from_slice(&bytes)?))
     }
 
+    async fn denials(&self, namespace: &str) -> Result<()> {
+        // Read only the status of named negative probes. A successful
+        // response or 404 means the authorizer allowed the request.
+        for path in [
+            format!("/api/v1/namespaces/{namespace}/pods/actors-denial-probe"),
+            format!("/api/v1/namespaces/{namespace}/secrets/actors-denial-probe"),
+            format!(
+                "/apis/rbac.authorization.k8s.io/v1/namespaces/{namespace}/roles/actors-denial-probe"
+            ),
+            "/apis/batch/v1/namespaces/actors-system/jobs/actors-denial-probe".to_owned(),
+        ] {
+            let req = Request::get(path).body(kube::client::Body::from(Vec::new()))?;
+            ensure!(
+                self.kube.send(req).await?.status() == StatusCode::FORBIDDEN,
+                "expected access denial"
+            );
+        }
+        Ok(())
+    }
     async fn management(&self, a: &Assignment) -> Result<management::Management> {
         let keys = serde_json::from_slice(&fs::read(&self.config.verifier_keys).await?)?;
         let evidence: Value = serde_json::from_slice(&fs::read(&self.config.evidence).await?)?;

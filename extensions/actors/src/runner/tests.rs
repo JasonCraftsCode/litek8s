@@ -129,7 +129,7 @@ fn placement_rejects_raw_pods_and_unpinned_inputs() -> Result<()> {
     Ok(())
 }
 
-fn admitted_job(a: &Assignment) -> Value {
+pub(super) fn admitted_job(a: &Assignment) -> Value {
     let mut j = a.job();
     j["metadata"]["uid"] = json!("j");
     j["metadata"]["resourceVersion"] = json!("10");
@@ -137,7 +137,7 @@ fn admitted_job(a: &Assignment) -> Value {
     j
 }
 
-fn admitted_pod(a: &Assignment) -> Value {
+pub(super) fn admitted_pod(a: &Assignment) -> Value {
     let mut p = a.job()["spec"]["template"].take();
     let s = &mut p["spec"];
     s["priority"] = json!(0);
@@ -362,6 +362,13 @@ impl Fixture {
 impl Site for Fixture {
     fn now(&self) -> i64 {
         1001
+    }
+    async fn denials(&self, ns: &str) -> Result<()> {
+        ensure!(
+            ns == "actors-jobs" && self.bad_permission.get() != "probes",
+            "negative probe allowed"
+        );
+        Ok(())
     }
     async fn management(&self, _: &Assignment) -> Result<management::Management> {
         let pods = self.pods.borrow();
@@ -627,6 +634,7 @@ async fn scoped_access_reviews_block_missing_and_cumulative_permissions() -> Res
         "pods",
         "rolebindings",
         "secrets",
+        "probes",
     ] {
         let f = Fixture::new()?;
         f.bad_permission.set(resource);

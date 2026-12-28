@@ -16,6 +16,7 @@ pub(super) trait Site {
     fn now(&self) -> i64;
     async fn kube(&self, method: Method, path: &str, body: Value) -> Result<Option<Value>>;
     async fn report(&self, a: &Assignment, event: Event) -> Result<Assignment>;
+    async fn denials(&self, namespace: &str) -> Result<()>;
     async fn management(&self, a: &Assignment) -> Result<management::Management>;
     async fn guard(&self, a: &Assignment, pod: Option<&str>, check: &str) -> Result<i64>;
 
@@ -156,6 +157,7 @@ impl Assignment {
             }
             if matches!(self.phase, Phase::Assigned | Phase::Registered) {
                 management::permissions(s, p).await?;
+                s.denials(&p.namespace).await?;
             }
             if self.phase == Phase::Assigned {
                 ensure!(

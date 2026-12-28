@@ -13,6 +13,7 @@ pub use client::run;
 pub use management::verify_management;
 mod queue;
 mod template;
+pub mod verifier;
 pub mod worker;
 
 pub use queue::Queue;

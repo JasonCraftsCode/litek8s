@@ -334,6 +334,7 @@ impl<C: Cluster> Registry<C> {
             BEGIN EXCLUSIVE;
             CREATE TABLE IF NOT EXISTS scopes(body TEXT PRIMARY KEY, admin TEXT NOT NULL, cluster_uid TEXT NOT NULL, controller_uid TEXT NOT NULL, UNIQUE(cluster_uid,controller_uid));
             CREATE TABLE IF NOT EXISTS grants(id TEXT PRIMARY KEY, body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS used_approvals(nonce TEXT PRIMARY KEY, expires INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS history(seq INTEGER PRIMARY KEY, recorded INTEGER DEFAULT(unixepoch()), body TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS edits(id INTEGER PRIMARY KEY AUTOINCREMENT, pod TEXT NOT NULL, state TEXT NOT NULL, body TEXT NOT NULL);
             COMMIT;")?;
@@ -355,6 +356,17 @@ impl<C: Cluster> Registry<C> {
             "missing owner"
         );
         self.cluster.accepted(owner)
+    }
+    pub(crate) fn consume(&mut self, nonce: &str, expires: i64, now: i64) -> Result<()> {
+        ensure!(now < expires, "expired action");
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM used_approvals WHERE expires<?1", [now])?;
+        tx.execute(
+            "INSERT INTO used_approvals VALUES(?1,?2)",
+            params![nonce, expires],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
     pub(crate) fn adapter(&self) -> &C {
         &self.cluster
