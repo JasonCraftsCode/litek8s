@@ -667,7 +667,7 @@ NetworkPolicy y eliminación de flujos obsoletos al cambiar destinos y
 Services. Verificar esos controles y repetir los cinco ID de B11 antes
 de declarar la compatibilidad con NodePort UDP.
 
-### Punto de control
+### Segundo punto de control
 
 En `39f851cb` **pasaron 19 de 23 ID distintos**. Fallaron cuatro (412,
 415, 417 y 448) y siguen bajo investigación. Los otros 2721 no tienen
@@ -677,18 +677,480 @@ Los resultados de compilaciones anteriores, las comparaciones con
 Kubernetes y los controles independientes quedan fuera del recuento.
 No se ha repetido la batería de conformidad de 462 casos.
 
-La **siguiente ejecución** es B06 en Fedora sin carga con la compilación
-verificada. Ejecutar 343 (Cluster) y 344 (Local) por separado. Registrar
-los éxitos HTTP por despliegue frente al umbral del 95 %, la
-disponibilidad, la composición de EndpointSlice, la presión de CPU y la
-latencia de la API. Repetir la batería recurrente de cambios de recursos
-y la cobertura anterior de B01–B11 con la futura versión candidata.
+## 2026-12-28 · Desalojo, puertos del host y propiedad de Pods de StatefulSet
 
-Para B12 ejecutar 112 por separado al menos tres veces en cada plataforma
-disponible. Capturar respuestas de desalojo, presión de CPU, latencia de
-la API y el presupuesto en cada solicitud. Comparar el número deseado
-del ReplicaSet con los Pods coincidentes, listos y en terminación. El
-[controlador de presupuestos](../../../src/kube/controllers/misc.rs)
-calcula el porcentaje a partir de los Pods activos coincidentes.
-Comprobar si la diferencia afecta a la decisión antes de atribuir un fallo
-a la carga. Continuar con B13–B16 y los controles ampliados del plan.
+### Hallazgos y decisiones de publicación
+
+Los [casos 109 y 112](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/apps/disruption.go#L249-L330)
+solicitan diez réplicas con un puerto exclusivo del host en un clúster
+más pequeño. Ambos comprueban la causa `DisruptionBudget` en una sola
+solicitud de desalojo. La prueba puede pasar aunque se reemplacen Pods
+fallidos o se use un denominador incorrecto. Un control de cuota aparte
+aísla el denominador. La evidencia no establece la causa de todos los
+fallos históricos de 112.
+
+| Investigación | Evidencia y corrección | Impacto y riesgo de regresión |
+| --- | --- | --- |
+| B12 · 112, presupuesto pendiente | Una solicitud anterior a la primera actualización de estado devolvía HTTP 429 sin causa. `838408e5` incluye nombre del presupuesto, causa y [espera sugerida de diez segundos](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/registry/core/pod/storage/eviction.go#L413-L432) si falta la generación observada o está obsoleta. | Publicar para que los clientes de drenaje distingan la denegación por presupuesto del límite de solicitudes. Riesgo bajo. Pueden esperar más antes de reintentar. |
+| B12 · control de desalojos simultáneos | Al reconciliar entre la reserva y la eliminación se podía usar dos veces la única plaza libre. `ad7a70ce` excluye del cómputo de Pods sanos los que tengan reserva y programa una comprobación al primer vencimiento. | Publicar para prevenir interrupciones excesivas. Riesgo moderado. Una eliminación fallida puede retener capacidad dos minutos. La desaparición, eliminación o salida del selector libera la reserva. |
+| B12 · presupuestos relativos | Con dos réplicas sanas de cuatro solicitadas y un mínimo del 50 % se permitía un desalojo por error. Las réplicas adicionales de un Deployment en actualización también inflaban el objetivo. `134b05c0` usa una vez cada [escala de controlador](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/controller/disruption/disruption.go#L815-L972) verificada para mínimos porcentuales y ambos tipos de máximo de réplicas no disponibles. Los cambios de escala y propiedad provocan reconciliación. | Publicar para proteger la disponibilidad durante el drenaje. Riesgo moderado. La falta de réplicas o una referencia obsoleta pueden bloquear el desalojo y las réplicas adicionales sanas pueden permitir más. Cubre ReplicationController, ReplicaSet, Deployment y StatefulSet. Los Pods independientes y los demás controladores mantienen el recuento de Pods activos. Los mínimos enteros se conservan. |
+| B12 · 109, 112 y 1097 | El planificador asignaba Pods con puertos en conflicto. La admisión del nodo los rechazaba y el ReplicaSet creaba sustitutos. `50e1cbd7` comprueba los [puertos explícitos del host](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/scheduler/util/utils.go#L240-L273) de los contenedores de aplicación y de inicio reiniciables. Las nominaciones y los Pods en terminación reservan puertos. La expropiación preserva los Pods ajenos al conflicto. | Publicar para evitar el agotamiento de recursos. Riesgo moderado. La carga en conflicto espera un puerto libre. Los protocolos distintos y las IP específicas diferentes pueden compartir número de puerto. La asignación directa conserva la [admisión en el nodo](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/apps/statefulset.go#L875-L927). |
+| B13 · 145, orfandad | Al retirar la referencia al controlador no se encolaba trabajo para un conjunto inactivo. `450f2714` busca el padre de un ordinal canónico en el mismo espacio de nombres. | Publicar para asegurar la [readopción](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/apps/statefulset.go#L190-L269) oportuna. Riesgo bajo. Siguen vigentes los controles de selector, propiedad y solicitudes de volumen. |
+| B13 · 145, liberación | Al retirar las etiquetas desaparecía también el hash de revisión. La reconciliación eliminaba un Pod sano durante la actualización. `d8bf0553` retira solo la referencia de control antes de evaluar actualizaciones. Las pruebas conservan el Pod, el volumen solicitado y el otro propietario. | Publicar para evitar un reinicio accidental. Riesgo moderado. El Pod liberado ocupa el ordinal sin contar para la disponibilidad hasta que se restaure el etiquetado o se elimine. |
+
+### Verificación local
+
+En macOS arm64 con Rust 1.100.1 fallaron diez nuevas pruebas de regresión
+antes de sus correcciones. Pasaron las repeticiones específicas de 2, 7
+y 12 comprobaciones de presupuestos y desalojos, 25 y 26 de StatefulSet
+y colas y 129 de planificación, agente y mantenimiento. Algunas se
+repiten entre grupos. En `50e1cbd7`, `dev/cargo test` aprobó las 1808
+pruebas activas con cinco omisiones preexistentes.
+
+Clippy señaló una nueva aserción de prueba. El cambio exclusivo de pruebas
+`b7cd647b` usa `expect_err` y volvieron a pasar las 1808 pruebas
+activas. Con Rust 1.99.0 y las advertencias como errores quedan 282
+diagnósticos. Todos coinciden por archivo y mensaje con el punto anterior.
+Desapareció una clausura redundante.
+
+Pasaron 38 pruebas de compatibilidad en Python sobre el archivo de la
+revisión y 42 en el árbol de trabajo. El plan asigna cada uno de los
+2744 ID una sola vez. Con el binario de Darwin fijado, las selecciones
+sin clúster y los informes JUnit de simulación coincidieron en 61 entradas
+de 12 grupos con repeticiones y cuatro controles de conformidad.
+Cubren B06, B12–B16, las baterías de disponibilidad y planificación y
+varios subconjuntos. El ejecutor de la revisión produjo los mismos filtros
+que el árbol de trabajo para los 12 grupos. Registros privados en `target/spec13a/round3/`.
+
+### Fedora amd64 · Kubernetes v1.37.3
+
+Las siguientes ejecuciones usaron los clientes fijados antes, la semilla
+137003 y un proceso de Ginkgo. Cada fila indica los códigos de salida
+del ejecutor y del verificador de selección exacta. Las repeticiones y
+los controles independientes no añaden ID.
+
+#### Referencia integrada adicional · `39f851cb`
+
+Un entorno pequeño nuevo de tres nodos usó las mismas huellas del
+binario y del shim que el punto anterior. B06 siguió pendiente. El host
+tenía otro invitado, carga de un minuto de 4,47, 25,81 CPU libres de 28
+y presión de CPU del 0,84 % en diez segundos. No se ejecutaron 343 ni 344.
+
+| Grupo | ID | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| B12 · 1 | 112 | HTTP 429. De 255 Pods creados fallaron 247. Dos llegaron a Ready. Máximo del muestreo de GET del espacio de nombres de 3937 ms. | 0 / 0 |
+| B12 · 2 | 112 | HTTP 429. De 241 creados fallaron 233. Tres llegaron a Ready. GET máximo de 2821 ms. Un fallo indicó `NodePorts`. | 0 / 0 |
+| B12 · 3 | 112 | HTTP 429. De 199 creados fallaron 191. Tres llegaron a Ready. GET máximo de 3094 ms. El conflicto era con el puerto TCP 5555. | 0 / 0 |
+| B13 | 145 | La primera readopción agotó el plazo de 600 segundos. El conjunto recuperó el Pod solo al reducirse a cero durante la limpieza. | 1 / 1 |
+
+Los tres presupuestos indicaban diez esperados, nueve requeridos y
+cero interrupciones permitidas. Antes de cada intento había entre 25,31
+y 25,82 CPU libres. En otro ReplicaSet con cuatro réplicas solicitadas y
+dos listas por la cuota, el presupuesto indicaba dos esperadas. Para un
+mínimo del 50 % exigía una sana y permitía el desalojo simulado (201).
+Los mínimos del 75 %, del 100 % y de dos en valor absoluto dieron 429.
+Sin presupuesto se obtuvo 201. Ambos UID de Pod permanecieron estables.
+
+En 145, diecinueve capturas mostraron el mismo conjunto, el huérfano
+listo y la solicitud vinculada de 10 GiB. Ambas etiquetas coincidían.
+La prueba no llegó a retirar las etiquetas. El p95 de 677 GET
+independientes del espacio de nombres fue de 1,672 ms. No se observó
+falta de memoria en el kernel de los invitados. La limpieza salió con
+código cero y liberó los tres invitados y los 11 puertos. Archivos
+privados `REPORT.md`, `evidence/results.json` y `CONTENTS.sha256` en
+`/var/tmp/lk13a-pdb39.lyvWEErp/`. SHA-256 del manifiesto
+`40f4ad7df8c1c47954dd0933fe4ea2dbd52ce5b3f1755aaf68406058437d9ef9`.
+
+El acumulado de `39f851cb` es de 20 éxitos distintos y cinco fallos
+entre 25 ID. Los tres éxitos de 112 cuentan una vez. Siguen abiertos
+los cuatro fallos de Services.
+
+#### Referencia B12 y B13
+
+Un nuevo clúster kubeadm coincidió con el perfil anterior de referencia
+con Calico VXLAN y la revisión fijada de Kubernetes. Cada invitado Ubuntu
+tenía dos vCPU, 4096 MiB y un disco de 32 GiB. Cada ejecución usó un
+ejecutor y un espacio de nombres nuevos. Los tamaños de los invitados y
+las sondas HTTP difieren de las ejecuciones integradas.
+
+| Grupo | ID | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| B12 · 1 | 112 | HTTP 429 en 3,710 ms en el servidor. | 0 / 0 |
+| B12 · 2 | 112 | HTTP 429 en 3,583 ms. | 0 / 0 |
+| B12 · 3 | 112 | HTTP 429 en 3,839 ms. | 0 / 0 |
+| B13 | 145 | El mismo UID de Pod se conservó durante la readopción, liberación y nueva readopción con una solicitud vinculada dinámicamente por local-path. | 0 / 0 |
+| B12 máximo entero | 109 | HTTP 429 en 3,988 ms con una réplica no disponible permitida. | 0 / 0 |
+| Planificación | 1097 | Tres Pods compartieron el puerto 54321 en un nodo con dirección o protocolo distintos. | 0 / 0 |
+
+Los cuatro intentos de desalojo colocaron una réplica lista por nodo.
+Siete quedaron en Pending a la espera de un puerto libre. Cada presupuesto
+indicaba diez esperadas, tres sanas, nueve requeridas y cero interrupciones
+permitidas. En 112 las 80 comprobaciones de disponibilidad dieron 200 en
+14,79 ms o menos. El host tuvo una media del 84–85 % de CPU libre.
+
+El control de cuota conservó los mismos dos Pods listos de cuatro
+solicitados. Los mínimos del 50 % y del 75 % usaron cuatro esperados,
+requirieron dos y tres respectivamente y devolvieron 429. El mínimo
+absoluto de uno usó dos esperados y permitió un desalojo simulado (201).
+La limpieza salió con cero y eliminó invitados, credenciales y escuchas.
+Archivos privados `findings.md`, `outcomes.json`, `redacted.json` y
+`SHA256SUMS` en `/var/tmp/lk-stock-b12-b13.MnLYhSpG/evidence/`.
+SHA-256 del manifiesto
+`b6a0a1888eed98aa49a539fd74e5aa7d34d413fb8527bba75557d7a549d9bf78`.
+
+#### Compilación integrada conjunta · `50e1cbd7`
+
+Se compiló el árbol `5ea0773ad7350236b2f12472d16acc678d38e250`.
+Coincidieron los 3931 archivos y sus modos. El cambio posterior de
+pruebas no afecta al código de publicación. Ambos clústeres pequeños
+usaron los valores integrados predeterminados, crun y tres invitados
+Ubuntu con una vCPU, 512 MiB y discos independientes de 8 GiB para el
+sistema y los datos por invitado.
+
+```text
+litek8s   59179abacea2c7891bab3a4b3a476b452858ff68d2c1b6934d5aba9d8e882ac8
+shim      e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4
+```
+
+| Grupo | ID | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| Planificación recurrente | 131, 135, 137, 1089, 1090, 1093–1098 | Pasaron los 11 casos, incluidos Jobs, distribución uniforme, condiciones de planificación, afinidad, taints, puertos del host y ubicación de volúmenes. | 0 / 0 |
+
+En este entorno independiente, 1097 colocó tres Pods en lk1 con dos
+direcciones TCP específicas y UDP en una de esas direcciones, todos
+en el puerto 54321. Estuvieron listos a la vez sin reinicios. Esto solo
+verifica la ubicación. Los dos avisos `FailedScheduling` eran los
+previstos para 1093 y 1096. Desaparecieron los 32 UID de Pod y los
+11 espacios de nombres. La limpieza salió con cero y liberó invitados y
+puertos. Archivos privados `REPORT.md`, `evidence/per-id.json`,
+`evidence/hostports.json` y `CONTENTS.sha256` en
+`/var/tmp/lk13a-sched50.0a5CgewD/`. SHA-256 del manifiesto
+`e79c1c1bc7faa14ca20467a8fd95e36b7cdb6245f1d5d76a5b2118c5dc3bec8b`.
+
+En el otro clúster se ejecutó 112 en tres espacios de nombres distintos.
+Cada observación registró exactamente diez Pods, tres listos, siete en
+espera del puerto TCP 5555 y cero en Failed. El presupuesto del 90 %
+exigía nueve réplicas sanas y no permitía interrupciones. Los 377 GET
+del presupuesto devolvieron 200 con un p95 conjunto de 1,762 ms. La
+referencia anterior muestreaba GET del espacio de nombres, por lo que
+los tiempos no demuestran una mejora de velocidad.
+
+El control de cuota independiente coincidió con Kubernetes. Con cuatro
+réplicas solicitadas y dos listas, cada Pod recibió 429 con mínimos del
+50 % o del 75 % y 201 con el mínimo absoluto de uno. Las seis simulaciones
+conservaron los UID de Pod y el estado del presupuesto. En 145 el
+huérfano coincidente recuperó su controlador. Al quitar las etiquetas
+desapareció la referencia de control. Al restaurarlas se produjo la
+segunda readopción. El Pod y la solicitud vinculada conservaron sus UID
+originales.
+
+| Grupo | ID | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| B12 · 1 | 112 | Desalojo denegado con la causa del presupuesto. | 0 / 0 |
+| B12 · 2 | 112 | Misma denegación, sin sustituciones. | 0 / 0 |
+| B12 · 3 | 112 | Misma denegación, sin sustituciones. | 0 / 0 |
+| B13 | 145 | Pasaron las dos readopciones y la liberación. | 0 / 0 |
+| Planificación | 1097 | Las distintas combinaciones de IP del host y protocolo compartieron el puerto 54321. | 0 / 0 |
+| Disponibilidad | 106–111, 113–119 | Pasaron los otros 13 casos de interrupción, incluidos 109 con máximo entero y los controles de la política de Pods no sanos. | 0 / 0 |
+| Disponibilidad | 102, 103, 105, 144, 149 | Pasaron la limpieza, el progreso y la propiedad de Deployment y la disponibilidad y actualizaciones por particiones de StatefulSet. | 0 / 0 |
+| B14 | 0, 3, 5, 7 | El reflector se sincronizó por error con una caché vacía. Fallaron ambas comparaciones de listas. El informer de metadatos falló 301 comparaciones en 30,13 segundos. | 1 / 1 |
+
+Pasaron los cuatro controles de conformidad independientes. Cubrieron
+el bloqueo del desalojo hasta cambiar el presupuesto, la recreación
+tras un fallo de admisión del nodo, IP y protocolos distintos y el
+conflicto con la dirección comodín. No comenzó ningún caso B06. El host
+tenía el 94,56 % de CPU libre frente al requisito del 95 %. La presión
+de CPU y E/S fue de 1,63 y 0,16 de media en diez segundos. El control
+de capacidad devolvió 2 sin otras máquinas virtuales ni compilaciones.
+
+El primer intento de B14 registró 20 creaciones de Secret, cinco GET,
+tres LIST y dos WATCH con éxito. Los contadores no identifican los
+parámetros individuales ni demuestran el uso de una vía alternativa.
+La preparación usó `./env` tras una búsqueda incorrecta y repitió una
+comprobación de salida tras el código 141. Ambas correcciones precedieron
+a las pruebas en vivo. La limpieza salió con cero. Se liberaron los 11
+puertos y no hubo procesos eliminados por falta de memoria en los
+invitados. Archivos privados `REPORT.md`, `evidence/final/lanes.csv`,
+`evidence/final/B14-request-evidence.txt` y `CONTENTS.sha256` en
+`/var/tmp/lk13a-50e1cbd7.NL59Sius/`. SHA-256 del manifiesto
+`789502c4b00b56acf4e7834e13c1c0e3c41c87b7f0543608e79e0e164cdd53ec`.
+
+Un clúster pequeño nuevo reprodujo B14 con los mismos binarios. Los 60
+elementos sintéticos de las listas coincidían con sus GET individuales
+en JSON, incluidas las marcas de tiempo y los campos de tipo. Las 16
+sondas de observación terminaron en 6,272 ms o menos. El servidor usó
+JSON incluso al solicitar protobuf. La observación en formato Table
+devolvió cinco tablas con encabezados repetidos y un marcador Secret.
+
+| Grupo | ID | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| Repetición de listas e informer de B14 | 3, 5, 7 | Fallaron ambas comparaciones. El informer se sincronizó pero fallaron las 301 comparaciones. | 1 / 1 |
+| Repetición del reflector de B14 | 0 | Tras rechazar cinco tablas, el reflector indicó sincronización por error. | 1 / 1 |
+
+La limpieza retiró los invitados, las credenciales y las escuchas.
+Archivos privados `REPORT.md`, `evidence/differences.json` y `CONTENTS.sha256`
+en `/var/tmp/lk13a-watch50.5zf8JN3A/`. SHA-256 del manifiesto
+`9316a4d144ab1fabe42be2105125d07cce8e0aceb379ce562b21c5690c88ad55`.
+
+### Tercer punto de control
+
+En `50e1cbd7` **pasaron 31 de 35 ID distintos**. Pasaron los 19 casos
+de disponibilidad, los 11 de planificación y el 145. Los éxitos repetidos
+de 112 y 1097 cuentan una vez cada uno. Quedaron abiertos 2713 ID con
+cuatro fallos de B14 y 2709 sin intento en vivo en esta compilación.
+
+## 2026-12-28 · WatchList y clientes tipados
+
+#### Referencia B14
+
+Se usaron el mismo perfil de referencia y la semilla fijados en un nuevo
+clúster kubeadm de tres invitados con dos vCPU y 4096 MiB cada uno.
+
+| Grupo | ID | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| B14 | 0, 3, 5, 7 | El reflector rechazó las tablas sin indicar sincronización. Pasaron ambas comparaciones de listas y el informer de metadatos. | 0 / 0 |
+
+En JSON, los elementos de la lista de Secret omitían los campos de tipo.
+Los de metadatos parciales los conservaban. Ambos flujos iniciales
+devolvieron cinco altas seguidas de un marcador. Solo la primera tabla
+tenía definiciones de columnas. La anotación del marcador estaba dentro
+del objeto de la fila. La limpieza salió con cero y retiró todos los
+recursos propios. Archivos privados `findings.md`, `summary.json`,
+`redacted.json` y `SHA256SUMS` en
+`/var/tmp/lk-stock-b14.Eft1Ea9q/evidence/`. SHA-256 del manifiesto
+`79dd15535d426a0f042e7c399ede07ccc5f97fb0aa1cf2a3e37e415661b4a566`.
+
+### Hallazgos y decisiones de publicación
+
+Una prueba independiente con client-go v0.37.3 y los mismos datos,
+nombres y versiones de recurso reprodujo ambas [comparaciones de listas](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/apimachinery/watchlist.go#L140-L205).
+El decodificador borra el tipo del objeto de nivel superior. Los elementos
+anidados conservaban sus campos de tipo y la lista decodificada difería de
+una serie de GET. Al retirar solo esos campos de las entradas de la lista
+se recuperó la igualdad en los dos clientes tipados. El [cliente de metadatos](https://github.com/kubernetes/client-go/blob/v0.37.3/metadata/metadata.go#L220-L265)
+solicita primero protobuf. Sus elementos tipados omiten los campos de tipo.
+
+| Investigación | Evidencia y corrección | Impacto y riesgo de regresión |
+| --- | --- | --- |
+| B14 · 0 | El reflector podía rechazar todas las tablas, aceptar un marcador Secret sin transformar e indicar que una caché vacía estaba sincronizada. `3205acbc` devuelve el marcador en la [tabla negociada](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/apimachinery/watchlist.go#L490-L503), con la anotación y revisión en la fila. | Publicar para evitar decisiones basadas en una instantánea vacía falsa. Riesgo bajo. Los clientes de Table deben leer la fila. Los errores conservan Status. |
+| Control de Table · 2 | Cada fila repetía el esquema. `52ea94cb` envía los encabezados una vez por flujo y null en eventos posteriores. Dos observaciones independientes verifican el reinicio. | Publicar por compatibilidad y para reducir el tráfico. Riesgo bajo. Los consumidores deben conservar el primer encabezado. |
+| B14 · 3 | `296fee1f` omite los campos de tipo de los elementos de listas integradas al servir en JSON una solicitud que prioriza protobuf. Las pruebas conservan las claves anidadas, la envoltura de la lista y el tipo de los objetos individuales. | Publicar para las comparaciones de caché de los controladores. Riesgo moderado. Algunos clientes podrían depender de los tipos explícitos. Los campos de tipo no contiguos aumentan el coste de serialización. |
+| B14 · 5, 7 | `c5f33aed` aplica la proyección tipada a PartialObjectMetadataList. Una prueba compara los elementos con los metadatos del flujo y comprueba la ausencia del contenido de Secret. | Publicar para los informers de metadatos. Riesgo bajo. Las solicitudes de metadatos que priorizan JSON conservan los tipos explícitos. |
+
+En `c5f33aed` el servidor seguía enviando JSON. Solo se usaba la proyección
+tipada cuando protobuf aparecía primero sin ponderación. Los clientes
+que priorizaban JSON seguían recibiendo tipos explícitos en los elementos
+de las listas integradas normales. Kubernetes omitía esos campos. Los
+objetos personalizados completos y los eventos decodificados por separado
+conservaban los tipos.
+
+En macOS arm64 las cuatro pruebas nuevas fallaron antes de sus respectivas
+correcciones. Pasaron 29, 30, 31 y 43 comprobaciones en las ejecuciones
+específicas sucesivas. En `c5f33aed` pasaron las 1812 pruebas activas de
+Rust con cinco omisiones preexistentes. Clippy siguió indicando los
+mismos 282 diagnósticos. Otras ocho selecciones sin clúster coincidieron
+en ambos ejecutores, el binario fijado y los informes JUnit de simulación,
+con 47 entradas incluidas las repeticiones.
+
+Un control local con client-go v0.37.3 usó un servidor de la API desechable
+de este árbol en la interfaz de bucle local. Los cinco Secret creados
+coincidían con la lista tipada. Cinco GET de metadatos coincidían con la
+lista de metadatos. El informer inició una sola observación y no recurrió
+a otra lista. La caché coincidió antes y después de una actualización
+que cambió la versión del recurso. Este control ejercita la respuesta
+alternativa en JSON por separado de la batería de Linux.
+El kubectl de Darwin fijado imprimió un encabezado y las cinco filas al
+observar una lista de ConfigMap seguida de cuatro altas en vivo.
+
+### Fedora amd64 · Kubernetes v1.37.3
+
+#### Integrada · `c5f33aed`
+
+El árbol candidato fue `b621dcfe9c441f99960b17af65e0bc60481d992e`.
+Los tres invitados coincidían con la nueva compilación con Rust 1.100.1,
+musl y PGO. Se conservaron la configuración integrada pequeña, clientes,
+semilla y número de procesos.
+
+```text
+litek8s   4555fec62f82d6aeec8f7b637c962db07b84d2ad7399c2e55253f9465ff1bc42
+shim      e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4
+```
+
+| Grupo | ID | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| B14 | 0, 3, 5, 7 | Pasaron 0, 5 y 7, incluida la actualización en vivo. El caso 3 seguía fallando en `watchlist.go:153`. | 1 / 1 |
+| Controles de flujo | 1, 2, 4, 6 | Pasaron el rechazo del reflector estándar, el flujo Table, la lista dinámica y el informer tipado. | 0 / 0 |
+| Negociación de formato | 82–85 | Pasaron las cuatro combinaciones de observación y errores. | 0 / 0 |
+| B12 | 112 | Diez Pods distintos, tres listos, ninguno en Failed y un 429. | 0 / 0 |
+| B13 | 145 | Ambos UID permanecieron estables durante la liberación y las dos adopciones. | 0 / 0 |
+
+El caso 0 observó diez segundos sin sincronización falsa. Los controles
+independientes pasaron 247 aserciones, incluidas la reinicialización de
+encabezados y la ubicación de la anotación del marcador. B06 devolvió
+2 con otros cinco invitados, 25,06 CPU libres y presión excesiva. No se
+ejecutó ninguno de los dos casos.
+
+Tras las pruebas de Kubernetes terminaron el concentrador LAN y la réplica
+de imágenes del host. La sonda adicional se detuvo al comprobar la propiedad.
+Los auxiliares se reiniciaron en los mismos puertos libres y se volvieron a
+verificar las identidades antes de la sonda. La limpieza salió con cero y
+liberó los 11 puertos. No se registraron procesos eliminados por falta de
+memoria en los invitados. Archivos privados `REPORT.md`, `evidence/final/outcomes.csv`,
+`attempts/ID3-diagnostic-01/comparison.json` y `CONTENTS.sha256` en
+`/var/tmp/lk13a-c5f33aed.EC5ykW0X/`. SHA-256 del manifiesto
+`470d19c9ef802f64c2700f36f304bd93bce69f13b6939f2ae02bed1568e78845`.
+
+Un segundo clúster nuevo usó las mismas huellas y valores integrados.
+
+| Grupo | ID | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| Planificación | 131, 135, 137, 1089, 1090, 1093–1098 | Pasaron los 11. Tres Pods con puerto compartido estuvieron listos a la vez en lk1 durante 1,896 segundos. | 0 / 0 |
+| B12, repetición 1 | 112 | Diez Pods, tres listos, siete en Pending, sin fallos ni sustituciones, un 429. | 0 / 0 |
+| B12, repetición 2 | 112 | Misma colocación y denegación. En ambas ejecuciones el presupuesto indicaba diez esperados, nueve deseados, tres sanos y cero interrupciones permitidas. | 0 / 0 |
+| Disponibilidad restante | 102, 103, 105–111, 113–119, 144, 149 | Pasaron los 18. | 0 / 0 |
+
+B06 volvió a dar 2 por otros invitados, compilaciones, pruebas y presión.
+La limpieza salió con cero y liberó los invitados y 11 puertos. Archivos
+privados `REPORT.md`, `evidence/112-details.json` y `CONTENTS.sha256` en
+`/var/tmp/lk13a-schpdb-c5.s1z0gMpv/`. SHA-256 del manifiesto
+`4acf1117f9002f86df47878691b976e6fa0f4828f0f2130bd6bfff9bfb5f7a1a`.
+
+Entre los dos clústeres de `c5f33aed` pasaron 42 de 43 casos distintos.
+El grupo B14 fallido conservó su resultado distinto de cero. Solo 39 ID
+distintos tenían un grupo completo y verificación satisfactorios.
+
+### Seguimiento del cliente JSON
+
+El [entorno de pruebas](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/framework/framework.go#L649-L654)
+selecciona JSON explícitamente para el cliente del caso 3. El primer
+control local usó la preferencia predeterminada por protobuf. Un segundo
+control con la configuración del entorno reprodujo el fallo al comparar
+CREATE y LIST tipados. En Fedora coincidieron el orden, los UID y los datos
+de los cinco objetos. Solo diferían los campos adicionales `kind` y
+`apiVersion` tras la decodificación.
+
+**Publicar `a14df2be`** para los controladores JSON que comparan elementos
+de la API principal v1. Las listas normales de esa API llevan el tipo en
+la envoltura con ambas preferencias. Riesgo moderado. Los consumidores
+directos de la API deben deducir el tipo de la colección. Se conservan los
+metadatos parciales JSON, los objetos personalizados, las respuestas JSON
+de APIs con grupo incluido DRA, los campos anidados, las lecturas de
+objetos individuales y las observaciones. Hay que examinar el nivel
+superior si otros campos separan los campos de tipo.
+
+Con esta corrección pasaron las 98 pruebas específicas. Ambas
+configuraciones de client-go coincidieron en los cinco Secret, los
+metadatos y la actualización posterior. El kubectl fijado mostró los
+cinco ConfigMap bajo un encabezado y los exportó con tipo, versión y datos.
+
+Otro control local paginó siete de once ConfigMap y siete de once
+PersistentVolumeClaim seleccionados por etiqueta. Tanto para los objetos
+almacenados como para los proyectados se obtuvieron cuatro páginas de
+dos, dos, dos y un elemento con ambas preferencias. Cada colección mantuvo
+una sola versión de recurso. Los UID y el contenido coincidieron con GET
+tras retirar los campos de tipo del nivel superior. Se conservaron las
+claves anidadas `kind` y `apiVersion` de los datos del usuario.
+
+En la primera ejecución completa de Rust de esta revisión pasaron 1700
+pruebas de biblioteca pero la de reinicio del socket privado de Docker
+indicó que el socket temporal seguía en uso. Pasó por separado y pasaron
+las 1812 pruebas activas en la repetición completa con cinco omisiones
+preexistentes. El primer fallo del socket sigue sin explicación.
+Clippy indicó los mismos 282 diagnósticos.
+
+#### Integrada · `a14df2be`
+
+El árbol conjunto fue `c746a636f68d6b1dc28f235d94015b27d872314c`.
+Coincidieron los 3931 archivos versionados y sus modos. Se usó el mismo
+proceso de compilación con Rust 1.100.1, musl y PGO. Cada clúster nuevo
+usó tres invitados Ubuntu con KVM, valores integrados predeterminados y
+crun, una vCPU, 512 MiB y dos discos de 8 GiB por invitado. Se mantuvieron
+los clientes, la semilla 137003 y un solo proceso de pruebas.
+
+```text
+litek8s   2cb4398ebd57e661291bb43e433d4ad660116f64ea7d771c29131e9e33d1cd24
+shim      e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4
+```
+
+| Grupo | ID | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| B14 | 0, 3, 5, 7 | El reflector rechazó el flujo Table sin indicar una sincronización falsa. Pasaron las dos comparaciones de listas y el informer de metadatos. | 0 / 0 |
+| Controles de flujo | 1, 2, 4, 6 | Pasaron los cuatro controles, incluidos el cliente dinámico y el informer tipado. | 0 / 0 |
+| Negociación de formato | 82–85 | Pasaron las cuatro combinaciones de observación y errores. | 0 / 0 |
+| B12 | 112 | Se denegó el desalojo con la causa del presupuesto. | 0 / 0 |
+| B13 | 145 | El Pod permaneció en Running durante las dos adopciones y la liberación. El Pod y la solicitud vinculada mantuvieron sus UID. | 0 / 0 |
+| B14 · repetición aislada | 3 | El cliente JSON volvió a obtener los mismos cinco Secret. | 0 / 0 |
+
+En la ejecución aislada de 3 el servidor registró cinco altas de Secret,
+un LIST y ningún GET ni observación de Secret. En ambos intentos pasaron
+las comprobaciones de consultas e igualdad. Pasaron los 247 controles
+adicionales sobre 46 solicitudes. Los 37 eventos incluyeron dos marcadores
+Table con la anotación de fin en la fila. Cada flujo Table envió un solo
+encabezado. Los metadatos parciales en JSON conservaron los tipos
+explícitos. Las cuatro preferencias de solicitud conservaron las claves
+anidadas en los datos de Secret. El caso 112 generó diez Pods distintos,
+tres listos y ninguno en Failed, con una respuesta HTTP 429.
+
+La réplica de imágenes respondió en la segunda comprobación de disponibilidad.
+B06 devolvió 2 con otros cinco invitados, el 94,72 % de CPU libre y presión
+elevada. No hubo procesos eliminados por falta de memoria ni reinicios del
+servicio en los invitados. La limpieza salió con cero y liberó los invitados,
+las credenciales y 11 puertos. Archivos privados `REPORT.md`,
+`evidence/final/outcomes.csv`, `evidence/final/query-assertions.csv`,
+`evidence/final/watch-events.csv` y `CONTENTS.sha256` en
+`/var/tmp/lk13a-a14df2be.w7am46Da/`. SHA-256 del manifiesto
+`cc6fad09d8be249c6f8ed8b27083742a026dba75d8bc425b6567bd8d50be651b`.
+
+El segundo clúster usó los mismos binarios del servidor y del shim.
+
+| Grupo | ID | Observaciones | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| Planificación | 131, 135, 137, 1089, 1090, 1093–1098 | Pasaron los 11. En 1097 los tres Pods que compartían puerto estuvieron listos a la vez en lk1 durante 1,849 segundos. | 0 / 0 |
+| B12, repetición 1 | 112 | Diez Pods distintos, tres listos, siete en Pending, ninguno en Failed, sin sustituciones y un desalojo denegado con 429. | 0 / 0 |
+| B12, repetición 2 | 112 | Mismas cifras y denegación. En ambas ejecuciones el presupuesto indicó diez esperados, nueve requeridos, tres sanos y cero interrupciones permitidas. | 0 / 0 |
+| Disponibilidad restante | 102, 103, 105–111, 113–119, 144, 149 | Pasaron los 18. | 0 / 0 |
+
+La última comprobación de capacidad de B06 devolvió 2 por otro invitado,
+CPU libre insuficiente y presión elevada de CPU y E/S. No se ejecutaron
+343 ni 344. Los 574 UID observados tuvieron sus correspondientes eventos
+de eliminación. La limpieza salió con cero y liberó los invitados, discos,
+credenciales y 11 puertos. Archivos privados `REPORT.md`,
+`evidence/112-details.json`, `evidence/B06-final/capacity/gate.json` y
+`CONTENTS.sha256` en `/var/tmp/lk13a-schpdb-a14.ep7EmqiG/`. SHA-256 del
+manifiesto `b0695544c2779dc9f9ca286df8dbf33c8a25726bc9d45ca48d1ba59c9b3b9cf7`.
+
+### Punto de control
+
+En `a14df2be` **pasaron 43 ID distintos en 46 ejecuciones** en dos
+clústeres con configuración integrada. Fueron los 19 casos de disponibilidad,
+11 de planificación, 145, 0–7 y 82–85. Se ejecutó 112 tres veces y
+3 dos veces. No hubo casos seleccionados fallidos u omitidos, repeticiones
+imprevistas ni exclusiones aceptadas. **Quedan abiertos 2701 ID** sin
+resultado en vivo en esta compilación. Las ejecuciones anteriores, las
+comparaciones con Kubernetes y los controles adicionales no suman éxitos.
+Los cuatro controles de conformidad se ejecutaron en `50e1cbd7`. Sigue
+pendiente la ejecución completa de los 462 casos de conformidad.
+
+La **siguiente ejecución** es B06 cuando Fedora esté en reposo.
+Ejecutar 343 (Cluster) y 344 (Local) por separado en invitados pequeños
+verificados. Medir el porcentaje de éxito de HTTP por despliegue frente
+al umbral del 95 %, la disponibilidad, la pertenencia a EndpointSlice,
+la presión de CPU y la latencia de la API.
+
+Si la comprobación de capacidad sigue fallando, continuar con **B15**
+en invitados nuevos con la configuración integrada y sin instalar un
+controlador CSI. Los [casos de Kubernetes](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_volume_limit_scaling.go#L45-L145)
+usan un volumen vinculado. Verificar la asignación del Pod cuando el
+CSIDriver omite `preventPodSchedulingIfMissing` (1120) y cuando no hay
+objeto CSIDriver (1121). Con el campo en true (1122), comprobar el nombre
+del controlador ausente y el motivo en el evento `FailedScheduling`.
+El [planificador](../../../src/kube/controllers/scheduler.rs) exige
+actualmente el registro para cada volumen CSI vinculado. Comparar la
+asignación con Kubernetes y conservar las comprobaciones de topología,
+conexión y montaje.
+
+Para **B16** empezar por 59 y verificar el consumo de cuota de dispositivos.
+En 965–967 comprobar la asignación antes de probar las escrituras de
+estado de cada identidad. Repetir B01–B11 en el candidato final, incluidas
+la batería recurrente de redimensionamiento y los [casos de Services
+pendientes](#comportamiento-de-services-pendiente) 412, 415, 417 y 448.

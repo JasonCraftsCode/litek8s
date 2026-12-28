@@ -630,7 +630,7 @@ policies, affinity, NetworkPolicy and stale flow removal during endpoint
 and Service changes. Verify those controls and rerun all five B11 IDs
 before claiming UDP NodePort support.
 
-### Checkpoint
+### Second checkpoint
 
 On `39f851cb`, **19 of 23 distinct IDs passed**. Four failed (412, 415,
 417 and 448) and remain under investigation. The other 2,721 have no
@@ -639,16 +639,450 @@ missing cases, retries or accepted exclusions. Earlier builds, stock
 comparisons and independent controls do not add to this count. The
 462-case conformance gate has not been rerun.
 
-**Next run** is B06 on an idle Fedora host with the verified release.
-Run 343 (Cluster) and 344 (Local) separately. Record HTTP successes
-per rollout against the 95% threshold, readiness, EndpointSlice
-membership, CPU pressure and API latency. Recheck the recurring resize
-suite and previous B01–B11 coverage on the eventual release candidate.
+## 2026-12-28 · Eviction, host ports and StatefulSet ownership
 
-For B12 run 112 alone at least three times on each available platform.
-Capture eviction responses, CPU pressure, API latency and the budget at
-each request. Compare the ReplicaSet target with matching, ready and
-terminating Pods. The [budget controller](../../src/kube/controllers/misc.rs)
-currently derives the percentage from matching active Pods. Check whether
-that difference affects the decision before attributing a failure to
-load. Continue with B13–B16 and the extended controls in the plan.
+### Findings and shipping decisions
+
+[Cases 109 and 112](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/apps/disruption.go#L249-L330)
+request ten replicas with an exclusive host port on a smaller cluster.
+Both check for a `DisruptionBudget` cause on a single eviction request.
+That assertion can pass even if the cluster is replacing failed Pods
+or using the wrong denominator. A separate quota control isolates the
+denominator. The evidence does not establish why every historical
+attempt at 112 failed.
+
+| Investigation | Evidence and fix | Impact and regression risk |
+| --- | --- | --- |
+| B12 · 112, pending budget | A request before the first status update returned HTTP 429 with no cause. `838408e5` supplies the budget name, cause and [ten-second retry hint](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/registry/core/pod/storage/eviction.go#L413-L432) for a missing or stale observed generation. | Ship so drain clients can distinguish budget denials from throttling. Low risk. Clients may wait longer before retrying. |
+| B12 · concurrent eviction control | Reconciliation between a reservation and deletion made a single spare slot available twice. `ad7a70ce` excludes reserved Pods from the healthy count and schedules a check at the first expiration. | Ship to prevent excess disruptions. Moderate risk. A failed deletion can hold capacity for two minutes. Disappearance, deletion or a selector change releases the reservation. |
+| B12 · relative budgets | Two healthy replicas out of four requested incorrectly permitted an eviction at a 50% minimum. A Deployment surge also inflated the target. `134b05c0` uses each verified [controller scale](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/controller/disruption/disruption.go#L815-L972) once for percentage minima and either form of maximum unavailability. Scale and ownership changes trigger reconciliation. | Ship to protect availability during drains. Moderate risk. A shortfall or stale owner can block eviction and a healthy surge may permit more. Covers ReplicationController, ReplicaSet, Deployment and StatefulSet. Standalone Pods and other controller types retain active Pod counting. Integer minima are unchanged. |
+| B12 · 109, 112 and 1097 | The scheduler assigned conflicting Pods. Node admission rejected them and the ReplicaSet created replacements. `50e1cbd7` checks [explicit host ports](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/scheduler/util/utils.go#L240-L273) for application and restartable init containers. Draining Pods and nominations reserve ports. Preemption spares unrelated Pods. | Ship to avoid resource exhaustion. Moderate risk. A conflicting workload waits for a free port. Different protocols and distinct specific IPs can still share a port number. Direct assignment retains [node admission](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/apps/statefulset.go#L875-L927). |
+| B13 · 145, orphaning | Removing the controller reference queued no work on an idle set. `450f2714` looks up the parent of a canonical ordinal in the same namespace. | Ship for timely [readoption](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/apps/statefulset.go#L190-L269). Low risk. The existing checks on selector, ownership and claims still apply. |
+| B13 · 145, release | Removing labels also removed the revision hash. Reconciliation deleted a healthy Pod during rollout. `d8bf0553` releases just the controlling reference before considering updates. Tests preserve the Pod, claim and unrelated owner. | Ship to avoid an unintended restart. Moderate risk. The released Pod occupies its ordinal without counting toward availability until relabeled or removed. |
+
+### Local verification
+
+On macOS arm64 with Rust 1.100.1, ten new regressions failed before
+their fixes. The focused reruns passed 2, 7 and 12 budget and eviction
+checks, 25 and 26 StatefulSet and queue checks and 129 scheduler, agent
+and maintenance checks. These sets overlap. The full `dev/cargo test`
+run on `50e1cbd7` passed 1,808 tests with five existing ignores.
+
+Clippy flagged one new test assertion. Test-only `b7cd647b` uses
+`expect_err` and the full suite again passed all 1,808 active tests. With
+Rust 1.99.0 and warnings denied, 282 diagnostics remain. All match the
+previous checkpoint by file and message. One redundant closure disappeared.
+
+The committed compatibility archive passed 38 Python tests and the
+working tree passed 42. The plan still assigns all 2,744 IDs exactly
+once. With the pinned Darwin binary, both the offline selections and
+dry-run JUnit matched 61 entries in 12 groups including repeats, plus
+four conformance controls. These cover B06, B12–B16, the availability
+and scheduling suites and selected subsets. The committed runner emitted
+the same filters as the working tree for all 12 groups. Private logs are in
+`target/spec13a/round3/`.
+
+### Fedora amd64 · Kubernetes v1.37.3
+
+The following runs used the pinned clients above, seed 137003 and one
+Ginkgo worker. Each row records the driver and exact-selection checker
+exit codes. Repeats and independent controls add no extra IDs.
+
+#### Additional bundled baseline · `39f851cb`
+
+A fresh three-node small fixture used the same release and shim hashes
+as the previous checkpoint. B06 remained deferred. The host had another
+guest, a one-minute load of 4.47, 25.81 idle CPUs out of 28 and CPU
+pressure of 0.84% over ten seconds. Neither 343 nor 344 ran.
+
+| Group | IDs | Observations | Driver / checker |
+| --- | --- | --- | --- |
+| B12 · 1 | 112 | HTTP 429. Of 255 Pods created, 247 failed. Two reached Ready. Peak sampled namespace GET 3,937 ms. | 0 / 0 |
+| B12 · 2 | 112 | HTTP 429. Of 241 created, 233 failed. Three reached Ready. Peak GET 2,821 ms. A failure reported `NodePorts`. | 0 / 0 |
+| B12 · 3 | 112 | HTTP 429. Of 199 created, 191 failed. Three reached Ready. Peak GET 3,094 ms. The conflicting TCP port was 5555. | 0 / 0 |
+| B13 | 145 | The first readoption timed out after 600 seconds. The set recovered the Pod only when cleanup scaled it to zero. | 1 / 1 |
+
+All three budgets reported ten expected, nine required and zero
+disruptions allowed. Between 25.31 and 25.82 CPUs were idle before
+each attempt. In a separate ReplicaSet with four requested and two
+Ready under quota, the budget reported two expected. At a 50% minimum
+it required one healthy Pod and allowed a dry-run eviction (201).
+Minima of 75%, 100% and absolute two gave 429. With no budget the
+response was 201. Both Pod UIDs were stable.
+
+In 145, nineteen snapshots showed the same set, Ready orphan and bound
+10 GiB claim. Both selector labels matched. The test never reached label
+removal. The p95 of 677 independent namespace GETs was 1.672 ms.
+No guest kernel OOM was observed. Teardown exited zero, freeing the
+three guests and all 11 ports. Private `REPORT.md`, `evidence/results.json`
+and `CONTENTS.sha256` are under `/var/tmp/lk13a-pdb39.lyvWEErp/`.
+Manifest SHA-256
+`40f4ad7df8c1c47954dd0933fe4ea2dbd52ce5b3f1755aaf68406058437d9ef9`.
+
+The cumulative result on `39f851cb` is 20 distinct passes and five
+failures across 25 IDs. The three 112 passes count once. The four
+open Service failures are unchanged.
+
+#### Stock B12 and B13
+
+A fresh kubeadm cluster matched the previous stock profile with Calico
+VXLAN and the pinned upstream revision. Each Ubuntu guest had two vCPUs,
+4096 MiB and a 32 GiB disk. Each run had a new driver and namespace.
+The guest sizes and HTTP probes differ from the bundled runs.
+
+| Group | IDs | Observations | Driver / checker |
+| --- | --- | --- | --- |
+| B12 · 1 | 112 | HTTP 429 in 3.710 ms on the server. | 0 / 0 |
+| B12 · 2 | 112 | HTTP 429 in 3.583 ms. | 0 / 0 |
+| B12 · 3 | 112 | HTTP 429 in 3.839 ms. | 0 / 0 |
+| B13 | 145 | The same Pod UID survived readoption, release and readoption with a dynamically bound local-path claim. | 0 / 0 |
+| B12 integer maximum | 109 | HTTP 429 in 3.988 ms with one unavailable replica permitted. | 0 / 0 |
+| Scheduling | 1097 | Three Pods shared host port 54321 on one node with distinct address or protocol. | 0 / 0 |
+
+All four disruption attempts placed one Ready replica per node. Seven
+remained Pending for a free port. Each budget reported ten expected,
+three healthy, nine required and zero allowed. For 112 all 80 readiness
+requests returned 200 within 14.79 ms. Mean host CPU idle was 84–85%.
+
+The quota control kept the same two Ready Pods out of four requested.
+Minima of 50% and 75% used four expected, required two and three
+respectively and returned 429. Absolute one used two expected and
+allowed one dry-run eviction (201). Teardown exited zero and removed
+the guests, credentials and listeners. Private `findings.md`, `outcomes.json`,
+`redacted.json` and `SHA256SUMS` are under
+`/var/tmp/lk-stock-b12-b13.MnLYhSpG/evidence/`. Manifest SHA-256
+`b6a0a1888eed98aa49a539fd74e5aa7d34d413fb8527bba75557d7a549d9bf78`.
+
+#### Combined bundled build · `50e1cbd7`
+
+The release used tree `5ea0773ad7350236b2f12472d16acc678d38e250`.
+All 3,931 files and modes matched. The test-only follow-up changes
+no release code. Both small clusters used the bundled defaults, crun
+and three Ubuntu guests with one vCPU, 512 MiB and separate 8 GiB
+system and data disks per guest.
+
+```text
+litek8s   59179abacea2c7891bab3a4b3a476b452858ff68d2c1b6934d5aba9d8e882ac8
+shim      e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4
+```
+
+| Group | IDs | Observations | Driver / checker |
+| --- | --- | --- | --- |
+| Recurring scheduling | 131, 135, 137, 1089, 1090, 1093–1098 | All 11 passed, including Jobs, even spread, scheduling gates, affinity, taints, host ports and claim placement. | 0 / 0 |
+
+On this separate fixture, 1097 placed three Pods on lk1 using two
+specific TCP addresses and UDP on one of those addresses, all on port
+54321. All were Ready together with zero restarts. This checks placement
+only. The two `FailedScheduling` warnings were expected in 1093 and
+1096. All 32 Pod UIDs and 11 namespaces disappeared. Teardown exited
+zero and freed all guests and ports. Private `REPORT.md`,
+`evidence/per-id.json`, `evidence/hostports.json` and `CONTENTS.sha256`
+are under `/var/tmp/lk13a-sched50.0a5CgewD/`. Manifest SHA-256
+`e79c1c1bc7faa14ca20467a8fd95e36b7cdb6245f1d5d76a5b2118c5dc3bec8b`.
+
+On the other cluster, all three 112 runs used distinct namespaces.
+Each watch recorded exactly ten Pods, three Ready, seven waiting for
+TCP port 5555 and zero Failed. The 90% budget required nine healthy
+replicas and permitted no disruption. All 377 budget GETs returned
+200 with a combined p95 of 1.762 ms. The earlier baseline sampled
+namespace GETs, so the timings do not establish a speedup.
+
+The independent quota control matched stock. With four requested
+replicas and two Ready, each Pod received 429 at a minimum of 50% or
+75% and 201 at absolute one. All six dry runs preserved Pod UIDs and
+budget status. In 145 the matching orphan regained its controller.
+Removing labels removed the controlling reference. Restoring them
+triggered a second readoption. Both the Pod and bound claim kept
+their original UIDs.
+
+| Group | IDs | Observations | Driver / checker |
+| --- | --- | --- | --- |
+| B12 · 1 | 112 | Eviction denied with the budget cause. | 0 / 0 |
+| B12 · 2 | 112 | Same refusal, no replacements. | 0 / 0 |
+| B12 · 3 | 112 | Same refusal, no replacements. | 0 / 0 |
+| B13 | 145 | Both readoptions and the release passed. | 0 / 0 |
+| Scheduling | 1097 | The distinct host IP and protocol combinations shared port 54321. | 0 / 0 |
+| Availability | 106–111, 113–119 | All 13 other disruption tests passed, including 109 with an integer maximum and the unhealthy Pod policy controls. | 0 / 0 |
+| Availability | 102, 103, 105, 144, 149 | Deployment cleanup, progress and ownership, StatefulSet availability and partitioned updates passed. | 0 / 0 |
+| B14 | 0, 3, 5, 7 | The reflector incorrectly synchronized with an empty store. Both list comparisons failed. The metadata informer failed 301 comparisons in 30.13 seconds. | 1 / 1 |
+
+All four separate conformance controls passed. They exercised blocking
+eviction until a budget change, recreation after node admission failure,
+distinct host IPs and protocols and the wildcard conflict. Neither B06
+case started. Host CPU idle was 94.56% against a 95% gate. CPU and I/O
+pressure averaged 1.63 and 0.16 over ten seconds. The gate returned 2
+with no other VMs or builds detected.
+
+The initial B14 run produced 20 successful Secret creates, five GETs,
+three LISTs and two WATCHes. The counters do not identify individual
+query parameters or establish a fallback. The setup used `./env` after
+an incorrect shell lookup and repeated a display check after exit 141.
+Both corrections preceded live testing. Teardown exited zero. All 11
+ports were released, with zero guest OOM kills. Private `REPORT.md`,
+`evidence/final/lanes.csv`, `evidence/final/B14-request-evidence.txt` and
+`CONTENTS.sha256` are under `/var/tmp/lk13a-50e1cbd7.NL59Sius/`.
+Manifest SHA-256
+`789502c4b00b56acf4e7834e13c1c0e3c41c87b7f0543608e79e0e164cdd53ec`.
+
+A fresh small cluster reproduced B14 on the same binaries. All 60
+synthetic list items matched their individual JSON GETs including
+timestamps and type fields. The 16 watch probes each completed within
+6.272 ms. The server used JSON even on protobuf requests. A Table watch
+returned five Tables with repeated headers followed by a Secret bookmark.
+
+| Group | IDs | Observations | Driver / checker |
+| --- | --- | --- | --- |
+| B14 list and informer recheck | 3, 5, 7 | Both comparisons failed. The informer synchronized but failed all 301 comparisons. | 1 / 1 |
+| B14 reflector recheck | 0 | After rejecting five Tables, the reflector unexpectedly reported synchronization. | 1 / 1 |
+
+Teardown removed all guests, credentials and listeners. Private
+`REPORT.md`, `evidence/differences.json` and `CONTENTS.sha256`
+are under `/var/tmp/lk13a-watch50.5zf8JN3A/`. Manifest SHA-256
+`9316a4d144ab1fabe42be2105125d07cce8e0aceb379ce562b21c5690c88ad55`.
+
+### Third checkpoint
+
+On `50e1cbd7`, **31 of 35 distinct IDs passed**. The 19 availability
+and 11 scheduling cases all passed, as did 145. The repeated 112 and
+1097 successes count once each. Four B14 failures left 2,713 IDs open,
+including 2,709 with no live attempt on this build.
+
+## 2026-12-28 · WatchList and typed clients
+
+#### Stock B14
+
+The same pinned stock profile and seed ran in a new kubeadm cluster
+with three two-vCPU, 4096 MiB guests.
+
+| Group | IDs | Observations | Driver / checker |
+| --- | --- | --- | --- |
+| B14 | 0, 3, 5, 7 | The reflector rejected Tables without reporting sync. Both list comparisons and the metadata informer passed. | 0 / 0 |
+
+Raw JSON Secret list items omitted the type fields. Partial metadata
+list items retained them. Both initial streams returned five additions
+followed by a bookmark. Only the first Table had column definitions.
+The bookmark marker was inside the row object. Teardown exited zero
+and removed all owned resources. Private `findings.md`, `summary.json`,
+`redacted.json` and `SHA256SUMS` are under
+`/var/tmp/lk-stock-b14.Eft1Ea9q/evidence/`. Manifest SHA-256
+`79dd15535d426a0f042e7c399ede07ccc5f97fb0aa1cf2a3e37e415661b4a566`.
+
+### Findings and shipping decisions
+
+A standalone client-go v0.37.3 experiment with the same data, names and
+resource versions reproduced both [list comparisons](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/apimachinery/watchlist.go#L140-L205).
+The decoder clears the type of the top-level object. Nested items kept
+their type fields, so the decoded list differed from a sequence of
+GETs. Removing just those fields from the list entries restored equality
+for both typed clients. The [metadata client](https://github.com/kubernetes/client-go/blob/v0.37.3/metadata/metadata.go#L220-L265)
+requests protobuf first. Its typed items omit type fields.
+
+| Investigation | Evidence and fix | Impact and regression risk |
+| --- | --- | --- |
+| B14 · 0 | A reflector that rejected every Table could still accept a raw Secret bookmark and report an empty cache as synced. `3205acbc` wraps the bookmark in the [negotiated Table](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/apimachinery/watchlist.go#L490-L503), preserving the marker and revision on the row. | Ship to prevent decisions based on a false empty snapshot. Low risk. Table clients must read the row. Errors still use Status. |
+| Table control · 2 | Every row repeated the schema. `52ea94cb` sends headers once per stream and null on later events. Two independent watches verify the reset. | Ship for compatibility and lower traffic. Low risk. Consumers must keep the first header. |
+| B14 · 3 | `296fee1f` omits item type fields for built-in lists when serving a protobuf-first request over JSON. Tests preserve nested data keys, the list envelope and individual object types. | Ship for controller cache comparisons. Moderate risk. Some clients may rely on explicit item types. Noncontiguous type fields add work to list serialization. |
+| B14 · 5, 7 | `c5f33aed` applies the typed projection to PartialObjectMetadataList. A regression compares list entries with watch metadata and checks the absence of Secret payloads. | Ship for metadata informers. Low risk. JSON-first metadata requests still receive explicit types. |
+
+On `c5f33aed` the server still sent JSON. Only an unweighted first
+protobuf media type selected the typed projection. Clients preferring
+JSON still received explicit types on ordinary built-in list items.
+Stock omitted those fields. Full custom objects and separately decoded
+watch events kept their types.
+
+On macOS arm64 all four new tests failed before their fixes. The
+successive focused runs passed 29, 30, 31 and 43 checks. On `c5f33aed`
+all 1,812 active Rust tests passed with five existing ignores. Clippy
+still reported the same 282 diagnostics. Eight more offline selections
+matched both runners, the pinned binary and dry-run JUnit, covering
+47 entries with repeats.
+
+A local client-go v0.37.3 control used a disposable loopback API server
+from this checkout. Five created Secrets matched the typed list. Five
+metadata GETs matched the metadata list. The informer issued one initial
+watch and no fallback list. Its store matched before and after an update
+that changed the resource version. This control exercises the JSON
+fallback separately from the Linux suite.
+The pinned Darwin kubectl printed one header and all five rows while
+watching a ConfigMap list followed by four live creates.
+
+### Fedora amd64 · Kubernetes v1.37.3
+
+#### Bundled · `c5f33aed`
+
+The candidate tree was `b621dcfe9c441f99960b17af65e0bc60481d992e`.
+The three guests matched the new release built with Rust 1.100.1,
+musl and PGO. The small bundled configuration, clients, seed and
+worker count were unchanged.
+
+```text
+litek8s   4555fec62f82d6aeec8f7b637c962db07b84d2ad7399c2e55253f9465ff1bc42
+shim      e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4
+```
+
+| Group | IDs | Observations | Driver / checker |
+| --- | --- | --- | --- |
+| B14 | 0, 3, 5, 7 | 0, 5 and 7 passed, including the live update. Case 3 still failed at `watchlist.go:153`. | 1 / 1 |
+| Streaming controls | 1, 2, 4, 6 | Standard reflector rejection, Table streaming, dynamic list and typed informer passed. | 0 / 0 |
+| Media negotiation | 82–85 | All four watch and error combinations passed. | 0 / 0 |
+| B12 | 112 | Ten distinct Pods, three Ready, none Failed and one 429. | 0 / 0 |
+| B13 | 145 | Both UIDs stayed unchanged through release and both adoptions. | 0 / 0 |
+
+ID 0 now observed ten seconds without false synchronization. The
+independent checks passed 247 assertions, including the header reset
+and the location of the bookmark marker. B06 returned 2 with five
+other guests, 25.06 idle CPUs and excess pressure. Neither case ran.
+
+After the upstream groups the host LAN hub and image mirror exited.
+The supplemental probe stopped at its ownership check. The helpers
+were restarted on the same free ports and identities reverified before
+the probe. Teardown exited zero, freeing all 11 ports. No guest OOM
+kills were recorded. Private `REPORT.md`, `evidence/final/outcomes.csv`,
+`attempts/ID3-diagnostic-01/comparison.json` and `CONTENTS.sha256` are under
+`/var/tmp/lk13a-c5f33aed.EC5ykW0X/`. Manifest SHA-256
+`470d19c9ef802f64c2700f36f304bd93bce69f13b6939f2ae02bed1568e78845`.
+
+A second fresh cluster used the same hashes and bundled defaults.
+
+| Group | IDs | Observations | Driver / checker |
+| --- | --- | --- | --- |
+| Scheduling | 131, 135, 137, 1089, 1090, 1093–1098 | All 11 passed. Three port-sharing Pods were Ready together on lk1 for 1.896 seconds. | 0 / 0 |
+| B12 repeat 1 | 112 | Ten Pods, three Ready, seven Pending, no failures or replacements, one 429. | 0 / 0 |
+| B12 repeat 2 | 112 | Same placement and denial. In both runs the budget reported ten expected, nine desired, three healthy and zero allowed. | 0 / 0 |
+| Remaining availability | 102, 103, 105–111, 113–119, 144, 149 | All 18 passed. | 0 / 0 |
+
+B06 returned 2 again with other guests, builds, tests and pressure.
+Teardown exited zero and freed the guests and 11 ports. Private
+`REPORT.md`, `evidence/112-details.json` and `CONTENTS.sha256` are under
+`/var/tmp/lk13a-schpdb-c5.s1z0gMpv/`. Manifest SHA-256
+`4acf1117f9002f86df47878691b976e6fa0f4828f0f2130bd6bfff9bfb5f7a1a`.
+
+Across both clusters on `c5f33aed`, 42 of 43 distinct assertions passed.
+The failed B14 group retained its nonzero result. Only 39 distinct IDs
+had a fully successful group and checker.
+
+### JSON client follow-up
+
+The [test framework](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/framework/framework.go#L649-L654)
+explicitly selects JSON for the client in case 3. The first local
+control used the default preference for protobuf. A second control
+using the framework settings failed the typed CREATE versus LIST
+comparison. On Fedora the five objects matched in order, UID and data.
+After decoding, only the extra `kind` and `apiVersion` differed.
+
+**Ship `a14df2be`** for JSON controllers that compare core v1 items.
+Ordinary core lists now carry type information on the envelope for
+either client preference. Moderate risk. Raw API consumers must derive
+the type from the collection. The change preserves JSON partial metadata,
+custom objects, grouped JSON responses including DRA, nested payload
+fields, single-object reads and watches. It adds a top-level scan when
+type fields are separated by other fields.
+
+With this correction all 98 focused tests passed. Both client-go
+configurations agreed on all five Secrets, metadata and a subsequent
+update. The pinned kubectl displayed all five ConfigMaps under a
+single header and exported them with their kind, version and data.
+
+A second loopback check paged through seven of eleven ConfigMaps and
+seven of eleven PersistentVolumeClaims selected by label. The stored and
+projected paths each returned four pages of two, two, two and one for
+both client preferences. Each collection kept one resource version.
+The UIDs and contents agreed with GET after removing the top-level type
+fields, including the nested `kind` and `apiVersion` keys in user data.
+
+The first full Rust run on this revision passed 1,700 library tests
+but the private Docker socket restart test reported the temporary
+socket still in use. It passed alone and the full rerun passed all
+1,812 active tests with the existing five ignores. The initial socket
+failure remains unexplained. Clippy had the same 282 diagnostics.
+
+#### Bundled · `a14df2be`
+
+The combined tree was `c746a636f68d6b1dc28f235d94015b27d872314c`.
+All 3,931 tracked files and modes matched. The release used the same
+Rust 1.100.1 musl PGO build. Each fresh cluster used three Ubuntu
+KVM guests with the bundled defaults and crun, one vCPU, 512 MiB
+and two 8 GiB disks per guest. The clients, seed 137003 and single
+worker were unchanged.
+
+```text
+litek8s   2cb4398ebd57e661291bb43e433d4ad660116f64ea7d771c29131e9e33d1cd24
+shim      e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4
+```
+
+| Group | IDs | Observations | Driver / checker |
+| --- | --- | --- | --- |
+| B14 | 0, 3, 5, 7 | The reflector rejected the Table stream without false synchronization. Both list comparisons and the metadata informer passed. | 0 / 0 |
+| Streaming controls | 1, 2, 4, 6 | All four controls passed, including the dynamic client and the typed informer. | 0 / 0 |
+| Media negotiation | 82–85 | All four watch and error combinations passed. | 0 / 0 |
+| B12 | 112 | The eviction was denied with the budget cause. | 0 / 0 |
+| B13 | 145 | The Pod stayed Running through both adoptions and the release. The Pod and bound claim retained their UIDs. | 0 / 0 |
+| B14 · isolated repeat | 3 | The JSON client matched all five Secrets again. | 0 / 0 |
+
+In the isolated run of 3 the server recorded five Secret creates, one
+LIST and no Secret GETs or watches. Both runs passed the query and
+equality assertions. All 247 supplemental checks passed on 46 requests.
+The 37 streamed events included two Table bookmarks with the end marker
+in the row. Each Table stream sent one header. JSON partial metadata
+retained explicit types. All four request preferences preserved nested
+keys in the Secret data. Case 112 produced ten distinct Pods, three
+Ready and zero Failed, with one HTTP 429.
+
+The image mirror answered on the second readiness poll. B06 returned
+2 with five other guests, 94.72% idle CPU and elevated pressure.
+No guest OOM kills or service restarts occurred. Teardown exited zero
+and freed the guests, credentials and 11 ports. Private `REPORT.md`,
+`evidence/final/outcomes.csv`, `evidence/final/query-assertions.csv`,
+`evidence/final/watch-events.csv` and `CONTENTS.sha256` are under
+`/var/tmp/lk13a-a14df2be.w7am46Da/`. Manifest SHA-256
+`cc6fad09d8be249c6f8ed8b27083742a026dba75d8bc425b6567bd8d50be651b`.
+
+The second cluster used the same server and shim.
+
+| Group | IDs | Observations | Driver / checker |
+| --- | --- | --- | --- |
+| Scheduling | 131, 135, 137, 1089, 1090, 1093–1098 | All 11 passed. In 1097 all three port-sharing Pods were Ready together on lk1 for 1.849 seconds. | 0 / 0 |
+| B12 repeat 1 | 112 | Ten unique Pods, three Ready, seven Pending, zero Failed, no replacements and one eviction denied with 429. | 0 / 0 |
+| B12 repeat 2 | 112 | Same counts and denial. In both runs the budget reported ten expected, nine required, three healthy and zero disruptions allowed. | 0 / 0 |
+| Remaining availability | 102, 103, 105–111, 113–119, 144, 149 | All 18 passed. | 0 / 0 |
+
+The last B06 capacity check returned 2 with another guest, insufficient
+idle CPU and elevated CPU and I/O pressure. Neither 343 nor 344 ran.
+All 574 observed UIDs had corresponding deletion events. Teardown
+exited zero and released the guests, disks, credentials and 11 ports.
+Private `REPORT.md`, `evidence/112-details.json`,
+`evidence/B06-final/capacity/gate.json` and `CONTENTS.sha256` are under
+`/var/tmp/lk13a-schpdb-a14.ep7EmqiG/`. Manifest SHA-256
+`b0695544c2779dc9f9ca286df8dbf33c8a25726bc9d45ca48d1ba59c9b3b9cf7`.
+
+### Checkpoint
+
+On `a14df2be`, **43 distinct IDs passed in 46 executions** on two
+bundled clusters. These were 19 availability cases, 11 scheduling cases,
+145, 0–7 and 82–85. Case 112 ran three times and case 3 twice. There
+were no failed or skipped selections, unplanned retries or accepted
+exclusions. **2,701 IDs remain open** without a live result on this
+build. Earlier runs, stock comparisons and supplemental checks contribute
+no additional passes. The four conformance controls ran on `50e1cbd7`.
+The separate 462-case conformance gate still needs a full run.
+
+**Next run** is B06 when Fedora is idle. Run 343 (Cluster) and 344
+(Local) separately on verified small guests. Measure HTTP success per
+rollout against the 95% threshold, readiness, EndpointSlice membership,
+CPU pressure and API latency.
+
+If the capacity check still fails, continue with **B15** on fresh
+bundled guests without a CSI driver installed. The [upstream cases](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_volume_limit_scaling.go#L45-L145)
+use a bound volume. Verify Pod assignment when the CSIDriver omits
+`preventPodSchedulingIfMissing` (1120) and when there is no CSIDriver
+object (1121). With the field set to true (1122), check the
+`FailedScheduling` event for the missing driver's name and reason.
+The [scheduler](../../src/kube/controllers/scheduler.rs) currently checks
+registration for every bound CSI volume. Compare placement with stock
+and preserve topology, attachment and mount checks.
+
+For **B16** start with 59 and verify device quota accounting. For
+965–967 establish allocation before testing status writes by each
+identity. Recheck B01–B11, including the recurring resize suite and
+the [open Service cases](#unresolved-service-behavior) 412, 415, 417
+and 448, on the eventual release candidate.
