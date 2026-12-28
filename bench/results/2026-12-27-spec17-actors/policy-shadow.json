@@ -1,0 +1,310 @@
+{
+  "mode": "shadow",
+  "tenant": "shop-8",
+  "action": "inventory.reserve@1",
+  "current": {
+    "revision": 27,
+    "digest": "132f7d7ef82ba6f1f93421963ee6585b11eabe273a1e2c8d6993fad7ff2c6198"
+  },
+  "candidate": {
+    "revision": 28,
+    "digest": "ce75c62f321e0c6e2ed52413371a24e319c3d6a39edd24c48cb00e3b3ca0434a"
+  },
+  "rollback": {
+    "revision": 29,
+    "digest": "6b4862dfdfeb96cb48498da6c2a6b5ccb3101c06713a091cd418244a33d49e37"
+  },
+  "reviewersAdded": [],
+  "reviewersRemoved": [],
+  "probes": 228,
+  "assignments": [
+    {
+      "subjectType": "human",
+      "check": "parentWarehouseAccess",
+      "kind": "grant",
+      "current": {
+        "format": "cel-policy-yaml",
+        "sourceDigest": "d9b437b1ceb266d1b17249eb363f055854c10ff24de19628ccb6cfbb737be61a"
+      },
+      "candidate": {
+        "format": "cedar-text",
+        "sourceDigest": "b780f9c291e86afc480d74e64ee8b53421349810b5c8094ac7366d45d835e069"
+      },
+      "probes": 12,
+      "mismatches": 0
+    },
+    {
+      "subjectType": "service",
+      "check": "parentWarehouseAccess",
+      "kind": "grant",
+      "current": {
+        "format": "cel-policy-yaml",
+        "sourceDigest": "d9b437b1ceb266d1b17249eb363f055854c10ff24de19628ccb6cfbb737be61a"
+      },
+      "candidate": {
+        "format": "cedar-text",
+        "sourceDigest": "b780f9c291e86afc480d74e64ee8b53421349810b5c8094ac7366d45d835e069"
+      },
+      "probes": 12,
+      "mismatches": 0
+    },
+    {
+      "subjectType": "human",
+      "check": "mayAcceptOwnership",
+      "kind": "grant",
+      "current": {
+        "format": "cel-policy-yaml",
+        "sourceDigest": "8b89ac76fe4b48e6680d140932cb898bf10913f01aa454ad7a074545912ba523"
+      },
+      "candidate": {
+        "format": "cedar-text",
+        "sourceDigest": "da9eb6b101576e6c6d5a5f3881b118351bf13d19ae76c9375028b45130ad3e71"
+      },
+      "probes": 12,
+      "mismatches": 0
+    },
+    {
+      "subjectType": "human",
+      "check": "mayInvoke",
+      "kind": "grant",
+      "current": {
+        "format": "cel-policy-yaml",
+        "sourceDigest": "8b89ac76fe4b48e6680d140932cb898bf10913f01aa454ad7a074545912ba523"
+      },
+      "candidate": {
+        "format": "cedar-text",
+        "sourceDigest": "da9eb6b101576e6c6d5a5f3881b118351bf13d19ae76c9375028b45130ad3e71"
+      },
+      "probes": 12,
+      "mismatches": 0
+    },
+    {
+      "subjectType": "agent",
+      "check": "mayInvoke",
+      "kind": "grant",
+      "current": {
+        "format": "cel-policy-yaml",
+        "sourceDigest": "8b89ac76fe4b48e6680d140932cb898bf10913f01aa454ad7a074545912ba523"
+      },
+      "candidate": {
+        "format": "cedar-text",
+        "sourceDigest": "da9eb6b101576e6c6d5a5f3881b118351bf13d19ae76c9375028b45130ad3e71"
+      },
+      "probes": 12,
+      "mismatches": 0
+    },
+    {
+      "subjectType": "service",
+      "check": "mayInvoke",
+      "kind": "grant",
+      "current": {
+        "format": "cel-policy-yaml",
+        "sourceDigest": "8b89ac76fe4b48e6680d140932cb898bf10913f01aa454ad7a074545912ba523"
+      },
+      "candidate": {
+        "format": "cedar-text",
+        "sourceDigest": "da9eb6b101576e6c6d5a5f3881b118351bf13d19ae76c9375028b45130ad3e71"
+      },
+      "probes": 12,
+      "mismatches": 0
+    },
+    {
+      "subjectType": "human",
+      "check": "representedSubjectMayPerform",
+      "kind": "grant",
+      "current": {
+        "format": "cel-policy-yaml",
+        "sourceDigest": "8b89ac76fe4b48e6680d140932cb898bf10913f01aa454ad7a074545912ba523"
+      },
+      "candidate": {
+        "format": "cedar-text",
+        "sourceDigest": "da9eb6b101576e6c6d5a5f3881b118351bf13d19ae76c9375028b45130ad3e71"
+      },
+      "probes": 12,
+      "mismatches": 0
+    },
+    {
+      "subjectType": "agent",
+      "check": "representedSubjectMayPerform",
+      "kind": "grant",
+      "current": {
+        "format": "cel-policy-yaml",
+        "sourceDigest": "8b89ac76fe4b48e6680d140932cb898bf10913f01aa454ad7a074545912ba523"
+      },
+      "candidate": {
+        "format": "cedar-text",
+        "sourceDigest": "da9eb6b101576e6c6d5a5f3881b118351bf13d19ae76c9375028b45130ad3e71"
+      },
+      "probes": 12,
+      "mismatches": 0
+    },
+    {
+      "subjectType": "service",
+      "check": "representedSubjectMayPerform",
+      "kind": "grant",
+      "current": {
+        "format": "cel-policy-yaml",
+        "sourceDigest": "8b89ac76fe4b48e6680d140932cb898bf10913f01aa454ad7a074545912ba523"
+      },
+      "candidate": {
+        "format": "cedar-text",
+        "sourceDigest": "da9eb6b101576e6c6d5a5f3881b118351bf13d19ae76c9375028b45130ad3e71"
+      },
+      "probes": 12,
+      "mismatches": 0
+    },
+    {
+      "subjectType": "human",
+      "check": "representedSubjectMayDelegate",
+      "kind": "grant",
+      "current": {
+        "format": "cel-policy-yaml",
+        "sourceDigest": "8b89ac76fe4b48e6680d140932cb898bf10913f01aa454ad7a074545912ba523"
+      },
+      "candidate": {
+        "format": "cedar-text",
+        "sourceDigest": "da9eb6b101576e6c6d5a5f3881b118351bf13d19ae76c9375028b45130ad3e71"
+      },
+      "probes": 12,
+      "mismatches": 0
+    },
+    {
+      "subjectType": "agent",
+      "check": "representedSubjectMayDelegate",
+      "kind": "grant",
+      "current": {
+        "format": "cel-policy-yaml",
+        "sourceDigest": "8b89ac76fe4b48e6680d140932cb898bf10913f01aa454ad7a074545912ba523"
+      },
+      "candidate": {
+        "format": "cedar-text",
+        "sourceDigest": "da9eb6b101576e6c6d5a5f3881b118351bf13d19ae76c9375028b45130ad3e71"
+      },
+      "probes": 12,
+      "mismatches": 0
+    },
+    {
+      "subjectType": "service",
+      "check": "representedSubjectMayDelegate",
+      "kind": "grant",
+      "current": {
+        "format": "cel-policy-yaml",
+        "sourceDigest": "8b89ac76fe4b48e6680d140932cb898bf10913f01aa454ad7a074545912ba523"
+      },
+      "candidate": {
+        "format": "cedar-text",
+        "sourceDigest": "da9eb6b101576e6c6d5a5f3881b118351bf13d19ae76c9375028b45130ad3e71"
+      },
+      "probes": 12,
+      "mismatches": 0
+    },
+    {
+      "subjectType": "agent",
+      "check": "agentMayPerform",
+      "kind": "grant",
+      "current": {
+        "format": "cel-policy-yaml",
+        "sourceDigest": "8b89ac76fe4b48e6680d140932cb898bf10913f01aa454ad7a074545912ba523"
+      },
+      "candidate": {
+        "format": "cedar-text",
+        "sourceDigest": "da9eb6b101576e6c6d5a5f3881b118351bf13d19ae76c9375028b45130ad3e71"
+      },
+      "probes": 12,
+      "mismatches": 0
+    },
+    {
+      "subjectType": "service",
+      "check": "agentMayPerform",
+      "kind": "grant",
+      "current": {
+        "format": "cel-policy-yaml",
+        "sourceDigest": "8b89ac76fe4b48e6680d140932cb898bf10913f01aa454ad7a074545912ba523"
+      },
+      "candidate": {
+        "format": "cedar-text",
+        "sourceDigest": "da9eb6b101576e6c6d5a5f3881b118351bf13d19ae76c9375028b45130ad3e71"
+      },
+      "probes": 12,
+      "mismatches": 0
+    },
+    {
+      "subjectType": "human",
+      "check": "mayReview",
+      "kind": "grant",
+      "current": {
+        "format": "cel-policy-yaml",
+        "sourceDigest": "8b89ac76fe4b48e6680d140932cb898bf10913f01aa454ad7a074545912ba523"
+      },
+      "candidate": {
+        "format": "cedar-text",
+        "sourceDigest": "da9eb6b101576e6c6d5a5f3881b118351bf13d19ae76c9375028b45130ad3e71"
+      },
+      "probes": 12,
+      "mismatches": 0
+    },
+    {
+      "subjectType": "human",
+      "check": "maySponsor",
+      "kind": "grant",
+      "current": {
+        "format": "cel-policy-yaml",
+        "sourceDigest": "8b89ac76fe4b48e6680d140932cb898bf10913f01aa454ad7a074545912ba523"
+      },
+      "candidate": {
+        "format": "cedar-text",
+        "sourceDigest": "da9eb6b101576e6c6d5a5f3881b118351bf13d19ae76c9375028b45130ad3e71"
+      },
+      "probes": 12,
+      "mismatches": 0
+    },
+    {
+      "subjectType": "human",
+      "check": "warehouseRestriction",
+      "kind": "restriction",
+      "current": {
+        "format": "cel-policy-yaml",
+        "sourceDigest": "2d1f6992440c29a7b08bab2ebe39862b82fd049443186ee2c866bb7867256a00"
+      },
+      "candidate": {
+        "format": "cedar-text",
+        "sourceDigest": "4705da4c5d99d04d17b740b8c15964ff4346eba682118bcc2a4fb5c1dd0e916c"
+      },
+      "probes": 12,
+      "mismatches": 0
+    },
+    {
+      "subjectType": "agent",
+      "check": "warehouseRestriction",
+      "kind": "restriction",
+      "current": {
+        "format": "cel-policy-yaml",
+        "sourceDigest": "2d1f6992440c29a7b08bab2ebe39862b82fd049443186ee2c866bb7867256a00"
+      },
+      "candidate": {
+        "format": "cedar-text",
+        "sourceDigest": "4705da4c5d99d04d17b740b8c15964ff4346eba682118bcc2a4fb5c1dd0e916c"
+      },
+      "probes": 12,
+      "mismatches": 0
+    },
+    {
+      "subjectType": "service",
+      "check": "warehouseRestriction",
+      "kind": "restriction",
+      "current": {
+        "format": "cel-policy-yaml",
+        "sourceDigest": "2d1f6992440c29a7b08bab2ebe39862b82fd049443186ee2c866bb7867256a00"
+      },
+      "candidate": {
+        "format": "cedar-text",
+        "sourceDigest": "4705da4c5d99d04d17b740b8c15964ff4346eba682118bcc2a4fb5c1dd0e916c"
+      },
+      "probes": 12,
+      "mismatches": 0
+    }
+  ],
+  "mismatches": [],
+  "decisionsMatch": true,
+  "rollbackChecked": true
+}

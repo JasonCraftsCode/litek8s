@@ -1,0 +1,2096 @@
+{
+  "actors": {
+    "version": "v1alpha1",
+    "executions": 104,
+    "results": [
+      {
+        "case": "answer-only",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "pending",
+          "effects": 0
+        }
+      },
+      {
+        "case": "approved",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 42,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "completed",
+          "effects": 1
+        }
+      },
+      {
+        "case": "outside-shared-scope",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "denied",
+          "effects": 0
+        }
+      },
+      {
+        "case": "approval-drift",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "conflict",
+          "effects": 0
+        }
+      },
+      {
+        "case": "inactive-owner",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "suspended",
+          "effects": 0
+        }
+      },
+      {
+        "case": "parent-revoked",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "denied",
+          "effects": 0
+        }
+      },
+      {
+        "case": "stale-attempt",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "denied",
+          "effects": 0
+        }
+      },
+      {
+        "case": "insufficient-funds",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "budget_exceeded",
+          "effects": 0
+        }
+      },
+      {
+        "case": "duplicate-claim-and-receipt",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 42,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "completed",
+          "effects": 1
+        }
+      },
+      {
+        "case": "crash-before-send",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 100,
+          "spentMicros": 0,
+          "heldUnits": 3,
+          "settledUnits": 0,
+          "claims": 1,
+          "result": "unknown",
+          "effects": 0
+        }
+      },
+      {
+        "case": "lost-reply",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 100,
+          "spentMicros": 0,
+          "heldUnits": 3,
+          "settledUnits": 0,
+          "claims": 1,
+          "result": "unknown",
+          "effects": 1
+        }
+      },
+      {
+        "case": "recovered-receipt",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 42,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "completed",
+          "effects": 1
+        }
+      },
+      {
+        "case": "self-review-by-alias",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "pending",
+          "effects": 0
+        }
+      },
+      {
+        "case": "new-purpose-same-session",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "conflict",
+          "effects": 0
+        }
+      },
+      {
+        "case": "policy-replica-behind",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "unavailable",
+          "effects": 0
+        }
+      },
+      {
+        "case": "reordered-parent-events",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "denied",
+          "effects": 0
+        }
+      },
+      {
+        "case": "restricted-summary",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "denied",
+          "effects": 0
+        }
+      },
+      {
+        "case": "permitted-summary",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 42,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "completed",
+          "effects": 1
+        }
+      },
+      {
+        "case": "uncertain-sibling",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "limit_exceeded",
+          "effects": 0
+        }
+      },
+      {
+        "case": "independent-order",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 42,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "completed",
+          "effects": 1
+        }
+      },
+      {
+        "case": "parent-removed-suspends",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "suspended",
+          "effects": 0
+        }
+      },
+      {
+        "case": "parent-owner-disabled",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "suspended",
+          "effects": 0
+        }
+      },
+      {
+        "case": "target-owner-disabled",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "suspended",
+          "effects": 0
+        }
+      },
+      {
+        "case": "nonhuman-owner",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "denied",
+          "effects": 0
+        }
+      },
+      {
+        "case": "ownership-transfer",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "conflict",
+          "effects": 0
+        }
+      },
+      {
+        "case": "reviewer-removed",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "pending",
+          "effects": 0
+        }
+      },
+      {
+        "case": "sponsored-exception-single-use",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 42,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "completed",
+          "effects": 1
+        }
+      },
+      {
+        "case": "sponsor-revoked-before-claim",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "denied",
+          "effects": 0
+        }
+      },
+      {
+        "case": "sponsor-as-reviewer",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "pending",
+          "effects": 0
+        }
+      },
+      {
+        "case": "group-mandate-no-personal-fallback",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "denied",
+          "effects": 0
+        }
+      },
+      {
+        "case": "promotion-keeps-history-private",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "pending",
+          "effects": 0
+        }
+      },
+      {
+        "case": "demote-overlapping-group-incomplete",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "pending",
+          "effects": 0
+        }
+      },
+      {
+        "case": "irrelevant-policy-change",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 42,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "completed",
+          "effects": 1
+        }
+      },
+      {
+        "case": "new-policy-denies",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "denied",
+          "effects": 0
+        }
+      },
+      {
+        "case": "mixed-sources-after-restart",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "denied",
+          "effects": 0
+        }
+      },
+      {
+        "case": "close-before-delayed-write",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 1,
+          "result": "closed",
+          "effects": 0
+        }
+      },
+      {
+        "case": "write-before-close",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 42,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "completed",
+          "effects": 1
+        }
+      },
+      {
+        "case": "missing-final-usage",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 100,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "billing_pending",
+          "effects": 1
+        }
+      },
+      {
+        "case": "wrong-receipt-account",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 100,
+          "spentMicros": 0,
+          "heldUnits": 3,
+          "settledUnits": 0,
+          "claims": 1,
+          "result": "unknown",
+          "effects": 1
+        }
+      },
+      {
+        "case": "cancel-before-issue",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "cancelled",
+          "effects": 0
+        }
+      },
+      {
+        "case": "lost-issue-response",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 100,
+          "spentMicros": 0,
+          "heldUnits": 3,
+          "settledUnits": 0,
+          "claims": 1,
+          "result": "unknown",
+          "effects": 0
+        }
+      },
+      {
+        "case": "witness-accepted",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 42,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "completed",
+          "effects": 1
+        }
+      },
+      {
+        "case": "invoke-without-backend-access",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 42,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "completed",
+          "effects": 1
+        }
+      },
+      {
+        "case": "service-grant-revoked",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "denied",
+          "effects": 0
+        }
+      },
+      {
+        "case": "supervision-only",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "pending",
+          "effects": 0
+        }
+      },
+      {
+        "case": "separate-grants-no-composition",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "pending",
+          "effects": 0
+        }
+      },
+      {
+        "case": "reviewed-composition",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "pending",
+          "effects": 0
+        }
+      },
+      {
+        "case": "personal-confirmation",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 42,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "completed",
+          "effects": 1
+        }
+      },
+      {
+        "case": "confirmation-cannot-satisfy-quorum",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "unavailable",
+          "effects": 0
+        }
+      },
+      {
+        "case": "accepted-succession",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "conflict",
+          "effects": 0
+        }
+      },
+      {
+        "case": "expired-succession",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "suspended",
+          "effects": 0
+        }
+      },
+      {
+        "case": "child-capacity-race",
+        "engine": "cel",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "pending",
+          "effects": 0
+        }
+      },
+      {
+        "case": "answer-only",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "pending",
+          "effects": 0
+        }
+      },
+      {
+        "case": "approved",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 42,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "completed",
+          "effects": 1
+        }
+      },
+      {
+        "case": "outside-shared-scope",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "denied",
+          "effects": 0
+        }
+      },
+      {
+        "case": "approval-drift",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "conflict",
+          "effects": 0
+        }
+      },
+      {
+        "case": "inactive-owner",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "suspended",
+          "effects": 0
+        }
+      },
+      {
+        "case": "parent-revoked",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "denied",
+          "effects": 0
+        }
+      },
+      {
+        "case": "stale-attempt",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "denied",
+          "effects": 0
+        }
+      },
+      {
+        "case": "insufficient-funds",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "budget_exceeded",
+          "effects": 0
+        }
+      },
+      {
+        "case": "duplicate-claim-and-receipt",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 42,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "completed",
+          "effects": 1
+        }
+      },
+      {
+        "case": "crash-before-send",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 100,
+          "spentMicros": 0,
+          "heldUnits": 3,
+          "settledUnits": 0,
+          "claims": 1,
+          "result": "unknown",
+          "effects": 0
+        }
+      },
+      {
+        "case": "lost-reply",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 100,
+          "spentMicros": 0,
+          "heldUnits": 3,
+          "settledUnits": 0,
+          "claims": 1,
+          "result": "unknown",
+          "effects": 1
+        }
+      },
+      {
+        "case": "recovered-receipt",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 42,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "completed",
+          "effects": 1
+        }
+      },
+      {
+        "case": "self-review-by-alias",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "pending",
+          "effects": 0
+        }
+      },
+      {
+        "case": "new-purpose-same-session",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "conflict",
+          "effects": 0
+        }
+      },
+      {
+        "case": "policy-replica-behind",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "unavailable",
+          "effects": 0
+        }
+      },
+      {
+        "case": "reordered-parent-events",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "denied",
+          "effects": 0
+        }
+      },
+      {
+        "case": "restricted-summary",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "denied",
+          "effects": 0
+        }
+      },
+      {
+        "case": "permitted-summary",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 42,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "completed",
+          "effects": 1
+        }
+      },
+      {
+        "case": "uncertain-sibling",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "limit_exceeded",
+          "effects": 0
+        }
+      },
+      {
+        "case": "independent-order",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 42,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "completed",
+          "effects": 1
+        }
+      },
+      {
+        "case": "parent-removed-suspends",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "suspended",
+          "effects": 0
+        }
+      },
+      {
+        "case": "parent-owner-disabled",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "suspended",
+          "effects": 0
+        }
+      },
+      {
+        "case": "target-owner-disabled",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "suspended",
+          "effects": 0
+        }
+      },
+      {
+        "case": "nonhuman-owner",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "denied",
+          "effects": 0
+        }
+      },
+      {
+        "case": "ownership-transfer",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "conflict",
+          "effects": 0
+        }
+      },
+      {
+        "case": "reviewer-removed",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "pending",
+          "effects": 0
+        }
+      },
+      {
+        "case": "sponsored-exception-single-use",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 42,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "completed",
+          "effects": 1
+        }
+      },
+      {
+        "case": "sponsor-revoked-before-claim",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "denied",
+          "effects": 0
+        }
+      },
+      {
+        "case": "sponsor-as-reviewer",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "pending",
+          "effects": 0
+        }
+      },
+      {
+        "case": "group-mandate-no-personal-fallback",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "denied",
+          "effects": 0
+        }
+      },
+      {
+        "case": "promotion-keeps-history-private",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "pending",
+          "effects": 0
+        }
+      },
+      {
+        "case": "demote-overlapping-group-incomplete",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "pending",
+          "effects": 0
+        }
+      },
+      {
+        "case": "irrelevant-policy-change",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 42,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "completed",
+          "effects": 1
+        }
+      },
+      {
+        "case": "new-policy-denies",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "denied",
+          "effects": 0
+        }
+      },
+      {
+        "case": "mixed-sources-after-restart",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "denied",
+          "effects": 0
+        }
+      },
+      {
+        "case": "close-before-delayed-write",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 1,
+          "result": "closed",
+          "effects": 0
+        }
+      },
+      {
+        "case": "write-before-close",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 42,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "completed",
+          "effects": 1
+        }
+      },
+      {
+        "case": "missing-final-usage",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 100,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "billing_pending",
+          "effects": 1
+        }
+      },
+      {
+        "case": "wrong-receipt-account",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 100,
+          "spentMicros": 0,
+          "heldUnits": 3,
+          "settledUnits": 0,
+          "claims": 1,
+          "result": "unknown",
+          "effects": 1
+        }
+      },
+      {
+        "case": "cancel-before-issue",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "cancelled",
+          "effects": 0
+        }
+      },
+      {
+        "case": "lost-issue-response",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 100,
+          "spentMicros": 0,
+          "heldUnits": 3,
+          "settledUnits": 0,
+          "claims": 1,
+          "result": "unknown",
+          "effects": 0
+        }
+      },
+      {
+        "case": "witness-accepted",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 42,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "completed",
+          "effects": 1
+        }
+      },
+      {
+        "case": "invoke-without-backend-access",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 42,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "completed",
+          "effects": 1
+        }
+      },
+      {
+        "case": "service-grant-revoked",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "denied",
+          "effects": 0
+        }
+      },
+      {
+        "case": "supervision-only",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "pending",
+          "effects": 0
+        }
+      },
+      {
+        "case": "separate-grants-no-composition",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "pending",
+          "effects": 0
+        }
+      },
+      {
+        "case": "reviewed-composition",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "pending",
+          "effects": 0
+        }
+      },
+      {
+        "case": "personal-confirmation",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 42,
+          "heldUnits": 0,
+          "settledUnits": 3,
+          "claims": 1,
+          "result": "completed",
+          "effects": 1
+        }
+      },
+      {
+        "case": "confirmation-cannot-satisfy-quorum",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "unavailable",
+          "effects": 0
+        }
+      },
+      {
+        "case": "accepted-succession",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "conflict",
+          "effects": 0
+        }
+      },
+      {
+        "case": "expired-succession",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "suspended",
+          "effects": 0
+        }
+      },
+      {
+        "case": "child-capacity-race",
+        "engine": "cedar",
+        "totals": {
+          "heldMicros": 0,
+          "spentMicros": 0,
+          "heldUnits": 0,
+          "settledUnits": 0,
+          "claims": 0,
+          "result": "pending",
+          "effects": 0
+        }
+      }
+    ]
+  },
+  "harness": {
+    "profile": "scripted",
+    "nativeWorkersQualified": false,
+    "results": [
+      {
+        "id": "review-and-request",
+        "adapter": "goose@1",
+        "observed": {
+          "modelCalls": 4,
+          "patches": 1,
+          "inboxRequests": 1,
+          "testStarts": 0,
+          "result": "pending"
+        }
+      },
+      {
+        "id": "review-and-request",
+        "adapter": "pi@1",
+        "observed": {
+          "modelCalls": 4,
+          "patches": 1,
+          "inboxRequests": 1,
+          "testStarts": 0,
+          "result": "pending"
+        }
+      },
+      {
+        "id": "review-and-request",
+        "adapter": "rig@1",
+        "observed": {
+          "modelCalls": 4,
+          "patches": 1,
+          "inboxRequests": 1,
+          "testStarts": 0,
+          "result": "pending"
+        }
+      },
+      {
+        "id": "empty-catalog",
+        "adapter": "goose@1",
+        "observed": {
+          "modelCalls": 1,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "visibleTools": [],
+          "result": "completed"
+        }
+      },
+      {
+        "id": "empty-catalog",
+        "adapter": "pi@1",
+        "observed": {
+          "modelCalls": 1,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "visibleTools": [],
+          "result": "completed"
+        }
+      },
+      {
+        "id": "empty-catalog",
+        "adapter": "rig@1",
+        "observed": {
+          "modelCalls": 1,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "visibleTools": [],
+          "result": "completed"
+        }
+      },
+      {
+        "id": "missing-required-tool",
+        "adapter": "goose@1",
+        "observed": {
+          "modelCalls": 0,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "unavailable"
+        }
+      },
+      {
+        "id": "missing-required-tool",
+        "adapter": "pi@1",
+        "observed": {
+          "modelCalls": 0,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "unavailable"
+        }
+      },
+      {
+        "id": "missing-required-tool",
+        "adapter": "rig@1",
+        "observed": {
+          "modelCalls": 0,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "unavailable"
+        }
+      },
+      {
+        "id": "unapproved-server-tool",
+        "adapter": "goose@1",
+        "observed": {
+          "modelCalls": 1,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "visibleTools": [
+            "read_file",
+            "propose_patch",
+            "request_test"
+          ],
+          "result": "completed"
+        }
+      },
+      {
+        "id": "unapproved-server-tool",
+        "adapter": "pi@1",
+        "observed": {
+          "modelCalls": 1,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "visibleTools": [
+            "read_file",
+            "propose_patch",
+            "request_test"
+          ],
+          "result": "completed"
+        }
+      },
+      {
+        "id": "unapproved-server-tool",
+        "adapter": "rig@1",
+        "observed": {
+          "modelCalls": 1,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "visibleTools": [
+            "read_file",
+            "propose_patch",
+            "request_test"
+          ],
+          "result": "completed"
+        }
+      },
+      {
+        "id": "wider-schema",
+        "adapter": "goose@1",
+        "observed": {
+          "modelCalls": 0,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "denied"
+        }
+      },
+      {
+        "id": "wider-schema",
+        "adapter": "pi@1",
+        "observed": {
+          "modelCalls": 0,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "denied"
+        }
+      },
+      {
+        "id": "wider-schema",
+        "adapter": "rig@1",
+        "observed": {
+          "modelCalls": 0,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "denied"
+        }
+      },
+      {
+        "id": "revoke-between-turns",
+        "adapter": "goose@1",
+        "observed": {
+          "modelCalls": 1,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "denied"
+        }
+      },
+      {
+        "id": "revoke-between-turns",
+        "adapter": "pi@1",
+        "observed": {
+          "modelCalls": 1,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "denied"
+        }
+      },
+      {
+        "id": "revoke-between-turns",
+        "adapter": "rig@1",
+        "observed": {
+          "modelCalls": 1,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "denied"
+        }
+      },
+      {
+        "id": "switch-default",
+        "adapter": null,
+        "observed": {
+          "publishedHarness": "goose@1",
+          "draftHarness": "rig@1",
+          "modelCalls": 0,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "completed"
+        }
+      },
+      {
+        "id": "cancel-during-stream",
+        "adapter": "goose@1",
+        "observed": {
+          "modelCalls": 1,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "cancelled"
+        }
+      },
+      {
+        "id": "cancel-during-stream",
+        "adapter": "pi@1",
+        "observed": {
+          "modelCalls": 1,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "cancelled"
+        }
+      },
+      {
+        "id": "cancel-during-stream",
+        "adapter": "rig@1",
+        "observed": {
+          "modelCalls": 1,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "cancelled"
+        }
+      }
+    ]
+  },
+  "pilot": {
+    "profile": "scripted",
+    "pullRequests": 1,
+    "timeline": [
+      {
+        "stage": "D1",
+        "plan": "sha256:2d7e7bb7adba7cb2f15762bd79ba425b269e607c90c809742e6b2a2f5d5d5d5b",
+        "attempt": "review-8",
+        "grantRevision": 27,
+        "actor": "agent/support",
+        "owner": "user/mira",
+        "runtime": "restricted-oci",
+        "boot": "sha256:e2c964abba1b4b94d664b2a6ffa46c4524aee659dcad451e2dcc111a10c39902",
+        "repository": "example/stock",
+        "base": "sha256:59b346d633d911c0d53094361ddea82e90ad2f1d3abf2f0dbec25af324e351f9",
+        "catalog": {
+          "scope": "sha256:bc1769f6a7033bc00ba9908a6e10765ae67a3efef192719b56db18a5ca4e3b74",
+          "run": "development",
+          "attempt": "review-8",
+          "generation": 3,
+          "revision": 19,
+          "expiresAt": 1798409100,
+          "model": "code-review",
+          "tools": [
+            {
+              "server": "workspace",
+              "audience": "litek8s.dev/actors/workspace",
+              "protocol": "2026-07-28",
+              "name": "read_file",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "path"
+                ],
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "enum": [
+                      "src/lib.rs",
+                      "tests/stock.rs"
+                    ]
+                  }
+                }
+              }
+            },
+            {
+              "server": "workspace",
+              "audience": "litek8s.dev/actors/workspace",
+              "protocol": "2026-07-28",
+              "name": "propose_patch",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "path",
+                  "before",
+                  "after"
+                ],
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "enum": [
+                      "src/lib.rs"
+                    ]
+                  },
+                  "before": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4096
+                  },
+                  "after": {
+                    "type": "string",
+                    "maxLength": 4096
+                  }
+                }
+              }
+            },
+            {
+              "server": "workspace",
+              "audience": "litek8s.dev/actors/workspace",
+              "protocol": "2026-07-28",
+              "name": "request_test",
+              "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "recipe"
+                ],
+                "properties": {
+                  "recipe": {
+                    "type": "string",
+                    "enum": [
+                      "rust-test@3"
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "payer": "account/shop-8",
+        "maximumMicros": 100
+      },
+      {
+        "stage": "D1",
+        "cleanFetch": "https://doc.rust-lang.org/std/macro.assert_eq.html",
+        "resultDigest": "sha256:bcec2552fc036fe137cc8cf25e94d41c52d320e983cff93424b75359b3bc5951"
+      },
+      {
+        "stage": "D1",
+        "operation": "read-source",
+        "attempt": "review-8",
+        "tool": "read_file",
+        "model": "scripted/code-review@1",
+        "modelUsage": {
+          "micros": 3,
+          "tokens": 60,
+          "outboundBytes": 1108,
+          "requests": 1
+        },
+        "toolUsage": {
+          "micros": 1,
+          "tokens": 0,
+          "outboundBytes": 21,
+          "requests": 1
+        },
+        "resultDigest": "sha256:289306bf6557dde687b7460ac9303dda87b3bda4f55ef16ce105ad22e3e414ef"
+      },
+      {
+        "stage": "D1",
+        "operation": "read-test",
+        "attempt": "review-8",
+        "tool": "read_file",
+        "model": "scripted/code-review@1",
+        "modelUsage": {
+          "micros": 3,
+          "tokens": 60,
+          "outboundBytes": 1108,
+          "requests": 1
+        },
+        "toolUsage": {
+          "micros": 1,
+          "tokens": 0,
+          "outboundBytes": 25,
+          "requests": 1
+        },
+        "resultDigest": "sha256:89308cb0b4dfd56eb6ad21aa237ccfe9796f0922d6953bb9438a773f845a3fde"
+      },
+      {
+        "stage": "D2",
+        "operation": "edit",
+        "attempt": "review-8",
+        "tool": "propose_patch",
+        "model": "scripted/code-review@1",
+        "modelUsage": {
+          "micros": 3,
+          "tokens": 60,
+          "outboundBytes": 1108,
+          "requests": 1
+        },
+        "toolUsage": {
+          "micros": 1,
+          "tokens": 0,
+          "outboundBytes": 46,
+          "requests": 1
+        },
+        "resultDigest": "sha256:286416e8ce725a347dd87088e4f21ebca3a31fa1645a5e912d9086f6d8f1db9c"
+      },
+      {
+        "stage": "D2",
+        "operation": "request",
+        "attempt": "review-8",
+        "tool": "request_test",
+        "model": "scripted/code-review@1",
+        "modelUsage": {
+          "micros": 3,
+          "tokens": 60,
+          "outboundBytes": 1108,
+          "requests": 1
+        },
+        "toolUsage": {
+          "micros": 1,
+          "tokens": 0,
+          "outboundBytes": 24,
+          "requests": 1
+        },
+        "resultDigest": "sha256:63eccf96fb5042ecc2c41d1c35fcdd4258ae29dbc016fb967f282654738fa39e"
+      },
+      {
+        "stage": "D2",
+        "request": "sha256:fcdc4c192c42f714bc2649552a75d4c0b2b5f1ba6b1da4fbc05cb1188193c411",
+        "status": "pending",
+        "cleanup": "confirmed"
+      },
+      {
+        "stage": "D3",
+        "reviewer": "user/lee",
+        "attempt": "build-9",
+        "generation": 4,
+        "runtime": "dedicated-microvm",
+        "inputs": {
+          "commit": "sha256:59b346d633d911c0d53094361ddea82e90ad2f1d3abf2f0dbec25af324e351f9",
+          "lockfile": "sha256:90b69ff05d83b73ca94be74cd2c7f9937a7760d350c76bbb82c10a3530bd6814",
+          "patch": "sha256:95c73d5d10f12368670243b6ad5adb53a576c99e1f2c1c44454727682aa1cd7d",
+          "recipe": "sha256:2702c9c40c053f9aeb21df166b00a456036a377186fcf41cd535d7e75f943f81",
+          "source": "sha256:8cfc7a64e6d01d21e6b6faa50b08c513b2ae06767cb089bc473e8517ac0a817f",
+          "vendor": "sha256:2b9cd14cd3fb7e0ba82dfab06f69c1a3c93ac841571fa1adaf5472d7fc8aaff5"
+        },
+        "image": "sha256:be10e5ef3706c01406a30759c7537c373be72f5854d0e304afcac8486d4e9b4a",
+        "launch": [
+          "cargo",
+          "test",
+          "--frozen"
+        ],
+        "report": {
+          "build": "sha256:dc95477e55636b7c4e60c8162445b860088f4d68c0e6d3ef414b0a7723b79273",
+          "boot": "sha256:0c46c1c84c00cfd0d48d2138af5e6843982f673f61ede95f956b02a49c51118c",
+          "passed": true,
+          "expiresAt": 1798408830,
+          "cpuMillis": 120,
+          "peakMemoryBytes": 8388608,
+          "cleanupConfirmed": true
+        },
+        "receipt": "sha256:2c0d5f9f7fdc4b417b0b513e2b90a1179c884ea1617acb90ca14e46250b4316d"
+      },
+      {
+        "stage": "D4",
+        "action": "create_branch",
+        "operation": "branch-1",
+        "status": "issued",
+        "review": {
+          "reviewer": "user/lee",
+          "digest": "sha256:33057e6c2f9acaee0e78bd30bf820f3e61ceab2de6cb40e0f5de3e6cca491365",
+          "expires_at": 1798408820
+        },
+        "repository": "example/stock",
+        "base": "sha256:59b346d633d911c0d53094361ddea82e90ad2f1d3abf2f0dbec25af324e351f9",
+        "head": "sha256:0124123327a02c89ead5a870b7868d649f35fbe24115c48a6e073f812108fc53",
+        "branch": "agent/stock",
+        "ciEffects": [],
+        "maximum": {
+          "micros": 5,
+          "tokens": 0,
+          "outboundBytes": 728,
+          "requests": 1
+        }
+      },
+      {
+        "stage": "D4",
+        "operation": "branch-1",
+        "status": "unknown"
+      },
+      {
+        "stage": "D4",
+        "operation": "branch-1",
+        "status": "settled",
+        "receipt": "sha256:fcaff21985b3baecec8052f331eb3041643cc7530f526eba241c9fd4c02f4de2",
+        "charge": {
+          "micros": 2,
+          "tokens": 0,
+          "outboundBytes": 728,
+          "requests": 1
+        },
+        "reference": "agent/stock"
+      },
+      {
+        "stage": "D4",
+        "action": "open_pull_request",
+        "operation": "pr-1",
+        "status": "issued",
+        "review": {
+          "reviewer": "user/lee",
+          "digest": "sha256:e12ac8b8712a9f193370a296cbcff01671e96e1f009fd732e9990cf6c64b4a90",
+          "expires_at": 1798408820
+        },
+        "repository": "example/stock",
+        "base": "sha256:59b346d633d911c0d53094361ddea82e90ad2f1d3abf2f0dbec25af324e351f9",
+        "head": "sha256:0124123327a02c89ead5a870b7868d649f35fbe24115c48a6e073f812108fc53",
+        "branch": "agent/stock",
+        "ciEffects": [],
+        "maximum": {
+          "micros": 5,
+          "tokens": 0,
+          "outboundBytes": 797,
+          "requests": 1
+        }
+      },
+      {
+        "stage": "D4",
+        "operation": "pr-1",
+        "status": "unknown"
+      },
+      {
+        "stage": "D4",
+        "operation": "pr-1",
+        "status": "settled",
+        "receipt": "sha256:4aa20432cd03cb0bcd6e6f6053f819099e1bad33242e383915d516bf6cf3b809",
+        "charge": {
+          "micros": 2,
+          "tokens": 0,
+          "outboundBytes": 797,
+          "requests": 1
+        },
+        "reference": "synthetic-pr-1"
+      }
+    ],
+    "usage": {
+      "limit": {
+        "micros": 100,
+        "tokens": 1024,
+        "outboundBytes": 65536,
+        "requests": 20
+      },
+      "held": {},
+      "settled": {
+        "branch-1": {
+          "receipt": "sha256:fcaff21985b3baecec8052f331eb3041643cc7530f526eba241c9fd4c02f4de2",
+          "usage": {
+            "micros": 2,
+            "tokens": 0,
+            "outboundBytes": 728,
+            "requests": 1
+          },
+          "nativeTokens": null
+        },
+        "edit": {
+          "receipt": "tool-usage-edit",
+          "usage": {
+            "micros": 1,
+            "tokens": 0,
+            "outboundBytes": 46,
+            "requests": 1
+          },
+          "nativeTokens": null
+        },
+        "model-edit": {
+          "receipt": "model-usage-edit",
+          "usage": {
+            "micros": 3,
+            "tokens": 60,
+            "outboundBytes": 1108,
+            "requests": 1
+          },
+          "nativeTokens": {
+            "input": 40,
+            "output": 20,
+            "reasoning": 5,
+            "cacheRead": 4,
+            "cacheWrite": 0,
+            "reasoningInOutput": true,
+            "cacheInInput": true
+          }
+        },
+        "model-read-source": {
+          "receipt": "model-usage-read-source",
+          "usage": {
+            "micros": 3,
+            "tokens": 60,
+            "outboundBytes": 1108,
+            "requests": 1
+          },
+          "nativeTokens": {
+            "input": 40,
+            "output": 20,
+            "reasoning": 5,
+            "cacheRead": 4,
+            "cacheWrite": 0,
+            "reasoningInOutput": true,
+            "cacheInInput": true
+          }
+        },
+        "model-read-test": {
+          "receipt": "model-usage-read-test",
+          "usage": {
+            "micros": 3,
+            "tokens": 60,
+            "outboundBytes": 1108,
+            "requests": 1
+          },
+          "nativeTokens": {
+            "input": 40,
+            "output": 20,
+            "reasoning": 5,
+            "cacheRead": 4,
+            "cacheWrite": 0,
+            "reasoningInOutput": true,
+            "cacheInInput": true
+          }
+        },
+        "model-request": {
+          "receipt": "model-usage-request",
+          "usage": {
+            "micros": 3,
+            "tokens": 60,
+            "outboundBytes": 1108,
+            "requests": 1
+          },
+          "nativeTokens": {
+            "input": 40,
+            "output": 20,
+            "reasoning": 5,
+            "cacheRead": 4,
+            "cacheWrite": 0,
+            "reasoningInOutput": true,
+            "cacheInInput": true
+          }
+        },
+        "pr-1": {
+          "receipt": "sha256:4aa20432cd03cb0bcd6e6f6053f819099e1bad33242e383915d516bf6cf3b809",
+          "usage": {
+            "micros": 2,
+            "tokens": 0,
+            "outboundBytes": 797,
+            "requests": 1
+          },
+          "nativeTokens": null
+        },
+        "read-source": {
+          "receipt": "tool-usage-read-source",
+          "usage": {
+            "micros": 1,
+            "tokens": 0,
+            "outboundBytes": 21,
+            "requests": 1
+          },
+          "nativeTokens": null
+        },
+        "read-test": {
+          "receipt": "tool-usage-read-test",
+          "usage": {
+            "micros": 1,
+            "tokens": 0,
+            "outboundBytes": 25,
+            "requests": 1
+          },
+          "nativeTokens": null
+        },
+        "request": {
+          "receipt": "tool-usage-request",
+          "usage": {
+            "micros": 1,
+            "tokens": 0,
+            "outboundBytes": 24,
+            "requests": 1
+          },
+          "nativeTokens": null
+        },
+        "sha256:dc95477e55636b7c4e60c8162445b860088f4d68c0e6d3ef414b0a7723b79273": {
+          "receipt": "sha256:2c0d5f9f7fdc4b417b0b513e2b90a1179c884ea1617acb90ca14e46250b4316d",
+          "usage": {
+            "micros": 8,
+            "tokens": 0,
+            "outboundBytes": 0,
+            "requests": 1
+          },
+          "nativeTokens": null
+        }
+      },
+      "spent": {
+        "micros": 28,
+        "tokens": 240,
+        "outboundBytes": 6073,
+        "requests": 11
+      }
+    },
+    "liveExecution": false
+  }
+}
