@@ -181,9 +181,35 @@ impl<T: Transport> Bridge<T> {
                 out[key] = value.clone();
             }
         }
+        if let Some(stock) = reply.get("stock") {
+            ensure!(
+                status == 200 && reply["status"] == "completed" && a.is_ready(now()),
+                "unexpected or stale stock response"
+            );
+            projected(&a, projection, &self.keys()?, now())?;
+            out["stock"] = stock_result(&body, stock)?;
+        }
         ensure!(out != json!({}), "empty connector reply");
         Ok((status, out))
     }
+}
+
+// A stock read exposes exactly the requested object and current count.
+// Reconstruct from typed fields so no application metadata can leak.
+fn stock_result(body: &Value, stock: &Value) -> Result<Value> {
+    let p: crate::contract::Proposal = serde_json::from_value(body["proposal"].clone())?;
+    p.validate()?;
+    let count = stock["available"].as_u64().context("missing stock count")?;
+    let expected = json!({"order":p.target.order,"revision":p.target.revision,"sku":p.arguments.sku,
+        "warehouse":p.target.warehouse,"available":count});
+    ensure!(
+        p.action == "inventory.lookup@1"
+            && body.get("operationId").is_none()
+            && count <= u64::from(crate::inventory::INITIAL_STOCK)
+            && stock == &expected,
+        "invalid stock response"
+    );
+    Ok(expected)
 }
 
 pub async fn run(path: &Path) -> Result<()> {
@@ -269,6 +295,29 @@ mod tests {
             self.calls.set(self.calls.get() + 1);
             Ok((202, json!({"status":"pending","secret":"redact"})))
         }
+    }
+
+    #[test]
+    fn stock_requires_exact_typed_target_and_bounded_count() -> Result<()> {
+        let mut body = json!({"attempt":"a","proposal":{"action":"inventory.lookup@1","requestKey":"q",
+            "target":{"order":"R-17","warehouse":"West","revision":6},
+            "arguments":{"sku":"SKU-42","quantity":3},"purpose":{"id":"check","revision":1}}});
+        let stock =
+            json!({"order":"R-17","warehouse":"West","revision":6,"sku":"SKU-42","available":2});
+        assert_eq!(stock_result(&body, &stock)?, stock);
+        for (key, value) in [
+            ("warehouse", json!("East")),
+            ("revision", json!(7)),
+            ("available", json!(4)),
+            ("extra", json!(true)),
+        ] {
+            let mut bad = stock.clone();
+            bad[key] = value;
+            assert!(stock_result(&body, &bad).is_err());
+        }
+        body["proposal"]["action"] = json!("inventory.reserve@1");
+        assert!(stock_result(&body, &stock).is_err());
+        Ok(())
     }
 
     #[tokio::test]
