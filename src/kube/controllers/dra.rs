@@ -18,7 +18,7 @@ pub(crate) const CLAIMS: &str = "resourceclaims";
 pub(crate) const POD_PROTECTION: &str = "resource.litek8s.dev/dra-pod-cleanup";
 pub(crate) const NAMESPACE_PROTECTION: &str = "resource.litek8s.dev/dra-namespace-cleanup";
 const CLAIM_PROTECTION: &str = "resource.kubernetes.io/delete-protection";
-const MAX_CLAIM_RESULTS: usize = 32;
+pub(crate) const MAX_CLAIM_RESULTS: usize = 32;
 const MAX_SEARCH_STEPS: usize = 10_000;
 
 fn list<'a>(v: &'a Value, path: &str) -> &'a [Value] {

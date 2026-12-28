@@ -4,7 +4,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::{quantity, resources};
+use super::{controllers::dra, quantity, resources};
 use super::store::Store;
 
 fn s<'a>(v: &'a Value, ptr: &str) -> &'a str {
@@ -101,14 +101,37 @@ fn pod_resource_nanos(pod: &Value, kind: &str, res: &str) -> i128 {
     }
 }
 
+const DEVICE_CLASS_SUFFIX: &str = ".deviceclass.resource.k8s.io/devices";
+
 fn pod_resource_key(resource: &str) -> Option<(&'static str, &str)> {
     match resource {
         "cpu" | "memory" | "ephemeral-storage" => Some(("requests", resource)),
         "requests.storage" => None,
-        name if name.contains(".storageclass.storage.k8s.io/") => None,
+        name if name.contains(".storageclass.storage.k8s.io/") || name.ends_with(DEVICE_CLASS_SUFFIX) => None,
         name => name.strip_prefix("requests.").map(|name| ("requests", name))
             .or_else(|| name.strip_prefix("limits.").map(|name| ("limits", name))),
     }
+}
+
+/// Charge the requested devices even before allocation. For alternatives,
+/// each class reserves the largest amount that any one choice could use.
+fn claim_devices(claim: &Value, class: &str) -> i128 {
+    let count = |choice: &Value| {
+        if choice["deviceClassName"] != class {
+            return 0;
+        }
+        match s(choice, "/allocationMode") {
+            "All" => dra::MAX_CLAIM_RESULTS as i128,
+            "" | "ExactCount" => i128::from(choice["count"].as_i64().unwrap_or(1).max(1)),
+            _ => 0,
+        }
+    };
+    claim.pointer("/spec/devices/requests").and_then(Value::as_array).into_iter().flatten().map(|request| {
+        // v1 has an exactly wrapper. Beta admission and older WAL entries
+        // have the same fields directly on the request.
+        request["firstAvailable"].as_array().and_then(|choices| choices.iter().map(count).max())
+            .unwrap_or_else(|| count(request.get("exactly").unwrap_or(request)))
+    }).sum()
 }
 
 /// Use nano-units for Pod resources and milli-units for counts and PVC storage.
@@ -128,6 +151,7 @@ fn usage_amount(quota: &Value, group: &str, plural: &str, obj: &Value, resource:
         return pod_resource_nanos(obj, kind, name);
     }
     match (group, plural, resource) {
+        (dra::GROUP, dra::CLAIMS, key) => key.strip_suffix(DEVICE_CLASS_SUFFIX).map_or(0, |class| claim_devices(obj, class) * 1000),
         ("", "services", "services.nodeports") => {
             let ports = obj.pointer("/spec/ports").and_then(Value::as_array).map_or(0, Vec::len);
             let count = match s(obj, "/spec/type") {
@@ -165,7 +189,9 @@ fn sources(resource: &str) -> Vec<(String, String)> {
         return vec![c];
     }
     let plain = |p: &str| vec![(String::new(), p.to_string())];
-    if resource.starts_with("services.") {
+    if resource.ends_with(DEVICE_CLASS_SUFFIX) {
+        vec![(dra::GROUP.into(), dra::CLAIMS.into())]
+    } else if resource.starts_with("services.") {
         plain("services")
     } else if resource.contains(".storageclass.storage.k8s.io/") || resource == "requests.storage" {
         plain("persistentvolumeclaims")
@@ -276,8 +302,53 @@ fn exceeded_by(store: &Store, group: &str, plural: &str, ns: &str, obj: &Value, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kube::controllers::dra::{CLAIMS, GROUP};
     use crate::kube::resources::NANOS_PER_MILLI;
+    use crate::kube::server::ApiState;
     use crate::kube::store::ObjectKey;
+
+    #[test]
+    fn resource_claim_quota_tracks_devices_before_allocation_and_releases_on_delete() -> anyhow::Result<()> {
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.enable_dra_for_test();
+        let quota = api.create_object("", "resourcequotas", Some("default"), json!({
+            "metadata": {"name": "devices"},
+            "spec": {"hard": {"count/resourceclaims.resource.k8s.io": "2", "gold.deviceclass.resource.k8s.io/devices": "1"}}
+        }))?;
+        let usage = || json!(used(api.store(), &quota));
+        let empty = json!({"count/resourceclaims.resource.k8s.io": "0", "gold.deviceclass.resource.k8s.io/devices": "0"});
+        assert_eq!(usage(), empty);
+        // The internal API accepts beta requests and stores them as v1.
+        let create = |name| api.create_object(GROUP, CLAIMS, Some("default"), json!({
+            "metadata": {"name": name},
+            "spec": {"devices": {"requests": [{"name": "gpu", "deviceClassName": "gold"}]}}
+        }));
+        create("first")?;
+        assert_eq!(usage(), json!({"count/resourceclaims.resource.k8s.io": "1", "gold.deviceclass.resource.k8s.io/devices": "1"}));
+        let err = create("second").expect_err("the device limit is tighter than the claim count");
+        assert!(err.is_forbidden() && err.message.contains("gold.deviceclass.resource.k8s.io/devices=1"), "{err}");
+        api.delete_named(GROUP, CLAIMS, "default", "first")?;
+        assert_eq!(usage(), empty);
+        create("second")?;
+        Ok(())
+    }
+
+    #[test]
+    fn resource_claim_quota_charges_worst_case_per_class_and_request() {
+        let claim = json!({"spec": {"devices": {"requests": [
+            {"name": "main", "exactly": {"deviceClassName": "gold", "count": 2}},
+            {"name": "backup", "firstAvailable": [
+                {"name": "a", "deviceClassName": "gold", "count": 3},
+                {"name": "b", "deviceClassName": "gold", "count": 1},
+                {"name": "c", "deviceClassName": "requests.gpu", "allocationMode": "All"}
+            ]}
+        ]}}});
+        let devices = |resource| usage_amount(&Value::Null, GROUP, CLAIMS, &claim, resource);
+        assert_eq!(devices("gold.deviceclass.resource.k8s.io/devices"), 5000);
+        assert_eq!(devices("requests.gpu.deviceclass.resource.k8s.io/devices"), 32000);
+        assert_eq!(devices("silver.deviceclass.resource.k8s.io/devices"), 0);
+        assert_eq!(format_usage("requests.gpu.deviceclass.resource.k8s.io/devices", 32000), "32");
+    }
 
     #[test]
     fn runtime_class_overhead_follows_pod_request_and_limit_rules() {
