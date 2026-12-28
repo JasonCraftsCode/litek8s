@@ -4,6 +4,8 @@
 
 **28 December 2026 · Experimental.** A private litek8s installation ran the management and trusted HTTP trials. A reviewed reservation settled three units and one synthetic charge of 42 millionths. The tested site exceeds the proposed memory allowance. Keep protected execution disabled outside the qualified fixture. The tests used disposable identities, stock and repositories. They did not contact a paid model, publish to a public forge or operate a user's cluster.
 
+[Commit index](../bench/results/2026-12-28-spec17-actors/commits.tsv) · [Evidence and reproduction](../bench/results/2026-12-28-spec17-actors/README.md) · [Final test run](../bench/results/2026-12-28-spec17-actors/final.json)
+
 ## Review by milestone
 
 The dedicated branch starts at `dabba892`. The design snapshots are `35ff0dad` and `8c19b911`. Use `git log --reverse --oneline dabba892..HEAD` to inspect the individual changes. The extension has its own workspace and lockfile. It adds no runtime code to litek8s.
@@ -63,6 +65,8 @@ The [ten-second sample](../bench/results/2026-12-28-spec17-actors/fedora/97cf0c6
 In the [corrected rerun](../bench/results/2026-12-28-spec17-actors/fedora/956f931d/live/reserve.txt) the runner fenced immediately and accepted a later signed observation of the outcome. Both reservation and [lookup](../bench/results/2026-12-28-spec17-actors/fedora/956f931d/live/lookup.txt) reached `cleaned/succeeded`. [Revocation during review](../bench/results/2026-12-28-spec17-actors/fedora/956f931d/live/pending.txt) reached `cleaned/cancelled`. Each cleanup required independent destruction evidence. [Drain inspection](../bench/results/2026-12-28-spec17-actors/fedora/956f931d/live/verified-drain.txt) found no Jobs, worker Pods or live assignments with execution rights. [Removal](../bench/results/2026-12-28-spec17-actors/fedora/956f931d/live/removal.txt) deleted 39 dedicated resources and retained encrypted volumes. [Final checks](../bench/results/2026-12-28-spec17-actors/fedora/956f931d/live/post.txt) verified the API, DNS and independent applications.
 
 A separate four-vCPU, 2 GiB x86_64 guest completed [three management trials](../bench/results/2026-12-28-spec17-actors/fedora/956f931d/management/summary.json). Coordinator median PSS was 31,866 KiB idle and 32,535 KiB after cancellation. [Local accounting](../bench/results/2026-12-28-spec17-actors/fedora/73ff7d10/accounting.json) measured 11.781 ms p95 for the committed claim. All 3,000 operations settled. [Upgrade and rollback](../bench/results/2026-12-28-spec17-actors/fedora/956f931d/lifecycle.json) used two different binaries. The [native core builds](../bench/results/2026-12-28-spec17-actors/core-darwin-arm64.json) changed only after embedding the observability guide in MCP. A matched Linux PGO performance comparison of the core remains outstanding.
+
+The later [Fedora](../bench/results/2026-12-28-spec17-actors/fedora/d637a1a7/checks.json) and [arm64](../bench/results/2026-12-28-spec17-actors/checks-linux-arm64.json) checks covered 262 Rust tests and two policy example tests. The [Fedora client trial](../bench/results/2026-12-28-spec17-actors/fedora/d637a1a7/runner-linux.json) measured 7,008 KiB PSS with kube-rs and 4,368 KiB with Hyper. The former reused one TLS connection for twelve requests and the latter opened twelve. The runner retains kube-rs. Standalone client binaries cannot establish the savings of a complete runner change.
 
 ## Reproduction and rollback
 
