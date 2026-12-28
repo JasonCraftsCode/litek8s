@@ -189,3 +189,15 @@ The DRA consumer writes its Pod UID to a CSI volume on lk2. The device
 plugin test allocates devices on that worker and restarts its agent. After
 claim handoff the next DRA consumer must read the same bytes. Keep this
 larger fixture separate from the small-host idle measurements.
+
+For matched upstream cases use `compat/conformance_runner.py --non-conformance`
+with identical named suites and seeds on A and B. Set an explicit
+`KUBECONFIG` for each local Spec 12 fixture. For A only, export
+`SPEC12_REQUIRE_PLUGINS=1` before provisioning, then pass
+`--spec18-baseline "$BASE" --revision 6524ecf1dc68635fbc8d5d74c65fd371bd8aaa8a`
+to the runner with the same absolute `BENCH_WORK`. A lacks capability
+annotations, so the preflight checks the live binaries, flags, sockets,
+DRA annotations and owned CSINodes instead. For B omit those overrides.
+Use the bundled fixture for `csi-absent` and for the upstream `dra` suite
+that installs its own driver. Use the CSI profile with
+`SPEC12_CSI_DEFAULT=1` for hostpath and the containerd profile for CRI.

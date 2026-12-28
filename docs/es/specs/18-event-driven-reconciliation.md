@@ -192,3 +192,15 @@ prueba del plugin de dispositivos asigna dispositivos en ese nodo y reinicia
 su agente. Tras el traspaso, el siguiente consumidor DRA debe leer los
 mismos bytes. Mantén esta prueba de mayor tamaño separada de las mediciones
 en reposo de la máquina pequeña.
+
+Para comparar casos de Kubernetes usa `compat/conformance_runner.py --non-conformance`
+con las mismas selecciones y semillas en A y B. Define `KUBECONFIG`
+explícitamente para cada entorno local de la Spec 12. Solo para A, exporta
+`SPEC12_REQUIRE_PLUGINS=1` antes de crear el entorno y pasa
+`--spec18-baseline "$BASE" --revision 6524ecf1dc68635fbc8d5d74c65fd371bd8aaa8a`
+al ejecutor con el mismo `BENCH_WORK` absoluto. A carece de las anotaciones
+de capacidades. La comprobación valida los binarios en ejecución, opciones,
+sockets, anotaciones DRA y propietarios de los CSINodes. Omite esas opciones
+en B. Usa el entorno básico para `csi-absent` y para la selección `dra`
+que instala su propio controlador. Usa el perfil CSI con
+`SPEC12_CSI_DEFAULT=1` para hostpath y el perfil containerd para CRI.

@@ -265,6 +265,44 @@ class ProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "capabilities"):
             nonconformance.check_fixture("bundled", self.nodes, self.get)
 
+    def test_unexpected_device_resource_fails_the_empty_inventory(self):
+        self.node["status"]["allocatable"] = {"example.com/resource": "2"}
+        with self.assertRaisesRegex(ValueError, "extended resource"):
+            nonconformance.check_fixture("bundled", self.nodes, self.get)
+
+    def test_spec18_baseline_checks_binary_node_uids_and_csi_reports(self):
+        ids = {f"lk{n}": f"node-{n}" for n in range(1, 4)}
+        nodes = [{"status": self.node["status"], "metadata": {
+            "name": name, "uid": uid, "annotations": {"resource.litek8s.dev/dra-node": "true"},
+        }} for name, uid in ids.items()]
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"BENCH_WORK": tmp}, clear=True):
+            root = Path(tmp)
+            binary = root / "litek8s"
+            binary.write_bytes(b"test")
+            (root / "spec12-profile").write_text("bundled\n")
+            (root / "spec12-cluster.uid").write_text("cluster\n")
+            args = ("bundled", nodes, lambda *_: {"metadata": {"uid": "cluster"}},
+                    root / "spec12.kubeconfig", binary, root)
+            with patch.object(nonconformance.subprocess, "check_output", return_value="stale"):
+                with self.assertRaisesRegex(ValueError, "binary"):
+                    nonconformance.baseline_nodes(*args)
+            with patch.object(nonconformance.subprocess, "check_output", return_value=runner.sha256(binary)) as ssh:
+                self.assertEqual(nonconformance.baseline_nodes(*args), ids)
+                self.assertEqual(ssh.call_count, 3)
+            (root / "spec12-cluster.uid").write_text("other\n")
+            with self.assertRaisesRegex(ValueError, "cluster identity"):
+                nonconformance.baseline_nodes(*args)
+        with self.assertRaisesRegex(ValueError, "CSINode"):
+            nonconformance.check_fixture("bundled", nodes, self.get, ids)
+        self.registrations = [{"metadata": {"name": name, "ownerReferences": [{"kind": "Node", "uid": uid}]},
+                               "spec": {"drivers": []}} for name, uid in ids.items()]
+        nonconformance.check_fixture("bundled", nodes, self.get, ids)
+        with self.assertRaisesRegex(ValueError, "capabilities"):
+            nonconformance.check_fixture("bundled", nodes, self.get)
+        nodes[0]["metadata"]["uid"] = "replaced"
+        with self.assertRaisesRegex(ValueError, "baseline node identity"):
+            nonconformance.check_fixture("bundled", nodes, self.get, ids)
+
     def test_requires_explicit_cluster_and_immutable_selection(self):
         base = ["runner", "--non-conformance", "bundled-regressions"]
         for options in ([], ["--list-only", "--focus", "anything"], ["--list-only", "--skip", "one"],
