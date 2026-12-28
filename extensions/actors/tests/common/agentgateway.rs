@@ -1,0 +1,283 @@
+//! Requires the exact upstream release. Only loopback listeners and temporary
+//! credentials are used. Never resolve a gateway from PATH or a cluster.
+use super::*;
+use std::{
+    path::Path,
+    process::{Child, Command, Stdio},
+};
+
+struct Listener(Child);
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn launch(dir: &Path, proxy: SocketAddr, signer: SocketAddr) -> Result<Listener> {
+    let binary = PathBuf::from(
+        std::env::var_os("ACTORS_AGENTGATEWAY")
+            .context("set ACTORS_AGENTGATEWAY to a pinned release")?,
+    )
+    .canonicalize()?;
+    let expected = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "90351959e1d9ebf8f78eec915ea15100ef1d90eac2cbae5bb764e55aba5ce945",
+        ("linux", "x86_64") => "69ed119d794b772eaeab84e7384043a8557c3b336c7a1988284ad682549bb191",
+        _ => anyhow::bail!("unqualified gateway platform"),
+    };
+    ensure!(
+        hex::encode(Sha256::digest(fs::read(&binary)?)) == expected,
+        "unverified binary"
+    );
+    let gateway = Path::new(env!("CARGO_MANIFEST_DIR")).join("gateway");
+    let config = dir.join("agentgateway.json");
+    let script = r#"
+from configure import listener, verify, render, main
+from pathlib import Path
+import contextlib,io,json,sys
+binary,digest,folder,port,signer=sys.argv[1:]
+verify(Path(binary),digest)
+site=json.loads(Path('../deploy/site.example.json').read_bytes())
+site['placement'].update(clusterUid='cluster',namespaceUid='jobs')
+site['existingBridge']=render(site,'bridge')['startupConfig']
+plan=Path(folder)/'site.json'
+plan.write_text(json.dumps(site))
+sys.argv=['configure.py','--site',str(plan),'--keys',folder,'--binary',binary,'--sha256',digest,'--signer-port','19444']
+with contextlib.redirect_stdout(io.StringIO()) as output:
+    main()
+checked=json.loads(output.getvalue())
+assert checked['gateways']['actors']['bindAddress']=='10.42.0.1'
+assert checked['routes'][0]['backends'][0]['host']=='127.0.0.1:19444'
+cfg=listener(Path(folder),'127.0.0.1',int(port),int(signer),'inventory','actors-jobs')
+# A long refill interval makes the denial deterministic under slow test hosts.
+cfg['routes'][0]['policies']['localRateLimit']=[dict(maxTokens=12,tokensPerFill=1,fillInterval='60s')]
+print(json.dumps(cfg))
+"#;
+    let output = Command::new("python3")
+        .current_dir(gateway)
+        .args(["-B", "-c", script])
+        .arg(&binary)
+        .arg(expected)
+        .arg(dir)
+        .arg(proxy.port().to_string())
+        .arg(signer.port().to_string())
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "gateway renderer failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::write(&config, &output.stdout)?;
+    let mut run = Command::new(binary);
+    run.current_dir(dir)
+        .env_clear()
+        .env("HOME", dir)
+        .arg("-f")
+        .arg(config);
+    let checked = run.arg("--validate-only").output()?;
+    ensure!(
+        checked.status.success(),
+        "validation failed: {} {}",
+        String::from_utf8_lossy(&checked.stderr),
+        String::from_utf8_lossy(&checked.stdout)
+    );
+    let log = fs::File::create(dir.join("gateway.log"))?;
+    let child = Command::new(run.get_program())
+        .env_clear()
+        .env("HOME", dir)
+        .current_dir(dir)
+        .args(["-f", "agentgateway.json"])
+        .stdin(Stdio::null())
+        .stderr(log.try_clone()?)
+        .stdout(log)
+        .spawn()?;
+    let mut gateway = Listener(child);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            ensure!(gateway.0.try_wait()?.is_none(), "gateway exited at startup");
+            if TcpStream::connect(proxy).await.is_ok() {
+                return Ok(gateway);
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("gateway did not bind")?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_gateway_to_private_inventory() -> Result<()> {
+    let site = Site::new()?;
+    let dir = site.dir.path();
+    let inventory = site.inventory().await?;
+    let proxy = free_port()?;
+    let signer = free_port()?;
+    let mut bridge = Bridge::new()?;
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?.serialize_pem();
+    fs::write(dir.join("signing.pem"), &key)?;
+    bridge.signer = EncodingKey::from_ec_pem(key.as_bytes())?;
+    let mut jwk = json!(Jwk::from_encoding_key(&bridge.signer, Algorithm::ES256)?);
+    jwk["kid"] = json!("bridge");
+    bridge.keys = json!({"keys":[jwk]});
+    site.config("cluster-jwks.json", bridge.cluster.clone())?;
+    let journal = Journal::open(&dir.join("orders.db"))?;
+    journal.enroll(&Authority::fixture(
+        &serde_json::from_str::<Value>(CASES)?["fixture"],
+        Engine::Cel,
+    )?)?;
+    let writer = Arc::new(Mutex::new(journal));
+    let db = writer.clone();
+    let url = site
+        .protected(&bridge, &inventory, move |path, body| {
+            db.lock().unwrap().write("shop-8", now(), |s| {
+                if path == OP {
+                    let op = s.propose(
+                        "op41",
+                        "user/ana",
+                        serde_json::from_value(body["proposal"].clone())?,
+                        "a",
+                    )?;
+                    return Ok((if op.status == "pending" { 202 } else { 200 }, op.preview()));
+                }
+                let mut op = s.get("op41")?;
+                if path.ends_with("/claim") {
+                    let proposal = serde_json::from_value(body["proposal"].clone())?;
+                    if s.claim(&mut op, &proposal, "a", Gate::Immediate)? {
+                        return Ok((200, json!({"issued":true,"order":op.order()})));
+                    }
+                    return Ok((200, op.status()));
+                }
+                ensure!(
+                    path.ends_with("/receipts") && s.receipt(&mut op, &body)?,
+                    "unexpected receipt"
+                );
+                Ok((200, op.status()))
+            })
+        })
+        .await?;
+    let internal: Value = serde_json::from_slice(&fs::read(dir.join("coordinator-tls.json"))?)?;
+    let endpoint = |url: &str, client: &str| json!({"url":url,"ca":"ca.pem","identity":format!("{client}.pem")});
+    let mut leaf = site.enroll("agentgateway", "gateway")?;
+    leaf["subject"] = json!("service/agentgateway");
+    let tls = site.tls("bridge", signer, json!([leaf]))?;
+    let pem = fs::read_to_string(dir.join("agentgateway.pem"))?;
+    let (cert, key) = pem
+        .split_once("-----BEGIN PRIVATE KEY-----")
+        .context("expected PKCS#8")?;
+    fs::write(dir.join("agentgateway.pem"), cert)?;
+    fs::write(
+        dir.join("agentgateway.key"),
+        format!("-----BEGIN PRIVATE KEY-----{key}"),
+    )?;
+    for (input, output) in [
+        ("ca.pem", "signer-ca.pem"),
+        ("server.pem", "listener.pem"),
+        ("key.pem", "listener.key"),
+    ] {
+        fs::copy(dir.join(input), dir.join(output))?;
+    }
+    let cfg=site.config("adapter.json",json!({"tlsConfig":tls,"tenant":"shop-8","gateway":"service/agentgateway",
+        "placement":bridge.assignment.placement,"clusterKeys":"cluster-jwks.json","signingKey":"signing.pem","keyId":"bridge",
+        "coordinator":endpoint(&format!("https://{}",internal["internalListen"].as_str().unwrap()),"ready"),
+        "connector":endpoint(url.strip_suffix(OP).unwrap(),"gateway")}))?;
+    let adapter = tokio::spawn(async move { gateway::run(&cfg).await });
+    let stop = adapter.abort_handle();
+    wait_ready(signer, adapter).await?;
+    let listener = launch(dir, proxy, signer).await?;
+    let client = site.client("ready")?;
+    let target = format!("https://{proxy}{OP}");
+    let submit = || client.post(&target).bearer_auth(&bridge.projection);
+    let status = json!({"attempt":"a"});
+    for call in [
+        client.post(&target),
+        client.post(&target).bearer_auth("wrong"),
+    ] {
+        let response = call.json(&status).send().await?;
+        ensure!(
+            matches!(response.status().as_u16(), 401 | 403),
+            "missing token accepted: {}",
+            response.status()
+        );
+    }
+    let ready = submit()
+        .header("x-actor", "fake")
+        .header("impersonate-user", "untrusted")
+        .json(&status)
+        .send()
+        .await?;
+    ensure!(
+        ready.status() == 200,
+        "gateway readiness status {}",
+        ready.status()
+    );
+    assert_eq!(ready.json::<Value>().await?, json!({"ready":true}));
+    let forged = json!({"attempt":"a","projection":bridge.projection,"request":status});
+    assert_eq!(submit().json(&forged).send().await?.status(), 403);
+    let direct = client
+        .post(format!("https://{signer}{OP}"))
+        .bearer_auth(&bridge.projection)
+        .json(&status)
+        .send()
+        .await?;
+    assert!(direct.status().is_client_error());
+    // A valid proxy session and previously accepted JWT cannot survive
+    // withdrawal at the independent signer.
+    let (_, rotated) = super::key("cluster")?;
+    site.config("cluster-jwks.json", rotated)?;
+    assert_eq!(submit().json(&status).send().await?.status(), 403);
+    site.config("cluster-jwks.json", bridge.cluster.clone())?;
+    let mut request = bridge.signed(false)?;
+    request.as_object_mut().unwrap().remove("assertion");
+    assert_eq!(submit().json(&request).send().await?.status(), 202);
+    let pending = submit()
+        .json(&request)
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    assert_eq!(pending["operationId"], "op41");
+    writer.lock().unwrap().write("shop-8", now(), |s| {
+        let mut op = s.get("op41")?;
+        let (rev, digest) = (op.revision, op.digest.clone());
+        ensure!(
+            s.decide(&mut op, "user/lee", rev, &digest, "approve", true)?,
+            "independent approval"
+        );
+        Ok(())
+    })?;
+    request["operationId"] = json!("op41");
+    let settled = submit()
+        .json(&request)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(settled["status"], "completed");
+    assert!(settled.get("assertion").is_none());
+    writer.lock().unwrap().write("shop-8", now(), |s| {
+        assert_eq!(
+            s.balance("op41")?,
+            json!({"claims":1,"heldMicros":0,"spentMicros":42,"heldUnits":0,"settledUnits":3})
+        );
+        Ok(())
+    })?;
+    Queue::cancel(&bridge.db.lock().unwrap(), "shop-8", "r")?;
+    assert_eq!(submit().json(&status).send().await?.status(), 403);
+    let mut throttled = false;
+    for _ in 0..10 {
+        if submit().json(&status).send().await?.status() == 429 {
+            throttled = true;
+            break;
+        }
+    }
+    ensure!(throttled, "missing listener rate limit");
+    drop(listener);
+    assert!(submit().json(&status).send().await.is_err());
+    stop.abort();
+    ensure!(
+        !fs::read_to_string(dir.join("gateway.log"))?.contains(&bridge.projection),
+        "projection in logs"
+    );
+    Ok(())
+}

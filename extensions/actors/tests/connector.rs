@@ -1,5 +1,8 @@
 //! Synthetic loopback trial. All keys, listeners and databases belong to the
 //! individual test. No installed cluster or ambient certificate is consulted.
+#[cfg(feature = "agentgateway-trial")]
+#[path = "common/agentgateway.rs"]
+mod agentgateway;
 #[path = "common/management.rs"]
 mod management;
 use anyhow::{Context, Result, ensure};
@@ -37,8 +40,8 @@ impl Site {
         fs::write(dir.path().join("ca.pem"), root.pem())?;
         let ca = Issuer::new(params, key);
         let server_key = KeyPair::generate()?;
-        let server =
-            CertificateParams::new(vec!["127.0.0.1".into()])?.signed_by(&server_key, &ca)?;
+        let server = CertificateParams::new(vec!["127.0.0.1".into(), "localhost".into()])?
+            .signed_by(&server_key, &ca)?;
         fs::write(dir.path().join("server.pem"), server.pem())?;
         fs::write(dir.path().join("key.pem"), server_key.serialize_pem())?;
         Ok(Self { dir, ca })
@@ -317,12 +320,14 @@ impl Site {
     fn coordinator_tls(&self) -> Result<(SocketAddr, SocketAddr, PathBuf)> {
         let mgmt = free_port()?;
         let internal = free_port()?;
+        let mut verifier = self.enroll("verifier", "verifier")?;
+        verifier["subject"] = json!("service/verifier");
         let cfg=self.config("coordinator-tls.json",json!({
             "listen":mgmt,"internalListen":internal,"allowedHosts":[mgmt.to_string(),internal.to_string()],
             "allowedOrigins":[],"enrollmentDb":"owners.db","serverCert":"server.pem","serverKey":"key.pem",
             "clientCa":"ca.pem","identities":[self.enroll("operator","operator")?,self.enroll("owner","owner")?,
                 self.enroll("claims","connector")?,self.enroll("close","recovery")?,
-                self.enroll("ready","gateway")?,self.enroll("jobs","runner")?]}))?;
+                self.enroll("ready","gateway")?,self.enroll("jobs","runner")?,verifier]}))?;
         Ok((mgmt, internal, cfg))
     }
 
@@ -339,6 +344,23 @@ impl Site {
         let keys = bridge.keys.clone();
         let task = tokio::spawn(async move {
             api::serve(&cfg, move |caller, method, path, mut body| {
+                if path == "/v1alpha1/attempts/a/readiness" && caller.subject == "ready" {
+                    let result = gateway::readiness(
+                        &db.lock().unwrap(),
+                        "shop-8",
+                        "a",
+                        body["projection"]
+                            .as_str()
+                            .context("missing readiness assertion")?,
+                        &keys,
+                        now(),
+                    );
+                    return Ok(match result {
+                        Ok(Some(assignment)) => (200, json!(assignment)),
+                        Ok(None) => (503, json!({"reason":"unready"})),
+                        Err(_) => (403, json!({"reason":"invalid_projection"})),
+                    });
+                }
                 if path == OP || path.ends_with("/claim") {
                     let assertion = body
                         .as_object_mut()

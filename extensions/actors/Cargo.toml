@@ -9,6 +9,11 @@ description = "Independent actor coordinator, runner and synthetic inventory tri
 
 [workspace]
 
+[features]
+# Requires the pinned Agentgateway release and Python. The explicit matrix
+# run must fail when either prerequisite is missing.
+agentgateway-trial = []
+
 [dependencies]
 anyhow = "1"
 axum = "0.8"
