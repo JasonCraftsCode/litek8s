@@ -59,6 +59,13 @@ enum Command {
         #[arg(long, requires = "node_sha256")]
         sdk_sha256: Option<String>,
     },
+    /// Deliver a verified witness snapshot to one pinned hint or billing receiver.
+    Relay {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        evidence: PathBuf,
+    },
     /// Mirror one evidence page and acknowledge reservations, or verify a local export.
     Witness {
         #[arg(long)]
@@ -137,6 +144,9 @@ async fn run() -> Result<()> {
             node_sha256,
             sdk_sha256,
         } => harness::pi::trial(&node, &sdk, node_sha256.as_deref(), sdk_sha256.as_deref())?,
+        Command::Relay { config, evidence } => {
+            litek8s_actors::relay::run(&config, &evidence).await?
+        }
         Command::Witness { config, export } => {
             litek8s_actors::witness::run(&config, export).await?
         }

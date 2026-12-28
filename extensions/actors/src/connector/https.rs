@@ -38,13 +38,16 @@ fn origin(url: &str) -> Result<String> {
 
 impl Peer {
     pub fn open(base: &Path, endpoint: Endpoint) -> Result<Self> {
+        Ok(Self::pinned(base, endpoint)?.0)
+    }
+    pub(crate) fn pinned(base: &Path, endpoint: Endpoint) -> Result<(Self, String)> {
         let origin = origin(&endpoint.url)?;
         let pem =
             std::fs::read(base.join(endpoint.identity)).context("read actor client identity")?;
         let leaf = CertificateDer::from_pem_slice(&pem).context("missing client leaf")?;
-        let roots = Certificate::from_pem_bundle(
-            &std::fs::read(base.join(endpoint.ca)).context("read actor trust roots")?,
-        )?;
+        let ca = std::fs::read(base.join(endpoint.ca)).context("read actor trust roots")?;
+        let roots = Certificate::from_pem_bundle(&ca)?;
+        let pin = crate::contract::digest(&(&origin, &ca, leaf.as_ref()))?;
         ensure!(!roots.is_empty(), "empty actor trust store");
         let client = Client::builder()
             .https_only(true)
@@ -62,11 +65,14 @@ impl Peer {
             .timeout(Duration::from_millis(1400))
             .build()
             .context("configure actor mTLS client")?;
-        Ok(Self {
-            origin,
-            client,
-            leaf,
-        })
+        Ok((
+            Self {
+                origin,
+                client,
+                leaf,
+            },
+            pin,
+        ))
     }
 
     pub fn same_origin(&self, other: &Peer) -> bool {

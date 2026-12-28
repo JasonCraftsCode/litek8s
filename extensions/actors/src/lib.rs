@@ -16,6 +16,7 @@ pub mod pilot;
 pub mod pods;
 pub mod policy;
 pub mod rehearsal;
+pub mod relay;
 pub mod runner;
 pub mod store;
 pub mod witness;
