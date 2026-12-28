@@ -1,0 +1,104 @@
+{
+  "benchmark": "native-inventory-v1",
+  "os": "linux",
+  "arch": "x86_64",
+  "profile": "release",
+  "assignments": 19,
+  "warmupPerCatalog": 38,
+  "rounds": 200,
+  "bothLoadedIdle": {
+    "seconds": 60,
+    "rssKiB": {
+      "count": 60,
+      "p50": 11192,
+      "p95": 11192,
+      "p99": 11192,
+      "max": 11192
+    },
+    "pssKiB": {
+      "count": 60,
+      "p50": 11180,
+      "p95": 11180,
+      "p99": 11180,
+      "max": 11180
+    }
+  },
+  "catalogs": [
+    {
+      "authority": "cel",
+      "format": "cel-policy-yaml",
+      "catalogDigest": "132f7d7ef82ba6f1f93421963ee6585b11eabe273a1e2c8d6993fad7ff2c6198",
+      "revision": 27,
+      "compactJsonBytes": 6239,
+      "firstLoadNs": 1451291,
+      "reloadNs": {
+        "count": 30,
+        "p50": 1006370,
+        "p95": 1149279,
+        "p99": 1313733,
+        "max": 1313733
+      },
+      "evaluationNs": {
+        "all": {
+          "count": 7600,
+          "p50": 18009,
+          "p95": 19903,
+          "p99": 27759,
+          "max": 45763
+        },
+        "allow": {
+          "count": 3800,
+          "p50": 18204,
+          "p95": 19729,
+          "p99": 26177,
+          "max": 45763
+        },
+        "deny": {
+          "count": 3800,
+          "p50": 17590,
+          "p95": 25329,
+          "p99": 28287,
+          "max": 37126
+        }
+      }
+    },
+    {
+      "authority": "cedar",
+      "format": "cedar-text",
+      "catalogDigest": "63529f3ac3b8c2368189b2dc5135341df506a593aefd7e34fef296076c9e50cd",
+      "revision": 27,
+      "compactJsonBytes": 6663,
+      "firstLoadNs": 6934424,
+      "reloadNs": {
+        "count": 30,
+        "p50": 3257347,
+        "p95": 3370130,
+        "p99": 3392649,
+        "max": 3392649
+      },
+      "evaluationNs": {
+        "all": {
+          "count": 7600,
+          "p50": 314205,
+          "p95": 337458,
+          "p99": 345030,
+          "max": 404546
+        },
+        "allow": {
+          "count": 3800,
+          "p50": 319491,
+          "p95": 340121,
+          "p99": 347819,
+          "max": 404546
+        },
+        "deny": {
+          "count": 3800,
+          "p50": 309647,
+          "p95": 329494,
+          "p99": 340456,
+          "max": 361861
+        }
+      }
+    }
+  ]
+}

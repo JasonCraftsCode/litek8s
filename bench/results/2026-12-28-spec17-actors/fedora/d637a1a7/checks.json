@@ -1,0 +1,179 @@
+{
+  "host": {
+    "os": "Fedora Linux 45 (Workstation Edition)",
+    "kernel": "7.3.9-300.fc45.x86_64",
+    "arch": "x86_64",
+    "target": "x86_64-unknown-linux-musl",
+    "rust": "rustc 1.99.0 (b940084d7 2026-09-28)",
+    "cargo": "cargo 1.99.0 (5f94df478 2026-08-27)",
+    "python": "3.15.3",
+    "openssl": "OpenSSL 4.0.4 1 Dec 2026 (Library: OpenSSL 4.0.4 1 Dec 2026)",
+    "tls13": true,
+    "smapsRollup": true,
+    "network": "isolated loopback only",
+    "cargoOffline": true,
+    "availableCpus": 28
+  },
+  "notes": [
+    "Offline builds used a warmed target cache in a fresh private staging tree. Default and repository tests used standard parallelism. Compilation and checks finished before measuring.",
+    "The policy example and CI script were the only two source files changed for d637a1a7. The test suite was run on 1dd1177e. Only the policy release example was rebuilt on d637a1a7.",
+    "No ETXTBSY surfaced in test output. Internal busy-file retry counts were not instrumented. The retry behavior itself has a dedicated deterministic test."
+  ],
+  "1dd1177e": {
+    "files": 254,
+    "sourceSha256": "008300343a65a7aa3bd6821db6773bfa789165d2f00d61281f746f2270e94757",
+    "deltaSha256": "e8aae681c18b0a7ae776d38f62f613e71003a88b2c91b5aa17c8cb66323149f5",
+    "checks": {
+      "default": {
+        "command": "dev/cargo test --locked",
+        "startUTC": "2026-12-28T10:17:48Z",
+        "endUTC": "2026-12-28T10:19:20Z",
+        "exit": 0,
+        "warningCount": 0,
+        "unusedContext": false,
+        "visibleETXTBSY": false,
+        "nestedPassesExcluded": 1,
+        "passed": 262,
+        "failed": 0,
+        "ignored": 0,
+        "filtered": 0,
+        "testThreads": "default parallel"
+      },
+      "policy-test": {
+        "command": "dev/cargo test --locked --example policy-bench",
+        "startUTC": "2026-12-28T10:19:20Z",
+        "endUTC": "2026-12-28T10:19:26Z",
+        "exit": 0,
+        "warningCount": 0,
+        "unusedContext": false,
+        "visibleETXTBSY": false,
+        "passed": 2,
+        "failed": 0,
+        "ignored": 0,
+        "filtered": 0,
+        "testSeconds": 0.13
+      },
+      "repository-1": {
+        "command": "dev/cargo test --locked --lib pilot::repository",
+        "startUTC": "2026-12-28T10:19:26Z",
+        "endUTC": "2026-12-28T10:19:28Z",
+        "exit": 0,
+        "warningCount": 0,
+        "unusedContext": false,
+        "visibleETXTBSY": false,
+        "passed": 12,
+        "failed": 0,
+        "ignored": 0,
+        "filtered": 197,
+        "testThreads": "default parallel",
+        "testSeconds": 1.74
+      },
+      "repository-2": {
+        "command": "dev/cargo test --locked --lib pilot::repository",
+        "startUTC": "2026-12-28T10:19:28Z",
+        "endUTC": "2026-12-28T10:19:31Z",
+        "exit": 0,
+        "warningCount": 0,
+        "unusedContext": false,
+        "visibleETXTBSY": false,
+        "passed": 12,
+        "failed": 0,
+        "ignored": 0,
+        "filtered": 197,
+        "testThreads": "default parallel",
+        "testSeconds": 1.66
+      },
+      "repository-3": {
+        "command": "dev/cargo test --locked --lib pilot::repository",
+        "startUTC": "2026-12-28T10:19:31Z",
+        "endUTC": "2026-12-28T10:19:33Z",
+        "exit": 0,
+        "warningCount": 0,
+        "unusedContext": false,
+        "visibleETXTBSY": false,
+        "passed": 12,
+        "failed": 0,
+        "ignored": 0,
+        "filtered": 197,
+        "testThreads": "default parallel",
+        "testSeconds": 1.34
+      },
+      "build": {
+        "command": "dev/cargo build --offline --release --locked --example runner-kube --example runner-hyper --example policy-bench",
+        "startUTC": "2026-12-28T10:17:49Z",
+        "endUTC": "2026-12-28T10:19:40Z",
+        "exit": 0,
+        "warningCount": 0,
+        "unusedContext": false,
+        "visibleETXTBSY": false
+      }
+    },
+    "exampleSha256": {
+      "runner-kube": "9ba94700e0d99388cd2e94d1feca517784dbdfd45406cc8bb26a39aa808f8d3a",
+      "runner-hyper": "03b1569d4711d46b0efd34270e81eaf190259a84ad27c85279906324675d8c43",
+      "policy-bench": "e88cf3d83270f761b561dc12a7ec03521386049584628a4752a1739c58ca879c"
+    },
+    "repeatedRepositoryTests": [
+      "pilot::repository::evidence::tests::signed_host_evidence_is_bound_to_build_and_teardown",
+      "pilot::repository::git::only_a_busy_unexecuted_copy_can_retry_and_it_must_still_match",
+      "pilot::repository::tests::altered_cached_receipt_is_rejected_before_pull_request_issue",
+      "pilot::repository::tests::changed_base_or_approval_fences_snapshot_and_patch",
+      "pilot::repository::tests::drops_both_responses_and_opens_one_pull_request",
+      "pilot::repository::tests::fake_forge_rejects_an_unenrolled_connector",
+      "pilot::repository::tests::pin_is_required_before_git_can_run",
+      "pilot::repository::tests::reads_and_stages_exactly_one_blob_without_moving_main",
+      "pilot::repository::tests::review_is_fenced_before_issue_and_replay_cannot_replace_it",
+      "pilot::repository::tests::revoked_review_fences_reads_edits_and_preview_across_reconnect",
+      "pilot::repository::tests::unresolved_write_is_never_retried_even_when_conflict_disappears",
+      "pilot::repository::tests::wrong_head_and_exhausted_ceiling_block_pull_request"
+    ]
+  },
+  "d637a1a7": {
+    "files": 254,
+    "sourceSha256": "3607c2b590476e3c9af95230579bd110154a65dab38c8e9f9b377a19bb3e3aa0",
+    "deltaSha256": "023ef54791dc2fb24e733923eec36334fd0bb290a3cf965366f15d77ca5a81a2",
+    "changed": [
+      "ci/check.sh",
+      "examples/policy-bench.rs"
+    ],
+    "stackBytes": 8388608,
+    "checks": {
+      "policy-rebuild": {
+        "command": "dev/cargo build --offline --release --locked --example policy-bench",
+        "startUTC": "2026-12-28T10:19:44Z",
+        "endUTC": "2026-12-28T10:20:19Z",
+        "exit": 0,
+        "warningCount": 0,
+        "unusedContext": false,
+        "visibleETXTBSY": false
+      }
+    },
+    "exampleSha256": {
+      "policy-bench": "dfebbf2d45d9c8b03ef796221d88f34fa721f31b8aefc9d4461e08a95f85277f"
+    }
+  },
+  "measurements": {
+    "runner": {
+      "command": "python3 -IB trials/runner-client/run.py $EXAMPLES --idle-seconds 60",
+      "startUTC": "2026-12-28T10:20:19Z",
+      "endUTC": "2026-12-28T10:22:20Z",
+      "exit": 0,
+      "stderrBytes": 0,
+      "binarySource": "1dd1177e",
+      "harnessUnchanged": true,
+      "matchedRequestMethodsAndCounts": true,
+      "scope": "Synthetic loopback TLS server only. No Kubernetes cluster or credentials from a live site.",
+      "rawSha256": "b40612db0b3ea2185e92a2d9cb8d95f17fbe9f6d67e879d8295f501bef042244"
+    },
+    "policy": {
+      "command": "$EXAMPLES/policy-bench --idle-seconds 60",
+      "startUTC": "2026-12-28T10:22:20Z",
+      "endUTC": "2026-12-28T10:23:23Z",
+      "exit": 0,
+      "stderrBytes": 0,
+      "binarySource": "d637a1a7",
+      "scope": "Both native catalogs resident. Idle memory is shared across the two catalogs. No provider, network or journal.",
+      "rawSha256": "36129e7aa92b932189cc46a54c9995284a6e7ec4896cd256e12f967e390f8e64"
+    }
+  }
+}
