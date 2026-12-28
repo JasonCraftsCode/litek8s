@@ -1,0 +1,47 @@
+# Verificador del sitio para Jobs protegidos
+
+[English](verifier.md) · [Ensayo del sitio](README.es.md) · [Agentgateway](../gateway/README.es.md)
+
+Ejecuta una instancia independiente de `site-verifier` en el servidor Linux bajo control del administrador del clúster. Mantén la clave de firma, el socket local de control, el registro y los certificados de Kubernetes fuera del despliegue de actores. El ensayo admite el ejecutor crun IPv4 incluido, un espacio de nombres aprobado para Jobs, un inquilino y una persona responsable que haya aceptado el cargo. Requiere procfs en Linux, nftables, Python 3 con TLS 1.3 y acceso de lectura al proceso del servidor, los metadatos de crun y los directorios de Pods. Incluye el verificador y sus comprobaciones temporales en las mediciones de coste.
+
+## Preparar la configuración del operador
+
+Compila desde la raíz con `dev/cargo build --locked --release --manifest-path extensions/actors/Cargo.toml --bin site-verifier`. Desde `extensions/actors`, parte de la [configuración del sitio](site.example.json) y una copia privada de la [configuración del operador](verifier.example.json). Proporciona los UID reales, el SHA-256 aprobado del ejecutable del servidor, la ruta absoluta del fichero de PID, la raíz de crun que contiene `containers`, `sandboxes` y `volumes`, el directorio `pods` del nodo, el ejecutable nft y la ruta de configuración de salida que se usa al arrancar. Verifica por separado la aceptación del responsable y la identidad del administrador antes de registrarlas. Restringe el directorio del socket y de la base de datos a ese único operador, con modo 0700.
+
+```sh
+python3 -B deploy/verify_site.py --site "$SITE" --operator "$OPERATOR" \
+  --webhook-ca "$WEBHOOK_CA" --out "$TRIAL/verifier"
+```
+
+El directorio nuevo contiene una lista de Kubernetes exclusiva para el operador y tres archivos para el host. Revisa `operator.json` frente al contexto desechable y los UID verificados de forma independiente de `kube-system` y del espacio de Jobs. Una vez creados los espacios de gestión e inicialización, instala la lista antes de desplegar HTTP de confianza. Volver a aplicarla reinicia la publicación de pruebas. Drena primero las operaciones. El webhook solo intercepta cambios del ejecutor en Jobs y ServiceAccounts de `actors-jobs`. El servidor de la API de Kubernetes debe poder alcanzar el servicio de escucha local `127.0.0.1:19443`. Los demás usuarios, incluido el administrador del clúster, conservan sus accesos cuando se detiene el verificador.
+
+Instala `host.json`, `webhook.json`, `verifier.json` y la [sonda del host](verify_host.py) revisada en `/etc/litek8s-actors-verifier`. Restringe el acceso a todos los archivos y protege la sonda contra modificaciones. Suministra allí los archivos adicionales indicados a continuación.
+
+- Usa `kubernetes-ca.pem` y dos archivos independientes con el certificado y la clave privada, `verifier-client.pem` e `inspector-client.pem`. Los usuarios de Kubernetes son `actors-site-verifier` y `actors-site-inspector`. Evita que pertenezcan a grupos privilegiados. El inspector obtiene el inventario del espacio dedicado independientemente de los permisos mediados. El mediador comprueba los permisos efectivos sobre Pods, las autorizaciones acumuladas del ejecutor, los espacios y el nodo designados y la configuración de admisión. En el espacio del sistema solo puede modificar el ConfigMap de pruebas ya creado.
+- Proporciona `coordinator-ca.pem` y `coordinator-client.pem`. Registra el certificado como `service/verifier`, rol `verifier`, en el servicio privado del coordinador. Solo permite `GET /v1alpha1/assignments`. Verifica el DNS privado, el enrutamiento y la dirección de origen desde el host.
+- Usa una clave P-256 PKCS#8 independiente `verifier-key.pem` y un conjunto público `verifier-jwks.json` con identificador `site-1`. Monta ese conjunto público en coordinador y ejecutor. Define `webhook.pem` y `webhook-key.pem` como cadena y clave del servidor con SAN de IP `127.0.0.1`, firmadas por la CA incluida en el webhook. Proporciona `gateway-ca.pem` para el puente.
+- Tras verificar la procedencia y aprobación de la imagen de trabajo, publica `image.json` con la referencia exacta por digest en `image` y `validUntil` en segundos Unix. Retirar ese archivo bloquea la activación y renovación incluso para imágenes en caché.
+
+Define `VERIFIER` como la ruta del ejecutable compilado y `SOCKET` como `/var/lib/litek8s-actors-verifier/control.sock`. Ejecuta `"$VERIFIER" serve --config /etc/litek8s-actors-verifier/verifier.json` como único proceso supervisado. La presencia del socket es insuficiente para probar la salud del sitio. El verificador comprueba el nodo activo, los permisos del ejecutor, las reglas de admisión exactas, el Job y la cuenta admitidos, la cadena única de propietarios del Pod y la plantilla efectiva. La sonda del host comprueba el ejecutable fijado y su configuración de arranque, el DNS restringido por UDP y TCP, el rechazo de HTTPS sin autenticar, la identidad del entorno aislado y ambos grupos de reglas nft. La destrucción exige comprobar los directorios de ejecución y de trabajo. Si el formato de ejecución o el JSON de nft no se reconoce, se retienen las pruebas. Comprueba las versiones exactas instaladas.
+
+## Probar y retirar el acceso
+
+Para un Job de confianza revisado que espere su segunda aprobación, ejecuta lo siguiente desde el entorno aislado con credenciales explícitas del operador. La sonda comprueba la concesión firmada vigente y las denegaciones de acceso directo. Pide al servidor de la API una modificación simulada del controlador que debe rechazar la admisión.
+
+```sh
+python3 -B tests/site/verifier_live.py --kubeconfig "$FIXTURE_CONFIG" --context "$FIXTURE_CONTEXT" \
+  --cluster-uid "$CLUSTER_UID" --namespace-uid "$JOBS_UID" --verifier "$VERIFIER" \
+  --socket "$SOCKET" --attempt "$ATTEMPT"
+```
+
+Solo para un ensayo desechable de retirada, repite con `--withdraw-attempt "$ATTEMPT"`. Esta operación registra una retirada real. Comprueba que el UID original sigue en ejecución tras caducar la autorización temporal y que se conserva el registro de auditoría. Mantén el controlador del Job bajo la autoridad del administrador. El ensayo conserva el controlador y el Pod.
+
+Usa `"$VERIFIER" control --socket "$SOCKET" --request "$REQUEST"` con una solicitud JSON privada. `{"action":"history"}` devuelve la auditoría del administrador. Para seleccionar un Pod importado, añade primero sus valores exactos de `clusterUid`, `namespaceUid`, `namespace`, `name`, `uid` y `access` al array `imports` del operador. Genera el Role con nombres concretos en ese espacio independiente y reinicia el verificador con la selección actualizada. Envía el traspaso con propietario y revisión esperada coincidentes.
+
+```json
+{"action":"handoff","change":{"pod":{"clusterUid":"c","namespaceUid":"n","namespace":"shop","name":"only-this","uid":"p"},"owner":{"tenant":"shop-8","human":"user/mira"},"access":"readOnly","expectedRevision":0,"reason":"observación aprobada","includeReplicas":false}}
+```
+
+Instala los permisos adicionales específicos antes de ampliar a `fullControl`. Para reducir o retirar con `none`, modifica primero el registro y después restringe el Role subyacente. Conserva la selección `none` para inspección hasta la confirmación y luego elimina cualquier Role y enlace obsoletos. La respuesta devuelve la concesión nueva y `confirmed:false`. Envía esa concesión exacta en `grant` con la acción `drained` y después `confirm`. La autorización firmada puede seguir visible hasta diez segundos desde el inicio de la retirada. La confirmación espera a su caducidad, el bloqueo del intento, la retirada de los permisos previos de admisión, las revisiones finales de acceso y la conciliación de cambios enviados. Un controlador asociado, la caducidad del Job, la gestión por una versión instalada, una autoridad duplicada o un resultado desconocido dejan el traspaso incompleto. Nunca elimines un controlador para forzar la confirmación.
+
+Las solicitudes opcionales `mediate` requieren un JWKS independiente en `policyKeys` y una `authorization` ES256 firmada por la autoridad de políticas de actores. Exige emisor `litek8s.dev/pod-policy`, audiencia única `litek8s.dev/pod-mediator`, vigencia máxima de diez segundos, actor `sub`, `serviceAccount` del ejecutor autenticado, `decision` igual a `allow`, `jti` único, la concesión exacta `grant` y la acción tipada `action` del [mediador](../src/pods/operations.rs). Los cambios requieren además un `approvalId` exacto. El comando local devuelve una sola instantánea verificada al observar un Pod. No exporta un flujo continuo para actores. Omite las claves de políticas si falta esa integración independiente. Mantén el bloqueo ante pruebas ausentes, cambios inciertos o un traspaso incompleto.

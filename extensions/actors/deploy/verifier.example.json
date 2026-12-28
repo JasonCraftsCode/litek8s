@@ -1,0 +1,15 @@
+{
+  "nodeUid": "replace-with-server-node-uid",
+  "administrator": "operator/site",
+  "human": "user/mira",
+  "kubernetes": "https://127.0.0.1:6443",
+  "imports": [],
+  "host": {
+    "serverPidFile": "/run/litek8s-actors-verifier/server.pid",
+    "serverSha256": "replace-with-approved-server-sha256",
+    "runtimeRoot": "/var/lib/litek8s/crun",
+    "podsDirectory": "/var/lib/litek8s/pods",
+    "egressConfig": "/etc/litek8s/egress.json",
+    "nft": "/usr/sbin/nft"
+  }
+}

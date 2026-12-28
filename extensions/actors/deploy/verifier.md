@@ -1,0 +1,47 @@
+# Site verifier for protected Jobs
+
+[Español](verifier.es.md) · [Site trial](README.md) · [Agentgateway](../gateway/README.md)
+
+Run one independent `site-verifier` on the Linux server under the cluster administrator. Keep the signing key, local control socket, registry and Kubernetes certificates outside the actor deployment. This trial supports the bundled IPv4 crun worker, one approved Job namespace, one tenant and one accepted human owner. It needs Linux procfs, nftables, Python 3 with TLS 1.3 and read access to the server process, crun metadata and Pod directories. Include the verifier and its short-lived probes in site cost measurements.
+
+## Prepare the operator configuration
+
+Build from the repository root with `dev/cargo build --locked --release --manifest-path extensions/actors/Cargo.toml --bin site-verifier`. From `extensions/actors`, start with the [site settings](site.example.json) and a private copy of the [operator settings](verifier.example.json). Supply the actual resource UIDs, approved server executable SHA-256, absolute server PID file, crun root containing `containers`, `sandboxes` and `volumes`, the worker's `pods` directory, installed nft binary and existing egress startup path. Verify owner acceptance and administrator identity independently before recording them. Restrict the socket and database directory to that one operator, mode 0700.
+
+```sh
+python3 -B deploy/verify_site.py --site "$SITE" --operator "$OPERATOR" \
+  --webhook-ca "$WEBHOOK_CA" --out "$TRIAL/verifier"
+```
+
+The new directory contains an operator-only Kubernetes List and three files for the host. Review `operator.json` against the disposable context and independently checked `kube-system` and Job namespace UIDs. After the management and bootstrap namespaces exist, install that List before the trusted HTTP deployments. Reapplying it resets the proof feed. Drain first. The webhook intercepts only the runner's changes to Jobs and ServiceAccounts in `actors-jobs`. The Kubernetes API server must reach the host's loopback listener `127.0.0.1:19443`. Other users, including the cluster administrator, retain their own access when the verifier is stopped.
+
+Install `host.json`, `webhook.json`, `verifier.json` and the reviewed [host probe](verify_host.py) in `/etc/litek8s-actors-verifier`. Make all files private and protect the probe from modification. Supply these additional files there.
+
+- Use `kubernetes-ca.pem` with separate combined leaf and private key files `verifier-client.pem` and `inspector-client.pem`. Their Kubernetes usernames are `actors-site-verifier` and `actors-site-inspector`. Keep privileged groups off both credentials. The inspector inventories the dedicated namespace independently of mediated rights. The mediator checks effective Pod permissions, the runner's cumulative authorizations, named namespace and node identities and admission settings. It can update only the existing proof ConfigMap in the system namespace.
+- Supply `coordinator-ca.pem` and `coordinator-client.pem`. Enroll that leaf for `service/verifier`, role `verifier`, on the private coordinator listener. Only `GET /v1alpha1/assignments` is available. Verify private service DNS, routing and source address from the host.
+- Use a separate P-256 PKCS#8 `verifier-key.pem` and public `verifier-jwks.json` with key ID `site-1`. Mount that public set at coordinator and runner. Set `webhook.pem` and `webhook-key.pem` to a server chain and key for IP SAN `127.0.0.1`, signed by the rendered webhook CA. Supply `gateway-ca.pem` for the bridge.
+- After verifying worker image provenance and approval, publish `image.json` with the exact `image` digest reference and `validUntil` in Unix seconds. Removing that file stops activation and renewal even for cached images.
+
+Set `VERIFIER` to the built executable and `SOCKET` to `/var/lib/litek8s-actors-verifier/control.sock`. Run `"$VERIFIER" serve --config /etc/litek8s-actors-verifier/verifier.json`. Keep one supervised process. A listening socket is insufficient evidence of a healthy site. The verifier checks the live node, runner access reviews, exact admission rules, admitted Job and account, unique Pod owner chain and effective template. The host probe checks the pinned executable and startup configuration, restricted DNS over UDP and TCP, rejection of unauthenticated HTTPS, sandbox identity and both nft hook families. Destruction checks the runtime and workspace directories. An unfamiliar runtime or nft JSON format withholds evidence. Test it on the exact installed versions.
+
+## Exercise and withdraw access
+
+For a reviewed trusted Job waiting on its second approval, run the following from the isolated fixture with explicit operator credentials. The probe checks the signed live grant, verifies direct access denials and asks the API server for a dry-run parent change that admission must reject.
+
+```sh
+python3 -B tests/site/verifier_live.py --kubeconfig "$FIXTURE_CONFIG" --context "$FIXTURE_CONTEXT" \
+  --cluster-uid "$CLUSTER_UID" --namespace-uid "$JOBS_UID" --verifier "$VERIFIER" \
+  --socket "$SOCKET" --attempt "$ATTEMPT"
+```
+
+For a disposable withdrawal trial only, repeat with `--withdraw-attempt "$ATTEMPT"`. This commits a real withdrawal. It checks that the original UID remains running after the lease drain and that the audit record survives. Keep the Job controller under administrator control. The trial leaves the controller and Pod in place.
+
+Use `"$VERIFIER" control --socket "$SOCKET" --request "$REQUEST"` with a private JSON request. `{"action":"history"}` returns the administrator audit. To select an imported Pod, first add its exact `clusterUid`, `namespaceUid`, `namespace`, `name`, `uid` and `access` to the operator's `imports` array. Render its named Role in that separate namespace and restart the verifier with the updated selection. Submit the corresponding handoff with matching owner and expected grant revision.
+
+```json
+{"action":"handoff","change":{"pod":{"clusterUid":"c","namespaceUid":"n","namespace":"shop","name":"only-this","uid":"p"},"owner":{"tenant":"shop-8","human":"user/mira"},"access":"readOnly","expectedRevision":0,"reason":"approved observation","includeReplicas":false}}
+```
+
+Install additional named permissions before an upgrade to `fullControl`. For a downgrade or `none`, withdraw in the registry first, then narrow the underlying Role. Keep a `none` selection for inspection until confirmation, then remove any obsolete Role and binding. A handoff response reports the new grant and `confirmed:false`. Send that exact grant under `grant` with action `drained`, then `confirm`. The signed lease can remain visible for up to ten seconds after withdrawal starts. Confirmation waits for expiry, assignment fencing, removal of old admission permits, final access reviews and settlement of issued edits. An attached parent, expiry, release management, duplicate authority or unknown result leaves handoff incomplete. Never delete a parent to force confirmation.
+
+Optional one-shot `mediate` requests require a separate operator-configured `policyKeys` JWKS and a signed ES256 `authorization` from the trusted actor policy authority. Require issuer `litek8s.dev/pod-policy`, sole audience `litek8s.dev/pod-mediator`, ten-second maximum lifetime, actor `sub`, authenticated runner `serviceAccount`, `decision` equal to `allow`, unique `jti`, exact `grant` and typed `action` from [the mediator](../src/pods/operations.rs). Mutations also need an exact `approvalId`. The local control command returns one verified snapshot for a watch. It does not export a continuous actor stream. Withhold policy keys unless that independent integration is installed. A withheld proof, unknown mutation or incomplete handoff must stay fenced.

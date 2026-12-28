@@ -12,8 +12,37 @@ use std::os::unix::{
 enum Control {
     Handoff { change: pods::Change },
     Confirm { grant: Grant },
+    Drained { grant: Grant },
     History,
+    Inspect { attempt: String },
     Mediate { authorization: String },
+}
+
+fn drained(v: &Verifier, grant: &Grant) -> Result<()> {
+    v.registry.drained(grant, now(), MAX_LEASE)?;
+    if let Some(scope) = &grant.scope {
+        let active = assignments(&*v.source)?;
+        ensure!(
+            !active.iter().any(|a| a.job_uid.as_ref() == Some(&scope.uid)
+                && (!matches!(a.phase, Phase::Stopping | Phase::Cleaned) || a.valid_until > now())),
+            "assignment not fenced"
+        );
+    }
+    if let Some(scope) = &grant.scope {
+        ensure!(
+            !v.gate.lock().unwrap().contains_key(&scope.name),
+            "admission still enabled"
+        );
+        let map = v.registry.adapter().api.get(MAP)?;
+        let feed = crate::api::parse_object(
+            map["data"]["proofs.json"]
+                .as_str()
+                .context("missing feed")?
+                .as_bytes(),
+        )?;
+        ensure!(feed.get(&scope.attempt).is_none(), "stale proof");
+    }
+    Ok(())
 }
 
 fn handle(v: &mut Verifier, cmd: Control) -> Result<Value> {
@@ -27,21 +56,61 @@ fn handle(v: &mut Verifier, cmd: Control) -> Result<Value> {
             let cleared = v.publish(&json!({})).is_ok();
             Ok(json!({"grant":grant,"publicationCleared":cleared,"confirmed":false}))
         }
+        Control::Drained { grant } => {
+            drained(v, &grant)?;
+            Ok(json!({"drained":true,"revision":grant.revision}))
+        }
         Control::Confirm { grant } => {
-            v.registry.drained(&grant, now(), MAX_LEASE)?;
-            if let Some(scope) = &grant.scope {
-                let active = assignments(&*v.source)?;
-                ensure!(
-                    !active.iter().any(|a| a.job_uid.as_ref() == Some(&scope.uid)
-                        && (!matches!(a.phase, Phase::Stopping | Phase::Cleaned)
-                            || a.valid_until > now())),
-                    "assignment not fenced"
-                );
-            }
+            drained(v, &grant)?;
             v.registry.confirm(operator, &grant)?;
             Ok(json!({"confirmed":true,"revision":grant.revision}))
         }
         Control::History => Ok(serde_json::to_value(v.registry.history(operator)?)?),
+        Control::Inspect { attempt } => {
+            v.preflight()?;
+            let assignments = assignments(&*v.source)?;
+            let a = assignments
+                .iter()
+                .find(|a| a.attempt == attempt)
+                .context("unknown assignment")?;
+            ensure!(
+                a.tenant == v.cfg.owner.tenant && a.placement == v.cfg.placement,
+                "wrong assignment"
+            );
+            let api = v.registry.adapter();
+            let feed = api.api.get(MAP)?;
+            let claims = crate::api::parse_object(
+                feed["data"]["proofs.json"]
+                    .as_str()
+                    .context("missing evidence")?
+                    .as_bytes(),
+            )?;
+            let proof = &claims[&a.attempt];
+            let signed = proof["management"]
+                .as_str()
+                .context("missing management evidence")?;
+            let public = &v.signer.public;
+            verify_management(a, signed, public, now())?;
+            let snap = management::snapshot(a, signed, public, now())?;
+            let pod = snap.pod.context("unseen Pod")?;
+            a.verify_pod(&pod)?;
+            let receipt = v.registry.receipt(a)?;
+            ensure!(
+                receipt.revision == snap.revision.context("missing revision")?,
+                "rotated receipt"
+            );
+            client::guard(
+                a,
+                a.pod_uid.as_deref(),
+                "running",
+                proof["running"].as_str().context("missing host evidence")?,
+                public,
+                now(),
+            )?;
+            Ok(
+                json!({"receipt":receipt,"owner":v.cfg.owner,"expires":snap.expiry,"deadline":a.deadline}),
+            )
+        }
         Control::Mediate { authorization } => {
             let keys = gateway::load_keys(
                 v.cfg
