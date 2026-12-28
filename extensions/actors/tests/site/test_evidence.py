@@ -45,6 +45,9 @@ class Evidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_pod(pod, deployment)
         grants = list(runner_permissions())
+        self.assertIn(("watch", "pods", "actors-jobs", False), grants)
+        self.assertIn(("get", "pods/log", "actors-jobs", False), grants)
+        self.assertIn(("watch", "configmaps", "actors-jobs", False), grants)
         self.assertIn(("create", "pods/exec", "actors-jobs", False), grants)
         self.assertIn(("patch", "jobs.batch", "actors-jobs", True), grants)
         self.assertIn(("get", "secrets", "actors-system", False), grants)

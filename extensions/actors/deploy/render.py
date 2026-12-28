@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 SYSTEM = "actors-system"
+RUNNER = "litek8s-actors-runner"
 JOBS = "actors-jobs"
 STOCK = "actors-inventory"
 TLS = "/etc/actors/tls"
@@ -60,7 +61,8 @@ def service(role, ns, name, port):
 def application(site, role, config, ns=SYSTEM, *, persistent=False, internal=False):
     name = "actors-" + role
     settings = json.dumps(config, sort_keys=True, separators=(",", ":"))
-    yield obj("ServiceAccount", name, ns, automountServiceAccountToken=False)
+    account = RUNNER if role == "runner" else name
+    yield obj("ServiceAccount", account, ns, automountServiceAccountToken=False)
     yield obj("ConfigMap", name, ns, data={"config.json": settings})
     volumes, mounts = [], []
 
@@ -87,6 +89,7 @@ def application(site, role, config, ns=SYSTEM, *, persistent=False, internal=Fal
                 {"downwardAPI": {"items": [{"path": "namespace", "fieldRef": {"fieldPath": "metadata.namespace"}}]}},
             ],
         }})
+    if role == "runner" or internal:
         mount("evidence", "/etc/host-evidence", {"configMap": {"name": "actors-host-evidence"}})
     ports = [] if role == "runner" else [{"name": "https", "containerPort": 8443}]
     if internal:
@@ -109,7 +112,7 @@ def application(site, role, config, ns=SYSTEM, *, persistent=False, internal=Fal
             "metadata": {"labels": {LABEL: role},
                          "annotations": {"actors.litek8s.dev/config": hashlib.sha256(settings.encode()).hexdigest()}},
             "spec": {
-                "serviceAccountName": name, "automountServiceAccountToken": False, "enableServiceLinks": False,
+                "serviceAccountName": account, "automountServiceAccountToken": False, "enableServiceLinks": False,
                 "securityContext": {"runAsNonRoot": True, "runAsUser": 65532, "runAsGroup": 65532,
                                     "fsGroup": 65532, "seccompProfile": {"type": "RuntimeDefault"}},
                 "volumes": volumes, "containers": [container],
@@ -140,7 +143,8 @@ def management(site, internal):
               "database": DATA + "/journal.db", "profile": "management"}
     peers = [ingress(8443, {"namespaceSelector": {"matchLabels": {"actors.litek8s.dev/client": "true"}}})]
     if internal:
-        config.update(profile="trusted-http", placement=site["placement"], gatewayKeys=TLS + "/gateway-jwks.json")
+        config.update(profile="trusted-http", placement=site["placement"], gatewayKeys=TLS + "/gateway-jwks.json",
+                      verifierKeys=TLS + "/verifier-jwks.json", evidence="/etc/host-evidence/proofs.json")
         yield service("coordinator", SYSTEM, "actors-internal", 9443)
         peers.append(ingress(9443, source(SYSTEM, "runner", "connector")))
         peers.append(ingress(9443, {"ipBlock": {"cidr": site["placement"]["bridge"].split(":")[0] + "/32"}}))
@@ -162,12 +166,11 @@ def inventory(site):
 
 
 def permissions():
-    runner = [{"kind": "ServiceAccount", "name": "actors-runner", "namespace": SYSTEM}]
-    name = "actors-runner"
+    runner = [{"kind": "ServiceAccount", "name": RUNNER, "namespace": SYSTEM}]
+    name = RUNNER
     yield obj("Role", name, JOBS, RBAC, rules=[
-        {"apiGroups": ["batch"], "resources": ["jobs"], "verbs": ["get", "create", "patch", "delete"]},
+        {"apiGroups": ["batch"], "resources": ["jobs"], "verbs": ["get", "create", "list", "watch", "patch", "delete"]},
         {"apiGroups": [""], "resources": ["serviceaccounts"], "verbs": ["get", "create", "delete"]},
-        {"apiGroups": [""], "resources": ["pods"], "verbs": ["list", "watch"]},
     ])
     yield obj("RoleBinding", name, JOBS, RBAC, subjects=runner,
               roleRef={"apiGroup": RBAC.split("/")[0], "kind": "Role", "name": name})

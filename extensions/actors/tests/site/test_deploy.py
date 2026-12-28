@@ -7,7 +7,7 @@ from pathlib import Path
 
 DEPLOY = Path(__file__).resolve().parents[2] / "deploy"
 sys.path.insert(0, str(DEPLOY))
-from render import JOBS, SYSTEM, render, unique
+from render import JOBS, RUNNER, SYSTEM, render, unique
 
 
 def index(data):
@@ -50,26 +50,43 @@ class Deployment(unittest.TestCase):
             self.assertEqual(spec["replicas"], 1)
             self.assertEqual(spec["strategy"], {"type": "Recreate"})
             self.assertFalse(pod["automountServiceAccountToken"])
-            self.assertEqual(pod["serviceAccountName"], name)
+            account = RUNNER if name == "actors-runner" else name
+            self.assertEqual(pod["serviceAccountName"], account)
+            self.assertEqual("actors-host-evidence" in json.dumps(pod), name in ("actors-runner", "actors-coordinator"))
             self.assertEqual("serviceAccountToken" in json.dumps(pod), name == "actors-runner")
-            self.assertFalse(objects["ServiceAccount", name]["automountServiceAccountToken"])
+            self.assertFalse(objects["ServiceAccount", account]["automountServiceAccountToken"])
             self.assertEqual([v["secret"]["secretName"] for v in pod["volumes"] if "secret" in v], [name + "-tls"])
             self.assertEqual(pod["containers"][0]["image"], self.site["image"])
         self.assertNotIn("Deployment", json.dumps(render(self.site, "bootstrap")))
         self.assertEqual(objects["Service", "actors"]["spec"]["ports"][0]["port"], 8443)
         self.assertEqual(objects["Service", "actors-internal"]["spec"]["ports"][0]["port"], 9443)
-        self.assertEqual(objects["Role", "actors-runner"]["metadata"]["namespace"], JOBS)
-        grants = {r["resources"][0]: set(r["verbs"]) for r in objects["Role", "actors-runner"]["rules"]}
-        self.assertEqual(grants, {"pods": {"list", "watch"}, "jobs": {"create", "patch", "get", "delete"},
+        self.assertEqual(objects["Role", RUNNER]["metadata"]["namespace"], JOBS)
+        grants = {r["resources"][0]: set(r["verbs"]) for r in objects["Role", RUNNER]["rules"]}
+        self.assertEqual(grants, {"jobs": {"create", "get", "patch", "delete", "list", "watch"},
                                   "serviceaccounts": {"create", "get", "delete"}})
         self.assertEqual(objects["ClusterRole", "actors-enrolled-namespaces"]["rules"],
                          [{"apiGroups": [""], "resources": ["namespaces"], "verbs": ["get"],
                            "resourceNames": ["kube-system", JOBS]}])
         for (kind, _), v in objects.items():
             if kind.endswith("Binding"):
-                self.assertEqual(v["subjects"], [{"kind": "ServiceAccount", "name": "actors-runner", "namespace": SYSTEM}])
+                self.assertEqual(v["subjects"], [{"kind": "ServiceAccount", "name": RUNNER, "namespace": SYSTEM}])
             if kind == "Service":
                 self.assertEqual(v["spec"]["type"], "ClusterIP")
+
+    def test_mediated_access_does_not_grant_direct_pod_or_helm_storage_access(self):
+        items = render(self.site, "trusted-http")["items"]
+        objects = index({"items": items})
+        self.assertEqual(RUNNER, "litek8s-actors-runner")
+        for item in items:
+            for rule in item.get("rules", []):
+                self.assertTrue(set(rule["resources"]) <= {"jobs", "serviceaccounts", "namespaces"})
+                self.assertNotIn("*", rule["verbs"])
+        for name in ("actors-coordinator", "actors-runner"):
+            settings = json.loads(objects["ConfigMap", name]["data"]["config.json"])
+            self.assertEqual(settings["verifierKeys"], "/etc/actors/tls/verifier-jwks.json")
+            self.assertEqual(settings["evidence"], "/etc/host-evidence/proofs.json")
+        with self.assertRaises(ValueError):
+            render(dict(self.site, managedPods=["owned"]), "trusted-http")
 
     def test_route_conflict_and_missing_enrollment(self):
         self.assertTrue(self.bridge["operatorRestartRequired"])

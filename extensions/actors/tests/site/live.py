@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy"))
-from render import JOBS, LABEL, STOCK, SYSTEM, render, require, unique
+from render import JOBS, LABEL, RUNNER, STOCK, SYSTEM, render, require, unique
 
 
 def actor_read(url, certs, identity, path):
@@ -53,14 +53,19 @@ def runner_permissions():
     yield "get", "namespaces/" + JOBS, None, True
     yield "get", "namespaces/kube-system", None, True
     yield "get", "namespaces/default", None, False
-    for verb in ("create", "get", "patch", "delete"):
+    yield "create", "selfsubjectaccessreviews.authorization.k8s.io", None, True
+    for verb in ("create", "get", "list", "watch", "patch", "delete"):
         yield verb, "jobs.batch", JOBS, True
     for verb in ("create", "get", "delete"):
         yield verb, "serviceaccounts", JOBS, True
-    for verb in ("watch", "list"):
-        yield verb, "pods", JOBS, True
+    # The trusted cluster adapter mediates individual Pod requests. A runner
+    # with direct namespace-level access would bypass UID and grant checks.
+    for verb in ("get", "list", "watch", "patch", "update", "delete", "deletecollection"):
+        yield verb, "pods", JOBS, False
     for ns in (SYSTEM, JOBS):
-        for verb, resource in (("get", "secrets"), ("list", "secrets"), ("create", "pods"),
+        for verb, resource in (("get", "secrets"), ("list", "secrets"), ("watch", "secrets"),
+                               ("get", "configmaps"), ("list", "configmaps"), ("watch", "configmaps"),
+                               ("create", "pods"), ("get", "pods/log"),
                                ("create", "pods/exec"), ("create", "pods/portforward"),
                                ("create", "serviceaccounts/token"), ("create", "roles.rbac.authorization.k8s.io"),
                                ("patch", "deployments.apps"), ("get", "services/proxy")):
@@ -90,7 +95,7 @@ class Cluster:
 
     def check_runner(self):
         for verb, resource, ns, allowed in runner_permissions():
-            params = ["auth", "can-i", verb, "--as=system:serviceaccount:actors-system:actors-runner",
+            params = ["auth", "can-i", verb, f"--as=system:serviceaccount:{SYSTEM}:{RUNNER}",
                       "--as-group=system:serviceaccounts", "--as-group=system:serviceaccounts:actors-system",
                       "--as-group=system:authenticated"]
             if ns:
