@@ -1,5 +1,7 @@
 //! Exercise the complete assignment and connector contract against the real
 //! coordinator. Only the runner observations and signing identities are synthetic.
+#[path = "../../tests/common/management.rs"]
+mod management;
 use super::*;
 use crate::{
     inventory::Inventory,
@@ -73,11 +75,24 @@ fn approve(c: &Coordinator, o: &Value) -> Result<()> {
 
 #[test]
 fn launch_review_and_effect_review_are_not_interchangeable() -> Result<()> {
+    reviewed_attempt(false)
+}
+
+#[test]
+fn changed_pod_grant_fences_approved_work_even_if_old_proof_returns() -> Result<()> {
+    reviewed_attempt(true)
+}
+
+fn reviewed_attempt(withdraw: bool) -> Result<()> {
     let trial = tempfile::tempdir()?;
     let root = trial.path();
     let (issuer, cluster) = key("cluster")?;
     let (signer, keys) = key("bridge")?;
     std::fs::write(root.join("gateway.json"), keys.to_string())?;
+    let (verifier, verifier_keys) = key("verifier")?;
+    std::fs::write(root.join("verifier.json"), verifier_keys.to_string())?;
+    let evidence = root.join("proofs.json");
+    std::fs::write(&evidence, "{}")?;
     let config = root.join("site.json");
     let placement = json!({"clusterUid":"x","namespace":"actors-jobs","namespaceUid":"n",
         "image":format!("example.test/worker@sha256:{}","c".repeat(64)),
@@ -85,7 +100,8 @@ fn launch_review_and_effect_review_are_not_interchangeable() -> Result<()> {
     std::fs::write(
         &config,
         json!({"tenant":"shop-8","profile":"trusted-http","tlsConfig":"tls.json",
-        "placement":placement,"gatewayKeys":"gateway.json","database":"journal.db"})
+        "placement":placement,"gatewayKeys":"gateway.json","database":"journal.db",
+        "verifierKeys":"verifier.json","evidence":"proofs.json"})
         .to_string(),
     )?;
     let open = || Coordinator::open(Settings::load(&config)?);
@@ -143,10 +159,28 @@ fn launch_review_and_effect_review_are_not_interchangeable() -> Result<()> {
     )?;
     let probe = format!("attempts/{}/readiness", a.attempt);
     call(&c, "gateway", &probe, json!({"projection":proof}), 503)?;
-    observe(
-        3,
-        json!({"type":"running","podUid":"p","podName":"worker-pod","guardExpiry":now+30}),
+    let running = json!({"type":"running","podUid":"p","podName":"worker-pod","guardExpiry":now+10,
+        "grantRevision":1,"access":"fullControl"});
+    let mut assigned = call(&c, "runner", "assignments", Value::Null, 200)?["items"][0].clone();
+    assigned["podName"] = json!("worker-pod");
+    assigned["podUid"] = json!("p");
+    // No operator proof yet. A runner report cannot mint the grant itself.
+    call(
+        &c,
+        "runner",
+        &format!("attempts/{}/observations", a.attempt),
+        json!({"revision":3,"generation":1,"observedAt":now,"event":running}),
+        503,
     )?;
+    let publish = |revision| -> Result<()> {
+        std::fs::write(
+            &evidence,
+            management::signed_snapshot(&assigned, revision, now, &verifier)?.to_string(),
+        )?;
+        Ok(())
+    };
+    publish(1)?;
+    observe(3, running)?;
     let a: Assignment = parse(call(
         &c,
         "gateway",
@@ -181,6 +215,31 @@ fn launch_review_and_effect_review_are_not_interchangeable() -> Result<()> {
     let pending = call(&c, "connector", &claim, sign(Some(id))?, 202)?;
     assert!(pending.get("issued").is_none());
     approve(&c, &proposed)?;
+    if withdraw {
+        // The operator changed the grant after approval. A replay of the
+        // previous signed projection cannot revive a stopped attempt.
+        publish(2)?;
+        call(&c, "connector", &claim, sign(Some(id))?, 503)?;
+        publish(1)?;
+        call(&c, "gateway", &probe, json!({"projection":proof}), 403)?;
+        call(&c, "connector", &claim, sign(Some(id))?, 403)?;
+        let run_view = call(
+            &c,
+            "requester",
+            &format!("runs/{}", a.run),
+            Value::Null,
+            200,
+        )?;
+        assert_eq!(run_view["assignment"]["phase"], "stopping");
+        assert!(run_view["assignment"].get("podName").is_none());
+        assert_eq!(
+            c.db.lock()
+                .unwrap()
+                .write("shop-8", now, |s| s.balance(id))?["claims"],
+            0
+        );
+        return Ok(());
+    }
     let issued = call(&c, "connector", &claim, sign(Some(id))?, 200)?;
     assert_eq!(issued["issued"], true);
     let store = Inventory::open(&root.join("provider"))?;

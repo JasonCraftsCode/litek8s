@@ -1,5 +1,7 @@
 //! Synthetic loopback trial. All keys, listeners and databases belong to the
 //! individual test. No installed cluster or ambient certificate is consulted.
+#[path = "common/management.rs"]
+mod management;
 use anyhow::{Context, Result, ensure};
 use litek8s_actors::{
     contract::CASES,
@@ -250,7 +252,7 @@ impl Bridge {
         for event in [
             json!({"type":"registered","jobUid":"j","accountUid":"sa"}),
             json!({"type":"starting"}),
-            json!({"type":"running","podUid":"p","podName":"agent-a-123","guardExpiry":time+30}),
+            json!({"type":"running","podUid":"p","podName":"agent-a-123","guardExpiry":time+10,"grantRevision":1,"access":"fullControl"}),
         ] {
             a = Queue::observe(
                 &db,
@@ -837,10 +839,17 @@ async fn protected_stock_read_requires_a_committed_attempt_source() -> Result<()
     drop(journal);
     let (mgmt, internal, tls) = site.coordinator_tls()?;
     let keys = site.config("gateway.json", bridge.keys.clone())?;
+    let (verifier, verifier_keys) = key("verifier")?;
+    let verifier_keys = site.config("verifier.json", verifier_keys)?;
+    let evidence = site.config(
+        "proofs.json",
+        management::signed_snapshot(&json!(bridge.assignment), 1, now(), &verifier)?,
+    )?;
     let cfg = site.config(
         "coordinator.json",
         json!({"tenant":"shop-8","profile":"trusted-http","database":path,
-            "tlsConfig":tls,"gatewayKeys":keys,"placement":bridge.assignment.placement}),
+            "tlsConfig":tls,"gatewayKeys":keys,"placement":bridge.assignment.placement,
+            "verifierKeys":verifier_keys,"evidence":evidence}),
     )?;
     let task = tokio::spawn(async move { coordinator::run(&cfg).await });
     let url = site

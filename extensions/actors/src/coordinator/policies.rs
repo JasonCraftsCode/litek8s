@@ -313,6 +313,7 @@ impl Coordinator {
                         && live.account_uid == signed.account_uid,
                     "stale assignment"
                 );
+                self.managed(&live, s.now)?;
                 let launch = s.get(&live.run)?;
                 ensure!(
                     !launch.cancelled
@@ -503,6 +504,8 @@ mod tests {
             database,
             placement: None,
             gateway_keys: None,
+            verifier_keys: None,
+            evidence: None,
             engine: None,
             policy_config: None,
             active_policy: Some(runtime),

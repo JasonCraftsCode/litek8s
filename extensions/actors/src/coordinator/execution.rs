@@ -100,12 +100,17 @@ impl Coordinator {
         )
     }
     pub(super) fn gateway_keys(&self) -> Result<Value> {
-        gateway::load_keys(
-            self.cfg
-                .gateway_keys
-                .as_ref()
-                .context("missing gateway configuration")?,
-        )
+        Ok(self.cfg.verification_keys()?.0)
+    }
+    // The runner cannot assert its own permissions. Reload the independent
+    // verifier's grant on every readiness check, observation, read and claim.
+    pub(super) fn managed(&self, a: &crate::runner::Assignment, now: i64) -> Result<()> {
+        let (_, verifier) = self.cfg.verification_keys()?;
+        let evidence = self.cfg.proofs()?;
+        let proof = evidence[&a.attempt]["management"]
+            .as_str()
+            .context("missing grant")?;
+        crate::runner::verify_management(a, proof, &verifier, now)
     }
     pub(super) fn execution(
         &self,
@@ -148,7 +153,11 @@ impl Coordinator {
                 }
                 let mut view = o.preview();
                 if o.vote.is_some() {
-                    view["assignment"] = Queue::get(s.db, tenant, id)?;
+                    let a = Queue::get(s.db, tenant, id)?;
+                    // A status read is not authority to list a Pod, including
+                    // one that the cluster administrator just took back.
+                    view["assignment"] = json!({"phase":a["phase"],"attempt":a["attempt"],
+                        "outcome":a["outcome"],"deadline":a["deadline"],"generation":a["generation"]});
                 }
                 Ok((200, view))
             }
@@ -168,6 +177,10 @@ impl Coordinator {
                     s.now,
                 ) {
                     Ok(Some(assignment)) if assignment.placement == *placement => {
+                        if self.managed(&assignment, s.now).is_err() {
+                            Queue::cancel(s.db, tenant, &assignment.run)?;
+                            return Ok(refuse(503, "unverified_management"));
+                        }
                         Ok((200, json!(assignment)))
                     }
                     Ok(None) => Ok(refuse(503, "unready")),
@@ -193,7 +206,11 @@ impl Coordinator {
             }
             ("POST", ["attempts", attempt, "observations"], "runner") => {
                 let observation = Queue::observe(s.db, tenant, attempt, body, s.now)?;
-                s.event("observed",json!({"attempt":attempt,"phase":observation["phase"],"pod":observation["podUid"]}))?;
+                if observation["phase"] == "ready" {
+                    let a = Queue::ready(s.db, tenant, attempt, s.now)?;
+                    self.managed(&a, s.now).context("unverified management")?;
+                }
+                s.event("observed",json!({"attempt":attempt,"phase":observation["phase"],"pod":observation["podUid"],"grantRevision":observation["grantRevision"]}))?;
                 Ok((200, observation))
             }
             ("POST", ["operations", id, "receipts"], "connector") => {
@@ -240,6 +257,10 @@ impl Coordinator {
                 };
                 if &assignment.placement != placement || body["attempt"] != assignment.attempt {
                     return Ok(denied());
+                }
+                if self.managed(&assignment, s.now).is_err() {
+                    Queue::cancel(s.db, tenant, &assignment.run)?;
+                    return Ok(refuse(503, "unverified_management"));
                 }
                 let launch = s.get(&assignment.run)?;
                 if !launch.valid_review(&s.a, s.now)

@@ -686,6 +686,17 @@
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 9007199254740991
+                  },
+                  "access": {
+                    "type": "string",
+                    "enum": [
+                      "fullControl"
+                    ]
+                  },
+                  "grantRevision": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
                   }
                 },
                 "additionalProperties": false,
@@ -693,7 +704,9 @@
                   "type",
                   "podName",
                   "podUid",
-                  "guardExpiry"
+                  "guardExpiry",
+                  "access",
+                  "grantRevision"
                 ]
               },
               {

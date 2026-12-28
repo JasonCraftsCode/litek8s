@@ -63,6 +63,8 @@ struct Settings {
     database: PathBuf,
     placement: Option<Placement>,
     gateway_keys: Option<PathBuf>,
+    verifier_keys: Option<PathBuf>,
+    evidence: Option<PathBuf>,
     engine: Option<Engine>,
     policy_config: Option<policies::Config>,
     #[serde(skip)]
@@ -78,6 +80,8 @@ impl Settings {
         for file in [&mut cfg.database, &mut cfg.tls_config]
             .into_iter()
             .chain(cfg.gateway_keys.iter_mut())
+            .chain(cfg.verifier_keys.iter_mut())
+            .chain(cfg.evidence.iter_mut())
         {
             ensure!(!file.as_os_str().is_empty(), "missing path");
             *file = base.join(&*file);
@@ -88,7 +92,10 @@ impl Settings {
         );
         match cfg.profile.as_str() {
             "management" => ensure!(
-                cfg.placement.is_none() && cfg.gateway_keys.is_none(),
+                cfg.placement.is_none()
+                    && cfg.gateway_keys.is_none()
+                    && cfg.verifier_keys.is_none()
+                    && cfg.evidence.is_none(),
                 "unexpected execution settings"
             ),
             "trusted-http" => {
@@ -99,9 +106,8 @@ impl Settings {
                         && !place.namespace_uid.starts_with("replace-"),
                     "unbound placement"
                 );
-                crate::runner::gateway::load_keys(
-                    cfg.gateway_keys.as_ref().context("gateway keys required")?,
-                )?;
+                cfg.verification_keys()?;
+                cfg.proofs()?;
             }
             _ => anyhow::bail!("unsupported profile"),
         }
@@ -113,6 +119,52 @@ impl Settings {
             cfg.active_policy = Some(config.load(base, &cfg.tenant)?);
         }
         Ok(cfg)
+    }
+    fn verification_keys(&self) -> Result<(Value, Value)> {
+        use crate::runner::gateway::load_keys;
+        let gateway = load_keys(
+            self.gateway_keys
+                .as_ref()
+                .context("gateway keys required")?,
+        )?;
+        let verifier = load_keys(
+            self.verifier_keys
+                .as_ref()
+                .context("verifier keys required")?,
+        )?;
+        for signing in gateway["keys"].as_array().context("gateway key list")? {
+            ensure!(
+                !verifier["keys"]
+                    .as_array()
+                    .context("verifier key list")?
+                    .iter()
+                    .any(|k| k["x"] == signing["x"] && k["y"] == signing["y"]),
+                "site verifier and gateway must use independent keys"
+            );
+        }
+        Ok((gateway, verifier))
+    }
+    fn proofs(&self) -> Result<Value> {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        std::fs::File::open(
+            self.evidence
+                .as_ref()
+                .context("missing Pod management evidence")?,
+        )?
+        .take(1_048_577)
+        .read_to_end(&mut buf)?;
+        ensure!(buf.len() <= 1_048_576, "oversized Pod evidence feed");
+        Ok(api::parse_object(&buf)?)
+    }
+    fn pod_capabilities(&self) -> Value {
+        if self.placement.is_none() {
+            return json!({"enabled":false});
+        }
+        json!({"enabled":true,"access":"mediated","directPodAccess":false,
+            "required":["get","list","watch","patch","update","delete"],
+            "grant":"currentFullControlRequired","logs":false,"exec":false,
+            "maxEvidenceSeconds":10})
     }
     fn inspect(path: &Path) -> Result<(Self, api::Management)> {
         let mut cfg = Self::load(path)?;
@@ -135,7 +187,8 @@ impl Settings {
             "governance":"organizational","trust":"standard","audit":"essential",
             "authentication":"actor-mtls","policy":policy,"transport":self.transport,
             "journal":"sqlite","placement":self.placement,
-            "permissions":if self.placement.is_some(){vec!["runner:Jobs","runner:ServiceAccounts","runner:observePods"]}else{vec![]},
+            "permissions":if self.placement.is_some(){vec!["runner:Jobs","runner:ServiceAccounts","runner:SelfSubjectAccessReview","verifier:assignedPod"]}else{vec![]},
+            "podManagement":self.pod_capabilities(),
             "saas":if self.placement.is_some(){"synthetic-native-inventory"}else{"disabled"},
             "dispatch":self.placement.is_some(),"limits":{"maxMicros":100,"units":3,"reviewSeconds":300},
             "disabled":{"untrusted":"microVM evidence required","publicIngress":"private profile",
@@ -166,6 +219,8 @@ impl Coordinator {
             profile: "management".into(),
             placement: None,
             gateway_keys: None,
+            verifier_keys: None,
+            evidence: None,
             tls_config: PathBuf::new(),
             engine: None,
             policy_config: None,
@@ -236,6 +291,9 @@ impl Coordinator {
                 ) =>
             {
                 Ok(denied())
+            }
+            Err(e) if e.to_string() == "unverified management" => {
+                Ok(refuse(503, "unverified_management"))
             }
             Err(e) if e.to_string() == "invalid cursor" => Ok(refuse(400, "invalid_cursor")),
             Err(e) if e.to_string() == "conflict" => Ok(conflict()),
@@ -391,6 +449,7 @@ impl Coordinator {
                 let o = s.plan("preview", who, parse(body)?, "management")?;
                 let mut view = s.consequences(&o)?;
                 view["dispatch"] = json!(false);
+                view["podManagement"] = self.cfg.pod_capabilities();
                 Ok((200, view))
             }
             ("POST", ["operations"], "requester" | "service") => {
