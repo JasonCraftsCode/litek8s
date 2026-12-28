@@ -243,6 +243,16 @@ cambian los Services. Si dos Services integrados piden el mismo puerto,
 lo recibe el primero por namespace y nombre. Los NodePorts y los puertos
 de comprobación de estado tienen prioridad.
 
+Para limitar las nuevas conexiones TCP a los puertos del Service integrado,
+indica los CIDR de clientes permitidos en `spec.loadBalancerSourceRanges`.
+Si se omite la lista o está vacía, se permiten todos los orígenes. El agente
+comprueba la IP de origen que recibe, que puede ser la del nodo del cliente
+tras la traducción de direcciones. La comprobación también se aplica al
+reenvío directo de Linux con `externalTrafficPolicy: Local`. ClusterIP,
+NodePort y los puertos de comprobación de estado son independientes.
+Restringe el acceso a los NodePorts por separado o desactiva su asignación
+si los clientes deben usar solo el balanceador.
+
 Para usar también un controlador externo, indica su clase en
 `spec.loadBalancerClass` con un nombre cualificado de Kubernetes como
 `example.net/frontend`. Puedes definirla al crear el Service o cambiar su

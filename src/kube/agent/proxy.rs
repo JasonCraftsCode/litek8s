@@ -37,6 +37,7 @@ use tokio::task::JoinHandle;
 use super::overlay::{HostSourceMapping, NodePeer};
 use super::runtime::{ExecSession, PodRuntime};
 use crate::integrations::LoadBalancerOwner;
+use crate::kube::ip::{Cidr, Family};
 use crate::kube::service::{self, PortKind, has_node_ports, port_number};
 
 /// Connect to `ip:port` from inside the network namespace of the pod with
@@ -533,6 +534,16 @@ fn affinity_seconds(svc: &Value) -> Option<u64> {
         .then(|| svc.pointer("/spec/sessionAffinityConfig/clientIP/timeoutSeconds").and_then(Value::as_u64).unwrap_or(10800))
 }
 
+/// Only an absent or empty list is unrestricted. Never turn a configured
+/// list into allow-all when no CIDR can match the incoming address family.
+fn load_balancer_source_ranges(svc: &Value) -> Option<impl Iterator<Item = Cidr> + '_> {
+    let ranges = svc.pointer("/spec/loadBalancerSourceRanges")?;
+    if ranges.is_null() || ranges.as_array().is_some_and(Vec::is_empty) {
+        return None;
+    }
+    Some(ranges.as_array().into_iter().flatten().filter_map(|v| v.as_str()?.trim().parse().ok()))
+}
+
 fn dnat_backends(out: &mut String, chain: &str, matching: &str, target: (&str, u64), backends: &[Backend], affinity: Option<u64>) {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let tag = |backend: &Backend| {
@@ -841,7 +852,18 @@ impl Proxy {
                         .filter(Backend::is_ipv4)
                         .collect();
                     let matching = format!("-p tcp -m tcp --dport {published}");
-                    dnat_backends(out, LOCAL_EXTERNAL_CHAIN, &matching, ("external", u64::from(published)), &backends, affinity_seconds(svc));
+                    // Direct DNAT bypasses the TCP listener. Qualify both the
+                    // affinity lookups and new mappings by the original source.
+                    let mut route = |rule: &str| {
+                        dnat_backends(out, LOCAL_EXTERNAL_CHAIN, rule, ("external", u64::from(published)), &backends, affinity_seconds(svc));
+                    };
+                    if Some(published) == load_balancer && let Some(ranges) = load_balancer_source_ranges(svc) {
+                        for cidr in ranges.filter(|cidr| cidr.family == Family::V4) {
+                            route(&format!("-s {cidr} {matching}"));
+                        }
+                    } else {
+                        route(&matching);
+                    }
                 }
             }
         }
@@ -858,10 +880,12 @@ impl Proxy {
             return PortTarget { backends: Vec::new(), affinity: None, external_local: false };
         };
         let external_local = service::external_traffic_local(svc);
+        let allowed = kind != PortKind::LoadBalancer || load_balancer_source_ranges(svc)
+            .is_none_or(|mut ranges| ranges.any(|cidr| cidr.contains(source.to_canonical())));
         let local = (external_local && !self.local_traffic_source(source, arrived_on))
             .then_some(self.node.as_str());
         PortTarget {
-            backends: backends(port, endpoints.as_ref(), local),
+            backends: if allowed { backends(port, endpoints.as_ref(), local) } else { Vec::new() },
             affinity: affinity_seconds(svc).map(|seconds| AffinityPolicy {
                 service: key.clone(),
                 uid: s(svc, "/metadata/uid").to_owned(),
@@ -962,13 +986,18 @@ pub(crate) async fn run<R: PodRuntime>(proxy: Arc<Proxy>, rt: Arc<R>) {
                 }).map(|(port, _)| *port).collect();
                 proxy.peer_node_port_rules(&services, cidr, &ports)
             });
-            // A Cluster policy update can claim a NodePort without producing
+            // A Cluster policy update can claim a port without producing
             // an external DNAT or peer TPROXY rule for it.
-            let claimed_node_ports = services.entries.values().map(|(svc, _)| svc)
+            let mut claimed_node_ports: BTreeSet<_> = services.entries.values().map(|(svc, _)| svc)
                 .filter(|svc| has_node_ports(svc))
                 .flat_map(|svc| svc.pointer("/spec/ports").and_then(Value::as_array).into_iter().flatten())
                 .filter(|port| matches!(s(port, "/protocol"), "" | "TCP"))
                 .filter_map(|port| port_number(port, "/nodePort")).collect();
+            // A legacy sync retains unrelated rules. Retire any old path
+            // around a bound LoadBalancer listener even if no range matches.
+            if !services.authoritative && let Some(bound) = bound {
+                claimed_node_ports.extend(bound.into_iter().filter_map(|(port, kind)| (kind == PortKind::LoadBalancer).then_some(port)));
+            }
             (services.authoritative, rules, peer_rules, claimed_node_ports)
         };
         if let Some(update) = service_sync.update(&rules, authoritative, &claimed_node_ports) {
@@ -1551,6 +1580,67 @@ mod tests {
     }
 
     #[test]
+    fn load_balancer_source_ranges_follow_updates_even_for_sticky_clients() {
+        let proxy = Proxy::new("local".into(), "192.0.2.10", None);
+        proxy.recognize_pod_networks(["10.42.0.0/16"]);
+        let endpoints = json!({"subsets": [{
+            "addresses": [{"ip": "10.42.1.8", "nodeName": "local"}], "ports": [{"port": 8080}]
+        }]});
+        let update = |ranges: Value| {
+            proxy.update("ns".into(), "web".into(), Some(json!({"spec": {
+                "type": "LoadBalancer", "sessionAffinity": "ClientIP", "loadBalancerSourceRanges": ranges,
+                "ports": [{"port": 80, "nodePort": 30080}]
+            }})), Some(endpoints.clone()));
+        };
+        let mut picker = BackendPicker::default();
+        let mut connects = |source: &str| {
+            let source = source.parse().unwrap();
+            let target = proxy.port_target(80, PortKind::LoadBalancer, source, None);
+            picker.pick(target, source, Instant::now()).is_some()
+        };
+        update(Value::Null);
+        assert!(connects("192.0.2.99"));
+        update(json!(["10.42.1.4/32", " 192.0.2.16/28 "]));
+        assert!(!connects("192.0.2.99"));
+        assert!(connects("10.42.1.4") && connects("::ffff:192.0.2.20"));
+        assert!(!connects("10.42.2.4") && !connects("192.0.2.10"));
+        assert_eq!(proxy.port_target(30080, PortKind::NodePort, [192, 0, 2, 99].into(), None).backends.len(), 1);
+        update(json!(["0.0.0.0/1", "128.0.0.0/1"]));
+        assert!(connects("10.42.2.4") && connects("192.0.2.99"));
+        update(json!(["255.0.0.0/32"]));
+        assert!(!connects("10.42.1.4") && !connects("192.0.2.99"));
+        update(json!(["bad-cidr"]));
+        assert!(!connects("192.0.2.99"));
+        update(json!([]));
+        assert!(connects("192.0.2.99"));
+    }
+
+    #[test]
+    fn load_balancer_source_ranges_cover_local_dnat_and_relay() {
+        let proxy = Proxy::new("local".into(), "192.0.2.10", None);
+        let bound = BTreeMap::from([(80, PortKind::LoadBalancer), (30080, PortKind::NodePort)]);
+        let svc = json!({"spec": {
+            "type": "LoadBalancer", "externalTrafficPolicy": "Local", "sessionAffinity": "ClientIP",
+            "loadBalancerSourceRanges": [" 192.0.2.17/28 ", "2001:db8::/32", "bad-cidr"],
+            "clusterIP": "10.43.0.4", "ports": [{"port": 80, "nodePort": 30080}]
+        }});
+        let endpoints = json!({"subsets": [{
+            "addresses": [{"ip": "10.42.1.8", "nodeName": "local"}], "ports": [{"port": 8080}]
+        }]});
+        proxy.update("ns".into(), "web".into(), Some(svc), Some(endpoints));
+        let rules = proxy.rules(Some(&bound));
+        let lb: Vec<_> = rules.lines().filter(|line| line.starts_with("-A LITEK8S-LOCAL-EXTERNAL ")
+            && line.contains("--dport 80 ") && line.contains("-j DNAT")).collect();
+        assert_eq!(lb.len(), 2, "{rules}");
+        assert!(lb.iter().all(|line| line.contains("-s 192.0.2.16/28 ")), "{rules}");
+        assert!(!rules.contains("2001:db8") && !rules.contains("bad-cidr"));
+        assert!(rules.contains("-A LITEK8S-LOCAL-EXTERNAL -p tcp -m tcp --dport 30080 -m recent"));
+        assert!(rules.contains("-A LITEK8S-SERVICES -d 10.43.0.4/32 -p tcp -m tcp --dport 80 -m recent"));
+        assert!(proxy.port_target(80, PortKind::LoadBalancer, [192, 0, 2, 99].into(), None).backends.is_empty());
+        assert_eq!(proxy.port_target(80, PortKind::LoadBalancer, [192, 0, 2, 17].into(), None).backends.len(), 1);
+    }
+
+    #[test]
     fn local_external_nat_uses_bound_ports_and_ready_local_backends() {
         let proxy = Proxy::new("local".into(), "192.0.2.10", None);
         proxy.recognize_pod_networks(["10.42.0.0/16"]);
@@ -1718,6 +1808,32 @@ mod tests {
         assert!(installed.contains(&unrelated) && !installed.contains(&stale), "{installed}");
         assert!(!rt.peer_rules.lock().unwrap().save().contains(&stale_peer));
         assert_retained_kernel_rules(&rt);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn load_balancer_source_ranges_replace_stale_local_rules_on_legacy_sync() {
+        let proxy = Arc::new(Proxy::new("local".into(), "192.0.2.10", None));
+        proxy.publish_lb.store(true, std::sync::atomic::Ordering::Relaxed);
+        let rt = Arc::new(FakeRuntime::with_bundled_pods("10.42.1.0/24"));
+        let stale = format!("-A {LOCAL_EXTERNAL_CHAIN} -p tcp -m tcp --dport 8080 -j DNAT --to-destination 10.42.1.9:8080");
+        rt.service_rules.lock().unwrap().restore(&format!(
+            "*nat\n:{CHAIN} - [0:0]\n:{LOCAL_EXTERNAL_CHAIN} - [0:0]\n{RETAINED_NAT}\n{stale}\nCOMMIT\n"
+        ));
+        proxy.welcome(None);
+        proxy.sync_done();
+        proxy.node_ports.lock().unwrap().insert(8080, PortListener {
+            kind: PortKind::LoadBalancer, task: tokio::spawn(std::future::pending()), transparent: false,
+            picker: BackendPicker::default(),
+        });
+        proxy.update("ns".into(), "web".into(), Some(json!({"spec": {
+            "type": "LoadBalancer", "externalTrafficPolicy": "Cluster", "ports": [{"port": 8080}],
+            "loadBalancerSourceRanges": ["192.0.2.10/32"]
+        }})), None);
+        let task = tokio::spawn(run(proxy, rt.clone()));
+        wait_for_rules(&rt.service_rules, 2).await;
+        let installed = rt.service_rules.lock().unwrap().save();
+        assert!(installed.contains(RETAINED_NAT) && !installed.contains(&stale), "{installed}");
         task.abort();
     }
 

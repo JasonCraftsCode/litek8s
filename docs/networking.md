@@ -232,6 +232,15 @@ the bind failure and retries when Services change. When two bundled
 Services request the same port, the first by namespace and name gets it.
 NodePorts and health check ports take precedence.
 
+Set `spec.loadBalancerSourceRanges` to a list of allowed client CIDRs to
+restrict new TCP connections to the bundled Service ports. An omitted or
+empty list allows all sources. The agent checks the source IP it receives,
+which can be the client's node IP after address translation. The check
+also applies to the direct Linux forwarding path with
+`externalTrafficPolicy: Local`. ClusterIP, NodePort and health check ports
+remain independent. Restrict access to NodePorts separately or disable
+their allocation if clients must use only the load balancer.
+
 Set `spec.loadBalancerClass` to the class of an external controller to
 use it alongside bundled classless Services. Use a Kubernetes qualified
 name such as `example.net/frontend`. The API accepts a class on creation
