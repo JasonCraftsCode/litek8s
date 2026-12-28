@@ -461,11 +461,17 @@ impl Authority {
         principal: Value,
         attempt: &str,
     ) -> Value {
+        let represented = self.represented(subject, attempt);
+        let kind = if attempt.starts_with("mandate:") {
+            "group"
+        } else {
+            "person"
+        };
         json!({"version":"v1alpha1","principal":principal,"action":"inventory.reserve@1",
           "resource":{"type":"warehouse","id":format!("warehouse/{}",p.target.warehouse.to_ascii_lowercase()),
            "warehouse":p.target.warehouse,"order":p.target.order,"revision":p.target.revision},
           "context":{"tenant":self.tenant,"check":check,"caller":SUPPORT,"initiator":subject,
-          "actingFor":{"type":"person","id":subject},"workload":attempt,"arguments":p.arguments}})
+          "actingFor":{"type":kind,"id":represented},"workload":attempt,"arguments":p.arguments}})
     }
 
     pub fn check(
@@ -512,6 +518,7 @@ impl Authority {
         attempt: &str,
     ) -> Vec<Value> {
         let mut inputs = Vec::new();
+        let manager = self.mandate_manager(p, subject, attempt);
         let service = p.mode() == "service";
         for id in self.graph.restrictive(SUPPORT) {
             if service && id == subject {
@@ -530,7 +537,16 @@ impl Authority {
             if service && check.starts_with("represented") {
                 continue;
             }
-            let mut rights = self.rights.get(id).cloned().unwrap_or_default();
+            // Represented-party rights come exclusively from the reviewed
+            // mandate. Neither the manager's nor the member's private rights
+            // are imported into this path.
+            let (id, mut rights) = if let Some(manager) = manager
+                && check.starts_with("represented")
+            {
+                (manager, Set::from([check.to_string()]))
+            } else {
+                (id, self.rights.get(id).cloned().unwrap_or_default())
+            };
             if check == "mayInvoke"
                 && self.shared.iter().any(|g| {
                     self.groups
@@ -558,7 +574,8 @@ impl Authority {
             || p.arguments.sku != "SKU-42"
             || p.purpose.id != "fulfil-R-17"
             || p.purpose.revision != 1
-            || subject != "user/ana"
+            || (manager.is_none() && subject != "user/ana")
+            || (attempt.starts_with("mandate:") && manager.is_none())
             || sources
                 .iter()
                 .any(|s| !self.sources.get(s).is_some_and(|d| d.contains(INVENTORY)));
@@ -624,7 +641,11 @@ impl Authority {
             && self.delegators_valid()
             && self.graph.validate(SUPPORT).is_ok()
             && parents.contains(STOCK)
-            && (service || parents.contains(subject))
+            && (if attempt.starts_with("mandate:") {
+                self.mandate_manager(p, subject, attempt).is_some()
+            } else {
+                service || parents.contains(subject)
+            })
             && [SUPPORT, INVENTORY, STOCK].iter().all(|a| self.accepted(a))
             && parents.iter().all(|id| self.human(id) || self.accepted(id));
         let mut records = Vec::new();
@@ -661,6 +682,7 @@ impl Authority {
         let results: Vec<_> = records.iter().map(|r| r["result"].clone()).collect();
         let result = combine(&results);
         let may_request = active
+            && !attempt.starts_with("mandate:")
             && !self.personal
             && !service
             && p.target.warehouse == "East"

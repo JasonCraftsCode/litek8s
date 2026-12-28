@@ -12,6 +12,10 @@ use std::collections::BTreeSet;
     deny_unknown_fields
 )]
 enum Command {
+    InvokeMandate {
+        group: String,
+        proposal: Proposal,
+    },
     Oversight {
         revision: u64,
         duty: String,
@@ -47,7 +51,8 @@ pub(super) fn matches(body: &Value) -> bool {
     matches!(
         body["change"].as_str(),
         Some(
-            "oversight"
+            "invokeMandate"
+                | "oversight"
                 | "inspectGovernance"
                 | "proposeGovernance"
                 | "revokeGovernance"
@@ -125,15 +130,34 @@ fn review_input(s: &Site<'_>, c: &Caller, p: &Pending) -> Result<Value> {
         &format!("governance/{}", p.digest),
     ))
 }
+fn mandate_attempt(s: &Site<'_>, c: &Caller, group: &str, proposal: &Proposal) -> Result<String> {
+    proposal.validate().context("invalid_input")?;
+    let attempt = format!("mandate:{group}");
+    ensure!(
+        current(s)
+            && c.role == "requester"
+            && s.a.person(&c.subject) == c.subject
+            && s.a
+                .mandate_manager(proposal, &c.subject, &attempt)
+                .is_some(),
+        "no active mandate"
+    );
+    Ok(attempt)
+}
 pub(super) fn inputs(s: &Site<'_>, c: &Caller, body: &Value) -> Result<Vec<Value>> {
-    if let Command::Review {
-        revision, digest, ..
-    } = parse(body.clone())?
-    {
-        let p = pending_review(s, c, revision, &digest)?;
-        return Ok(vec![review_input(s, c, p)?]);
+    match parse(body.clone())? {
+        Command::Review {
+            revision, digest, ..
+        } => {
+            let p = pending_review(s, c, revision, &digest)?;
+            Ok(vec![review_input(s, c, p)?])
+        }
+        Command::InvokeMandate { group, proposal } => {
+            let attempt = mandate_attempt(s, c, &group, &proposal)?;
+            s.policy_inputs(&proposal, &c.subject, &attempt, &[])
+        }
+        _ => Ok(vec![]),
     }
-    Ok(vec![])
 }
 fn callers(a: &Authority) -> BTreeSet<&String> {
     a.humans.iter().filter(|h| a.can_invoke(h)).collect()
@@ -220,6 +244,12 @@ fn propose(
         },
         "invalid change"
     );
+    if let Amendment::Mandate { manager, .. } = &amendment {
+        ensure!(
+            c.role == "owner" && &c.subject == manager,
+            "manager consent required"
+        );
+    }
     let mut next = s.a.clone();
     amendment.apply(&mut next, "preview", s.now)?;
     let impact = impact(s, &next)?;
@@ -303,6 +333,11 @@ fn review(
 pub(super) fn apply(s: &mut Site<'_>, c: &Caller, body: Value) -> Result<Reply> {
     let command: Command = parse(body)?;
     match command {
+        Command::InvokeMandate { group, proposal } => {
+            let attempt = mandate_attempt(s, c, &group, &proposal)?;
+            let op = s.propose(&id()?, &c.subject, proposal, &attempt)?;
+            Ok(result(&op, true))
+        }
         Command::Oversight { revision, duty } => {
             check_request(s, c, revision)?;
             ensure!(

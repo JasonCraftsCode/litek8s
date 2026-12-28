@@ -285,3 +285,103 @@ fn parent_validation_refuses_cycles_duplicate_roles_unproved_delegation_and_root
     assert_eq!(inspect(&c)?["revision"], 1);
     Ok(())
 }
+
+fn mandate() -> Result<Value> {
+    Ok(
+        json!({"type":"mandate","group":"group/support","manager":MIRA,"trigger":BEN,"warehouse":"West",
+        "units":2,"ceiling":100,"expiresAt":now()?+480}),
+    )
+}
+#[test]
+fn group_path_binds_represented_party_and_cannot_rescue_personal_work() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("journal");
+    let c = site(&path)?;
+    grant(&c, shared("group/support")?)?;
+    let mut proposal = crate::rehearsal::proposal(&verify_cases(CASES)?["fixture"])?;
+    proposal.arguments.quantity = 2;
+    let invoke = json!({"change":"invokeMandate","group":"group/support","proposal":proposal});
+    post(&c, peer(BEN, "requester"), invoke.clone(), 403)?;
+    grant(&c, mandate()?)?;
+    let mut personal = proposal.clone();
+    personal.request_key = "individual".into();
+    let (status, _) = c.handle(
+        peer(BEN, "requester"),
+        "POST",
+        "/v1alpha1/operations",
+        json!(personal),
+    )?;
+    assert_eq!(status, 403);
+    post(&c, peer(ANA, "requester"), invoke.clone(), 403)?;
+    let mut enlarged = invoke.clone();
+    enlarged["proposal"]["arguments"]["quantity"] = json!(3);
+    post(&c, peer(BEN, "requester"), enlarged, 403)?;
+    let mut changed = invoke.clone();
+    changed["proposal"]["action"] = json!("support.reserveOwnOrder@1");
+    post(&c, peer(BEN, "requester"), changed, 403)?;
+    drop(c);
+    let c = site(&path)?;
+    let op = post(&c, peer(BEN, "requester"), invoke.clone(), 202)?;
+    assert_eq!(op["intent"]["represented"], "group/support");
+    assert_eq!(op["intent"]["initiator"], BEN);
+    assert_eq!(op["status"], "pending");
+    let id = op["operationId"].as_str().unwrap();
+    let path = format!("/v1alpha1/requests/{id}/decisions");
+    let decision = json!({"decision":"approve","revision":op["revision"],"digest":op["digest"]});
+    assert_eq!(
+        c.handle(peer(LEE, "reviewer"), "POST", &path, decision)?.0,
+        200
+    );
+    c.db.lock().unwrap().write(TENANT, now()?, |s| {
+        let op = s.get(id)?;
+        assert!(op.valid_review(&s.a, s.now));
+        assert_eq!(s.a.limits(&op.attempt), (2, 100));
+        let inputs =
+            s.a.policy_inputs(&op.proposal, BEN, &BTreeSet::new(), &op.attempt);
+        assert!(
+            inputs
+                .iter()
+                .all(|v| v["context"]["actingFor"] == json!({"type":"group","id":"group/support"}))
+        );
+        assert!(!s.a.rights.contains_key(BEN));
+        Ok(())
+    })?;
+    revoke(
+        &c,
+        json!({"type":"membership","group":"group/support","human":BEN,"enabled":false}),
+    )?;
+    grant(
+        &c,
+        json!({"type":"membership","group":"group/support","human":BEN,"enabled":true}),
+    )?;
+    post(&c, peer(BEN, "requester"), invoke, 403)?;
+    c.db.lock().unwrap().write(TENANT, now()?, |s| {
+        let op = s.get(id)?;
+        assert!(op.cancelled && op.vote.is_none());
+        assert_eq!(s.a.limits(&op.attempt), (0, 0));
+        assert!(
+            !s.a.evaluate(&proposal, BEN, &BTreeSet::new(), &op.attempt, s.now)
+                .active
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[test]
+fn a_mandate_requires_the_manager_and_every_restrictive_parent() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let c = site(&tmp.path().join("journal"))?;
+    grant(&c, shared("group/support")?)?;
+    let mut change = json!({"change":"proposeGovernance","revision":2,"reason":"group work","amendment":mandate()?});
+    post(&c, peer("ops", "operator"), change.clone(), 403)?;
+    change["amendment"]["warehouse"] = json!("East");
+    post(&c, peer(MIRA, "owner"), change.clone(), 403)?;
+    change["amendment"]["warehouse"] = json!("West");
+    change["amendment"]["trigger"] = json!("user/lee");
+    post(&c, peer(MIRA, "owner"), change, 403)?;
+    grant(&c, mandate()?)?;
+    revoke(&c, json!({"type":"endMandate","group":"group/support"}))?;
+    assert_eq!(inspect(&c)?["revision"], 4);
+    Ok(())
+}

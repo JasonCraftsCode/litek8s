@@ -66,6 +66,18 @@ impl Right {
     deny_unknown_fields
 )]
 pub(crate) enum Amendment {
+    Mandate {
+        group: String,
+        manager: String,
+        trigger: String,
+        warehouse: String,
+        units: u64,
+        ceiling: u64,
+        expires_at: i64,
+    },
+    EndMandate {
+        group: String,
+    },
     Parents {
         parents: Vec<Parent>,
     },
@@ -98,6 +110,9 @@ pub(crate) enum Amendment {
 impl Amendment {
     pub fn beneficiary(&self, human: &str, a: &Authority) -> bool {
         match self {
+            Self::Mandate {
+                manager, trigger, ..
+            } => manager == human || trigger == human,
             Self::Parents { parents } => parents
                 .iter()
                 .any(|edge| edge.id == human && edge.role != Role::Restrictive),
@@ -127,7 +142,8 @@ impl Amendment {
     pub fn revocation(&self) -> bool {
         matches!(
             self,
-            Self::Membership { enabled: false, .. }
+            Self::EndMandate { .. }
+                | Self::Membership { enabled: false, .. }
                 | Self::Sharing { enabled: false, .. }
                 | Self::Reviewer { enabled: false, .. }
                 | Self::Grant { enabled: false, .. }
@@ -135,6 +151,10 @@ impl Amendment {
     }
     fn standing(&self) -> Option<(String, Option<i64>)> {
         match self {
+            Self::Mandate {
+                group, expires_at, ..
+            } => Some((format!("mandate/{group}"), Some(*expires_at))),
+            Self::EndMandate { group } => Some((format!("mandate/{group}"), None)),
             Self::Sharing {
                 group, expires_at, ..
             } => Some((format!("share/{group}"), *expires_at)),
@@ -161,6 +181,49 @@ impl Amendment {
             }
         }
         Ok(match self {
+            Self::Mandate {
+                group,
+                manager,
+                trigger,
+                warehouse,
+                units,
+                ceiling,
+                ..
+            } => {
+                if enable {
+                    ensure!(
+                        a.owners.get(SUPPORT) == Some(manager)
+                            && a.human(manager)
+                            && trigger != manager
+                            && a.human(trigger)
+                            && a.person(trigger) == trigger
+                            && a.shared.contains(group)
+                            && a.groups
+                                .get(group)
+                                .is_some_and(|members| members.contains(trigger)),
+                        "ineligible manager or trigger"
+                    );
+                    ensure!(
+                        matches!(warehouse.as_str(), "West" | "East")
+                            && (1..=a.units).contains(units)
+                            && (a.ceiling..=a.budget).contains(ceiling)
+                            && !a.restrictions.contains(warehouse)
+                            && a.rights
+                                .get(SUPPORT)
+                                .is_some_and(|r| r.contains("agentMayPerform"))
+                            && a.graph.restrictive(SUPPORT).iter().all(|p| a
+                                .warehouses
+                                .get(p)
+                                .is_some_and(|set| set.contains(warehouse))),
+                        "out of scope mandate"
+                    );
+                }
+                true
+            }
+            Self::EndMandate { group } => a
+                .governance
+                .standing
+                .contains_key(&format!("mandate/{group}")),
             Self::Parents { parents } => {
                 ensure!(
                     enable && !parents.is_empty() && parents.len() <= 32,
@@ -215,6 +278,8 @@ impl Amendment {
                 changed
             }
             Self::Membership { group, human, .. } => {
+                // Never revive a prior mandate when group scope is restored.
+                a.governance.standing.remove(&format!("mandate/{group}"));
                 ensure!(
                     !enable || a.human(human) && a.person(human) == human,
                     "unknown human"
@@ -226,6 +291,9 @@ impl Amendment {
                 )
             }
             Self::Sharing { group, .. } => {
+                if !enable {
+                    a.governance.standing.remove(&format!("mandate/{group}"));
+                }
                 ensure!(a.groups.contains_key(group), "unknown group");
                 set(&mut a.shared, group, enable)
             }
@@ -258,7 +326,7 @@ impl Amendment {
                     right.name(),
                     enable,
                 );
-                if !enable && !a.delegators_valid() {
+                if !enable && (*right == Right::AgentMayPerform || !a.delegators_valid()) {
                     a.withdraw_execution();
                 }
                 changed
@@ -319,12 +387,69 @@ impl Authority {
             .all(|edge| self.can_delegate_inventory(&edge.id))
     }
     pub(crate) fn withdraw_execution(&mut self) {
+        self.governance
+            .standing
+            .retain(|_, entry| !matches!(entry.amendment, Amendment::Mandate { .. }));
         if let Some(rights) = self.rights.get_mut(SUPPORT) {
             rights.remove("agentMayPerform");
         }
         self.governance
             .standing
             .remove(&format!("grant/{SUPPORT}/agentMayPerform"));
+    }
+    /// Use one aggregate site balance for personal and group work. Group
+    /// limits can only narrow that balance and cannot create a new allowance.
+    pub fn limits(&self, attempt: &str) -> (u64, u64) {
+        if !attempt.starts_with("mandate:") {
+            return (self.units, self.budget);
+        }
+        match self.mandate_terms(attempt) {
+            Some(Amendment::Mandate { units, ceiling, .. }) => {
+                (self.units.min(*units), self.budget.min(*ceiling))
+            }
+            _ => (0, 0),
+        }
+    }
+    fn mandate_terms(&self, attempt: &str) -> Option<&Amendment> {
+        let group = attempt.strip_prefix("mandate:")?;
+        self.governance
+            .standing
+            .get(&format!("mandate/{group}"))
+            .map(|v| &v.amendment)
+    }
+    pub(crate) fn mandate_manager(
+        &self,
+        p: &Proposal,
+        subject: &str,
+        attempt: &str,
+    ) -> Option<&str> {
+        let Amendment::Mandate {
+            group,
+            manager,
+            trigger,
+            warehouse,
+            units,
+            ceiling,
+            ..
+        } = self.mandate_terms(attempt)?
+        else {
+            return None;
+        };
+        (self.shared.contains(group)
+            && self
+                .groups
+                .get(group)
+                .is_some_and(|members| members.contains(subject))
+            && self.human(subject)
+            && self.human(manager)
+            && self.owners.get(SUPPORT) == Some(manager)
+            && subject == trigger
+            && p.action == "inventory.reserve@1"
+            && p.target.warehouse == *warehouse
+            && p.arguments.quantity <= *units
+            && self.ceiling <= *ceiling
+            && !self.personal)
+            .then_some(manager)
     }
     pub(crate) fn governance_basis(&self, generation: i64) -> Result<String> {
         let mut snapshot = self.clone();
