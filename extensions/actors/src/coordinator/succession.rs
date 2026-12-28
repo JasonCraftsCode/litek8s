@@ -433,12 +433,18 @@ mod tests {
             fresh: true,
         }
     }
+    fn trial_placement() -> Value {
+        json!({"clusterUid":"cluster","namespaceUid":"ns","namespace":"actors-jobs",
+           "image":format!("registry.test/job@sha256:{}","a".repeat(64)),"route":"inventory",
+           "node":"worker","bridge":"10.42.0.1:9443"})
+    }
     fn open(path: &Path) -> Result<Coordinator> {
         // The checked-in fixture has three distinct, accepted human owners.
         let authority = Authority::fixture(&verify_cases(CASES)?["fixture"], Engine::Cel)?;
         Journal::open(path)?.enroll(&authority)?;
         let cfg: Settings = parse(
-            json!({"tenant":SHOP,"profile":"management","database":path,"tlsConfig":"unused",
+            json!({"tenant":SHOP,"profile":"trusted-http","database":path,"tlsConfig":"unused",
+            "placement":trial_placement(),
             "departureKey":hex::encode(SigningKey::from_bytes(&[3;32]).verifying_key().to_bytes())}),
         )?;
         Coordinator::open(cfg)
@@ -496,7 +502,7 @@ mod tests {
             let digest=o.digest.clone();
             assert!(s.decide(&mut o,"user/lee",1,&digest,"approve",true)?);
             Queue::enqueue(s.db,SHOP,json!({"attempt":"a","run":"run","generation":1,"deadline":s.now+60,
-                "placement":{"clusterUid":"cluster","namespaceUid":"ns","namespace":"actors-jobs","image":format!("registry.test/job@sha256:{}","a".repeat(64)),"route":"inventory","node":"worker","bridge":"10.42.0.1:9443"}}),s.now)?;
+                "placement":trial_placement()}),s.now)?;
             s.db.execute_batch("CREATE TEMP TRIGGER fail_change BEFORE INSERT ON audit WHEN json_extract(NEW.payload,'$.kind')='ownershipChanged' BEGIN SELECT RAISE(ABORT,'journal fault'); END;")?;
             Ok(())
         })?;

@@ -121,6 +121,21 @@ fn reviewed_attempt(withdraw: bool) -> Result<()> {
     approve(&c, &run)?;
     let a: Assignment =
         parse(call(&c, "runner", "assignments", Value::Null, 200)?["items"][0].clone())?;
+    let reject_rollback = || -> Result<()> {
+        let mut management = Settings::load(&config)?;
+        management.profile = "management".into();
+        management.placement = None;
+        management.gateway_keys = None;
+        management.verifier_keys = None;
+        management.evidence = None;
+        assert!(Coordinator::open(management).is_err());
+        let mut changed = Settings::load(&config)?;
+        changed.placement.as_mut().unwrap().namespace_uid = "replacement".into();
+        assert!(Coordinator::open(changed).is_err());
+        open()?;
+        Ok(())
+    };
+    reject_rollback()?;
     let observe = |rev, event| {
         call(
             &c,
@@ -169,7 +184,7 @@ fn reviewed_attempt(withdraw: bool) -> Result<()> {
         &c,
         "runner",
         &format!("attempts/{}/observations", a.attempt),
-        json!({"revision":3,"generation":1,"observedAt":now,"event":running}),
+        json!({"revision":3,"generation":1,"observedAt":identity::now()?,"event":running}),
         503,
     )?;
     let publish = |revision| -> Result<()> {
@@ -300,6 +315,7 @@ fn reviewed_attempt(withdraw: bool) -> Result<()> {
         call(&c, "runner", "assignments", Value::Null, 200)?["items"][0]["phase"],
         "stopping"
     );
+    reject_rollback()?;
     Ok(())
 }
 

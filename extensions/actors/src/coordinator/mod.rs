@@ -399,6 +399,22 @@ impl Coordinator {
                 s.a.scope == a.scope,
                 "the enrolled tenant directory cannot be replaced"
             );
+            // Preserve the exact cleanup route through every restart. An
+            // expired or stopping assignment still needs its original runner.
+            let outstanding = Queue::snapshot(s.db, &cfg.tenant)?;
+            for attempt in outstanding["items"]
+                .as_array()
+                .context("invalid assignments")?
+            {
+                let placement = cfg
+                    .placement
+                    .as_ref()
+                    .context("drain active Jobs before disabling the runner")?;
+                ensure!(
+                    attempt["placement"] == json!(placement),
+                    "drain active Jobs before changing placement"
+                );
+            }
             if let Some(snapshot) = &latest {
                 snapshot.publish(s)?;
             }
