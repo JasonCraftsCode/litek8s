@@ -1,0 +1,46 @@
+{
+  "connector": {
+    "profile": {
+      "opt_level": "3",
+      "debuginfo": 0,
+      "debug_assertions": false,
+      "overflow_checks": false,
+      "test": true
+    },
+    "name": "connector-71acba92d90fc244",
+    "sha256": "bf6d3f82946cd9a3ee872cece5278fb2b71644e8263e181e3129d53549503b93",
+    "bytes": 28282632,
+    "features": [
+      "agentgateway-trial"
+    ]
+  },
+  "accounting-bench": {
+    "profile": {
+      "opt_level": "3",
+      "debuginfo": 0,
+      "debug_assertions": false,
+      "overflow_checks": false,
+      "test": false
+    },
+    "name": "accounting-bench",
+    "sha256": "99875a50391112da1ebe2ce8ea5a02e758456fdab0d199ea32fec245c8f57d45",
+    "bytes": 13264664,
+    "features": []
+  },
+  "agentgateway": {
+    "sha256": "c80655859647440468679f93644503860ac232016ebda57364db57cfc22c4a5e",
+    "bytes": 92431200,
+    "version": "1.8.1",
+    "git_revision": "b22a72a024a29699b559ea8df2deb32c7bcb4ccf",
+    "rust_version": "1.100.0",
+    "build_profile": "release",
+    "build_target": "aarch64-unknown-linux-musl",
+    "crypto_backend": "aws-lc-rs",
+    "crypto_fips": false
+  },
+  "machine": "aarch64",
+  "kernel": "6.8.0-155-generic",
+  "vcpus": 10,
+  "compiler": "rustc 1.99.0 (b940084d7 2026-09-28)\nbinary: rustc\ncommit-hash: b940084d7eb6a299eb4bfeb8e34901bc051e7ac4\ncommit-date: 2026-09-28\nhost: aarch64-unknown-linux-gnu\nrelease: 1.99.0\nLLVM version: 23.1.1\n",
+  "memTotalKiB": 14276336
+}

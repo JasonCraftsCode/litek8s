@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Recompute the Spec 17 release measurements offline using the site's sampler."""
+import json
+import sys
+import tarfile
+from hashlib import sha256
+from math import isclose
+from pathlib import Path
+from statistics import median
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT.parents[2] / "extensions/actors/tests/site"))
+import builds
+import cost
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def read(path):
+    return json.loads(path.read_bytes())
+
+
+def check_builds(records, machine, manifest):
+    require(records.keys() == cost.ROLES["trusted-http-adapter"], "incomplete site")
+    for role, actual in records.items():
+        if role == "gateway":
+            expected = dict(program="agentgateway", release="1.8.1", sha256=builds.GATEWAY[machine])
+        else:
+            program = "site-verifier" if role == "verifier" else builds.ACTOR
+            expected = dict(manifest[program], program=program)
+            require(expected["profile"] == "release" and expected["optLevel"] in builds.OPT_LEVELS
+                    and expected["debugAssertions"] is False, f"invalid build for {role}")
+        require(actual == dict(expected, startTicks=actual["startTicks"]), f"wrong executable for {role}")
+
+
+def compare(a, b):
+    if isinstance(a, list):
+        return len(a) == len(b) and all(compare(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(compare(a[k], b[k]) for k in a)
+    return isclose(a, b, abs_tol=1e-10) if isinstance(a, float) else a == b
+
+
+def window(data, duration, records, hz):
+    rows = data["measurements"]
+    require(len(rows) == duration + 1 and all(i <= r["elapsed"] < i + 1 for i, r in enumerate(rows)),
+            "incomplete one-second series")
+    require(records == data["builds"] and records.keys() == data["pids"].keys()
+            and len(set(data["pids"].values())) == len(records), "unexpected set of processes")
+    require({k: v["startTicks"] for k, v in records.items()} ==
+            {k: v["startTicks"] for k, v in rows[0]["roles"].items()}, "process changed")
+    values = cost.summary(rows, hz)
+    require(compare(values, data["summary"]), "raw samples disagree with summary")
+    if records:
+        values["coordinatorRunnerMedianPssKiB"] = median(
+            sum(r["roles"][k]["pssKiB"] for k in ("coordinator", "runner")) for r in rows)
+    return values
+
+
+def site_trial(archive, number):
+    def data(key):
+        return archive.extractfile(f"{number}/{key}").read()
+
+    def obj(name):
+        return json.loads(data(name + ".json"))
+
+    def elapsed(prefix):
+        return round(float(data(prefix + "ready")) - float(data(prefix + "start")), 3)
+
+    fixture = obj("fixture")
+    pins = obj("builds")
+    machine = fixture["machine"]
+    files = fixture["binaries"]
+    inventory = {Path(path).name: digest for digest, path in
+                 (line.split() for line in data("verified.sha256").decode().splitlines())}
+    require(inventory == {name: record["sha256"] for name, record in files.items()}, "binary inventory changed")
+    expected = read(ROOT / "linux-arm64/environment.json")["binaries"]
+    require(inventory == {k: v["sha256"] for k, v in expected.items()}, "fixture build mismatch")
+    for name in (builds.ACTOR, "site-verifier"):
+        require(files[name]["sha256"] == pins[name]["sha256"], "installed binary differs")
+    require(machine == "aarch64" and fixture["agentgateway"]["build_profile"] == "release"
+            and files["agentgateway-linux-arm64"]["sha256"] == builds.GATEWAY[machine], "gateway mismatch")
+    require(fixture["cpus"] == 1 and fixture["swapKiB"] == 0 and fixture["memTotalKiB"] <= 512 * 1024,
+            "unexpected guest")
+    for snapshot in (obj("before"), fixture):
+        require(snapshot["nodeReady"] == ["True"] and len(snapshot["pods"]) == 6
+                and all(p["ready"] and not p["restartCount"] for p in snapshot["pods"])
+                and snapshot["binaries"] == files, "failed site readiness")
+    require(data("outcome").strip() == b"PASSED" and data("settlement").splitlines() ==
+            [b"verified 1 receipt, 3 units, cleaned/succeeded and no outstanding assignments or Jobs"] * 2,
+            "incomplete settlement or removal")
+    out = {"serverSeconds": elapsed("server."), "installSeconds": elapsed(""),
+           "imageBytes": {k: v["compressedBytes"] for k, v in fixture["images"].items()}}
+    idle, drained = obj("idle")["builds"], obj("drained")["builds"]
+    for records in (idle, drained):
+        check_builds(records, machine, pins)
+    require({k for k in idle if idle[k] != drained[k]} == {"coordinator"}, "unexpected restart")
+    for phase in ("baseline", "idle", "drained", "removed"):
+        series = obj(phase)
+        installed = phase in ("idle", "drained")
+        records = {"idle": idle, "drained": drained}.get(phase, {})
+        hz = series["frequency"]
+        require(series["machine"] == machine and series["kernel"] == fixture["kernel"] and hz == 100,
+                "changed sampler")
+        values = window(series, 300 if installed else 15, records, hz)
+        extra = [r["extra"] for r in series["measurements"]]
+        require(all(len(e["monitors"]) == (6 if installed else 2) for e in extra), "missing runtime monitor")
+        values["serverMedianPssKiB"] = median(e["server"]["pssKiB"] for e in extra)
+        values["monitorsMedianPssKiB"] = median(sum(v["pssKiB"] for v in e["monitors"].values()) for e in extra)
+        values["journalBytes"] = series["journalBytes"]
+        if installed:
+            values["containerPeakBytes"] = {
+                k: max(e["cgroupBytes"][k]["peak"] for e in extra)
+                for k in ("coordinator", "runner", "connector", "inventory")}
+        out[phase] = values
+    out["waves"] = {}
+    for n in (1, 5, 20):
+        wave = obj(f"wave-{n}")
+        timings = wave["proposalAndRead"]
+        require(wave["tasks"] == n == len(timings) and wave["builds"] == drained, "incomplete wave")
+        rows = wave["measurements"]
+        out["waves"][str(n)] = dict(maxSeconds=max(t["seconds"] for t in timings),
+                               retries=sum(t["busyProposals"] + t["busyReads"] for t in timings),
+                               peakPssKiB=cost.summary(rows, hz)["peakPssKiB"])
+    job = obj("worker")
+    worker = dict(pins[builds.ACTOR], program="worker")
+    require(job["actors"] == drained and list(job["workerBuilds"].values()) == [worker], "worker mismatch")
+    rows = job["measurements"]
+    out["workerPeakPssKiB"] = max(r["worker"]["pssKiB"] for r in rows if "worker" in r)
+    out["workerCgroupPeakBytes"] = max(r["workerCgroup"]["peak"] for r in rows if "workerCgroup" in r)
+    out["siteWithWorkerPeakPssKiB"] = max(
+        sum(role["pssKiB"] for role in r["roles"].values()) + r.get("worker", {}).get("pssKiB", 0) for r in rows)
+    out["workPeakHostUsedKiB"] = max(r["host"]["usedKiB"] for r in rows)
+    return out
+
+
+def load_trials(folder):
+    manifest = read(folder / "builds.json")
+    for program in ("connector", "accounting-bench"):
+        profile = manifest[program]["profile"]
+        require(profile["opt_level"] == "3" and profile["debug_assertions"] is False, "unoptimized load driver")
+    gateway = manifest["agentgateway"]
+    require(gateway["build_profile"] == "release" and gateway["sha256"] == builds.GATEWAY[manifest["machine"]],
+            "unverified load listener")
+    smoke, denials = read(folder / "listeners.json"), read(folder / "denials.json")
+    require(smoke["debugAssertions"] is False and smoke["siteQualified"] is False
+            and denials["claims"] == denials["providerEffects"] == 0, "unexpected comparison result")
+    out = {}
+    for name, ingress in (("agentgateway", "agentgateway-1.8.1"), ("direct-rust-test", "direct-rust-test")):
+        trials = [read(folder / f"{name}-{i}.json") for i in range(1, 4)]
+        for t in trials:
+            require(t["ingress"] == ingress and t["requests"] == t["claims"] == 3000 and t["failures"] == 0
+                    and t["seconds"] >= 300 and t["settledUnits"] == 9000 and t["settledMicros"] == 126000,
+                    "incomplete protected workload")
+        out[name] = dict(
+            p95Us=[t["gatewayToSettlementUs"]["p95"] for t in trials],
+            p99Us=[t["gatewayToSettlementUs"]["p99"] for t in trials],
+            controlP95Us=[t["directInventoryUs"]["p95"] for t in trials],
+            combinedCpuUsPerPair=[t["combinedCpuUsPerPair"] for t in trials],
+            listenerCpuUsPerWrite=[1e6 * t["ingressCpuSeconds"] / t["requests"] for t in trials],
+            rate=[t["rate"] for t in trials],
+            lateByOneInterval=[t["lateByOneInterval"] for t in trials])
+    diagnostic = read(folder / "direct-rust-diagnostic.json")
+    require(diagnostic["ingress"] == "direct-rust-test" and diagnostic["seconds"] >= 300
+            and diagnostic["claims"] == diagnostic["requests"] == 3000
+            and diagnostic["failures"] == diagnostic["lateByOneInterval"] == 0, "invalid diagnostic")
+    trials = [read(folder / f"accounting-{i}.json") for i in range(1, 4)]
+    for t in trials:
+        require(t["release"] is True and t["verifiedSettlements"] == t["tenants"] == 3000
+                and t["windowSeconds"] >= 300 and t["revocation"]["claims"] == t["revocation"]["effects"] == 0
+                and t["revocation"]["attempts"] == 10 and t["revocation"]["committedBeforeRestart"] is True
+                and all(t[k]["failures"] == 0 and t[k]["successes"] == 3000
+                        for k in ("claimIncludingCommit", "claimThroughSettlement", "directInventory")),
+                "incomplete accounting workload")
+    out["claimIncludingCommit"] = {k: [t["claimIncludingCommit"][k] for t in trials]
+                                   for k in ("p95Us", "p99Us", "cpuUsPerSuccess")}
+    return out
+
+
+def arm64():
+    folder = ROOT / "linux-arm64"
+    with tarfile.open(folder / "site.tar.xz", "r:xz") as archive:
+        trials = [site_trial(archive, i) for i in range(1, 4)]
+    result = {"load": load_trials(folder / "load"), "trials": trials}
+    for phase in ("idle", "drained"):
+        series = [trial[phase] for trial in trials]
+        keys = ("coordinatorRunnerMedianPssKiB", "fourRoleMedianPssKiB", "extensionMedianPssKiB",
+                "medianPssKiB", "extensionCorePercentWithReapedChildren", "corePercentWithReapedChildren")
+        medians = {key: median(t[key] for t in series) for key in keys}
+        medians["medianByRoleKiB"] = {k: median(t["medianByRoleKiB"][k] for t in series)
+                                     for k in series[0]["medianByRoleKiB"]}
+        result[f"{phase}Medians"] = medians
+    return result
+
+
+def verify_inventory():
+    files = {p.relative_to(ROOT).as_posix(): sha256(p.read_bytes()).hexdigest()
+             for p in ROOT.rglob("*") if p.is_file() and p.name != "SHA256SUMS" and "__pycache__" not in p.parts}
+    for line in (ROOT / "SHA256SUMS").read_text().splitlines():
+        digest, name = line.split("  ", 1)
+        require(files.pop(name, None) == digest, f"missing or changed file {name}")
+    require(not files, f"unlisted files {list(files)}")
+
+
+if __name__ == "__main__":
+    verify_inventory()
+    require(compare(arm64(), read(ROOT / "linux-arm64/summary.json")), "arm64 summary mismatch")
+    print("Verified three arm64 installations and nine five-minute load runs")

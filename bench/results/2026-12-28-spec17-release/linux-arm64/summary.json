@@ -1,0 +1,746 @@
+{
+  "drainedMedians": {
+    "coordinatorRunnerMedianPssKiB": 13157,
+    "corePercentWithReapedChildren": 0.4766631771982673,
+    "extensionCorePercentWithReapedChildren": 0.47332986826681084,
+    "extensionMedianPssKiB": 68099,
+    "fourRoleMedianPssKiB": 44874,
+    "medianByRoleKiB": {
+      "bridge": 14024,
+      "connector": 4608,
+      "coordinator": 7843,
+      "gateway": 26956,
+      "inventory": 3969,
+      "runner": 5314,
+      "verifier": 9332
+    },
+    "medianPssKiB": 72086
+  },
+  "idleMedians": {
+    "coordinatorRunnerMedianPssKiB": 11905,
+    "corePercentWithReapedChildren": 0.29666422357745265,
+    "extensionCorePercentWithReapedChildren": 0.29666422357745265,
+    "extensionMedianPssKiB": 68364,
+    "fourRoleMedianPssKiB": 49368,
+    "medianByRoleKiB": {
+      "bridge": 10248,
+      "connector": 4106,
+      "coordinator": 7471,
+      "gateway": 33380,
+      "inventory": 2546,
+      "runner": 4425,
+      "verifier": 8744
+    },
+    "medianPssKiB": 71002
+  },
+  "load": {
+    "agentgateway": {
+      "combinedCpuUsPerPair": [
+        21269.999999999996,
+        21850.0,
+        23303.333333333332
+      ],
+      "controlP95Us": [
+        2825,
+        2859,
+        3664
+      ],
+      "lateByOneInterval": [
+        0,
+        0,
+        0
+      ],
+      "listenerCpuUsPerWrite": [
+        1563.3333333333333,
+        1596.6666666666667,
+        1796.6666666666667
+      ],
+      "p95Us": [
+        19390,
+        19499,
+        20215
+      ],
+      "p99Us": [
+        22584,
+        22470,
+        44556
+      ],
+      "rate": [
+        9.999797726824859,
+        9.999712287878065,
+        9.999617474133164
+      ]
+    },
+    "claimIncludingCommit": {
+      "cpuUsPerSuccess": [
+        1433,
+        1586,
+        1272
+      ],
+      "p95Us": [
+        4269,
+        4457,
+        5322
+      ],
+      "p99Us": [
+        5277,
+        6402,
+        13149
+      ]
+    },
+    "direct-rust-test": {
+      "combinedCpuUsPerPair": [
+        20500.0,
+        22673.333333333332,
+        21943.333333333332
+      ],
+      "controlP95Us": [
+        12466,
+        2896,
+        6739
+      ],
+      "lateByOneInterval": [
+        243,
+        0,
+        0
+      ],
+      "listenerCpuUsPerWrite": [
+        1253.3333333333333,
+        1466.6666666666667,
+        1233.3333333333333
+      ],
+      "p95Us": [
+        45343,
+        19992,
+        40435
+      ],
+      "p99Us": [
+        78757,
+        28962,
+        85496
+      ],
+      "rate": [
+        9.99990387712397,
+        9.999934305398247,
+        9.999712776449973
+      ]
+    }
+  },
+  "trials": [
+    {
+      "baseline": {
+        "corePercent": 0,
+        "corePercentByRole": {},
+        "corePercentWithReapedChildren": 0,
+        "host": {
+          "busyPercent": 0.66711140760507,
+          "medianUsedKiB": 134542.0,
+          "peakUsedKiB": 168824
+        },
+        "journalBytes": {
+          "coordinator": 0,
+          "inventory": 0,
+          "private/verifier-db": 0
+        },
+        "medianByRoleKiB": {},
+        "medianPssKiB": 0.0,
+        "monitorsMedianPssKiB": 632.0,
+        "peakByRoleKiB": {},
+        "peakPssKiB": 0,
+        "reapedChildCorePercentByRole": {},
+        "seconds": 15.000190923000002,
+        "serverMedianPssKiB": 22364.0
+      },
+      "drained": {
+        "containerPeakBytes": {
+          "connector": 1650688,
+          "coordinator": 7008256,
+          "inventory": 1814528,
+          "runner": 5906432
+        },
+        "coordinatorRunnerMedianPssKiB": 13247,
+        "corePercent": 0.4766631771982673,
+        "corePercentByRole": {
+          "bridge": 0.0,
+          "connector": 0.006666617862912829,
+          "coordinator": 0.136665666189713,
+          "gateway": 0.0,
+          "inventory": 0.0033333089314564147,
+          "runner": 0.049999633971846216,
+          "verifier": 0.2799979502423388
+        },
+        "corePercentWithReapedChildren": 0.4766631771982673,
+        "extensionCorePercentWithReapedChildren": 0.47332986826681084,
+        "extensionMedianPssKiB": 68334,
+        "fourRoleMedianPssKiB": 44874,
+        "host": {
+          "busyPercent": 1.7373872368860674,
+          "medianUsedKiB": 151288,
+          "peakUsedKiB": 153228
+        },
+        "journalBytes": {
+          "coordinator": 2591112,
+          "inventory": 102816,
+          "private/verifier-db": 57880
+        },
+        "medianByRoleKiB": {
+          "bridge": 14160,
+          "connector": 4671,
+          "coordinator": 7928,
+          "gateway": 26956,
+          "inventory": 3969,
+          "runner": 5319,
+          "verifier": 9332
+        },
+        "medianPssKiB": 72303,
+        "monitorsMedianPssKiB": 860,
+        "peakByRoleKiB": {
+          "bridge": 14244,
+          "connector": 4747,
+          "coordinator": 7928,
+          "gateway": 26956,
+          "inventory": 3969,
+          "runner": 5359,
+          "verifier": 9340
+        },
+        "peakPssKiB": 72442,
+        "reapedChildCorePercentByRole": {
+          "bridge": 0.0,
+          "connector": 0.0,
+          "coordinator": 0.0,
+          "gateway": 0.0,
+          "inventory": 0.0,
+          "runner": 0.0,
+          "verifier": 0.0
+        },
+        "seconds": 300.002196185,
+        "serverMedianPssKiB": 19420
+      },
+      "idle": {
+        "containerPeakBytes": {
+          "connector": 1011712,
+          "coordinator": 3235840,
+          "inventory": 1802240,
+          "runner": 5906432
+        },
+        "coordinatorRunnerMedianPssKiB": 11896,
+        "corePercent": 0.29666422357745265,
+        "corePercentByRole": {
+          "bridge": 0.0,
+          "connector": 0.0,
+          "coordinator": 0.09999917648678179,
+          "gateway": 0.0,
+          "inventory": 0.0,
+          "runner": 0.02999975294603454,
+          "verifier": 0.16666529414463632
+        },
+        "corePercentWithReapedChildren": 0.29666422357745265,
+        "extensionCorePercentWithReapedChildren": 0.29666422357745265,
+        "extensionMedianPssKiB": 68356,
+        "fourRoleMedianPssKiB": 49364,
+        "host": {
+          "busyPercent": 1.2250075102640274,
+          "medianUsedKiB": 143108,
+          "peakUsedKiB": 155688
+        },
+        "journalBytes": {
+          "coordinator": 378672,
+          "inventory": 82216,
+          "private/verifier-db": 45568
+        },
+        "medianByRoleKiB": {
+          "bridge": 10248,
+          "connector": 4108,
+          "coordinator": 7471,
+          "gateway": 33360,
+          "inventory": 2546,
+          "runner": 4425,
+          "verifier": 8744
+        },
+        "medianPssKiB": 70902,
+        "monitorsMedianPssKiB": 856,
+        "peakByRoleKiB": {
+          "bridge": 10248,
+          "connector": 4120,
+          "coordinator": 7475,
+          "gateway": 33360,
+          "inventory": 2546,
+          "runner": 4433,
+          "verifier": 8776
+        },
+        "peakPssKiB": 70930,
+        "reapedChildCorePercentByRole": {
+          "bridge": 0.0,
+          "connector": 0.0,
+          "coordinator": 0.0,
+          "gateway": 0.0,
+          "inventory": 0.0,
+          "runner": 0.0,
+          "verifier": 0.0
+        },
+        "seconds": 300.00247056,
+        "serverMedianPssKiB": 25532
+      },
+      "imageBytes": {
+        "actor": 13617522,
+        "worker": 13618362
+      },
+      "installSeconds": 39.658,
+      "removed": {
+        "corePercent": 0,
+        "corePercentByRole": {},
+        "corePercentWithReapedChildren": 0,
+        "host": {
+          "busyPercent": 0.8,
+          "medianUsedKiB": 140090.0,
+          "peakUsedKiB": 144824
+        },
+        "journalBytes": {
+          "coordinator": 2591112,
+          "inventory": 102816,
+          "private/verifier-db": 57880
+        },
+        "medianByRoleKiB": {},
+        "medianPssKiB": 0.0,
+        "monitorsMedianPssKiB": 632.0,
+        "peakByRoleKiB": {},
+        "peakPssKiB": 0,
+        "reapedChildCorePercentByRole": {},
+        "seconds": 15.003695590000007,
+        "serverMedianPssKiB": 19500.0
+      },
+      "serverSeconds": 0.568,
+      "siteWithWorkerPeakPssKiB": 84850,
+      "waves": {
+        "1": {
+          "maxSeconds": 0.008391374999973777,
+          "peakPssKiB": 61554,
+          "retries": 0
+        },
+        "20": {
+          "maxSeconds": 0.09111812499997995,
+          "peakPssKiB": 62570,
+          "retries": 0
+        },
+        "5": {
+          "maxSeconds": 0.024016916999983096,
+          "peakPssKiB": 61738,
+          "retries": 0
+        }
+      },
+      "workPeakHostUsedKiB": 182864,
+      "workerCgroupPeakBytes": 1183744,
+      "workerPeakPssKiB": 9764
+    },
+    {
+      "baseline": {
+        "corePercent": 0,
+        "corePercentByRole": {},
+        "corePercentWithReapedChildren": 0,
+        "host": {
+          "busyPercent": 0.9993337774816788,
+          "medianUsedKiB": 130800.0,
+          "peakUsedKiB": 162196
+        },
+        "journalBytes": {
+          "coordinator": 0,
+          "inventory": 0,
+          "private/verifier-db": 0
+        },
+        "medianByRoleKiB": {},
+        "medianPssKiB": 0.0,
+        "monitorsMedianPssKiB": 624.0,
+        "peakByRoleKiB": {},
+        "peakPssKiB": 0,
+        "reapedChildCorePercentByRole": {},
+        "seconds": 15.010057007,
+        "serverMedianPssKiB": 22368.0
+      },
+      "drained": {
+        "containerPeakBytes": {
+          "connector": 1667072,
+          "coordinator": 7184384,
+          "inventory": 1667072,
+          "runner": 4341760
+        },
+        "coordinatorRunnerMedianPssKiB": 13157,
+        "corePercent": 0.356666382055216,
+        "corePercentByRole": {
+          "bridge": 0.0,
+          "connector": 0.0,
+          "coordinator": 0.10666658154922348,
+          "gateway": 0.0,
+          "inventory": 0.0,
+          "runner": 0.036666637407545576,
+          "verifier": 0.21333316309844697
+        },
+        "corePercentWithReapedChildren": 0.356666382055216,
+        "extensionCorePercentWithReapedChildren": 0.356666382055216,
+        "extensionMedianPssKiB": 68099,
+        "fourRoleMedianPssKiB": 45047,
+        "host": {
+          "busyPercent": 1.3993253848979728,
+          "medianUsedKiB": 151636,
+          "peakUsedKiB": 152960
+        },
+        "journalBytes": {
+          "coordinator": 2591112,
+          "inventory": 102816,
+          "private/verifier-db": 57880
+        },
+        "medianByRoleKiB": {
+          "bridge": 13804,
+          "connector": 4598,
+          "coordinator": 7843,
+          "gateway": 27292,
+          "inventory": 3987,
+          "runner": 5314,
+          "verifier": 9280
+        },
+        "medianPssKiB": 72086,
+        "monitorsMedianPssKiB": 848,
+        "peakByRoleKiB": {
+          "bridge": 13888,
+          "connector": 4675,
+          "coordinator": 7859,
+          "gateway": 27292,
+          "inventory": 3987,
+          "runner": 5346,
+          "verifier": 9304
+        },
+        "peakPssKiB": 72239,
+        "reapedChildCorePercentByRole": {
+          "bridge": 0.0,
+          "connector": 0.0,
+          "coordinator": 0.0,
+          "gateway": 0.0,
+          "inventory": 0.0,
+          "runner": 0.0,
+          "verifier": 0.0
+        },
+        "seconds": 300.00023939299996,
+        "serverMedianPssKiB": 25136
+      },
+      "idle": {
+        "containerPeakBytes": {
+          "connector": 1011712,
+          "coordinator": 3502080,
+          "inventory": 1335296,
+          "runner": 4341760
+        },
+        "coordinatorRunnerMedianPssKiB": 11905,
+        "corePercent": 0.2566591485700989,
+        "corePercentByRole": {
+          "bridge": 0.0,
+          "connector": 0.0,
+          "coordinator": 0.07666442100145812,
+          "gateway": 0.0,
+          "inventory": 0.0,
+          "runner": 0.026665885565724565,
+          "verifier": 0.15332884200291624
+        },
+        "corePercentWithReapedChildren": 0.2566591485700989,
+        "extensionCorePercentWithReapedChildren": 0.2566591485700989,
+        "extensionMedianPssKiB": 68364,
+        "fourRoleMedianPssKiB": 49368,
+        "host": {
+          "busyPercent": 1.0049747921605288,
+          "medianUsedKiB": 142804,
+          "peakUsedKiB": 147236
+        },
+        "journalBytes": {
+          "coordinator": 378672,
+          "inventory": 82216,
+          "private/verifier-db": 45568
+        },
+        "medianByRoleKiB": {
+          "bridge": 10248,
+          "connector": 4083,
+          "coordinator": 7435,
+          "gateway": 33380,
+          "inventory": 2646,
+          "runner": 4470,
+          "verifier": 8744
+        },
+        "medianPssKiB": 71002,
+        "monitorsMedianPssKiB": 852,
+        "peakByRoleKiB": {
+          "bridge": 10248,
+          "connector": 4095,
+          "coordinator": 7443,
+          "gateway": 33380,
+          "inventory": 2646,
+          "runner": 4478,
+          "verifier": 8768
+        },
+        "peakPssKiB": 71026,
+        "reapedChildCorePercentByRole": {
+          "bridge": 0.0,
+          "connector": 0.0,
+          "coordinator": 0.0,
+          "gateway": 0.0,
+          "inventory": 0.0,
+          "runner": 0.0,
+          "verifier": 0.0
+        },
+        "seconds": 300.008787643,
+        "serverMedianPssKiB": 25568
+      },
+      "imageBytes": {
+        "actor": 13617522,
+        "worker": 13618365
+      },
+      "installSeconds": 38.791,
+      "removed": {
+        "corePercent": 0,
+        "corePercentByRole": {},
+        "corePercentWithReapedChildren": 0,
+        "host": {
+          "busyPercent": 0.600400266844563,
+          "medianUsedKiB": 129004.0,
+          "peakUsedKiB": 133964
+        },
+        "journalBytes": {
+          "coordinator": 2591112,
+          "inventory": 102816,
+          "private/verifier-db": 57880
+        },
+        "medianByRoleKiB": {},
+        "medianPssKiB": 0.0,
+        "monitorsMedianPssKiB": 624.0,
+        "peakByRoleKiB": {},
+        "peakPssKiB": 0,
+        "reapedChildCorePercentByRole": {},
+        "seconds": 15.00883071599992,
+        "serverMedianPssKiB": 25188.0
+      },
+      "serverSeconds": 0.557,
+      "siteWithWorkerPeakPssKiB": 83935,
+      "waves": {
+        "1": {
+          "maxSeconds": 0.010159292000025744,
+          "peakPssKiB": 59314,
+          "retries": 0
+        },
+        "20": {
+          "maxSeconds": 0.10604150000000345,
+          "peakPssKiB": 61142,
+          "retries": 0
+        },
+        "5": {
+          "maxSeconds": 0.029355834000000414,
+          "peakPssKiB": 60458,
+          "retries": 0
+        }
+      },
+      "workPeakHostUsedKiB": 180400,
+      "workerCgroupPeakBytes": 1257472,
+      "workerPeakPssKiB": 9780
+    },
+    {
+      "baseline": {
+        "corePercent": 0,
+        "corePercentByRole": {},
+        "corePercentWithReapedChildren": 0,
+        "host": {
+          "busyPercent": 1.467645096731154,
+          "medianUsedKiB": 136162.0,
+          "peakUsedKiB": 168360
+        },
+        "journalBytes": {
+          "coordinator": 0,
+          "inventory": 0,
+          "private/verifier-db": 0
+        },
+        "medianByRoleKiB": {},
+        "medianPssKiB": 0.0,
+        "monitorsMedianPssKiB": 632.0,
+        "peakByRoleKiB": {},
+        "peakPssKiB": 0,
+        "reapedChildCorePercentByRole": {},
+        "seconds": 15.009747423000004,
+        "serverMedianPssKiB": 22344.0
+      },
+      "drained": {
+        "containerPeakBytes": {
+          "connector": 1626112,
+          "coordinator": 7213056,
+          "inventory": 1880064,
+          "runner": 6848512
+        },
+        "coordinatorRunnerMedianPssKiB": 12985,
+        "corePercent": 0.6066465184656817,
+        "corePercentByRole": {
+          "bridge": 0.0,
+          "connector": 0.003333222628932317,
+          "coordinator": 0.18666046722020976,
+          "gateway": 0.0,
+          "inventory": 0.003333222628932317,
+          "runner": 0.06666445257864634,
+          "verifier": 0.34665515340896097
+        },
+        "corePercentWithReapedChildren": 0.6066465184656817,
+        "extensionCorePercentWithReapedChildren": 0.6033132958367494,
+        "extensionMedianPssKiB": 63921,
+        "fourRoleMedianPssKiB": 40549,
+        "host": {
+          "busyPercent": 2.139108927437414,
+          "medianUsedKiB": 148148,
+          "peakUsedKiB": 152620
+        },
+        "journalBytes": {
+          "coordinator": 2591112,
+          "inventory": 102816,
+          "private/verifier-db": 57880
+        },
+        "medianByRoleKiB": {
+          "bridge": 14024,
+          "connector": 4608,
+          "coordinator": 7689,
+          "gateway": 22956,
+          "inventory": 3969,
+          "runner": 5296,
+          "verifier": 9368
+        },
+        "medianPssKiB": 67890,
+        "monitorsMedianPssKiB": 852,
+        "peakByRoleKiB": {
+          "bridge": 14108,
+          "connector": 4684,
+          "coordinator": 7705,
+          "gateway": 22956,
+          "inventory": 3969,
+          "runner": 5344,
+          "verifier": 9384
+        },
+        "peakPssKiB": 68026,
+        "reapedChildCorePercentByRole": {
+          "bridge": 0.0,
+          "connector": 0.0,
+          "coordinator": 0.0,
+          "gateway": 0.0,
+          "inventory": 0.0,
+          "runner": 0.0,
+          "verifier": 0.0
+        },
+        "seconds": 300.009963727,
+        "serverMedianPssKiB": 22020
+      },
+      "idle": {
+        "containerPeakBytes": {
+          "connector": 1011712,
+          "coordinator": 4685824,
+          "inventory": 1835008,
+          "runner": 6848512
+        },
+        "coordinatorRunnerMedianPssKiB": 11908,
+        "corePercent": 0.5266649499267738,
+        "corePercentByRole": {
+          "bridge": 0.0,
+          "connector": 0.0,
+          "coordinator": 0.16999944586243965,
+          "gateway": 0.0,
+          "inventory": 0.0,
+          "runner": 0.05999980442203752,
+          "verifier": 0.2966656996422966
+        },
+        "corePercentWithReapedChildren": 0.5266649499267738,
+        "extensionCorePercentWithReapedChildren": 0.5266649499267738,
+        "extensionMedianPssKiB": 69032,
+        "fourRoleMedianPssKiB": 50036,
+        "host": {
+          "busyPercent": 1.9150429464255874,
+          "medianUsedKiB": 143048,
+          "peakUsedKiB": 155864
+        },
+        "journalBytes": {
+          "coordinator": 378672,
+          "inventory": 82216,
+          "private/verifier-db": 45568
+        },
+        "medianByRoleKiB": {
+          "bridge": 10248,
+          "connector": 4106,
+          "coordinator": 7481,
+          "gateway": 34020,
+          "inventory": 2546,
+          "runner": 4425,
+          "verifier": 8748
+        },
+        "medianPssKiB": 71578,
+        "monitorsMedianPssKiB": 852,
+        "peakByRoleKiB": {
+          "bridge": 10248,
+          "connector": 4118,
+          "coordinator": 7521,
+          "gateway": 34020,
+          "inventory": 2546,
+          "runner": 4433,
+          "verifier": 8756
+        },
+        "peakPssKiB": 71622,
+        "reapedChildCorePercentByRole": {
+          "bridge": 0.0,
+          "connector": 0.0,
+          "coordinator": 0.0,
+          "gateway": 0.0,
+          "inventory": 0.0,
+          "runner": 0.0,
+          "verifier": 0.0
+        },
+        "seconds": 300.00097789299997,
+        "serverMedianPssKiB": 25724
+      },
+      "imageBytes": {
+        "actor": 13617522,
+        "worker": 13618367
+      },
+      "installSeconds": 38.707,
+      "removed": {
+        "corePercent": 0,
+        "corePercentByRole": {},
+        "corePercentWithReapedChildren": 0,
+        "host": {
+          "busyPercent": 1.5353805073431241,
+          "medianUsedKiB": 139704.0,
+          "peakUsedKiB": 144132
+        },
+        "journalBytes": {
+          "coordinator": 2591112,
+          "inventory": 102816,
+          "private/verifier-db": 57880
+        },
+        "medianByRoleKiB": {},
+        "medianPssKiB": 0.0,
+        "monitorsMedianPssKiB": 632.0,
+        "peakByRoleKiB": {},
+        "peakPssKiB": 0,
+        "reapedChildCorePercentByRole": {},
+        "seconds": 15.001981174000093,
+        "serverMedianPssKiB": 21808.0
+      },
+      "serverSeconds": 0.566,
+      "siteWithWorkerPeakPssKiB": 78566,
+      "waves": {
+        "1": {
+          "maxSeconds": 0.008564667000030113,
+          "peakPssKiB": 47998,
+          "retries": 0
+        },
+        "20": {
+          "maxSeconds": 0.09003591700002289,
+          "peakPssKiB": 48614,
+          "retries": 0
+        },
+        "5": {
+          "maxSeconds": 0.024906041999997797,
+          "peakPssKiB": 48154,
+          "retries": 0
+        }
+      },
+      "workPeakHostUsedKiB": 178600,
+      "workerCgroupPeakBytes": 1241088,
+      "workerPeakPssKiB": 9732
+    }
+  ]
+}

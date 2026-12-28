@@ -1,0 +1,78 @@
+{
+  "revision": "0abdafee602187344a9c127e8ed54c764b5a95d2",
+  "actorTree": "264c961c522f17e162e479be269002688750abf3",
+  "target": "aarch64-unknown-linux-musl",
+  "compiler": "rustc 1.99.0",
+  "site": {
+    "hypervisor": "QEMU 11.1.1 HVF",
+    "architecture": "arm64",
+    "vcpus": 1,
+    "ramMiB": 512,
+    "diskGiB": 8,
+    "dataDiskGiB": 8,
+    "luks2GiB": 6,
+    "filesystem": "ext4",
+    "cloudImageSha256": "ea34206e23c020547e9545654f3ac9369bfd6e02b5d29e0686b143a14cbe73a7",
+    "packages": {
+      "nftables": "1.1.6-1",
+      "libnftables1": "1.1.6-1",
+      "libnftnl11": "1.3.1-1"
+    },
+    "os": "Ubuntu 24.04.5 LTS",
+    "kernel": "6.8.0-155-generic",
+    "memTotalKiB": 461044,
+    "swapKiB": 0,
+    "crun": "crun version 1.14.1",
+    "agentgateway": {
+      "version": "1.8.1",
+      "git_revision": "b22a72a024a29699b559ea8df2deb32c7bcb4ccf",
+      "rust_version": "1.100.0",
+      "build_profile": "release",
+      "build_target": "aarch64-unknown-linux-musl",
+      "crypto_backend": "aws-lc-rs",
+      "crypto_fips": false
+    }
+  },
+  "binaries": {
+    "litek8s": {
+      "sha256": "d98172b589fe4954f5a336c3028dc59d17dafa737d5ee8c3ec7e6731a50a2eb5",
+      "bytes": 51546320,
+      "profile": "release",
+      "optLevel": "s",
+      "debugAssertions": false,
+      "pgoSha256": "09928d60b6f5fc4b0303f411dd0880388565ef470398403cdb12677b7b570758"
+    },
+    "litek8s-shim": {
+      "sha256": "6820f2a72d70df18f2ce51d3d9096fdcde08cdec80861fa389471778f38791fc",
+      "bytes": 594104,
+      "profile": "shim",
+      "inherits": "release",
+      "optLevel": "s",
+      "debugAssertions": false
+    },
+    "litek8s-actors": {
+      "sha256": "3005719af6d1b5bd82d321309b599ff860d77badd721383beb071202cda52c6a",
+      "bytes": 31101192,
+      "profile": "release",
+      "optLevel": "3",
+      "debugAssertions": false
+    },
+    "site-verifier": {
+      "sha256": "154881ad565dd2aeebbc6b55f9a5853385ed8af58604c20bbfa540bbcc9af437",
+      "bytes": 10514824,
+      "profile": "release",
+      "optLevel": "3",
+      "debugAssertions": false
+    },
+    "agentgateway-linux-arm64": {
+      "sha256": "c80655859647440468679f93644503860ac232016ebda57364db57cfc22c4a5e",
+      "bytes": 92431200,
+      "profile": "release"
+    },
+    "site-echo": {
+      "sha256": "83746aa07664137dad089af4ef5972665d82d417da305f454f6f5552afa288e7",
+      "bytes": 66640,
+      "command": "musl-gcc -Os -static -s echo.c -o site-echo"
+    }
+  }
+}
