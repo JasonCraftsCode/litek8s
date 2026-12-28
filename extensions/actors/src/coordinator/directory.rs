@@ -11,7 +11,15 @@ impl Settings {
                 self.profile == "management",
                 "directory sites are management-only"
             );
-            return directory.enroll(&self.tenant, engine);
+            let mut authority = directory.enroll(&self.tenant, engine)?;
+            if let Some(config) = &self.issuer {
+                authority
+                    .scope
+                    .as_mut()
+                    .context("directory missing")?
+                    .issuer_registration = Some(digest(&config.registration)?);
+            }
+            return Ok(authority);
         }
         ensure!(
             self.tenant == "shop-8" && self.directory_file.is_none(),

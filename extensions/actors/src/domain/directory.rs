@@ -40,9 +40,19 @@ pub(crate) struct SiteDirectory {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Scope {
     pub directory_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_registration: Option<String>,
     customer: String,
     inventory: Inventory,
     roles: Map<String, Set<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct IssuerSnapshot {
+    pub revision: u64,
+    pub observed_at: u64,
+    pub digest: String,
 }
 
 fn identifier(value: &str) -> bool {
@@ -111,6 +121,7 @@ impl SiteDirectory {
         );
         let scope = Scope {
             directory_digest: digest(self)?,
+            issuer_registration: None,
             customer: self.customer.clone(),
             inventory: inventory.clone(),
             roles,
@@ -182,6 +193,7 @@ impl SiteDirectory {
             sponsors: Set::new(),
             direct: true,
             scope: Some(scope),
+            issuer_snapshot: None,
         };
         a.catalog_probe()?.validate()?;
         Ok(a)

@@ -235,6 +235,8 @@ pub struct Authority {
     pub direct: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) scope: Option<directory::Scope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) issuer_snapshot: Option<directory::IssuerSnapshot>,
 }
 impl Authority {
     pub fn fixture(f: &Value, engine: Engine) -> Result<Self> {
@@ -320,6 +322,7 @@ impl Authority {
             sponsors: Set::from([pat]),
             direct: true,
             scope: None,
+            issuer_snapshot: None,
         })
     }
     pub fn person<'a>(&'a self, id: &'a str) -> &'a str {
@@ -467,6 +470,9 @@ impl Authority {
             "review":"warehouse-manager","audit":"essential"});
         if let Some(scope) = &self.scope {
             basis["directoryDigest"] = json!(scope.directory_digest);
+            if let Some(pin) = &scope.issuer_registration {
+                basis["issuerRegistration"] = json!(pin);
+            }
         }
         basis
     }

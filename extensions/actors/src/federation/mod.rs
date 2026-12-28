@@ -1,6 +1,6 @@
-//! Optional, offline OIDC access-token verifier. This module has no listener,
-//! network client, issuer secrets or authority to enroll owners. Management
-//! remains mTLS-only unless an independently qualified front end invokes it.
+//! Offline OIDC access-token verifier. This module has no listener, network
+//! client, issuer secrets or authority to enroll owners. An optional management
+//! profile checks these proofs in addition to the pinned mTLS peer.
 //!
 //! Load [Registration] from operator configuration after verifying client
 //! isolation at the issuer. Refresh public keys and full, authoritative
@@ -56,7 +56,7 @@ impl Action {
 
 /// The gate applies only to issuers qualified for this strict bearer profile.
 /// Exchange uses its own client and is disabled when its ID is absent.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Registration {
     #[serde(default)]

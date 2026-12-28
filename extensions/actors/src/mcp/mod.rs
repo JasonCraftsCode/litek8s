@@ -15,11 +15,11 @@ use rmcp::{
         StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
     },
 };
-use rustls::pki_types::CertificateDer;
+
 use serde_json::{Value, json};
 
 use crate::{
-    api::{App, Caller, Reply, error, valid_id},
+    api::{App, Caller, Peer, Reply, error, valid_id},
     contract::OPENAPI,
 };
 
@@ -30,6 +30,7 @@ pub(crate) fn authorized(caller: &Caller) -> bool {
 pub(crate) async fn handle(
     app: Arc<App>,
     caller: Caller,
+    peer: Peer,
     request: Request,
     message: Value,
 ) -> Result<Response, Reply> {
@@ -66,14 +67,9 @@ pub(crate) async fn handle(
         .with_json_response(true)
         .with_allowed_hosts(app.hosts.clone())
         .with_allowed_origins(app.origins.clone());
-    let leaf = request
-        .extensions()
-        .get::<CertificateDer<'static>>()
-        .ok_or_else(invalid)?
-        .clone();
     let tools = Tools {
         app,
-        leaf,
+        peer,
         version,
         read_only: caller.role == "reviewer",
     };
@@ -95,7 +91,7 @@ pub(crate) async fn handle(
 #[derive(Clone)]
 struct Tools {
     app: Arc<App>,
-    leaf: CertificateDer<'static>,
+    peer: Peer,
     version: ProtocolVersion,
     read_only: bool,
 }
@@ -199,7 +195,7 @@ impl ServerHandler for Tools {
         let (status, value) = self
             .app
             .clone()
-            .invoke_tool(self.leaf.clone(), method, &path, body)
+            .invoke_tool(self.peer.clone(), method, &path, body)
             .await;
         Ok(if status.is_success() {
             CallToolResult::structured(value)

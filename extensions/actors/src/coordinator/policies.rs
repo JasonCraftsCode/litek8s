@@ -556,6 +556,7 @@ mod tests {
             tls_config: PathBuf::new(),
             database,
             directory_file: None,
+            issuer: None,
             directory: None,
             placement: None,
             gateway_keys: None,

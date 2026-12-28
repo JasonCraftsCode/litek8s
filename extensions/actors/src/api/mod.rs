@@ -29,6 +29,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::Semaphore, time::timeout};
 
+use crate::coordinator::{Coordinator, Proof};
 pub use crate::identity::Caller;
 use crate::identity::{Directory, Identity, now};
 
@@ -37,6 +38,17 @@ const RECOVERY_SLOTS: usize = 4;
 const BODY_LIMIT: usize = 64 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(7);
 type Handler = dyn Fn(Caller, &str, &str, Value) -> Result<(u16, Value)> + Send + Sync;
+
+enum Endpoint {
+    Local(Arc<Handler>),
+    Site(Arc<Coordinator>),
+}
+
+#[derive(Clone)]
+pub(crate) struct Peer {
+    leaf: CertificateDer<'static>,
+    proof: Option<Arc<Proof>>,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -124,7 +136,7 @@ impl Config {
         Ok(config)
     }
 
-    fn app(self, handler: Arc<Handler>) -> Result<Arc<App>> {
+    fn app(self, handler: Endpoint) -> Result<Arc<App>> {
         Ok(Arc::new(App {
             purpose: self.purpose,
             hosts: self.allowed_hosts,
@@ -136,7 +148,7 @@ impl Config {
         }))
     }
 
-    async fn run(self, listener: TcpListener, handler: Arc<Handler>) -> Result<()> {
+    async fn run(self, listener: TcpListener, handler: Endpoint) -> Result<()> {
         let tls = tls::acceptor(&self.client_ca, &self.server_cert, &self.server_key)?;
         self.run_with_tls(listener, tls, handler).await
     }
@@ -145,7 +157,7 @@ impl Config {
         self,
         listener: TcpListener,
         tls: tokio_rustls::TlsAcceptor,
-        handler: Arc<Handler>,
+        handler: Endpoint,
     ) -> Result<()> {
         let internal = self.internal_listen;
         let app = self.app(handler)?;
@@ -174,6 +186,15 @@ pub(crate) struct Management {
 }
 
 impl Management {
+    pub(crate) async fn serve_site(self, coordinator: Arc<Coordinator>) -> Result<()> {
+        let listener = TcpListener::bind(self.config.listen)
+            .await
+            .context("bind coordinator listener")?;
+        self.config
+            .run_with_tls(listener, self.tls, Endpoint::Site(coordinator))
+            .await
+    }
+
     pub(crate) fn identities(&self) -> &[Identity] {
         &self.config.identities
     }
@@ -233,18 +254,6 @@ impl Management {
             report,
         })
     }
-
-    pub async fn serve(
-        self,
-        handler: impl Fn(Caller, &str, &str, Value) -> Result<(u16, Value)> + Send + Sync + 'static,
-    ) -> Result<()> {
-        let listener = TcpListener::bind(self.config.listen)
-            .await
-            .context("bind coordinator listener")?;
-        self.config
-            .run_with_tls(listener, self.tls, Arc::new(handler))
-            .await
-    }
 }
 
 /// The forwarder verifies the Job identity with its own keys. Access to
@@ -261,7 +270,9 @@ pub(crate) async fn serve_bridge(
     let listener = TcpListener::bind(config.listen)
         .await
         .context("bind signing adapter")?;
-    config.run(listener, Arc::new(handler)).await
+    config
+        .run(listener, Endpoint::Local(Arc::new(handler)))
+        .await
 }
 
 pub async fn serve(
@@ -272,7 +283,9 @@ pub async fn serve(
     let listener = TcpListener::bind(config.listen)
         .await
         .context("bind actor HTTPS listener")?;
-    config.run(listener, Arc::new(handler)).await
+    config
+        .run(listener, Endpoint::Local(Arc::new(handler)))
+        .await
 }
 
 /// Use a pre-bound management socket, e.g. an ephemeral loopback port in tests.
@@ -281,7 +294,9 @@ pub async fn serve_on(
     config: &Path,
     handler: impl Fn(Caller, &str, &str, Value) -> Result<(u16, Value)> + Send + Sync + 'static,
 ) -> Result<()> {
-    Config::load(config)?.run(listener, Arc::new(handler)).await
+    Config::load(config)?
+        .run(listener, Endpoint::Local(Arc::new(handler)))
+        .await
 }
 
 /// Build the management routes without opening a socket. The embedding TLS
@@ -291,7 +306,7 @@ pub fn router(
     config: &Path,
     handler: impl Fn(Caller, &str, &str, Value) -> Result<(u16, Value)> + Send + Sync + 'static,
 ) -> Result<Router> {
-    let app = Config::load(config)?.app(Arc::new(handler))?;
+    let app = Config::load(config)?.app(Endpoint::Local(Arc::new(handler)))?;
     Ok(app.routes(app.purpose))
 }
 
@@ -300,7 +315,7 @@ pub(crate) struct App {
     pub(crate) hosts: Vec<String>,
     pub(crate) origins: Vec<String>,
     directory: Directory,
-    handler: Arc<Handler>,
+    handler: Endpoint,
     normal: Arc<Semaphore>,
     recovery: Arc<Semaphore>,
 }
@@ -397,47 +412,58 @@ fn check_headers(app: &App, headers: &HeaderMap, mcp: bool) -> Result<(), Reply>
     Ok(())
 }
 
+fn bearer(headers: &mut HeaderMap) -> Result<String, Reply> {
+    if headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
+        return Err(forbidden());
+    }
+    let bearer = headers
+        .remove(header::AUTHORIZATION)
+        .ok_or_else(forbidden)?;
+    Ok(bearer
+        .to_str()
+        .ok()
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|s| {
+            (1..=16384).contains(&s.len())
+                && s.split('.').count() == 3
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
+        .ok_or_else(forbidden)?
+        .to_owned())
+}
+
 async fn route(app: Arc<App>, purpose: Purpose, request: Request) -> Result<Response, Reply> {
     let (mut parts, body) = request.into_parts();
     let path = parts.uri.path();
     // The gateway fully replaces request headers over the private TLS hop.
     // Never allow an alternative credential location or a JSON envelope
     // supplied by the workload. Keep raw bytes for duplicate-key checks.
-    let projection = if purpose == Purpose::Bridge {
-        if parts.headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
-            return Err(forbidden());
-        }
-        let bearer = parts
-            .headers
-            .remove(header::AUTHORIZATION)
-            .ok_or_else(forbidden)?;
-        Some(
-            bearer
-                .to_str()
-                .ok()
-                .and_then(|v| v.strip_prefix("Bearer "))
-                .filter(|s| {
-                    (1..=16384).contains(&s.len())
-                        && s.split('.').count() == 3
-                        && s.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                })
-                .ok_or_else(forbidden)?
-                .to_owned(),
-        )
-    } else {
-        None
-    };
-    let mcp = path == "/mcp";
-    check_headers(&app, &parts.headers, mcp)?;
     let leaf = parts
         .extensions
         .get::<CertificateDer<'static>>()
-        .ok_or_else(forbidden)?;
+        .ok_or_else(forbidden)?
+        .clone();
     let caller = app
         .directory
         .resolve(leaf.as_ref(), now().map_err(|_| unavailable())?)
         .ok_or_else(forbidden)?;
+    let issuer = match &app.handler {
+        Endpoint::Site(site) if purpose == Purpose::Management && site.needs_issuer(&caller) => {
+            Some(site.clone())
+        }
+        _ => None,
+    };
+    let projection = if purpose == Purpose::Bridge {
+        Some(bearer(&mut parts.headers)?)
+    } else {
+        None
+    };
+    let credential = issuer
+        .map(|site| bearer(&mut parts.headers).map(|token| (site, token)))
+        .transpose()?;
+    let mcp = path == "/mcp";
+    check_headers(&app, &parts.headers, mcp)?;
     if parts.uri.authority().is_some() {
         return Err(error(StatusCode::BAD_REQUEST, "invalid_target"));
     }
@@ -488,10 +514,33 @@ async fn route(app: Arc<App>, purpose: Purpose, request: Request) -> Result<Resp
     } else {
         return Err(error(StatusCode::BAD_REQUEST, "unexpected_body"));
     };
+    let proof = if let Some((site, token)) = credential {
+        let permit = app
+            .normal
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| error(StatusCode::TOO_MANY_REQUESTS, "busy"))?;
+        let actor = caller.clone();
+        let verb = parts.method.clone();
+        let target = path.to_owned();
+        let body = value.clone();
+        let verified = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            site.prove(&actor, verb.as_str(), &target, &body, &token)
+        })
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| forbidden())?;
+        Some(Arc::new(verified))
+    } else {
+        None
+    };
+    let peer = Peer { leaf, proof };
     if mcp {
         return crate::mcp::handle(
             app,
             caller,
+            peer,
             Request::from_parts(parts, Body::from(bytes)),
             value,
         )
@@ -510,7 +559,7 @@ async fn route(app: Arc<App>, purpose: Purpose, request: Request) -> Result<Resp
         value
     };
     Ok(response(
-        app.dispatch(purpose, leaf.clone(), parts.method.as_str(), path, value)
+        app.dispatch(purpose, peer, parts.method.as_str(), path, value)
             .await,
     ))
 }

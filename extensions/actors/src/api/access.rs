@@ -2,9 +2,9 @@
 //! integrity and current authority identically for REST and MCP.
 use std::sync::Arc;
 
+use super::{Endpoint, Peer};
 use anyhow::Result;
 use axum::http::StatusCode;
-use rustls::pki_types::CertificateDer;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -113,19 +113,19 @@ fn single_string<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
 impl App {
     pub(crate) async fn invoke_tool(
         self: Arc<Self>,
-        leaf: CertificateDer<'static>,
+        peer: Peer,
         method: &str,
         path: &str,
         body: Value,
     ) -> Reply {
-        self.dispatch(Purpose::Management, leaf, method, path, body)
+        self.dispatch(Purpose::Management, peer, method, path, body)
             .await
     }
 
     pub(super) async fn dispatch(
         self: Arc<Self>,
         purpose: Purpose,
-        leaf: CertificateDer<'static>,
+        peer: Peer,
         method: &str,
         path: &str,
         body: Value,
@@ -154,7 +154,7 @@ impl App {
         let (method, path) = (method.to_owned(), path.to_owned());
         let result = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            self.apply(purpose, &leaf, &method, &path, body)
+            self.apply(purpose, &peer, &method, &path, body)
         })
         .await;
         match result {
@@ -166,11 +166,12 @@ impl App {
     fn apply(
         &self,
         purpose: Purpose,
-        leaf: &[u8],
+        peer: &Peer,
         method: &str,
         path: &str,
         body: Value,
     ) -> Result<Reply> {
+        let leaf = peer.leaf.as_ref();
         let now = now()?;
         let Some(caller) = self.directory.resolve(leaf, now) else {
             return Ok(forbidden());
@@ -250,7 +251,12 @@ impl App {
                 }
             }
         }
-        let (status, mut result) = (self.handler)(caller, method, path, body)?;
+        let (status, mut result) = match &self.handler {
+            Endpoint::Local(handler) => handler(caller, method, path, body)?,
+            Endpoint::Site(site) => {
+                site.handle_authenticated(caller, method, path, body, peer.proof.as_deref())?
+            }
+        };
         let status = StatusCode::from_u16(status)?;
         if status.is_client_error() || status.is_server_error() {
             if !result.is_object() {

@@ -6,6 +6,8 @@ mod children;
 mod directory;
 mod execution;
 mod governance;
+mod issuer;
+pub(crate) use issuer::Proof;
 mod policies;
 mod succession;
 use crate::{
@@ -67,6 +69,7 @@ struct Settings {
     tls_config: PathBuf,
     database: PathBuf,
     directory_file: Option<PathBuf>,
+    issuer: Option<issuer::Config>,
     #[serde(skip)]
     directory: Option<crate::domain::directory::SiteDirectory>,
     placement: Option<Placement>,
@@ -103,6 +106,13 @@ impl Settings {
             *file = base.join(&*file);
         }
         cfg.load_directory(base)?;
+        if let Some(config) = &mut cfg.issuer {
+            ensure!(
+                cfg.directory.is_some() && cfg.profile == "management",
+                "issuer requires a management directory"
+            );
+            config.validate(&cfg.tenant, base)?;
+        }
         if let Some(v) = &mut cfg.capture {
             v.validate(base, &cfg.database, &cfg.tenant)?;
         }
@@ -246,18 +256,29 @@ impl Settings {
             view["directoryDigest"] = json!(digest(dir).ok());
             view["limits"] = json!({"maxMicros":dir.inventory.maximum_micros,"budgetMicros":dir.inventory.budget_micros,"units":dir.inventory.quantity_limit,"reviewSeconds":300});
         }
+        if let Some(config) = &self.issuer {
+            view["authentication"] = json!("actor-mtls+issuer");
+            view["issuer"] = config.report();
+            view["disabled"]
+                .as_object_mut()
+                .unwrap()
+                .remove("federation");
+        }
         view
     }
 }
 pub fn preflight(config: &Path) -> Result<Value> {
-    Ok(Settings::inspect(config)?.0.integrations())
+    let (cfg, _) = Settings::inspect(config)?;
+    if let Some(config) = &cfg.issuer {
+        config.inspect(identity::now()?, &cfg.initial_authority()?)?;
+    }
+    Ok(cfg.integrations())
 }
 pub async fn run(config: &Path) -> Result<()> {
     let (cfg, transport) = Settings::inspect(config)?;
     let maintenance = cfg.capture.is_some() || cfg.audit_key.is_some();
     let coordinator = std::sync::Arc::new(Coordinator::open(cfg)?);
-    let service = coordinator.clone();
-    let serving = transport.serve(move |c, m, p, b| service.handle(c, m, p, b));
+    let serving = transport.serve_site(coordinator.clone());
     if !maintenance {
         return serving.await;
     }
@@ -276,6 +297,7 @@ impl Coordinator {
         Self::open(Settings {
             database: database.into(),
             directory_file: None,
+            issuer: None,
             directory: None,
             tenant: tenant.into(),
             profile: "management".into(),
@@ -351,7 +373,17 @@ impl Coordinator {
         })
     }
     pub fn handle(&self, c: Caller, method: &str, path: &str, body: Value) -> Result<Reply> {
-        if c.tenant != self.cfg.tenant {
+        self.handle_authenticated(c, method, path, body, None)
+    }
+    pub(crate) fn handle_authenticated(
+        &self,
+        c: Caller,
+        method: &str,
+        path: &str,
+        body: Value,
+        proof: Option<&Proof>,
+    ) -> Result<Reply> {
+        if c.tenant != self.cfg.tenant || self.needs_issuer(&c) != proof.is_some() {
             return Ok(denied());
         }
         let Some(path) = path.strip_prefix("/v1alpha1/") else {
@@ -368,6 +400,15 @@ impl Coordinator {
             .map_err(|_| anyhow::anyhow!("journal unavailable"))?;
         let now = i64::try_from(identity::now()?)?;
         let response = db.write(&c.tenant, now, |s| {
+            if let Some(proof) = proof
+                && !proof.current(s, &c, method, path, &body)
+            {
+                s.event(
+                    "refused",
+                    json!({"subject":c.subject,"interface":"issuer","status":403}),
+                )?;
+                return Ok(denied());
+            }
             if let Some((_, evidence)) = prepared {
                 let runtime = self.cfg.active_policy.as_ref().context("missing catalog")?;
                 s.bind_policy(runtime.active(&s.a)?, evidence)?;
