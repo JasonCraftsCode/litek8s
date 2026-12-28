@@ -7,7 +7,7 @@ use crate::{
     api::{self, Caller},
     contract::Proposal,
     inventory::{INITIAL_STOCK, Order, valid_id},
-    runner::gateway,
+    runner::gateway::{self, bridge::Transport},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -34,21 +34,21 @@ struct Settings {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Recovery<T> {
+struct Recovery<T, I = T> {
     subject: String,
     coordinator: T,
-    inventory: T,
+    inventory: I,
 }
 
-struct Connector {
+pub(crate) struct Connector<T = Peer> {
     tenant: String,
     gateway: String,
     route: String,
     gateway_keys: PathBuf,
     generation: i64,
-    coordinator: Peer,
+    coordinator: T,
     inventory: Peer,
-    recovery: Option<Recovery<Peer>>,
+    recovery: Option<Recovery<T, Peer>>,
 }
 
 fn denied() -> Reply {
@@ -150,6 +150,36 @@ impl Connector {
         connector.keys()?;
         Ok(connector)
     }
+}
+
+impl<T: Transport> Connector<T> {
+    pub(crate) fn tenant(&self) -> &str {
+        &self.tenant
+    }
+    pub(crate) fn local(
+        config: &crate::coordinator::resident::Config,
+        tenant: &str,
+        route: &str,
+        gateway_keys: PathBuf,
+        coordinator: T,
+        close: T,
+    ) -> Result<Self> {
+        let (inventory, reconciliation) = config.peers()?;
+        Ok(Self {
+            tenant: tenant.to_owned(),
+            gateway: "service/gateway".into(),
+            route: route.to_owned(),
+            gateway_keys,
+            generation: config.generation,
+            coordinator,
+            inventory,
+            recovery: Some(Recovery {
+                subject: "service/recovery".into(),
+                coordinator: close,
+                inventory: reconciliation,
+            }),
+        })
+    }
 
     // Re-open on each verification so atomically replacing the mounted JWKS
     // withdraws a key even when a claim response is already in flight.
@@ -175,7 +205,13 @@ impl Connector {
         Ok(())
     }
 
-    async fn handle(&self, caller: Caller, method: &str, path: &str, body: Value) -> Reply {
+    pub(crate) async fn handle(
+        &self,
+        caller: Caller,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> Reply {
         if caller.tenant != self.tenant || method != "POST" {
             return denied();
         }
@@ -376,6 +412,8 @@ impl Connector {
     }
 }
 
+/// HTTPS transport fixture for protocol and lost-response tests.
+#[doc(hidden)]
 pub async fn run(config: &Path) -> Result<()> {
     let cfg: Settings =
         serde_json::from_slice(&std::fs::read(config).context("read connector settings")?)

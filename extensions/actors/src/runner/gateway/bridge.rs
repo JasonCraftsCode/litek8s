@@ -1,6 +1,5 @@
-//! Optional host-side adapter inside the gateway trust boundary. Use when
-//! the bridge cannot call the signing library in-process. Never deploy it
-//! in the Job namespace or give it a Kubernetes credential.
+//! Agentgateway's authenticated Pod endpoint. Resolve a live assignment and
+//! bind every request before handing it to the in-process connector.
 mod execution;
 use super::*;
 use crate::{
@@ -29,7 +28,7 @@ struct Settings {
     connector: Endpoint,
 }
 
-trait Transport {
+pub(crate) trait Transport {
     async fn post(&self, path: &str, body: &Value) -> Result<Reply>;
 }
 
@@ -39,7 +38,7 @@ impl Transport for Peer {
     }
 }
 
-struct Bridge<T> {
+pub(crate) struct Bridge<T, C = T> {
     execution_mcp: bool,
     tenant: String,
     gateway: String,
@@ -48,7 +47,7 @@ struct Bridge<T> {
     signer: EncodingKey,
     kid: String,
     coordinator: T,
-    connector: T,
+    connector: C,
 }
 
 fn now() -> i64 {
@@ -62,7 +61,27 @@ fn denied() -> Reply {
     (403, json!({"reason":"gateway_denied"}))
 }
 
-impl<T: Transport> Bridge<T> {
+impl<T: Transport, C: Transport> Bridge<T, C> {
+    pub(crate) fn local(
+        config: &crate::coordinator::resident::Config,
+        tenant: &str,
+        placement: Placement,
+        coordinator: T,
+        connector: C,
+    ) -> Result<Self> {
+        Ok(Self {
+            execution_mcp: config.execution_mcp,
+            tenant: tenant.to_owned(),
+            gateway: "service/agentgateway".into(),
+            placement,
+            cluster_keys: config.cluster_keys.clone(),
+            signer: config.signer()?,
+            kid: config.key_id.clone(),
+            coordinator,
+            connector,
+        })
+    }
+
     fn keys(&self) -> Result<Value> {
         load_keys(&self.cluster_keys)
     }
@@ -221,6 +240,8 @@ fn stock_result(body: &Value, stock: &Value) -> Result<Value> {
     Ok(expected)
 }
 
+/// Loopback protocol fixture for exercising independently authenticated peers.
+#[doc(hidden)]
 pub async fn run(path: &Path) -> Result<()> {
     let cfg: Settings = serde_json::from_slice(&std::fs::read(path)?)?;
     let base = path.parent().context("bridge configuration path")?;
@@ -247,16 +268,22 @@ pub async fn run(path: &Path) -> Result<()> {
         connector,
     };
     bridge.keys()?;
-    let handle = Handle::current();
-    api::serve_bridge(
-        &base.join(cfg.tls_config),
-        move |caller, method, path, input| {
+    std::sync::Arc::new(bridge)
+        .serve(&base.join(cfg.tls_config))
+        .await
+}
+
+impl<T: Transport + Send + Sync + 'static, C: Transport + Send + Sync + 'static> Bridge<T, C> {
+    pub(crate) async fn serve(self: std::sync::Arc<Self>, config: &Path) -> Result<()> {
+        let bridge = self;
+        let handle = Handle::current();
+        api::serve_bridge(config, move |caller, method, path, input| {
             Ok(handle
                 .block_on(bridge.handle(caller, method, path, input))
                 .unwrap_or_else(|_| unavailable()))
-        },
-    )
-    .await
+        })
+        .await
+    }
 }
 
 #[cfg(test)]

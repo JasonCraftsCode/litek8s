@@ -12,7 +12,7 @@ use super::{App, Caller, Reply, error, forbidden, now, unavailable};
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub(super) enum Purpose {
+pub(crate) enum Purpose {
     #[default]
     Management,
     #[serde(skip)]
@@ -22,7 +22,7 @@ pub(super) enum Purpose {
     Inventory,
 }
 
-pub(super) fn allowed(purpose: Purpose, caller: &Caller, method: &str, path: &str) -> bool {
+pub(crate) fn allowed(purpose: Purpose, caller: &Caller, method: &str, path: &str) -> bool {
     let Some(path) = path.strip_prefix("/v1alpha1/") else {
         return false;
     };
@@ -299,6 +299,15 @@ impl App {
                 return Ok(forbidden());
             }
             Endpoint::Local(handler) => handler(caller, method, path, body)?,
+            Endpoint::Site(_)
+                if purpose == Purpose::Management
+                    && caller.role == "recovery"
+                    && path.ends_with("/close")
+                    && self.execution.is_some() =>
+            {
+                let execution = self.execution.as_ref().expect("execution checked");
+                tokio::runtime::Handle::current().block_on(execution.recover(caller, path, body))
+            }
             Endpoint::Site(site) => site.handle_authenticated(
                 caller,
                 method,

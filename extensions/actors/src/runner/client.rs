@@ -1,37 +1,16 @@
 //! In-cluster kube-rs transport. No ambient kubeconfig, inherited proxy,
 //! automatic mutation retries, watches per actor or provider access.
 use super::{queue::Event, reconcile::Site, *};
+use crate::coordinator::resident::Local;
 use futures_util::StreamExt;
 use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Limited};
-use reqwest::{Certificate, Client, Identity};
 use serde_json::json;
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{path::PathBuf, time::Duration};
 use tokio::{
     fs,
     time::{sleep, timeout},
 };
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Config {
-    tenant: String,
-    placement: Placement,
-    coordinator: Endpoint,
-    verifier_keys: PathBuf,
-    evidence: PathBuf,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Endpoint {
-    url: String,
-    ca: PathBuf,
-    identity: PathBuf,
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,77 +19,34 @@ struct Snapshot {
     items: Vec<Assignment>,
 }
 
-struct Live {
-    config: Config,
-    kube: kube::Client,
-    client: Client,
+pub(crate) struct Runner {
+    pub tenant: String,
+    pub placement: Placement,
+    pub verifier_keys: PathBuf,
+    pub evidence: PathBuf,
+    pub coordinator: Local,
 }
 
-impl Live {
-    async fn open(path: &Path) -> Result<Self> {
-        let config: Config = serde_json::from_slice(&fs::read(path).await?)?;
-        config.placement.validate()?;
-        let ep = &config.coordinator;
-        let url = reqwest::Url::parse(&ep.url)?;
-        ensure!(
-            url.scheme() == "https"
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none()
-                && url.path() == "/",
-            "invalid coordinator origin"
-        );
-        let client = Client::builder()
-            .https_only(true)
-            .http1_only()
-            .tls_version_min(reqwest::tls::Version::TLS_1_3)
-            .no_proxy()
-            .timeout(Duration::from_secs(4))
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .tls_certs_only(Certificate::from_pem_bundle(&fs::read(&ep.ca).await?)?)
-            .identity(Identity::from_pem(&fs::read(&ep.identity).await?)?)
-            .build()?;
-        let mut settings = kube::Config::incluster_dns()?;
-        settings.default_retry = false;
-        settings.connect_timeout = Some(Duration::from_secs(3));
-        let kube = kube::Client::try_from(settings)?;
-        Ok(Self {
-            config,
-            kube,
-            client,
-        })
-    }
+struct Live<'a> {
+    config: &'a Runner,
+    kube: kube::Client,
+}
 
+impl Live<'_> {
     async fn call<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
         data: Option<Value>,
     ) -> Result<T> {
-        let url = format!(
-            "{}/v1alpha1/{path}",
-            self.config.coordinator.url.trim_end_matches('/')
-        );
-        let req = if let Some(data) = data {
-            self.client.post(url).json(&data)
-        } else {
-            self.client.get(url)
-        };
-        let mut res = req.send().await?.error_for_status()?;
-        ensure!(
-            res.status() == StatusCode::OK,
-            "unexpected coordinator response"
-        );
-        let mut buf = Vec::new();
-        while let Some(chunk) = res.chunk().await? {
-            ensure!(
-                buf.len() + chunk.len() <= 256 * 1024,
-                "large coordinator response"
-            );
-            buf.extend_from_slice(&chunk);
-        }
-        Ok(serde_json::from_slice(&buf)?)
+        let coordinator = self.config.coordinator.clone();
+        let path = format!("/v1alpha1/{path}");
+        let (code, reply) = tokio::task::spawn_blocking(move || {
+            let method = if data.is_some() { "POST" } else { "GET" };
+            coordinator.call(method, &path, data.unwrap_or(Value::Null))
+        })
+        .await??;
+        ensure!(code == 200, "coordinator refused reconciliation");
+        Ok(serde_json::from_value(reply)?)
     }
 
     async fn step(&self) -> Result<bool> {
@@ -141,7 +77,7 @@ impl Live {
     }
 }
 
-impl Site for Live {
+impl Site for Live<'_> {
     fn now(&self) -> i64 {
         time::OffsetDateTime::now_utc().unix_timestamp()
     }
@@ -289,15 +225,23 @@ pub(super) fn guard_claims(
     Ok(c)
 }
 
-pub async fn run(config: &Path) -> Result<()> {
-    let live = Live::open(config).await?;
-    loop {
-        match live.step().await {
-            Ok(true) => sleep(Duration::from_secs(2)).await,
-            Ok(false) => sleep(Duration::from_secs(3)).await,
-            Err(_) => {
-                eprintln!("assignment source unavailable, no lease renewal");
-                sleep(Duration::from_secs(2)).await;
+impl Runner {
+    pub(crate) async fn run(&self) -> Result<()> {
+        let mut settings = kube::Config::incluster_dns()?;
+        settings.default_retry = false;
+        settings.connect_timeout = Some(Duration::from_secs(3));
+        let live = Live {
+            config: self,
+            kube: kube::Client::try_from(settings)?,
+        };
+        loop {
+            match live.step().await {
+                Ok(true) => sleep(Duration::from_secs(2)).await,
+                Ok(false) => sleep(Duration::from_secs(3)).await,
+                Err(_) => {
+                    eprintln!("assignment source unavailable, no lease renewal");
+                    sleep(Duration::from_secs(2)).await;
+                }
             }
         }
     }

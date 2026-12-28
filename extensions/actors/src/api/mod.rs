@@ -7,7 +7,8 @@ mod access;
 mod json;
 mod tls;
 
-use access::Purpose;
+use crate::coordinator::resident::Runtime;
+pub(crate) use access::{Purpose, allowed};
 pub(crate) use json::object as parse_object;
 pub use tls::hybrid_client_config;
 
@@ -104,11 +105,13 @@ impl Config {
         let base = path.parent().context("expected a configuration file")?;
         if config.purpose == Purpose::Bridge {
             ensure!(
-                config.listen.ip().is_loopback()
+                ((config.listen.ip().is_loopback()
+                    && config.allowed_hosts == [config.listen.to_string()])
+                    || (config.listen.to_string() == "0.0.0.0:19444"
+                        && config.allowed_hosts == ["actors-gateway.actors-system.svc:19444"]))
                     && config.identities.len() == 1
-                    && config.allowed_hosts == [config.listen.to_string()]
                     && config.identities[0].is_gateway_proxy(),
-                "bridge requires a loopback socket, one hostname and one pinned client"
+                "bridge requires the private gateway endpoint and one pinned client"
             );
         }
         if config.purpose == Purpose::Management {
@@ -146,12 +149,21 @@ impl Config {
     }
 
     fn app(self, handler: Endpoint) -> Result<Arc<App>> {
+        let directory = Arc::new(Directory::open(
+            self.identities,
+            self.enrollment_db.as_deref(),
+        )?);
+        let execution = match &handler {
+            Endpoint::Local(_) => None,
+            Endpoint::Site(site) => Runtime::open(site, &directory)?,
+        };
         Ok(Arc::new(App {
             a2a: self.a2a,
             purpose: self.purpose,
             hosts: self.allowed_hosts,
             origins: self.allowed_origins,
-            directory: Directory::open(self.identities, self.enrollment_db.as_deref())?,
+            directory,
+            execution,
             handler,
             normal: Arc::new(Semaphore::new(REQUEST_SLOTS)),
             recovery: Arc::new(Semaphore::new(RECOVERY_SLOTS)),
@@ -191,10 +203,16 @@ impl Config {
             let private = TcpListener::bind(addr)
                 .await
                 .context("bind actor internal listener")?;
-            tokio::try_join!(
-                management,
-                tls::listen(private, tls.clone(), app.routes(Purpose::Internal))
-            )?;
+            let verifier = tls::listen(private, tls.clone(), app.routes(Purpose::Internal));
+            if let Some(execution) = &app.execution {
+                tokio::select! {
+                    result = management => result,
+                    result = verifier => result,
+                    result = execution.serve() => result,
+                }?;
+            } else {
+                tokio::try_join!(management, verifier)?;
+            }
         } else {
             management.await?;
         }
@@ -224,7 +242,13 @@ impl Management {
         &self.config.identities
     }
 
-    pub fn inspect(path: &Path, tenant: &str, database: &Path, execution: bool) -> Result<Self> {
+    pub fn inspect(
+        path: &Path,
+        tenant: &str,
+        database: &Path,
+        execution: bool,
+        resident: bool,
+    ) -> Result<Self> {
         use sha2::{Digest, Sha256};
         let config = Config::load(path)?;
         ensure!(
@@ -261,7 +285,25 @@ impl Management {
             roles.contains("operator") && roles.contains("owner"),
             "missing operator or owner"
         );
-        if execution {
+        if resident {
+            ensure!(
+                execution
+                    && roles.contains("verifier")
+                    && config.identities.iter().any(|e| e.tenant == tenant
+                        && e.role == "recovery"
+                        && e.subject == "service/recovery")
+                    && config
+                        .identities
+                        .iter()
+                        .all(|e| !matches!(e.role.as_str(), "gateway" | "connector" | "runner")),
+                "execution requires an independent verifier, recovery identity and no network credentials for local roles"
+            );
+        } else if execution {
+            ensure!(
+                config.listen.ip().is_loopback()
+                    && config.internal_listen.is_some_and(|s| s.ip().is_loopback()),
+                "in-cluster execution settings required"
+            );
             for role in ["connector", "runner", "gateway", "recovery", "verifier"] {
                 ensure!(
                     roles.contains(role),
@@ -294,8 +336,23 @@ impl Management {
     }
 }
 
-/// The forwarder verifies the Job identity with its own keys. Access to
-/// this single loopback listener requires a separately pinned gateway leaf.
+pub(crate) fn inspect_gateway(config: &Path, tenant: &str) -> Result<()> {
+    let config = Config::load(config)?;
+    ensure!(
+        config.purpose == Purpose::Bridge && config.identities[0].tenant == tenant,
+        "wrong Agentgateway tenant or purpose"
+    );
+    Directory::open(config.identities, None)?;
+    tls::acceptor(
+        &config.client_ca,
+        &config.server_cert,
+        &config.server_key,
+        config.tls_profile,
+    )?;
+    Ok(())
+}
+
+/// Only a separately pinned gateway leaf can forward projected identities.
 pub(crate) async fn serve_bridge(
     config: &Path,
     handler: impl Fn(Caller, &str, &str, Value) -> Result<(u16, Value)> + Send + Sync + 'static,
@@ -307,10 +364,15 @@ pub(crate) async fn serve_bridge(
     );
     let listener = TcpListener::bind(config.listen)
         .await
-        .context("bind signing adapter")?;
-    config
-        .run(listener, Endpoint::Local(Arc::new(handler)))
-        .await
+        .context("bind Agentgateway endpoint")?;
+    let acceptor = tls::acceptor(
+        &config.client_ca,
+        &config.server_cert,
+        &config.server_key,
+        config.tls_profile,
+    )?;
+    let app = config.app(Endpoint::Local(Arc::new(handler)))?;
+    tls::listen(listener, acceptor, app.routes(Purpose::Bridge)).await
 }
 
 pub async fn serve(
@@ -363,7 +425,8 @@ pub(crate) struct App {
     purpose: Purpose,
     pub(crate) hosts: Vec<String>,
     pub(crate) origins: Vec<String>,
-    directory: Directory,
+    directory: Arc<Directory>,
+    execution: Option<Runtime>,
     handler: Endpoint,
     normal: Arc<Semaphore>,
     recovery: Arc<Semaphore>,

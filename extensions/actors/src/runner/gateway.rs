@@ -1,7 +1,7 @@
 //! Request binding for a trusted synthetic Job. The projection terminates
 //! at the bridge. Only a short-lived assertion can cross to the connector.
 //! A plain Agentgateway JWT allow rule does not perform this handoff.
-mod bridge;
+pub(crate) mod bridge;
 use super::*;
 pub use bridge::run;
 use jsonwebtoken::{

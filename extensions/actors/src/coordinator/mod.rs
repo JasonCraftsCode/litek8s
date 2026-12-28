@@ -10,6 +10,7 @@ mod governance;
 mod issuer;
 mod oversight;
 mod oversight_grants;
+pub(crate) mod resident;
 pub(crate) use issuer::Proof;
 mod policies;
 mod stock_review;
@@ -83,6 +84,7 @@ struct Settings {
     #[serde(skip)]
     directory: Option<crate::domain::directory::SiteDirectory>,
     placement: Option<Placement>,
+    execution: Option<resident::Config>,
     gateway_keys: Option<PathBuf>,
     verifier_keys: Option<PathBuf>,
     evidence: Option<PathBuf>,
@@ -165,7 +167,8 @@ impl Settings {
         }
         match cfg.profile.as_str() {
             "management" => ensure!(
-                cfg.placement.is_none()
+                cfg.execution.is_none()
+                    && cfg.placement.is_none()
                     && cfg.gateway_keys.is_none()
                     && cfg.verifier_keys.is_none()
                     && cfg.evidence.is_none(),
@@ -179,8 +182,11 @@ impl Settings {
                         && !place.namespace_uid.starts_with("replace-"),
                     "unbound placement"
                 );
-                cfg.verification_keys()?;
+                let (gateway, _) = cfg.verification_keys()?;
                 cfg.proofs()?;
+                if let Some(config) = &mut cfg.execution {
+                    config.resolve(base, &cfg.tenant, &gateway)?;
+                }
             }
             _ => anyhow::bail!("unsupported profile"),
         }
@@ -248,6 +254,7 @@ impl Settings {
             &cfg.tenant,
             &cfg.database,
             cfg.placement.is_some(),
+            cfg.execution.is_some(),
         )?;
         cfg.validate_pins(&transport)?;
         cfg.validate_external(&transport)?;
@@ -343,7 +350,7 @@ impl Settings {
             "podManagement":self.pod_capabilities(),
             "childReservations":{"rights":self.child_rights,"execution":false},
             "saas":if self.placement.is_some(){"synthetic-native-inventory"}else{"disabled"},
-            "dispatch":self.placement.is_some(),"limits":{"maxMicros":100,"units":3,"reviewSeconds":300},
+            "inProcessExecution":self.execution.is_some(),"dispatch":self.placement.is_some(),"limits":{"maxMicros":100,"units":3,"reviewSeconds":300},
             "disabled":{"untrusted":"microVM evidence required","publicIngress":"private profile",
             "federation":"issuer unqualified","downstreamMcp":"unqualified","realBilling":"synthetic only",
             "liveDevelopment":"pilot gates unqualified"}});
@@ -426,6 +433,7 @@ impl Coordinator {
             tenant: tenant.into(),
             profile: "management".into(),
             placement: None,
+            execution: None,
             gateway_keys: None,
             verifier_keys: None,
             evidence: None,

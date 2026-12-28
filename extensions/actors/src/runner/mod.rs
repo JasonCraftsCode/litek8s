@@ -1,5 +1,5 @@
 //! Trusted HTTP execution. The coordinator stores assignments in its own
-//! transaction. Only the runner process constructs a Kubernetes client.
+//! transaction. Only the execution profile constructs a Kubernetes client.
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -9,7 +9,7 @@ mod client;
 pub mod gateway;
 mod management;
 mod reconcile;
-pub use client::run;
+pub(crate) use client::Runner;
 pub use management::verify_management;
 mod queue;
 mod template;

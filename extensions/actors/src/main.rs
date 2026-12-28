@@ -1,8 +1,6 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use litek8s_actors::{
-    connector, contract, coordinator, harness, inventory, pilot, rehearsal, runner,
-};
+use litek8s_actors::{contract, coordinator, harness, inventory, pilot, rehearsal, runner};
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -110,8 +108,6 @@ enum Command {
     Preflight(Config),
     /// Private actor HTTPS and MCP endpoints.
     Coordinator(Config),
-    /// Reconcile assignments in one dedicated Job namespace.
-    Runner(Config),
     /// Run a single inventory task from a pinned, trusted demonstration image.
     Worker {
         #[arg(long)]
@@ -121,10 +117,6 @@ enum Command {
         #[arg(long)]
         bridge: std::net::SocketAddrV4,
     },
-    /// One request-bound inventory route.
-    Connector(Config),
-    /// Trusted gateway-side projection verifier and request signer.
-    Bridge(Config),
     /// Synthetic inventory with a separate receipt database.
     Inventory(Config),
 }
@@ -201,9 +193,6 @@ async fn run() -> Result<()> {
             deadline,
             bridge,
         } => return runner::worker::run(&attempt, deadline, bridge).await,
-        Command::Runner(c) => return runner::run(&c.config).await,
-        Command::Connector(c) => return connector::run(&c.config).await,
-        Command::Bridge(c) => return runner::gateway::run(&c.config).await,
         Command::Inventory(c) => return inventory::run(&c.config).await,
     };
     println!("{}", serde_json::to_string_pretty(&output)?);

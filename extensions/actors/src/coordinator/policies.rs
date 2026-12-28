@@ -570,6 +570,7 @@ mod tests {
             stock_review: None,
             directory: None,
             placement: None,
+            execution: None,
             gateway_keys: None,
             verifier_keys: None,
             evidence: None,

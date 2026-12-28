@@ -41,7 +41,7 @@ fn tool(action: &str, current: bool) -> Result<Value> {
         "inputSchema":schema}),
     )
 }
-impl<T: Transport> Bridge<T> {
+impl<T: Transport, C: Transport> Bridge<T, C> {
     pub(super) async fn mcp(&self, caller: Caller, input: Value) -> Result<Reply> {
         let Some(protocol) = input["protocol"]
             .as_str()
