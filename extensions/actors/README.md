@@ -2,7 +2,7 @@
 
 [Español](README.es.md) · [Spec 17](../../docs/specs/17-actor-extensions.md) · [Qualification record](../../docs/spec17-qualification.md) · [OpenAPI](contract/openapi.json)
 
-[Governance](policies/GOVERNANCE.md) · [Evidence](AUDIT.md) · [Agentgateway](gateway/README.md) · [Development pilot](PILOT.md)
+[Governance](policies/GOVERNANCE.md) · [Evidence](AUDIT.md) · [Agentgateway](gateway/README.md) · [Development pilot](PILOT.md) · [Notifications](NOTIFICATIONS.md)
 
 [TLS](policies/TLS.md) · [Issuer](policies/ISSUER.md) · [Rauthy trial](trials/identity/README.md) · [PostgreSQL](POSTGRES.md) · [Tenant retirement](policies/RETIREMENT.md)
 

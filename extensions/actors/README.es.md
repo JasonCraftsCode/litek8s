@@ -2,7 +2,7 @@
 
 [English](README.md) · [Especificación 17](../../docs/es/specs/17-actor-extensions.md) · [Registro de validación](../../docs/es/spec17-qualification.md) · [OpenAPI](contract/openapi.json)
 
-[Gobierno](policies/GOVERNANCE.es.md) · [Evidencia](AUDIT.es.md) · [Agentgateway](gateway/README.es.md) · [Piloto de desarrollo](PILOT.es.md)
+[Gobierno](policies/GOVERNANCE.es.md) · [Evidencia](AUDIT.es.md) · [Agentgateway](gateway/README.es.md) · [Piloto de desarrollo](PILOT.es.md) · [Notificaciones](NOTIFICATIONS.es.md)
 
 [TLS](policies/TLS.es.md) · [Emisor](policies/ISSUER.es.md) · [Prueba de Rauthy](trials/identity/README.es.md) · [PostgreSQL](POSTGRES.es.md) · [Baja de un inquilino](policies/RETIREMENT.es.md)
 
