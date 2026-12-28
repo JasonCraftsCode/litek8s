@@ -3,6 +3,9 @@
 #[cfg(feature = "agentgateway-trial")]
 #[path = "common/agentgateway.rs"]
 mod agentgateway;
+#[cfg(feature = "agentgateway-trial")]
+#[path = "common/throughput.rs"]
+mod throughput;
 #[path = "common/witness.rs"]
 mod independent_witness;
 #[path = "common/management.rs"]
