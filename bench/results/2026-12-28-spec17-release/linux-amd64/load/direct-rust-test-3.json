@@ -1,0 +1,32 @@
+{
+  "ingress": "direct-rust-test",
+  "requests": 3000,
+  "seconds": 300.000215341,
+  "rate": 9.99999282197182,
+  "failures": 0,
+  "claims": 3000,
+  "settledMicros": 126000,
+  "settledUnits": 9000,
+  "lateByOneInterval": 168,
+  "gatewayToSettlementUs": {
+    "p50": 38476,
+    "p95": 46876,
+    "p99": 60494,
+    "max": 757900
+  },
+  "directInventoryUs": {
+    "p50": 4826,
+    "p95": 7721,
+    "p99": 17542,
+    "max": 303784
+  },
+  "scheduleLagUs": {
+    "p50": 757,
+    "p95": 1099715,
+    "p99": 4157128,
+    "max": 5052688
+  },
+  "combinedCpuSeconds": 179.74,
+  "ingressCpuSeconds": 8.43,
+  "combinedCpuUsPerPair": 59913.333333333336
+}

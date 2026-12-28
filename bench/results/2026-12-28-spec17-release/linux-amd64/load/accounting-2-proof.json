@@ -1,0 +1,16 @@
+{
+  "program": "accounting-bench",
+  "sha256": "7d1a0a65a7632f2aec7eea6e27bcaacc7516214a23ea70227315c80ea8af8f67",
+  "profile": "release",
+  "optimization": "3",
+  "debugAssertions": false,
+  "test": false,
+  "gatewayReleaseSha256": "69ed119d794b772eaeab84e7384043a8557c3b336c7a1988284ad682549bb191",
+  "network": "isolated loopback only",
+  "repetition": "run2",
+  "start": 1798488318.6609807,
+  "machine": "x86_64",
+  "kernel": "7.3.9-300.fc45.x86_64",
+  "end": 1798488631.2771912,
+  "exit": 0
+}

@@ -1,0 +1,16 @@
+{
+  "program": "connector",
+  "sha256": "6506e13c4415ff439da675a1addfc269b9523231860a4338ea2d75a74dfec939",
+  "profile": "release",
+  "optimization": "3",
+  "debugAssertions": false,
+  "test": true,
+  "gatewayReleaseSha256": "69ed119d794b772eaeab84e7384043a8557c3b336c7a1988284ad682549bb191",
+  "network": "isolated loopback only",
+  "repetition": "run2",
+  "start": 1798487484.345641,
+  "machine": "x86_64",
+  "kernel": "7.3.9-300.fc45.x86_64",
+  "end": 1798487786.8322802,
+  "exit": 0
+}

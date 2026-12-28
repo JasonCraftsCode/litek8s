@@ -1,0 +1,262 @@
+{
+  "project": {
+    "actor": "0abdafee602187344a9c127e8ed54c764b5a95d2",
+    "core": "3ca9ac3262e73af30bbed2a4c04b6adb9530850c",
+    "inputs": "3d03c3f94358d9583b8ef7d6d95f42db7af9c8fc3d2be75e6121f6eb321b8113",
+    "update": "cfe001e1bc784798a8c18a9807abb6982d7e7e1689787e8494b2075327bdbcb2"
+  },
+  "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)\nbinary: rustc\ncommit-hash: b940084d7eb6a299eb4bfeb8e34901bc051e7ac4\ncommit-date: 2026-09-28\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.0\nLLVM version: 23.1.1",
+  "cargo": "cargo 1.99.0 (5f94df478 2026-08-27)",
+  "target": "x86_64-unknown-linux-musl",
+  "os": "Fedora release 45 (Forty Five)",
+  "kernel": "7.3.9-300.fc45.x86_64",
+  "qemu": "QEMU emulator version 11.1.3 (qemu-11.1.3-1.fc45)",
+  "qemuDigest": "c4f7078e00d65df738e446945417e44a1a7ed9d90e644c5298446581485fa508",
+  "kernelDigest": "873e0d21a2ab30d22e60529865381218d927cbf69c7b544eccc23b8dfd0bd279",
+  "pgodigest": "bf50777d419350df60116f8d337df1d835dcb60490d18b82abbd22a8beb86910",
+  "ordering": false,
+  "coreProfile": "release",
+  "mixed": false,
+  "coreArtifacts": [
+    {
+      "target": "litek8s",
+      "kind": [
+        "bin"
+      ],
+      "profile": {
+        "opt_level": "s",
+        "debuginfo": 0,
+        "debug_assertions": false,
+        "overflow_checks": false,
+        "test": false
+      },
+      "actorsOptimizedReleaseCfg": false,
+      "version": "0.2.29",
+      "sha256": "de0c38dfebd27b70b126e01cd0b9864c4c2d609f44b52eb25d5986457464d457"
+    }
+  ],
+  "shimArtifacts": [
+    {
+      "target": "litek8s-shim",
+      "kind": [
+        "bin"
+      ],
+      "profile": {
+        "opt_level": "s",
+        "debuginfo": 0,
+        "debug_assertions": false,
+        "overflow_checks": false,
+        "test": false
+      },
+      "actorsOptimizedReleaseCfg": false,
+      "version": "0.2.29",
+      "sha256": "b485f8b5ad8aa4ec7316bd1520539e0ec16944c860ad0c45e74179d1a65fff19"
+    }
+  ],
+  "cargoArtifacts": [
+    {
+      "target": "timeline",
+      "kind": [
+        "bin"
+      ],
+      "profile": {
+        "opt_level": "3",
+        "debuginfo": 0,
+        "debug_assertions": false,
+        "overflow_checks": false,
+        "test": false
+      },
+      "actorsOptimizedReleaseCfg": true,
+      "version": "0.1.0-alpha.1",
+      "sha256": "3cf80ed2ce6d663685362fa1843eabc0de87a9d97f01eafe759b68b26a4320cd"
+    },
+    {
+      "target": "site-verifier",
+      "kind": [
+        "bin"
+      ],
+      "profile": {
+        "opt_level": "3",
+        "debuginfo": 0,
+        "debug_assertions": false,
+        "overflow_checks": false,
+        "test": false
+      },
+      "actorsOptimizedReleaseCfg": true,
+      "version": "0.1.0-alpha.1",
+      "sha256": "876c7bb5a1221bcdac08c7b8441e09989af1f616afc94c73f9b3018f9baad07f"
+    },
+    {
+      "target": "helm-adapter",
+      "kind": [
+        "bin"
+      ],
+      "profile": {
+        "opt_level": "3",
+        "debuginfo": 0,
+        "debug_assertions": false,
+        "overflow_checks": false,
+        "test": false
+      },
+      "actorsOptimizedReleaseCfg": true,
+      "version": "0.1.0-alpha.1",
+      "sha256": "4662000c2d97ce8a5040573cedaec52c51780d40cbb130ef99a681eba25d994a"
+    },
+    {
+      "target": "notify",
+      "kind": [
+        "bin"
+      ],
+      "profile": {
+        "opt_level": "3",
+        "debuginfo": 0,
+        "debug_assertions": false,
+        "overflow_checks": false,
+        "test": false
+      },
+      "actorsOptimizedReleaseCfg": true,
+      "version": "0.1.0-alpha.1",
+      "sha256": "4bc9c7967287e326ca4575c36e28da00b5a78d4b10a92f256cafa8eb6f52c482"
+    },
+    {
+      "target": "litek8s-actors",
+      "kind": [
+        "bin"
+      ],
+      "profile": {
+        "opt_level": "3",
+        "debuginfo": 0,
+        "debug_assertions": false,
+        "overflow_checks": false,
+        "test": false
+      },
+      "actorsOptimizedReleaseCfg": true,
+      "version": "0.1.0-alpha.1",
+      "sha256": "12046c5e5a8ac18863da10077d877d1570637bdaa0f5338bc51f63c79187ecd4"
+    }
+  ],
+  "loadArtifacts": [
+    {
+      "target": "timeline",
+      "kind": [
+        "bin"
+      ],
+      "profile": {
+        "opt_level": "3",
+        "debuginfo": 0,
+        "debug_assertions": false,
+        "overflow_checks": false,
+        "test": false
+      },
+      "actorsOptimizedReleaseCfg": true,
+      "version": "0.1.0-alpha.1",
+      "sha256": "c119a3b3bdc6a59455a4313181e37ced8143461c37e82f33b2ff7d666faffe0a"
+    },
+    {
+      "target": "site-verifier",
+      "kind": [
+        "bin"
+      ],
+      "profile": {
+        "opt_level": "3",
+        "debuginfo": 0,
+        "debug_assertions": false,
+        "overflow_checks": false,
+        "test": false
+      },
+      "actorsOptimizedReleaseCfg": true,
+      "version": "0.1.0-alpha.1",
+      "sha256": "0f89cdae45a53490aaadcd9480c67c1d4dfa40a6162a12e815ac4cbe4ddfd82b"
+    },
+    {
+      "target": "helm-adapter",
+      "kind": [
+        "bin"
+      ],
+      "profile": {
+        "opt_level": "3",
+        "debuginfo": 0,
+        "debug_assertions": false,
+        "overflow_checks": false,
+        "test": false
+      },
+      "actorsOptimizedReleaseCfg": true,
+      "version": "0.1.0-alpha.1",
+      "sha256": "aed65f1883690bfd64ad883c6a3310254c9cd356c9d7aa01975d7d88b8896486"
+    },
+    {
+      "target": "notify",
+      "kind": [
+        "bin"
+      ],
+      "profile": {
+        "opt_level": "3",
+        "debuginfo": 0,
+        "debug_assertions": false,
+        "overflow_checks": false,
+        "test": false
+      },
+      "actorsOptimizedReleaseCfg": true,
+      "version": "0.1.0-alpha.1",
+      "sha256": "9f708acdaab0efce4073986a6906d36ea22c24546d7e2d2610bcdb7de5221745"
+    },
+    {
+      "target": "connector",
+      "kind": [
+        "test"
+      ],
+      "profile": {
+        "opt_level": "3",
+        "debuginfo": 0,
+        "debug_assertions": false,
+        "overflow_checks": false,
+        "test": true
+      },
+      "actorsOptimizedReleaseCfg": true,
+      "version": "0.1.0-alpha.1",
+      "sha256": "6506e13c4415ff439da675a1addfc269b9523231860a4338ea2d75a74dfec939"
+    },
+    {
+      "target": "litek8s-actors",
+      "kind": [
+        "bin"
+      ],
+      "profile": {
+        "opt_level": "3",
+        "debuginfo": 0,
+        "debug_assertions": false,
+        "overflow_checks": false,
+        "test": false
+      },
+      "actorsOptimizedReleaseCfg": true,
+      "version": "0.1.0-alpha.1",
+      "sha256": "90917075c0f3f87bde5e15fc4fd27fbc16dcd8c3dfd3b01593d10070b618f08e"
+    }
+  ],
+  "accountingArtifacts": [
+    {
+      "target": "accounting-bench",
+      "kind": [
+        "example"
+      ],
+      "profile": {
+        "opt_level": "3",
+        "debuginfo": 0,
+        "debug_assertions": false,
+        "overflow_checks": false,
+        "test": false
+      },
+      "actorsOptimizedReleaseCfg": true,
+      "version": "0.1.0-alpha.1",
+      "sha256": "7d1a0a65a7632f2aec7eea6e27bcaacc7516214a23ea70227315c80ea8af8f67"
+    }
+  ],
+  "originalRoot": {
+    "files": 2370,
+    "sha256": "ad3f1a1fe6dd5c27fcbba70cea9eef1f03cedd8281389d3d150a8fc2d334a2f7"
+  },
+  "root": {
+    "files": 2370,
+    "sha256": "3d0416dcbc25a1dccb9d3a8a9a9a57cfeaa05ffdc343230bd9605f70b20539b3"
+  }
+}

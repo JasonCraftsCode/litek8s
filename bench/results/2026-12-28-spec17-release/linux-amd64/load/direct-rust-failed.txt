@@ -1,0 +1,14 @@
+running 1 test
+test throughput::protected_write_and_direct_inventory has been running for over 60 seconds
+Error: protected sample 2060
+
+Caused by:
+    unexpected HTTP 202 Accepted
+test throughput::protected_write_and_direct_inventory ... FAILED
+
+failures:
+
+failures:
+    throughput::protected_write_and_direct_inventory
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 14 filtered out; finished in 207.16s

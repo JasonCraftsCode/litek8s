@@ -1,6 +1,6 @@
 # Especificación 17 · Pruebas con versiones optimizadas
 
-[English](README.md) · [Linux arm64](linux-arm64/README.es.md) · [Fedora x86_64 · Jobs](linux-amd64/jobs/README.es.md)
+[English](README.md) · [Linux arm64](linux-arm64/README.es.md) · [Fedora x86_64 · 512 MiB](linux-amd64/small/README.es.md) · [Fedora x86_64 · Jobs](linux-amd64/jobs/README.es.md)
 
 Los [objetivos de la especificación 17a](../../../docs/es/specs/17a-actor-implementation.md) asignan 64 MiB al coordinador, el ejecutor, el conector y la puerta de enlace completa. El despliegue protegido también requiere un puente de firma y un verificador independiente. Para dimensionar la extensión se usa la cifra de seis procesos y, si se incluye el inventario sintético, la de siete. Agentgateway se cuenta una sola vez.
 

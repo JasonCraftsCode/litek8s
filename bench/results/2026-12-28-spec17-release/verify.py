@@ -138,7 +138,7 @@ def site_trial(archive, number):
     return out
 
 
-def load_trials(folder):
+def arm_drivers(folder):
     manifest = read(folder / "builds.json")
     for program in ("connector", "accounting-bench"):
         profile = manifest[program]["profile"]
@@ -149,6 +149,30 @@ def load_trials(folder):
     smoke, denials = read(folder / "listeners.json"), read(folder / "denials.json")
     require(smoke["debugAssertions"] is False and smoke["siteQualified"] is False
             and denials["claims"] == denials["providerEffects"] == 0, "unexpected comparison result")
+    diagnostic = read(folder / "direct-rust-diagnostic.json")
+    require(diagnostic["ingress"] == "direct-rust-test" and diagnostic["seconds"] >= 300
+            and diagnostic["claims"] == diagnostic["requests"] == 3000
+            and diagnostic["failures"] == diagnostic["lateByOneInterval"] == 0, "invalid diagnostic")
+
+
+def fedora_drivers(folder):
+    manifest = read(folder.parent / "builds/builds-proof.json")
+    for name in ("agentgateway", "direct-rust-test", "accounting"):
+        accounting = name == "accounting"
+        driver = "accounting-bench" if accounting else "connector"
+        artifacts = manifest["accountingArtifacts" if accounting else "loadArtifacts"]
+        artifact, = [a for a in artifacts if a["target"] == driver]
+        require(artifact["actorsOptimizedReleaseCfg"] and artifact["profile"]["opt_level"] == "3"
+                and artifact["profile"]["debug_assertions"] is False, "unoptimized x86_64 test")
+        for i in range(1, 4):
+            proof = read(folder / f"{name}-{i}-proof.json")
+            require(proof["program"] == driver and proof["profile"] == "release" and proof["optimization"] == "3"
+                    and proof["exit"] == 0 and proof["machine"] == "x86_64" and proof["debugAssertions"] is False
+                    and proof["sha256"] == artifact["sha256"] and proof["end"] - proof["start"] >= 300,
+                    f"unverified {name} trial {i}")
+
+
+def load_trials(folder):
     out = {}
     for name, ingress in (("agentgateway", "agentgateway-1.8.1"), ("direct-rust-test", "direct-rust-test")):
         trials = [read(folder / f"{name}-{i}.json") for i in range(1, 4)]
@@ -164,10 +188,6 @@ def load_trials(folder):
             listenerCpuUsPerWrite=[1e6 * t["ingressCpuSeconds"] / t["requests"] for t in trials],
             rate=[t["rate"] for t in trials],
             lateByOneInterval=[t["lateByOneInterval"] for t in trials])
-    diagnostic = read(folder / "direct-rust-diagnostic.json")
-    require(diagnostic["ingress"] == "direct-rust-test" and diagnostic["seconds"] >= 300
-            and diagnostic["claims"] == diagnostic["requests"] == 3000
-            and diagnostic["failures"] == diagnostic["lateByOneInterval"] == 0, "invalid diagnostic")
     trials = [read(folder / f"accounting-{i}.json") for i in range(1, 4)]
     for t in trials:
         require(t["release"] is True and t["verifiedSettlements"] == t["tenants"] == 3000
@@ -185,6 +205,7 @@ def arm64():
     folder = ROOT / "linux-arm64"
     with tarfile.open(folder / "site.tar.xz", "r:xz") as archive:
         trials = [site_trial(archive, i) for i in range(1, 4)]
+    arm_drivers(folder / "load")
     result = {"load": load_trials(folder / "load"), "trials": trials}
     for phase in ("idle", "drained"):
         series = [trial[phase] for trial in trials]
@@ -217,7 +238,7 @@ def fedora_builds(folder):
     return pins
 
 
-def fedora_trial(path, report, pins):
+def fedora_trial(path, report, pins, cpus):
     name = path.name.split(".")[0]
     with tarfile.open(path, "r:xz") as archive:
         files = {m.name.removeprefix(name + "/"): archive.extractfile(m).read() for m in archive if m.isfile()}
@@ -227,7 +248,7 @@ def fedora_trial(path, report, pins):
     prefix = f"results/{name}/results/"
     raw = {k.removeprefix(prefix): data for k, data in files.items() if k.startswith(prefix)}
     timeline = [json.loads(line) for line in raw["timeline.jsonl"].splitlines()]
-    require(timeline[0]["cpus"] == 4 and timeline[-1]["step"] == "removed", "missing removal")
+    require(timeline[0]["cpus"] == cpus and timeline[-1]["step"] == "removed", "missing removal")
     for phase in ("idle", "post"):
         data = json.loads(raw[phase + ".json"])
         require(data["machine"] == "x86_64" and data["profile"] == "trusted-http-adapter", "invalid site")
@@ -242,6 +263,21 @@ def fedora_trial(path, report, pins):
             cpu = values["corePercentByRole"][k] + values["reapedChildCorePercentByRole"][k]
             require(groups[k]["medianKiB"] == pss and groups[k]["peakKiB"] == values["peakByRoleKiB"][k]
                     and compare(cpu, groups[k]["cpuOneCoreWithReapedPct"]), f"{name} {phase} {k} sample")
+    if cpus == 1:
+        for n in (1, 5, 20):
+            wave = json.loads(raw[f"wave{n}.json"])
+            require(wave["tasks"] == len(wave["proposalAndRead"]) == wave["verifiedCancelled"] == n
+                    and wave["verifiedEmpty"], "uncancelled proposals")
+        job = json.loads(raw["job.json"])
+        done = job["after"]
+        require(job["approval"] and list(job["exitCodes"].values()) == [0] and done["active"] == 0
+                and done["status"] == {"cleaned/succeeded": 1} and done["receipts"] == 1
+                and done["reservations"] == [["West", 3, 3]] and done["operations"]["cancelled"] == 26
+                and report["verifiedRemoval"] and not report["scheduling"], "incomplete reservation")
+        checks = json.loads(raw["signed.json"])
+        require(any(c["check"] == "destroyed" and c["signature"] == "ES256 verified" for c in checks),
+                "missing record of signed destruction")
+        return Counter(done["status"])
     outcomes = {t["attempt"]: "cleaned/" + t["outcome"] for t in json.loads(raw["transitions.json"])
                 if t["phase"] == "cleaned"}
     require(len(outcomes) == 26, f"{name} incomplete cleanup")
@@ -252,20 +288,48 @@ def fedora_trial(path, report, pins):
     return Counter(outcomes.values())
 
 
-def fedora_jobs():
+def fedora_sites(profile, cpus):
     folder = ROOT / "linux-amd64"
     pins = fedora_builds(folder / "builds")
-    results = read(folder / "jobs/summary.json")
+    results = read(folder / profile / "summary.json")
+    require(len(results["trials"]) == 3, "incomplete Fedora series")
     totals = Counter()
     for i, trial in enumerate(results["trials"], start=1):
-        totals.update(fedora_trial(folder / f"jobs/trial{i}.tar.xz", trial, pins))
-    require(sum(totals.values()) == 78 and totals == results["combinedOutcomes"], "incomplete Job trials")
+        name = ("small" if cpus == 1 else "trial") + str(i)
+        require(trial["trial"] == name, "duplicate or out-of-order trial")
+        totals.update(fedora_trial(folder / profile / f"{name}.tar.xz", trial, pins, cpus))
+    if cpus == 1:
+        require(totals == {"cleaned/succeeded": 3}, "missing reservations")
+    else:
+        require(sum(totals.values()) == 78 and totals == results["combinedOutcomes"], "incomplete Job trials")
     for phase in ("idle", "post"):
         for k in results["trials"][0][phase]["roles"]:
             for field in ("medianKiB", "peakKiB", "cpuOneCoreWithReapedPct"):
                 observed = median(t[phase]["roles"][k][field] for t in results["trials"])
                 require(compare(observed, results["medianAcrossRuns"][f"{phase}.roles.{k}.{field}"]),
                         f"wrong {phase} aggregate for {k}")
+
+
+def fedora_load():
+    folder = ROOT / "linux-amd64"
+    fedora_drivers(folder / "load")
+    original = read(folder / "builds/builds-proof.json")
+    matched = read(folder / "small/builds-proof.json")
+    for k in ("cargoArtifacts", "coreArtifacts", "shimArtifacts", "accountingArtifacts", "loadArtifacts"):
+        require(original[k] == matched[k], "different executables across site sizes")
+    expected = read(folder / "small/summary.json")["comparisons"]
+    rows = load_trials(folder / "load")
+    for path, report in (("agentgateway", "gateway"), ("direct-rust-test", "direct"),
+                         ("claimIncludingCommit", "accounting")):
+        for percentile in ("p95", "p99"):
+            field = "claimIncludingCommit." + percentile + "Us" if report == "accounting" else (
+                "gatewayToSettlementUs." + percentile)
+            require(median(rows[path][percentile + "Us"]) == expected[report]["medianAcrossRuns"][field],
+                    "load percentile mismatch")
+    failure = read(folder / "load/direct-rust-failed-proof.json")
+    require(failure["exit"] != 0 and failure["profile"] == "release" and failure["debugAssertions"] is False
+            and failure["sha256"] == read(folder / "load/direct-rust-test-2-proof.json")["sha256"]
+            and "HTTP 202" in (folder / "load/direct-rust-failed.txt").read_text(), "missing failed attempt")
 
 
 def verify_inventory():
@@ -281,5 +345,7 @@ if __name__ == "__main__":
     verify_inventory()
     require(compare(arm64(), read(ROOT / "linux-arm64/summary.json")), "arm64 summary mismatch")
     print("Verified three arm64 installations and nine five-minute load runs")
-    fedora_jobs()
-    print("Verified three x86_64 installations and 78 Job outcomes")
+    fedora_sites("jobs", 4)
+    fedora_sites("small", 1)
+    fedora_load()
+    print("Verified six x86_64 installations, 81 Job outcomes, nine load runs and one incomplete attempt")
