@@ -679,3 +679,24 @@ pub(crate) fn valid_id(id: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
 }
+
+/// Private adapter entry point. Terminate TLS using only the supplied client
+/// CA. The router must authorize the verified leaf on every request.
+pub async fn local_listener(
+    listener: TcpListener,
+    ca: &Path,
+    cert: &Path,
+    key: &Path,
+    router: Router,
+) -> Result<()> {
+    ensure!(
+        listener.local_addr()?.ip().is_loopback(),
+        "loopback listener required"
+    );
+    tls::listen(
+        listener,
+        tls::acceptor(ca, cert, key, tls::Profile::Standard)?,
+        router,
+    )
+    .await
+}
