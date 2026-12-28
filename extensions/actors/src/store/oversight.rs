@@ -123,7 +123,18 @@ impl Site<'_> {
             "explanation":"The current site verifier and workload binding matched."});
         self.event("oversight", source.clone())?;
         let gap = input.sequence != previous + 1 || input.marker == "sourceLost";
-        if gap || input.marker == "resynchronized" {
+        let covered = self.coverage(&a.attempt)?;
+        if (gap && covered) || (!covered && !gap && input.marker == "resynchronized") {
+            // The restoration and any retries refer to the original gap, even
+            // across restart. Repeated gaps do not make new health episodes.
+            source["healthEpisode"] = if gap {
+                json!(event)
+            } else {
+                json!(self.db.query_row("SELECT json_extract(payload,'$.evidence.eventId')
+                FROM audit WHERE tenant=?1 AND json_extract(payload,'$.kind')='oversight'
+                AND json_extract(payload,'$.evidence.attempt')=?2 AND json_extract(payload,'$.evidence.action')='gap'
+                ORDER BY position DESC LIMIT 1",params![tenant,a.attempt],|r|r.get::<_,String>(0))?)
+            };
             source["action"] = json!(if gap { "gap" } else { "resynchronized" });
             source["reasonCode"] = json!(if gap {
                 "missing_evidence"
@@ -208,6 +219,13 @@ impl Site<'_> {
         decision["threshold"] = json!(3);
         decision["cause"] = json!(event);
         self.event("oversight", decision.clone())?;
+        if held && count >= 3 && covered {
+            decision["action"] = json!("notificationSkipped");
+            decision["reasonCode"] = json!("grouped_repeat");
+            decision["explanation"] = json!("This denial is part of an existing incident.");
+            self.event("oversight", decision)?;
+            return Ok(());
+        }
         if count < 3 || held || !covered {
             return Ok(());
         }
@@ -235,6 +253,11 @@ impl Site<'_> {
             decision["episodeRevision"] = json!(1);
             decision["reasonCode"] = json!("verified_incident");
             decision["explanation"] = json!("The assigned responder must inspect this incident.");
+            self.event("oversight", decision)?;
+        } else {
+            decision["action"] = json!("notificationSkipped");
+            decision["reasonCode"] = json!("notify_not_granted");
+            decision["explanation"] = json!("The assignment does not authorize delivery.");
             self.event("oversight", decision)?;
         }
         Ok(())

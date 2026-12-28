@@ -23,10 +23,13 @@ use std::{
 enum Channel {
     Inbox,
     Billing,
+    Oversight,
+    Health,
 }
 impl Channel {
     fn path(self) -> &'static str {
         match self {
+            Self::Oversight | Self::Health => "/v1/events",
             Self::Inbox => "/v1alpha1/inbox/changed",
             Self::Billing => "/v1alpha1/billing/usage",
         }
@@ -35,6 +38,34 @@ impl Channel {
         let e = &event["evidence"];
         let kind = event["kind"].as_str().context("event kind")?;
         let payload = match self {
+            Self::Oversight
+                if kind == "oversight"
+                    && e["action"] == "notify"
+                    && e["notificationAuthorized"] == true =>
+            {
+                ensure!(
+                    e["route"] == "critical-on-call"
+                        && valid_hash(&e["episode"])
+                        && ((e["state"] == "open" && e["episodeRevision"] == 1)
+                            || (e["state"] == "resolved" && e["episodeRevision"] == 2)),
+                    "invalid incident"
+                );
+                json!({"kind":"oversight.incident","severity":"critical","episode":e["episode"],
+                    "revision":e["episodeRevision"],"state":e["state"]})
+            }
+            Self::Health
+                if kind == "oversight"
+                    && matches!(e["action"].as_str(), Some("gap" | "resynchronized")) =>
+            {
+                ensure!(valid_hash(&e["healthEpisode"]), "invalid health episode");
+                let (revision, state) = if e["action"] == "gap" {
+                    (1, "open")
+                } else {
+                    (2, "resolved")
+                };
+                json!({"kind":"actors.alert","severity":"critical","episode":e["healthEpisode"],
+                       "revision":revision,"state":state})
+            }
             // Omit the requester, review decision and even the operation ID.
             // The recipient must fetch its own authorized inbox again.
             Self::Inbox if e["status"] == "pending" && e["operation"].is_string() => {
@@ -64,6 +95,13 @@ impl Channel {
             _ => return Ok(None),
         };
         let id = match self {
+            Self::Oversight | Self::Health => digest(&(
+                "actors/notification/v1",
+                tenant,
+                self,
+                &payload["episode"],
+                &payload["revision"],
+            ))?,
             Self::Inbox => digest(&(
                 "actors/inbox/v1",
                 tenant,
@@ -88,6 +126,13 @@ struct Config {
     database: PathBuf,
 }
 
+fn valid_hash(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
 struct Outbox(Connection);
 impl Outbox {
     fn append(&mut self, pin: &str, channel: Channel, history: &Evidence) -> Result<()> {
@@ -107,6 +152,7 @@ impl Outbox {
         self.0.execute_batch("PRAGMA application_id=0x41435452; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS source(singleton INTEGER PRIMARY KEY CHECK(singleton=1),pin TEXT NOT NULL,
             position INTEGER NOT NULL,head TEXT NOT NULL,generation INTEGER NOT NULL) STRICT;
+            CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY, deliveryRef TEXT NOT NULL) STRICT;
             CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY, hash TEXT NOT NULL, body TEXT, delivered INTEGER NOT NULL) STRICT;")?;
         let tx = self
             .0
@@ -161,7 +207,7 @@ impl Outbox {
         tx.commit()?;
         Ok(())
     }
-    async fn flush(&self, peer: &Peer, channel: Channel) -> Result<usize> {
+    async fn flush(&mut self, peer: &Peer, channel: Channel) -> Result<usize> {
         let rows = self
             .0
             .prepare("SELECT id,hash,body FROM pending WHERE delivered=0 ORDER BY rowid LIMIT 64")?
@@ -182,15 +228,40 @@ impl Outbox {
                     && digest(&body["payload"])? == hash,
                 "corrupt delivery"
             );
-            let (status, receipt) = peer.post(channel.path(), &body).await?;
-            ensure!(
-                status == 200 && receipt == json!({"deliveryId":id,"digest":hash,"accepted":true}),
-                "unconfirmed callback"
-            );
-            sent += self.0.execute(
+            let notify = matches!(channel, Channel::Oversight | Channel::Health);
+            let request = if notify { &body["payload"] } else { &body };
+            let (status, receipt) = peer.post(channel.path(), request).await?;
+            ensure!(status == 200, "callback refused");
+            let tx = self
+                .0
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if notify {
+                let reference = &receipt["deliveryRef"];
+                ensure!(
+                    valid_hash(reference) && receipt == json!({"deliveryRef":reference}),
+                    "unconfirmed publication"
+                );
+                tx.execute(
+                    "INSERT OR IGNORE INTO receipts VALUES(?1,?2)",
+                    params![id, reference.as_str()],
+                )?;
+                let prior: String = tx.query_row(
+                    "SELECT deliveryRef FROM receipts WHERE id=?1",
+                    [&id],
+                    |row| row.get(0),
+                )?;
+                ensure!(reference == &prior, "publisher receipt changed");
+            } else {
+                ensure!(
+                    receipt == json!({"deliveryId":id,"digest":hash,"accepted":true}),
+                    "unconfirmed callback"
+                );
+            }
+            sent += tx.execute(
                 "UPDATE pending SET delivered=1,body=NULL WHERE id=?1 AND hash=?2 AND delivered=0",
                 params![id, hash],
             )?;
+            tx.commit()?;
         }
         Ok(sent)
     }
