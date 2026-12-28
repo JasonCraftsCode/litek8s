@@ -27,13 +27,13 @@ def read(path):
     return json.loads(Path(path).read_bytes())
 
 
-def dns(ip, tcp):
+def dns(ip, tcp, port=1053):
     ident = bytes.fromhex("a702")
     name = b"".join(bytes([len(x)]) + x for x in b"kubernetes.default.svc.cluster.local".split(b"."))
     query = ident + bytes.fromhex("01000001000000000000") + name + bytes.fromhex("0000010001")
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as sock:
         sock.settimeout(0.6)
-        sock.connect((ip, 1053))
+        sock.connect((ip, port))
         if tcp:
             sock.sendall(struct.pack("!H", len(query)) + query)
             length = struct.unpack("!H", sock.recv(2, socket.MSG_WAITALL))[0]
@@ -52,11 +52,18 @@ def check_bridge(config, placement):
     require(policy == {"listen": placement["bridge"], "agentGatewayRoute": placement["route"], "routes": {}})
     dns(ip, False)
     dns(ip, True)
+    challenge(ip, int(port), config["gatewayCa"])
+
+
+def challenge(ip, port, ca, source=None):
     trust = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     trust.minimum_version = ssl.TLSVersion.TLSv1_3
-    trust.load_verify_locations(cafile=config["gatewayCa"])
+    trust.load_verify_locations(cafile=ca)
     client = http.client.HTTPSConnection(ip, int(port), timeout=1, context=trust)
     try:
+        client.connect()
+        if source:
+            require(client.sock.getsockname()[0] == source)
         client.request("POST", "/v1alpha1/operations", b"{}", {"Content-Type": "application/json"})
         require(client.getresponse().status in (401, 403))
     finally:
@@ -239,6 +246,14 @@ def records(path, uid):
     return out
 
 
+def sandbox_scope(sandbox, status):
+    require(not sandbox["stopped"] and not sandbox["host_network"] and
+            not sandbox.get("cni") and not sandbox.get("ip_v6") and
+            not sandbox.get("shared_guest_ip") and not sandbox["host_ports"] and
+            not sandbox.get("host_port_ips") and
+            sandbox["ip"] == str(ipaddress.IPv4Address(status["podIP"])))
+
+
 def runtime(config, placement, check, uid, status):
     require(re.fullmatch("[a-zA-Z0-9-]{1,128}", uid))
     root = Path(config["runtimeRoot"])
@@ -257,9 +272,7 @@ def runtime(config, placement, check, uid, status):
     sandbox, container = sandboxes[0], containers[0]
     require(container["sandbox"] == sandbox["id"] and
             status["containerStatuses"][0]["containerID"] == "crun://" + container["id"])
-    require(not sandbox["stopped"] and not sandbox["host_network"] and
-            not sandbox.get("cni") and not sandbox.get("ip_v6") and
-            sandbox["ip"] == str(ipaddress.IPv4Address(status["podIP"])))
+    sandbox_scope(sandbox, status)
     name, policies = expected(sandbox["id"], sandbox["ip"], placement["bridge"])
     for family, policy in policies.items():
         check_table(table(config["nft"], family, name), name, family, policy)
