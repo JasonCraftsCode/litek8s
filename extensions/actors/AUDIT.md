@@ -17,6 +17,8 @@ Run `litek8s-actors witness --config witness.json` repeatedly under the custodia
 
 The worker waits for that independent signature before submitting its continuation. The coordinator rechecks the live attempt, authority, review and holds inside the issue transaction. Absent signatures leave no send permission. Cancellation or expiry can release an unissued reservation. Once issued, a missing reply requires provider reconciliation. A signed prefix alone cannot prove the absence of a later event or authorize failover. Keep the final recovery checkpoint in independent custody.
 
+Derive the public key on the witness host with `litek8s-actors witness-key --signing-key witness.hex`. The only output field is `publicKey`. Verify it independently before enrolling it on the coordinator.
+
 ## Optional capture
 
 Configure a separate, private database and a dedicated random AES-256 key encoded as 64 hexadecimal digits. Add a `capture` object to the coordinator configuration. The inventory trial admits exactly the following scope, with a choice of West or East, selected subject, readers, direction and retention up to 30 days.
@@ -45,6 +47,18 @@ Use `litek8s-actors witness --config witness.json --export > snapshot.json` unde
 Run `litek8s-actors relay --config usage.json --evidence snapshot.json`. Each cycle verifies up to 16 MiB of complete history and attempts up to 64 pending deliveries. The database pins the tenant, channel, destination origin, trust roots, client leaf and public witness key. A fork, rollback, altered binding or redirect fails. Drain the old destination and reconcile receipts before a deliberate cutover. Protect the database and snapshot as audit evidence.
 
 The `billing` channel posts final inventory units and integer millionths to `/v1alpha1/billing/usage`. A separate `inbox` channel posts only a change hint and tenant to `/v1alpha1/inbox/changed`. Fetch current authorized requests again before showing details. Neither channel accepts a destination from a task or grants review rights. The receiver must atomically deduplicate `deliveryId`, reject a changed `digest` and return HTTP 200 with exactly `{"deliveryId":"…","digest":"…","accepted":true}`. A lost reply repeats the same delivery. Retain the deduplication record through the replay window. See the [receiver trial](tests/common/relay.rs).
+
+### Oversight and coverage notices
+
+Use distinct databases and client certificates for two channels into the [private sender](NOTIFICATIONS.md). The `oversight` channel publishes authorized incident openings and resolutions as `oversight.incident`. The `health` channel publishes coverage loss, restoration and overdue reviews as `actors.alert` to an independent responder. The sender selects the destination from the certificate and approved plan. The relay omits workload details, log text and contact information.
+
+```json
+{"tenant":"shop-8","channel":"oversight","database":"incidents.db",
+ "witnessKey":"<64 hex digits>","destination":{"url":"https://127.0.0.1:19447",
+ "ca":"sender-ca.pem","identity":"oversight-publisher.pem"}}
+```
+
+The relay posts to `/v1/events` and stores the returned `deliveryRef` in its `receipts` table. This receipt establishes sender acceptance. Check the sender history separately for delivery and human acknowledgment. Failed publications remain pending. Schedule witness and relay cycles more frequently than the shortest review deadline and monitor their lag externally. The next witness read or authorized inbox check detects overdue reviews. Pending alerts and acknowledgments never lift a hold.
 
 ## Restore the SQLite journal
 

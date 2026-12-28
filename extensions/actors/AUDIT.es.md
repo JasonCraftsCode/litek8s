@@ -17,6 +17,8 @@ Ejecuta `litek8s-actors witness --config witness.json` periódicamente bajo el s
 
 El trabajador espera la firma independiente antes de enviar la continuación. El coordinador comprueba otra vez el intento, la autoridad, la revisión y las retenciones vigentes en la transacción de emisión. Sin firma no hay permiso de envío. La cancelación o el vencimiento pueden liberar una reserva sin emitir. Una vez emitida, una respuesta perdida exige conciliación con el proveedor. Un prefijo firmado por sí solo no demuestra la ausencia de eventos posteriores ni autoriza la conmutación. Custodia el punto final de recuperación de forma independiente.
 
+Deriva la clave pública en el host del testigo con `litek8s-actors witness-key --signing-key witness.hex`. La salida contiene solo `publicKey`. Comprueba su valor por un canal independiente antes de registrarla en el coordinador.
+
 ## Captura opcional
 
 Configura una base de datos privada separada y una clave aleatoria AES-256 dedicada codificada en 64 dígitos hexadecimales. Añade el objeto `capture` al coordinador. La prueba de inventario permite el siguiente ámbito exacto con selección de West o East, sujeto, lectores, dirección y conservación de hasta 30 días.
@@ -45,6 +47,18 @@ Ejecuta `litek8s-actors witness --config witness.json --export > snapshot.json` 
 Ejecuta `litek8s-actors relay --config usage.json --evidence snapshot.json`. Cada ciclo verifica hasta 16 MiB de historial completo e intenta hasta 64 entregas pendientes. La base fija el inquilino, canal, origen de destino, raíces de confianza, certificado cliente y clave pública del testigo. Se rechazan bifurcaciones, retrocesos, cambios de vinculación y redirecciones. Antes de cambiar de destino drena el anterior y concilia los recibos. Protege la base y la instantánea como evidencia.
 
 El canal `billing` envía las unidades finales y millonésimas enteras a `/v1alpha1/billing/usage`. Un canal `inbox` separado envía solo un aviso de cambio y el inquilino a `/v1alpha1/inbox/changed`. Vuelve a consultar las solicitudes autorizadas antes de mostrar detalles. Ninguno acepta destinos indicados por la tarea ni concede permisos de revisión. El receptor debe deduplicar `deliveryId` atómicamente, rechazar un `digest` distinto y devolver HTTP 200 con exactamente `{"deliveryId":"…","digest":"…","accepted":true}`. Al perder una respuesta se repite la misma entrega. Conserva el registro de deduplicación mientras pueda repetirse. Consulta la [prueba del receptor](tests/common/relay.rs).
+
+### Avisos de supervisión y cobertura
+
+Usa dos bases y dos certificados de cliente distintos para [el emisor privado](NOTIFICATIONS.es.md). El canal `oversight` publica el inicio y cierre de incidentes autorizados como `oversight.incident`. El canal `health` envía pérdidas y recuperaciones de cobertura y revisiones vencidas como `actors.alert` al responsable independiente. El emisor resuelve el destino a partir del certificado y el plan aprobado. El relé omite los datos de la carga, el texto de los registros y los datos de contacto.
+
+```json
+{"tenant":"shop-8","channel":"oversight","database":"incidents.db",
+ "witnessKey":"<64 hex digits>","destination":{"url":"https://127.0.0.1:19447",
+ "ca":"sender-ca.pem","identity":"oversight-publisher.pem"}}
+```
+
+El relé envía los avisos a `POST /v1/events` y guarda el `deliveryRef` devuelto en la tabla `receipts`. El comprobante confirma la aceptación del emisor. Comprueba por separado la entrega y el acuse humano en el historial del emisor. El canal conserva los envíos pendientes si hay un fallo. Ejecuta el testigo y ambos relés con un intervalo inferior al plazo de revisión más corto y supervisa el retraso desde fuera. La consulta periódica del testigo o de la bandeja autorizada detecta los vencimientos. Un aviso pendiente o un acuse nunca levanta una retención.
 
 ## Restaurar el diario SQLite
 
