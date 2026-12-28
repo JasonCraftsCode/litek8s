@@ -2,6 +2,7 @@
 //! network, VM or repository credentials are opened by this rehearsal.
 mod build;
 mod publish;
+pub mod repository;
 pub mod usage;
 use crate::{
     environment::{Observation, Plan, Profile, Selection, demo_binding, digest},
