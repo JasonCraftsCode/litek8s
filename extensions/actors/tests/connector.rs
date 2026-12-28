@@ -3,15 +3,15 @@
 #[cfg(feature = "agentgateway-trial")]
 #[path = "common/agentgateway.rs"]
 mod agentgateway;
-#[cfg(feature = "agentgateway-trial")]
-#[path = "common/throughput.rs"]
-mod throughput;
 #[path = "common/witness.rs"]
 mod independent_witness;
 #[path = "common/management.rs"]
 mod management;
 #[path = "common/relay.rs"]
 mod relay;
+#[cfg(feature = "agentgateway-trial")]
+#[path = "common/throughput.rs"]
+mod throughput;
 use anyhow::{Context, Result, ensure};
 use litek8s_actors::{
     contract::CASES,
