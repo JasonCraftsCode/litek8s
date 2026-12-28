@@ -1,0 +1,98 @@
+{
+  "separate": {
+    "idle": {
+      "samples": 301,
+      "medianPssKiB": {
+        "extension": 105976,
+        "extensionWithServer": 141420,
+        "site": 147714,
+        "server": 35440,
+        "shims": 1130,
+        "roles": {
+          "bridge": 13524,
+          "connector": 6062,
+          "coordinator": 8877,
+          "gateway": 64472,
+          "inventory": 5164,
+          "runner": 5317,
+          "verifier": 7720
+        }
+      },
+      "peakSitePssKiB": 148014,
+      "medianGuestUsedKiB": 140220,
+      "medianSiteCgroupBytes": 119300096,
+      "extensionCpuPercentWithChildren": 0.89333,
+      "siteCpuPercentWithChildren": 1.02,
+      "siteCgroupCpuPercent": 1.01961
+    },
+    "post": {
+      "samples": 301,
+      "medianPssKiB": {
+        "extension": 111880,
+        "extensionWithServer": 148164,
+        "site": 155380,
+        "server": 36296,
+        "shims": 1128,
+        "roles": {
+          "bridge": 16260,
+          "connector": 6556,
+          "coordinator": 9551,
+          "gateway": 64964,
+          "inventory": 6088,
+          "runner": 6477,
+          "verifier": 8060
+        }
+      },
+      "peakSitePssKiB": 155712,
+      "medianGuestUsedKiB": 143736,
+      "medianSiteCgroupBytes": 140517376,
+      "extensionCpuPercentWithChildren": 0.84667,
+      "siteCpuPercentWithChildren": 0.96333,
+      "siteCgroupCpuPercent": 0.97139
+    }
+  },
+  "combined": {
+    "idle": {
+      "samples": 301,
+      "medianPssKiB": {
+        "extension": 53706,
+        "extensionWithServer": 93586,
+        "site": 102146,
+        "server": 39880,
+        "shims": 1046,
+        "roles": {
+          "coordinator": 13662,
+          "gateway": 40044,
+          "inventory": 7514
+        }
+      },
+      "peakSitePssKiB": 102246,
+      "medianGuestUsedKiB": 131920,
+      "medianSiteCgroupBytes": 160575488,
+      "extensionCpuPercentWithChildren": 0.30667,
+      "siteCpuPercentWithChildren": 0.79667,
+      "siteCgroupCpuPercent": 0.79698
+    },
+    "post": {
+      "samples": 301,
+      "medianPssKiB": {
+        "extension": 56988,
+        "extensionWithServer": 98232,
+        "site": 108518,
+        "server": 41232,
+        "shims": 1046,
+        "roles": {
+          "coordinator": 14708,
+          "gateway": 42260,
+          "inventory": 9240
+        }
+      },
+      "peakSitePssKiB": 109142,
+      "medianGuestUsedKiB": 136328,
+      "medianSiteCgroupBytes": 162418688,
+      "extensionCpuPercentWithChildren": 0.27667,
+      "siteCpuPercentWithChildren": 0.73334,
+      "siteCgroupCpuPercent": 0.73242
+    }
+  }
+}
