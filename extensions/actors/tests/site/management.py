@@ -43,14 +43,16 @@ class Trial:
         self.certificate("server", 1, "serverAuth")
         for n, (name, role) in enumerate([("ops", "operator"), ("mira", "owner"),
                                           ("ana", "requester"), ("lee", "reviewer"),
-                                          ("unassigned", "human"), ("ren", "owner")], 2):
+                                          ("unassigned", "human"), ("ren", "owner"),
+                                          ("support", "service"), ("custodian", "recovery")], 2):
             self.enroll(name, role, n)
         self.transport = {"purpose": "management", "listen": host, "serverCert": "server.pem",
                           "serverKey": "server.key", "clientCa": "ca.pem", "allowedHosts": [host],
                           "allowedOrigins": [ORIGIN], "enrollmentDb": "enrollment.db"}
         self.configure()
         self.site = {"tenant": TENANT, "profile": "management", "tlsConfig": "tls.json",
-                     "database": "journal.db", "engine": "cedar"}
+                     "database": "journal.db", "engine": "cedar",
+                     "childRights": ["child.create", "child.allocate", "child.retire"]}
         (root / "site.json").write_text(json.dumps(self.site))
 
     def openssl(self, *args):
@@ -70,8 +72,11 @@ class Trial:
     def enroll(self, name, role, serial):
         self.certificate(name, serial, "clientAuth")
         der = self.openssl("x509", "-in", name + ".pem", "-outform", "DER")
-        self.pins[name] = {"tenant": TENANT, "subject": "user/" + name, "role": role,
-                           "verifiedAt": int(time.time()), "sha256": hashlib.sha256(der).hexdigest()}
+        subject = {"support": "agent/support", "custodian": "service/recovery"}.get(name, "user/" + name)
+        self.pins[name] = {"tenant": TENANT, "subject": subject, "role": role,
+                           "sha256": hashlib.sha256(der).hexdigest()}
+        if role not in ("service", "recovery"):
+            self.pins[name]["verifiedAt"] = int(time.time())
         ctx = ssl.create_default_context(cafile=str(self.root / "ca.pem"))
         ctx.minimum_version = ssl.TLSVersion.TLSv1_3
         ctx.verify_flags |= ssl.VERIFY_X509_STRICT
@@ -134,6 +139,36 @@ class Trial:
                 process.kill()
             process.wait(timeout=10)
 
+    def reserve_child(self, change, current):
+        now = int(time.time())
+        template = {"revision": 1, "expires": now + 600, "maxLifetimeSecs": 300, "maxDepth": 1,
+                    "maxDescendants": 2, "maxLive": 1, "computeMs": 1000, "micros": 12, "retire": True}
+        pin = self.request("mira", change, {"change": "acceptChildTemplate", "revision": current,
+                                            "template": template}, 202)["digest"]
+        view = self.request("lee", change, {"change": "inspectChildTemplate"})
+        require(view["digest"] == pin and not view["executionGranted"] and
+                all(view["template"][k] == v for k, v in template.items()), "changed child terms")
+        operation = {"change": "childCommand", "revision": 1, "requestKey": "child-1",
+                     "command": {"create": {"expires": now + 120, "computeMs": 200, "micros": 7}}}
+        self.request("support", change, operation, 403)
+        vote = {"change": "reviewChildTemplate", "revision": 1, "digest": pin}
+        self.request("mira", change, vote, 403)
+        self.request("lee", change, dict(vote, digest="0" * 64), 409)
+        self.request("lee", change, vote)
+        self.request("ops", change, operation, 403)
+        created = self.request("support", change, operation)
+        child = created["outcome"]["reserved"]
+        require(not created["executionGranted"] and child.startswith("child/"), "invalid reservation")
+        require(self.request("support", change, operation) == created, "reservation replay")
+        self.request("support", change, dict(operation, requestKey="child-2"), 429)
+        self.request("support", change, {"change": "childCommand", "revision": 1,
+                                         "requestKey": "stop-1", "command": {"retire": child}})
+        receipt = {"change": "settleChild", "child": child, "receipt": "closed-1",
+                   "computeMs": 0, "micros": 0}
+        self.request("support", change, receipt, 403)
+        require(self.request("custodian", change, receipt)["recorded"], "missing zero receipt")
+        return operation, receipt
+
     def run(self):
         preview = self.check(True)
         require(not list(self.root.glob("*.db*")), "preflight wrote state")
@@ -164,7 +199,7 @@ class Trial:
         self.check(False)
         self.transport["serverKey"] = "server.key"
         self.contexts["old"] = self.contexts["lee"]
-        self.enroll("lee", "reviewer", 8)
+        self.enroll("lee", "reviewer", 10)
         self.configure()
         with self.started():
             self.request("old", path, expected=403)
@@ -177,6 +212,7 @@ class Trial:
             self.request("ren", "invitations/accept", {"token": invite["token"]})
             change = "actors/support/changes"
             current = self.request("mira", "integrations")["ownershipRevision"]
+            reservation, receipt = self.reserve_child(change, current)
             nominee = self.request("mira", change, {
                 "change": "nominate", "revision": current, "successor": "user/ren",
                 "trigger": "planned", "expiresAt": int(time.time()) + 300,
@@ -188,6 +224,8 @@ class Trial:
             accepted = self.request("ren", change, acceptance)
             require(accepted["status"] == "transferred" and accepted["revision"] > current,
                     "ownership handoff failed")
+            self.request("support", change, dict(reservation, requestKey="child-3"), 403)
+            require(not self.request("custodian", change, receipt)["recorded"], "settled twice")
             owners = self.request("ren", "integrations")["owners"]
             require(owners == {"agent/support": "user/ren", "service/inventory": "user/mira",
                                "service/stock": "user/mira"}, "transfer affected a different actor")
@@ -195,7 +233,8 @@ class Trial:
             require(self.tool("operation_get", {"id": key})["status"] == "cancelled", "lost cancellation")
             require(self.request("ops", "events?cursor=0")["items"], "no audit evidence")
         return {"profile": "management", "engine": "cedar", "starts": 3, "claims": 0,
-                "rotation": "old pin refused", "status": "cancelled", "supportOwner": "user/ren"}
+                "rotation": "old pin refused", "status": "cancelled", "supportOwner": "user/ren",
+                "childReservations": 1, "childExecutions": 0}
 
 
 if __name__ == "__main__":
