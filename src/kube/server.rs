@@ -1911,6 +1911,17 @@ impl Req {
             && !first.any(|p| p.trim().starts_with("q="))
     }
 
+    fn list_items_inherit_type(&self, rt: &ResourceType) -> bool {
+        if self.wants_partial() {
+            // A JSON PartialObjectMetadataList explicitly types each row.
+            return self.prefers_protobuf();
+        }
+        // Core v1 lists carry the type on the collection even for JSON.
+        // Keep the existing JSON representation of grouped APIs, including
+        // the served version of converted DRA resources, and custom items.
+        !rt.custom && (rt.group.is_empty() || self.prefers_protobuf())
+    }
+
     fn wants_table(&self) -> bool {
         self.accept.contains("as=Table")
     }
@@ -4670,9 +4681,7 @@ impl ApiState {
         } else {
             (rt.list_kind(), rt.api_version())
         };
-        // PartialObjectMetadataList is itself a typed collection even
-        // when the underlying resource has a custom schema.
-        if (partial || !rt.custom) && req.prefers_protobuf() {
+        if req.list_items_inherit_type(rt) {
             for item in items.iter_mut().filter_map(Value::as_object_mut) {
                 item.remove("apiVersion");
                 item.remove("kind");
@@ -4734,7 +4743,7 @@ impl ApiState {
         out.extend_from_slice(br#","items":["#);
         // The common Pod/Service shape needs only a prefix check. Other
         // objects can have fields between apiVersion and kind (e.g. data).
-        let prefix = req.prefers_protobuf().then(|| format!(
+        let prefix = req.list_items_inherit_type(rt).then(|| format!(
             r#"{{"apiVersion":"{}","kind":"{}","#, rt.api_version(), rt.kind
         ));
         let mut work = 0;
@@ -13619,19 +13628,20 @@ mod tests {
             let mut created = api.create_object("", plural, ns, obj)?;
             // Typed client-go decoders clear the type of the response object
             // but leave any explicit types inside the collection intact.
-            for accept in ["application/json", "application/json,application/vnd.kubernetes.protobuf",
-                "application/vnd.kubernetes.protobuf;q=0,application/json"] {
-                req.accept = accept.into();
-                let raw = response_json(api.list(&rt, ns, &req).await?).await;
-                assert_eq!(raw["items"][0], created);
-            }
-            req.accept = "application/vnd.kubernetes.protobuf,application/json".into();
-            let typed = response_json(api.list(&rt, ns, &req).await?).await;
-            assert_eq!(typed["kind"], format!("{kind}List"));
-            assert_eq!(typed["apiVersion"], "v1");
             created.as_object_mut().unwrap().remove("apiVersion");
             created.as_object_mut().unwrap().remove("kind");
-            assert_eq!(typed["items"], json!([created]));
+            for accept in [
+                "application/json",
+                "application/json,application/vnd.kubernetes.protobuf",
+                "application/vnd.kubernetes.protobuf;q=0,application/json",
+                "application/vnd.kubernetes.protobuf,application/json",
+            ] {
+                req.accept = accept.into();
+                let typed = response_json(api.list(&rt, ns, &req).await?).await;
+                assert_eq!(typed["kind"], format!("{kind}List"));
+                assert_eq!(typed["apiVersion"], "v1");
+                assert_eq!(typed["items"], json!([created]), "{accept}");
+            }
             let read = response_json(api.get(&rt, ns, "web", &req).await?).await;
             assert_eq!(read["kind"], kind);
             assert_eq!(read["apiVersion"], "v1");
