@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 
 use super::super::crun::logs::Filter;
 use super::super::runtime::{ByteStream, LogOptions, PodRuntime};
-use super::{CriPods, api};
+use super::CriPods;
 
 const MAX_RECORD: usize = 1024 * 1024;
 
@@ -33,6 +33,24 @@ async fn read_file(
     options: LogOptions,
     tx: &mpsc::Sender<Result<(u8, Bytes)>>,
 ) -> Result<()> {
+    // Subscribe before opening the file. An attempt's exit is confirmed by
+    // the shared CRI tracker, including its recovery checks. Only readers
+    // outside the tracker (for example during adoption) need status RPCs.
+    let mut final_read = false;
+    let mut exit = None;
+    if options.follow
+        && let Some(item) = runtime.inner.known.lock().unwrap().get_mut(id)
+    {
+        if item.awaiting_exit {
+            exit = Some(
+                item.log_exit
+                    .get_or_insert_with(|| tokio::sync::watch::channel(()).0)
+                    .subscribe(),
+            );
+        } else {
+            final_read = true;
+        }
+    }
     let path = match runtime.log_files(id).pop() {
         Some(path) => path,
         None => {
@@ -48,7 +66,12 @@ async fn read_file(
             path
         }
     };
-    let file = match File::open(path).await {
+    let mut changes = if options.follow {
+        crate::changes::Changes::file(&path)
+    } else {
+        Default::default()
+    };
+    let file = match File::open(&path).await {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !options.follow => return Ok(()),
         Err(e) => return Err(e).context("open CRI container log"),
@@ -67,24 +90,54 @@ async fn read_file(
     };
     let mut record = Vec::new();
     let mut last_status = tokio::time::Instant::now();
+    let mut offset = reader.stream_position().await?;
     loop {
         let buffer = reader.fill_buf().await?;
         if buffer.is_empty() {
             if !options.follow {
                 return Ok(());
             }
-            if last_status.elapsed() >= Duration::from_secs(1) {
-                last_status = tokio::time::Instant::now();
-                match runtime.container_status(id).await {
-                    Ok(Some(status)) if status.state() == api::ContainerState::ContainerRunning => {
-                    }
-                    Ok(_) => return Ok(()),
-                    Err(e) => return Err(e),
+            // Drain the old descriptor before following a rotated file.
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(next) = tokio::fs::metadata(&path).await {
+                let old = reader.get_ref().metadata().await?;
+                if old.len() > offset {
+                    continue;
+                }
+                if (old.dev(), old.ino()) != (next.dev(), next.ino()) {
+                    reader = BufReader::new(File::open(&path).await?);
+                    record.clear();
+                    offset = 0;
+                    continue;
+                }
+                if old.len() < offset {
+                    offset = reader.seek(SeekFrom::Start(0)).await?;
+                    record.clear();
+                    continue;
                 }
             }
+            if final_read {
+                return Ok(());
+            }
+            let safety = if exit.is_some() {
+                Duration::from_secs(5)
+            } else {
+                if last_status.elapsed() >= Duration::from_secs(1) {
+                    last_status = tokio::time::Instant::now();
+                    let status = runtime.container_status(id).await?;
+                    if status.is_none_or(|s| !super::container_state(s.state).is_active()) {
+                        final_read = true;
+                        continue;
+                    }
+                }
+                Duration::from_secs(1).saturating_sub(last_status.elapsed())
+            };
             tokio::select! {
                 _ = tx.closed() => return Ok(()),
-                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                _ = async { exit.as_mut().unwrap().changed().await }, if exit.is_some() => {
+                    final_read = true;
+                }
+                _ = changes.wait(Duration::from_millis(250), safety) => {}
             }
             continue;
         }
@@ -96,6 +149,7 @@ async fn read_file(
         );
         record.extend_from_slice(&buffer[..len]);
         reader.consume(len);
+        offset += len as u64;
         if end.is_some() {
             let mut output = Vec::new();
             filter.render(&record, &mut output);

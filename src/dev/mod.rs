@@ -1655,7 +1655,12 @@ async fn inner_apiserver(o: InnerOptions) -> Result<()> {
     });
     let result = crate::kube::serve(crate::kube::ApiServerConfig {
         integrations: o.integrations.into(),
-        node_integrations: Default::default(),
+        node_integrations: crate::kube::agent::NodeIntegrationOptions {
+            disable_csi: o.integrations.disable_csi,
+            disable_dra: o.integrations.disable_dra,
+            disable_device_plugins: o.integrations.disable_device_plugins,
+            ..Default::default()
+        },
         listen,
         allow_http: o.local_compat,
         pod_security_baseline: false,

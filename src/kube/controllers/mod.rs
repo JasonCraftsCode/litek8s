@@ -229,6 +229,10 @@ pub async fn run(api: Arc<ApiState>) {
             let received = tokio::select! {
                 r = live.recv() => Some(r),
                 _ = sleep_until(next_timer) => None,
+                keys = manager.hpa.completions() => {
+                    for (ns,name) in keys { manager.enqueue(Kind::Hpa,&ns,&name); }
+                    None
+                }
                 pending = gc_scan_done(&mut manager.gc_scan) => {
                     scanned = Some(pending);
                     None
@@ -439,16 +443,17 @@ impl Manager {
                 self.enqueue(Kind::DraClaim, &key.namespace, &key.name);
             }
         }
-        self.enqueue(Kind::EventTtl, "", "");
+        let old: Vec<_> = self.pending.keys().filter(|key| key.kind==Kind::EventTtl).cloned().collect();
+        for key in old { self.cancel_timer(&key); }
         if api.integrations().enable_csi {
             self.csi_node_labels = store.list("", "nodes", None).0.into_iter()
                 .map(|node| (util::name(&node), node["metadata"]["labels"].clone())).collect();
         }
         for group in EVENT_GROUPS {
             let (events, _) = store.list(group, "events", None);
-            for event in events.iter().filter(|event| util::is_deleting(event)) {
+            for event in &events {
                 let (ns, name) = util::ns_name(event);
-                self.enqueue(Kind::EventCleanup, &ns, &name);
+                self.enqueue(if util::is_deleting(event) {Kind::EventCleanup} else {Kind::EventTtl}, &ns, &name);
             }
         }
         // Catch up on missed renewals without treating a relist or a
@@ -561,8 +566,12 @@ impl Manager {
             (CRD_GROUP, CRD_RESOURCE) if event.event != EventType::Deleted && util::is_deleting(obj) => {
                 self.enqueue(Kind::CrdCleanup, "", name);
             }
-            ("" | "events.k8s.io", "events") if event.event != EventType::Deleted && util::is_deleting(obj) => {
-                self.enqueue(Kind::EventCleanup, ns, name);
+            ("" | "events.k8s.io", "events") => {
+                self.cancel_timer(&WorkKey::new(Kind::EventTtl, ns, name));
+                self.enqueue(Kind::EventTtl, ns, name);
+                if event.event != EventType::Deleted && util::is_deleting(obj) {
+                    self.enqueue(Kind::EventCleanup, ns, name);
+                }
             }
             ("apps", "deployments") => {
                 self.enqueue(Kind::Deployment, ns, name);
@@ -1052,7 +1061,7 @@ impl Manager {
             Kind::DraClaim => dra::reconcile_claim(&api, ns, name),
             Kind::CsiVolume => csi::reconcile_volume(&api, name),
             Kind::Node => node_lifecycle::reconcile(&api, name, self.health.get(name)),
-            Kind::EventTtl => misc::expire_events(&api),
+            Kind::EventTtl => api.expire_event(ns, name),
             Kind::EventCleanup => api.reconcile_event_delete(ns, name),
             Kind::Quota => misc::reconcile_quota(&api, ns, name),
             Kind::Pdb => misc::reconcile_pdb(&api, ns, name),

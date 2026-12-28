@@ -1,10 +1,10 @@
 # Dynamic Resource Allocation
 
-litek8s serves `resource.k8s.io/v1` by default for DeviceClass, DeviceTaintRule, ResourceClaim, ResourceClaimTemplate, and ResourceSlice. The opt-in DRA scheduling profile for Linux with crun or a CDI-enabled CRI runtime also serves `resource.k8s.io/v1beta1`. It uses the Kubernetes v1.33 kubelet plugin registration and `v1beta1.DRAPlugin` APIs. The example workload uses the Kubernetes SIGs synthetic GPU driver and needs no physical GPU. [Kubernetes v1.33 DRA tutorial](https://v1-33.docs.kubernetes.io/docs/tutorials/cluster-management/install-use-dra/) · [Driver v0.1.0 release](https://github.com/kubernetes-sigs/dra-example-driver/releases/tag/v0.1.0)
+litek8s serves `resource.k8s.io/v1` by default for DeviceClass, DeviceTaintRule, ResourceClaim, ResourceClaimTemplate, and ResourceSlice. The DRA scheduling profile for Linux with crun or a CDI-enabled CRI runtime also serves `resource.k8s.io/v1beta1`. It uses the Kubernetes v1.33 kubelet plugin registration and `v1beta1.DRAPlugin` APIs. The example workload uses the Kubernetes SIGs synthetic GPU driver and needs no physical GPU. [Kubernetes v1.33 DRA tutorial](https://v1-33.docs.kubernetes.io/docs/tutorials/cluster-management/install-use-dra/) · [Driver v0.1.0 release](https://github.com/kubernetes-sigs/dra-example-driver/releases/tag/v0.1.0)
 
 ## Enable and operate
 
-Start each API server and each Linux node that will host the driver with `--enable-dra`. On a server with an integrated node agent, one flag enables both. Set `--runtime=crun` or configure `--runtime=cri` with containerd and CDI enabled. Use a dedicated test cluster for the example. The driver uses the standard host directories `/var/lib/kubelet/plugins_registry`, `/var/lib/kubelet/plugins`, and `/var/run/cdi`. Protect these paths from ordinary workloads.
+New servers and eligible Linux nodes enable DRA automatically. Use `--enable-dra` to require it or keep it active on upgrades. Use `--disable-dra` to opt out on the server or a standalone agent. Set `--runtime=crun` or configure `--runtime=cri` with containerd and CDI enabled. Use a dedicated test cluster for the example. The driver uses the standard host directories `/var/lib/kubelet/plugins_registry`, `/var/lib/kubelet/plugins`, and `/var/run/cdi`. Protect these paths from ordinary workloads.
 
 The driver publishes `ResourceSlice` inventory. A `DeviceClass` and the claim's selectors determine eligible devices. The built-in scheduler evaluates all claims against the same eligible node, records the allocation and Pod UID in each claim, and binds the Pod. A `ResourceClaimTemplate` creates a claim owned by its Pod. Containers receive CDI devices for their own `resources.claims` entries and request names. Driver pods, CDI specs, resource slices, and claim status can be inspected with the standard Kubernetes tools.
 
@@ -20,7 +20,7 @@ The supported profile covers node-local, exclusive device allocation from comple
 
 The API server keeps allocation and reservation state in the configured object store. The node agent writes `dra-claims.json` inside its node data directory before sending prepare RPCs. Preserve this file, the driver's state inside its plugin directory, and the CDI directory across restarts. After containers stop, the agent retries incomplete unprepare operations and confirms cleanup to the API. The last consumer releases the allocation. Named claims remain available for reuse, while Pod-owned claims are deleted. A driver outage can keep a completed or deleted Pod protected until the driver reconnects and acknowledges cleanup.
 
-For rollback, stop creating device workloads and remove the consumers while the driver and both DRA flags are still active. Confirm that the claims have no allocation or reservations before deleting them. Remove the driver, templates, classes, and inventory, then restart with the flags removed. Moving a claim's prepared devices to a replacement node requires a fresh allocation after the original node has completed cleanup.
+For rollback, stop creating device workloads and remove the consumers while the driver and both DRA flags are still active. Confirm that the claims have no allocation or reservations before deleting them. Remove the driver, templates, classes, and inventory, then restart with `--disable-dra`. Moving a claim's prepared devices to a replacement node requires a fresh allocation after the original node has completed cleanup.
 
 ## Live compatibility fixture
 
@@ -39,7 +39,7 @@ bench/spec12-upstream.sh down
 ```sh
 export BENCH_WORK=/absolute/path/to/dra-litek8s
 export LITEK8S_BIN=/absolute/path/to/committed-linux-litek8s
-SPEC12_ENABLE_DRA=1 bench/spec12-cluster.sh up
+bench/spec12-cluster.sh up
 KUBECONFIG="$BENCH_WORK/spec12.kubeconfig" DRA_NODE=lk2 \
   DRA_RESTART_HOOK="$PWD/bench/spec12-cluster.sh" bench/dra-e2e.sh litek8s
 bench/spec12-cluster.sh down

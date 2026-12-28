@@ -4,9 +4,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Clone, prost::Message)]
-pub(super) struct Empty {}
-
-#[derive(Clone, prost::Message)]
 pub(super) struct PluginInfo {
     #[prost(string, tag = "1")]
     pub kind: String,
@@ -16,14 +13,6 @@ pub(super) struct PluginInfo {
     pub endpoint: String,
     #[prost(string, repeated, tag = "4")]
     pub services: Vec<String>,
-}
-
-#[derive(Clone, prost::Message)]
-pub(super) struct Registration {
-    #[prost(bool, tag = "1")]
-    pub registered: bool,
-    #[prost(string, tag = "2")]
-    pub error: String,
 }
 
 #[derive(Clone, PartialEq, prost::Message, Serialize, Deserialize)]

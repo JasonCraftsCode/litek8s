@@ -2329,11 +2329,14 @@ impl Engine {
             ctr: Arc<Ctr>,
             opts: LogOpts,
             reader: Option<crate::kube::agent::crun::log_reader::Cursor>,
+            changes: crate::changes::Changes,
             pending: VecDeque<(u8, Vec<u8>)>,
             done: bool,
             idle: u32,
         }
-        let st = St { dir: self.container_dir(&ctr.id), ctr, opts, reader: None, pending: VecDeque::new(), done: false, idle: 0 };
+        let dir = self.container_dir(&ctr.id);
+        let changes = if opts.follow { crate::changes::Changes::directory(&dir) } else { Default::default() };
+        let st = St { dir, changes, ctr, opts, reader: None, pending: VecDeque::new(), done: false, idle: 0 };
         futures_util::stream::unfold(st, |mut st| async move {
             loop {
                 if let Some(c) = st.pending.pop_front() {
@@ -2349,7 +2352,7 @@ impl Engine {
                         let start = st.opts.tail.map_or(0, |n| clogs::tail_offset(&data, n));
                         render(&st.opts, &data[start..], &mut st.pending);
                         st.reader = Some(reader);
-                        st.done = !st.opts.follow || !st.ctr.record().state.running();
+                        st.done = !st.opts.follow;
                     }
                     Some(reader) => {
                         let running = st.ctr.record().state.running() && st.dir.exists();
@@ -2363,7 +2366,11 @@ impl Engine {
                                     return None;
                                 }
                             }
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            if running {
+                                st.changes.wait(Duration::from_millis(100), Duration::from_secs(5)).await;
+                            } else {
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
                         } else {
                             st.idle = 0;
                         }

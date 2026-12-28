@@ -2,11 +2,10 @@
 
 Linux nodes can advertise devices directly from CDI specs or through a
 Kubernetes v1beta1 device plugin. Direct CDI remains the default on crun.
-See [Device plugins](#device-plugins) to enable registration on a node.
+See [Device plugins](#device-plugins) to check registration on a node.
 
 For ResourceClaims, see [Dynamic Resource Allocation](dra.md). The API
-serves `resource.k8s.io/v1` by default. Scheduling claims requires
-`--enable-dra` on the API servers and participating Linux nodes.
+serves `resource.k8s.io/v1` by default. New servers and eligible Linux nodes enable DRA automatically.
 
 ## Bundled CDI
 
@@ -90,10 +89,10 @@ the GPU pods.
 
 ## Device plugins
 
-Pass `--enable-device-plugins` to the `litek8s agent` or the
-`litek8s apiserver` that runs the local node. For managed services, pass it
-through `litek8s install agent` or `litek8s install server`. Apply it on each
-node that runs a plugin. Device plugins require privileged Linux with
+New eligible nodes listen for registrations automatically. Pass
+`--disable-device-plugins` to opt out. Use `--enable-device-plugins`
+to require registration or retain explicit settings on upgrade.
+Device plugins require privileged Linux with
 cgroup v2 and the crun or CRI runtime. CRI requires its usual endpoint and
 network configuration, and CDI devices returned by plugins require CDI
 support enabled in the CRI runtime. Install the vendor driver on the host.
@@ -102,8 +101,8 @@ The agent listens on `/var/lib/kubelet/device-plugins/kubelet.sock`. Run the
 plugin as a trusted node service or a privileged DaemonSet with that
 directory mounted at the standard path. The directory must be writable
 only by its owner and the plugin must run as the agent's Unix UID. Reserve
-it for one agent or kubelet and its plugins. The agent removes stale
-plugin sockets at startup. A dedicated node can set `--device-plugin-dir`
+it for one agent or kubelet and its plugins. On restart the agent removes only registered
+sockets whose identities match its saved records. A dedicated node can set `--device-plugin-dir`
 to a different absolute host directory and mount it at the path the
 plugin expects. The plugin serves its endpoint in the same directory and
 registers with `v1beta1.Registration/Register`.

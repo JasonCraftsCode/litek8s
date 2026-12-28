@@ -154,6 +154,8 @@ impl Drop for StopGuard {
 #[derive(Serialize, Deserialize)]
 struct BootstrapData {
     #[serde(default)]
+    plugins: (bool,bool),
+    #[serde(default)]
     compatibility: crate::compatibility::Reader,
     tls: String,
     /// base64 of the PKCS#8 key.
@@ -290,7 +292,7 @@ pub fn authority(url: &str) -> String {
 /// Before a joining server opens its state: fetch the cluster's CA,
 /// serving certificate and keys from `server` (checked against the token's
 /// CA hash), so this server serves as the same cluster.
-pub(crate) async fn fetch_bootstrap(data_dir: &Path, server: &str, token: &str, peer_tls: Option<Arc<peer_tls::PeerTls>>) -> Result<()> {
+pub(crate) async fn fetch_bootstrap(data_dir: &Path, server: &str, token: &str, peer_tls: Option<Arc<peer_tls::PeerTls>>, options:&super::agent::NodeIntegrationOptions) -> Result<(bool,bool)> {
     let token = crate::kube::join::Token::parse(token)?;
     let addr = authority(server);
     let ca = crate::kube::join::fetch_ca(&addr, &token).await.with_context(|| format!("cannot reach {server}"))?;
@@ -301,6 +303,7 @@ pub(crate) async fn fetch_bootstrap(data_dir: &Path, server: &str, token: &str, 
         .await
         .context("the server refused to bootstrap this one (wrong token?)")?;
     data.compatibility.negotiate()?;
+    anyhow::ensure!(options.server_modes(data.plugins)==data.plugins,"CSI or DRA selection differs from the cluster");
     let key = base64::engine::general_purpose::STANDARD.decode(&data.sa_key)?;
     if peers.uses_mtls() {
         anyhow::ensure!(token.ca_hash.is_some(), "server enrollment requires a pinned API CA");
@@ -326,7 +329,7 @@ pub(crate) async fn fetch_bootstrap(data_dir: &Path, server: &str, token: &str, 
     crate::kube::server::write_private(&data_file(data_dir, "tls.json"), data.tls.as_bytes())?;
     crate::kube::server::write_private(&data_file(data_dir, "sa.key"), &key)?;
     crate::kube::server::write_private(&data_file(data_dir, "join-token"), data.token.as_bytes())?;
-    Ok(())
+    Ok(data.plugins)
 }
 
 /// openraft's warnings and errors (or more: `LITEK8S_RAFT_LOG=info|debug`)
@@ -1974,7 +1977,7 @@ pub(crate) async fn serve_peer(
                 .map_err(std::io::Error::other)), crate::kube::server::read_private(&dir.join("sa.key"))) {
                 (Ok(tls), Ok(sa_key)) => {
                     let sa_key = base64::engine::general_purpose::STANDARD.encode(sa_key);
-                    json_reply(StatusCode::OK, &BootstrapData { compatibility: crate::compatibility::Reader::local(), tls, sa_key, token: state.join_token(), peer: bootstrap, client_ca_state })
+                    json_reply(StatusCode::OK, &BootstrapData { plugins:(state.integrations().enable_csi,state.integrations().enable_dra), compatibility: crate::compatibility::Reader::local(), tls, sa_key, token: state.join_token(), peer: bootstrap, client_ca_state })
                 }
                 _ => error(StatusCode::INTERNAL_SERVER_ERROR, "this server has no TLS or service account keys to share"),
             }

@@ -1,4 +1,4 @@
-# Integraciones opcionales de Kubernetes
+# Integraciones de Kubernetes
 
 Un servidor independiente utiliza su WAL, o Raft integrado si está configurado para HA. El agente predeterminado selecciona crun en un host Linux compatible, y Docker en caso contrario. La red de pods, las NetworkPolicies, las métricas de recursos, los volúmenes locales y la reconciliación de despliegues tienen implementaciones integradas. Cada opción a continuación selecciona una dependencia o controlador externo específico.
 
@@ -9,7 +9,9 @@ Un servidor independiente utiliza su WAL, o Raft integrado si está configurado 
 | `--pod-network=builtin\|cni\|runtime` | apiserver, agente | builtin |
 | `--policy-provider=builtin\|external\|none` | apiserver, agente | builtin |
 | `--service-dataplane=builtin\|external` | apiserver, agente | builtin |
-| `--enable-csi` | apiserver y cada agente participante | off |
+| `--enable-csi` / `--disable-csi` | servidor y agente | automático |
+| `--enable-dra` / `--disable-dra` | servidor y agente | automático |
+| `--enable-device-plugins` / `--disable-device-plugins` | nodo local | automático |
 | `--local-provisioner=enabled\|disabled` | apiserver | enabled |
 | `--hpa-controller=builtin\|disabled` | apiserver | builtin |
 | `--scheduler=builtin\|external` | apiserver | builtin |
@@ -17,6 +19,25 @@ Un servidor independiente utiliza su WAL, o Raft integrado si está configurado 
 | `--cloud-provider=none\|external` | apiserver | none |
 | `--pod-routes-owner=bundled\|external` | apiserver | bundled |
 | `--enable-rollout-policy` | apiserver | off |
+
+Los servidores nuevos activan CSI y DRA incluso con `--no-node`. Los nodos
+nuevos con Linux privilegiado, cgroup v2, crun o CRI y rutas privadas de kubelet
+activan ambos y escuchan el registro de plugins de dispositivos. El registro
+no instala controladores ni cambia la clase de almacenamiento local.
+Docker y los nodos sin privilegios conservan los modos del servidor.
+En el nodo, las anotaciones `litek8s.dev/plugin-capabilities` y
+`litek8s.dev/plugin-policy` muestran las capacidades negociadas y las
+restricciones locales. Comprueba aparte CSINode, ResourceSlice y los recursos
+asignables del nodo.
+
+Los directorios antiguos sin versión mantienen la activación explícita.
+Conserva los ajustes al actualizar. Para exigir una función, usa la opción
+`--enable-*` correspondiente. Si falla un requisito, el nodo no arranca.
+Antes de desactivar una función, drena las cargas y comprueba sus registros.
+Los servicios aceptan, por ejemplo, `litek8s install server --disable-dra`
+y `litek8s install agent --disable-device-plugins`. En la sección
+`integrations` de desarrollo usa `disableCsi`, `disableDra` o
+`disableDevicePlugins`. No compartas los directorios con otro kubelet.
 
 Utilice las banderas de servicio con `litek8s install server|agent`. En los archivos del cluster, coloque las banderas compartidas en `serverArgs` y `agentArgs`, y las rutas o direcciones específicas del nodo en los `args` del host. Las rutas se refieren al host donde se ejecuta el servicio. Proporcione sus certificados, sockets y archivos de plugin allí antes de la instalación. La API `/litek8s/v1/integrations` informa sobre el servidor y los modos de red seleccionados. Los nodos reportan la versión de ejecución en `status.nodeInfo` y la salud de las dependencias a través de `Ready`.
 
@@ -307,7 +328,7 @@ CSI_DRIVER_NODE=worker bench/csi-integration-e2e.sh "$KUBECONFIG" --setup-only
 bench/csi-storage-handoff-e2e.sh "$KUBECONFIG" /path/to/cluster-hook
 ```
 
-Para la fixture de VM Spec 12 desechable, inicie el cluster agrupado con `SPEC12_BUNDLED_OPTIONS=--enable-csi` y `SPEC12_BUNDLED_AGENT_OPTIONS=--enable-csi`. Utilice `lk2` para `CSI_DRIVER_NODE` y pase `bench/spec12-csi-hook.sh` como el hook. El mismo hook también admite la parada y el inicio del kubelet de la fixture de referencia.
+Para la fixture de VM Spec 12 desechable, inicie un clúster nuevo con los valores predeterminados. Utilice `lk2` para `CSI_DRIVER_NODE` y pase `bench/spec12-csi-hook.sh` como el hook. El mismo hook también admite la parada y el inicio del kubelet de la fixture de referencia.
 
 El hook recibe `local disabled` o `local enabled` para reiniciar el servidor API con el valor correspondiente de `--local-provisioner` y esperar a que su API esté disponible. Recibe `agent stop NODE` o `agent start NODE` para detener o iniciar el proceso del agente trabajador. Conserva los contenedores en ejecución y los volúmenes, incluyendo el controlador y ambos sidecars del lado del controlador, mientras el agente está detenido. Para los agentes de systemd instalados, estas acciones son `systemctl stop litek8s-agent` y `systemctl start litek8s-agent` en el worker seleccionado, con `KillMode=process`.
 

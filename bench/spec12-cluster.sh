@@ -104,12 +104,15 @@ start_node() {
     else
         args+=" --runtime=crun"
     fi
-    if uses_csi; then
-        args+=" --enable-csi"
+    # The default path exercises late registration without enable flags.
+    # Use explicit settings for a matched pre-policy binary.
+    if [[ ${SPEC12_REQUIRE_PLUGINS:-0} == 1 ]]; then
+        args+=" --enable-csi --enable-dra --enable-device-plugins"
+    elif [[ ${SPEC12_ENABLE_DRA:-0} == 1 ]]; then
+        args+=" --enable-dra"
     fi
     if [[ $profile == delegated && $i == 1 ]]; then args+=" --enable-rollout-policy"; fi
     args+=" --node-name=$name --node-ip=$ip --node-dir=$guest/node"
-    if [[ "${SPEC12_ENABLE_DRA:-0}" == 1 ]]; then args+=" --enable-dra"; fi
 
     "$vm" scp "$name" "$LITEK8S_BIN" /tmp/spec12-kube
     r "$name" "sudo install -d -m 0700 '$guest' && sudo install -m 0755 /tmp/spec12-kube '$guest/kube' && rm /tmp/spec12-kube"

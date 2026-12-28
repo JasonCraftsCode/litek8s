@@ -51,6 +51,7 @@ pub(crate) struct Options {
     pub endpoint: SocketAddr,
     pub settings: Value,
     pub inherit_hpa_controller: bool,
+    pub inherit_plugins: (bool,bool),
     pub loadbalancer_owner: LoadBalancerOwner,
     pub cloud_provider: CloudProvider,
     pub pod_routes_owner: PodRoutesOwner,
@@ -63,6 +64,7 @@ pub(crate) struct Multi {
     pub endpoint: SocketAddr,
     pub peers: Peers,
     pub hpa_controller: HpaController,
+    pub plugins: (bool,bool),
     pub pod_security_baseline_on_install: bool,
     pub(super) record: Vec<u8>,
     active: watch::Sender<Option<i64>>,
@@ -366,6 +368,12 @@ impl Multi {
         if opts.inherit_hpa_controller && let Some(mode) = identity.settings.get("hpa") {
             opts.settings["hpa"] = mode.clone();
         }
+        for (name,inherit) in [("csi",opts.inherit_plugins.0),("dra",opts.inherit_plugins.1)] {
+            if inherit {
+                if let Some(value)=identity.settings.get(name) { opts.settings[name]=value.clone(); }
+                else if let Some(map)=opts.settings.as_object_mut() { map.remove(name); }
+            }
+        }
         identity.check_options(&opts, &tls)?;
         let hpa_controller = serde_json::from_value(opts.settings["hpa"].clone())
             .context("invalid HPA controller in the shared etcd cluster identity")?;
@@ -380,6 +388,7 @@ impl Multi {
             endpoint: opts.endpoint,
             peers,
             hpa_controller,
+            plugins:(opts.settings["csi"]==true,opts.settings["dra"]==true),
             pod_security_baseline_on_install: identity.pod_security_baseline_on_install,
             record,
             active: watch::Sender::new(None),
@@ -468,6 +477,7 @@ impl Multi {
             endpoint: "127.0.0.1:6443".parse()?,
             peers: Peers::new(tls.ca_pem(), "fixture")?,
             hpa_controller: HpaController::default(),
+            plugins:(false,false),
             pod_security_baseline_on_install: false,
             record: b"fixture-writer".to_vec(),
             active: watch::Sender::new(Some(term)),
@@ -642,6 +652,7 @@ mod tests {
             endpoint: ([192, 0, 2, 1], 6443).into(),
             settings: json!({"hpa": "builtin"}),
             inherit_hpa_controller: false,
+            inherit_plugins:(false,false),
             loadbalancer_owner: LoadBalancerOwner::Bundled,
             cloud_provider: CloudProvider::None,
             pod_routes_owner: PodRoutesOwner::Bundled,
@@ -669,6 +680,7 @@ mod tests {
             endpoint: ([192, 0, 2, 1], 6443).into(),
             settings: json!({"hpa": mode}),
             inherit_hpa_controller,
+            inherit_plugins:(false,false),
             loadbalancer_owner: LoadBalancerOwner::Bundled,
             cloud_provider: CloudProvider::None,
             pod_routes_owner: PodRoutesOwner::Bundled,
@@ -679,6 +691,17 @@ mod tests {
         let frontend = root.path().join("frontend");
         let multi = Multi::install(&legacy, &frontend, options(HpaController::Builtin, true))?;
         assert_eq!(multi.hpa_controller, HpaController::Disabled);
+        let mut automatic = options(HpaController::Builtin, true);
+        automatic.settings["csi"] = json!(true);
+        automatic.settings["dra"] = json!(true);
+        automatic.inherit_plugins = (true, true);
+        let inherited = Multi::install(&legacy, &frontend, automatic)?;
+        assert_eq!(inherited.plugins, (false, false));
+        let mut required = options(HpaController::Disabled, false);
+        required.settings["dra"] = json!(true);
+        let mismatch = root.path().join("mismatch");
+        assert!(Multi::install(&legacy, &mismatch, required).is_err());
+        assert!(!mismatch.join("tls.json").exists());
         assert!(Multi::install(&legacy, &frontend, options(HpaController::Builtin, false)).is_err());
 
         let fresh = Identity::candidate(root.path(), &options(HpaController::default(), true), false)?;
@@ -695,6 +718,7 @@ mod tests {
             endpoint: ([192, 0, 2, 1], 6443).into(),
             settings: json!({"clusterCIDR": "10.42.0.0/16", "hpa": "builtin"}),
             inherit_hpa_controller: false,
+            inherit_plugins:(false,false),
             loadbalancer_owner,
             cloud_provider: CloudProvider::None,
             pod_routes_owner: PodRoutesOwner::Bundled,
