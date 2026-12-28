@@ -162,7 +162,8 @@ impl Sender {
     fn status(&self, c: &str, after: i64) -> Result<Value> {
         ensure!(after >= 0, "invalid cursor");
         let mut q = self.db.prepare(
-            "SELECT id,entry FROM audit WHERE component=? AND id>? ORDER BY id LIMIT 100",
+            "SELECT cursor,entry FROM (SELECT row_number() OVER(ORDER BY id) AS cursor,entry
+                FROM audit WHERE component=?) WHERE cursor>? ORDER BY cursor LIMIT 100",
         )?;
         let mut history = vec![];
         for row in q.query_map(params![c, after], |r| {
@@ -179,8 +180,17 @@ impl Sender {
         let last = last
             .map(|v| serde_json::from_str::<Value>(&v))
             .transpose()?;
+        let active = Active::load(&self.db, c, None)?;
+        let mut units = json!({"total":0,"sms":0,"voice":0});
+        let mut spend=self.db.prepare("SELECT category,units FROM spend WHERE publisher=? AND day=(SELECT clock/86400 FROM profile)")?;
+        for row in spend.query_map([&active.binding.publisher], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })? {
+            let (category, used) = row?;
+            units[category] = json!(used);
+        }
         Ok(
-            json!({"binding":admin::outline(&Active::load(&self.db,c,None)?,&self.def)?,
+            json!({"binding":admin::outline(&active,&self.def)?,"spentUnits":units,
             "lastDelivery":last,"health":self.health(c)?,"audit":history}),
         )
     }

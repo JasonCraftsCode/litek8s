@@ -103,6 +103,10 @@ fn issue(db: &Connection, def: &Definition, p: Pending, at: i64) -> Result<Optio
     let active = Active::load(db, &p.component, None)?;
     let b = &active.binding;
     let stage = def.route.stage(p.stage)?;
+    db.execute(
+        "UPDATE sends SET binding=? WHERE id=? AND state='queued'",
+        params![b.revision, p.id],
+    )?;
     let reason = if active.disabled {
         Some("disabled")
     } else if at < active.muted_until {
@@ -117,8 +121,7 @@ fn issue(db: &Connection, def: &Definition, p: Pending, at: i64) -> Result<Optio
         audit(db, def, &p.id, at, "suppressed", reason)?;
         return Ok(None);
     }
-    let end = stage == OPERATOR;
-    if end {
+    if stage == OPERATOR && p.attempts == 0 {
         db.execute(
             "UPDATE episodes SET state='unacknowledged' WHERE ref=? AND state='open'",
             [&p.episode],
@@ -133,6 +136,8 @@ fn issue(db: &Connection, def: &Definition, p: Pending, at: i64) -> Result<Optio
         );
     } else if b.destinations[stage].get(&p.channel) != Some(&p.target) {
         failed = Some("binding-replaced");
+    } else if active.bypass_primary && !matches!(stage, "backup" | OPERATOR) {
+        failed = Some("implicated-responder");
     } else if active.excluded.contains(&p.target) {
         failed = Some("ineligible-contact");
     }

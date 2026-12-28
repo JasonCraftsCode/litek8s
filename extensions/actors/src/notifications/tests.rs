@@ -354,3 +354,49 @@ fn retries_are_bounded_and_mute_expires_without_restarting_the_clock() -> Result
     assert!(s.claim(900)?.is_none());
     Ok(())
 }
+
+#[test]
+fn replacement_preserves_pending_deadline_and_disable_cannot_replay_it() -> Result<()> {
+    let mut s = Sender::open(Path::new(":memory:"))?;
+    let p = "actors-shop-8";
+    s.event(p, &event(p, "one"), 0)?;
+    change(
+        &mut s,
+        OPS,
+        Change::Preset {
+            target: "operations/runner-secondary".into(),
+        },
+        2,
+    )?;
+    let n = s.claim(2)?.unwrap();
+    assert_eq!(n.target, "operations/runner-secondary");
+    s.settle(&n, Outcome::Accepted, 2)?;
+    change(&mut s, OPS, Change::Rollback { revision: 1 }, 5)?;
+    assert!(s.claim(119)?.is_none());
+    let reminder = s.claim(120)?.unwrap();
+    assert_eq!(reminder.channel, "email");
+    s.settle(&reminder, Outcome::Accepted, 120)?;
+    change(&mut s, OPS, Change::Disable { disabled: true }, 121)?;
+    change(&mut s, OPS, Change::Disable { disabled: false }, 125)?;
+    s.event(p, &event(p, "one"), 150)?;
+    assert!(s.claim(900)?.is_none());
+    s.event(p, &event(p, "two"), 901)?;
+    assert_eq!(s.claim(901)?.unwrap().target, "operations/runner-channel");
+    Ok(())
+}
+
+#[test]
+fn implicated_primary_bypasses_every_channel_including_private_chat() -> Result<()> {
+    let mut s = Sender::open(Path::new(":memory:"))?;
+    let p = "oversight-shop-8";
+    change(&mut s, SEC, Change::BypassPrimary { implicated: true }, 0)?;
+    s.event(p, &event(p, "one"), 0)?;
+    for target in ["security/backup-inbox", "security/backup-phone"] {
+        let n = s.claim(0)?.unwrap();
+        assert_eq!(n.target, target);
+        s.settle(&n, Outcome::Accepted, 0)?;
+    }
+    assert!(s.claim(899)?.is_none());
+    assert_eq!(s.claim(900)?.unwrap().target, "security/independent-pager");
+    Ok(())
+}

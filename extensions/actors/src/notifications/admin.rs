@@ -26,6 +26,9 @@ pub(super) enum Change {
         voice: i64,
         total: i64,
     },
+    BypassPrimary {
+        implicated: bool,
+    },
     OfferWarning {
         enabled: bool,
     },
@@ -80,6 +83,7 @@ fn propose(db: &Connection, def: &Definition, c: &str, change: &Change, at: i64)
             active.voice_limit = *voice;
             active.total_limit = *total;
         }
+        Change::BypassPrimary { implicated } => active.bypass_primary = *implicated,
         Change::OfferWarning { enabled } => active.warning = *enabled,
         Change::Rollback { revision } => {
             ensure!(*revision < b.revision, "invalid rollback");
@@ -106,14 +110,14 @@ pub(super) fn outline(active: &Active, def: &Definition) -> Result<Value> {
         for (channel, target) in &b.destinations[stage] {
             contacts.push(
                 json!({"channel":channel,"masked":masked(&b.component,target)?,
-                "eligible":!active.excluded.contains(target)}),
+                "eligible":!active.excluded.contains(target) && (!active.bypass_primary || matches!(stage,"backup"|OPERATOR))}),
             );
         }
         stages.push(json!({"stage":stage,"afterSeconds":at,"contacts":contacts}));
     }
     Ok(
         json!({"component":b.component,"publisher":b.publisher,"scope":b.scope,"match":b.r#match,
-        "warningOffered":active.warning,"route":b.route_ref,"routeRevision":def.route.revision,
+        "bypassPrimary":active.bypass_primary,"warningOffered":active.warning,"route":b.route_ref,"routeRevision":def.route.revision,
         "bindingRevision":b.revision,"stages":stages,"disabled":active.disabled,"mutedUntil":active.muted_until,
         "dailyUnits":{"sms":active.sms_limit,"voice":active.voice_limit,"total":active.total_limit},
         "localOnly":true,"missing":["realEmail","realSlack","paidSms","paidVoice","externalDelivery"]}),
@@ -148,7 +152,9 @@ impl Sender {
                 digest(&(&def.route, &active))? == review,
                 "stale or missing review"
             );
+            let previous = Active::load(db, c, None)?;
             active.save(db)?;
+            refresh(db, def, &previous, &active, at)?;
             let snapshot = outline(&active, def)?;
             record(
                 db,
@@ -161,4 +167,67 @@ impl Sender {
             Ok(snapshot)
         })
     }
+}
+
+// Retire pending work in the same transaction that changes its grant.
+// A replacement retains the original due time. Never split a stage already
+// issued to a provider or retry a paid send under a new contact identity.
+fn refresh(
+    db: &Connection,
+    def: &Definition,
+    old: &Active,
+    active: &Active,
+    at: i64,
+) -> Result<()> {
+    let b = &active.binding;
+    let changed = b.destinations != old.binding.destinations;
+    if !changed && !active.disabled && !(old.warning && !active.warning) {
+        return Ok(());
+    }
+    let mut q = db.prepare(
+        "SELECT ref,severity,synthetic FROM episodes
+        WHERE component=? AND state='open' ORDER BY ref",
+    )?;
+    let episodes = q.query_map([&b.component], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, bool>(2)?,
+        ))
+    })?;
+    for item in episodes {
+        let (ep, severity, synthetic) = item?;
+        if active.disabled || (severity == "warning" && !active.warning) {
+            super::ingress::stop(db, def, &ep, at, "binding-withdrawn")?;
+            continue;
+        }
+        if !changed || synthetic {
+            continue;
+        }
+        for (index, (stage, _)) in def.route.steps().enumerate() {
+            let i = index as i64;
+            if b.destinations[stage] == old.binding.destinations[stage] {
+                continue;
+            }
+            let mut sends=db.prepare("SELECT id,due FROM sends WHERE episode=?1 AND stage=?2
+                AND NOT EXISTS(SELECT 1 FROM sends WHERE episode=?1 AND stage=?2 AND (state!='queued' OR attempts>0))")?;
+            let rows = sends
+                .query_map(params![ep, i], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let Some((_, due)) = rows.first() else {
+                continue;
+            };
+            for (id, _) in &rows {
+                super::delivery::audit(db, def, id, at, "suppressed", "binding-replaced")?;
+                db.execute(
+                    "DELETE FROM sends WHERE id=? AND attempts=0 AND state='queued'",
+                    [id],
+                )?;
+            }
+            super::ingress::schedule(db, def, b, &ep, (i, *due), at, false)?;
+        }
+    }
+    Ok(())
 }

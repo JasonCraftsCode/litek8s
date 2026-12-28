@@ -305,33 +305,48 @@ fn ingest(db: &Connection, def: &Definition, src: Source<'_>, at: i64) -> Result
         "routeRevision":def.route.revision,"reason":if src.resolved{"resolution-before-opening"}else{"matched-binding"}}),
     )?;
     if !src.resolved {
-        for (i, (stage, delay)) in def.route.steps().enumerate() {
-            let targets = if src.synthetic {
-                if i > 0 {
-                    break;
-                }
-                BTreeMap::from([("webhook".to_owned(), format!("test/{c}"))])
-            } else {
-                b.destinations[stage].clone()
-            };
-            for (channel, target) in targets {
-                let id = digest(&(&reference, stage, &channel, &target, b.revision))?;
-                db.execute(
-                    "INSERT INTO sends(id,episode,stage,channel,target,binding,due,state)
-                    VALUES(?,?,?,?,?,?,?,'queued')",
-                    params![
-                        id,
-                        reference,
-                        i as i64,
-                        channel,
-                        target,
-                        b.revision,
-                        at + delay
-                    ],
-                )?;
-                super::delivery::audit(db, def, &id, at, "queued", "scheduled")?;
+        for (i, (_, delay)) in def.route.steps().enumerate() {
+            if src.synthetic && i != 0 {
+                break;
             }
+            schedule(
+                db,
+                def,
+                b,
+                &reference,
+                (i as i64, at + delay),
+                at,
+                src.synthetic,
+            )?;
         }
     }
     Ok(reply(&reference))
+}
+
+pub(super) fn schedule(
+    db: &Connection,
+    def: &Definition,
+    b: &Binding,
+    reference: &str,
+    step: (i64, i64),
+    at: i64,
+    synthetic: bool,
+) -> Result<()> {
+    let (i, due) = step;
+    let stage = def.route.stage(i)?;
+    let targets = if synthetic {
+        BTreeMap::from([("webhook".to_owned(), format!("test/{}", b.component))])
+    } else {
+        b.destinations[stage].clone()
+    };
+    for (channel, target) in targets {
+        let id = digest(&(reference, stage, &channel, &target, b.revision))?;
+        db.execute(
+            "INSERT INTO sends(id,episode,stage,channel,target,binding,due,state)
+            VALUES(?,?,?,?,?,?,?,'queued')",
+            params![id, reference, i, channel, target, b.revision, due],
+        )?;
+        super::delivery::audit(db, def, &id, at, "queued", "scheduled")?;
+    }
+    Ok(())
 }

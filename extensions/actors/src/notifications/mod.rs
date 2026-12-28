@@ -194,6 +194,8 @@ struct Active {
     disabled: bool,
     muted_until: i64,
     warning: bool,
+    #[serde(default)]
+    bypass_primary: bool,
     excluded: BTreeSet<String>,
     sms_limit: i64,
     voice_limit: i64,
@@ -206,6 +208,7 @@ impl Active {
             disabled: false,
             muted_until: 0,
             warning: false,
+            bypass_primary: false,
             excluded: BTreeSet::new(),
             sms_limit: 100,
             voice_limit: 100,
