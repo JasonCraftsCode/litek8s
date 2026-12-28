@@ -122,12 +122,16 @@ def enable(t):
     return config, port
 
 
-def failed_start(t, config, port):
+def failed_start(t, config, port, *, active=False):
     (t.root / "site.json").write_text(json.dumps(config))
-    t.check(False)
+    # Offline preflight checks configuration, never opens the live journal.
+    t.check(active)
     proc = subprocess.run([t.binary, "coordinator", "--config", "site.json"], cwd=t.root, env=t.env,
                           timeout=8, stdin=subprocess.DEVNULL, capture_output=True)
     require(proc.returncode == 1, "bad startup did not fail cleanly")
+    if active:
+        require(b"drain active Jobs before disabling the runner" in proc.stderr,
+                "premature downgrade failed for the wrong reason")
     closed(t.port)
     closed(port)
 
@@ -234,6 +238,13 @@ def exercise(t, candidate, probe, startup):
         require(stopped["activationWithheld"] and stopped["phase"] == "stopping", "activation was possible")
     # Interrupt the drain before the runner acknowledgment. No Job, Pod or
     # account was created. Only simulate the runner's empty-set observation.
+    execution = t.pins, t.transport
+    t.pins, t.transport = management
+    t.configure()
+    failed_start(t, t.site, port, active=True)
+    t.pins, t.transport = execution
+    t.configure()
+    (t.root / "site.json").write_text(json.dumps(config))
     probe("drainRestart")
     with coordinator(t) as (_, _, seconds):
         startup["drainRestart"] = seconds
@@ -287,7 +298,7 @@ def run(current, candidate):
     baseline, upgrade = digest(current), digest(candidate)
     return {"scope": "private coordinator profile lifecycle", "baselineSha256": baseline,
             "candidateSha256": upgrade, "binaryUpgrade": baseline != upgrade,
-            "failedStarts": 2, "cleanedRun": key, "activationWithheld": True, "claims": 0,
+            "failedStarts": 3, "prematureDowngradeDenied": True, "cleanedRun": key, "activationWithheld": True, "claims": 0,
             "startupSeconds": starts, "sentinelChecks": observed, "restored": "latest drained SQLite copy",
             "removed": True, "unsupported": ["cluster installation and removal", "cluster DNS and API downtime",
                 "Job execution", "historical or unplanned restore", "continuous availability"]}
