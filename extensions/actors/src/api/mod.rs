@@ -361,7 +361,7 @@ fn unavailable() -> Reply {
     error(StatusCode::SERVICE_UNAVAILABLE, "unavailable")
 }
 
-fn response((status, value): Reply) -> Response {
+pub(crate) fn response((status, value): Reply) -> Response {
     (status, Json(value)).into_response()
 }
 

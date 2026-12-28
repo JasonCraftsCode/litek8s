@@ -181,6 +181,22 @@ impl Site {
             .header("mcp-protocol-version", "2025-06-18")
     }
 
+    fn modern(&self, who: &str, method: &str, mut params: Value, version: &str) -> RequestBuilder {
+        let mut request = self.clients[who]
+            .post(format!("{}/mcp", self.base))
+            .header("origin", ORIGIN)
+            .header("accept", ACCEPT)
+            .header("mcp-protocol-version", version)
+            .header("mcp-method", method);
+        if let Some(name) = params["name"].as_str() {
+            request = request.header("mcp-name", name);
+        }
+        params["_meta"] = json!({"io.modelcontextprotocol/protocolVersion":version,
+            "io.modelcontextprotocol/clientInfo":{"name":"user/lee","version":"1"},
+            "io.modelcontextprotocol/clientCapabilities":{}});
+        request.json(&json!({"jsonrpc":"2.0","id":"mc","method":method,"params":params}))
+    }
+
     async fn rpc(&self, who: &str, method: &str, params: Value) -> Result<Value> {
         let result = self
             .mcp(who)
@@ -279,6 +295,96 @@ async fn certificate_and_single_use_enrollment_are_independent() -> Result<()> {
     Ok(())
 }
 
+const MODERN: &str = "2026-07-28";
+
+#[tokio::test]
+async fn sessionless_mcp_checks_each_request_version_method_and_tool() -> Result<()> {
+    let site = Site::start("management").await?;
+    site.activate().await?;
+    let discover = site
+        .modern("ana", "server/discover", json!({}), MODERN)
+        .send()
+        .await?
+        .error_for_status()?;
+    assert!(discover.headers().get("mcp-session-id").is_none());
+    let value = discover.json::<Value>().await?;
+    assert_eq!(value["result"]["resultType"], "complete");
+    assert_eq!(value["result"]["supportedVersions"][0], MODERN);
+    let reviewer = site
+        .modern("lee", "tools/list", json!({}), MODERN)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(reviewer["result"]["tools"].as_array().unwrap().len(), 2);
+    let args = json!({"name":"request_get","arguments":{"id":"q1"}});
+    for (request, status, code) in [
+        (
+            site.modern("ana", "runner/approve", json!({}), MODERN),
+            404,
+            -32601,
+        ),
+        (
+            site.modern("ana", "tools/list", json!({}), "2099-01-01"),
+            400,
+            -32022,
+        ),
+        (
+            site.modern("ana", "tools/call", args.clone(), MODERN)
+                .header("mcp-name", "other"),
+            400,
+            -32020,
+        ),
+        (
+            site.modern("ana", "tools/list", json!({}), MODERN)
+                .header("mcp-method", "tools/call"),
+            400,
+            -32020,
+        ),
+        (
+            site.modern("ana", "tools/list", json!({}), "2025-06-18"),
+            400,
+            -32020,
+        ),
+        (
+            site.modern(
+                "ana",
+                "tools/call",
+                json!({"name":"claim","arguments":{}}),
+                MODERN,
+            ),
+            400,
+            -32602,
+        ),
+        (
+            site.modern(
+                "lee",
+                "tools/call",
+                json!({"name":"operation_propose","arguments":{}}),
+                MODERN,
+            ),
+            400,
+            -32602,
+        ),
+        (
+            site.modern(
+                "ana",
+                "tools/call",
+                json!({"name":"request_get","task":{},"arguments":{"id":"q1"}}),
+                MODERN,
+            ),
+            400,
+            -32602,
+        ),
+    ] {
+        let reply = request.send().await?;
+        assert_eq!(reply.status(), status);
+        assert_eq!(reply.json::<Value>().await?["error"]["code"], code);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn streamable_http_and_api_call_the_same_scoped_handler() -> Result<()> {
     let site = Site::start("management").await?;
@@ -345,6 +451,20 @@ async fn streamable_http_and_api_call_the_same_scoped_handler() -> Result<()> {
         let result = site
             .rpc("ana", "tools/call", json!({"name":tool,"arguments":args}))
             .await?;
+        let modern = site
+            .modern(
+                "ana",
+                "tools/call",
+                json!({"name":tool,"arguments":args}),
+                MODERN,
+            )
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert_eq!(modern["result"]["resultType"], "complete");
+        assert_eq!(modern["result"]["structuredContent"], api);
         assert_eq!(api["subject"], "user/ana");
         assert_eq!(api["tenant"], "shop-8");
         assert_eq!(result["result"]["structuredContent"], api);
@@ -376,7 +496,7 @@ async fn streamable_http_and_api_call_the_same_scoped_handler() -> Result<()> {
             .status(),
         403
     );
-    assert_eq!(site.calls.load(Ordering::Relaxed), 8);
+    assert_eq!(site.calls.load(Ordering::Relaxed), 12); // Four calls over each of three bindings.
     let review: Value = site
         .post("lee", "requests/q1/decisions")
         .json(&vote)
