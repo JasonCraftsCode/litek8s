@@ -239,6 +239,8 @@ pub struct Authority {
     pub(crate) scope: Option<directory::Scope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) issuer_snapshot: Option<directory::IssuerSnapshot>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub(crate) external_grants: Map<String, directory::ExternalGrant>,
 }
 impl Authority {
     pub fn fixture(f: &Value, engine: Engine) -> Result<Self> {
@@ -326,6 +328,7 @@ impl Authority {
             direct: true,
             scope: None,
             issuer_snapshot: None,
+            external_grants: Map::new(),
         })
     }
     pub fn person<'a>(&'a self, id: &'a str) -> &'a str {

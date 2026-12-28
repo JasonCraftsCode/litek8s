@@ -52,6 +52,15 @@ pub(super) fn allowed(purpose: Purpose, caller: &Caller, method: &str, path: &st
         (Purpose::Internal, "POST", ["operations"] | ["operations", _, "claim" | "receipts"]) => {
             role == "connector"
         }
+        (Purpose::Management, "GET", ["external"]) => role == "operator",
+        (Purpose::Management, "POST", ["external", "enroll"]) => role == "operator",
+        (Purpose::Management, "POST", ["external", "accept"]) => role == "owner" && caller.fresh,
+        (Purpose::Management, "POST", ["external", "revoke"]) => {
+            matches!(role, "operator" | "owner")
+        }
+        (Purpose::Management, "POST", ["external", "preview"]) => {
+            matches!(role, "externalAgent" | "externalCaller")
+        }
         (Purpose::Management, "GET", ["a2a", "card"]) => role == "requester",
         (Purpose::Management, "POST", ["invitations"]) => role == "operator",
         (Purpose::Management, "POST", ["invitations", "accept"] | ["ownership", _, "accept"]) => {
@@ -224,7 +233,8 @@ impl App {
         let preflight = path == "/v1alpha1/integrations" && caller.role == "operator";
         let containment = caller.role == "recovery"
             || (caller.role == "auditor" && path == "/v1alpha1/events")
-            || (caller.role == "operator" && path.ends_with("/cancel"))
+            || (caller.role == "operator"
+                && (path.ends_with("/cancel") || path == "/v1alpha1/external/revoke"))
             || (purpose == Purpose::Internal && path.ends_with("/receipts"));
         if matches!(purpose, Purpose::Management | Purpose::Internal)
             && !preflight
@@ -269,10 +279,20 @@ impl App {
             }
         }
         let (status, mut result) = match &self.handler {
-            Endpoint::Local(handler) => handler(caller, method, path, body)?,
-            Endpoint::Site(site) => {
-                site.handle_authenticated(caller, method, path, body, peer.proof.as_deref())?
+            Endpoint::Local(_)
+                if path == "/v1alpha1/external" || path.starts_with("/v1alpha1/external/") =>
+            {
+                return Ok(forbidden());
             }
+            Endpoint::Local(handler) => handler(caller, method, path, body)?,
+            Endpoint::Site(site) => site.handle_authenticated(
+                caller,
+                method,
+                path,
+                body,
+                peer.proof.as_deref(),
+                Some(&self.directory),
+            )?,
         };
         let status = StatusCode::from_u16(status)?;
         if status.is_client_error() || status.is_server_error() {

@@ -65,7 +65,7 @@ impl SiteDirectory {
             } else {
                 ensure!(
                     match entry.role.as_str() {
-                        "operator" => true,
+                        "operator" | "externalAgent" | "externalCaller" => true,
                         "auditor" => entry.subject == "service/auditor",
                         "recovery" => entry.subject == "service/recovery",
                         "service" => entry.subject == SUPPORT,

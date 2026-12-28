@@ -32,7 +32,7 @@ pub struct Caller {
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Identity {
-    sha256: String,
+    pub(crate) sha256: String,
     pub(crate) tenant: String,
     pub(crate) subject: String,
     pub(crate) role: String,
@@ -74,6 +74,14 @@ impl Directory {
             );
             let kind = match entry.role.as_str() {
                 "owner" | "requester" | "reviewer" | "human" => "person",
+                "externalAgent" | "externalCaller"
+                    if entry
+                        .subject
+                        .strip_prefix("external/")
+                        .is_some_and(crate::api::valid_id) =>
+                {
+                    &entry.role
+                }
                 "auditor" if entry.subject == "service/auditor" => "auditor",
                 "verifier" if entry.subject == "service/verifier" => "verifier",
                 "operator" | "recovery" | "runner" | "connector" | "gateway" | "service" => {
@@ -248,6 +256,14 @@ impl Directory {
                 .insert(owner.subject.clone());
         }
         Ok(changed == 1)
+    }
+
+    pub(crate) fn enrolled_owner(&self, tenant: &str, subject: &str) -> bool {
+        self.active.read().is_ok_and(|active| {
+            active
+                .get(tenant)
+                .is_some_and(|owners| owners.contains(subject))
+        })
     }
 
     pub fn enabled(&self, caller: &Caller) -> bool {

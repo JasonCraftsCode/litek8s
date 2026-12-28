@@ -5,6 +5,7 @@ mod audit;
 mod children;
 mod directory;
 mod execution;
+mod external;
 mod governance;
 mod issuer;
 pub(crate) use issuer::Proof;
@@ -72,6 +73,7 @@ struct Settings {
     postgres: Option<crate::store::postgres::Config>,
     directory_file: Option<PathBuf>,
     issuer: Option<issuer::Config>,
+    external: Option<external::Config>,
     #[serde(skip)]
     directory: Option<crate::domain::directory::SiteDirectory>,
     placement: Option<Placement>,
@@ -241,6 +243,7 @@ impl Settings {
             cfg.placement.is_some(),
         )?;
         cfg.validate_pins(&transport)?;
+        cfg.validate_external(&transport)?;
         if cfg.review_quorum.unwrap_or(1) > 1 {
             let authority = cfg.initial_authority()?;
             let eligible = transport
@@ -334,6 +337,9 @@ impl Settings {
             view["directoryDigest"] = json!(digest(dir).ok());
             view["limits"] = json!({"maxMicros":dir.inventory.maximum_micros,"budgetMicros":dir.inventory.budget_micros,"units":dir.inventory.quantity_limit,"reviewSeconds":300});
         }
+        if let Some(config) = &self.external {
+            view["external"] = config.report();
+        }
         if let Some(config) = &self.issuer {
             view["authentication"] = json!("actor-mtls+issuer");
             view["issuer"] = config.report();
@@ -388,6 +394,7 @@ impl Coordinator {
             postgres: None,
             directory_file: None,
             issuer: None,
+            external: None,
             directory: None,
             tenant: tenant.into(),
             profile: "management".into(),
@@ -460,6 +467,7 @@ impl Coordinator {
                 snapshot.publish(s)?;
             }
             audit::enroll(s, cfg.audit_key.as_ref())?;
+            external::reconcile(s, cfg.external.as_ref())?;
             ensure!(
                 s.a.governance.enrollment == cfg.governance,
                 "governance enrollment differs from journal"
@@ -508,7 +516,7 @@ impl Coordinator {
             })
     }
     pub fn handle(&self, c: Caller, method: &str, path: &str, body: Value) -> Result<Reply> {
-        self.handle_authenticated(c, method, path, body, None)
+        self.handle_authenticated(c, method, path, body, None, None)
     }
     pub(crate) fn handle_authenticated(
         &self,
@@ -517,6 +525,7 @@ impl Coordinator {
         path: &str,
         body: Value,
         proof: Option<&Proof>,
+        directory: Option<&identity::Directory>,
     ) -> Result<Reply> {
         if c.tenant != self.cfg.tenant || self.needs_issuer(&c) != proof.is_some() {
             return Ok(denied());
@@ -562,7 +571,18 @@ impl Coordinator {
             if self.cfg.audit_key.is_some() && !s.locked {
                 audit::sweep(s)?;
             }
-            let out = self.route(s, &c, method, &parts, body)?;
+            let out = if parts.first() == Some(&"external") {
+                match (&self.cfg.external, directory) {
+                    (Some(config), Some(directory)) => {
+                        config.handle(s, directory, &c, method, &parts, body)?
+                    }
+                    _ => denied(),
+                }
+            } else if matches!(c.role.as_str(), "externalCaller" | "externalAgent") {
+                denied()
+            } else {
+                self.route(s, &c, method, &parts, body)?
+            };
             if out.0 >= 400 {
                 s.event(
                     "refused",

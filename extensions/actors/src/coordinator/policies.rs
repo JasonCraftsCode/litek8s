@@ -560,6 +560,7 @@ mod tests {
             postgres: None,
             directory_file: None,
             issuer: None,
+            external: None,
             directory: None,
             placement: None,
             gateway_keys: None,

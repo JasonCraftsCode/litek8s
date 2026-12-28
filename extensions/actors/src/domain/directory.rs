@@ -58,6 +58,26 @@ pub(crate) struct IssuerSnapshot {
     pub reviewers: Set<String>,
 }
 
+/// A separately scoped mTLS registration. These are never actors, members
+/// of a group or represented identities. The registration binds one grant
+/// to the current authority, two certificate pins and a verifier.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ExternalGrant {
+    pub grant_id: String,
+    pub client_id: String,
+    pub role: String,
+    pub owner: String,
+    pub binary_sha256: Option<String>,
+    pub binding: String,
+    pub issued_at: i64,
+    pub expires_at: i64,
+    pub accepted_at: Option<i64>,
+    pub revoked_at: Option<i64>,
+    pub last_sequence: u64,
+    pub observed_at: Option<i64>,
+}
+
 fn identifier(value: &str) -> bool {
     (1..=96).contains(&value.len())
         && value
@@ -198,6 +218,7 @@ impl SiteDirectory {
             direct: true,
             scope: Some(scope),
             issuer_snapshot: None,
+            external_grants: Map::new(),
         };
         a.catalog_probe()?.validate()?;
         Ok(a)
