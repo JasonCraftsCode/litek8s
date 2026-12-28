@@ -4,6 +4,7 @@ import contextlib
 import csv
 import io
 import json
+import re
 from pathlib import Path
 import tempfile
 import unittest
@@ -112,8 +113,20 @@ class CatalogTests(unittest.TestCase):
                         else:
                             self.assertIn(evidence.get(profile), {"passed", "failed", "mixed"})
 
+    def test_emptydir_default_mode_control_uses_bundled_linux(self):
+        with catalog.CATALOG.open(newline="") as source:
+            rows = [catalog.setup.annotate(row) for row in csv.DictReader(source)
+                    if row["profile"] == "unsupported"]
+        self.assertEqual([r["id"] for r in rows if r["setup"] == "bundled"], ["1536"])
+        control = next(r for r in rows if r["id"] == "1536")
+        self.assertEqual((control["x86_64"], control["bundled_pass"]), ("incompatible", "unproven"))
+        focus = io.StringIO()
+        with patch("sys.argv", ["catalog", "--focus", "--ids", "1536"]), contextlib.redirect_stdout(focus):
+            catalog.main()
+        self.assertEqual([r["id"] for r in rows if re.search(focus.getvalue().strip(), r["spec"])], ["1536"])
+
     def test_focus_is_explicit_and_requires_one_compatible_fixture(self):
-        for ids in ("", "181,181", "2744", "181,1299", "316"):
+        for ids in ("", "181,181", "2744", "181,1299", "316", "1537", "1538", "1536,1538"):
             err = io.StringIO()
             with self.subTest(ids=ids), patch("sys.argv", ["catalog", "--focus", "--ids", ids]), \
                     contextlib.redirect_stderr(err):

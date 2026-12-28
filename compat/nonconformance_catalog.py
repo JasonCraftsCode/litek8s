@@ -62,6 +62,14 @@ def validate(rows):
             raise ValueError(f"missing outcome explanation at {i}")
 
 
+def selectable(row):
+    # A reviewed default control can run without its suite's optional feature.
+    # Keep the historical profile and verdict intact.
+    if row["profile"] == "unsupported":
+        return setup.annotate(row)["setup"] == "bundled"
+    return row["profile"] not in {"windows", "infrastructure", "upstream"} and row["x86_64"] != "incompatible"
+
+
 def check_report(root, rows, *, live):
     run = json.loads((root / "run.json").read_text())
     expected_mode = "diagnostic" if live else "list-only"
@@ -138,8 +146,7 @@ def main():
             parser.error("use explicit --ids without other filters")
         if len({r["profile"] for r in rows}) != 1:
             parser.error("select one fixture per run")
-        if any(r["profile"] in {"windows", "infrastructure", "unsupported", "upstream"}
-               or r["x86_64"] == "incompatible" for r in rows):
+        if not all(selectable(r) for r in rows):
             parser.error("incompatible selection, see the catalog prerequisites")
         if args.focus:
             # Ginkgo focuses the listed spec before it adds JUnit version labels.

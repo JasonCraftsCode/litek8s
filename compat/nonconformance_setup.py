@@ -141,6 +141,9 @@ def requirements(row):
         return ("fixture", extra,
                 "Needs a separately restartable kubelet and SSH. The native node agent is integrated.")
     if p == "unsupported":
+        if i == 1536:
+            # empty_dir.go passes nil to createEmptyDirModePod for the default control.
+            return "bundled", "", "Check mode 0777 on Linux with emptyDir.mode omitted. Explicit modes require feature support."
         if 1934 <= i <= 2012:
             return "feature", "iSCSI target and node initiator", "Requires in-tree iSCSI support. CSI uses another source."
         if 2328 <= i <= 2453 or 2573 <= i <= 2584:

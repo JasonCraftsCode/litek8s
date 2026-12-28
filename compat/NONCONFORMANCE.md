@@ -77,10 +77,10 @@ that a failed test will pass after installing a plugin.
 
 | Setup | Cases | Credited passes | What the run establishes |
 | --- | ---: | ---: | --- |
-| bundled | 1,232 | 721 | 701 passes on the bundled profile, 16 DRA checks without a node driver, 732–733 on larger nodes and 1087–1088 across three zones |
+| bundled | 1,233 | 721 | 701 passes on the bundled profile, 16 DRA checks without a node driver, 732–733 on larger nodes and 1087–1088 across three zones |
 | extension | 397 | 124 | 73 hostpath CSI, 30 dual-stack, 12 CSI mock, 5 DRA driver and 4 containerd runtime checks passed |
 | fixture | 148 | 16 | Larger HPA tests passed using containerd and external CNI. Their dependency on those extensions is unproven |
-| feature | 284 | 0 | Missing functionality, including native volume sources that a CSI driver cannot replace in these tests |
+| feature | 283 | 0 | Missing functionality, including native volume sources that a CSI driver cannot replace in these tests |
 | provider | 527 | 0 | Provider-specific checks, including private platforms and the parameterized provisioning case |
 | windows | 42 | 0 | Windows workers, including three node log queries outside sig-windows |
 | excluded | 114 | 0 | Upstream exclusions, unsupported driver combinations or mutually exclusive provider checks |
@@ -89,6 +89,11 @@ Batteries included now covers 40 DRA cases without a node driver and
 the three CSI scheduling cases that require an absent driver. Fresh eligible
 Linux nodes enable the interfaces by default. The catalog preserves the
 original profiles and verdicts from runs with explicit flags.
+
+The [default emptyDir control](https://github.com/kubernetes/kubernetes/blob/f81a9c5f95912fd97b7c8aa4966301aeae84a253/test/e2e/common/storage/empty_dir.go#L316-L321)
+in 1536 omits the mode and checks for 0777 inside the container. Run it
+alone on bundled Linux. Its historical profile remains `unsupported`.
+The explicit modes in 1537 and 1538 still require EmptyDirVolumeMode.
 
 The 721 passes used crun, built-in networking and local storage with no
 additional cluster plugin. They still require Linux host tools, images,
