@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub mod offline;
 pub mod state;
 
 pub(crate) fn digest(value: &impl Serialize) -> Result<String> {

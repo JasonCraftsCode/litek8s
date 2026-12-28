@@ -1,5 +1,6 @@
 //! Opt-in connector for a private, disposable bare repository. The worker
 //! receives a filtered snapshot, never a Git path, executable or credential.
+mod evidence;
 mod git;
 
 use crate::{
@@ -162,8 +163,14 @@ pub fn trial(git: &Path, git_sha256: &str) -> Result<Value> {
     let snapshot = repo.snapshot(&review, now)?;
     ensure!(snapshot.read("private.txt").is_err(), "unapproved_read");
     let candidate = repo.stage(&review, now, patch)?;
+    let (assignment, supervisor, report) = evidence::simulated(&candidate, &review, now)?;
+    assignment.verify(
+        &serde_json::to_vec(&report)?,
+        &supervisor.verifying_key(),
+        now,
+    )?;
     Ok(
-        json!({"mode":"disposable","review":review,"candidate":candidate,"snapshot":snapshot.base(),
+        json!({"offlineTest":{"source":"simulated","runtimeQualified":false,"assignment":assignment,"report":report},"mode":"disposable","review":review,"candidate":candidate,"snapshot":snapshot.base(),
         "livePublication":false,"projectCodeExecuted":false}),
     )
 }
