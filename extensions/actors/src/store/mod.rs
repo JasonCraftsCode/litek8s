@@ -7,6 +7,7 @@ pub use effects::Gate;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 pub mod recovery;
+pub mod retirement;
 use crate::{
     contract::{Proposal, digest},
     domain::{Authority, Evaluation, INVENTORY, SUPPORT},
@@ -189,20 +190,7 @@ impl Journal {
         })
     }
     pub fn enroll(&self, a: &Authority) -> Result<()> {
-        ensure!(
-            !a.tenant.is_empty() && a.account == format!("inventory/{}", a.tenant),
-            "invalid tenant binding"
-        );
-        #[cfg(feature = "postgres")]
-        ensure!(
-            self.remote.is_none(),
-            "provision PostgreSQL tenants separately"
-        );
-        self.db.execute(
-            "INSERT OR IGNORE INTO sites(tenant,facts) VALUES(?1,?2)",
-            params![a.tenant, serde_json::to_string(a)?],
-        )?;
-        Ok(())
+        self.enroll_with_retirement_key(a, None)
     }
     pub fn write<T>(
         &mut self,
@@ -224,6 +212,7 @@ impl Journal {
             [tenant],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
+        retirement::require_active(&raw)?;
         let a: Authority = serde_json::from_str(&raw)?;
         ensure!(a.tenant == tenant, "tenant mismatch");
         let original_mapping = a.mapping().map(str::to_owned);
