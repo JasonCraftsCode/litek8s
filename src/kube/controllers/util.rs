@@ -99,6 +99,34 @@ pub(crate) fn owned(api: &ApiState, group: &str, plural: &str, ns: &str, owner: 
 // ---------------------------------------------------------------------------
 // Pods
 
+pub(crate) struct HostPort<'a> {
+    ip: &'a str,
+    port: u64,
+    protocol: &'a str,
+}
+
+impl HostPort<'_> {
+    pub(crate) fn conflicts(&self, other: &HostPort<'_>) -> bool {
+        self.port == other.port && self.protocol == other.protocol
+            && (self.ip == "0.0.0.0" || other.ip == "0.0.0.0" || self.ip == other.ip)
+    }
+}
+
+/// Scheduling and node admission must agree on wildcard binds. Only
+/// restartable init containers hold ports alongside the application.
+pub(crate) fn host_ports(pod: &Value) -> impl Iterator<Item = HostPort<'_>> {
+    let spec = &pod["spec"];
+    let apps = spec["containers"].as_array().into_iter().flatten();
+    let sidecars = spec["initContainers"].as_array().into_iter().flatten().filter(|c| c["restartPolicy"] == "Always");
+    apps.chain(sidecars)
+        .flat_map(|c| c["ports"].as_array().into_iter().flatten())
+        .filter_map(|p| Some(HostPort {
+            ip: p["hostIP"].as_str().filter(|ip| !ip.is_empty()).unwrap_or("0.0.0.0"),
+            port: p["hostPort"].as_u64().filter(|&port| port > 0)?,
+            protocol: p["protocol"].as_str().filter(|proto| !proto.is_empty()).unwrap_or("TCP"),
+        }))
+}
+
 pub(crate) fn phase(pod: &Value) -> &str {
     s(pod, "/status/phase")
 }

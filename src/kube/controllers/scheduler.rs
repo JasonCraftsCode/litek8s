@@ -1,7 +1,7 @@
 //! The scheduler: bind each pending pod to a Node (`spec.nodeName`).
 //!
 //! Filters: node Ready and schedulable, taints tolerated, `nodeSelector` and
-//! required node affinity, cpu/memory/storage/pod-count requests fitting allocatable,
+//! required node affinity, host ports, cpu/memory/storage/pod-count requests fitting allocatable,
 //! bound volume placement, required inter-pod affinity and anti-affinity, and
 //! hard topology spread. Rank candidates by their combined preference score,
 //! then by owner replica count, requested CPU load, and total Pod count.
@@ -174,6 +174,7 @@ fn host_requests(bundled: bool, pod: &Value, requests: (i128, i128)) -> Result<(
 /// victim simulation and assignment. Only score CPU from actual residents.
 struct Demand<'p> {
     pod: &'p Value,
+    ports: Vec<util::HostPort<'p>>,
     cpu: i128,
     memory: i128,
     storage: i128,
@@ -200,7 +201,10 @@ impl<'p> Demand<'p> {
     fn from_spec(pod: &'p Value, shared: Option<SharedDemand>) -> Self {
         let spec = &pod["spec"];
         let (cpu, memory) = pod_requests(spec);
-        Self { pod, cpu, memory, storage: extra_request(spec, "ephemeral-storage"), extended: extended_requests(spec), shared }
+        Self {
+            pod, ports: util::host_ports(pod).collect(), cpu, memory,
+            storage: extra_request(spec, "ephemeral-storage"), extended: extended_requests(spec), shared,
+        }
     }
 
     fn fit<'a>(
@@ -210,6 +214,12 @@ impl<'p> Demand<'p> {
         draining: impl Iterator<Item = &'a Value> + Clone,
         binding_nominations: impl Iterator<Item = &'a Value> + Clone,
     ) -> Result<f64, String> {
+        if !self.ports.is_empty()
+            && active.clone().chain(draining.clone()).chain(binding_nominations.clone())
+                .flat_map(util::host_ports).any(|held| self.ports.iter().any(|wanted| held.conflicts(wanted)))
+        {
+            return Err("node(s) didn't have free ports for the requested pod ports".into());
+        }
         let mut groups = microvm_shared::reservations(node)?;
         if let Some(shared) = &self.shared {
             shared.fit(node, active.clone().chain(draining.clone()).chain(binding_nominations.clone()))?;
@@ -384,7 +394,10 @@ pub(crate) fn check_assignment(api: &ApiState, pod: &Value) -> Result<(), String
     if name.is_empty() {
         return Ok(());
     }
-    let demand = Demand::new(api, pod)?;
+    // Explicit assignments bypass the scheduler's port filter. The node
+    // rejects conflicting Pods after admission, allowing controller recovery.
+    let mut demand = Demand::new(api, pod)?;
+    demand.ports.clear();
     let Some(node) = api.get_object("", "nodes", "", name) else {
         if demand.shared.is_some() || microvm_shared::dedicated(pod) {
             return Err(format!("node {name} has not registered for microVM placement"));
@@ -1109,10 +1122,10 @@ fn preempt<'a>(
             if !fits(&kept, &victims) {
                 continue;
             }
-            if spread.is_some() || demand.shared.is_some() || microvm_shared::dedicated(pod)
+            if !demand.ports.is_empty() || spread.is_some() || demand.shared.is_some() || microvm_shared::dedicated(pod)
                 || victims.iter().any(|p| !microvm_shared::class_uid(p).is_null() || microvm_shared::dedicated(p))
             {
-                // Reprieve Pods whose removal did not help spread or group fit.
+                // Reprieve Pods whose removal did not help placement.
                 for index in (0..victims.len()).rev() {
                     let peer = victims.remove(index);
                     kept.push(peer);
@@ -2315,6 +2328,75 @@ mod tests {
         assert!(get_pod(&api, "holder").is_none());
         schedule(&api, "default", "waiting").unwrap();
         assert_eq!(node_of(&api, "waiting"), "a");
+    }
+
+    #[test]
+    fn host_ports_leave_excess_replicas_pending_until_teardown() -> anyhow::Result<()> {
+        let api = new_api();
+        for name in ["a", "b", "c"] {
+            add_node(&api, node(name));
+        }
+        let spec = json!({"containers":[{"name":"app","image":"x","ports":[{"containerPort":5555,"hostPort":5555}]}]});
+        for i in 0..10 {
+            let name = format!("p{i}");
+            add_pod(&api, &name, spec.clone());
+            schedule(&api, "default", &name)?;
+        }
+        let mut assigned: Vec<_> = (0..10).map(|i| node_of(&api, &format!("p{i}"))).filter(|n| !n.is_empty()).collect();
+        assigned.sort();
+        assert_eq!(assigned, ["a", "b", "c"]);
+        assert!(scheduled_message(&api, "p3").contains("free ports"));
+        assert!(events(&api, "Preempted").is_empty());
+        let mut direct = get_pod(&api, "p3").unwrap();
+        direct["spec"]["nodeName"] = get_pod(&api, "p0").unwrap()["spec"]["nodeName"].clone();
+        // Explicit nodeName bypasses scheduling. Kubelet admission still owns its port check.
+        assert!(check_assignment(&api, &direct).is_ok());
+        let holder = api.delete_named("", "pods", "default", "p0")?;
+        assert!(util::is_deleting(&holder));
+        assert!(matches!(schedule(&api, "default", "p3")?, Outcome::Unschedulable));
+        let freed = s(&holder, "/spec/nodeName");
+        api.finish_pod_deletion(freed, "default", "p0", &util::uid(&holder), false, false);
+        schedule(&api, "default", "p3")?;
+        assert_eq!(node_of(&api, "p3"), freed);
+        Ok(())
+    }
+
+    #[test]
+    fn host_port_preemption_spares_unrelated_lower_priority_pods() -> anyhow::Result<()> {
+        let api = new_api();
+        add_node(&api, node("a"));
+        add_pod(&api, "unrelated", json!({"nodeName":"a","priority":0,"containers":[{"name":"app","image":"x"}]}));
+        let app = json!({"name":"app","image":"x","ports":[{"containerPort":8080,"hostPort":5555}]});
+        add_pod(&api, "holder", json!({"nodeName":"a","priority":1,"containers":[app]}));
+        add_pod(&api, "high", json!({"priority":10,"containers":[app]}));
+        assert!(matches!(schedule(&api, "default", "high")?, Outcome::Unschedulable));
+        assert!(evicted(&api, "holder"));
+        assert!(!evicted(&api, "unrelated"));
+        assert_eq!(events(&api, "Preempted").len(), 1);
+        assert_eq!(s(&get_pod(&api, "high").unwrap(), "/status/nominatedNodeName"), "a");
+        Ok(())
+    }
+
+    #[test]
+    fn host_ports_conflict_by_address_and_protocol_including_sidecars() -> anyhow::Result<()> {
+        let peer = |ip, protocol| json!({"name":"server","image":"x","ports":[{"hostIP":ip,"protocol":protocol,"containerPort":80,"hostPort":5555}]});
+        for (used, wanted, protocol, fits) in [
+            ("", "192.0.2.1", "TCP", false),
+            ("192.0.2.1", "0.0.0.0", "TCP", false),
+            ("192.0.2.1", "192.0.2.1", "TCP", false),
+            ("192.0.2.1", "192.0.2.2", "TCP", true),
+            ("", "", "UDP", true),
+        ] {
+            let api = new_api();
+            add_node(&api, node("a"));
+            let mut sidecar = peer(used, "TCP");
+            sidecar["restartPolicy"] = json!("Always");
+            add_pod(&api, "holder", json!({"nodeName":"a","initContainers":[sidecar],"containers":[{"name":"app","image":"x"}]}));
+            add_pod(&api, "next", json!({"containers":[peer(wanted, protocol)]}));
+            schedule(&api, "default", "next")?;
+            assert_eq!(node_of(&api, "next") == "a", fits, "{used:?} vs {wanted:?} {protocol}");
+        }
+        Ok(())
     }
 
     #[test]

@@ -1882,27 +1882,7 @@ async fn feed_pods(
 /// Whether `pod` wants a (hostIP, hostPort, protocol) another active pod on
 /// the node already holds.
 fn host_port_conflict(api: &ApiState, node: &str, pod: &Value) -> bool {
-    let ports = |p: &Value| -> Vec<(String, u64, String)> {
-        p.pointer("/spec/containers")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .flat_map(|c| c.get("ports").and_then(Value::as_array).cloned().unwrap_or_default())
-            .filter_map(|port| {
-                let hp = port.get("hostPort").and_then(Value::as_u64).filter(|h| *h > 0)?;
-                let ip = match util::s(&port, "/hostIP") {
-                    "" => "0.0.0.0".to_string(),
-                    ip => ip.to_string(),
-                };
-                let proto = match util::s(&port, "/protocol") {
-                    "" => "TCP".to_string(),
-                    p => p.to_string(),
-                };
-                Some((ip, hp, proto))
-            })
-            .collect()
-    };
-    let wanted = ports(pod);
+    let wanted: Vec<_> = util::host_ports(pod).collect();
     if wanted.is_empty() {
         return false;
     }
@@ -1911,10 +1891,8 @@ fn host_port_conflict(api: &ApiState, node: &str, pod: &Value) -> bool {
     pods.iter()
         .filter(|p| util::s(p, "/spec/nodeName") == node && util::uid(p) != uid && util::is_active(p))
         .filter(|p| util::s(p, "/metadata/creationTimestamp") <= util::s(pod, "/metadata/creationTimestamp"))
-        .flat_map(|p| ports(p))
-        .any(|(ip, hp, proto)| {
-            wanted.iter().any(|(wip, whp, wproto)| *whp == hp && *wproto == proto && (ip == "0.0.0.0" || *wip == "0.0.0.0" || ip == *wip))
-        })
+        .flat_map(util::host_ports)
+        .any(|held| wanted.iter().any(|port| held.conflicts(port)))
 }
 
 /// The environment fields from one Service list revision, in list order.
