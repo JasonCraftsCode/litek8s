@@ -520,3 +520,124 @@ fn personal_to_organizational_is_reviewed_only_by_the_enrolled_transition_human(
     post(&c, peer("user/pat", "reviewer"), approval(&p), 200)?;
     Ok(())
 }
+
+fn catalog_site(root: &Path) -> Result<Coordinator> {
+    let site = root.join("site.json");
+    if !site.exists() {
+        std::fs::write(
+            root.join("policy.json"),
+            include_bytes!("../../../policies/starter.json"),
+        )?;
+        std::fs::write(&site,json!({"database":"journal","profile":"management","tenant":TENANT,"tlsConfig":"unused",
+            "policyConfig":{"catalog":"policy.json","providers":[]}}).to_string())?;
+    }
+    let c = Coordinator::open(Settings::load(&site)?)?;
+    for (actor, who) in [(SUPPORT, MIRA), (STOCK, "user/sam"), (INVENTORY, "user/jo")] {
+        let (code, staged) = c.handle(
+            peer("ops", "operator"),
+            "POST",
+            "/v1alpha1/actors",
+            json!({"actor":actor,"owner":who,"requestKey":actor}),
+        )?;
+        if code == 200 {
+            continue;
+        }
+        ensure!(code == 202, "staging failed");
+        let path = format!(
+            "/v1alpha1/ownership/{}/accept",
+            staged["id"].as_str().unwrap()
+        );
+        assert_eq!(
+            c.handle(peer(who, "owner"), "POST", &path, json!({"revision":1}))?
+                .0,
+            200
+        );
+    }
+    Ok(c)
+}
+fn edit(revision: u64, engine: Engine) -> Value {
+    let catalog = crate::policy::CatalogSpec::starter(
+        TENANT,
+        revision + 27,
+        engine,
+        BTreeSet::from([LEE.into()]),
+    );
+    json!({"change":"proposeGovernance","revision":revision,"reason":"reviewed inventory catalog",
+        "amendment":{"type":"catalog","catalog":catalog}})
+}
+#[test]
+fn only_the_active_reviewer_can_install_a_recompiled_local_catalog_across_restart() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let c = catalog_site(tmp.path())?;
+    let other = catalog_site(tmp.path())?;
+    let candidate = edit(1, Engine::Cedar);
+    post(&c, peer(MIRA, "owner"), candidate.clone(), 403)?;
+    let pending = post(&c, peer("ops", "operator"), candidate, 202)?;
+    assert_eq!(pending["impact"]["policy"]["shadow"]["probes"], 228);
+    let review = approval(&pending);
+    post(&c, peer("user/pat", "reviewer"), review.clone(), 403)?;
+    assert_eq!(inspect(&c)?["revision"], 1);
+    drop(c);
+    let c = catalog_site(tmp.path())?;
+    post(&c, peer(LEE, "reviewer"), review.clone(), 200)?;
+    post(&other, peer(LEE, "reviewer"), review, 409)?;
+    for service in [&other, &catalog_site(tmp.path())?] {
+        let info = service
+            .handle(
+                peer("ops", "operator"),
+                "GET",
+                "/v1alpha1/integrations",
+                Value::Null,
+            )?
+            .1;
+        assert_eq!(info["policy"]["revision"], 28);
+        let (_, answer) = service.handle(
+            peer(ANA, "requester"),
+            "POST",
+            "/v1alpha1/access/preview",
+            json!(crate::rehearsal::proposal(
+                &verify_cases(CASES)?["fixture"]
+            )?),
+        )?;
+        assert_eq!(answer["checks"][0]["authority"], "cedar");
+        assert_eq!(
+            answer["checks"][0]["mappingDigest"],
+            info["policy"]["catalogDigest"]
+        );
+    }
+    std::fs::write(
+        tmp.path().join("policy.json"),
+        edit(1, Engine::Cedar)["amendment"]["catalog"].to_string(),
+    )?;
+    assert!(catalog_site(tmp.path()).is_err());
+    Ok(())
+}
+#[test]
+fn unsafe_rollback_candidate_self_review_and_substituted_bundle_are_blocked() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let c = catalog_site(tmp.path())?;
+    let mut candidate = edit(1, Engine::Cel);
+    candidate["amendment"]["catalog"]["reviewers"] = json!(["ops"]);
+    post(&c, peer("ops", "operator"), candidate, 403)?;
+    let mut candidate = edit(1, Engine::Cel);
+    candidate["amendment"]["catalog"]["assignments"][1]["binding"] =
+        json!({"authority":"cel","format":"cel-expression","source":"false"});
+    let pending = post(&c, peer("ops", "operator"), candidate, 202)?;
+    let change = approval(&pending);
+    let mut forged = change.clone();
+    forged["amendment"] = edit(1, Engine::Cel)["amendment"].clone();
+    post(&c, peer(LEE, "reviewer"), forged, 400)?;
+    post(&c, peer(LEE, "reviewer"), change, 200)?;
+    post(&c, peer("ops", "operator"), edit(2, Engine::Cel), 403)?;
+    assert_eq!(inspect(&c)?["revision"], 2);
+    let (_, answer) = c.handle(
+        peer(ANA, "requester"),
+        "POST",
+        "/v1alpha1/access/preview",
+        json!(crate::rehearsal::proposal(
+            &verify_cases(CASES)?["fixture"]
+        )?),
+    )?;
+    assert_eq!(answer["ordinaryDecision"]["decision"], "deny");
+    Ok(())
+}

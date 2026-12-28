@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -499,7 +499,46 @@ pub struct Change {
     digest: String,
 }
 
+/// Journal-only commitment to a proposal created by an authenticated operator.
+/// The management API never deserializes a checkpoint supplied by a caller.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Checkpoint {
+    proposer: String,
+    deadline: i64,
+    digest: String,
+}
 impl Change {
+    pub(crate) fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            proposer: self.proposer.clone(),
+            deadline: self.deadline,
+            digest: self.digest.clone(),
+        }
+    }
+    pub(crate) fn restore(
+        current: &Prepared<'_>,
+        candidate: Catalog,
+        snapshots: &[Value],
+        revision: u64,
+        saved: &Checkpoint,
+    ) -> Result<Self> {
+        let now = saved
+            .deadline
+            .checked_sub(300)
+            .context("invalid proposal time")?;
+        let change = Self::compare(
+            current,
+            candidate,
+            &Evidence::default(),
+            &saved.proposer,
+            snapshots,
+            revision,
+            now,
+        )?;
+        ensure!(change.digest == saved.digest, "changed policy evidence");
+        Ok(change)
+    }
     pub fn digest(&self) -> &str {
         &self.digest
     }
@@ -524,6 +563,31 @@ impl Change {
                 && proposed.revision > current.catalog.revision,
             "unauthorized or stale catalog change"
         );
+        Self::compare(
+            current,
+            proposed,
+            proposed_evidence,
+            &proposer.subject,
+            snapshots,
+            revision,
+            now,
+        )
+    }
+
+    fn compare(
+        current: &Prepared<'_>,
+        proposed: Catalog,
+        proposed_evidence: &Evidence,
+        proposer: &str,
+        snapshots: &[Value],
+        revision: u64,
+        now: i64,
+    ) -> Result<Self> {
+        ensure!(
+            proposed.tenant == current.catalog.tenant
+                && proposed.revision > current.catalog.revision,
+            "stale proposal"
+        );
         ensure!(!snapshots.is_empty(), "no shadow evidence");
         let shadow = Prepared {
             catalog: &proposed,
@@ -544,17 +608,11 @@ impl Change {
             .checked_add(300)
             .ok_or_else(|| anyhow::anyhow!("invalid review time"))?;
         let base = current.catalog.digest.clone();
-        let digest = digest(&(
-            &base,
-            &proposed.digest,
-            &proposer.subject,
-            deadline,
-            &comparison,
-        ))?;
+        let digest = digest(&(&base, &proposed.digest, proposer, deadline, &comparison))?;
         Ok(Self {
             candidate: proposed,
             base,
-            proposer: proposer.subject.clone(),
+            proposer: proposer.to_owned(),
             deadline,
             comparison,
             digest,

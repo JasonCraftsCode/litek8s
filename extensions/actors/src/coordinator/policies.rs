@@ -31,6 +31,8 @@ struct Service {
 
 pub(super) struct Runtime {
     pub catalog: Arc<Catalog>,
+    local: Option<CatalogSpec>,
+    compiled: Mutex<Option<Arc<Catalog>>>,
     providers: BTreeMap<String, Box<dyn Provider + Send + Sync>>,
 }
 
@@ -67,11 +69,13 @@ impl Config {
                 "unassigned, unsupported or duplicate policy provider"
             );
         }
-        let catalog = Catalog::compile(spec, &approved)?;
+        let catalog = Catalog::compile(spec.clone(), &approved)?;
         let mut providers: BTreeMap<String, Box<dyn Provider + Send + Sync>> = BTreeMap::new();
         if self.providers.is_empty() {
             return Ok(Runtime {
                 catalog: Arc::new(catalog),
+                local: Some(spec),
+                compiled: Mutex::default(),
                 providers,
             });
         }
@@ -102,6 +106,8 @@ impl Config {
                     }
                     Ok(Runtime {
                         catalog: Arc::new(catalog.bind_endpoints(&pins)?),
+                        local: None,
+                        compiled: Mutex::default(),
                         providers,
                     })
                 })
@@ -133,6 +139,42 @@ impl Provider for Requests<'_> {
 }
 
 impl Runtime {
+    /// A local catalog update never changes the trusted bootstrap file. A
+    /// committed journal pin selects the active program in every process.
+    pub(super) fn active(&self, a: &Authority) -> Result<Arc<Catalog>> {
+        let Some(install) = &a.governance.installed else {
+            ensure!(
+                a.mapping() == Some(self.catalog.digest()),
+                "catalog pin mismatch"
+            );
+            return Ok(self.catalog.clone());
+        };
+        ensure!(
+            self.local.is_some()
+                && self.providers.is_empty()
+                && install.bootstrap_digest == self.catalog.digest()
+                && install.catalog.tenant == a.tenant
+                && install.catalog.revision > self.catalog.revision()
+                && a.mapping() == Some(digest(&install.catalog)?.as_str()),
+            "untrusted catalog update"
+        );
+        let mut cached = self
+            .compiled
+            .lock()
+            .map_err(|_| anyhow::anyhow!("catalog unavailable"))?;
+        if let Some(active) = cached.as_ref()
+            && Some(active.digest()) == a.mapping()
+        {
+            return Ok(active.clone());
+        }
+        let active = Arc::new(Catalog::compile(install.catalog.clone(), &BTreeMap::new())?);
+        *cached = Some(active.clone());
+        Ok(active)
+    }
+    pub(super) fn local_spec<'a>(&'a self, a: &'a Authority) -> Result<&'a CatalogSpec> {
+        let root = self.local.as_ref().context("local policyConfig required")?;
+        Ok(a.governance.installed.as_ref().map_or(root, |v| &v.catalog))
+    }
     pub fn summary(&self) -> Value {
         json!({"catalogDigest":self.catalog.digest(),"revision":self.catalog.revision(),
             "providers":self.providers.keys().collect::<Vec<_>>()})
@@ -499,6 +541,8 @@ mod tests {
         };
         let mut runtime = Runtime {
             catalog: catalog.clone(),
+            local: None,
+            compiled: Mutex::default(),
             providers: BTreeMap::new(),
         };
         runtime.providers.insert(name.into(), Box::new(provider));

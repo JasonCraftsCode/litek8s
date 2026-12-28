@@ -15,6 +15,8 @@ pub(crate) struct Pending {
     pub reason: String,
     pub amendment: Amendment,
     pub impact: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_review: Option<crate::policy::Checkpoint>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -26,9 +28,17 @@ pub(crate) struct Standing {
     pub amendment: Amendment,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Installed {
+    pub bootstrap_digest: String,
+    pub catalog: crate::policy::CatalogSpec,
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Governance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed: Option<Installed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrollment: Option<Enrollment>,
     pub pending: Option<Pending>,
@@ -37,7 +47,10 @@ pub(crate) struct Governance {
 
 impl Governance {
     pub fn empty(&self) -> bool {
-        self.pending.is_none() && self.standing.is_empty() && self.enrollment.is_none()
+        self.pending.is_none()
+            && self.standing.is_empty()
+            && self.enrollment.is_none()
+            && self.installed.is_none()
     }
 }
 
@@ -131,6 +144,9 @@ impl Right {
     deny_unknown_fields
 )]
 pub(crate) enum Amendment {
+    Catalog {
+        catalog: Box<crate::policy::CatalogSpec>,
+    },
     Organizational {},
     Mandate {
         group: String,
@@ -247,6 +263,9 @@ impl Amendment {
             }
         }
         Ok(match self {
+            // A mapping can change only through Site::activate_policy, which
+            // checks the durable review and journal guard in the same write.
+            Self::Catalog { .. } => anyhow::bail!("catalog review required"),
             Self::Organizational {} => {
                 let Some(Enrollment::Personal {
                     organizational_reviewers,

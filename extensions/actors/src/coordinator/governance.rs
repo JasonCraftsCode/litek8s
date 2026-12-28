@@ -1,5 +1,6 @@
 //! The current authority, never the candidate, chooses the reviewer. Apply
 //! revocations, audit and attempt fencing in the originating write transaction.
+mod catalog;
 use super::*;
 use crate::domain::governance::{Amendment, Enrollment, Pending};
 use std::collections::BTreeSet;
@@ -236,6 +237,7 @@ pub(super) fn sweep(s: &mut Site<'_>) -> Result<()> {
 }
 
 fn propose(
+    runtime: Option<&policies::Runtime>,
     s: &mut Site<'_>,
     c: &Caller,
     revision: u64,
@@ -272,8 +274,18 @@ fn propose(
         );
     }
     let mut next = s.a.clone();
-    amendment.apply(&mut next, "preview", s.now)?;
-    let impact = impact(s, &next)?;
+    let (catalog_review, impact) = if let Amendment::Catalog { catalog } = &amendment {
+        let (checkpoint, preview) = catalog::stage(
+            s,
+            runtime.context("local policyConfig required")?,
+            catalog,
+            c,
+        )?;
+        (Some(checkpoint), preview)
+    } else {
+        amendment.apply(&mut next, "preview", s.now)?;
+        (None, impact(s, &next)?)
+    };
     if revoke {
         s.a = next;
         let cleanup = invalidate(s)?;
@@ -307,6 +319,7 @@ fn propose(
         reason,
         amendment,
         impact,
+        catalog_review,
         created_at: s.now,
         expires_at: s.now.checked_add(300).context("invalid deadline")?,
         digest: String::new(),
@@ -318,6 +331,7 @@ fn propose(
     Ok((202, reply))
 }
 fn review(
+    runtime: Option<&policies::Runtime>,
     s: &mut Site<'_>,
     c: &Caller,
     revision: u64,
@@ -338,10 +352,20 @@ fn review(
         )?;
         return Ok((200, json!({"status":"refused","revision":revision})));
     }
-    let mut next = s.a.clone();
-    p.amendment.apply(&mut next, &c.subject, s.now)?;
-    ensure!(impact(s, &next)? == p.impact, "conflict");
-    s.a = next;
+    if let Amendment::Catalog { catalog } = &p.amendment {
+        catalog::activate(
+            s,
+            runtime.context("local policyConfig required")?,
+            catalog,
+            &p,
+            c,
+        )?;
+    } else {
+        let mut next = s.a.clone();
+        p.amendment.apply(&mut next, &c.subject, s.now)?;
+        ensure!(impact(s, &next)? == p.impact, "conflict");
+        s.a = next;
+    }
     let cleanup = invalidate(s)?;
     s.event("governanceActivated",json!({"digest":pin,"reviewer":c.subject,"author":p.author,"reason":p.reason,
         "check":check,"before":revision,"revision":s.a.revision_of_grants,"stopping":cleanup.len()}))?;
@@ -351,7 +375,12 @@ fn review(
     ))
 }
 
-pub(super) fn apply(s: &mut Site<'_>, c: &Caller, body: Value) -> Result<Reply> {
+pub(super) fn apply(
+    runtime: Option<&policies::Runtime>,
+    s: &mut Site<'_>,
+    c: &Caller,
+    body: Value,
+) -> Result<Reply> {
     let command: Command = parse(body)?;
     match command {
         Command::InvokeMandate { group, proposal } => {
@@ -404,17 +433,17 @@ pub(super) fn apply(s: &mut Site<'_>, c: &Caller, body: Value) -> Result<Reply> 
             revision,
             reason,
             amendment,
-        } => propose(s, c, revision, reason, amendment, false),
+        } => propose(runtime, s, c, revision, reason, amendment, false),
         Command::Revoke {
             revision,
             reason,
             amendment,
-        } => propose(s, c, revision, reason, amendment, true),
+        } => propose(runtime, s, c, revision, reason, amendment, true),
         Command::Review {
             revision,
             digest,
             decision,
-        } => review(s, c, revision, &digest, decision),
+        } => review(runtime, s, c, revision, &digest, decision),
     }
 }
 

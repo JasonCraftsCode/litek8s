@@ -296,9 +296,17 @@ impl Coordinator {
                 "child grants differ from the enrolled journal"
             );
             ensure!(
-                s.a.engine == a.engine && s.a.mapping() == a.mapping(),
+                s.a.engine == a.engine,
                 "review a policy change before switching engines"
             );
+            if let Some(runtime) = &cfg.active_policy {
+                runtime.active(&s.a)?;
+            } else {
+                ensure!(
+                    s.a.mapping().is_none() && s.a.governance.installed.is_none(),
+                    "reviewed catalog required"
+                );
+            }
             Ok(())
         })?;
         Ok(Self {
@@ -324,8 +332,9 @@ impl Coordinator {
             .map_err(|_| anyhow::anyhow!("journal unavailable"))?;
         let now = i64::try_from(identity::now()?)?;
         let response = db.write(&c.tenant, now, |s| {
-            if let Some((catalog, evidence)) = prepared {
-                s.bind_policy(catalog, evidence)?;
+            if let Some((_, evidence)) = prepared {
+                let runtime = self.cfg.active_policy.as_ref().context("missing catalog")?;
+                s.bind_policy(runtime.active(&s.a)?, evidence)?;
             }
             governance::sweep(s)?;
             let out = self.route(s, &c, method, &parts, body)?;
@@ -404,7 +413,8 @@ impl Coordinator {
             if s.locked {
                 return Ok(denied());
             }
-            return governance::apply(s, c, body).context("governance change");
+            return governance::apply(self.cfg.active_policy.as_ref(), s, c, body)
+                .context("governance change");
         }
         if method == "POST" && parts == ["actors", "support", "changes"] && children::matches(&body)
         {
@@ -441,6 +451,9 @@ impl Coordinator {
                 let mut v = self.cfg.integrations();
                 v["locked"] = json!(s.locked);
                 v["owners"] = json!(s.a.owners);
+                if let Some(update) = &s.a.governance.installed {
+                    v["policy"] = json!({"catalogDigest":s.a.mapping(),"revision":update.catalog.revision,"providers":[],"bootstrapDigest":update.bootstrap_digest});
+                }
                 v["governance"] = json!(if s.a.personal {
                     "personal"
                 } else {
