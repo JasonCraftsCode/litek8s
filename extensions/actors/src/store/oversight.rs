@@ -240,3 +240,6 @@ impl Site<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;
