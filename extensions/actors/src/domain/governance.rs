@@ -80,7 +80,12 @@ impl Enrollment {
             ..
         } = self;
         ensure!(
-            a.users.contains(owner)
+            a.directory_role(owner, "owner")
+                && a.directory_role(transition_reviewer, "reviewer")
+                && organizational_reviewers
+                    .iter()
+                    .all(|id| a.directory_role(id, "reviewer"))
+                && a.users.contains(owner)
                 && a.human(owner)
                 && a.person(owner) == owner
                 && a.human(transition_reviewer)
@@ -387,7 +392,10 @@ impl Amendment {
                 // Never revive a prior mandate when group scope is restored.
                 a.governance.standing.remove(&format!("mandate/{group}"));
                 ensure!(
-                    !enable || a.human(human) && a.person(human) == human,
+                    !enable
+                        || a.human(human)
+                            && a.person(human) == human
+                            && a.directory_role(human, "requester"),
                     "unknown human"
                 );
                 set(
@@ -405,7 +413,10 @@ impl Amendment {
             }
             Self::Reviewer { human, .. } => {
                 ensure!(
-                    !enable || a.human(human) && a.person(human) == human,
+                    !enable
+                        || a.human(human)
+                            && a.person(human) == human
+                            && a.directory_role(human, "reviewer"),
                     "unknown reviewer"
                 );
                 set(&mut a.reviewers, human, enable)
@@ -417,7 +428,10 @@ impl Amendment {
                     if *right == Right::AgentMayPerform {
                         principal == SUPPORT
                     } else {
-                        !enable || a.human(principal) && a.person(principal) == principal
+                        !enable
+                            || a.human(principal)
+                                && a.person(principal) == principal
+                                && a.directory_role(principal, "requester")
                     },
                     "invalid grant subject"
                 );

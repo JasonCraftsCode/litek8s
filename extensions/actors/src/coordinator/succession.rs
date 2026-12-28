@@ -95,6 +95,7 @@ fn current(s: &Site<'_>, h: &Handoff) -> Result<bool> {
         && s.a.owners.get(SUPPORT) == Some(&h.owner)
         && eligible(&s.a, &h.owner)
         && eligible(&s.a, &h.successor)
+        && s.a.directory_role(&h.successor, "owner")
         && h.owner != h.successor
         && h.nominated_at <= s.now
         && s.now < h.expires_at
@@ -112,7 +113,7 @@ impl Step {
             } => h,
             _ => return Ok(vec![]),
         };
-        let p = crate::rehearsal::proposal(&verify_cases(CASES)?["fixture"])?;
+        let p = s.a.catalog_probe()?;
         let check = "mayAcceptOwnership";
         let scope = digest(&(
             &h.actor,

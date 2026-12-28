@@ -9,11 +9,10 @@ use std::collections::BTreeMap;
 
 fn snapshots(s: &Site<'_>) -> Result<Vec<Value>> {
     // Compare the current inventory scope even on a drained site with no
-    // proposals, then replay the most recent distinct journaled requests.
-    let fixture = verify_cases(CASES)?;
-    let p = crate::rehearsal::proposal(&fixture["fixture"])?;
+    // proposals, then replay the most recent journaled requests.
+    let p = s.a.catalog_probe()?;
     let mut checks =
-        s.a.policy_inputs(&p, "user/ana", &BTreeSet::new(), "catalog-check");
+        s.a.policy_inputs(&p, s.a.customer(), &BTreeSet::new(), "catalog-check");
     let mut rows =
         s.db.prepare("SELECT data FROM operations WHERE tenant=?1 ORDER BY rowid DESC LIMIT 16")?;
     for raw in rows.query_map([&s.a.tenant], |row| row.get::<_, String>(0))? {

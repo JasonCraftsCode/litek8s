@@ -3,6 +3,7 @@
 //! runner, policy implementation, account or tenant.
 mod audit;
 mod children;
+mod directory;
 mod execution;
 mod governance;
 mod policies;
@@ -65,6 +66,9 @@ struct Settings {
     profile: String,
     tls_config: PathBuf,
     database: PathBuf,
+    directory_file: Option<PathBuf>,
+    #[serde(skip)]
+    directory: Option<crate::domain::directory::SiteDirectory>,
     placement: Option<Placement>,
     gateway_keys: Option<PathBuf>,
     verifier_keys: Option<PathBuf>,
@@ -97,19 +101,13 @@ impl Settings {
             ensure!(!file.as_os_str().is_empty(), "missing path");
             *file = base.join(&*file);
         }
-        ensure!(
-            cfg.tenant == "shop-8",
-            "only the synthetic shop catalog is installed"
-        );
+        cfg.load_directory(base)?;
         if let Some(rule) = &cfg.governance {
             ensure!(
                 cfg.profile == "management" && cfg.child_rights.is_empty(),
                 "personal enrollment requires management without child permissions"
             );
-            rule.validate(&Authority::fixture(
-                &verify_cases(CASES)?["fixture"],
-                cfg.engine.unwrap_or(Engine::Cel),
-            )?)?;
+            rule.validate(&cfg.initial_authority()?)?;
         }
         match cfg.profile.as_str() {
             "management" => ensure!(
@@ -196,6 +194,7 @@ impl Settings {
             &cfg.database,
             cfg.placement.is_some(),
         )?;
+        cfg.validate_pins(&transport)?;
         if !cfg.child_rights.is_empty() {
             let roles = transport.report["roles"]
                 .as_array()
@@ -227,7 +226,7 @@ impl Settings {
             .as_ref()
             .map(policies::Runtime::summary)
             .unwrap_or_else(|| json!(self.engine.unwrap_or(Engine::Cel)));
-        json!({"version":"v1alpha1","profile":self.profile,"tenant":self.tenant,
+        let mut view = json!({"version":"v1alpha1","profile":self.profile,"tenant":self.tenant,
             "governance":if self.governance.is_some(){"personal"}else{"organizational"},"trust":"standard","audit":"essential","independentAcknowledgment":self.audit_key.is_some(),
             "authentication":"actor-mtls","policy":policy,"transport":self.transport,
             "journal":"sqlite","placement":self.placement,
@@ -238,7 +237,12 @@ impl Settings {
             "dispatch":self.placement.is_some(),"limits":{"maxMicros":100,"units":3,"reviewSeconds":300},
             "disabled":{"untrusted":"microVM evidence required","publicIngress":"private profile",
             "federation":"issuer unqualified","downstreamMcp":"unqualified","realBilling":"synthetic only",
-            "liveDevelopment":"pilot gates unqualified"}})
+            "liveDevelopment":"pilot gates unqualified"}});
+        if let Some(dir) = &self.directory {
+            view["directoryDigest"] = json!(digest(dir).ok());
+            view["limits"] = json!({"maxMicros":dir.inventory.maximum_micros,"budgetMicros":dir.inventory.budget_micros,"units":dir.inventory.quantity_limit,"reviewSeconds":300});
+        }
+        view
     }
 }
 pub fn preflight(config: &Path) -> Result<Value> {
@@ -260,6 +264,8 @@ impl Coordinator {
     pub fn management(database: &Path, tenant: &str) -> Result<Self> {
         Self::open(Settings {
             database: database.into(),
+            directory_file: None,
+            directory: None,
             tenant: tenant.into(),
             profile: "management".into(),
             placement: None,
@@ -279,12 +285,7 @@ impl Coordinator {
     }
     fn open(cfg: Settings) -> Result<Self> {
         let mut db = Journal::open(&cfg.database)?;
-        let suite = verify_cases(CASES)?;
-        let mut a = Authority::fixture(&suite["fixture"], cfg.engine.unwrap_or(Engine::Cel))?;
-        ensure!(cfg.tenant == a.tenant, "unsupported catalog");
-        // The synthetic roles are installed explicitly. None of the three
-        // actors starts with an accepted owner, including after first setup.
-        a.owners.clear();
+        let mut a = cfg.initial_authority()?;
         if let Some(rule) = &cfg.governance {
             ensure!(
                 cfg.profile == "management" && cfg.child_rights.is_empty(),
@@ -302,6 +303,10 @@ impl Coordinator {
         }
         db.enroll(&a)?;
         db.write(&cfg.tenant, i64::try_from(identity::now()?)?, |s| {
+            ensure!(
+                s.a.scope == a.scope,
+                "the enrolled tenant directory cannot be replaced"
+            );
             audit::enroll(s, cfg.audit_key.as_ref())?;
             ensure!(
                 s.a.governance.enrollment == cfg.governance,
@@ -522,6 +527,7 @@ impl Coordinator {
                 let req: Create = parse(body)?;
                 if ![SUPPORT, STOCK, INVENTORY].contains(&req.actor.as_str())
                     || !s.a.human(&req.owner)
+                    || !s.a.directory_role(&req.owner, "owner")
                     || req.request_key.is_empty()
                     || req.request_key.len() > 128
                     || s.locked
@@ -568,7 +574,7 @@ impl Coordinator {
                 {
                     return Ok(conflict());
                 }
-                let p = crate::rehearsal::proposal(&verify_cases(CASES)?["fixture"])?;
+                let p = s.a.catalog_probe()?;
                 if !s
                     .a
                     .human_check(&p, who, who, "mayAcceptOwnership", true, "enrollment")

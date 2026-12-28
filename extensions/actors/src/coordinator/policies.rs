@@ -259,7 +259,7 @@ impl Coordinator {
                     s.a.human(who) && body == &json!({"revision":revision}),
                     "unverified owner"
                 );
-                let p = crate::rehearsal::proposal(&verify_cases(CASES)?["fixture"])?;
+                let p = s.a.catalog_probe()?;
                 Ok(vec![s.a.policy_input(
                     &p,
                     who,
@@ -555,6 +555,8 @@ mod tests {
             profile: "management".into(),
             tls_config: PathBuf::new(),
             database,
+            directory_file: None,
+            directory: None,
             placement: None,
             gateway_keys: None,
             verifier_keys: None,

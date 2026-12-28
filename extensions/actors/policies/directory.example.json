@@ -1,0 +1,23 @@
+{
+  "version": "v1alpha1",
+  "tenant": "north",
+  "people": [
+    {"id": "user/customer", "displayName": "Alex", "roles": ["requester"]},
+    {"id": "user/owner", "displayName": "Alex", "roles": ["owner"]},
+    {"id": "user/reviewer", "displayName": "Alex", "roles": ["reviewer"]}
+  ],
+  "customer": "user/customer",
+  "reviewers": ["user/reviewer"],
+  "groups": {"group/assistants": ["user/customer"]},
+  "inventory": {
+    "order": "R-north",
+    "revision": 9,
+    "purpose": "fulfil-north",
+    "purposeRevision": 2,
+    "sku": "SKU-101",
+    "warehouses": ["West"],
+    "quantityLimit": 5,
+    "maximumMicros": 30,
+    "budgetMicros": 90
+  }
+}

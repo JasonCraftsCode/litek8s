@@ -1,5 +1,6 @@
 //! The synthetic catalog is deliberately narrow. A new function must define
 //! its own invocation scope, execution grant, reviewer and result projection.
+pub(crate) mod directory;
 pub(crate) mod governance;
 use crate::{
     contract::{Proposal, digest},
@@ -232,6 +233,8 @@ pub struct Authority {
     pub mandate: Option<String>,
     pub sponsors: Set<String>,
     pub direct: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scope: Option<directory::Scope>,
 }
 impl Authority {
     pub fn fixture(f: &Value, engine: Engine) -> Result<Self> {
@@ -316,6 +319,7 @@ impl Authority {
             mandate: None,
             sponsors: Set::from([pat]),
             direct: true,
+            scope: None,
         })
     }
     pub fn person<'a>(&'a self, id: &'a str) -> &'a str {
@@ -350,7 +354,9 @@ impl Authority {
     }
     pub fn change_ownership(&mut self, actor: &str, owner: &str) -> Result<()> {
         ensure!(
-            self.human(owner) && self.owners.contains_key(actor),
+            self.human(owner)
+                && self.directory_role(owner, "owner")
+                && self.owners.contains_key(actor),
             "unknown actor or unverified owner"
         );
         self.owners.insert(actor.into(), owner.into());
@@ -454,11 +460,15 @@ impl Authority {
             .mapping()
             .map(|pin| json!({"catalogDigest":pin}))
             .unwrap_or_else(|| json!(self.engine));
-        json!({"mode":mode,"owners":self.owners,"ownershipRevision":self.owner_revision,
+        let mut basis = json!({"mode":mode,"owners":self.owners,"ownershipRevision":self.owner_revision,
             "parents":self.graph.parents,"grantRevision":self.revision_of_grants,
             "governance":if self.personal {"personal"}else{"organizational"},
-            "independent":self.independent,"authority":authority,"grantor":if mode=="service" {STOCK}else{"user/ana"},
-            "review":"warehouse-manager","audit":"essential"})
+            "independent":self.independent,"authority":authority,"grantor":if mode=="service" {STOCK}else{self.customer()},
+            "review":"warehouse-manager","audit":"essential"});
+        if let Some(scope) = &self.scope {
+            basis["directoryDigest"] = json!(scope.directory_digest);
+        }
+        basis
     }
     pub fn policy_input(
         &self,
@@ -576,12 +586,8 @@ impl Authority {
         let restricted = self.restrictions.contains(&p.target.warehouse)
             || !self.can_invoke(subject)
             || (!service && !self.direct)
-            || p.target.order != "R-17"
-            || p.target.revision != 6
-            || p.arguments.sku != "SKU-42"
-            || p.purpose.id != "fulfil-R-17"
-            || p.purpose.revision != 1
-            || (manager.is_none() && subject != "user/ana")
+            || !self.in_scope(p)
+            || (manager.is_none() && subject != self.customer())
             || (attempt.starts_with("mandate:") && manager.is_none())
             || sources
                 .iter()
@@ -689,6 +695,7 @@ impl Authority {
         let results: Vec<_> = records.iter().map(|r| r["result"].clone()).collect();
         let result = combine(&results);
         let may_request = active
+            && self.scope.is_none()
             && !attempt.starts_with("mandate:")
             && !self.personal
             && !service

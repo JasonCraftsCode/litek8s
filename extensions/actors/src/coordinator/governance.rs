@@ -136,7 +136,7 @@ fn pending_review<'a>(
 fn review_input(s: &Site<'_>, c: &Caller, p: &Pending) -> Result<Value> {
     // This site has precisely one editable action family. Bind the catalog's
     // existing reviewer check to the exact change rather than an action vote.
-    let operation = crate::rehearsal::proposal(&verify_cases(CASES)?["fixture"])?;
+    let operation = s.a.catalog_probe()?;
     Ok(s.a.policy_input(
         &operation,
         &p.author,
