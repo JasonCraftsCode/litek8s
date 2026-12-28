@@ -13,6 +13,7 @@ mod oversight_grants;
 pub(crate) use issuer::Proof;
 mod policies;
 mod succession;
+pub mod watch;
 use crate::{
     api::{self, Caller},
     contract::{CASES, Proposal, digest, verify_cases},

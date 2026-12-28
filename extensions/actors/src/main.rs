@@ -23,6 +23,8 @@ struct Config {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Watch one reviewed assignment through the private management interface.
+    Supervise(Config),
     /// Check fixture and schema integrity. Does not open a journal.
     Contract,
     /// Run both policy catalogs, all harness fixtures and the scripted D1–D4 pilot.
@@ -138,6 +140,7 @@ fn main() -> Result<()> {
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn run() -> Result<()> {
     let output = match Args::parse().command {
+        Command::Supervise(cfg) => coordinator::watch::run(&cfg.config).await?,
         Command::Contract => {
             let suite = contract::verify_cases(contract::CASES)?;
             json!({"version":suite["version"],"cases":suite["cases"].as_array().unwrap().len()})

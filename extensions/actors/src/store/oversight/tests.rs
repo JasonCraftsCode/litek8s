@@ -32,6 +32,8 @@ fn setup(path: &Path) -> Result<(Journal, Workload)> {
         proposed_at: 0,
         deadline: 300,
         binding: "test".into(),
+        nonce: "test".into(),
+        reason_digest: "test".into(),
         basis: authority.oversight_basis(1)?,
         digest: "test".into(),
     };

@@ -192,6 +192,9 @@ impl Coordinator {
             }
             if g.fields.contains("reason") {
                 item["reasonCode"] = e["reasonCode"].clone();
+                if e["source"] == "denials" {
+                    item["transferRef"] = json!(digest(&(&g.id, g.revision, &e["transfer"]))?);
+                }
             }
             items.push(item);
         }
