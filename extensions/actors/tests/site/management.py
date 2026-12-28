@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Start and interrupt a disposable management binary on loopback. No cluster."""
+import argparse
+import hashlib
+import http.client
+import json
+import os
+import socket
+import ssl
+import subprocess
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+ORIGIN = "https://client.example"
+TENANT = "shop-8"
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+class Trial:
+    def __init__(self, binary, root):
+        require(ssl.HAS_TLSv1_3, "management trial requires Python linked with TLS 1.3 support")
+        self.root = root
+        self.binary = binary
+        self.env = {"HOME": str(root), "KUBECONFIG": str(root / "empty"), "PATH": os.environ["PATH"]}
+        (root / "empty").touch()
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.port = sock.getsockname()[1]
+        host = f"127.0.0.1:{self.port}"
+        self.pins = {}
+        self.contexts = {}
+        self.openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                     "-keyout", "ca.key", "-out", "ca.pem", "-subj", "/CN=trial")
+        self.certificate("server", 1, "serverAuth")
+        for n, (name, role) in enumerate([("ops", "operator"), ("mira", "owner"),
+                                          ("ana", "requester"), ("lee", "reviewer"),
+                                          ("unassigned", "human")], 2):
+            self.enroll(name, role, n)
+        self.transport = {"purpose": "management", "listen": host, "serverCert": "server.pem",
+                          "serverKey": "server.key", "clientCa": "ca.pem", "allowedHosts": [host],
+                          "allowedOrigins": [ORIGIN], "enrollmentDb": "enrollment.db"}
+        self.configure()
+        self.site = {"tenant": TENANT, "profile": "management", "tlsConfig": "tls.json",
+                     "database": "journal.db", "engine": "cedar"}
+        (root / "site.json").write_text(json.dumps(self.site))
+
+    def openssl(self, *args):
+        return subprocess.run(["openssl", *args], cwd=self.root, capture_output=True,
+                              timeout=15, check=True).stdout
+
+    def certificate(self, name, serial, usage):
+        self.openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", name + ".key",
+                     "-out", "req.csr", "-subj", "/CN=" + name)
+        (self.root / "ext").write_text("basicConstraints=critical,CA:FALSE\n"
+                                       "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=" + usage + "\n")
+        self.openssl("x509", "-req", "-in", "req.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
+                     "-set_serial", str(serial), "-days", "1", "-extfile", "ext", "-out", name + ".pem")
+
+    def enroll(self, name, role, serial):
+        self.certificate(name, serial, "clientAuth")
+        der = self.openssl("x509", "-in", name + ".pem", "-outform", "DER")
+        self.pins[name] = {"tenant": TENANT, "subject": "user/" + name, "role": role,
+                           "verifiedAt": int(time.time()), "sha256": hashlib.sha256(der).hexdigest()}
+        ctx = ssl.create_default_context(cafile=str(self.root / "ca.pem"))
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.load_cert_chain(self.root / (name + ".pem"), self.root / (name + ".key"))
+        self.contexts[name] = ctx
+
+    def configure(self):
+        self.transport["identities"] = list(self.pins.values())
+        (self.root / "tls.json").write_text(json.dumps(self.transport))
+
+    def request(self, user, path, data=None, expected=200):
+        headers = {"Content-Type": "application/json"}
+        if path == "/mcp":
+            headers.update({"Origin": ORIGIN, "MCP-Protocol-Version": "2025-06-18",
+                            "Accept": "application/json, text/event-stream"})
+        else:
+            path = "/v1alpha1/" + path
+        conn = http.client.HTTPSConnection("127.0.0.1", self.port, timeout=6, context=self.contexts[user])
+        try:
+            conn.request("GET" if data is None else "POST", path,
+                         None if data is None else json.dumps(data), headers)
+            response = conn.getresponse()
+            require(response.status == expected, f"{user} {path} returned {response.status}, wanted {expected}")
+            require(response.getheader("cache-control") == "no-store", "missing cache control")
+            return json.loads(response.read(1024 * 1024))
+        finally:
+            conn.close()
+
+    def tool(self, name, args):
+        message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                   "params": {"name": name, "arguments": args}}
+        result = self.request("ana", "/mcp", message)["result"]
+        require(not result.get("isError"), "MCP request refused")
+        return result["structuredContent"]
+
+    def check(self, expect_success):
+        result = subprocess.run([self.binary, "preflight", "--config", "site.json"],
+                                cwd=self.root, env=self.env, timeout=10, capture_output=True)
+        require((result.returncode == 0) == expect_success, "unexpected preflight result")
+        return json.loads(result.stdout) if expect_success else None
+
+    @contextmanager
+    def started(self):
+        process = subprocess.Popen([self.binary, "coordinator", "--config", "site.json"],
+                                   env=self.env, cwd=self.root)
+        try:
+            for _ in range(100):
+                require(process.poll() is None, "coordinator stopped")
+                try:
+                    settings = self.request("ops", "integrations")
+                    break
+                except ConnectionRefusedError:
+                    time.sleep(0.05)
+            else:
+                raise RuntimeError("coordinator did not start")
+            yield settings
+            require(process.poll() is None, "unexpected coordinator exit")
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=10)
+
+    def run(self):
+        preview = self.check(True)
+        require(not list(self.root.glob("*.db*")), "preflight wrote state")
+        with self.started() as info:
+            require(not info["dispatch"] and not info["permissions"] and
+                    all(info[k] == v for k, v in preview.items()), "unexpected integration")
+            invite = self.request("ops", "invitations", {"subject": "user/mira"})
+            self.request("mira", "invitations/accept", {"token": invite["token"]})
+            for actor in ["agent/support", "service/inventory", "service/stock"]:
+                staged = self.request("ops", "actors", {"actor": actor, "owner": "user/mira",
+                                                       "requestKey": actor}, 202)
+                self.request("mira", f"ownership/{staged['id']}/accept", {"revision": staged["revision"]})
+            self.request("unassigned", "requests", expected=403)
+            proposal = {"requestKey": "west", "action": "inventory.reserve@1",
+                        "target": {"order": "R-17", "revision": 6, "warehouse": "West"},
+                        "arguments": {"sku": "SKU-42", "quantity": 3},
+                        "purpose": {"id": "fulfil-R-17", "revision": 1}}
+            pending = self.tool("operation_propose", proposal)
+            require(pending["status"] == "pending", "missing review")
+            key = pending["operationId"]
+            path = "requests/" + key
+            review = self.request("lee", path)
+            vote = {"revision": review["revision"], "digest": review["digest"], "decision": "approve"}
+            self.request("ana", path + "/decisions", vote, 403)
+            self.request("lee", path + "/decisions", vote)
+        self.transport["serverKey"] = "ana.key"
+        self.configure()
+        self.check(False)
+        self.transport["serverKey"] = "server.key"
+        self.contexts["old"] = self.contexts["lee"]
+        self.enroll("lee", "reviewer", 7)
+        self.configure()
+        with self.started():
+            self.request("old", path, expected=403)
+            self.request("lee", path)
+            op = self.tool("operation_get", {"id": key})
+            require(op["status"] == "approved" and op["digest"] == review["digest"] and
+                    not any(op["balances"].values()) and not op["receipts"], "restart altered review or charged")
+            self.request("ana", "runs/" + key + "/cancel", {"revision": op["revision"]})
+        with self.started():
+            require(self.tool("operation_get", {"id": key})["status"] == "cancelled", "lost cancellation")
+            require(self.request("ops", "events?cursor=0")["items"], "no audit evidence")
+        return {"profile": "management", "engine": "cedar", "starts": 3, "claims": 0,
+                "rotation": "old pin refused", "status": "cancelled"}
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="actors-management-") as folder:
+        print(json.dumps(Trial(args.binary.resolve(strict=True), Path(folder)).run()))

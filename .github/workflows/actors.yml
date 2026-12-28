@@ -23,6 +23,9 @@ jobs:
       CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -54,6 +57,8 @@ jobs:
           if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != actors-v"$version" ]]; then exit 1; fi
           docker build --platform "linux/$arch" --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "litek8s-actors:$version" .
           docker run --rm --read-only --network none "litek8s-actors:$version" contract
+          docker run --rm --read-only --network none --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=1777,size=64m "litek8s-actors:$version" rehearse > /dev/null
+          python3 tests/site/management.py "$bin"
           docker save "litek8s-actors:$version" | gzip -n > "dist/actors-$arch.tar.gz"
           (cd dist && sha256sum litek8s-actors-* actors-*.tar.gz > SHA256SUMS)
       - if: runner.os == 'Linux' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/actors-v'))
