@@ -1,0 +1,13 @@
+{
+  "program": "accounting-bench",
+  "sha256": "7d1a0a65a7632f2aec7eea6e27bcaacc7516214a23ea70227315c80ea8af8f67",
+  "profile": "release",
+  "optimization": "3",
+  "debugAssertions": false,
+  "test": false,
+  "start": 1798484434.091001,
+  "machine": "x86_64",
+  "kernel": "7.3.9-300.fc45.x86_64",
+  "end": 1798484752.2277327,
+  "exit": 0
+}

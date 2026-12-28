@@ -1,0 +1,32 @@
+{
+  "timeline": {
+    "profile": "release",
+    "optLevel": "3",
+    "debugAssertions": false,
+    "sha256": "3cf80ed2ce6d663685362fa1843eabc0de87a9d97f01eafe759b68b26a4320cd"
+  },
+  "site-verifier": {
+    "profile": "release",
+    "optLevel": "3",
+    "debugAssertions": false,
+    "sha256": "876c7bb5a1221bcdac08c7b8441e09989af1f616afc94c73f9b3018f9baad07f"
+  },
+  "helm-adapter": {
+    "profile": "release",
+    "optLevel": "3",
+    "debugAssertions": false,
+    "sha256": "4662000c2d97ce8a5040573cedaec52c51780d40cbb130ef99a681eba25d994a"
+  },
+  "notify": {
+    "profile": "release",
+    "optLevel": "3",
+    "debugAssertions": false,
+    "sha256": "4bc9c7967287e326ca4575c36e28da00b5a78d4b10a92f256cafa8eb6f52c482"
+  },
+  "litek8s-actors": {
+    "profile": "release",
+    "optLevel": "3",
+    "debugAssertions": false,
+    "sha256": "12046c5e5a8ac18863da10077d877d1570637bdaa0f5338bc51f63c79187ecd4"
+  }
+}

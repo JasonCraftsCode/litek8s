@@ -1,0 +1,9 @@
+{
+  "version": "1.8.1",
+  "git_revision": "b22a72a024a29699b559ea8df2deb32c7bcb4ccf",
+  "rust_version": "1.100.0",
+  "build_profile": "release",
+  "build_target": "x86_64-unknown-linux-musl",
+  "crypto_backend": "aws-lc-rs",
+  "crypto_fips": false
+}

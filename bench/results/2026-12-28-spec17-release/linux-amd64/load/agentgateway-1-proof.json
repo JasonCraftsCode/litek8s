@@ -1,0 +1,13 @@
+{
+  "program": "connector",
+  "sha256": "6506e13c4415ff439da675a1addfc269b9523231860a4338ea2d75a74dfec939",
+  "profile": "release",
+  "optimization": "3",
+  "debugAssertions": false,
+  "test": true,
+  "start": 1798483829.5406537,
+  "machine": "x86_64",
+  "kernel": "7.3.9-300.fc45.x86_64",
+  "end": 1798484131.9813569,
+  "exit": 0
+}

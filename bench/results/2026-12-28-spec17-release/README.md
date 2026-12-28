@@ -1,6 +1,6 @@
 # Spec 17 · Optimized release benchmarks
 
-[Español](README.es.md) · [Linux arm64](linux-arm64/README.md)
+[Español](README.es.md) · [Linux arm64](linux-arm64/README.md) · [Fedora x86_64 · Jobs](linux-amd64/jobs/README.md)
 
 The [Spec 17a targets](../../../docs/specs/17a-actor-implementation.md#proposed-engineering-targets) allow 64 MiB for the coordinator, runner, connector and whole gateway. The protected deployment also needs a signing bridge and an independent verifier. Use the six-process figure to budget the extension and the seven-process figure when also running the synthetic inventory application. There is no double counting of Agentgateway.
 

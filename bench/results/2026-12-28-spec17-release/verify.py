@@ -3,6 +3,7 @@
 import json
 import sys
 import tarfile
+from collections import Counter
 from hashlib import sha256
 from math import isclose
 from pathlib import Path
@@ -196,6 +197,77 @@ def arm64():
     return result
 
 
+def fedora_builds(folder):
+    proof = read(folder / "builds-proof.json")
+    pins = read(folder / "builds.json")
+    live = read(folder / "verified.json")
+    require(proof["project"]["inputs"] == builds.digest(folder / "manifest.sha256")
+            and proof["project"]["actor"] == "0abdafee602187344a9c127e8ed54c764b5a95d2"
+            and proof["coreProfile"] == "release" and proof["mixed"] is False, "wrong Fedora source or profile")
+    for key in ("coreArtifacts", "shimArtifacts", "cargoArtifacts"):
+        for exe in proof[key]:
+            name, p = exe["target"], exe["profile"]
+            require(p["opt_level"] in builds.OPT_LEVELS and p["debug_assertions"] is False
+                    and exe["sha256"] == live[name]["sha256"], f"unverified {name}")
+            if key == "cargoArtifacts":
+                require(exe["actorsOptimizedReleaseCfg"] and exe["sha256"] == pins[name]["sha256"],
+                        f"invalid optimization record for {name}")
+    require(live["agentgateway-linux-amd64"]["sha256"] == builds.GATEWAY["x86_64"]
+            and read(folder / "agentgateway-release.json")["build_profile"] == "release", "gateway mismatch")
+    return pins
+
+
+def fedora_trial(path, report, pins):
+    name = path.name.split(".")[0]
+    with tarfile.open(path, "r:xz") as archive:
+        files = {m.name.removeprefix(name + "/"): archive.extractfile(m).read() for m in archive if m.isfile()}
+    for line in files["checksums.txt"].decode().splitlines():
+        digest, key = line.split("  ", 1)
+        require(sha256(files[key]).hexdigest() == digest, f"damaged {key}")
+    prefix = f"results/{name}/results/"
+    raw = {k.removeprefix(prefix): data for k, data in files.items() if k.startswith(prefix)}
+    timeline = [json.loads(line) for line in raw["timeline.jsonl"].splitlines()]
+    require(timeline[0]["cpus"] == 4 and timeline[-1]["step"] == "removed", "missing removal")
+    for phase in ("idle", "post"):
+        data = json.loads(raw[phase + ".json"])
+        require(data["machine"] == "x86_64" and data["profile"] == "trusted-http-adapter", "invalid site")
+        check_builds(data["builds"], data["machine"], pins)
+        values = window(data, 300, data["builds"], timeline[0]["hz"])
+        groups = report[phase]["roles"]
+        totals = {"coordinator_runner": "coordinatorRunnerMedianPssKiB", "four": "fourRoleMedianPssKiB",
+                  "extension": "extensionMedianPssKiB", "site": "medianPssKiB"}
+        for k, key in totals.items():
+            require(groups[k]["medianKiB"] == values[key], f"{name} {phase} {k} median")
+        for k, pss in values["medianByRoleKiB"].items():
+            cpu = values["corePercentByRole"][k] + values["reapedChildCorePercentByRole"][k]
+            require(groups[k]["medianKiB"] == pss and groups[k]["peakKiB"] == values["peakByRoleKiB"][k]
+                    and compare(cpu, groups[k]["cpuOneCoreWithReapedPct"]), f"{name} {phase} {k} sample")
+    outcomes = {t["attempt"]: "cleaned/" + t["outcome"] for t in json.loads(raw["transitions.json"])
+                if t["phase"] == "cleaned"}
+    require(len(outcomes) == 26, f"{name} incomplete cleanup")
+    for wave, n in (("lookup", 1), ("wave5", 5), ("wave20", 20)):
+        clients = json.loads(raw[wave + "-client.json"])
+        require(len(clients) == n and all(c["selfReviewRefused"] for c in clients), "incomplete wave")
+        require(Counter(outcomes[c["attempt"]] for c in clients) == report[wave]["outcomes"], "outcome mismatch")
+    return Counter(outcomes.values())
+
+
+def fedora_jobs():
+    folder = ROOT / "linux-amd64"
+    pins = fedora_builds(folder / "builds")
+    results = read(folder / "jobs/summary.json")
+    totals = Counter()
+    for i, trial in enumerate(results["trials"], start=1):
+        totals.update(fedora_trial(folder / f"jobs/trial{i}.tar.xz", trial, pins))
+    require(sum(totals.values()) == 78 and totals == results["combinedOutcomes"], "incomplete Job trials")
+    for phase in ("idle", "post"):
+        for k in results["trials"][0][phase]["roles"]:
+            for field in ("medianKiB", "peakKiB", "cpuOneCoreWithReapedPct"):
+                observed = median(t[phase]["roles"][k][field] for t in results["trials"])
+                require(compare(observed, results["medianAcrossRuns"][f"{phase}.roles.{k}.{field}"]),
+                        f"wrong {phase} aggregate for {k}")
+
+
 def verify_inventory():
     files = {p.relative_to(ROOT).as_posix(): sha256(p.read_bytes()).hexdigest()
              for p in ROOT.rglob("*") if p.is_file() and p.name != "SHA256SUMS" and "__pycache__" not in p.parts}
@@ -209,3 +281,5 @@ if __name__ == "__main__":
     verify_inventory()
     require(compare(arm64(), read(ROOT / "linux-arm64/summary.json")), "arm64 summary mismatch")
     print("Verified three arm64 installations and nine five-minute load runs")
+    fedora_jobs()
+    print("Verified three x86_64 installations and 78 Job outcomes")
