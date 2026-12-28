@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -30,15 +30,21 @@ pub struct Intent {
     pub projected_micros: u64,
 }
 
-/// The session owns only scoped, ephemeral test identities. The caller must
-/// pin an independent reviewer and host key, never keys from a request.
-pub struct Publisher<'a> {
-    repo: &'a Disposable,
+/// This authority belongs to the disposable remote for its entire lifetime.
+/// It is never serialized to the worker or the SQLite operation journal.
+pub(super) struct Identities {
     reviewer: String,
     reviewer_key: VerifyingKey,
     supervisor: VerifyingKey,
     connector: SigningKey,
     forge: Forge,
+}
+
+/// The caller pins an independent reviewer and host key. Reconnecting must
+/// preserve all three roles and can never rotate them from a request.
+pub struct Publisher<'a> {
+    repo: &'a Disposable,
+    identities: &'a Identities,
     drop_write_replies: bool,
 }
 
@@ -56,40 +62,34 @@ impl<'a> Publisher<'a> {
                 && !supervisor.is_weak(),
             "distinct_review_required"
         );
-        let connector = ephemeral()?;
-        let forge = Forge::new(connector.verifying_key())?;
-        let session = Self {
-            repo,
-            reviewer,
-            reviewer_key,
-            supervisor,
-            connector,
-            forge,
-            drop_write_replies: false,
+        let identities = if let Some(roles) = repo.publication.get() {
+            roles
+        } else {
+            let connector = ephemeral()?;
+            let forge = Forge::new(connector.verifying_key())?;
+            repo.publication.get_or_init(|| Identities {
+                reviewer: reviewer.clone(),
+                reviewer_key,
+                supervisor,
+                connector,
+                forge,
+            })
         };
-        let db = session.db()?;
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS operations(
-            operation TEXT PRIMARY KEY, approval TEXT UNIQUE NOT NULL, expected BLOB NOT NULL,
-            receipt BLOB, reserved INTEGER NOT NULL CHECK(reserved>0)
-        ) STRICT;
-        CREATE TABLE IF NOT EXISTS revoked (grant_id TEXT PRIMARY KEY) STRICT;",
-        )?;
-        Ok(session)
-    }
-
-    fn db(&self) -> Result<Connection> {
-        let db = Connection::open(self.repo.git.root().join("publication.sqlite"))?;
-        db.pragma_update(None, "synchronous", "FULL")?;
-        Ok(db)
+        ensure!(
+            identities.reviewer == reviewer
+                && identities.reviewer_key == reviewer_key
+                && identities.supervisor == supervisor,
+            "publication_identity_changed"
+        );
+        Ok(Self {
+            repo,
+            identities,
+            drop_write_replies: false,
+        })
     }
 
     pub fn revoke(&self) -> Result<()> {
-        self.db()?.execute(
-            "INSERT OR IGNORE INTO revoked VALUES(?)",
-            [&self.repo.grant],
-        )?;
-        Ok(())
+        self.repo.revoke()
     }
 
     pub fn preview(
@@ -102,7 +102,8 @@ impl<'a> Publisher<'a> {
         now: i64,
     ) -> Result<Intent> {
         ensure!(
-            self.reviewer != review.binding.owner && self.reviewer != review.binding.actor,
+            self.identities.reviewer != review.binding.owner
+                && self.identities.reviewer != review.binding.actor,
             "ineligible_reviewer"
         );
         let regenerated = self.repo.stage(review, now, candidate.patch.clone())?;
@@ -116,7 +117,7 @@ impl<'a> Publisher<'a> {
                 && build.expires_at <= review.binding.expires_at,
             "unreviewed_change"
         );
-        let test = build.verify(report, &self.supervisor, now)?;
+        let test = build.verify(report, &self.identities.supervisor, now)?;
         let mut target = Target {
             repository: candidate.repository.clone(),
             base: candidate.base.clone(),
@@ -142,7 +143,7 @@ impl<'a> Publisher<'a> {
             operation: target.operation()?,
             target,
             base_branch: "refs/heads/main".into(),
-            reviewer: self.reviewer.clone(),
+            reviewer: self.identities.reviewer.clone(),
             expires_at: build.expires_at,
             report: digest(&test)?,
             downstream_ci: vec![],
@@ -154,15 +155,24 @@ impl<'a> Publisher<'a> {
     }
 
     fn settled(&self, operation: &str) -> Result<Option<Signed<Receipt>>> {
-        let bytes: Option<Vec<u8>> = self
+        let row: Option<(Vec<u8>, Vec<u8>)> = self
+            .repo
             .db()?
             .query_row(
-                "SELECT receipt FROM operations WHERE operation=? AND receipt IS NOT NULL",
+                "SELECT expected,receipt FROM operations WHERE operation=? AND receipt IS NOT NULL",
                 [operation],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        bytes.map(|b| Ok(serde_json::from_slice(&b)?)).transpose()
+        let Some((expected, bytes)) = row else {
+            return Ok(None);
+        };
+        let proof: Signed<Receipt> = serde_json::from_slice(&bytes)?;
+        self.identities
+            .forge
+            .verify_receipt(&proof, &serde_json::from_slice(&expected)?)?;
+        ensure!(proof.payload.operation == operation, "wrong_issue");
+        Ok(Some(proof))
     }
 
     /// A durable issue spends the approval exactly once. The branch and PR
@@ -178,7 +188,7 @@ impl<'a> Publisher<'a> {
     ) -> Result<Signed<Receipt>> {
         let action = approval.payload.target.action;
         let intent = self.preview(review, candidate, build, report, action, now)?;
-        approval.verify(APPROVAL_DOMAIN, &self.reviewer_key)?;
+        approval.verify(APPROVAL_DOMAIN, &self.identities.reviewer_key)?;
         ensure!(
             digest(&approval.payload)? == digest(&intent)?,
             "intent_changed"
@@ -193,19 +203,15 @@ impl<'a> Publisher<'a> {
             },
         };
         {
-            let mut db = self.db()?;
+            let mut db = self.repo.db()?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            ensure!(
-                !tx.prepare("SELECT 1 FROM revoked WHERE grant_id=?")?
-                    .exists([&self.repo.grant])?,
-                "grant_revoked"
-            );
+            self.repo.active(&tx)?;
             let held: i64 = tx.query_row(
                 "SELECT coalesce(sum(reserved),0) FROM operations",
                 [],
                 |r| r.get(0),
             )?;
-            let test = build.verify(report, &self.supervisor, now)?;
+            let test = build.verify(report, &self.identities.supervisor, now)?;
             let total = u64::try_from(held)?
                 .checked_add(intent.projected_micros)
                 .and_then(|n| n.checked_add(test.payload.cost_micros))
@@ -231,23 +237,29 @@ impl<'a> Publisher<'a> {
         lookup: bool,
         lose_reply: bool,
     ) -> Result<Signed<Receipt>> {
-        let proof = self
-            .forge
-            .call(self.repo, &self.connector, expected, lookup, lose_reply)?;
+        let proof = self.identities.forge.call(
+            self.repo,
+            &self.identities.connector,
+            expected,
+            lookup,
+            lose_reply,
+        )?;
         let bytes = serde_jcs::to_vec(&proof)?;
-        ensure!(self.db()?.execute(
+        ensure!(self.repo.db()?.execute(
             "UPDATE operations SET receipt=?1 WHERE operation=?2 AND (receipt IS NULL OR receipt=?1)",
             params![bytes,&proof.payload.operation])?==1,"conflicting_receipt");
         Ok(proof)
     }
 
     pub fn reconcile(&self, operation: &str) -> Result<Signed<Receipt>> {
-        let bytes: Vec<u8> = self.db()?.query_row(
+        let bytes: Vec<u8> = self.repo.db()?.query_row(
             "SELECT expected FROM operations WHERE operation=?",
             [operation],
             |r| r.get(0),
         )?;
-        self.dispatch(serde_json::from_slice(&bytes)?, true, false)
+        let expected: Receipt = serde_json::from_slice(&bytes)?;
+        ensure!(expected.operation == operation, "wrong_issue");
+        self.dispatch(expected, true, false)
     }
 }
 
@@ -261,15 +273,18 @@ pub(super) fn simulate_lost_responses(
     now: i64,
 ) -> Result<Value> {
     let reviewer = ephemeral()?;
-    let mut publisher = Publisher::new(
-        repo,
-        "user/fixture-reviewer".into(),
-        reviewer.verifying_key(),
-        supervisor,
-    )?;
-    publisher.drop_write_replies = true;
+    let connect = || {
+        Publisher::new(
+            repo,
+            "user/fixture-reviewer".into(),
+            reviewer.verifying_key(),
+            supervisor,
+        )
+    };
     let mut events = Vec::new();
     for action in [Action::CreateBranch, Action::OpenPullRequest] {
+        let mut publisher = connect()?;
+        publisher.drop_write_replies = true;
         let intent = publisher.preview(review, candidate, build, report, action, now)?;
         let approval = Signed::issue(intent, APPROVAL_DOMAIN, &reviewer)?;
         let error = publisher
@@ -279,6 +294,8 @@ pub(super) fn simulate_lost_responses(
             error.to_string() == "response_lost",
             "disposable_write_failed: {error}"
         );
+        // Lose the entire client session before a fresh one performs lookup.
+        let publisher = connect()?;
         let operation = &approval.payload.operation;
         ensure!(
             publisher.settled(operation)?.is_none(),
@@ -287,7 +304,7 @@ pub(super) fn simulate_lost_responses(
         let proof = publisher.reconcile(operation)?;
         events.push(
             json!({"intent":approval.payload,"approval":proof.payload.approval,
-            "response":"lost","reconciled":proof}),
+            "response":"lost","freshLookupSession":true,"reconciled":proof}),
         );
     }
     let refs = repo.git.run(

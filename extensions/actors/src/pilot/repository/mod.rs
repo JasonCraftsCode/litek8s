@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    sync::OnceLock,
 };
 
 /// The coordinator resolves this grant from the current authenticated owner.
@@ -51,6 +52,8 @@ pub struct Disposable {
     repository: String,
     base: String,
     grant: String,
+    // Test identities remain with the private remote across client loss.
+    publication: OnceLock<publication::Identities>,
 }
 
 impl Disposable {
@@ -85,12 +88,57 @@ impl Disposable {
         getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("repository_entropy"))?;
         let repository = hex::encode(nonce);
         let grant = digest(&(&repository, &base, review))?;
+        let db = rusqlite::Connection::open(git.root().join("publication.sqlite"))?;
+        db.pragma_update(None, "synchronous", "FULL")?;
+        db.execute_batch(
+            "CREATE TABLE authorization(
+                grant_id TEXT PRIMARY KEY, revoked INTEGER NOT NULL CHECK(revoked IN (0,1))
+            ) STRICT;
+            CREATE TABLE operations(
+                operation TEXT PRIMARY KEY, approval TEXT UNIQUE NOT NULL, expected BLOB NOT NULL,
+                receipt BLOB, reserved INTEGER NOT NULL CHECK(reserved>0)
+            ) STRICT;",
+        )?;
+        db.execute("INSERT INTO authorization VALUES (?,0)", [&grant])?;
         Ok(Self {
             git,
+            publication: OnceLock::new(),
             repository,
             base,
             grant,
         })
+    }
+
+    fn db(&self) -> Result<rusqlite::Connection> {
+        // Never recreate a lost journal with a fresh grant or empty holds.
+        let db = rusqlite::Connection::open_with_flags(
+            self.git.root().join("publication.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        db.pragma_update(None, "synchronous", "FULL")?;
+        Ok(db)
+    }
+
+    fn active(&self, db: &rusqlite::Connection) -> Result<()> {
+        ensure!(
+            db.prepare("SELECT 1 FROM authorization WHERE grant_id=? AND revoked=0")?
+                .exists([&self.grant])?,
+            "grant_revoked"
+        );
+        Ok(())
+    }
+
+    /// Fence snapshot reads, candidate creation and new publications together.
+    /// Read-only recovery for an already issued operation remains available.
+    pub fn revoke(&self) -> Result<()> {
+        ensure!(
+            self.db()?.execute(
+                "UPDATE authorization SET revoked=1 WHERE grant_id=?",
+                [&self.grant]
+            )? == 1,
+            "missing_authorization"
+        );
+        Ok(())
     }
 
     fn check(&self, current: &Review, now: i64) -> Result<()> {
@@ -99,6 +147,7 @@ impl Disposable {
                 && digest(&(&self.repository, &self.base, current))? == self.grant,
             "review_stale"
         );
+        self.active(&self.db()?)?;
         ensure!(self.git.tip(MAIN)? == self.base, "base_changed");
         Ok(())
     }
@@ -109,6 +158,7 @@ impl Disposable {
         for name in &current.readable {
             files.insert(name.clone(), self.git.file(&self.base, name)?);
         }
+        self.check(current, now)?;
         Workspace::new(&current.binding, files)
     }
 

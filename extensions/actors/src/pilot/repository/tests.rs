@@ -107,6 +107,7 @@ fn drops_both_responses_and_opens_one_pull_request() -> Result<()> {
     assert_eq!(events.len(), 2);
     for event in events {
         assert_eq!(event["response"], "lost");
+        assert_eq!(event["freshLookupSession"], true);
         assert_eq!(
             event["intent"]["operation"],
             event["reconciled"]["payload"]["operation"]
@@ -295,5 +296,96 @@ fn fake_forge_rejects_an_unenrolled_connector() -> Result<()> {
             .is_err()
     );
     assert!(repo.git.tip(&target.branch).is_err());
+    Ok(())
+}
+
+#[test]
+fn revoked_review_fences_reads_edits_and_preview_across_reconnect() -> Result<()> {
+    let (repo, review, patch, now) = setup()?;
+    let candidate = repo.stage(&review, now, patch.clone())?;
+    let (build, host, test) = evidence::simulated(&candidate, &review, now)?;
+    let report = serde_json::to_vec(&test)?;
+    let reviewer = evidence::ephemeral()?;
+    let connect = |name: &str, key, host| Publisher::new(&repo, name.into(), key, host);
+    let owner = reviewer.verifying_key();
+    let supervisor = host.verifying_key();
+    connect("user/reviewer", owner, supervisor)?.revoke()?;
+    let client = connect("user/reviewer", owner, supervisor)?;
+    assert!(connect("user/other", owner, supervisor).is_err());
+    let invalid = evidence::ephemeral()?.verifying_key();
+    assert!(connect("user/reviewer", invalid, supervisor).is_err());
+    assert!(connect("user/reviewer", owner, invalid).is_err());
+    assert!(repo.snapshot(&review, now).is_err());
+    assert!(repo.stage(&review, now, patch).is_err());
+    assert!(
+        client
+            .preview(
+                &review,
+                &candidate,
+                &build,
+                &report,
+                Action::CreateBranch,
+                now
+            )
+            .is_err()
+    );
+    fs::remove_file(repo.git.root().join("publication.sqlite"))?;
+    assert!(repo.snapshot(&review, now).is_err());
+    assert!(!repo.git.root().join("publication.sqlite").exists());
+    Ok(())
+}
+
+#[test]
+fn altered_cached_receipt_is_rejected_before_pull_request_issue() -> Result<()> {
+    let (repo, review, patch, now) = setup()?;
+    let candidate = repo.stage(&review, now, patch)?;
+    let (build, host, test) = evidence::simulated(&candidate, &review, now)?;
+    let report = serde_json::to_vec(&test)?;
+    let reviewer = evidence::ephemeral()?;
+    let connect = || {
+        Publisher::new(
+            &repo,
+            "user/reviewer".into(),
+            reviewer.verifying_key(),
+            host.verifying_key(),
+        )
+    };
+    let mut proof = {
+        let session = connect()?;
+        let intent = session.preview(
+            &review,
+            &candidate,
+            &build,
+            &report,
+            Action::CreateBranch,
+            now,
+        )?;
+        let signed = Signed::issue(intent, APPROVAL_DOMAIN, &reviewer)?;
+        session.send(&review, &candidate, &build, &report, &signed, now)?
+    };
+    let client = connect()?;
+    let operation = &proof.payload.operation;
+    assert_eq!(client.reconcile(operation)?.payload, proof.payload);
+    proof.signature = "0".repeat(128);
+    let db = repo.db()?;
+    db.execute(
+        "UPDATE operations SET receipt=?1 WHERE operation=?2",
+        rusqlite::params![serde_json::to_vec(&proof)?, operation],
+    )?;
+    assert!(
+        client
+            .preview(
+                &review,
+                &candidate,
+                &build,
+                &report,
+                Action::OpenPullRequest,
+                now
+            )
+            .is_err()
+    );
+    let count: i64 = db.query_row("SELECT count(*) FROM operations", [], |row| row.get(0))?;
+    assert_eq!(count, 1);
+    assert!(repo.git.tip("refs/actors/pull-requests/1").is_err());
     Ok(())
 }

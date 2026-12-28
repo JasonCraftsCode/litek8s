@@ -25,7 +25,7 @@ The tests require Git in an absolute PATH directory. On Linux, `sha256sum` also 
 | D3 | The runtime verifier checks staged dependency bytes, host signature, exact assignment and recipient, lease, cancellation, resource bounds and destruction. This command uses fixture inputs and an ephemeral simulated supervisor. It never runs the test recipe. |
 | D4 | A simulated reviewer signs separate intentions for creating a branch and opening a pull request. SQLite records each single-use approval before dispatch. A private authenticated stream connects the client to a local test forge. Git checks the expected refs and records each effect and receipt atomically. The test drops both responses and performs separate read-only receipt lookups. |
 
-The result must contain `publication.pullRequests = 1`, two distinct operations with `response = lost`, `livePublication = false` and `projectCodeExecuted = false`. A missing receipt leaves its issue and charge reservation in place. The command destroys the temporary repository, forge and journal on normal return. The journal survives connection loss within this trial. Production restart recovery, external pull requests, CI, merge and deployment are outside this connector.
+The result must contain `publication.pullRequests = 1`, two distinct operations with `response = lost`, `livePublication = false` and `projectCodeExecuted = false`. A missing receipt leaves its issue and charge reservation in place. The command destroys the temporary repository, forge and journal on normal return. Every lookup uses a fresh publisher session with the same reviewer, supervisor and forge identities. The connector rechecks the signature and exact expected operation before using a cached receipt. Revoking the review blocks snapshots, edits and new issues. Existing issues can still be reconciled. A missing journal stops access. Production restart recovery, external pull requests, CI, merge and deployment are outside this connector.
 
 ## Exercise native Pi on macOS
 
@@ -109,7 +109,7 @@ Both SDKs produced two pending reviews from eight fresh processes. Each complete
 
 ## Evidence and remaining gates
 
-On Apple arm64 with macOS 27.3.1, Git 2.54.0 passed nine repository tests. The CLI recovered both lost replies and opened one local review. Node 24.21.0 and Pi 1.12.0 passed seven SDK cases and the registry case. The review admitted four model calls, one patch and one pending request with zero test starts. The empty catalog exposed no tools. Missing tools and a wider schema admitted zero model calls. Revocation and cancellation each stopped after one admission. The command confirmed cleanup.
+On Apple arm64 with macOS 27.3.1, Git 2.54.0 passed eleven repository tests. The CLI recovered both lost replies and opened one local review. Node 24.21.0 and Pi 1.12.0 passed seven SDK cases and the registry case. The review admitted four model calls, one patch and one pending request with zero test starts. The empty catalog exposed no tools. Missing tools and a wider schema admitted zero model calls. Revocation and cancellation each stopped after one admission. The command confirmed cleanup.
 
 The sandbox probe only supports this local trial. A site still needs independent runner verification, a qualified image and isolation profile, a dedicated offline VM for arbitrary code, trusted host observations, real owner and reviewer authorization, and a separately enrolled publication connector. The results establish no production qualification, live-model quality, cost or performance ranking.
 

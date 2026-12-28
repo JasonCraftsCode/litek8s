@@ -84,6 +84,15 @@ impl Forge {
         })
     }
 
+    pub(super) fn verify_receipt(&self, proof: &Signed<Receipt>, expected: &Receipt) -> Result<()> {
+        proof.verify(RECEIPT, &self.signer.verifying_key())?;
+        ensure!(
+            &proof.payload == expected && expected.operation == expected.target.operation()?,
+            "receipt_mismatch"
+        );
+        Ok(())
+    }
+
     fn read(&self, repo: &Disposable, target: &Target) -> Result<Signed<Receipt>> {
         let oid = repo.git.tip(&target.receipt_ref()?)?;
         let bytes = repo.git.run(&["cat-file", "blob", &oid], &[], None)?;
@@ -202,8 +211,7 @@ impl Forge {
         })?;
         let proof: Signed<Receipt> =
             serde_json::from_slice(&bytes).context("invalid_forge_response")?;
-        proof.verify(RECEIPT, &self.signer.verifying_key())?;
-        ensure!(proof.payload == expected, "receipt_mismatch");
+        self.verify_receipt(&proof, &expected)?;
         Ok(proof)
     }
 }
