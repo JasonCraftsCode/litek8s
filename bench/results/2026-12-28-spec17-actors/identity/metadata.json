@@ -1,0 +1,29 @@
+{
+  "startedAt": "2026-12-28T09:11:05Z",
+  "endedAt": "2026-12-28T09:13:49Z",
+  "checkoutBase": "f9759dc83bb67fc6208cf13fae115efa45c9beae",
+  "driverRevision": "c125c6f3cfa7d3b37639c1a5a8c649d42907cd6f",
+  "cpu": "Apple Silicon, native arm64 Linux guest, 6 vCPUs",
+  "virtualization": "Colima 0.10.3, VZ, no host mounts, 8 GiB memory, 30 GiB virtual disk",
+  "rustc": "1.99.0 (b940084d7 2026-09-28)",
+  "python": "3.9.6",
+  "sourcesSha256": {
+    "extensions/actors/trials/identity/lab.py": "54ddac936c012f14d71789eec110886d4c102cc21093753d470160ebe908cf34",
+    "extensions/actors/trials/identity/cost.py": "3b45e453bbf64512757135a506fc4789901efbb38cad59c9fa51cbbc97e630a5",
+    "extensions/actors/trials/identity/probe.py": "c589da9528a8322ac2e77463ba6c3a6f2ebc9662c8bdf7c638fee2f482804509",
+    "extensions/actors/trials/identity/databases.py": "cffaf453c8d7a7c5d2c8049b66ae0e96c39929a114e46c946ba060b1d6a4143f",
+    "extensions/actors/trials/identity/wheels.txt": "e4e44cebe74dc4ce776e763dcdfdb6663dfed7566e0050fe022a7779b359cd75",
+    "extensions/actors/tests/tenants.rs": "2dbc1d6818ec57e137cf20452f4dd0a26f9edb7ca7d30b3bedf0cd7ba8dc4cd6",
+    "extensions/actors/tests/tenants/rauthy.rs": "4078dda97cf2cc617057a8fb7489a5cb63f01993dc1dfa3081c1d8e7e8d7a8c8",
+    "extensions/actors/Cargo.lock": "030004809f10aba0dd174d9d2b431d55a72a976d3a5b1b55f2180d4e149e74aa"
+  },
+  "executablesSha256": {
+    "extensions/actors/target/debug/examples/postgres-trial": "4f8a2607db97506061350607e07382bbb236906467b0d32e803d7d8dc3968390",
+    "extensions/actors/target/debug/deps/tenants-9d0bce90e7d1b9ec": "4b024fb8bfc64b0fbb79b7ab34ce845cc9d8f56500d840c1f97e1e2ccb00bca1"
+  },
+  "actorProfile": "debug builds, mTLS hybridOnly, local SQLite and separate PostgreSQL journal",
+  "rauthy": "0.38.5",
+  "hiqlite": "0.17.0",
+  "playwright": "1.55.0",
+  "method": "One serial lifecycle rehearsal with concurrent unrelated host build activity. Capture excludes Cargo build messages and the temporary Docker engine name."
+}

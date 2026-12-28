@@ -1,0 +1,9 @@
+# Mediciones del servicio opcional de identidad
+
+[English](README.md) · [Reproducción y metodología](../../../../extensions/actors/trials/identity/README.es.md#medir-el-emisor-opcional-por-separado)
+
+La [transcripción del ciclo de vida](lifecycle.txt) registra la prueba real y aislada de Rauthy 0.38.5. Los [metadatos de ejecución](metadata.json) identifican los archivos de entrada, los ejecutables medidos y el entorno. El [informe de costes](cost.json) contiene las latencias individuales, el p95 por rango más próximo, la CPU, la PSS de los procesos y la memoria máxima del contenedor. Las mediciones de `idp` abarcan Rauthy y sus componentes integrados. Las de `pg` corresponden al contenedor independiente de PostgreSQL. Ambas quedan fuera del presupuesto de los cuatro procesos del servicio de actores.
+
+Cada motor completó 20 solicitudes por método, en serie, tras las pruebas funcionales de su fase. Las latencias con contraseña y clave de acceso incluyen la automatización del navegador y PKCE. La clave de acceso utilizó un autenticador virtual. El token indicaba autenticación multifactor genérica y carecía del contexto de garantía exigido. La aprobación siguió bloqueada. El perfil deshabilita la renovación de tokens y la autorización detallada externa. No se midió el intercambio híbrido de claves en las conexiones al emisor ni a la base de datos. La API privada de actores y MCP exigieron X25519MLKEM768.
+
+El arranque integrado incluye el aprovisionamiento inicial. El arranque de PostgreSQL incluye la inicialización del clúster. La migración y los dos reinicios posteriores del emisor se registran por separado. Las observaciones de arranque incluyen los retrasos del sondeo. Se utilizó PostgreSQL local. Falta validar la modalidad administrada. Otras tareas del anfitrión físico podían afectar a los tiempos. Estas muestras breves no demuestran capacidad, superioridad entre proveedores ni aptitud para producción.

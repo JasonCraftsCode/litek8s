@@ -1,0 +1,326 @@
+{
+  "actorHost": {
+    "os": "Darwin",
+    "arch": "arm64",
+    "release": "27.3.0"
+  },
+  "docker": {
+    "version": "29.5.2",
+    "arch": "aarch64",
+    "kernel": "6.8.0-117-generic",
+    "cpus": 6,
+    "memoryBytes": 8307855360,
+    "cgroup": 2
+  },
+  "images": {
+    "rauthy": "ghcr.io/sebadob/rauthy@sha256:21d2ecaa95c5dc47f40182d427ae3c3fb8645e0241cbf9833f904e5cd529f423",
+    "postgres": "postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325",
+    "browser": "mcr.microsoft.com/playwright/python@sha256:640d578aae63cfb632461d1b0aecb01414e4e020864ac3dd45a868dc0eff3078"
+  },
+  "workload": {
+    "serialSessionsPerMethod": 20,
+    "idleSeconds": 2,
+    "percentile": "nearest rank",
+    "coldStart": "docker start through observed readiness",
+    "refresh": "unsupported in the enrolled profile",
+    "externalFineGrainedDecisions": "unsupported in the enrolled profile"
+  },
+  "hiqlite": {
+    "idle": {
+      "idp": {
+        "processes": 1,
+        "pssKiB": 100512,
+        "peakContainerBytes": 202039296
+      }
+    },
+    "idleCpu": {
+      "idp": {
+        "cpuUs": 5065,
+        "elapsedUs": 2125241,
+        "percentOfOneCore": 0.238
+      }
+    },
+    "clientCredentials": {
+      "successes": 20,
+      "failures": 0,
+      "latencyUs": [
+        5612,
+        37172,
+        5606,
+        5033,
+        5139,
+        4868,
+        4700,
+        4708,
+        4822,
+        4720,
+        5890,
+        7148,
+        4636,
+        4556,
+        8677,
+        5081,
+        4990,
+        7703,
+        4935,
+        4353
+      ],
+      "p95Us": 8677,
+      "cpu": {
+        "idp": {
+          "cpuUs": 63812,
+          "elapsedUs": 355578,
+          "percentOfOneCore": 17.946,
+          "cpuUsPerSuccess": 3190.6
+        }
+      }
+    },
+    "passwordPkce": {
+      "successes": 20,
+      "failures": 0,
+      "latencyUs": [
+        373979,
+        342771,
+        386763,
+        373178,
+        377805,
+        397651,
+        434394,
+        357483,
+        342283,
+        353119,
+        316643,
+        310834,
+        308475,
+        327147,
+        304562,
+        330976,
+        310846,
+        310160,
+        305518,
+        296299
+      ],
+      "p95Us": 397651,
+      "cpu": {
+        "idp": {
+          "cpuUs": 7460322,
+          "elapsedUs": 7234269,
+          "percentOfOneCore": 103.125,
+          "cpuUsPerSuccess": 373016.1
+        }
+      }
+    },
+    "passkeyPkce": {
+      "successes": 20,
+      "failures": 0,
+      "latencyUs": [
+        265988,
+        252402,
+        244281,
+        229090,
+        237703,
+        250855,
+        236176,
+        243231,
+        231161,
+        235358,
+        234026,
+        232928,
+        231891,
+        241504,
+        225226,
+        234140,
+        238224,
+        234122,
+        248908,
+        253267
+      ],
+      "p95Us": 253267,
+      "cpu": {
+        "idp": {
+          "cpuUs": 383002,
+          "elapsedUs": 5203812,
+          "percentOfOneCore": 7.36,
+          "cpuUsPerSuccess": 19150.1
+        }
+      }
+    },
+    "postLoad": {
+      "idp": {
+        "processes": 1,
+        "pssKiB": 99020,
+        "peakContainerBytes": 204447744
+      }
+    }
+  },
+  "postgresVersion": "17.12",
+  "postgres": {
+    "idle": {
+      "idp": {
+        "processes": 1,
+        "pssKiB": 92324,
+        "peakContainerBytes": 190324736
+      },
+      "pg": {
+        "processes": 16,
+        "pssKiB": 65330,
+        "peakContainerBytes": 160239616
+      }
+    },
+    "idleCpu": {
+      "idp": {
+        "cpuUs": 7759,
+        "elapsedUs": 2377533,
+        "percentOfOneCore": 0.326
+      },
+      "pg": {
+        "cpuUs": 1977,
+        "elapsedUs": 2390412,
+        "percentOfOneCore": 0.083
+      }
+    },
+    "clientCredentials": {
+      "successes": 20,
+      "failures": 0,
+      "latencyUs": [
+        11552,
+        11060,
+        12309,
+        11266,
+        9599,
+        8365,
+        8738,
+        7359,
+        10580,
+        7534,
+        10675,
+        16464,
+        11308,
+        6928,
+        11134,
+        9074,
+        11328,
+        10398,
+        11889,
+        9693
+      ],
+      "p95Us": 12309,
+      "cpu": {
+        "idp": {
+          "cpuUs": 88759,
+          "elapsedUs": 743898,
+          "percentOfOneCore": 11.932,
+          "cpuUsPerSuccess": 4437.9
+        },
+        "pg": {
+          "cpuUs": 14007,
+          "elapsedUs": 737463,
+          "percentOfOneCore": 1.899,
+          "cpuUsPerSuccess": 700.4
+        }
+      }
+    },
+    "passwordPkce": {
+      "successes": 20,
+      "failures": 0,
+      "latencyUs": [
+        597930,
+        507379,
+        531146,
+        544051,
+        512271,
+        495282,
+        546538,
+        515197,
+        506852,
+        483831,
+        474408,
+        466587,
+        507999,
+        494254,
+        575740,
+        638406,
+        544512,
+        713731,
+        596146,
+        907376
+      ],
+      "p95Us": 713731,
+      "cpu": {
+        "idp": {
+          "cpuUs": 9937543,
+          "elapsedUs": 12058525,
+          "percentOfOneCore": 82.411,
+          "cpuUsPerSuccess": 496877.2
+        },
+        "pg": {
+          "cpuUs": 147257,
+          "elapsedUs": 12137448,
+          "percentOfOneCore": 1.213,
+          "cpuUsPerSuccess": 7362.9
+        }
+      }
+    },
+    "passkeyPkce": {
+      "successes": 20,
+      "failures": 0,
+      "latencyUs": [
+        285746,
+        235443,
+        229197,
+        243153,
+        244258,
+        230570,
+        233383,
+        235139,
+        236214,
+        232696,
+        229600,
+        254485,
+        273763,
+        225138,
+        225787,
+        234025,
+        236934,
+        235856,
+        228254,
+        234026
+      ],
+      "p95Us": 273763,
+      "cpu": {
+        "idp": {
+          "cpuUs": 345569,
+          "elapsedUs": 5552039,
+          "percentOfOneCore": 6.224,
+          "cpuUsPerSuccess": 17278.5
+        },
+        "pg": {
+          "cpuUs": 80864,
+          "elapsedUs": 5313672,
+          "percentOfOneCore": 1.522,
+          "cpuUsPerSuccess": 4043.2
+        }
+      }
+    },
+    "postLoad": {
+      "idp": {
+        "processes": 1,
+        "pssKiB": 89080,
+        "peakContainerBytes": 190668800
+      },
+      "pg": {
+        "processes": 16,
+        "pssKiB": 68817,
+        "peakContainerBytes": 160264192
+      }
+    }
+  },
+  "startupUs": {
+    "embedded": 1890259,
+    "postgresService": 674760,
+    "migration": 12130602,
+    "postgres-0": 1500798,
+    "postgres-1": 1350439,
+    "provider-restore": 1298961
+  }
+}

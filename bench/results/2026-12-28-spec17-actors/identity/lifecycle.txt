@@ -1,0 +1,29 @@
+running 1 test
+embedded OIDC discovery available
+embedded PKCE, password, passkey, service credentials and audience checks passed
+clientCredentials 20 verified credentials
+passwordPkce 20 verified credentials
+passkeyPkce 20 verified credentials
+PostgreSQL 17.12
+migration OIDC discovery available
+migration PKCE, password, passkey, service credentials and audience checks passed
+PostgreSQL actor journal new verified
+PostgreSQL actor journal prepare verified
+Database isolation verified for rauthy
+postgres-0 OIDC discovery available
+restart-0 PKCE, password, passkey, service credentials and audience checks passed
+test rauthy::isolated_lifecycle has been running for over 60 seconds
+postgres-1 OIDC discovery available
+restart-1 PKCE, password, passkey, service credentials and audience checks passed
+clientCredentials 20 verified credentials
+passwordPkce 20 verified credentials
+passkeyPkce 20 verified credentials
+revoked PKCE, password, passkey, service credentials and audience checks passed
+PostgreSQL actor journal revoke verified
+provider-restore OIDC discovery available
+Database isolation verified for restored
+PostgreSQL actor journal zero verified
+reconciled PKCE, password, passkey, service credentials and audience checks passed
+test rauthy::isolated_lifecycle ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 96.14s
