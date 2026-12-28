@@ -27,6 +27,13 @@ enum Command {
     Contract,
     /// Run both policy catalogs, all harness fixtures and the scripted D1–D4 pilot.
     Rehearse,
+    /// Exercise scoped repository access on disposable, locally created inputs.
+    RepositoryTrial {
+        #[arg(long)]
+        git: PathBuf,
+        #[arg(long)]
+        git_sha256: String,
+    },
     /// Inspect the selected coordinator profile without starting services.
     Preflight(Config),
     /// Private actor HTTPS and MCP endpoints.
@@ -72,6 +79,9 @@ async fn run() -> Result<()> {
         }
         Command::Rehearse => {
             json!({"actors":rehearsal::rehearse()?,"harness":harness::rehearse()?,"pilot":pilot::rehearse()?})
+        }
+        Command::RepositoryTrial { git, git_sha256 } => {
+            pilot::repository::trial(&git, &git_sha256)?
         }
         Command::Preflight(c) => coordinator::preflight(&c.config)?,
         Command::Coordinator(c) => return coordinator::run(&c.config).await,
