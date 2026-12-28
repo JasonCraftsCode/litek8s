@@ -104,11 +104,13 @@ impl Config {
         );
         let base = path.parent().context("expected a configuration file")?;
         if config.purpose == Purpose::Bridge {
+            // Agentgateway 1.8.1 sends the DNS backend name without its
+            // destination port in Host. The loopback fixture uses host:port.
             ensure!(
                 ((config.listen.ip().is_loopback()
                     && config.allowed_hosts == [config.listen.to_string()])
                     || (config.listen.to_string() == "0.0.0.0:19444"
-                        && config.allowed_hosts == ["actors-gateway.actors-system.svc:19444"]))
+                        && config.allowed_hosts == ["actors-gateway.actors-system.svc"]))
                     && config.identities.len() == 1
                     && config.identities[0].is_gateway_proxy(),
                 "bridge requires the private gateway endpoint and one pinned client"

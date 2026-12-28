@@ -117,14 +117,14 @@ The [runner check](../src/runner/client.rs) requires issuer `litek8s.dev/site-ve
 
 ### Gateway handoff
 
-In `actors-coordinator-tls` supply this `bridge.json` and the files it names. Issue the server certificate for `actors-gateway.actors-system.svc`. Pin the SHA-256 of the gateway’s DER client leaf. This listener has a dedicated client trust root and no enrollment database.
+In `actors-coordinator-tls` supply this `bridge.json` and the files it names. Issue the server certificate for `actors-gateway.actors-system.svc`. Agentgateway 1.8.1 connects to port 19444 and sends just the Service DNS name in the HTTP `Host` header. Pin the SHA-256 of the gateway’s DER client leaf. This listener has a dedicated client trust root and no enrollment database.
 
 ```json
 {
   "purpose": "bridge", "listen": "0.0.0.0:19444",
   "serverCert": "bridge-server.pem", "serverKey": "bridge-server-key.pem",
   "clientCa": "bridge-client-ca.pem",
-  "allowedHosts": ["actors-gateway.actors-system.svc:19444"],
+  "allowedHosts": ["actors-gateway.actors-system.svc"],
   "allowedOrigins": [],
   "identities": [
     {"tenant": "shop-8", "sha256": "<agentgateway-pin>", "subject": "service/agentgateway", "role": "gateway"}

@@ -19,7 +19,7 @@ def check(binary, root):
     gateway = t.pins.pop("proxy")
     gateway.pop("verifiedAt")
     gateway["subject"] = "service/agentgateway"
-    authority = "actors-gateway.actors-system.svc:19444"
+    authority = "actors-gateway.actors-system.svc"
     bridge = dict(purpose="bridge", listen="0.0.0.0:19444", allowedHosts=[authority], allowedOrigins=[],
                   clientCa="ca.pem", serverCert="server.pem", serverKey="server.key", identities=[gateway])
     (root / "bridge.json").write_text(json.dumps(bridge))
@@ -54,7 +54,8 @@ def check(binary, root):
         t.check(False)
     del t.pins["removed"]
     t.configure()
-    for invalid in [dict(allowedHosts=["other.test:19444"]), dict(identities=internal),
+    for invalid in [dict(allowedHosts=[authority + ":19444"]), dict(allowedHosts=["other.test"]),
+                    dict(allowedHosts=[authority, "other.test"]), dict(identities=internal),
                     dict(identities=[dict(gateway, tenant="another")])]:
         (root / "bridge.json").write_text(json.dumps(dict(bridge, **invalid)))
         t.check(False)

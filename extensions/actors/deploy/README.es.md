@@ -117,14 +117,14 @@ La [comprobación del ejecutor](../src/runner/client.rs) exige el emisor `litek8
 
 ### Entrega en la pasarela
 
-En `actors-coordinator-tls` incluye este `bridge.json` y los archivos indicados. Emite el certificado del servidor para `actors-gateway.actors-system.svc`. Fija el SHA-256 del certificado de cliente de la pasarela en formato DER. Este servicio usa su propia raíz de confianza para clientes y carece de base de datos de inscripciones.
+En `actors-coordinator-tls` incluye este `bridge.json` y los archivos indicados. Emite el certificado del servidor para `actors-gateway.actors-system.svc`. Agentgateway 1.8.1 se conecta al puerto 19444 y envía solo el nombre DNS del Service en la cabecera HTTP `Host`. Fija el SHA-256 del certificado de cliente de la pasarela en formato DER. Este servicio usa su propia raíz de confianza para clientes y carece de base de datos de inscripciones.
 
 ```json
 {
   "purpose": "bridge", "listen": "0.0.0.0:19444",
   "serverCert": "bridge-server.pem", "serverKey": "bridge-server-key.pem",
   "clientCa": "bridge-client-ca.pem",
-  "allowedHosts": ["actors-gateway.actors-system.svc:19444"],
+  "allowedHosts": ["actors-gateway.actors-system.svc"],
   "allowedOrigins": [],
   "identities": [
     {"tenant": "shop-8", "sha256": "<agentgateway-pin>", "subject": "service/agentgateway", "role": "gateway"}
