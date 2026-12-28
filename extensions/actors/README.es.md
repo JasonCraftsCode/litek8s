@@ -4,6 +4,8 @@
 
 [Gobierno](policies/GOVERNANCE.es.md) · [Evidencia](AUDIT.es.md) · [Agentgateway](gateway/README.es.md) · [Piloto de desarrollo](PILOT.es.md)
 
+[TLS](policies/TLS.es.md) · [Emisor](policies/ISSUER.es.md) · [Prueba de Rauthy](trials/identity/README.es.md) · [PostgreSQL](POSTGRES.es.md) · [Baja de un inquilino](policies/RETIREMENT.es.md)
+
 Este paquete Rust 2024 tiene su propio espacio de trabajo, archivo de bloqueo de dependencias, migraciones, pruebas e imagen. Implementa el ensayo sintético de `shop-8`. El ensayo funciona sin modificar el binario de Kubernetes ni utilizar credenciales de un clúster existente. La ejecución en producción y el desarrollo real siguen pendientes de validación.
 
 ## Ejecutar un ensayo desechable
@@ -40,6 +42,17 @@ Ejecuta `litek8s-actors preflight --config site.json` y luego `litek8s-actors co
 3. Reutiliza la misma clave de propuesta en los reintentos. Revisa el resumen y la revisión exactos, el destino, los orígenes, el pagador, el coste máximo y las reservas acumuladas. Corregir una solicitud o patrocinar una excepción cambia el resumen. Pat puede patrocinar la excepción del almacén Este pero no aprobarla también. La aprobación en gestión nunca inicia un Job ni envía una solicitud al proveedor.
 4. Habilita la ejecución de confianza por separado. El ejecutor, el conector, el inventario sintético, el trabajador y el adaptador opcional de firma usan distintas identidades. Solo el ejecutor tiene credenciales de la API de Kubernetes. Mantén deshabilitados los envíos hasta validar la gestión independiente de Pods y los controles del host y de la pasarela. Las bibliotecas de concesiones del clúster impiden que los actores se registren a sí mismos.
 5. Una escritura incierta conserva sus reservas. Concíliala mediante la ruta de cierre del conector con autenticación separada y el identificador original de la operación. La ausencia en una consulta nunca libera fondos. Consulta el recibo y los saldos por dimensión de la operación y sigue el cursor de auditoría. La [recuperación](src/store/recovery.rs) incluye pruebas firmadas, aislamiento de escritores y restauraciones con bloqueo.
+
+## Exigir más de una persona revisora
+
+Para un registro de organización, añade `"reviewQuorum":2` a la configuración del sitio **antes del primer inicio**. Registra identidades distintas de personas revisoras aptas en la configuración TLS. El umbral admitido es de 1 a 16, limitado por el número de personas disponibles. Si se omite, basta con una persona revisora independiente. El gobierno personal tiene sus propias reglas de confirmación. El coordinador rechaza los reinicios con un umbral distinto.
+
+Cada persona revisora obtiene la solicitud vigente y envía una decisión por separado con la revisión y el resumen criptográfico exactos. Consulta `independentVotes` y `reviewQuorum` en la solicitud. Sigue pendiente hasta el último voto. Una segunda cuenta de la misma persona no suma otro voto. El coordinador vuelve a comprobar todos los votos antes de autorizar el envío. El [testigo independiente](AUDIT.es.md) comprueba los resúmenes, las identidades, el umbral y la caducidad registrados antes de firmar la retención. Solo el coordinador tiene acceso al directorio y a las políticas vigentes.
+
+## Usar los protocolos privados
+
+- La ruta de gestión es `POST /mcp`. Admite las versiones 2025-06-18 y 2025-11-25 y las [solicitudes sin sesión de 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http). En esta última, usa `server/discover` y envía `MCP-Protocol-Version`, `MCP-Method` y el `MCP-Name` correspondiente para las llamadas con nombre. Acepta JSON y flujos de eventos. Incluye en cada `params._meta` la versión del protocolo, la información del cliente y sus capacidades. La [prueba de transporte](tests/transport.rs) construye las solicitudes exactas. Mantén desactivada la [ruta de herramientas](gateway/README.es.md) hasta habilitarla por separado en el conector y el firmante.
+- Para habilitar la bandeja privada de revisión [A2A 1.0](https://a2a-protocol.org/v1.0.0/specification/), añade `"a2a":{"authority":"127.0.0.1:8443","requesters":["user/ana"]}` a la configuración TLS de gestión. Indica un host permitido exacto y una identidad solicitante registrada. El perfil requiere certificados de cliente y es incompatible con el modo de emisor. Usa `GET /v1alpha1/a2a/card` y `POST /v1alpha1/a2a` con `A2A-Version: 1.0` en POST. La [prueba de gestión](tests/site/management.py) muestra `SendMessage`, `ListTasks` para solicitudes pendientes, `GetTask` y `CancelTask`. Usa la clave de propuesta como identificador del mensaje y conserva juntos los identificadores de tarea y contexto que recibas. Finalizar la revisión por sí solo no demuestra que se haya ejecutado la acción. Solo un recibo válido confirma el efecto. Se deshabilitan los mensajes arbitrarios, las notificaciones automáticas, los flujos y los votos por A2A.
 
 ## Transferir Soporte y reservar capacidad para hijos
 

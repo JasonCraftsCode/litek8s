@@ -4,6 +4,8 @@
 
 [Governance](policies/GOVERNANCE.md) · [Evidence](AUDIT.md) · [Agentgateway](gateway/README.md) · [Development pilot](PILOT.md)
 
+[TLS](policies/TLS.md) · [Issuer](policies/ISSUER.md) · [Rauthy trial](trials/identity/README.md) · [PostgreSQL](POSTGRES.md) · [Tenant retirement](policies/RETIREMENT.md)
+
 This Rust 2024 package has its own workspace, dependency lock, migrations, tests and image. It implements the synthetic `shop-8` trial. No changes to the Kubernetes binary or credentials from an existing cluster are needed for rehearsal. Production execution and real development work remain unqualified.
 
 ## Run a disposable trial
@@ -40,6 +42,17 @@ Run `litek8s-actors preflight --config site.json` and then `litek8s-actors coord
 3. Use one proposal key across retries. Review the exact digest and revision, destination, sources, payer, cost ceiling and cumulative holds. Correcting a request or sponsoring an eligible exception changes the digest. Pat can sponsor the East exception but cannot approve it too. Management approval never launches a Job or sends a provider request.
 4. Enable trusted execution separately. The runner, connector, synthetic inventory, trusted worker and optional gateway signing adapter use different identities. Only the runner has a Kubernetes API credential. Keep dispatch disabled until independent Pod management, host controls and gateway enforcement are qualified. Neither cluster-side grant library exposes an actor-controlled enrollment route.
 5. An uncertain write retains its holds. Reconcile through the separately authenticated connector close route under the original operation ID. A missing lookup never releases funds. Inspect the receipt and per-dimension balances on the operation and follow the audit cursor. See [recovery](src/store/recovery.rs) for signed evidence, fencing and locked restores.
+
+## Require more than one reviewer
+
+For an organizational journal, set `"reviewQuorum":2` in the site configuration **before first start**. Enroll distinct eligible reviewer identities in the TLS configuration. The supported range is 1–16, limited by the available reviewers. Omitting the setting keeps the single independent reviewer default. Personal governance uses its own confirmation rules. Restarting with a different threshold fails closed.
+
+Each reviewer fetches the current request and submits a separate decision against its exact revision and digest. Poll the request for `independentVotes` and `reviewQuorum`. It stays pending until the last vote. A second login for the same person cannot add a vote. The coordinator checks the entire set again before issue. The [independent witness](AUDIT.md) checks the recorded digests, identities, threshold and expiry before signing a hold. Only the coordinator has the live directory and policy.
+
+## Use the private protocols
+
+- The management endpoint is `POST /mcp`. It accepts the existing 2025-06-18 and 2025-11-25 bindings and [sessionless 2026-07-28 requests](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http). For the latter, use `server/discover`, then send `MCP-Protocol-Version`, `MCP-Method`, the matching `MCP-Name` for named calls, and accept both JSON and event streams. Bind the protocol version, client information and capabilities in every request's `params._meta`. The [transport test](tests/transport.rs) builds the exact envelopes. Keep the [downstream tool route](gateway/README.md) disabled unless separately enabled at the connector and signer.
+- To enable the private [A2A 1.0](https://a2a-protocol.org/v1.0.0/specification/) review inbox, add `"a2a":{"authority":"127.0.0.1:8443","requesters":["user/ana"]}` to the management TLS configuration. Substitute an exact allowed host and pinned requester. The profile requires client certificates and is incompatible with issuer mode. Use `GET /v1alpha1/a2a/card` and `POST /v1alpha1/a2a` with `A2A-Version: 1.0` on POST. The [management trial](tests/site/management.py) demonstrates `SendMessage`, `ListTasks` for pending requests, `GetTask` and `CancelTask`. Use the proposal key as the message ID and retain the returned task and context IDs together. Review completion alone says nothing about execution. Only a matching receipt confirms an effect. Arbitrary messages, push, streaming and votes through A2A are disabled.
 
 ## Transfer Support and reserve children
 
