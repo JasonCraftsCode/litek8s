@@ -2,7 +2,7 @@
 
 [English](PILOT.md) · [Extensión de actores](README.es.md) · [Requisitos D1–D4](../../docs/es/specs/17a-actor-implementation.md) · [Casos del adaptador](contract/17-harness-cases.json)
 
-Estas dos pruebas opcionales cubren límites distintos. La de Git controla todo el repositorio y la plataforma de revisión. La de Pi usa el SDK instalado, un espacio de trabajo fijo e inferencia simulada. Ningún comando acepta un repositorio de usuario, instrucciones de proyecto, credenciales ni la dirección de un proveedor real. Ambos se ejecutan desde la raíz del repositorio.
+Estas pruebas opcionales cubren límites distintos. La de Git controla todo el repositorio y la plataforma de revisión. La de Pi usa el SDK instalado, un espacio de trabajo fijo e inferencia simulada. Ningún comando acepta un repositorio de usuario, instrucciones de proyecto, credenciales ni la dirección de un proveedor real. Ejecuta los comandos desde la raíz del repositorio.
 
 ## Probar las operaciones de repositorio
 
@@ -46,6 +46,35 @@ dev/cargo test --locked --manifest-path extensions/actors/Cargo.toml --lib harne
 ```
 
 Cada caso ejecuta el SDK en un proceso nuevo con `sandbox-exec` de macOS y los permisos de Node. La comprobación previa exige que se deniegue la escucha local, que no se puedan crear procesos ni hilos de trabajo, que se bloqueen los complementos nativos y que se restrinja el acceso a archivos. El controlador fija un plazo de 15 segundos, limita cada mensaje entrante a 64 KiB y la salida total del proceso a 256 KiB. El SDK usa una sesión en memoria y un cargador de recursos explícito. El controlador Rust inspecciona los esquemas de herramientas serializados por el proveedor mediante canales privados de entrada y salida antes de entregar cada respuesta simulada en flujo. No se inicia ningún servicio de red. El cambio de catálogo se comprueba solo en el registro.
+
+## Comprobar Goose antes de admitirlo
+
+En Apple arm64, asigna a `GOOSE_BIN` la ruta absoluta de `Goose.app/Contents/Resources/bin/goose` de la [versión de escritorio 1.64.0](https://github.com/aaif-goose/goose/releases/tag/v1.64.0). El comando verifica el resumen exacto del binario y el equipo de Apple Developer ID `5N2JF58U87`. El archivo tar independiente tiene una firma ad hoc y no supera esta comprobación.
+
+```sh
+dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml -- \
+  goose-trial --goose "$GOOSE_BIN" \
+  --goose-sha256 e1680d8719b5ea570a7569a39a2b64db9b747851cca4041938f220b88b0a44a7
+```
+
+La comprobación inicia `goose run --no-profile --no-session` en un directorio limpio con el acceso al llavero y la asignación automática de nombres de sesión desactivados. El aislamiento de macOS solo permite el puerto local de prueba. Un token efímero autentica al proceso ante un proveedor simulado privado. El proveedor captura la primera solicitud serializada sin devolver una respuesta del modelo. En el binario probado, el catálogo que debía estar vacío contenía `load_skill`. Por tanto, la [observación registrada](tests/evidence/native-harness.json) indica `unavailable` y cero llamadas admitidas al modelo. El perfil sigue deshabilitado. Nunca elimines una herramienta de una solicitud capturada para superar la comprobación.
+
+## Probar el proceso independiente de Rig en macOS
+
+El [manifiesto del proceso](src/harness/rig/Cargo.toml) fija los SDK de Rust `rig-agent` y `rig-core` 0.47.2 con un archivo de bloqueo independiente. Compílalo en un equipo de confianza. La prueba acepta el resumen de un ejecutable revisado y usa el mismo controlador privado y la misma pasarela que Pi.
+
+```sh
+rig_dir=$(mktemp -d)
+rig_manifest=extensions/actors/src/harness/rig/Cargo.toml
+CARGO_TARGET_DIR="$rig_dir" dev/cargo build --locked --manifest-path "$rig_manifest"
+CARGO_TARGET_DIR="$rig_dir" dev/cargo test --locked --manifest-path "$rig_manifest"
+worker="$rig_dir/debug/actors-rig-worker"
+worker_pin=$(shasum -a 256 "$worker" | cut -d' ' -f1)
+dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml -- \
+  rig-trial --worker "$worker" --worker-sha256 "$worker_pin"
+```
+
+El proceso recorre los estados de Rig `CallModel`, `CallTools` y `Done` con un máximo de cuatro turnos. El controlador comprueba las definiciones de herramientas serializadas y la llamada pendiente exacta antes de entregar cada resultado. El proceso no tiene herramientas locales, credenciales de modelo, búsqueda de proyectos ni conexión de red. La [ejecución observada](tests/evidence/native-harness.json) coincidió con los siete casos del proceso y con el caso independiente del registro. Esta prueba del SDK usa entradas simuladas y límites explícitos. Aún se necesitan una imagen cualificada para producción y un proveedor real.
 
 ## Evidencia y requisitos pendientes
 

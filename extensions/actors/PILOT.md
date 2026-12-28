@@ -2,7 +2,7 @@
 
 [Español](PILOT.es.md) · [Actor extension](README.md) · [D1–D4 requirements](../../docs/specs/17a-actor-implementation.md#governed-development-pilot) · [Harness cases](contract/17-harness-cases.json)
 
-These two opt-in tests exercise different boundaries. The Git test owns its entire repository and forge. The Pi test exercises the installed SDK against the fixed workspace and scripted inference. Neither command accepts a checkout, project instructions, user credentials or a real provider address. Both run from the repository root.
+These opt-in tests exercise different boundaries. The Git test owns its entire repository and forge. The Pi test exercises the installed SDK against the fixed workspace and scripted inference. No command accepts a checkout, project instructions, user credentials or a real provider address. Run the commands from the repository root.
 
 ## Test repository operations
 
@@ -46,6 +46,35 @@ dev/cargo test --locked --manifest-path extensions/actors/Cargo.toml --lib harne
 ```
 
 Each worker case runs a fresh SDK process under macOS `sandbox-exec` and Node permissions. The preflight requires a denied loopback listener, no process or worker creation, no native addons, and restricted filesystem access. The controller sets a 15-second deadline, caps incoming frames at 64 KiB and bounds the full conversation to 256 KiB of worker output. The SDK uses an in-memory session and an explicit resource loader. The Rust controller inspects the provider's serialized tool schemas through private stdio before releasing each scripted streaming response. No network service is started. The catalog switch runs in the registry alone.
+
+## Check Goose before admission
+
+For Apple arm64, set `GOOSE_BIN` to the absolute path of `Goose.app/Contents/Resources/bin/goose` from the [1.64.0 desktop release](https://github.com/aaif-goose/goose/releases/tag/v1.64.0). The command checks the exact binary hash and Apple Developer ID team `5N2JF58U87`. The standalone tarball has an ad-hoc signature and fails this check.
+
+```sh
+dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml -- \
+  goose-trial --goose "$GOOSE_BIN" \
+  --goose-sha256 e1680d8719b5ea570a7569a39a2b64db9b747851cca4041938f220b88b0a44a7
+```
+
+The preflight starts `goose run --no-profile --no-session` in a clean directory with keyring access and session naming disabled. The macOS sandbox allows only the local fixture port. An ephemeral bearer authenticates the worker to a private provider stub. The stub captures the first serialized request and supplies no completion. On the tested binary, the expected empty catalog contained `load_skill`. The [captured observation](tests/evidence/native-harness.json) therefore records `unavailable` and zero admitted model calls. The profile remains disabled. Never remove a tool from a captured request to pass the check.
+
+## Exercise the separate Rig worker on macOS
+
+The [worker manifest](src/harness/rig/Cargo.toml) pins the Rust `rig-agent` and `rig-core` 0.47.2 SDKs with a separate lockfile. Build it on a trusted build host. The trial accepts a reviewed executable digest and uses the same private controller and gateway as Pi.
+
+```sh
+rig_dir=$(mktemp -d)
+rig_manifest=extensions/actors/src/harness/rig/Cargo.toml
+CARGO_TARGET_DIR="$rig_dir" dev/cargo build --locked --manifest-path "$rig_manifest"
+CARGO_TARGET_DIR="$rig_dir" dev/cargo test --locked --manifest-path "$rig_manifest"
+worker="$rig_dir/debug/actors-rig-worker"
+worker_pin=$(shasum -a 256 "$worker" | cut -d' ' -f1)
+dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml -- \
+  rig-trial --worker "$worker" --worker-sha256 "$worker_pin"
+```
+
+The worker drives Rig's `CallModel`, `CallTools` and `Done` states with four turns at most. The controller verifies the serialized tool definitions and exact pending call before sending any result. The worker has no local tool, model credential, project discovery or network connection. The [observed run](tests/evidence/native-harness.json) matched all seven worker cases and the separate registry case. This is a bounded test of the SDK with scripted input. A qualified production worker image and a live provider are still required.
 
 ## Evidence and remaining gates
 

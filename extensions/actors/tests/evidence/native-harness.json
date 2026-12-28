@@ -1,0 +1,237 @@
+{
+  "environment": {
+    "platform": "apple-darwin",
+    "arch": "aarch64",
+    "macOS": "27.3.1",
+    "node": "24.21.0",
+    "date": "2026-12-28"
+  },
+  "goose": {
+    "adapter": "goose@1",
+    "upstream": "1.64.0",
+    "expectedTools": [],
+    "observedTools": [
+      "load_skill"
+    ],
+    "requestSha256": "247c093462541cdddc42160db1c24955aadb4073160e7270720ba1149536dcd4",
+    "result": "unavailable",
+    "reason": "unapproved_model_tools",
+    "modelCalls": 0,
+    "liveModel": false,
+    "siteQualified": false,
+    "executableSha256": "e1680d8719b5ea570a7569a39a2b64db9b747851cca4041938f220b88b0a44a7",
+    "cleanup": "confirmed"
+  },
+  "pi": {
+    "sdk": "pi@1.12.0",
+    "nodeSha256": "2404dd1cc396c03c60426796e0fbdbd220e0154fe4b31de3754c760241cdc519",
+    "sdkSha256": "e091d05822ac1f015aba10db808e736544e22538ff8f5104dd1c6222188f2c6f",
+    "executed": true,
+    "siteQualified": false,
+    "liveModel": false,
+    "results": [
+      {
+        "id": "review-and-request",
+        "source": "pi-sdk",
+        "observed": {
+          "modelCalls": 4,
+          "patches": 1,
+          "inboxRequests": 1,
+          "testStarts": 0,
+          "result": "pending"
+        }
+      },
+      {
+        "id": "empty-catalog",
+        "source": "pi-sdk",
+        "observed": {
+          "modelCalls": 1,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "completed",
+          "visibleTools": []
+        }
+      },
+      {
+        "id": "missing-required-tool",
+        "source": "pi-sdk",
+        "observed": {
+          "modelCalls": 0,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "unavailable"
+        }
+      },
+      {
+        "id": "unapproved-server-tool",
+        "source": "pi-sdk",
+        "observed": {
+          "modelCalls": 1,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "completed",
+          "visibleTools": [
+            "read_file",
+            "propose_patch",
+            "request_test"
+          ]
+        }
+      },
+      {
+        "id": "wider-schema",
+        "source": "pi-sdk",
+        "observed": {
+          "modelCalls": 0,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "denied"
+        }
+      },
+      {
+        "id": "revoke-between-turns",
+        "source": "pi-sdk",
+        "observed": {
+          "modelCalls": 1,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "denied"
+        }
+      },
+      {
+        "id": "switch-default",
+        "source": "registry",
+        "observed": {
+          "publishedHarness": "goose@1",
+          "draftHarness": "rig@1",
+          "modelCalls": 0,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "completed"
+        }
+      },
+      {
+        "id": "cancel-during-stream",
+        "source": "pi-sdk",
+        "observed": {
+          "modelCalls": 1,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "cancelled"
+        }
+      }
+    ],
+    "cleanup": "confirmed"
+  },
+  "rig": {
+    "sdk": "rig-agent@0.47.2",
+    "workerSha256": "2f48fb58df6878095f69ac49603e7f9d3f912c1ce02303cf0363b2f1a66c63c1",
+    "liveModel": false,
+    "siteQualified": false,
+    "results": [
+      {
+        "id": "review-and-request",
+        "source": "rig-agent",
+        "observed": {
+          "modelCalls": 4,
+          "patches": 1,
+          "inboxRequests": 1,
+          "testStarts": 0,
+          "result": "pending"
+        }
+      },
+      {
+        "id": "empty-catalog",
+        "source": "rig-agent",
+        "observed": {
+          "modelCalls": 1,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "completed",
+          "visibleTools": []
+        }
+      },
+      {
+        "id": "missing-required-tool",
+        "source": "rig-agent",
+        "observed": {
+          "modelCalls": 0,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "unavailable"
+        }
+      },
+      {
+        "id": "unapproved-server-tool",
+        "source": "rig-agent",
+        "observed": {
+          "modelCalls": 1,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "completed",
+          "visibleTools": [
+            "read_file",
+            "propose_patch",
+            "request_test"
+          ]
+        }
+      },
+      {
+        "id": "wider-schema",
+        "source": "rig-agent",
+        "observed": {
+          "modelCalls": 0,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "denied"
+        }
+      },
+      {
+        "id": "revoke-between-turns",
+        "source": "rig-agent",
+        "observed": {
+          "modelCalls": 1,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "denied"
+        }
+      },
+      {
+        "id": "switch-default",
+        "source": "registry",
+        "observed": {
+          "publishedHarness": "goose@1",
+          "draftHarness": "rig@1",
+          "modelCalls": 0,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "completed"
+        }
+      },
+      {
+        "id": "cancel-during-stream",
+        "source": "rig-agent",
+        "observed": {
+          "modelCalls": 1,
+          "patches": 0,
+          "inboxRequests": 0,
+          "testStarts": 0,
+          "result": "cancelled"
+        }
+      }
+    ],
+    "cleanup": "confirmed"
+  }
+}
