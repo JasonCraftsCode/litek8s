@@ -495,9 +495,24 @@ pub(crate) fn prepare_claim_status(obj: &mut Value, old: &Value) {
             }
         };
         if let Some(prior) = old.pointer("/status/allocation").filter(|v| v.is_object()) {
-            // Preserve the stored allocation when a client writes the typed
-            // zero value of devices or defaults an old result's tolerations.
+            // Typed clients omit empty config and request lists written by
+            // the allocator. Compare those fields semantically, then keep
+            // the exact stored allocation for validation and authorization.
             let equivalent = |mut allocation: Value| {
+                let omit_empty = |map: &mut Map<String, Value>, key: &str| {
+                    if matches!(map.get(key), Some(Value::Array(items)) if items.is_empty()) {
+                        map.remove(key);
+                    }
+                };
+                for config in
+                    array_mut(&mut allocation, "/devices/config").filter_map(Value::as_object_mut)
+                {
+                    omit_empty(config, "requests");
+                }
+                if let Some(devices) = allocation.get_mut("devices").and_then(Value::as_object_mut)
+                {
+                    omit_empty(devices, "config");
+                }
                 if allocation
                     .get("devices")
                     .is_none_or(|v| v.is_null() || v.as_object().is_some_and(Map::is_empty))
@@ -674,4 +689,160 @@ pub(crate) fn new_admin_request(
             admin_access(&request["exactly"])
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kube::{
+        controllers::dra::CLAIMS,
+        rbac::{self, Mode, UserInfo},
+        server::{ApiState, Req, route},
+    };
+    use hyper::{Method, StatusCode};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn dra_typed_device_status_preserves_allocation_and_driver_permissions()
+    -> anyhow::Result<()> {
+        let mut state = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        state.set_authorization_mode(Mode::Rbac);
+        let api = Arc::new(state);
+        for (account, verb) in [
+            ("plugin", "associated-node:update"),
+            ("controller", "arbitrary-node:update"),
+        ] {
+            api.create_object(rbac::GROUP, "roles", Some("default"), json!({
+                "metadata":{"name":account},
+                "rules":[
+                    {"apiGroups":[GROUP],"resources":["resourceclaims/status"],"verbs":["update"]},
+                    {"apiGroups":[GROUP],"resources":["resourceclaims/driver"],"verbs":[verb],"resourceNames":["gpu.example.com"]}
+                ]
+            }))?;
+            api.create_object(
+                rbac::GROUP,
+                "rolebindings",
+                Some("default"),
+                json!({
+                    "metadata":{"name":account},
+                    "roleRef":{"apiGroup":rbac::GROUP,"kind":"Role","name":account},
+                    "subjects":[{"kind":"ServiceAccount","name":account,"namespace":"default"}]
+                }),
+            )?;
+        }
+        let request = |claim: &Value, account: &str, node: Option<&str>| {
+            let mut user = UserInfo {
+                username: format!("system:serviceaccount:default:{account}"),
+                ..Default::default()
+            };
+            if let Some(node) = node {
+                user.extra.insert(
+                    "authentication.kubernetes.io/node-name".into(),
+                    vec![node.into()],
+                );
+            }
+            let mut req = Req::for_test(
+                Method::PUT,
+                "",
+                "application/json",
+                &serde_json::to_vec(claim).unwrap(),
+            );
+            req.user = Some(user.authenticated());
+            req
+        };
+        for (name, term) in [
+            (
+                "local",
+                json!({"matchFields":[{"key":"metadata.name","operator":"In","values":["worker"]}]}),
+            ),
+            (
+                "network",
+                json!({"matchExpressions":[{"key":"kubernetes.io/hostname","operator":"In","values":["worker"]}]}),
+            ),
+        ] {
+            let path = format!("/apis/{GROUP}/v1/namespaces/default/resourceclaims/{name}/status");
+            let mut claim = api.create_object(GROUP, CLAIMS, Some("default"), json!({
+                "metadata":{"name":name},
+                "spec":{"devices":{"requests":[{"name":"req","exactly":{"deviceClassName":"gpu"}}]}}
+            }))?;
+            let allocation = json!({
+                "nodeSelector":{"nodeSelectorTerms":[term]},
+                "devices":{
+                    "results":[{"request":"req","driver":"gpu.example.com","pool":"pool","device":"gpu"}],
+                    "config":[{"source":"FromClaim","requests":[],"opaque":{"driver":"gpu.example.com","parameters":{"requests":[]}}}]
+                }
+            });
+            claim["status"]["allocation"] = allocation.clone();
+            claim["status"]["reservedFor"] =
+                json!([{"name":"worker-pod","resource":"pods","uid":"uid"}]);
+            let old = api.update_status(GROUP, CLAIMS, claim)?;
+            let mut update = old.clone();
+            // client-go omits the empty request list when writing the typed claim back.
+            update["status"]["allocation"]["devices"]["config"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("requests");
+            update["status"]["devices"] =
+                json!([{"driver":"gpu.example.com","pool":"pool","device":"gpu","data":{"a":"b"}}]);
+
+            let mut changed = update.clone();
+            changed["status"]["allocation"]["devices"]["config"][0]["opaque"]["parameters"] =
+                json!({});
+            let denied = route(&api, &path, &request(&changed, "controller", None), None)
+                .await
+                .expect_err("opaque config changed");
+            assert!(denied.message.contains("field is immutable"), "{denied}");
+
+            let mut unreserved = update.clone();
+            unreserved["status"]["reservedFor"] = json!([]);
+            let denied = route(&api, &path, &request(&unreserved, "controller", None), None)
+                .await
+                .expect_err("binding changed");
+            assert!(
+                denied.message.contains("resourceclaims/binding"),
+                "{denied}"
+            );
+
+            let node = if name == "local" { "other" } else { "worker" };
+            let denied = route(&api, &path, &request(&update, "plugin", Some(node)), None)
+                .await
+                .expect_err("unassociated driver");
+            assert_eq!(denied.code, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(
+                denied.message.contains("cannot arbitrary-node:update"),
+                "{denied}"
+            );
+            assert_eq!(api.get_object(GROUP, CLAIMS, "default", name).unwrap(), old);
+
+            let req = if name == "local" {
+                request(&update, "plugin", Some("worker"))
+            } else {
+                request(&update, "controller", None)
+            };
+            let response = route(&api, &path, &req, None).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            let stored = api.get_object(GROUP, CLAIMS, "default", name).unwrap();
+            assert_eq!(stored["status"]["allocation"], allocation);
+            assert_eq!(
+                stored["status"]["reservedFor"],
+                old["status"]["reservedFor"]
+            );
+            assert_eq!(stored["status"]["devices"], update["status"]["devices"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dra_typed_allocation_omits_empty_config_but_keeps_scoped_requests() {
+        let claim = |devices: Value| json!({"status":{"allocation":{"devices":devices}}});
+        let old = claim(json!({"config":[]}));
+        let mut update = claim(json!({}));
+        prepare_claim_status(&mut update, &old);
+        assert_eq!(update, old);
+
+        let old = claim(json!({"config":[{"requests":["gpu"]}]}));
+        let mut update = claim(json!({"config":[{}]}));
+        prepare_claim_status(&mut update, &old);
+        assert_ne!(update, old);
+    }
 }
