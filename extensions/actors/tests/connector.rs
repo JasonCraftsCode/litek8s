@@ -3,6 +3,8 @@
 #[cfg(feature = "agentgateway-trial")]
 #[path = "common/agentgateway.rs"]
 mod agentgateway;
+#[path = "common/witness.rs"]
+mod independent_witness;
 #[path = "common/management.rs"]
 mod management;
 use anyhow::{Context, Result, ensure};
@@ -389,15 +391,7 @@ impl Site {
             .await
     }
 
-    async fn connector(
-        &self,
-        bridge: &Bridge,
-        inventory: &str,
-        mgmt: SocketAddr,
-        internal: SocketAddr,
-        task: JoinHandle<Result<()>>,
-    ) -> Result<String> {
-        let management = wait_ready(mgmt, task).await?;
+    async fn activate_owner(&self, management: &str) -> Result<()> {
         let invite = format!("{management}/v1alpha1/invitations");
         let token: Value = self
             .client("operator")?
@@ -414,6 +408,18 @@ impl Site {
             .send()
             .await?
             .error_for_status()?;
+        Ok(())
+    }
+    async fn connector(
+        &self,
+        bridge: &Bridge,
+        inventory: &str,
+        mgmt: SocketAddr,
+        internal: SocketAddr,
+        task: JoinHandle<Result<()>>,
+    ) -> Result<String> {
+        let management = wait_ready(mgmt, task).await?;
+        self.activate_owner(&management).await?;
         let addr = free_port()?;
         let tls = self.tls(
             "connector",

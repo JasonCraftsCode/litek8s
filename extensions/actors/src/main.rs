@@ -45,6 +45,13 @@ enum Command {
         #[arg(long, requires = "node_sha256")]
         sdk_sha256: Option<String>,
     },
+    /// Mirror one evidence page and acknowledge reservations, or verify a local export.
+    Witness {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        export: bool,
+    },
     /// Inspect the selected coordinator profile without starting services.
     Preflight(Config),
     /// Private actor HTTPS and MCP endpoints.
@@ -100,6 +107,9 @@ async fn run() -> Result<()> {
             node_sha256,
             sdk_sha256,
         } => harness::pi::trial(&node, &sdk, node_sha256.as_deref(), sdk_sha256.as_deref())?,
+        Command::Witness { config, export } => {
+            litek8s_actors::witness::run(&config, export).await?
+        }
         Command::Preflight(c) => coordinator::preflight(&c.config)?,
         Command::Coordinator(c) => return coordinator::run(&c.config).await,
         Command::Worker {

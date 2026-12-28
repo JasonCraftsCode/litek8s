@@ -80,7 +80,7 @@ impl Peer {
     pub async fn post(&self, path: &str, body: &Value) -> Result<(u16, Value)> {
         let bytes = serde_json::to_vec(body)?;
         ensure!(bytes.len() <= LIMIT, "request too large");
-        let mut reply = self
+        let reply = self
             .client
             .post(format!("{}{path}", self.origin))
             .header(header::CONTENT_TYPE, "application/json")
@@ -88,6 +88,20 @@ impl Peer {
             .send()
             .await
             .context("actor service unavailable")?;
+        Self::response(reply, LIMIT).await
+    }
+
+    pub(crate) async fn events(&self, after: u64) -> Result<(u16, Value)> {
+        let reply = self
+            .client
+            .get(format!("{}/v1alpha1/events?cursor={after}", self.origin))
+            .send()
+            .await
+            .context("audit stream unavailable")?;
+        Self::response(reply, 1024 * 1024).await
+    }
+
+    async fn response(mut reply: reqwest::Response, limit: usize) -> Result<(u16, Value)> {
         let status = reply.status();
         ensure!(
             !status.is_redirection()
@@ -98,13 +112,13 @@ impl Peer {
                     .next()
                     .is_some_and(|s| s.trim().eq_ignore_ascii_case("application/json"))
                 && !reply.headers().contains_key(header::CONTENT_ENCODING)
-                && reply.content_length().is_none_or(|n| n <= LIMIT as u64),
+                && reply.content_length().is_none_or(|n| n <= limit as u64),
             "invalid actor service response"
         );
         let mut bytes = Vec::new();
         while let Some(chunk) = reply.chunk().await? {
             ensure!(
-                chunk.len() <= LIMIT - bytes.len(),
+                chunk.len() <= limit - bytes.len(),
                 "actor service reply too large"
             );
             bytes.extend_from_slice(&chunk);

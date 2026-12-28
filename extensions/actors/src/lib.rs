@@ -18,3 +18,4 @@ pub mod policy;
 pub mod rehearsal;
 pub mod runner;
 pub mod store;
+pub mod witness;

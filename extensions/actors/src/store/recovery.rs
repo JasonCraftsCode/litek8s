@@ -28,7 +28,7 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
-    fn message(&self) -> Result<Vec<u8>> {
+    pub(crate) fn message(&self) -> Result<Vec<u8>> {
         Ok(serde_jcs::to_vec(&(
             "litek8s/actors/audit/v1",
             &self.tenant,

@@ -202,6 +202,7 @@ impl App {
         }
         let preflight = path == "/v1alpha1/integrations" && caller.role == "operator";
         let containment = caller.role == "recovery"
+            || (caller.role == "auditor" && path == "/v1alpha1/events")
             || (caller.role == "operator" && path.ends_with("/cancel"))
             || (purpose == Purpose::Internal && path.ends_with("/receipts"));
         if matches!(purpose, Purpose::Management | Purpose::Internal)
