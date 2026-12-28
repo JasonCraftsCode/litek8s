@@ -16,12 +16,17 @@ use crate::kube::store::{CommitFence, ObjectKey, RevisionGuard, resource_version
 
 const REVISION_LABEL: &str = "controller-revision-hash";
 
-fn ordinal_of(set: &str, pod: &Value) -> Option<i64> {
-    let suffix = s(pod, "/metadata/name").strip_prefix(set)?.strip_prefix('-')?;
-    if suffix.starts_with('0') && suffix.len() > 1 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+pub(super) fn member_identity(name: &str) -> Option<(&str, i64)> {
+    let (set, suffix) = name.rsplit_once('-')?;
+    if set.is_empty() || suffix.starts_with('0') && suffix.len() > 1 || !suffix.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    suffix.parse().ok()
+    Some((set, suffix.parse().ok()?))
+}
+
+fn ordinal_of(set: &str, pod: &Value) -> Option<i64> {
+    let (parent, ordinal) = member_identity(s(pod, "/metadata/name"))?;
+    (parent == set).then_some(ordinal)
 }
 
 fn revision_of(pod: &Value) -> String {
@@ -410,6 +415,42 @@ mod tests {
         panic!("statefulset did not settle: {:?}", pod_names(api));
     }
 
+    #[tokio::test]
+    async fn orphaned_ordinal_requeues_only_its_statefulset_and_is_readopted() -> anyhow::Result<()> {
+        use super::super::{Kind, Manager, WorkKey};
+        use crate::kube::store::{EventType, WatchEvent};
+        use std::sync::Arc;
+
+        let api = Arc::new(api());
+        let set = api.create_object("apps", "statefulsets", Some("default"), sts(json!({"replicas": 1})))?;
+        settle(&api);
+        let mut other = sts(json!({"replicas": 1}));
+        other["metadata"]["name"] = json!("web-backup");
+        api.create_object("apps", "statefulsets", Some("default"), other)?;
+
+        let mut orphan = pod(&api, "web-0");
+        let uid = util::uid(&orphan);
+        orphan["metadata"].as_object_mut().unwrap().remove("ownerReferences");
+        let orphan = api.update_object("", "pods", orphan)?;
+        assert!(util::controller_of(&orphan).is_none());
+        // No resync or other StatefulSet event to rescue an idle controller.
+        let mut manager = Manager::new(api.clone());
+        manager.observe(&WatchEvent {
+            key: ObjectKey::new("", "pods", "default", "web-0"),
+            event: EventType::Modified,
+            rv: resource_version(&orphan).unwrap(),
+            object: orphan,
+        });
+        let key = WorkKey::new(Kind::StatefulSet, "default", "web");
+        assert!(manager.queue.contains(&key));
+        assert!(!manager.queue.contains(&WorkKey::new(Kind::StatefulSet, "default", "web-backup")));
+        manager.reconcile(&key).await;
+        let adopted = pod(&api, "web-0");
+        assert_eq!(util::uid(&adopted), uid);
+        assert!(util::controlled_by(&adopted, &util::uid(&set)));
+        Ok(())
+    }
+
     #[test]
     fn ordinals_come_from_the_set_name() {
         let named = |n: &str| json!({"metadata": {"name": n}});
@@ -419,6 +460,7 @@ mod tests {
         assert_eq!(ordinal_of("web", &named("web--1")), None);
         assert_eq!(ordinal_of("web", &named("db-1")), None);
         assert_eq!(ordinal_of("web", &named("web-a-1")), None);
+        assert_eq!(ordinal_of("web-a", &named("web-a-1")), Some(1));
     }
 
     #[test]

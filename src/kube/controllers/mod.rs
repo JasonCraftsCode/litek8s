@@ -653,7 +653,7 @@ impl Manager {
                 self.enqueue_pod_consumers(event);
                 self.enqueue_owner(ns, obj);
                 if util::controller_of(obj).is_none() {
-                    self.enqueue_adopters(ns);
+                    self.enqueue_adopters(ns, name);
                 }
                 if event.event != EventType::Deleted && scheduler::needs_scheduling(&self.api, obj) {
                     self.enqueue(Kind::Schedule, ns, name);
@@ -842,8 +842,14 @@ impl Manager {
         self.enqueue(kind, ns, &name);
     }
 
-    /// An orphan pod may be adopted by a ReplicaSet or ReplicationController.
-    fn enqueue_adopters(&mut self, ns: &str) {
+    fn enqueue_adopters(&mut self, ns: &str, pod: &str) {
+        // Only one StatefulSet can own this ordinal. Reconciliation checks
+        // the selector and storage before claiming an orphan.
+        if let Some((set, _)) = statefulset::member_identity(pod)
+            && self.api.store().resource_version_of(&super::store::ObjectKey::new("apps", "statefulsets", ns, set)).is_some()
+        {
+            self.enqueue(Kind::StatefulSet, ns, set);
+        }
         for (group, plural, kind) in [
             ("apps", "replicasets", Kind::ReplicaSet),
             ("", "replicationcontrollers", Kind::ReplicationController),
