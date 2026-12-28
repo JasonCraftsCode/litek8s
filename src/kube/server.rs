@@ -4663,20 +4663,22 @@ impl ApiState {
             list_meta["continue"] = json!(c);
             list_meta["remainingItemCount"] = json!(remaining.unwrap_or(0));
         }
-        if req.wants_partial() {
-            let items: Vec<Value> = items.iter().map(partial_metadata).collect();
-            return Ok(json_response(
-                StatusCode::OK,
-                &list_value("PartialObjectMetadataList".into(), "meta.k8s.io/v1".into(), list_meta, items),
-            ));
-        }
-        if !rt.custom && req.prefers_protobuf() {
+        let partial = req.wants_partial();
+        let (kind, version) = if partial {
+            items = items.iter().map(partial_metadata).collect();
+            ("PartialObjectMetadataList".into(), "meta.k8s.io/v1".into())
+        } else {
+            (rt.list_kind(), rt.api_version())
+        };
+        // PartialObjectMetadataList is itself a typed collection even
+        // when the underlying resource has a custom schema.
+        if (partial || !rt.custom) && req.prefers_protobuf() {
             for item in items.iter_mut().filter_map(Value::as_object_mut) {
                 item.remove("apiVersion");
                 item.remove("kind");
             }
         }
-        Ok(json_response(StatusCode::OK, &list_value(rt.list_kind(), rt.api_version(), list_meta, items)))
+        Ok(json_response(StatusCode::OK, &list_value(kind, version, list_meta, items)))
     }
 
     /// A list of a built-in resource served as stored: the store keeps each
@@ -13634,6 +13636,35 @@ mod tests {
             assert_eq!(read["kind"], kind);
             assert_eq!(read["apiVersion"], "v1");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn metadata_list_for_typed_informers_matches_the_watch_row() -> anyhow::Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let rt = api.builtin("", "secrets");
+        let ns = Some("default");
+        let created = api.create_object("", "secrets", ns, json!({
+            "metadata":{"name":"web"}, "data":{"field":"eA=="}
+        }))?;
+        let mut req = Req::for_test(Method::GET, "", "", b"");
+        req.accept = "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1".into();
+        let json_list = response_json(api.list(&rt, ns, &req).await?).await;
+        assert_eq!(json_list["items"][0], partial_metadata(&created));
+
+        req.accept = format!("application/vnd.kubernetes.protobuf;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1,{},application/json", req.accept);
+        let list = response_json(api.list(&rt, ns, &req).await?).await;
+        assert_eq!(list["kind"], "PartialObjectMetadataList");
+        assert_eq!(list["apiVersion"], "meta.k8s.io/v1");
+        let mut watch = Req::for_test(Method::GET, "watch=true&sendInitialEvents=true&timeoutSeconds=5", "", b"");
+        watch.accept = req.accept.replace("PartialObjectMetadataList", "PartialObjectMetadata");
+        let mut response = api.watch(&rt, ns, &watch, None).await?;
+        let frame = response.body_mut().frame().await.context("watch ended")??;
+        let event: Value = serde_json::from_slice(&frame.into_data().unwrap())?;
+        assert_eq!(event["type"], "ADDED");
+        assert_eq!(event["object"], partial_metadata(&created));
+        // client-go clears the type fields of each separately decoded event.
+        assert_eq!(list["items"], json!([{"metadata":event["object"]["metadata"]}]));
         Ok(())
     }
 
