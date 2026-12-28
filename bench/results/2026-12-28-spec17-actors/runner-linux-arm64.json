@@ -1,0 +1,198 @@
+{
+  "scope": "isolated transport trace, synthetic Kubernetes API",
+  "os": "Linux",
+  "machine": "aarch64",
+  "kernel": "6.8.0-117-generic",
+  "python": "3.14.11",
+  "tlsServer": "OpenSSL 3.5.10 1 Dec 2026",
+  "clients": {
+    "kube": {
+      "bytes": 8991928,
+      "sha256": "4aa20ef9d2bc84b061a931f088c51e7976c28fa0fe8e3e96c6deaa455e13c045",
+      "idle": {
+        "seconds": 60.01046373600002,
+        "samples": 61,
+        "medianRssKiB": 5624,
+        "medianPssKiB": 5620,
+        "peakPssKiB": 5620,
+        "cpuSeconds": 0.0,
+        "corePercent": 0.0
+      },
+      "normalMedianReadyUs": 25696,
+      "runs": [
+        {
+          "mode": "normal",
+          "readyUs": 26041,
+          "requests": 12,
+          "methods": {
+            "POST": 2,
+            "GET": 7,
+            "PATCH": 1,
+            "DELETE": 2
+          },
+          "tlsConnections": 1
+        },
+        {
+          "mode": "normal",
+          "readyUs": 25696,
+          "requests": 12,
+          "methods": {
+            "POST": 2,
+            "GET": 7,
+            "PATCH": 1,
+            "DELETE": 2
+          },
+          "tlsConnections": 1
+        },
+        {
+          "mode": "normal",
+          "readyUs": 25275,
+          "requests": 12,
+          "methods": {
+            "POST": 2,
+            "GET": 7,
+            "PATCH": 1,
+            "DELETE": 2
+          },
+          "tlsConnections": 1
+        },
+        {
+          "mode": "lost",
+          "readyUs": null,
+          "requests": 1,
+          "methods": {
+            "POST": 1
+          },
+          "tlsConnections": 1
+        },
+        {
+          "mode": "recover",
+          "readyUs": 24900,
+          "requests": 16,
+          "methods": {
+            "GET": 12,
+            "POST": 1,
+            "PATCH": 1,
+            "DELETE": 2
+          },
+          "tlsConnections": 1
+        },
+        {
+          "mode": "replace",
+          "readyUs": null,
+          "requests": 3,
+          "methods": {
+            "POST": 2,
+            "GET": 1
+          },
+          "tlsConnections": 1
+        },
+        {
+          "mode": "swap",
+          "readyUs": 24496,
+          "requests": 9,
+          "methods": {
+            "POST": 2,
+            "GET": 6,
+            "PATCH": 1
+          },
+          "tlsConnections": 1
+        }
+      ]
+    },
+    "hyper": {
+      "bytes": 4199696,
+      "sha256": "7ae4ec129db19145e252b47129eff061b5b7086fe860e8d3a32893d576a2a23c",
+      "idle": {
+        "seconds": 60.00638529299977,
+        "samples": 61,
+        "medianRssKiB": 3644,
+        "medianPssKiB": 3640,
+        "peakPssKiB": 3640,
+        "cpuSeconds": 0.0,
+        "corePercent": 0.0
+      },
+      "normalMedianReadyUs": 27354,
+      "runs": [
+        {
+          "mode": "normal",
+          "readyUs": 27669,
+          "requests": 12,
+          "methods": {
+            "POST": 2,
+            "GET": 7,
+            "PATCH": 1,
+            "DELETE": 2
+          },
+          "tlsConnections": 12
+        },
+        {
+          "mode": "normal",
+          "readyUs": 26322,
+          "requests": 12,
+          "methods": {
+            "POST": 2,
+            "GET": 7,
+            "PATCH": 1,
+            "DELETE": 2
+          },
+          "tlsConnections": 12
+        },
+        {
+          "mode": "normal",
+          "readyUs": 27354,
+          "requests": 12,
+          "methods": {
+            "POST": 2,
+            "GET": 7,
+            "PATCH": 1,
+            "DELETE": 2
+          },
+          "tlsConnections": 12
+        },
+        {
+          "mode": "lost",
+          "readyUs": null,
+          "requests": 1,
+          "methods": {
+            "POST": 1
+          },
+          "tlsConnections": 1
+        },
+        {
+          "mode": "recover",
+          "readyUs": 28937,
+          "requests": 16,
+          "methods": {
+            "GET": 12,
+            "POST": 1,
+            "PATCH": 1,
+            "DELETE": 2
+          },
+          "tlsConnections": 16
+        },
+        {
+          "mode": "replace",
+          "readyUs": null,
+          "requests": 3,
+          "methods": {
+            "POST": 2,
+            "GET": 1
+          },
+          "tlsConnections": 3
+        },
+        {
+          "mode": "swap",
+          "readyUs": 28372,
+          "requests": 9,
+          "methods": {
+            "POST": 2,
+            "GET": 6,
+            "PATCH": 1
+          },
+          "tlsConnections": 9
+        }
+      ]
+    }
+  }
+}

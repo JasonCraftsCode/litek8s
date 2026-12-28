@@ -1,0 +1,37 @@
+{
+  "target": "aarch64-unknown-linux-musl",
+  "rust": "1.99.0",
+  "profile": "debug",
+  "command": "dev/cargo test --locked --offline --manifest-path extensions/actors/Cargo.toml",
+  "checks": {
+    "90ebbbd4": {
+      "sourceFiles": 248,
+      "sourceManifestSha256": "4ec278d7f0cbe8a9e1d5ed21c563cb1f07bcf3a1dc76ca005da4a864ea4d6081",
+      "default": {
+        "passed": 261,
+        "failed": 0,
+        "ignored": 0,
+        "warnings": [
+          "warning: unused import: `Context`",
+          "warning: `litek8s-actors` (test \"standalone\") generated 1 warning (run `cargo fix --test \"standalone\" -p litek8s-actors` to apply 1 suggestion)"
+        ]
+      }
+    },
+    "1dd1177e": {
+      "sourceFiles": 254,
+      "sourceManifestSha256": "008300343a65a7aa3bd6821db6773bfa789165d2f00d61281f746f2270e94757",
+      "default": {
+        "passed": 262,
+        "failed": 0,
+        "ignored": 0,
+        "warnings": []
+      },
+      "policyExample": {
+        "passed": 2,
+        "failed": 0,
+        "ignored": 0,
+        "warnings": []
+      }
+    }
+  }
+}
