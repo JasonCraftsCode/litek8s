@@ -66,6 +66,14 @@ impl Tenant {
         Self::provision(dir, name, false).await
     }
     async fn provision(dir: &Path, name: &str, alternate: bool) -> Result<Self> {
+        Self::provision_with(dir, name, alternate, &[]).await
+    }
+    async fn provision_with(
+        dir: &Path,
+        name: &str,
+        alternate: bool,
+        external: &[(&'static str, &'static str)],
+    ) -> Result<Self> {
         let root = dir.join(name);
         fs::create_dir(&root)?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -108,6 +116,14 @@ impl Tenant {
                 json!({"tenant":name,"subject":"user/alternate","role":"owner",
                 "verifiedAt":now,"sha256":hex::encode(Sha256::digest(cert.der()))}),
             );
+        }
+        for &(role, subject) in external {
+            let (cert, key) = leaf(&issuer, ExtendedKeyUsagePurpose::ClientAuth)?;
+            let pem = cert.pem() + &key.serialize_pem();
+            clients.insert(role, client(&ca, &pem)?);
+            fs::write(root.join(format!("{role}.pem")), pem)?;
+            identities.push(json!({"tenant":name,"subject":subject,"role":role,
+                "sha256":hex::encode(Sha256::digest(cert.der()))}));
         }
         let tls = json!({"purpose":"management","listen":addr,
             "serverCert":"server.pem","serverKey":"key.pem","clientCa":"ca.pem",
@@ -382,6 +398,8 @@ async fn preflight_validates_every_credential_and_restart_rejects_directory_repl
     Ok(())
 }
 
+#[path = "tenants/external.rs"]
+mod external;
 #[path = "tenants/issuer.rs"]
 mod issuer;
 
