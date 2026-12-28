@@ -382,6 +382,34 @@ impl ScriptedGateway {
         Ok(response)
     }
 
+    pub(super) fn native_tool(&mut self, name: &str, args: Value) -> Result<String> {
+        self.trial.call(name, args)
+    }
+
+    pub(super) fn native_stream(&mut self, payload: &[u8]) -> Result<()> {
+        self.trial.admit(self.driver, payload, true)
+    }
+
+    pub(super) fn cancel_stream(&mut self) -> Result<()> {
+        let gateway = self.trial.gateway.as_mut().context("gateway_unavailable")?;
+        ensure!(gateway.streaming(), "no_stream");
+        gateway.cancel();
+        Ok(())
+    }
+
+    pub(super) fn confirm_stopped(&mut self) -> Result<()> {
+        self.trial
+            .gateway
+            .as_mut()
+            .context("gateway_unavailable")?
+            .confirm_stopped(&self.trial.plan.binding)
+    }
+
+    pub(super) fn counters(&self) -> Value {
+        json!({"modelCalls":self.model_calls(),"patches":self.trial.workspace.patches().len(),
+            "inboxRequests":self.trial.workspace.inbox_len(),"testStarts":self.trial.workspace.test_starts()})
+    }
+
     pub fn model(&mut self, payload: &[u8]) -> Result<()> {
         self.trial.admit(self.driver, payload, false)
     }
