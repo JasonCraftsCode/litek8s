@@ -96,3 +96,204 @@ fn changed_base_or_approval_fences_snapshot_and_patch() -> Result<()> {
     assert!(repo.stage(&review, now, patch).is_err());
     Ok(())
 }
+
+#[test]
+fn drops_both_responses_and_opens_one_pull_request() -> Result<()> {
+    let (path, pin) = installed_git();
+    let report = trial(&path, &pin)?;
+    assert_eq!(report["publication"]["pullRequests"], 1);
+    assert_eq!(report["projectCodeExecuted"], false);
+    let events = report["publication"]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    for event in events {
+        assert_eq!(event["response"], "lost");
+        assert_eq!(
+            event["intent"]["operation"],
+            event["reconciled"]["payload"]["operation"]
+        );
+    }
+    assert_ne!(
+        events[0]["intent"]["operation"],
+        events[1]["intent"]["operation"]
+    );
+    assert_ne!(events[0]["approval"], events[1]["approval"]);
+    assert_eq!(
+        events[1]["intent"]["target"]["branchReceipt"],
+        digest(&events[0]["reconciled"])?
+    );
+    Ok(())
+}
+
+use super::publication::{APPROVAL_DOMAIN, Publisher};
+use crate::environment::offline::Signed;
+
+#[test]
+fn review_is_fenced_before_issue_and_replay_cannot_replace_it() -> Result<()> {
+    let (repo, review, patch, now) = setup()?;
+    let candidate = repo.stage(&review, now, patch)?;
+    let (build, host, test) = evidence::simulated(&candidate, &review, now)?;
+    let report = serde_json::to_vec(&test)?;
+    let reviewer = evidence::ephemeral()?;
+    let signer = reviewer.verifying_key();
+    let publisher = Publisher::new(&repo, "user/other".into(), signer, host.verifying_key())?;
+    let preview = |action| publisher.preview(&review, &candidate, &build, &report, action, now);
+    assert!(preview(Action::OpenPullRequest).is_err());
+    let intent = preview(Action::CreateBranch)?;
+    let approval = Signed::issue(intent.clone(), APPROVAL_DOMAIN, &reviewer)?;
+    let send = |approval: &Signed<publication::Intent>| {
+        publisher.send(&review, &candidate, &build, &report, approval, now)
+    };
+    let mut changed = intent.clone();
+    changed.downstream_ci.push("deploy".into());
+    assert!(send(&Signed::issue(changed, APPROVAL_DOMAIN, &reviewer)?).is_err());
+    assert!(send(&Signed::issue(intent.clone(), APPROVAL_DOMAIN, &host)?).is_err());
+    let mut edited = candidate.clone();
+    edited.patch.after = "= 4;".into();
+    assert!(
+        publisher
+            .send(&review, &edited, &build, &report, &approval, now)
+            .is_err()
+    );
+    assert!(
+        publisher
+            .send(
+                &review,
+                &candidate,
+                &build,
+                &report,
+                &approval,
+                build.expires_at
+            )
+            .is_err()
+    );
+    assert!(repo.git.tip(&intent.target.branch).is_err());
+    let (a, b) = std::thread::scope(|scope| {
+        let one = scope.spawn(|| send(&approval));
+        let two = scope.spawn(|| send(&approval));
+        (one.join().unwrap(), two.join().unwrap())
+    });
+    assert_ne!(a.is_ok(), b.is_ok());
+    assert_eq!(repo.git.tip(&intent.target.branch)?, candidate.head);
+    assert!(send(&approval).is_err());
+    let pr = preview(Action::OpenPullRequest)?;
+    let open = Signed::issue(pr, APPROVAL_DOMAIN, &reviewer)?;
+    publisher.revoke()?;
+    assert!(send(&open).is_err());
+    assert!(repo.git.tip("refs/actors/pull-requests/1").is_err());
+    assert_eq!(
+        publisher.reconcile(&intent.operation)?.payload.operation,
+        intent.operation
+    );
+    Ok(())
+}
+
+#[test]
+fn unresolved_write_is_never_retried_even_when_conflict_disappears() -> Result<()> {
+    let (repo, review, patch, now) = setup()?;
+    let candidate = repo.stage(&review, now, patch)?;
+    let (build, host, test) = evidence::simulated(&candidate, &review, now)?;
+    let report = serde_json::to_vec(&test)?;
+    let reviewer = evidence::ephemeral()?;
+    let publisher = Publisher::new(
+        &repo,
+        "user/reviewer".into(),
+        reviewer.verifying_key(),
+        host.verifying_key(),
+    )?;
+    let intent = publisher.preview(
+        &review,
+        &candidate,
+        &build,
+        &report,
+        Action::CreateBranch,
+        now,
+    )?;
+    let approval = Signed::issue(intent.clone(), APPROVAL_DOMAIN, &reviewer)?;
+    let send = || publisher.send(&review, &candidate, &build, &report, &approval, now);
+    let branch = &intent.target.branch;
+    repo.git
+        .run(&["update-ref", branch, &candidate.base, EMPTY], &[], None)?;
+    assert!(send().is_err());
+    assert!(publisher.reconcile(&intent.operation).is_err());
+    repo.git
+        .run(&["update-ref", "-d", branch, &candidate.base], &[], None)?;
+    assert!(send().is_err());
+    assert!(publisher.reconcile(&intent.operation).is_err());
+    assert!(repo.git.tip(branch).is_err());
+    Ok(())
+}
+
+#[test]
+fn wrong_head_and_exhausted_ceiling_block_pull_request() -> Result<()> {
+    let (path, pin) = installed_git();
+    let (mut review, files, patch) = fixture();
+    review.ceiling_micros = 10;
+    let now = review.binding.expires_at - 30;
+    let repo = Disposable::create(&path, &pin, files, &review)?;
+    let candidate = repo.stage(&review, now, patch)?;
+    let (build, host, test) = evidence::simulated(&candidate, &review, now)?;
+    let report = serde_json::to_vec(&test)?;
+    let reviewer = evidence::ephemeral()?;
+    let publisher = Publisher::new(
+        &repo,
+        "user/reviewer".into(),
+        reviewer.verifying_key(),
+        host.verifying_key(),
+    )?;
+    let preview = |action| publisher.preview(&review, &candidate, &build, &report, action, now);
+    let send = |intent| {
+        publisher.send(
+            &review,
+            &candidate,
+            &build,
+            &report,
+            &Signed::issue(intent, APPROVAL_DOMAIN, &reviewer)?,
+            now,
+        )
+    };
+    let branch = send(preview(Action::CreateBranch)?)?.payload.target.branch;
+    // Build costs 8, branch costs 1 and PR would cost 2.
+    let open = preview(Action::OpenPullRequest)?;
+    assert_eq!(
+        send(open).unwrap_err().to_string(),
+        "shared_budget_exhausted"
+    );
+    repo.git.run(
+        &["update-ref", &branch, &candidate.base, &candidate.head],
+        &[],
+        None,
+    )?;
+    assert!(preview(Action::OpenPullRequest).is_err());
+    assert!(repo.git.tip("refs/actors/pull-requests/1").is_err());
+    Ok(())
+}
+
+#[test]
+fn fake_forge_rejects_an_unenrolled_connector() -> Result<()> {
+    let (repo, review, patch, now) = setup()?;
+    let candidate = repo.stage(&review, now, patch)?;
+    let forged = forge::Forge::new(evidence::ephemeral()?.verifying_key())?;
+    let pin = digest(&candidate)?;
+    let target = Target {
+        repository: candidate.repository,
+        base: candidate.base,
+        head: candidate.head,
+        candidate: pin.clone(),
+        branch: format!("refs/heads/agent/{pin}"),
+        action: Action::CreateBranch,
+        branch_receipt: None,
+    };
+    let receipt = Receipt {
+        operation: target.operation()?,
+        target: target.clone(),
+        approval: digest(&"unapproved")?,
+        pull_request: None,
+    };
+    assert!(
+        forged
+            .call(&repo, &evidence::ephemeral()?, receipt, false, false)
+            .is_err()
+    );
+    assert!(repo.git.tip(&target.branch).is_err());
+    Ok(())
+}

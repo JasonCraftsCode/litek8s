@@ -1,7 +1,10 @@
 //! Opt-in connector for a private, disposable bare repository. The worker
 //! receives a filtered snapshot, never a Git path, executable or credential.
 mod evidence;
+mod forge;
 mod git;
+pub mod publication;
+pub use forge::{Action, Receipt, Target};
 
 use crate::{
     contract::digest,
@@ -169,8 +172,17 @@ pub fn trial(git: &Path, git_sha256: &str) -> Result<Value> {
         &supervisor.verifying_key(),
         now,
     )?;
+    let publication = publication::simulate_lost_responses(
+        &repo,
+        &review,
+        &candidate,
+        &assignment,
+        &serde_json::to_vec(&report)?,
+        supervisor.verifying_key(),
+        now,
+    )?;
     Ok(
-        json!({"offlineTest":{"source":"simulated","runtimeQualified":false,"assignment":assignment,"report":report},"mode":"disposable","review":review,"candidate":candidate,"snapshot":snapshot.base(),
+        json!({"publication":publication,"offlineTest":{"source":"simulated","runtimeQualified":false,"assignment":assignment,"report":report},"mode":"disposable","review":review,"candidate":candidate,"snapshot":snapshot.base(),
         "livePublication":false,"projectCodeExecuted":false}),
     )
 }
