@@ -48,7 +48,8 @@ class Trial:
             self.enroll(name, role, n)
         self.transport = {"purpose": "management", "listen": host, "serverCert": "server.pem",
                           "serverKey": "server.key", "clientCa": "ca.pem", "allowedHosts": [host],
-                          "allowedOrigins": [ORIGIN], "enrollmentDb": "enrollment.db"}
+                          "allowedOrigins": [ORIGIN], "enrollmentDb": "enrollment.db",
+                          "a2a": {"authority": host, "requesters": ["user/ana"]}}
         self.configure()
         self.site = {"tenant": TENANT, "profile": "management", "tlsConfig": "tls.json",
                      "database": "journal.db", "engine": "cedar",
@@ -87,8 +88,10 @@ class Trial:
         self.transport["identities"] = list(self.pins.values())
         (self.root / "tls.json").write_text(json.dumps(self.transport))
 
-    def request(self, user, path, data=None, expected=200):
+    def request(self, user, path, data=None, expected=200, version="1.0"):
         headers = {"Content-Type": "application/json"}
+        if path == "a2a":
+            headers["A2A-Version"] = version
         if path == "/mcp":
             headers.update({"Origin": ORIGIN, "MCP-Protocol-Version": "2025-06-18",
                             "Accept": "application/json, text/event-stream"})
@@ -169,6 +172,35 @@ class Trial:
         require(self.request("custodian", change, receipt)["recorded"], "missing zero receipt")
         return operation, receipt
 
+    def tasks(self, proposal, key):
+        card = self.request("ana", "a2a/card")
+        require(card["supportedInterfaces"][0]["protocolVersion"] == "1.0", "unsupported A2A binding")
+        self.request("lee", "a2a/card", expected=403)
+        def rpc(method, params):
+            return self.request("ana", "a2a", {"jsonrpc": "2.0", "id": 12, "method": method, "params": params})
+        self.request("ana", "a2a", {}, 403, version="0.3")
+        message = {"messageId": proposal["requestKey"], "role": "ROLE_USER", "parts": [{"data": proposal}]}
+        params = {"message": message}
+        task = rpc("SendMessage", params)["result"]["task"]
+        require(task["id"] == key and task["status"]["state"] == "TASK_STATE_INPUT_REQUIRED",
+                "task alias did not preserve the operation")
+        require(rpc("GetTask", {"id": key})["result"] == task and
+                rpc("ListTasks", {})["result"]["tasks"] == [task], "inconsistent inbox")
+        require("error" in rpc("SendMessage", dict(params, configuration={"pushNotificationConfig":
+                {"url": "https://invalid.example"}})), "untrusted callback admitted")
+        require("error" in rpc("SendMessage", {"message": dict(message, taskId=key, contextId="another")}),
+                "different task context admitted")
+        require("error" in rpc("GetTask", {"id": "unknown"}), "missing task was accessible")
+        require("error" in rpc("SendMessage", {"message": dict(message, parts=[{"url": "https://invalid.example"}])}),
+                "arbitrary artifact retrieval admitted")
+        second = dict(proposal, requestKey="separate-inbox")
+        fresh = dict(message, messageId=second["requestKey"], parts=[{"data": second}])
+        received = rpc("SendMessage", {"message": fresh})["result"]["task"]
+        canceled = rpc("CancelTask", {"id": received["id"]})["result"]
+        require(canceled["status"]["state"] == "TASK_STATE_CANCELED" and
+                rpc("CancelTask", {"id": received["id"]})["result"] == canceled, "task cancellation replay")
+        return {"message": dict(message, taskId=key, contextId=task["contextId"])}
+
     def run(self):
         preview = self.check(True)
         require(not list(self.root.glob("*.db*")), "preflight wrote state")
@@ -189,6 +221,7 @@ class Trial:
             pending = self.tool("operation_propose", proposal)
             require(pending["status"] == "pending", "missing review")
             key = pending["operationId"]
+            resume = self.tasks(proposal, key)
             path = "requests/" + key
             review = self.request("lee", path)
             vote = {"revision": review["revision"], "digest": review["digest"], "decision": "approve"}
@@ -213,6 +246,10 @@ class Trial:
         self.configure()
         with self.started():
             self.request("old", path, expected=403)
+            continued = self.request("ana", "a2a", {"jsonrpc": "2.0", "id": 13, "method": "SendMessage",
+                                                       "params": resume})["result"]["task"]
+            require(continued["id"] == key and continued["status"]["state"] == "TASK_STATE_COMPLETED" and
+                    not continued["metadata"]["effectConfirmed"], "approval was mistaken for a provider receipt")
             self.request("lee", path)
             op = self.tool("operation_get", {"id": key})
             require(op["status"] == "approved" and op["digest"] == review["digest"] and

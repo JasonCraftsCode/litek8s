@@ -52,6 +52,7 @@ pub(super) fn allowed(purpose: Purpose, caller: &Caller, method: &str, path: &st
         (Purpose::Internal, "POST", ["operations"] | ["operations", _, "claim" | "receipts"]) => {
             role == "connector"
         }
+        (Purpose::Management, "GET", ["a2a", "card"]) => role == "requester",
         (Purpose::Management, "POST", ["invitations"]) => role == "operator",
         (Purpose::Management, "POST", ["invitations", "accept"] | ["ownership", _, "accept"]) => {
             role == "owner"

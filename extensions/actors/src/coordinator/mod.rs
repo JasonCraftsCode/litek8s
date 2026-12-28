@@ -209,6 +209,10 @@ impl Settings {
             cfg.placement.is_some(),
         )?;
         cfg.validate_pins(&transport)?;
+        ensure!(
+            cfg.issuer.is_none() || transport.report["a2a"] != true,
+            "private A2A requires a separately qualified issuer audience"
+        );
         if !cfg.child_rights.is_empty() {
             let roles = transport.report["roles"]
                 .as_array()
@@ -573,6 +577,19 @@ impl Coordinator {
             return Ok(denied());
         }
         match (method, parts, role) {
+            ("GET", ["a2a", "card"], "requester") => {
+                if self.cfg.transport["a2a"] != true
+                    || s.locked
+                    || s.a.suspended
+                    || !s.a.can_invoke(who)
+                    || !s.a.accepted(SUPPORT)
+                    || s.now >= s.a.expires
+                    || s.a.revision < s.a.minimum
+                {
+                    return Ok(denied());
+                }
+                Ok((200, json!({"available":true})))
+            }
             ("GET", ["integrations"], "operator" | "owner") => {
                 let mut v = self.cfg.integrations();
                 v["locked"] = json!(s.locked);

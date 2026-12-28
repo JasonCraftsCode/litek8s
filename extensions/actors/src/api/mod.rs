@@ -2,6 +2,7 @@
 //! journal. The provided handler must still authorize every operation and
 //! scope all lookups to the resolved caller.
 
+mod a2a;
 mod access;
 mod json;
 mod tls;
@@ -64,6 +65,7 @@ struct Config {
     allowed_origins: Vec<String>,
     enrollment_db: Option<PathBuf>,
     identities: Vec<Identity>,
+    a2a: Option<a2a::Profile>,
 }
 
 fn valid_authority(value: &str) -> bool {
@@ -133,11 +135,15 @@ impl Config {
             );
             *file = base.join(&*file);
         }
+        if let Some(profile) = &config.a2a {
+            profile.check(&config)?;
+        }
         Ok(config)
     }
 
     fn app(self, handler: Endpoint) -> Result<Arc<App>> {
         Ok(Arc::new(App {
+            a2a: self.a2a,
             purpose: self.purpose,
             hosts: self.allowed_hosts,
             origins: self.allowed_origins,
@@ -246,7 +252,7 @@ impl Management {
         }
         let tls = tls::acceptor(&config.client_ca, &config.server_cert, &config.server_key)?;
         let report = json!({"clientCaSha256":hex::encode(Sha256::digest(std::fs::read(&config.client_ca)?)),
-             "roles":roles,"internalListener":execution,"mcp":!config.allowed_origins.is_empty(),
+             "roles":roles,"a2a":config.a2a.is_some(),"internalListener":execution,"mcp":!config.allowed_origins.is_empty(),
              "maxConnectionsPerListener":tls::MAX_CONNECTIONS,"maxRequests":REQUEST_SLOTS,"recoverySlots":RECOVERY_SLOTS});
         Ok(Self {
             config,
@@ -311,6 +317,7 @@ pub fn router(
 }
 
 pub(crate) struct App {
+    a2a: Option<a2a::Profile>,
     purpose: Purpose,
     pub(crate) hosts: Vec<String>,
     pub(crate) origins: Vec<String>,
@@ -463,6 +470,12 @@ async fn route(app: Arc<App>, purpose: Purpose, request: Request) -> Result<Resp
         .map(|site| bearer(&mut parts.headers).map(|token| (site, token)))
         .transpose()?;
     let mcp = path == "/mcp";
+    let tasks = matches!(path, a2a::CARD | a2a::PATH)
+        && purpose == Purpose::Management
+        && app.a2a.is_some();
+    if matches!(path, a2a::CARD | a2a::PATH) && !tasks {
+        return Err(forbidden());
+    }
     check_headers(&app, &parts.headers, mcp)?;
     if parts.uri.authority().is_some() {
         return Err(error(StatusCode::BAD_REQUEST, "invalid_target"));
@@ -489,7 +502,7 @@ async fn route(app: Arc<App>, purpose: Purpose, request: Request) -> Result<Resp
         if parts.method != Method::POST {
             return Ok((StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response());
         }
-    } else if !access::allowed(purpose, &caller, parts.method.as_str(), path) {
+    } else if !tasks && !access::allowed(purpose, &caller, parts.method.as_str(), path) {
         return Err(forbidden());
     }
     let bytes = to_bytes(body, BODY_LIMIT)
@@ -536,6 +549,11 @@ async fn route(app: Arc<App>, purpose: Purpose, request: Request) -> Result<Resp
         None
     };
     let peer = Peer { leaf, proof };
+    if tasks {
+        return Ok(response(
+            a2a::handle(&app, peer, &caller, &parts, value).await,
+        ));
+    }
     if mcp {
         return crate::mcp::handle(
             app,

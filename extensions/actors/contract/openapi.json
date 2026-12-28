@@ -1939,6 +1939,195 @@
           "reservation",
           "signature"
         ]
+      },
+      "AgentRequest": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "jsonrpc": {
+                "type": "string",
+                "enum": [
+                  "2.0"
+                ]
+              },
+              "method": {
+                "type": "string",
+                "enum": [
+                  "SendMessage"
+                ]
+              },
+              "id": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "params": {
+                "type": "object",
+                "properties": {
+                  "message": {
+                    "type": "object",
+                    "properties": {
+                      "role": {
+                        "type": "string",
+                        "enum": [
+                          "ROLE_USER"
+                        ]
+                      },
+                      "messageId": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "taskId": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "contextId": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128
+                      },
+                      "parts": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 1,
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "data": {
+                              "$ref": "#/components/schemas/Proposal"
+                            }
+                          },
+                          "additionalProperties": false,
+                          "required": [
+                            "data"
+                          ]
+                        }
+                      }
+                    },
+                    "additionalProperties": false,
+                    "required": [
+                      "role",
+                      "messageId",
+                      "parts"
+                    ]
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "message"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "jsonrpc",
+              "method",
+              "id",
+              "params"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "jsonrpc": {
+                "type": "string",
+                "enum": [
+                  "2.0"
+                ]
+              },
+              "method": {
+                "type": "string",
+                "enum": [
+                  "GetTask",
+                  "CancelTask"
+                ]
+              },
+              "id": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "params": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "id"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "jsonrpc",
+              "method",
+              "id",
+              "params"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "jsonrpc": {
+                "type": "string",
+                "enum": [
+                  "2.0"
+                ]
+              },
+              "method": {
+                "type": "string",
+                "enum": [
+                  "ListTasks"
+                ]
+              },
+              "id": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ]
+              },
+              "params": {
+                "type": "object",
+                "maxProperties": 0
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "jsonrpc",
+              "method",
+              "id",
+              "params"
+            ]
+          }
+        ]
       }
     },
     "securitySchemes": {
@@ -3739,6 +3928,101 @@
           }
         ],
         "description": "Current named reader with fresh human assurance. Requires a matching capture scope and unexpired evidence."
+      }
+    },
+    "/a2a": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "202": {
+            "description": "Pending"
+          },
+          "403": {
+            "description": "Denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Limit reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentRequest"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "A2A-Version",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "1.0"
+              ]
+            },
+            "in": "header"
+          }
+        ],
+        "description": "Private A2A review inbox. A message can never approve or issue a claim."
+      }
+    },
+    "/a2a/card": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Authorized private inventory agent card"
+          },
+          "403": {
+            "description": "Denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
       }
     }
   }
