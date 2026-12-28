@@ -6,6 +6,20 @@
 
 [Commit index](../bench/results/2026-12-28-spec17-actors/commits.tsv) · [Evidence and reproduction](../bench/results/2026-12-28-spec17-actors/README.md) · [Final test run](../bench/results/2026-12-28-spec17-actors/final.json)
 
+## Which executables run?
+
+The [actor release workflow](../.github/workflows/actors.yml) builds five executables from a [separate Cargo workspace](../extensions/actors/Cargo.toml). The [worker image](../extensions/actors/Dockerfile) contains only `litek8s-actors`. The main litek8s build does not install these programs. Packaging the tools separately lets an operator distribute each one only to the people and machines that need it. Access still depends on separate credentials, permissions and deployment.
+
+| Executable | Purpose | When it runs |
+| --- | --- | --- |
+| [`litek8s-actors`](../extensions/actors/src/main.rs) | Runs the coordinator, runner, connector, signing bridge and synthetic inventory as separate processes. A Job uses the same executable in worker mode. | Five resident processes in this trial, plus temporary workers. |
+| [`site-verifier`](../extensions/actors/src/bin/site-verifier.rs) | Independently checks admission, workload identity, network restrictions and cleanup. The runner cannot certify its own actions. | The administrator runs one resident verifier for protected execution. |
+| [`helm-adapter`](../extensions/actors/src/bin/helm-adapter.rs) | Applies a narrow, signed release decision without giving a worker Helm credentials. Also renders access rules and handles administrator requests. | On demand for the Helm trial. |
+| [`notify`](../extensions/actors/src/bin/notify.rs) | Routes notices, retries delivery and tests escalation with private synthetic contacts. | Optional sender and test receivers. Disabled during site sizing. |
+| [`timeline`](../extensions/actors/src/bin/timeline.rs) | Verifies a signed witness export and prints a redacted incident history without journal access. | On demand, offline. |
+
+The [Agentgateway listener](../extensions/actors/gateway/README.md) is a separate upstream release. It forwards requests to the signing bridge, which holds the signing key and connector client credentials. Counting that listener once gives seven resident processes with inventory.
+
 ## Review by milestone
 
 The dedicated branch starts at `dabba892`. The design snapshots are `35ff0dad` and `8c19b911`. Use `git log --reverse --oneline dabba892..HEAD` to inspect the individual changes. The extension has its own workspace and lockfile. It adds no runtime code to litek8s.

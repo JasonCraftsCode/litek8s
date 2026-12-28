@@ -6,6 +6,20 @@
 
 [Índice de cambios](../../bench/results/2026-12-28-spec17-actors/commits.tsv) · [Evidencia y reproducción](../../bench/results/2026-12-28-spec17-actors/README.es.md) · [Pruebas finales](../../bench/results/2026-12-28-spec17-actors/final.json)
 
+## ¿Qué ejecutables se usan?
+
+El [flujo de distribución de actores](../../.github/workflows/actors.yml) compila cinco ejecutables desde un [espacio de trabajo de Cargo independiente](../../extensions/actors/Cargo.toml). La [imagen del trabajador](../../extensions/actors/Dockerfile) solo contiene `litek8s-actors`. La compilación principal de litek8s no instala estos programas. Separar las herramientas permite distribuir cada una solo a las personas y los equipos que la necesitan. El acceso sigue dependiendo de credenciales, permisos y despliegues independientes.
+
+| Ejecutable | Función | Cuándo se ejecuta |
+| --- | --- | --- |
+| [`litek8s-actors`](../../extensions/actors/src/main.rs) | Ejecuta el coordinador, el ejecutor, el conector, el puente de firma y el inventario sintético en procesos distintos. Un Job usa el mismo ejecutable en modo trabajador. | Cinco procesos residentes en esta prueba, además de los trabajadores temporales. |
+| [`site-verifier`](../../extensions/actors/src/bin/site-verifier.rs) | Comprueba de manera independiente la admisión, la identidad de la carga, las restricciones de red y la limpieza. El ejecutor no puede certificar sus propias acciones. | El administrador mantiene un verificador residente para la ejecución protegida. |
+| [`helm-adapter`](../../extensions/actors/src/bin/helm-adapter.rs) | Aplica una decisión firmada y acotada sobre una versión sin dar al trabajador credenciales de Helm. También genera reglas de acceso y atiende solicitudes del administrador. | Bajo demanda en la prueba de Helm. |
+| [`notify`](../../extensions/actors/src/bin/notify.rs) | Enruta avisos, reintenta la entrega y prueba el escalado con contactos sintéticos privados. | Emisor y receptores de prueba opcionales. Desactivados al medir el sitio. |
+| [`timeline`](../../extensions/actors/src/bin/timeline.rs) | Verifica una exportación firmada del testigo y presenta un historial de incidentes con datos ocultos sin acceder al diario. | Bajo demanda, sin conexión. |
+
+El [receptor Agentgateway](../../extensions/actors/gateway/README.es.md) procede de una distribución externa. Reenvía las solicitudes al puente de firma, que guarda la clave de firma y las credenciales de cliente del conector. Al contar el receptor una sola vez hay siete procesos residentes con el inventario.
+
 ## Revisión por hito
 
 La rama de trabajo parte de `dabba892`. Las versiones del diseño son `35ff0dad` y `8c19b911`. Usa `git log --reverse --oneline dabba892..HEAD` para inspeccionar los cambios individuales. La extensión tiene su propio espacio de trabajo y archivo de bloqueo de dependencias. El código de ejecución de litek8s permanece intacto.
