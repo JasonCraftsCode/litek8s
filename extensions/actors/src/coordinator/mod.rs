@@ -8,6 +8,7 @@ mod execution;
 mod external;
 mod governance;
 mod issuer;
+mod oversight;
 mod oversight_grants;
 pub(crate) use issuer::Proof;
 mod policies;
@@ -666,6 +667,15 @@ impl Coordinator {
         let who = c.subject.as_str();
         let role = c.role.as_str();
         let tenant = &c.tenant;
+        if role == "supervisor"
+            || (method == "POST" && parts == ["events"])
+            || (method == "POST"
+                && matches!(parts, ["requests", _, "decisions"])
+                && body["decision"] == "resolveOversight")
+        {
+            return self.oversight_request(s, c, method, parts, body);
+        }
+
         if let ("GET", ["operations", id, "evidence"], "owner" | "reviewer") = (method, parts, role)
         {
             return Ok(match s.evidence_for(c, id)? {
@@ -923,7 +933,14 @@ impl Coordinator {
                         items.push(s.consequences(&o)?)
                     }
                 }
-                Ok((200, json!({"items":items})))
+                let mut inbox = json!({"items":items});
+                if matches!(role, "owner" | "reviewer") {
+                    let incidents = oversight::inbox(s, c)?;
+                    if !incidents.is_empty() {
+                        inbox["incidents"] = json!(incidents);
+                    }
+                }
+                Ok((200, inbox))
             }
             ("GET", ["requests" | "operations", id], _) => {
                 let o = s.get(id)?;

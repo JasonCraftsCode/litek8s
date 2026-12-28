@@ -153,6 +153,11 @@ impl Site<'_> {
         if self.balance(&o.id)?["claims"] != 0 || o.cancelled || o.status == "refused" {
             return Ok(false);
         }
+        if self.oversight_held(&o.attempt)? {
+            self.event("oversight",json!({"action":"dispatchRefused","operation":o.id,"by":"coordinator",
+                "attempt":o.attempt,"reasonCode":"security_hold","explanation":"The security hold won before issue."}))?;
+            return Ok(false);
+        }
         if self.locked || self.generation != o.generation {
             return self.block(o, "unavailable");
         }

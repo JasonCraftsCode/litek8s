@@ -45,6 +45,20 @@ pub(super) fn allowed(purpose: Purpose, caller: &Caller, method: &str, path: &st
         }
         (Purpose::Connector, "POST", ["operations"]) => role == "gateway",
         (Purpose::Internal, "POST", ["attempts", _, "readiness"]) => role == "gateway",
+        (Purpose::Internal, "POST", ["events"]) => {
+            role == "verifier" && caller.subject == "service/verifier"
+        }
+        (Purpose::Management, "GET", ["events"])
+        | (
+            Purpose::Management,
+            "POST",
+            ["operations"] | ["runs", _, "cancel"] | ["access", "preview"],
+        ) if role == "supervisor" => !caller.subject.starts_with("user/") || caller.fresh,
+        (Purpose::Management, "POST", ["access", "preview"])
+            if matches!(role, "operator" | "owner" | "reviewer") =>
+        {
+            caller.fresh
+        }
         (Purpose::Internal, "GET", ["assignments"]) => {
             role == "runner" || (role == "verifier" && caller.subject == "service/verifier")
         }
@@ -266,7 +280,7 @@ impl App {
             }
             if path.ends_with("/decisions") {
                 let permitted = match body["decision"].as_str() {
-                    Some("approve" | "refuse" | "sponsor") => {
+                    Some("approve" | "refuse" | "sponsor" | "resolveOversight") => {
                         caller.role == "reviewer" && caller.fresh
                     }
                     Some("confirm") => caller.role == "owner" && caller.fresh,

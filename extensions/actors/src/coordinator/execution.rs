@@ -44,6 +44,7 @@ impl Run {
 /// outside the dispatch ledger, even on replay of an existing proposal.
 fn stock(s: &Site<'_>, launch: &Operation, mut op: Operation) -> Result<Reply> {
     if s.locked
+        || s.oversight_held(&launch.attempt)?
         || s.a.suspended
         || !launch.valid_review(&s.a, s.now)
         || launch.cancelled
@@ -188,6 +189,9 @@ impl Coordinator {
                     s.now,
                 ) {
                     Ok(Some(assignment)) if assignment.placement == *placement => {
+                        if s.oversight_held(&assignment.attempt)? {
+                            return Ok(refuse(403, "security_hold"));
+                        }
                         if self.managed(&assignment, s.now).is_err() {
                             Queue::cancel(s.db, tenant, &assignment.run)?;
                             return Ok(refuse(503, "unverified_management"));
@@ -307,6 +311,7 @@ impl Coordinator {
                     self.managed(&a, s.now).context("unverified management")?;
                 }
                 s.event("observed",json!({"attempt":attempt,"phase":observation["phase"],"outcome":observation["outcome"],"revision":observation["revision"],"pod":observation["podUid"],"grantRevision":observation["grantRevision"]}))?;
+                oversight::cleaned(s, &observation)?;
                 Ok((200, observation))
             }
             ("POST", ["operations", id, "receipts"], "connector") => {
@@ -351,7 +356,10 @@ impl Coordinator {
                 else {
                     return Ok(denied());
                 };
-                if &assignment.placement != placement || body["attempt"] != assignment.attempt {
+                if &assignment.placement != placement
+                    || body["attempt"] != assignment.attempt
+                    || s.oversight_held(&assignment.attempt)?
+                {
                     return Ok(denied());
                 }
                 if self.managed(&assignment, s.now).is_err() {

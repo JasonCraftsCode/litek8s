@@ -4,6 +4,7 @@ pub mod capture;
 pub mod children;
 mod effects;
 pub use effects::Gate;
+pub(crate) mod oversight;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 pub mod recovery;
@@ -205,6 +206,7 @@ impl Journal {
             tx.pragma_update(None, "user_version", 2)?;
         }
         crate::runner::Queue::migrate(&tx)?;
+        oversight::index(&tx)?;
         recovery::check_schema(&tx)?;
         tx.commit()?;
         Ok(Self {
