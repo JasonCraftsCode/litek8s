@@ -7,11 +7,13 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use prost::Message;
 use serde_json::json;
 use std::convert::Infallible;
+use std::sync::atomic::AtomicU32;
 use tokio::net::UnixListener;
 use tokio::sync::mpsc;
 
 struct TestDriver {
     dir: tempfile::TempDir,
+    stage_status: Arc<AtomicU32>,
     single_publication: Arc<Mutex<Option<(String, String)>>>,
     calls: mpsc::UnboundedReceiver<(String, Bytes)>,
     task: tokio::task::JoinHandle<()>,
@@ -25,25 +27,32 @@ impl TestDriver {
         let (tx, calls) = mpsc::unbounded_channel();
         let single_publication: Arc<Mutex<Option<(String, String)>>> = Arc::default();
         let existing = Arc::clone(&single_publication);
+        let stage_status = Arc::new(AtomicU32::new(0));
+        let stage = Arc::clone(&stage_status);
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let tx = tx.clone();
                 let existing = Arc::clone(&existing);
+                let stage = Arc::clone(&stage);
                 tokio::spawn(async move {
                     let service = service_fn(|request: Request<Incoming>| {
                         let tx = tx.clone();
                         let existing = Arc::clone(&existing);
+                        let stage = Arc::clone(&stage);
                         async move {
                             let method = request.uri().path().rsplit('/').next().unwrap().to_owned();
                             let payload = request.into_body().collect().await.unwrap().to_bytes();
                             let payload = payload.slice(5..);
-                            let mut status = "0";
+                            let mut status = 0;
+                            if method == "NodeStageVolume" {
+                                status = stage.load(Ordering::Relaxed);
+                            }
                             if method == "NodePublishVolume" {
                                 let request = wire::Publish::decode(payload.clone()).unwrap();
                                 if existing.lock().unwrap().as_ref().is_some_and(|(id, target)| {
                                     request.id == *id && request.target != *target
                                 }) {
-                                    status = "9";
+                                    status = 9;
                                 } else if matches!(request.capability.unwrap().access_type, Some(wire::AccessType::Block(_)))
                                     && !Path::new(&request.target).exists()
                                 {
@@ -53,7 +62,7 @@ impl TestDriver {
                             }
                             tx.send((method, payload)).unwrap();
                             let mut trailers = HeaderMap::new();
-                            trailers.insert("grpc-status", status.parse().unwrap());
+                            trailers.insert("grpc-status", status.into());
                             let body = StreamBody::new(futures_util::stream::iter([
                                 Ok::<_, Infallible>(Frame::data(Bytes::from_static(&[0; 5]))),
                                 Ok(Frame::trailers(trailers)),
@@ -72,7 +81,7 @@ impl TestDriver {
                 });
             }
         });
-        Ok(Self { dir, single_publication, calls, task })
+        Ok(Self { dir, stage_status, single_publication, calls, task })
     }
 
     fn open(&self) -> NodeVolumes {
@@ -106,6 +115,84 @@ impl Drop for TestDriver {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+#[tokio::test]
+async fn csi_stage_rejection_does_not_unstage_a_never_staged_volume() -> Result<()> {
+    let mut driver = TestDriver::start()?;
+    let pod = json!({"metadata": {"uid": "first"}});
+    for mode in ["Filesystem", "Block"] {
+        let pv = json!({
+            "metadata": {"name": "disk", "uid": "pv-uid"},
+            "spec": {"volumeMode": mode, "csi": {"driver": "test.csi", "volumeHandle": "a/b"}}
+        });
+        driver.stage_status.store(3, Ordering::Relaxed); // InvalidArgument
+        for _ in 0..2 {
+            let err = driver.open().publish(&pod, &pv, &json!({}), false).await.unwrap_err();
+            assert_eq!(err.downcast_ref::<GrpcStatus>().unwrap().code, 3);
+            assert_eq!(driver.calls.try_recv()?.0, "NodeStageVolume");
+        }
+        driver.open().cleanup_pod("first").await?;
+        assert!(driver.calls.is_empty(), "unexpected cleanup RPC after a rejected stage");
+        NodeVolumes::verify_disabled(driver.dir.path())?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn csi_stage_timeouts_allow_retry_and_cleanup_after_success() -> Result<()> {
+    let mut driver = TestDriver::start()?;
+    let pv = json!({
+        "metadata": {"name": "disk", "uid": "pv-uid"},
+        "spec": {"volumeMode": "Block", "csi": {"driver": "test.csi", "volumeHandle": "a/b"}}
+    });
+    let pod = json!({"metadata": {"uid": "first"}});
+    let volumes = driver.open();
+    driver.stage_status.store(4, Ordering::Relaxed); // DeadlineExceeded
+    for _ in 0..3 {
+        let err = volumes.publish(&pod, &pv, &json!({}), false).await.unwrap_err();
+        assert_eq!(err.downcast_ref::<GrpcStatus>().unwrap().code, 4);
+        assert_eq!(driver.calls.try_recv()?.0, "NodeStageVolume");
+        assert!(volumes.has_mounts("first"));
+    }
+    driver.stage_status.store(0, Ordering::Relaxed);
+    // The RPCs succeed but the fake driver's regular file is never a device.
+    let err = volumes.publish(&pod, &pv, &json!({}), false).await.unwrap_err();
+    assert!(err.to_string().contains("not a block device"), "{err:#}");
+    assert_eq!(driver.calls.try_recv()?.0, "NodeStageVolume");
+    assert_eq!(driver.calls.try_recv()?.0, "NodePublishVolume");
+    driver.open().cleanup_pod("first").await?;
+    assert_eq!(driver.calls.try_recv()?.0, "NodeUnpublishVolume");
+    assert_eq!(driver.calls.try_recv()?.0, "NodeUnstageVolume");
+    assert!(driver.calls.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn csi_stage_rejection_keeps_earlier_uncertain_and_shared_stages() -> Result<()> {
+    let mut driver = TestDriver::start()?;
+    let pv = json!({
+        "metadata": {"name": "disk", "uid": "pv-uid"},
+        "spec": {"csi": {"driver": "test.csi", "volumeHandle": "a/b"}}
+    });
+    for (uid, code) in [("first", 4), ("first", 3), ("second", 3)] {
+        driver.stage_status.store(code, Ordering::Relaxed);
+        let pod = json!({"metadata": {"uid": uid}});
+        let err = driver.open().publish(&pod, &pv, &json!({}), false).await.unwrap_err();
+        assert_eq!(err.downcast_ref::<GrpcStatus>().unwrap().code, code);
+        assert_eq!(driver.calls.try_recv()?.0, "NodeStageVolume");
+    }
+    let volumes = driver.open();
+    assert!(volumes.has_mounts("first"));
+    assert!(!volumes.has_mounts("second"));
+    let staging = volumes.staging_path("test.csi", "a/b", false);
+    assert!(staging.is_dir());
+    volumes.cleanup_pod("first").await?;
+    assert_eq!(driver.calls.try_recv()?.0, "NodeUnpublishVolume");
+    assert_eq!(driver.calls.try_recv()?.0, "NodeUnstageVolume");
+    assert!(driver.calls.is_empty());
+    assert!(!staging.exists());
+    Ok(())
 }
 
 #[tokio::test]

@@ -276,7 +276,7 @@ impl NodeVolumes {
         if driver.stage {
             checked_dir(&self.kubelet, &staging)?;
         }
-        self.record_mount(journal, &intent)?;
+        let fresh = self.record_mount(journal, &intent)?;
 
         if block {
             self.check_block_target(&target)?;
@@ -285,7 +285,7 @@ impl NodeVolumes {
         let mut context = string_map(pv.pointer("/spec/csi/volumeAttributes"));
         let publish_context = string_map(inputs.pointer("/publishContext"));
         if driver.stage {
-            let _: wire::Empty = rpc(
+            let staged = rpc::<wire::Empty>(
                 &driver.client,
                 "/csi.v1.Node/NodeStageVolume",
                 wire::Stage {
@@ -297,7 +297,15 @@ impl NodeVolumes {
                     context: context.clone(),
                 },
             )
-            .await?;
+            .await;
+            if let Err(error) = staged {
+                // A failed retry says nothing about a previous attempt. Keep
+                // its journal entry for recovery, including after a restart.
+                if fresh && stage_failed_definitively(&error) {
+                    self.discard_rejected_stage(&intent)?;
+                }
+                return Err(error);
+            }
         }
         add_pod_context(&mut context, pod, inputs, "false");
         publish_mount(
@@ -325,18 +333,45 @@ impl NodeVolumes {
         Ok(target)
     }
 
-    /// Called under the operations lock, before making requests to the driver.
-    fn record_mount(&self, mut journal: Vec<Mount>, intent: &Mount) -> Result<()> {
-        if let Some(old) = journal.iter_mut().find(|m| m.target == intent.target) {
+    /// Under the operations lock, persist the intent before calling the
+    /// driver. Return true only if there was no previous cleanup obligation.
+    fn record_mount(&self, mut journal: Vec<Mount>, intent: &Mount) -> Result<bool> {
+        let fresh = if let Some(old) = journal.iter_mut().find(|m| m.target == intent.target) {
             ensure!(
                 old.same_publication(intent) && old.pv_uid == intent.pv_uid,
                 "CSI mount path belongs to a different volume"
             );
             old.unpublished = false;
+            false
         } else {
             journal.push(intent.clone());
+            true
+        };
+        self.save(&journal)?;
+        Ok(fresh)
+    }
+
+    /// The driver rejected the first stage before publish. Retain the
+    /// intent if a mount is visible despite the error or cannot be checked.
+    fn discard_rejected_stage(&self, intent: &Mount) -> Result<()> {
+        let mut journal = self.load()?;
+        journal.retain(|m| m.target != intent.target);
+        let shared = journal.iter().any(|m| m.staging == intent.staging);
+        let target = Path::new(&intent.target);
+        let staging = Path::new(&intent.staging);
+        if ensure_unmounted_tree(target).is_err()
+            || (!shared && ensure_unmounted_tree(staging).is_err())
+        {
+            return Ok(());
         }
-        self.save(&journal)
+        self.save(&journal)?;
+        if intent.block_pv.is_none() {
+            let _ = std::fs::remove_dir(target);
+        }
+        if !shared {
+            let _ = std::fs::remove_dir(staging);
+        }
+        Ok(())
     }
 
     fn persistent_targets(
@@ -663,6 +698,15 @@ impl Driver {
             access: Some(wire::Capability { kind: mode }),
         }
     }
+}
+
+fn stage_failed_definitively(error: &anyhow::Error) -> bool {
+    // CSI may still be staging after cancellation, timeout, resource
+    // exhaustion, abort or unavailability. Treat transport errors and
+    // unrecognized status codes as uncertain too.
+    error.downcast_ref::<GrpcStatus>().is_some_and(|status| {
+        (1..=16).contains(&status.code) && !matches!(status.code, 1 | 4 | 8 | 10 | 14)
+    })
 }
 
 async fn rpc<T: prost::Message + Default>(
