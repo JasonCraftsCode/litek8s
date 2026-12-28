@@ -66,13 +66,17 @@ def listener(root, ip, port, signer, route, namespace, *, execution_mcp=False):
         # This private profile is used only by explicitly configured Job clients.
         # A browser Origin, session ID or unsupported revision is never forwarded.
         rule = (claims + ' && !("origin" in request.headers) && !("mcp-session-id" in request.headers)'
-                ' && request.headers["mcp-protocol-version"] == "2025-06-18"'
+                ' && request.headers["mcp-protocol-version"] in ["2025-06-18","2026-07-28"]'
                 ' && request.headers["accept"].contains("application/json")'
                 ' && request.headers["accept"].contains("text/event-stream")')
         tool["policies"]["authorization"]["rules"] = [rule]
+        base = ('{"content-type":"application/json","authorization":request.headers["authorization"],'
+                '"accept":"application/json, text/event-stream",'
+                '"mcp-protocol-version":request.headers["mcp-protocol-version"]')
+        method = base + ',"mcp-method":request.headers["mcp-method"]'
         tool["policies"]["transformations"]["request"]["replace"] = (
-            '{"content-type":"application/json","authorization":request.headers["authorization"],'
-            '"accept":"application/json, text/event-stream","mcp-protocol-version":"2025-06-18"}')
+            '"mcp-name" in request.headers ? ' + method + ',"mcp-name":request.headers["mcp-name"]} : '
+            '("mcp-method" in request.headers ? ' + method + '} : ' + base + '})')
         config["routes"].append(tool)
     return config
 

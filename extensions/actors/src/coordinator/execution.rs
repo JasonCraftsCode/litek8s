@@ -164,7 +164,10 @@ impl Coordinator {
                 Ok((200, view))
             }
             ("POST", ["attempts", attempt, "readiness"], "gateway") => {
-                let tool_scope = body["toolScope"] == "2025-06-18";
+                let tool_scope = matches!(
+                    body["toolScope"].as_str(),
+                    Some("2025-06-18" | "2026-07-28")
+                );
                 if s.locked
                     || s.a.suspended
                     || body

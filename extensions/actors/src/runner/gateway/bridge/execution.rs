@@ -2,9 +2,11 @@
 //! format to the same typed operation before signing or allocating any ID.
 use super::*;
 use crate::contract::{OPENAPI, Proposal, digest};
+use crate::mcp::modern;
 
 pub(super) const PATH: &str = "/v1alpha1/mcp";
 const VERSION: &str = "2025-06-18";
+const CONTINUATION: &str = "litek8s.dev/actors/inventory/mcp/2026-07-28";
 const TOOL: &str = "inventory_action";
 
 #[derive(Deserialize)]
@@ -26,21 +28,28 @@ fn fault(id: &Value, code: i32) -> Reply {
     )
 }
 
-fn tool(action: &str) -> Result<Value> {
+fn tool(action: &str, current: bool) -> Result<Value> {
     let mut schema =
         serde_json::from_str::<Value>(OPENAPI)?["components"]["schemas"]["Proposal"].clone();
     schema["properties"]["action"]["enum"] = json!([action]);
-    if action != "inventory.lookup@1" {
+    if !current && action != "inventory.lookup@1" {
         schema["properties"]["operationId"] =
             json!({"type":"string","pattern":"^[A-Za-z0-9_-]{1,128}$"});
     }
     Ok(
-        json!({"name":TOOL,"description":"Submit the approved inventory input. Pending status requires independent human review. Use the same key and the returned operationId to continue.",
+        json!({"name":TOOL,"description": if current {"Submit the approved inventory input. On interruption wait for independent human review before repeating the same call with the returned request state."} else {"Submit the approved inventory input. Pending status requires independent human review. Use the same key and the returned operationId to continue."},
         "inputSchema":schema}),
     )
 }
 impl<T: Transport> Bridge<T> {
     pub(super) async fn mcp(&self, caller: Caller, input: Value) -> Result<Reply> {
+        let Some(protocol) = input["protocol"]
+            .as_str()
+            .filter(|p| modern::EXECUTION.contains(p))
+        else {
+            return Ok(denied());
+        };
+        let current = protocol == modern::VERSION;
         let req = match serde_json::from_value::<Request>(input["request"].clone()) {
             Ok(req) if req.jsonrpc == "2.0" => req,
             _ => return Ok(denied()),
@@ -71,7 +80,7 @@ impl<T: Transport> Bridge<T> {
         let path = format!("/v1alpha1/attempts/{attempt}/readiness");
         let (status, scope) = self
             .coordinator
-            .post(&path, &json!({"projection":proof,"toolScope":VERSION}))
+            .post(&path, &json!({"projection":proof,"toolScope":protocol}))
             .await?;
         if status != 200 {
             return Ok(if status == 403 {
@@ -98,7 +107,7 @@ impl<T: Transport> Bridge<T> {
                 )
             })
             .context("unknown catalog action")?;
-        let params = req.params.unwrap_or_else(|| json!({}));
+        let mut params = req.params.unwrap_or_else(|| json!({}));
         if req.method == "notifications/initialized" && req.id.is_none() && params == json!({}) {
             return Ok((202, Value::Null));
         }
@@ -108,9 +117,26 @@ impl<T: Transport> Bridge<T> {
         else {
             return Ok(denied());
         };
+        let state = params
+            .as_object_mut()
+            .and_then(|m| m.remove("requestState"));
+        if state.is_some() && (!current || req.method != "tools/call") {
+            return Ok(fault(&id, -32602));
+        }
+        let reply = |id: &Value, mut result: Value| {
+            if current {
+                result["resultType"] = json!("complete");
+            }
+            reply(id, result)
+        };
         match req.method.as_str() {
+            "server/discover" if current && params == json!({}) => Ok(reply(
+                &id,
+                modern::discovery("actors-inventory", modern::EXECUTION),
+            )),
             "initialize"
-                if params["protocolVersion"] == VERSION
+                if !current
+                    && params["protocolVersion"] == VERSION
                     && params["capabilities"].is_object()
                     && params["clientInfo"]["name"].is_string()
                     && params["clientInfo"]["version"].is_string() =>
@@ -121,7 +147,9 @@ impl<T: Transport> Bridge<T> {
                     "serverInfo":{"name":"actors-inventory","version":env!("CARGO_PKG_VERSION")}}),
                 ))
             }
-            "tools/list" if params == json!({}) => Ok(reply(&id, json!({"tools":[tool(action)?]}))),
+            "tools/list" if params == json!({}) => {
+                Ok(reply(&id, json!({"tools":[tool(action,current)?]})))
+            }
             "tools/call"
                 if params["name"] == TOOL && params.as_object().is_some_and(|v| v.len() == 2) =>
             {
@@ -129,7 +157,43 @@ impl<T: Transport> Bridge<T> {
                 let Some(map) = args.as_object_mut() else {
                     return Ok(fault(&id, -32602));
                 };
-                let continuation = map.remove("operationId");
+                let mut continuation = map.remove("operationId");
+                if current && continuation.is_some() {
+                    return Ok(fault(&id, -32602));
+                }
+                let binding = digest(&(
+                    &a.tenant,
+                    &a.placement,
+                    &a.run,
+                    a.generation,
+                    &a.attempt,
+                    &a.job_uid,
+                    &a.pod_uid,
+                    &scope["proposalDigest"],
+                    TOOL,
+                    protocol,
+                ))?;
+                if let Some(opaque) = state {
+                    let mut key = serde_json::to_value(jsonwebtoken::jwk::Jwk::from_encoding_key(
+                        &self.signer,
+                        Algorithm::ES256,
+                    )?)?;
+                    key["kid"] = json!(self.kid);
+                    let Ok(claims) = signed(
+                        opaque.as_str().unwrap_or_default(),
+                        &json!({"keys":[key]}),
+                        GATEWAY,
+                        CONTINUATION,
+                        now(),
+                        300,
+                    ) else {
+                        return Ok(fault(&id, -32602));
+                    };
+                    if claims["binding"] != binding || claims["previous"] == digest(&id)? {
+                        return Ok(fault(&id, -32602));
+                    }
+                    continuation = Some(claims["operationId"].clone());
+                }
                 let Ok(proposal) = serde_json::from_value::<Proposal>(args) else {
                     return Ok(fault(&id, -32602));
                 };
@@ -155,6 +219,32 @@ impl<T: Transport> Bridge<T> {
                         json!({"projection":projection,"request":request}),
                     )
                     .await?;
+                // A continuation names a pending operation. It is never a
+                // vote, capability, or substitute for checking live authority.
+                if current && code == 202 && result["status"] == "pending" {
+                    let operation = result["operationId"]
+                        .as_str()
+                        .filter(|s| crate::api::valid_id(s))
+                        .context("missing operation")?;
+                    let time = now();
+                    let expiry = a
+                        .deadline
+                        .min(time + 300)
+                        .min(result["expires"].as_i64().unwrap_or(i64::MAX));
+                    ensure!(expiry > time, "expired continuation");
+                    let mut header = Header::new(Algorithm::ES256);
+                    header.kid = Some(self.kid.clone());
+                    let state = encode(
+                        &header,
+                        &json!({"iss":GATEWAY,"aud":[CONTINUATION],"iat":time,"nbf":time,"exp":expiry,
+                         "binding":binding,"previous":digest(&id)?,"operationId":operation}),
+                        &self.signer,
+                    )?;
+                    return Ok((
+                        200,
+                        json!({"jsonrpc":"2.0","id":id,"result":{"resultType":"input_required","requestState":state}}),
+                    ));
+                }
                 Ok(reply(
                     &id,
                     json!({"isError":code>=400,"structuredContent":result,

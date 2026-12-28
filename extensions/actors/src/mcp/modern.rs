@@ -7,6 +7,7 @@ pub(crate) const VERSION: &str = "2026-07-28";
 const PROTOCOL: &str = "io.modelcontextprotocol/protocolVersion";
 const CLIENT: &str = "io.modelcontextprotocol/clientInfo";
 const CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
+pub(crate) const EXECUTION: &[&str] = &[VERSION, "2025-06-18"];
 const MANAGEMENT: &[&str] = &[VERSION, "2025-11-25", "2025-06-18"];
 
 fn rpc_error(id: &Value, code: i32, text: &str) -> Reply {
@@ -87,7 +88,9 @@ pub(crate) fn validate(
     }
     let fields = match method {
         "server/discover" | "tools/list" | "ping" => 1,
-        "tools/call" if params["arguments"].is_object() => 3,
+        "tools/call" if params["arguments"].is_object() => {
+            3 + usize::from(versions == EXECUTION && params["requestState"].is_string())
+        }
         "tools/call" => return Err(rpc_error(id, -32602, "Invalid arguments")),
         _ => return Err(rpc_error(id, -32601, "Method not found")),
     };

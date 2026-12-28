@@ -107,6 +107,11 @@ print(json.dumps(cfg))
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_gateway_to_private_inventory() -> Result<()> {
+    exercise(false).await?;
+    exercise(true).await
+}
+
+async fn exercise(withdraw: bool) -> Result<()> {
     let site = Site::new()?;
     let dir = site.dir.path();
     let inventory = site.inventory().await?;
@@ -121,10 +126,19 @@ async fn real_gateway_to_private_inventory() -> Result<()> {
     bridge.keys = json!({"keys":[jwk]});
     site.config("cluster-jwks.json", bridge.cluster.clone())?;
     let journal = Journal::open(&dir.join("orders.db"))?;
-    journal.enroll(&Authority::fixture(
+    let mut authority = Authority::fixture(
         &serde_json::from_str::<Value>(CASES)?["fixture"],
         Engine::Cel,
-    )?)?;
+    )?;
+    if withdraw {
+        authority.users.remove("user/ana");
+        authority
+            .groups
+            .insert("group/trial".into(), ["user/ana".into()].into());
+        authority.shared.insert("group/trial".into());
+        ensure!(authority.can_invoke("user/ana"), "missing group membership");
+    }
+    journal.enroll(&authority)?;
     let writer = Arc::new(Mutex::new(journal));
     let db = writer.clone();
     let url = site
@@ -291,6 +305,83 @@ async fn real_gateway_to_private_inventory() -> Result<()> {
         result["content"][0]["text"],
         result["structuredContent"].to_string()
     );
+    let current = |id: i64, method: &str, mut params: Value, version: &str| {
+        let mut req = client
+            .post(&rpc_url)
+            .header("mcp-protocol-version", version)
+            .header("mcp-method", method)
+            .header("accept", "application/json, text/event-stream")
+            .bearer_auth(&bridge.projection);
+        if let Some(name) = params["name"].as_str() {
+            req = req.header("mcp-name", name);
+        }
+        params["_meta"] = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+            "io.modelcontextprotocol/clientInfo":{"name":"synthetic","version":"1"},
+            "io.modelcontextprotocol/clientCapabilities":{}});
+        req.json(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+    };
+    const MODERN: &str = "2026-07-28";
+    let discover = current(1, "server/discover", json!({}), MODERN)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(
+        discover["result"]["supportedVersions"],
+        json!([MODERN, "2025-06-18"])
+    );
+    let current_tools = current(2, "tools/list", json!({}), MODERN)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert!(
+        current_tools["result"]["tools"][0]["inputSchema"]["properties"]
+            .get("operationId")
+            .is_none()
+    );
+    let mut round = json!({"name":"inventory_action","arguments":args});
+    let interrupted = current(3, "tools/call", round.clone(), MODERN)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(interrupted["result"]["resultType"], "input_required");
+    round["requestState"] = interrupted["result"]["requestState"].clone();
+    assert!(round["requestState"].is_string());
+    let mut invalid = round.clone();
+    invalid["requestState"] = json!(format!("{}x", round["requestState"].as_str().unwrap()));
+    for request in [
+        current(4, "tools/call", invalid, MODERN),
+        current(3, "tools/call", round.clone(), MODERN),
+    ] {
+        assert_eq!(
+            request.send().await?.json::<Value>().await?["error"]["code"],
+            -32602
+        );
+    }
+    assert_eq!(
+        current(5, "tools/call", round.clone(), "2025-06-18")
+            .send()
+            .await?
+            .status(),
+        400
+    );
+    // Live permission is checked between rounds. A key trusted when the
+    // request started is insufficient for a continuation.
+    let (_, revoked) = super::key("cluster")?;
+    site.config("cluster-jwks.json", revoked)?;
+    assert_eq!(
+        current(6, "tools/call", round.clone(), MODERN)
+            .send()
+            .await?
+            .status(),
+        403
+    );
+    site.config("cluster-jwks.json", bridge.cluster.clone())?;
     let mut swapped = args.clone();
     swapped["arguments"]["quantity"] = json!(1);
     assert_eq!(
@@ -314,6 +405,50 @@ async fn real_gateway_to_private_inventory() -> Result<()> {
         );
         Ok(())
     })?;
+    if withdraw {
+        writer.lock().unwrap().write("shop-8", now(), |s| {
+            s.a.groups.remove("group/trial");
+            s.a.revision_of_grants += 1;
+            ensure!(!s.a.can_invoke("user/ana"), "unexpected direct access");
+            Ok(())
+        })?;
+        let denied = current(7, "tools/call", round, MODERN)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        let status = &denied["result"]["structuredContent"]["status"];
+        ensure!(
+            matches!(
+                status.as_str(),
+                Some("denied" | "suspended" | "conflict" | "unavailable")
+            ),
+            "unexpected revoked status {status}"
+        );
+        writer.lock().unwrap().write("shop-8", now(), |s| {
+            assert_eq!(s.balance("op41")?["claims"], 0);
+            assert_eq!(s.balance("op41")?["spentMicros"], 0);
+            Ok(())
+        })?;
+        stop.abort();
+        return Ok(());
+    }
+    let done = current(7, "tools/call", round.clone(), MODERN)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(done["result"]["resultType"], "complete");
+    assert_eq!(done["result"]["structuredContent"]["status"], "completed");
+    let resumed = current(8, "tools/call", round.clone(), MODERN)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Value>()
+        .await?;
+    assert_eq!(resumed["result"], done["result"]);
     args["operationId"] = json!("op41");
     let issued = call(&args)
         .send()
@@ -331,6 +466,8 @@ async fn real_gateway_to_private_inventory() -> Result<()> {
         .json::<Value>()
         .await?;
     assert_eq!(settled["status"], "completed");
+    assert_eq!(settled, done["result"]["structuredContent"]);
+    assert_eq!(issued["result"]["structuredContent"], settled);
     assert!(settled.get("assertion").is_none());
     writer.lock().unwrap().write("shop-8", now(), |s| {
         assert_eq!(
@@ -342,10 +479,17 @@ async fn real_gateway_to_private_inventory() -> Result<()> {
     Queue::cancel(&bridge.db.lock().unwrap(), "shop-8", "r")?;
     assert_eq!(rpc("tools/list", json!({})).send().await?.status(), 403);
     assert_eq!(call(&args).send().await?.status(), 403);
+    assert_eq!(
+        current(9, "tools/call", round, MODERN)
+            .send()
+            .await?
+            .status(),
+        403
+    );
     assert_eq!(submit().json(&status).send().await?.status(), 403);
     let mut throttled = false;
     // The rotated JWKS file may have reloaded the listener and reset its bucket.
-    for _ in 0..14 {
+    for _ in 0..40 {
         if submit().json(&status).send().await?.status() == 429 {
             throttled = true;
             break;

@@ -566,30 +566,31 @@ async fn route(app: Arc<App>, purpose: Purpose, request: Request) -> Result<Resp
     }
     let value = if let Some(projection) = projection {
         if path == "/v1alpha1/mcp" {
+            use crate::mcp::modern;
+            let mut msg = value;
+            let current = modern::validate(&parts.headers, &mut msg, modern::EXECUTION)?;
             let accept = parts
                 .headers
                 .get(header::ACCEPT)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or_default();
-            if parts
-                .headers
-                .get("mcp-protocol-version")
-                .and_then(|v| v.to_str().ok())
-                != Some("2025-06-18")
-                || !["application/json", "text/event-stream"]
-                    .iter()
-                    .all(|expected| accept.split(',').any(|v| v.trim() == *expected))
+            if !["application/json", "text/event-stream"]
+                .iter()
+                .all(|mime| accept.split(',').any(|v| v.trim() == *mime))
             {
                 return Err(forbidden());
             }
-        } else if value.as_object().is_none_or(|m| {
-            !m.contains_key("attempt")
-                || m.keys()
-                    .any(|k| !matches!(k.as_str(), "attempt" | "proposal" | "operationId"))
-        }) {
-            return Err(forbidden());
+            json!({"projection":projection,"request":msg,"protocol":if current{modern::VERSION}else{"2025-06-18"}})
+        } else {
+            if value.as_object().is_none_or(|m| {
+                !m.contains_key("attempt")
+                    || m.keys()
+                        .any(|k| !matches!(k.as_str(), "attempt" | "proposal" | "operationId"))
+            }) {
+                return Err(forbidden());
+            }
+            json!({"projection":projection,"request":value})
         }
-        json!({"projection":projection,"request":value})
     } else {
         value
     };

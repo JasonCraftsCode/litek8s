@@ -359,12 +359,19 @@ impl Site {
                         now(),
                     );
                     return Ok(match result {
-                        Ok(Some(assignment)) if body["toolScope"] == "2025-06-18" => (
-                            200,
-                            json!({
+                        Ok(Some(assignment))
+                            if matches!(
+                                body["toolScope"].as_str(),
+                                Some("2025-06-18" | "2026-07-28")
+                            ) =>
+                        {
+                            (
+                                200,
+                                json!({
                             "assignment":assignment,"action":approved["action"],
                             "proposalDigest":litek8s_actors::contract::digest(&approved)?}),
-                        ),
+                            )
+                        }
                         Ok(Some(assignment)) => (200, json!(assignment)),
                         Ok(None) => (503, json!({"reason":"unready"})),
                         Err(_) => (403, json!({"reason":"invalid_projection"})),
