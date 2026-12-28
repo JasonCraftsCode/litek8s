@@ -1,0 +1,49 @@
+[package]
+name = "litek8s-actors"
+version = "0.1.0-alpha.1"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Independent actor coordinator, runner and synthetic inventory trial"
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+cedar-policy = { version = "=4.16.0", default-features = false }
+cel-core = "=0.5.1"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+hex = "0.4"
+getrandom = "0.4"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "0.1", features = ["full"] }
+jsonwebtoken = { version = "10.4", default-features = false, features = ["rust_crypto","use_pem"] }
+k8s-openapi = { version = "0.29", features = ["v1_36"] }
+kube = { version = "5.3", default-features = false, features = ["client", "rustls-tls", "aws-lc-rs"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "blocking"] }
+rmcp = { version = "1", features = ["server", "transport-streamable-http-server"] }
+rusqlite = { version = "0.44", features = ["bundled", "backup"] }
+rustls = "0.23"
+serde = { version = "1", features = ["derive"] }
+serde_jcs = "1"
+serde_json = "1"
+serde_yaml = "0.9.34"
+sha2 = "0.10"
+tempfile = "3"
+time = { version = "0.3", features = ["parsing", "formatting"] }
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = "0.26"
+
+[dev-dependencies]
+rcgen = "0.14"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
+lto = "thin"

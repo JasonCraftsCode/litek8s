@@ -1,0 +1,37 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Spec 17 · Verified input for one permission check",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "principal", "action", "resource", "context"],
+  "properties": {
+    "version": {"const": "v1alpha1"},
+    "principal": {"$ref": "#/definitions/entity"},
+    "action": {"$ref": "#/definitions/id"},
+    "resource": {"$ref": "#/definitions/entity"},
+    "context": {
+      "type": "object",
+      "required": ["tenant", "check", "caller", "arguments"],
+      "properties": {
+        "tenant": {"$ref": "#/definitions/id"},
+        "check": {"$ref": "#/definitions/id"},
+        "caller": {"$ref": "#/definitions/id"},
+        "initiator": {"$ref": "#/definitions/id"},
+        "actingFor": {"$ref": "#/definitions/entity"},
+        "workload": {"$ref": "#/definitions/id"},
+        "arguments": {"type": "object"}
+      }
+    }
+  },
+  "definitions": {
+    "id": {"type": "string", "minLength": 1},
+    "entity": {
+      "type": "object",
+      "required": ["type", "id"],
+      "properties": {
+        "type": {"$ref": "#/definitions/id"},
+        "id": {"$ref": "#/definitions/id"}
+      }
+    }
+  }
+}

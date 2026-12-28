@@ -1,0 +1,31 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Spec 17 · Normalized decision and reason within a check record",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["decision", "reason"],
+  "properties": {
+    "decision": {"type": "string"},
+    "reason": {"type": "string"}
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "decision": {"const": "allow"},
+        "reason": {"const": "granted"}
+      }
+    },
+    {
+      "properties": {
+        "decision": {"const": "deny"},
+        "reason": {"enum": ["missing_grant", "prohibited", "unclassified_denial"]}
+      }
+    },
+    {
+      "properties": {
+        "decision": {"const": "unavailable"},
+        "reason": {"enum": ["invalid_input", "stale_evidence", "timeout", "evaluation_error", "invalid_result"]}
+      }
+    }
+  ]
+}
