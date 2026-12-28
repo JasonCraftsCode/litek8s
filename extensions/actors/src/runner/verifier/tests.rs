@@ -90,7 +90,8 @@ fn producer_signs_redacted_exact_receipts_accepted_by_runner_and_coordinator() -
 fn require_ready_enrolled_node_with_guard_and_bundled_runtime() -> Result<()> {
     let p = assigned()?.placement;
     let node = json!({"metadata":{"uid":"node","name":p.node,"annotations":{"litek8s.dev/workload-guard-ready":"true"}},
-        "status":{"nodeInfo":{"containerRuntimeVersion":"crun://1"},"conditions":[{"type":"Ready","status":"True"}]}});
+        "spec":{"podCIDR":"10.42.0.0/24","podCIDRs":["10.42.0.0/24"]},
+        "status":{"nodeInfo":{"containerRuntimeVersion":"crun://1","operatingSystem":"linux"},"conditions":[{"type":"Ready","status":"True"}]}});
     approved_node(&node, &p, "node")?;
     for (ptr, bad) in [
         ("/metadata/uid", json!("different")),
@@ -99,11 +100,30 @@ fn require_ready_enrolled_node_with_guard_and_bundled_runtime() -> Result<()> {
             json!("false"),
         ),
         ("/status/nodeInfo/containerRuntimeVersion", json!("other")),
+        ("/status/nodeInfo/operatingSystem", json!("other")),
+        ("/spec/podCIDR", json!("10.42.0.1/24")),
+        ("/spec/podCIDR", json!("10.42.0.0/32")),
+        ("/spec/podCIDRs", json!(["10.42.0.0/24", "fd00::/64"])),
+        (
+            "/status/conditions",
+            json!([{"type":"Ready","status":"True"},{"type":"Ready","status":"False"}]),
+        ),
         ("/status/conditions/0/status", json!("False")),
     ] {
         let mut broken = node.clone();
         *broken.pointer_mut(ptr).unwrap() = bad;
         assert!(approved_node(&broken, &p, "node").is_err());
     }
+    for field in [
+        "litek8s.dev/pod-network-profile",
+        "litek8s.dev/service-dataplane",
+    ] {
+        let mut broken = node.clone();
+        broken["metadata"]["annotations"][field] = json!("external");
+        assert!(approved_node(&broken, &p, "node").is_err());
+    }
+    let mut foreign = p.clone();
+    foreign.bridge = "10.42.0.2:9443".parse()?;
+    assert!(approved_node(&node, &foreign, "node").is_err());
     Ok(())
 }

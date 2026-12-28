@@ -51,7 +51,8 @@ impl Stub {
             }
             ("GET", "/api/v1/nodes/worker") => {
                 json!({"metadata":{"name":"worker","uid":"node","annotations":{"litek8s.dev/workload-guard-ready":"true"}},
-                "status":{"nodeInfo":{"containerRuntimeVersion":"crun://1"},"conditions":[{"type":"Ready","status":"True"}]}})
+                "spec":{"podCIDR":"10.42.0.0/24","podCIDRs":["10.42.0.0/24"]},
+        "status":{"nodeInfo":{"containerRuntimeVersion":"crun://1","operatingSystem":"linux"},"conditions":[{"type":"Ready","status":"True"}]}})
             }
             ("GET", "/api/v1/namespaces/kube-system") => {
                 json!({"metadata":{"name":"kube-system","uid":p.cluster_uid}})

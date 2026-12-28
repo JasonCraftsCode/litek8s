@@ -155,6 +155,28 @@ fn host(cfg: &Config, check: &str, pod: Option<&str>, status: &Value) -> Result<
 fn approved_node(node: &Value, p: &Placement, uid: &str) -> Result<()> {
     let m = &node["metadata"];
     let an = &m["annotations"];
+    // The bundled IPv4 bridge is the first usable address in the
+    // worker's only Pod subnet. An unrelated private address is not
+    // evidence that this node owns the enrolled endpoint.
+    let cidr = node["spec"]["podCIDR"]
+        .as_str()
+        .context("missing Pod CIDR")?;
+    let (ip, prefix) = cidr.split_once('/').context("invalid Pod CIDR")?;
+    let base = u32::from(ip.parse::<std::net::Ipv4Addr>()?);
+    let prefix: u32 = prefix.parse()?;
+    ensure!(
+        (8..=30).contains(&prefix)
+            && base & (u32::MAX >> prefix) == 0
+            && base.checked_add(1) == Some(u32::from(*p.bridge.ip()))
+            && node["spec"]["podCIDRs"] == json!([cidr])
+            && node["status"]["nodeInfo"]["operatingSystem"] == "linux",
+        "unsupported network or operating system"
+    );
+    let mut ready = node["status"]["conditions"]
+        .as_array()
+        .context("missing worker status")?
+        .iter()
+        .filter(|item| item["type"] == "Ready");
     ensure!(
         !uid.is_empty()
             && m["name"] == p.node
@@ -168,9 +190,8 @@ fn approved_node(node: &Value, p: &Placement, uid: &str) -> Result<()> {
             && node["status"]["nodeInfo"]["containerRuntimeVersion"]
                 .as_str()
                 .is_some_and(|s| s.starts_with("crun://"))
-            && node["status"]["conditions"].as_array().is_some_and(|v| v
-                .iter()
-                .any(|c| c["type"] == "Ready" && c["status"] == "True")),
+            && ready.next().is_some_and(|c| c["status"] == "True")
+            && ready.next().is_none(),
         "worker profile unavailable"
     );
     Ok(())
