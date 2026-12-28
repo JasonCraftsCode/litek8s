@@ -3,7 +3,9 @@
 //! images need their own external capture and host qualification.
 mod cases;
 pub mod goose;
+mod native;
 pub mod pi;
+pub mod rig;
 pub mod worker;
 pub mod workspace;
 
