@@ -10,6 +10,8 @@ fi
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+# Cargo compiles examples in the default suite without running their tests.
+cargo test --locked --example policy-bench
 cargo run --locked -- contract
 report=$(mktemp)
 trap 'rm -f "$report"' EXIT

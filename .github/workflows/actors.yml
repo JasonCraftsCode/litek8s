@@ -66,6 +66,13 @@ jobs:
             cargo test --release --locked --features agentgateway-trial --test connector "$trial" -- --exact --nocapture | tee "$RUNNER_TEMP/gateway-test.log"
             grep -q '^test result: ok. 1 passed;' "$RUNNER_TEMP/gateway-test.log"
           done
+      - name: Compare runner clients on the private loopback fixture
+        if: matrix.os == 'ubuntu-24.04'
+        working-directory: extensions/actors
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --example runner-kube --example runner-hyper
+          python3 -IB trials/runner-client/run.py "target/$CARGO_BUILD_TARGET/release/examples" --idle-seconds 1
       - if: runner.os == 'Linux' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/actors-v'))
         working-directory: extensions/actors
         run: |
