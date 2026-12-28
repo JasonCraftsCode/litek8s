@@ -287,6 +287,25 @@ impl Queue {
         Ok(serde_json::to_value(a)?)
     }
 
+    // Check before the Cleaned transition, in the same journal transaction.
+    // A missing mount, lagging update, or key rotation must leave the old
+    // assignment intact so a later poll can present refreshed evidence.
+    pub(crate) fn verify_cleanup(
+        db: &Connection,
+        tenant: &str,
+        attempt: &str,
+        now: i64,
+        evidence: impl FnOnce() -> Result<(Value, Value)>,
+    ) -> Result<()> {
+        let a = load(db, tenant, attempt)?;
+        ensure!(a.phase == Phase::Stopping, "inactive cleanup");
+        if a.activation_withheld {
+            return a.validate();
+        }
+        let (keys, proofs) = evidence()?;
+        management::destroyed(&a, &proofs[attempt], &keys, now)
+    }
+
     pub(crate) fn verify_exit(
         db: &Connection,
         tenant: &str,

@@ -76,7 +76,7 @@ fn producer_signs_redacted_exact_receipts_accepted_by_runner_and_coordinator() -
     );
     stopped.revision += 1;
     assert!(management::stopped_receipt(&stopped, &proof, &signer.public, 1001).is_err());
-    let proof = signer.issue(&a, "management", None, claims, 1000)?;
+    let proof = signer.issue(&a, "management", None, claims.clone(), 1000)?;
     let snapshot = management::snapshot(&a, &proof, &signer.public, 1001)?;
     assert_eq!(snapshot.revision, Some(7));
     assert!(!snapshot.cleanup);
@@ -88,6 +88,19 @@ fn producer_signs_redacted_exact_receipts_accepted_by_runner_and_coordinator() -
     a.valid_until = 1011;
     verify_management(&a, &proof, &signer.public, 1002)?;
     assert!(verify_management(&a, &proof, &signer.public, 1010).is_err());
+    let mut drained = a.clone();
+    drained.outcome = Some(Outcome::Cancelled);
+    drained.phase = Phase::Stopping;
+    drained.valid_until = 0;
+    drained.revision += 1;
+    let mut empty = claims;
+    empty["pods"] = json!([]);
+    empty["jobOutcome"] = Value::Null;
+    let feed = json!({"management":signer.issue(&drained, "management", None, empty, 1012)?,
+        "destroyed":signer.issue(&drained, "destroyed", Some("p"),
+            json!({"stopped":true,"workspaceRemoved":true}), 1012)?});
+    management::destroyed(&drained, &feed, &signer.public, 1013)?;
+    assert!(management::destroyed(&drained, &feed, &signer.public, 1022).is_err());
     a.grant_revision = Some(8);
     assert!(verify_management(&a, &proof, &signer.public, 1002).is_err());
     assert!(

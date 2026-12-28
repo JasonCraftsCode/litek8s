@@ -234,6 +234,18 @@ pub(super) fn guard(
     keys: &Value,
     now: i64,
 ) -> Result<i64> {
+    let c = guard_claims(a, pod, check, token, keys, now)?;
+    c["exp"].as_i64().context("missing host evidence expiry")
+}
+
+pub(super) fn guard_claims(
+    a: &Assignment,
+    pod: Option<&str>,
+    check: &str,
+    token: &str,
+    keys: &Value,
+    now: i64,
+) -> Result<Value> {
     let c = gateway::signed(
         token,
         keys,
@@ -274,7 +286,7 @@ pub(super) fn guard(
             "host control unverified"
         );
     }
-    c["exp"].as_i64().context("missing host evidence expiry")
+    Ok(c)
 }
 
 pub async fn run(config: &Path) -> Result<()> {

@@ -977,3 +977,76 @@ async fn cancellation_before_activation_is_durable_and_cannot_be_inferred_from_a
     assert_eq!(f.current()?.phase, Phase::Stopping);
     Ok(())
 }
+
+#[test]
+fn coordinator_requires_fresh_paired_destruction_proofs_before_releasing_a_job() -> Result<()> {
+    use jsonwebtoken::{Algorithm, Header, encode};
+    let (signer, keys) = signing_key("site")?;
+    let (_, rotated) = signing_key("site")?;
+    let mut header = Header::new(Algorithm::ES256);
+    header.kid = Some("site".into());
+    let db = Connection::open_in_memory()?;
+    let a = ready(&db)?;
+    let stopped: Assignment = serde_json::from_value(Queue::cancel(&db, "tenant", "run-1")?)?;
+    let mut empty = management_claims(&a);
+    empty["pods"] = json!([]);
+    empty["stoppingRevision"] = json!(stopped.revision);
+    let mut gone = json!({"iss":"litek8s.dev/site-verifier","aud":["litek8s.dev/actors/runner"],
+        "iat":1000,"nbf":1000,"exp":1010,"subject":empty["subject"],"check":"destroyed",
+        "stopped":true,"workspaceRemoved":true});
+    gone["subject"]["podUid"] = json!(a.pod_uid);
+    let check = |snapshot: &Value, proof: &Value, key: &Value, now: i64| -> Result<()> {
+        Queue::verify_cleanup(&db, "tenant", "a", now, || {
+            Ok((
+                key.clone(),
+                json!({"a":{"management":encode(&header,snapshot,&signer)?,
+                "destroyed":encode(&header,proof,&signer)?}}),
+            ))
+        })
+    };
+    assert!(
+        Queue::verify_cleanup(&db, "tenant", "a", 1004, || anyhow::bail!(
+            "feed unavailable"
+        ))
+        .is_err()
+    );
+    assert!(
+        Queue::verify_cleanup(&db, "tenant", "a", 1004, || Ok((keys.clone(), json!({})))).is_err()
+    );
+    assert!(check(&empty, &gone, &rotated, 1004).is_err());
+    assert!(check(&empty, &gone, &keys, 1010).is_err());
+    for (ptr, value) in [
+        ("/stoppingRevision", json!(a.revision)),
+        ("/pods", management_claims(&a)["pods"].clone()),
+        ("/cleanupAuthorized", json!(true)),
+        ("/ownerAccepted", json!(false)),
+    ] {
+        let mut bad = empty.clone();
+        *bad.pointer_mut(ptr).unwrap() = value;
+        assert!(check(&bad, &gone, &keys, 1004).is_err(), "{ptr}");
+    }
+    for (ptr, value) in [
+        ("/subject/podUid", json!("other")),
+        ("/subject/jobUid", json!("other")),
+        ("/stopped", json!(false)),
+        ("/workspaceRemoved", json!(false)),
+        ("/exp", json!(1009)),
+    ] {
+        let mut bad = gone.clone();
+        *bad.pointer_mut(ptr).unwrap() = value;
+        assert!(check(&empty, &bad, &keys, 1004).is_err(), "{ptr}");
+    }
+    assert_eq!(queue::load(&db, "tenant", "a")?, stopped);
+    for claim in [&mut empty, &mut gone] {
+        claim["iat"] = json!(1011);
+        claim["nbf"] = json!(1011);
+        claim["exp"] = json!(1021);
+    }
+    check(&empty, &gone, &keys, 1012)?;
+    assert_eq!(
+        send(&db, &stopped, Event::Cleaned, 1012)?.phase,
+        Phase::Cleaned
+    );
+    assert!(check(&empty, &gone, &keys, 1013).is_err());
+    Ok(())
+}

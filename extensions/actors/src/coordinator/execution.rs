@@ -275,6 +275,14 @@ impl Coordinator {
                 Ok((200, Queue::assignments(s.db, tenant, s.now)?))
             }
             ("POST", ["attempts", attempt, "observations"], "runner") => {
+                if body["event"]["type"] == "cleaned"
+                    && Queue::verify_cleanup(s.db, tenant, attempt, s.now, || {
+                        Ok((self.cfg.verification_keys()?.1, self.cfg.proofs()?))
+                    })
+                    .is_err()
+                {
+                    return Ok(refuse(503, "unverified_cleanup"));
+                }
                 if body["event"]["type"] == "exited" {
                     let (_, keys) = self.cfg.verification_keys()?;
                     let proofs = self.cfg.proofs()?;

@@ -185,6 +185,57 @@ pub(super) fn stopped_receipt(
     Ok(receipt)
 }
 
+// The operator only emits a destruction proof once both API objects and
+// the bound Pod are absent and host cleanup has been witnessed. Consume
+// both statements from one read, never splice different verifier ticks.
+pub(super) fn destroyed(a: &Assignment, feed: &Value, keys: &Value, now: i64) -> Result<()> {
+    a.validate()?;
+    ensure!(
+        a.phase == Phase::Stopping && a.outcome.is_some() && a.valid_until == 0,
+        "not awaiting cleanup"
+    );
+    ensure!(
+        !a.activation_withheld
+            && !a.awaiting_exit(now)
+            && a.job_uid.is_some()
+            && a.account_uid.is_some()
+            && a.grant_revision.is_some_and(|v| v > 0)
+            && a.pod_name.is_some(),
+        "incomplete Pod binding"
+    );
+    let uid = a.pod_uid.as_deref().context("no registered Pod")?;
+    let snapshot = claims(
+        a,
+        feed["management"]
+            .as_str()
+            .context("missing management proof")?,
+        keys,
+        now,
+    )?;
+    ensure!(
+        snapshot["stoppingRevision"] == a.revision
+            && snapshot["pods"] == json!([])
+            && snapshot["cleanupAuthorized"] == false
+            && snapshot["jobOutcome"].is_null(),
+        "stale or nonempty cleanup snapshot"
+    );
+    let proof = client::guard_claims(
+        a,
+        Some(uid),
+        "destroyed",
+        feed["destroyed"]
+            .as_str()
+            .context("missing destruction proof")?,
+        keys,
+        now,
+    )?;
+    ensure!(
+        proof["iat"] == snapshot["iat"] && proof["exp"] == snapshot["exp"],
+        "mixed verification snapshots"
+    );
+    Ok(())
+}
+
 pub(super) fn snapshot(a: &Assignment, proof: &str, keys: &Value, now: i64) -> Result<Management> {
     let mut c = claims(a, proof, keys, now)?;
     let mut snapshot = Management {
