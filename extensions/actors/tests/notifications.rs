@@ -136,6 +136,30 @@ fn exercise(https: bool, sample: Option<bool>) -> Result<()> {
     let mut config = base.clone();
     config["publishers"] =
         json!({"cluster-west":cluster.pin,"actors-shop-8":ops.pin,"oversight-shop-8":sec.pin});
+    // The HTTPS trial installs one explicitly reviewed, same-tenant
+    // publisher for both actor kinds. The Unix trial uses the three separate
+    // identities from the example. No payload can select the component.
+    let binding = if https {
+        let mut plan: Value =
+            serde_yaml::from_str(include_str!("../contract/17-notification-route.yaml"))?;
+        plan["route"]["revision"] = json!(2);
+        plan["route"]["stages"][1]["afterSeconds"] = json!(90);
+        plan["bindings"][2]["revision"] = json!(2);
+        plan["bindings"][2]["publisher"] = json!("actors-shop-8");
+        let route = d.join("approved.yaml");
+        let bytes = serde_yaml::to_string(&plan)?.into_bytes();
+        let pin = hex::encode(Sha256::digest(&bytes));
+        fs::write(&route, &bytes)?;
+        config["publishers"]
+            .as_object_mut()
+            .unwrap()
+            .remove("oversight-shop-8");
+        config["routePlan"] = json!({"path":route,"sha256":pin});
+        litek8s_actors::notifications::reviewed_oversight("shop-8", &route, &pin)?
+    } else {
+        litek8s_actors::notifications::oversight_binding("shop-8")?
+    }
+    .context("missing reviewed binding")?;
     config["principals"] = json!([
         {"component":"runner-health","subject":"editor","role":"admin","pin":admin.pin},
         {"component":"runner-health","subject":"check","role":"monitor","pin":monitor.pin},
@@ -198,7 +222,25 @@ fn exercise(https: bool, sample: Option<bool>) -> Result<()> {
     assert_eq!(reply, ops.request("events", &event, 200)?);
     let mut incident = event.clone();
     incident["kind"] = json!("oversight.incident");
-    let other = sec.request("events", &incident, 200)?;
+    let reporter = if https { &ops } else { &sec };
+    reporter.request("events", &incident, 403)?;
+    incident["bindingDigest"] = json!("0".repeat(64));
+    reporter.request("events", &incident, 403)?;
+    incident["bindingDigest"] = binding["bindingDigest"].clone();
+    for field in [
+        "component",
+        "publisher",
+        "scope",
+        "route",
+        "destinations",
+        "message",
+        "url",
+    ] {
+        let mut forged = incident.clone();
+        forged[field] = json!("node-health");
+        reporter.request("events", &forged, 403)?;
+    }
+    let other = reporter.request("events", &incident, 200)?;
     let cluster_alert = json!({"version":"4","alerts":[{"labels":{"alertname":"same","severity":"critical"},
         "fingerprint":"same","startsAt":"2026-11-01T09:00:00Z","status":"firing",
         "annotations":{"detail":"private-label"},"generatorURL":"https://invalid.invalid/secret"}]});
@@ -227,6 +269,11 @@ fn exercise(https: bool, sample: Option<bool>) -> Result<()> {
     monitor.request("status", &empty, 403)?;
     let report = admin.request("status", &empty, 200)?;
     assert!(report.to_string().contains("human-acknowledged"));
+    assert_eq!(report["spentUnits"]["total"], 1);
+    assert_eq!(
+        report["binding"]["stages"][1]["afterSeconds"],
+        if https { 90 } else { 120 }
+    );
     assert!(
         !report.to_string().contains("operations/") && !report.to_string().contains("cluster-west")
     );

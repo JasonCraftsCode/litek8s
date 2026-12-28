@@ -94,7 +94,19 @@ fn propose(db: &Connection, def: &Definition, c: &str, change: &Change, at: i64)
         }
     }
     def.validate(b)?;
+    let prior = b.revision;
     b.revision += 1;
+    if matches!(
+        change,
+        Change::Replace { .. }
+            | Change::Preset { .. }
+            | Change::Rollback { .. }
+            | Change::Disable { .. }
+    ) {
+        active.routing_revision = Some(b.revision);
+    } else {
+        active.routing_revision.get_or_insert(prior);
+    }
     Ok(active)
 }
 
@@ -118,7 +130,7 @@ pub(super) fn outline(active: &Active, def: &Definition) -> Result<Value> {
     Ok(
         json!({"component":b.component,"publisher":b.publisher,"scope":b.scope,"match":b.r#match,
         "bypassPrimary":active.bypass_primary,"warningOffered":active.warning,"route":b.route_ref,"routeRevision":def.route.revision,
-        "bindingRevision":b.revision,"stages":stages,"disabled":active.disabled,"mutedUntil":active.muted_until,
+        "bindingRevision":b.revision,"routingRevision":active.routing_revision.unwrap_or(b.revision),"bindingDigest":active.pin(def)?,"stages":stages,"disabled":active.disabled,"mutedUntil":active.muted_until,
         "dailyUnits":{"sms":active.sms_limit,"voice":active.voice_limit,"total":active.total_limit},
         "localOnly":true,"missing":["realEmail","realSlack","paidSms","paidVoice","externalDelivery"]}),
     )
@@ -180,8 +192,9 @@ fn refresh(
     at: i64,
 ) -> Result<()> {
     let b = &active.binding;
+    let rerouted = old.pin(def)? != active.pin(def)?;
     let changed = b.destinations != old.binding.destinations;
-    if !changed && !active.disabled && !(old.warning && !active.warning) {
+    if !rerouted && !active.disabled && !(old.warning && !active.warning) {
         return Ok(());
     }
     let mut q = db.prepare(
@@ -199,6 +212,10 @@ fn refresh(
         let (ep, severity, synthetic) = item?;
         if active.disabled || (severity == "warning" && !active.warning) {
             super::ingress::stop(db, def, &ep, at, "binding-withdrawn")?;
+            continue;
+        }
+        if rerouted && !synthetic && b.r#match.kind == "oversight.incident" {
+            super::ingress::stop(db, def, &ep, at, "reviewed-binding-changed")?;
             continue;
         }
         if !changed || synthetic {

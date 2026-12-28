@@ -32,8 +32,16 @@ struct Config {
     #[serde(default)]
     principals: Vec<Principal>,
     receiver: Endpoint,
+    #[serde(rename = "routePlan")]
+    route_plan: Option<RoutePlan>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoutePlan {
+    path: PathBuf,
+    sha256: String,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Principal {
@@ -182,13 +190,23 @@ impl Sender {
             .transpose()?;
         let active = Active::load(&self.db, c, None)?;
         let mut units = json!({"total":0,"sms":0,"voice":0});
-        let mut spend=self.db.prepare("SELECT category,units FROM spend WHERE publisher=? AND day=(SELECT clock/86400 FROM profile)")?;
-        for row in spend.query_map([&active.binding.publisher], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        })? {
+        // Quotas are shared by publisher. The component's operator may
+        // inspect only that component's own reservation counts.
+        let mut spend = self.db.prepare(
+            "SELECT json_extract(entry,'$.channel'),count(*) FROM audit
+           WHERE component=? AND at/86400=(SELECT clock/86400 FROM profile)
+           AND outcome='uncertain' AND json_extract(entry,'$.reason')='reserved-before-send'
+           GROUP BY json_extract(entry,'$.channel')",
+        )?;
+        let mut total = 0;
+        for row in spend.query_map([c], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
             let (category, used) = row?;
-            units[category] = json!(used);
+            if matches!(category.as_str(), "sms" | "voice") {
+                units[category] = json!(used);
+            }
+            total += used;
         }
+        units["total"] = json!(total);
         Ok(
             json!({"binding":admin::outline(&active,&self.def)?,"spentUnits":units,
             "lastDelivery":last,"health":self.health(c)?,"audit":history}),
@@ -239,9 +257,16 @@ pub async fn serve(config: &Path) -> Result<()> {
         publishers: c.publishers,
         principals: c.principals,
     });
-    peers.validate(&Definition::load()?)?;
+    let definition = match c.route_plan {
+        Some(plan) => {
+            ensure!(plan.path.is_absolute(), "absolute route plan path required");
+            Definition::reviewed(&plan.path, &plan.sha256)?
+        }
+        None => Definition::load()?,
+    };
+    peers.validate(&definition)?;
     let adapter = c.receiver.connect()?;
-    let sender = Arc::new(Mutex::new(Sender::open(&c.db)?));
+    let sender = Arc::new(Mutex::new(Sender::open_with(&c.db, definition)?));
     let listener = TcpListener::bind(c.listen).await?;
     let state = sender.clone();
     let app = Router::new()

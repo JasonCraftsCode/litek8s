@@ -16,6 +16,8 @@ pub(super) struct Event {
     pub episode: String,
     pub revision: i64,
     pub state: State,
+    #[serde(rename = "bindingDigest")]
+    pub binding_digest: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -34,6 +36,7 @@ struct Alert {
 
 struct Source<'a> {
     binding: &'a Binding,
+    reviewed: Option<String>,
     severity: &'a str,
     series: String,
     started: String,
@@ -50,16 +53,31 @@ impl Sender {
             "invalid episode or revision"
         );
         self.write(at, |db, def| {
-            let b = def.by_publisher(p)?;
+            let b = def.by_source(p, &event.kind)?;
             ensure!(
                 b.r#match.kind != "cluster.alert" && event.kind == b.r#match.kind,
                 "unbound kind"
             );
+            let reviewed = if event.kind == "oversight.incident" {
+                let pin = event
+                    .binding_digest
+                    .as_ref()
+                    .context("missing route review")?;
+                ensure!(wire::valid_digest(pin), "invalid route review");
+                Some(pin.clone())
+            } else {
+                ensure!(
+                    event.binding_digest.is_none(),
+                    "unexpected oversight fields"
+                );
+                None
+            };
             ingest(
                 db,
                 def,
                 Source {
                     binding: b,
+                    reviewed,
                     severity: &event.severity,
                     series: digest(&(p, &b.scope, &b.component, &event.kind, &event.episode))?,
                     started: String::new(),
@@ -77,7 +95,7 @@ impl Sender {
         ensure!(
             batch.version == "4"
                 && (1..=100).contains(&batch.alerts.len())
-                && self.def.by_publisher(p)?.r#match.kind == "cluster.alert",
+                && self.def.by_source(p, "cluster.alert").is_ok(),
             "invalid cluster source"
         );
         let mut out = vec![];
@@ -102,8 +120,12 @@ impl Sender {
                 ensure!(
                     severity == "critical"
                         || (severity == "warning"
-                            && Active::load(&self.db, &self.def.by_publisher(p)?.component, None)?
-                                .warning),
+                            && Active::load(
+                                &self.db,
+                                &self.def.by_source(p, "cluster.alert")?.component,
+                                None
+                            )?
+                            .warning),
                     "unbound severity"
                 );
                 Ok((a.fingerprint, format!("{instant:025}"), resolved, severity))
@@ -113,12 +135,13 @@ impl Sender {
                 continue;
             };
             out.push(self.write(at, |db, def| {
-                let b = def.by_publisher(p)?;
+                let b = def.by_source(p, "cluster.alert")?;
                 ingest(
                     db,
                     def,
                     Source {
                         binding: b,
+                        reviewed: None,
                         severity: &severity,
                         series: digest(&(p, &b.scope, &b.component, fingerprint))?,
                         started,
@@ -146,6 +169,7 @@ impl Sender {
                 def,
                 Source {
                     binding: b,
+                    reviewed: None,
                     severity: "critical",
                     series: digest(&("test", c, count))?,
                     started: String::new(),
@@ -216,6 +240,11 @@ fn ingest(db: &Connection, def: &Definition, src: Source<'_>, at: i64) -> Result
                 || (active.warning && src.severity == "warning")),
         "binding disabled or severity unavailable"
     );
+    if let Some(pin) = &src.reviewed
+        && !src.resolved
+    {
+        ensure!(pin == &active.pin(def)?, "reviewed routing changed");
+    }
     let current = db
         .query_row(
             "SELECT ref,started,revision,state,severity FROM episodes
@@ -240,6 +269,13 @@ fn ingest(db: &Connection, def: &Definition, src: Source<'_>, at: i64) -> Result
             return Ok(reply(&reference));
         }
         if src.started == start {
+            if let Some(pin) = &src.reviewed {
+                ensure!(
+                    db.prepare("SELECT 1 FROM reviewed_bindings WHERE episode=? AND digest=?")?
+                        .exists(params![old, pin])?,
+                    "wrong episode review"
+                );
+            }
             if src.revision < rev || state == "resolved" {
                 return Ok(reply(&old));
             }
@@ -279,6 +315,9 @@ fn ingest(db: &Connection, def: &Definition, src: Source<'_>, at: i64) -> Result
             stop(db, def, &old, at, "superseded")?;
         }
     }
+    if let Some(pin) = &src.reviewed {
+        ensure!(pin == &active.pin(def)?, "wrong route review");
+    }
     let state = if src.resolved { "resolved" } else { "open" };
     db.execute(
         "INSERT INTO episodes VALUES(?,?,?,?,?,?,?,?,?,?,?)",
@@ -296,12 +335,18 @@ fn ingest(db: &Connection, def: &Definition, src: Source<'_>, at: i64) -> Result
             src.synthetic
         ],
     )?;
+    if let Some(pin) = &src.reviewed {
+        db.execute(
+            "INSERT INTO reviewed_bindings VALUES(?,?)",
+            params![reference, pin],
+        )?;
+    }
     record(
         db,
         b,
         at,
         state,
-        json!({"deliveryRef":reference,"revision":src.revision,"severity":src.severity,
+        json!({"deliveryRef":reference,"bindingDigest":src.reviewed,"revision":src.revision,"severity":src.severity,
         "routeRevision":def.route.revision,"reason":if src.resolved{"resolution-before-opening"}else{"matched-binding"}}),
     )?;
     if !src.resolved {

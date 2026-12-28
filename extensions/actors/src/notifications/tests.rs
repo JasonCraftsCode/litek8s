@@ -2,6 +2,7 @@ use super::admin::Change;
 use super::delivery::{Callback, Outcome};
 use super::ingress::{Event, State};
 use super::*;
+use sha2::Digest;
 const OPS: &str = "runner-health";
 const SEC: &str = "transfer-oversight";
 const NODE: &str = "node-health";
@@ -18,6 +19,12 @@ fn event(publisher: &str, id: &str) -> Event {
         episode: id.into(),
         revision: 1,
         state: State::Open,
+        binding_digest: (publisher == "oversight-shop-8").then(|| {
+            oversight_binding("shop-8").unwrap().unwrap()["bindingDigest"]
+                .as_str()
+                .unwrap()
+                .into()
+        }),
     }
 }
 
@@ -398,5 +405,90 @@ fn implicated_primary_bypasses_every_channel_including_private_chat() -> Result<
     }
     assert!(s.claim(899)?.is_none());
     assert_eq!(s.claim(900)?.unwrap().target, "security/independent-pager");
+    Ok(())
+}
+
+#[test]
+fn reviewed_binding_cannot_follow_a_contact_edit_or_use_an_old_review_after_restart() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("sender.db");
+    let p = "oversight-shop-8";
+    let mut s = Sender::open(&db)?;
+    let mut incident = event(p, "incident");
+    let start = s.event(p, &incident, 0)?;
+    let n = s.claim(0)?.unwrap();
+    s.settle(&n, Outcome::Accepted, 0)?;
+    change(
+        &mut s,
+        SEC,
+        Change::Preset {
+            target: "security/duty-inbox".into(),
+        },
+        1,
+    )?;
+    drop(s);
+    let mut s = Sender::open(&db)?;
+    assert!(s.claim(1)?.is_none());
+    assert!(s.event(p, &incident, 1).is_err());
+    assert!(s.event(p, &event(p, "other"), 1).is_err());
+    assert!(s.claim(900)?.is_none());
+    incident.state = State::Resolved;
+    incident.revision = 2;
+    assert_eq!(s.event(p, &incident, 901)?, start);
+    change(&mut s, SEC, Change::Rollback { revision: 1 }, 902)?;
+    assert!(s.event(p, &event(p, "other"), 903).is_err());
+    assert!(
+        s.db.query_row(
+            "SELECT count(*) FROM audit WHERE outcome='suppressed' AND
+        json_extract(entry,'$.reason')='reviewed-binding-changed'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )? == 6
+    );
+    Ok(())
+}
+
+#[test]
+fn reviewed_timing_and_component_identity_survive_restart_with_a_shared_publisher() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("sender.db");
+    let mut def = Definition::load()?;
+    let p = "actors-shop-8";
+    def.route.revision = 2;
+    def.route.stages[1].after_seconds = 75;
+    def.bindings[2].publisher = p.into();
+    def.bindings[2].revision = 2;
+    let bytes = serde_yaml::to_string(&def)?.into_bytes();
+    let route = dir.path().join("plan.yaml");
+    let sha = hex::encode(sha2::Sha256::digest(&bytes));
+    std::fs::write(&route, bytes)?;
+    let load = || Definition::reviewed(&route, &sha);
+    let mut s = Sender::open_with(&path, load()?)?;
+    let mut incident = event("oversight-shop-8", "same");
+    assert!(s.event(p, &incident, 0).is_err());
+    let approved = reviewed_oversight("shop-8", &route, &sha)?.unwrap();
+    incident.binding_digest = Some(approved["bindingDigest"].as_str().unwrap().into());
+    let sec = s.event(p, &incident, 0)?;
+    let ops = s.event(p, &event(p, "same"), 0)?;
+    assert_ne!(sec, ops);
+    for _ in 0..3 {
+        let n = s.claim(0)?.unwrap();
+        s.settle(&n, Outcome::Accepted, 0)?;
+    }
+    s.acknowledge(
+        OPS,
+        "ops",
+        ops["deliveryRef"].as_str().unwrap(),
+        1,
+        "seen",
+        5,
+    )?;
+    drop(s);
+    assert!(Sender::open(&path).is_err());
+    let mut s = Sender::open_with(&path, load()?)?;
+    assert!(s.claim(74)?.is_none());
+    assert_eq!(s.claim(75)?.unwrap().target, "security/duty-mobile");
+    assert!(s.claim(120)?.is_none());
     Ok(())
 }

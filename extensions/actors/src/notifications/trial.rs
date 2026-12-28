@@ -69,6 +69,7 @@ pub fn trial() -> Result<Value> {
             episode: case.id.clone(),
             revision: 1,
             state: State::Open,
+            binding_digest: Some(sender.def.pin(&b)?),
         };
         let receipt = sender.event(&b.publisher, &ev, 0)?;
         let reference = receipt["deliveryRef"]

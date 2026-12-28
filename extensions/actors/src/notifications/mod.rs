@@ -127,6 +127,15 @@ impl Definition {
             .find(|b| b.component == c)
             .context("unknown component")
     }
+    fn by_source(&self, p: &str, kind: &str) -> Result<&Binding> {
+        let mut eligible = self
+            .bindings
+            .iter()
+            .filter(|b| b.publisher == p && b.r#match.kind == kind);
+        let binding = eligible.next().context("unknown source")?;
+        ensure!(eligible.next().is_none(), "ambiguous source");
+        Ok(binding)
+    }
     fn by_publisher(&self, p: &str) -> Result<&Binding> {
         self.bindings
             .iter()
@@ -191,6 +200,10 @@ fn valid_id(id: &str) -> bool {
 #[derive(Clone, Serialize, Deserialize)]
 struct Active {
     binding: Binding,
+    // Eligibility checks can remove a contact immediately without changing
+    // the approved recipient set. Rebinding always changes this revision.
+    #[serde(default)]
+    routing_revision: Option<i64>,
     disabled: bool,
     muted_until: i64,
     warning: bool,
@@ -205,6 +218,7 @@ impl Active {
     fn initial(binding: &Binding) -> Self {
         Self {
             binding: binding.clone(),
+            routing_revision: Some(binding.revision),
             disabled: false,
             muted_until: 0,
             warning: false,
@@ -214,6 +228,11 @@ impl Active {
             voice_limit: 100,
             total_limit: 1000,
         }
+    }
+    fn pin(&self, def: &Definition) -> Result<String> {
+        let mut binding = self.binding.clone();
+        binding.revision = self.routing_revision.unwrap_or(binding.revision);
+        def.pin(&binding)
     }
     fn save(&self, db: &Connection) -> Result<()> {
         db.execute(
@@ -243,7 +262,9 @@ struct Sender {
 }
 impl Sender {
     fn open(path: &Path) -> Result<Self> {
-        let def = Definition::load()?;
+        Self::open_with(path, Definition::load()?)
+    }
+    fn open_with(path: &Path, def: Definition) -> Result<Self> {
         let mut db = Connection::open(path)?;
         db.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;",
@@ -280,6 +301,10 @@ impl Sender {
                 "wrong journal or unreviewed schedule change"
             );
         }
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS reviewed_bindings(
+            episode TEXT PRIMARY KEY REFERENCES episodes(ref), digest TEXT NOT NULL) STRICT;",
+        )?;
         tx.commit()?;
         Ok(Self { db, def })
     }

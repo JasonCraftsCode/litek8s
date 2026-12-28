@@ -107,7 +107,14 @@ fn issue(db: &Connection, def: &Definition, p: Pending, at: i64) -> Result<Optio
         "UPDATE sends SET binding=? WHERE id=? AND state='queued'",
         params![b.revision, p.id],
     )?;
-    let reason = if active.disabled {
+    let stale = !p.synthetic
+        && b.r#match.kind == "oversight.incident"
+        && !db
+            .prepare("SELECT 1 FROM reviewed_bindings WHERE episode=? AND digest=?")?
+            .exists(params![p.episode, active.pin(def)?])?;
+    let reason = if stale {
+        Some("reviewed-binding-changed")
+    } else if active.disabled {
         Some("disabled")
     } else if at < active.muted_until {
         Some("muted")
