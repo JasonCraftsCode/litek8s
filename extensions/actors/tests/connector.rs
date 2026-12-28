@@ -5,6 +5,8 @@
 mod agentgateway;
 #[path = "common/witness.rs"]
 mod independent_witness;
+#[path = "common/relay.rs"]
+mod relay;
 #[path = "common/management.rs"]
 mod management;
 use anyhow::{Context, Result, ensure};
