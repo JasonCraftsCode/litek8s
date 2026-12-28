@@ -1,12 +1,25 @@
 //! Requires the exact upstream release. Only loopback listeners and temporary
 //! credentials are used. Never resolve a gateway from PATH or a cluster.
 use super::*;
+#[path = "direct_gateway.rs"]
+mod direct;
+#[path = "gateway_measurements.rs"]
+mod measurements;
+use std::time::Instant;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Agentgateway,
+    Direct,
+}
+pub(super) static SITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 use std::{
     path::Path,
     process::{Child, Command, Stdio},
 };
 
-struct Listener(Child);
+pub(super) struct Listener(pub(super) Child);
 impl Drop for Listener {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -14,7 +27,12 @@ impl Drop for Listener {
     }
 }
 
-async fn launch(dir: &Path, proxy: SocketAddr, signer: SocketAddr) -> Result<Listener> {
+pub(super) async fn launch(
+    dir: &Path,
+    proxy: SocketAddr,
+    signer: SocketAddr,
+    limited_probe: bool,
+) -> Result<Listener> {
     let binary = PathBuf::from(
         std::env::var_os("ACTORS_AGENTGATEWAY")
             .context("set ACTORS_AGENTGATEWAY to a pinned release")?,
@@ -35,7 +53,7 @@ async fn launch(dir: &Path, proxy: SocketAddr, signer: SocketAddr) -> Result<Lis
 from configure import listener, verify, render, main
 from pathlib import Path
 import contextlib,io,json,sys
-binary,digest,folder,port,signer=sys.argv[1:]
+binary,digest,folder,port,signer,limited=sys.argv[1:]
 verify(Path(binary),digest)
 site=json.loads(Path('../deploy/site.example.json').read_bytes())
 site['placement'].update(clusterUid='cluster',namespaceUid='jobs')
@@ -50,7 +68,8 @@ assert checked['gateways']['actors']['bindAddress']=='10.42.0.1'
 assert checked['routes'][0]['backends'][0]['host']=='127.0.0.1:19444'
 cfg=listener(Path(folder),'127.0.0.1',int(port),int(signer),'inventory','actors-jobs',execution_mcp=True)
 # A long refill interval makes the denial deterministic under slow test hosts.
-cfg['routes'][0]['policies']['localRateLimit']=[dict(maxTokens=12,tokensPerFill=1,fillInterval='60s')]
+if limited == 'true':
+    cfg['routes'][0]['policies']['localRateLimit']=[dict(maxTokens=12,tokensPerFill=1,fillInterval='60s')]
 print(json.dumps(cfg))
 "#;
     let output = Command::new("python3")
@@ -61,6 +80,7 @@ print(json.dumps(cfg))
         .arg(dir)
         .arg(proxy.port().to_string())
         .arg(signer.port().to_string())
+        .arg(limited_probe.to_string())
         .output()?;
     ensure!(
         output.status.success(),
@@ -91,7 +111,10 @@ print(json.dumps(cfg))
         .stderr(log.try_clone()?)
         .stdout(log)
         .spawn()?;
-    let mut gateway = Listener(child);
+    ready(Listener(child), proxy).await
+}
+
+async fn ready(mut gateway: Listener, proxy: SocketAddr) -> Result<Listener> {
     timeout(Duration::from_secs(5), async {
         loop {
             ensure!(gateway.0.try_wait()?.is_none(), "gateway exited at startup");
@@ -107,17 +130,46 @@ print(json.dumps(cfg))
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_gateway_to_private_inventory() -> Result<()> {
-    exercise(false).await?;
-    exercise(true).await
+    let _serial = SITES.lock().await;
+    exercise(false, Mode::Agentgateway, false).await?;
+    exercise(true, Mode::Agentgateway, false).await?;
+    Ok(())
 }
 
-async fn exercise(withdraw: bool) -> Result<()> {
-    let site = Site::new()?;
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compare_gateway_routes() -> Result<()> {
+    if std::env::var_os(direct::CHILD).is_some() {
+        return direct::run().await;
+    }
+    let _serial = SITES.lock().await;
+    let mut records = Vec::new();
+    // Each exercise disposes the listener, its issuer and its entire site
+    // before the other mode starts. Alternate ordering between pairs.
+    for pair in 0..3 {
+        let mut modes = [Mode::Agentgateway, Mode::Direct];
+        if pair % 2 == 1 {
+            modes.reverse();
+        }
+        for mode in modes {
+            records.push(
+                exercise(false, mode, true)
+                    .await?
+                    .context("missing route measurements")?,
+            );
+        }
+    }
+    for mode in [Mode::Agentgateway, Mode::Direct] {
+        exercise(true, mode, false).await?;
+    }
+    println!(
+        "ACTORS_GATEWAY_COMPARISON={}",
+        measurements::report(records)?
+    );
+    Ok(())
+}
+
+pub(super) fn configure_signing(site: &Site, bridge: &mut Bridge) -> Result<()> {
     let dir = site.dir.path();
-    let inventory = site.inventory().await?;
-    let proxy = free_port()?;
-    let signer = free_port()?;
-    let mut bridge = Bridge::new()?;
     let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?.serialize_pem();
     fs::write(dir.join("signing.pem"), &key)?;
     bridge.signer = EncodingKey::from_ec_pem(key.as_bytes())?;
@@ -125,6 +177,114 @@ async fn exercise(withdraw: bool) -> Result<()> {
     jwk["kid"] = json!("bridge");
     bridge.keys = json!({"keys":[jwk]});
     site.config("cluster-jwks.json", bridge.cluster.clone())?;
+    Ok(())
+}
+
+pub(super) async fn start_signer(
+    site: &Site,
+    bridge: &Bridge,
+    url: &str,
+    signer: SocketAddr,
+) -> Result<tokio::task::AbortHandle> {
+    let dir = site.dir.path();
+    let internal: Value = serde_json::from_slice(&fs::read(dir.join("coordinator-tls.json"))?)?;
+    let endpoint = |url: &str, client: &str| json!({"url":url,"ca":"ca.pem","identity":format!("{client}.pem")});
+    let mut leaf = site.enroll("agentgateway", "gateway")?;
+    leaf["subject"] = json!("service/agentgateway");
+    let tls = site.tls("bridge", signer, json!([leaf]))?;
+    let pem = fs::read_to_string(dir.join("agentgateway.pem"))?;
+    let (cert, key) = pem
+        .split_once("-----BEGIN PRIVATE KEY-----")
+        .context("expected PKCS#8")?;
+    fs::write(dir.join("agentgateway.pem"), cert)?;
+    fs::write(
+        dir.join("agentgateway.key"),
+        format!("-----BEGIN PRIVATE KEY-----{key}"),
+    )?;
+    for (input, output) in [
+        ("ca.pem", "signer-ca.pem"),
+        ("server.pem", "listener.pem"),
+        ("key.pem", "listener.key"),
+    ] {
+        fs::copy(dir.join(input), dir.join(output))?;
+    }
+    let cfg=site.config("adapter.json",json!({"tlsConfig":tls,"tenant":"shop-8","gateway":"service/agentgateway",
+        "executionMcp":true,"placement":bridge.assignment.placement,"clusterKeys":"cluster-jwks.json","signingKey":"signing.pem","keyId":"bridge",
+        "coordinator":endpoint(&format!("https://{}",internal["internalListen"].as_str().unwrap()),"ready"),
+        "connector":endpoint(url.strip_suffix(OP).context("expected connector route")?,"gateway")}))?;
+    let adapter = tokio::spawn(async move { gateway::run(&cfg).await });
+    let stop = adapter.abort_handle();
+    wait_ready(signer, adapter).await?;
+    Ok(stop)
+}
+
+pub(super) fn listener_directory(dir: &Path) -> Result<PathBuf> {
+    let listener_dir = dir.join("listener");
+    fs::create_dir(&listener_dir)?;
+    for name in [
+        "listener.pem",
+        "listener.key",
+        "agentgateway.pem",
+        "agentgateway.key",
+        "signer-ca.pem",
+        "cluster-jwks.json",
+    ] {
+        fs::hard_link(dir.join(name), listener_dir.join(name))?;
+    }
+    Ok(listener_dir)
+}
+
+pub(super) async fn launch_direct(
+    dir: &Path,
+    proxy: SocketAddr,
+    signer: SocketAddr,
+    limited_probe: bool,
+) -> Result<Listener> {
+    ready(direct::spawn(dir, proxy, signer, limited_probe)?, proxy).await
+}
+
+/// Invalid but correctly signed tokens must fail even when the credential
+/// used for the authorized request has just succeeded on this connection.
+fn projection_probes(bridge: &mut Bridge) -> Result<Vec<String>> {
+    let (key, keys) = super::key("cluster")?;
+    let mut h = Header::new(Algorithm::ES256);
+    h.kid = Some("cluster".into());
+    let t = now();
+    let c = json!({"iss":"https://kubernetes.default.svc.cluster.local",
+        "aud":["litek8s.dev/agentgateway"],"nbf":t,"iat":t,"exp":t+600,
+        "sub":"system:serviceaccount:actors-jobs:agent-a",
+        "kubernetes.io":{"namespace":"actors-jobs","serviceaccount":{"name":"agent-a","uid":"sa"},
+            "pod":{"name":"agent-a-123","uid":"p"}},
+        "litek8s.dev":{"route":"inventory","run":"r","attempt":"a","jobUid":"j"}});
+    bridge.cluster = keys;
+    bridge.projection = encode(&h, &c, &key)?;
+    let mut probes = Vec::new();
+    for (pointer, value) in [
+        (
+            "/aud",
+            json!(["litek8s.dev/agentgateway", "another-audience"]),
+        ),
+        ("/litek8s.dev/route", json!("another-route")),
+        ("/kubernetes.io/pod/uid", json!("another-pod")),
+    ] {
+        let mut claims = c.clone();
+        *claims
+            .pointer_mut(pointer)
+            .context("projection fixture changed")? = value;
+        probes.push(encode(&h, &claims, &key)?);
+    }
+    Ok(probes)
+}
+
+async fn exercise(withdraw: bool, mode: Mode, measure: bool) -> Result<Option<Value>> {
+    let site = Site::new()?;
+    let dir = site.dir.path();
+    let inventory = site.inventory().await?;
+    let proxy = free_port()?;
+    let signer = free_port()?;
+    let mut bridge = Bridge::new()?;
+    let invalid = projection_probes(&mut bridge)?;
+    configure_signing(&site, &mut bridge)?;
     let journal = Journal::open(&dir.join("orders.db"))?;
     let mut authority = Authority::fixture(
         &serde_json::from_str::<Value>(CASES)?["fixture"],
@@ -169,35 +329,20 @@ async fn exercise(withdraw: bool) -> Result<()> {
             })
         })
         .await?;
-    let internal: Value = serde_json::from_slice(&fs::read(dir.join("coordinator-tls.json"))?)?;
-    let endpoint = |url: &str, client: &str| json!({"url":url,"ca":"ca.pem","identity":format!("{client}.pem")});
-    let mut leaf = site.enroll("agentgateway", "gateway")?;
-    leaf["subject"] = json!("service/agentgateway");
-    let tls = site.tls("bridge", signer, json!([leaf]))?;
-    let pem = fs::read_to_string(dir.join("agentgateway.pem"))?;
-    let (cert, key) = pem
-        .split_once("-----BEGIN PRIVATE KEY-----")
-        .context("expected PKCS#8")?;
-    fs::write(dir.join("agentgateway.pem"), cert)?;
-    fs::write(
-        dir.join("agentgateway.key"),
-        format!("-----BEGIN PRIVATE KEY-----{key}"),
-    )?;
-    for (input, output) in [
-        ("ca.pem", "signer-ca.pem"),
-        ("server.pem", "listener.pem"),
-        ("key.pem", "listener.key"),
-    ] {
-        fs::copy(dir.join(input), dir.join(output))?;
-    }
-    let cfg=site.config("adapter.json",json!({"tlsConfig":tls,"tenant":"shop-8","gateway":"service/agentgateway",
-        "executionMcp":true,"placement":bridge.assignment.placement,"clusterKeys":"cluster-jwks.json","signingKey":"signing.pem","keyId":"bridge",
-        "coordinator":endpoint(&format!("https://{}",internal["internalListen"].as_str().unwrap()),"ready"),
-        "connector":endpoint(url.strip_suffix(OP).unwrap(),"gateway")}))?;
-    let adapter = tokio::spawn(async move { gateway::run(&cfg).await });
-    let stop = adapter.abort_handle();
-    wait_ready(signer, adapter).await?;
-    let listener = launch(dir, proxy, signer).await?;
+    let stop = start_signer(&site, &bridge, &url, signer).await?;
+    let listener_dir = listener_directory(dir)?;
+    let started = Instant::now();
+    let listener = match mode {
+        Mode::Agentgateway => launch(&listener_dir, proxy, signer, true).await?,
+        Mode::Direct => launch_direct(&listener_dir, proxy, signer, true).await?,
+    };
+    let startup = started.elapsed();
+    let sample = if measure {
+        sleep(Duration::from_millis(120)).await;
+        Some(measurements::sample(listener.0.id())?)
+    } else {
+        None
+    };
     let client = site.client("ready")?;
     let target = format!("https://{proxy}{OP}");
     let submit = || client.post(&target).bearer_auth(&bridge.projection);
@@ -213,6 +358,7 @@ async fn exercise(withdraw: bool) -> Result<()> {
             response.status()
         );
     }
+    let first = Instant::now();
     let ready = submit()
         .header("x-actor", "fake")
         .header("impersonate-user", "untrusted")
@@ -225,6 +371,50 @@ async fn exercise(withdraw: bool) -> Result<()> {
         ready.status()
     );
     assert_eq!(ready.json::<Value>().await?, json!({"ready":true}));
+    let readiness = first.elapsed();
+    if withdraw {
+        for token in invalid {
+            let code = client
+                .post(&target)
+                .bearer_auth(token)
+                .json(&status)
+                .send()
+                .await?
+                .status();
+            ensure!(
+                matches!(code.as_u16(), 401 | 403),
+                "invalid signed projection accepted or throttled: {code}"
+            );
+        }
+        let old_tls = Client::builder()
+            .tls_certs_only([Certificate::from_pem(&fs::read(dir.join("ca.pem"))?)?])
+            .tls_version_max(reqwest::tls::Version::TLS_1_2)
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(Duration::from_secs(3))
+            .build()?;
+        ensure!(
+            old_tls.post(&target).json(&status).send().await.is_err(),
+            "listener accepted TLS 1.2"
+        );
+        for request in [
+            client.get(&target),
+            client.post(format!("https://{proxy}/unapproved")),
+        ] {
+            ensure!(
+                request
+                    .bearer_auth(&bridge.projection)
+                    .json(&status)
+                    .send()
+                    .await?
+                    .status()
+                    .is_client_error(),
+                "unapproved route or method"
+            );
+        }
+    }
     let forged = json!({"attempt":"a","projection":bridge.projection,"request":status});
     assert_eq!(submit().json(&forged).send().await?.status(), 403);
     let direct = client
@@ -234,6 +424,13 @@ async fn exercise(withdraw: bool) -> Result<()> {
         .send()
         .await?;
     assert!(direct.status().is_client_error());
+    let bypass = client
+        .post(&url)
+        .bearer_auth(&bridge.projection)
+        .json(&status)
+        .send()
+        .await?;
+    ensure!(bypass.status().is_client_error(), "direct connector bypass");
     // A valid proxy session and previously accepted JWT cannot survive
     // withdrawal at the independent signer.
     let (_, rotated) = super::key("cluster")?;
@@ -242,7 +439,17 @@ async fn exercise(withdraw: bool) -> Result<()> {
     site.config("cluster-jwks.json", bridge.cluster.clone())?;
     let mut request = bridge.signed(false)?;
     request.as_object_mut().unwrap().remove("assertion");
-    assert_eq!(submit().json(&request).send().await?.status(), 202);
+    // Withdraw the request-signing key at the connector independently.
+    // Restoring the pinned key must be required before the first proposal.
+    let (_, replacement) = super::key("bridge")?;
+    site.config("gateway.json", replacement)?;
+    assert_eq!(submit().json(&request).send().await?.status(), 403);
+    site.config("gateway.json", bridge.keys.clone())?;
+    let first = Instant::now();
+    let proposed = submit().json(&request).send().await?;
+    assert_eq!(proposed.status(), 202);
+    proposed.bytes().await?;
+    let pending_time = first.elapsed();
     let pending = submit()
         .json(&request)
         .send()
@@ -396,6 +603,30 @@ async fn exercise(withdraw: bool) -> Result<()> {
             .status(),
         403
     );
+    assert_eq!(
+        rpc("tools/list", json!({}))
+            .header("mcp-session-id", "unexpected")
+            .send()
+            .await?
+            .status(),
+        403
+    );
+    if withdraw {
+        let oversized = client
+            .post(&rpc_url)
+            .header("mcp-protocol-version", "2025-06-18")
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .bearer_auth(&bridge.projection)
+            .body(vec![b' '; 65537])
+            .send()
+            .await?;
+        ensure!(
+            oversized.status() == 413,
+            "oversize request accepted: {}",
+            oversized.status()
+        );
+    }
     writer.lock().unwrap().write("shop-8", now(), |s| {
         let mut op = s.get("op41")?;
         let (rev, digest) = (op.revision, op.digest.clone());
@@ -431,15 +662,36 @@ async fn exercise(withdraw: bool) -> Result<()> {
             assert_eq!(s.balance("op41")?["spentMicros"], 0);
             Ok(())
         })?;
+        // Neither outer listener can switch to the connector or inventory
+        // directly when its mandatory mTLS signer disappears.
         stop.abort();
-        return Ok(());
+        timeout(Duration::from_secs(2), async {
+            while !stop.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let failed = submit().json(&json!({"attempt":"a"})).send().await?;
+        ensure!(
+            failed.status().is_server_error(),
+            "mandatory signer bypassed: {}",
+            failed.status()
+        );
+        drop(listener);
+        ensure!(
+            submit().json(&json!({"attempt":"a"})).send().await.is_err(),
+            "listener failover"
+        );
+        return Ok(None);
     }
+    let first = Instant::now();
     let done = current(7, "tools/call", round.clone(), MODERN)
         .send()
         .await?
         .error_for_status()?
         .json::<Value>()
         .await?;
+    let settled_time = first.elapsed();
     assert_eq!(done["result"]["resultType"], "complete");
     assert_eq!(done["result"]["structuredContent"]["status"], "completed");
     let resumed = current(8, "tools/call", round.clone(), MODERN)
@@ -496,12 +748,22 @@ async fn exercise(withdraw: bool) -> Result<()> {
         }
     }
     ensure!(throttled, "missing listener rate limit");
+    let measured = if let Some(before) = sample {
+        Some(measurements::record(
+            mode,
+            before,
+            measurements::sample(listener.0.id())?,
+            [startup, readiness, pending_time, settled_time],
+        )?)
+    } else {
+        None
+    };
     drop(listener);
     assert!(submit().json(&status).send().await.is_err());
     stop.abort();
     ensure!(
-        !fs::read_to_string(dir.join("gateway.log"))?.contains(&bridge.projection),
+        !fs::read_to_string(listener_dir.join("gateway.log"))?.contains(&bridge.projection),
         "projection in logs"
     );
-    Ok(())
+    Ok(measured)
 }
