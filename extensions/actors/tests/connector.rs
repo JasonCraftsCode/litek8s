@@ -5,10 +5,10 @@
 mod agentgateway;
 #[path = "common/witness.rs"]
 mod independent_witness;
-#[path = "common/relay.rs"]
-mod relay;
 #[path = "common/management.rs"]
 mod management;
+#[path = "common/relay.rs"]
+mod relay;
 use anyhow::{Context, Result, ensure};
 use litek8s_actors::{
     contract::CASES,

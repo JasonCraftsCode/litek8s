@@ -32,3 +32,4 @@ artifacts = [json.loads(line) for line in sys.stdin]
 [executable] = [a["executable"] for a in artifacts if a.get("executable") and a.get("target",{}).get("name") == "litek8s-actors"]
 print(executable)')
 python3 tests/site/management.py "$binary"
+python3 -IB tests/site/saas.py "$binary"

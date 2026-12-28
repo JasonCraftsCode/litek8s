@@ -46,6 +46,8 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get install -y postgresql-16
+          python3 -B src/environment/kvm/test_trial.py
+          python3 -B src/environment/kvm/test_resources.py
           cargo clippy --locked --all-targets --all-features -- -D warnings
           cargo build --locked --features postgres --bin litek8s-actors --example postgres-trial
           dir="target/$CARGO_BUILD_TARGET/debug"
@@ -64,7 +66,7 @@ jobs:
       - if: runner.os == 'Linux' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/actors-v'))
         working-directory: extensions/actors
         run: |
-          cargo build --release --locked
+          cargo build --release --locked --bins
           case $(uname -m) in
             aarch64) arch=arm64 ;;
             x86_64) arch=amd64 ;;
@@ -72,8 +74,15 @@ jobs:
           esac
           mkdir -p dist
           bin="dist/litek8s-actors-linux-$arch"
-          cp "target/$CARGO_BUILD_TARGET/release/litek8s-actors" "$bin"
-          if readelf -l "$bin" | grep -q INTERP; then exit 1; fi
+          for program in litek8s-actors site-verifier helm-adapter; do
+            artifact="dist/$program-linux-$arch"
+            cp "target/$CARGO_BUILD_TARGET/release/$program" "$artifact"
+            readelf -l "$artifact" > "$RUNNER_TEMP/$program.elf"
+            if grep -q INTERP "$RUNNER_TEMP/$program.elf"; then exit 1; fi
+            "$artifact" --help > /dev/null
+          done
+          cp deploy/verify_host.py dist/
+          # Keep host tooling out of the unprivileged scratch image.
           version=$("$bin" --version | cut -d' ' -f2)
           if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != actors-v"$version" ]]; then exit 1; fi
           docker build --platform "linux/$arch" --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "litek8s-actors:$version" .
@@ -81,7 +90,7 @@ jobs:
           docker run --rm --read-only --network none --tmpfs /tmp:rw,nosuid,nodev,noexec,mode=1777,size=64m "litek8s-actors:$version" rehearse > /dev/null
           python3 tests/site/management.py "$bin"
           docker save "litek8s-actors:$version" | gzip -n > "dist/actors-$arch.tar.gz"
-          (cd dist && sha256sum litek8s-actors-* actors-*.tar.gz > SHA256SUMS)
+          (cd dist && sha256sum *-linux-* verify_host.py actors-*.tar.gz > SHA256SUMS)
       - if: runner.os == 'Linux' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/actors-v'))
         uses: actions/upload-artifact@v4
         with:
