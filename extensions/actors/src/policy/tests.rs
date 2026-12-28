@@ -509,3 +509,132 @@ fn external_all_allow_cannot_grant_missing_local_rights_or_bypass_ownership() ->
     assert!(!evaluate(&a).active);
     Ok(())
 }
+
+#[test]
+fn journal_rechecks_remote_answers_without_network_io_and_rolls_back_policy_changes() -> Result<()>
+{
+    use crate::{
+        contract::{CASES, Proposal},
+        domain::Authority,
+        store::{Gate, Journal},
+    };
+    use std::sync::Arc;
+    let f = &serde_json::from_str::<Value>(CASES)?["fixture"];
+    let mut a = Authority::fixture(f, Engine::Cel)?;
+    let p: Proposal = serde_json::from_value(json!({"requestKey":"trial","target":f["target"],
+        "arguments":f["arguments"], "action":f["action"],"purpose":f["purpose"]}))?;
+    let mut spec = starter(Engine::Cel, 27);
+    for row in &mut spec.assignments {
+        if (row.check == PARENT && row.subject_type == "service") || row.check == Check::MayReview {
+            row.binding = external();
+        }
+    }
+    let active = Arc::new(Catalog::compile(spec, &qualified())?);
+    a.configure_catalog(&active)?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("trial");
+    let mut db = Journal::open(&path)?;
+    db.enroll(&a)?;
+    let tenant = &a.tenant;
+    let inputs = db.write(tenant, 1, |s| {
+        assert_eq!(
+            s.plan("op", "user/ana", p.clone(), "pod/p7")?.status,
+            "unavailable"
+        );
+        s.policy_inputs(&p, "user/ana", "pod/p7", &[("mayReview", "user/lee")])
+    })?;
+    let provider = Double::new(Reason::Granted.normalized());
+    let answers = || active.prefetch(&inputs, a.revision, 1, &provider);
+    let evidence = answers();
+    db.write(tenant, 1, |s| {
+        s.bind_policy(active.clone(), evidence)?;
+        let mut op = s.propose("op", "user/ana", p.clone(), "pod/p7")?;
+        assert_eq!(op.status, "pending");
+        let digest = op.digest.clone();
+        assert!(s.decide(&mut op, "user/lee", 1, &digest, "approve", true)?);
+        assert_eq!(provider.calls.get(), 2);
+        Ok(())
+    })?;
+    let mut db = Journal::open(&path)?;
+    let proposed = || Catalog::compile(starter(Engine::Cedar, 28), &BTreeMap::new());
+    let operator = Caller {
+        tenant: tenant.clone(),
+        subject: "user/admin".into(),
+        role: "operator".into(),
+        fresh: true,
+    };
+    let reviewer = Caller {
+        tenant: tenant.clone(),
+        subject: "user/lee".into(),
+        role: "reviewer".into(),
+        fresh: true,
+    };
+    let change = || {
+        Change::preview(
+            &Prepared {
+                catalog: &active,
+                evidence: &answers(),
+            },
+            proposed()?,
+            &Evidence::default(),
+            &operator,
+            &inputs,
+            27,
+            2,
+        )
+    };
+    let first = change()?;
+    let hash = first.digest().to_owned();
+    let rolled_back: Result<()> = db.write(tenant, 3, |s| {
+        s.activate_policy(&active, first, &hash, &reviewer)?;
+        anyhow::bail!("injected rollback")
+    });
+    assert!(
+        rolled_back
+            .unwrap_err()
+            .to_string()
+            .contains("injected rollback")
+    );
+    let expired = answers();
+    db.write(tenant, 32, |s| {
+        s.bind_policy(active.clone(), expired)?;
+        let mut op = s.get("op")?;
+        assert!(!s.claim(&mut op, &p, "pod/p7", Gate::Immediate)?);
+        assert_eq!(op.evidence.result, Reason::StaleEvidence.normalized());
+        assert_eq!(s.balance("op")?["claims"], 0);
+        Ok(())
+    })?;
+    let next = change()?;
+    let hash = next.digest().to_owned();
+    let activated = Arc::new(db.write(tenant, 33, |s| {
+        s.activate_policy(&active, next, &hash, &reviewer)
+    })?);
+    let mut db = Journal::open(&path)?;
+    db.write(tenant, 34, |s| {
+        assert!(s.bind_policy(active.clone(), Evidence::default()).is_err());
+        s.bind_policy(activated, Evidence::default())?;
+        let mut op = s.get("op")?;
+        assert!(!s.claim(&mut op, &p, "pod/p7", Gate::Immediate)?);
+        assert_eq!(op.status, "conflict");
+        assert_eq!(s.balance("op")?["claims"], 0);
+        let history = s.events(0)?;
+        let events = history["items"].as_array().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["event"]["kind"] == "policyActivated")
+                .count(),
+            1
+        );
+        assert!(events.iter().any(|e| {
+            e["event"]["kind"] == "approve"
+                && e["event"]["evidence"]["checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["authority"] == "parent-authorization")
+        }));
+        Ok(())
+    })?;
+    Ok(())
+}

@@ -80,7 +80,10 @@ impl Site<'_> {
         {
             return Ok(Some("limit_exceeded"));
         }
-        if u64::try_from(money)?.checked_add(a.ceiling).is_none_or(|n| n > a.budget) {
+        if u64::try_from(money)?
+            .checked_add(a.ceiling)
+            .is_none_or(|n| n > a.budget)
+        {
             return Ok(Some("budget_exceeded"));
         }
         self.db.execute(
@@ -137,6 +140,23 @@ impl Site<'_> {
         }
         if o.evidence.result["decision"] == "unavailable" || self.now >= o.expiry {
             return self.block(o, "unavailable");
+        }
+        let reviewer = o
+            .vote
+            .as_ref()
+            .filter(|v| !v.confirmation)
+            .map(|v| ("mayReview", v.human.as_str()));
+        let sponsor = o
+            .exception
+            .as_ref()
+            .map(|e| ("maySponsor", e.sponsor.as_str()));
+        for (check, who) in reviewer.into_iter().chain(sponsor) {
+            let trace = self.human_record(o, who, check);
+            let unavailable = trace["result"]["decision"] == "unavailable";
+            o.evidence.records.push(trace);
+            if unavailable {
+                return self.block(o, "unavailable");
+            }
         }
         let exception = o.exception.as_ref().is_some_and(|e| {
             o.evidence.may_request
@@ -264,7 +284,12 @@ impl Site<'_> {
         self.db.execute(
             "UPDATE balances SET units=0,settled=?3,held=CASE WHEN ?4 IS NULL THEN held ELSE 0 END,
             spent=coalesce(?4,spent) WHERE tenant=?1 AND op=?2 AND issued=1",
-            params![a.tenant, o.id, i64::try_from(r.quantity)?, r.micros.map(i64::try_from).transpose()?],
+            params![
+                a.tenant,
+                o.id,
+                i64::try_from(r.quantity)?,
+                r.micros.map(i64::try_from).transpose()?
+            ],
         )?;
         o.status = if r.closed {
             "closed"

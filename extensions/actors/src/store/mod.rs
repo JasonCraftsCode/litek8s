@@ -6,6 +6,8 @@ pub mod recovery;
 use crate::{
     contract::{Proposal, digest},
     domain::{Authority, Evaluation, INVENTORY, SUPPORT},
+    identity::Caller,
+    policy::{Catalog, Change, Evidence},
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -130,6 +132,7 @@ pub struct Site<'a> {
     pub now: i64,
     pub generation: i64,
     pub locked: bool,
+    activated: Option<String>,
 }
 impl Journal {
     pub fn open(path: &Path) -> Result<Self> {
@@ -173,14 +176,20 @@ impl Journal {
         )?;
         let a: Authority = serde_json::from_str(&raw)?;
         ensure!(a.tenant == tenant, "tenant mismatch");
+        let original_mapping = a.mapping().map(str::to_owned);
         let mut site = Site {
             db: &tx,
             a,
             now,
             generation,
             locked,
+            activated: None,
         };
         let out = apply(&mut site)?;
+        ensure!(
+            site.a.mapping() == site.activated.as_deref().or(original_mapping.as_deref()),
+            "mapping change requires review"
+        );
         let updated = serde_json::to_string(&site.a)?;
         if raw != updated {
             ensure!(site.a.tenant == tenant && !locked, "authority locked");
@@ -196,6 +205,85 @@ impl Journal {
     }
 }
 impl Site<'_> {
+    /// Obtain the inputs in a short read transaction, then call
+    /// Catalog::prefetch *after* Journal::write returns.
+    pub fn policy_inputs(
+        &self,
+        p: &Proposal,
+        subject: &str,
+        attempt: &str,
+        additional: &[(&str, &str)],
+    ) -> Result<Vec<Value>> {
+        p.validate()?;
+        let subject = self.a.person(subject);
+        ensure!(
+            !self.locked
+                && self.a.can_invoke(subject)
+                && !self.a.suspended
+                && self.now < self.a.expires
+                && self.a.revision >= self.a.minimum,
+            "inactive authority"
+        );
+        let mut inputs = self
+            .a
+            .policy_inputs(p, subject, &self.sources(attempt)?, attempt);
+        for &(check, actor) in additional {
+            let actor = self.a.person(actor);
+            ensure!(
+                self.a.human(actor)
+                    && match check {
+                        "mayReview" => self.a.reviewers.contains(actor),
+                        "maySponsor" => self.a.sponsors.contains(actor),
+                        "mayAcceptOwnership" => true,
+                        _ => false,
+                    },
+                "unknown human permission check"
+            );
+            inputs.push(self.a.policy_input(
+                p,
+                subject,
+                check,
+                json!({"type":"human","id":actor,"rights":[check]}),
+                attempt,
+            ));
+        }
+        Ok(inputs)
+    }
+
+    /// Supply an already compiled catalog and opaque prefetched answers for
+    /// this transaction alone. An absent or wrong pin never selects a default.
+    pub fn bind_policy(
+        &mut self,
+        catalog: std::sync::Arc<Catalog>,
+        evidence: Evidence,
+    ) -> Result<()> {
+        self.a.bind(catalog, evidence, self.now)
+    }
+
+    /// Return the replacement to the caller only through Journal::write.
+    /// A failed commit leaves the previously loaded catalog untouched.
+    pub fn activate_policy(
+        &mut self,
+        current: &Catalog,
+        change: Change,
+        digest: &str,
+        reviewer: &Caller,
+    ) -> Result<Catalog> {
+        ensure!(
+            !self.locked
+                && self.a.mapping() == Some(current.digest())
+                && self.a.human(&reviewer.subject)
+                && self.a.person(&reviewer.subject) == reviewer.subject,
+            "policy change unavailable"
+        );
+        let mut next = current.clone();
+        let event = next.activate(change, digest, reviewer, self.now)?;
+        self.a.pin(&next)?;
+        self.activated = Some(next.digest().to_owned());
+        self.event("policyActivated", event)?;
+        Ok(next)
+    }
+
     pub fn event(&self, kind: &str, evidence: Value) -> Result<()> {
         let (pos, prev): (i64, String) = self
             .db
@@ -261,6 +349,7 @@ impl Site<'_> {
             json!({"operation":o.id,"subject":o.subject,"attempt":o.attempt,
             "digest":o.digest,"revision":o.revision,"status":o.status,"decision":o.evidence.result,
             "claimRevision":o.claim_revision,"review":o.vote,"authority":o.intent["authority"],
+            "checks":o.evidence.records,
             "destination":INVENTORY,"payer":self.a.payer,"balances":self.balance(&o.id)?}),
         )
     }
@@ -401,6 +490,24 @@ impl Site<'_> {
         self.save(&o, "proposed")?;
         Ok(o)
     }
+    fn human_record(&self, o: &Operation, who: &str, check: &str) -> Value {
+        let eligible = self.a.human(who)
+            && match check {
+                "mayReview" => self.a.reviewers.contains(who),
+                "maySponsor" => self.a.sponsors.contains(who),
+                _ => false,
+            };
+        let rights = if eligible { vec![check] } else { vec![] };
+        let input = self.a.policy_input(
+            &o.proposal,
+            &o.subject,
+            check,
+            json!({"type":"human","id":who,"rights":rights}),
+            &o.attempt,
+        );
+        self.a.check_record(&input, self.now)
+    }
+
     pub fn sponsor(&self, o: &mut Operation, who: &str) -> Result<()> {
         ensure!(
             o.exception.is_none()
@@ -408,6 +515,8 @@ impl Site<'_> {
                 && o.permits_exception(&self.a, who, self.now, &o.id),
             "sponsorship denied"
         );
+        let trace = self.human_record(o, who, "maySponsor");
+        o.evidence.records.push(trace);
         let ex = Exception {
             sponsor: who.into(),
             operation: o.id.clone(),
@@ -435,6 +544,7 @@ impl Site<'_> {
         ensure!(o.revision == revision && o.digest == expected, "conflict");
         let who = self.a.person(who);
         let confirmation = decision == "confirm";
+        let mut review = None;
         let authorized = if confirmation {
             self.a.personal
                 && !self.a.independent
@@ -444,10 +554,10 @@ impl Site<'_> {
         } else if decision == "answer" {
             who == o.subject
         } else {
-            o.reviewable(&self.a, who)
-                && self
-                    .a
-                    .human_check(&o.proposal, &o.subject, who, "mayReview", true, &o.attempt)
+            let trace = self.human_record(o, who, "mayReview");
+            let allowed = o.reviewable(&self.a, who) && trace["result"]["decision"] == "allow";
+            review = Some(trace);
+            allowed
         };
         if self.locked
             || !authorized
@@ -457,7 +567,10 @@ impl Site<'_> {
             || o.vote.is_some()
             || o.intent["authority"] != self.a.basis(o.proposal.mode())
         {
-            self.event("reviewRefused", json!({"operation":o.id,"subject":who}))?;
+            self.event(
+                "reviewRefused",
+                json!({"operation":o.id,"subject":who,"eligibility":review}),
+            )?;
             return Ok(false);
         }
         let evidence = self.a.evaluate(
@@ -474,6 +587,9 @@ impl Site<'_> {
             return Ok(false);
         }
         o.evidence = evidence;
+        if let Some(record) = review {
+            o.evidence.records.push(record);
+        }
         match decision {
             "refuse" => o.status = "refused".into(),
             "answer" => {}

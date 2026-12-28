@@ -120,11 +120,13 @@ impl CatalogSpec {
     }
 }
 
+#[derive(Clone)]
 struct Entry {
     assignment: Assignment,
     program: Option<Arc<Program>>,
 }
 
+#[derive(Clone)]
 pub struct Catalog {
     tenant: String,
     revision: u64,
@@ -134,6 +136,9 @@ pub struct Catalog {
 }
 
 impl Catalog {
+    pub fn tenant(&self) -> &str {
+        &self.tenant
+    }
     pub fn digest(&self) -> &str {
         &self.digest
     }

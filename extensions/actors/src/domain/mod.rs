@@ -2,12 +2,13 @@
 //! its own invocation scope, execution grant, reviewer and result projection.
 use crate::{
     contract::{Proposal, digest},
-    policy::{Engine, Prepared, Reason, combine},
+    policy::{Catalog, Engine, Evidence, Prepared, Reason, combine},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
+use std::sync::Arc;
 
 pub const SUPPORT: &str = "agent/support";
 pub const STOCK: &str = "service/stock";
@@ -148,10 +149,30 @@ pub struct Succession {
     pub expires: i64,
     pub revision: u64,
 }
+// Only the immutable mapping reference belongs in the journal. Compiled
+// code, network clients and transient answers never enter the database.
+struct BoundPolicy {
+    catalog: Arc<Catalog>,
+    evidence: Evidence,
+    now: i64,
+}
+
+impl std::fmt::Debug for BoundPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("BoundPolicy")
+            .field(&self.catalog.digest())
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Authority {
     pub tenant: String,
     pub engine: Engine,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mapping: Option<String>,
+    #[serde(skip)]
+    bound: Option<Arc<BoundPolicy>>,
     pub revision: u64,
     pub minimum: u64,
     pub expires: i64,
@@ -209,6 +230,8 @@ impl Authority {
         Ok(Self {
             tenant: text("tenant")?,
             engine,
+            mapping: None,
+            bound: None,
             revision: number("policyRevision")?,
             minimum: number("minimumPolicyRevision")?,
             expires: i64::MAX,
@@ -326,11 +349,70 @@ impl Authority {
             list.remove(warehouse);
         }
     }
+    /// Pin a custom mapping before enrollment. Changing a persisted pin
+    /// requires a successful Site::activate_policy review in the same write.
+    pub fn configure_catalog(&mut self, catalog: &Catalog) -> Result<()> {
+        ensure!(self.mapping.is_none(), "already configured");
+        self.pin(catalog)
+    }
+
+    pub fn mapping(&self) -> Option<&str> {
+        self.mapping.as_deref()
+    }
+
+    pub(crate) fn pin(&mut self, catalog: &Catalog) -> Result<()> {
+        ensure!(catalog.tenant() == self.tenant, "cross-tenant policy");
+        self.bound = None;
+        self.mapping = Some(catalog.digest().to_owned());
+        Ok(())
+    }
+
+    pub(crate) fn bind(
+        &mut self,
+        catalog: Arc<Catalog>,
+        evidence: Evidence,
+        now: i64,
+    ) -> Result<()> {
+        ensure!(
+            self.mapping() == Some(catalog.digest()) && catalog.tenant() == self.tenant,
+            "unapproved policy mapping"
+        );
+        self.bound = Some(Arc::new(BoundPolicy {
+            catalog,
+            evidence,
+            now,
+        }));
+        Ok(())
+    }
+
+    pub(crate) fn check_record(&self, input: &Value, now: i64) -> Value {
+        match (&self.mapping, &self.bound) {
+            (None, None) => self.engine.record(input, self.revision, now),
+            (Some(pin), Some(b))
+                if pin == b.catalog.digest()
+                    && now == b.now
+                    && self.tenant == b.catalog.tenant() =>
+            {
+                Prepared {
+                    catalog: &b.catalog,
+                    evidence: &b.evidence,
+                }
+                .record(input, self.revision, now)
+            }
+            _ => json!({"check":input["context"]["check"],"subject":input["principal"]["id"],
+                "mappingDigest":self.mapping,"observedAt":now,"result":Reason::InvalidResult.normalized()}),
+        }
+    }
+
     pub fn basis(&self, mode: &str) -> Value {
+        let authority = self
+            .mapping()
+            .map(|pin| json!({"catalogDigest":pin}))
+            .unwrap_or_else(|| json!(self.engine));
         json!({"mode":mode,"owners":self.owners,"ownershipRevision":self.owner_revision,
             "parents":self.graph.parents,"grantRevision":self.revision_of_grants,
             "governance":if self.personal {"personal"}else{"organizational"},
-            "independent":self.independent,"authority":self.engine,"grantor":if mode=="service" {STOCK}else{"user/ana"},
+            "independent":self.independent,"authority":authority,"grantor":if mode=="service" {STOCK}else{"user/ana"},
             "review":"warehouse-manager","audit":"essential"})
     }
     pub fn policy_input(
@@ -357,11 +439,8 @@ impl Authority {
         attempt: &str,
     ) -> Value {
         let input = self.policy_input(p, subject, check, principal, attempt);
-        if check == "parentWarehouseAccess" {
-            self.engine.warehouse(&input)
-        } else {
-            self.engine.permission(&input)
-        }
+        self.check_record(&input, self.bound.as_ref().map_or(0, |binding| binding.now))["result"]
+            .take()
     }
     pub fn human_check(
         &self,
@@ -372,11 +451,10 @@ impl Authority {
         valid: bool,
         attempt: &str,
     ) -> bool {
-        let rights = if valid && self.human(actor) {
-            vec![check]
-        } else {
-            vec![]
-        };
+        if !valid || !self.human(actor) {
+            return false;
+        }
+        let rights = vec![check];
         self.check(
             p,
             subject,
@@ -504,7 +582,7 @@ impl Authority {
         for input in self.policy_inputs(p, subject, sources, attempt) {
             let record = match policy {
                 Some(prepared) => prepared.record(&input, self.revision, now),
-                None => self.engine.record(&input, self.revision, now),
+                None => self.check_record(&input, now),
             };
             // An all-allow provider cannot manufacture a grant, remove a
             // source restriction or widen the catalog's object boundary.
