@@ -1,0 +1,116 @@
+{
+  "source": "2813076b",
+  "overlay": {
+    "examples/policy-bench.rs": "d637a1a7"
+  },
+  "exampleSha256": "a7b80a5bf03e44d99e5876888e79272de4985c6c85f52b85c82558544a8d0c1c",
+  "executableSha256": "5f2a05b28a44f98b3ba5c3c35ea4d86b1c1a3dcc4ef32fc5c7feadbb0130ddd3",
+  "platform": "aarch64-unknown-linux-musl",
+  "rust": "1.99.0",
+  "guest": "Six vCPUs, 8 GiB, Colima VZ on shared Apple host. A client cost trial overlapped part of the idle window.",
+  "previousAttempt": "Initial musl thread returned an unavailable Cedar decision during warmup. Failed before timing. Repeated once, then moved execution onto the same 8 MiB stack used in the coordinator.",
+  "report": {
+    "benchmark": "native-inventory-v1",
+    "os": "linux",
+    "arch": "aarch64",
+    "profile": "release",
+    "assignments": 19,
+    "warmupPerCatalog": 38,
+    "rounds": 200,
+    "bothLoadedIdle": {
+      "seconds": 300,
+      "rssKiB": {
+        "count": 300,
+        "p50": 8052,
+        "p95": 8072,
+        "p99": 8072,
+        "max": 8072
+      },
+      "pssKiB": {
+        "count": 300,
+        "p50": 8048,
+        "p95": 8068,
+        "p99": 8068,
+        "max": 8068
+      }
+    },
+    "catalogs": [
+      {
+        "authority": "cel",
+        "format": "cel-policy-yaml",
+        "catalogDigest": "132f7d7ef82ba6f1f93421963ee6585b11eabe273a1e2c8d6993fad7ff2c6198",
+        "revision": 27,
+        "compactJsonBytes": 6239,
+        "firstLoadNs": 486466,
+        "reloadNs": {
+          "count": 30,
+          "p50": 524631,
+          "p95": 1147472,
+          "p99": 2263444,
+          "max": 2263444
+        },
+        "evaluationNs": {
+          "all": {
+            "count": 7600,
+            "p50": 6667,
+            "p95": 10083,
+            "p99": 10875,
+            "max": 174418
+          },
+          "allow": {
+            "count": 3800,
+            "p50": 6750,
+            "p95": 10208,
+            "p99": 10834,
+            "max": 37876
+          },
+          "deny": {
+            "count": 3800,
+            "p50": 6666,
+            "p95": 9959,
+            "p99": 10917,
+            "max": 174418
+          }
+        }
+      },
+      {
+        "authority": "cedar",
+        "format": "cedar-text",
+        "catalogDigest": "63529f3ac3b8c2368189b2dc5135341df506a593aefd7e34fef296076c9e50cd",
+        "revision": 27,
+        "compactJsonBytes": 6663,
+        "firstLoadNs": 2440958,
+        "reloadNs": {
+          "count": 30,
+          "p50": 638924,
+          "p95": 726009,
+          "p99": 934470,
+          "max": 934470
+        },
+        "evaluationNs": {
+          "all": {
+            "count": 7600,
+            "p50": 53625,
+            "p95": 58667,
+            "p99": 77668,
+            "max": 143085
+          },
+          "allow": {
+            "count": 3800,
+            "p50": 54584,
+            "p95": 59168,
+            "p99": 79875,
+            "max": 143085
+          },
+          "deny": {
+            "count": 3800,
+            "p50": 52418,
+            "p95": 58084,
+            "p99": 77209,
+            "max": 133752
+          }
+        }
+      }
+    ]
+  }
+}
