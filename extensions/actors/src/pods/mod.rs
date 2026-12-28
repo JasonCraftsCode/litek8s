@@ -368,6 +368,22 @@ impl<C: Cluster> Registry<C> {
         tx.commit()?;
         Ok(())
     }
+    /// The audit event and its timestamp commit atomically with revocation.
+    /// A restart must never let confirmation bypass a previously issued lease.
+    pub(crate) fn drained(&self, grant: &Grant, now: i64, lease: i64) -> Result<()> {
+        ensure!(
+            lease > 0 && self.lookup(&grant.pod)?.as_ref() == Some(grant),
+            "unknown handoff"
+        );
+        let recorded:i64=self.db.query_row(
+            "SELECT recorded FROM history WHERE json_extract(body,'$.grant.pod.clusterUid')=?1 AND json_extract(body,'$.grant.pod.uid')=?2 ORDER BY seq DESC LIMIT 1",
+            params![grant.pod.cluster_uid,grant.pod.uid],|r|r.get(0))?;
+        ensure!(
+            recorded > 0 && now > recorded.saturating_add(lease),
+            "prior authorization still draining"
+        );
+        Ok(())
+    }
     pub(crate) fn adapter(&self) -> &C {
         &self.cluster
     }

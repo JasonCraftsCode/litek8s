@@ -28,6 +28,16 @@ fn handle(v: &mut Verifier, cmd: Control) -> Result<Value> {
             Ok(json!({"grant":grant,"publicationCleared":cleared,"confirmed":false}))
         }
         Control::Confirm { grant } => {
+            v.registry.drained(&grant, now(), MAX_LEASE)?;
+            if let Some(scope) = &grant.scope {
+                let active = assignments(&*v.source)?;
+                ensure!(
+                    !active.iter().any(|a| a.job_uid.as_ref() == Some(&scope.uid)
+                        && (!matches!(a.phase, Phase::Stopping | Phase::Cleaned)
+                            || a.valid_until > now())),
+                    "assignment not fenced"
+                );
+            }
             v.registry.confirm(operator, &grant)?;
             Ok(json!({"confirmed":true,"revision":grant.revision}))
         }

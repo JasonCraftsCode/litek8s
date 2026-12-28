@@ -515,8 +515,9 @@ pub fn serve(path: &Path) -> Result<()> {
         gate: gate.clone(),
         signer,
     };
-    verifier.preflight()?;
-    verifier.publish(&json!({}))?;
+    // Start the local withdrawal channel even while the API is offline.
+    // Admission has no permits until the entire first observation succeeds.
+    let _ = verifier.publish(&json!({}));
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

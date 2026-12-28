@@ -363,3 +363,24 @@ fn automatic_enrollment_keeps_controller_tombstone_after_restart() -> Result<()>
     assert_eq!(r.history(&"admin")?.len(), 2);
     Ok(())
 }
+
+#[test]
+fn prior_lease_and_action_replay_remain_fenced_across_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("registry.db");
+    let mut r = Registry::open(&file, fixture(Access::FullControl))?;
+    let old = r.handoff(&"admin", change(Access::FullControl, 0))?;
+    let revoked = r.handoff(&"admin", change(Access::None, 1))?;
+    r.consume("one-request", 1010, 1000)?;
+    let withdrawn: i64 =
+        r.db.query_row("SELECT MAX(recorded) FROM history", [], |r| r.get(0))?;
+    drop(r);
+    let mut r = Registry::open(&file, fixture(Access::None))?;
+    assert!(r.consume("one-request", 1010, 1001).is_err());
+    assert!(r.drained(&old, withdrawn + 11, 10).is_err());
+    assert!(r.drained(&revoked, withdrawn - 1, 10).is_err());
+    assert!(r.drained(&revoked, withdrawn + 10, 10).is_err());
+    r.drained(&revoked, withdrawn + 11, 10)?;
+    r.confirm(&"admin", &revoked)?;
+    Ok(())
+}
