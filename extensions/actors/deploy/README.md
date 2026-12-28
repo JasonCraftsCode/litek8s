@@ -142,7 +142,14 @@ Run the access checks from a client with private reachability. The certificate d
 
 For memory or performance measurements, generate a manifest on the builder before installing the binaries. Run these commands from the repository root with an existing private directory in `$TRIAL`.
 
+On the Linux builder, install Rust’s `llvm-tools-preview` and unpack the checked litek8s profile for the target. Both release builds below use the same profile through `dev/cargo`. Keep the exported variable in the same shell.
+
 ```sh
+target=$(dev/cargo --print-target) &&
+profile="$target.profdata" &&
+gzip -dc "pgo/$profile.gz" > "$TRIAL/$profile" &&
+(cd "$TRIAL" && sha256sum --check -) < "pgo/$profile.sha256" &&
+export LITEK8S_PGO_PROFILE="$(cd "$TRIAL" && pwd)/$profile" &&
 dev/cargo build --release --locked --manifest-path extensions/actors/Cargo.toml --bins \
   --message-format=json > "$TRIAL/actor-messages.jsonl" &&
 dev/cargo build --release --locked --manifest-path extensions/actors/site-server/Cargo.toml \

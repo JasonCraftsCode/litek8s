@@ -142,7 +142,14 @@ Ejecuta las comprobaciones de acceso desde un cliente con conectividad privada. 
 
 Para medir memoria o rendimiento, genera el manifiesto en el equipo de compilación antes de instalar los binarios. Desde la raíz del repositorio, usa un directorio privado existente en `$TRIAL` y ejecuta los siguientes comandos.
 
+En el equipo Linux de compilación, instala `llvm-tools-preview` de Rust y descomprime el perfil verificado de litek8s para la arquitectura. Las dos compilaciones de lanzamiento usan el mismo perfil mediante `dev/cargo`. Conserva la variable exportada en la misma sesión.
+
 ```sh
+target=$(dev/cargo --print-target) &&
+profile="$target.profdata" &&
+gzip -dc "pgo/$profile.gz" > "$TRIAL/$profile" &&
+(cd "$TRIAL" && sha256sum --check -) < "pgo/$profile.sha256" &&
+export LITEK8S_PGO_PROFILE="$(cd "$TRIAL" && pwd)/$profile" &&
 dev/cargo build --release --locked --manifest-path extensions/actors/Cargo.toml --bins \
   --message-format=json > "$TRIAL/actor-messages.jsonl" &&
 dev/cargo build --release --locked --manifest-path extensions/actors/site-server/Cargo.toml \

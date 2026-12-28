@@ -1,9 +1,9 @@
 name: actors
 on:
   pull_request:
-    paths: ['extensions/actors/**', 'docs/specs/17*.json', 'docs/specs/17*.yaml', '.github/workflows/actors.yml']
+    paths: ['Cargo.toml', 'dev/cargo', 'pgo/*.profdata.*', 'extensions/actors/**', 'docs/specs/17*.json', 'docs/specs/17*.yaml', '.github/workflows/actors.yml']
   push:
-    paths: ['extensions/actors/**', 'docs/specs/17*.json', 'docs/specs/17*.yaml', '.github/workflows/actors.yml']
+    paths: ['Cargo.toml', 'dev/cargo', 'pgo/*.profdata.*', 'extensions/actors/**', 'docs/specs/17*.json', 'docs/specs/17*.yaml', '.github/workflows/actors.yml']
     tags: ['actors-v*']
   workflow_dispatch:
 
@@ -35,10 +35,26 @@ jobs:
           sudo apt-get install -y musl-tools
           target="$(uname -m)-unknown-linux-musl"
           rustup target add "$target"
+          rustup component add llvm-tools-preview
+          gzip -dc "pgo/$target.profdata.gz" > "pgo/$target.profdata"
+          (cd pgo && sha256sum --check "$target.profdata.sha256")
           echo "CARGO_BUILD_TARGET=$target" >> "$GITHUB_ENV"
           echo "CC_${target//-/_}=musl-gcc" >> "$GITHUB_ENV"
           linker_var=${target//-/_}
           echo "CARGO_TARGET_${linker_var^^}_LINKER=musl-gcc" >> "$GITHUB_ENV"
+      - name: Check release profiles against litek8s
+        run: |
+          python3 -IB - <<'PYTHON'
+          from pathlib import Path
+          import tomllib
+
+          def profile(path):
+              return tomllib.loads(Path(path).read_text())["profile"]["release"]
+
+          for path in ("extensions/actors/Cargo.toml", "extensions/actors/site-server/Cargo.toml"):
+              if profile(path) != profile("Cargo.toml"):
+                  raise SystemExit(f"{path} differs from the litek8s release profile")
+          PYTHON
       - run: extensions/actors/ci/check.sh
       - name: Test the native site server and restricted gateway relay
         if: matrix.os == 'ubuntu-24.04'
@@ -73,7 +89,7 @@ jobs:
           docker build -f gateway/Dockerfile -t actors-gateway:test "$context"
           docker run --rm --read-only --network none --cap-drop ALL actors-gateway:test --version
           for trial in agentgateway::real_gateway_to_private_inventory agentgateway::compare_gateway_routes agentgateway::compare_gateway_denials throughput::protected_write_and_direct_inventory; do
-            cargo test --release --locked --features agentgateway-trial --test connector "$trial" -- --exact --nocapture | tee "$RUNNER_TEMP/gateway-test.log"
+            ../../dev/cargo test --release --locked --features agentgateway-trial --test connector "$trial" -- --exact --nocapture | tee "$RUNNER_TEMP/gateway-test.log"
             grep -q '^test result: ok. 1 passed;' "$RUNNER_TEMP/gateway-test.log"
           done
       - name: Compare runner clients on the private loopback fixture
@@ -81,13 +97,13 @@ jobs:
         working-directory: extensions/actors
         run: |
           set -euo pipefail
-          cargo build --release --locked --example runner-kube --example runner-hyper --example policy-bench
+          ../../dev/cargo build --release --locked --example runner-kube --example runner-hyper --example policy-bench
           "target/$CARGO_BUILD_TARGET/release/examples/policy-bench" --idle-seconds 1
           python3 -IB trials/runner-client/run.py "target/$CARGO_BUILD_TARGET/release/examples" --idle-seconds 1
       - if: runner.os == 'Linux' && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/actors-v'))
         working-directory: extensions/actors
         run: |
-          cargo build --release --locked --bins
+          ../../dev/cargo build --release --locked --bins
           case $(uname -m) in
             aarch64) arch=arm64 ;;
             x86_64) arch=amd64 ;;
