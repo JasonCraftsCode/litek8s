@@ -4160,6 +4160,10 @@ fn name_of(obj: &Value) -> String {
     meta(obj).get("name").and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
+fn pod_grace_pending(obj: &Value) -> bool {
+    meta(obj).get("deletionGracePeriodSeconds").and_then(Value::as_i64).is_some_and(|grace| grace > 0)
+}
+
 fn has_finalizers(obj: &Value) -> bool {
     meta(obj)
         .get("finalizers")
@@ -6342,7 +6346,18 @@ impl ApiState {
             }
             let release_csi = csi_released && csi::pod_protected(&pod);
             let release_dra = dra_released && dra::pod_protected(&pod);
-            let result = if release_csi || release_dra {
+            // Once the assigned agent confirms shutdown, a user or driver
+            // finalizer can outlive the grace period. Persist that the agent
+            // is done so removing the last finalizer can finish deletion.
+            let stopped = deleting && has_finalizers(&pod) && pod_grace_pending(&pod);
+            if stopped {
+                pod["metadata"]["deletionGracePeriodSeconds"] = json!(0);
+                let now = util::now();
+                if util::parse_time(util::s(&pod, "/metadata/deletionTimestamp")).is_some_and(|at| at > now) {
+                    pod["metadata"]["deletionTimestamp"] = json!(util::rfc3339(now));
+                }
+            }
+            let result = if release_csi || release_dra || stopped {
                 pod["metadata"]["finalizers"].as_array_mut().unwrap().retain(|f| {
                     !(release_csi && f == csi::POD_PROTECTION || release_dra && f == dra::POD_PROTECTION)
                 });
@@ -6554,9 +6569,13 @@ impl ApiState {
         if let Some(current) = current.as_ref() {
             self.validate_cleanup_update(key, current, new)?;
         }
+        // A status update or the last finalizer disappearing is not a
+        // shutdown acknowledgement. Keep the Pod visible during grace until
+        // the assigned agent confirms termination or a force delete wins.
+        let waiting_for_agent = key.group.is_empty() && key.resource == "pods" && pod_grace_pending(new);
         // Only the namespace deleter can finalize a namespace.
         if !(key.group.is_empty() && key.resource == "namespaces")
-            && meta(new).contains_key("deletionTimestamp") && !has_finalizers(new)
+            && !waiting_for_agent && meta(new).contains_key("deletionTimestamp") && !has_finalizers(new)
         {
             return Ok(UpdateAction::Delete);
         }
@@ -11502,6 +11521,43 @@ mod tests {
             .expect("delete with normalized grace");
         assert_eq!(marked["metadata"]["deletionGracePeriodSeconds"], 1);
         assert!(api.store().get(&key).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn graceful_pod_deletion_waits_for_both_the_agent_and_user_finalizers() -> anyhow::Result<()> {
+        use super::super::controllers::util;
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let node = api.create_object("", "nodes", None, json!({"metadata":{"name":"worker"}}))?;
+        util::write_status(&api, "", "nodes", &node, json!({"conditions":[{"type":"Ready","status":"True"}]}))?;
+        for name in ["agent-first", "user-first", "forced"] {
+            let pod = api.create_object("", "pods", Some("default"), json!({
+                "metadata":{"name":name,"finalizers":["example.org/hold"]},
+                "spec":{"nodeName":"worker","containers":[{"name":"app","image":"busybox"}]}
+            }))?;
+            let uid = util::uid(&pod);
+            let get = || api.get_object("", "pods", "default", name);
+            let stopped = || api.finish_pod_deletion("worker", "default", name, &uid, false, false);
+            let mut marked = api.delete_named("", "pods", "default", name)?;
+            if name == "agent-first" {
+                stopped();
+                marked = get().expect("the user finalizer must still hold the Pod");
+                assert_eq!(marked["metadata"]["deletionGracePeriodSeconds"], 0);
+            }
+            marked["metadata"]["finalizers"] = json!([]);
+            api.update_object("", "pods", marked)?;
+            if name != "agent-first" {
+                let current = get().expect("finalizer removal cannot shorten grace");
+                if name == "forced" {
+                    let key = ObjectKey::new("", "pods", "default", name);
+                    let expected = resource_version(&current);
+                    api.delete_object_grace(&api.builtin("", "pods"), &key, current, expected, Some(0), None).unwrap();
+                } else {
+                    stopped();
+                }
+            }
+            assert!(get().is_none(), "{name}");
+        }
         Ok(())
     }
 

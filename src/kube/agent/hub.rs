@@ -2759,6 +2759,38 @@ mod tests {
     }
 
     #[test]
+    fn pod_readiness_during_grace_survives_until_the_assigned_agent_confirms_exit() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let node = api.create_object("", "nodes", None, json!({"metadata":{"name":"worker"}}))?;
+        util::write_status(&api, "", "nodes", &node, json!({"conditions":[{"type":"Ready","status":"True"}]}))?;
+        let pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata":{"name":"app"}, "spec":{"nodeName":"worker","terminationGracePeriodSeconds":60,
+                "containers":[{"name":"app","image":"busybox"}]}
+        }))?;
+        let uid = util::uid(&pod);
+        let report = |ready| apply_pod_status(&api, "worker", "default", "app", &uid, json!({
+            "phase":"Running","conditions":[{"type":"Ready","status":ready}]
+        }), &CommitFence::default());
+        report("True");
+        let marked = api.delete_named("", "pods", "default", "app")?;
+        let get = || api.get_object("", "pods", "default", "app");
+        assert_eq!(marked["metadata"]["deletionGracePeriodSeconds"], 60);
+        report("False");
+        let mut draining = get().expect("readiness update must not remove a running Pod");
+        assert_eq!(draining["status"]["phase"], "Running");
+        assert_eq!(util::condition(&draining, "Ready").unwrap()["status"], "False");
+        assert_eq!(draining["metadata"]["deletionTimestamp"], marked["metadata"]["deletionTimestamp"]);
+        draining["metadata"]["annotations"]["drain"] = json!("in progress");
+        api.update_object("", "pods", draining)?;
+        api.finish_pod_deletion("other", "default", "app", &uid, false, false);
+        api.finish_pod_deletion("worker", "default", "app", "stale", false, false);
+        assert!(get().is_some());
+        api.finish_pod_deletion("worker", "default", "app", &uid, false, false);
+        assert!(get().is_none());
+        Ok(())
+    }
+
+    #[test]
     fn pod_observed_generation_keeps_the_newest_report() -> anyhow::Result<()> {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
         let pod = api.create_object("", "pods", Some("default"), json!({
