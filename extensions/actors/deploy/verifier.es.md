@@ -45,3 +45,24 @@ Usa `"$VERIFIER" control --socket "$SOCKET" --request "$REQUEST"` con una solici
 Instala los permisos adicionales específicos antes de ampliar a `fullControl`. Para reducir o retirar con `none`, modifica primero el registro y después restringe el Role subyacente. Conserva la selección `none` para inspección hasta la confirmación y luego elimina cualquier Role y enlace obsoletos. La respuesta devuelve la concesión nueva y `confirmed:false`. Envía esa concesión exacta en `grant` con la acción `drained` y después `confirm`. La autorización firmada puede seguir visible hasta diez segundos desde el inicio de la retirada. La confirmación espera a su caducidad, el bloqueo del intento, la retirada de los permisos previos de admisión, las revisiones finales de acceso y la conciliación de cambios enviados. Un controlador asociado, la caducidad del Job, la gestión por una versión instalada, una autoridad duplicada o un resultado desconocido dejan el traspaso incompleto. Nunca elimines un controlador para forzar la confirmación.
 
 Las solicitudes opcionales `mediate` requieren un JWKS independiente en `policyKeys` y una `authorization` ES256 firmada por la autoridad de políticas de actores. Exige emisor `litek8s.dev/pod-policy`, audiencia única `litek8s.dev/pod-mediator`, vigencia máxima de diez segundos, actor `sub`, `serviceAccount` del ejecutor autenticado, `decision` igual a `allow`, `jti` único, la concesión exacta `grant` y la acción tipada `action` del [mediador](../src/pods/operations.rs). Los cambios requieren además un `approvalId` exacto. El comando local devuelve una sola instantánea verificada al observar un Pod. No exporta un flujo continuo para actores. Omite las claves de políticas si falta esa integración independiente. Mantén el bloqueo ante pruebas ausentes, cambios inciertos o un traspaso incompleto.
+
+## Prueba activa de rutas y matriz de fallos
+
+Ejecuta la [sonda activa](../tests/site/egress_live.py) por separado antes de habilitar un destino protegido. Usa un entorno Linux aislado, un kubeconfig explícito con API local y un Job en ejecución registrado de forma independiente en el host aprobado. La sonda necesita `/usr/bin/nsenter` y permiso para entrar en el espacio de red fijado. Conserva el sistema de archivos del host y nunca ejecuta código de la carga. Solo dirige las pruebas a la API local y al puente privado configurado.
+
+```sh
+python3 -IB tests/site/egress_live.py --kubeconfig "$FIXTURE_CONFIG" --context "$FIXTURE_CONTEXT" \
+  --cluster-uid "$CLUSTER_UID" --namespace-uid "$JOBS_UID" --name "$POD" --uid "$POD_UID" \
+  --host /etc/litek8s-actors-verifier/host.json
+```
+
+La sonda comprueba el UID efectivo, el contenedor, el proceso del host y las reglas nft antes y después del tráfico. Exige la denegación del DNS restringido por TCP y UDP desde el Job y un desafío TLS del puente. Abre un puerto temporal en el puente, verifica su accesibilidad desde el host y exige que la conexión desde el Job agote el plazo. La ausencia del servicio o una conexión rechazada no acreditan el descarte de paquetes. Repite la prueba tras aplicar una NetworkPolicy permisiva en el entorno desechable y después de reiniciar o revertir el servidor. El resultado solo cubre este host y esta carga. No acredita la contención de Deployments en general, TAP de máquinas virtuales, particiones ni varios nodos.
+
+| Control ausente o modificado | Resultado exigido |
+| --- | --- |
+| RBAC, servidor único, rutas IPv4 incluidas, ejecutor crun o puente aprobado | Bloquea la preparación o retén las pruebas de activación y ejecución. |
+| Pod duplicado, UID antiguo, imagen sin aprobar, interfaz adicional, CNI, IPv6, red del host, puerto reenviado o huésped compartido | Retén las pruebas y mantén el bloqueo de ejecución. |
+| Regla nft ausente, marca cambiada, EtherType ambiguo, fuga DNS, puerta de enlace ausente o puerto directo accesible | Rechaza la calificación. Una NetworkPolicy permisiva no anula los requisitos del host. |
+| Prueba caducada, gestión retirada, admisión ausente o destrucción sin confirmar | Rechaza el envío o la sustitución. La ausencia en la API no acredita la limpieza. |
+
+Si la cancelación se confirma antes del acuse de activación, el coordinador registra `activationWithheld` y el ejecutor comprueba la plantilla suspendida y una observación reciente sin Pods. No se autorizó la ejecución. Si la activación pudo haberse completado, mantén la exigencia de destrucción tras reinicios. Una respuesta de activación perdida nunca prueba que la carga no se ejecutó.

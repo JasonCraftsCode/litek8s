@@ -45,3 +45,24 @@ Use `"$VERIFIER" control --socket "$SOCKET" --request "$REQUEST"` with a private
 Install additional named permissions before an upgrade to `fullControl`. For a downgrade or `none`, withdraw in the registry first, then narrow the underlying Role. Keep a `none` selection for inspection until confirmation, then remove any obsolete Role and binding. A handoff response reports the new grant and `confirmed:false`. Send that exact grant under `grant` with action `drained`, then `confirm`. The signed lease can remain visible for up to ten seconds after withdrawal starts. Confirmation waits for expiry, assignment fencing, removal of old admission permits, final access reviews and settlement of issued edits. An attached parent, expiry, release management, duplicate authority or unknown result leaves handoff incomplete. Never delete a parent to force confirmation.
 
 Optional one-shot `mediate` requests require a separate operator-configured `policyKeys` JWKS and a signed ES256 `authorization` from the trusted actor policy authority. Require issuer `litek8s.dev/pod-policy`, sole audience `litek8s.dev/pod-mediator`, ten-second maximum lifetime, actor `sub`, authenticated runner `serviceAccount`, `decision` equal to `allow`, unique `jti`, exact `grant` and typed `action` from [the mediator](../src/pods/operations.rs). Mutations also need an exact `approvalId`. The local control command returns one verified snapshot for a watch. It does not export a continuous actor stream. Withhold policy keys unless that independent integration is installed. A withheld proof, unknown mutation or incomplete handoff must stay fenced.
+
+## Active route qualification and failure matrix
+
+Use the [active probe](../tests/site/egress_live.py) separately before enabling a protected upstream. Use an isolated Linux fixture, an explicit loopback kubeconfig and a running, independently enrolled Job on the approved host. It needs `/usr/bin/nsenter` and permission to enter the pinned network namespace. It keeps the host filesystem and never runs workload code. The only probe destinations are the loopback API and the configured private bridge.
+
+```sh
+python3 -IB tests/site/egress_live.py --kubeconfig "$FIXTURE_CONFIG" --context "$FIXTURE_CONTEXT" \
+  --cluster-uid "$CLUSTER_UID" --namespace-uid "$JOBS_UID" --name "$POD" --uid "$POD_UID" \
+  --host /etc/litek8s-actors-verifier/host.json
+```
+
+The probe checks the effective UID, container, host process and nft rules both before and after sending traffic. It requires restricted DNS denial over TCP and UDP from the Job and a TLS challenge from the bridge. It opens a temporary bridge listener, proves the host can reach it and requires a timeout from the Job. A missing listener or a refused connection cannot count as a packet drop. Check this again after applying a permissive NetworkPolicy on the disposable fixture and after server restart or rollback. A passing run covers this host and workload only. It cannot establish general Deployment, VM TAP, partition or multi-node containment.
+
+| Missing or changed control | Required outcome |
+| --- | --- |
+| RBAC, single server, bundled IPv4 routes, crun worker or approved bridge | Block setup or withhold activation and running evidence. |
+| Duplicate Pod, old UID, unapproved image, extra interface, CNI, IPv6, host network, forwarded port or shared guest | Withhold evidence. Keep execution fenced. |
+| Missing nft hook, changed mark, ambiguous EtherType, DNS leak, absent gateway or reachable direct listener | Fail qualification. A permissive NetworkPolicy cannot override the host requirement. |
+| Expired proof, revoked management, missing admission or unconfirmed destruction | Refuse dispatch or replacement. Do not infer cleanup from API absence. |
+
+When cancellation commits before the activation acknowledgment, the coordinator records `activationWithheld` and the runner verifies the suspended template and fresh empty Pod observation. No runtime was authorized. Once activation could have succeeded, retain the destruction requirement across restarts. A lost activation reply is never proof of nonexecution.
