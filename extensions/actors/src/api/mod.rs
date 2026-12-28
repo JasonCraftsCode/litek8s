@@ -85,6 +85,15 @@ impl Config {
             "expected exact HTTPS origins"
         );
         let base = path.parent().context("expected a configuration file")?;
+        if config.purpose == Purpose::Bridge {
+            ensure!(
+                config.listen.ip().is_loopback()
+                    && config.identities.len() == 1
+                    && config.allowed_hosts == [config.listen.to_string()]
+                    && config.identities[0].is_gateway_proxy(),
+                "bridge requires a loopback socket, one hostname and one pinned client"
+            );
+        }
         if config.purpose == Purpose::Management {
             ensure!(
                 config.enrollment_db.is_some(),
@@ -234,6 +243,23 @@ impl Management {
     }
 }
 
+/// The forwarder verifies the Job identity with its own keys. Access to
+/// this single loopback listener requires a separately pinned gateway leaf.
+pub(crate) async fn serve_bridge(
+    config: &Path,
+    handler: impl Fn(Caller, &str, &str, Value) -> Result<(u16, Value)> + Send + Sync + 'static,
+) -> Result<()> {
+    let config = Config::load(config)?;
+    ensure!(
+        config.purpose == Purpose::Bridge,
+        "bridge must use a dedicated transport"
+    );
+    let listener = TcpListener::bind(config.listen)
+        .await
+        .context("bind signing adapter")?;
+    config.run(listener, Arc::new(handler)).await
+}
+
 pub async fn serve(
     config: &Path,
     handler: impl Fn(Caller, &str, &str, Value) -> Result<(u16, Value)> + Send + Sync + 'static,
@@ -368,8 +394,36 @@ fn check_headers(app: &App, headers: &HeaderMap, mcp: bool) -> Result<(), Reply>
 }
 
 async fn route(app: Arc<App>, purpose: Purpose, request: Request) -> Result<Response, Reply> {
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
     let path = parts.uri.path();
+    // The gateway fully replaces request headers over the private TLS hop.
+    // Never allow an alternative credential location or a JSON envelope
+    // supplied by the workload. Keep raw bytes for duplicate-key checks.
+    let projection = if purpose == Purpose::Bridge {
+        if parts.headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
+            return Err(forbidden());
+        }
+        let bearer = parts
+            .headers
+            .remove(header::AUTHORIZATION)
+            .ok_or_else(forbidden)?;
+        Some(
+            bearer
+                .to_str()
+                .ok()
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .filter(|s| {
+                    (1..=16384).contains(&s.len())
+                        && s.split('.').count() == 3
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                })
+                .ok_or_else(forbidden)?
+                .to_owned(),
+        )
+    } else {
+        None
+    };
     let mcp = path == "/mcp";
     check_headers(&app, &parts.headers, mcp)?;
     let leaf = parts
@@ -439,6 +493,18 @@ async fn route(app: Arc<App>, purpose: Purpose, request: Request) -> Result<Resp
         )
         .await;
     }
+    let value = if let Some(projection) = projection {
+        if value.as_object().is_none_or(|m| {
+            !m.contains_key("attempt")
+                || m.keys()
+                    .any(|k| !matches!(k.as_str(), "attempt" | "proposal" | "operationId"))
+        }) {
+            return Err(forbidden());
+        }
+        json!({"projection":projection,"request":value})
+    } else {
+        value
+    };
     Ok(response(
         app.dispatch(purpose, leaf.clone(), parts.method.as_str(), path, value)
             .await,

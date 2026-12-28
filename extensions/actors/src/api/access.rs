@@ -18,6 +18,7 @@ pub(super) enum Purpose {
     #[serde(skip)]
     Internal,
     Connector,
+    Bridge,
     Inventory,
 }
 
@@ -39,6 +40,9 @@ pub(super) fn allowed(purpose: Purpose, caller: &Caller, method: &str, path: &st
                 "deliver" | "lookup" | "stock" | "snapshot" | "list" | "close",
             ],
         ) => role == "connector",
+        (Purpose::Bridge, "POST", ["operations"]) => {
+            role == "gateway" && caller.subject == "service/agentgateway"
+        }
         (Purpose::Connector, "POST", ["operations"]) => role == "gateway",
         (Purpose::Internal, "POST", ["attempts", _, "readiness"]) => role == "gateway",
         (Purpose::Internal, "GET", ["assignments"]) => {

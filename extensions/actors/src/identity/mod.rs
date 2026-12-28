@@ -39,6 +39,12 @@ pub(crate) struct Identity {
     verified_at: Option<u64>,
 }
 
+impl Identity {
+    pub(crate) fn is_gateway_proxy(&self) -> bool {
+        self.role == "gateway" && self.subject == "service/agentgateway"
+    }
+}
+
 pub(crate) struct Directory {
     identities: HashMap<[u8; 32], Identity>,
     enrollment: Option<Mutex<Connection>>,

@@ -202,7 +202,7 @@ pub async fn run(path: &Path) -> Result<()> {
     let base = path.parent().context("bridge configuration path")?;
     cfg.placement.validate()?;
     ensure!(
-        identifier(&cfg.tenant) && identifier(&cfg.key_id) && !cfg.gateway.is_empty(),
+        identifier(&cfg.tenant) && identifier(&cfg.key_id) && cfg.gateway == "service/agentgateway",
         "invalid bridge identity"
     );
     let coordinator = Peer::open(base, cfg.coordinator)?;
@@ -223,7 +223,7 @@ pub async fn run(path: &Path) -> Result<()> {
     };
     bridge.keys()?;
     let handle = Handle::current();
-    api::serve(
+    api::serve_bridge(
         &base.join(cfg.tls_config),
         move |caller, method, path, input| {
             Ok(handle
