@@ -567,6 +567,7 @@ mod tests {
             issuer: None,
             external: None,
             oversight: None,
+            stock_review: None,
             directory: None,
             placement: None,
             gateway_keys: None,

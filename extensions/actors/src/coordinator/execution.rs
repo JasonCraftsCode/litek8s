@@ -42,7 +42,12 @@ impl Run {
 }
 /// Only a verified active assignment reaches this point. Keep reads
 /// outside the dispatch ledger, even on replay of an existing proposal.
-fn stock(s: &Site<'_>, launch: &Operation, mut op: Operation) -> Result<Reply> {
+pub(super) fn stock(
+    s: &Site<'_>,
+    launch: &Operation,
+    mut op: Operation,
+    review: Option<(&stock_review::Config, &crate::runner::Assignment)>,
+) -> Result<Reply> {
     if s.locked
         || s.oversight_held(&launch.attempt)?
         || s.a.suspended
@@ -73,6 +78,11 @@ fn stock(s: &Site<'_>, launch: &Operation, mut op: Operation) -> Result<Reply> {
         } else {
             denied()
         });
+    }
+    match review {
+        Some((config, a)) if !config.authorize(s, a, launch, &op)? => return Ok(denied()),
+        None if launch.intent.get("stockReview").is_some() => return Ok(denied()),
+        _ => {}
     }
     s.read(&launch.attempt, "catalog", SUPPORT)?;
     op.status = "read_authorized".into();
@@ -133,15 +143,30 @@ impl Coordinator {
                 let Some((run_id, attempt, launch)) = req.launch(tenant, &c.subject, s.now)? else {
                     return Ok(denied());
                 };
+                let terms = if req.proposal.action == "inventory.lookup@1" {
+                    match &self.cfg.stock_review {
+                        Some(config) if !config.eligible(&req.proposal) => return Ok(denied()),
+                        Some(config) => Some(config.report()),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
                 let mut o = s.propose(&run_id, &c.subject, launch, &attempt)?;
                 let assignment = json!({"run":run_id,"attempt":attempt,"generation":1,"deadline":req.deadline,"placement":placement});
                 if let Some(old) = o.intent.get("run") {
-                    if old != &assignment || o.intent["approvedInput"] != json!(req.proposal) {
+                    if old != &assignment
+                        || o.intent["approvedInput"] != json!(req.proposal)
+                        || o.intent.get("stockReview") != terms.as_ref()
+                    {
                         return Ok(conflict());
                     }
                 } else {
                     o.intent["run"] = assignment;
                     o.intent["approvedInput"] = json!(req.proposal);
+                    if let Some(terms) = terms {
+                        o.intent["stockReview"] = terms;
+                    }
                     o.digest = digest(&o.intent)?;
                     s.save(&o, "launchRequested")?;
                 }
@@ -382,7 +407,15 @@ impl Coordinator {
                     }
                     let o = s.propose(&id()?, &launch.subject, p, &launch.attempt)?;
                     if o.proposal.action == "inventory.lookup@1" {
-                        return stock(s, &launch, o);
+                        return stock(
+                            s,
+                            &launch,
+                            o,
+                            self.cfg
+                                .stock_review
+                                .as_ref()
+                                .map(|review| (review, &assignment)),
+                        );
                     }
                     if let Some(key) = &self.cfg.audit_key {
                         return audit::prepare(s, key, o);
@@ -450,9 +483,9 @@ mod tests {
             let op = s.propose("lookup", "user/ana", p.clone(), &attempt)?;
             let mut changed = op.clone();
             changed.proposal.action = "inventory.reserve@1".into();
-            assert_eq!(stock(s, &start, changed)?.0, 403);
+            assert_eq!(stock(s, &start, changed, None)?.0, 403);
             assert!(s.sources(&attempt)?.is_empty());
-            let (code, read) = stock(s, &start, op)?;
+            let (code, read) = stock(s, &start, op, None)?;
             assert_eq!(code, 200);
             assert_eq!(read["status"], "read_authorized");
             assert_eq!(read["lookup"]["operationId"], "lookup");
@@ -462,7 +495,7 @@ mod tests {
         db.write(&a.tenant, 2, |s| {
             let start = s.get(&id)?;
             s.a.permit_warehouse(STOCK, "West", false, 28);
-            assert_eq!(stock(s, &start, s.get("lookup")?)?.0, 403);
+            assert_eq!(stock(s, &start, s.get("lookup")?, None)?.0, 403);
             let mut op = s.get("lookup")?;
             assert!(!s.claim(&mut op, &p, &attempt, Gate::Immediate)?);
             let balance = s.balance("lookup")?;

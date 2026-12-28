@@ -12,6 +12,7 @@ mod oversight;
 mod oversight_grants;
 pub(crate) use issuer::Proof;
 mod policies;
+mod stock_review;
 mod succession;
 pub mod watch;
 use crate::{
@@ -78,6 +79,7 @@ struct Settings {
     issuer: Option<issuer::Config>,
     external: Option<external::Config>,
     oversight: Option<oversight_grants::Config>,
+    stock_review: Option<stock_review::Config>,
     #[serde(skip)]
     directory: Option<crate::domain::directory::SiteDirectory>,
     placement: Option<Placement>,
@@ -182,6 +184,7 @@ impl Settings {
             }
             _ => anyhow::bail!("unsupported profile"),
         }
+        cfg.validate_stock_review(base)?;
         cfg.check_child_rights()?;
         if let Some(config) = cfg.policy_config.take() {
             ensure!(
@@ -249,6 +252,17 @@ impl Settings {
         cfg.validate_pins(&transport)?;
         cfg.validate_external(&transport)?;
         cfg.validate_oversight(&transport)?;
+        if let Some(review) = &cfg.stock_review {
+            ensure!(
+                transport
+                    .identities()
+                    .iter()
+                    .any(|pin| pin.tenant == cfg.tenant
+                        && pin.role == "owner"
+                        && review.owner == pin.subject),
+                "stock reviewer owner not enrolled"
+            );
+        }
         if cfg.review_quorum.unwrap_or(1) > 1 {
             let authority = cfg.initial_authority()?;
             let eligible = transport
@@ -342,6 +356,9 @@ impl Settings {
             view["directoryDigest"] = json!(digest(dir).ok());
             view["limits"] = json!({"maxMicros":dir.inventory.maximum_micros,"budgetMicros":dir.inventory.budget_micros,"units":dir.inventory.quantity_limit,"reviewSeconds":300});
         }
+        if let Some(config) = &self.stock_review {
+            view["stockReview"] = config.report();
+        }
         if let Some(config) = &self.oversight {
             view["oversight"] = config.report();
         }
@@ -404,6 +421,7 @@ impl Coordinator {
             issuer: None,
             external: None,
             oversight: None,
+            stock_review: None,
             directory: None,
             tenant: tenant.into(),
             profile: "management".into(),
