@@ -104,7 +104,7 @@ impl Plan {
     pub(crate) fn rehearsal(selection: Selection, binding: Binding) -> Result<Self> {
         let profile = selection.profile;
         let arbitrary = matches!(profile, Profile::Test | Profile::Plugin);
-        let (revision, worker, inventory, launch, tools, exports) = match profile {
+        let (revision, worker, mut inventory, launch, tools, exports) = match profile {
             Profile::Action => (
                 "inventory@1",
                 None,
@@ -149,6 +149,12 @@ impl Plan {
                 "unapproved_harness"
             );
             harness = Some(selected);
+        }
+        if profile == Profile::Review {
+            let driver = crate::harness::worker::Driver::resolve(
+                harness.as_deref().context("missing_adapter")?,
+            )?;
+            inventory.push(driver.inventory().to_owned());
         }
         let mut mcp_tools = tools;
         if let Some(requested) = selection.tools {

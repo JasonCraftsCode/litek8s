@@ -119,6 +119,7 @@ impl Development {
         );
         let id = plan.digest()?;
         self.ledger.reserve(&id, Amount::call(20, 0, 0))?;
+        self.workspace.record_start(RECIPE, &plan.binding.attempt)?;
         // Only the scripted supervisor has the job's observation channel.
         // Loss of that channel leaves cleanup unconfirmed and the hold intact.
         if !connected {
@@ -223,6 +224,7 @@ mod tests {
                 .is_err()
         );
         assert!(trial.ledger.reserved(&plan.digest()?));
+        assert_eq!(trial.workspace.test_starts(), 1);
         assert!(trial.test(approval, host, Some(VENDOR), true).is_err());
         Ok(())
     }

@@ -2,6 +2,7 @@
 //! the same definitions for discovery and the model request. Native worker
 //! images need their own external capture and host qualification.
 mod cases;
+pub mod worker;
 pub mod workspace;
 
 use crate::environment::{Binding, Observation, Plan, Profile, digest};

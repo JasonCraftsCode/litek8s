@@ -5,6 +5,7 @@ use super::*;
 use crate::environment::{Selection, demo_binding};
 use sha2::{Digest, Sha256};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use worker::{Driver, Worker};
 
 const CASES: &str = include_str!("../../contract/17-harness-cases.json");
 const LOCK: &str = "4498a6da7cdc362d99a053741f876765b69c1e090ca632904b721bfe802a1785";
@@ -123,8 +124,11 @@ impl Trial {
 
     fn model(&mut self, stream: bool) -> Result<()> {
         self.start()?;
+        let driver = Driver::resolve(self.plan.harness.as_deref().context("missing_adapter")?)?;
+        let emitted = Worker::project(driver, &self.actual)?.model_payload()?;
+        let captured = Worker::project(driver, &self.pin)?.inspect(&emitted)?;
         self.gateway.as_mut().unwrap().model(
-            &self.actual,
+            &captured,
             self.plan.binding.grant_revision,
             self.now,
             stream,
@@ -253,6 +257,7 @@ fn replay(case: &Case, fixture: &Fixture, adapter: Option<&str>) -> Result<Value
         observed["modelCalls"] = json!(trial.gateway.as_ref().map_or(0, Gateway::model_calls));
         observed["patches"] = json!(trial.workspace.patches().len());
         observed["inboxRequests"] = json!(trial.workspace.inbox_len());
+        observed["testStarts"] = json!(trial.workspace.test_starts());
         if case.expect.contains_key("visibleTools") {
             observed["visibleTools"] = json!(
                 trial
@@ -280,13 +285,10 @@ fn replay(case: &Case, fixture: &Fixture, adapter: Option<&str>) -> Result<Value
                 _ => anyhow::bail!("unknown catalog step {step}"),
             }
         }
-        for key in ["modelCalls", "patches", "inboxRequests"] {
+        for key in ["modelCalls", "patches", "inboxRequests", "testStarts"] {
             observed[key] = json!(0);
         }
     }
-    // This workspace contract creates review requests. It has no launch
-    // endpoint and no runner capability.
-    observed["testStarts"] = json!(0);
     observed["result"] = json!(result);
     ensure!(
         observed == serde_json::to_value(&case.expect)?,

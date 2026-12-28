@@ -38,6 +38,7 @@ pub struct Workspace {
     base: String,
     patches: Vec<Patch>,
     requests: BTreeMap<String, String>,
+    test_attempts: BTreeMap<String, String>,
 }
 
 impl Workspace {
@@ -58,6 +59,7 @@ impl Workspace {
             snapshot,
             patches: vec![],
             requests: BTreeMap::new(),
+            test_attempts: BTreeMap::new(),
         })
     }
     pub fn base(&self) -> &str {
@@ -68,6 +70,22 @@ impl Workspace {
     }
     pub fn inbox_len(&self) -> usize {
         self.requests.len()
+    }
+
+    pub fn test_starts(&self) -> usize {
+        self.test_attempts.len()
+    }
+
+    // The worker route never holds this capability. Only the separate build
+    // supervisor can record a launch against the exact outstanding request.
+    pub(crate) fn record_start(&mut self, recipe: &str, attempt: &str) -> Result<()> {
+        let key = digest(&(recipe, &self.base, &self.patches))?;
+        ensure!(
+            self.requests.contains_key(&key) && !self.test_attempts.contains_key(&key),
+            "invalid_launch"
+        );
+        self.test_attempts.insert(key, attempt.into());
+        Ok(())
     }
 
     pub(crate) fn read(&self, path: &str) -> Result<&str> {
