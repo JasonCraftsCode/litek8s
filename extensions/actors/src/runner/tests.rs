@@ -534,3 +534,30 @@ fn worker_evidence_is_scoped_fresh_and_has_no_omitted_controls() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn preflight_and_rotation_reject_ambiguous_or_private_key_sets() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("keys.json");
+    let (_, set) = signing_key("one")?;
+    let check = |keys: Value| -> Result<Value> {
+        std::fs::write(&path, keys.to_string())?;
+        gateway::load_keys(&path)
+    };
+    assert_eq!(check(set.clone())?, set);
+    let key = &set["keys"][0];
+    assert!(check(json!({"keys":[key,key]})).is_err());
+    for (field, value) in [
+        ("alg", "HS256"),
+        ("d", "private"),
+        ("x", ""),
+        ("kid", ""),
+        ("use", "enc"),
+    ] {
+        let mut invalid = key.clone();
+        invalid[field] = json!(value);
+        assert!(check(json!({"keys":[key,invalid]})).is_err());
+        assert!(check(json!({"keys":[invalid]})).is_err());
+    }
+    Ok(())
+}

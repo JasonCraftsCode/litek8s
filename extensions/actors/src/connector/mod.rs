@@ -12,10 +12,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{
-    io::Read,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 use tokio::runtime::Handle;
 
 const OPERATIONS: &str = "/v1alpha1/operations";
@@ -157,19 +154,7 @@ impl Connector {
     // Re-open on each verification so atomically replacing the mounted JWKS
     // withdraws a key even when a claim response is already in flight.
     fn keys(&self) -> Result<Value> {
-        let mut buf = Vec::new();
-        std::fs::File::open(&self.gateway_keys)?
-            .take(65537)
-            .read_to_end(&mut buf)?;
-        ensure!(buf.len() <= 65536, "oversized gateway key set");
-        let keys = api::parse_object(&buf)?;
-        ensure!(
-            keys["keys"]
-                .as_array()
-                .is_some_and(|k| (1..=32).contains(&k.len())),
-            "missing or excessive gateway keys"
-        );
-        Ok(keys)
+        gateway::load_keys(&self.gateway_keys)
     }
 
     fn verify(&self, body: &Value) -> Result<()> {

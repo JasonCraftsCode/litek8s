@@ -6,10 +6,7 @@ use crate::{
     api::{self, Caller},
     connector::https::{Endpoint, Peer},
 };
-use std::{
-    io::Read,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 use tokio::runtime::Handle;
 
 const OPERATIONS: &str = "/v1alpha1/operations";
@@ -63,19 +60,7 @@ fn denied() -> Reply {
 
 impl<T: Transport> Bridge<T> {
     fn keys(&self) -> Result<Value> {
-        let mut bytes = Vec::new();
-        std::fs::File::open(&self.cluster_keys)?
-            .take(65537)
-            .read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 65536, "oversized key set");
-        let keys = api::parse_object(&bytes)?;
-        ensure!(
-            keys["keys"]
-                .as_array()
-                .is_some_and(|k| (1..=32).contains(&k.len())),
-            "invalid cluster JWKS"
-        );
-        Ok(keys)
+        load_keys(&self.cluster_keys)
     }
 
     async fn handle(

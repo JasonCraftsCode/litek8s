@@ -14,6 +14,52 @@ const CLUSTER: &str = "https://kubernetes.default.svc.cluster.local";
 const GATEWAY: &str = "litek8s.dev/agentgateway";
 const CONNECTOR: &str = "litek8s.dev/actors/inventory";
 
+fn verification_key(key: &Value) -> Result<DecodingKey> {
+    ensure!(
+        key["alg"] == "ES256"
+            && key["kty"] == "EC"
+            && key["crv"] == "P-256"
+            && key.get("d").is_none()
+            && (key["use"].is_null() || key["use"] == "sig")
+            && (key["key_ops"].is_null() || key["key_ops"] == json!(["verify"]))
+            && ["x", "y"]
+                .iter()
+                .all(|field| key[field].as_str().is_some_and(|s| s.len() == 43)),
+        "incompatible verification key"
+    );
+    Ok(DecodingKey::from_jwk(&serde_json::from_value(
+        key.clone(),
+    )?)?)
+}
+
+/// Use the same bounded parser at preflight and after each key rotation.
+pub(crate) fn load_keys(path: &std::path::Path) -> Result<Value> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    std::fs::File::open(path)?
+        .take(65537)
+        .read_to_end(&mut buf)?;
+    ensure!(buf.len() <= 65536, "oversized signing key set");
+    let keys = crate::api::parse_object(&buf)?;
+    let list = keys["keys"]
+        .as_array()
+        .context("missing verification keys")?;
+    ensure!(
+        (1..=32).contains(&list.len()),
+        "invalid number of verification keys"
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    for key in list {
+        let kid = key["kid"].as_str().context("missing key id")?;
+        ensure!(
+            identifier(kid) && seen.insert(kid),
+            "invalid or duplicate key id"
+        );
+        verification_key(key)?;
+    }
+    Ok(keys)
+}
+
 /// The caller supplies the enrolled tenant's key set, scoped separately for
 /// the cluster, host verifier and gateway. No key lookup from JWT URLs.
 pub(super) fn signed(
@@ -47,16 +93,8 @@ pub(super) fn signed(
         .iter()
         .filter(|v| v["kid"] == kid);
     let key = matches.next().context("unknown key id")?;
-    ensure!(
-        matches.next().is_none()
-            && key["alg"] == "ES256"
-            && key["kty"] == "EC"
-            && key["crv"] == "P-256"
-            && (key["use"].is_null() || key["use"] == "sig")
-            && (key["key_ops"].is_null() || key["key_ops"] == json!(["verify"])),
-        "ambiguous or incompatible key"
-    );
-    let key = DecodingKey::from_jwk(&serde_json::from_value(key.clone())?)?;
+    ensure!(matches.next().is_none(), "ambiguous key");
+    let key = verification_key(key)?;
     let mut validation = Validation::new(Algorithm::ES256);
     validation.set_issuer(&[issuer]);
     validation.set_audience(&[audience]);

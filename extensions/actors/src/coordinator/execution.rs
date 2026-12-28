@@ -100,14 +100,12 @@ impl Coordinator {
         )
     }
     pub(super) fn gateway_keys(&self) -> Result<Value> {
-        let keys = std::fs::read(
+        gateway::load_keys(
             self.cfg
                 .gateway_keys
                 .as_ref()
                 .context("missing gateway configuration")?,
-        )?;
-        ensure!(keys.len() <= 65536, "oversized JWKS");
-        Ok(api::parse_object(&keys)?)
+        )
     }
     pub(super) fn execution(
         &self,

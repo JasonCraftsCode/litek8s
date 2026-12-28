@@ -99,13 +99,9 @@ impl Settings {
                         && !place.namespace_uid.starts_with("replace-"),
                     "unbound placement"
                 );
-                let keys = api::parse_object(&std::fs::read(
+                crate::runner::gateway::load_keys(
                     cfg.gateway_keys.as_ref().context("gateway keys required")?,
-                )?)?;
-                ensure!(
-                    keys["keys"].as_array().is_some_and(|v| !v.is_empty()),
-                    "empty gateway keys"
-                );
+                )?;
             }
             _ => anyhow::bail!("unsupported profile"),
         }
