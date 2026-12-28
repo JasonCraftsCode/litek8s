@@ -9,6 +9,7 @@ import unittest
 import uuid
 from unittest.mock import patch
 
+import audit_repository
 import repository as bridge
 import stage
 import trial
@@ -23,7 +24,7 @@ class RepositoryTests(unittest.TestCase):
         default = stage.HERE.parents[2] / "target/debug/litek8s-actors"
         self.actors = Path(os.environ.get("ACTORS_BIN", default)).resolve(strict=True)
         self.git = Path(shutil.which("git")).resolve(strict=True)
-        self.runtime = {"inventory": "d" * 64}
+        self.runtime = {"inventory": "d" * 64, "fixtures": {"pass": stage.sha(stage.canonical(stage.fixture("pass")[1]))}}
         self.manifest = {"git": stage.digest(self.git), "actors": stage.digest(self.actors),
                          "openssl": stage.digest(self.openssl), "recipe": self.runtime}
         self.pin = stage.sha(stage.canonical(self.manifest))
@@ -42,7 +43,7 @@ class RepositoryTests(unittest.TestCase):
                   "hostLeaseEnforced": True, "interfaces": 0, "credentials": 0, "outboundBytes": 0,
                   "cancelled": False, "destroyed": True, "exitCode": 0, "outputBytes": 8, "cpuMillis": 100,
                   "peakMemoryBytes": 1024, "peakScratchBytes": 4096, "peakProcesses": 4, "costMicros": 0}
-        obs = {"outcome": "passed", "authorized": True, "vmExit": 0, "report": stage.sha(stage.canonical(report))}
+        obs = {"scope": "synthetic-only", "outcome": "passed", "authorized": True, "vmExit": 0, "report": stage.sha(stage.canonical(report))}
         return {"assignment": job, "source": source.sign(trial.SOURCE_DOMAIN, fixture),
                 "report": host.sign(trial.REPORT_DOMAIN, report), "observation": host.sign(trial.OBSERVATION_DOMAIN, obs)}
 
@@ -60,6 +61,21 @@ class RepositoryTests(unittest.TestCase):
         changed = {**result["challenge"], "candidateId": "a" * 64}
         with self.assertRaises(ValueError):
             bridge.validate(changed, self.pin, int(time.time()))
+
+    def test_audit_disallows_stale_keys_and_inconsistent_review(self):
+        evidence = self.paired()
+        doc = {"executed": True, "siteQualified": False, "manifest": self.manifest, "sha256": self.pin, **evidence}
+
+        def check(key=evidence["supervisorKey"]):
+            return audit_repository.verify(doc, self.pin, evidence["sourceKey"], key, self.openssl)
+
+        self.assertFalse(check()["publicationAuthorized"])
+        with self.assertRaises(ValueError):
+            check("0" * 64)
+        events = doc["repository"]["publication"]["events"]
+        events[1]["intent"]["target"]["branchReceipt"] = "0" * 64
+        with self.assertRaises(ValueError):
+            check()
 
     def test_rebinding_cannot_change_even_one_signed_measurement(self):
         original = bridge.bind
