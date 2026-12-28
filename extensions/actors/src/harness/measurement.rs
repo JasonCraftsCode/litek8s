@@ -55,6 +55,7 @@ pub(super) struct Trace {
     first_tool: Option<u64>,
     bodies: Vec<Value>,
     calls: Vec<String>,
+    denials: BTreeMap<&'static str, &'static str>,
     discovery: Value,
     mcp: Value,
     resources: Value,
@@ -82,6 +83,7 @@ impl Trace {
             first_tool: None,
             bodies: vec![],
             calls: vec![],
+            denials: BTreeMap::new(),
             discovery: Value::Null,
             mcp: Value::Null,
             resources: Value::Null,
@@ -139,6 +141,23 @@ impl Trace {
         Ok(())
     }
 
+    pub(super) fn denied<T>(
+        &mut self,
+        operation: &'static str,
+        result: Result<T>,
+        expected: &'static str,
+    ) -> Result<()> {
+        ensure!(
+            result.is_err_and(|err| err.to_string() == expected),
+            "unexpected_denial {operation}"
+        );
+        ensure!(
+            self.denials.insert(operation, expected).is_none(),
+            "duplicate_denial"
+        );
+        Ok(())
+    }
+
     pub(super) fn admit(&mut self) -> Result<()> {
         ensure!(self.pending.is_none(), "unfinished_scripted_model_request");
         let turn = self.bodies.len().to_string();
@@ -187,7 +206,7 @@ impl Trace {
         );
         Ok(
             json!({"modelRequests":self.bodies,"provider":"scripted","mcp":self.mcp,
-            "sdkDiscovery":self.discovery,"toolCalls":self.calls,"workerBytes":self.worker_bytes,
+            "deniedAtGateway":self.denials,"sdkDiscovery":self.discovery,"toolCalls":self.calls,"workerBytes":self.worker_bytes,
             "firstToolMicros":self.first_tool,"resources":self.resources,
             "usage":{"source":"fixed-fixture","perCompleteTurn":usage(),
                 "chargedMicros":spent.micros,"heldMicros":unknown*MAX_MICROS,

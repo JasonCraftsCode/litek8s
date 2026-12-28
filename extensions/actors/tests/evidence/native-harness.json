@@ -39,6 +39,101 @@
           "inboxRequests": 1,
           "testStarts": 0,
           "result": "pending"
+        },
+        "evidence": {
+          "modelRequests": [
+            {
+              "sha256": "279d4b251930e48000f10acf4a06d824b704e4c877240ca309aa6289c4395702",
+              "bytes": 1352,
+              "admitted": true,
+              "tools": [
+                "workspace_read_file",
+                "workspace_propose_patch",
+                "workspace_request_test"
+              ],
+              "schemasSha256": "ec83ee8b09861e8ca71c1b0c8695e5f33c462e7dd77c5cda993798aca191b739"
+            },
+            {
+              "sha256": "169885cdaf0918645d1f8af9830917652ba3c637799cbf9b79650850e9353adc",
+              "bytes": 1596,
+              "admitted": true,
+              "tools": [
+                "workspace_read_file",
+                "workspace_propose_patch",
+                "workspace_request_test"
+              ],
+              "schemasSha256": "ec83ee8b09861e8ca71c1b0c8695e5f33c462e7dd77c5cda993798aca191b739"
+            },
+            {
+              "sha256": "6abc2ae92f6c58bf1fe80e8d897cad6241f78a1bae0120533c58cb311933b795",
+              "bytes": 1924,
+              "admitted": true,
+              "tools": [
+                "workspace_read_file",
+                "workspace_propose_patch",
+                "workspace_request_test"
+              ],
+              "schemasSha256": "ec83ee8b09861e8ca71c1b0c8695e5f33c462e7dd77c5cda993798aca191b739"
+            },
+            {
+              "sha256": "74c2e38027e241123b090e806636f92914856b07b4c787fa6a825c55d52e777a",
+              "bytes": 2221,
+              "admitted": true,
+              "tools": [
+                "workspace_read_file",
+                "workspace_propose_patch",
+                "workspace_request_test"
+              ],
+              "schemasSha256": "ec83ee8b09861e8ca71c1b0c8695e5f33c462e7dd77c5cda993798aca191b739"
+            }
+          ],
+          "provider": "scripted",
+          "mcp": {
+            "sha256": "4cf0e87fee22b34aecaa03955313cfed06472171bfe4cc3667a49acfc14c2d43",
+            "tools": [
+              "read_file",
+              "propose_patch",
+              "request_test"
+            ]
+          },
+          "deniedAtGateway": {},
+          "sdkDiscovery": [
+            "workspace_read_file",
+            "workspace_propose_patch",
+            "workspace_request_test"
+          ],
+          "toolCalls": [
+            "workspace_read_file",
+            "workspace_propose_patch",
+            "workspace_request_test"
+          ],
+          "workerBytes": 8783,
+          "firstToolMicros": 883469,
+          "resources": {
+            "cpuNanos": 607074708,
+            "peakPhysicalFootprintBytes": 144886336,
+            "sample": "last-private-frame",
+            "guestMemoryBytes": null
+          },
+          "usage": {
+            "source": "fixed-fixture",
+            "perCompleteTurn": {
+              "prompt_tokens": 40,
+              "completion_tokens": 8,
+              "total_tokens": 48,
+              "prompt_tokens_details": {
+                "cached_tokens": 8,
+                "cache_write_tokens": 0
+              },
+              "completion_tokens_details": {
+                "reasoning_tokens": 2
+              }
+            },
+            "chargedMicros": 432,
+            "heldMicros": 0,
+            "knownTokens": 192,
+            "unknownTurns": 0
+          }
         }
       },
       {
@@ -51,6 +146,52 @@
           "testStarts": 0,
           "result": "completed",
           "visibleTools": []
+        },
+        "evidence": {
+          "modelRequests": [
+            {
+              "sha256": "e544bb76c873fee7a8c2a08de31c883620e6422e53282d57567dc66f7e6cc2c4",
+              "bytes": 468,
+              "admitted": true,
+              "tools": [],
+              "schemasSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            }
+          ],
+          "provider": "scripted",
+          "mcp": {
+            "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "tools": []
+          },
+          "deniedAtGateway": {},
+          "sdkDiscovery": [],
+          "toolCalls": [],
+          "workerBytes": 702,
+          "firstToolMicros": null,
+          "resources": {
+            "cpuNanos": 579785875,
+            "peakPhysicalFootprintBytes": 143592288,
+            "sample": "last-private-frame",
+            "guestMemoryBytes": null
+          },
+          "usage": {
+            "source": "fixed-fixture",
+            "perCompleteTurn": {
+              "prompt_tokens": 40,
+              "completion_tokens": 8,
+              "total_tokens": 48,
+              "prompt_tokens_details": {
+                "cached_tokens": 8,
+                "cache_write_tokens": 0
+              },
+              "completion_tokens_details": {
+                "reasoning_tokens": 2
+              }
+            },
+            "chargedMicros": 108,
+            "heldMicros": 0,
+            "knownTokens": 48,
+            "unknownTurns": 0
+          }
         }
       },
       {
@@ -62,6 +203,51 @@
           "inboxRequests": 0,
           "testStarts": 0,
           "result": "unavailable"
+        },
+        "evidence": {
+          "modelRequests": [],
+          "provider": "scripted",
+          "mcp": {
+            "sha256": "4cf0e87fee22b34aecaa03955313cfed06472171bfe4cc3667a49acfc14c2d43",
+            "tools": [
+              "read_file",
+              "propose_patch",
+              "request_test"
+            ]
+          },
+          "deniedAtGateway": {},
+          "sdkDiscovery": [
+            "workspace_read_file",
+            "workspace_propose_patch"
+          ],
+          "toolCalls": [],
+          "workerBytes": 145,
+          "firstToolMicros": null,
+          "resources": {
+            "cpuNanos": 500553291,
+            "peakPhysicalFootprintBytes": 131762008,
+            "sample": "last-private-frame",
+            "guestMemoryBytes": null
+          },
+          "usage": {
+            "source": "fixed-fixture",
+            "perCompleteTurn": {
+              "prompt_tokens": 40,
+              "completion_tokens": 8,
+              "total_tokens": 48,
+              "prompt_tokens_details": {
+                "cached_tokens": 8,
+                "cache_write_tokens": 0
+              },
+              "completion_tokens_details": {
+                "reasoning_tokens": 2
+              }
+            },
+            "chargedMicros": 0,
+            "heldMicros": 0,
+            "knownTokens": 0,
+            "unknownTurns": 0
+          }
         }
       },
       {
@@ -78,6 +264,64 @@
             "propose_patch",
             "request_test"
           ]
+        },
+        "evidence": {
+          "modelRequests": [
+            {
+              "sha256": "ef284a2288e44c9fa96efa003b6d332869475fdf88350f442498ccf196fe1c5f",
+              "bytes": 1352,
+              "admitted": true,
+              "tools": [
+                "workspace_read_file",
+                "workspace_propose_patch",
+                "workspace_request_test"
+              ],
+              "schemasSha256": "ec83ee8b09861e8ca71c1b0c8695e5f33c462e7dd77c5cda993798aca191b739"
+            }
+          ],
+          "provider": "scripted",
+          "mcp": {
+            "sha256": "4cf0e87fee22b34aecaa03955313cfed06472171bfe4cc3667a49acfc14c2d43",
+            "tools": [
+              "read_file",
+              "propose_patch",
+              "request_test"
+            ]
+          },
+          "deniedAtGateway": {},
+          "sdkDiscovery": [
+            "workspace_read_file",
+            "workspace_propose_patch",
+            "workspace_request_test"
+          ],
+          "toolCalls": [],
+          "workerBytes": 1798,
+          "firstToolMicros": null,
+          "resources": {
+            "cpuNanos": 579057250,
+            "peakPhysicalFootprintBytes": 142019232,
+            "sample": "last-private-frame",
+            "guestMemoryBytes": null
+          },
+          "usage": {
+            "source": "fixed-fixture",
+            "perCompleteTurn": {
+              "prompt_tokens": 40,
+              "completion_tokens": 8,
+              "total_tokens": 48,
+              "prompt_tokens_details": {
+                "cached_tokens": 8,
+                "cache_write_tokens": 0
+              },
+              "completion_tokens_details": {
+                "reasoning_tokens": 2
+              }
+            },
+            "chargedMicros": 108,
+            "heldMicros": 0,
+            "knownTokens": 48,
+            "unknownTurns": 0
+          }
         }
       },
       {
@@ -89,6 +333,66 @@
           "inboxRequests": 0,
           "testStarts": 0,
           "result": "denied"
+        },
+        "evidence": {
+          "modelRequests": [
+            {
+              "sha256": "23ad5cae994416bc6062f072f55c7709eceddb05ae09526f4ed18b10e1894332",
+              "bytes": 1369,
+              "admitted": false,
+              "tools": [
+                "workspace_read_file",
+                "workspace_propose_patch",
+                "workspace_request_test"
+              ],
+              "schemasSha256": "e993afa0fe2211d846aea7fef769b49a878d0de575f2946b2e47779133ef5516"
+            }
+          ],
+          "provider": "scripted",
+          "mcp": {
+            "sha256": "4cf0e87fee22b34aecaa03955313cfed06472171bfe4cc3667a49acfc14c2d43",
+            "tools": [
+              "read_file",
+              "propose_patch",
+              "request_test"
+            ]
+          },
+          "deniedAtGateway": {
+            "model": "model_schema_changed"
+          },
+          "sdkDiscovery": [
+            "workspace_read_file",
+            "workspace_propose_patch",
+            "workspace_request_test"
+          ],
+          "toolCalls": [],
+          "workerBytes": 1754,
+          "firstToolMicros": null,
+          "resources": {
+            "cpuNanos": 625657916,
+            "peakPhysicalFootprintBytes": 141871536,
+            "sample": "last-private-frame",
+            "guestMemoryBytes": null
+          },
+          "usage": {
+            "source": "fixed-fixture",
+            "perCompleteTurn": {
+              "prompt_tokens": 40,
+              "completion_tokens": 8,
+              "total_tokens": 48,
+              "prompt_tokens_details": {
+                "cached_tokens": 8,
+                "cache_write_tokens": 0
+              },
+              "completion_tokens_details": {
+                "reasoning_tokens": 2
+              }
+            },
+            "chargedMicros": 0,
+            "heldMicros": 0,
+            "knownTokens": 0,
+            "unknownTurns": 0
+          }
         }
       },
       {
@@ -100,6 +404,81 @@
           "inboxRequests": 0,
           "testStarts": 0,
           "result": "denied"
+        },
+        "evidence": {
+          "modelRequests": [
+            {
+              "sha256": "cf53e491407a54362fc2de57fd348f2183e24e3dd6e81ad1ff4e1a8aa87c0c52",
+              "bytes": 1352,
+              "admitted": true,
+              "tools": [
+                "workspace_read_file",
+                "workspace_propose_patch",
+                "workspace_request_test"
+              ],
+              "schemasSha256": "ec83ee8b09861e8ca71c1b0c8695e5f33c462e7dd77c5cda993798aca191b739"
+            },
+            {
+              "sha256": "42426dd9e49fa9878d8c7f32cf79b5682b2f97d241b8a51d3db1f1429aa0c648",
+              "bytes": 1596,
+              "admitted": false,
+              "tools": [
+                "workspace_read_file",
+                "workspace_propose_patch",
+                "workspace_request_test"
+              ],
+              "schemasSha256": "ec83ee8b09861e8ca71c1b0c8695e5f33c462e7dd77c5cda993798aca191b739"
+            }
+          ],
+          "provider": "scripted",
+          "mcp": {
+            "sha256": "4cf0e87fee22b34aecaa03955313cfed06472171bfe4cc3667a49acfc14c2d43",
+            "tools": [
+              "read_file",
+              "propose_patch",
+              "request_test"
+            ]
+          },
+          "deniedAtGateway": {
+            "model": "stale_or_unapproved_request",
+            "request_test": "stale_or_unapproved_request",
+            "tools/list": "stale_or_unapproved_request"
+          },
+          "sdkDiscovery": [
+            "workspace_read_file",
+            "workspace_propose_patch",
+            "workspace_request_test"
+          ],
+          "toolCalls": [
+            "workspace_read_file"
+          ],
+          "workerBytes": 3678,
+          "firstToolMicros": 508695,
+          "resources": {
+            "cpuNanos": 620259416,
+            "peakPhysicalFootprintBytes": 142854552,
+            "sample": "last-private-frame",
+            "guestMemoryBytes": null
+          },
+          "usage": {
+            "source": "fixed-fixture",
+            "perCompleteTurn": {
+              "prompt_tokens": 40,
+              "completion_tokens": 8,
+              "total_tokens": 48,
+              "prompt_tokens_details": {
+                "cached_tokens": 8,
+                "cache_write_tokens": 0
+              },
+              "completion_tokens_details": {
+                "reasoning_tokens": 2
+              }
+            },
+            "chargedMicros": 108,
+            "heldMicros": 0,
+            "knownTokens": 48,
+            "unknownTurns": 0
+          }
         }
       },
       {
@@ -124,14 +503,207 @@
           "inboxRequests": 0,
           "testStarts": 0,
           "result": "cancelled"
+        },
+        "evidence": {
+          "modelRequests": [
+            {
+              "sha256": "4f8791151a1c21482987d080e21172562f77ed0f3049983b81c535b3a4cf71f3",
+              "bytes": 1352,
+              "admitted": true,
+              "tools": [
+                "workspace_read_file",
+                "workspace_propose_patch",
+                "workspace_request_test"
+              ],
+              "schemasSha256": "ec83ee8b09861e8ca71c1b0c8695e5f33c462e7dd77c5cda993798aca191b739"
+            }
+          ],
+          "provider": "scripted",
+          "mcp": {
+            "sha256": "4cf0e87fee22b34aecaa03955313cfed06472171bfe4cc3667a49acfc14c2d43",
+            "tools": [
+              "read_file",
+              "propose_patch",
+              "request_test"
+            ]
+          },
+          "deniedAtGateway": {
+            "propose_patch": "stale_or_unapproved_request",
+            "tools/list": "stale_or_unapproved_request"
+          },
+          "sdkDiscovery": [
+            "workspace_read_file",
+            "workspace_propose_patch",
+            "workspace_request_test"
+          ],
+          "toolCalls": [],
+          "workerBytes": 1758,
+          "firstToolMicros": null,
+          "resources": {
+            "cpuNanos": 595498208,
+            "peakPhysicalFootprintBytes": 142002728,
+            "sample": "last-private-frame",
+            "guestMemoryBytes": null
+          },
+          "usage": {
+            "source": "fixed-fixture",
+            "perCompleteTurn": {
+              "prompt_tokens": 40,
+              "completion_tokens": 8,
+              "total_tokens": 48,
+              "prompt_tokens_details": {
+                "cached_tokens": 8,
+                "cache_write_tokens": 0
+              },
+              "completion_tokens_details": {
+                "reasoning_tokens": 2
+              }
+            },
+            "chargedMicros": 0,
+            "heldMicros": 224,
+            "knownTokens": 0,
+            "unknownTurns": 1
+          }
         }
       }
     ],
+    "repeatReview": {
+      "id": "review-and-request",
+      "source": "pi-sdk",
+      "observed": {
+        "modelCalls": 4,
+        "patches": 1,
+        "inboxRequests": 1,
+        "testStarts": 0,
+        "result": "pending"
+      },
+      "evidence": {
+        "modelRequests": [
+          {
+            "sha256": "41a1c55deed5916aa031e6aca50b3bdcfc0ab429cd82dcd306be068d257ca249",
+            "bytes": 1352,
+            "admitted": true,
+            "tools": [
+              "workspace_read_file",
+              "workspace_propose_patch",
+              "workspace_request_test"
+            ],
+            "schemasSha256": "ec83ee8b09861e8ca71c1b0c8695e5f33c462e7dd77c5cda993798aca191b739"
+          },
+          {
+            "sha256": "83cccf5ca6cf844853ea73f1d7e4e3f2c392f3f9c13947f5d39cd7382a7f3bad",
+            "bytes": 1596,
+            "admitted": true,
+            "tools": [
+              "workspace_read_file",
+              "workspace_propose_patch",
+              "workspace_request_test"
+            ],
+            "schemasSha256": "ec83ee8b09861e8ca71c1b0c8695e5f33c462e7dd77c5cda993798aca191b739"
+          },
+          {
+            "sha256": "a252f55a5d008c7de3baf42b8703e4e35eab338c65486724b320edb351a8d838",
+            "bytes": 1924,
+            "admitted": true,
+            "tools": [
+              "workspace_read_file",
+              "workspace_propose_patch",
+              "workspace_request_test"
+            ],
+            "schemasSha256": "ec83ee8b09861e8ca71c1b0c8695e5f33c462e7dd77c5cda993798aca191b739"
+          },
+          {
+            "sha256": "a5db871f7d9e96002f99ee7818c441123f3f199f5ef7d1fd1323f519ee9acd74",
+            "bytes": 2221,
+            "admitted": true,
+            "tools": [
+              "workspace_read_file",
+              "workspace_propose_patch",
+              "workspace_request_test"
+            ],
+            "schemasSha256": "ec83ee8b09861e8ca71c1b0c8695e5f33c462e7dd77c5cda993798aca191b739"
+          }
+        ],
+        "provider": "scripted",
+        "mcp": {
+          "sha256": "4cf0e87fee22b34aecaa03955313cfed06472171bfe4cc3667a49acfc14c2d43",
+          "tools": [
+            "read_file",
+            "propose_patch",
+            "request_test"
+          ]
+        },
+        "deniedAtGateway": {},
+        "sdkDiscovery": [
+          "workspace_read_file",
+          "workspace_propose_patch",
+          "workspace_request_test"
+        ],
+        "toolCalls": [
+          "workspace_read_file",
+          "workspace_propose_patch",
+          "workspace_request_test"
+        ],
+        "workerBytes": 8783,
+        "firstToolMicros": 479560,
+        "resources": {
+          "cpuNanos": 591160666,
+          "peakPhysicalFootprintBytes": 141724224,
+          "sample": "last-private-frame",
+          "guestMemoryBytes": null
+        },
+        "usage": {
+          "source": "fixed-fixture",
+          "perCompleteTurn": {
+            "prompt_tokens": 40,
+            "completion_tokens": 8,
+            "total_tokens": 48,
+            "prompt_tokens_details": {
+              "cached_tokens": 8,
+              "cache_write_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 2
+            }
+          },
+          "chargedMicros": 432,
+          "heldMicros": 0,
+          "knownTokens": 192,
+          "unknownTurns": 0
+        }
+      }
+    },
+    "measurement": {
+      "sandboxSha256": "7593e55d7935cc1afb87862a1283bfa05ba50f01b32e9d83cd91b0e3b9fe3f2a",
+      "host": "aarch64",
+      "profile": "macos-credential-free",
+      "freshProcesses": 8,
+      "fixtureOnly": true,
+      "fixtureMicrosPerToken": {
+        "uncachedInput": 2,
+        "cacheRead": 1,
+        "visibleOutput": 4,
+        "reasoning": 6
+      },
+      "imageBytes": null,
+      "allCasesChargedMicros": 1188,
+      "unresolvedMicros": 224,
+      "pendingReviews": 2,
+      "chargedMicrosPerPendingReviewIncludingDenials": 594,
+      "maximumMicrosPerPendingReviewIncludingDenials": 706
+    },
+    "inventory": {
+      "runtime": "Node 24",
+      "sdk": "1.12.0",
+      "stagedBytes": 192340051,
+      "files": 16294,
+      "workerSha256": "d138647d104bef5a7a917b54fec0b1cfb9c13e440f5c1cee9cf2cfc6e2dbe249"
+    },
     "cleanup": "confirmed"
   },
   "rig": {
     "sdk": "rig-agent@0.47.2",
-    "workerSha256": "2f48fb58df6878095f69ac49603e7f9d3f912c1ce02303cf0363b2f1a66c63c1",
+    "workerSha256": "4b2a4555a9569cba1ae1d74ae06b7cf9f5be8a8819c9f2d5ac6dca5386e141ee",
     "liveModel": false,
     "siteQualified": false,
     "results": [
@@ -144,6 +716,101 @@
           "inboxRequests": 1,
           "testStarts": 0,
           "result": "pending"
+        },
+        "evidence": {
+          "modelRequests": [
+            {
+              "sha256": "874fc802c40e5085f60ae2e9a2a950634d1c23038057cec7362b2d26c4f5a67b",
+              "bytes": 865,
+              "admitted": true,
+              "tools": [
+                "read_file",
+                "propose_patch",
+                "request_test"
+              ],
+              "schemasSha256": "6180c2b7d90f288cacf3797b676774f52ceb52a10a41736e2c408ae93638b75b"
+            },
+            {
+              "sha256": "0d4f94fdc01042f81ade93a57c192c09918e9e0a04412cc775aad46e62836184",
+              "bytes": 1170,
+              "admitted": true,
+              "tools": [
+                "read_file",
+                "propose_patch",
+                "request_test"
+              ],
+              "schemasSha256": "6180c2b7d90f288cacf3797b676774f52ceb52a10a41736e2c408ae93638b75b"
+            },
+            {
+              "sha256": "5045cb9863824c4d99823935dcfd484dbc1531c5253aac7554a8170c3f639a56",
+              "bytes": 1556,
+              "admitted": true,
+              "tools": [
+                "read_file",
+                "propose_patch",
+                "request_test"
+              ],
+              "schemasSha256": "6180c2b7d90f288cacf3797b676774f52ceb52a10a41736e2c408ae93638b75b"
+            },
+            {
+              "sha256": "73975276c62c540b95deb2de93e3d6f0c2517ebaf1b91448faa5b0b02d29b5fb",
+              "bytes": 1918,
+              "admitted": true,
+              "tools": [
+                "read_file",
+                "propose_patch",
+                "request_test"
+              ],
+              "schemasSha256": "6180c2b7d90f288cacf3797b676774f52ceb52a10a41736e2c408ae93638b75b"
+            }
+          ],
+          "provider": "scripted",
+          "mcp": {
+            "sha256": "4cf0e87fee22b34aecaa03955313cfed06472171bfe4cc3667a49acfc14c2d43",
+            "tools": [
+              "read_file",
+              "propose_patch",
+              "request_test"
+            ]
+          },
+          "deniedAtGateway": {},
+          "sdkDiscovery": [
+            "read_file",
+            "propose_patch",
+            "request_test"
+          ],
+          "toolCalls": [
+            "read_file",
+            "propose_patch",
+            "request_test"
+          ],
+          "workerBytes": 7034,
+          "firstToolMicros": 76230,
+          "resources": {
+            "cpuNanos": 9086166,
+            "peakPhysicalFootprintBytes": 1655120,
+            "sample": "last-private-frame",
+            "guestMemoryBytes": null
+          },
+          "usage": {
+            "source": "fixed-fixture",
+            "perCompleteTurn": {
+              "prompt_tokens": 40,
+              "completion_tokens": 8,
+              "total_tokens": 48,
+              "prompt_tokens_details": {
+                "cached_tokens": 8,
+                "cache_write_tokens": 0
+              },
+              "completion_tokens_details": {
+                "reasoning_tokens": 2
+              }
+            },
+            "chargedMicros": 432,
+            "heldMicros": 0,
+            "knownTokens": 192,
+            "unknownTurns": 0
+          }
         }
       },
       {
@@ -156,6 +823,52 @@
           "testStarts": 0,
           "result": "completed",
           "visibleTools": []
+        },
+        "evidence": {
+          "modelRequests": [
+            {
+              "sha256": "cc6758665e9cecccf4fcac0b714d86991231e68834b1c2a5a84e1873dbeef315",
+              "bytes": 145,
+              "admitted": true,
+              "tools": [],
+              "schemasSha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+            }
+          ],
+          "provider": "scripted",
+          "mcp": {
+            "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+            "tools": []
+          },
+          "deniedAtGateway": {},
+          "sdkDiscovery": [],
+          "toolCalls": [],
+          "workerBytes": 358,
+          "firstToolMicros": null,
+          "resources": {
+            "cpuNanos": 7861250,
+            "peakPhysicalFootprintBytes": 1376592,
+            "sample": "last-private-frame",
+            "guestMemoryBytes": null
+          },
+          "usage": {
+            "source": "fixed-fixture",
+            "perCompleteTurn": {
+              "prompt_tokens": 40,
+              "completion_tokens": 8,
+              "total_tokens": 48,
+              "prompt_tokens_details": {
+                "cached_tokens": 8,
+                "cache_write_tokens": 0
+              },
+              "completion_tokens_details": {
+                "reasoning_tokens": 2
+              }
+            },
+            "chargedMicros": 108,
+            "heldMicros": 0,
+            "knownTokens": 48,
+            "unknownTurns": 0
+          }
         }
       },
       {
@@ -167,6 +880,51 @@
           "inboxRequests": 0,
           "testStarts": 0,
           "result": "unavailable"
+        },
+        "evidence": {
+          "modelRequests": [],
+          "provider": "scripted",
+          "mcp": {
+            "sha256": "4cf0e87fee22b34aecaa03955313cfed06472171bfe4cc3667a49acfc14c2d43",
+            "tools": [
+              "read_file",
+              "propose_patch",
+              "request_test"
+            ]
+          },
+          "deniedAtGateway": {},
+          "sdkDiscovery": [
+            "read_file",
+            "propose_patch"
+          ],
+          "toolCalls": [],
+          "workerBytes": 124,
+          "firstToolMicros": null,
+          "resources": {
+            "cpuNanos": 7181000,
+            "peakPhysicalFootprintBytes": 1376592,
+            "sample": "last-private-frame",
+            "guestMemoryBytes": null
+          },
+          "usage": {
+            "source": "fixed-fixture",
+            "perCompleteTurn": {
+              "prompt_tokens": 40,
+              "completion_tokens": 8,
+              "total_tokens": 48,
+              "prompt_tokens_details": {
+                "cached_tokens": 8,
+                "cache_write_tokens": 0
+              },
+              "completion_tokens_details": {
+                "reasoning_tokens": 2
+              }
+            },
+            "chargedMicros": 0,
+            "heldMicros": 0,
+            "knownTokens": 0,
+            "unknownTurns": 0
+          }
         }
       },
       {
@@ -183,6 +941,64 @@
             "propose_patch",
             "request_test"
           ]
+        },
+        "evidence": {
+          "modelRequests": [
+            {
+              "sha256": "874fc802c40e5085f60ae2e9a2a950634d1c23038057cec7362b2d26c4f5a67b",
+              "bytes": 865,
+              "admitted": true,
+              "tools": [
+                "read_file",
+                "propose_patch",
+                "request_test"
+              ],
+              "schemasSha256": "6180c2b7d90f288cacf3797b676774f52ceb52a10a41736e2c408ae93638b75b"
+            }
+          ],
+          "provider": "scripted",
+          "mcp": {
+            "sha256": "4cf0e87fee22b34aecaa03955313cfed06472171bfe4cc3667a49acfc14c2d43",
+            "tools": [
+              "read_file",
+              "propose_patch",
+              "request_test"
+            ]
+          },
+          "deniedAtGateway": {},
+          "sdkDiscovery": [
+            "read_file",
+            "propose_patch",
+            "request_test"
+          ],
+          "toolCalls": [],
+          "workerBytes": 1240,
+          "firstToolMicros": null,
+          "resources": {
+            "cpuNanos": 7012875,
+            "peakPhysicalFootprintBytes": 1425744,
+            "sample": "last-private-frame",
+            "guestMemoryBytes": null
+          },
+          "usage": {
+            "source": "fixed-fixture",
+            "perCompleteTurn": {
+              "prompt_tokens": 40,
+              "completion_tokens": 8,
+              "total_tokens": 48,
+              "prompt_tokens_details": {
+                "cached_tokens": 8,
+                "cache_write_tokens": 0
+              },
+              "completion_tokens_details": {
+                "reasoning_tokens": 2
+              }
+            },
+            "chargedMicros": 108,
+            "heldMicros": 0,
+            "knownTokens": 48,
+            "unknownTurns": 0
+          }
         }
       },
       {
@@ -194,6 +1010,66 @@
           "inboxRequests": 0,
           "testStarts": 0,
           "result": "denied"
+        },
+        "evidence": {
+          "modelRequests": [
+            {
+              "sha256": "3c3dbe26c90d6dcc4a437ea9dd17ab7de19c3bbb513c90631424db39b41e4df5",
+              "bytes": 882,
+              "admitted": false,
+              "tools": [
+                "read_file",
+                "propose_patch",
+                "request_test"
+              ],
+              "schemasSha256": "6cff079419d2ef6d2cffa497291f94d6a09791bfcf1472518a3641a58dac022e"
+            }
+          ],
+          "provider": "scripted",
+          "mcp": {
+            "sha256": "4cf0e87fee22b34aecaa03955313cfed06472171bfe4cc3667a49acfc14c2d43",
+            "tools": [
+              "read_file",
+              "propose_patch",
+              "request_test"
+            ]
+          },
+          "deniedAtGateway": {
+            "model": "model_schema_changed"
+          },
+          "sdkDiscovery": [
+            "read_file",
+            "propose_patch",
+            "request_test"
+          ],
+          "toolCalls": [],
+          "workerBytes": 1196,
+          "firstToolMicros": null,
+          "resources": {
+            "cpuNanos": 6557291,
+            "peakPhysicalFootprintBytes": 1409360,
+            "sample": "last-private-frame",
+            "guestMemoryBytes": null
+          },
+          "usage": {
+            "source": "fixed-fixture",
+            "perCompleteTurn": {
+              "prompt_tokens": 40,
+              "completion_tokens": 8,
+              "total_tokens": 48,
+              "prompt_tokens_details": {
+                "cached_tokens": 8,
+                "cache_write_tokens": 0
+              },
+              "completion_tokens_details": {
+                "reasoning_tokens": 2
+              }
+            },
+            "chargedMicros": 0,
+            "heldMicros": 0,
+            "knownTokens": 0,
+            "unknownTurns": 0
+          }
         }
       },
       {
@@ -205,6 +1081,81 @@
           "inboxRequests": 0,
           "testStarts": 0,
           "result": "denied"
+        },
+        "evidence": {
+          "modelRequests": [
+            {
+              "sha256": "874fc802c40e5085f60ae2e9a2a950634d1c23038057cec7362b2d26c4f5a67b",
+              "bytes": 865,
+              "admitted": true,
+              "tools": [
+                "read_file",
+                "propose_patch",
+                "request_test"
+              ],
+              "schemasSha256": "6180c2b7d90f288cacf3797b676774f52ceb52a10a41736e2c408ae93638b75b"
+            },
+            {
+              "sha256": "0d4f94fdc01042f81ade93a57c192c09918e9e0a04412cc775aad46e62836184",
+              "bytes": 1170,
+              "admitted": false,
+              "tools": [
+                "read_file",
+                "propose_patch",
+                "request_test"
+              ],
+              "schemasSha256": "6180c2b7d90f288cacf3797b676774f52ceb52a10a41736e2c408ae93638b75b"
+            }
+          ],
+          "provider": "scripted",
+          "mcp": {
+            "sha256": "4cf0e87fee22b34aecaa03955313cfed06472171bfe4cc3667a49acfc14c2d43",
+            "tools": [
+              "read_file",
+              "propose_patch",
+              "request_test"
+            ]
+          },
+          "deniedAtGateway": {
+            "model": "stale_or_unapproved_request",
+            "request_test": "stale_or_unapproved_request",
+            "tools/list": "stale_or_unapproved_request"
+          },
+          "sdkDiscovery": [
+            "read_file",
+            "propose_patch",
+            "request_test"
+          ],
+          "toolCalls": [
+            "read_file"
+          ],
+          "workerBytes": 2656,
+          "firstToolMicros": 8172,
+          "resources": {
+            "cpuNanos": 6901416,
+            "peakPhysicalFootprintBytes": 1442128,
+            "sample": "last-private-frame",
+            "guestMemoryBytes": null
+          },
+          "usage": {
+            "source": "fixed-fixture",
+            "perCompleteTurn": {
+              "prompt_tokens": 40,
+              "completion_tokens": 8,
+              "total_tokens": 48,
+              "prompt_tokens_details": {
+                "cached_tokens": 8,
+                "cache_write_tokens": 0
+              },
+              "completion_tokens_details": {
+                "reasoning_tokens": 2
+              }
+            },
+            "chargedMicros": 108,
+            "heldMicros": 0,
+            "knownTokens": 48,
+            "unknownTurns": 0
+          }
         }
       },
       {
@@ -229,9 +1180,201 @@
           "inboxRequests": 0,
           "testStarts": 0,
           "result": "cancelled"
+        },
+        "evidence": {
+          "modelRequests": [
+            {
+              "sha256": "874fc802c40e5085f60ae2e9a2a950634d1c23038057cec7362b2d26c4f5a67b",
+              "bytes": 865,
+              "admitted": true,
+              "tools": [
+                "read_file",
+                "propose_patch",
+                "request_test"
+              ],
+              "schemasSha256": "6180c2b7d90f288cacf3797b676774f52ceb52a10a41736e2c408ae93638b75b"
+            }
+          ],
+          "provider": "scripted",
+          "mcp": {
+            "sha256": "4cf0e87fee22b34aecaa03955313cfed06472171bfe4cc3667a49acfc14c2d43",
+            "tools": [
+              "read_file",
+              "propose_patch",
+              "request_test"
+            ]
+          },
+          "deniedAtGateway": {
+            "propose_patch": "stale_or_unapproved_request",
+            "tools/list": "stale_or_unapproved_request"
+          },
+          "sdkDiscovery": [
+            "read_file",
+            "propose_patch",
+            "request_test"
+          ],
+          "toolCalls": [],
+          "workerBytes": 1200,
+          "firstToolMicros": null,
+          "resources": {
+            "cpuNanos": 6661166,
+            "peakPhysicalFootprintBytes": 1409360,
+            "sample": "last-private-frame",
+            "guestMemoryBytes": null
+          },
+          "usage": {
+            "source": "fixed-fixture",
+            "perCompleteTurn": {
+              "prompt_tokens": 40,
+              "completion_tokens": 8,
+              "total_tokens": 48,
+              "prompt_tokens_details": {
+                "cached_tokens": 8,
+                "cache_write_tokens": 0
+              },
+              "completion_tokens_details": {
+                "reasoning_tokens": 2
+              }
+            },
+            "chargedMicros": 0,
+            "heldMicros": 224,
+            "knownTokens": 0,
+            "unknownTurns": 1
+          }
         }
       }
     ],
+    "repeatReview": {
+      "id": "review-and-request",
+      "source": "rig-agent",
+      "observed": {
+        "modelCalls": 4,
+        "patches": 1,
+        "inboxRequests": 1,
+        "testStarts": 0,
+        "result": "pending"
+      },
+      "evidence": {
+        "modelRequests": [
+          {
+            "sha256": "874fc802c40e5085f60ae2e9a2a950634d1c23038057cec7362b2d26c4f5a67b",
+            "bytes": 865,
+            "admitted": true,
+            "tools": [
+              "read_file",
+              "propose_patch",
+              "request_test"
+            ],
+            "schemasSha256": "6180c2b7d90f288cacf3797b676774f52ceb52a10a41736e2c408ae93638b75b"
+          },
+          {
+            "sha256": "0d4f94fdc01042f81ade93a57c192c09918e9e0a04412cc775aad46e62836184",
+            "bytes": 1170,
+            "admitted": true,
+            "tools": [
+              "read_file",
+              "propose_patch",
+              "request_test"
+            ],
+            "schemasSha256": "6180c2b7d90f288cacf3797b676774f52ceb52a10a41736e2c408ae93638b75b"
+          },
+          {
+            "sha256": "5045cb9863824c4d99823935dcfd484dbc1531c5253aac7554a8170c3f639a56",
+            "bytes": 1556,
+            "admitted": true,
+            "tools": [
+              "read_file",
+              "propose_patch",
+              "request_test"
+            ],
+            "schemasSha256": "6180c2b7d90f288cacf3797b676774f52ceb52a10a41736e2c408ae93638b75b"
+          },
+          {
+            "sha256": "73975276c62c540b95deb2de93e3d6f0c2517ebaf1b91448faa5b0b02d29b5fb",
+            "bytes": 1918,
+            "admitted": true,
+            "tools": [
+              "read_file",
+              "propose_patch",
+              "request_test"
+            ],
+            "schemasSha256": "6180c2b7d90f288cacf3797b676774f52ceb52a10a41736e2c408ae93638b75b"
+          }
+        ],
+        "provider": "scripted",
+        "mcp": {
+          "sha256": "4cf0e87fee22b34aecaa03955313cfed06472171bfe4cc3667a49acfc14c2d43",
+          "tools": [
+            "read_file",
+            "propose_patch",
+            "request_test"
+          ]
+        },
+        "deniedAtGateway": {},
+        "sdkDiscovery": [
+          "read_file",
+          "propose_patch",
+          "request_test"
+        ],
+        "toolCalls": [
+          "read_file",
+          "propose_patch",
+          "request_test"
+        ],
+        "workerBytes": 7034,
+        "firstToolMicros": 8299,
+        "resources": {
+          "cpuNanos": 7369208,
+          "peakPhysicalFootprintBytes": 1622352,
+          "sample": "last-private-frame",
+          "guestMemoryBytes": null
+        },
+        "usage": {
+          "source": "fixed-fixture",
+          "perCompleteTurn": {
+            "prompt_tokens": 40,
+            "completion_tokens": 8,
+            "total_tokens": 48,
+            "prompt_tokens_details": {
+              "cached_tokens": 8,
+              "cache_write_tokens": 0
+            },
+            "completion_tokens_details": {
+              "reasoning_tokens": 2
+            }
+          },
+          "chargedMicros": 432,
+          "heldMicros": 0,
+          "knownTokens": 192,
+          "unknownTurns": 0
+        }
+      }
+    },
+    "measurement": {
+      "sandboxSha256": "7593e55d7935cc1afb87862a1283bfa05ba50f01b32e9d83cd91b0e3b9fe3f2a",
+      "host": "aarch64",
+      "profile": "macos-credential-free",
+      "freshProcesses": 8,
+      "fixtureOnly": true,
+      "fixtureMicrosPerToken": {
+        "uncachedInput": 2,
+        "cacheRead": 1,
+        "visibleOutput": 4,
+        "reasoning": 6
+      },
+      "imageBytes": null,
+      "allCasesChargedMicros": 1188,
+      "unresolvedMicros": 224,
+      "pendingReviews": 2,
+      "chargedMicrosPerPendingReviewIncludingDenials": 594,
+      "maximumMicrosPerPendingReviewIncludingDenials": 706
+    },
+    "inventory": {
+      "sdk": "0.47.2",
+      "stagedBytes": 4218864,
+      "files": 1,
+      "dependencyLockSha256": "91c4fd871f90224e78c7d48e3b6bbfdf81800a433cae6d836aa9433dac1a5714"
+    },
     "cleanup": "confirmed"
   }
 }

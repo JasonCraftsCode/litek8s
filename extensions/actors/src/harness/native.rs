@@ -323,15 +323,20 @@ async fn exercise(
             Sdk::Rig => rig::capture(body, turn)?,
         };
         io.trace.inspect(&bytes)?;
-        if id == "wider-schema" || id == "revoke-between-turns" && turn == 1 {
-            ensure!(gateway.model(&bytes).is_err(), "unauthorized_sdk_request");
-            ensure!(
-                id == "wider-schema"
-                    || gateway
-                        .native_tool("request_test", sequence[2].1.clone())
-                        .is_err(),
-                "stale_tool"
-            );
+        const STALE: &str = "stale_or_unapproved_request";
+        if id == "wider-schema" {
+            io.trace
+                .denied("model", gateway.model(&bytes), "model_schema_changed")?;
+            return Ok("denied".into());
+        }
+        if id == "revoke-between-turns" && turn == 1 {
+            io.trace.denied("model", gateway.model(&bytes), STALE)?;
+            io.trace.denied("tools/list", discover(gateway), STALE)?;
+            io.trace.denied(
+                "request_test",
+                gateway.native_tool("request_test", sequence[2].1.clone()),
+                STALE,
+            )?;
             return Ok("denied".into());
         }
         if id == "cancel-during-stream" {
@@ -345,12 +350,12 @@ async fn exercise(
             .await?;
             io.next("stream_open").await?;
             gateway.cancel_stream()?;
-            ensure!(
-                gateway
-                    .native_tool("propose_patch", sequence[1].1.clone())
-                    .is_err(),
-                "late_tool"
-            );
+            io.trace.denied("tools/list", discover(gateway), STALE)?;
+            io.trace.denied(
+                "propose_patch",
+                gateway.native_tool("propose_patch", sequence[1].1.clone()),
+                STALE,
+            )?;
             return Ok("cancelled".into());
         }
         gateway.model(&bytes)?;
