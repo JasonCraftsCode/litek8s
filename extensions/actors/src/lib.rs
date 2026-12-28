@@ -12,6 +12,7 @@ pub mod helm;
 pub mod identity;
 pub mod inventory;
 pub mod mcp;
+pub mod notifications;
 pub mod pilot;
 pub mod pods;
 pub mod policy;
