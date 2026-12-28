@@ -1902,6 +1902,15 @@ impl Req {
         self.accept.contains("as=PartialObjectMetadata")
     }
 
+    /// The JSON fallback for a typed protobuf list must have the same
+    /// item shape. A typed client clears the envelope's TypeMeta, but
+    /// preserves any type fields it finds inside individual list items.
+    fn prefers_protobuf(&self) -> bool {
+        let mut first = self.accept.split(',').next().unwrap_or_default().split(';');
+        first.next().is_some_and(|media| media.trim().eq_ignore_ascii_case("application/vnd.kubernetes.protobuf"))
+            && !first.any(|p| p.trim().starts_with("q="))
+    }
+
     fn wants_table(&self) -> bool {
         self.accept.contains("as=Table")
     }
@@ -4639,7 +4648,7 @@ impl ApiState {
         let mut list_rv = rv;
         let (cont, remaining) = paginate(&mut items, item_order, list_limit(req), continuation, &mut list_rv);
         let items = if rt.custom { items } else { self.served_as(rt, items).await? };
-        let items: Vec<Value> = items.into_iter().map(|object| project_claim(rt, object)).collect();
+        let mut items: Vec<Value> = items.into_iter().map(|object| project_claim(rt, object)).collect();
 
         if req.wants_table() {
             let include = req.q("includeObject") != Some("None");
@@ -4661,13 +4670,19 @@ impl ApiState {
                 &list_value("PartialObjectMetadataList".into(), "meta.k8s.io/v1".into(), list_meta, items),
             ));
         }
+        if !rt.custom && req.prefers_protobuf() {
+            for item in items.iter_mut().filter_map(Value::as_object_mut) {
+                item.remove("apiVersion");
+                item.remove("kind");
+            }
+        }
         Ok(json_response(StatusCode::OK, &list_value(rt.list_kind(), rt.api_version(), list_meta, items)))
     }
 
     /// A list of a built-in resource served as stored: the store keeps each
     /// object as compact JSON, so the items are copied into the response
-    /// without being parsed and serialized again. Only selectors parse, and
-    /// a label selector alone only `metadata.labels`.
+    /// without decoding their payloads. A typed list may also need to
+    /// project out the item's top-level type fields.
     async fn list_stored(&self, rt: &ResourceType, ns: Option<&str>, req: &Req, labels: &LabelSelector, fields: &FieldSelector, continuation: Option<ListContinuation>) -> Result<Response<Body>, ApiError> {
         let mut slice_started = tokio::time::Instant::now();
         let limit = list_limit(req);
@@ -4715,12 +4730,26 @@ impl ApiState {
         out.extend_from_slice(br#"{"apiVersion":"#);
         serde_json::to_writer(&mut out, &rt.api_version()).unwrap_or_default();
         out.extend_from_slice(br#","items":["#);
+        // The common Pod/Service shape needs only a prefix check. Other
+        // objects can have fields between apiVersion and kind (e.g. data).
+        let prefix = req.prefers_protobuf().then(|| format!(
+            r#"{{"apiVersion":"{}","kind":"{}","#, rt.api_version(), rt.kind
+        ));
         let mut work = 0;
         for (i, item) in items.iter().enumerate() {
             if i > 0 {
                 out.push(b',');
             }
-            out.extend_from_slice(&item.json);
+            if let Some(prefix) = &prefix {
+                if let Some(rest) = item.json.strip_prefix(prefix.as_bytes()) {
+                    out.push(b'{');
+                    out.extend_from_slice(rest);
+                } else {
+                    append_typed_list_item(&mut out, &item.json)?;
+                }
+            } else {
+                out.extend_from_slice(&item.json);
+            }
             work += item.json.len();
             if work >= LIST_WORK_CHUNK {
                 list_work_checkpoint(req.deadline, &mut slice_started).await?;
@@ -10693,6 +10722,17 @@ fn same_content(a: &Value, b: &Value) -> bool {
     strip(a) == strip(b)
 }
 
+/// Borrow each top-level value verbatim. In particular, never strip type
+/// keys from user data, owner references or nested Pod templates.
+fn append_typed_list_item(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), ApiError> {
+    let invalid = |_: serde_json::Error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "invalid stored list item");
+    let mut fields: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
+        serde_json::from_slice(bytes).map_err(invalid)?;
+    fields.remove("apiVersion");
+    fields.remove("kind");
+    serde_json::to_writer(out, &fields).map_err(invalid)
+}
+
 fn partial_metadata(obj: &Value) -> Value {
     json!({
         "kind": "PartialObjectMetadata",
@@ -13559,6 +13599,41 @@ mod tests {
         let event: Value = serde_json::from_slice(&frame.into_data().unwrap())?;
         assert_eq!(event["type"], "DELETED");
         assert_eq!(event["object"]["apiVersion"], "example.test/v2");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn typed_lists_match_the_object_decoded_by_client_go() -> anyhow::Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let ns = Some("default");
+        let mut req = Req::for_test(Method::GET, "labelSelector=app%3Dweb", "", b"");
+        for (plural, kind, fields) in [
+            ("secrets", "Secret", json!({"data":{"kind":"eA==","apiVersion":"eQ=="}})),
+            ("services", "Service", json!({"spec":{"ports":[{"port":80}]}})),
+        ] {
+            let rt = api.builtin("", plural);
+            let mut obj = fields;
+            obj["metadata"] = json!({"name":"web","labels":{"app":"web"}});
+            let mut created = api.create_object("", plural, ns, obj)?;
+            // Typed client-go decoders clear the type of the response object
+            // but leave any explicit types inside the collection intact.
+            for accept in ["application/json", "application/json,application/vnd.kubernetes.protobuf",
+                "application/vnd.kubernetes.protobuf;q=0,application/json"] {
+                req.accept = accept.into();
+                let raw = response_json(api.list(&rt, ns, &req).await?).await;
+                assert_eq!(raw["items"][0], created);
+            }
+            req.accept = "application/vnd.kubernetes.protobuf,application/json".into();
+            let typed = response_json(api.list(&rt, ns, &req).await?).await;
+            assert_eq!(typed["kind"], format!("{kind}List"));
+            assert_eq!(typed["apiVersion"], "v1");
+            created.as_object_mut().unwrap().remove("apiVersion");
+            created.as_object_mut().unwrap().remove("kind");
+            assert_eq!(typed["items"], json!([created]));
+            let read = response_json(api.get(&rt, ns, "web", &req).await?).await;
+            assert_eq!(read["kind"], kind);
+            assert_eq!(read["apiVersion"], "v1");
+        }
         Ok(())
     }
 
