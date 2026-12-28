@@ -562,6 +562,22 @@ impl Manager {
                 }
             }
         }
+        // A scale-up can raise a budget's target even if quota prevents
+        // every new Pod from being created. Ignore status-only updates.
+        if matches!((key.group.as_str(), key.resource.as_str()),
+            ("apps", "deployments" | "replicasets" | "statefulsets") | ("", "replicationcontrollers"))
+            && self.api.store().has_resource_in_namespace("policy", "poddisruptionbudgets", ns)
+            && (event.event != EventType::Modified || self.api.store().previous_object(event).is_none_or(|old| {
+                old["spec"]["replicas"] != obj["spec"]["replicas"]
+                    || old["metadata"]["ownerReferences"] != obj["metadata"]["ownerReferences"]
+            }))
+        {
+            for pdb in self.api.store().values("policy", "poddisruptionbudgets", Some(ns)).0 {
+                if misc::pdb_uses_scale(&pdb) {
+                    self.enqueue(Kind::Pdb, ns, &util::name(&pdb));
+                }
+            }
+        }
         match (key.group.as_str(), key.resource.as_str()) {
             (CRD_GROUP, CRD_RESOURCE) if event.event != EventType::Deleted && util::is_deleting(obj) => {
                 self.enqueue(Kind::CrdCleanup, "", name);
@@ -865,9 +881,11 @@ impl Manager {
                 || util::is_terminal(p) != util::is_terminal(pod)
                 || util::condition_true(p, "Ready") != util::condition_true(pod, "Ready")
         });
-        if budgets && membership {
+        let ownership_changed = old.is_some_and(|p| p["metadata"]["ownerReferences"] != pod["metadata"]["ownerReferences"]);
+        if budgets && (membership || ownership_changed) {
             for pdb in self.api.store().values("policy", "poddisruptionbudgets", Some(ns)).0 {
-                if let Some(selector) = super::selector::LabelSelector::from_object(pdb.pointer("/spec/selector"))
+                if (membership || misc::pdb_uses_scale(&pdb))
+                    && let Some(selector) = super::selector::LabelSelector::from_object(pdb.pointer("/spec/selector"))
                     && (unknown || selector.matches(pod) || old.is_some_and(|p| selector.matches(p)))
                 {
                     self.enqueue(Kind::Pdb, ns, &util::name(&pdb));
@@ -1654,6 +1672,30 @@ mod tests {
             both("app-1").into_iter().chain(both("app-2")).collect());
         assert_eq!(queued(&after, None, EventType::Deleted), BTreeSet::from(both("app-2")));
         assert_eq!(queued(&after, None, EventType::Modified).len(), 200);
+    }
+
+    #[test]
+    fn scale_and_adoption_requeue_percentage_budgets_without_a_readiness_change() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        for (name, min) in [("relative", json!("75%")), ("absolute", json!(2))] {
+            api.store().create(ObjectKey::new("policy", "poddisruptionbudgets", "web", name),
+                json!({"metadata":{"name":name}, "spec":{"selector":{}, "minAvailable":min}})).unwrap();
+        }
+        let mut manager = Manager::new(api);
+        let relative = WorkKey::new(Kind::Pdb, "web", "relative");
+        let absolute = WorkKey::new(Kind::Pdb, "web", "absolute");
+        let before = json!({"metadata":{"name":"app-0"}});
+        let mut after = before.clone();
+        after["metadata"]["ownerReferences"] = json!([{"controller":true, "kind":"ReplicaSet","uid":"rs"}]);
+        manager.enqueue_selected("web", &after, Some(&before), EventType::Modified, false, true);
+        assert!(manager.queue.contains(&relative));
+        manager.queue.clear();
+        manager.observe(&WatchEvent {
+            rv: 7, key: ObjectKey::new("apps", "replicasets", "web", "app"),
+            event: EventType::Modified, object: json!({"spec":{"replicas":4}}),
+        });
+        assert!(manager.queue.contains(&relative));
+        assert!(!manager.queue.contains(&absolute));
     }
 
     #[test]

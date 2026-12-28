@@ -376,6 +376,61 @@ fn mirror_endpoints(api: &ApiState, svc: &Value) -> Result<(), ApiError> {
     sync_slices(api, svc, MIRROR_MANAGER, wanted)
 }
 
+pub(super) fn pdb_uses_scale(pdb: &Value) -> bool {
+    pdb["spec"]["minAvailable"].is_string() || !pdb["spec"]["maxUnavailable"].is_null()
+}
+
+/// A relative budget protects the desired size of the workload. During a
+/// rollout, the old and new ReplicaSets share one Deployment target.
+fn pdb_scale(api: &ApiState, ns: &str, pods: &[&Value]) -> Option<i64> {
+    use std::collections::HashSet;
+
+    fn controller(obj: &Value) -> Option<&Value> {
+        obj["metadata"]["ownerReferences"].as_array()?.iter().find(|r| r["controller"] == true)
+    }
+    let lookup = |group, resource, reference: &Value| {
+        let obj = api.get_object(group, resource, ns, s(reference, "/name"))?;
+        (reference["uid"].is_string() && obj["metadata"]["uid"] == reference["uid"]).then_some(obj)
+    };
+    let mut seen = HashSet::new();
+    let mut counted = HashSet::new();
+    let mut expected = 0i64;
+    for pod in pods {
+        let Some(reference) = controller(pod) else {
+            // Keep the existing per-Pod policy for standalone workloads.
+            expected += i64::from(util::is_active(pod));
+            continue;
+        };
+        let version = s(reference, "/apiVersion");
+        let group = version.split_once('/').map_or("", |(group, _)| group);
+        let kind = s(reference, "/kind");
+        let (group, resource) = match (group, kind) {
+            ("", "ReplicationController") => ("", "replicationcontrollers"),
+            ("apps" | "extensions", "ReplicaSet") => ("apps", "replicasets"),
+            ("apps", "StatefulSet") => ("apps", "statefulsets"),
+            _ => {
+                // Other controllers have no built-in replica target here.
+                expected += i64::from(util::is_active(pod));
+                continue;
+            }
+        };
+        if !seen.insert((resource, s(reference, "/name"), s(reference, "/uid"))) {
+            continue;
+        }
+        let mut owner = lookup(group, resource, reference)?;
+        if kind == "ReplicaSet" && let Some(parent) = controller(&owner)
+            && parent["kind"] == "Deployment"
+            && matches!(s(parent, "/apiVersion").split_once('/'), Some(("apps" | "extensions", _)))
+        {
+            owner = lookup("apps", "deployments", parent)?;
+        }
+        if counted.insert(util::uid(&owner)) {
+            expected = expected.checked_add(util::i(&owner, "/spec/replicas").unwrap_or(1).max(0))?;
+        }
+    }
+    Some(expected)
+}
+
 /// PodDisruptionBudget status: how many matching pods are healthy and how
 /// many may be disrupted now.
 pub(crate) fn reconcile_pdb(api: &ApiState, ns: &str, name: &str) -> Result<Requeue, ApiError> {
@@ -384,9 +439,15 @@ pub(crate) fn reconcile_pdb(api: &ApiState, ns: &str, name: &str) -> Result<Requ
     let (pods, _) = api.store().list("", "pods", Some(ns));
     let pods: Vec<&Value> = pods
         .iter()
-        .filter(|p| selector.as_ref().is_some_and(|s| s.matches(p)) && !util::is_terminal(p) && !util::is_deleting(p))
+        .filter(|p| selector.as_ref().is_some_and(|s| s.matches(p)))
         .collect();
-    let expected = pods.len() as i64;
+    let scale = if pdb_uses_scale(&pdb) {
+        pdb_scale(api, ns, &pods)
+    } else {
+        Some(pods.iter().filter(|p| util::is_active(p)).count() as i64)
+    };
+    // Never charge an old Pod against a replacement controller's scale.
+    let expected = scale.unwrap_or(0);
     // An eviction reserves a disruption before it can delete the Pod. A
     // reconcile in that window must not grant the same allowance again.
     // As in Kubernetes, return the slot after two minutes if deletion fails.
@@ -394,7 +455,7 @@ pub(crate) fn reconcile_pdb(api: &ApiState, ns: &str, name: &str) -> Result<Requ
     let mut disrupted = serde_json::Map::new();
     let mut recheck = None;
     let mut healthy = 0i64;
-    for pod in pods {
+    for pod in pods.into_iter().filter(|p| util::is_active(p)) {
         let name = s(pod, "/metadata/name");
         if let Some(stamp) = pdb["status"]["disruptedPods"].get(name).and_then(Value::as_str)
             && let Some(at) = util::parse_time(stamp)
@@ -412,10 +473,16 @@ pub(crate) fn reconcile_pdb(api: &ApiState, ns: &str, name: &str) -> Result<Requ
         (None, Some(max)) => (expected - util::int_or_percent(Some(max), expected, true, 0)).max(0),
         (None, None) => expected,
     };
-    let allowed = (healthy - desired).max(0);
+    let allowed = if expected > 0 { (healthy - desired).max(0) } else { 0 };
     let mut conditions = util::conditions_of(&pdb);
-    let (status, reason) = if allowed > 0 { ("True", "SufficientPods") } else { ("False", "InsufficientPods") };
-    util::set_condition(&mut conditions, "DisruptionAllowed", status, reason, "");
+    let (status, reason, message) = if scale.is_none() {
+        ("False", "SyncFailed", "Cannot determine the scale of a selected Pod's controller")
+    } else if allowed > 0 {
+        ("True", "SufficientPods", "")
+    } else {
+        ("False", "InsufficientPods", "")
+    };
+    util::set_condition(&mut conditions, "DisruptionAllowed", status, reason, message);
     let mut new_status = json!({
         "currentHealthy": healthy,
         "desiredHealthy": desired,
@@ -1097,6 +1164,98 @@ mod tests {
         pod(api, "other", json!({"app": "db"}), json!([]), "10.42.1.1", true);
         let done = web_pod(api, "done", "10.42.1.2", true);
         util::write_status(api, "", "pods", &done, json!({"phase": "Failed"})).unwrap();
+    }
+
+    #[test]
+    fn pdb_uses_controller_scale_when_replicas_are_missing() -> anyhow::Result<()> {
+        let api = api();
+        let rs = api.create_object("apps", "replicasets", Some("default"), json!({
+            "metadata":{"name":"web"},
+            "spec":{"replicas":4, "selector":{"matchLabels":{"app":"web"}},
+                "template":{"metadata":{"labels":{"app":"web"}},"spec":{"containers":[{"name":"app","image":"nginx"}]}}}
+        }))?;
+        for name in ["a", "b"] {
+            let mut pod = web_pod(&api, name, "", true);
+            pod["metadata"]["ownerReferences"] = json!([util::owner_ref(&rs)]);
+            api.update_object("", "pods", pod)?;
+        }
+        let pod = api.get_object("", "pods", "default", "a").unwrap();
+        for (spec, desired) in [
+            (json!({"minAvailable":"50%"}), 2),
+            (json!({"minAvailable":"75%"}), 3),
+            (json!({"maxUnavailable":1}), 3),
+            (json!({"maxUnavailable":"25%"}), 3),
+        ] {
+            pdb(&api, spec);
+            let denied = api.check_disruption_budgets("default", &pod, true);
+            assert_eq!(denied.err().map(|e| e.code.as_u16()), Some(429));
+            let st = pdb_status(&api);
+            assert_eq!(st["expectedPods"], 4);
+            assert_eq!(st["desiredHealthy"], desired);
+            assert_eq!(st["currentHealthy"], 2);
+        }
+        pdb(&api, json!({"minAvailable":1}));
+        assert_eq!(pdb_status(&api)["expectedPods"], 2);
+        api.check_disruption_budgets("default", &pod, true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pdb_sums_builtin_targets_and_keeps_the_target_during_deletion() -> anyhow::Result<()> {
+        let api = api();
+        for (group, resource, version, kind, name, replicas) in [
+            ("", "replicationcontrollers", "v1", "ReplicationController", "legacy", 2),
+            ("apps", "statefulsets", "apps/v1", "StatefulSet", "db", 3),
+        ] {
+            let owner = api.store().create(ObjectKey::new(group, resource, "default", name), json!({
+                "apiVersion":version,"kind":kind,"metadata":{"name":name,"uid":name},"spec":{"replicas":replicas}
+            })).unwrap();
+            let mut pod = web_pod(&api, name, "", true);
+            pod["metadata"]["ownerReferences"] = json!([util::owner_ref(&owner)]);
+            pod["metadata"]["finalizers"] = json!(["example.org/hold"]);
+            api.update_object("", "pods", pod)?;
+        }
+        api.delete_named("", "pods", "default", "db")?;
+        pdb(&api, json!({"minAvailable":"50%"}));
+        let st = pdb_status(&api);
+        assert_eq!(st["expectedPods"], 5);
+        assert_eq!(st["desiredHealthy"], 3);
+        assert_eq!(st["currentHealthy"], 1);
+        assert_eq!(st["disruptionsAllowed"], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn pdb_counts_a_deployment_once_during_a_rollout_and_rejects_stale_owners() {
+        let api = api();
+        let save = |resource, obj: Value| {
+            api.store().create(ObjectKey::new("apps", resource, "default", s(&obj, "/metadata/name")), obj).unwrap()
+        };
+        let deploy = save("deployments", json!({
+            "apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web","uid":"deploy"},"spec":{"replicas":3}
+        }));
+        for name in ["old", "new"] {
+            let rs = save("replicasets", json!({
+                "apiVersion":"apps/v1","kind":"ReplicaSet",
+                "metadata":{"name":name,"uid":name,"ownerReferences":[util::owner_ref(&deploy)]},"spec":{"replicas":2}
+            }));
+            for index in 0..2 {
+                let mut pod = web_pod(&api, &format!("{name}-{index}"), "", true);
+                pod["metadata"]["ownerReferences"] = json!([util::owner_ref(&rs)]);
+                api.update_object("", "pods", pod).unwrap();
+            }
+        }
+        pdb(&api, json!({"minAvailable":"100%"}));
+        let st = pdb_status(&api);
+        assert_eq!(st["expectedPods"], 3);
+        assert_eq!(st["disruptionsAllowed"], 1);
+        let mut replica = api.get_object("", "pods", "default", "old-0").unwrap();
+        replica["metadata"]["ownerReferences"][0]["uid"] = json!("obsolete");
+        api.update_object("", "pods", replica).unwrap();
+        reconcile_pdb(&api, "default", "web").unwrap();
+        let st = pdb_status(&api);
+        assert_eq!(st["disruptionsAllowed"], 0);
+        assert_eq!(st["conditions"][0]["reason"], "SyncFailed");
     }
 
     #[test]
