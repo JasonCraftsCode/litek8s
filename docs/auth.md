@@ -237,6 +237,12 @@ prefix, which can be empty for the chosen issuer. Identity mappings that
 can read an email claim require `email_verified: true` when the claim is
 present.
 
+On Linux, filesystem notifications trigger a reload. For a valid file at a
+direct absolute path on a supported local filesystem, a missed notification
+can delay detection by up to 30 seconds. Symlinks, multiple hard links,
+unknown filesystems, failed reloads and unavailable notifications keep a
+five-second check. Use atomic replacement when updating the file.
+
 ## Upgrading a cluster made with an earlier litek8s
 
 A server upgraded to this release starts in `RBAC` mode. Two things can

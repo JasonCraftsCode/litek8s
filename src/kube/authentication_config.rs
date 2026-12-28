@@ -551,6 +551,17 @@ mod tests {
     }
 
     #[test]
+    fn authentication_reload_keeps_fast_checks_for_hard_links_and_relative_paths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?.join("auth.yaml");
+        std::fs::write(&path, "test")?;
+        assert!(!local_single_file(Path::new("auth.yaml"), &path.metadata()?));
+        std::fs::hard_link(&path, path.with_extension("other"))?;
+        assert!(!local_single_file(&path, &path.metadata()?));
+        Ok(())
+    }
+
+    #[test]
     fn reload_watches_the_missing_target_of_a_relative_link_chain() -> Result<()> {
         use std::os::unix::fs::symlink;
 

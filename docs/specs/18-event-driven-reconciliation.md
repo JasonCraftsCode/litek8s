@@ -71,19 +71,19 @@ For aggregation, signal changes to APIService specifications, backing Services a
 
 ### 2. Share filesystem notifications
 
-Use a lazily opened Linux inotify descriptor integrated with Tokio per process. Share directory watches with reference counts. Filter by interested paths and keep blocking reads and RPCs off the notification reader. Watch parents before enumeration, including the nearest existing ancestor for missing directories. Rearm after replacement. Keep polling on unsupported platforms or watch exhaustion. Measure descriptor and kernel watch counts separately.
+Share one lazily opened Linux inotify descriptor within each Tokio runtime. Keep independent runtimes isolated so stopping one cannot strand another reader. Share directory watches with reference counts. Filter by interested paths and keep blocking reads and RPCs off the notification reader. Watch parents before enumeration, including the nearest existing ancestor for missing directories. Rearm after replacement. Keep polling on unsupported platforms or watch exhaustion. Measure descriptor and kernel watch counts separately.
 
 **CSI and DRA.** When the node and server enable an integration, observe `/var/lib/kubelet/plugins_registry` and the parents of advertised endpoints under `/var/lib/kubelet/plugins`. Preserve CSI's link requirement. Handle a late server welcome and a driver installed after startup. One `GetInfo` identifies the registrar type. Dispatch only to the enabled handler. Invalidate the cache on removal or change of either socket, including replacement at the same path. Reject stale RPC completions. Keep path checks, protocol validation, duplicate-name exclusion, bounded parallelism, timeouts and separate CSI and DRA limits. A noisy driver must not evict a valid driver of the other type. Coalesce socket bursts for at most 50 ms. Track registration by path, device, inode and change time. An unrelated file write must not force a new handshake.
 
-Send CSI reports on change, on reconnect and every 30 s from the cached inventory, including an empty report to clear stale state. A stable socket can hide a changed volume limit or an unresponsive driver. Preserve the current 5 s refresh of mutable CSI state and health for registered drivers until an equivalent signal is proven. Revalidate on RPC failure. Avoid repeated registration handshakes for unchanged healthy drivers. Preserve DRA's endpoint check at use and both journals through disconnects. Test delayed listen after socket creation, endpoint-only restart, duplicate names, mixed drivers, driver death with the socket left behind, mount and claim recovery, and an agent restart.
+Send CSI inventory on connection, reconnect and change, including the loss of the last driver. When the server advertises `csi_empty_repair`, it uses its existing store subscription to restore a deleted or stale empty CSINode for that session. Retry failed repairs after 5 s. Keep the 30 s report for older servers and nonempty inventories. Probe registered drivers with `NodeGetInfo` every 5 s over the existing connection. Recheck identity and capabilities on changes and on the first probe after 30 s. Revalidate on RPC failure. Avoid repeated registration handshakes for unchanged healthy drivers. Preserve DRA's endpoint check at use and both journals through disconnects. Test delayed listen after socket creation, endpoint-only restart, duplicate names, mixed drivers, driver death with the socket left behind, mount and claim recovery, and an agent restart.
 
-**Authentication.** Watch the configured path, its parent and any resolved target needed for symlink swaps. Reopen and validate the complete bounded file on change. Preserve startup rejection, the last valid configuration and the reload failure indicator. Keep a 5 s verification bound for changes that could escape notification. Fall back to rereading when metadata cannot establish freshness. Test in-place writes, atomic rename, invalid input, deletion and repair using accepted and denied requests. Never record configuration contents.
+**Authentication.** Watch the configured path, its parent and any resolved target needed for symlink swaps. Reopen and validate the complete bounded file on change. Preserve startup rejection, the last valid configuration and the reload failure indicator. Check metadata every 30 s for valid, directly watched local Linux files with one link. Keep 5 s checks for symlinks, other filesystems, watch failures and failed reloads. Fall back to rereading when metadata cannot establish freshness. Test in-place writes, atomic rename, invalid input, deletion and repair using accepted and denied requests. Never record configuration contents.
 
 **Logs.** Reuse the incremental cursor on `main`. The review branch rereads the whole active file on quiet crun and Docker follows. Isolate the cursor change in the baseline if backporting. Subscribe before reading, drain through EOF, then wait for append, truncation, rotation, final flush or cancellation. Drain the old descriptor before switching files. Share notifications across readers with independent offsets and backpressure. Track matching container additions and removals for live queries. Preserve CRI partial records, stream identity, tail and time filters. Replace CRI's per-reader status check at EOF with the shared exit signal once available. Keep a bounded fallback if the signal is unreliable. Test quiet followers, a slow client beside a fast one, same-name replacement, a final write racing exit and prompt cancellation.
 
 ### 3. Use completions and explicit deadlines
 
-**CRI.** Subscribe to `GetContainerEvents` and reconcile on startup and reconnect. A stop or delete is a hint. Confirm status or absence for the same attempt before reporting one exit. Preserve Created and Unknown states and protect attempts created during a list. Trigger immediate reconciliation when `try_send` fails. Wake the exit tracker when an attempt is first recorded. Keep the 3 s fallback for unsupported or interrupted streams, unconfirmed attempts and sandboxes without reliable events. Start by eliminating empty relists when no attempts need tracking. Lengthen the safety interval for active containers only if silent event loss still meets the exit recovery bound. Test a dropped event on a healthy connection, overflow, out-of-order events, runtime restart and reused Pod names.
+**CRI.** Subscribe to `GetContainerEvents` and reconcile on startup and reconnect. A stop or delete is a hint. Confirm status or absence for the same attempt before reporting one exit. Preserve Created and Unknown states and protect attempts created during a list. Trigger immediate reconciliation when `try_send` fails. Wake the exit tracker when an attempt is first recorded. Keep the 3 s fallback for unsupported or interrupted streams, unconfirmed attempts and sandboxes without reliable events. Stop periodic lists when no attempts need tracking. On Linux, obtain each running process ID from containerd verbose status and confirm the same owned attempt and PID after opening its pidfd. Limit setup to eight parallel lookups. When the stream is connected and every active attempt has a live pidfd, audit every 30 s. Treat descriptor readiness as a hint and confirm the exit through CRI. Resume short checks if any attempt loses coverage. Test a dropped event on a healthy connection, overflow, out-of-order events, runtime restart and reused Pod names.
 
 **HPA.** Signal the controller queue when a metric read, scale read or scale write finishes, including error and cancellation. Retain deadlines, conflict retries, concurrency limits and stabilization history. Recheck target UID, resource version and leadership. Replace the target mid-request and prove an old completion cannot scale the replacement or repeat a completed write.
 
@@ -150,6 +150,25 @@ For each affected row run steady state, changes, failure and recovery, then tear
 
 Ship each conversion independently after its checks. On failure revert that conversion, retain the fixture and replay the failure. Run the combined matrix before releasing the default switch. Publish the measured cost with no driver, an idle driver and an active workload separately.
 
+
+## Focused checks for quiet workloads
+
+Run the same native tests on each revision. Commit `5815a407` adds the
+fixtures to the previous implementation. The default short run exercises
+the behavior. Use a longer window for operation counts.
+
+```sh
+SPEC18_QUIET_SECONDS=62 dev/cargo test --lib spec18_quiet -- --nocapture --test-threads=3
+```
+
+Require three passing tests and four `spec18-quiet` JSON records. Count
+RPCs for one registered CSI driver and for a running container with its
+sandbox, reports for an empty CSI registry, and metadata checks for a
+local authentication file. The fixtures use private Unix sockets, mock
+gRPC services, a real process and an atomic file replacement. The CRI
+stream deliberately sends no exit event. Record setup separately from
+quiet work and measure exit confirmation and configuration reload after
+the quiet window. These counts cannot establish CPU or memory savings.
 
 ## Fedora runner
 

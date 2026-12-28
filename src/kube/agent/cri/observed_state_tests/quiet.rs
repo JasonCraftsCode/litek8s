@@ -4,6 +4,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[tokio::test]
 async fn spec18_quiet_cri() -> Result<()> {
+    silent_exit(true, window()).await
+}
+
+#[tokio::test]
+async fn cri_missing_pid_keeps_short_recovery_with_a_healthy_stream() -> Result<()> {
+    silent_exit(false, Duration::from_millis(150)).await
+}
+
+async fn silent_exit(publish_pid: bool, quiet_window: Duration) -> Result<()> {
     let dir = tempfile::tempdir_in("/tmp")?;
     let socket = dir.path().join("runtime");
     let pods = test_pods(dir.path(), socket.clone());
@@ -52,7 +61,11 @@ async fn spec18_quiet_cri() -> Result<()> {
                     state,
                     ..Default::default()
                 }),
-                info: info(pid),
+                info: if publish_pid {
+                    info(pid)
+                } else {
+                    HashMap::new()
+                },
             }
             .encode_to_vec(),
             "PodSandboxStatus" => api::PodSandboxStatusResponse {
@@ -81,7 +94,7 @@ async fn spec18_quiet_cri() -> Result<()> {
     let startup = calls.take();
     assert_eq!(startup["GetContainerEvents"], 1);
     assert!(startup["ListContainers"] >= 1 && startup["ListPodSandbox"] >= 1);
-    tokio::time::sleep(window()).await;
+    tokio::time::sleep(quiet_window).await;
     let quiet = calls.take();
     let start = std::time::Instant::now();
     stopped.store(true, Ordering::Release);
@@ -92,9 +105,23 @@ async fn spec18_quiet_cri() -> Result<()> {
             .as_deref(),
         Some("app")
     );
+    let recovery = calls.take();
+    if !publish_pid {
+        assert!(recovery.contains_key("ListContainers") && recovery.contains_key("ListPodSandbox"));
+        return Ok(());
+    }
+    if cfg!(target_os = "linux") && quiet_window >= Duration::from_secs(31) {
+        assert!(
+            recovery.contains_key("ContainerStatus"),
+            "lost the pidfd wakeup"
+        );
+        for method in ["ListContainers", "ListPodSandbox"] {
+            assert!(quiet[method] <= quiet_window.as_secs() as usize / 30 + 1);
+        }
+    }
     println!(
         "spec18-quiet {}",
-        serde_json::json!({"case":"cri","startup":startup,"rpc":quiet,"missed_exit_us":start.elapsed().as_micros(),"recovery":calls.take()})
+        serde_json::json!({"case":"cri","startup":startup,"rpc":quiet,"missed_exit_us":start.elapsed().as_micros(),"recovery":recovery})
     );
     Ok(())
 }

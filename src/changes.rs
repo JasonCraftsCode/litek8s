@@ -133,11 +133,13 @@ mod linux {
             fd::{AsRawFd, FromRawFd, OwnedFd},
             unix::ffi::OsStrExt,
         },
-        sync::{Arc, Mutex, Weak},
+        sync::{Arc, LazyLock, Mutex, Weak},
     };
-    use tokio::{io::unix::AsyncFd, sync::Notify, task::AbortHandle};
+    use tokio::{io::unix::AsyncFd, runtime, sync::Notify, task::AbortHandle};
 
-    static HUB: Mutex<Weak<Hub>> = Mutex::new(Weak::new());
+    // AsyncFd and the reader task belong to the creating runtime. Sharing
+    // across runtimes would strand other subscribers when that runtime exits.
+    static HUBS: LazyLock<Mutex<HashMap<runtime::Id, Weak<Hub>>>> = LazyLock::new(Mutex::default);
     type Interests = HashMap<i32, Vec<(Option<Vec<u8>>, Arc<Notify>)>>;
     struct Hub {
         fd: Arc<AsyncFd<OwnedFd>>,
@@ -151,10 +153,16 @@ mod linux {
     }
     impl Hub {
         fn get() -> io::Result<Arc<Self>> {
-            let mut slot = HUB.lock().unwrap();
-            if let Some(hub) = slot.upgrade().filter(|hub| !hub.task.is_finished()) {
+            let id = runtime::Handle::current().id();
+            let mut hubs = HUBS.lock().unwrap();
+            if let Some(hub) = hubs
+                .get(&id)
+                .and_then(Weak::upgrade)
+                .filter(|hub| !hub.task.is_finished())
+            {
                 return Ok(hub);
             }
+            hubs.retain(|_, hub| hub.strong_count() != 0);
             // SAFETY: inotify_init1 returns a new exclusively owned descriptor.
             let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
             if raw < 0 {
@@ -168,7 +176,7 @@ mod linux {
                 fd,
                 interests: Mutex::default(),
             });
-            *slot = Arc::downgrade(&hub);
+            hubs.insert(id, Arc::downgrade(&hub));
             Ok(hub)
         }
         fn dispatch(&self, wd: i32, mask: u32, name: &[u8]) {
@@ -302,6 +310,32 @@ mod linux {
                 }
             }
         }
+    }
+
+    #[test]
+    fn one_runtime_shutting_down_cannot_strand_another_file_watcher() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("auth");
+        let first = runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let second = runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let first_watch = first.block_on(async { Changes::file(&file) });
+        let mut other = second.block_on(async { Changes::file(&file) });
+        drop(first_watch);
+        drop(first);
+        std::fs::write(&file, "replace")?;
+        second.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                other.wait(Duration::from_secs(5), Duration::from_secs(30)),
+            )
+            .await
+            .unwrap();
+        });
+        Ok(())
     }
 
     #[tokio::test]
