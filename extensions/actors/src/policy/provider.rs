@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use reqwest::{Certificate, Identity, Url, blocking::Client};
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use super::{Check, Provider, ProviderError, ProviderReply, ProviderRequest};
 use crate::contract::VERSION;
@@ -24,6 +26,7 @@ struct Capabilities {
 pub struct HttpProvider {
     name: String,
     endpoint: Url,
+    binding: String,
     client: Client,
     capabilities: Capabilities,
     permits: tokio::sync::Semaphore,
@@ -62,6 +65,12 @@ fn request<T: serde::de::DeserializeOwned>(
 }
 
 impl HttpProvider {
+    /// This identifier commits to the endpoint, trust roots and client leaf.
+    /// Neither the secret key nor a digest of it enters policy evidence.
+    pub fn binding_digest(&self) -> &str {
+        &self.binding
+    }
+
     pub fn supports(&self, check: Check) -> bool {
         self.capabilities.checks.contains(&check)
     }
@@ -90,6 +99,15 @@ impl HttpProvider {
         );
         let roots = Certificate::from_pem_bundle(ca_pem)?;
         ensure!(!roots.is_empty(), "policy root missing");
+        let certificate = CertificateDer::from_pem_slice(client_pem)?;
+        let binding = crate::contract::digest(&(
+            name,
+            base.as_str(),
+            tenant,
+            evaluator_version,
+            hex::encode(Sha256::digest(ca_pem)),
+            hex::encode(Sha256::digest(certificate.as_ref())),
+        ))?;
         let client = Client::builder()
             .https_only(true)
             .no_proxy()
@@ -115,6 +133,7 @@ impl HttpProvider {
             name: name.into(),
             client,
             endpoint: base.join("evaluate")?,
+            binding,
             capabilities,
             permits: tokio::sync::Semaphore::new(4),
         })

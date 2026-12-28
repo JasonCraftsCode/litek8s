@@ -165,6 +165,15 @@ fn replace_only_the_stock_parent_over_mutual_tls() -> Result<()> {
         evaluator_version: "1".into(),
     };
     let catalog = Catalog::compile(spec, &BTreeMap::from([(PROVIDER.to_owned(), "1".into())]))?;
+    assert!(catalog.clone().bind_endpoints(&BTreeMap::new()).is_err());
+    let pin = |binding: String| {
+        catalog
+            .clone()
+            .bind_endpoints(&BTreeMap::from([(PROVIDER.to_owned(), binding)]))
+    };
+    let changed = pin("0".repeat(64))?;
+    let catalog = pin(provider.binding_digest().to_owned())?;
+    assert_ne!(catalog.digest(), changed.digest());
     let f = &serde_json::from_str::<Value>(CASES)?["fixture"];
     let mut a = Authority::fixture(f, Engine::Cel)?;
     for (warehouse, reason, sponsor) in [

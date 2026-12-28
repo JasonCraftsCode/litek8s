@@ -146,6 +146,30 @@ impl Catalog {
         self.revision
     }
 
+    /// Include the exact qualified endpoint identities in the mapping pin.
+    /// Changing the destination behind an unchanged configRef requires review.
+    pub fn bind_endpoints(mut self, pins: &BTreeMap<String, String>) -> Result<Self> {
+        let required: BTreeSet<_> = self
+            .entries
+            .values()
+            .filter_map(|e| match &e.assignment.binding {
+                Binding::External { config_ref, .. } => Some(config_ref),
+                _ => None,
+            })
+            .collect();
+        ensure!(
+            required.iter().copied().eq(pins.keys())
+                && pins
+                    .values()
+                    .all(|pin| pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit())),
+            "missing or unexpected policy endpoint"
+        );
+        if !pins.is_empty() {
+            self.digest = digest(&(&self.digest, pins))?;
+        }
+        Ok(self)
+    }
+
     /// The operator supplies the already qualified provider identities and
     /// versions, independently of the editable mapping.
     pub fn compile(spec: CatalogSpec, providers: &BTreeMap<String, String>) -> Result<Self> {

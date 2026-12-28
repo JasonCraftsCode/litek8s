@@ -67,19 +67,20 @@ impl Config {
                 "unassigned, unsupported or duplicate policy provider"
             );
         }
-        let catalog = Arc::new(Catalog::compile(spec, &approved)?);
-        let mut runtime = Runtime {
-            catalog,
-            providers: BTreeMap::new(),
-        };
+        let catalog = Catalog::compile(spec, &approved)?;
+        let mut providers: BTreeMap<String, Box<dyn Provider + Send + Sync>> = BTreeMap::new();
         if self.providers.is_empty() {
-            return Ok(runtime);
+            return Ok(Runtime {
+                catalog: Arc::new(catalog),
+                providers,
+            });
         }
         // Discovery is the only startup I/O and runs only for explicitly
         // installed adapters. reqwest's blocking client needs a non-async thread.
         std::thread::scope(|scope| {
             scope
                 .spawn(move || {
+                    let mut pins = BTreeMap::new();
                     for service in self.providers {
                         let client = HttpProvider::connect(
                             &service.config_ref,
@@ -93,11 +94,16 @@ impl Config {
                             service.checks.iter().all(|&c| client.supports(c)),
                             "provider omitted a required check"
                         );
-                        runtime
-                            .providers
-                            .insert(service.config_ref, Box::new(client));
+                        pins.insert(
+                            service.config_ref.clone(),
+                            client.binding_digest().to_owned(),
+                        );
+                        providers.insert(service.config_ref, Box::new(client));
                     }
-                    Ok(runtime)
+                    Ok(Runtime {
+                        catalog: Arc::new(catalog.bind_endpoints(&pins)?),
+                        providers,
+                    })
                 })
                 .join()
                 .map_err(|_| anyhow::anyhow!("policy discovery interrupted"))?
