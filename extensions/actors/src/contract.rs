@@ -115,6 +115,14 @@ pub fn verify_cases(raw: &str) -> Result<Value> {
         ("17-actor-cases.json", raw),
         ("openapi.json", OPENAPI),
         (
+            "17-oversight-cases.json",
+            include_str!("../contract/17-oversight-cases.json"),
+        ),
+        (
+            "17-notification-route.yaml",
+            include_str!("../contract/17-notification-route.yaml"),
+        ),
+        (
             "17-harness-cases.json",
             include_str!("../contract/17-harness-cases.json"),
         ),

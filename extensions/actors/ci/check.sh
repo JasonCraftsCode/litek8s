@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ -d ../../docs/specs ]]; then
-  for file in contract/17*.json; do
+  for file in contract/17*.json contract/17*.yaml; do
     cmp "$file" "../../docs/specs/${file##*/}"
   done
 fi
