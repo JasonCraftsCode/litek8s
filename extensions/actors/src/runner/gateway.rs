@@ -62,7 +62,7 @@ pub(crate) fn load_keys(path: &std::path::Path) -> Result<Value> {
 
 /// The caller supplies the enrolled tenant's key set, scoped separately for
 /// the cluster, host verifier and gateway. No key lookup from JWT URLs.
-pub(super) fn signed(
+pub(crate) fn signed(
     token: &str,
     keys: &Value,
     issuer: &str,
