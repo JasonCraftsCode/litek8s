@@ -9204,7 +9204,9 @@ impl ApiState {
                 }
                 if event["type"] == "ERROR" {
                     // A Status, sent as is.
-                } else if as_table && event["type"] != "BOOKMARK" {
+                } else if as_table {
+                    // A raw bookmark can make a reflector that rejected all
+                    // Table rows believe it has synced an empty snapshot.
                     let obj = event["object"].take();
                     let rv = resource_version(&obj).unwrap_or(0);
                     event["object"] = table::build(&rt, vec![obj], rv, true);
@@ -13552,6 +13554,33 @@ mod tests {
         let event: Value = serde_json::from_slice(&frame.into_data().unwrap())?;
         assert_eq!(event["type"], "DELETED");
         assert_eq!(event["object"]["apiVersion"], "example.test/v2");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn table_watch_keeps_the_initial_bookmark_in_the_negotiated_format() -> anyhow::Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let rt = api.builtin("", "secrets");
+        let ns = Some("default");
+        api.create_object("", "secrets", ns, json!({"metadata":{"name":"web"}}))?;
+        let mut req = Req::for_test(Method::GET, "watch=true&sendInitialEvents=true&allowWatchBookmarks=true&timeoutSeconds=5", "", b"");
+        req.accept = "application/json;as=Table;g=meta.k8s.io;v=v1".into();
+        let mut response = api.watch(&rt, ns, &req, None).await?;
+        for kind in ["ADDED", "BOOKMARK"] {
+            let frame = response.body_mut().frame().await.context("watch ended")??;
+            let event: Value = serde_json::from_slice(&frame.into_data().unwrap())?;
+            assert_eq!(event["type"], kind);
+            let table = &event["object"];
+            assert_eq!(table["kind"], "Table");
+            assert_eq!(table["apiVersion"], "meta.k8s.io/v1");
+            let row = &table["rows"][0]["object"];
+            assert_eq!(row["kind"], "PartialObjectMetadata");
+            assert_eq!(row["metadata"]["resourceVersion"], table["metadata"]["resourceVersion"]);
+            if kind == "BOOKMARK" {
+                assert_eq!(row["metadata"]["annotations"]["k8s.io/initial-events-end"], "true");
+                assert!(table["metadata"]["annotations"].is_null());
+            }
+        }
         Ok(())
     }
 
