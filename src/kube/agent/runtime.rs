@@ -395,6 +395,9 @@ pub struct ContainerSpec {
     pub cap_drop: Vec<String>,
     pub read_only_rootfs: bool,
     pub memory_limit: Option<i64>,
+    /// Linux OOM adjustment for a new Pod container process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oom_score_adj: Option<i32>,
     pub nano_cpus: Option<i64>,
     /// The CPU request, for the container's CPU weight.
     pub cpu_request_milli: Option<i64>,

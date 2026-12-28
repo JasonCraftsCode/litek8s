@@ -631,6 +631,10 @@ fn nofile_limit() -> u64 {
 
 /// The bundle's `config.json`.
 pub(crate) fn config(p: &BundleParams) -> Result<Value> {
+    config_with_oom_policy(p, super::sys::can_lower_oom_score)
+}
+
+fn config_with_oom_policy(p: &BundleParams, can_lower: impl FnOnce() -> bool) -> Result<Value> {
     let spec = p.spec;
     let args = process_args(spec, p.image)?;
     let caps = capabilities(spec);
@@ -650,6 +654,9 @@ pub(crate) fn config(p: &BundleParams) -> Result<Value> {
         "rlimits": [{"type": "RLIMIT_NOFILE", "hard": nofile_limit(), "soft": nofile_limit()}],
         "noNewPrivileges": spec.no_new_privileges && !spec.privileged,
     });
+    if let Some(score) = spec.oom_score_adj.filter(|score| *score >= 0 || can_lower()) {
+        process["oomScoreAdj"] = json!(score);
+    }
     let mut gids = p.user.additional_gids.clone();
     for g in &spec.supplemental_groups {
         if !gids.contains(g) && *g != p.user.gid {
@@ -789,6 +796,21 @@ mod tests {
         assert_eq!(resolve_user("101:0", passwd, group).unwrap().gid, 0);
         assert_eq!(resolve_user("1000:www", passwd, group).unwrap().gid, 33);
         assert!(resolve_user("nobody", passwd, group).is_err());
+    }
+
+    #[test]
+    fn oom_score_is_a_container_process_setting() {
+        let image = ImageConfig { cmd: Some(vec!["sleep".into()]), ..Default::default() };
+        let mut spec = ContainerSpec::default();
+        assert!(config(&params(&spec, &image)).unwrap()["process"].get("oomScoreAdj").is_none());
+        for score in [942, 1000, -997] {
+            spec.oom_score_adj = Some(score);
+            let bundle = config_with_oom_policy(&params(&spec, &image), || true).unwrap();
+            assert_eq!(bundle["process"]["oomScoreAdj"], score);
+            assert!(bundle["linux"]["resources"].get("oomScoreAdj").is_none());
+            let bundle = config_with_oom_policy(&params(&spec, &image), || false).unwrap();
+            assert_eq!(bundle["process"]["oomScoreAdj"].as_i64(), (score >= 0).then_some(i64::from(score)));
+        }
     }
 
     #[test]

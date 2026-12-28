@@ -269,6 +269,10 @@ pub struct Report {
 }
 
 impl Report {
+    pub(super) fn memory_capacity(&self) -> Option<u64> {
+        self.sample.capacity.memory
+    }
+
     pub(super) fn apply(&self, status: &mut Value) {
         let cap = self.sample.capacity;
         let r = self.reserves;

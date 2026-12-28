@@ -108,6 +108,17 @@ pub(crate) fn in_user_namespace() -> bool {
     })
 }
 
+/// Lowering oom_score_adj requires CAP_SYS_RESOURCE in the initial user
+/// namespace. Omit negative scores when crun cannot apply them at start.
+pub(super) fn can_lower_oom_score() -> bool {
+    const CAP_SYS_RESOURCE: u64 = 1 << 24;
+    !in_user_namespace() && std::fs::read_to_string("/proc/self/status").ok().is_some_and(|status| {
+        status.lines().find_map(|line| line.strip_prefix("CapEff:"))
+            .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+            .is_some_and(|caps| caps & CAP_SYS_RESOURCE != 0)
+    })
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) use linux::*;
 #[cfg(target_os = "linux")]

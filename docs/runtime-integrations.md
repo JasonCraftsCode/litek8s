@@ -79,6 +79,14 @@ reopen leaves the original descriptor active. External archives are outside
 the built-in retention policy and log history. Guest sockets are inside the
 VM. A node-side rotator cannot directly reopen guest logs.
 
+At each start, bundled crun sets `oom_score_adj` for regular and init
+containers using the Pod's QoS class. Burstable scores use the granted
+memory request and node capacity. A resize that restarts a container
+recalculates the score. A running process keeps its existing score.
+Negative adjustments for Guaranteed and node-critical Pods require
+`CAP_SYS_RESOURCE` in the initial user namespace. Without it the process
+inherits the runtime's score.
+
 On cgroup v2 the monitor records increases in `oom_kill` in `oom.json` beside
 the log, even when the main process survives. The node's ten-second pressure
 sample reports increases for active containers as `OOMKill` Pod warnings

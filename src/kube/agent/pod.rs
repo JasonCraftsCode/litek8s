@@ -3533,6 +3533,22 @@ impl<R: PodRuntime> Worker<R> {
             cap_add: caps("add"),
             cap_drop: caps("drop"),
             read_only_rootfs: security.get("readOnlyRootFilesystem").and_then(Value::as_bool) == Some(true),
+            oom_score_adj: resources.as_ref().filter(|_| can_resize && !c.ephemeral).and_then(|granted| {
+                let capacity = self.agent.resources.lock().unwrap().as_ref()
+                    .and_then(super::pressure::Report::memory_capacity)
+                    .or_else(|| self.node.pointer("/status/capacity/memory").and_then(quantity::positive_units)
+                        .and_then(|bytes| u64::try_from(bytes).ok()));
+                // A sidecar gets at least the protection of the smallest app.
+                // Use granted resources even while a resize is pending.
+                let minimum = if c.sidecar {
+                    self.main.iter().filter(|app| !app.ephemeral)
+                        .filter_map(|app| app.start_resources.as_ref())
+                        .map(crate::kube::resources::memory_request_bytes).min()
+                } else {
+                    None
+                };
+                crate::kube::resources::oom_score_adj(&self.pod["spec"], granted, minimum, capacity)
+            }),
             memory_limit: if let Some(resources) = &resources {
                 resize::memory_limit(resources)
             } else {
@@ -7791,7 +7807,7 @@ mod tests {
         Agent::new(FakeRuntime::with_resize(), super::super::AgentConfig {
             node_name: "worker".into(),
             root_dir: dir.to_path_buf(),
-            node: json!({"metadata":{"name":"worker"}}),
+            node: json!({"metadata":{"name":"worker"},"status":{"capacity":{"memory":"512Mi"},"allocatable":{"memory":"448Mi"}}}),
             node_ip: "10.0.0.5".into(),
             devices: Default::default(),
             enable_csi: false,
@@ -7846,6 +7862,38 @@ mod tests {
             assert!(entry["resources"].is_object());
             assert!(entry.get("allocatedResources").is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn pod_resize_restarts_with_oom_score_for_the_granted_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = resize_test_agent(dir.path());
+        let (server, mut frames) = resize_test_link(&agent, json!({}));
+        let mut pod = json!({"metadata":{"uid":"oom-score","name":"resize","namespace":"demo","generation":1},
+            "spec":{"restartPolicy":"Always","containers":[{
+                "name":"main","image":"cached:test",
+                "resources":{"requests":{"memory":"35Mi"},"limits":{"memory":"45Mi"}},
+                "resizePolicy":[{"resourceName":"memory","restartPolicy":"RestartContainer"}]
+            }]}});
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(agent.clone(), pod.clone(), tx.clone(), rx));
+        let mut ids = HashSet::new();
+        for (attempt, request, score) in [(0, "35Mi", 932), (1, "30Mi", 942), (2, "35Mi", 932)] {
+            if attempt > 0 {
+                pod["metadata"]["generation"] = json!(attempt + 1);
+                pod["spec"]["containers"][0]["resources"]["requests"]["memory"] = json!(request);
+                tx.send(PodMsg::Update(pod.clone())).unwrap();
+            }
+            let status = wait_for_pod_status(&mut frames, "the resized container to start", |s| {
+                resize_test_ready(s) && s["containerStatuses"][0]["restartCount"] == attempt
+            }).await;
+            let id = status["containerStatuses"][0]["containerID"].as_str().unwrap().strip_prefix("crun://").unwrap();
+            assert!(ids.insert(id.to_owned()));
+            assert_eq!(agent.runtime().containers.lock().unwrap()[id].oom_score_adj, Some(score));
+        }
+        tx.send(PodMsg::Delete { force: true }).unwrap();
+        worker.await.unwrap();
+        server.abort();
     }
 
     #[tokio::test]

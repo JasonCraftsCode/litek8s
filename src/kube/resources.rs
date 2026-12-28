@@ -123,3 +123,78 @@ pub(super) fn resident_nanos(pod: &Value, resource: &str, include_desired: bool)
 pub(super) fn resident(pod: &Value, resource: &str, include_desired: bool) -> i128 {
     milli_units(resident_nanos(pod, resource, include_desired))
 }
+
+pub(super) fn memory_request_bytes(resources: &Value) -> i128 {
+    units(resources["requests"].get("memory").and_then(nanos_of).unwrap_or(0))
+}
+
+/// Kubernetes assigns OOM priority at process start. Use the admitted
+/// request and node capacity, before subtracting kube/system reservations.
+pub(super) fn oom_score_adj(
+    spec: &Value, granted: &Value, sidecar_floor: Option<i128>, capacity: Option<u64>,
+) -> Option<i32> {
+    let fields = spec.as_object()?;
+    let critical = spec["priorityClassName"] == "system-node-critical"
+        && spec["priority"].as_i64().is_some_and(|n| n >= 2_000_000_000);
+    match super::defaults::qos_class(fields) {
+        _ if critical => return Some(-997),
+        "Guaranteed" => return Some(-997),
+        "BestEffort" => return Some(1000),
+        _ => {}
+    }
+    let capacity = i128::from(capacity.filter(|n| *n > 0)?);
+    let mut request = memory_request_bytes(granted).max(sidecar_floor.unwrap_or(0));
+    // Split the unused Pod request across all app and init containers.
+    // A limit-only Pod defaults to the aggregate request, or to the limit
+    // if no container requested memory. RuntimeClass overhead is separate.
+    let aggregate = || container_request_peak(fields, "memory");
+    let budget = pod_level(spec, "requests", "memory").or_else(|| {
+        let limit = pod_level(spec, "limits", "memory")?;
+        aggregate().or(Some(limit))
+    });
+    if let Some(budget) = budget {
+        let count: usize = ["containers", "initContainers"].iter()
+            .filter_map(|key| spec[*key].as_array()).map(Vec::len).sum();
+        let unused = units(budget) - units(aggregate().unwrap_or_default());
+        request += unused.max(0) / count.max(1) as i128;
+    }
+    Some((1000 - 1000 * request / capacity).clamp(3, 999) as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn oom_score_respects_qos_capacity_and_the_granted_request() {
+        let mut spec = json!({"containers":[{"resources":{"requests":{"ephemeral-storage":"1Mi"}}}]});
+        assert_eq!(oom_score_adj(&spec, &Value::Null, None, None), Some(1000));
+        spec["containers"][0]["resources"] = json!({"limits":{"memory":"2Gi","cpu":"1"}});
+        assert_eq!(oom_score_adj(&spec, &Value::Null, None, None), Some(-997));
+        spec["containers"][0]["resources"]["requests"] = json!({"memory":"256Mi"});
+        let granted = json!({"requests":{"memory":"64Mi"}});
+        let score = |capacity| oom_score_adj(&spec, &granted, None, capacity);
+        assert_eq!(score(None), None);
+        assert_eq!(score(Some(0)), None);
+        assert_eq!(score(Some(512 << 20)), Some(875));
+        assert_eq!(score(Some(64 << 20)), Some(3));
+        assert_eq!(oom_score_adj(&spec, &Value::Null, None, Some(1024)), Some(999));
+        spec["priorityClassName"] = json!("system-node-critical");
+        spec["priority"] = json!(2_000_001_000);
+        assert_eq!(oom_score_adj(&spec, &granted, None, None), Some(-997));
+    }
+
+    #[test]
+    fn oom_score_shares_unused_pod_memory_and_protects_sidecars() {
+        let spec = json!({
+            "containers":[{"resources":{"requests":{"memory":"128Mi"}}}],
+            "initContainers":[{"restartPolicy":"Always","resources":{"requests":{"memory":"32Mi"}}}],
+            "overhead":{"memory":"16Mi"}, "resources":{"requests":{"memory":"224Mi"}}
+        });
+        let sidecar = &spec["initContainers"][0]["resources"];
+        let capacity = Some(512 << 20);
+        assert_eq!(oom_score_adj(&spec, sidecar, None, capacity), Some(875));
+        assert_eq!(oom_score_adj(&spec, sidecar, Some(128 << 20), capacity), Some(688));
+    }
+}

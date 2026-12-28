@@ -87,6 +87,15 @@ la reapertura, el descriptor original sigue activo. Los archivos externos
 quedan fuera de la retención y del historial integrados. El socket del
 invitado está dentro de la VM y el nodo no puede reabrirlo directamente.
 
+En cada arranque, crun integrado establece `oom_score_adj` en los
+contenedores normales y de inicio según la clase de QoS del Pod. Para
+Burstable usa la solicitud de memoria concedida y la capacidad del nodo.
+Un cambio de recursos que reinicia el contenedor recalcula el valor.
+Los procesos en ejecución conservan su valor actual. Los ajustes negativos
+para Pods Guaranteed y críticos para el nodo requieren `CAP_SYS_RESOURCE`
+en el espacio de nombres de usuario inicial. Sin ese permiso el proceso
+hereda el valor del runtime.
+
 Con cgroup v2, el monitor registra los incrementos de `oom_kill` en `oom.json`
 junto al registro aunque el proceso principal sobreviva. El nodo comprueba
 la presión cada diez segundos y, si los eventos están activos, informa de
