@@ -36,7 +36,7 @@ pub(super) fn allowed(purpose: Purpose, caller: &Caller, method: &str, path: &st
             "POST",
             [
                 "inventory",
-                "deliver" | "lookup" | "snapshot" | "list" | "close",
+                "deliver" | "lookup" | "stock" | "snapshot" | "list" | "close",
             ],
         ) => role == "connector",
         (Purpose::Connector, "POST", ["operations"]) => role == "gateway",
