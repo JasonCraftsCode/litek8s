@@ -68,6 +68,7 @@ impl Directory {
             );
             let kind = match entry.role.as_str() {
                 "owner" | "requester" | "reviewer" | "human" => "person",
+                "verifier" if entry.subject == "service/verifier" => "verifier",
                 "operator" | "recovery" | "runner" | "connector" | "gateway" | "service" => {
                     &entry.role
                 }

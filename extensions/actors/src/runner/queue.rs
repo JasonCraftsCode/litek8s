@@ -241,6 +241,16 @@ impl Queue {
     }
 
     pub fn assignments(db: &Connection, tenant: &str, now: i64) -> Result<Value> {
+        Self::list(db, tenant, Some(now))
+    }
+
+    /// Evidence collectors never renew, expire or cancel assignments. The
+    /// snapshot is an observation target, not a dispatch authorization.
+    pub(crate) fn snapshot(db: &Connection, tenant: &str) -> Result<Value> {
+        Self::list(db, tenant, None)
+    }
+
+    fn list(db: &Connection, tenant: &str, now: Option<i64>) -> Result<Value> {
         let records: Vec<String> = db
             .prepare("SELECT record FROM actor_attempts WHERE tenant=?1 AND active=1 ORDER BY run")?
             .query_map([tenant], |r| r.get(0))?
@@ -248,7 +258,7 @@ impl Queue {
         let mut items = Vec::new();
         for record in records {
             let mut a: Assignment = serde_json::from_str(&record)?;
-            if a.deadline <= now && a.phase != Phase::Stopping {
+            if now.is_some_and(|t| a.deadline <= t) && a.phase != Phase::Stopping {
                 a.stop(Outcome::Expired);
                 a.save(db)?;
             }

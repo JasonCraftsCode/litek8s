@@ -203,7 +203,7 @@ impl Management {
             "missing operator or owner"
         );
         if execution {
-            for role in ["connector", "runner", "gateway", "recovery"] {
+            for role in ["connector", "runner", "gateway", "recovery", "verifier"] {
                 ensure!(
                     roles.contains(role),
                     "missing execution identity for {role}"

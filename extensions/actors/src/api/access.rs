@@ -41,8 +41,10 @@ pub(super) fn allowed(purpose: Purpose, caller: &Caller, method: &str, path: &st
         ) => role == "connector",
         (Purpose::Connector, "POST", ["operations"]) => role == "gateway",
         (Purpose::Internal, "POST", ["attempts", _, "readiness"]) => role == "gateway",
-        (Purpose::Internal, "GET", ["assignments"])
-        | (Purpose::Internal, "POST", ["attempts", _, "observations"]) => role == "runner",
+        (Purpose::Internal, "GET", ["assignments"]) => {
+            role == "runner" || (role == "verifier" && caller.subject == "service/verifier")
+        }
+        (Purpose::Internal, "POST", ["attempts", _, "observations"]) => role == "runner",
         (Purpose::Internal, "POST", ["operations"] | ["operations", _, "claim" | "receipts"]) => {
             role == "connector"
         }
@@ -293,4 +295,42 @@ fn execution_interfaces_are_separate_and_exclusive() {
             }
         }
     }
+}
+
+#[test]
+fn verifier_has_no_runner_mutations_or_management_access() {
+    let mut c = Caller {
+        role: "verifier".into(),
+        subject: "service/verifier".into(),
+        tenant: "t".into(),
+        fresh: false,
+    };
+    for purpose in [
+        Purpose::Internal,
+        Purpose::Management,
+        Purpose::Connector,
+        Purpose::Inventory,
+    ] {
+        for (method, route) in [
+            ("GET", "assignments"),
+            ("POST", "attempts/a/observations"),
+            ("POST", "operations"),
+            ("POST", "operations/a/claim"),
+            ("GET", "integrations"),
+            ("GET", "events"),
+            ("POST", "attempts/a/readiness"),
+        ] {
+            assert_eq!(
+                allowed(purpose, &c, method, &format!("/v1alpha1/{route}")),
+                purpose == Purpose::Internal && route == "assignments"
+            );
+        }
+    }
+    c.subject = "unassigned".into();
+    assert!(!allowed(
+        Purpose::Internal,
+        &c,
+        "GET",
+        "/v1alpha1/assignments"
+    ));
 }

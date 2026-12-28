@@ -187,6 +187,12 @@ impl Coordinator {
                     _ => Ok(denied()),
                 }
             }
+            ("GET", ["assignments"], "verifier") if c.subject == "service/verifier" => {
+                if s.locked {
+                    return Ok(denied());
+                }
+                Ok((200, Queue::snapshot(s.db, tenant)?))
+            }
             ("GET", ["assignments"], "runner") => {
                 let items = Queue::assignments(s.db, tenant, s.now)?;
                 for a in items["items"].as_array().context("assignments")? {
