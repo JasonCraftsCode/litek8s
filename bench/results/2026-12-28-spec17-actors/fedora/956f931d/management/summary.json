@@ -1,0 +1,39 @@
+{
+  "profile": "management",
+  "platform": "x86_64",
+  "kernel": "7.3.9-300.fc45.x86_64",
+  "trials": 3,
+  "secondsPerWindow": 300,
+  "sha256": "51c26426974ac178dfa8669aa6689b9c75745ffce2fcc90fe3abcc22849bc315",
+  "binaryBytes": 35705088,
+  "concurrency": [
+    1,
+    5,
+    20
+  ],
+  "medians": {
+    "idle": {
+      "medianPssKiB": 31866,
+      "peakPssKiB": 31867,
+      "corePercentWithReapedChildren": 0.0
+    },
+    "drained": {
+      "medianPssKiB": 32535,
+      "peakPssKiB": 33331,
+      "corePercentWithReapedChildren": 0.0
+    },
+    "busyResponsesPerTrial": 11,
+    "startupSeconds": 0.09361325700001544,
+    "journalGrowthBytes": 1734520,
+    "removedHostUsedKiB": 228308,
+    "removedHostBusyPercent": 0.030005000833472247
+  },
+  "unsupported": [
+    "cold OS caches",
+    "container image size",
+    "cluster and Job costs",
+    "protected HTTP dispatch",
+    "full gateway site",
+    "plugin comparison"
+  ]
+}

@@ -1,0 +1,51 @@
+1798449554.601 current {'readyDeadline': 1798449513, 'dispatchHistory': [(1798449202, 'assignment'), (1798449257, 'issued'), (1798449257, 'receipt'), (1798449257, 'settled'), (1798449319, 'assignment'), (1798449372, 'read'), (1798449372, 'stockRead'), (1798449452, 'assignment')], 'attempts': 3, 'active': 0, 'lastState': ['cleaned', 'cancelled'], 'lastOperations': [('a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'cancelled'), ('a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'cancelled')], 'receipts': 1, 'reservations': [('West', 3, 3)]}
+1798449554.642 no Jobs, worker Pods, worker accounts, verifier entries or lkeg_ tables
+namespace private-client actual Pod network 10.42.0.3 name echo
+owner ['v1alpha1', 'integrations'] 200
+owner status {'profile': 'trusted-http', 'dispatch': True, 'ownershipRevision': 5, 'suspended': True}
+requester ['v1alpha1', 'runs'] 403
+private deployment, pod, service, policy and two sentinel pods unchanged, no restarts 1798449554 33cb4b728e4dd9fcab602cd2275fb8826d4d8badcfd5eba19494f68cfe000b19
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.private-echo.svc.cluster.local 10.43.0.17
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.ordinary.svc.cluster.local 10.43.0.11
+namespace ordinary actual Pod network 10.42.0.2 name echo
+DNS + independent HTTP 200 echo.private-client.svc.cluster.local 10.43.0.12
+API ok kube-system f104c001-80a8-4336-8b50-e27f644d6a04
+1798449566.284 current {'readyDeadline': 1798449513, 'dispatchHistory': [(1798449202, 'assignment'), (1798449257, 'issued'), (1798449257, 'receipt'), (1798449257, 'settled'), (1798449319, 'assignment'), (1798449372, 'read'), (1798449372, 'stockRead'), (1798449452, 'assignment')], 'attempts': 3, 'active': 0, 'lastState': ['cleaned', 'cancelled'], 'lastOperations': [('a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'cancelled'), ('a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'cancelled')], 'receipts': 1, 'reservations': [('West', 3, 3)]}
+1798449566.313 no Jobs, worker Pods, worker accounts, verifier entries or lkeg_ tables
+1798449566.316 after lease expiry no new assignment, dispatch, receipt, read or stock change
+1798449566.636 current {'readyDeadline': 1798449513, 'dispatchHistory': [(1798449202, 'assignment'), (1798449257, 'issued'), (1798449257, 'receipt'), (1798449257, 'settled'), (1798449319, 'assignment'), (1798449372, 'read'), (1798449372, 'stockRead'), (1798449452, 'assignment')], 'attempts': 3, 'active': 0, 'lastState': ['cleaned', 'cancelled'], 'lastOperations': [('a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'cancelled'), ('a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'cancelled')], 'receipts': 1, 'reservations': [('West', 3, 3)]}
+1798449566.662 no Jobs, worker Pods, worker accounts, verifier entries or lkeg_ tables
+private deployment, pod, service, policy and two sentinel pods unchanged, no restarts 1798449566 33cb4b728e4dd9fcab602cd2275fb8826d4d8badcfd5eba19494f68cfe000b19
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.private-echo.svc.cluster.local 10.43.0.17
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.ordinary.svc.cluster.local 10.43.0.11
+namespace ordinary actual Pod network 10.42.0.2 name echo
+DNS + independent HTTP 200 echo.private-client.svc.cluster.local 10.43.0.12
+API ok kube-system f104c001-80a8-4336-8b50-e27f644d6a04
+all writers fenced
+private deployment, pod, service, policy and two sentinel pods unchanged, no restarts 1798449599 33cb4b728e4dd9fcab602cd2275fb8826d4d8badcfd5eba19494f68cfe000b19
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.private-echo.svc.cluster.local 10.43.0.17
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.ordinary.svc.cluster.local 10.43.0.11
+namespace ordinary actual Pod network 10.42.0.2 name echo
+DNS + independent HTTP 200 echo.private-client.svc.cluster.local 10.43.0.12
+API ok kube-system f104c001-80a8-4336-8b50-e27f644d6a04
+fenced inventory
+four deployments at zero, actor pods absent, signer, listener and verifier stopped
+1798449630.571 current {'readyDeadline': 1798449513, 'dispatchHistory': [(1798449202, 'assignment'), (1798449257, 'issued'), (1798449257, 'receipt'), (1798449257, 'settled'), (1798449319, 'assignment'), (1798449372, 'read'), (1798449372, 'stockRead'), (1798449452, 'assignment')], 'attempts': 3, 'active': 0, 'lastState': ['cleaned', 'cancelled'], 'lastOperations': [('a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'cancelled'), ('a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'cancelled')], 'receipts': 1, 'reservations': [('West', 3, 3)]}
+retained encrypted volume snapshot, integrity ok coordinator-journal.db
+retained encrypted volume snapshot, integrity ok coordinator-enrollment.db
+retained encrypted volume snapshot, integrity ok inventory-inventory.db
+retained encrypted volume snapshot, integrity ok verifier-db-grants.db
+private deployment, pod, service, policy and two sentinel pods unchanged, no restarts 1798449630 33cb4b728e4dd9fcab602cd2275fb8826d4d8badcfd5eba19494f68cfe000b19
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.private-echo.svc.cluster.local 10.43.0.17
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.ordinary.svc.cluster.local 10.43.0.11
+namespace ordinary actual Pod network 10.42.0.2 name echo
+DNS + independent HTTP 200 echo.private-client.svc.cluster.local 10.43.0.12
+API ok kube-system f104c001-80a8-4336-8b50-e27f644d6a04

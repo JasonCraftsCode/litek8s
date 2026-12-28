@@ -1,0 +1,149 @@
+all writers fenced
+dedicated namespace image pin verified pending
+bridge policy verified, pinned Agentgateway validation passed
+operator permissions, admission and dedicated test trust roots provisioned
+updating Secret actors-coordinator-tls
+updating NetworkPolicy actors-coordinator
+updating ConfigMap actors-coordinator
+updating Deployment actors-coordinator
+updating Role litek8s-actors-runner
+updating RoleBinding litek8s-actors-runner
+updating ClusterRole actors-enrolled-namespaces
+updating ClusterRoleBinding actors-enrolled-namespaces
+updating ConfigMap actors-runner
+updating Deployment actors-runner
+updating NetworkPolicy actors-connector
+updating NetworkPolicy actors-runner
+updating ConfigMap actors-connector
+updating Deployment actors-connector
+signer 1859 exit None
+listener 1945 exit None
+verifier 1974 exit None
+verified real bridge TLS and unauthenticated HTTP denial, restricted TCP/UDP DNS
+namespace private-client actual Pod network 10.42.0.3 name echo
+operator ['v1alpha1', 'integrations'] 200
+profile trusted-http dispatch True permissions ['runner:Jobs', 'runner:ServiceAccounts', 'runner:SelfSubjectAccessReview', 'verifier:assignedPod']
+requester ['v1alpha1', 'assignments'] 403
+unassigned ['v1alpha1', 'requests'] 403
+namespace private-client actual Pod network 10.42.0.3 name echo
+requester ['v1alpha1', 'runs'] 202
+launch faef63b65d38c0ef7dd7bc5f6d9c9bac220625a01587e0b2fc0b92e6831d182a status pending
+reviewer ['v1alpha1', 'requests'] 200
+requester ['v1alpha1', 'requests'] 403
+reviewer ['v1alpha1', 'requests'] 200
+review matched f2063c1eb712c3a8d95838db98790b8524f4c37084285bfce9c9de67de1dbd13
+requester ['v1alpha1', 'runs'] 200
+launch approved assignment {'phase': 'assigned', 'attempt': 'a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'outcome': None, 'deadline': 1798450252, 'generation': 1}
+reviewer ['v1alpha1', 'requests'] 200
+inbox [('items', 'list')]
+1798449452.81 transition {'attempt': 'a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'revision': 1, 'phase': 'assigned', 'observedAt': 1798449452, 'validUntil': 0, 'outcome': None} [] [] [] 0
+1798449453.245 transition {'attempt': 'a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'revision': 1, 'phase': 'assigned', 'observedAt': 1798449452, 'validUntil': 0, 'outcome': None} [] [] ['management'] 0
+1798449453.255 signed {'check': 'management', 'iat': 1798449453, 'exp': 1798449463, 'jobOutcome': None, 'cleanupAuthorized': False, 'checkedDenials': True, 'signature': 'ES256 verified', 'sha256': '2387f75e9bc7a7ccf215b2f2da76ca676f6298b62c328ef86ebd783ab895a8cc'}
+1798449453.48 transition {'attempt': 'a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'revision': 1, 'phase': 'assigned', 'observedAt': 1798449452, 'validUntil': 0, 'outcome': None} [] ['active'] ['management'] 0
+private deployment, pod, service, policy and two sentinel pods unchanged, no restarts 1798449453 33cb4b728e4dd9fcab602cd2275fb8826d4d8badcfd5eba19494f68cfe000b19
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.private-echo.svc.cluster.local 10.43.0.17
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.ordinary.svc.cluster.local 10.43.0.11
+namespace ordinary actual Pod network 10.42.0.2 name echo
+DNS + independent HTTP 200 echo.private-client.svc.cluster.local 10.43.0.12
+API ok kube-system f104c001-80a8-4336-8b50-e27f644d6a04
+1798449454.291 signed {'check': 'management', 'iat': 1798449454, 'exp': 1798449464, 'jobOutcome': None, 'cleanupAuthorized': False, 'checkedDenials': True, 'signature': 'ES256 verified', 'sha256': 'e6be83a4147de4df0b9c4a0bd4cc5e1329689a795dcb755185043374de2968b7'}
+1798449455.594 signed {'check': 'management', 'iat': 1798449455, 'exp': 1798449465, 'jobOutcome': None, 'cleanupAuthorized': False, 'checkedDenials': True, 'signature': 'ES256 verified', 'sha256': 'bd0a19746f789b50b9665642c577fd3b2237720bf84b4b54ba8cf578f38bb32e'}
+1798449455.81 transition {'attempt': 'a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'revision': 2, 'phase': 'registered', 'observedAt': 1798449455, 'validUntil': 0, 'outcome': None} [] ['active'] ['management'] 0
+1798449458.849 transition {'attempt': 'a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'revision': 2, 'phase': 'registered', 'observedAt': 1798449455, 'validUntil': 0, 'outcome': None} [] ['active'] ['activate', 'management'] 0
+1798449458.862 signed {'check': 'activate', 'iat': 1798449456, 'exp': 1798449466, 'workerGuard': True, 'dnsRestricted': True, 'signature': 'ES256 verified', 'sha256': '0f98acaf58d1e996c614739164924c7ff5055dd9503f69d43193e330315ab866'}
+1798449458.874 signed {'check': 'management', 'iat': 1798449456, 'exp': 1798449466, 'jobOutcome': None, 'cleanupAuthorized': False, 'checkedDenials': True, 'signature': 'ES256 verified', 'sha256': '5f655104bb8c78475174f8f35cd6749d432697c7265df12a3528a22bd6819a9b'}
+1798449459.959 transition {'attempt': 'a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'revision': 3, 'phase': 'starting', 'observedAt': 1798449459, 'validUntil': 0, 'outcome': None} [] ['active'] ['activate', 'management'] 0
+1798449460.19 transition {'attempt': 'a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'revision': 3, 'phase': 'starting', 'observedAt': 1798449459, 'validUntil': 0, 'outcome': None} [{'phase': 'Pending'}] ['active'] ['activate', 'management'] 0
+1798449462.393 signed {'check': 'activate', 'iat': 1798449459, 'exp': 1798449469, 'workerGuard': True, 'dnsRestricted': True, 'signature': 'ES256 verified', 'sha256': 'b578b031590a061cf09c37b30e25cf7e5b50e0dc78b04bcb8442d8696314e3c0'}
+1798449462.408 signed {'check': 'management', 'iat': 1798449459, 'exp': 1798449469, 'jobOutcome': None, 'cleanupAuthorized': False, 'checkedDenials': True, 'signature': 'ES256 verified', 'sha256': 'e0709bd5d114319824df9c824ec763bbdff2f636391763cdc82ca34ef96a65b5'}
+1798449463.721 transition {'attempt': 'a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'revision': 3, 'phase': 'starting', 'observedAt': 1798449459, 'validUntil': 0, 'outcome': None} [{'phase': 'Pending'}] ['active'] ['management'] 0
+1798449503.661 transition {'attempt': 'a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'revision': 3, 'phase': 'starting', 'observedAt': 1798449459, 'validUntil': 0, 'outcome': None} [{'phase': 'Running'}] ['active'] ['management'] 0
+1798449506.755 transition {'attempt': 'a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'revision': 3, 'phase': 'starting', 'observedAt': 1798449459, 'validUntil': 0, 'outcome': None} [{'phase': 'Running'}] ['active'] ['running', 'management'] 0
+1798449506.773 signed {'check': 'running', 'iat': 1798449503, 'exp': 1798449513, 'workerGuard': True, 'dnsRestricted': True, 'signature': 'ES256 verified', 'sha256': '760d5d76cd45e4f3912f987f13324bdcfb2ef9b3d790cb05313b497b14ae7b74'}
+1798449506.79 signed {'check': 'management', 'iat': 1798449503, 'exp': 1798449513, 'jobOutcome': None, 'cleanupAuthorized': False, 'checkedDenials': True, 'signature': 'ES256 verified', 'sha256': 'a87046eec08de5fa653afa12ea91d9553abbddee1067e7e2fcb08437be416f8f', 'poduid': 'bac99f37-8c6f-4343-be65-56d356032bbf', 'phase': 'Running', 'exitCode': None, 'finishedAt': None}
+1798449507.234 transition {'attempt': 'a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'revision': 4, 'phase': 'ready', 'observedAt': 1798449506, 'validUntil': 1798449513, 'outcome': None} [{'phase': 'Running'}] ['active'] ['running', 'management'] 0
+1798449507.466 transition {'attempt': 'a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'revision': 4, 'phase': 'ready', 'observedAt': 1798449506, 'validUntil': 1798449513, 'outcome': None} [{'phase': 'Running'}] ['active'] ['running', 'management'] 1
+1798449507.471 pending review pending 07a914db7693730dd6e5d3d4b0629e25
+namespace private-client actual Pod network 10.42.0.3 name echo
+owner ['v1alpha1', 'integrations'] 200
+owner ['v1alpha1', 'actors'] 200
+revocation suspended
+1798449507.792 review action completed revoke
+1798449508.014 transition {'attempt': 'a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'revision': 5, 'phase': 'stopping', 'observedAt': 1798449506, 'validUntil': 0, 'outcome': 'cancelled'} [{'phase': 'Running'}] ['active'] ['running', 'management'] 0
+1798449508.714 transition {'attempt': 'a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'revision': 5, 'phase': 'stopping', 'observedAt': 1798449506, 'validUntil': 0, 'outcome': 'cancelled'} [{'phase': 'Failed', 'exitCode': 1, 'finishedAt': '2026-12-28T09:18:28Z'}] ['active'] ['running', 'management'] 0
+1798449510.463 transition {'attempt': 'a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'revision': 5, 'phase': 'stopping', 'observedAt': 1798449506, 'validUntil': 0, 'outcome': 'cancelled'} [{'phase': 'Failed', 'exitCode': 1, 'finishedAt': '2026-12-28T09:18:28Z'}] ['active'] [] 0
+1798449511.56 transition {'attempt': 'a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'revision': 5, 'phase': 'stopping', 'observedAt': 1798449506, 'validUntil': 0, 'outcome': 'cancelled'} [{'phase': 'Failed', 'exitCode': 1, 'finishedAt': '2026-12-28T09:18:28Z'}] ['active'] ['management'] 0
+1798449511.574 signed {'check': 'management', 'iat': 1798449511, 'exp': 1798449521, 'jobOutcome': 'failed', 'stoppingRevision': 5, 'cleanupAuthorized': True, 'checkedDenials': True, 'signature': 'ES256 verified', 'sha256': 'd58d657559d825be8d8912905b5eed2032a33454404bb636dc5fa525de905afa', 'poduid': 'bac99f37-8c6f-4343-be65-56d356032bbf', 'phase': 'Failed', 'exitCode': 1, 'finishedAt': '2026-12-28T09:18:28Z'}
+1798449512.683 signed {'check': 'management', 'iat': 1798449512, 'exp': 1798449522, 'jobOutcome': 'failed', 'stoppingRevision': 5, 'cleanupAuthorized': True, 'checkedDenials': True, 'signature': 'ES256 verified', 'sha256': 'f03c4e6ef4dde841755d386c30de5f9e1d2bd0fb8acabfcd874d5a340a15cc04', 'poduid': 'bac99f37-8c6f-4343-be65-56d356032bbf', 'phase': 'Failed', 'exitCode': 1, 'finishedAt': '2026-12-28T09:18:28Z'}
+1798449513.363 transition {'attempt': 'a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'revision': 5, 'phase': 'stopping', 'observedAt': 1798449506, 'validUntil': 0, 'outcome': 'cancelled'} [] [] ['management'] 0
+1798449516.441 transition {'attempt': 'a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'revision': 5, 'phase': 'stopping', 'observedAt': 1798449506, 'validUntil': 0, 'outcome': 'cancelled'} [] [] ['destroyed', 'management'] 0
+1798449516.458 signed {'check': 'destroyed', 'iat': 1798449513, 'exp': 1798449523, 'stopped': True, 'workspaceRemoved': True, 'signature': 'ES256 verified', 'sha256': '4166e573ca1e3f789c2712e31d607d731c13dfde02cab0ec4400e4ad00278334', 'poduid': 'bac99f37-8c6f-4343-be65-56d356032bbf'}
+1798449516.476 signed {'check': 'management', 'iat': 1798449513, 'exp': 1798449523, 'jobOutcome': None, 'stoppingRevision': 5, 'cleanupAuthorized': False, 'checkedDenials': True, 'signature': 'ES256 verified', 'sha256': '0b1cfcd09fa27cbd14686aef21ec3c8818d61acd3788414fd474e98581f76a0d'}
+1798449517.57 transition {'attempt': 'a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'revision': 6, 'phase': 'cleaned', 'observedAt': 1798449517, 'validUntil': 0, 'outcome': 'cancelled'} [] [] ['destroyed', 'management'] 0
+1798449519.972 signed {'check': 'destroyed', 'iat': 1798449517, 'exp': 1798449527, 'stopped': True, 'workspaceRemoved': True, 'signature': 'ES256 verified', 'sha256': 'd2350a45e32746c3577ebba2b9940a18d47caffd42dab4709e7246c4223d69b5', 'poduid': 'bac99f37-8c6f-4343-be65-56d356032bbf'}
+1798449519.982 signed {'check': 'management', 'iat': 1798449517, 'exp': 1798449527, 'jobOutcome': None, 'stoppingRevision': 5, 'cleanupAuthorized': False, 'checkedDenials': True, 'signature': 'ES256 verified', 'sha256': '2bd0fc2fa8d7ad450ec1fd5ecd6189150b9fb5fa8466bbe1b63672b1b56d1c22'}
+1798449521.071 transition {'attempt': 'a-faef63b65d38c0ef7dd7bc5f6d9c9bac', 'revision': 6, 'phase': 'cleaned', 'observedAt': 1798449517, 'validUntil': 0, 'outcome': 'cancelled'} [] [] [] 0
+1798449521.078 drained cleaned cancelled observed 1798449517 issued 0
+private deployment, pod, service, policy and two sentinel pods unchanged, no restarts 1798449521 33cb4b728e4dd9fcab602cd2275fb8826d4d8badcfd5eba19494f68cfe000b19
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.private-echo.svc.cluster.local 10.43.0.17
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.ordinary.svc.cluster.local 10.43.0.11
+namespace ordinary actual Pod network 10.42.0.2 name echo
+DNS + independent HTTP 200 echo.private-client.svc.cluster.local 10.43.0.12
+API ok kube-system f104c001-80a8-4336-8b50-e27f644d6a04
+namespace private-client actual Pod network 10.42.0.3 name echo
+owner ['v1alpha1', 'integrations'] 200
+owner status {'profile': 'trusted-http', 'dispatch': True, 'ownershipRevision': 5, 'suspended': True}
+requester ['v1alpha1', 'runs'] 403
+event 1 a-4af6391ac5162714754170f241b0dbca 1 assigned None 1798449202 0 None
+event 2 a-4af6391ac5162714754170f241b0dbca 2 registered None 1798449206 0 None
+event 3 a-4af6391ac5162714754170f241b0dbca 3 starting None 1798449210 0 None
+event 4 a-4af6391ac5162714754170f241b0dbca 4 ready 1 1798449255 1798449263 None
+event 5 a-4af6391ac5162714754170f241b0dbca 5 ready 1 1798449257 1798449263 None
+event 6 a-4af6391ac5162714754170f241b0dbca 6 stopping 1 1798449259 0 fenced
+event 7 a-4af6391ac5162714754170f241b0dbca 7 stopping 1 1798449259 0 succeeded
+event 8 a-4af6391ac5162714754170f241b0dbca 8 cleaned 1 1798449268 0 succeeded
+event 9 a-c9e523a6a24e133da00acaad9be91463 1 assigned None 1798449319 0 None
+event 10 a-c9e523a6a24e133da00acaad9be91463 2 registered None 1798449322 0 None
+event 11 a-c9e523a6a24e133da00acaad9be91463 3 starting None 1798449327 0 None
+event 12 a-c9e523a6a24e133da00acaad9be91463 4 ready 1 1798449371 1798449378 None
+event 13 a-c9e523a6a24e133da00acaad9be91463 5 stopping 1 1798449374 0 succeeded
+event 14 a-c9e523a6a24e133da00acaad9be91463 6 cleaned 1 1798449380 0 succeeded
+event 15 a-faef63b65d38c0ef7dd7bc5f6d9c9bac 1 assigned None 1798449452 0 None
+event 16 a-faef63b65d38c0ef7dd7bc5f6d9c9bac 2 registered None 1798449455 0 None
+event 17 a-faef63b65d38c0ef7dd7bc5f6d9c9bac 3 starting None 1798449459 0 None
+event 18 a-faef63b65d38c0ef7dd7bc5f6d9c9bac 4 ready 1 1798449506 1798449513 None
+event 19 a-faef63b65d38c0ef7dd7bc5f6d9c9bac 5 stopping 1 1798449506 0 cancelled
+event 20 a-faef63b65d38c0ef7dd7bc5f6d9c9bac 6 cleaned 1 1798449517 0 cancelled
+reservations [('West', 3, 3)]
+operation 4af6391ac51627 a-4af6391ac5162714754170f241b0dbca cancelled
+operation 0ae5c9f2314da3 a-4af6391ac5162714754170f241b0dbca completed
+operation c9e523a6a24e13 a-c9e523a6a24e133da00acaad9be91463 cancelled
+operation eb2ba00ac61102 a-c9e523a6a24e133da00acaad9be91463 read_authorized
+operation faef63b65d38c0 a-faef63b65d38c0ef7dd7bc5f6d9c9bac cancelled
+operation 07a914db769373 a-faef63b65d38c0ef7dd7bc5f6d9c9bac cancelled
+operation 30e902ce9dfed5 a-30e902ce9dfed542dfe8ad46ea47408a suspended
+receipts 1
+audit 65 ['tenant', 'position', 'previous', 'at', 'kind', 'evidence'] ['observed', 'observed', 'proposed', 'launchRequested', 'approve', 'assignment', 'observed', 'observed', 'refused', 'refused', 'refused', 'observed', 'proposed', 'cancelled', 'cancelled', 'cancelled', 'cancelled', 'revoked', 'authority', 'refused', 'observed', 'proposed', 'launchRequested', 'refused']
+event Scheduled agent-a-4af6391ac
+event Created agent-a-4af6391ac
+event Started agent-a-4af6391ac
+event Pulled agent-a-4af6391ac
+event Started agent-a-c9e523a6a
+event Pulled agent-a-c9e523a6a
+event Scheduled agent-a-c9e523a6a
+event Created agent-a-c9e523a6a
+event Created agent-a-faef63b65
+event Started agent-a-faef63b65
+event Pulled agent-a-faef63b65
+event Scheduled agent-a-faef63b65
+event Pulled agent-nft17-s6qkd
+event Created agent-nft17-s6qkd
+event Started agent-nft17-s6qkd
+event Scheduled agent-nft17-s6qkd
+jobs []
+serviceaccounts [('default', None)]
+feed 928 1798449522

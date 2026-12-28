@@ -1,0 +1,15 @@
+created Namespace private-echo
+created NetworkPolicy echo
+created Deployment echo
+created Service echo
+private deployment, pod, service, policy and two sentinel pods unchanged, no restarts 1798449391 33cb4b728e4dd9fcab602cd2275fb8826d4d8badcfd5eba19494f68cfe000b19
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.private-echo.svc.cluster.local 10.43.0.17
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.ordinary.svc.cluster.local 10.43.0.11
+namespace ordinary actual Pod network 10.42.0.2 name echo
+DNS + independent HTTP 200 echo.private-client.svc.cluster.local 10.43.0.12
+API ok kube-system f104c001-80a8-4336-8b50-e27f644d6a04
+namespace ordinary actual Pod network 10.42.0.2 name echo
+connection blocked 10.43.0.17 8080 TimeoutError
+pinned pending synthetic reserve 127.0.0.1:5117/worker@sha256:ca04da0b1063ec19e005eb1380c3848920b664049319dcbce00d5243157da0ac same binary f988d653016a4e9939bff421c694ec19374bf0a9cbb04b631b3b6d4d03276d8e

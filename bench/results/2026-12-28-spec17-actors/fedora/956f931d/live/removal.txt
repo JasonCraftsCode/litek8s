@@ -1,0 +1,52 @@
+actors-system retained encrypted Bound PVC, PV Retain
+actors-inventory retained encrypted Bound PVC, PV Retain
+removed RoleBinding actors-jobs litek8s-actors-runner
+removed RoleBinding actors-system actors-site-verifier
+removed RoleBinding actors-jobs actors-site-verifier
+removed RoleBinding actors-jobs actors-site-inspector
+removed ClusterRoleBinding  actors-enrolled-namespaces
+removed ClusterRoleBinding  actors-site-verifier
+removed Role actors-jobs litek8s-actors-runner
+removed Role actors-system actors-site-verifier
+removed Role actors-jobs actors-site-verifier
+removed Role actors-jobs actors-site-inspector
+removed ClusterRole  actors-enrolled-namespaces
+removed ClusterRole  actors-site-verifier
+removed Deployment actors-system actors-coordinator
+removed Deployment actors-system actors-runner
+removed Deployment actors-system actors-connector
+removed Deployment actors-inventory actors-inventory
+removed ServiceAccount actors-system actors-coordinator
+removed ServiceAccount actors-system litek8s-actors-runner
+removed ServiceAccount actors-system actors-connector
+removed ServiceAccount actors-inventory actors-inventory
+removed Secret actors-system actors-coordinator-tls
+removed Secret actors-inventory actors-inventory-tls
+removed Secret actors-system actors-connector-tls
+removed Secret actors-system actors-runner-tls
+removed ConfigMap actors-system actors-coordinator
+removed ConfigMap actors-system actors-runner
+removed ConfigMap actors-system actors-connector
+removed ConfigMap actors-inventory actors-inventory
+removed ConfigMap actors-system actors-host-evidence
+removed Service actors-system actors-internal
+removed Service actors-system actors
+removed Service actors-system connector
+removed Service actors-inventory inventory
+removed ResourceQuota actors-jobs actor-capacity
+removed NetworkPolicy actors-system actors-coordinator
+removed NetworkPolicy actors-system actors-connector
+removed NetworkPolicy actors-system actors-runner
+removed NetworkPolicy actors-inventory actors-inventory
+removed ValidatingWebhookConfiguration  actors-runner-guard
+actors-system retained encrypted Bound PVC, PV Retain
+actors-inventory retained encrypted Bound PVC, PV Retain
+private deployment, pod, service, policy and two sentinel pods unchanged, no restarts 1798449644 33cb4b728e4dd9fcab602cd2275fb8826d4d8badcfd5eba19494f68cfe000b19
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.private-echo.svc.cluster.local 10.43.0.17
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.ordinary.svc.cluster.local 10.43.0.11
+namespace ordinary actual Pod network 10.42.0.2 name echo
+DNS + independent HTTP 200 echo.private-client.svc.cluster.local 10.43.0.12
+API ok kube-system f104c001-80a8-4336-8b50-e27f644d6a04
+API on original cluster healthy, operator and application resources removed, encrypted PVCs and namespaces retained

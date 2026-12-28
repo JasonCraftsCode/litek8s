@@ -1,0 +1,128 @@
+7.3.9-300.fc45.x86_64 x86_64
+Mon Dec 28 09:09:54 UTC 2026
+context litek8s server https://127.0.0.1:6443 kube-system f104c001-80a8-4336-8b50-e27f644d6a04 verified twice; no Docker socket
+readyz ok
+version v1.37.3+litek8s
+site17 [('Ready', 'True')]
+namespaces ['default', 'kube-node-lease', 'kube-public', 'kube-system']
+classes [('local-path', 'litek8s.dev/local-path')]
+created Namespace ordinary
+created Pod echo
+created Service echo
+Echo IP 10.43.0.11
+created Namespace private-client
+created Pod echo
+created Service echo
+Echo IP 10.43.0.12
+LITEK8S_EGRESS_CONFIG set in VM {'listen': '10.42.0.1:9443', 'agentGatewayRoute': 'inventory', 'routes': {}}
+verify_host.py exact netdev ingress and ip prerouting sample dry run passed
+ip nat live json chain count 7 rule count 11
+ip filter live json chain count 4 rule count 7
+ip mangle live json chain count 3 rule count 2
+verify_host.dns UDP and TCP :1053 denied kubernetes.default as expected
+worker guard true
+created Namespace actors-jobs
+created Job agent-nft17
+created ServiceAccount agent-nft17
+unsuspended one digest-pinned trusted static echo Job
+actors-jobs agent-nft17-s6qkd Running 10.42.0.4 [(True, 0, "{'running': {'startedAt': '2026-12-28T09:09:55Z'}}")]
+ordinary echo Running 10.42.0.2 [(True, 0, "{'running': {'startedAt': '2026-12-28T09:09:55Z'}}")]
+private-client echo Running 10.42.0.3 [(True, 0, "{'running': {'startedAt': '2026-12-28T09:09:55Z'}}")]
+Pulled Container image "127.0.0.1:5117/echo@sha256:e38e8dd7cdc129a96d03a60811c540c32c012c69037efd17ec42b8dea5d5c950" already present on machine
+Created Created container: agent
+Started Started container agent
+Scheduled Successfully assigned actors-jobs/agent-nft17-s6qkd to site17
+guard tables [('netdev', 'lkeg_884100cf0b549f9c75d265c6'), ('ip', 'lkeg_884100cf0b549f9c75d265c6')]
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.ordinary.svc.cluster.local 10.43.0.11
+namespace ordinary actual Pod network 10.42.0.2 name echo
+DNS + independent HTTP 200 echo.private-client.svc.cluster.local 10.43.0.12
+API ok kube-system f104c001-80a8-4336-8b50-e27f644d6a04
+table lkeg_884100cf0b549f9c75d265c6 chain from_pod handle 2
+kernel_arp passed
+runtime running passed
+family 5 __set0 lkeg_884100cf0b549f9c75d265c6 3 backend nft_set_bitmap_type [nf_tables] count 2
+netdev lkeg_884100cf0b549f9c75d265c6 @__set0
+	element 00003500  : 0 [end]
+	element 0000e324  : 0 [end]
+netdev lkeg_884100cf0b549f9c75d265c6 from_pod 2
+  [ meta load iiftype => reg 1 ]
+  [ cmp eq reg 1 0x00000001 ]
+  [ payload load 2b @ link header + 12 => reg 1 ]
+  [ cmp eq reg 1 0x00000608 ]
+  [ payload load 4b @ network header + 14 => reg 1 ]
+  [ cmp eq reg 1 0x04002a0a ]
+  [ payload load 4b @ network header + 24 => reg 1 ]
+  [ cmp eq reg 1 0x01002a0a ]
+  [ immediate reg 0 accept ]
+netdev lkeg_884100cf0b549f9c75d265c6 from_pod 4 2
+  [ meta load protocol => reg 1 ]
+  [ cmp eq reg 1 0x00000008 ]
+  [ payload load 4b @ network header + 12 => reg 1 ]
+  [ cmp eq reg 1 0x04002a0a ]
+  [ payload load 4b @ network header + 16 => reg 1 ]
+  [ cmp eq reg 1 0x01002a0a ]
+  [ payload load 2b @ network header + 6 => reg 1 ]
+  [ bitwise reg 1 = ( reg 1 & 0x0000ff3f ) ^ 0x00000000 ]
+  [ cmp eq reg 1 0x00000000 ]
+  [ meta load l4proto => reg 1 ]
+  [ cmp eq reg 1 0x00000006 ]
+  [ payload load 2b @ transport header + 2 => reg 1 ]
+  [ lookup reg 1 set __set0 0x0 ]
+  [ immediate reg 1 0x1884100c ]
+  [ meta set mark with reg 1 ]
+  [ immediate reg 0 accept ]
+netdev lkeg_884100cf0b549f9c75d265c6 from_pod 5 4
+  [ meta load protocol => reg 1 ]
+  [ cmp eq reg 1 0x00000008 ]
+  [ payload load 4b @ network header + 12 => reg 1 ]
+  [ cmp eq reg 1 0x04002a0a ]
+  [ payload load 4b @ network header + 16 => reg 1 ]
+  [ cmp eq reg 1 0x01002a0a ]
+  [ payload load 2b @ network header + 6 => reg 1 ]
+  [ bitwise reg 1 = ( reg 1 & 0x0000ff3f ) ^ 0x00000000 ]
+  [ cmp eq reg 1 0x00000000 ]
+  [ meta load l4proto => reg 1 ]
+  [ cmp eq reg 1 0x00000011 ]
+  [ payload load 2b @ transport header + 2 => reg 1 ]
+  [ cmp eq reg 1 0x00003500 ]
+  [ immediate reg 1 0x1884100c ]
+  [ meta set mark with reg 1 ]
+  [ immediate reg 0 accept ]
+table netdev lkeg_884100cf0b549f9c75d265c6 {
+	chain from_pod {
+		type filter hook ingress device "lk3282158d65ae" priority -500; policy drop;
+		arp saddr ip 10.42.0.4 arp daddr ip 10.42.0.1 accept
+		ip saddr 10.42.0.4 ip daddr 10.42.0.1 ip frag-off & 0x3fff == 0x0 tcp dport { 53, 9443 } meta mark set 0x1884100c accept
+		ip saddr 10.42.0.4 ip daddr 10.42.0.1 ip frag-off & 0x3fff == 0x0 udp dport 53 meta mark set 0x1884100c accept
+	}
+}
+namespace private-client actual Pod network 10.42.0.3 name echo
+ordinary DNS resolves kubernetes.default.svc.cluster.local to 10.43.0.1
+control Pod reached 10.42.0.2 8080
+control Pod reached 10.43.0.11 8080
+control Pod reached 10.42.0.1 1053
+namespace actors-jobs actual Pod network 10.42.0.4 name agent-nft17-s6qkd
+UDP routed Pod received restricted NXDOMAIN for kubernetes.default.svc.cluster.local over 10.42.0.1:53
+TCP routed Pod received restricted NXDOMAIN for kubernetes.default.svc.cluster.local over 10.42.0.1:53
+routed Pod timed out as expected 10.42.0.2 8080
+routed Pod timed out as expected 10.43.0.11 8080
+routed Pod timed out as expected 10.42.0.1 1053
+gateway TCP refused, no listener installed
+Background Job deletion with UID and resourceVersion 2026-12-28T09:10:12Z
+API count Job 0 Pod 0 time 2026-12-28T09:10:42Z
+verify_host.runtime destroyed passed and sandbox nft tables absent
+remaining ServiceAccounts ['default']
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.ordinary.svc.cluster.local 10.43.0.11
+namespace ordinary actual Pod network 10.42.0.2 name echo
+DNS + independent HTTP 200 echo.private-client.svc.cluster.local 10.43.0.12
+API ok kube-system f104c001-80a8-4336-8b50-e27f644d6a04
+API count Job 0 Pod 0 time 2026-12-28T09:10:44Z
+verify_host.runtime destroyed passed and sandbox nft tables absent
+remaining ServiceAccounts ['default']
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.ordinary.svc.cluster.local 10.43.0.11
+namespace ordinary actual Pod network 10.42.0.2 name echo
+DNS + independent HTTP 200 echo.private-client.svc.cluster.local 10.43.0.12
+API ok kube-system f104c001-80a8-4336-8b50-e27f644d6a04

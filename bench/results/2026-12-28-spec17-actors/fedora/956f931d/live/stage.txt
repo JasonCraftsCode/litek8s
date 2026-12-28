@@ -1,0 +1,93 @@
+Mon Dec 28 09:10:51 UTC 2026
+actor 127.0.0.1:5117/actors@sha256:19b104c6405769af51a739aa9626d2cd6798bbc7f6fe25cf965bf35d77158e95 binary f988d653016a4e9939bff421c694ec19374bf0a9cbb04b631b3b6d4d03276d8e
+lookup 127.0.0.1:5117/worker@sha256:bd7ff47b76c8631953f28141d4250cd45a1e2fa170bf0c838844a46c83c4f204
+reserve 127.0.0.1:5117/worker@sha256:2b3d51af92b6632e39531874af7b8f84ea05e03a83eef4b2213a508e806ef3a1
+namespace private-client actual Pod network 10.42.0.3 name echo
+resolved management actors.actors-system.svc.cluster.local 10.43.0.13
+operator integrations 200
+profile management dispatch False permissions [] policy cel
+requester assignments 403
+unassigned requests 403
+missing client cert refused: SSLError
+namespace private-client actual Pod network 10.42.0.3 name echo
+operator ['v1alpha1', 'invitations'] 200
+owner ['v1alpha1', 'invitations'] 200
+operator ['v1alpha1', 'actors'] 202
+owner ['v1alpha1', 'ownership'] 200
+operator ['v1alpha1', 'actors'] 202
+owner ['v1alpha1', 'ownership'] 200
+operator ['v1alpha1', 'actors'] 202
+owner ['v1alpha1', 'ownership'] 200
+owner ['v1alpha1', 'integrations'] 200
+three synthetic actors independently accepted by test owner
+created ResourceQuota actor-capacity
+dedicated namespace image pin verified reserve
+bridge policy verified, pinned Agentgateway validation passed
+created ConfigMap actors-host-evidence
+created ValidatingWebhookConfiguration actors-runner-guard
+created ClusterRole actors-site-verifier
+created ClusterRoleBinding actors-site-verifier
+created Role actors-site-verifier
+created RoleBinding actors-site-verifier
+created Role actors-site-verifier
+created RoleBinding actors-site-verifier
+created Role actors-site-inspector
+created RoleBinding actors-site-inspector
+operator permissions, admission and dedicated test trust roots provisioned
+created Namespace actors-inventory
+created PersistentVolume spec17-inventory
+created Secret actors-inventory-tls
+created Secret actors-connector-tls
+created Secret actors-runner-tls
+created NetworkPolicy actors-inventory
+created Service inventory
+created ServiceAccount actors-inventory
+created ConfigMap actors-inventory
+created PersistentVolumeClaim actors-inventory
+created Deployment actors-inventory
+signer 708 exit None
+listener 752 exit None
+verified real bridge TLS and unauthenticated HTTP denial, restricted TCP/UDP DNS
+actors-inventory actors-inventory-cf9b46985-nkfb6 Running 10.42.0.6 [(True, 0, "{'running': {'startedAt': '2026-12-28T09:12:34Z'}}")]
+actors-system actors-coordinator-5d46fcc64-4jv28 Running 10.42.0.5 [(True, 0, "{'running': {'startedAt': '2026-12-28T09:11:54Z'}}")]
+ordinary echo Running 10.42.0.2 [(True, 0, "{'running': {'startedAt': '2026-12-28T09:09:55Z'}}")]
+private-client echo Running 10.42.0.3 [(True, 0, "{'running': {'startedAt': '2026-12-28T09:09:55Z'}}")]
+fenced coordinator
+updating Secret actors-coordinator-tls
+created Service actors-internal
+updating NetworkPolicy actors-coordinator
+updating ConfigMap actors-coordinator
+updating Deployment actors-coordinator
+created Role litek8s-actors-runner
+created RoleBinding litek8s-actors-runner
+created ClusterRole actors-enrolled-namespaces
+created ClusterRoleBinding actors-enrolled-namespaces
+created ServiceAccount litek8s-actors-runner
+created ConfigMap actors-runner
+created Deployment actors-runner
+created Service connector
+created NetworkPolicy actors-connector
+created NetworkPolicy actors-runner
+created ServiceAccount actors-connector
+created ConfigMap actors-connector
+created Deployment actors-connector
+signer alive True
+listener alive True
+actors-inventory actors-inventory-cf9b46985-nkfb6 Running 10.42.0.6 [(True, 0, "{'running': {'startedAt': '2026-12-28T09:12:34Z'}}")]
+actors-system actors-connector-78f764ddc7-pfcnk Running 10.42.0.9 [(True, 0, "{'running': {'startedAt': '2026-12-28T09:13:08Z'}}")]
+actors-system actors-coordinator-55f646c5cc-qz9ql Running 10.42.0.7 [(True, 0, "{'running': {'startedAt': '2026-12-28T09:13:07Z'}}")]
+actors-system actors-runner-79cf85cc68-8b5dj Running 10.42.0.8 [(True, 0, "{'running': {'startedAt': '2026-12-28T09:13:07Z'}}")]
+ordinary echo Running 10.42.0.2 [(True, 0, "{'running': {'startedAt': '2026-12-28T09:09:55Z'}}")]
+private-client echo Running 10.42.0.3 [(True, 0, "{'running': {'startedAt': '2026-12-28T09:09:55Z'}}")]
+actors-internal.actors-system.svc 10.43.0.15
+connector.actors-system.svc 10.43.0.16
+inventory.actors-inventory.svc 10.43.0.14
+control False
+verifier 926 exit None
+verifier 200
+['cursor', 'items']
+namespace private-client actual Pod network 10.42.0.3 name echo
+operator ['v1alpha1', 'integrations'] 200
+profile trusted-http dispatch True permissions ['runner:Jobs', 'runner:ServiceAccounts', 'runner:SelfSubjectAccessReview', 'verifier:assignedPod']
+requester ['v1alpha1', 'assignments'] 403
+unassigned ['v1alpha1', 'requests'] 403

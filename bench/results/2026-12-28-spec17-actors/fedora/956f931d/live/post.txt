@@ -1,0 +1,16 @@
+actors-system retained encrypted Bound PVC, PV Retain
+actors-inventory retained encrypted Bound PVC, PV Retain
+private deployment, pod, service, policy and two sentinel pods unchanged, no restarts 1798449658 33cb4b728e4dd9fcab602cd2275fb8826d4d8badcfd5eba19494f68cfe000b19
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.private-echo.svc.cluster.local 10.43.0.17
+namespace private-client actual Pod network 10.42.0.3 name echo
+DNS + independent HTTP 200 echo.ordinary.svc.cluster.local 10.43.0.11
+namespace ordinary actual Pod network 10.42.0.2 name echo
+DNS + independent HTTP 200 echo.private-client.svc.cluster.local 10.43.0.12
+API ok kube-system f104c001-80a8-4336-8b50-e27f644d6a04
+API on original cluster healthy, operator and application resources removed, encrypted PVCs and namespaces retained
+denied create jobs system:serviceaccount:actors-system:litek8s-actors-runner
+denied create serviceaccounts system:serviceaccount:actors-system:litek8s-actors-runner
+denied get pods actors-site-verifier
+denied list pods actors-site-inspector
+no residual sandbox tables, egress startup config unchanged, webhook and signer ports closed

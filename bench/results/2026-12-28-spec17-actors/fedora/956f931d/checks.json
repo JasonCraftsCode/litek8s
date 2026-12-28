@@ -1,0 +1,164 @@
+{
+  "73ff7d10": {
+    "sourceSha256": "6b88c84bd1df44fe4c38d03280aa54af5666b319e34bdd6d165c8d2b321d27b9",
+    "files": 192,
+    "deltaSha256": "d61247d0b82b4c653fd927390abf7715ea0fae3c92f486e040a7236f8caf480d",
+    "checks": {
+      "tests-retry": {
+        "exit": 0,
+        "passed": 201,
+        "failed": 0,
+        "ignored": 0
+      },
+      "gateway": {
+        "exit": 101,
+        "passed": 10,
+        "failed": 1,
+        "ignored": 0,
+        "failure": "agentgateway::real_gateway_to_private_inventory, HTTP status server error (503 Service Unavailable) on loopback /v1alpha1/mcp"
+      },
+      "gateway-retry": {
+        "exit": 0,
+        "passed": 11,
+        "failed": 0,
+        "ignored": 0
+      },
+      "accounting-release-retry": {
+        "exit": 0
+      },
+      "accounting-workload": {
+        "exit": 0
+      }
+    },
+    "binaries": {
+      "accounting-bench": "c2d63d6ddfa349b2e892b5cfc42108065907201285d10616393e6f39f40fce32"
+    }
+  },
+  "1193e8bb": {
+    "sourceSha256": "00314d3f0d3c37da673fac62f733b9278a995c5e5ee2798659521cbf7fa17157",
+    "files": 202,
+    "deltaSha256": "eaaa53695d8e0d5710e86c16943553b9822361bd0bb02fd1d27089058a3f8919",
+    "checks": {
+      "build": {
+        "exit": 0
+      },
+      "tests": {
+        "exit": 0,
+        "passed": 210,
+        "failed": 0,
+        "ignored": 0
+      },
+      "gateway": {
+        "exit": 0,
+        "passed": 12,
+        "failed": 0,
+        "ignored": 0
+      },
+      "test-repository": {
+        "exit": 0,
+        "count": 4,
+        "seconds": 12.976,
+        "deliberateDenials": [
+          "wrong_build_release",
+          "changed_host_observation"
+        ]
+      },
+      "test-trial": {
+        "exit": 0,
+        "count": 5,
+        "seconds": 0.477
+      },
+      "test-resources": {
+        "exit": 0,
+        "count": 2,
+        "seconds": 0.213
+      },
+      "site-tests": {
+        "exit": 0,
+        "count": 18,
+        "seconds": 0.022
+      }
+    },
+    "binaries": {
+      "litek8s-actors": "88795cb0f6c338893d6301fa161724934dfd43040e04aa9ddc47f14a02b3dc48"
+    }
+  },
+  "1f837a9f": {
+    "sourceSha256": "820b6fd5720efba6f331b872c0de98ec087a9d574751aad802dfd3ee04d840df",
+    "files": 202,
+    "deltaSha256": "dbb149a7de42062c2cf014f9a1da04eda263353338248ed12874bb998bf26f91",
+    "checks": {
+      "build": {
+        "exit": 0
+      }
+    },
+    "binaries": {
+      "litek8s-actors": "8b919d8ee40859a632cae139b6270c704a32a4a78e7afef110b7b46878de27e3",
+      "site-verifier": "579fee13b232ccb4c4916bc5699e14b7a729bb189394098cfa87a2ec35abd0f9"
+    }
+  },
+  "956f931d": {
+    "sourceSha256": "147cf02c5283bed2d746e52364fda21d7a281cadbc73cc871309362382307042",
+    "files": 204,
+    "deltaSha256": "8a5c61f2cf0aafbafb49df9ee6fd0b463af8930aaab16284465be62959c66f5d",
+    "checks": {
+      "build": {
+        "exit": 0
+      },
+      "release": {
+        "exit": 0
+      },
+      "tests": {
+        "exit": 101,
+        "passed": 178,
+        "failed": 1,
+        "ignored": 0,
+        "failure": "pilot::repository::tests::wrong_head_and_exhausted_ceiling_block_pull_request, start_pinned_git, Text file busy (os error 26)"
+      },
+      "tests-retry": {
+        "exit": 101,
+        "passed": 178,
+        "failed": 1,
+        "ignored": 0,
+        "failure": "pilot::repository::tests::wrong_head_and_exhausted_ceiling_block_pull_request, start_pinned_git, Text file busy (os error 26)"
+      },
+      "isolated": {
+        "exit": 0,
+        "passed": 1,
+        "filtered": 178,
+        "failed": 0
+      },
+      "gateway": {
+        "exit": 0,
+        "passed": 12,
+        "failed": 0,
+        "ignored": 0
+      },
+      "serial": {
+        "exit": 0,
+        "passed": 220,
+        "failed": 0,
+        "ignored": 0
+      },
+      "default-after-serial": {
+        "exit": 0,
+        "passed": 220,
+        "failed": 0,
+        "ignored": 0
+      },
+      "lifecycle": {
+        "exit": 0
+      },
+      "site-tests": {
+        "exit": 0,
+        "count": 21,
+        "seconds": 0.023
+      }
+    },
+    "binaries": {
+      "litek8s-actors": "f988d653016a4e9939bff421c694ec19374bf0a9cbb04b631b3b6d4d03276d8e",
+      "site-verifier": "ab2fcecd5cff4c544ec800ba048192079e9b1e0d10f9fddcf1b037084f2fa808",
+      "litek8s-actors-release": "51c26426974ac178dfa8669aa6689b9c75745ffce2fcc90fe3abcc22849bc315"
+    }
+  }
+}

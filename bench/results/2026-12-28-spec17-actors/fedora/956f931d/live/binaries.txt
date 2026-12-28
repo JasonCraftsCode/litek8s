@@ -1,0 +1,6 @@
+333541afaab9ea3e75d210a68daba3f0d67dd4267a605f05b4ff58288c1368eb  root/fixture/verify_host.py
+16cf9bcfbf14970b8f6320e7a19154d0181636fde908345ce86d2ef877e90922  root/usr/bin/litek8s
+f988d653016a4e9939bff421c694ec19374bf0a9cbb04b631b3b6d4d03276d8e  root/usr/bin/litek8s-actors
+c327557a4ad3cf0b94177266c830fae5a4308233446777659e94c0589bb505a2  root/usr/bin/nft
+ab2fcecd5cff4c544ec800ba048192079e9b1e0d10f9fddcf1b037084f2fa808  root/usr/bin/site-verifier
+69ed119d794b772eaeab84e7384043a8557c3b336c7a1988284ad682549bb191  root/usr/bin/agentgateway-linux-amd64
