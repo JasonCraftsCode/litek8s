@@ -377,6 +377,67 @@ def exercise(t, internal, public, containers, endpoint):
                 localReceipts=len(receipts), revoked=True, stopVerified=True, reviewedRelease=True, auditActions=actions)
 
 
+
+def reconstruct(t, public):
+    args = [t.binary.with_name("timeline"), "--evidence", "snapshot.json",
+            "--tenant", "shop-8", "--public-key", public]
+    raw = subprocess.run(args, cwd=t.root, env=t.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         check=True, timeout=8).stdout
+    require(not any(v in raw for v in (b"private-transfer", b"synthetic-secret", b"restrictedLead")),
+            "unredacted reconstruction")
+    return json.loads(raw)
+
+
+def recovery(binary):
+    """Loss of required telemetry suspends automatic action. Only fresh facts rearm the rule."""
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Trial(binary, Path(tmp).resolve())
+        internal, public = configure(t)
+        with notices(t, public), coordinator(t):
+            (west, east), _ = active(t, internal, False)
+            def send(i, marker=None):
+                event = signal(west, i, "monitoring" if marker else "denials", marker or "transferBlocked")
+                return internal.request("verifier", "events", event)
+            send(1, "sourceLost")
+            for i in (2, 3, 4):
+                send(i)
+            require(not t.request("lee", "requests").get("incidents"), "hold during loss of evidence")
+            export(t)
+            publish(t, "health", 1)
+            publish(t, "oversight", 0)
+            send(5, "resynchronized")
+            send(6)
+            send(7)
+            require(not t.request("lee", "requests").get("incidents"), "stale denials counted")
+            send(8)
+            item, = t.request("lee", "requests")["incidents"]
+            require(item["count"] == 3 and item["workload"] == "ready", "missed fresh threshold")
+            path = "requests/" + item["episode"] + "/decisions"
+            correction = dict(decision="resolveOversight", reason="false_positive", digest=item["digest"],
+                              revision=item["revision"])
+            t.request("watch", path, correction, 403)
+            t.request("lee", path, dict(correction, digest="0" * 64), 403)
+            release = t.request("lee", path, correction)
+            require(not release["resumed"] and release["status"] == "resolved", "unsafe override")
+            t.request("lee", path, correction, 403)
+            send(9)
+            require(not t.request("lee", "requests").get("incidents"), "old window caused false alarm")
+            jobs = internal.request("runner", "assignments")["items"]
+            require(east in jobs and west in jobs and len(jobs) == 2, "override changed unrelated grants")
+            export(t)
+            publish(t, "health", 1)
+            publish(t, "health", 0)
+            with sqlite3.connect(t.root / "health.db") as db:
+                require(db.execute("SELECT count(*),count(DISTINCT deliveryRef) FROM receipts").fetchone() == (2, 1),
+                        "restoration failed to close original health episode")
+        report = reconstruct(t, public)
+        gap, = report["gaps"]
+        hold, = report["holds"]
+        require(gap["resynchronized"] and not report["complete"] and not hold["active"] and
+                hold["override"] == "false_positive" and not hold["verified"], "incorrect recovery evidence")
+        return dict(missedThresholds=0, unexpectedHolds=0, healthEpisodes=1, independentOverride=True,
+                    historicalGapVisible=True)
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
@@ -387,18 +448,13 @@ def main():
         internal, public = configure(t)
         with notices(t, public) as endpoint, coordinator(t):
             report = exercise(t, internal, public, args.containers, endpoint)
-        args = [t.binary.with_name("timeline"), "--evidence", "snapshot.json",
-                "--tenant", "shop-8", "--public-key", public]
-        raw = subprocess.run(args, cwd=t.root, env=t.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             check=True, timeout=8).stdout
-        timeline = json.loads(raw)
+        timeline = reconstruct(t, public)
         hold, = timeline["holds"]
         require(not hold["active"] and hold["verified"] and hold["stop"] == "verified"
                 and hold["override"] == "verified_cleanup", "lost override")
         require(not timeline["complete"] and timeline["notifications"] and
                 all(n["delivery"] == "unverified" for n in timeline["notifications"]), "inferred delivery")
-        require(not any(v in raw for v in (b"private-transfer", b"synthetic-secret", b"restrictedLead")),
-                "unredacted reconstruction")
+        report["recovery"] = recovery(t.binary)
         report.update(offlineReconstruction=True, inferredDelivery=False)
         print(json.dumps(report), flush=True)
 
