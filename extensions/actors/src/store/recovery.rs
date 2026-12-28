@@ -57,7 +57,7 @@ fn check_link(tenant: &str, position: usize, previous: &str, event: &Value) -> R
     digest(event)
 }
 
-fn read_audit(db: &Connection, tenant: &str) -> Result<(Vec<Value>, String)> {
+pub(super) fn read_audit(db: &Connection, tenant: &str) -> Result<(Vec<Value>, String)> {
     let mut stmt = db.prepare(
         "SELECT position,previous,digest,payload FROM audit WHERE tenant=?1 ORDER BY position",
     )?;
@@ -121,7 +121,7 @@ impl Evidence {
 // An allow-list for schema 2. Only these columns cross the trust boundary,
 // and the destination tenant is always supplied by the operator. Replay
 // attempt_events *after* the trigger on actor_attempts has run.
-const TABLES: &[(&str, &str)] = &[
+pub(super) const TABLES: &[(&str, &str)] = &[
     (
         "operations",
         "id,scope,request_key,subject,attempt,state,data",
@@ -377,7 +377,7 @@ impl Custody {
                     activated: None,
                     vault: None,
                 };
-                archive.check_state(&site)?;
+                check_state(&site, &archive.evidence.events)?;
                 reconcile(&site, inventory, start.clone())?;
                 site.event(
                     "recovered",
@@ -406,6 +406,78 @@ impl Custody {
             })
             .context("recovery hold")
     }
+}
+
+// Catch a damaged source, e.g. a missing hold on an unsent claim.
+// Inventory alone cannot reveal a missing row for that operation.
+pub(super) fn check_state(site: &Site<'_>, events: &[Value]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    let mut children = BTreeSet::new();
+    let mut authority_checked = false;
+    for event in events.iter().rev() {
+        let entry = &event["evidence"];
+        if !authority_checked && event["kind"] == "authority" {
+            ensure!(
+                entry["factsDigest"] == digest(&site.a)?,
+                "authority history gap"
+            );
+            authority_checked = true;
+        }
+        if matches!(
+            event["kind"].as_str(),
+            Some("childLifecycle" | "childSettled")
+        ) && !entry["childAccounting"].is_null()
+        {
+            let record = &entry["childAccounting"];
+            let id = record["child"].as_str().context("missing child id")?;
+            if children.insert(id) {
+                ensure!(
+                    *record == site.child_accounting(id)?,
+                    "child reservation history gap"
+                );
+            }
+        }
+        if entry["balances"].is_null() {
+            continue;
+        }
+        let id = entry["operation"]
+            .as_str()
+            .context("missing audited operation")?;
+        if seen.insert(id) {
+            let op = site.get(id)?;
+            ensure!(
+                op.id == id
+                    && entry["digest"] == op.digest
+                    && digest(&op.intent)? == op.digest
+                    && entry["revision"] == op.revision
+                    && entry["status"] == op.status
+                    && entry["review"] == json!(op.vote)
+                    && entry
+                        .get("priorReviews")
+                        .cloned()
+                        .unwrap_or_else(|| json!([]))
+                        == json!(op.prior_reviews)
+                    && entry["balances"] == site.balance(id)?,
+                "operation or ledger history gap"
+            );
+        }
+    }
+    let count: i64 = site.db.query_row(
+        "SELECT count(*) FROM operations WHERE tenant=?1",
+        [&site.a.tenant],
+        |r| r.get(0),
+    )?;
+    ensure!(count == i64::try_from(seen.len())?, "unaudited operation");
+    let child_count: i64 = site.db.query_row(
+        "SELECT count(*) FROM child_instances WHERE tenant=?1",
+        [&site.a.tenant],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        child_count == i64::try_from(children.len())?,
+        "unaudited child"
+    );
+    Ok(())
 }
 
 impl Archive {
@@ -448,73 +520,6 @@ impl Archive {
             "authority changed, inactive or stale"
         );
         live.graph.validate(SUPPORT)
-    }
-
-    // Catch a damaged source, e.g. a missing hold on an unsent claim.
-    // Inventory alone cannot reveal a missing row for that operation.
-    fn check_state(&self, site: &Site<'_>) -> Result<()> {
-        let mut seen = BTreeSet::new();
-        let mut children = BTreeSet::new();
-        let mut authority_checked = false;
-        for event in self.evidence.events.iter().rev() {
-            let entry = &event["evidence"];
-            if !authority_checked && event["kind"] == "authority" {
-                ensure!(
-                    entry["factsDigest"] == digest(&site.a)?,
-                    "authority history gap"
-                );
-                authority_checked = true;
-            }
-            if matches!(
-                event["kind"].as_str(),
-                Some("childLifecycle" | "childSettled")
-            ) && !entry["childAccounting"].is_null()
-            {
-                let record = &entry["childAccounting"];
-                let id = record["child"].as_str().context("missing child id")?;
-                if children.insert(id) {
-                    ensure!(
-                        *record == site.child_accounting(id)?,
-                        "child reservation history gap"
-                    );
-                }
-            }
-            if entry["balances"].is_null() {
-                continue;
-            }
-            let id = entry["operation"]
-                .as_str()
-                .context("missing audited operation")?;
-            if seen.insert(id) {
-                let op = site.get(id)?;
-                ensure!(
-                    op.id == id
-                        && entry["digest"] == op.digest
-                        && digest(&op.intent)? == op.digest
-                        && entry["revision"] == op.revision
-                        && entry["status"] == op.status
-                        && entry["review"] == json!(op.vote)
-                        && entry["balances"] == site.balance(id)?,
-                    "operation or ledger history gap"
-                );
-            }
-        }
-        let count: i64 = site.db.query_row(
-            "SELECT count(*) FROM operations WHERE tenant=?1",
-            [&site.a.tenant],
-            |r| r.get(0),
-        )?;
-        ensure!(count == i64::try_from(seen.len())?, "unaudited operation");
-        let child_count: i64 = site.db.query_row(
-            "SELECT count(*) FROM child_instances WHERE tenant=?1",
-            [&site.a.tenant],
-            |r| r.get(0),
-        )?;
-        ensure!(
-            child_count == i64::try_from(children.len())?,
-            "unaudited child"
-        );
-        Ok(())
     }
 
     fn extend_audit(&self, db: &Connection, tenant: &str) -> Result<()> {
