@@ -1,0 +1,364 @@
+//! Private coordinator transport. Authentication is independent of the
+//! journal. The provided handler must still authorize every operation and
+//! scope all lookups to the resolved caller.
+
+mod access;
+mod json;
+mod tls;
+
+use access::Purpose;
+pub(crate) use json::object as parse_object;
+
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json, Router,
+    body::{Body, to_bytes},
+    extract::{Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header, uri::Authority},
+    response::{IntoResponse, Response},
+};
+use rustls::pki_types::CertificateDer;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::{net::TcpListener, sync::Semaphore, time::timeout};
+
+pub use crate::identity::Caller;
+use crate::identity::{Directory, Identity, now};
+
+const BODY_LIMIT: usize = 64 * 1024;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(7);
+type Handler = dyn Fn(Caller, &str, &str, Value) -> Result<(u16, Value)> + Send + Sync;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Config {
+    #[serde(default)]
+    purpose: Purpose,
+    listen: SocketAddr,
+    internal_listen: Option<SocketAddr>,
+    server_cert: PathBuf,
+    server_key: PathBuf,
+    client_ca: PathBuf,
+    allowed_hosts: Vec<String>,
+    allowed_origins: Vec<String>,
+    enrollment_db: Option<PathBuf>,
+    identities: Vec<Identity>,
+}
+
+fn valid_authority(value: &str) -> bool {
+    value.parse::<Authority>().is_ok_and(|a| {
+        !a.host().is_empty()
+            && !value.contains(['@', '*', ',', '%'])
+            && (value == a.host() || a.port_u16().is_some_and(|port| port != 0))
+    })
+}
+
+impl Config {
+    fn load(path: &Path) -> Result<Self> {
+        let mut config: Self = serde_json::from_slice(
+            &std::fs::read(path).context("read actor transport configuration")?,
+        )
+        .context("parse actor transport configuration")?;
+        ensure!(
+            Some(config.listen) != config.internal_listen,
+            "internal listener must be separate"
+        );
+        ensure!(
+            !config.allowed_hosts.is_empty()
+                && config.allowed_hosts.iter().all(|h| valid_authority(h)),
+            "invalid actor hosts"
+        );
+        ensure!(
+            config
+                .allowed_origins
+                .iter()
+                .all(|o| o.strip_prefix("https://").is_some_and(valid_authority)),
+            "expected exact HTTPS origins"
+        );
+        let base = path.parent().context("expected a configuration file")?;
+        if config.purpose == Purpose::Management {
+            ensure!(
+                config.enrollment_db.is_some(),
+                "management requires an enrollment database"
+            );
+        } else {
+            ensure!(
+                config.internal_listen.is_none()
+                    && config.enrollment_db.is_none()
+                    && config.allowed_origins.is_empty(),
+                "service listeners cannot enable management or browser access"
+            );
+        }
+        for file in [
+            &mut config.server_cert,
+            &mut config.server_key,
+            &mut config.client_ca,
+        ]
+        .into_iter()
+        .chain(config.enrollment_db.iter_mut())
+        {
+            ensure!(
+                !file.as_os_str().is_empty(),
+                "empty actor configuration path"
+            );
+            *file = base.join(&*file);
+        }
+        Ok(config)
+    }
+
+    fn app(self, handler: Arc<Handler>) -> Result<Arc<App>> {
+        Ok(Arc::new(App {
+            purpose: self.purpose,
+            hosts: self.allowed_hosts,
+            origins: self.allowed_origins,
+            directory: Directory::open(self.identities, self.enrollment_db.as_deref())?,
+            handler,
+            normal: Arc::new(Semaphore::new(16)),
+            recovery: Arc::new(Semaphore::new(4)),
+        }))
+    }
+
+    async fn run(self, listener: TcpListener, handler: Arc<Handler>) -> Result<()> {
+        let tls = tls::acceptor(&self.client_ca, &self.server_cert, &self.server_key)?;
+        let internal = self.internal_listen;
+        let app = self.app(handler)?;
+        let management = tls::listen(listener, tls.clone(), app.routes(app.purpose));
+        if let Some(addr) = internal {
+            let private = TcpListener::bind(addr)
+                .await
+                .context("bind actor internal listener")?;
+            tokio::try_join!(
+                management,
+                tls::listen(private, tls, app.routes(Purpose::Internal))
+            )?;
+        } else {
+            management.await?;
+        }
+        Ok(())
+    }
+}
+
+pub async fn serve(
+    config: &Path,
+    handler: impl Fn(Caller, &str, &str, Value) -> Result<(u16, Value)> + Send + Sync + 'static,
+) -> Result<()> {
+    let config = Config::load(config)?;
+    let listener = TcpListener::bind(config.listen)
+        .await
+        .context("bind actor HTTPS listener")?;
+    config.run(listener, Arc::new(handler)).await
+}
+
+/// Use a pre-bound management socket, e.g. an ephemeral loopback port in tests.
+pub async fn serve_on(
+    listener: TcpListener,
+    config: &Path,
+    handler: impl Fn(Caller, &str, &str, Value) -> Result<(u16, Value)> + Send + Sync + 'static,
+) -> Result<()> {
+    Config::load(config)?.run(listener, Arc::new(handler)).await
+}
+
+/// Build the management routes without opening a socket. The embedding TLS
+/// acceptor must attach a verified client leaf as a `CertificateDer<'static>`
+/// request extension. Missing certificates never reach the handler.
+pub fn router(
+    config: &Path,
+    handler: impl Fn(Caller, &str, &str, Value) -> Result<(u16, Value)> + Send + Sync + 'static,
+) -> Result<Router> {
+    let app = Config::load(config)?.app(Arc::new(handler))?;
+    Ok(app.routes(app.purpose))
+}
+
+pub(crate) struct App {
+    purpose: Purpose,
+    pub(crate) hosts: Vec<String>,
+    pub(crate) origins: Vec<String>,
+    directory: Directory,
+    handler: Arc<Handler>,
+    normal: Arc<Semaphore>,
+    recovery: Arc<Semaphore>,
+}
+
+impl App {
+    fn routes(self: &Arc<Self>, purpose: Purpose) -> Router {
+        Router::new()
+            .fallback(entry)
+            .with_state((self.clone(), purpose))
+    }
+}
+
+pub(crate) type Reply = (StatusCode, Value);
+
+fn correlation_id() -> String {
+    let mut id = [0; 16];
+    if getrandom::fill(&mut id).is_ok() {
+        hex::encode(id)
+    } else {
+        "unavailable".into()
+    }
+}
+
+pub(crate) fn error(status: StatusCode, reason: &str) -> Reply {
+    (
+        status,
+        json!({"reason":reason, "correlationId":correlation_id()}),
+    )
+}
+
+fn forbidden() -> Reply {
+    error(StatusCode::FORBIDDEN, "forbidden")
+}
+
+fn unavailable() -> Reply {
+    error(StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+}
+
+fn response((status, value): Reply) -> Response {
+    (status, Json(value)).into_response()
+}
+
+async fn entry(State((app, purpose)): State<(Arc<App>, Purpose)>, request: Request) -> Response {
+    let mut res = match timeout(REQUEST_TIMEOUT, route(app, purpose, request)).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(reply)) => response(reply),
+        Err(_) => response(unavailable()),
+    };
+    // Both REST JSON and stateless MCP responses have a known size. Never
+    // stream an unbounded handler result or a live session to a slow peer.
+    if !hyper::body::Body::size_hint(res.body())
+        .upper()
+        .is_some_and(|n| n <= 1024 * 1024)
+    {
+        res = response(error(StatusCode::SERVICE_UNAVAILABLE, "response_limit"));
+    }
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+fn check_headers(app: &App, headers: &HeaderMap, mcp: bool) -> Result<(), Reply> {
+    let exact = |name, allowed: &[String]| {
+        let mut values = headers.get_all(name).iter();
+        values
+            .next()
+            .is_some_and(|v| allowed.iter().any(|a| a.as_bytes() == v.as_bytes()))
+            && values.next().is_none()
+    };
+    if !exact(header::HOST, &app.hosts)
+        || ((mcp || headers.contains_key(header::ORIGIN)) && !exact(header::ORIGIN, &app.origins))
+        || headers.keys().any(|name| {
+            let key = name.as_str();
+            key.starts_with("x-")
+                || key.starts_with("impersonate-")
+                || matches!(
+                    key,
+                    "authorization"
+                        | "proxy-authorization"
+                        | "forwarded"
+                        | "cookie"
+                        | "mcp-session-id"
+                )
+        })
+    {
+        return Err(forbidden());
+    }
+    if headers.contains_key(header::CONTENT_ENCODING)
+        || headers.get_all(header::CONTENT_TYPE).iter().count() > 1
+        || headers.get_all("mcp-protocol-version").iter().count() > 1
+    {
+        return Err(error(StatusCode::BAD_REQUEST, "invalid_headers"));
+    }
+    Ok(())
+}
+
+async fn route(app: Arc<App>, purpose: Purpose, request: Request) -> Result<Response, Reply> {
+    let (parts, body) = request.into_parts();
+    let path = parts.uri.path();
+    let mcp = path == "/mcp";
+    check_headers(&app, &parts.headers, mcp)?;
+    let leaf = parts
+        .extensions
+        .get::<CertificateDer<'static>>()
+        .ok_or_else(forbidden)?;
+    let caller = app
+        .directory
+        .resolve(leaf.as_ref(), now().map_err(|_| unavailable())?)
+        .ok_or_else(forbidden)?;
+    if parts.uri.authority().is_some() {
+        return Err(error(StatusCode::BAD_REQUEST, "invalid_target"));
+    }
+    let query = match parts.uri.query() {
+        None => json!({}),
+        Some(raw) if parts.method == Method::GET && path == "/v1alpha1/events" => {
+            let cursor = raw
+                .strip_prefix("cursor=")
+                .filter(|n| n.bytes().all(|c| c.is_ascii_digit()))
+                .and_then(|n| n.parse::<i64>().ok())
+                .ok_or_else(|| error(StatusCode::BAD_REQUEST, "invalid_cursor"))?;
+            json!({"cursor":cursor})
+        }
+        Some(_) => return Err(error(StatusCode::BAD_REQUEST, "invalid_target")),
+    };
+    if mcp {
+        if purpose != Purpose::Management
+            || !app.directory.enabled(&caller)
+            || !crate::mcp::authorized(&caller)
+        {
+            return Err(forbidden());
+        }
+        if parts.method != Method::POST {
+            return Ok((StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response());
+        }
+    } else if !access::allowed(purpose, &caller, parts.method.as_str(), path) {
+        return Err(forbidden());
+    }
+    let bytes = to_bytes(body, BODY_LIMIT)
+        .await
+        .map_err(|_| error(StatusCode::PAYLOAD_TOO_LARGE, "body_limit"))?;
+    let value = if parts.method == Method::POST {
+        let mime = parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        if !mime
+            .split(';')
+            .next()
+            .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"))
+        {
+            return Err(error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "json_required"));
+        }
+        parse_object(&bytes).map_err(|_| error(StatusCode::BAD_REQUEST, "invalid_json"))?
+    } else if bytes.is_empty() {
+        query
+    } else {
+        return Err(error(StatusCode::BAD_REQUEST, "unexpected_body"));
+    };
+    if mcp {
+        return crate::mcp::handle(
+            app,
+            caller,
+            Request::from_parts(parts, Body::from(bytes)),
+            value,
+        )
+        .await;
+    }
+    Ok(response(
+        app.dispatch(purpose, leaf.clone(), parts.method.as_str(), path, value)
+            .await,
+    ))
+}
+
+pub(crate) fn valid_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}
