@@ -1694,8 +1694,12 @@ mod tests {
     }
 
     fn claim_and_volume(api: &ApiState, mode: &str) -> anyhow::Result<(Value, Value)> {
+        named_claim_and_volume(api, mode, "data", "disk")
+    }
+
+    fn named_claim_and_volume(api: &ApiState, mode: &str, name: &str, disk: &str) -> anyhow::Result<(Value, Value)> {
         let claim = api.create_object("", "persistentvolumeclaims", Some("default"), json!({
-            "metadata": {"name": "data"},
+            "metadata": {"name": name},
             "spec": {"storageClassName": "", "accessModes": [mode], "resources": {"requests": {"storage": "1Gi"}}}
         }))?;
         let pv = api.create_object(
@@ -1704,16 +1708,16 @@ mod tests {
             None,
             json!({
                 "metadata": {
-                    "name": "disk",
+                    "name": disk,
                     "annotations": {"pv.kubernetes.io/provisioned-by": "test.csi"},
                     "finalizers": ["external-provisioner.volume.kubernetes.io/finalizer"]
                 },
                 "spec": {
-                    "claimRef": {"name": "data", "namespace": "default", "uid": util::uid(&claim)},
+                    "claimRef": {"name": name, "namespace": "default", "uid": util::uid(&claim)},
                     "accessModes": [mode],
                     "capacity": {"storage": "1Gi"},
                     "persistentVolumeReclaimPolicy": "Delete",
-                    "csi": {"driver": "test.csi", "volumeHandle": "volume"}
+                    "csi": {"driver": "test.csi", "volumeHandle": disk}
                 }
             }),
         )?;
@@ -2215,6 +2219,180 @@ mod tests {
             api.get_object("", "persistentvolumeclaims", "default", "data")
                 .is_none()
         );
+        Ok(())
+    }
+
+    fn exclusive_volume_fixture() -> anyhow::Result<ApiState> {
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.test_enable_csi();
+        let (claim, pv) = claim_and_volume(&api, "ReadWriteOncePod")?;
+        bind(&api, &claim, pv)?;
+        node_and_driver(&api, "work")?;
+        let node = api.get_object("", "nodes", "", "work").unwrap();
+        util::write_status(&api, "", "nodes", &node, json!({"conditions": [{"type": "Ready", "status": "True"}]}))?;
+        Ok(api)
+    }
+
+    fn exclusive_consumer_spec(claims: &[&str]) -> Value {
+        let volumes: Vec<_> = claims.iter().map(|name| {
+            json!({"name": name, "persistentVolumeClaim": {"claimName": name}})
+        }).collect();
+        json!({"containers": [{"name": "app", "image": "busybox"}], "volumes": volumes})
+    }
+
+    #[test]
+    fn exclusive_volume_preemption_waits_for_cleanup_and_spares_unrelated_pods() -> anyhow::Result<()> {
+        use super::super::scheduler::{Outcome, schedule};
+        let api = exclusive_volume_fixture()?;
+        api.create_object("scheduling.k8s.io", "priorityclasses", None, json!({
+            "metadata": {"name": "urgent"}, "value": 1000
+        }))?;
+        api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "unrelated"},
+            "spec": {"nodeName": "work", "priority": -1, "containers": [{"name": "app", "image": "busybox"}]}
+        }))?;
+        let create = |name, class| {
+            let mut spec = exclusive_consumer_spec(&["data"]);
+            spec["priorityClassName"] = json!(class);
+            api.create_object("", "pods", Some("default"), json!({"metadata": {"name": name}, "spec": spec}))
+        };
+        let get = |name| api.get_object("", "pods", "default", name).unwrap();
+        let owner = create("owner", "")?;
+        assert!(matches!(schedule(&api, "default", "owner")?, Outcome::Done));
+        reconcile_volume(&api, "disk")?;
+        assert!(pod_protected(&get("owner")));
+        let high = create("high", "urgent")?;
+        assert!(matches!(schedule(&api, "default", "high")?, Outcome::Unschedulable));
+        assert_eq!(s(&get("high"), "/status/nominatedNodeName"), "work");
+        assert!(util::is_deleting(&get("owner")));
+        assert_eq!(util::condition(&get("owner"), "DisruptionTarget").unwrap()["reason"], "PreemptionByScheduler");
+        api.finish_pod_deletion("work", "default", "owner", &util::uid(&owner), false, false);
+        reconcile_volume(&api, "disk")?;
+        assert!(matches!(schedule(&api, "default", "high")?, Outcome::Unschedulable));
+        assert!(s(&get("high"), "/spec/nodeName").is_empty());
+        assert_eq!(exclusive_consumer(&api.get_object("", "persistentvolumes", "", "disk").unwrap()), util::uid(&owner));
+        assert!(util::is_active(&get("unrelated")));
+
+        api.finish_pod_deletion("work", "default", "owner", &util::uid(&owner), true, false);
+        assert!(api.get_object("", "pods", "default", "owner").is_none());
+        reconcile_volume(&api, "disk")?;
+        create("owner", "")?;
+        assert!(matches!(schedule(&api, "default", "owner")?, Outcome::Unschedulable));
+        create("equal", "urgent")?;
+        assert!(matches!(schedule(&api, "default", "equal")?, Outcome::Unschedulable));
+        assert!(s(&get("equal"), "/status/nominatedNodeName").is_empty());
+        assert!(matches!(schedule(&api, "default", "high")?, Outcome::Done));
+        reconcile_volume(&api, "disk")?;
+        assert_eq!(exclusive_consumer(&api.get_object("", "persistentvolumes", "", "disk").unwrap()), util::uid(&high));
+        assert!(matches!(schedule(&api, "default", "owner")?, Outcome::Unschedulable));
+        assert!(util::is_active(&get("high")));
+        api.delete_named("", "pods", "default", "high")?;
+        api.finish_pod_deletion("work", "default", "high", &util::uid(&high), true, false);
+        reconcile_volume(&api, "disk")?;
+        assert!(matches!(schedule(&api, "default", "owner")?, Outcome::Done));
+        Ok(())
+    }
+
+    #[test]
+    fn exclusive_volume_preemption_requires_an_eligible_consumer_and_node() -> anyhow::Result<()> {
+        use super::super::{dra, scheduler::{Outcome, schedule}};
+        let mut api = exclusive_volume_fixture()?;
+        api.enable_dra_for_test();
+        api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "owner"}, "spec": exclusive_consumer_spec(&["data"])
+        }))?;
+        assert!(matches!(schedule(&api, "default", "owner")?, Outcome::Done));
+        reconcile_volume(&api, "disk")?;
+        let check = |name, overrides: Value| -> anyhow::Result<()> {
+            let mut spec = exclusive_consumer_spec(&["data"]);
+            spec["priority"] = json!(10);
+            spec.as_object_mut().unwrap().extend(overrides.as_object().unwrap().clone());
+            api.create_object("", "pods", Some("default"), json!({"metadata": {"name": name}, "spec": spec}))?;
+            assert!(matches!(schedule(&api, "default", name)?, Outcome::Unschedulable), "{name}");
+            let waiting = api.get_object("", "pods", "default", name).unwrap();
+            assert!(s(&waiting, "/spec/nodeName").is_empty(), "{name}");
+            assert!(s(&waiting, "/status/nominatedNodeName").is_empty(), "{name}");
+            assert!(util::is_active(&api.get_object("", "pods", "default", "owner").unwrap()), "{name}");
+            Ok(())
+        };
+        check("equal", json!({"priority": 0}))?;
+        check("never", json!({"preemptionPolicy": "Never"}))?;
+        check("too-big", json!({"containers": [{"name": "big", "image": "busybox",
+            "resources": {"requests": {"cpu": "10"}}}]}))?;
+        api.create_object(dra::GROUP, "deviceclasses", None, json!({"metadata": {"name": "gpu.example.com"}}))?;
+        api.create_object(dra::GROUP, dra::CLAIMS, Some("default"), json!({
+            "metadata": {"name": "device"}, "spec": {"devices": {"requests": [
+                {"name": "gpu", "deviceClassName": "gpu.example.com"}]}}
+        }))?;
+        check("dra", json!({"resourceClaims": [{"name": "gpu", "resourceClaimName": "device"}]}))?;
+
+        // A different eligible node cannot solve a local conflict by evicting the remote owner.
+        node_and_driver(&api, "other")?;
+        let other = api.get_object("", "nodes", "", "other").unwrap();
+        util::write_status(&api, "", "nodes", &other, json!({"conditions": [{"type": "Ready", "status": "True"}]}))?;
+        api.delete_named(GROUP, "csinodes", "", "work")?;
+        check("unregistered", json!({}))?;
+        api.create_object(GROUP, "csidrivers", None, json!({
+            "metadata": {"name": "test.csi"}, "spec": {"preventPodSchedulingIfMissing": true}
+        }))?;
+        check("driver", json!({}))?;
+        api.create_object(GROUP, "csinodes", None, json!({
+            "metadata": {"name": "work"}, "spec": {"drivers": [{"name": "test.csi", "nodeID": "work"}]}
+        }))?;
+        let mut pv = api.get_object("", "persistentvolumes", "", "disk").unwrap();
+        pv["spec"]["nodeAffinity"] = json!({"required": {"nodeSelectorTerms": [{
+            "matchFields": [{"key": "metadata.name", "operator": "In", "values": ["other"]}]
+        }]}});
+        api.update_object("", "persistentvolumes", pv)?;
+        check("topology", json!({}))?;
+        Ok(())
+    }
+
+    #[test]
+    fn exclusive_volume_preemption_requires_all_claims_to_be_releasable() -> anyhow::Result<()> {
+        use super::super::scheduler::{Outcome, schedule};
+        for second_priority in [10, 1] {
+            let api = exclusive_volume_fixture()?;
+            let (claim, pv) = named_claim_and_volume(&api, "ReadWriteOncePod", "logs", "other")?;
+            bind(&api, &claim, pv)?;
+            for (name, priority) in [("data", 0), ("logs", second_priority)] {
+                let mut spec = exclusive_consumer_spec(&[name]);
+                spec["priority"] = json!(priority);
+                api.create_object("", "pods", Some("default"), json!({"metadata": {"name": name}, "spec": spec}))?;
+                assert!(matches!(schedule(&api, "default", name)?, Outcome::Done));
+            }
+            reconcile_volume(&api, "disk")?;
+            reconcile_volume(&api, "other")?;
+            let mut spec = exclusive_consumer_spec(&["data", "logs"]);
+            spec["priority"] = json!(10);
+            api.create_object("", "pods", Some("default"), json!({"metadata": {"name": "high"}, "spec": spec}))?;
+            assert!(matches!(schedule(&api, "default", "high")?, Outcome::Unschedulable));
+            for owner in ["data", "logs"] {
+                assert_eq!(util::is_deleting(&api.get_object("", "pods", "default", owner).unwrap()), second_priority < 10);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exclusive_volume_preemption_checks_every_claim_uid_on_the_same_owner() -> anyhow::Result<()> {
+        use super::super::scheduler::{Outcome, schedule};
+        let api = exclusive_volume_fixture()?;
+        let (claim, pv) = named_claim_and_volume(&api, "ReadWriteOncePod", "logs", "other")?;
+        bind(&api, &claim, pv)?;
+        let mut spec = exclusive_consumer_spec(&["data", "logs"]);
+        api.create_object("", "pods", Some("default"), json!({"metadata": {"name": "owner"}, "spec": spec}))?;
+        assert!(matches!(schedule(&api, "default", "owner")?, Outcome::Done));
+        let key = ObjectKey::new("", "pods", "default", "owner");
+        let mut owner = api.store().get(&key).unwrap();
+        let stale = assignment_annotation(&owner).replace(&util::uid(&claim), "previous-uid");
+        set_annotation(&mut owner, VOLUME_ASSIGNMENT, &stale);
+        api.store().update(key.clone(), owner, None).unwrap();
+        assert!(assignment_conflicts(&api.store().get(&key).unwrap(), "logs", &util::uid(&claim)));
+        spec["priority"] = json!(10);
+        api.create_object("", "pods", Some("default"), json!({"metadata": {"name": "high"}, "spec": spec}))?;
+        assert!(matches!(schedule(&api, "default", "high")?, Outcome::Unschedulable));
+        assert!(util::is_active(&api.store().get(&key).unwrap()));
         Ok(())
     }
 

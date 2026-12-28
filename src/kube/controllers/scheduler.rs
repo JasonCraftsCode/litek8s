@@ -38,6 +38,8 @@ type PodsByNode<'a> = HashMap<&'a str, Vec<&'a Value>>;
 struct PodPlacements<'a> {
     assigned: PodsByNode<'a>,
     nominations: PodsByNode<'a>,
+    /// Every assigned user of the incoming Pod's ReadWriteOncePod claims.
+    exclusive_users: Vec<&'a Value>,
 }
 
 fn owns(api: &ApiState, pod_spec: &Value) -> bool {
@@ -683,6 +685,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     let mut seen_claims = std::collections::HashSet::new();
     let mut external_waiting = Vec::new();
     let mut external_bound = Vec::new();
+    let mut exclusive_claims = HashMap::new();
     for volume in spec.get("volumes").and_then(Value::as_array).into_iter().flatten() {
         let claim = s(volume, "/persistentVolumeClaim/claimName");
         if claim.is_empty() || !seen_claims.insert(claim) {
@@ -707,12 +710,10 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         if api.integrations().enable_csi {
             let external = pv.as_ref().is_some_and(|pv| !super::csi::driver(pv).is_empty())
                 || class.as_ref().is_some_and(super::csi::external_class);
-            if external && (super::csi::read_write_once_pod(&pvc) || pv.as_ref().is_some_and(super::csi::read_write_once_pod))
-                && api.store().list("", "pods", Some(ns)).0.iter().any(|other| {
-                    super::csi::uses_volume(other, claim) && util::uid(other) != util::uid(&pod)
-                })
+            if external
+                && (super::csi::read_write_once_pod(&pvc) || pv.as_ref().is_some_and(super::csi::read_write_once_pod))
             {
-                return blocked_by_prerequisite(api, &pod, "ReadWriteOncePod persistentvolumeclaim is in use");
+                exclusive_claims.insert(claim, util::uid(&pvc));
             }
             if let Some(pv) = pv.as_ref().filter(|p| !super::csi::driver(p).is_empty()) {
                 if !util::claim_bound_to_volume(&pvc, pv)
@@ -802,14 +803,37 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     let mut placements = PodPlacements::default();
     let incoming_priority = priority(&pod);
     let incoming_uid = s(&pod, "/metadata/uid");
+    const EXCLUSIVE_IN_USE: &str = "ReadWriteOncePod persistentvolumeclaim is in use";
     for peer in &pods {
         let node = s(peer, "/spec/nodeName");
         if !node.is_empty() {
             placements.assigned.entry(node).or_default().push(peer);
+            if !exclusive_claims.is_empty() && s(peer, "/metadata/namespace") == ns {
+                let mut holds_claim = false;
+                for (claim, uid) in &exclusive_claims {
+                    if !super::csi::uses_volume(peer, claim) {
+                        continue;
+                    }
+                    // Check every reference before evicting a Pod that might use an older claim.
+                    if super::csi::assignment_conflicts(peer, claim, uid) {
+                        return blocked_by_prerequisite(api, &pod, EXCLUSIVE_IN_USE);
+                    }
+                    holds_claim = true;
+                }
+                if holds_claim {
+                    placements.exclusive_users.push(peer);
+                }
+            }
         } else if let Some(nominated_node) = nominated_node(api, peer)
             && priority(peer) >= incoming_priority
             && s(peer, "/metadata/uid") != incoming_uid
         {
+            // A replacement must not take the claim while the nominee waits for cleanup.
+            if !exclusive_claims.is_empty() && s(peer, "/metadata/namespace") == ns
+                && super::csi::claims(peer).any(|name| exclusive_claims.contains_key(name))
+            {
+                return blocked_by_prerequisite(api, &pod, EXCLUSIVE_IN_USE);
+            }
             placements.nominations.entry(nominated_node).or_default().push(peer);
         }
     }
@@ -851,7 +875,8 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             }
             let driver = super::csi::driver(pv);
             if !super::csi::driver_on_node(api, &node_name, driver) {
-                if *required {
+                // Never displace a working consumer for a Pod that cannot mount yet.
+                if *required || !placements.exclusive_users.is_empty() {
                     return Err(format!("{driver} CSI driver is not installed on the node"));
                 }
                 waiting_for_driver = true;
@@ -895,6 +920,10 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             affinity_blocked = true;
         }
         if spread_result.is_err() || affinity_result.is_err() {
+            continue;
+        }
+        if !placements.exclusive_users.is_empty() {
+            reasons.push(EXCLUSIVE_IN_USE.into());
             continue;
         }
         let assigned = || placements.assigned.get(node_name).into_iter().flatten().copied();
@@ -1062,7 +1091,8 @@ fn preempt<'a>(
     let daemon = is_daemon_pod(pod);
     let mine = priority(pod);
     let eligible_node = |node: &Value| {
-        (!crate::kube::podsecurity::requires_guard(pod) || crate::kube::podsecurity::node_has_guard(node))
+        placements.exclusive_users.iter().all(|user| s(user, "/spec/nodeName") == s(node, "/metadata/name"))
+            && (!crate::kube::podsecurity::requires_guard(pod) || crate::kube::podsecurity::node_has_guard(node))
             && volume_fits(node)
             && node_fits_constraints(&spec, node, daemon).is_ok()
             && demand.shared.as_ref().is_none_or(|shared| shared.eligible(node).is_ok())
@@ -1082,6 +1112,10 @@ fn preempt<'a>(
         })
     {
         return Ok(None);
+    }
+    // A protected Pod still owns the claim during teardown, even if terminal.
+    if placements.exclusive_users.iter().any(|user| !util::is_active(user) || priority(user) >= mine) {
+        return set_nomination(api, pod, "");
     }
     let check_affinity = affinity.as_ref().is_some_and(|cycle| cycle.has_hard_rules());
     let mut best: Option<(String, Vec<&Value>)> = None;
@@ -1106,7 +1140,9 @@ fn preempt<'a>(
             .filter(|p| util::is_deleting(p) && !util::is_terminal(p));
         let fits = |on: &[&'a Value], victims: &[&Value]| {
             let active = || on.iter().copied().filter(|p| util::is_active(p)).chain(nominations());
-            demand.fit(node, active(), draining.clone(), std::iter::empty()).is_ok()
+            // All claim users must be in this same node's simulated victim set.
+            placements.exclusive_users.iter().all(|user| victims.iter().any(|p| std::ptr::eq(*p, *user)))
+                && demand.fit(node, active(), draining.clone(), std::iter::empty()).is_ok()
                 && spread.is_none_or(|spread| spread.filter(node, victims).is_ok())
         };
         on_node.sort_by_key(|p| priority(p));
@@ -1147,7 +1183,8 @@ fn preempt<'a>(
             if !fits(&kept, &victims) {
                 continue;
             }
-            if !demand.ports.is_empty() || spread.is_some() || demand.shared.is_some() || microvm_shared::dedicated(pod)
+            if !placements.exclusive_users.is_empty() || !demand.ports.is_empty() || spread.is_some()
+                || demand.shared.is_some() || microvm_shared::dedicated(pod)
                 || victims.iter().any(|p| !microvm_shared::class_uid(p).is_null() || microvm_shared::dedicated(p))
             {
                 // Reprieve Pods whose removal did not help placement.
