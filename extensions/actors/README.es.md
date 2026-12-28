@@ -2,6 +2,8 @@
 
 [English](README.md) · [Especificación 17](../../docs/es/specs/17-actor-extensions.md) · [Registro de validación](../../docs/es/spec17-qualification.md) · [OpenAPI](contract/openapi.json)
 
+[Gobierno](policies/GOVERNANCE.es.md) · [Evidencia](AUDIT.es.md) · [Agentgateway](gateway/README.es.md) · [Piloto de desarrollo](PILOT.es.md)
+
 Este paquete Rust 2024 tiene su propio espacio de trabajo, archivo de bloqueo de dependencias, migraciones, pruebas e imagen. Implementa el ensayo sintético de `shop-8`. El ensayo funciona sin modificar el binario de Kubernetes ni utilizar credenciales de un clúster existente. La ejecución en producción y el desarrollo real siguen pendientes de validación.
 
 ## Ejecutar un ensayo desechable

@@ -2,6 +2,8 @@
 
 [Español](README.es.md) · [Spec 17](../../docs/specs/17-actor-extensions.md) · [Qualification record](../../docs/spec17-qualification.md) · [OpenAPI](contract/openapi.json)
 
+[Governance](policies/GOVERNANCE.md) · [Evidence](AUDIT.md) · [Agentgateway](gateway/README.md) · [Development pilot](PILOT.md)
+
 This Rust 2024 package has its own workspace, dependency lock, migrations, tests and image. It implements the synthetic `shop-8` trial. No changes to the Kubernetes binary or credentials from an existing cluster are needed for rehearsal. Production execution and real development work remain unqualified.
 
 ## Run a disposable trial
