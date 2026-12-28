@@ -1,7 +1,7 @@
 //! Kubernetes AuthenticationConfiguration for JWT issuers and anonymous paths.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, ensure};
@@ -148,19 +148,22 @@ impl Configuration {
         self.failed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub(super) async fn follow(self: Arc<Self>, path: std::path::PathBuf) {
+    pub(super) async fn follow(self: Arc<Self>, path: PathBuf) {
         let mut previous = None;
         use std::os::unix::fs::MetadataExt;
         use std::time::Duration;
         let mut stamp = None;
         let mut watch = crate::changes::Changes::file(&path);
-        let mut target = None;
+        let mut targets = Vec::new();
         loop {
-            let resolved = path.canonicalize().ok().filter(|p| *p != path);
-            if target != resolved {
-                watch = crate::changes::Changes::file(&path);
-                if let Some(p) = &resolved { watch.add_file(p); }
-                target = resolved;
+            let resolved = watch_targets(&path);
+            if targets != resolved {
+                targets = resolved;
+                watch = crate::changes::Changes::files(
+                    std::iter::once(path.as_path()).chain(targets.iter().map(PathBuf::as_path)),
+                );
+                // A link may have changed between resolution and subscription.
+                continue;
             }
             let current = std::fs::metadata(&path).ok().map(|m|
                 (m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec(), m.mtime(), m.mtime_nsec()));
@@ -197,6 +200,26 @@ impl Configuration {
             watch.wait(Duration::from_secs(5), Duration::from_secs(5)).await;
         }
     }
+}
+
+// canonicalize() alone drops the target as soon as it is deleted. Follow
+// the link names too, so creating the missing file wakes the reload task.
+fn watch_targets(path: &Path) -> Vec<PathBuf> {
+    let mut targets = Vec::new();
+    // Bound resolution even for cycles spelled with repeated ../ components.
+    for _ in 0..40 {
+        let link = targets.last().map_or(path, PathBuf::as_path);
+        let Ok(destination) = link.read_link() else { break };
+        let target = link.with_file_name(destination);
+        if target == path || targets.contains(&target) { break; }
+        targets.push(target);
+    }
+    if let Ok(resolved) = path.canonicalize()
+        && resolved != path && !targets.contains(&resolved)
+    {
+        targets.push(resolved);
+    }
+    targets
 }
 
 fn read_config(path: &Path) -> Result<Vec<u8>> {
@@ -460,6 +483,28 @@ fn strings(value: Val) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reload_watches_the_missing_target_of_a_relative_link_chain() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let config = root.join("auth.yaml");
+        let current = root.join("current");
+        let target = root.join("policy.yaml");
+        symlink("current", &config)?;
+        symlink(&target, &current)?;
+        std::fs::write(&target, "first")?;
+        let expected = vec![current.clone(), target.clone()];
+        assert_eq!(watch_targets(&config), expected);
+        std::fs::remove_file(&target)?;
+        assert_eq!(watch_targets(&config), expected);
+        std::fs::remove_file(&current)?;
+        symlink("auth.yaml", &current)?;
+        assert_eq!(watch_targets(&config), [current]);
+        Ok(())
+    }
 
     #[test]
     fn issuer_mappings_cannot_create_admin_groups_and_see_complete_user_fields() {
