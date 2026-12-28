@@ -1,6 +1,7 @@
 //! Both management transports enter here with a verified, canonical caller.
 //! Operator settings select a deployment profile. A proposal cannot select a
 //! runner, policy implementation, account or tenant.
+mod audit;
 mod children;
 mod execution;
 mod governance;
@@ -70,6 +71,8 @@ struct Settings {
     evidence: Option<PathBuf>,
     #[serde(default, deserialize_with = "succession::verification_key")]
     departure_key: Option<ed25519_dalek::VerifyingKey>,
+    #[serde(default, deserialize_with = "succession::verification_key")]
+    audit_key: Option<ed25519_dalek::VerifyingKey>,
     #[serde(default)]
     child_rights: std::collections::BTreeSet<String>,
     governance: Option<crate::domain::governance::Enrollment>,
@@ -204,6 +207,17 @@ impl Settings {
                 );
             }
         }
+        if cfg.audit_key.is_some() {
+            ensure!(
+                transport
+                    .identities()
+                    .iter()
+                    .any(|entry| entry.role == "auditor"
+                        && entry.subject == "service/auditor"
+                        && entry.tenant == cfg.tenant),
+                "independent audit requires a dedicated service/auditor leaf"
+            );
+        }
         cfg.transport = transport.report.clone();
         Ok((cfg, transport))
     }
@@ -214,7 +228,7 @@ impl Settings {
             .map(policies::Runtime::summary)
             .unwrap_or_else(|| json!(self.engine.unwrap_or(Engine::Cel)));
         json!({"version":"v1alpha1","profile":self.profile,"tenant":self.tenant,
-            "governance":if self.governance.is_some(){"personal"}else{"organizational"},"trust":"standard","audit":"essential",
+            "governance":if self.governance.is_some(){"personal"}else{"organizational"},"trust":"standard","audit":"essential","independentAcknowledgment":self.audit_key.is_some(),
             "authentication":"actor-mtls","policy":policy,"transport":self.transport,
             "journal":"sqlite","placement":self.placement,
             "permissions":if self.placement.is_some(){vec!["runner:Jobs","runner:ServiceAccounts","runner:SelfSubjectAccessReview","verifier:assignedPod"]}else{vec![]},
@@ -256,6 +270,7 @@ impl Coordinator {
             governance: None,
             engine: None,
             departure_key: None,
+            audit_key: None,
             child_rights: Default::default(),
             policy_config: None,
             active_policy: None,
@@ -286,7 +301,8 @@ impl Coordinator {
             a.configure_catalog(&runtime.catalog)?;
         }
         db.enroll(&a)?;
-        db.write(&cfg.tenant, 0, |s| {
+        db.write(&cfg.tenant, i64::try_from(identity::now()?)?, |s| {
+            audit::enroll(s, cfg.audit_key.as_ref())?;
             ensure!(
                 s.a.governance.enrollment == cfg.governance,
                 "governance enrollment differs from journal"
@@ -337,6 +353,9 @@ impl Coordinator {
                 s.bind_policy(runtime.active(&s.a)?, evidence)?;
             }
             governance::sweep(s)?;
+            if self.cfg.audit_key.is_some() && !s.locked {
+                audit::sweep(s)?;
+            }
             let out = self.route(s, &c, method, &parts, body)?;
             if out.0 >= 400 {
                 s.event(
@@ -406,6 +425,25 @@ impl Coordinator {
         let who = c.subject.as_str();
         let role = c.role.as_str();
         let tenant = &c.tenant;
+        if role == "auditor" {
+            let Some(key) = self
+                .cfg
+                .audit_key
+                .as_ref()
+                .filter(|_| who == "service/auditor")
+            else {
+                return Ok(denied());
+            };
+            return match (method, parts) {
+                ("GET", ["events"]) => {
+                    let mut page = s.events(body["cursor"].as_i64().unwrap_or_default())?;
+                    page["generation"] = json!(s.generation);
+                    Ok((200, page))
+                }
+                ("POST", ["operations", id, "acknowledge"]) => audit::acknowledge(s, key, id, body),
+                _ => Ok(denied()),
+            };
+        }
         if method == "POST"
             && parts == ["actors", "support", "changes"]
             && governance::matches(&body)

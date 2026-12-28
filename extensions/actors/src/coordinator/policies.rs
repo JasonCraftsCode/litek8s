@@ -562,6 +562,7 @@ mod tests {
             governance: None,
             engine: None,
             departure_key: None,
+            audit_key: None,
             child_rights: Default::default(),
             policy_config: None,
             active_policy: Some(runtime),

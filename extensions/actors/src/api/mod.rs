@@ -174,6 +174,10 @@ pub(crate) struct Management {
 }
 
 impl Management {
+    pub(crate) fn identities(&self) -> &[Identity] {
+        &self.config.identities
+    }
+
     pub fn inspect(path: &Path, tenant: &str, database: &Path, execution: bool) -> Result<Self> {
         use sha2::{Digest, Sha256};
         let config = Config::load(path)?;

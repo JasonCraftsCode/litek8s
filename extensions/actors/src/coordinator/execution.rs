@@ -1,5 +1,7 @@
 use super::*;
-use crate::{runner::gateway, store::Gate};
+use crate::runner::gateway;
+#[cfg(test)]
+use crate::store::Gate;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -286,6 +288,9 @@ impl Coordinator {
                     if o.proposal.action == "inventory.lookup@1" {
                         return stock(s, &launch, o);
                     }
+                    if let Some(key) = &self.cfg.audit_key {
+                        return audit::prepare(s, key, o);
+                    }
                     return Ok(result(&o, false));
                 }
                 if p.action == "inventory.lookup@1" {
@@ -303,7 +308,7 @@ impl Coordinator {
                 {
                     return Ok(conflict());
                 }
-                if s.claim(&mut o, &p, &launch.attempt, Gate::Immediate)? {
+                if audit::issue(s, self.cfg.audit_key.as_ref(), &mut o, &p, &launch.attempt)? {
                     Ok((
                         200,
                         json!({"issued":true,"order":o.order(),"operationId":id,"digest":o.digest}),

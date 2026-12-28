@@ -33,9 +33,9 @@ pub struct Caller {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Identity {
     sha256: String,
-    tenant: String,
-    subject: String,
-    role: String,
+    pub(crate) tenant: String,
+    pub(crate) subject: String,
+    pub(crate) role: String,
     verified_at: Option<u64>,
 }
 
@@ -74,6 +74,7 @@ impl Directory {
             );
             let kind = match entry.role.as_str() {
                 "owner" | "requester" | "reviewer" | "human" => "person",
+                "auditor" if entry.subject == "service/auditor" => "auditor",
                 "verifier" if entry.subject == "service/verifier" => "verifier",
                 "operator" | "recovery" | "runner" | "connector" | "gateway" | "service" => {
                     &entry.role

@@ -51,6 +51,8 @@ pub struct Operation {
     pub cancelled: bool,
     pub quarantined: bool,
     pub witness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) acknowledgment: Option<String>,
     pub generation: i64,
 }
 impl Operation {
@@ -386,6 +388,7 @@ impl Site<'_> {
             kind,
             json!({"operation":o.id,"subject":o.subject,"attempt":o.attempt,
             "digest":o.digest,"revision":o.revision,"status":o.status,"decision":o.evidence.result,
+            "reservation":o.witness,"expires":o.expiry,"generation":o.generation,
             "claimRevision":o.claim_revision,"review":o.vote,"authority":o.intent["authority"],
             "checks":o.evidence.records,
             "destination":INVENTORY,"payer":self.a.payer,"balances":self.balance(&o.id)?}),
@@ -492,6 +495,7 @@ impl Site<'_> {
             cancelled: false,
             quarantined: false,
             witness: None,
+            acknowledgment: None,
             generation: self.generation,
         })
     }
