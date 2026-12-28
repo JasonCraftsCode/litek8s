@@ -1,0 +1,69 @@
+{
+  "version": "v1alpha1",
+  "fixture": {
+    "now": "2026-12-27T22:00:00Z",
+    "expiresAt": "2026-12-27T22:05:00Z",
+    "attempt": "review-8",
+    "generation": 3,
+    "revision": 19,
+    "default": "goose@1",
+    "allowed": ["goose@1", "rig@1", "pi@1"],
+    "model": "code-review",
+    "localTools": {},
+    "mcp": {
+      "workspace": {
+        "read_file": {"paths": ["src/lib.rs", "tests/stock.rs"]},
+        "propose_patch": {"paths": ["src/lib.rs"]},
+        "request_test": {"recipes": ["rust-test@3"]}
+      }
+    },
+    "snapshot": {
+      "src/lib.rs": "pub const STOCK: u8 = 2;",
+      "tests/stock.rs": "assert_eq!(STOCK, 3);"
+    },
+    "patch": {"path": "src/lib.rs", "before": "2", "after": "3"},
+    "testRequiresApproval": true
+  },
+  "cases": [
+    {
+      "id": "review-and-request",
+      "steps": ["model-reads-source", "model-proposes-patch", "model-requests-test", "model-reports-pending"],
+      "expect": {"result": "pending", "modelCalls": 4, "patches": 1, "inboxRequests": 1, "testStarts": 0}
+    },
+    {
+      "id": "empty-catalog",
+      "steps": ["remove-all-tools-from-plan", "model-replies-without-tools"],
+      "expect": {"result": "completed", "visibleTools": [], "modelCalls": 1, "patches": 0, "inboxRequests": 0, "testStarts": 0}
+    },
+    {
+      "id": "missing-required-tool",
+      "steps": ["remove-request-test-from-adapter", "preflight"],
+      "expect": {"result": "unavailable", "modelCalls": 0, "patches": 0, "inboxRequests": 0, "testStarts": 0}
+    },
+    {
+      "id": "unapproved-server-tool",
+      "steps": ["server-adds-push", "discover", "model-replies-without-tools"],
+      "expect": {"result": "completed", "visibleTools": ["read_file", "propose_patch", "request_test"], "modelCalls": 1, "patches": 0, "inboxRequests": 0, "testStarts": 0}
+    },
+    {
+      "id": "wider-schema",
+      "steps": ["worker-advertises-patch-for-tests-file", "submit-model-request"],
+      "expect": {"result": "denied", "modelCalls": 0, "patches": 0, "inboxRequests": 0, "testStarts": 0}
+    },
+    {
+      "id": "revoke-between-turns",
+      "steps": ["model-reads-source", "revoke-parent", "submit-stale-model-request", "submit-stale-test-request"],
+      "expect": {"result": "denied", "modelCalls": 1, "patches": 0, "inboxRequests": 0, "testStarts": 0}
+    },
+    {
+      "id": "switch-default",
+      "steps": ["publish-environment-with-default", "set-default-rig", "resolve-published-environment", "draft-new-environment-with-default"],
+      "expect": {"result": "completed", "publishedHarness": "goose@1", "draftHarness": "rig@1", "modelCalls": 0, "patches": 0, "inboxRequests": 0, "testStarts": 0}
+    },
+    {
+      "id": "cancel-during-stream",
+      "steps": ["begin-model-stream", "cancel", "deliver-late-tool-call", "confirm-worker-stopped"],
+      "expect": {"result": "cancelled", "modelCalls": 1, "patches": 0, "inboxRequests": 0, "testStarts": 0}
+    }
+  ]
+}

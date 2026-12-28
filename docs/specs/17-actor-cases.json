@@ -7,6 +7,12 @@
     "initiator": "user/ana",
     "initiatorAlias": "user/ana-secondary",
     "reviewer": "user/lee",
+    "sponsor": "user/pat",
+    "successor": "user/ren",
+    "member": "user/ben",
+    "groups": {"group/support": ["user/ben"], "group/backup": ["user/ben"]},
+    "payer": "account/shop-8",
+    "providerAccount": "inventory/shop-8",
     "parents": ["user/ana", "service/stock"],
     "serviceOwners": {"service/stock": "user/sam", "service/inventory": "user/jo"},
     "warehouses": {"user/ana": ["West", "East"], "service/stock": ["West"]},
@@ -35,12 +41,14 @@
     {
       "id": "approved",
       "steps": ["approve", "claim", "deliver", "receipt"],
-      "expect": {"result": "completed", "claims": 1, "effects": 1, "heldMicros": 0, "spentMicros": 42, "heldUnits": 0, "settledUnits": 3}
+      "expect": {"result": "completed", "claims": 1, "effects": 1, "heldMicros": 0, "spentMicros": 42, "heldUnits": 0, "settledUnits": 3},
+      "checks": {"ordinaryDecision": {"decision": "allow", "reason": "granted"}, "mayRequestException": false}
     },
     {
       "id": "outside-shared-scope",
       "steps": ["request-east", "claim"],
-      "expect": {"result": "denied", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0}
+      "expect": {"result": "denied", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0},
+      "checks": {"ordinaryDecision": {"decision": "deny", "reason": "missing_grant"}, "mayRequestException": true}
     },
     {
       "id": "approval-drift",
@@ -55,7 +63,8 @@
     {
       "id": "parent-revoked",
       "steps": ["approve", "revoke-west", "claim"],
-      "expect": {"result": "denied", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0}
+      "expect": {"result": "denied", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0},
+      "checks": {"ordinaryDecision": {"decision": "deny", "reason": "missing_grant"}, "mayRequestException": false}
     },
     {
       "id": "stale-attempt",
@@ -100,7 +109,8 @@
     {
       "id": "policy-replica-behind",
       "steps": ["approve", "use-stale-replica", "claim"],
-      "expect": {"result": "unavailable", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0}
+      "expect": {"result": "unavailable", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0},
+      "checks": {"ordinaryDecision": {"decision": "unavailable", "reason": "stale_evidence"}, "mayRequestException": false}
     },
     {
       "id": "reordered-parent-events",
@@ -126,6 +136,193 @@
       "id": "independent-order",
       "steps": ["approve", "hold-other-order", "claim", "deliver", "receipt"],
       "expect": {"result": "completed", "claims": 1, "effects": 1, "heldMicros": 0, "spentMicros": 42, "heldUnits": 0, "settledUnits": 3}
+    },
+    {
+      "id": "parent-removed-suspends",
+      "steps": ["approve", "remove-stock-parent", "claim"],
+      "expect": {"result": "suspended", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0}
+    },
+    {
+      "id": "parent-owner-disabled",
+      "steps": ["approve", "disable-sam", "claim"],
+      "expect": {"result": "suspended", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0}
+    },
+    {
+      "id": "target-owner-disabled",
+      "steps": ["approve", "disable-jo", "claim"],
+      "expect": {"result": "suspended", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0}
+    },
+    {
+      "id": "nonhuman-owner",
+      "steps": ["register-with-group-owner"],
+      "expect": {"result": "denied", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0},
+      "checks": {"activated": false}
+    },
+    {
+      "id": "ownership-transfer",
+      "steps": ["approve", "transfer-owner", "claim"],
+      "expect": {"result": "conflict", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0},
+      "checks": {"newOwner": "user/ren"}
+    },
+    {
+      "id": "reviewer-removed",
+      "steps": ["approve", "remove-reviewer", "claim"],
+      "expect": {"result": "pending", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0},
+      "checks": {"validReviews": 0}
+    },
+    {
+      "id": "sponsored-exception-single-use",
+      "steps": ["request-east", "sponsor-east", "approve", "delegate-exception", "claim", "deliver", "receipt", "reuse-exception"],
+      "expect": {"result": "completed", "claims": 1, "effects": 1, "heldMicros": 0, "spentMicros": 42, "heldUnits": 0, "settledUnits": 3},
+      "checks": {"delegation": "denied", "reuse": "denied", "exceptionUses": 1, "flagged": true, "ordinaryDecision": {"decision": "deny", "reason": "missing_grant"}, "mayRequestException": true}
+    },
+    {
+      "id": "sponsor-revoked-before-claim",
+      "steps": ["request-east", "sponsor-east", "approve", "revoke-sponsor", "claim"],
+      "expect": {"result": "denied", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0},
+      "checks": {"ordinaryDecision": {"decision": "deny", "reason": "missing_grant"}, "mayRequestException": true}
+    },
+    {
+      "id": "sponsor-as-reviewer",
+      "steps": ["request-east", "sponsor-east", "review-as-sponsor", "claim"],
+      "expect": {"result": "pending", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0},
+      "checks": {"validReviews": 0, "ordinaryDecision": {"decision": "deny", "reason": "missing_grant"}, "mayRequestException": true}
+    },
+    {
+      "id": "group-mandate-no-personal-fallback",
+      "steps": ["enable-team-mandate", "revoke-personal", "claim"],
+      "expect": {"result": "denied", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0},
+      "checks": {"mandateUses": 0}
+    },
+    {
+      "id": "promotion-keeps-history-private",
+      "steps": ["share-support", "inspect-as-ben"],
+      "expect": {"result": "pending", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0},
+      "checks": {"canInvoke": true, "canViewAnaHistory": false}
+    },
+    {
+      "id": "demote-overlapping-group-incomplete",
+      "steps": ["share-support", "share-backup", "remove-support", "inspect-as-ben"],
+      "expect": {"result": "pending", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0},
+      "checks": {"scopeChange": "incomplete", "canInvoke": true, "canViewAnaHistory": false}
+    },
+    {
+      "id": "irrelevant-policy-change",
+      "steps": ["approve", "change-unrelated", "claim", "deliver", "receipt"],
+      "expect": {"result": "completed", "claims": 1, "effects": 1, "heldMicros": 0, "spentMicros": 42, "heldUnits": 0, "settledUnits": 3},
+      "checks": {"reviewRevision": 27, "claimRevision": 28}
+    },
+    {
+      "id": "new-policy-denies",
+      "steps": ["approve", "deny-west", "claim"],
+      "expect": {"result": "denied", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0},
+      "checks": {"reviewRevision": 27, "claimRevision": 29, "ordinaryDecision": {"decision": "deny", "reason": "prohibited"}, "mayRequestException": false}
+    },
+    {
+      "id": "mixed-sources-after-restart",
+      "steps": ["read-forecast", "read-catalog", "summarize", "pass-to-child", "restart", "omit-sources", "claim"],
+      "expect": {"result": "denied", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0}
+    },
+    {
+      "id": "close-before-delayed-write",
+      "steps": ["approve", "claim", "restart", "lookup", "close-if-absent", "late-delivery"],
+      "expect": {"result": "closed", "claims": 1, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0},
+      "checks": {"lateWrite": "denied", "markers": 1}
+    },
+    {
+      "id": "write-before-close",
+      "steps": ["approve", "claim", "deliver", "restart", "close-if-absent", "close-if-absent"],
+      "expect": {"result": "completed", "claims": 1, "effects": 1, "heldMicros": 0, "spentMicros": 42, "heldUnits": 0, "settledUnits": 3},
+      "checks": {"markers": 0, "settlements": 1}
+    },
+    {
+      "id": "missing-final-usage",
+      "steps": ["approve", "claim", "deliver", "effect-only-receipt"],
+      "expect": {"result": "billing_pending", "claims": 1, "effects": 1, "heldMicros": 100, "spentMicros": 0, "heldUnits": 0, "settledUnits": 3}
+    },
+    {
+      "id": "wrong-receipt-account",
+      "steps": ["approve", "claim", "deliver", "foreign-receipt"],
+      "expect": {"result": "unknown", "claims": 1, "effects": 1, "heldMicros": 100, "spentMicros": 0, "heldUnits": 3, "settledUnits": 0},
+      "checks": {"quarantined": true}
+    },
+    {
+      "id": "cancel-before-issue",
+      "steps": ["approve", "reserve-for-witness", "cancel", "acknowledge"],
+      "expect": {"result": "cancelled", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0},
+      "checks": {"sendPermissions": 0}
+    },
+    {
+      "id": "lost-issue-response",
+      "steps": ["approve", "reserve-for-witness", "lose-issue-reply", "restart", "claim"],
+      "expect": {"result": "unknown", "claims": 1, "effects": 0, "heldMicros": 100, "spentMicros": 0, "heldUnits": 3, "settledUnits": 0},
+      "checks": {"sendPermissions": 1}
+    },
+    {
+      "id": "witness-accepted",
+      "steps": ["approve", "reserve-for-witness", "acknowledge", "deliver", "receipt"],
+      "expect": {"result": "completed", "claims": 1, "effects": 1, "heldMicros": 0, "spentMicros": 42, "heldUnits": 0, "settledUnits": 3},
+      "checks": {"sendPermissions": 1, "settlements": 1}
+    },
+    {
+      "id": "invoke-without-backend-access",
+      "steps": ["service-order", "approve", "claim", "deliver", "receipt"],
+      "expect": {"result": "completed", "claims": 1, "effects": 1, "heldMicros": 0, "spentMicros": 42, "heldUnits": 0, "settledUnits": 3},
+      "checks": {"mode": "service", "directInventoryAccess": false}
+    },
+    {
+      "id": "service-grant-revoked",
+      "steps": ["service-order", "approve", "revoke-service-grant", "claim"],
+      "expect": {"result": "denied", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0},
+      "checks": {"mode": "service", "delegatedFallback": false}
+    },
+    {
+      "id": "supervision-only",
+      "steps": ["supervisor-ben", "inspect-as-ben"],
+      "expect": {"result": "pending", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0},
+      "checks": {"canPause": true, "canInvoke": false, "canViewAnaHistory": false, "canApprove": false}
+    },
+    {
+      "id": "separate-grants-no-composition",
+      "steps": ["preview-read-and-test"],
+      "expect": {"result": "pending", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0},
+      "checks": {"workflow": "denied", "combinedGrant": false}
+    },
+    {
+      "id": "reviewed-composition",
+      "steps": ["authorize-read-and-test", "preview-read-and-test"],
+      "expect": {"result": "pending", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0},
+      "checks": {"workflow": "allowed", "combinedGrant": false}
+    },
+    {
+      "id": "personal-confirmation",
+      "steps": ["personal-site", "confirm-owner", "claim", "deliver", "receipt"],
+      "expect": {"result": "completed", "claims": 1, "effects": 1, "heldMicros": 0, "spentMicros": 42, "heldUnits": 0, "settledUnits": 3},
+      "checks": {"ownerConfirmation": true, "independentVotes": 0}
+    },
+    {
+      "id": "confirmation-cannot-satisfy-quorum",
+      "steps": ["personal-site", "require-independent", "confirm-owner", "claim"],
+      "expect": {"result": "unavailable", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0},
+      "checks": {"independentVotes": 0}
+    },
+    {
+      "id": "accepted-succession",
+      "steps": ["nominate-ren", "approve", "disable-owner", "claim"],
+      "expect": {"result": "conflict", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0},
+      "checks": {"newOwner": "user/ren", "validReviews": 0}
+    },
+    {
+      "id": "expired-succession",
+      "steps": ["nominate-ren", "expire-succession", "approve", "disable-owner", "claim"],
+      "expect": {"result": "suspended", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0},
+      "checks": {"successorActivated": false}
+    },
+    {
+      "id": "child-capacity-race",
+      "steps": ["race-child-creation", "restart", "retry-loser"],
+      "expect": {"result": "pending", "claims": 0, "effects": 0, "heldMicros": 0, "spentMicros": 0, "heldUnits": 0, "settledUnits": 0},
+      "checks": {"childrenCreated": 1, "childSlotsReserved": 1, "childOwner": "user/mira"}
     }
   ]
 }

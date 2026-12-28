@@ -1,107 +1,254 @@
-# Especificación 17c · Componentes de código abierto para las extensiones de actores
+# Especificación 17c · Ejecución de actores e integraciones opcionales
 
-**Revisión de candidatos · 27 de diciembre de 2026** · [Diseño](17-actor-extensions.md) · [Plan de implementación](17a-actor-implementation.md) · [Estándares e investigación](17b-actor-evidence.md) · [Inglés](../../specs/17c-actor-components.md)
+**Valores propuestos · 27 de diciembre de 2026** · [Diseño](17-actor-extensions.md) · [Plan de implementación](17a-actor-implementation.md) · [Estándares e investigación](17b-actor-evidence.md) · [Inglés](../../specs/17c-actor-components.md)
 
-**Empezar con una instancia compartida de Agentgateway, un coordinador pequeño en Rust y un ejecutor con credenciales propias.** Usar un registro integrado, recursos ordinarios de Kubernetes y registro local de identidades. Comparar Cedar y OPA con la misma política antes de elegir un motor opcional. El ensayo sin conexión no exige los demás servicios que figuran aquí.
+**Crear un ejecutable Rust, `litek8s-actors`, independiente de litek8s.** Distribuirlo como binario nativo y una imagen OCI. Ejecutar juntos la API de actores y el servidor MCP en el contenedor del coordinador sobre litek8s. Ofrecer una CLI ligera como opción de compilación. Mantener la interfaz gráfica de gestión en otro proyecto. La sede protegida añade un programa Rust existente, [Agentgateway](https://github.com/agentgateway/agentgateway). Un clúster litek8s normal no depende de ninguno de los dos.
 
-## Qué construir y qué reutilizar
+## Qué queda en ejecución
 
-Construir la parte que vincula cinco datos para un efecto. ¿Quién es titular del actor? ¿Quién puede delegar esta acción? ¿Qué información puede salir? ¿Qué se ha aprobado o gastado ya? ¿Qué hizo realmente la aplicación receptora? Mantener juntos en el coordinador la titularidad verificada, los límites de delegación, la intención, las adjudicaciones, las retenciones y la conciliación. Dejar en el recurso la comprobación final del negocio y el comprobante.
-
-Usar implementaciones consolidadas para protocolos, identidad, almacenamiento, enrutamiento y telemetría. Un proyecto puede aportar un dato, imponer una restricción o ejecutar una operación adjudicada. Recibe solo la autoridad necesaria para esa función. Cada servicio y agente registrado sigue necesitando una persona titular identificada y verificada. Un directorio no puede aceptar la titularidad, un motor de políticas no puede gastar dinero y una traza satisfactoria no puede liquidar un cargo.
-
-| Necesidad | Primera opción | Cuándo ampliar |
+| Perfil | Procesos residentes de la extensión por sede | Funciones disponibles |
 | --- | --- | --- |
-| Una sede privada | Registro local, reglas integradas, SQLite, ejecutor de Jobs y pasarela compartida | Añadir componentes solo para cubrir una carencia o conseguir una mejora medida. |
-| Acceso compartido o delegado | Probar Keycloak para inicio de sesión y datos de grupos. Conservar localmente el historial de concesiones. | Probar OpenFGA o SpiceDB si la sede ya mantiene relaciones o necesita consultas independientes de relaciones. |
-| Más herramientas y modelos | Conservar la ruta compartida. Exponer primero una acción HTTP tipada y su equivalente MCP. | Comparar ToolHive para alojar herramientas o LiteLLM para enrutar modelos. Evitar varias vías de reintento y facturación. |
-| Operación centralizada | Exportar eventos y OTLP sin datos sensibles. Mantener disponible la supervisión nativa. | Conectar paneles, flujos de incidencias e informes de costes existentes como consumidores. |
-| Ejecución sin confianza | Mantener desactivada. Comparar Kata con la VM integrada prevista en nodos de prueba dedicados. | Añadir orquestación de espacios solo tras demostrar aislamiento, revocación y limpieza en el entorno real. |
+| Sin extensión | **0** | Sin añadir código, tablas, observaciones ni puertos de escucha en litek8s. |
+| Ensayo sin conexión | **1** coordinador | Identidades e inventario sintéticos, comprobaciones nativas de CEL Policy YAML y Cedar, aprobaciones por API, costes, comprobantes y recuperación. Funciona sin clúster. |
+| Solo gestión (`management`) | **1** Pod coordinador | Cuentas reales, delegación, solicitudes, revisión y auditoría mediante API y MCP privados. Sin ejecución, cliente de Kubernetes ni pasarela compartida. |
+| Sede HTTP protegida (`trusted-http`) | **4** en total · coordinador, ejecutor, conector y pasarela compartida | Identidades reales y un Job de confianza en un host Linux. Una escritura de inventario con lecturas auxiliares. Si ya hay una pasarela compatible se reutiliza y solo se añaden tres procesos. |
 
-**Evidencia en este repositorio.** El [registro de validación en ARM64](../spec16-qualification.md) cubre una ruta sintética de Agentgateway 1.8.1, recuperación y acceso acotado con OpenBao 2.7.4 y acceso al registro Distribution 3.1.5. Los ensayos tienen alcances distintos. Por ejemplo, la [prueba de pasarela](../../../bench/node/shared-gateway.py) solicita MCP 2025-06-18. No demuestra facturación duradera, el nuevo contrato de envío ni MCP 2026-07-28. Esta revisión no valida ninguna integración nueva.
+Estas cifras cubren un dominio de confianza. Contar la pasarela aunque sea compartida. Contabilizar por separado aplicación SaaS, Jobs activos, monitores del entorno de ejecución y clientes breves. Sin proxy por actor, servidor de base de datos, cola externa, servidor de paneles ni recopilador. El perfil protegido exige una pasarela validada. Su ausencia impide el envío. El [objetivo pendiente de medición](17a-actor-implementation.md#objetivos-técnicos-propuestos) es de 64 MiB de PSS en reposo para los cuatro servicios juntos.
 
-**Cómo leer las tablas.** Seleccionamos 35 proyectos por su encaje arquitectónico y comprobamos en sus repositorios el interés público y una versión publicada entre octubre y diciembre de 2026. Los enlaces a proyectos muestran las estrellas aproximadas de GitHub al revisar, con k para los millares. Los enlaces de versión muestran una señal de actividad por proyecto. Las estrellas miden interés. Ninguna señal acredita seguridad, cuota de despliegue ni soporte futuro. Elegir las versiones de instalación por separado tras validarlas. Las licencias describen la parte abierta indicada. Verificar código, dependencias, avisos e imagen empaquetada antes de distribuir.
+## Distribución de contenedores
 
-## Primera implementación y pruebas comparativas
+1. **Instalar primero la gestión.** En un espacio dedicado como `actors-system`, desplegar una réplica del coordinador, un Service `ClusterIP` privado y un volumen persistente cifrado para SQLite. Detener y bloquear al escritor anterior antes de sustituirlo para mantener un único escritor. Servir `/v1alpha1` y `/mcp` en el mismo puerto TLS privado. Dar a los clientes autorizados una ruta de red privada sin exigir `kubectl port-forward` ni acceso al proxy de la API de Kubernetes.
+2. **Añadir la ejecución explícitamente.** Desplegar el ejecutor y el conector en Pods separados desde la misma imagen fijada. Dar a cada uno ServiceAccount, identidad de servicio y montajes propios. Servir las asignaciones y adjudicaciones en un puerto interno independiente con TLS mutuo, excluido del Service de clientes. Autorizar a cada identidad de servicio solo para sus propios métodos. La pasarela sigue bajo control del operador en el puente actual del host. Ejecutar los Jobs de inquilinos en otro espacio como `actors-jobs`. El ejecutor no puede crear Pods ni cambiar cargas en `actors-system`.
+3. **Limitar privilegios del clúster.** Configurar `automountServiceAccountToken: false` en los Pods de servicio. Proyectar explícitamente un token de corta duración para la API de Kubernetes solo en el ejecutor. Vincular su Role en el espacio de los Jobs. Mantener fuera de ese espacio las credenciales de actores, claves de proveedor y registro. Las proyecciones de los Jobs de confianza solo sirven para la pasarela. Verificar montajes efectivos, rutas de red y permisos tras la admisión.
 
-| Proyecto · estrellas | Versión observada | Licencia | Cuándo integrarlo y qué comprobar |
-| --- | --- | --- | --- |
-| [Agentgateway](https://github.com/agentgateway/agentgateway) · 7.1k | [1.8.1](https://github.com/agentgateway/agentgateway/releases/tag/v1.8.1) · 2026-12 | Apache-2.0 | Mantener una escucha en el puente para HTTP, MCP y modelos. Usar [autorización externa](https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/authorization/external-authz/) para denegar pronto. El conector aún debe cotejar la petición final con una adjudicación única. |
-| [rusqlite](https://github.com/rusqlite/rusqlite) · 4.6k | [0.44.0](https://github.com/rusqlite/rusqlite/releases/tag/v0.44.0) · 2026-12 | MIT | Probar en el coordinador. Consumir la aprobación y registrar ambas retenciones, adjudicación y evento en una sola transacción SQLite. Simular un corte de energía en la clase de almacenamiento real. |
-| [kube-rs](https://github.com/kube-rs/kube) · 3.9k | [5.3.0](https://github.com/kube-rs/kube/releases/tag/5.3.0) · 2026-12 | Apache-2.0 | Probar el cliente Rust en el ejecutor con observación de Jobs y Pods acotada al espacio de nombres. Comparar coste en reposo y recuperación tras perder el cursor con llamadas directas a la API. |
-| [rmcp](https://github.com/modelcontextprotocol/rust-sdk) · 4.3k | [3.17.0](https://github.com/modelcontextprotocol/rust-sdk/releases/tag/rmcp-v3.17.0) · 2026-12 | [Apache-2.0 + MIT](https://github.com/modelcontextprotocol/rust-sdk/blob/rmcp-v3.17.0/LICENSE) | Usar como cliente MCP y servidor simulado en las pruebas de compatibilidad. Fijar por separado descubrimiento e inicialización antigua. Rechazar toda degradación que pierda una restricción. |
-| [rustls](https://github.com/rustls/rustls) · 8k | [0.23.49](https://github.com/rustls/rustls/releases/tag/v/0.23.49) · 2026-12 | Apache-2.0 / MIT / ISC | Usar la misma biblioteca TLS que litek8s. Comprobar el grupo negociado por salto. Una opción de compilación no acredita protección poscuántica. |
-| [Cedar](https://github.com/cedar-policy/cedar) · 2k | [4.16.0](https://github.com/cedar-policy/cedar/releases/tag/v4.16.0) · 2026-12 | Apache-2.0 | Primera comparación de políticas. Integrar el [autorizador Rust](https://docs.rs/cedar-policy/latest/cedar_policy/) en una compilación opcional de la extensión. Proporcionar entidades verificadas y acotadas. Medir tiempo de carga de políticas y memoria. |
-| [OPA](https://github.com/open-policy-agent/opa) · 12.7k | [1.23.3](https://github.com/open-policy-agent/opa/releases/tag/v1.23.3) · 2026-12 | Apache-2.0 | Primera comparación con políticas remotas. Enviar datos tipados por HTTPS a una decisión Rego fijada. Exigir un resultado explícito y revisión de política coincidente. Mantener el registro local. |
-| [Cosign](https://github.com/sigstore/cosign) · 6.6k | [3.1.7](https://github.com/sigstore/cosign/releases/tag/v3.1.7) · 2026-12 | Apache-2.0 | Ejecutar al empaquetar y registrar. [Verificar](https://docs.sigstore.dev/cosign/verifying/verify/) digest de imagen, identidad del firmante, emisor y procedencia según la política del operador. Revalidar la caché al cambiar la confianza. |
-| [Distribution](https://github.com/distribution/distribution) · 10.7k | [3.1.5](https://github.com/distribution/distribution/releases/tag/v3.1.5) · 2026-12 | Apache-2.0 | Reutilizar el registro OCI privado de prueba para sedes desconectadas. Probar rotación de credenciales, fijación por digest y recuperación en un nodo limpio. |
-| [OpenBao](https://github.com/openbao/openbao) · 9.9k | [2.7.4](https://github.com/openbao/openbao/releases/tag/v2.7.4) · 2026-12 | MPL-2.0 | Primer almacén externo de secretos. Autenticar al conector con su propia identidad. Conceder acceso temporal solo al secreto necesario. Probar revocación y custodia independiente de fragmentos de recuperación. |
+## Qué construiremos
 
-**Casos límite de políticas.** En [Cedar](https://docs.cedarpolicy.com/auth/authorization.html), un error al evaluar una regla puede excluirla de la decisión. Rechazar una operación protegida si los diagnósticos contienen un error de evaluación, incluso con resultado favorable. La [API de datos de OPA](https://www.openpolicyagent.org/docs/rest-api) puede devolver HTTP 200 sin `result` para una ruta sin definir. Exigir un booleano explícito en la ruta acordada. Tratar como no disponibles las decisiones ausentes, inválidas, obsoletas o inaccesibles. Un motor configurado como obligatorio no puede sustituirse de manera silenciosa por reglas locales.
+| Modo del mismo ejecutable | Funciones integradas | Credenciales y estado |
+| --- | --- | --- |
+| `coordinator` | Servir HTTPS y [rmcp](https://github.com/modelcontextprotocol/rust-sdk) en un proceso. Resolver identidades, dirigir las comprobaciones de permisos, registrar titularidad, concesiones y aprobaciones, y exponer bandeja, auditoría y costes. | Único escritor del registro. Raíces de confianza de actores, claves del servidor y credenciales acotadas para integraciones de identidad o políticas habilitadas. Sin credenciales de clúster, token del ejecutor ni claves de aplicaciones de destino. |
+| `runner` | Obtener asignaciones tipadas. Conciliar Jobs aprobados, verificar el Pod efectivo, vincular el intento, detenerlo y confirmar limpieza. | Identidad de servicio de actores y ServiceAccount de Kubernetes separadas. Solo esta última puede gestionar los Jobs dedicados y sus cuentas. Sin derechos de aprobación, gasto o proveedor. |
+| `connector` | Implementar la acción HTTP tipada. Verificar solicitante y destino real, seguir las restricciones de origen, obtener una adjudicación, enviar una vez y conciliar comprobantes o marcadores de cierre. | Destino privado. Montar solo la credencial del proveedor elegido. Sin credenciales del clúster ni acceso directo al registro. |
+| Adaptador stdio opcional | Conectar un cliente MCP local a las mismas herramientas de actores. Terminar al cerrar la sesión. | Usar una credencial de actor dedicada. Sin kubeconfig ni sesión de revisor heredada. |
+| CLI opcional | Consultar acceso, solicitar cambios, revisar, revocar y exportar mediante la misma API. | Usar la autoridad del solicitante autenticado. Una decisión humana requiere una sesión independiente del revisor. |
 
-**Prueba de actualización TLS.** El [archivo de bloqueo](../../../Cargo.lock) usa rustls 0.23.46. Su [documentación](https://docs.rs/rustls/0.23.46/rustls/) explica cómo `prefer-post-quantum` altera el orden. Según la documentación de [0.23.49](https://docs.rs/rustls/0.23.49/rustls/) esa opción ya no tiene efecto. Repetir las [pruebas de negociación](../../../src/kube/tls.rs) en cada combinación real de cliente y servidor. Rechazar grupos sin aprobar donde se exija intercambio híbrido. Esta revisión no cambia dependencias.
+Ejecutar cada servicio con su propia identidad y montajes separados. Compartir un conector entre acciones solo si comparten credencial y dominio de confianza. Para el ensayo de inventario nativo la aplicación debe exigir sus reglas de negocio, registrar el efecto junto al comprobante e implementar la [recuperación](17-actor-extensions.md#resolver-un-efecto-incierto). El ensayo simula el inventario dentro del coordinador. La prueba de sede usa una aplicación de inventario independiente para comprobar la recuperación entre fallos de procesos distintos.
 
-## Identidad, permisos y supervisión humana
+### Por qué el ejecutor usa la API de Kubernetes
 
-| Proyecto · estrellas | Versión observada | Licencia | Cuándo integrarlo y qué comprobar |
-| --- | --- | --- | --- |
-| [Keycloak](https://github.com/keycloak/keycloak) · 38.8k | [26.8.4](https://github.com/keycloak/keycloak/releases/tag/26.8.4) · 2026-12 | Apache-2.0 | Primera prueba OIDC federada para personas y grupos. Probar el [intercambio estándar de tokens](https://www.keycloak.org/securing-apps/token-exchange) dentro de un dominio de Keycloak. Verificar por separado el cruce entre dominios. Un atributo de grupo no permite aceptar la titularidad. |
-| [Dex](https://github.com/dexidp/dex) · 11.4k | [2.46.1](https://github.com/dexidp/dex/releases/tag/v2.46.1) · 2026-10 | Apache-2.0 | Considerar como puente OIDC a un directorio existente. Verificar que el conector conserve sujetos estables, actualización de grupos y evidencias para revisiones sensibles. |
-| [SPIRE](https://github.com/spiffe/spire) · 2.7k | [1.17.0](https://github.com/spiffe/spire/releases/tag/v1.17.0) · 2026-12 | Apache-2.0 | En sedes con [acreditación de cargas](https://spiffe.io/docs/latest/spire-about/spire-concepts/), asociar una identidad X.509 de corta duración a un intento activo. Contabilizar servidor y agentes de nodo. Rechazar una identidad válida de otro intento. |
-| [OpenFGA](https://github.com/openfga/openfga) · 6.3k | [1.23.1](https://github.com/openfga/openfga/releases/tag/v1.23.1) · 2026-12 | Apache-2.0 | Usar comprobaciones de relaciones para uso compartido, pertenencia y vínculos de delegación. Fijar el ID del modelo. La [mayor consistencia](https://openfga.dev/docs/interacting/consistency) evita la caché. Aún hay que demostrar que la revisión exigida es visible. |
-| [SpiceDB](https://github.com/authzed/spicedb) · 7.3k | [1.58.0](https://github.com/authzed/spicedb/releases/tag/v1.58.0) · 2026-12 | Apache-2.0 | Priorizar cuando el contenido requiera una revisión mínima de las relaciones. Guardar un [ZedToken](https://authzed.com/docs/spicedb/concepts/consistency) con el objeto protegido. Probar lecturas tras revocar con una réplica atrasada. |
-| [Temporal](https://github.com/temporalio/temporal) · 25.3k | [1.33.0](https://github.com/temporalio/temporal/releases/tag/v1.33.0) · 2026-12 | MIT | Usar para esperas duraderas y escalado en sedes con ejecutores y persistencia. [Las actividades se reintentan por defecto](https://docs.temporal.io/encyclopedia/retry-policies). Repetir la consulta de estado tras un resultado ambiguo. Nunca repetir un efecto sin verificar. |
-| [Backstage](https://github.com/backstage/backstage) · 35.1k | [1.58.0](https://github.com/backstage/backstage/releases/tag/v1.58.0) · 2026-12 | Apache-2.0 | Ofrecer un complemento de portal para vistas previas de acceso, solicitudes y cronología. Volver a autenticar al revisor ante el coordinador. El propietario del catálogo es candidato a aceptar la titularidad humana. |
+Las [herramientas actuales de `litek8s mcp`](../../../src/mcp/tools.rs) ya inician, consultan, hacen avanzar y cancelan Jobs de confianza. Llaman a la [misma implementación que la CLI](../../../src/agent_runs/mod.rs). Conservarlas para las ejecuciones existentes. El [cliente actual](../../../src/agent_runs/live.rs) puede activar el Job antes de que responda `agent_run_start` salvo que esté pendiente una concesión para la imagen. Esperar esa concesión no establece una asignación de actor.
 
-Un servicio de relaciones responde a preguntas como si Ben pertenece a Soporte. Un motor de políticas evalúa si las condiciones aportadas permiten una acción concreta. Usar una fuente de referencia por dato. Si se necesitan ambos servicios, incluir las dos revisiones en la decisión y volver a comprobarlas al enviar. Ningún resultado sustituye la cadena completa de concesiones del hijo.
+El ejecutor protegido debe registrar los UID de Job y ServiceAccount mientras el Job sigue suspendido. Después debe verificar de forma independiente el Pod efectivo antes de permitir llamadas. Gestiona la limpieza incluso sin clientes MCP conectados. Solo un escritor puede controlar cada Job. Nunca dar al modelo las credenciales del ejecutor. El destino MCP del coordinador nunca invoca el servidor MCP del clúster.
 
-## Pasarelas, herramientas y marcos de agentes
+**kube-rs es opcional.** Es una biblioteca cliente Rust enlazada con el ejecutor. No añade servicios al clúster. Empezar con sus [operaciones de API por espacio de nombres](https://docs.rs/kube/latest/kube/api/struct.Api.html) para evitar mantener otro transporte de Kubernetes. Comparar con el cliente Hyper existente bajo [las mismas pruebas](17a-actor-implementation.md#comprobaciones-de-integración). El planificador, controlador de Jobs y entorno de ejecución del nodo siguen en litek8s.
 
-| Proyecto · estrellas | Versión observada | Licencia | Cuándo integrarlo y qué comprobar |
-| --- | --- | --- | --- |
-| [Envoy](https://github.com/envoyproxy/envoy) · 29.5k | [1.40.2](https://github.com/envoyproxy/envoy/releases/tag/v1.40.2) · 2026-10 | Apache-2.0 | Para la entrada de API existente, asociar [ext_authz](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_authz_filter) a la misma acción. Denegar al agotar el plazo y revalidar si cambia la ruta. Conservar el puente protegido de los Jobs. |
-| [ToolHive](https://github.com/stacklok/toolhive) · 2.4k | [0.82.0](https://github.com/stacklok/toolhive/releases/tag/v0.82.0) · 2026-12 | Apache-2.0 | Para una flota de servidores MCP, evaluar su [entorno y proxy](https://docs.stacklok.com/toolhive/concepts/architecture). Elegir un único gestor del ciclo de vida por servidor. Medir proxies adicionales y rechazar herramientas sin revisar. |
-| [LiteLLM](https://github.com/BerriAI/litellm) · 66.2k | [1.115.1](https://github.com/BerriAI/litellm/releases/tag/v1.115.1) · 2026-12 | [MIT¹](https://github.com/BerriAI/litellm/blob/v1.115.1/LICENSE) | Primer enrutador especializado de modelos que comparar. Probar el proxy comunitario sin [reintentos ni rutas alternativas](https://docs.litellm.ai/docs/proxy/reliability) y después admitir solo rutas con presupuesto propio. Verificar consumo final en flujos parciales. |
-| [Bifrost HTTP](https://github.com/maximhq/bifrost) · 10.7k | [2.9.2](https://github.com/maximhq/bifrost/releases/tag/transports/v2.9.2) · 2026-12 | Apache-2.0 | Alternativa si el consumo o rendimiento de la pasarela limita la sede. Comparar la versión HTTP abierta con las mismas cargas de modelos, herramientas, caché, transmisión y cancelación. |
-| [A2A Python SDK](https://github.com/a2aproject/a2a-python) · 2.3k | [1.4.1](https://github.com/a2aproject/a2a-python/releases/tag/v1.4.1) · 2026-12 | Apache-2.0 | Usar un interlocutor desechable para interoperabilidad. Fijar versiones del protocolo y del SDK por separado. Exigir autorización al reanudar, leer artefactos y recibir notificaciones de retorno. |
-| [kagent](https://github.com/kagent-dev/kagent) · 4.8k | [1.1.1](https://github.com/kagent-dev/kagent/releases/tag/v1.1.1) · 2026-12 | Apache-2.0 | Conectar un agente gestionado mediante A2A. Su controlador administra sus propios recursos. Mantener el acceso a otras cargas detrás del ejecutor existente y comprobar cada concesión derivada. |
-| [LangGraph](https://github.com/langchain-ai/langgraph) · 46.9k | [1.3.6](https://github.com/langchain-ai/langgraph/releases/tag/1.3.6) · 2026-12 | MIT | Ejecutar como aplicación registrada para flujos con estado. Una [interrupción](https://docs.langchain.com/oss/python/langgraph/interrupts) puede abrir una solicitud. Al reanudar desde un punto de control se debe obtener autorización vigente para la próxima acción. |
+### Qué hace el conector
 
-En la primera comparación de modelos colocar el enrutador especializado detrás del puente restringido existente. Mantener un único conector responsable de la adjudicación y del secreto del proveedor. Si un enrutador puede cambiar de destino o repetir una llamada de pago fuera del control del conector, desactivar la ruta. Cuando el conector del proveedor tenga que situarse tras el enrutamiento, efectuar allí la adjudicación final. Nunca permitir que dos capas autoricen el mismo envío por separado.
+Un responsable de almacén aprueba tres unidades de SKU-42 en Oeste para R-17. La pasarela verifica al solicitante y enruta la solicitud. El conector de inventario construye la petición al proveedor con esos campos exactos y rechaza una unidad adicional u otro almacén. Pide al coordinador que consuma la aprobación y reserve presupuesto. Solo el ganador envía, con la credencial del proveedor y el identificador estable de operación. Si se pierde la respuesta, el conector consulta el comprobante. El agente nunca recibe una clave general de inventario.
 
-## Aislamiento, redes y estado persistente
+Usar un conector separado para proteger una API más amplia o aislar un secreto del proveedor. Una aplicación que implemente el mismo contrato de adjudicación, origen, idempotencia y recuperación podrá incorporar esa lógica tras validarse. Mantener un proceso separado en el primer ensayo.
 
-| Proyecto · estrellas | Versión observada | Licencia | Cuándo integrarlo y qué comprobar |
-| --- | --- | --- | --- |
-| [Kata Containers](https://github.com/kata-containers/kata-containers) · 9.4k | [4.5.0](https://github.com/kata-containers/kata-containers/releases/tag/4.5.0) · 2026-12 | Apache-2.0 | Comparar una RuntimeClass de containerd en Linux KVM con la [especificación 15](15-bundled-microvm-pods.md). Exigir una VM por intento sin confianza, control en la interfaz de red y prueba de destrucción. |
-| [Agent Sandbox](https://github.com/kubernetes-sigs/agent-sandbox) · 5k | [1.0.15](https://github.com/kubernetes-sigs/agent-sandbox/releases/tag/v1.0.15) · 2026-12 | Apache-2.0 | Considerar su controlador y CRD para espacios interactivos duraderos. Probar renovación de identidad y limpieza de almacenamiento sin reservas de instancias precalentadas. Demostrar por separado el aislamiento del entorno. |
-| [Cilium](https://github.com/cilium/cilium) · 26.1k | [1.20.6](https://github.com/cilium/cilium/releases/tag/v1.20.6) · 2026-12 | Apache-2.0² | Comparar como proveedor de red alternativo en un entorno Linux separado. Verificar privilegios del host, destinos traducidos y flujos establecidos según [16i](16i-egress.md). Evitar dos gestores de red en una interfaz. |
-| [PostgreSQL](https://github.com/postgres/postgres) · 23.4k | [19](https://www.postgresql.org/about/news/postgresql-19-released-3449/) · 2026-11 | [PostgreSQL](https://www.postgresql.org/about/licence/) | Primer candidato de registro compartido cuando un escritor no baste. Probar admisión serializada, reintentos tras interbloqueos, conmutación y restauración con adjudicaciones pendientes. Verificar [políticas de filas](https://www.postgresql.org/docs/current/ddl-rowsecurity.html) con roles reales. |
-| [pgvector](https://github.com/pgvector/pgvector) · 24.1k | [1.0.0](https://github.com/pgvector/pgvector/blob/master/CHANGELOG.md) · 2026-12 | [PostgreSQL](https://github.com/pgvector/pgvector/blob/v1.0.0/LICENSE) | Recuperación opcional en esquema y rol de aplicación separados. Filtrar por inquilino y fuente antes de devolver resultados. Revisar el acceso a cada fuente al cambiar el uso compartido. |
+### Niveles de integración SaaS
 
-El [perfil aislado actual](16c-namespace-isolation.md) bloquea la pasarela compartida. Los [controles de cargas sin confianza](16j-agent-runs.md) también restringen el entorno de ejecución y la red. Instalar un controlador, CRD, CNI o RuntimeClass no basta para validar una combinación nueva. Mantener los componentes privilegiados del host bajo control del operador y fuera de los permisos de complementos de inquilinos.
+Registrar cada aplicación con un titular humano verificado. Publicar el **máximo nivel demostrado por ruta** en la comprobación previa, la vista previa de acceso y `GET /integrations`. Indicar qué tráfico evita la ruta, qué credenciales siguen operativas y qué efectos no pueden verificarse. Bloquear la garantía solicitada si alguna vía utilizable elude sus controles.
 
-## Observabilidad, costes y evidencias
+| Nivel | Controles de la sede | Límite |
+| --- | --- | --- |
+| Sin modificar | Situar una aplicación existente tras una entrada autenticada. Aplicar aislamiento de carga, control de salida del host, cuotas y registros de acceso donde sea posible. Sin SDK obligatorio. | Observar un inicio de sesión o respuesta HTTP no demuestra decisión por objeto, coste ni cambio confirmado. |
+| Integrada con pasarela | Enrutar un método y ruta aprobados por una pasarela obligatoria y un conector tipado. Comprobar esquemas de argumentos, derechos del actor, aprobación y límites de solicitudes. | Rechazar alternativas sin mediación. Mantener pendientes las escrituras inciertas cuando la aplicación carezca de evidencia definitiva. |
+| Nativa | La aplicación verifica inquilino, objeto, campos y precondiciones al confirmar el efecto y comprobante. Verificar deduplicación de operaciones, cierre y listado de recuperación. | Validar cada acción por separado. El servicio de inventario sintético prueba este nivel. |
 
-| Proyecto · estrellas | Versión observada | Licencia | Cuándo integrarlo y qué comprobar |
-| --- | --- | --- | --- |
-| [OpenTelemetry Collector](https://github.com/open-telemetry/opentelemetry-collector) · 7.9k | [0.167.0](https://github.com/open-telemetry/opentelemetry-collector/releases/tag/v0.167.0) · 2026-12 | Apache-2.0 | Primer destino de exportación. Enviar OTLP sin datos sensibles a un [flujo compartido](https://opentelemetry.io/docs/collector/configuration/). Acotar colas. Simular una caída del exportador y comprobar que cuerpos y secretos nunca salen del productor. |
-| [Prometheus](https://github.com/prometheus/prometheus) · 68.5k | [3.17.0](https://github.com/prometheus/prometheus/releases/tag/v3.17.0) · 2026-12 | Apache-2.0 | Recopilar métricas de destinos aprobados para retención compartida o consultas fuera del [subconjunto integrado](../observability.md). Evitar ID por operación en etiquetas de métricas. |
-| [Grafana](https://github.com/grafana/grafana) · 78.6k | [13.4.1](https://github.com/grafana/grafana/releases/tag/v13.4.1) · 2026-12 | AGPL-3.0-only | Probar primero la fuente de datos Prometheus documentada. Comprobar consultas y separación de inquilinos con credenciales reales de lectura. Reservar las acciones de control para la API de gestión. |
-| [OpenCost](https://github.com/opencost/opencost) · 6.9k | [1.122.0](https://github.com/opencost/opencost/releases/tag/v1.122.0) · 2026-12 | Apache-2.0 | Asignar coste de infraestructura por espacio de nombres y Pod. Validar [requisitos de Prometheus](https://opencost.io/docs/installation/install/) y precios. Separar las asignaciones de infraestructura de los cargos del proveedor. |
-| [Langfuse](https://github.com/langfuse/langfuse) · 39.1k | [4.106.0](https://github.com/langfuse/langfuse/releases/tag/v4.106.0) · 2026-12 | [MIT¹](https://github.com/langfuse/langfuse/blob/v4.106.0/LICENSE) | Diagnóstico y evaluación opcionales de modelos. [Ocultar datos en origen](https://langfuse.com/docs/observability/features/masking). Cotejar consumo ausente, aciertos de caché y cómputo de razonamiento con comprobantes nativos. Sin autoridad para liquidar pagos. |
-| [Rekor](https://github.com/sigstore/rekor) · 1.3k | [1.6.6](https://github.com/sigstore/rekor/releases/tag/v1.6.6) · 2026-12 | Apache-2.0 | Usar [evidencias de transparencia](https://docs.sigstore.dev/logging/overview/) solo para artefactos de publicación firmados. Guardar eventos de inquilinos en un archivo privado independiente. Nunca enviar datos confidenciales de operaciones a un registro público. |
+**Gestión opcional del ciclo de vida.** Una definición versionada de aplicación indica titular, inquilino, imagen, referencias de configuración y secretos, identidad, rutas y niveles de integración, cuotas, escalado, DNS, certificados, almacenamiento, copias y retención. Previsualizar cambios de recursos y permisos antes de instalar o actualizar. Reutilizar Deployments, Services, volúmenes y controladores existentes de litek8s mediante un instalador con permisos independientes y acotados. Mantener intactos los permisos del ejecutor de Jobs.
 
-¹ Solo se consideran las partes MIT de LiteLLM y Langfuse. Excluir sus directorios empresariales con licencia independiente. En rmcp conservar los avisos MIT y Apache-2.0 aplicables durante la transición de licencia. Revisar las condiciones de distribución y servicio de los artefactos exactos de Grafana y OpenBao.
+Probar salud, migración de datos y restauración antes de cambiar de versión. Revertir solo a estados compatibles. Al retirar, detener nuevas llamadas, conciliar trabajo pendiente, revocar identidades y rutas y luego conservar o borrar datos según la política. Las aplicaciones existentes pueden registrarse sin ceder el control de su ciclo de vida.
 
-² Apache-2.0 cubre el espacio de usuario de Cilium. Sus plantillas BPF permiten elegir GPL-2.0-only o BSD-2-Clause.
+## Qué reutilizaremos
+
+| Dependencia | Ubicación y motivo |
+| --- | --- |
+| [Tokio, Hyper, Serde y rustls](../../../Cargo.toml) · Rust | Enlazar una sola pila de HTTP asíncrono, serialización y TLS con las mismas bibliotecas que litek8s. Usar certificados de cliente locales con registro verificado y tokens de carga proyectados de corta duración. Comprobar el grupo TLS negociado en cada salto. |
+| [Verificación de clientes con rustls](https://docs.rs/rustls/latest/rustls/server/struct.WebPkiClientVerifier.html) · Rust | Verificar certificados de cliente con raíces de confianza específicas de actores y asociar cada credencial a una identidad registrada. Excluir de este almacén los certificados de cliente del clúster. Dejar contraseñas, MFA y recuperación de cuentas al proveedor de identidad. |
+| [CEL Policy YAML](https://github.com/cel-expr/cel-policy) · Rust | Cargar reglas YAML sobre el [evaluador de expresiones CEL](https://github.com/cel-expr/cel-spec) integrado para titularidad, delegación, elegibilidad de revisores y acciones. Fijar las funciones, tipos y límites de evaluación disponibles. |
+| [Cedar](https://docs.rs/cedar-policy/latest/cedar_policy/) · Rust | Usar directamente el paquete Rust `cedar-policy` para validar las políticas con el esquema y decidir permisos. Proporcionar el grafo de entidades verificado. Con ambos motores, volver a comprobar cada padre obligatorio. El coordinador exige los [requisitos de transacción e identidad](17-actor-extensions.md#quién-decide-y-quién-registra-la-decisión). |
+| [rusqlite](https://github.com/rusqlite/rusqlite) + SQLite · Rust y C | Integrar una versión corregida de SQLite. Usar un único hilo de escritura, cola acotada y transacciones breves en almacenamiento local persistente y cifrado. Usar [WAL](https://sqlite.org/wal.html) y [`synchronous=FULL`](https://sqlite.org/pragma.html#pragma_synchronous). Verificar sincronización y recuperación en el disco real. Sin sistema de archivos compartido en red. |
+| [Ensayo del cliente kube-rs](https://docs.rs/crate/kube/latest/features) · Rust | Activar cliente y compatibilidad con rustls. Usar [observaciones acotadas](https://kube.rs/controllers/optimization/) en el ejecutor. Obtener objetos completos para verificarlos. Evitar una caché global del clúster o una observación por actor. |
+| [Agentgateway](https://agentgateway.dev/docs/standalone/latest/) · Rust | Suministrar una escucha del puente con versión fijada, actualizable por separado, y configuración para enrutamiento, TLS, comprobación de identidad y límites de frecuencia. El conector verifica la vinculación de la solicitud y controla el envío. |
+| [Funciones existentes de litek8s](../kubernetes-integrations.md) | Reutilizar RBAC, admisión, crun, cuotas, red restringida, DNS, volúmenes locales y [métricas de recursos, registros y alertas](../observability.md). Mantener las decisiones de actores y los límites estrictos de gasto en el coordinador. |
+
+Incluir manifiestos, migraciones, políticas de confianza, comprobación previa e instrucciones de retirada. Comprobar artefactos firmados y procedencia al empaquetar y registrar mediante [Cosign](https://docs.sigstore.dev/cosign/verifying/verify/) o evidencias verificadas equivalentes. Volver a comprobar la confianza antes de activar. Esto no añade un verificador residente. Fijar compilaciones y digests, revisar licencias e incluir los avisos de las dependencias.
+
+### Qué añadir primero
+
+Incluir ambos [evaluadores nativos](17-actor-extensions.md#lenguajes-de-políticas-nativos) en un solo binario. Escribir las políticas iniciales en CEL Policy YAML. Analizar y validar cada revisión una vez y evaluarla con datos vigentes. Comprobar la titularidad, consumir aprobaciones y contabilizar gasto en la misma transacción del diario. Usar las reglas de la pasarela para restringir el tráfico. Si una autoridad externa controla una regla, mantener allí su definición editable.
+
+En despliegues compartidos reutilizar el proveedor de identidad, almacén de secretos y destino de telemetría de la sede. Añadir PostgreSQL administrado si se necesita recuperación gestionada o escritura concurrente. Mantener un único diario autoritativo en cada momento. Comparar las mismas pruebas de adjudicación, presupuesto, revocación y recuperación en ambos motores antes de cambiar. Nunca enviar solicitudes a proveedores dentro de una transacción de base de datos que pueda reintentarse.
+
+### Cuándo firmar artefactos y políticas
+
+Firmar una versión cuando otro sistema deba verificar quién publicó el contenido exacto en el que va a confiar. Usar [Cosign](https://docs.sigstore.dev/cosign/verifying/verify/) o un verificador equivalente al publicar e instalar. La política de confianza de la sede debe definir la clave de firma o el emisor y la identidad de publicación de confianza.
+
+| Cambio | Evidencias exigidas |
+| --- | --- |
+| Publicar o actualizar una imagen, ejecutable o complemento | El proceso de publicación firma el digest inmutable. Verificar firmante, digest y procedencia de compilación antes de activar. Volver a comprobar los artefactos en caché según la confianza vigente y el [permiso de imagen de la carga](16h-artifact-trust.md). |
+| Incluir políticas de CEL Policy YAML y Cedar en la imagen del coordinador | La firma de la imagen cubre el contenido empaquetado. No se necesita otra firma mientras ese contenido sea inmutable y comparta la autoridad de publicación. |
+| Distribuir políticas por separado mediante GitOps, un registro o un paquete sin conexión | Firmar juntos el contenido de la política, el tipo de comprobación, la autoridad, el formato, el esquema y la versión. Verificar el publicador de políticas esperado, el ámbito de destino y el digest aprobado. Rechazar un paquete sustituido o una revisión firmada obsoleta. Exigir un cambio aprobado por separado para revertir. |
+| Editar una regla por la API autenticada de actores, conceder acceso o aprobar una solicitud | Aplicar las [reglas de gobernanza](17-actor-extensions.md#gobernar-los-cambios-de-autoridad). Registrar identidad, cambio exacto, revisión y evidencias de aprobación en el diario. No llamar a Cosign en cada solicitud. Firmar la exportación posterior si otra sede va a confiar en ella. |
+
+Una firma válida acredita origen e integridad. La sede sigue decidiendo si activa la versión y el coordinador sigue autorizando cada operación. Las claves de acceso y tokens de Rauthy son independientes de las claves de firma de versiones y políticas.
+
+## Funciones que pueden compartir los procesos existentes
+
+Activar cada módulo tras validar sus [controles y protocolos](17b-actor-evidence.md#perfiles-de-protocolo-y-contabilidad). Pueden compartir los procesos actuales dentro del mismo dominio de confianza. Medir el coste adicional de cada uno.
+
+- **Ejecución de herramientas MCP y A2A.** Validar la ejecución de herramientas por separado de la gestión. Traducir mensajes A2A a tareas y bandeja del coordinador. Volver a comprobar argumentos, llamadas de retorno, artefactos y derechos delegados. HTTP y MCP usan el mismo conector e identificador de operación.
+- **Modelos.** Añadir un adaptador de proveedor al conector. Enrutar por la misma pasarela. Fijar alias de modelo, sesión, ámbito de caché, frecuencia, precio y cargo máximo antes del envío. Liquidar consumo de entrada, salida, razonamiento y caché según evidencias del proveedor. Bloquear reintentos y sustituciones no aprobados. Los [presupuestos por clave de Agentgateway](https://agentgateway.dev/docs/standalone/latest/documentation/llm/cost-controls/budget-limits/) se cobran tras la respuesta. Una solicitud puede superar el límite o carecer de datos de uso. Reservar el máximo contra los límites compartidos antes del envío y mantener las reservas de cargos inciertos.
+
+**Cargas bajo demanda.** Mantener el [harness del agente y las herramientas de compilación](17d-agent-environments.md) en imágenes de carga independientes fuera de los cuatro servicios residentes. El ejecutor entrega el mismo plan a cada proceso, que lo traduce a su configuración nativa. No se requiere motor de políticas, proxy ni servicio residente por harness.
+
+## Integraciones opcionales
+
+Seguir el [modelo de integraciones de Kubernetes](../kubernetes-integrations.md). Elegir un proveedor por dato o punto de control. Preferir un destino existente y validado. Declarar solo los cambios en el bloque `integrations` del archivo de actores. Ningún proveedor externo de esta tabla se inicia por defecto.
+
+| Opción propuesta y necesidad | Por defecto | Integración opcional y coste operativo |
+| --- | --- | --- |
+| `humanIdentity` · Acceso por directorio | Registro local, certificados de cliente y grupos | Usar el emisor OIDC de la sede mediante [openidconnect](https://docs.rs/openidconnect/latest/openidconnect/). Al añadir un nuevo emisor autoalojado, usar [Rauthy](#almacenamiento-del-proveedor-de-identidad) por defecto. Verificar sujetos estables y retirada de grupos. |
+| `workloadIdentity` · Identidad de cargas entre clústeres | Token proyectado y UID del Pod observado | Servidor y agentes de nodo de [SPIRE](https://github.com/spiffe/spire). Cotejar la atestación con el intento vigente. |
+| `relationships` · Grafo de relaciones compartido | Comprobaciones locales de padres y grupos | Servicio y almacén de [SpiceDB](https://github.com/authzed/spicedb). Exigir una revisión suficientemente reciente tras revocar. |
+| `policy` · Quién decide cada permiso | CEL Policy YAML | Elegir Cedar nativo o asignar comprobaciones concretas a un destino [AuthZEN](https://openid.net/specs/authorization-api-1_0-final.html) o a un adaptador nativo validado como [OPA](https://www.openpolicyagent.org/docs/rest-api). El proveedor de identidad también puede ofrecer este servicio. [Ejemplo](#asignación-de-comprobaciones-de-política). |
+| `secrets` · Secretos dinámicos del proveedor | Credencial acotada montada solo en el conector | Servicio [OpenBao](https://github.com/openbao/openbao) y custodia para recuperación. Usar [grupos de control](https://openbao.org/docs/concepts/control-groups/) para autorizar de forma independiente la entrega de secretos cuando haga falta. La escritura en inventario sigue exigiendo autorización propia. |
+| `telemetry` · Monitorización central | Cronología, contadores, alertas locales y exportación de evidencias firmadas | Enviar datos depurados por [OTLP](https://docs.rs/opentelemetry-otlp/latest/opentelemetry_otlp/) al sistema existente. Añadir [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/) compartido para filtrar o distribuir a varios destinos. Acotar colas. Mantener las evidencias de auditoría bajo custodia independiente. |
+| `journal` · Escritores simultáneos o recuperación gestionada | SQLite con un escritor | [PostgreSQL](https://www.postgresql.org/docs/current/transaction-iso.html) administrado mediante [tokio-postgres](https://docs.rs/tokio-postgres/latest/tokio_postgres/) con TLS verificado. Demostrar adjudicación única y control del presupuesto compartido durante reintentos y conmutación por fallo. |
+| `isolation` · Cargas sin confianza | Rechazar su ejecución | Comparar [Kata Containers](https://github.com/kata-containers/kata-containers) con el [diseño de VM integrada](15-bundled-microvm-pods.md). Presupuestar una VM por intento. Exigir aislamiento, control de red y retirada verificados en el nodo real. |
+| `harness` · Ciclo de modelo y herramientas | Goose para entornos de agentes nuevos una vez validado. La prueba de inventario no requiere harness. | Registrar [revisiones de proceso aprobadas](17e-harness-adapters.md#cambiar-el-valor-predeterminado). Ejecutar solo la imagen elegida durante cada intento. Medir el proceso completo y su entorno de ejecución. |
+
+### Almacenamiento del proveedor de identidad
+
+Exigir compatibilidad nativa con PostgreSQL externo, incluso administrado, a los proveedores de identidad autoalojados que recomendemos. Un proveedor ligero también debería funcionar con almacenamiento integrado. Las sedes que ya tengan emisor solo necesitan validar su interfaz de identidad. Configurar el almacenamiento en el despliegue del proveedor. Cambiarlo debe dejar intactos el diario de actores y el almacenamiento de Kubernetes.
+
+- **[Rauthy](https://sebadob.github.io/rauthy/) (Rust)** es la opción predeterminada para nuevas instalaciones de OIDC autoalojado. Admite contraseñas, claves de acceso y [clientes de servicio](https://sebadob.github.io/rauthy/work/oidc_basics.html). Empezar con un contenedor independiente de Rauthy con Hiqlite integrado o conectarlo a PostgreSQL administrado. Medir sus recursos por separado de los del coordinador. Su [herramienta de migración](https://sebadob.github.io/rauthy/config/db_migration.html) sobrescribe el destino en cada arranque hasta retirar la opción de migración.
+- **[Pocket ID](https://pocket-id.org/docs/setup/database) (Go)** sigue siendo una opción para iniciar sesión solo con claves de acceso. Usar SQLite local para una réplica o PostgreSQL para una o más réplicas. Con PostgreSQL, incluir los archivos subidos en el plan de respaldo y conservar una copia separada de la clave de cifrado. Su [procedimiento de importación](https://pocket-id.org/docs/setup/backups) es experimental y sustituye los datos de destino.
+- **[Keycloak](https://www.keycloak.org/server/db)** también admite MySQL, MariaDB, SQL Server y Oracle. Comprobar qué versiones del motor admite el proveedor antes de aprovisionar.
+
+El proveedor y el coordinador pueden compartir una instancia de PostgreSQL administrado con bases de datos, [roles restringidos](https://www.postgresql.org/docs/current/ddl-priv.html) y credenciales independientes. Verificar la identidad TLS del servidor. Ninguna aplicación puede leer ni modificar los datos de la otra. Prever una interrupción conjunta y [probar la recuperación por separado](17a-actor-implementation.md#pruebas-de-almacenamiento-de-identidad).
+
+### Correspondencia de identidades
+
+Registrar a las personas mediante emisor y sujeto verificados. Preferir claves de acceso para las personas. Asociar cada cliente confidencial que use `client_credentials` a un servicio o agente estable con una persona titular independiente. Vincular cada ejecución a su propia identidad de carga efímera. Nunca entregar al Job un secreto de cliente reutilizable ni crear una cuenta de directorio por ejecución.
+
+**Rauthy.** Usar código de autorización con PKCE para las personas. Definir los [recursos permitidos](https://sebadob.github.io/rauthy/work/resource_indicators.html) por cliente, dejar `default_aud` vacío y solicitar un solo `resource` por token de acceso. Excluir Kubernetes de los recursos permitidos a los clientes de actores. Validar por separado el [intercambio de tokens con delegación](https://sebadob.github.io/rauthy/work/token_exchange.html). La declaración `act` identifica al solicitante. El coordinador sigue comprobando la delegación vigente, la titularidad, las aprobaciones y los límites según el [contrato de autorización](17-actor-extensions.md#contrato-de-autorización).
+
+**Keycloak.** Asociar un [cliente confidencial con cuenta de servicio](https://www.keycloak.org/docs/latest/server_admin/index.html#_service_accounts) al mismo modelo de actores. En [Keycloak 26.8](https://www.keycloak.org/2026/12/keycloak-as-authorization-server-for-multi-hop-delegation) se admite el intercambio estándar de tokens, las declaraciones de delegación están en versión preliminar y los indicadores de recurso son experimentales. Mantener el despliegue base independiente de funciones preliminares.
+
+El perfil de federación utiliza la misma configuración OIDC para Rauthy y para un emisor existente. Este fragmento propuesto pertenece al sistema de actores.
+
+```json
+{
+  "profile": "management",
+  "integrations": {
+    "humanIdentity": {
+      "provider": "oidc",
+      "configRef": "actor-login",
+      "apiAudience": "https://actors.example/v1alpha1",
+      "mcpAudience": "https://actors.example/mcp"
+    }
+  }
+}
+```
+
+La referencia `actor-login` aporta el emisor, registro de cliente de actores y configuración de confianza. Kubernetes conserva su propio [ID de cliente OIDC](../auth.md) y vinculaciones RBAC. Comprobar antes de instalar si se solapan las audiencias, si las credenciales son independientes y si el proveedor admite la [separación de accesos](17-actor-extensions.md#accesos-separados-incluso-con-inicio-de-sesión-único). Rechazar configuraciones inseguras. Los fallos del proveedor bloquean el trabajo dependiente y preservan la recuperación autorizada de forma independiente.
+
+### Asignación de comprobaciones de política
+
+El catálogo inicial clasifica `parentWarehouseAccess` como `grant` para `inventory.reserve@1`. Aplicar el [esquema del almacén](../../specs/17-warehouse-input.schema.json), que amplía la [entrada común](17-actor-extensions.md#entrada-común-de-las-políticas). Aquí el agente de soporte actúa en nombre de Ana. Esta entrada comprueba al servicio de existencias, uno de los dos padres obligatorios, durante un intento activo.
+
+```json
+{
+  "version": "v1alpha1",
+  "principal": {"type": "service", "id": "service/stock", "warehouses": ["West"]},
+  "action": "inventory.reserve@1",
+  "resource": {"type": "warehouse", "id": "warehouse/west", "warehouse": "West", "order": "R-17", "revision": 6},
+  "context": {
+    "tenant": "shop-8",
+    "check": "parentWarehouseAccess",
+    "caller": "agent/support",
+    "initiator": "user/ana",
+    "actingFor": {"type": "person", "id": "user/ana"},
+    "workload": "pod/p7",
+    "arguments": {"sku": "SKU-42", "quantity": 3}
+  }
+}
+```
+
+Repetir cambiando solo `principal` a `{"type":"human","id":"user/ana","warehouses":["West","East"]}`. CEL recibe la lista de nombres de almacenes. Cedar recibe los mismos valores sin orden como conjunto en la entidad de cada padre. El pedido y la revisión identifican la condición previa del destino. Nunca sustituir el identificador verificado del almacén por su nombre.
+
+La política inicial usa `authority: cel` y `format: cel-policy-yaml`.
+
+```yaml
+name: parent-warehouse
+rule:
+  variables:
+    - name: allowed
+      expression: "principal.warehouses"
+  match:
+    - condition: "resource.warehouse in variables.allowed"
+      output: "true"
+    - output: "false"
+```
+
+Las salidas entre comillas son expresiones CEL que devuelven valores booleanos. La última entrada deniega el acceso cuando el almacén no figura en la lista. Para la misma comprobación, `format: cel-expression` admite esta forma abreviada.
+
+```cel
+resource.warehouse in principal.warehouses
+```
+
+Para usar Cedar, seleccionar `authority: cedar` con `format: cedar-text` para la política siguiente o `format: cedar-json` para el [conjunto de políticas JSON](https://docs.rs/cedar-policy/latest/cedar_policy/struct.PolicySet.html#method.from_json_value) equivalente. Representar al padre como entidad principal con un conjunto de nombres de almacenes y al destino como entidad de recurso. Limitar este conjunto de políticas a la comprobación indicada para `inventory.reserve@1`.
+
+```cedar
+permit (principal, action == Action::"inventory.reserve@1", resource)
+when { principal.warehouses.contains(resource.warehouse) };
+```
+
+Ambos padres tienen acceso a Oeste. Para Este (`warehouse/east`), solo Ana lo tiene. La comprobación del servicio de existencias devuelve `{"decision":"deny","reason":"missing_grant"}`. Si falta la lista verificada de almacenes, devuelve `unavailable` con `invalid_input`. Una `restriction` independiente que prohíbe reservar en Oeste devuelve `deny` con `prohibited` aunque ambos padres tengan acceso. Solo la primera denegación puede dar lugar a una [solicitud de patrocinio independiente](17-actor-extensions.md#decisión-y-motivo).
+
+El siguiente fragmento cambia dos asignaciones. AuthZEN decide el permiso propio de Ana y Cedar decide si puede delegarlo. Las demás comprobaciones, incluido el permiso del agente, siguen en CEL Policy YAML. Cada `configRef` local identifica una entrada revisada del catálogo con el formato, la fuente y el esquema.
+
+```json
+{
+  "integrations": {
+    "policy": {
+      "catalogRef": "shop-policy-v1",
+      "assignments": [
+        {
+          "tenant": "shop-8",
+          "subjectType": "human",
+          "action": "inventory.reserve@1",
+          "resourceType": "warehouse",
+          "check": "representedSubjectMayPerform",
+          "authority": "authzen",
+          "configRef": "company-inventory"
+        },
+        {
+          "tenant": "shop-8",
+          "subjectType": "human",
+          "action": "inventory.reserve@1",
+          "resourceType": "warehouse",
+          "check": "representedSubjectMayDelegate",
+          "authority": "cedar",
+          "configRef": "shop-delegation-v1"
+        }
+      ]
+    }
+  }
+}
+```
+
+Resolver todas las asignaciones antes de activar. El proveedor recibe el sujeto verificado, la acción, el recurso exacto y el contexto exigido, incluidos SKU, cantidad e inquilino. Enviar solo los campos necesarios para esta comprobación. Mantener la credencial de servicio de `company-inventory` separada de las credenciales del solicitante. La asignación cubre todos los almacenes del inquilino. Una denegación para Este es definitiva para esa comprobación.
+
+Una asignación externa completa puede dejar ambos evaluadores locales sin comprobaciones. Activar los cambios de asignación según la política vigente, registrar la revisión y volver a comprobar el trabajo pendiente. Una ejecución de comparación puede registrar diferencias sin afectar a las decisiones reales.
 
 ## Primera prueba de sustitución
 
-Plantear una pregunta a cada adaptador de políticas. ¿Puede el agente de soporte proponer `inventory.reserve@1` en el almacén solicitado dentro de los permisos vigentes de ambos padres? Si Ana tiene acceso a Oeste y Este y el servicio de existencias a Oeste, esperar `allow` para Oeste y `deny` para Este. Si faltan evidencias del servicio, esperar `unavailable`. Incluso el resultado de Oeste deja la operación pendiente hasta que la apruebe el responsable del almacén. Revocar el acceso a Oeste antes de la adjudicación debe impedir el envío.
+1. Sustituir una fuente de permisos de padres en la [prueba de sede](17a-actor-implementation.md#hitos-y-criterios-de-integración) por un servicio HTTP simulado. Mantener activas todas las demás comprobaciones con su autoridad asignada. Para `inventory.reserve@1` Ana puede usar Oeste y Este. El servicio padre solo puede usar Oeste. Se espera `allow` para Oeste, `deny` para Este por la vía ordinaria y `unavailable` si faltan evidencias. Un permiso aún exige revisión. Para Este, probar tanto la ausencia verificada de permiso (`missing_grant`) como una denegación sin más datos (`unclassified_denial`). Solo la primera puede dar lugar a una solicitud de patrocinio aparte.
+2. Ejecutar los [52 casos](../../specs/17-actor-cases.json) con dos inquilinos sintéticos. Comparar decisiones, efectos, retenciones y liquidación. Probar tiempo de espera agotado, falta de resultado, pertenencia obsoleta y revocación después de aprobar. Un adaptador en evaluación paralela no puede enviar, aprobar ni cobrar.
+3. Antes de habilitar una integración real, registrar versión, titular humano, permisos, variación de recursos medida, comportamiento ante fallos y reversión. Retirar las autorizaciones anteriores antes del cambio. Conciliar los efectos pendientes antes de reabrir.
 
-1. **Fijar entradas.** Seleccionar el ejemplo de inventario y los [20 casos](../../specs/17-actor-cases.json). Usar identidades sintéticas y dos inquilinos. Fijar ejecutable, política, esquema y adaptador por digest. Registrar qué datos puede ver el adaptador y cuáles permanecen en la sede.
-2. **Comparar políticas.** Dejar que decida el evaluador integrado. Evaluar en paralelo, sin efectos, los mismos datos acotados y depurados primero en Cedar y después en OPA. Comparar solo la condición asignada. Probar campo ausente, error de evaluación, pertenencia obsoleta, servicio inaccesible y denegación real. Una decisión en paralelo no puede adjudicar, aprobar ni cobrar.
-3. **Cambiar un componente.** Activar un adaptador que haya superado las pruebas en la ruta sintética. Conservar coordinador y aplicación. Ejecutar todos los casos en el sistema completo. En un ensayo aparte, sustituir el conector HTTP por el MCP. Exigir los mismos efectos permitidos, rechazos, cantidades retenidas y liquidaciones. Verificar la aplicación por separado.
-4. **Medir y revertir.** Usar los [objetivos de 17a](17a-actor-implementation.md#objetivos-técnicos-propuestos). Informar de PSS en reposo y bajo carga, CPU, tiempo de arranque, latencia de adjudicación, demora de revocación, dependencias operativas y privilegios por combinación. Contabilizar por separado los servicios remotos. Retirar el candidato, restaurar la revisión aprobada anterior de la política mediante un cambio autorizado y conciliar las adjudicaciones pendientes antes de abrir el tráfico. Nunca reactivar una concesión anterior.
-5. **Publicar la decisión.** Registrar responsable de mantenimiento, titular humano, versiones exactas, alcance de licencias, funciones admitidas, avisos revisados, evidencias, carencias conocidas y procedimiento de reversión. Mantener el candidato como opcional hasta que supere las pruebas exigidas y justifique su coste operativo. Repetir ante actualizaciones, cambios de titular, avisos o pérdida de mantenimiento.
+La [prueba ARM64](../spec16-core.md) cubrió tráfico sintético con Agentgateway 1.8.1. Sus mediciones de procesos excluían la pasarela. Validar la transmisión de identidad y la escritura por separado. Comparar una escucha directa en Rust solo como alternativa controlada con los [mismos límites](17a-actor-implementation.md#objetivos-técnicos-propuestos). Mantener una única escucha activa y exigir comprobaciones equivalentes de identidad, frecuencia, revocación y evasión.

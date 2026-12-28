@@ -1,0 +1,57 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Spec 17 · Inventory reservation · parentWarehouseAccess",
+  "allOf": [
+    {"$ref": "17-policy-input.schema.json"}
+  ],
+  "properties": {
+    "principal": {
+      "required": ["warehouses"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"enum": ["human", "service"]},
+        "id": {},
+        "warehouses": {
+          "type": "array",
+          "items": {"type": "string", "minLength": 1},
+          "uniqueItems": true
+        }
+      }
+    },
+    "action": {"const": "inventory.reserve@1"},
+    "resource": {
+      "required": ["warehouse", "order", "revision"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"const": "warehouse"},
+        "id": {},
+        "warehouse": {"type": "string", "minLength": 1},
+        "order": {"type": "string", "minLength": 1},
+        "revision": {"type": "integer", "minimum": 1}
+      }
+    },
+    "context": {
+      "required": ["initiator", "actingFor", "workload"],
+      "additionalProperties": false,
+      "properties": {
+        "tenant": {},
+        "check": {"const": "parentWarehouseAccess"},
+        "caller": {},
+        "initiator": {},
+        "actingFor": {
+          "additionalProperties": false,
+          "properties": {"type": {"enum": ["person", "group"]}, "id": {}}
+        },
+        "workload": {},
+        "arguments": {
+          "required": ["sku", "quantity"],
+          "additionalProperties": false,
+          "properties": {
+            "sku": {"type": "string", "minLength": 1},
+            "quantity": {"type": "integer", "minimum": 1}
+          }
+        }
+      }
+    }
+  }
+}

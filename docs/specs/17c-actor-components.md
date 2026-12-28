@@ -1,107 +1,254 @@
-# Spec 17c · Open-source components for actor extensions
+# Spec 17c · Actor runtime and optional integrations
 
-**Candidate review · 27 December 2026** · [Design](17-actor-extensions.md) · [Implementation plan](17a-actor-implementation.md) · [Standards and research](17b-actor-evidence.md) · [Español](../es/specs/17c-actor-components.md)
+**Proposed defaults · 27 December 2026** · [Design](17-actor-extensions.md) · [Implementation plan](17a-actor-implementation.md) · [Standards and research](17b-actor-evidence.md) · [Español](../es/specs/17c-actor-components.md)
 
-**Start with one shared Agentgateway, a small Rust coordinator and a separately credentialed runner.** Use an embedded journal, ordinary Kubernetes resources and local enrollment. Compare Cedar and OPA on the same policy before choosing an optional policy engine. None of the other services below is a prerequisite for the offline trial.
+**Build one Rust executable, `litek8s-actors`, outside litek8s.** Ship it as a native binary and one OCI image. Run the actor API and MCP server together in the coordinator container on litek8s. Offer a thin CLI as an optional build feature. Keep any management UI in a separate project. The protected site adds one existing Rust program, [Agentgateway](https://github.com/agentgateway/agentgateway). Neither program becomes a dependency of a normal litek8s cluster.
 
-## What to build and what to reuse
+## What stays running
 
-Build the part that relates five facts for one effect. Who owns the actor? Who may delegate this action? What information can leave? What has already been approved or spent? What did the receiving application actually do? Keep verified ownership, delegation limits, intent, claims, holds and reconciliation together in the coordinator. Keep the final business check and receipt at the resource.
-
-Use established implementations for protocols, identity, storage, routing and telemetry. A project may supply a fact, apply a restriction or execute a claimed operation. It receives only the authority needed for that job. Each enrolled service and agent still needs a named, verified human owner. A directory cannot accept ownership, a policy engine cannot spend money and a successful trace cannot settle a charge.
-
-| Need | First choice | When to add more |
+| Profile | Resident extension processes per site | What works |
 | --- | --- | --- |
-| One private site | Local enrollment, built-in rules, SQLite, Job runner and shared gateway | Add a component only for a missing capability or a measured improvement. |
-| Shared or delegated access | Try Keycloak for sign-in and group facts. Keep grant history local. | Try OpenFGA or SpiceDB when the site already maintains relationships or needs independent relationship queries. |
-| More tools and models | Keep the shared route. Expose one typed HTTP action and its MCP equivalent first. | Compare ToolHive for tool hosting or LiteLLM for model routing. Avoid multiple retry and billing paths. |
-| Central operations | Export sanitized events and OTLP. Keep native monitoring available. | Connect existing dashboards, incident workflows and cost reporting as consumers. |
-| Untrusted execution | Keep disabled. Compare Kata with the bundled VM plan on dedicated test nodes. | Add workspace orchestration only after proving isolation, revocation and cleanup on the actual runtime. |
+| Extension absent | **0** | No additional code, tables, watches or listeners in litek8s. |
+| Offline rehearsal | **1** coordinator | Synthetic identities and inventory, native CEL Policy YAML and Cedar checks, API approvals, costs, receipts and recovery. Run without a cluster. |
+| Management only (`management`) | **1** coordinator Pod | Real accounts, delegation, requests, review and audit through private API and MCP endpoints. No execution, Kubernetes client or shared gateway. |
+| Protected HTTP site (`trusted-http`) | **4** total · coordinator, runner, connector and shared gateway | Real identities and a trusted Job on one Linux host. One inventory write with supporting reads. Reuse a compatible gateway if present, so only three processes are added. |
 
-**Evidence in this checkout.** The [ARM64 qualification record](../spec16-qualification.md) covers an Agentgateway 1.8.1 synthetic route, OpenBao 2.7.4 recovery and scoped login, and Distribution 3.1.5 registry access. Those trials have different scopes. For example, the [gateway fixture](../../bench/node/shared-gateway.py) requests MCP 2025-06-18. It does not prove durable billing, the new dispatch contract or MCP 2026-07-28. No new integration is qualified by this review.
+These counts cover one trust domain. Count the gateway even when shared. Account separately for the SaaS application, active Jobs, runtime monitors and short-lived clients. No per-actor proxy, database server, message broker, dashboard server or collector. Require a qualified gateway for the protected profile. A missing gateway stops dispatch. The [proposed target](17a-actor-implementation.md#proposed-engineering-targets) is 64 MiB idle PSS for the four services together. This remains unmeasured.
 
-**How to read the tables.** We selected 35 projects for architectural fit and checked their repositories for public interest and a published release in October–December 2026. Project links show approximate GitHub stars at review, with k denoting thousands. Version links show one activity sample per project. Stars measure interest. Neither signal establishes safety, deployment share or future support. Select installation versions separately after qualification. Licenses describe the indicated open-source scope. Verify the exact source, dependencies, notices and packaged image before distribution.
+## Container layout
 
-## First implementation and comparison trials
+1. **Install management first.** In a dedicated namespace such as `actors-system`, deploy one coordinator replica, a private `ClusterIP` Service and an encrypted persistent volume for SQLite. Use a single-writer rollout with the old writer stopped and fenced before replacement. Serve `/v1alpha1` and `/mcp` on the same private TLS listener. Give authorized clients a private network route, without requiring `kubectl port-forward` or access to the Kubernetes API proxy.
+2. **Add execution explicitly.** Deploy the runner and connector as separate Pods from the same pinned image. Give each a distinct ServiceAccount, service identity and mounts. Serve assignments and claims on a separate internal mutual TLS listener excluded from the client Service. Authorize each service identity only for its own methods. The gateway remains operator-managed on the current host bridge. Run tenant Jobs in a different namespace such as `actors-jobs`. The runner cannot create Pods or change workloads in `actors-system`.
+3. **Limit cluster privileges.** Set `automountServiceAccountToken: false` on the service Pods. Explicitly project a short-lived Kubernetes API token only into the runner. Bind its Role in the Job namespace. Keep actor credentials, provider keys and the journal out of that namespace. Trusted Job projections are for the gateway alone. Verify the effective mounts, network paths and permissions after admission.
 
-| Project · stars | Sample release | License | When to integrate and what to verify |
-| --- | --- | --- | --- |
-| [Agentgateway](https://github.com/agentgateway/agentgateway) · 7.1k | [1.8.1](https://github.com/agentgateway/agentgateway/releases/tag/v1.8.1) · 2026-12 | Apache-2.0 | Keep one bridge listener for HTTP, MCP and model traffic. Use [external authorization](https://agentgateway.dev/docs/standalone/latest/documentation/configuration/security/authorization/external-authz/) for early refusal. The connector must still match the final request to a unique claim. |
-| [rusqlite](https://github.com/rusqlite/rusqlite) · 4.6k | [0.44.0](https://github.com/rusqlite/rusqlite/releases/tag/v0.44.0) · 2026-12 | MIT | Try in the coordinator. Put approval consumption, both holds, the claim and the event in one SQLite transaction. Test power loss on the actual storage class. |
-| [kube-rs](https://github.com/kube-rs/kube) · 3.9k | [5.3.0](https://github.com/kube-rs/kube/releases/tag/5.3.0) · 2026-12 | Apache-2.0 | Try the Rust client in the runner with namespace-scoped Job and Pod watches. Compare idle cost and recovery after a lost cursor with direct API calls. |
-| [rmcp](https://github.com/modelcontextprotocol/rust-sdk) · 4.3k | [3.17.0](https://github.com/modelcontextprotocol/rust-sdk/releases/tag/rmcp-v3.17.0) · 2026-12 | [Apache-2.0 + MIT](https://github.com/modelcontextprotocol/rust-sdk/blob/rmcp-v3.17.0/LICENSE) | Use as the MCP client and mock server in the compatibility tests. Pin discovery and legacy initialization separately. Reject any fallback that drops a restriction. |
-| [rustls](https://github.com/rustls/rustls) · 8k | [0.23.49](https://github.com/rustls/rustls/releases/tag/v/0.23.49) · 2026-12 | Apache-2.0 / MIT / ISC | Use the same TLS library as litek8s. Check the negotiated group per hop. A build flag cannot establish post-quantum coverage. |
-| [Cedar](https://github.com/cedar-policy/cedar) · 2k | [4.16.0](https://github.com/cedar-policy/cedar/releases/tag/v4.16.0) · 2026-12 | Apache-2.0 | First policy comparison. Embed its [Rust authorizer](https://docs.rs/cedar-policy/latest/cedar_policy/) in an optional extension build. Supply bounded, verified entities. Measure policy load time and memory. |
-| [OPA](https://github.com/open-policy-agent/opa) · 12.7k | [1.23.3](https://github.com/open-policy-agent/opa/releases/tag/v1.23.3) · 2026-12 | Apache-2.0 | First remote policy comparison. Send typed facts to one pinned Rego decision over HTTPS. Require an explicit result and matching policy revision. Keep the journal local. |
-| [Cosign](https://github.com/sigstore/cosign) · 6.6k | [3.1.7](https://github.com/sigstore/cosign/releases/tag/v3.1.7) · 2026-12 | Apache-2.0 | Run at packaging and enrollment. [Verify](https://docs.sigstore.dev/cosign/verifying/verify/) image digest, signer identity, issuer and provenance against operator policy. Recheck cached artifacts after trust changes. |
-| [Distribution](https://github.com/distribution/distribution) · 10.7k | [3.1.5](https://github.com/distribution/distribution/releases/tag/v3.1.5) · 2026-12 | Apache-2.0 | Reuse the private OCI registry fixture for a disconnected site. Test credential rotation, digest pinning and recovery on a clean worker. |
-| [OpenBao](https://github.com/openbao/openbao) · 9.9k | [2.7.4](https://github.com/openbao/openbao/releases/tag/v2.7.4) · 2026-12 | MPL-2.0 | First external secret store. Authenticate the connector with its own identity. Lease only the upstream secret it needs. Test revocation and independent custody of recovery shares. |
+## What we build
 
-**Policy edge cases.** In [Cedar](https://docs.cedarpolicy.com/auth/authorization.html), a rule evaluation error can remove that rule from the decision. Refuse a protected operation if diagnostics contain an evaluation error, even with an allow. The [OPA Data API](https://www.openpolicyagent.org/docs/rest-api) can return HTTP 200 with no `result` for an undefined path. Require an explicit boolean at the agreed path. Treat missing, malformed, stale or unreachable decisions as unavailable. A configured mandatory engine cannot silently fall back to local rules.
+| Mode of the same executable | Built-in functionality | Credentials and state |
+| --- | --- | --- |
+| `coordinator` | Serve HTTPS and [rmcp](https://github.com/modelcontextprotocol/rust-sdk) in one process. Resolve identities, route permission checks, record ownership, grants and approvals, and expose the inbox, audit history and costs. | Sole writer of the journal. Actor trust roots, server keys and scoped credentials for enabled identity or policy integrations. No cluster credential, runner token or upstream application keys. |
+| `runner` | Pull typed assignments. Reconcile approved Jobs, verify the effective Pod, bind the attempt, stop it and confirm cleanup. | Separate actor service identity and Kubernetes ServiceAccount. Only the latter can manage dedicated Jobs and their accounts. No approval, spending or provider rights. |
+| `connector` | Implement the typed HTTP action. Verify the caller and actual destination, track source restrictions, obtain one claim, send once and reconcile receipts or closure markers. | Private endpoint. Mount only the selected upstream credential. No cluster credentials or direct journal access. |
+| Optional stdio adapter | Connect a local MCP client to the same actor tools. Exit with the session. | Use a dedicated actor credential. No kubeconfig or inherited reviewer session. |
+| Optional CLI | Inspect access, request changes, review, revoke and export over the same API. | Use the authenticated caller's authority. A human decision needs a separate reviewer session. |
 
-**TLS upgrade test.** The [lockfile](../../Cargo.lock) uses rustls 0.23.46. Its [feature documentation](https://docs.rs/rustls/0.23.46/rustls/) describes how `prefer-post-quantum` changes ordering. [0.23.49](https://docs.rs/rustls/0.23.49/rustls/) documents that flag as having no effect. Repeat the [negotiation tests](../../src/kube/tls.rs) on each actual client and server combination. Refuse an unapproved group where hybrid exchange is required. This review changes no dependencies.
+Run each service under its own identity with separate mounts. Share a connector across actions only within one credential and trust boundary. For the native inventory trial the application must enforce its business rules, record the effect with the receipt and implement [recovery](17-actor-extensions.md#resolve-an-uncertain-effect). The rehearsal simulates inventory inside the coordinator. The site trial uses a separate inventory application to test recovery across process failures.
 
-## Identity, permissions and human oversight
+### Why the runner uses the Kubernetes API
 
-| Project · stars | Sample release | License | When to integrate and what to verify |
-| --- | --- | --- | --- |
-| [Keycloak](https://github.com/keycloak/keycloak) · 38.8k | [26.8.4](https://github.com/keycloak/keycloak/releases/tag/26.8.4) · 2026-12 | Apache-2.0 | First federated OIDC trial for people and groups. Test [standard token exchange](https://www.keycloak.org/securing-apps/token-exchange) inside one realm. Verify cross-domain support separately. A group claim cannot accept ownership. |
-| [Dex](https://github.com/dexidp/dex) · 11.4k | [2.46.1](https://github.com/dexidp/dex/releases/tag/v2.46.1) · 2026-10 | Apache-2.0 | Consider as an OIDC bridge to an existing directory. Verify the chosen connector preserves stable subjects, group refresh and the evidence required for sensitive reviews. |
-| [SPIRE](https://github.com/spiffe/spire) · 2.7k | [1.17.0](https://github.com/spiffe/spire/releases/tag/v1.17.0) · 2026-12 | Apache-2.0 | For sites with [workload attestation](https://spiffe.io/docs/latest/spire-about/spire-concepts/), map a short-lived X.509 identity to a live attempt. Budget for server and node agents. Reject a valid identity from the wrong attempt. |
-| [OpenFGA](https://github.com/openfga/openfga) · 6.3k | [1.23.1](https://github.com/openfga/openfga/releases/tag/v1.23.1) · 2026-12 | Apache-2.0 | Use relationship checks for sharing, membership and delegation edges. Pin the model ID. [Higher consistency](https://openfga.dev/docs/interacting/consistency) bypasses the cache. Still prove the required revision is visible. |
-| [SpiceDB](https://github.com/authzed/spicedb) · 7.3k | [1.58.0](https://github.com/authzed/spicedb/releases/tag/v1.58.0) · 2026-12 | Apache-2.0 | Prefer a trial when content must reference a minimum relationship revision. Keep a [ZedToken](https://authzed.com/docs/spicedb/concepts/consistency) with the protected object. Test reads after revocation against a lagging replica. |
-| [Temporal](https://github.com/temporalio/temporal) · 25.3k | [1.33.0](https://github.com/temporalio/temporal/releases/tag/v1.33.0) · 2026-12 | MIT | Use for durable waits and escalation at sites with workers and persistence. [Activities retry by default](https://docs.temporal.io/encyclopedia/retry-policies). Retry a status lookup after an ambiguous result. Never repeat an unverified effect. |
-| [Backstage](https://github.com/backstage/backstage) · 35.1k | [1.58.0](https://github.com/backstage/backstage/releases/tag/v1.58.0) · 2026-12 | Apache-2.0 | Offer a portal plugin for access previews, requests and timelines. Reauthenticate the reviewer with the coordinator. A catalog owner is a candidate for human acceptance. |
+The [existing `litek8s mcp` tools](../../src/mcp/tools.rs) already start, inspect, advance and cancel trusted Jobs. They call the [same implementation as the CLI](../../src/agent_runs/mod.rs). Keep using those tools for existing runs. The [live client](../../src/agent_runs/live.rs) can activate the Job before `agent_run_start` returns unless an image grant is pending. Waiting for an image grant does not establish an actor assignment.
 
-A relationship service answers questions such as whether Ben belongs to Support. A policy engine evaluates whether a given action is permitted under supplied conditions. Use one authoritative source per fact. If both services are necessary, include both revisions in the decision and recheck at dispatch. Neither result replaces the child's complete grant chain.
+The protected runner must register the Job and ServiceAccount UIDs while the Job is still suspended. It must then independently verify the effective Pod before allowing calls. It drives cleanup even when no MCP client is connected. Only one writer may manage a given Job. Never give the model the runner's credentials. The coordinator's MCP endpoint never invokes the cluster MCP server.
 
-## Gateways, tools and agent frameworks
+**kube-rs is optional.** It is a Rust client library linked into the runner. It adds no cluster service. Start with its [namespaced API operations](https://docs.rs/kube/latest/kube/api/struct.Api.html) to avoid maintaining another Kubernetes transport. Compare with the existing Hyper client under [the same tests](17a-actor-implementation.md#integration-checkpoints). The scheduler, Job controller and node runtime remain in litek8s.
 
-| Project · stars | Sample release | License | When to integrate and what to verify |
-| --- | --- | --- | --- |
-| [Envoy](https://github.com/envoyproxy/envoy) · 29.5k | [1.40.2](https://github.com/envoyproxy/envoy/releases/tag/v1.40.2) · 2026-10 | Apache-2.0 | For existing API ingress, map [ext_authz](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/ext_authz_filter) to the same action. Refuse on timeout and recheck a changed route. Preserve the protected bridge for Jobs. |
-| [ToolHive](https://github.com/stacklok/toolhive) · 2.4k | [0.82.0](https://github.com/stacklok/toolhive/releases/tag/v0.82.0) · 2026-12 | Apache-2.0 | For a fleet of MCP servers, evaluate its [runtime and proxy](https://docs.stacklok.com/toolhive/concepts/architecture). Choose a single lifecycle owner per server. Measure extra proxies and refuse unreviewed tools. |
-| [LiteLLM](https://github.com/BerriAI/litellm) · 66.2k | [1.115.1](https://github.com/BerriAI/litellm/releases/tag/v1.115.1) · 2026-12 | [MIT¹](https://github.com/BerriAI/litellm/blob/v1.115.1/LICENSE) | First specialist model router to compare. Test the community proxy with [retries and fallbacks](https://docs.litellm.ai/docs/proxy/reliability) disabled, then allow only separately budgeted routes. Verify final usage on partial streams. |
-| [Bifrost HTTP](https://github.com/maximhq/bifrost) · 10.7k | [2.9.2](https://github.com/maximhq/bifrost/releases/tag/transports/v2.9.2) · 2026-12 | Apache-2.0 | Alternative when gateway footprint or throughput limits the site. Compare the open HTTP build under the same model, tool, cache, streaming and cancellation workload. |
-| [A2A Python SDK](https://github.com/a2aproject/a2a-python) · 2.3k | [1.4.1](https://github.com/a2aproject/a2a-python/releases/tag/v1.4.1) · 2026-12 | Apache-2.0 | Use a disposable peer for interoperability. Pin protocol and SDK versions independently. Require authorization on resumption, artifact reads and callbacks. |
-| [kagent](https://github.com/kagent-dev/kagent) · 4.8k | [1.1.1](https://github.com/kagent-dev/kagent/releases/tag/v1.1.1) · 2026-12 | Apache-2.0 | Connect a managed agent over A2A. Its controller owns its own resources. Keep access to other workloads behind the existing runner and check every child grant. |
-| [LangGraph](https://github.com/langchain-ai/langgraph) · 46.9k | [1.3.6](https://github.com/langchain-ai/langgraph/releases/tag/1.3.6) · 2026-12 | MIT | Run as an enrolled application for stateful workflows. An [interrupt](https://docs.langchain.com/oss/python/langgraph/interrupts) may open a request. Resuming from a checkpoint must acquire fresh authority for the next action. |
+### What the connector does
 
-For the first model comparison put the specialist behind the existing restricted bridge. Keep a single connector responsible for the claim and the upstream secret. If a router can change destination or repeat a paid call beyond that connector's control, disable the route. Where a provider-specific connector must sit after routing, put the final claim there. Never let two layers independently authorize the same send.
+A warehouse manager approves three units of SKU-42 at West for R-17. The gateway verifies the caller and routes the request. The inventory connector constructs the provider request from those exact fields and refuses an extra unit or a different warehouse. It asks the coordinator to consume the approval and reserve the budget. Only the winner sends, using the provider credential and stable operation ID. If the reply is lost, the connector looks up the receipt. The agent never gets a general inventory key.
 
-## Isolation, networking and durable state
+Use a separate connector when protecting a broader API or isolating a provider secret. An application that implements the same claim, source, idempotency and recovery contract can eventually host that logic itself after qualification. Keep the separate process in the first trial.
 
-| Project · stars | Sample release | License | When to integrate and what to verify |
-| --- | --- | --- | --- |
-| [Kata Containers](https://github.com/kata-containers/kata-containers) · 9.4k | [4.5.0](https://github.com/kata-containers/kata-containers/releases/tag/4.5.0) · 2026-12 | Apache-2.0 | Compare a containerd RuntimeClass on Linux KVM against [Spec 15](15-bundled-microvm-pods.md). Require one VM per untrusted attempt, network enforcement at the interface and proof of destruction. |
-| [Agent Sandbox](https://github.com/kubernetes-sigs/agent-sandbox) · 5k | [1.0.15](https://github.com/kubernetes-sigs/agent-sandbox/releases/tag/v1.0.15) · 2026-12 | Apache-2.0 | Consider its controller and CRDs for long-lived interactive workspaces. Test identity renewal and storage cleanup with warm pools off. Prove the runtime boundary independently. |
-| [Cilium](https://github.com/cilium/cilium) · 26.1k | [1.20.6](https://github.com/cilium/cilium/releases/tag/v1.20.6) · 2026-12 | Apache-2.0² | Compare as an alternative network provider on a separate Linux fixture. Verify host privileges, translated destinations and established flows under [16i](16i-egress.md). Do not layer two network owners on one interface. |
-| [PostgreSQL](https://github.com/postgres/postgres) · 23.4k | [19](https://www.postgresql.org/about/news/postgresql-19-released-3449/) · 2026-11 | [PostgreSQL](https://www.postgresql.org/about/licence/) | First shared journal candidate when one writer is insufficient. Test serialized admission, deadlock retries, failover and restore with outstanding claims. Verify [row policies](https://www.postgresql.org/docs/current/ddl-rowsecurity.html) under actual service roles. |
-| [pgvector](https://github.com/pgvector/pgvector) · 24.1k | [1.0.0](https://github.com/pgvector/pgvector/blob/master/CHANGELOG.md) · 2026-12 | [PostgreSQL](https://github.com/pgvector/pgvector/blob/v1.0.0/LICENSE) | Optional retrieval in a separate application schema and role. Apply tenant and source filters before returning results. Recheck access to each source after sharing changes. |
+### SaaS integration levels
 
-The [current isolated namespace](16c-namespace-isolation.md) blocks the shared gateway. The [untrusted workload checks](16j-agent-runs.md) also constrain runtime and networking. Installing a controller, CRD, CNI or RuntimeClass cannot by itself qualify a new combination. Keep privileged host components under operator control and outside tenant plugin permissions.
+Enroll each application with a verified human owner. Publish the highest **demonstrated level per route** in preflight, access preview and `GET /integrations`. State which traffic bypasses the route, which credentials remain usable and which effects cannot be verified. Block a requested guarantee when any usable path escapes its controls.
 
-## Observability, cost and evidence
+| Level | What the site can enforce | Limit |
+| --- | --- | --- |
+| Unmodified | Put an existing app behind authenticated ingress. Apply workload isolation, host egress, quotas and access logs where controlled. No SDK required. | An observed login or HTTP response cannot prove an object-level decision, cost or committed change. |
+| Gateway-integrated | Route an approved method and path through a mandatory gateway and typed connector. Check argument schemas, actor rights, approval and request limits. | Refuse unmediated alternatives. Keep uncertain writes open when the application lacks final evidence. |
+| Native | The application checks tenant, object, fields and preconditions when committing the effect and receipt. Verify operation deduplication, closure and recovery listing. | Qualify each action independently. The synthetic inventory service exercises this level. |
 
-| Project · stars | Sample release | License | When to integrate and what to verify |
-| --- | --- | --- | --- |
-| [OpenTelemetry Collector](https://github.com/open-telemetry/opentelemetry-collector) · 7.9k | [0.167.0](https://github.com/open-telemetry/opentelemetry-collector/releases/tag/v0.167.0) · 2026-12 | Apache-2.0 | First export target. Send redacted OTLP to one shared [pipeline](https://opentelemetry.io/docs/collector/configuration/). Bound queues. Test an exporter outage and check that bodies and secrets never leave the producer. |
-| [Prometheus](https://github.com/prometheus/prometheus) · 68.5k | [3.17.0](https://github.com/prometheus/prometheus/releases/tag/v3.17.0) · 2026-12 | Apache-2.0 | Scrape approved endpoints for shared retention or queries beyond the [built-in subset](../observability.md). Keep per-operation IDs out of metric labels. |
-| [Grafana](https://github.com/grafana/grafana) · 78.6k | [13.4.1](https://github.com/grafana/grafana/releases/tag/v13.4.1) · 2026-12 | AGPL-3.0-only | Try the documented Prometheus data source first. Test dashboard queries and tenant separation with a real viewer's credentials. Reserve control actions for the management API. |
-| [OpenCost](https://github.com/opencost/opencost) · 6.9k | [1.122.0](https://github.com/opencost/opencost/releases/tag/v1.122.0) · 2026-12 | Apache-2.0 | Allocate infrastructure cost by namespace and Pod. Validate its [Prometheus prerequisites](https://opencost.io/docs/installation/install/) and price inputs. Keep infrastructure allocations separate from provider charges. |
-| [Langfuse](https://github.com/langfuse/langfuse) · 39.1k | [4.106.0](https://github.com/langfuse/langfuse/releases/tag/v4.106.0) · 2026-12 | [MIT¹](https://github.com/langfuse/langfuse/blob/v4.106.0/LICENSE) | Optional model diagnostics and evaluation. [Mask at source](https://langfuse.com/docs/observability/features/masking). Check missing usage, cache hits and reasoning counts against native receipts. No authority to settle money. |
-| [Rekor](https://github.com/sigstore/rekor) · 1.3k | [1.6.6](https://github.com/sigstore/rekor/releases/tag/v1.6.6) · 2026-12 | Apache-2.0 | Use [transparency evidence](https://docs.sigstore.dev/logging/overview/) for signed release artifacts only. Keep tenant events in an independent private archive. Never submit confidential operation data to a public log. |
+**Optional lifecycle management.** A versioned application definition references owner, tenant, image, configuration and secret references, identity, routes and integration levels, quotas, scaling, DNS, certificates, storage, backup and retention. Preview the resource and permission changes before installation or upgrade. Reuse litek8s Deployments, Services, volumes and existing controllers through a separately scoped installer. Keep the Job runner's permissions unchanged.
 
-¹ Only the MIT portions of LiteLLM and Langfuse are candidates. Exclude their separately licensed enterprise directories. For rmcp retain both applicable MIT and Apache-2.0 notices during its license transition. Review distribution and service terms for the exact Grafana and OpenBao artifacts.
+Test health, data migration and restore before cutover. Roll back only to compatible state. On removal stop new calls, reconcile outstanding work, revoke identities and routes, then retain or erase data according to policy. Existing applications can enroll without transferring lifecycle control.
 
-² Apache-2.0 covers Cilium user space. Its BPF templates offer GPL-2.0-only or BSD-2-Clause.
+## What we reuse
+
+| Dependency | Placement and reason |
+| --- | --- |
+| [Tokio, Hyper, Serde and rustls](../../Cargo.toml) · Rust | Link one async HTTP, serialization and TLS stack using the same libraries as litek8s. Use local client certificates with verified enrollment and short-lived projected workload tokens. Check the negotiated TLS group on each hop. |
+| [rustls client verification](https://docs.rs/rustls/latest/rustls/server/struct.WebPkiClientVerifier.html) · Rust | Verify client certificates against actor-specific trust roots and bind each credential to an enrolled identity. Keep cluster client certificates outside this trust store. Keep passwords, MFA and account recovery with the identity provider. |
+| [CEL Policy YAML](https://github.com/cel-expr/cel-policy) · Rust | Load YAML rules over the embedded [CEL expression evaluator](https://github.com/cel-expr/cel-spec) for ownership, delegation, reviewer eligibility and actions. Pin the available functions, types and evaluation limits. |
+| [Cedar](https://docs.rs/cedar-policy/latest/cedar_policy/) · Rust | Use the `cedar-policy` Rust crate directly to validate policies against the schema and decide permissions. Supply the verified entity graph. With either engine, recheck each mandatory parent. The coordinator enforces [transactional and identity requirements](17-actor-extensions.md#who-decides-and-who-records-the-decision). |
+| [rusqlite](https://github.com/rusqlite/rusqlite) + SQLite · Rust and C | Embed a patched SQLite build. Use a single writer thread, bounded queue and short transactions on encrypted, persistent local storage. Use [WAL](https://sqlite.org/wal.html) and [`synchronous=FULL`](https://sqlite.org/pragma.html#pragma_synchronous). Verify sync and recovery on the actual disk. No shared network filesystem. |
+| [kube-rs client trial](https://docs.rs/crate/kube/latest/features) · Rust | Enable client and rustls support. Use [scoped watches](https://kube.rs/controllers/optimization/) in the runner. Fetch full objects for verification. Avoid a cluster-wide cache or a watch per actor. |
+| [Agentgateway](https://agentgateway.dev/docs/standalone/latest/) · Rust | Supply a pinned, independently upgradable bridge listener and configuration for routing, TLS, identity checks and rate limits. The connector verifies the request binding and owns dispatch. |
+| [Existing litek8s facilities](../kubernetes-integrations.md) | Reuse RBAC, admission, crun, quotas, restricted networking, DNS, local volumes and [resource metrics, logs and alerts](../observability.md). Keep actor decisions and hard budgets in the coordinator. |
+
+Include manifests, migrations, trust policies, a preflight check and removal instructions. Verify signed artifacts and provenance during packaging and enrollment with [Cosign](https://docs.sigstore.dev/cosign/verifying/verify/) or equivalent verified evidence. Recheck trust before activation. This adds no resident verifier. Pin builds and digests, review licenses and ship dependency notices.
+
+### What to add first
+
+Ship both [native evaluators](17-actor-extensions.md#native-policy-languages) in one binary. Write the starter policies in CEL Policy YAML. Parse and validate a revision once, then evaluate it against current facts. Recheck ownership, consume approval and reserve funds in the same journal transaction. Use gateway rules to narrow traffic. When an external authority owns a rule, keep its editable definition there.
+
+For shared deployments, reuse the site's identity provider, secret store and telemetry destination. Add managed PostgreSQL when the site needs managed recovery or concurrent writers. Give the coordinator one authoritative journal at a time. Compare the same claim, budget, revocation and recovery tests on both backends before switching. Never send a provider request inside a database transaction that can be retried.
+
+### When to sign artifacts and policies
+
+Sign a release when another system must verify who published the exact bytes it is about to trust. Use [Cosign](https://docs.sigstore.dev/cosign/verifying/verify/) or an equivalent verifier at publication and installation. The trusted signer or issuer and release identity must come from the site's trust policy.
+
+| Change | Required evidence |
+| --- | --- |
+| Publish or update an image, executable or plugin | The release pipeline signs the immutable digest. Verify signer, digest and build provenance before activation. Recheck cached artifacts against current trust and the [workload's image grant](16h-artifact-trust.md). |
+| Ship CEL Policy YAML and Cedar policies inside the coordinator image | The image signature covers the packaged bytes. No separate signature is needed while those bytes remain immutable and share the release authority. |
+| Distribute policies independently through GitOps, a registry or an offline bundle | Sign the policy source, check kind, authority, format, schema and version together. Verify the expected policy publisher, target scope and approved digest. Reject a substituted bundle or a stale signed revision. Require a separately approved change to roll back. |
+| Edit a rule through the authenticated actor API, grant access or approve a request | Apply the [governance rules](17-actor-extensions.md#govern-changes-to-authority). Record identity, exact change, revision and approval evidence in the journal. No per-request Cosign call. Sign a subsequent export if another site will rely on it. |
+
+A valid signature establishes origin and integrity. The site still decides whether to activate the release, and the coordinator still authorizes each operation. Rauthy's login and token keys are independent of release and policy signing keys.
+
+## Features that can share the existing processes
+
+Enable each module only after its [controls and protocols](17b-actor-evidence.md#protocol-and-accounting-profiles) pass qualification. They can share the existing processes within the same trust domain. Measure the incremental cost of each.
+
+- **MCP tool execution and A2A.** Qualify tool execution separately from the management tools. Map A2A messages to the coordinator's tasks and inbox. Recheck tool arguments, callbacks, artifacts and delegated rights. HTTP and MCP use the same connector and operation ID.
+- **Models.** Add one provider adapter to the connector. Route through the same gateway. Bind model alias, session, cache scope, rate, price and maximum charge before sending. Settle input, output, reasoning and cache usage from provider evidence. Block unapproved retries and fallbacks. [Agentgateway's per-key budgets](https://agentgateway.dev/docs/standalone/latest/documentation/llm/cost-controls/budget-limits/) charge after a response. A request can cross the limit or lack usage data. Reserve the maximum against shared limits before dispatch and retain uncertain charges.
+
+**On-demand workloads.** Keep the [agent harness and build tools](17d-agent-environments.md) in separate workload images outside the four resident services. The runner supplies the same plan to each worker. The worker translates it into native settings. No per-harness policy engine, proxy or daemon is required.
+
+## Opt-in integrations
+
+Follow the [Kubernetes integration model](../kubernetes-integrations.md). Select one provider for each fact or enforcement point. Prefer an existing qualified endpoint. Declare only overrides in the actor site file’s `integrations` block. No external provider in this table starts by default.
+
+| Proposed setting and need | Default | Optional integration and operating cost |
+| --- | --- | --- |
+| `humanIdentity` · Directory sign-in | Local enrollment, client certificates and groups | Use the site's OIDC issuer via [openidconnect](https://docs.rs/openidconnect/latest/openidconnect/). When adding a new self-hosted issuer, use [Rauthy](#identity-provider-storage) by default. Verify stable subjects and group removal. |
+| `workloadIdentity` · Cross-cluster workload identity | Projected token and observed Pod UID | [SPIRE](https://github.com/spiffe/spire) server and node agents. Match attestation to the live attempt. |
+| `relationships` · Shared relationship graph | Local parent and group checks | [SpiceDB](https://github.com/authzed/spicedb) service and datastore. Require a sufficiently recent relationship revision after revocation. |
+| `policy` · Who decides each permission | CEL Policy YAML | Select native Cedar or assign specific checks to an [AuthZEN](https://openid.net/specs/authorization-api-1_0-final.html) endpoint or a qualified native adapter such as [OPA](https://www.openpolicyagent.org/docs/rest-api). The identity provider may also offer this service. [Example](#assigning-policy-checks). |
+| `secrets` · Dynamic provider secrets | Scoped credential mounted only in the connector | [OpenBao](https://github.com/openbao/openbao) service and recovery custody. Use [control groups](https://openbao.org/docs/concepts/control-groups/) for independent approval of secret release where needed. The inventory write still requires its own authorization. |
+| `telemetry` · Central monitoring | Local timeline, counters, alerts and signed evidence export | Send redacted [OTLP](https://docs.rs/opentelemetry-otlp/latest/opentelemetry_otlp/) to an existing backend. Add a shared [OpenTelemetry Collector](https://opentelemetry.io/docs/collector/) for filtering or fan-out. Bound queues. Keep audit evidence under independent custody. |
+| `journal` · Concurrent writers or managed recovery | Single-writer SQLite | Managed [PostgreSQL](https://www.postgresql.org/docs/current/transaction-iso.html) via [tokio-postgres](https://docs.rs/tokio-postgres/latest/tokio_postgres/) with verified TLS. Prove unique claims and shared budget enforcement during retries and failover. |
+| `isolation` · Untrusted workloads | Refuse untrusted execution | Compare [Kata Containers](https://github.com/kata-containers/kata-containers) with the [bundled VM design](15-bundled-microvm-pods.md). Budget one VM per attempt. Require verified isolation, network enforcement and teardown on the actual node. |
+| `harness` · Model and tool loop | Goose for new agent environments once qualified. The inventory trial needs no harness. | Register [approved worker revisions](17e-harness-adapters.md#switch-the-default). Run only the selected image during an attempt. Measure the full worker and its runtime. |
+
+### Identity provider storage
+
+Require native support for external PostgreSQL, including managed deployments, from self-hosted identity providers we recommend. A lightweight provider should also run with embedded storage. Sites using an existing issuer need only qualify its identity interface. Configure storage in the provider's deployment. Changing it must leave the actor journal and Kubernetes storage unchanged.
+
+- **[Rauthy](https://sebadob.github.io/rauthy/) (Rust)** is the default for new self-hosted OIDC installations. It supports passwords, passkeys and [service clients](https://sebadob.github.io/rauthy/work/oidc_basics.html). Start with one separate Rauthy container using embedded Hiqlite or connect it to managed PostgreSQL. Count its resources separately from the coordinator. Its [migration tool](https://sebadob.github.io/rauthy/config/db_migration.html) overwrites the destination on every startup until the migration setting is removed.
+- **[Pocket ID](https://pocket-id.org/docs/setup/database) (Go)** remains an option for passkey-only sign-in. Use local SQLite for one replica or PostgreSQL for one or more replicas. With PostgreSQL, account for uploaded files and keep a separate backup of the encryption key. Its [import procedure](https://pocket-id.org/docs/setup/backups) is experimental and replaces destination data.
+- **[Keycloak](https://www.keycloak.org/server/db)** also supports MySQL, MariaDB, SQL Server and Oracle. Check the provider's supported engine versions before provisioning.
+
+The provider and coordinator may share one managed PostgreSQL instance with separate databases, [restricted roles](https://www.postgresql.org/docs/current/ddl-priv.html) and credentials. Verify TLS server identity. Neither application can read or change the other's data. Plan for a shared outage and [test recovery separately](17a-actor-implementation.md#identity-storage-tests).
+
+### Identity mapping
+
+Enroll people by verified issuer and subject. Prefer passkeys for humans. Map a confidential client using `client_credentials` to a stable service or agent, with a separate human owner. Bind each run to its own short-lived workload identity. Never give the Job a reusable client secret or create a directory account per run.
+
+**Rauthy.** Use authorization code with PKCE for people. Set [allowed resources](https://sebadob.github.io/rauthy/work/resource_indicators.html) per client, leave `default_aud` empty and request one `resource` per access token. Keep Kubernetes outside the actor clients' allowed resources. Qualify [delegated token exchange](https://sebadob.github.io/rauthy/work/token_exchange.html) separately. The `act` claim identifies the caller. The coordinator still checks the live delegation, ownership, approvals and limits under the [authorization contract](17-actor-extensions.md#the-authorization-contract).
+
+**Keycloak.** Map a [confidential client with a service account](https://www.keycloak.org/docs/latest/server_admin/index.html#_service_accounts) to the same actor model. In [Keycloak 26.8](https://www.keycloak.org/2026/12/keycloak-as-authorization-server-for-multi-hop-delegation), standard token exchange is supported, delegation claims are in preview and resource indicators are experimental. Keep the base deployment independent of preview features.
+
+The federation profile uses the same OIDC configuration for Rauthy and an existing issuer. This proposed fragment belongs to the actor system.
+
+```json
+{
+  "profile": "management",
+  "integrations": {
+    "humanIdentity": {
+      "provider": "oidc",
+      "configRef": "actor-login",
+      "apiAudience": "https://actors.example/v1alpha1",
+      "mcpAudience": "https://actors.example/mcp"
+    }
+  }
+}
+```
+
+The `actor-login` reference supplies the issuer, actor client registration and trust configuration. Kubernetes keeps its own [OIDC client ID](../auth.md) and RBAC bindings. Preflight checks for audience overlap, independent credentials and provider support for the [access boundary](17-actor-extensions.md#separate-access-even-with-one-sign-in). Refuse an unsafe configuration. Provider outages block dependent work while preserving independently authorized recovery.
+
+### Assigning policy checks
+
+The starter catalog classifies `parentWarehouseAccess` as a `grant` for `inventory.reserve@1`. Apply the [warehouse schema](17-warehouse-input.schema.json), which extends the [shared input](17-actor-extensions.md#shared-policy-input). Here the support agent calls on Ana’s behalf. This input checks the stock service, one of the two required parents, during an active attempt.
+
+```json
+{
+  "version": "v1alpha1",
+  "principal": {"type": "service", "id": "service/stock", "warehouses": ["West"]},
+  "action": "inventory.reserve@1",
+  "resource": {"type": "warehouse", "id": "warehouse/west", "warehouse": "West", "order": "R-17", "revision": 6},
+  "context": {
+    "tenant": "shop-8",
+    "check": "parentWarehouseAccess",
+    "caller": "agent/support",
+    "initiator": "user/ana",
+    "actingFor": {"type": "person", "id": "user/ana"},
+    "workload": "pod/p7",
+    "arguments": {"sku": "SKU-42", "quantity": 3}
+  }
+}
+```
+
+Repeat with only `principal` changed to `{"type":"human","id":"user/ana","warehouses":["West","East"]}`. CEL sees the warehouse names as a list. Cedar sees the same unordered values as a set on each parent entity. The order and revision identify the target precondition. Never substitute the warehouse name for its verified ID.
+
+The starter policy uses `authority: cel` and `format: cel-policy-yaml`.
+
+```yaml
+name: parent-warehouse
+rule:
+  variables:
+    - name: allowed
+      expression: "principal.warehouses"
+  match:
+    - condition: "resource.warehouse in variables.allowed"
+      output: "true"
+    - output: "false"
+```
+
+The quoted outputs are CEL source. They evaluate to booleans. The final entry denies access when the list omits the warehouse. For the same check, `format: cel-expression` accepts this shorthand.
+
+```cel
+resource.warehouse in principal.warehouses
+```
+
+To use Cedar, select `authority: cedar` with `format: cedar-text` for the policy below or `format: cedar-json` for the equivalent [JSON policy set](https://docs.rs/cedar-policy/latest/cedar_policy/struct.PolicySet.html#method.from_json_value). Map the parent to the principal entity with a set of warehouse names and the target to the resource entity. Scope this policy set to the named check for `inventory.reserve@1`.
+
+```cedar
+permit (principal, action == Action::"inventory.reserve@1", resource)
+when { principal.warehouses.contains(resource.warehouse) };
+```
+
+Both parents pass for West. For East (`warehouse/east`), only Ana passes. The stock check returns `{"decision":"deny","reason":"missing_grant"}`. With no verified warehouse list it returns `unavailable` with `invalid_input` instead. A separate `restriction` against reserving in West returns `deny` with `prohibited` even if both parents have access. Only the first denial can lead to a [separate sponsorship request](17-actor-extensions.md#decision-and-reason).
+
+The following fragment changes two assignments. AuthZEN decides Ana’s own permission and Cedar decides whether she may delegate. The remaining checks, including the agent’s permission, stay with CEL Policy YAML. Each local `configRef` resolves to a reviewed catalog entry with the format, source and schema.
+
+```json
+{
+  "integrations": {
+    "policy": {
+      "catalogRef": "shop-policy-v1",
+      "assignments": [
+        {
+          "tenant": "shop-8",
+          "subjectType": "human",
+          "action": "inventory.reserve@1",
+          "resourceType": "warehouse",
+          "check": "representedSubjectMayPerform",
+          "authority": "authzen",
+          "configRef": "company-inventory"
+        },
+        {
+          "tenant": "shop-8",
+          "subjectType": "human",
+          "action": "inventory.reserve@1",
+          "resourceType": "warehouse",
+          "check": "representedSubjectMayDelegate",
+          "authority": "cedar",
+          "configRef": "shop-delegation-v1"
+        }
+      ]
+    }
+  }
+}
+```
+
+Resolve the complete mapping before activation. The provider receives the verified subject, action, exact resource and required context, including SKU, quantity and tenant. Send only the fields needed for this check. Keep the service credential in `company-inventory` separate from the caller's credentials. The mapping covers all warehouses in this tenant. A refusal for East is final for that check.
+
+A complete external mapping can leave both local evaluators idle. Activate a mapping change under the existing policy, record its revision and recheck outstanding work. A comparison run may log differences but cannot affect a live decision.
 
 ## First replacement test
 
-Give each policy adapter one question. May the support agent propose `inventory.reserve@1` at the requested warehouse under both parents' current scopes? With Ana allowed West and East and the stock service allowed West, expect `allow` for West and `deny` for East. With missing evidence for the service, expect `unavailable`. Even the West result leaves the operation pending until the warehouse manager approves. Revoking West before the claim must block dispatch.
+1. Replace one source of parent permissions in the [site trial](17a-actor-implementation.md#milestones-and-merge-criteria) with a simulated HTTP service. Keep every other check active with its assigned authority. For `inventory.reserve@1` Ana can use West and East. The stock parent can use West. Expect `allow` for West, `deny` for East on the ordinary path and `unavailable` for missing evidence. An allow still requires review. For East, test both a verified absence of permission (`missing_grant`) and a bare refusal (`unclassified_denial`). Only the former can qualify for a separate sponsorship request.
+2. Run the [52 cases](17-actor-cases.json) with two synthetic tenants. Compare decisions, effects, retained amounts and settlement. Test timeout, missing result, stale membership and revocation after approval. A shadow adapter cannot send, approve or charge.
+3. Before enabling a real integration, record its version, human owner, permissions, measured resource change, failure behavior and rollback. Drain old authority before switching. Reconcile outstanding effects before reopening.
 
-1. **Freeze the inputs.** Select the inventory example and the [20 cases](17-actor-cases.json). Use synthetic identities and two tenants. Pin the executable, policy, schema and adapter by digest. Record which facts the adapter can see and which remain local.
-2. **Compare policies.** Let the built-in evaluator decide. Send the same bounded, redacted facts to Cedar and then OPA in shadow mode. Compare only their assigned predicate. Test a missing field, an evaluation error, stale membership, an unavailable service and a real denial. A shadow decision cannot claim, approve or charge.
-3. **Change one component.** Activate a passing adapter on the synthetic route. Keep the same coordinator and application. Run all cases through the complete system. In a separate trial replace the HTTP connector with the MCP connector. Require identical allowed effects, refusals, held quantities and settlements. Verify the application independently.
-4. **Measure and reverse.** Use the [17a targets](17a-actor-implementation.md#proposed-engineering-targets). Report idle and loaded PSS, CPU, startup time, claim latency, revocation delay, operational dependencies and privileges for each combination. Include remote services separately. Remove the candidate, restore the previous approved policy revision through an authorized change and reconcile unresolved claims before opening traffic. Never revive an old grant.
-5. **Publish a decision.** Record the maintainer, human owner, exact versions, license scope, supported features, advisories checked, evidence, known gaps and rollback procedure. Keep a candidate optional until it passes the required tests and justifies its operating cost. Recheck on upgrades, ownership changes, advisories or loss of maintenance.
+The [ARM64 trial](../spec16-core.md) covered synthetic traffic through Agentgateway 1.8.1. Its process measurements excluded the gateway. Qualify the identity handoff and write separately. Compare a direct Rust listener only as a controlled alternative under the [same limits](17a-actor-implementation.md#proposed-engineering-targets). Keep one listener active and require equivalent identity, rate, revocation and bypass checks.
