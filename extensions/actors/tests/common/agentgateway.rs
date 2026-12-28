@@ -41,6 +41,7 @@ pub(super) async fn launch(
     let expected = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => "90351959e1d9ebf8f78eec915ea15100ef1d90eac2cbae5bb764e55aba5ce945",
         ("linux", "x86_64") => "69ed119d794b772eaeab84e7384043a8557c3b336c7a1988284ad682549bb191",
+        ("linux", "aarch64") => "c80655859647440468679f93644503860ac232016ebda57364db57cfc22c4a5e",
         _ => anyhow::bail!("unqualified gateway platform"),
     };
     ensure!(

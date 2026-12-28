@@ -4,7 +4,9 @@
 //! The listeners, authenticators, connection pools and attempt stay live.
 use super::*;
 use litek8s_actors::rehearsal::proposal;
-use std::{collections::BTreeMap, path::Path, process::Command};
+#[cfg(not(target_os = "linux"))]
+use std::process::Command;
+use std::{collections::BTreeMap, path::Path};
 use tokio::{
     sync::mpsc,
     time::{Instant, sleep_until},
@@ -197,6 +199,22 @@ fn distribution(mut us: Vec<u64>) -> Value {
 
 // Include the separate proxy process and all load generation, preparation,
 // database checks and control requests in the combined CPU measurement.
+#[cfg(target_os = "linux")]
+fn cpu_seconds(pid: u32) -> Result<f64> {
+    // ps on musl can be BusyBox. Read the same aggregate counters directly
+    // and retain clock-tick resolution for short-lived runs and idle tasks.
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let (_, remainder) = stat.rsplit_once(") ").context("invalid process stat")?;
+    let mut fields = remainder.split_ascii_whitespace().skip(11);
+    let user = fields.next().context("utime")?.parse::<u64>()?;
+    let kernel = fields.next().context("stime")?.parse::<u64>()?;
+    // SAFETY: sysconf takes only a constant selector and touches no caller memory.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    ensure!(ticks > 0, "missing kernel clock frequency");
+    Ok(user.checked_add(kernel).context("CPU counter overflow")? as f64 / ticks as f64)
+}
+
+#[cfg(not(target_os = "linux"))]
 fn cpu_seconds(pid: u32) -> Result<f64> {
     let out = Command::new("/bin/ps")
         .env_clear()
