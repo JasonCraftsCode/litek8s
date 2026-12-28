@@ -723,3 +723,56 @@ async fn only_a_current_issued_claim_for_the_exact_order_can_send() -> Result<()
     assert!(db.lookup(&order())?.is_none());
     Ok(())
 }
+
+#[test]
+fn quantity_only_then_duplicate_final_usage_and_reordered_evidence_settle_once() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("coordinator.db");
+    let mut journal = Journal::open(&path)?;
+    let fixture = &serde_json::from_str::<Value>(CASES)?["fixture"];
+    journal.enroll(&Authority::fixture(fixture, Engine::Cel)?)?;
+    let provider = Inventory::open(&tmp.path().join("inventory.db"))?;
+    let proposal = litek8s_actors::rehearsal::proposal(fixture)?;
+    let original = journal.write("shop-8", now(), |s| {
+        let mut op = s.propose("op41", "user/ana", proposal.clone(), "a")?;
+        let (revision, digest) = (op.revision, op.digest.clone());
+        ensure!(
+            s.decide(&mut op, "user/lee", revision, &digest, "approve", true)?,
+            "review refused"
+        );
+        ensure!(
+            s.claim(&mut op, &proposal, "a", Gate::Immediate)?,
+            "claim refused"
+        );
+        Ok(op.order())
+    })?;
+    let final_usage = provider.deliver(&original)?;
+    let mut effect = final_usage.clone();
+    effect["receiptId"] = json!("quantity-only");
+    effect["micros"] = Value::Null;
+    let settle = |db: &mut Journal, receipt: &Value| {
+        db.write("shop-8", now(), |s| {
+            let mut op = s.get("op41")?;
+            ensure!(s.receipt(&mut op, receipt)?, "receipt refused");
+            Ok((op.status, s.balance("op41")?))
+        })
+    };
+    let (status, balances) = settle(&mut journal, &effect)?;
+    assert_eq!(status, "billing_pending");
+    assert_eq!(
+        balances,
+        json!({"claims":1,"heldUnits":0,"settledUnits":3,"heldMicros":100,"spentMicros":0})
+    );
+    drop(journal);
+    let mut reopened = Journal::open(&path)?;
+    for receipt in [&final_usage, &effect, &final_usage] {
+        let (status, balances) = settle(&mut reopened, receipt)?;
+        assert_eq!(status, "completed");
+        assert_eq!(
+            balances,
+            json!({"claims":1,"heldUnits":0,"settledUnits":3,"heldMicros":0,"spentMicros":42})
+        );
+    }
+    assert_eq!(provider.counts("shop-8", "inventory/shop-8")?, (1, 0));
+    Ok(())
+}
