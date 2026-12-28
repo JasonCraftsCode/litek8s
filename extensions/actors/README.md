@@ -21,7 +21,7 @@ The last script also runs formatting, Clippy, deployment checks and a [standalon
 
 - `contract` checks the case manifest and schema hashes. `rehearse` runs all 52 cases with each native policy engine, then the scripted harness cases and development pilot. A missing case or different result fails the command.
 - `policy-shadow` compares decisions and reasons across the two local catalogs, then checks a rollback revision. See [policy enrollment](policies/README.md) for custom catalogs and a separately authenticated external check.
-- The [process trial](tests/site/management.py) starts Cedar management with an empty kubeconfig. It enrolls Mira, registers three actors, proposes through MCP as Ana, rejects self-approval and accepts Lee's API review. It interrupts the process, rejects a mismatched TLS key, rotates Lee's certificate and verifies persistent cancellation after another restart.
+- The [process trial](tests/site/management.py) starts Cedar management with an empty kubeconfig. It enrolls Mira, registers three actors, proposes through MCP as Ana, rejects self-approval and accepts Lee's API review. It interrupts the process, rejects a mismatched TLS key, rotates Lee's certificate and verifies persistent cancellation after another restart. Ren accepts a planned handoff of Support after that restart. Mira retains ownership of the other services.
 
 ## Start a private coordinator
 
@@ -38,6 +38,14 @@ Run `litek8s-actors preflight --config site.json` and then `litek8s-actors coord
 3. Use one proposal key across retries. Review the exact digest and revision, destination, sources, payer, cost ceiling and cumulative holds. Correcting a request or sponsoring an eligible exception changes the digest. Pat can sponsor the East exception but cannot approve it too. Management approval never launches a Job or sends a provider request.
 4. Enable trusted execution separately. The runner, connector, synthetic inventory, trusted worker and optional gateway signing adapter use different identities. Only the runner has a Kubernetes API credential. Keep dispatch disabled until independent Pod management, host controls and gateway enforcement are qualified. Neither cluster-side grant library exposes an actor-controlled enrollment route.
 5. An uncertain write retains its holds. Reconcile through the separately authenticated connector close route under the original operation ID. A missing lookup never releases funds. Inspect the receipt and per-dimension balances on the operation and follow the audit cursor. See [recovery](src/store/recovery.rs) for signed evidence, fencing and locked restores.
+
+## Transfer Support and reserve children
+
+Use `POST /v1alpha1/actors/support/changes` with the current `ownershipRevision` from integrations. Follow [the process trial](tests/site/management.py) and the exact [request shapes](contract/openapi.json). An enrolled owner nominates another human with a deadline up to 24 hours away. With `planned`, the nominee's own acceptance commits the transfer. With `confirmedDeparture`, acceptance only arms the plan. Both parties can withdraw it before transfer. Supply recent human assurance separately for each participant.
+
+To test confirmed departure, configure the coordinator's `departureKey` with the hex Ed25519 public key of an independent directory. The operator submits a signed, canonical JSON statement less than one minute old, scoped to this owner, actor, tenant and ownership revision. A missing or invalid statement cannot trigger a transfer. A verified departure without an eligible, preaccepted successor suspends work. Do not place the signing key in the coordinator or the worker.
+
+The [child reservation API](src/store/children.rs) runs in a journal transaction and requires separate creation and allocation rights, fresh template acceptance and independent review. A reservation confers no provider access. The management service installs no child grants. Migration to journal schema 2 preserves earlier reservations. Back up the journal before opening it with this build. Older binaries reject schema 2. Never reset the version or reopen an old backup for writes without [fencing and reconciliation](src/store/recovery.rs).
 
 ## Packaging
 
