@@ -222,6 +222,11 @@ A Service name can start with a digit, as in `1gateway`. Use a single
 lowercase RFC 1123 label of up to 63 characters. A Pod can resolve
 `1gateway.default.svc.cluster.local` to the Service's ClusterIP.
 
+For a headless Service without a selector, publish named ports in its
+EndpointSlices. Each SRV answer pairs the port with ready addresses from
+that slice. A slice can supply an additional port name. If the Service
+already declares the name, the protocols must match.
+
 ## LoadBalancer Services on servers and nodes
 
 These listeners are part of the bundled Service dataplane. See

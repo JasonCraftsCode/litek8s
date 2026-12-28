@@ -234,6 +234,12 @@ Usa una sola etiqueta RFC 1123 en minúsculas de hasta 63 caracteres.
 Un Pod puede resolver `1gateway.default.svc.cluster.local` a la ClusterIP
 del Service.
 
+Para un Service sin IP de clúster (`clusterIP: None`) y sin selector,
+publica los puertos con nombre en sus EndpointSlices. Cada respuesta SRV
+combina el puerto con las direcciones listas de ese mismo EndpointSlice.
+Puedes publicar un nombre de puerto adicional. Si el Service ya declara
+el nombre, los protocolos deben coincidir.
+
 ## Services LoadBalancer en servidores y nodos
 
 Estos puertos forman parte del plano de datos integrado de Services. Para

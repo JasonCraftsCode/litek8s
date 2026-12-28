@@ -22,7 +22,7 @@ use tokio::net::{TcpListener, UdpSocket};
 use super::ip::{Cidr, pod_ips, service_ips};
 use super::controllers::util;
 use super::server::ApiState;
-use super::service::{endpoint_port, port_number, port_protocol};
+use super::service::{endpoint_port, port_number, port_protocol, same_protocol};
 
 pub const DOMAIN: &str = "cluster.local";
 const TTL: u32 = 5;
@@ -438,30 +438,40 @@ fn headless_slices(api: &ApiState, service: &Value, ns: &str, svc: &str) -> Vec<
 fn srv_records(api: &ApiState, service: &Value, slices: &[Value], named: Option<(&str, &str)>) -> Vec<Record> {
     let (ns, svc) = util::ns_name(service);
     let headless = util::s(service, "/spec/clusterIP") == "None";
-    let legacy = (headless && slices.is_empty()).then(|| api.get_object("", "endpoints", &ns, &svc)).flatten();
-    let mut out = Vec::new();
-    for port in array(service, "/spec/ports") {
+    let ports = array(service, "/spec/ports");
+    let matches_query = |port: &&Value| {
         let name = util::s(port, "/name");
-        if name.is_empty() || named.is_some_and(|(n, proto)| n != name || !port_protocol(port).eq_ignore_ascii_case(proto)) {
-            continue;
-        }
-        if !headless {
+        !name.is_empty() && named.is_none_or(|(n, proto)| n == name && port_protocol(port).eq_ignore_ascii_case(proto))
+    };
+    let mut out = Vec::new();
+    if !headless {
+        for port in ports.iter().filter(matches_query) {
             if let Some(port) = port_number(port, "/port") {
                 out.push(Record::Srv { port, target: fqdn(&[&svc, &ns, "svc"]) });
             }
-            continue;
         }
+    } else if !slices.is_empty() {
+        let selectorless = service.pointer("/spec/selector").and_then(Value::as_object).is_none_or(|s| s.is_empty());
         for slice in slices {
-            let Some(port) = endpoint_port(slice, port) else { continue };
-            for endpoint in ready_slice_endpoints(slice) {
-                for ip in slice_ips(endpoint) {
-                    let host = endpoint["hostname"].as_str().map(str::to_string).unwrap_or_else(|| dashed_ip(ip));
-                    out.push(Record::Srv { port, target: fqdn(&[&host, &svc, &ns, "svc"]) });
+            for published in array(slice, "/ports").iter().filter(matches_query) {
+                // Manual slices can advertise additional named ports. Honor
+                // the Service protocol for names it explicitly declares.
+                let declared = ports.iter().find(|p| util::s(p, "/name") == util::s(published, "/name"));
+                if !declared.map_or(selectorless, |p| same_protocol(p, published)) {
+                    continue;
+                }
+                let Some(port) = port_number(published, "/port") else { continue };
+                for endpoint in ready_slice_endpoints(slice) {
+                    for ip in slice_ips(endpoint) {
+                        let host = endpoint["hostname"].as_str().map(str::to_string).unwrap_or_else(|| dashed_ip(ip));
+                        out.push(Record::Srv { port, target: fqdn(&[&host, &svc, &ns, "svc"]) });
+                    }
                 }
             }
         }
-        if let Some(ep) = &legacy {
-            for subset in array(ep, "/subsets") {
+    } else if let Some(ep) = api.get_object("", "endpoints", &ns, &svc) {
+        for port in ports.iter().filter(matches_query) {
+            for subset in array(&ep, "/subsets") {
                 let Some(port) = endpoint_port(subset, port) else { continue };
                 for address in array(subset, "/addresses") {
                     let host = address["hostname"].as_str().map(str::to_string)
@@ -681,6 +691,39 @@ mod tests {
         let reverse = format!("{:032x}", u128::from(aaaa)).chars().rev().map(|c| c.to_string()).collect::<Vec<_>>().join(".") + ".ip6.arpa";
         assert_eq!(reverse_ip(&reverse), Some(aaaa.into()));
         assert_eq!(resolve(&api, &reverse, TYPE_PTR), Some(vec![Record::Ptr("vip.default.svc.cluster.local".into())]));
+    }
+
+    #[test]
+    fn selectorless_headless_srv_uses_each_slices_own_ready_addresses_and_ports() -> anyhow::Result<()> {
+        use serde_json::json;
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        for (svc, selector) in [("manual", Value::Null), ("selected", json!({"app": "web"}))] {
+            api.create_object("", "services", Some("default"), json!({
+                "metadata": {"name": svc},
+                "spec": {"clusterIP": "None", "selector": selector, "ports": [{"name": "http", "port": 80}]}
+            }))?;
+            for (name, number, ip) in [("http", 8080, "10.0.0.1"), ("https", 443, "10.0.0.2")] {
+                api.create_object("discovery.k8s.io", "endpointslices", Some("default"), json!({
+                    "metadata": {"name": format!("{svc}-{name}"), "labels": {"kubernetes.io/service-name": svc}},
+                    "addressType": "IPv4", "ports": [{"name": name, "port": number, "protocol": "TCP"}],
+                    "endpoints": [
+                        {"addresses": [ip], "conditions": {"ready": true}},
+                        {"addresses": ["10.0.0.3"], "conditions": {"ready": false}}
+                    ]
+                }))?;
+            }
+        }
+        let suffix = "manual.default.svc.cluster.local";
+        assert_eq!(resolve(&api, suffix, TYPE_A),
+            Some(vec![Record::A("10.0.0.1".parse()?), Record::A("10.0.0.2".parse()?)]));
+        for (name, port, host) in [("http", 8080, "10-0-0-1"), ("https", 443, "10-0-0-2")] {
+            let target = format!("{host}.{suffix}");
+            assert_eq!(resolve(&api, &format!("_{name}._tcp.{suffix}"), TYPE_SRV),
+                Some(vec![Record::Srv { port, target }]));
+        }
+        assert_eq!(resolve(&api, "_https._udp.manual.default.svc.cluster.local", TYPE_SRV), None);
+        assert_eq!(resolve(&api, "_https._tcp.selected.default.svc.cluster.local", TYPE_SRV), None);
+        Ok(())
     }
 
     #[test]
