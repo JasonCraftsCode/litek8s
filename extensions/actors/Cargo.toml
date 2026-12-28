@@ -58,8 +58,9 @@ rcgen = "0.14"
 debug = 0
 
 [profile.release]
-strip = true
-lto = "thin"
+# Match the litek8s server release and PGO code generation settings.
+opt-level = "s"
+codegen-units = 1
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
