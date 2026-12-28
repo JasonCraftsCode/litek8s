@@ -254,6 +254,16 @@ fn idle(seconds: u64) -> Result<Value> {
 fn main() -> Result<()> {
     let args = Args::parse();
     ensure!(!cfg!(debug_assertions), "run policy-bench with --release");
+    // Match the coordinator and shadow trial. Cedar checks the available
+    // stack, which can be too small on the initial thread of a musl process.
+    thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || run(args))?
+        .join()
+        .map_err(|_| anyhow::anyhow!("policy measurement interrupted"))?
+}
+
+fn run(args: Args) -> Result<()> {
     let starter = local_catalog(include_bytes!("../policies/starter.json"))?;
     let probes = probes(&starter)?;
     let cel = Native::new(Engine::Cel, &starter)?;
