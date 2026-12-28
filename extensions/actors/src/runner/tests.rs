@@ -273,3 +273,239 @@ fn gateway_binds_projection_then_consumes_one_request() -> Result<()> {
     assert!(verify(&sign(&token)?).is_err());
     Ok(())
 }
+
+use super::reconcile::Site;
+use http::Method;
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+};
+
+struct Fixture {
+    db: Connection,
+    objects: RefCell<HashMap<String, Value>>,
+    pods: RefCell<Vec<Value>>,
+    lose_reply: Cell<bool>,
+    guard: Cell<bool>,
+}
+
+const NS: &str = "/api/v1/namespaces/actors-jobs";
+const JOB: &str = "/apis/batch/v1/namespaces/actors-jobs/jobs/agent-a";
+
+impl Fixture {
+    fn new() -> Result<Self> {
+        let db = Connection::open_in_memory()?;
+        let a = queue(&db)?;
+        let cluster = json!({"metadata":{"name":"kube-system","uid":"cluster-1"}});
+        let ns = json!({"metadata":{"name":"actors-jobs","uid":"ns-1","annotations":{
+            "litek8s.dev/trusted-agent-image":a.placement.image,"litek8s.dev/trusted-agent-route":"inventory",
+            "litek8s.dev/trusted-agent-gateway":"agentgateway"
+        }}});
+        let objects = RefCell::new(HashMap::from([
+            ("/api/v1/namespaces/kube-system".into(), cluster),
+            (NS.into(), ns),
+        ]));
+        Ok(Self {
+            db,
+            objects,
+            pods: RefCell::default(),
+            lose_reply: Cell::new(false),
+            guard: Cell::new(true),
+        })
+    }
+    fn current(&self) -> Result<Assignment> {
+        Ok(serde_json::from_value(Queue::get(
+            &self.db, "tenant", "run-1",
+        )?)?)
+    }
+    async fn step(&self) -> Result<Assignment> {
+        self.current()?.reconcile(self).await?;
+        self.current()
+    }
+}
+
+impl Site for Fixture {
+    fn now(&self) -> i64 {
+        1001
+    }
+    async fn guard(&self, _: &Assignment, _: Option<&str>, _: &str) -> Result<i64> {
+        ensure!(self.guard.get(), "no evidence");
+        Ok(1010)
+    }
+    async fn report(&self, a: &Assignment, event: Event) -> Result<Assignment> {
+        send(&self.db, a, event, self.now())
+    }
+    async fn kube(&self, method: Method, path: &str, mut body: Value) -> Result<Option<Value>> {
+        let mut objects = self.objects.borrow_mut();
+        match method {
+            Method::GET if path.ends_with("/pods?limit=256") => {
+                Ok(Some(json!({"items":self.pods.borrow().clone()})))
+            }
+            Method::GET => Ok(objects.get(path).cloned()),
+            Method::POST => {
+                let key = format!("{path}/agent-a");
+                assert!(!objects.contains_key(&key), "duplicate create");
+                if body["kind"] == "Job" {
+                    assert_eq!(body, self.current()?.job());
+                    body = admitted_job(&self.current()?);
+                } else {
+                    body["metadata"]["uid"] = json!("sa");
+                }
+                objects.insert(key, body.clone());
+                ensure!(!self.lose_reply.replace(false), "lost create reply");
+                Ok(Some(body))
+            }
+            Method::PATCH => {
+                let job = objects.get_mut(path).unwrap();
+                assert_eq!(body[0]["value"], job["metadata"]["uid"]);
+                if body[1]["path"] == "/metadata/resourceVersion" {
+                    assert_eq!(self.current()?.phase, Phase::Starting);
+                    assert_eq!(job["spec"]["suspend"], true);
+                    job["spec"]["suspend"] = json!(false);
+                    job["spec"]["activeDeadlineSeconds"] = body[3]["value"].clone();
+                } else {
+                    assert_eq!(self.current()?.phase, Phase::Stopping);
+                    job["metadata"]["finalizers"] = json!([]);
+                }
+                Ok(Some(job.clone()))
+            }
+            Method::DELETE => {
+                let o = objects.remove(path).unwrap();
+                assert_eq!(body["preconditions"]["uid"], o["metadata"]["uid"]);
+                assert_eq!(self.current()?.phase, Phase::Stopping);
+                Ok(Some(o))
+            }
+            _ => anyhow::bail!("unexpected verb"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn recover_create_delay_observation_fence_duplicates_and_confirm_destruction() -> Result<()> {
+    let f = Fixture::new()?;
+    f.lose_reply.set(true);
+    assert!(f.step().await.is_err());
+    assert_eq!(f.current()?.phase, Phase::Assigned);
+    let a = f.step().await?;
+    assert_eq!(a.phase, Phase::Registered);
+    f.guard.set(false);
+    assert!(f.step().await.is_err());
+    assert_eq!(f.objects.borrow()[JOB]["spec"]["suspend"], true);
+    f.guard.set(true);
+    assert_eq!(f.step().await?.phase, Phase::Starting);
+    assert_eq!(f.step().await?.phase, Phase::Starting);
+    assert!(Queue::ready(&f.db, "tenant", "a", 1001).is_err());
+    f.pods.borrow_mut().push(admitted_pod(&a));
+    assert_eq!(f.step().await?.phase, Phase::Ready);
+    let mut duplicate = admitted_pod(&a);
+    duplicate["metadata"]["uid"] = json!("q");
+    f.pods.borrow_mut().push(duplicate);
+    assert_eq!(f.step().await?.outcome, Some(Outcome::Fenced));
+    assert!(Queue::ready(&f.db, "tenant", "a", 1001).is_err());
+    assert_eq!(f.step().await?.phase, Phase::Stopping);
+    f.guard.set(false);
+    f.pods.borrow_mut().clear();
+    assert!(f.step().await.is_err());
+    assert_eq!(f.current()?.phase, Phase::Stopping);
+    f.guard.set(true);
+    assert_eq!(f.step().await?.phase, Phase::Cleaned);
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacement_or_loss_of_trust_blocks_dispatch() -> Result<()> {
+    for mutation in [
+        "job",
+        "account",
+        "pod",
+        "deleted",
+        "approval",
+        "guard",
+        "namespace",
+    ] {
+        let f = Fixture::new()?;
+        let a = f.step().await?;
+        f.step().await?;
+        f.pods.borrow_mut().push(admitted_pod(&a));
+        assert_eq!(f.step().await?.phase, Phase::Ready);
+        match mutation {
+            "job" => {
+                f.objects.borrow_mut().get_mut(JOB).unwrap()["metadata"]["uid"] =
+                    json!("replacement")
+            }
+            "account" => {
+                f.objects
+                    .borrow_mut()
+                    .get_mut(&format!("{NS}/serviceaccounts/agent-a"))
+                    .unwrap()["metadata"]["uid"] = json!("replacement")
+            }
+            "pod" => f.pods.borrow_mut()[0]["metadata"]["uid"] = json!("replacement"),
+            "deleted" => f.pods.borrow_mut().clear(),
+            "approval" => {
+                f.objects.borrow_mut().get_mut(NS).unwrap()["metadata"]["annotations"]["litek8s.dev/trusted-agent-image"] =
+                    Value::Null
+            }
+            "guard" => f.guard.set(false),
+            "namespace" => {
+                f.objects.borrow_mut().get_mut(NS).unwrap()["metadata"]["uid"] =
+                    json!("replacement")
+            }
+            _ => unreachable!(),
+        }
+        if mutation == "namespace" {
+            assert!(f.step().await.is_err());
+        } else {
+            f.step().await?;
+        }
+        assert_eq!(f.current()?.outcome, Some(Outcome::Fenced), "{mutation}");
+        assert!(Queue::ready(&f.db, "tenant", "a", 1001).is_err());
+        if matches!(mutation, "job" | "account" | "namespace") {
+            assert!(f.step().await.is_err());
+            assert!(f.objects.borrow().contains_key(JOB));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn worker_evidence_is_scoped_fresh_and_has_no_omitted_controls() -> Result<()> {
+    use jsonwebtoken::{Algorithm, Header, encode};
+    let db = Connection::open_in_memory()?;
+    let a = ready(&db)?;
+    let (signer, keys) = signing_key("host")?;
+    let mut h = Header::new(Algorithm::ES256);
+    h.kid = Some("host".into());
+    let c = json!({
+        "iss":"litek8s.dev/site-verifier","aud":["litek8s.dev/actors/runner"],"iat":1000,"nbf":1000,"exp":1030,
+        "subject":{"tenant":a.tenant,"placement":a.placement,"attempt":a.attempt,"generation":a.generation,
+            "templateDigest":a.template_digest,"jobUid":a.job_uid,"accountUid":a.account_uid,"podUid":"p"},
+        "check":"running","runtime":"bundled-ipv4-crun","rbac":true,"singleServer":true,"workerGuard":true,
+        "imageTrusted":true,"bridgeTls":true,"dnsRestricted":true,"noAlternateRoute":true,"gatewayBinding":true,
+        "workloadIsolated":true
+    });
+    let check = |claims: &Value, now: i64| {
+        client::guard(
+            &a,
+            Some("p"),
+            "running",
+            &encode(&h, claims, &signer)?,
+            &keys,
+            now,
+        )
+    };
+    assert_eq!(check(&c, 1002)?, 1030);
+    assert!(check(&c, 1030).is_err());
+    for field in [
+        "subject",
+        "workerGuard",
+        "imageTrusted",
+        "noAlternateRoute",
+        "gatewayBinding",
+        "workloadIsolated",
+    ] {
+        let mut bad = c.clone();
+        bad[field] = Value::Null;
+        assert!(check(&bad, 1002).is_err());
+    }
+    Ok(())
+}

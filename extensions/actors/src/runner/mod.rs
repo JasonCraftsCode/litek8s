@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+mod client;
 pub mod gateway;
+mod reconcile;
+pub use client::run;
 mod queue;
 mod template;
 
