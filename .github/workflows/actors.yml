@@ -51,6 +51,7 @@ jobs:
           cargo clippy --locked --all-targets --all-features -- -D warnings
           cargo build --locked --features postgres --bin litek8s-actors --example postgres-trial
           dir="target/$CARGO_BUILD_TARGET/debug"
+          ACTORS_BIN="$dir/litek8s-actors" python3 -B src/environment/kvm/test_repository.py
           python3 -B tests/site/postgres_trial.py --pg-bin /usr/lib/postgresql/16/bin "$dir/litek8s-actors" "$dir/examples/postgres-trial"
       - name: Exercise the pinned upstream Agentgateway listener
         if: matrix.os == 'ubuntu-24.04'
