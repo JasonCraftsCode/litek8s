@@ -387,7 +387,26 @@ pub(crate) fn reconcile_pdb(api: &ApiState, ns: &str, name: &str) -> Result<Requ
         .filter(|p| selector.as_ref().is_some_and(|s| s.matches(p)) && !util::is_terminal(p) && !util::is_deleting(p))
         .collect();
     let expected = pods.len() as i64;
-    let healthy = pods.iter().filter(|p| util::is_ready(p)).count() as i64;
+    // An eviction reserves a disruption before it can delete the Pod. A
+    // reconcile in that window must not grant the same allowance again.
+    // As in Kubernetes, return the slot after two minutes if deletion fails.
+    let now = util::now();
+    let mut disrupted = serde_json::Map::new();
+    let mut recheck = None;
+    let mut healthy = 0i64;
+    for pod in pods {
+        let name = s(pod, "/metadata/name");
+        if let Some(stamp) = pdb["status"]["disruptedPods"].get(name).and_then(Value::as_str)
+            && let Some(at) = util::parse_time(stamp)
+            && let Some(expires) = at.checked_add_signed(chrono::Duration::minutes(2))
+            && expires > now
+        {
+            disrupted.insert(name.to_string(), json!(stamp));
+            recheck = Some(recheck.map_or(expires, |t| expires.min(t)));
+        } else if util::is_ready(pod) {
+            healthy += 1;
+        }
+    }
     let desired = match (pdb.pointer("/spec/minAvailable"), pdb.pointer("/spec/maxUnavailable")) {
         (Some(min), _) => util::int_or_percent(Some(min), expected, true, 0),
         (None, Some(max)) => (expected - util::int_or_percent(Some(max), expected, true, 0)).max(0),
@@ -405,11 +424,11 @@ pub(crate) fn reconcile_pdb(api: &ApiState, ns: &str, name: &str) -> Result<Requ
         "observedGeneration": util::i(&pdb, "/metadata/generation").unwrap_or(1),
         "conditions": conditions,
     });
-    if let Some(d) = pdb.pointer("/status/disruptedPods") {
-        new_status["disruptedPods"] = d.clone();
+    if !disrupted.is_empty() {
+        new_status["disruptedPods"] = Value::Object(disrupted);
     }
     util::write_status(api, "policy", "poddisruptionbudgets", &pdb, new_status)?;
-    Ok(None)
+    Ok(recheck.and_then(|at| (at - now).to_std().ok()))
 }
 
 #[cfg(test)]
@@ -1134,6 +1153,31 @@ mod tests {
     }
 
     #[test]
+    fn pdb_reconcile_cannot_spend_a_pending_eviction_twice() -> anyhow::Result<()> {
+        let api = api();
+        let first = web_pod(&api, "first", "10.42.0.1", true);
+        let second = web_pod(&api, "second", "10.42.0.2", true);
+        pdb(&api, json!({"minAvailable":1}));
+        // Pause between the eviction handler's budget write and Pod deletion.
+        api.check_disruption_budgets("default", &first, false)?;
+        assert_eq!(pdb_status(&api)["disruptionsAllowed"], 0);
+        let retry = reconcile_pdb(&api, "default", "web")?;
+        let refused = api.check_disruption_budgets("default", &second, true);
+        assert_eq!(refused.err().map(|e| e.code.as_u16()), Some(429));
+        assert_eq!(pdb_status(&api)["currentHealthy"], 1);
+        assert!(retry.is_some_and(|delay| !delay.is_zero() && delay.as_secs() <= 120));
+
+        // A failed deletion cannot consume the allowance forever.
+        let mut budget = api.get_object("policy", "poddisruptionbudgets", "default", "web").unwrap();
+        budget["status"]["disruptedPods"]["first"] = json!(util::rfc3339(util::now() - chrono::Duration::seconds(121)));
+        api.update_status("policy", "poddisruptionbudgets", budget)?;
+        assert_eq!(reconcile_pdb(&api, "default", "web")?, None);
+        assert!(pdb_status(&api)["disruptedPods"]["first"].is_null());
+        api.check_disruption_budgets("default", &second, true)?;
+        Ok(())
+    }
+
+    #[test]
     fn pdb_keeps_disrupted_pods_and_ignores_deleting_ones() {
         let api = api();
         pdb_pods(&api);
@@ -1147,12 +1191,15 @@ mod tests {
 
         pdb(&api, json!({"minAvailable": 1}));
         let mut obj = api.get_object("policy", "poddisruptionbudgets", "default", "web").unwrap();
-        obj["status"]["disruptedPods"] = json!({"a": "2026-01-01T00:00:00Z"});
+        let now = util::rfc3339(util::now());
+        obj["status"]["disruptedPods"] = json!({"a": now, "leaving": now, "missing": now, "other": now});
         api.update_status("policy", "poddisruptionbudgets", obj).unwrap();
         reconcile_pdb(&api, "default", "web").unwrap();
         let st = pdb_status(&api);
         assert_eq!(st["expectedPods"], 4);
-        assert_eq!(st["disruptedPods"], json!({"a": "2026-01-01T00:00:00Z"}));
+        assert_eq!(st["disruptedPods"], json!({"a": now}));
+        assert_eq!(st["currentHealthy"], 2);
+        assert_eq!(st["disruptionsAllowed"], 1);
         assert_eq!(st["conditions"].as_array().unwrap().len(), 1);
 
         assert_eq!(reconcile_pdb(&api, "default", "missing").unwrap(), None);
