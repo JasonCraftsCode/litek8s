@@ -24,30 +24,28 @@ Ana pide a un agente que reserve tres unidades de SKU-42 en Oeste para el pedido
 
 ## Despliegue y límites de confianza
 
-Instalar `litek8s-actors` como binario Rust con publicación independiente e imagen OCI propia. El [despliegue mínimo en el clúster](17c-actor-components.md#qué-queda-en-ejecución) ejecuta un Pod coordinador con Service privado, registro persistente, API de actores y destino MCP. Personas, agentes y servicios pueden usarlo sin cuenta de Kubernetes. No se necesita código de actores, almacén de identidades ni registro de herramientas en el servidor API de Kubernetes o en `litek8s mcp`.
+Instalar `litek8s-actors` como binario Rust con publicación independiente e imagen OCI propia. El [despliegue mínimo en el clúster](17c-actor-components.md#qué-queda-en-ejecución) ejecuta un Pod coordinador con Service privado, registro persistente, API de actores y destino MCP. Personas, agentes y servicios pueden usarlo sin cuenta de Kubernetes.
 
 ```text
-Clientes de actores ──► API de actores / MCP ──► Coordinador ──► Registro privado
-                                                     ▲
-                                        asignaciones │ observaciones
-                                                     ▼
-Clientes del clúster ──► API Kubernetes ◄────── Ejecutor (identidad acotada)
-                                │
-                                ▼
-                         Job de confianza ──► Pasarela ──► Conector ──► App
+Clientes de gestión ──► Pod coordinador ──► Registro privado
+                         ├─ Ejecutor ──► API y admisión de litek8s
+                         └─ Conector ──► Aplicación
+Job de confianza ──► Retransmisor TCP ──► Pod de Agentgateway
+                                         └─ mTLS ──► Pod coordinador
+Verificador nativo ──► Evidencias firmadas y decisiones de admisión
 ```
 
 **Desplegar Pods requiere acceso a la API de Kubernetes de litek8s.** En el perfil de ejecución, el ejecutor de `litek8s-actors` recibe una asignación aprobada del coordinador y usa su propia ServiceAccount con permisos acotados para crear y gestionar el Job. litek8s crea, planifica y ejecuta sus Pods. El ejecutor verifica su identidad, informa del estado y gestiona la cancelación y la limpieza. El [instalador SaaS](17c-actor-components.md#niveles-de-integración-saas) opcional usa una identidad independiente para Deployments y Services aprobados.
 
-El coordinador y las cargas de los agentes no reciben credenciales de la API de Kubernetes. El perfil de solo gestión puede funcionar sin ejecutor. Las llamadas protegidas pasan por el conector, que obtiene el permiso del coordinador. Los datos y claves del proveedor quedan fuera de la API de Kubernetes.
+La gestión sola carece de credenciales de Kubernetes y de la aplicación. La ejecución protegida añade al Pod coordinador un token limitado para Jobs y las identidades de la aplicación. Sus módulos comparten un límite de seguridad. Una intrusión puede exponer a la vez el diario y las credenciales. La verificación del host y la admisión pertenecen al servidor del sitio, con administración independiente. Los trabajadores solo reciben el token para la pasarela.
 
 | Responsable | Función exclusiva y opción predeterminada | Límite al sustituirlo |
 | --- | --- | --- |
 | litek8s | Autenticación de Kubernetes, RBAC, admisión, planificación, identidad de Pod, ejecución, controles de red del host, cuotas y limpieza | API de Kubernetes y capacidades anunciadas por el nodo. Desconoce mandatos de grupo, precios de modelos y colas de aprobación. |
-| Coordinador | Servir la API de actores y MCP en un proceso. Resolver identidades y exigir las comprobaciones de autorización configuradas. Gestionar catálogo, bandeja, operaciones, presupuestos y eventos. | Único escritor en una base SQLite privada en almacenamiento persistente. Sin credenciales para la API de Kubernetes ni claves de aplicaciones de destino. |
-| Ejecutor | Conciliar asignaciones aprobadas, registrar los UID de Job y ServiceAccount antes de activar, verificar el Pod efectivo y limpiar. Acceder a la API de Kubernetes mediante una biblioteca cliente sustituible. | API autenticada de asignaciones. Permisos de Kubernetes por espacio de nombres. Sin autoridad para aprobar, cambiar políticas ni gastar. |
+| Coordinador | Ofrece API y MCP, aplica la autorización y gestiona aprobaciones, presupuestos y eventos. | Único escritor del diario y titular de las credenciales de ejecución cuando se activa el perfil. |
+| Módulo ejecutor | Registra los UID del Job suspendido y su ServiceAccount, concilia cargas aprobadas y confirma la limpieza. | Comprueba las asignaciones en el proceso. RBAC y la admisión independiente limitan las mutaciones. |
 | Pasarela | [Agentgateway](https://agentgateway.dev/docs/standalone/latest/) compartido para TLS, comprobación de identidad, límites de tráfico y enrutamiento. | Despliegue independiente en el puente. No puede autorizar un envío ni acceder al registro. |
-| Conector | Adaptador privado para una acción aprobada. Convertir la solicitud autorizada exacta en una llamada al proveedor y devolver evidencia verificada. Controlar propuesta, adjudicación, envío y conciliación. | Aceptar solo tráfico autenticado y vinculado a la solicitud. Limitar secretos y acciones del proveedor a su dominio de confianza. |
+| Módulo conector | Reclama y envía una operación autorizada y concilia el recibo. | Autorización interna e identidades distintas de envío y conciliación. |
 | Aplicación con integración nativa | Comprobar inquilino, objeto, campos, versión y regla de negocio en la misma transacción que el efecto. Registrar el identificador de operación y el comprobante. | API tipada o adaptador revisado con controles equivalentes. Rechazar la ruta protegida si queda una vía más amplia. |
 | Operadores e integraciones | MCP, automatización y una CLI opcional aplican las mismas decisiones según el solicitante. La interfaz gráfica de gestión corresponde a otro proyecto. | [Opciones predeterminadas y alternativas para las 16 responsabilidades](actor-access.md#mapa-de-componentes). Ninguna extensión lee la base privada de otro componente. |
 
@@ -301,7 +299,7 @@ Usar `202` con referencia de estado para trabajo pendiente, `403` para denegaci�
 
 ### Una operación entre clientes
 
-La primera acción protegida de inventario usa HTTP. Agentgateway termina TLS, valida la identidad proyectada, limita el tráfico y dirige la petición a un único conector privado. Eliminar cabeceras de identidad aportadas por el cliente. Usar TLS mutuo. Exigir una declaración reciente y firmada para el conector que vincule carga, ruta, método y resumen de la solicitud o verificar el token original dentro del mismo límite de confianza de la pasarela con vinculación equivalente. Rechazar repeticiones, sustituciones y cabeceras de identidad sin firma. El conector comprueba asignación vigente y destino final. Solo él posee la credencial del proveedor. Bloquear la ruta si no se demuestra el vínculo de identidad. Una comprobación previa de la pasarela nunca consume una aprobación.
+Agentgateway termina TLS, comprueba la identidad proyectada, limita el tráfico y elimina las cabeceras no fiables. Reenviar el token original por TLS mutuo al puerto dedicado del coordinador. Volver a comprobar la asignación vigente, vincular método, ruta, carga y resumen de la solicitud a una aserción firmada de corta duración y rechazar su reutilización. El módulo conector consume la aserción al autorizar el envío. La comprobación previa de la pasarela nunca consume una aprobación.
 
 1. El cliente envía la acción tipada y una clave estable `requestKey` en el cuerpo JSON. El conector crea o recupera la operación mediante el coordinador. El cliente no necesita una llamada previa. Si se pierde la primera respuesta, puede recuperarla repitiendo la misma propuesta con la misma clave.
 2. Para una revisión pendiente devolver HTTP `202` con `{"operationId":"op41","status":"pending"}` sin llamar al proveedor. Las consultas autenticadas de estado nunca activan la ejecución. Para continuar tras la aprobación, enviar la misma acción y clave con el `operationId` recibido. Tratar el ID como referencia de continuación excluida del contenido original asociado a la clave. Cotejar clave, operación e intención registradas. Ningún identificador otorga acceso. Comprobar de nuevo solicitante e intento vigentes. Devolver el estado existente ante duplicados, incluso si se perdió la respuesta de adjudicación.

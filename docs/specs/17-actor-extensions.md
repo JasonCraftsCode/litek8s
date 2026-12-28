@@ -24,30 +24,28 @@ Ana asks an agent to reserve three units of SKU-42 at West for order R-17. A war
 
 ## Deployment and trust boundaries
 
-Install `litek8s-actors` as an independently released Rust binary in its own OCI image. The smallest [in-cluster deployment](17c-actor-components.md#what-stays-running) runs one coordinator Pod with a private Service, persistent journal, actor API and MCP endpoint. People, agents and services can use it without a Kubernetes account. No actor code, identity store or tool registration is required in the Kubernetes API server or `litek8s mcp`.
+Install `litek8s-actors` as an independently released Rust binary in its own OCI image. The smallest [in-cluster deployment](17c-actor-components.md#what-stays-running) runs one coordinator Pod with a private Service, persistent journal, actor API and MCP endpoint. People, agents and services can use it without a Kubernetes account.
 
 ```text
-Actor clients ──► Actor API / MCP ──► Coordinator ──► Private journal
-                                          ▲
-                              assignments │ observations
-                                          ▼
-Cluster clients ──► Kubernetes API ◄── Runner (scoped identity)
-                          │
-                          ▼
-                    Trusted Job ──► Gateway ──► Connector ──► App
+Management clients  ──► Coordinator Pod ──► Private journal
+                         ├─ Runner ──► litek8s API + admission
+                         └─ Connector ──► Application
+Trusted worker Job ──► Native TCP relay ──► Agentgateway Pod
+                                           └─ mTLS ──► Coordinator Pod
+Native verifier ──► Signed host evidence + admission decisions
 ```
 
 **Deploying Pods requires access to the litek8s Kubernetes API.** In the execution profile, the `litek8s-actors` runner takes an approved assignment from the coordinator and uses its own scoped ServiceAccount to create and manage the Job. litek8s creates, schedules and runs its Pods. The runner verifies their identity, reports status and handles cancellation and cleanup. The optional [SaaS installer](17c-actor-components.md#saas-integration-levels) uses a separate identity for approved Deployments and Services.
 
-The coordinator and agent workloads receive no Kubernetes API credentials. Management alone can operate without a runner. A protected call goes through the connector, which obtains permission from the coordinator. Provider payloads and keys stay out of the Kubernetes API.
+Management alone receives no Kubernetes or application credentials. Protected execution adds a scoped Job token and the application identities to the coordinator Pod. Its modules share one security boundary. Compromise can expose the journal and credentials together. Keep host verification and admission in the independently administered site server. Workers receive only the gateway projection.
 
 | Owner | Sole responsibility and default | Boundary when replaced |
 | --- | --- | --- |
 | litek8s | Kubernetes authentication, RBAC, admission, scheduling, Pod identity, runtime, host network controls, quotas and cleanup | Kubernetes APIs and advertised worker capabilities. No knowledge of group mandates, model prices or approval queues. |
-| Coordinator | Serve the actor API and MCP in one process. Resolve identities and enforce the configured authorization checks. Manage the catalog, inbox, operations, budgets and events. | Sole writer to a private SQLite database on persistent storage. No Kubernetes API credentials or upstream application keys. |
-| Runner | Reconcile approved assignments, register Job and ServiceAccount UIDs before activation, verify the effective Pod and clean up. Use the Kubernetes API through a replaceable client library. | Authenticated assignment API. Namespace-scoped Kubernetes permissions. No authority to approve, change policy or spend. |
+| Coordinator | Serve the API and MCP, enforce authorization, manage approvals, budgets and events. | Single journal writer and owner of execution credentials when enabled. |
+| Runner module | Register suspended Job and ServiceAccount UIDs, reconcile approved workloads and confirm cleanup. | In-process assignment checks. Kubernetes RBAC and independent admission constrain mutations. |
 | Gateway | Shared [Agentgateway](https://agentgateway.dev/docs/standalone/latest/) for TLS, identity checks, traffic limits and routing. | Independently deployed on the bridge. Cannot authorize a send or access the journal. |
-| Connector | Private adapter for an approved action. Turn the exact authorized request into one provider call and return verified evidence. Own proposal, claim, dispatch and reconciliation. | Accept only authenticated, request-bound traffic. Limit upstream secrets and actions to its trust domain. |
+| Connector module | Claim and send one authorized operation, then reconcile the receipt. | In-process authorization and separate upstream delivery and reconciliation identities. |
 | Application with native integration | Authorize tenant, object, fields, version and business invariant in the same transaction as the effect. Record the operation ID and receipt. | A typed API or a reviewed adapter with equivalent controls. Reject a protected route if a broader path remains available. |
 | Operators and integrations | MCP, automation and an optional CLI use the same caller-scoped decisions. A management UI belongs in a separate project. | [Default and replacement options for all 16 responsibilities](actor-access.md#component-map). No extension reads another component's private database. |
 
@@ -301,7 +299,7 @@ Use `202` with a status reference for pending work, `403` for a refusal, `409` f
 
 ### One operation across clients
 
-The first protected inventory action uses HTTP. Agentgateway terminates TLS, validates the projected identity, limits traffic and routes to one private connector. Strip caller-supplied identity headers. Use mutual TLS. Require a fresh, signed assertion addressed to the connector that binds the workload, route, method and request digest, or verify the original token within the same gateway trust boundary with equivalent request binding. Reject replay, substitution and unsigned identity headers. The connector checks the live assignment and final target. It alone holds the upstream credential. If that identity binding cannot be demonstrated, block the route. A gateway precheck never spends an approval.
+Agentgateway terminates TLS, checks the projected identity, limits traffic and strips untrusted headers. Forward the original projection over mutual TLS to the dedicated coordinator listener. Check the live assignment again, bind the exact method, route, workload and request digest to a short-lived signed assertion and reject replay. The connector module consumes the assertion at the authorization boundary before dispatch. A gateway precheck never spends an approval.
 
 1. The client sends the typed action and a stable `requestKey` in the JSON body. The connector creates or retrieves the operation through the coordinator. No separate client call is required. A lost initial response can be recovered by repeating the same proposal with the same key.
 2. For a pending review return HTTP `202` with `{"operationId":"op41","status":"pending"}` and no provider call. Authenticated status reads never trigger execution. To proceed after approval, submit the same action and key with the returned `operationId`. Treat the ID as a continuation reference outside the keyed proposal body. Match the stored key, operation and intent. Neither identifier grants access. Recheck the current caller and attempt. Return existing state on a duplicate, even after a lost claim response.

@@ -2,7 +2,7 @@
 
 [Español](es/spec17-qualification.md) · [Implementation plan](specs/17a-actor-implementation.md) · [Build and run](../extensions/actors/README.md) · [Deployment and rollback](../extensions/actors/deploy/README.md)
 
-**28 December 2026 · Experimental.** A private litek8s installation ran the management and trusted HTTP trials. A reviewed reservation settled three units and one synthetic charge of 42 millionths. In [optimized release trials](../bench/results/2026-12-28-spec17-release/README.md) with one vCPU and 512 MiB, the four services used 48.21 MiB on arm64 and 73.68 MiB on x86_64. With the signing bridge and verifier, the extension exceeded 64 MiB on both hosts at 66.76 and 98.58 MiB respectively. Keep protected execution disabled outside the qualified fixture. The tests used disposable identities, stock and repositories. They did not contact a paid model, publish to a public forge or operate a user's cluster.
+**28 December 2026 · Experimental.** A private litek8s installation ran the management and trusted HTTP trials. A reviewed reservation settled three units and one synthetic charge of 42 millionths. In the previous separate-process [optimized release trials](../bench/results/2026-12-28-spec17-release/README.md) with one vCPU and 512 MiB, the four services used 48.21 MiB on arm64 and 73.68 MiB on x86_64. With the signing bridge and verifier, the extension exceeded 64 MiB on both hosts at 66.76 and 98.58 MiB respectively. Keep protected execution disabled outside the qualified fixture. The tests used disposable identities, stock and repositories. They did not contact a paid model, publish to a public forge or operate a user's cluster.
 
 [Commit index](../bench/results/2026-12-28-spec17-actors/commits.tsv) · [Evidence and reproduction](../bench/results/2026-12-28-spec17-actors/README.md) · [Final test run](../bench/results/2026-12-28-spec17-actors/final.json)
 
@@ -12,13 +12,13 @@ The [actor release workflow](../.github/workflows/actors.yml) builds five execut
 
 | Executable | Purpose | When it runs |
 | --- | --- | --- |
-| [`litek8s-actors`](../extensions/actors/src/main.rs) | Runs the coordinator, runner, connector, signing bridge and synthetic inventory as separate processes. A Job uses the same executable in worker mode. | Five resident processes in this trial, plus temporary workers. |
-| [`site-verifier`](../extensions/actors/src/bin/site-verifier.rs) | Independently checks admission, workload identity, network restrictions and cleanup. The runner cannot certify its own actions. | The administrator runs one resident verifier for protected execution. |
+| [`litek8s-actors`](../extensions/actors/src/main.rs) | One coordinator process handles management, approved Job reconciliation, gateway assertions, application calls and recovery. | One Pod. The inventory trial uses a separate application Pod and each worker is a temporary Job. |
+| [`site-verifier`](../extensions/actors/src/bin/site-verifier.rs) | Send an operator request to the verifier embedded in the site server. | On demand through the private control socket. |
 | [`helm-adapter`](../extensions/actors/src/bin/helm-adapter.rs) | Applies a narrow, signed release decision without giving a worker Helm credentials. Also renders access rules and handles administrator requests. | On demand for the Helm trial. |
 | [`notify`](../extensions/actors/src/bin/notify.rs) | Routes notices, retries delivery and tests escalation with private synthetic contacts. | Optional sender and test receivers. Disabled during site sizing. |
 | [`timeline`](../extensions/actors/src/bin/timeline.rs) | Verifies a signed witness export and prints a redacted incident history without journal access. | On demand, offline. |
 
-The [Agentgateway listener](../extensions/actors/gateway/README.md) is a separate upstream release. It forwards requests to the signing bridge, which holds the signing key and connector client credentials. Counting that listener once gives seven resident processes with inventory.
+The [site server](../extensions/actors/site-server/README.md) keeps admission, host inspection and evidence signing outside the coordinator. Its TCP relay passes worker TLS through to a separate [Agentgateway Pod](../extensions/actors/gateway/README.md). Count the two extension Pods and report native server costs alongside them. The coordinator now holds the scoped Job token and application credentials. A compromise can expose all of them.
 
 ## Review by milestone
 

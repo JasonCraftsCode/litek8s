@@ -2,7 +2,7 @@
 
 [English](../spec17-qualification.md) · [Plan de implementación](specs/17a-actor-implementation.md) · [Compilación y ejecución](../../extensions/actors/README.es.md) · [Despliegue y reversión](../../extensions/actors/deploy/README.es.md)
 
-**28 de diciembre de 2026 · Experimental.** Una instalación privada de litek8s ejecutó las pruebas de gestión y HTTP de confianza. Una reserva revisada liquidó tres unidades y un cargo sintético de 42 millonésimas. En las [pruebas con versiones optimizadas](../../bench/results/2026-12-28-spec17-release/README.es.md) con una vCPU y 512 MiB, los cuatro servicios usaron 48,21 MiB en arm64 y 73,68 MiB en x86_64. Con el puente de firma y el verificador la extensión superó 64 MiB en ambos equipos, con 66,76 y 98,58 MiB respectivamente. Mantén desactivada la ejecución protegida fuera del entorno validado. Las pruebas usaron identidades, existencias y repositorios desechables. No usaron modelos de pago, publicaciones públicas ni clústeres de usuarios.
+**28 de diciembre de 2026 · Experimental.** Una instalación privada de litek8s ejecutó las pruebas de gestión y HTTP de confianza. Una reserva revisada liquidó tres unidades y un cargo sintético de 42 millonésimas. En las [pruebas anteriores con procesos separados y versiones optimizadas](../../bench/results/2026-12-28-spec17-release/README.es.md) con una vCPU y 512 MiB, los cuatro servicios usaron 48,21 MiB en arm64 y 73,68 MiB en x86_64. Con el puente de firma y el verificador la extensión superó 64 MiB en ambos equipos, con 66,76 y 98,58 MiB respectivamente. Mantén desactivada la ejecución protegida fuera del entorno validado. Las pruebas usaron identidades, existencias y repositorios desechables. No usaron modelos de pago, publicaciones públicas ni clústeres de usuarios.
 
 [Índice de cambios](../../bench/results/2026-12-28-spec17-actors/commits.tsv) · [Evidencia y reproducción](../../bench/results/2026-12-28-spec17-actors/README.es.md) · [Pruebas finales](../../bench/results/2026-12-28-spec17-actors/final.json)
 
@@ -12,13 +12,13 @@ El [flujo de distribución de actores](../../.github/workflows/actors.yml) compi
 
 | Ejecutable | Función | Cuándo se ejecuta |
 | --- | --- | --- |
-| [`litek8s-actors`](../../extensions/actors/src/main.rs) | Ejecuta el coordinador, el ejecutor, el conector, el puente de firma y el inventario sintético en procesos distintos. Un Job usa el mismo ejecutable en modo trabajador. | Cinco procesos residentes en esta prueba, además de los trabajadores temporales. |
-| [`site-verifier`](../../extensions/actors/src/bin/site-verifier.rs) | Comprueba de manera independiente la admisión, la identidad de la carga, las restricciones de red y la limpieza. El ejecutor no puede certificar sus propias acciones. | El administrador mantiene un verificador residente para la ejecución protegida. |
+| [`litek8s-actors`](../../extensions/actors/src/main.rs) | Un coordinador gestiona la API, los Jobs aprobados, las firmas, las llamadas a la aplicación y la recuperación. | Un Pod. El inventario de prueba tiene su propio Pod y cada trabajador usa un Job temporal. |
+| [`site-verifier`](../../extensions/actors/src/bin/site-verifier.rs) | Envía una solicitud de administración al verificador integrado en el servidor. | Bajo demanda mediante el socket privado. |
 | [`helm-adapter`](../../extensions/actors/src/bin/helm-adapter.rs) | Aplica una decisión firmada y acotada sobre una versión sin dar al trabajador credenciales de Helm. También genera reglas de acceso y atiende solicitudes del administrador. | Bajo demanda en la prueba de Helm. |
 | [`notify`](../../extensions/actors/src/bin/notify.rs) | Enruta avisos, reintenta la entrega y prueba el escalado con contactos sintéticos privados. | Emisor y receptores de prueba opcionales. Desactivados al medir el sitio. |
 | [`timeline`](../../extensions/actors/src/bin/timeline.rs) | Verifica una exportación firmada del testigo y presenta un historial de incidentes con datos ocultos sin acceder al diario. | Bajo demanda, sin conexión. |
 
-El [receptor Agentgateway](../../extensions/actors/gateway/README.es.md) procede de una distribución externa. Reenvía las solicitudes al puente de firma, que guarda la clave de firma y las credenciales de cliente del conector. Al contar el receptor una sola vez hay siete procesos residentes con el inventario.
+El [servidor del sitio](../../extensions/actors/site-server/README.es.md) mantiene la admisión, la inspección del host y la firma de evidencias fuera del coordinador. Su retransmisor TCP dirige el tráfico TLS de los trabajadores a un [Pod de Agentgateway](../../extensions/actors/gateway/README.es.md) independiente. Contar ambos Pods e informar también del coste del servidor nativo. El coordinador tiene el token limitado de Jobs y las credenciales de la aplicación. Una intrusión puede exponerlos todos.
 
 ## Revisión por hito
 
