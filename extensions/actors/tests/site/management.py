@@ -194,6 +194,16 @@ class Trial:
             vote = {"revision": review["revision"], "digest": review["digest"], "decision": "approve"}
             self.request("ana", path + "/decisions", vote, 403)
             self.request("lee", path + "/decisions", vote)
+            change = "actors/support/changes"
+            inspect = {"change": "inspectGovernance"}
+            authority = self.request("mira", change, inspect)
+            sharing = {"type": "sharing", "group": "group/support", "enabled": True,
+                       "expiresAt": int(time.time()) + 600}
+            staged = self.request("mira", change, {"change": "proposeGovernance", "revision": authority["revision"],
+                                                   "reason": "support shift", "amendment": sharing}, 202)
+            require(staged["impact"]["callersAdded"] == ["user/ben"] and
+                    not staged["impact"]["executionRightsChanged"], "ambiguous governance impact")
+            self.request("ana", change, inspect, 403)
         self.transport["serverKey"] = "ana.key"
         self.configure()
         self.check(False)
@@ -210,7 +220,27 @@ class Trial:
             self.request("ana", "runs/" + key + "/cancel", {"revision": op["revision"]})
             invite = self.request("ops", "invitations", {"subject": "user/ren"})
             self.request("ren", "invitations/accept", {"token": invite["token"]})
-            change = "actors/support/changes"
+            inspection = self.request("lee", change, inspect)
+            require(inspection["pending"] == staged and not inspection["shared"], "premature or lost sharing")
+            decision = {"change": "reviewGovernance", "revision": inspection["revision"],
+                        "digest": staged["digest"], "decision": "approve"}
+            self.request("mira", change, decision, 403)
+            self.request("lee", change, dict(decision, digest="0" * 64), 409)
+            # Cancelling the run changed the impact since the first preview.
+            self.request("lee", change, decision, 409)
+            self.request("lee", change, dict(decision, decision="refuse"))
+            refreshed = self.request("mira", change, {"change": "proposeGovernance", "revision": inspection["revision"],
+                                                      "reason": "support shift", "amendment": sharing}, 202)
+            require(refreshed["impact"]["pendingWork"] < staged["impact"]["pendingWork"], "stale impact")
+            decision["digest"] = refreshed["digest"]
+            activated = self.request("lee", change, decision)
+            self.request("lee", change, decision, 409)
+            require(self.request("mira", change, inspect)["shared"] == ["group/support"], "grant missing")
+            withdrawn = self.request("mira", change, {"change": "revokeGovernance", "reason": "shift ended",
+                                                       "revision": activated["revision"],
+                                                       "amendment": {"type": "sharing", "group": "group/support",
+                                                                     "enabled": False}})
+            require(withdrawn["impact"]["callersRemoved"] == ["user/ben"], "standing access survived")
             current = self.request("mira", "integrations")["ownershipRevision"]
             reservation, receipt = self.reserve_child(change, current)
             nominee = self.request("mira", change, {
@@ -226,6 +256,7 @@ class Trial:
                     "ownership handoff failed")
             self.request("support", change, dict(reservation, requestKey="child-3"), 403)
             require(not self.request("custodian", change, receipt)["recorded"], "settled twice")
+            require(not self.request("ren", change, inspect)["shared"], "revocation rolled back")
             owners = self.request("ren", "integrations")["owners"]
             require(owners == {"agent/support": "user/ren", "service/inventory": "user/mira",
                                "service/stock": "user/mira"}, "transfer affected a different actor")
@@ -233,7 +264,7 @@ class Trial:
             require(self.tool("operation_get", {"id": key})["status"] == "cancelled", "lost cancellation")
             require(self.request("ops", "events?cursor=0")["items"], "no audit evidence")
         return {"profile": "management", "engine": "cedar", "starts": 3, "claims": 0,
-                "rotation": "old pin refused", "status": "cancelled", "supportOwner": "user/ren",
+                "sharing": "reviewed then revoked", "rotation": "old pin refused", "status": "cancelled", "supportOwner": "user/ren",
                 "childReservations": 1, "childExecutions": 0}
 
 
