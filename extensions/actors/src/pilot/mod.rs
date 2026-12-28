@@ -1,6 +1,7 @@
 //! Governed development pilot against scripted providers. No user checkout,
 //! network, VM or repository credentials are opened by this rehearsal.
 mod build;
+mod publish;
 pub mod usage;
 use crate::{
     environment::{Observation, Plan, Profile, Selection, demo_binding, digest},
@@ -213,9 +214,9 @@ pub fn rehearse() -> Result<Value> {
     trial.review()?;
     trial.edit(Development::proposal())?;
     let report = trial.scripted_build()?;
-    report.verify(&trial)?;
+    let pull_requests = trial.publish(&report)?;
     Ok(
-        json!({"profile":"scripted","timeline":trial.timeline,"usage":trial.ledger,"liveExecution":false}),
+        json!({"profile":"scripted","pullRequests":pull_requests,"timeline":trial.timeline,"usage":trial.ledger,"liveExecution":false}),
     )
 }
 
