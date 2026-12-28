@@ -1,6 +1,7 @@
 {
   "tenant": "shop-8",
   "image": "registry.example/actors@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "gatewayImage": "registry.example/agentgateway@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
   "encryptedStorageClass": "encrypted-retain",
   "writerGeneration": 1,
   "placement": {

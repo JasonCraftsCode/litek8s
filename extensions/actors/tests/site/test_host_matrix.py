@@ -45,7 +45,8 @@ class HostMatrix(unittest.TestCase):
     def test_endpoint_failures_do_not_weaken_positive_controls(self):
         site = json.loads((DEPLOY / "site.example.json").read_bytes())
         p = site["placement"]
-        route = {"listen": p["bridge"], "agentGatewayRoute": p["route"], "routes": {}}
+        route = {"listen": p["bridge"], "agentGatewayRoute": p["route"],
+                 "agentGatewayService": "agentgateway.actors-system.svc:9443", "routes": {}}
         config = {"egressConfig": "/unused", "gatewayCa": "/unused"}
         with patch("verify_host.read", return_value=route), patch("verify_host.dns") as dns, \
                 patch("verify_host.challenge") as gateway:
@@ -57,6 +58,10 @@ class HostMatrix(unittest.TestCase):
                 with self.assertRaises(TimeoutError):
                     check_bridge(config, p)
                 target.side_effect = None
+            for service in ("", "attacker.actors-system.svc:9443", "agentgateway.actors-system.svc:8443"):
+                with patch("verify_host.read", return_value=dict(route, agentGatewayService=service)), \
+                        self.assertRaises(ValueError):
+                    check_bridge(config, p)
             wrong = copy.deepcopy(route)
             wrong["routes"]["arbitrary"] = {}
             with patch("verify_host.read", return_value=wrong), self.assertRaises(ValueError):

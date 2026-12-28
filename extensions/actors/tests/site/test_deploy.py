@@ -85,20 +85,38 @@ class Deployment(unittest.TestCase):
         stock = render(self.site, "inventory")
         objects = index({"items": site["items"] + stock["items"]})
         deployments = {name: v for (kind, name), v in objects.items() if kind == "Deployment"}
-        self.assertEqual(set(deployments), {"actors-" + role for role in ("coordinator", "runner", "connector", "inventory")})
+        self.assertEqual(set(deployments), {"actors-coordinator", "actors-agentgateway", "actors-inventory"})
         for name, deployment in deployments.items():
             spec = deployment["spec"]
             pod = spec["template"]["spec"]
             self.assertEqual(spec["replicas"], 1)
             self.assertEqual(spec["strategy"], {"type": "Recreate"})
             self.assertFalse(pod["automountServiceAccountToken"])
-            account = RUNNER if name == "actors-runner" else name
+            coordinator = name == "actors-coordinator"
+            gateway = name == "actors-agentgateway"
+            account = RUNNER if coordinator else name
             self.assertEqual(pod["serviceAccountName"], account)
-            self.assertEqual("actors-host-evidence" in json.dumps(pod), name in ("actors-runner", "actors-coordinator"))
-            self.assertEqual("serviceAccountToken" in json.dumps(pod), name == "actors-runner")
+            self.assertEqual("actors-host-evidence" in json.dumps(pod), coordinator)
+            self.assertEqual("serviceAccountToken" in json.dumps(pod), coordinator)
+            self.assertEqual("persistentVolumeClaim" in json.dumps(pod), not gateway)
+            self.assertFalse(any(pod.get(k) for k in ("hostNetwork", "hostIPC", "hostPID")))
+            self.assertNotIn("hostPath", json.dumps(pod))
+            self.assertTrue(pod["securityContext"]["runAsNonRoot"])
+            app, = pod["containers"]
+            self.assertEqual(app["securityContext"], {
+                "readOnlyRootFilesystem": True, "allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}})
+            self.assertEqual(app["readinessProbe"]["tcpSocket"]["port"], 9443 if gateway else 8443)
+            if coordinator:
+                token, = [v["projected"]["sources"][0]["serviceAccountToken"] for v in pod["volumes"] if "projected" in v]
+                self.assertEqual(token, {"path": "token", "expirationSeconds": 600,
+                                         "audience": "https://kubernetes.default.svc.cluster.local"})
+                self.assertEqual([p["containerPort"] for p in app["ports"]], [8443, 9443, 19444])
+            if gateway:
+                self.assertEqual(app["args"], ["-f", "/etc/actors/config.json"])
+                self.assertTrue(all(m["readOnly"] for m in app["volumeMounts"]))
             self.assertFalse(objects["ServiceAccount", account]["automountServiceAccountToken"])
             self.assertEqual([v["secret"]["secretName"] for v in pod["volumes"] if "secret" in v], [name + "-tls"])
-            self.assertEqual(pod["containers"][0]["image"], self.site["image"])
+            self.assertEqual(app["image"], self.site["gatewayImage" if gateway else "image"])
         self.assertNotIn("Deployment", json.dumps(render(self.site, "bootstrap")))
         self.assertEqual(objects["Service", "actors"]["spec"]["ports"][0]["port"], 8443)
         self.assertEqual(objects["Service", "actors-internal"]["spec"]["ports"][0]["port"], 9443)
@@ -123,22 +141,69 @@ class Deployment(unittest.TestCase):
             for rule in item.get("rules", []):
                 self.assertTrue(set(rule["resources"]) <= {"jobs", "serviceaccounts", "namespaces"})
                 self.assertNotIn("*", rule["verbs"])
-        for name in ("actors-coordinator", "actors-runner"):
-            settings = json.loads(objects["ConfigMap", name]["data"]["config.json"])
-            self.assertEqual(settings["verifierKeys"], "/etc/actors/tls/verifier-jwks.json")
-            self.assertEqual(settings["evidence"], "/etc/host-evidence/proofs.json")
+        settings = json.loads(objects["ConfigMap", "actors-coordinator"]["data"]["config.json"])
+        self.assertEqual(settings["verifierKeys"], "/etc/actors/tls/verifier-jwks.json")
+        self.assertEqual(settings["evidence"], "/etc/host-evidence/proofs.json")
+        execution = settings["execution"]
+        self.assertEqual(execution["tlsConfig"], "/etc/actors/tls/bridge.json")
+        self.assertEqual(execution["signingKey"], "/etc/actors/tls/gateway-key.pem")
+        self.assertEqual(execution["inventory"]["url"], execution["reconciliation"]["url"])
+        self.assertNotEqual(execution["inventory"]["identity"], execution["reconciliation"]["identity"])
+        self.assertFalse(execution["executionMcp"])
         with self.assertRaises(ValueError):
             render(dict(self.site, managedPods=["owned"]), "trusted-http")
+
+    def test_tls_route_and_pod_network_boundary(self):
+        for mcp in (False, True):
+            objects = index(render(dict(self.site, executionMcp=mcp), "trusted-http"))
+            backend = "actors-gateway.actors-system.svc:19444"
+            for service, port, role in (("agentgateway", 9443, "agentgateway"), ("actors-gateway", 19444, "coordinator")):
+                spec = objects["Service", service]["spec"]
+                self.assertEqual(spec["selector"], {"actors.litek8s.dev/role": role})
+                self.assertEqual(spec["ports"], [{"name": "https", "port": port, "targetPort": port}])
+            coordinator = json.loads(objects["ConfigMap", "actors-coordinator"]["data"]["config.json"])
+            self.assertEqual(coordinator["execution"]["executionMcp"], mcp)
+            config = json.loads(objects["ConfigMap", "actors-agentgateway"]["data"]["config.json"])
+            self.assertNotIn("gateway-key.pem", json.dumps(config))
+            self.assertNotIn("inventory-client.pem", json.dumps(config))
+            listener = config["gateways"]["actors"]
+            self.assertEqual((listener["protocol"], listener["bindAddress"], listener["port"]), ("HTTPS", "0.0.0.0", 9443))
+            self.assertEqual(listener["tls"]["cert"], "/etc/actors/tls/listener.pem")
+            self.assertEqual(len(config["routes"]), 2 if mcp else 1)
+            for route in config["routes"]:
+                target, = route["backends"]
+                self.assertEqual(target["host"], backend)
+                self.assertEqual(target["policies"]["backendTLS"]["hostname"], backend.split(":")[0])
+                policy = route["policies"]
+                self.assertEqual(policy["transformations"]["request"]["set"][":authority"], json.dumps(backend))
+                self.assertEqual(policy["jwtAuth"]["mode"], "strict")
+                self.assertEqual(policy["jwtAuth"]["audiences"], ["litek8s.dev/agentgateway"])
+                self.assertTrue(policy["jwtAuth"]["preserveToken"])
+                self.assertEqual(policy["buffer"]["request"], {"maxBytes": 65536, "failureMode": "failClosed"})
+        gateway_net = objects["NetworkPolicy", "actors-agentgateway"]["spec"]
+        self.assertEqual(gateway_net["ingress"], [{"from": [{"ipBlock": {"cidr": "10.42.0.1/32"}}],
+                                                  "ports": [{"port": 9443, "protocol": "TCP"}]}])
+        self.assertEqual({p["port"] for r in gateway_net["egress"] for p in r["ports"]}, {53, 19444})
+        net = objects["NetworkPolicy", "actors-coordinator"]["spec"]
+        self.assertEqual({p["port"] for r in net["egress"] for p in r["ports"]}, {53, 443, 6443, 8443})
+        caller, = [i["from"] for i in net["ingress"] if i["ports"][0]["port"] == 19444]
+        self.assertEqual(caller[0]["podSelector"]["matchExpressions"][0]["values"], ["agentgateway"])
+        inventory = index(render(self.site, "inventory"))["NetworkPolicy", "actors-inventory"]["spec"]
+        peer, = inventory["ingress"][0]["from"]
+        self.assertEqual(peer["podSelector"]["matchExpressions"][0]["values"], ["coordinator"])
+        self.assertEqual(inventory["egress"], [])
 
     def test_route_conflict_and_missing_enrollment(self):
         self.assertTrue(self.bridge["operatorRestartRequired"])
         self.assertFalse(self.bridge["requiredGateway"]["dispatchEnabled"])
-        signer = self.bridge["signerConfig"]
-        self.assertEqual(signer["placement"], self.site["placement"])
-        self.assertNotEqual(signer["coordinator"]["identity"], signer["connector"]["identity"])
+        self.assertNotIn("signerConfig", self.bridge)
+        self.assertEqual(self.bridge["startupConfig"]["agentGatewayService"], "agentgateway.actors-system.svc:9443")
+        self.assertEqual(self.bridge["requiredGateway"]["backend"], "https://actors-gateway.actors-system.svc:19444")
         self.assertFalse(render(self.site, "bridge")["operatorRestartRequired"])
         for patch in [{"existingBridge": None}, {"existingBridge": {"agentGatewayRoute": "different"}},
-                      {"image": "example.test/tag:latest"}, {"writerGeneration": False}, {"unsafe": True}]:
+                      {"existingBridge": dict(self.site["existingBridge"], agentGatewayService="attacker.other.svc:9443")},
+                      {"image": "example.test/tag:latest"}, {"gatewayImage": "example.test/tag:latest"},
+                      {"executionMcp": 1}, {"writerGeneration": False}, {"unsafe": True}]:
             with self.assertRaises(ValueError):
                 render(dict(self.site, **patch), "trusted-http")
         for patch in [{"namespace": SYSTEM}, {"namespaceUid": ""}, {"image": "test:tag"}, {"account": "root"}]:

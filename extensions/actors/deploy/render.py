@@ -9,6 +9,9 @@ import re
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gateway_config
+
 SYSTEM = "actors-system"
 RUNNER = "litek8s-actors-runner"
 JOBS = "actors-jobs"
@@ -61,7 +64,7 @@ def service(role, ns, name, port):
 def application(site, role, config, ns=SYSTEM, *, persistent=False, internal=False):
     name = "actors-" + role
     settings = json.dumps(config, sort_keys=True, separators=(",", ":"))
-    account = RUNNER if role == "runner" else name
+    account = RUNNER if internal else name
     yield obj("ServiceAccount", account, ns, automountServiceAccountToken=False)
     yield obj("ConfigMap", name, ns, data={"config.json": settings})
     volumes, mounts = [], []
@@ -79,7 +82,7 @@ def application(site, role, config, ns=SYSTEM, *, persistent=False, internal=Fal
             "resources": {"requests": {"storage": "1Gi"}},
         })
         mount("data", DATA, {"persistentVolumeClaim": {"claimName": name}}, False)
-    if role == "runner":
+    if internal:
         mount("kubernetes", "/var/run/secrets/kubernetes.io/serviceaccount", {"projected": {
             "defaultMode": 0o440,
             "sources": [
@@ -89,13 +92,15 @@ def application(site, role, config, ns=SYSTEM, *, persistent=False, internal=Fal
                 {"downwardAPI": {"items": [{"path": "namespace", "fieldRef": {"fieldPath": "metadata.namespace"}}]}},
             ],
         }})
-    if role == "runner" or internal:
         mount("evidence", "/etc/host-evidence", {"configMap": {"name": "actors-host-evidence"}})
-    ports = [] if role in ("runner", "supervise") else [{"name": "https", "containerPort": 8443}]
+    gateway = role == "agentgateway"
+    port = 9443 if gateway else 8443
+    ports = [] if role == "supervise" else [{"name": "https", "containerPort": port}]
     if internal:
-        ports.append({"name": "internal", "containerPort": 9443})
+        ports.extend([{"name": "internal", "containerPort": 9443}, {"name": "gateway", "containerPort": 19444}])
     container = {
-        "name": role, "image": site["image"], "args": [role, "--config", "/etc/actors/config.json"],
+        "name": role, "image": site["gatewayImage" if gateway else "image"],
+        "args": (["-f"] if gateway else [role, "--config"]) + ["/etc/actors/config.json"],
         "resources": {"requests": {"cpu": "10m", "memory": "16Mi"},
                       "limits": {"cpu": "1", "memory": "128Mi", "ephemeral-storage": "32Mi"}},
         "securityContext": {"readOnlyRootFilesystem": True, "allowPrivilegeEscalation": False,
@@ -105,7 +110,7 @@ def application(site, role, config, ns=SYSTEM, *, persistent=False, internal=Fal
     # No unauthenticated HTTP health path. The TCP probe checks only listener
     # availability. The site test must authenticate before admitting clients.
     if ports:
-        container["readinessProbe"] = {"tcpSocket": {"port": 8443}, "periodSeconds": 10}
+        container["readinessProbe"] = {"tcpSocket": {"port": port}, "periodSeconds": 10}
     yield obj("Deployment", name, ns, "apps/v1", spec={
         "replicas": 1, "strategy": {"type": "Recreate"}, "selector": {"matchLabels": {LABEL: role}},
         "template": {
@@ -137,6 +142,20 @@ def ingress(port, peer):
     return {"from": [peer], "ports": [{"port": port, "protocol": "TCP"}]}
 
 
+def egress(port, peer):
+    return {"to": [peer], "ports": [{"port": port, "protocol": "TCP"}]}
+
+
+def dns_egress():
+    return {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                    "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+            "ports": [{"port": 53, "protocol": p} for p in ("UDP", "TCP")]}
+
+
+def bridge_peer(site):
+    return {"ipBlock": {"cidr": site["placement"]["bridge"].split(":")[0] + "/32"}}
+
+
 def management(site, internal):
     yield namespace(SYSTEM)
     config = {"tlsConfig": TLS + "/server.json", "tenant": site["tenant"],
@@ -152,19 +171,33 @@ def management(site, internal):
             peers.append(ingress(8443, source(SYSTEM, "supervise")))
     if internal:
         config.update(profile="trusted-http", placement=site["placement"], gatewayKeys=TLS + "/gateway-jwks.json",
-                      verifierKeys=TLS + "/verifier-jwks.json", evidence="/etc/host-evidence/proofs.json")
+                      verifierKeys=TLS + "/verifier-jwks.json", evidence="/etc/host-evidence/proofs.json",
+                      execution={
+                          "tlsConfig": TLS + "/bridge.json", "clusterKeys": TLS + "/cluster-jwks.json",
+                          "signingKey": TLS + "/gateway-key.pem", "keyId": "bridge-1",
+                          "executionMcp": site.get("executionMcp", False), "generation": site["writerGeneration"],
+                          "inventory": endpoint(INVENTORY, "inventory"),
+                          "reconciliation": endpoint(INVENTORY, "reconciliation"),
+                      })
         yield service("coordinator", SYSTEM, "actors-internal", 9443)
-        peers.append(ingress(9443, source(SYSTEM, "runner", "connector")))
-        peers.append(ingress(9443, {"ipBlock": {"cidr": site["placement"]["bridge"].split(":")[0] + "/32"}}))
-        peers.append(ingress(8443, source(SYSTEM, "connector")))
-    yield policy("coordinator", SYSTEM, peers)
+        yield service("coordinator", SYSTEM, "actors-gateway", 19444)
+        peers.extend([ingress(9443, bridge_peer(site)), ingress(19444, source(SYSTEM, "agentgateway"))])
+    net = policy("coordinator", SYSTEM, peers)
+    if internal:
+        # The bundled server maps kubernetes.default.svc to the node bridge.
+        # Allow the API service address and the translated TLS endpoint.
+        net["spec"]["egress"] = [
+            dns_egress(), egress(8443, source(STOCK, "inventory")),
+            egress(443, {"ipBlock": {"cidr": "10.43.0.1/32"}}), egress(6443, bridge_peer(site)),
+        ]
+    yield net
     yield service("coordinator", SYSTEM, "actors", 8443)
     yield from application(site, "coordinator", config, persistent=True, internal=internal)
 
 
 def inventory(site):
     yield namespace(STOCK)
-    yield policy("inventory", STOCK, [ingress(8443, source(SYSTEM, "connector"))])
+    yield policy("inventory", STOCK, [ingress(8443, source(SYSTEM, "coordinator"))])
     yield service("inventory", STOCK, "inventory", 8443)
     yield from application(site, "inventory", {
         "tlsConfig": TLS + "/server.json", "database": DATA + "/inventory.db",
@@ -198,27 +231,11 @@ def endpoint(host, prefix):
 def execution(site):
     yield from management(site, True)
     yield from permissions()
-    yield from application(site, "runner", {
-        "tenant": site["tenant"], "placement": site["placement"], "coordinator": endpoint(COORDINATOR, "coordinator"),
-        "verifierKeys": TLS + "/verifier-jwks.json", "evidence": "/etc/host-evidence/proofs.json",
-    })
-    yield service("connector", SYSTEM, "connector", 8443)
-    # The shared bridge listener, TLS keys and signing adapter belong to
-    # the host operator. A Service address is never the Job's egress route.
-    bridged = {"ipBlock": {"cidr": site["placement"]["bridge"].split(":")[0] + "/32"}}
-    for role, peers in [("connector", [ingress(8443, bridged)]), ("runner", [])]:
-        net = policy(role, SYSTEM, peers)
-        net["spec"]["policyTypes"] = ["Ingress"]
-        del net["spec"]["egress"]
-        yield net
-    yield from application(site, "connector", {
-        "tlsConfig": TLS + "/server.json", "tenant": site["tenant"], "gateway": "service/gateway",
-        "gatewayKeys": TLS + "/gateway-jwks.json", "route": site["placement"]["route"],
-        "generation": site["writerGeneration"], "coordinator": endpoint(COORDINATOR, "coordinator"),
-        "inventory": endpoint(INVENTORY, "inventory"),
-        "recovery": {"subject": "service/recovery", "coordinator": endpoint("actors.actors-system.svc:8443", "recovery"),
-                     "inventory": endpoint(INVENTORY, "reconciliation")},
-    })
+    yield service("agentgateway", SYSTEM, "agentgateway", 9443)
+    net = policy("agentgateway", SYSTEM, [ingress(9443, bridge_peer(site))])
+    net["spec"]["egress"] = [dns_egress(), egress(19444, source(SYSTEM, "coordinator"))]
+    yield net
+    yield from application(site, "agentgateway", gateway_config.pod_listener(site, TLS))
 
 
 def bootstrap(site):
@@ -258,12 +275,7 @@ def supervisor(site):
     watch = site["oversight"]["watch"]
     config = dict(watch, coordinator=endpoint("actors.actors-system.svc:8443", "coordinator"))
     net = policy("supervise", SYSTEM, [])
-    net["spec"]["egress"] = [
-        {"to": [source(SYSTEM, "coordinator")], "ports": [{"port": 8443, "protocol": "TCP"}]},
-        {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
-                 "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
-         "ports": [{"port": 53, "protocol": p} for p in ("UDP", "TCP")]},
-    ]
+    net["spec"]["egress"] = [egress(8443, source(SYSTEM, "coordinator")), dns_egress()]
     yield net
     for resource in application(site, "supervise", config):
         if resource["kind"] != "Deployment":
@@ -279,10 +291,12 @@ def supervisor(site):
 
 def render(site, profile):
     require(type(site) is dict and not set(site) - {
-        "tenant", "image", "encryptedStorageClass", "writerGeneration", "placement", "existingBridge", "oversight"
+        "tenant", "image", "gatewayImage", "encryptedStorageClass", "writerGeneration", "placement", "existingBridge",
+        "oversight", "executionMcp"
     }, "unknown site settings")
     require(site["tenant"] == "shop-8", "only the shop-8 trial catalog is installed")
     pinned(site["image"])
+    require(type(site.get("executionMcp", False)) is bool, "invalid MCP selection")
     if "oversight" in site:
         supervision(site["oversight"])
     if profile == "supervisor":
@@ -302,22 +316,18 @@ def render(site, profile):
                     for block in ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"])
                 and 1024 <= int(port) < 65536 and int(port) != 1053 and not 30000 <= int(port) <= 32767,
                 "invalid shared bridge")
-        bridge = {"listen": p["bridge"], "agentGatewayRoute": p["route"], "routes": {}}
+        bridge = {"listen": p["bridge"], "agentGatewayRoute": p["route"],
+                  "agentGatewayService": gateway_config.SERVICE, "routes": {}}
         existing = site.get("existingBridge")
         require(existing is None or existing == bridge, "conflicting bridge route")
         if profile == "bridge":
-            host = "connector.actors-system.svc:8443"
-            adapter = {"tlsConfig": "bridge-tls.json", "tenant": site["tenant"], "gateway": "service/agentgateway",
-                       "placement": p, "clusterKeys": "cluster-jwks.json", "signingKey": "gateway-key.pem",
-                       "keyId": "bridge-1", "coordinator": endpoint(COORDINATOR, "readiness"),
-                       "connector": endpoint(host, "connector")}
             return {"startupConfig": bridge, "operatorRestartRequired": existing is None,
-                    "signerConfig": adapter, "requiredGateway": {"tls": True, "audience": "litek8s.dev/agentgateway",
-                                        "path": "/v1alpha1/operations", "method": "POST",
-                                        "backend": "https://connector.actors-system.svc:8443",
-                                        "backendIdentity": "service/gateway", "requiredAssertion": "ES256",
-                                        "dispatchEnabled": False}}
+                    "requiredGateway": {"tls": True, "audience": gateway_config.AUDIENCE,
+                                        "path": gateway_config.PATH, "method": "POST",
+                                        "backend": "https://" + gateway_config.BACKEND,
+                                        "backendIdentity": "service/agentgateway", "dispatchEnabled": False}}
         if profile == "trusted-http":
+            pinned(site.get("gatewayImage", ""))
             require(existing == bridge, "shared route must already be configured and verified")
             require(all(re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", p[k]) and not p[k].startswith("replace-")
                         for k in ["node", "namespaceUid", "clusterUid"]),

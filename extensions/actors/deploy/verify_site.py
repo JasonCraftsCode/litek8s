@@ -10,6 +10,7 @@ import ssl
 import sys
 from urllib.parse import urlsplit
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from render import COORDINATOR, JOBS, RBAC, RUNNER, SYSTEM, obj, render, require, unique
 
 MEDIATOR = "actors-site-verifier"

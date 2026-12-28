@@ -58,15 +58,17 @@ binary,digest,folder,port,signer,limited=sys.argv[1:]
 verify(Path(binary),digest)
 site=json.loads(Path('../deploy/site.example.json').read_bytes())
 site['placement'].update(clusterUid='cluster',namespaceUid='jobs')
+site['executionMcp']=True
 site['existingBridge']=render(site,'bridge')['startupConfig']
 plan=Path(folder)/'site.json'
 plan.write_text(json.dumps(site))
-sys.argv=['configure.py','--site',str(plan),'--keys',folder,'--binary',binary,'--sha256',digest,'--signer-port','19444','--execution-mcp']
+sys.argv=['configure.py','--site',str(plan),'--keys',folder,'--binary',binary,'--sha256',digest]
 with contextlib.redirect_stdout(io.StringIO()) as output:
     main()
 checked=json.loads(output.getvalue())
-assert checked['gateways']['actors']['bindAddress']=='10.42.0.1'
-assert checked['routes'][0]['backends'][0]['host']=='127.0.0.1:19444'
+assert checked['gateways']['actors']['bindAddress']=='0.0.0.0'
+assert checked['routes'][0]['backends'][0]['host']=='actors-gateway.actors-system.svc:19444'
+assert len(checked['routes'])==2
 cfg=listener(Path(folder),'127.0.0.1',int(port),int(signer),'inventory','actors-jobs',execution_mcp=True)
 # A long refill interval makes the denial deterministic under slow test hosts.
 if limited == 'true':

@@ -49,7 +49,8 @@ def dns(ip, tcp, port=1053):
 def check_bridge(config, placement):
     ip, port = placement["bridge"].split(":")
     policy = read(config["egressConfig"])
-    require(policy == {"listen": placement["bridge"], "agentGatewayRoute": placement["route"], "routes": {}})
+    require(policy == {"listen": placement["bridge"], "agentGatewayRoute": placement["route"],
+                       "agentGatewayService": "agentgateway.actors-system.svc:9443", "routes": {}})
     dns(ip, False)
     dns(ip, True)
     challenge(ip, int(port), config["gatewayCa"])
