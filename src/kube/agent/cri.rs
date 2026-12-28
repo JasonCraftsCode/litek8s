@@ -93,6 +93,16 @@ struct Inner {
 struct KnownContainer {
     labels: HashMap<String, String>,
     awaiting_exit: bool,
+    // Allocated on the first log follow. Closing the sender wakes all
+    // current readers, including ones that are still draining the file.
+    log_exit: Option<tokio::sync::watch::Sender<()>>,
+}
+
+impl KnownContainer {
+    fn confirm_exit(&mut self) -> bool {
+        self.log_exit = None;
+        std::mem::take(&mut self.awaiting_exit)
+    }
 }
 
 impl CriPods {
@@ -1451,7 +1461,7 @@ impl PodRuntime for CriPods {
                                 continue;
                             }
                             let mut known = rt.inner.known.lock().unwrap();
-                            if let Some(item)=known.get_mut(&id) && std::mem::take(&mut item.awaiting_exit) {
+                            if let Some(item) = known.get_mut(&id) && item.confirm_exit() {
                                 if status.is_none() { known.remove(&id); }
                                 pending.push_back(id);
                             }
@@ -1756,8 +1766,13 @@ fn container_info(status: api::ContainerStatus, info: ContainerInfo) -> Containe
 fn remember_container(known: &mut HashMap<String, KnownContainer>, item: RuntimeContainer) {
     // Created and Unknown may reach Exited between polls without ever being
     // seen Running. Keep the pending notification until that exit is delivered.
-    let awaiting_exit = item.state.is_active() || known.get(&item.id).is_some_and(|old| old.awaiting_exit);
-    known.insert(item.id, KnownContainer { labels: item.labels, awaiting_exit });
+    let attempt = known.entry(item.id).or_insert_with(|| KnownContainer {
+        labels: HashMap::new(),
+        awaiting_exit: false,
+        log_exit: None,
+    });
+    attempt.awaiting_exit |= item.state.is_active();
+    attempt.labels = item.labels;
 }
 
 fn record_listed_containers(known: &mut HashMap<String, KnownContainer>, items: &[RuntimeContainer]) {
@@ -1779,8 +1794,7 @@ fn reconcile_polled_exits(
         .iter_mut()
         .filter_map(|(id, item)| {
             let confirmed_stopped = observed.get(id.as_str()).is_none_or(|state| !state.is_active());
-            if item.awaiting_exit && before.contains(id) && confirmed_stopped {
-                item.awaiting_exit = false;
+            if before.contains(id) && confirmed_stopped && item.confirm_exit() {
                 Some(id.clone())
             } else {
                 None
@@ -2298,6 +2312,48 @@ mod observed_state_tests {
         assert_eq!(exited.exit_code, Some(0));
         assert_eq!(observed.lock().unwrap().1, 1);
         server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cri_followers_share_confirmed_exit_and_drain_final_rotation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let pods = test_pods(root.path(), root.path().join("no-status-rpcs.sock"));
+        let dir = root.path().join("logs");
+        std::fs::create_dir(&dir)?;
+        let log = dir.join("attempt.log");
+        let mut item = runtime_item(RuntimeContainerState::Running);
+        item.labels.insert(LOG_PATH.into(), log.to_str().unwrap().into());
+        std::fs::write(&log, b"2026-01-01T00:00:00Z stdout F first\n")?;
+        pods.remember(item.clone());
+        let follow = || logs::read(pods.clone(), "attempt".into(), runtime::LogOptions {
+            follow: true, ..Default::default()
+        });
+        let mut readers = [follow(), follow(), follow()];
+        for reader in &mut readers {
+            assert_eq!(reader.next().await.unwrap()?, (1, Bytes::from_static(b"first\n")));
+        }
+        let [mut fast, mut slow, cancelled] = readers;
+        drop(cancelled);
+        item.state = RuntimeContainerState::Unknown;
+        pods.remember(item);
+        // A status RPC would fail on this socket. A quiet, tracked reader
+        // must survive beyond the old per-reader status interval.
+        assert!(tokio::time::timeout(Duration::from_millis(1100), fast.next()).await.is_err());
+        {
+            let known = pods.inner.known.lock().unwrap();
+            assert_eq!(known["attempt"].log_exit.as_ref().unwrap().receiver_count(), 2);
+        }
+        std::fs::write(dir.join("next"), b"2026-01-01T00:00:01Z stderr F final\n")?;
+        std::fs::rename(dir.join("next"), &log)?;
+        let before = HashSet::from(["attempt".to_owned()]);
+        let exits = reconcile_polled_exits(&mut pods.inner.known.lock().unwrap(), &before, &[]);
+        assert_eq!(exits, ["attempt"]);
+        for reader in [&mut fast, &mut slow] {
+            assert_eq!(tokio::time::timeout(Duration::from_secs(1), reader.next()).await?.unwrap()?,
+                (2, Bytes::from_static(b"final\n")));
+            assert!(tokio::time::timeout(Duration::from_secs(1), reader.next()).await?.is_none());
+        }
         Ok(())
     }
 
