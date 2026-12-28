@@ -65,7 +65,7 @@ El ejemplo de proceso requiere una asignación para una ejecución concreta. Inc
 Monta en el contenedor únicamente el ejecutable, la configuración, la CA y la identidad mTLS combinada de `service/watch`. Ejecuta sin privilegios, sin credenciales de Kubernetes, sin volúmenes de aplicaciones ni acceso al diario. Sustituye los identificadores por los de la asignación aprobada.
 
 ```json
-{"coordinator":{"url":"https://coordinator.actors-system.svc:8443","ca":"ca.pem","identity":"watch.pem"},
+{"coordinator":{"url":"https://actors.actors-system.svc:8443","ca":"ca.pem","identity":"watch.pem"},
  "assignment":"<assignment-id>","revision":1,"run":"support-41","generation":1,
  "cancelOnFinding":true,"maxPolls":120}
 ```

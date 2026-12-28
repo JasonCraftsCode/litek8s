@@ -65,7 +65,7 @@ The example process needs an assignment for a single run. Include `run` in the p
 Give the container only the executable, configuration, CA and combined mTLS identity of `service/watch`. Run unprivileged, without Kubernetes credentials, application volumes or journal access. Substitute the identifiers from the approved assignment.
 
 ```json
-{"coordinator":{"url":"https://coordinator.actors-system.svc:8443","ca":"ca.pem","identity":"watch.pem"},
+{"coordinator":{"url":"https://actors.actors-system.svc:8443","ca":"ca.pem","identity":"watch.pem"},
  "assignment":"<assignment-id>","revision":1,"run":"support-41","generation":1,
  "cancelOnFinding":true,"maxPolls":120}
 ```

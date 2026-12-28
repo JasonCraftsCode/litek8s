@@ -10,7 +10,7 @@ On the coordinator, configure `auditKey` with the hex Ed25519 public key. Pin a 
 
 ```json
 {"tenant":"shop-8","database":"mirror.db","signingKey":"witness.hex",
- "coordinator":{"url":"https://coordinator.actors-system.svc:8443","ca":"actor-ca.pem","identity":"auditor.pem"}}
+ "coordinator":{"url":"https://actors.actors-system.svc:8443","ca":"actor-ca.pem","identity":"auditor.pem"}}
 ```
 
 Run `litek8s-actors witness --config witness.json` repeatedly under the custodian's supervisor. A cycle reads up to 256 entries, checks the chain from the previous signed position, commits its checkpoint and outbound queue, then posts acknowledgments. An interruption retries only outstanding evidence delivery. Monitor the checkpoint lag, failures and stale acknowledgments. Schedule cycles comfortably within the five-minute review window. Use `--export` for an offline check and export of the local chain. Protect exports like the mirror.

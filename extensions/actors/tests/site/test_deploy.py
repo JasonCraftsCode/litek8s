@@ -25,6 +25,48 @@ class Deployment(unittest.TestCase):
         self.bridge = render(self.site, "bridge")
         self.site["existingBridge"] = self.bridge["startupConfig"]
 
+    def test_supervisor_is_a_separate_bounded_job_with_only_the_registered_client_key(self):
+        with self.assertRaises(ValueError):
+            render(self.site, "supervisor")
+        selection = self.site["oversight"] = {
+            "auditKey": "e" * 64, "owner": "user/mira", "permissions": ["report", "notify", "pause", "cancel"]}
+        site = index(render(self.site, "trusted-http"))
+        self.assertNotIn(("Job", "actors-supervise"), site)
+        coordinator = json.loads(site["ConfigMap", "actors-coordinator"]["data"]["config.json"])
+        self.assertEqual(coordinator["oversight"]["supervisors"][0]["revision"], "sha256:" + "a" * 64)
+        self.assertEqual(coordinator["auditKey"], selection["auditKey"])
+        with self.assertRaises(ValueError):
+            render(self.site, "supervisor")
+        watch = selection["watch"] = dict(assignment="b" * 64, revision=1, run="support-41", generation=1,
+                                           cancelOnFinding=True, maxPolls=120)
+        data = render(self.site, "supervisor")
+        objects = index(data)
+        self.assertEqual({kind for kind, _ in objects}, {"NetworkPolicy", "ConfigMap", "ServiceAccount", "Job"})
+        job = objects["Job", "actors-supervise"]["spec"]
+        self.assertEqual(job["backoffLimit"], 0)
+        pod = job["template"]["spec"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertEqual(pod["restartPolicy"], "Never")
+        self.assertEqual([v["name"] for v in pod["volumes"]], ["config", "tls"])
+        self.assertEqual(pod["volumes"][1]["secret"]["secretName"], "actors-supervise-tls")
+        self.assertNotIn("serviceAccountToken", json.dumps(data))
+        self.assertNotIn("auditKey", json.dumps(data))
+        self.assertNotIn("hostPath", json.dumps(pod))
+        self.assertNotIn("9443", json.dumps(data))
+        self.assertEqual(pod["containers"][0]["ports"], [])
+        self.assertEqual(pod["containers"][0]["securityContext"]["capabilities"]["drop"], ["ALL"])
+        for key, value in (("generation", False), ("maxPolls", 0), ("run", "../other"),
+                           ("coordinator", "https://other"), ("assignment", "")):
+            altered = copy.deepcopy(self.site)
+            altered["oversight"]["watch"][key] = value
+            with self.assertRaises(ValueError):
+                render(altered, "supervisor")
+        selection["permissions"].remove("cancel")
+        with self.assertRaises(ValueError):
+            render(self.site, "supervisor")
+        watch["cancelOnFinding"] = False
+        render(self.site, "supervisor")
+
     def test_management_is_private_and_independent(self):
         data = render(self.site, "management")
         objects = index(data)

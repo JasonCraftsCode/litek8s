@@ -91,7 +91,7 @@ def application(site, role, config, ns=SYSTEM, *, persistent=False, internal=Fal
         }})
     if role == "runner" or internal:
         mount("evidence", "/etc/host-evidence", {"configMap": {"name": "actors-host-evidence"}})
-    ports = [] if role == "runner" else [{"name": "https", "containerPort": 8443}]
+    ports = [] if role in ("runner", "supervise") else [{"name": "https", "containerPort": 8443}]
     if internal:
         ports.append({"name": "internal", "containerPort": 9443})
     container = {
@@ -142,6 +142,14 @@ def management(site, internal):
     config = {"tlsConfig": TLS + "/server.json", "tenant": site["tenant"],
               "database": DATA + "/journal.db", "profile": "management"}
     peers = [ingress(8443, {"namespaceSelector": {"matchLabels": {"actors.litek8s.dev/client": "true"}}})]
+    if "oversight" in site:
+        selection = site["oversight"]
+        config.update(auditKey=selection["auditKey"], oversight={
+            "route": "critical-on-call", "supervisors": [{
+                "id": "service/watch", "owner": selection["owner"],
+                "revision": site["image"].split("@")[1], "permissions": selection["permissions"]}]})
+        if internal:
+            peers.append(ingress(8443, source(SYSTEM, "supervise")))
     if internal:
         config.update(profile="trusted-http", placement=site["placement"], gatewayKeys=TLS + "/gateway-jwks.json",
                       verifierKeys=TLS + "/verifier-jwks.json", evidence="/etc/host-evidence/proofs.json")
@@ -225,12 +233,61 @@ def bootstrap(site):
     }})
 
 
+def supervision(selection):
+    require(isinstance(selection, dict) and set(selection) in (
+        {"auditKey", "owner", "permissions"}, {"auditKey", "owner", "permissions", "watch"}),
+        "unexpected supervision settings")
+    permissions = selection["permissions"]
+    require(re.fullmatch("user/[A-Za-z0-9_-]{1,128}", selection["owner"])
+            and re.fullmatch("[a-f0-9]{64}", selection["auditKey"]) and selection["auditKey"] != "0" * 64
+            and isinstance(permissions, list) and len(permissions) == len(set(permissions))
+            and "report" in permissions and set(permissions) <= {"report", "notify", "pause", "cancel"},
+            "invalid supervisor registration")
+    if "watch" not in selection:
+        return
+    w = selection["watch"]
+    require(isinstance(w, dict) and set(w) == {
+        "assignment", "revision", "run", "generation", "cancelOnFinding", "maxPolls"}
+        and re.fullmatch("[a-f0-9]{64}", w["assignment"]) and re.fullmatch("[A-Za-z0-9_-]{1,128}", w["run"])
+        and all(type(w[f]) is int and 0 < w[f] < 2**53 for f in ("revision", "generation", "maxPolls"))
+        and w["maxPolls"] <= 86400 and type(w["cancelOnFinding"]) is bool
+        and (not w["cancelOnFinding"] or {"pause", "cancel"} <= set(permissions)), "invalid run selection")
+
+
+def supervisor(site):
+    watch = site["oversight"]["watch"]
+    config = dict(watch, coordinator=endpoint("actors.actors-system.svc:8443", "coordinator"))
+    net = policy("supervise", SYSTEM, [])
+    net["spec"]["egress"] = [
+        {"to": [source(SYSTEM, "coordinator")], "ports": [{"port": 8443, "protocol": "TCP"}]},
+        {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                 "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+         "ports": [{"port": 53, "protocol": p} for p in ("UDP", "TCP")]},
+    ]
+    yield net
+    for resource in application(site, "supervise", config):
+        if resource["kind"] != "Deployment":
+            yield resource
+            continue
+        template = resource["spec"]["template"]
+        template["spec"]["restartPolicy"] = "Never"
+        yield obj("Job", "actors-supervise", SYSTEM, "batch/v1", spec={
+            "template": template, "backoffLimit": 0, "activeDeadlineSeconds": min(86400, 30 + watch["maxPolls"] * 5),
+            "ttlSecondsAfterFinished": 300,
+        })
+
+
 def render(site, profile):
     require(type(site) is dict and not set(site) - {
-        "tenant", "image", "encryptedStorageClass", "writerGeneration", "placement", "existingBridge"
+        "tenant", "image", "encryptedStorageClass", "writerGeneration", "placement", "existingBridge", "oversight"
     }, "unknown site settings")
     require(site["tenant"] == "shop-8", "only the shop-8 trial catalog is installed")
     pinned(site["image"])
+    if "oversight" in site:
+        supervision(site["oversight"])
+    if profile == "supervisor":
+        require("watch" in site.get("oversight", {}), "approved supervision assignment required")
+        return {"apiVersion": "v1", "kind": "List", "items": list(supervisor(site))}
     require(re.fullmatch(r"[a-z0-9][-a-z0-9.]*", site["encryptedStorageClass"]), "expected encrypted storage class")
     if profile in ("inventory", "trusted-http"):
         require(type(site["writerGeneration"]) is int and site["writerGeneration"] > 0, "invalid writer generation")
@@ -272,7 +329,7 @@ def render(site, profile):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("profile", choices=["management", "bootstrap", "bridge", "inventory", "trusted-http"])
+    parser.add_argument("profile", choices=["management", "bootstrap", "bridge", "inventory", "trusted-http", "supervisor"])
     parser.add_argument("site", type=Path)
     args = parser.parse_args()
     try:

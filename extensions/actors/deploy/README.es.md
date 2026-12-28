@@ -132,3 +132,22 @@ El ensayo registra los actores en gestión, rechaza el arranque si se comparten 
 Ejecuta `python3 -IB tests/site/matrix.py "$BINARY" --output "$TRIAL/new-management-results"` en cada arquitectura Linux aislada, con un binario de publicación y acceso de lectura a `/proc/*/smaps_rollup`. El directorio debe ser nuevo. Reserva unos 46 minutos. Tres ensayos independientes miden el inicio del proceso hasta la primera respuesta autenticada, cinco minutos en reposo, 1, 5 y 20 tareas simultáneas de propuesta y lectura, cinco minutos tras la cancelación y cinco minutos de contadores del host después de retirar el proceso. Cada ensayo verifica que no haya envíos ni recibos. El servicio admite 16 peticiones normales simultáneas, por lo que el informe incluye cada rechazo explícito `429 busy` previo a la admisión y el tiempo de reintento de la misma petición. Los errores de transporte y resultados inciertos hacen fallar la prueba.
 
 Cada archivo de ensayo contiene las muestras sincronizadas originales. Solo se genera `summary.json` si se completa toda la matriz en condiciones comparables. Las mediciones del host incluyen el cliente de prueba y el muestreador. El ensayo excluye el coste de la imagen de contenedor, las operaciones del clúster, el envío protegido y los complementos. El binario arranca con estado nuevo de la aplicación sin vaciar las cachés del sistema operativo. Conserva mediciones independientes de los perfiles instalados y de la pasarela.
+
+## Ejecución supervisada opcional
+
+La instalación por defecto no incluye un supervisor. Para el [ensayo de supervisión](../policies/OVERSIGHT.es.md), añade un objeto `oversight` en la raíz del archivo del sitio antes de generar el coordinador. Registra la [clave pública del testigo](../AUDIT.es.md), al propietario, a un revisor y certificados mTLS independientes para `service/auditor` y `service/watch` con sus respectivos roles. Sustituye los valores de ejemplo. La lista del operador fija el máximo de permisos. Se sigue exigiendo una asignación revisada.
+
+```json
+{"auditKey":"<64 hex digits>","owner":"user/mira","permissions":["report","notify","pause","cancel"]}
+```
+
+Genera e inspecciona el plan habitual `trusted-http`. El servicio queda registrado con la huella de la imagen fijada en el sitio. Tras la aprobación, configura `oversight.watch` con el siguiente objeto y la revisión, ejecución y generación reales.
+
+```json
+{"assignment":"<64 hex digits>","revision":1,"run":"support-41","generation":1,
+ "cancelOnFinding":true,"maxPolls":120}
+```
+
+Ejecuta `python3 deploy/render.py supervisor site.json` desde este paquete. Inspecciona por separado el Job, la cuenta, los ajustes y la política. El único Secret que aporta el operador es `actors-supervise-tls` en `actors-system`, con `coordinator-ca.pem` y el archivo combinado `coordinator-client.pem` del supervisor. Excluye de este Secret todas las credenciales del servidor, el emisor de identidad, el publicador, el firmante y el host. El Job no tiene reintentos. Usa el puerto de gestión dentro de la red privada y solicita salida únicamente hacia el coordinador y el DNS del clúster. Verifica las etiquetas DNS, la aplicación efectiva de las políticas y la ausencia de rutas alternativas antes de usarlo. Las pruebas del generador inspeccionan manifiestos. La prueba de aceptación de contenedores usa un motor Docker aislado con observaciones simuladas y firmadas.
+
+Revoca la asignación antes de quitar el Job y sus objetos privados. Revisa la bandeja independiente de incidentes, concilia los efectos pendientes y conserva el testigo. Reutilizar un nombre no concede acceso a un Pod de reemplazo.

@@ -132,3 +132,22 @@ The trial enrolls the actors in management, rejects startup with shared signing 
 Run `python3 -IB tests/site/matrix.py "$BINARY" --output "$TRIAL/new-management-results"` on each isolated Linux architecture with a release binary and readable `/proc/*/smaps_rollup`. The directory must be new. Allow about 46 minutes. Three fresh trials measure process start through the first authenticated reply, five minutes idle, 1, 5 and 20 simultaneous proposal and read tasks, five minutes after cancellation and five minutes of host counters after removal. Each trial verifies zero claims and receipts. The normal listener has 16 admission slots, so the report includes every explicit pre-admission `429 busy` and time spent retrying the same request. Transport errors and unknown outcomes fail the trial.
 
 Each trial file includes the raw synchronized samples. Only a complete matched matrix produces `summary.json`. The host measurements include the test client and sampler. The trial excludes container image cost, cluster operations, protected dispatch and plugins. The binary starts with fresh application state and no attempt to clear OS caches. Keep separate measurements for the installed profiles and the gateway.
+
+## Optional supervised run
+
+The default deployment does not install a watcher. For the separate [supervision trial](../policies/OVERSIGHT.md), add a top-level `oversight` object to the site file before rendering the coordinator. Enroll the public [witness key](../AUDIT.md), the owner, a reviewer and separate mTLS leaves for `service/auditor` and `service/watch` in their respective roles. Replace the example values. The operator's permission list is an upper bound. A reviewed assignment is still required.
+
+```json
+{"auditKey":"<64 hex digits>","owner":"user/mira","permissions":["report","notify","pause","cancel"]}
+```
+
+Render and inspect the usual `trusted-http` plan. It registers the service against the pinned site image digest. After approval, set `oversight.watch` to the following object with the actual revision, run and generation.
+
+```json
+{"assignment":"<64 hex digits>","revision":1,"run":"support-41","generation":1,
+ "cancelOnFinding":true,"maxPolls":120}
+```
+
+Run `python3 deploy/render.py supervisor site.json` from this package. Inspect the Job, account, settings and policy separately. The sole operator-provided Secret is `actors-supervise-tls` in `actors-system` with `coordinator-ca.pem` and the combined `coordinator-client.pem` for the supervisor. Keep all server, issuer, publisher, signer and host credentials out of this Secret. The Job has no retries. It uses the public management listener within the private network and requests egress only to that coordinator and cluster DNS. Verify DNS labels, actual enforcement and absence of bypass on the installed network before use. The renderer tests inspect manifests. The container acceptance test uses an isolated Docker engine with signed fixture observations.
+
+Revoke the assignment before removing this Job and its private objects. Check the independent incident inbox, settle outstanding effects and retain the witness. Reusing a name grants no access to a replacement Pod.

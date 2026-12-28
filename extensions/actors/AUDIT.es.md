@@ -10,7 +10,7 @@ En el coordinador, configura `auditKey` con la clave pública Ed25519 en hexadec
 
 ```json
 {"tenant":"shop-8","database":"mirror.db","signingKey":"witness.hex",
- "coordinator":{"url":"https://coordinator.actors-system.svc:8443","ca":"actor-ca.pem","identity":"auditor.pem"}}
+ "coordinator":{"url":"https://actors.actors-system.svc:8443","ca":"actor-ca.pem","identity":"auditor.pem"}}
 ```
 
 Ejecuta `litek8s-actors witness --config witness.json` periódicamente bajo el supervisor del custodio. Cada ciclo lee hasta 256 entradas, comprueba la cadena desde la última posición firmada, confirma el punto de control y la cola de salida y envía los acuses. Tras una interrupción se reintentan solo las entregas pendientes. Vigila el retraso, los fallos y las respuestas obsoletas. Programa los ciclos con margen dentro de los cinco minutos de revisión. Usa `--export` para verificar y exportar la cadena local sin conexión. Protege las exportaciones como la réplica.
