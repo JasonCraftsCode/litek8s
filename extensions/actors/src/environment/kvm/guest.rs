@@ -48,6 +48,15 @@ fn filesystems() -> io::Result<()> {
     Ok(())
 }
 
+// Cargo may report a missing path dependency while loading the manifest
+// or during offline resolution. Only the pinned dependency is expected.
+fn missing_package(diagnostic: &str) -> bool {
+    diagnostic.contains("failed to get `stock-dependency`")
+        || diagnostic.contains("no matching package named `stock-dependency` found")
+        || (diagnostic.contains("failed to load manifest")
+            && diagnostic.contains("/source/vendor/Cargo.toml"))
+}
+
 fn run(program: &str, args: &[&str], bytes: &mut u64) -> io::Result<bool> {
     // No caller-supplied arguments. All generated files belong to the
     // anonymous scratch mount. fd 0 and both output pipes are private.
@@ -117,9 +126,7 @@ fn run(program: &str, args: &[&str], bytes: &mut u64) -> io::Result<bool> {
     // Only typed status is exported. Never emit raw build or test output.
     if !success {
         let diagnostic = String::from_utf8_lossy(&error);
-        if diagnostic.contains("failed to load manifest")
-            || diagnostic.contains("failed to get `stock-dependency`")
-        {
+        if program == "/tool/bin/cargo" && missing_package(&diagnostic) {
             return Err(io::Error::other("missing package"));
         }
         if String::from_utf8_lossy(&output).contains("test result: FAILED") {
@@ -235,5 +242,29 @@ fn main() {
     unsafe { reboot(0x4321fedc) };
     loop {
         thread::sleep(Duration::from_secs(60))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::missing_package;
+
+    #[test]
+    fn cargo_199_offline_and_path_errors_identify_the_pinned_dependency() {
+        for message in [
+            "error: no matching package named `stock-dependency` found\nlocation searched: /source/vendor",
+            "error: failed to get `stock-dependency` as a dependency of package `stock-test`",
+            "failed to load manifest at `/source/vendor/Cargo.toml`",
+        ] {
+            assert!(missing_package(message), "{message}");
+        }
+        for message in [
+            "error: no matching package named `other` found",
+            "failed to load manifest at `/source/Cargo.toml`",
+            "failed to compile stock-dependency",
+            "test result: FAILED",
+        ] {
+            assert!(!missing_package(message), "{message}");
+        }
     }
 }

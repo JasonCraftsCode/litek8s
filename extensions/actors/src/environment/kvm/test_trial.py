@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import socket
+import subprocess
 import tempfile
 import time
 import unittest
@@ -17,6 +18,15 @@ class QualificationTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.work = Path(self.temp.name)
+
+    def test_cargo_199_offline_classifier(self):
+        # Native unit test of the isolated diagnostic parser only. Neither
+        # the PID 1 entry point nor any guest recipe executes on this host.
+        binary = self.work / "diagnostics"
+        subprocess.run(["rustc", "--edition", "2024", "--test", stage.HERE / "guest.rs", "-o", binary],
+                       check=True, timeout=90)
+        result = subprocess.run([binary], text=True, stdout=subprocess.PIPE, check=True, timeout=10)
+        self.assertIn("1 passed", result.stdout)
 
     def test_exact_inputs_and_missing_dependency_are_distinct(self):
         (self.work / "base.cpio").write_bytes(b"")
