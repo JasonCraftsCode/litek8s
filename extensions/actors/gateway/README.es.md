@@ -48,6 +48,22 @@ Exige una prueba superada y el registro `ACTORS_GATEWAY_COMPARISON`. El mismo [c
 
 La prueba de rechazo limita HTTP a 12 solicitudes con una reposición por minuto. La prueba de carga sintética normal admite 64 y repone 32 por segundo. MCP utiliza siempre estos últimos límites. Solo se aprovisionan las credenciales TLS y las claves públicas de las cargas de trabajo en el directorio del servidor de entrada. La clave de firma y la identidad de cliente del conector permanecen con el firmante.
 
+### Comprobar rechazos y sustitución de claves
+
+Con el mismo ejecutable verificado en `ACTORS_AGENTGATEWAY`, ejecuta la [prueba independiente de rechazo](../tests/common/gateway_denials.rs) desde la raíz del repositorio.
+
+```sh
+dev/cargo test --release --locked --manifest-path extensions/actors/Cargo.toml \
+  --features agentgateway-trial --test connector \
+  agentgateway::compare_gateway_denials -- --exact --nocapture
+```
+
+Exige una prueba superada y el registro `ACTORS_GATEWAY_DENIALS`. Cada servidor debe rechazar las mismas 21 proyecciones inválidas en **cada** protocolo, entre ellas una audiencia adicional, un UID de Job obsoleto, otra ServiceAccount u otro Pod, un vínculo con un Secret, una clave desconocida y un token caducado. Las cabeceras de identidad inyectadas no pueden autenticar ni modificar la propuesta. El Job carece de certificado de cliente. Ni él ni otro cliente registrado pueden acceder directamente al firmante, al conector o al inventario.
+
+Cada sitio desechable acepta inicialmente dos claves públicas del clúster. El firmante privado retira la anterior mientras el servidor de entrada aún reconoce ambas. Por separado, el conector retira la clave de firma original antes de que el firmante reinicie con la nueva. La prueba detiene el servidor de entrada mientras una propuesta pendiente espera respuesta, comprueba la pérdida de conexión e inicia un único reemplazo con las claves públicas vigentes. Tras la cancelación el Job anterior pierde el descubrimiento de herramientas y el envío. Una declaración capturada que antes era válida no puede llegar al gestor de propuestas.
+
+El coordinador de prueba acepta seis propuestas pendientes, con cero autorizaciones de envío y cero efectos en el proveedor. Se aplican los límites de tráfico normales durante toda la prueba. Los resultados solo cubren la interfaz local. No acreditan el cumplimiento en un nodo real, la protección frente a la repetición de un token de portador vigente ni el permiso para desplegar el servidor de comparación.
+
 ### Mediciones locales
 
 La [ejecución guardada de macOS arm64](comparison-macos-arm64.json) usó macOS 27.3.1 y una compilación optimizada del binario de pruebas con Rust 1.99. La tabla recoge las medianas de tres pares de pruebas con orden alterno. Cada prueba usó un proceso y un sitio nuevos. Otros dos sitios comprobaron la retirada de pertenencia al grupo. Los tiempos incluyen el transporte de bucle local, la comprobación vigente de identidad y autorización, la transacción del diario y la respuesta. La finalización por MCP incluye además la escritura en el inventario y el recibo.

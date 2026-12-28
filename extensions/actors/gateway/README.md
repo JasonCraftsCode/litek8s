@@ -48,6 +48,22 @@ Require one passing test and the `ACTORS_GATEWAY_COMPARISON` record. The same [d
 
 The denial test sets the HTTP bucket to 12 tokens with one refill per minute. The normal synthetic load profile uses 64 tokens and refills 32 each second. MCP always uses the latter limits. Only the TLS credentials and public workload keys are provisioned in the listener directory. The signing key and the connector's client identity stay with the signer.
 
+### Check denials and key replacement
+
+With the same pinned executable in `ACTORS_AGENTGATEWAY`, run the [independent denial trial](../tests/common/gateway_denials.rs) from the repository root.
+
+```sh
+dev/cargo test --release --locked --manifest-path extensions/actors/Cargo.toml \
+  --features agentgateway-trial --test connector \
+  agentgateway::compare_gateway_denials -- --exact --nocapture
+```
+
+Require one passing test and `ACTORS_GATEWAY_DENIALS`. Every listener must refuse the same 21 invalid projections on **each** protocol, including an extra audience, a stale Job UID, a different ServiceAccount or Pod, a Secret binding, an unknown key and an expired token. Injected identity headers cannot supply authentication or change the proposal. The Job has no client certificate. Neither it nor a different enrolled peer can address the signer, connector or inventory directly.
+
+Each disposable site initially accepts two public cluster keys. The private signer then withdraws the older key while the listener still sees both. Separately, the connector retires the original assertion key before the signer restarts with its replacement. The trial stops the listener while a pending proposal awaits its reply, checks for transport loss and starts a single replacement with the current public key set. After cancellation the old Job loses tool discovery and submission. A captured, formerly valid assertion cannot reach the proposal handler.
+
+The coordinator fixture accepts six pending proposals, with zero claims and zero provider effects. The normal rate limits apply throughout. These results cover the loopback profile only. They do not establish enforcement on a real node, protection against replay of a live bearer, or permission to deploy the comparison listener.
+
 ### Local measurements
 
 The [saved macOS arm64 run](comparison-macos-arm64.json) used macOS 27.3.1 and a Rust 1.99 release build of the test binary. The table gives medians from three paired trials with alternating order. Every trial used a new process and site. Two additional sites tested group withdrawal. Times include loopback transport, live identity and authorization checks, the journal transaction and the reply. The MCP completion also includes the inventory write and receipt.
