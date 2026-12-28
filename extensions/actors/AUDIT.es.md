@@ -31,3 +31,33 @@ Configura una base de datos privada separada y una clave aleatoria AES-256 dedic
 La política forma parte del resumen de la propuesta. El revisor ve el ámbito antes de aprobar. El nivel detallado (`detailed`) registra acción, fase, revisión y estado. El nivel forense añade pedido, almacén, SKU y cantidad revisados en la entrada y unidades liquidadas y coste en la salida. El único propósito admitido en la propuesta es `fulfil-R-17`. La proyección excluye datos sin procesar, claves de solicitud, credenciales, razonamiento del modelo y texto libre. AES-GCM vincula cada entrada a la política, operación, intención, referencia y vencimiento. El diario solo recibe referencias opacas y eventos de acceso.
 
 Un fallo en una captura de entrada obligatoria impide la emisión. Las omisiones opcionales generan eventos. Un fallo al conservar la salida no puede revertir un efecto del proveedor ni impedir su liquidación. Lee mediante `GET /v1alpha1/operations/{id}/evidence` con un propietario o revisor designado y vigente y verificación reciente. El acceso caduca al vencer el plazo. La purga se ejecuta al usar el diario y cada cinco segundos mientras esté activa. Mantén la limpieza durante la retirada y elimina las copias de respaldo por separado al vencer. Nunca reutilices la clave para otra organización, diario, firma o respaldo. Comprueba las [pruebas de aislamiento, redacción y vencimiento](src/store/capture.rs) antes de habilitar el perfil.
+
+## Reenviar una exportación firmada
+
+Ejecuta `litek8s-actors witness --config witness.json --export > snapshot.json` con la cuenta del custodio. Transfiere el historial firmado completo a un servicio restringido. Solo necesita la clave pública del testigo. Separa la base de datos, las credenciales TLS y el destino privado por inquilino y canal.
+
+```json
+{"tenant":"shop-8","channel":"billing","database":"usage-outbox.db",
+ "witnessKey":"<64 dígitos hexadecimales>","destination":{"url":"https://billing.internal",
+ "ca":"billing-ca.pem","identity":"usage-client.pem"}}
+```
+
+Ejecuta `litek8s-actors relay --config usage.json --evidence snapshot.json`. Cada ciclo verifica hasta 16 MiB de historial completo e intenta hasta 64 entregas pendientes. La base fija el inquilino, canal, origen de destino, raíces de confianza, certificado cliente y clave pública del testigo. Se rechazan bifurcaciones, retrocesos, cambios de vinculación y redirecciones. Antes de cambiar de destino drena el anterior y concilia los recibos. Protege la base y la instantánea como evidencia.
+
+El canal `billing` envía las unidades finales y millonésimas enteras a `/v1alpha1/billing/usage`. Un canal `inbox` separado envía solo un aviso de cambio y el inquilino a `/v1alpha1/inbox/changed`. Vuelve a consultar las solicitudes autorizadas antes de mostrar detalles. Ninguno acepta destinos indicados por la tarea ni concede permisos de revisión. El receptor debe deduplicar `deliveryId` atómicamente, rechazar un `digest` distinto y devolver HTTP 200 con exactamente `{"deliveryId":"…","digest":"…","accepted":true}`. Al perder una respuesta se repite la misma entrega. Conserva el registro de deduplicación mientras pueda repetirse. Consulta la [prueba del receptor](tests/common/relay.rs).
+
+## Restaurar el diario SQLite
+
+Usa estos comandos sin conexión solo con el proveedor sintético. Protege por separado la copia, el directorio vigente, el libro de inventario y el punto de control final. Usa una semilla y una clave pública Ed25519 independientes, en archivos de 64 dígitos hexadecimales. El archivo vigente es un objeto [Authority](src/domain/mod.rs) obtenido de una fuente independiente de confianza. Un diario antiguo no sirve como fuente.
+
+```sh
+umask 077
+litek8s-actors custody snapshot --journal "$SOURCE" --output "$BACKUP"
+# Antes del cambio detén los envíos, drena trabajadores y verifica la generación del origen y el proveedor.
+litek8s-actors custody seal --tenant "$TENANT" --generation "$GENERATION" --journal "$SOURCE" \
+  --inventory "$INVENTORY" --custody "$CUSTODY" --signing-key "$SEED"
+litek8s-actors custody recover --tenant "$TENANT" --backup "$BACKUP" --inventory "$INVENTORY" \
+  --custody "$CUSTODY" --public-key "$PUBLIC" --live-authority "$CURRENT"
+```
+
+La instantánea bloquea a todos los inquilinos en un archivo nuevo. **El sellado retira el origen drenado** y avanza la generación. La recuperación modifica la copia bloqueada. Conserva un original protegido. Comprueba la generación resultante, saldos, conciliación de respuestas perdidas y revocaciones antes de reactivar los envíos por separado. Si hay lagunas, mantén el bloqueo y recupera las pruebas independientes. Consulta las [pruebas de interrupción](tests/boundaries.rs) y los [límites de PostgreSQL](POSTGRES.es.md).

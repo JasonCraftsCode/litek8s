@@ -31,3 +31,33 @@ Configure a separate, private database and a dedicated random AES-256 key encode
 The policy is part of the proposal digest. The reviewer sees the scope before approving. Detailed mode (`detailed`) records action, phase, revision and status. Forensic mode adds the reviewed order, warehouse, SKU and quantity on input, then settled units and cost on output. The only accepted purpose on the proposal is `fulfil-R-17`. The projector never copies raw payloads, request keys, credentials, model reasoning or free text into the vault. AES-GCM binds each entry to the policy, operation, intent, reference and expiry. Only opaque references and access events go into the journal.
 
 A required input capture failure blocks issuance. Optional omissions generate events. A failure to retain output cannot reverse a provider effect or prevent settlement. Read through `GET /v1alpha1/operations/{id}/evidence` with a named, current owner or reviewer and fresh assurance. Access expires at the deadline. Purging runs on journal use and every five seconds while enabled. Keep cleanup active through retirement and expire backup copies separately. Never reuse the key for another tenant, journal, signing or backup. Verify the [two-tenant, redaction and expiry tests](src/store/capture.rs) before enabling the profile.
+
+## Relay a signed export
+
+Use `litek8s-actors witness --config witness.json --export > snapshot.json` under the custodian's account. Transfer the complete signed history to a restricted relay. It needs only the public witness key. Configure a distinct database, TLS credential and private destination for each tenant and channel.
+
+```json
+{"tenant":"shop-8","channel":"billing","database":"usage-outbox.db",
+ "witnessKey":"<64 hex digits>","destination":{"url":"https://billing.internal",
+ "ca":"billing-ca.pem","identity":"usage-client.pem"}}
+```
+
+Run `litek8s-actors relay --config usage.json --evidence snapshot.json`. Each cycle verifies up to 16 MiB of complete history and attempts up to 64 pending deliveries. The database pins the tenant, channel, destination origin, trust roots, client leaf and public witness key. A fork, rollback, altered binding or redirect fails. Drain the old destination and reconcile receipts before a deliberate cutover. Protect the database and snapshot as audit evidence.
+
+The `billing` channel posts final inventory units and integer millionths to `/v1alpha1/billing/usage`. A separate `inbox` channel posts only a change hint and tenant to `/v1alpha1/inbox/changed`. Fetch current authorized requests again before showing details. Neither channel accepts a destination from a task or grants review rights. The receiver must atomically deduplicate `deliveryId`, reject a changed `digest` and return HTTP 200 with exactly `{"deliveryId":"…","digest":"…","accepted":true}`. A lost reply repeats the same delivery. Retain the deduplication record through the replay window. See the [receiver trial](tests/common/relay.rs).
+
+## Restore the SQLite journal
+
+Use the offline commands below only with the synthetic provider. Protect the backup, live directory, inventory ledger and final checkpoint under separate custody. Use a dedicated independent Ed25519 signing seed and public key, each a file of 64 hexadecimal digits. The current authority file is a trusted, independently collected [Authority](src/domain/mod.rs) object. An old journal cannot supply it.
+
+```sh
+umask 077
+litek8s-actors custody snapshot --journal "$SOURCE" --output "$BACKUP"
+# Before cutover, stop dispatch, drain workers and verify the source and provider generation.
+litek8s-actors custody seal --tenant "$TENANT" --generation "$GENERATION" --journal "$SOURCE" \
+  --inventory "$INVENTORY" --custody "$CUSTODY" --signing-key "$SEED"
+litek8s-actors custody recover --tenant "$TENANT" --backup "$BACKUP" --inventory "$INVENTORY" \
+  --custody "$CUSTODY" --public-key "$PUBLIC" --live-authority "$CURRENT"
+```
+
+The snapshot locks all tenants in a new file. **Sealing retires the drained source** and advances the fence. Recovery modifies the locked backup. Keep a protected original. Verify the resulting generation, balances, lost-reply reconciliation and revocations before separately reenabling dispatch. On any gap retain the lock and restore independent evidence. See the [process interruption tests](tests/boundaries.rs) and [PostgreSQL limits](POSTGRES.md).
