@@ -9198,6 +9198,8 @@ impl ApiState {
                 rv: e.rv, key: e.key.clone(), event: e.event, object: custom_view(e.object.clone()).await,
             };
             let matches = |obj: &Value| labels.matches(obj) && fields.matches_with_pod_defaults(obj, pod_defaults);
+            // Initial, replayed and live events share one set of headers.
+            let table_header_sent = std::sync::atomic::AtomicBool::new(false);
             let encode = |mut event: Value| -> Bytes {
                 if convert_builtin && event["type"] != "ERROR" && event["type"] != "BOOKMARK" {
                     event["object"] = serve_client_object(&rt, event["object"].take());
@@ -9210,6 +9212,9 @@ impl ApiState {
                     let obj = event["object"].take();
                     let rv = resource_version(&obj).unwrap_or(0);
                     event["object"] = table::build(&rt, vec![obj], rv, true);
+                    if table_header_sent.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        event["object"]["columnDefinitions"] = Value::Null;
+                    }
                 } else if as_partial {
                     event["object"] = partial_metadata(&event["object"]);
                 }
@@ -13579,6 +13584,33 @@ mod tests {
             if kind == "BOOKMARK" {
                 assert_eq!(row["metadata"]["annotations"]["k8s.io/initial-events-end"], "true");
                 assert!(table["metadata"]["annotations"].is_null());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn table_watch_emits_column_definitions_once_per_stream() -> anyhow::Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let rt = api.builtin("", "configmaps");
+        let ns = Some("default");
+        for name in ["first", "second"] {
+            api.create_object("", "configmaps", ns, json!({"metadata":{"name":name}}))?;
+        }
+        let mut req = Req::for_test(Method::GET, "watch=true&sendInitialEvents=true&timeoutSeconds=5", "", b"");
+        req.accept = "application/json;as=Table;g=meta.k8s.io;v=v1".into();
+        for _ in 0..2 {
+            let mut watch = api.watch(&rt, ns, &req, None).await?;
+            for (i, name) in ["first", "second"].into_iter().enumerate() {
+                let frame = watch.body_mut().frame().await.context("watch ended")??;
+                let event: Value = serde_json::from_slice(&frame.into_data().unwrap())?;
+                let table = &event["object"];
+                assert_eq!(table["rows"][0]["cells"][0], name);
+                if i == 0 {
+                    assert_eq!(table["columnDefinitions"][0]["name"], "Name");
+                } else {
+                    assert_eq!(table.get("columnDefinitions"), Some(&Value::Null));
+                }
             }
         }
         Ok(())
