@@ -13,6 +13,7 @@ description = "Independent actor coordinator, runner and synthetic inventory tri
 # Requires the pinned Agentgateway release and Python. The explicit matrix
 # run must fail when either prerequisite is missing.
 agentgateway-trial = []
+rauthy-trial = []
 
 [dependencies]
 anyhow = "1"
@@ -55,3 +56,6 @@ debug = 0
 [profile.release]
 strip = true
 lto = "thin"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
