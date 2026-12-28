@@ -136,7 +136,7 @@ fn warning_upgrade_is_fresh_stale_resolution_and_closed_reopens_are_harmless() -
     s.settle(&n, Outcome::Delivered, 0)?;
     s.acknowledge(
         OPS,
-        "duty",
+        ("duty", false),
         first["deliveryRef"].as_str().unwrap(),
         1,
         "seen",
@@ -254,10 +254,10 @@ fn shared_name_and_change_keep_sources_separate_and_cluster_works_while_actors_a
     );
     let reference = ops["deliveryRef"].as_str().unwrap();
     assert!(
-        s.acknowledge(SEC, "security", reference, 1, "seen", 1)
+        s.acknowledge(SEC, ("security", false), reference, 1, "seen", 1)
             .is_err()
     );
-    s.acknowledge(OPS, "ops", reference, 1, "seen", 1)?;
+    s.acknowledge(OPS, ("ops", false), reference, 1, "seen", 1)?;
     drop(s);
     let mut s = Sender::open(&path)?;
     assert_eq!(s.batch("cluster-west", &batch, 90)?, node);
@@ -478,7 +478,7 @@ fn reviewed_timing_and_component_identity_survive_restart_with_a_shared_publishe
     }
     s.acknowledge(
         OPS,
-        "ops",
+        ("ops", false),
         ops["deliveryRef"].as_str().unwrap(),
         1,
         "seen",
@@ -490,5 +490,21 @@ fn reviewed_timing_and_component_identity_survive_restart_with_a_shared_publishe
     assert!(s.claim(74)?.is_none());
     assert_eq!(s.claim(75)?.unwrap().target, "security/duty-mobile");
     assert!(s.claim(120)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn bypassing_an_implicated_responder_also_fences_their_acknowledgments() -> Result<()> {
+    let mut s = Sender::open(Path::new(":memory:"))?;
+    let p = "oversight-shop-8";
+    let ref_id = s.event(p, &event(p, "e"), 0)?;
+    let id = ref_id["deliveryRef"].as_str().unwrap();
+    change(&mut s, SEC, Change::BypassPrimary { implicated: true }, 1)?;
+    assert!(
+        s.acknowledge(SEC, ("primary", false), id, 1, "checked", 2)
+            .is_err()
+    );
+    s.acknowledge(SEC, ("backup", true), id, 1, "checked", 3)?;
+    assert!(s.claim(900)?.is_none());
     Ok(())
 }

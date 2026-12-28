@@ -199,7 +199,7 @@ fn refresh(
     }
     let mut q = db.prepare(
         "SELECT ref,severity,synthetic FROM episodes
-        WHERE component=? AND state='open' ORDER BY ref",
+        WHERE component=? AND state IN ('open','unacknowledged') ORDER BY ref",
     )?;
     let episodes = q.query_map([&b.component], |r| {
         Ok((

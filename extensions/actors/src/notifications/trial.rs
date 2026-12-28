@@ -97,7 +97,7 @@ pub fn trial() -> Result<Value> {
                     "human-ack" => {
                         sender.acknowledge(
                             &b.component,
-                            "responder-a",
+                            ("responder-a", false),
                             reference,
                             ev.revision,
                             "reviewed",
@@ -113,7 +113,14 @@ pub fn trial() -> Result<Value> {
                         };
                         ensure!(
                             sender
-                                .acknowledge(wrong, "other", reference, ev.revision, "reviewed", at)
+                                .acknowledge(
+                                    wrong,
+                                    ("other", false),
+                                    reference,
+                                    ev.revision,
+                                    "reviewed",
+                                    at
+                                )
                                 .is_err(),
                             "cross-source acknowledgment"
                         );

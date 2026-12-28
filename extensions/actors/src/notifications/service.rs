@@ -48,6 +48,8 @@ struct Principal {
     subject: String,
     component: String,
     role: Role,
+    #[serde(default)]
+    backup: bool,
     pin: String,
 }
 #[derive(Deserialize, PartialEq)]
@@ -98,7 +100,8 @@ impl PeerMap {
         for p in &self.principals {
             def.by_component(&p.component)?;
             ensure!(
-                valid_digest(&p.pin)
+                (!p.backup || p.role == Role::Responder)
+                    && valid_digest(&p.pin)
                     && pins.insert(&p.pin)
                     && valid_id(&p.subject)
                     && subjects.insert(&p.subject),
@@ -145,7 +148,14 @@ impl PeerMap {
             (Role::Monitor, "/v1/health") if request == json!({}) => s.health(c),
             (Role::Responder, "/v1/ack") => {
                 let req: Acknowledge = serde_json::from_value(request)?;
-                s.acknowledge(c, who, &req.delivery_ref, req.revision, &req.reason, at)?;
+                s.acknowledge(
+                    c,
+                    (who, peer.backup),
+                    &req.delivery_ref,
+                    req.revision,
+                    &req.reason,
+                    at,
+                )?;
                 Ok(json!({"acknowledged":true}))
             }
             (Role::Provider, "/v1/callback") => {

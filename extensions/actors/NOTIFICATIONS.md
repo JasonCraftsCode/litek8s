@@ -56,13 +56,21 @@ dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml --bin notify
 
 For HTTPS replace `receiver` in the sender with `{"address":"127.0.0.1:9451","ca":"/private/trial/receiver-ca.pem","identity":"/private/trial/delivery.pem"}`. The identity file combines the outbound leaf and key. Run `notify webhook --config /private/trial/webhook.json` in the receiver terminal. The webhook configuration requires `listen`, `ca`, `cert`, `key`, `db` and `sender`, the separate outbound leaf pin. The sender always posts to `/v1/deliver`. No redirects, proxies, ambient roots or automatic HTTP retries apply. The receiver records one message per ID and proves only local provider acceptance.
 
+### Install a reviewed route plan
+
+By default each of the [three components](contract/17-notification-route.yaml) has a separate publisher. To review a different schedule, copy the YAML and increase `route.revision`. Keep the stage names and order. Set strictly increasing offsets starting at zero and ending with `ackDeadlineSeconds` within one day. To give one publisher both actor components, explicitly change `publisher` to `actors-shop-8` on the `transfer-oversight` binding, raise that binding's `revision` and remove the unused publisher pin from the sender configuration. This grant covers exactly two distinct kinds in the same tenant. The cluster credential stays separate. Review any recipient change against that component's existing synthetic address book and raise the binding revision.
+
+Hash the final YAML bytes with `shasum -a 256 /private/trial/route.yaml` or `sha256sum`. Install the reviewed file and set `"routePlan":{"path":"/private/trial/route.yaml","sha256":"<lowercase hex>"}` at the root of the sender configuration and inside the coordinator's [oversight configuration](policies/OVERSIGHT.md). Keep the original plan for active episodes. A different plan requires a separate journal. Reconcile outstanding work before retiring the old instance.
+
+The sender checks the reviewed digest when a new incident arrives and again before each handoff. Replacing or rolling back contacts stops unsent oversight notices. Re-enabling a binding cannot replay them. Review affected grants again with the new recipient revision. A mute, exclusion, primary bypass or quota changes eligibility only within the reviewed contacts. The `bypassPrimary` control also blocks acknowledgment by primary responders. Use an independently enrolled responder with `"backup":true` to acknowledge during a bypass. Every publisher has a shared daily quota across its own components. Each component operator sees only their component's consumption.
+
 ### Publisher and responder API
 
 Send POST requests with TLS 1.3, mutual authentication and `Content-Type: application/json`. Certificate enrollment selects the component and tenant. A caller cannot select its own scope, URL, message body or contacts.
 
 | Path | Authorized operation |
 | --- | --- |
-| `/v1/events` | Health uses `{"kind":"actors.alert","severity":"critical","episode":"e-41","revision":1,"state":"open"}`. Oversight uses `oversight.incident` and its own leaf. Send `resolved` with a higher revision. The reply contains only `deliveryRef`. |
+| `/v1/events` | Health uses `{"kind":"actors.alert","severity":"critical","episode":"e-41","revision":1,"state":"open"}`. Oversight uses `oversight.incident`, its enrolled leaf and the exact `bindingDigest` from the signed source event. Send `resolved` with a higher revision. The reply contains only `deliveryRef`. |
 | `/v1/alerts` | The trusted cluster integration supplies an Alertmanager v4 batch. Each entry needs a fingerprint, RFC 3339 start time, status and severity label. Other labels, annotations, URLs and receiver hints stop here. A receiver limited to bearer authentication needs a trusted cluster-side mTLS adapter. |
 | `/v1/ack` | A responder sends `{"deliveryRef":"<ref>","revision":1,"reason":"triaged"}`. Stops future pages only. |
 | `/v1/callback` | A provider supplies `id`, `providerRef`, a unique `event` and an `outcome` of `delivered`, `failed` or `answered` for voice. The sender checks the binding, delivery and receipt identity. |

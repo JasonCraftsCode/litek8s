@@ -193,7 +193,7 @@ impl Sender {
     pub(super) fn acknowledge(
         &mut self,
         c: &str,
-        who: &str,
+        (who, backup): (&str, bool),
         id: &str,
         revision: i64,
         reason: &str,
@@ -202,12 +202,12 @@ impl Sender {
         ensure!(valid_id(who) && valid_id(reason), "missing attribution");
         self.write(at,|db,def|{
             let a=Active::load(db,c,None)?;
-            ensure!(!a.disabled && db.execute("UPDATE episodes SET state='acknowledged'
+            ensure!(!a.disabled && (!a.bypass_primary || backup) && db.execute("UPDATE episodes SET state='acknowledged'
                 WHERE component=? AND ref=? AND revision=? AND state IN ('open','unacknowledged') AND synthetic=0",
                 params![c,id,revision])?==1,"stale or unauthorized acknowledgment");
             stop(db,def,id,at,"human-acknowledged")?;
             record(db,&a.binding,at,"acknowledged",json!({"deliveryRef":id,"revision":revision,
-                "by":who,"reason":reason,"routeRevision":def.route.revision}))
+                "by":who,"backup":backup,"reason":reason,"routeRevision":def.route.revision}))
         })
     }
 }
