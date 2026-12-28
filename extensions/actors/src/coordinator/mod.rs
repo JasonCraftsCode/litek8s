@@ -3,6 +3,7 @@
 //! runner, policy implementation, account or tenant.
 mod execution;
 mod policies;
+mod succession;
 use crate::{
     api::{self, Caller},
     contract::{CASES, Proposal, digest, verify_cases},
@@ -65,6 +66,8 @@ struct Settings {
     gateway_keys: Option<PathBuf>,
     verifier_keys: Option<PathBuf>,
     evidence: Option<PathBuf>,
+    #[serde(default, deserialize_with = "succession::verification_key")]
+    departure_key: Option<ed25519_dalek::VerifyingKey>,
     engine: Option<Engine>,
     policy_config: Option<policies::Config>,
     #[serde(skip)]
@@ -223,6 +226,7 @@ impl Coordinator {
             evidence: None,
             tls_config: PathBuf::new(),
             engine: None,
+            departure_key: None,
             policy_config: None,
             active_policy: None,
             transport: Value::Null,
@@ -314,11 +318,31 @@ impl Coordinator {
         if matches!(role, "runner" | "connector" | "recovery" | "gateway") {
             return self.execution(s, c, method, parts, body);
         }
+        // Enrollment authorizes a human to accept a proposal. Only a current
+        // assignment gives access to operator diagnostics and owner actions.
+        if role == "owner"
+            && (!s.a.human(who)
+                || s.a.person(who) != who
+                || (!s.a.owners.values().any(|owner| owner == who)
+                    && !matches!(
+                        (method, parts),
+                        (
+                            "POST",
+                            ["ownership", _, "accept"] | ["actors", "support", "changes"]
+                        )
+                    )))
+        {
+            return Ok(denied());
+        }
         match (method, parts, role) {
             ("GET", ["integrations"], "operator" | "owner") => {
                 let mut v = self.cfg.integrations();
                 v["locked"] = json!(s.locked);
                 v["owners"] = json!(s.a.owners);
+                if !s.a.owners.is_empty() || s.a.owner_revision > 1 {
+                    v["ownershipRevision"] = json!(s.a.owner_revision);
+                    v["suspended"] = json!(s.a.suspended);
+                }
                 Ok((200, v))
             }
             ("GET", ["events"], "operator" | "owner") => {
@@ -398,6 +422,7 @@ impl Coordinator {
                 )?;
                 s.a.owners.insert(actor.clone(), who.into());
                 s.a.owner_revision += 1;
+                s.a.handoffs.clear();
                 s.event(
                     "ownerAccepted",
                     json!({"actor":actor,"owner":who,"revision":s.a.owner_revision}),
@@ -411,6 +436,12 @@ impl Coordinator {
                 else {
                     return Ok(denied());
                 };
+                if s.locked {
+                    return Ok(denied());
+                }
+                if id == SUPPORT && succession::matches(&body) {
+                    return self.succession(s, c, body);
+                }
                 if role == "owner" && s.a.owners.get(id).map(String::as_str) != Some(who) {
                     return Ok(denied());
                 }
@@ -425,14 +456,7 @@ impl Coordinator {
                 s.a.suspended = true;
                 s.a.owner_revision += 1;
                 s.a.revision_of_grants += 1;
-                let mut pending = vec![];
-                for item in Queue::assignments(s.db, tenant, s.now)?["items"]
-                    .as_array()
-                    .context("assignments")?
-                {
-                    let run = item["run"].as_str().context("run")?;
-                    pending.push(Queue::cancel(s.db, tenant, run)?);
-                }
+                let pending = succession::fence(s)?;
                 s.event("revoked", json!({"actor":id,"by":who}))?;
                 Ok((
                     200,

@@ -201,6 +201,11 @@ impl Coordinator {
         let tenant = &c.tenant;
         let who = &c.subject;
         match (method, parts, c.role.as_str()) {
+            ("POST", ["actors", "support", "changes"], "owner" | "operator")
+                if succession::matches(body) =>
+            {
+                self.succession_inputs(s, c, body)
+            }
             ("POST", ["ownership", key, "accept"], "owner") => {
                 let revision:i64=s.db.query_row("SELECT revision FROM changes WHERE tenant=?1 AND id=?2 AND candidate=?3 AND NOT accepted",
                     params![tenant,key,who],|row|row.get(0))?;
@@ -507,6 +512,7 @@ mod tests {
             verifier_keys: None,
             evidence: None,
             engine: None,
+            departure_key: None,
             policy_config: None,
             active_policy: Some(runtime),
             transport: Value::Null,

@@ -149,6 +149,30 @@ pub struct Succession {
     pub expires: i64,
     pub revision: u64,
 }
+/// Conditional consent is scoped to one actor, one authority snapshot and one
+/// ownership revision. Keep planned and conditional proposals independent so a
+/// planned transfer can race a confirmed departure without deleting the fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Trigger {
+    Planned,
+    ConfirmedDeparture,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Handoff {
+    pub id: String,
+    pub actor: String,
+    pub owner: String,
+    pub successor: String,
+    pub revision: u64,
+    pub trigger: Trigger,
+    pub nominated_at: i64,
+    pub expires_at: i64,
+    pub accepted_at: Option<i64>,
+    pub basis: String,
+}
 // Only the immutable mapping reference belongs in the journal. Compiled
 // code, network clients and transient answers never enter the database.
 struct BoundPolicy {
@@ -182,6 +206,8 @@ pub struct Authority {
     pub humans: Set<String>,
     pub aliases: Map<String, String>,
     pub candidate: Option<Succession>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub(crate) handoffs: Map<Trigger, Handoff>,
     pub suspended: bool,
     pub warehouses: Map<String, Set<String>>,
     pub restrictions: Set<String>,
@@ -254,6 +280,7 @@ impl Authority {
             humans,
             aliases: Map::from([(text("initiatorAlias")?, ana.clone())]),
             candidate: None,
+            handoffs: Map::new(),
             suspended: false,
             warehouses: serde_json::from_value(f["warehouses"].clone())?,
             restrictions: Set::new(),
@@ -312,6 +339,7 @@ impl Authority {
         self.owners.insert(actor.into(), owner.into());
         self.owner_revision += 1;
         self.candidate = None;
+        self.handoffs.clear();
         Ok(())
     }
     pub fn departed(&mut self, who: &str, now: i64) -> Result<()> {
