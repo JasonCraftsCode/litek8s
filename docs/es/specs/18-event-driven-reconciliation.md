@@ -4,7 +4,7 @@
 
 Un clúster en reposo debe hacer poco trabajo mientras nada cambie. Un controlador recién instalado debe quedar disponible enseguida, aunque ningún Pod lo haya solicitado todavía. Medir ambas propiedades y demostrar que la pérdida de notificaciones no deja una carga bloqueada.
 
-La versión de referencia requiere activar expresamente las tres opciones. La API `resource.k8s.io/v1` ya se sirve sin `--enable-dra`. El inventario de temporizadores procede de `test/kubernetes-nonconformance-137` en `5797d07d` y se contrastó con `main` en `6524ecf1`. Los intervalos describen el código. Los objetivos son propuestas. Aún no hay resultados de estas pruebas de rendimiento.
+La versión de referencia requiere activar expresamente las tres opciones. La API `resource.k8s.io/v1` ya se sirve sin `--enable-dra`. El inventario de temporizadores procede de `test/kubernetes-nonconformance-137` en `5797d07d` y se contrastó con `main` en `6524ecf1`. Los intervalos describen el código. Los objetivos son propuestas. Los [resultados específicos de Fedora](#resultados-en-reposo-en-fedora) cubren los cuatro cambios posteriores.
 
 **Resultado esperado.** En las instalaciones nuevas, activar por defecto DRA, CSI y los plugins de dispositivos donde sean compatibles. Omitir las tres opciones en un nodo compatible equivale a pasar `--enable-dra --enable-csi --enable-device-plugins`. El usuario puede desplegar después un plugin compatible sin reiniciar litek8s. El operador decide por separado si instala controladores, cambia la StorageClass predeterminada o cambia el runtime. Conservar los protocolos de comunicación y los registros persistentes de las cargas.
 
@@ -175,6 +175,46 @@ archivo. El flujo CRI omite deliberadamente el evento de salida. Separar la
 preparación de la actividad en reposo y medir la confirmación de la salida
 y la recarga tras el período de medición. Los recuentos no permiten deducir
 ahorros de CPU o memoria.
+
+### Resultados en reposo en Fedora
+
+En Fedora Linux amd64 pasaron las tres ejecuciones en serie de cada revisión.
+Cada prueba observó 62 s de reposo. Para repetir la comparación en serie, usar
+el comando anterior con `--test-threads=1`. Los recuentos excluyen la
+preparación y la recuperación. La referencia `5815a407` dio los mismos
+recuentos en las tres ejecuciones. La última columna muestra cada ejecución de
+`f1ef7784` en orden.
+
+| Operación por 62 s | Referencia | Muestras finales |
+| --- | ---: | ---: |
+| Llamadas de listado CRI de contenedores y sandboxes en conjunto | 40 | 4, 4, 4 |
+| Informes de inventario CSI vacío | 2 | 0, 0, 0 |
+| RPC del controlador CSI registrado | 36 | 16, 16, 14 |
+| Comprobaciones de metadatos de autenticación | 12 | 2, 2, 2 |
+
+Se mantuvieron las 12 llamadas a `NodeGetInfo` y los dos informes no vacíos
+por muestra. Las llamadas a `GetPluginInfo` y a `NodeGetCapabilities` pasaron
+de 12 a una o dos por método. La prueba CRI no hizo consultas de estado en
+reposo. La referencia detectó la salida omitida deliberadamente con dos
+llamadas de listado en 795,502, 800,612 y 801,573 ms. La versión final usó una
+llamada a `ContainerStatus` en 2,029, 2,000 y 2,040 ms. La salida se provoca a
+un tiempo fijo desde el arranque y los tiempos de referencia dependen del
+momento del ciclo de sondeo en que ocurre. Iniciar la vigilancia de procesos
+Linux cuesta dos consultas detalladas de estado por intento en ejecución y
+mantiene un descriptor durante la vigilancia.
+
+Las recargas de autenticación tardaron 1,882, 2,920 y 1,850 ms en la
+referencia y 2,762, 1,877 y 1,814 ms en la versión final.
+
+En una prueba paralela independiente, cuatro de las cinco muestras de
+referencia recurrieron al temporizador al detenerse el runtime de Tokio de
+otra prueba. Una revisión intermedia también agotó el plazo de retirada de
+CSI. La versión final aísla los lectores por runtime y superó tres pruebas
+paralelas. Las pruebas cubrieron el cierre del runtime, un PID ausente, la
+reparación del CSINode, la recuperación de enlaces simbólicos y la
+autenticación HTTP. Las muestras cuentan operaciones en pruebas locales. No
+demuestran mejoras de rendimiento, latencia de cola ni ahorros de CPU o
+memoria en producción.
 
 ## Ejecución en Fedora
 

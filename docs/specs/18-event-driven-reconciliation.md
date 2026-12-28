@@ -4,7 +4,7 @@
 
 A quiet cluster should do little work when nothing changes. A newly installed driver should become usable promptly, even if no Pod has requested it yet. Measure both properties and prove that missed notifications cannot strand a workload.
 
-The baseline requires explicit enable flags. The existing `resource.k8s.io/v1` API is already served without `--enable-dra`. The timer inventory comes from `test/kubernetes-nonconformance-137` at `5797d07d`, checked against `main` at `6524ecf1`. The intervals below describe code paths. The targets are proposals. No benchmark results are claimed here.
+The baseline requires explicit enable flags. The existing `resource.k8s.io/v1` API is already served without `--enable-dra`. The timer inventory comes from `test/kubernetes-nonconformance-137` at `5797d07d`, checked against `main` at `6524ecf1`. The intervals below describe code paths. The targets are proposals. [Focused Fedora results](#fedora-quiet-workload-results) cover the four follow-up changes.
 
 **Outcome.** New installations turn on DRA, CSI and device plugin support by default wherever supported. Omitting the three flags on an eligible node has the same effect as passing `--enable-dra --enable-csi --enable-device-plugins`. A user can deploy a compatible plugin later without restarting litek8s. Installing drivers, switching the default StorageClass and changing the container runtime remain separate operator choices. Keep the current wire protocols and workload journals.
 
@@ -174,6 +174,42 @@ gRPC services, a real process and an atomic file replacement. The CRI
 stream deliberately sends no exit event. Record setup separately from
 quiet work and measure exit confirmation and configuration reload after
 the quiet window. These counts cannot establish CPU or memory savings.
+
+### Fedora quiet workload results
+
+On Fedora Linux amd64, all three matched serial runs per revision passed. Each
+test observed a 62 s quiet window. To repeat the serial comparison, use the
+command above with `--test-threads=1`. The counts below exclude setup and
+recovery. Baseline `5815a407` produced identical counts in all three runs. The
+final column gives each run at `f1ef7784` in order.
+
+| Operation per 62 s | Baseline | Final samples |
+| --- | ---: | ---: |
+| CRI list calls, containers and sandboxes combined | 40 | 4, 4, 4 |
+| Empty CSI inventory reports | 2 | 0, 0, 0 |
+| Registered CSI driver RPCs | 36 | 16, 16, 14 |
+| Authentication file metadata checks | 12 | 2, 2, 2 |
+
+The 12 `NodeGetInfo` calls and two nonempty reports remained in each sample.
+Each of `GetPluginInfo` and `NodeGetCapabilities` fell from 12 calls to one or
+two. The CRI fixture made no status calls during the quiet window. The
+baseline detected the deliberately unreported exit with two list calls in
+795.502, 800.612 and 801.573 ms. The final build used one `ContainerStatus`
+call in 2.029, 2.000 and 2.040 ms. The stimulus has a fixed offset from
+startup, so the baseline times depend on where the exit falls in its polling
+cycle. Setting up the Linux process watches costs two verbose status calls per
+running attempt and holds a descriptor while watching.
+
+Authentication reload took 1.882, 2.920 and 1.850 ms on the baseline and
+2.762, 1.877 and 1.814 ms on the final build.
+
+In a separate parallel run, four of five baseline samples fell back to the
+timer when another test's Tokio runtime stopped. An intermediate revision also
+timed out on CSI removal. The final revision isolates readers by runtime and
+passed three parallel samples. Tests covered runtime shutdown, a missing PID,
+CSINode repair, symlink recovery and HTTP authentication. These samples
+measure operation counts on local fixtures. They do not establish production
+throughput, tail latency, CPU or memory savings.
 
 ## Fedora runner
 
