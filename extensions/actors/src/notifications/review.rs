@@ -15,7 +15,10 @@ impl Definition {
             bytes.len() <= 65536 && hex::encode(Sha256::digest(&bytes)) == sha256,
             "missing or unreviewed route plan"
         );
-        let plan: Self = serde_yaml::from_slice(&bytes)?;
+        // Decode through Value so duplicate stage or channel names are
+        // rejected before a typed BTreeMap can overwrite a recipient.
+        let raw: serde_yaml::Value = serde_yaml::from_slice(&bytes)?;
+        let plan: Self = serde_yaml::from_value(raw)?;
         plan.check_plan(&Self::load()?)?;
         Ok(plan)
     }
@@ -111,6 +114,20 @@ mod tests {
         );
         reviewed_oversight("shop-8", file.path(), &hex::encode(Sha256::digest(bytes)))?
             .context("no binding")
+    }
+
+    #[test]
+    fn a_valid_file_pin_cannot_hide_a_duplicate_recipient() -> Result<()> {
+        let ambiguous = ROUTE.replace(
+            "initial: {email: security/duty-inbox,",
+            "initial: {email: infra/duty-inbox, email: security/duty-inbox,",
+        );
+        assert_ne!(ambiguous, ROUTE);
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), &ambiguous)?;
+        let sha = hex::encode(Sha256::digest(ambiguous.as_bytes()));
+        assert!(reviewed_oversight("shop-8", file.path(), &sha).is_err());
+        Ok(())
     }
 
     #[test]
