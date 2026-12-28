@@ -229,11 +229,27 @@ fn member_pods(api: &ApiState, sts: &Value) -> Result<Vec<Value>, ApiError> {
     let selector = LabelSelector::from_object(sts.pointer("/spec/selector"));
     let mut members = Vec::new();
     for mut pod in api.store().list("", "pods", Some(&ns)).0 {
+        let ordinal = ordinal_of(&name, &pod);
         if util::controlled_by(&pod, &uid) {
+            // Relabeling can also remove the revision hash. Release the
+            // replica before rollout or claim retention can act on it.
+            if ordinal.is_some() && !util::is_deleting(&pod)
+                && selector.as_ref().is_some_and(|sel| !sel.is_empty() && !sel.matches(&pod))
+            {
+                if let Some(refs) = pod["metadata"]["ownerReferences"].as_array_mut() {
+                    refs.retain(|r| r["controller"] != true || r["uid"] != uid);
+                }
+                match api.update_object_fenced("", "pods", pod, owner_fence(sts, None)) {
+                    Ok(_) => {}
+                    Err(e) if e.is_not_found() => {}
+                    Err(e) => return Err(e),
+                }
+                continue;
+            }
             members.push(pod);
             continue;
         }
-        let Some(ord) = ordinal_of(&name, &pod) else { continue };
+        let Some(ord) = ordinal else { continue };
         if !util::is_active(&pod) || util::controller_of(&pod).is_some()
             || !selector.as_ref().is_some_and(|sel| !sel.is_empty() && sel.matches(&pod))
             || !templates(sts).all(|t| uses_claim(&pod, t, &claim_name(t, &name, ord)))
@@ -448,6 +464,46 @@ mod tests {
         let adopted = pod(&api, "web-0");
         assert_eq!(util::uid(&adopted), uid);
         assert!(util::controlled_by(&adopted, &util::uid(&set)));
+        Ok(())
+    }
+
+    #[test]
+    fn relabeled_stateful_pod_is_released_and_readopted_with_its_original_claim() -> anyhow::Result<()> {
+        let api = api();
+        let set = api.create_object("apps", "statefulsets", Some("default"), sts(json!({
+            "replicas": 1,
+            "volumeClaimTemplates": [{"metadata": {"name": "data"}, "spec": {}}],
+            "persistentVolumeClaimRetentionPolicy": {"whenScaled": "Delete"},
+        })))?;
+        settle(&api);
+        let mut replica = pod(&api, "web-0");
+        let uid = util::uid(&replica);
+        let claim_uid = util::uid(&claim(&api, 0).unwrap());
+        let bystander = json!({"apiVersion":"v1","kind":"ConfigMap","name":"other","uid":"other"});
+        replica["metadata"]["ownerReferences"].as_array_mut().unwrap().push(bystander.clone());
+        // Removing all labels also removes the revision hash. The controller
+        // must release the replica before it considers rolling updates.
+        let labels = replica["metadata"].as_object_mut().unwrap().remove("labels").unwrap();
+        api.update_object("", "pods", replica)?;
+        for _ in 0..2 {
+            reconcile(&api, "default", "web")?;
+            let released = api.get_object("", "pods", "default", "web-0").expect("release must not delete the Pod");
+            assert_eq!(util::uid(&released), uid);
+            assert!(!util::is_deleting(&released));
+            assert_eq!(released["metadata"]["ownerReferences"], json!([bystander]));
+            assert_eq!(status(&api)["replicas"], 0);
+            assert_eq!(status(&api)["availableReplicas"], 0);
+        }
+        let mut orphan = pod(&api, "web-0");
+        orphan["metadata"]["labels"] = labels;
+        api.update_object("", "pods", orphan)?;
+        reconcile(&api, "default", "web")?;
+        let adopted = pod(&api, "web-0");
+        assert_eq!(util::uid(&adopted), uid);
+        assert!(util::controlled_by(&adopted, &util::uid(&set)));
+        assert_eq!(adopted["metadata"]["ownerReferences"].as_array().unwrap().len(), 2);
+        assert_eq!(util::uid(&claim(&api, 0).unwrap()), claim_uid);
+        assert_eq!(status(&api)["availableReplicas"], 1);
         Ok(())
     }
 
