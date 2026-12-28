@@ -1,0 +1,101 @@
+{
+  "platform": "aarch64-unknown-linux-musl",
+  "build": "Rust 1.99.0 release",
+  "image": "rust:1.99.0-alpine@sha256:0cce0a5e0e8ba67b455257a3a02a1d99005f382748789d6464460028810f1627",
+  "guest": "Colima VZ, 6 vCPUs, 8 GiB, no host mounts, unrelated host activity possible",
+  "source": "aed7b5e7",
+  "overlay": {
+    "tests/common/throughput.rs": "82a51777"
+  },
+  "inputs": {
+    "tests/connector.rs": "6344e449f9861a49aba32465535a0bbf64753550409bdc19864354223c3e42a7",
+    "tests/common/agentgateway.rs": "757e5bf96b63b3a6465c60158f41c1811ea0af780b6a05aed39ae98536a5e2a5",
+    "tests/common/direct_gateway.rs": "cd5d49f0cf6f5f255ed5f3adfaf060c13b61e66708a6a3549f4da6f87bdc67cc",
+    "tests/common/gateway_measurements.rs": "ec181de1ce31db445bd2cb4b0aa837e72a42ab942823f27c8601d1016dd3e817",
+    "tests/common/management.rs": "42421734e49b81d34c60ee76556041e00558d350ab97f256be4bb409392e6abf",
+    "tests/common/relay.rs": "8f03ffc60b2031ce614a7a28b0efd52c502f49488e8bace4855cf0b7836e5b8c",
+    "tests/common/throughput.rs": "d98ab1a65b331e14e0dfbe8de51b99a1b904d50bee75db5b13b59f37f5f5f582",
+    "tests/common/witness.rs": "23fcac387601f71512d5e7488250f5a367d18ea8056fbd699afe1436bcd6e64f"
+  },
+  "testExecutableSha256": "acc0205a9ba478f46edacb775c4dd3616b46d1cc13002e977fab055e7e70b3c3",
+  "agentgatewaySha256": "c80655859647440468679f93644503860ac232016ebda57364db57cfc22c4a5e",
+  "ratePerSecond": 10,
+  "preapproved": true,
+  "scope": "Loopback ingress, signer, connector, durable claim, inventory and receipt. Synthetic Job observations, independent orders and paired direct provider. CPU includes generation, validation, control and listener.",
+  "upstream": {
+    "ingress": "agentgateway-1.8.1",
+    "requests": 3000,
+    "seconds": 300.005946956,
+    "rate": 9.999801772062842,
+    "failures": 0,
+    "claims": 3000,
+    "settledMicros": 126000,
+    "settledUnits": 9000,
+    "lateByOneInterval": 0,
+    "gatewayToSettlementUs": {
+      "p50": 18908,
+      "p95": 20718,
+      "p99": 25036,
+      "max": 60082
+    },
+    "directInventoryUs": {
+      "p50": 2589,
+      "p95": 2866,
+      "p99": 4053,
+      "max": 12071
+    },
+    "scheduleLagUs": {
+      "p50": 8833,
+      "p95": 11847,
+      "p99": 11961,
+      "max": 12365
+    },
+    "combinedCpuSeconds": 77.85,
+    "ingressCpuSeconds": 5.7,
+    "combinedCpuUsPerPair": 25950.0
+  },
+  "direct": {
+    "ingress": "direct-rust-test",
+    "requests": 3000,
+    "seconds": 300.011374723,
+    "rate": 9.999620856942157,
+    "failures": 0,
+    "claims": 3000,
+    "settledMicros": 126000,
+    "settledUnits": 9000,
+    "lateByOneInterval": 236,
+    "gatewayToSettlementUs": {
+      "p50": 17444,
+      "p95": 48448,
+      "p99": 78388,
+      "max": 275547
+    },
+    "directInventoryUs": {
+      "p50": 2408,
+      "p95": 14048,
+      "p99": 25326,
+      "max": 242043
+    },
+    "scheduleLagUs": {
+      "p50": 8679,
+      "p95": 549627,
+      "p99": 2689326,
+      "max": 3260234
+    },
+    "combinedCpuSeconds": 65.47,
+    "ingressCpuSeconds": 4.02,
+    "combinedCpuUsPerPair": 21823.333333333332
+  },
+  "earlierFailures": [
+    {
+      "ingress": "agentgateway-1.8.1",
+      "source": "aed7b5e7",
+      "error": "Response was not valid JSON, expected value at column 1. HTTP status and position unknown."
+    },
+    {
+      "ingress": "direct-rust-test",
+      "source": "aed7b5e7",
+      "error": "Empty response, EOF parsing JSON. HTTP status and position unknown."
+    }
+  ]
+}
