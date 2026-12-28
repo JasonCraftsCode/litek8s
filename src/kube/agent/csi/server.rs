@@ -13,6 +13,11 @@ use super::DriverReport;
 
 const TOPOLOGY: &str = "litek8s.dev/csi-topology";
 
+pub(in crate::kube::agent) fn has_owned_topology(node: &Value) -> bool {
+    node.pointer("/metadata/annotations").and_then(|a| a.get(TOPOLOGY))
+        .and_then(Value::as_str).is_some_and(|s| s != "{}")
+}
+
 fn topology_key_writable(key: &str) -> bool {
     key.split_once('/').is_some_and(|(domain, _)| {
         !["kubernetes.io", "k8s.io", "node-restriction.kubernetes.io", "litek8s.dev"].iter().any(|suffix| {

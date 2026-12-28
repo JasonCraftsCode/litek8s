@@ -68,7 +68,9 @@ async fn measure(installed: bool) -> Result<()> {
     node.kubelet = root;
     node.welcomed(true);
     let (tx, mut rx) = mpsc::channel(32);
-    let (links, changes) = watch::channel(Some(Arc::new(Link::new(tx))));
+    let link = Link::new(tx);
+    link.csi_empty_repair.store(true, Ordering::Release);
+    let (links, changes) = watch::channel(Some(Arc::new(link)));
     let task =
         tokio::spawn(async move { follow_registry(changes, Some(&node), None, &registry).await });
     assert!(inventory(&mut rx).await?.is_empty());
@@ -86,6 +88,14 @@ async fn measure(installed: bool) -> Result<()> {
         reports += 1;
     }
     let methods = calls.take();
+    if !installed {
+        assert_eq!(reports, 0);
+    } else if window() >= Duration::from_secs(31) {
+        let refreshes = methods["NodeGetInfo"];
+        assert!(refreshes >= 6);
+        assert!(methods["GetPluginInfo"] < refreshes);
+        assert_eq!(methods["NodeGetCapabilities"], methods["GetPluginInfo"]);
+    }
     assert!(!methods.contains_key("GetInfo"));
     println!(
         "spec18-quiet {}",
@@ -95,6 +105,12 @@ async fn measure(installed: bool) -> Result<()> {
     links.send_replace(Some(Arc::new(Link::new(new_tx))));
     assert_eq!(inventory(&mut new_rx).await?.len(), usize::from(installed));
     if installed {
+        limit.store(12, Ordering::Relaxed);
+        let changed = tokio::time::timeout(Duration::from_secs(7), new_rx.recv()).await?;
+        let Some(Frame::Control(Message::CsiNode { drivers })) = changed else {
+            bail!("missing changed CSI limit")
+        };
+        assert_eq!(drivers[0].max_volumes, 12);
         std::fs::remove_file(&registrar)?;
         assert!(inventory(&mut new_rx).await?.is_empty());
     }

@@ -412,6 +412,7 @@ pub(crate) struct Link {
     host_source_session: Option<u64>,
     host_source_ack: std::sync::atomic::AtomicBool,
     resource_reports: std::sync::atomic::AtomicBool,
+    csi_empty_repair: std::sync::atomic::AtomicBool,
 }
 
 struct PendingLookup<'a> {
@@ -435,6 +436,7 @@ impl Link {
             host_source_session: None,
             host_source_ack: Default::default(),
             resource_reports: Default::default(),
+            csi_empty_repair: Default::default(),
         }
     }
 
@@ -1536,7 +1538,7 @@ impl<R: PodRuntime> Agent<R> {
 
     async fn handle(self: &Arc<Self>, link: &Arc<Link>, msg: Message) {
         match msg {
-            Message::Welcome { api_host, api_port, resource_reports, cluster_dns, cluster_dns_ip, obs, overlay_status, host_source_ack, network_policy, pod_events, csi_enabled, dra_enabled, service_snapshot, loadbalancer_owner, .. } => {
+            Message::Welcome { api_host, api_port, resource_reports, cluster_dns, cluster_dns_ip, obs, overlay_status, host_source_ack, network_policy, pod_events, csi_enabled, csi_empty_repair, dra_enabled, service_snapshot, loadbalancer_owner, .. } => {
                 if let Some(proxy) = &self.proxy {
                     proxy.welcome(loadbalancer_owner);
                     if loadbalancer_owner.is_some() {
@@ -1570,6 +1572,7 @@ impl<R: PodRuntime> Agent<R> {
                 self.overlay_reports.store(overlay_status, Ordering::Relaxed);
                 link.host_source_ack.store(host_source_ack, Ordering::Relaxed);
                 link.resource_reports.store(resource_reports, Ordering::Release);
+                link.csi_empty_repair.store(csi_empty_repair, Ordering::Release);
                 self.pod_events.store(pod_events, Ordering::Relaxed);
                 if let Some(csi) = &self.csi {
                     csi.welcomed(csi_enabled);
@@ -1800,6 +1803,7 @@ fn service_welcome(
         network_policy: false,
         pod_events: false,
         csi_enabled: false,
+        csi_empty_repair: false,
         dra_enabled: false,
         service_snapshot,
         device_plugin_reports: false,
@@ -2860,6 +2864,7 @@ async fn a_superseded_peer_apply_finishes_before_the_latest_and_cannot_confirm()
         host_source_session: None,
         host_source_ack: true.into(),
         resource_reports: false.into(),
+        csi_empty_repair: false.into(),
     });
     let update = |session: u64| Arc::new(OverlayUpdate {
         peers: vec![serde_json::from_value(json!({

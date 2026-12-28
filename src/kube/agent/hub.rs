@@ -426,6 +426,7 @@ impl AgentHub {
                 network_policy: features.iter().any(|f| f == netpol::FEATURE),
                 pod_events: features.iter().any(|f| f == super::protocol::POD_EVENTS_FEATURE),
                 csi_enabled: api.integrations().enable_csi && features.iter().any(|f| f == super::csi::FEATURE),
+                csi_empty_repair: api.integrations().enable_csi,
                 service_snapshot,
                 device_plugin_reports,
                 resource_reports,
@@ -445,6 +446,10 @@ impl AgentHub {
         let mut devices = Resources::new();
         // This connection's metric series ids → the store's.
         let mut metric_ids: HashMap<u32, Option<u32>> = HashMap::new();
+        // Keep the empty-inventory assertion scoped to its authenticated
+        // session. Never infer it from the absence of a report.
+        let empty_csi = std::sync::atomic::AtomicBool::new(false);
+        let retry_empty = Notify::new();
         let messages = async {
             let mut access_reviews = tokio::task::JoinSet::new();
             loop {
@@ -582,7 +587,9 @@ impl AgentHub {
                         let _ = tx.send(Frame::Control(Message::GetResult { id, object })).await;
                     }
                     Frame::Control(Message::CsiNode { drivers }) if api.integrations().enable_csi => {
+                        empty_csi.store(drivers.is_empty(), Ordering::Relaxed);
                         if let Err(error) = super::csi::server::update_node(&api, &node_name, Some(&node_uid), &drivers, &credential_fence) {
+                            if drivers.is_empty() { retry_empty.notify_one(); }
                             api.audit_agent_denial(&node_name, "csi-registration");
                             eprintln!("apiserver: CSI registration on {node_name}: {error}");
                         }
@@ -603,16 +610,36 @@ impl AgentHub {
             Ok::<_, anyhow::Error>(())
         };
         let node_changed = async {
+            let mut retry = None;
             loop {
-                match changes.recv().await {
-                    Ok(event) if event.key != credential_key
-                        && (event.key.group != "" || event.key.resource != "nodes" || event.key.name != node_name) => continue,
-                    Ok(_) | Err(RecvError::Lagged(_)) => {
-                        if !authorized() {
-                            break;
+                let repair = tokio::select! {
+                    event = changes.recv() => match event {
+                        Ok(event) if event.key.name == node_name && event.key.group == crate::kube::controllers::csi::GROUP
+                            && event.key.resource == "csinodes" => true,
+                        Ok(event) if event.key == credential_key => false,
+                        Ok(event) if event.key.group.is_empty() && event.key.resource == "nodes" && event.key.name == node_name => {
+                            super::csi::server::has_owned_topology(&event.object)
                         }
+                        Ok(_) => continue,
+                        Err(RecvError::Lagged(_)) => true,
+                        Err(RecvError::Closed) => break,
+                    },
+                    _ = retry_empty.notified() => {
+                        retry = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
+                        continue;
                     }
-                    Err(RecvError::Closed) => break,
+                    _ = async { tokio::time::sleep_until(retry.unwrap()).await }, if retry.is_some() => {
+                        retry = None;
+                        true
+                    }
+                };
+                if !authorized() { break; }
+                if repair && empty_csi.load(Ordering::Relaxed) {
+                    if !hub.nodes.lock().unwrap().get(&node_name).is_some_and(|c| c.id == conn_id) { break; }
+                    if let Err(error) = super::csi::server::update_node(&api, &node_name, Some(&node_uid), &[], &credential_fence) {
+                        tracing::warn!(%error, %node_name, "retrying empty CSI inventory repair");
+                        retry = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5));
+                    }
                 }
             }
         };
@@ -3572,6 +3599,44 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("events never matched: {:?}", shop_events(api));
+    }
+
+    #[tokio::test]
+    async fn csi_empty_report_repairs_deleted_inventory_until_a_driver_registers() -> Result<()> {
+        use crate::kube::{agent::csi, controllers::csi::GROUP};
+        use std::time::Duration;
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.test_enable_csi();
+        let api = Arc::new(api);
+        let (agent_end, server_end) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(AgentHub::serve_agent(api.clone(), server_end, "10.0.0.1".into(), 6443, None));
+        let (mut r, mut w) = tokio::io::split(agent_end);
+        let node = json!({"metadata": {"name":"n1"}, "status": {}});
+        write_frame(&mut w, &Frame::Control(Message::Hello { node, features: vec![csi::FEATURE.into()] })).await?;
+        let msgs = until(&mut r, |m| matches!(m, Message::Welcome { .. })).await;
+        assert!(matches!(msgs.last(), Some(Message::Welcome { csi_empty_repair: true, .. })));
+        let wait_for = async |count, old: &str| {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(object) = api.get_object(GROUP, "csinodes", "", "n1")
+                        && object["spec"]["drivers"].as_array().is_some_and(|a| a.len() == count)
+                        && util::uid(&object) != old
+                    {
+                        return util::uid(&object).to_owned();
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await
+        };
+        write_frame(&mut w, &Frame::Control(Message::CsiNode { drivers: vec![] })).await?;
+        let uid = wait_for(0, "").await?;
+        api.delete_named(GROUP, "csinodes", "", "n1")?;
+        wait_for(0, &uid).await?;
+        let driver = csi::DriverReport { name: "test.csi".into(), node_id: "n1".into(), max_volumes: 8, topology: Default::default() };
+        write_frame(&mut w, &Frame::Control(Message::CsiNode { drivers: vec![driver] })).await?;
+        wait_for(1, "").await?;
+        server.abort();
+        Ok(())
     }
 
     #[tokio::test]

@@ -7,12 +7,15 @@ use dra::SocketId;
 use futures_util::{StreamExt, stream};
 use tokio::time::Instant;
 
+#[derive(Clone)]
 enum Binding {
     Csi(Arc<Driver>),
     Dra(Arc<dra::Plugin>),
     Other,
 }
+#[derive(Clone)]
 struct Entry {
+    verified: Instant,
     socket: SocketId,
     info: wire::PluginInfo,
     endpoint: Option<SocketId>,
@@ -37,12 +40,31 @@ async fn register(
     id: SocketId,
     csi: Option<&NodeVolumes>,
     dra: Option<&dra::NodeResources>,
-    cached: Option<wire::PluginInfo>,
+    cached: Option<Entry>,
 ) -> Result<Entry> {
     let registrar = GrpcClient::unix(path.to_owned());
     let refresh = cached.is_some();
     let info: wire::PluginInfo = match cached {
-        Some(info) => info,
+        Some(entry) => {
+            ensure!(entry.current(path), "CSI sockets changed before refresh");
+            // The node limit and topology can change without a new socket.
+            // Reuse the connection for the common case. Revalidate identity
+            // and capabilities on change and at least once per report period.
+            if let Binding::Csi(driver) = &entry.binding
+                && entry.verified.elapsed() < REPORT
+            {
+                let node: wire::NodeInfo =
+                    rpc(&driver.client, "/csi.v1.Node/NodeGetInfo", wire::Empty {}).await?;
+                let report = &driver.report;
+                if node.id == report.node_id
+                    && node.max_volumes == report.max_volumes
+                    && node.topology.map(|t| t.segments).unwrap_or_default() == report.topology
+                {
+                    return Ok(entry);
+                }
+            }
+            entry.info
+        }
         None => {
             crate::changes::HANDSHAKES.fetch_add(1, Ordering::Relaxed);
             rpc(
@@ -56,6 +78,7 @@ async fn register(
     let kind = info.kind.as_str();
     if !(kind == "CSIPlugin" && csi.is_some() || kind == "DRAPlugin" && dra.is_some()) {
         return Ok(Entry {
+            verified: Instant::now(),
             socket: id,
             info,
             endpoint: None,
@@ -102,6 +125,7 @@ async fn register(
     }
     let (binding, endpoint) = result?;
     Ok(Entry {
+        verified: Instant::now(),
         socket: id,
         info,
         endpoint: Some(endpoint),
@@ -178,7 +202,8 @@ pub(in crate::kube::agent) async fn run<R: PodRuntime>(agent: Arc<Agent<R>>) {
         agent.csi.as_ref(),
         agent.dra.as_ref(),
         Path::new("/var/lib/kubelet/plugins_registry"),
-    ).await;
+    )
+    .await;
 }
 
 async fn follow_registry(
@@ -190,7 +215,8 @@ async fn follow_registry(
     let mut entries = Inventory::new();
     let mut mode = (false, false);
     let mut reports = Vec::new();
-    let mut sent = None;
+    let mut report_due = true;
+    let mut next_report = None;
     let mut watch = Changes::default();
     let mut endpoints = Changes::default();
     let mut rescan = true;
@@ -200,10 +226,8 @@ async fn follow_registry(
     let mut checked = Instant::now();
     'serve: loop {
         let link = link_changes.borrow_and_update().clone();
-        let csi = volumes
-            .filter(|v| link.is_some() && v.enabled_by_server.load(Ordering::Acquire));
-        let dra = resources
-            .filter(|v| v.enabled.load(Ordering::Acquire));
+        let csi = volumes.filter(|v| link.is_some() && v.enabled_by_server.load(Ordering::Acquire));
+        let dra = resources.filter(|v| v.enabled.load(Ordering::Acquire));
         let next = (csi.is_some(), dra.is_some());
         if next != mode {
             entries.retain(|_, entry| match entry.binding {
@@ -231,7 +255,7 @@ async fn follow_registry(
                     tracing::warn!(%error,"registry scan failed");
                     tokio::select! {
                         _=watch.wait(delay,delay)=>{},
-                        _=link_changes.changed()=>{sent=None;}
+                        _=link_changes.changed()=>{report_due=true;}
                     }
                     delay = (delay * 2).min(Duration::from_secs(3));
                     rescan = true;
@@ -252,11 +276,10 @@ async fn follow_registry(
             refresh = Instant::now() + HEALTH;
             for (path, e) in &entries {
                 if matches!(e.binding, Binding::Csi(_)) {
-                    work.push((path.clone(), e.socket, Some(e.info.clone())));
+                    work.push((path.clone(), e.socket, Some(e.clone())));
                 }
             }
         }
-        let have_work = !work.is_empty();
         let mut pending = stream::iter(work)
             .map(|(path, id, info)| async move {
                 let result =
@@ -264,7 +287,7 @@ async fn follow_registry(
                 (path, result)
             })
             .buffer_unordered(8);
-        let mut dirty = scanning || have_work;
+        let mut dirty = scanning;
         loop {
             if dirty {
                 endpoints = Changes::files(
@@ -280,33 +303,46 @@ async fn follow_registry(
                 });
                 let updated = publish(&entries, csi, dra).await;
                 if reports != updated {
-                    sent = None;
+                    report_due = true;
                     reports = updated;
                 }
             }
             if mode.0
                 && let Some(link) = &link
-                && sent.is_none_or(|at| Instant::now() >= at)
+                && (report_due || next_report.is_some_and(|at| Instant::now() >= at))
             {
+                report_due = false;
                 if link
                     .send(Message::CsiNode {
                         drivers: reports.clone(),
                     })
                     .await
                 {
-                    sent = Some(Instant::now() + REPORT);
+                    next_report = (!reports.is_empty()
+                        || !link.csi_empty_repair.load(Ordering::Acquire))
+                    .then(|| Instant::now() + REPORT);
                 } else {
-                    sent = Some(Instant::now() + HEALTH);
+                    next_report = Some(Instant::now() + HEALTH);
                 }
             }
             let result = tokio::select! {
                 biased;
-                _=link_changes.changed()=>{rescan=true;sent=None;continue 'serve;}
+                _=link_changes.changed()=>{rescan=true;report_due=true;continue 'serve;}
                 result=pending.next()=>result
             };
             let Some((path, result)) = result else { break };
+            dirty = false;
             match result {
                 Ok(Ok(e)) if e.current(&path) => {
+                    if let Binding::Csi(driver) = &e.binding
+                        && let Some(Entry {
+                            binding: Binding::Csi(old),
+                            ..
+                        }) = entries.get(&path)
+                        && Arc::ptr_eq(old, driver)
+                    {
+                        continue;
+                    }
                     let limit = match e.binding {
                         Binding::Csi(_) => MAX_DRIVERS,
                         Binding::Dra(_) => dra::MAX_SOCKETS,
@@ -343,7 +379,7 @@ async fn follow_registry(
             deadline = deadline.min(at);
         }
         if mode.0 {
-            if let Some(at) = sent {
+            if let Some(at) = next_report {
                 deadline = deadline.min(at);
             }
             if !reports.is_empty() {
@@ -351,7 +387,7 @@ async fn follow_registry(
             }
         }
         tokio::select! {
-            _=link_changes.changed()=>{rescan=true;sent=None;}
+            _=link_changes.changed()=>{rescan=true;report_due=true;}
             _=watch.wait(Duration::from_secs(3),RESCAN)=>{rescan=true;}
             _=endpoints.wait(Duration::from_secs(3),RESCAN)=>{rescan=true;}
             _=tokio::time::sleep_until(deadline)=>{rescan=Instant::now()>=checked+RESCAN;}
@@ -372,6 +408,7 @@ mod tests {
         let _reg = UnixListener::bind(&reg)?;
         let _driver = UnixListener::bind(&driver)?;
         let mut entry = Entry {
+            verified: Instant::now(),
             socket: SocketId::of(&reg)?,
             info: wire::PluginInfo {
                 endpoint: driver.to_string_lossy().into_owned(),
