@@ -36,22 +36,27 @@ Preserve the [multi-server etcd identity](../../src/kube/etcd/multi.rs), includi
 
 Never silently downgrade when stored state requires an integration. Preserve server disable checks, `csi-mounts.json`, `dra-claims.json` and `device-plugin-allocations.json`. Test restart with live resources, refusal to disable, successful drain and opt-out, then rollback with the previous binary's explicit flags. Update CLI help, [integration](../kubernetes-integrations.md), [device](../gpus.md) and DRA guides, service examples and fixture expectations with the implementation in both languages.
 
-## Work to remove
+## Remaining timers and scope
 
-| Area | What runs today | What should wake it |
+| Area | Before Spec 18 | Current trigger and scope |
 | --- | --- | --- |
-| [API aggregation](../../src/kube/aggregator.rs) | Each server lists APIServices, then sleeps 2 s with no delegated APIs or 1 s otherwise | Relevant object changes and health checks for active backends |
-| [API watches](../../src/kube/server.rs) | Each stream ticks every 5 s without bookmarks or 30 s with them | Data, disconnect, expiry, required identity checks and requested bookmarks |
-| [DRA](../../src/kube/agent/dra/mod.rs) and [CSI](../../src/kube/agent/csi/mod.rs) | Enabled agents scan the same registry every 3 s and 5 s respectively. DRA caches socket identities. CSI repeats registration RPCs | One registry watch, driver endpoint changes, connection changes and targeted retries |
-| [Authentication](../../src/kube/authentication_config.rs) | With `--authentication-config`, read the file every 5 s | Replacement, write completion and recovery from a lost watch |
-| [Log followers](../../src/kube/agent/crun/log_reader.rs) | [Docker](../../src/docker/engine.rs) waits 100 ms, [crun](../../src/kube/agent/crun/mod.rs) and [CRI](../../src/kube/agent/cri/logs.rs) 250 ms at EOF. [Live queries](../../src/kube/agent/obs.rs) poll every 500 ms | File changes, source membership, final flush, exit and cancellation |
-| [CRI exits](../../src/kube/agent/cri.rs) | List containers and sandboxes every 3 s and on relevant runtime events | Confirm the affected attempt, reconcile on uncertainty |
-| [HPA](../../src/kube/controllers/hpa/mod.rs) | Requeue every 250 ms while asynchronous work is pending | Task completion or a real retry deadline |
-| [Event retention](../../src/kube/controllers/misc.rs) | The API server scans core Events every 60 s. The controller scans both API groups every 300 s | One owner schedules the next expiry |
-| [HA endpoints](../../src/kube/server.rs) | Leader lists server Leases every 5 s | Membership change, Lease update or expiry |
-| [Terminal UI](../../src/ui/kube/watches.rs) | Home lists Nodes every 30 s | A Node watch while the view is subscribed |
+| [API aggregation](../../src/kube/aggregator.rs) | Each server lists APIServices, then sleeps 2 s with no delegated APIs or 1 s otherwise | Registration changes. Only delegated backends get a 1 s health check per backend. |
+| [API watches](../../src/kube/server.rs) | Each stream ticks every 5 s without bookmarks or 30 s with them | Data, disconnect or expiry. Only guarded or scoped streams without bookmarks have a 5 s check. Bookmark streams tick every 30 s. |
+| [DRA](../../src/kube/agent/dra/mod.rs) and [CSI](../../src/kube/agent/csi/mod.rs) | Enabled agents scan the same registry every 3 s and 5 s respectively. DRA caches socket identities. CSI repeats registration RPCs | One [registry watch](../../src/kube/agent/csi/registry.rs) per participating node, with a 5 min safety scan or 3 s polling without notifications. No DRA health timer. CSI details below. |
+| [Authentication](../../src/kube/authentication_config.rs) | With `--authentication-config`, read the file every 5 s | File changes, with a 30 s metadata check on directly watched local files and 5 s otherwise. Only with the flag. |
+| [Log followers](../../src/kube/agent/crun/log_reader.rs) | [Docker](../../src/docker/engine.rs) waits 100 ms, [crun](../../src/kube/agent/crun/mod.rs) and [CRI](../../src/kube/agent/cri/logs.rs) 250 ms at EOF. [Live queries](../../src/kube/agent/obs.rs) poll every 500 ms | Only active readers. File and exit events plus a 5 s check, 10 s for live queries, 1 s for untracked CRI status. The shorter polling intervals return if notifications fail. |
+| [CRI exits](../../src/kube/agent/cri.rs) | List containers and sandboxes every 3 s and on relevant runtime events | Runtime events and [Linux process descriptors](../../src/kube/agent/cri/exits.rs). One audit every 30 s with full coverage or 3 s otherwise. No periodic exit lists with no pending attempts. |
+| [HPA](../../src/kube/controllers/hpa/mod.rs) | Requeue every 250 ms while asynchronous work is pending | Task completion, retries and the 15 s metrics cycle per active autoscaler. |
+| [Event retention](../../src/kube/controllers/misc.rs) | The API server scans core Events every 60 s. The controller scans both API groups every 300 s | One expiration deadline per logical Event, normally 1 h after its last timestamp. No periodic whole-store scan. |
+| [HA endpoints](../../src/kube/server.rs) | Leader lists server Leases every 5 s | HA leader only. Lease changes, endpoint changes and expiry, with a 30 s clock recovery bound. Each HA server renews its Lease every 10 s. |
+| [Terminal UI](../../src/ui/kube/watches.rs) | Home lists Nodes every 30 s | A Node watch for the connected UI context. A 30 s list fallback covers list-only permission or missing resource versions. |
+| [Device plugins](../../src/kube/agent/device_plugin/registration.rs) | Registration socket | No discovery timer. A registered plugin streams changes even with no consumers. A disconnect starts a one-time 5 min grace period. |
 
-Keep periodic heartbeats, elections, Lease renewal, probes, metrics sampling, the 15 s HPA cycle, guarded network policy verification and orphan recovery. The [controller manager](../../src/kube/controllers/mod.rs) already waits on the store and the earliest scheduled work. The [Service proxy](../../src/kube/agent/proxy.rs) already waits for notifications in steady state. Preserve its batching and failure retries.
+On a healthy node with no plugins, the only recurring discovery work is the shared registry safety scan. With a compatible server, empty CSI inventory goes out at connection, reconnect and change. Older servers retain a 30 s report. Each registered CSI driver gets a 5 s health and limit check, even without a mount. A nonempty inventory still goes out every 30 s.
+
+Outside discovery, connected agents send heartbeats every 10 s and check for orphaned containers every 60 s after sync. Built-in network policy checks run every 3 s only while Pods require a guard. Metrics and workload probes use their configured intervals. This inventory covers the loops reviewed in Spec 18.
+
+Keep elections and Lease renewal. The [controller manager](../../src/kube/controllers/mod.rs) already waits on the store and the earliest scheduled work. The [Service proxy](../../src/kube/agent/proxy.rs) already waits for notifications in steady state. Preserve its batching and failure retries.
 
 ## Rules for every conversion
 
