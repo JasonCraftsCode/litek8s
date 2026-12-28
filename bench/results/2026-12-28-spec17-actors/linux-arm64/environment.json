@@ -1,0 +1,212 @@
+{
+  "dateUtc": "2026-12-28",
+  "source": {
+    "commit": "956f931d94469d4653e524778807331de7c2c229",
+    "tree": "b0cd6ed73a7c6d1ffbb80e5d3f0f066e300b510d",
+    "gitArchiveTarSha256": "aaac703f11a7e5ffd826cb13d79d4a6d494e50504237913873bd6af2bf2bf4b4",
+    "sha256": {
+      "dev/cargo": "d92b3c109accfad1f11f5405e60e59248015b89d8b72338ada15366527700550",
+      "Cargo.lock": "224759002337ecba3016aebba4f489be3e65f28c9ab9c14edb7beff0cda21fb0",
+      "extensions/actors/Cargo.lock": "030004809f10aba0dd174d9d2b431d55a72a976d3a5b1b55f2180d4e149e74aa",
+      "extensions/actors/Dockerfile": "52dec21ba8e555df8b3ab77d1193c500fa9628178b5afd01f5c87235de2908e7",
+      "extensions/actors/tests/site/matrix.py": "ed5eb7e769b73dcbbb0c4ef507906eb5c26f86e4b4019859c48a4a9765e05b68",
+      "extensions/actors/tests/site/management.py": "bb76fe36cca77967fc7b47038de3a3b00ecd51c0b9578465e26f71c381bd0264",
+      "extensions/actors/tests/site/lifecycle.py": "cff1a34a0742e033cc1b0d6c46e59f86b7c61e33f0bbea8a7514c4dec8924644",
+      "extensions/actors/tests/site/cost.py": "2756a48427f386c33e54a37e698d7bf387e0fbfe8975967c024d50906d7c3f3d",
+      "extensions/actors/examples/accounting-bench.rs": "7e804ad3ffbe7324b2e435034f4e3f9e91ace66eaaeffaa701f4189d1ab87c50"
+    }
+  },
+  "guest": {
+    "hypervisor": "Apple Virtualization.framework (VZ) on Darwin arm64",
+    "colima": "0.10.3",
+    "lima": "2.2.0",
+    "compressedGuestImageSha256": "1fc0354f4f99734ce3886628cc7af8b0437c1a1d391b126bd09cba0df35ee53f",
+    "kernel": "6.8.0-117-generic",
+    "platform": "linux/arm64",
+    "machine": "aarch64",
+    "vCPU": 6,
+    "allocatedGiB": 8,
+    "memTotalKiB": 8113132,
+    "diskGiB": 35,
+    "dockerEngine": "29.5.2",
+    "dockerClient": "29.10.2",
+    "buildKit": "v0.30.0",
+    "buildx": "0.35.0",
+    "cpuMax": "max 100000",
+    "memoryMax": "max",
+    "mounts": [],
+    "measurementInterfaces": [
+      "lo"
+    ]
+  },
+  "build": {
+    "container": "rust:1.99.0-alpine",
+    "indexDigest": "sha256:0cce0a5e0e8ba67b455257a3a02a1d99005f382748789d6464460028810f1627",
+    "platformDigest": "sha256:484dce463db97ee3b9c3dbeb82ac48408091573ec2da1ce9ccd84c823642779a",
+    "baseDigest": "sha256:260479a1cfaf304c4c20da7f8405d3ce313513dcd534bb743257bdd2fe0f3e2d",
+    "alpine": "3.24.2",
+    "rustc": "1.99.0",
+    "commit": "b940084d7eb6a299eb4bfeb8e34901bc051e7ac4",
+    "cargo": "1.99.0 (5f94df478 2026-08-27)",
+    "llvm": "23.1.1",
+    "gcc": "15.2.0",
+    "python": "3.14.11",
+    "openssl": "3.5.10",
+    "pythonSqlite": "3.54.1",
+    "nativeHostAndTarget": "aarch64-unknown-linux-musl",
+    "cargoBuildJobs": 4,
+    "profile": "release",
+    "objectFormat": "ELF64 little-endian ARM aarch64, static, stripped",
+    "binaries": {
+      "litek8s-actors": {
+        "bytes": 30118352,
+        "sha256": "54ab626be3872de9b62af60cdff67cf2b3de2754f1633c3a5b0bf2a88ddfd95b"
+      },
+      "accounting-bench": {
+        "bytes": 13264864,
+        "sha256": "30f64d4171df84fcbded0f593eca97ea36d42a32c9c1075df624d03d42b4c9b5"
+      }
+    },
+    "platformImageId": "sha256:484dce463db97ee3b9c3dbeb82ac48408091573ec2da1ce9ccd84c823642779a",
+    "configDigest": "sha256:ad70ceb90f563e9fe2ef7064b92dc1347aeaeb71e5369ba8b242498ba030a6f8",
+    "containerImageId": "sha256:0cce0a5e0e8ba67b455257a3a02a1d99005f382748789d6464460028810f1627"
+  },
+  "scratchImage": {
+    "platform": "linux/arm64",
+    "manifestDigest": "sha256:ef70f511da71e8a1ba60a78c6b6ee20acc6a1c8a82a31b9d9685e4c45a1cb4d4",
+    "manifestBytes": 503,
+    "configDigest": "sha256:8b60374ad18fb4e7b8ba93b8ab8bfd10af706bae9cb3252b1e4fd34c4fd303fc",
+    "configBytes": 974,
+    "compressedLayerDigest": "sha256:c5f6ffd8392c7e998f020665c837400c7125572801ed43988f5b0850cab4dede",
+    "compressedLayerBytes": 12957987,
+    "uncompressedLayerTarBytes": 30119936,
+    "manifestConfigAndCompressedLayerBytes": 12959464,
+    "user": "65532:65532",
+    "mode": "0555",
+    "binarySha256": "54ab626be3872de9b62af60cdff67cf2b3de2754f1633c3a5b0bf2a88ddfd95b",
+    "contract": {
+      "version": "v1alpha1",
+      "cases": 52
+    },
+    "contractStdoutSha256": "e75ba59c4393d24ed9042f748dab944801162cbd16bb3619d5d1d9075511c549",
+    "matchesNativeStdout": true,
+    "pushed": false
+  },
+  "tests": {
+    "lockedRustTests": 220,
+    "suites": {
+      "src/lib.rs": 179,
+      "tests/boundaries.rs": 4,
+      "tests/cli.rs": 1,
+      "tests/connector.rs": 11,
+      "tests/harness.rs": 1,
+      "tests/harness_evidence.rs": 2,
+      "tests/retirement.rs": 4,
+      "tests/tenants.rs": 7,
+      "tests/transport.rs": 11
+    },
+    "failed": 0,
+    "ignored": 0,
+    "pythonSiteTests": 21,
+    "management": {
+      "profile": "management",
+      "engine": "cedar",
+      "starts": 3,
+      "claims": 0,
+      "sharing": "reviewed then revoked",
+      "rotation": "old pin refused",
+      "status": "cancelled",
+      "childReservations": 1,
+      "childExecutions": 0
+    },
+    "lifecycle": {
+      "scope": "private coordinator profile lifecycle",
+      "baselineSha256": "54ab626be3872de9b62af60cdff67cf2b3de2754f1633c3a5b0bf2a88ddfd95b",
+      "candidateSha256": "54ab626be3872de9b62af60cdff67cf2b3de2754f1633c3a5b0bf2a88ddfd95b",
+      "binaryUpgrade": false,
+      "failedStarts": 3,
+      "prematureDowngradeDenied": true,
+      "activationWithheld": true,
+      "claims": 0,
+      "startupSeconds": {
+        "management": 0.03603980100001536,
+        "trustedHttp": 0.035560197999984666,
+        "drainRestart": 0.035630696999987777,
+        "rollback": 0.03588137200000574,
+        "restore": 0.036443271000052846
+      },
+      "sentinelChecks": [
+        "before",
+        "management",
+        "failedStartup",
+        "trustedHttp",
+        "drainRestart",
+        "rollback",
+        "restore",
+        "removed"
+      ],
+      "restored": "latest drained SQLite copy",
+      "removed": true,
+      "unsupported": [
+        "cluster installation and removal",
+        "cluster DNS and API downtime",
+        "Job execution",
+        "historical or unplanned restore",
+        "continuous availability"
+      ]
+    }
+  },
+  "commands": {
+    "hostCleanEnvironment": [
+      "colima start --profile arm17 --runtime docker --vm-type vz --mount none --activate=false --ssh-config=false --ssh-agent=false --cpus 6 --memory 8 --disk 35 --template=false",
+      "test -S \"$COLIMA_HOME/arm17/docker.sock\"",
+      "export DOCKER_HOST=unix://$COLIMA_HOME/arm17/docker.sock",
+      "docker context show",
+      "docker info --format '{{.Name}} {{.OSType}} {{.Architecture}} {{.NCPU}} {{.MemTotal}} {{.ServerVersion}}'",
+      "git archive --format=tar 956f931d > frozen.tar",
+      "docker pull --platform linux/arm64 rust:1.99.0-alpine",
+      "docker run --detach --platform linux/arm64 --name actors-arm17 --security-opt=no-new-privileges --workdir /src --env CARGO_BUILD_JOBS=4 rust:1.99.0-alpine sleep infinity",
+      "docker exec -i actors-arm17 tar -xf - < frozen.tar"
+    ],
+    "inBuildContainerAtSourceRoot": [
+      "apk add --no-cache bash build-base cmake perl pkgconf python3 openssl git file binutils coreutils",
+      "rustc -vV",
+      "dev/cargo --print-target",
+      "dev/cargo build --locked --release --manifest-path extensions/actors/Cargo.toml --bin litek8s-actors --example accounting-bench",
+      "dev/cargo test --locked --manifest-path extensions/actors/Cargo.toml",
+      "python3 -B -m unittest discover -s extensions/actors/tests/site",
+      "cd extensions/actors",
+      "r=target/aarch64-unknown-linux-musl/release",
+      "file $r/litek8s-actors $r/examples/accounting-bench",
+      "sha256sum $r/litek8s-actors $r/examples/accounting-bench",
+      "$r/litek8s-actors contract",
+      "$r/examples/accounting-bench --smoke",
+      "python3 -IB tests/site/lifecycle.py $r/litek8s-actors",
+      "python3 -IB tests/site/management.py $r/litek8s-actors"
+    ],
+    "hostScratchAndIsolation": [
+      "docker exec actors-arm17 sh -ec 'cd /src/extensions/actors; mkdir -p dist; cp target/aarch64-unknown-linux-musl/release/litek8s-actors dist/litek8s-actors-linux-arm64; tar -cf - Dockerfile dist/litek8s-actors-linux-arm64' | docker buildx build --platform linux/arm64 --network=none --provenance=false --sbom=false --load -t actors-arm17:956f931d -",
+      "docker run --rm --network=none --platform linux/arm64 --cap-drop=ALL --security-opt=no-new-privileges --read-only actors-arm17:956f931d contract",
+      "docker image save --platform linux/arm64 actors-arm17:956f931d > scratch.tar",
+      "docker network disconnect bridge actors-arm17"
+    ],
+    "inIsolatedContainerAtSourceRoot": [
+      "cd extensions/actors",
+      "r=target/aarch64-unknown-linux-musl/release",
+      "python3 -IB tests/site/matrix.py $r/litek8s-actors --output /tmp/matrix17",
+      "$r/examples/accounting-bench"
+    ]
+  },
+  "measurements": {
+    "management": {
+      "file": "management.json",
+      "sha256": "f93b995e1568472ab4d73210c0cb0214d3f6979fcf5f50edd93c1397f38e5a7d"
+    },
+    "accounting": {
+      "file": "accounting.json",
+      "sha256": "b12bd69a3f01721fba27676a39af761009cdd903b6ea44759645dee88085184b",
+      "startedUtc": "2026-12-28T10:00:09Z",
+      "completedUtc": "2026-12-28T10:05:12Z"
+    }
+  }
+}

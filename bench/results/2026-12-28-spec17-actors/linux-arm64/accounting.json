@@ -1,0 +1,86 @@
+{
+  "scope": "local SQLite claim and settlement, no gateway, HTTP, runner or external witness",
+  "release": true,
+  "arch": "aarch64",
+  "os": "linux",
+  "sqlite": "3.55.0",
+  "journalMode": "WAL",
+  "synchronous": "FULL",
+  "clock": "monotonic arrivals, fixture approvals at t=100, claim policy clock advances with elapsed seconds",
+  "tenants": 3000,
+  "windowSeconds": 300.000908789,
+  "periodMs": 100,
+  "directOffsetMs": 50,
+  "engine": "cel",
+  "gate": "immediate",
+  "verifiedSettlements": 3000,
+  "claimIncludingCommit": {
+    "successes": 3000,
+    "failures": 0,
+    "p50Us": 1106,
+    "p95Us": 9109,
+    "p99Us": 33961,
+    "maxUs": 205956,
+    "cpuUs": 2134495,
+    "cpuUsPerSuccess": 711
+  },
+  "claimThroughSettlement": {
+    "successes": 3000,
+    "failures": 0,
+    "p50Us": 2212,
+    "p95Us": 26310,
+    "p99Us": 59358,
+    "maxUs": 208109,
+    "cpuUs": 3698480,
+    "cpuUsPerSuccess": 1232
+  },
+  "directInventory": {
+    "successes": 3000,
+    "failures": 0,
+    "p50Us": 652,
+    "p95Us": 10288,
+    "p99Us": 30488,
+    "maxUs": 208408,
+    "cpuUs": 795573,
+    "cpuUsPerSuccess": 265
+  },
+  "managedDeadlineMisses": 26,
+  "directDeadlineMisses": 17,
+  "maxManagedStartDelayUs": 168214,
+  "maxDirectStartDelayUs": 165256,
+  "settlementsPerSecond": 9.9999697071251,
+  "combinedProcessCpuUs": 4648180,
+  "fileOrder": [
+    "journal",
+    "inventory",
+    "directInventory"
+  ],
+  "fileMethod": "open database + WAL + SHM",
+  "emptyBytes": [
+    201696,
+    73976,
+    73976
+  ],
+  "approvedBytes": [
+    60264216,
+    73976,
+    73976
+  ],
+  "afterBytes": [
+    91922200,
+    6422176,
+    6422176
+  ],
+  "growthBytes": [
+    31657984,
+    6348200,
+    6348200
+  ],
+  "revocation": {
+    "committedBeforeRestart": true,
+    "attempts": 10,
+    "claims": 0,
+    "effects": 0,
+    "totalUs": 11731
+  }
+}

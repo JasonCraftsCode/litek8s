@@ -1,0 +1,463 @@
+{
+  "startedUtc": "2026-12-28T09:15:06Z",
+  "completedUtc": "2026-12-28T10:00:09Z",
+  "summarySha256": "da0bdfcc257dfa32b10fe518d61c1f9a070584e129b49d8c7310609368f19dce",
+  "matrixSummary": {
+    "profile": "management",
+    "platform": "aarch64",
+    "kernel": "6.8.0-117-generic",
+    "trials": 3,
+    "secondsPerWindow": 300,
+    "sha256": "54ab626be3872de9b62af60cdff67cf2b3de2754f1633c3a5b0bf2a88ddfd95b",
+    "binaryBytes": 30118352,
+    "concurrency": [
+      1,
+      5,
+      20
+    ],
+    "medians": {
+      "idle": {
+        "medianPssKiB": 18856,
+        "peakPssKiB": 18856,
+        "corePercentWithReapedChildren": 0.0
+      },
+      "drained": {
+        "medianPssKiB": 19688,
+        "peakPssKiB": 20484,
+        "corePercentWithReapedChildren": 0.0
+      },
+      "busyResponsesPerTrial": 4,
+      "startupSeconds": 0.03673399099989183,
+      "journalGrowthBytes": 1734520,
+      "removedHostUsedKiB": 496124,
+      "removedHostBusyPercent": 0.03667094494357675
+    },
+    "unsupported": [
+      "cold OS caches",
+      "container image size",
+      "cluster and Job costs",
+      "protected HTTP dispatch",
+      "full gateway site",
+      "plugin comparison"
+    ]
+  },
+  "latencyMethod": "Nearest rank across accepted, individually timed proposal and authenticated read pairs including explicit busy retries, excluding serial cleanup.",
+  "acrossTrials": [
+    {
+      "concurrency": 1,
+      "requests": 3,
+      "proposalAndReadMs": {
+        "p50": 13.2164,
+        "p95": 44.597395,
+        "p99": 44.597395,
+        "max": 44.597395
+      },
+      "busyProposals": 0,
+      "busyReads": 0
+    },
+    {
+      "concurrency": 5,
+      "requests": 15,
+      "proposalAndReadMs": {
+        "p50": 14.209232,
+        "p95": 32.143297,
+        "p99": 32.143297,
+        "max": 32.143297
+      },
+      "busyProposals": 0,
+      "busyReads": 0
+    },
+    {
+      "concurrency": 20,
+      "requests": 60,
+      "proposalAndReadMs": {
+        "p50": 41.501131,
+        "p95": 128.326596,
+        "p99": 133.96823,
+        "max": 133.96823
+      },
+      "busyProposals": 10,
+      "busyReads": 6
+    }
+  ],
+  "trials": [
+    {
+      "trial": 1,
+      "rawSha256": "c34df5153da68f92e0d23cb5dd920f4d376747f58d4bf537c7d4b140bc5eabc7",
+      "startupToAuthenticatedReadSeconds": 0.037087018000022454,
+      "journalAndEnrollmentBytes": {
+        "before": 370432,
+        "after": 2104952,
+        "growth": 1734520
+      },
+      "idle": {
+        "samples": 301,
+        "lastSampleSeconds": 300.005702469,
+        "host": {
+          "medianUsedKiB": 537728,
+          "peakUsedKiB": 560432,
+          "busyPercent": 0.0516741307077689
+        },
+        "coordinator": {
+          "medianPssKiB": 18852,
+          "peakPssKiB": 18852,
+          "corePercent": 0.0,
+          "corePercentWithReapedChildren": 0.0
+        }
+      },
+      "workloads": [
+        {
+          "concurrency": 1,
+          "requests": 1,
+          "proposalAndReadMs": {
+            "p50": 44.597395,
+            "p95": 44.597395,
+            "p99": 44.597395,
+            "max": 44.597395
+          },
+          "busyProposals": 0,
+          "busyReads": 0,
+          "samples": 6,
+          "lastSampleSeconds": 0.05750842299994474,
+          "host": {
+            "medianUsedKiB": 513552.0,
+            "peakUsedKiB": 513552,
+            "busyPercent": 11.764705882352942
+          },
+          "coordinator": {
+            "medianPssKiB": 19152.0,
+            "peakPssKiB": 19248,
+            "corePercent": 18.224201046468917,
+            "corePercentWithReapedChildren": 18.224201046468917
+          }
+        },
+        {
+          "concurrency": 5,
+          "requests": 5,
+          "proposalAndReadMs": {
+            "p50": 27.453567,
+            "p95": 32.143297,
+            "p99": 32.143297,
+            "max": 32.143297
+          },
+          "busyProposals": 0,
+          "busyReads": 0,
+          "samples": 5,
+          "lastSampleSeconds": 0.037913019000029635,
+          "host": {
+            "medianUsedKiB": 513552,
+            "peakUsedKiB": 513552,
+            "busyPercent": 36.36363636363637
+          },
+          "coordinator": {
+            "medianPssKiB": 19508,
+            "peakPssKiB": 19716,
+            "corePercent": 110.57421799548872,
+            "corePercentWithReapedChildren": 110.57421799548872
+          }
+        },
+        {
+          "concurrency": 20,
+          "requests": 20,
+          "proposalAndReadMs": {
+            "p50": 112.091963,
+            "p95": 129.466756,
+            "p99": 133.96823,
+            "max": 133.96823
+          },
+          "busyProposals": 7,
+          "busyReads": 2,
+          "samples": 12,
+          "lastSampleSeconds": 0.1407844020000084,
+          "host": {
+            "medianUsedKiB": 514824.0,
+            "peakUsedKiB": 515156,
+            "busyPercent": 40.25974025974026
+          },
+          "coordinator": {
+            "medianPssKiB": 20628.0,
+            "peakPssKiB": 21180,
+            "corePercent": 117.4354573992717,
+            "corePercentWithReapedChildren": 117.4354573992717
+          }
+        }
+      ],
+      "drained": {
+        "samples": 301,
+        "lastSampleSeconds": 300.005826556,
+        "host": {
+          "medianUsedKiB": 510116,
+          "peakUsedKiB": 514716,
+          "busyPercent": 0.05278745547794873
+        },
+        "coordinator": {
+          "medianPssKiB": 19624,
+          "peakPssKiB": 20480,
+          "corePercent": 0.0,
+          "corePercentWithReapedChildren": 0.0
+        }
+      },
+      "removed": {
+        "samples": 301,
+        "lastSampleSeconds": 300.005328134,
+        "host": {
+          "medianUsedKiB": 500060,
+          "peakUsedKiB": 500080,
+          "busyPercent": 0.03667094494357675
+        }
+      }
+    },
+    {
+      "trial": 2,
+      "rawSha256": "3076ec7775cc9a0ac5557fe8e9745c8364beecf55a7eae360778eaa1e7f42dcc",
+      "startupToAuthenticatedReadSeconds": 0.03559753300010016,
+      "journalAndEnrollmentBytes": {
+        "before": 370432,
+        "after": 2104952,
+        "growth": 1734520
+      },
+      "idle": {
+        "samples": 301,
+        "lastSampleSeconds": 300.0046625130001,
+        "host": {
+          "medianUsedKiB": 481548,
+          "peakUsedKiB": 483092,
+          "busyPercent": 0.06111824157262792
+        },
+        "coordinator": {
+          "medianPssKiB": 18856,
+          "peakPssKiB": 18856,
+          "corePercent": 0.0,
+          "corePercentWithReapedChildren": 0.0
+        }
+      },
+      "workloads": [
+        {
+          "concurrency": 1,
+          "requests": 1,
+          "proposalAndReadMs": {
+            "p50": 13.2164,
+            "p95": 13.2164,
+            "p99": 13.2164,
+            "max": 13.2164
+          },
+          "busyProposals": 0,
+          "busyReads": 0,
+          "samples": 4,
+          "lastSampleSeconds": 0.02289465600006224,
+          "host": {
+            "medianUsedKiB": 481524.0,
+            "peakUsedKiB": 481524,
+            "busyPercent": 7.6923076923076925
+          },
+          "coordinator": {
+            "medianPssKiB": 18990.0,
+            "peakPssKiB": 19184,
+            "corePercent": 0.0,
+            "corePercentWithReapedChildren": 0.0
+          }
+        },
+        {
+          "concurrency": 5,
+          "requests": 5,
+          "proposalAndReadMs": {
+            "p50": 14.025987,
+            "p95": 15.095076,
+            "p99": 15.095076,
+            "max": 15.095076
+          },
+          "busyProposals": 0,
+          "busyReads": 0,
+          "samples": 4,
+          "lastSampleSeconds": 0.022994990999904985,
+          "host": {
+            "medianUsedKiB": 481762.0,
+            "peakUsedKiB": 482000,
+            "busyPercent": 28.571428571428573
+          },
+          "coordinator": {
+            "medianPssKiB": 19364.0,
+            "peakPssKiB": 19668,
+            "corePercent": 44.909870381306725,
+            "corePercentWithReapedChildren": 44.909870381306725
+          }
+        },
+        {
+          "concurrency": 20,
+          "requests": 20,
+          "proposalAndReadMs": {
+            "p50": 30.923406,
+            "p95": 34.730341,
+            "p99": 38.232858,
+            "max": 38.232858
+          },
+          "busyProposals": 1,
+          "busyReads": 2,
+          "samples": 6,
+          "lastSampleSeconds": 0.04567139599998882,
+          "host": {
+            "medianUsedKiB": 482000.0,
+            "peakUsedKiB": 482252,
+            "busyPercent": 38.46153846153846
+          },
+          "coordinator": {
+            "medianPssKiB": 20470.0,
+            "peakPssKiB": 20876,
+            "corePercent": 112.7127441771804,
+            "corePercentWithReapedChildren": 112.7127441771804
+          }
+        }
+      ],
+      "drained": {
+        "samples": 301,
+        "lastSampleSeconds": 300.0106635909999,
+        "host": {
+          "medianUsedKiB": 486476,
+          "peakUsedKiB": 488904,
+          "busyPercent": 0.06333861155096258
+        },
+        "coordinator": {
+          "medianPssKiB": 19716,
+          "peakPssKiB": 20512,
+          "corePercent": 0.0,
+          "corePercentWithReapedChildren": 0.0
+        }
+      },
+      "removed": {
+        "samples": 301,
+        "lastSampleSeconds": 300.000519874,
+        "host": {
+          "medianUsedKiB": 464572,
+          "peakUsedKiB": 488628,
+          "busyPercent": 0.04944966413121385
+        }
+      }
+    },
+    {
+      "trial": 3,
+      "rawSha256": "a9c63319286a914827c566f7e0eb9b38a039bd0efb54bddbdd0ad1d0316998d0",
+      "startupToAuthenticatedReadSeconds": 0.03673399099989183,
+      "journalAndEnrollmentBytes": {
+        "before": 370432,
+        "after": 2104952,
+        "growth": 1734520
+      },
+      "idle": {
+        "samples": 301,
+        "lastSampleSeconds": 300.0107822959999,
+        "host": {
+          "medianUsedKiB": 475620,
+          "peakUsedKiB": 499028,
+          "busyPercent": 0.045559605298248734
+        },
+        "coordinator": {
+          "medianPssKiB": 18856,
+          "peakPssKiB": 18856,
+          "corePercent": 0.0,
+          "corePercentWithReapedChildren": 0.0
+        }
+      },
+      "workloads": [
+        {
+          "concurrency": 1,
+          "requests": 1,
+          "proposalAndReadMs": {
+            "p50": 7.710338,
+            "p95": 7.710338,
+            "p99": 7.710338,
+            "max": 7.710338
+          },
+          "busyProposals": 0,
+          "busyReads": 0,
+          "samples": 3,
+          "lastSampleSeconds": 0.012068101999830105,
+          "host": {
+            "medianUsedKiB": 499020,
+            "peakUsedKiB": 499272,
+            "busyPercent": 14.285714285714286
+          },
+          "coordinator": {
+            "medianPssKiB": 18856,
+            "peakPssKiB": 19184,
+            "corePercent": 0.0,
+            "corePercentWithReapedChildren": 0.0
+          }
+        },
+        {
+          "concurrency": 5,
+          "requests": 5,
+          "proposalAndReadMs": {
+            "p50": 13.805432,
+            "p95": 15.346925,
+            "p99": 15.346925,
+            "max": 15.346925
+          },
+          "busyProposals": 0,
+          "busyReads": 0,
+          "samples": 4,
+          "lastSampleSeconds": 0.02487430300016058,
+          "host": {
+            "medianUsedKiB": 499254.0,
+            "peakUsedKiB": 499272,
+            "busyPercent": 26.666666666666668
+          },
+          "coordinator": {
+            "medianPssKiB": 19374.0,
+            "peakPssKiB": 19708,
+            "corePercent": 82.82461076893993,
+            "corePercentWithReapedChildren": 82.82461076893993
+          }
+        },
+        {
+          "concurrency": 20,
+          "requests": 20,
+          "proposalAndReadMs": {
+            "p50": 41.501131,
+            "p95": 49.828191,
+            "p99": 55.219269,
+            "max": 55.219269
+          },
+          "busyProposals": 2,
+          "busyReads": 2,
+          "samples": 7,
+          "lastSampleSeconds": 0.06037284199965143,
+          "host": {
+            "medianUsedKiB": 499120,
+            "peakUsedKiB": 499200,
+            "busyPercent": 41.666666666666664
+          },
+          "coordinator": {
+            "medianPssKiB": 20460,
+            "peakPssKiB": 21084,
+            "corePercent": 119.11646755563707,
+            "corePercentWithReapedChildren": 119.11646755563707
+          }
+        }
+      ],
+      "drained": {
+        "samples": 301,
+        "lastSampleSeconds": 300.0110169479999,
+        "host": {
+          "medianUsedKiB": 505952,
+          "peakUsedKiB": 505968,
+          "busyPercent": 0.04278110519707088
+        },
+        "coordinator": {
+          "medianPssKiB": 19688,
+          "peakPssKiB": 20484,
+          "corePercent": 0.0033332170158923984,
+          "corePercentWithReapedChildren": 0.0033332170158923984
+        }
+      },
+      "removed": {
+        "samples": 301,
+        "lastSampleSeconds": 300.0103522600002,
+        "host": {
+          "medianUsedKiB": 496124,
+          "peakUsedKiB": 496408,
+          "busyPercent": 0.03278105588336611
+        }
+      }
+    }
+  ]
+}
