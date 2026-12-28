@@ -43,6 +43,10 @@ Run `litek8s-actors preflight --config site.json` and then `litek8s-actors coord
 4. Enable trusted execution separately. The runner, connector, synthetic inventory, trusted worker and optional gateway signing adapter use different identities. Only the runner has a Kubernetes API credential. Keep dispatch disabled until independent Pod management, host controls and gateway enforcement are qualified. Neither cluster-side grant library exposes an actor-controlled enrollment route.
 5. An uncertain write retains its holds. Reconcile through the separately authenticated connector close route under the original operation ID. A missing lookup never releases funds. Inspect the receipt and per-dimension balances on the operation and follow the audit cursor. See [recovery](src/store/recovery.rs) for signed evidence, fencing and locked restores.
 
+## Assign limited oversight
+
+Use the [oversight guide](policies/OVERSIGHT.md) to register a human, service or advisory agent, preview the assignment and obtain independent approval. Only the verifier submits classified signals to the internal `POST /v1alpha1/events` endpoint. A supervisor reads its redacted feed with `GET /v1alpha1/events`, cites a visible event in `oversight.report@1` and needs separate cancellation permission for the held run. The owner and reviewer can inspect `incidents` in `GET /v1alpha1/requests`. A fresh independent reviewer resolves an episode with `resolveOversight` after checking the evidence. Neither an [on-call acknowledgment](NOTIFICATIONS.md) nor revocation of the supervisor releases a hold.
+
 ## Require more than one reviewer
 
 For an organizational journal, set `"reviewQuorum":2` in the site configuration **before first start**. Enroll distinct eligible reviewer identities in the TLS configuration. The supported range is 1–16, limited by the available reviewers. Omitting the setting keeps the single independent reviewer default. Personal governance uses its own confirmation rules. Restarting with a different threshold fails closed.

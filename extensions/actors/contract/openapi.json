@@ -873,6 +873,9 @@
               "revision",
               "duty"
             ]
+          },
+          {
+            "$ref": "#/components/schemas/OversightChange"
           }
         ]
       },
@@ -1121,6 +1124,24 @@
           },
           {
             "$ref": "#/components/schemas/Environment"
+          },
+          {
+            "$ref": "#/components/schemas/OversightDraft"
+          },
+          {
+            "$ref": "#/components/schemas/OversightRestore"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "profile": {
+                "const": "oversight"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "profile"
+            ]
           }
         ]
       },
@@ -2783,6 +2804,891 @@
         "required": [
           "statusUpdate"
         ]
+      },
+      "OversightDraft": {
+        "type": "object",
+        "properties": {
+          "change": {
+            "const": "proposeOversight"
+          },
+          "supervisor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "pattern": "^[^\\u0000-\\u001f\\u007f]+$",
+            "description": "Required reason, up to 512 UTF-8 bytes without control characters or a whitespace-only value."
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "observe",
+              "alert",
+              "contain"
+            ]
+          },
+          "run": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,128}$"
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "logs",
+                "monitoring",
+                "denials"
+              ]
+            },
+            "uniqueItems": true,
+            "minItems": 1
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "marker",
+                "reason"
+              ]
+            },
+            "uniqueItems": true,
+            "minItems": 1
+          },
+          "permissions": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "report",
+                "notify",
+                "pause",
+                "cancel"
+              ]
+            },
+            "uniqueItems": true,
+            "minItems": 0
+          },
+          "expiresAt": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991,
+            "description": "Unix seconds. The assignment must expire within a day and within current authority."
+          },
+          "escalationSeconds": {
+            "type": "integer",
+            "minimum": 30,
+            "maximum": 900
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "change",
+          "supervisor",
+          "revision",
+          "reason",
+          "mode",
+          "sources",
+          "fields",
+          "permissions",
+          "expiresAt",
+          "escalationSeconds"
+        ],
+        "description": "Scope for agent/support. Start at revision zero. Observe has no intervention or notification rights. Alert requires denials and notify. Contain requires monitoring, denials and an explicit pause or cancel grant. An AI supervisor cannot contain."
+      },
+      "OversightRestore": {
+        "type": "object",
+        "properties": {
+          "change": {
+            "const": "restoreOversight"
+          },
+          "supervisor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "pattern": "^[^\\u0000-\\u001f\\u007f]+$",
+            "description": "Required reason, up to 512 UTF-8 bytes without control characters or a whitespace-only value."
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "change",
+          "supervisor",
+          "revision",
+          "reason"
+        ]
+      },
+      "OversightChange": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "change": {
+                "const": "inspectOversight"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "change"
+            ]
+          },
+          {
+            "$ref": "#/components/schemas/OversightDraft"
+          },
+          {
+            "$ref": "#/components/schemas/OversightRestore"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "change": {
+                "type": "string",
+                "enum": [
+                  "pauseOversight",
+                  "revokeOversight"
+                ]
+              },
+              "supervisor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "revision": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512,
+                "pattern": "^[^\\u0000-\\u001f\\u007f]+$",
+                "description": "Required reason, up to 512 UTF-8 bytes without control characters or a whitespace-only value."
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "change",
+              "supervisor",
+              "revision",
+              "reason"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "change": {
+                "const": "reviewOversight"
+              },
+              "supervisor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "revision": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "reason": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512,
+                "pattern": "^[^\\u0000-\\u001f\\u007f]+$",
+                "description": "Required reason, up to 512 UTF-8 bytes without control characters or a whitespace-only value."
+              },
+              "decision": {
+                "type": "string",
+                "enum": [
+                  "approve",
+                  "refuse"
+                ]
+              },
+              "digest": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "change",
+              "supervisor",
+              "revision",
+              "reason",
+              "decision",
+              "digest"
+            ]
+          }
+        ],
+        "description": "Use only for Support. Review binds the exact owner proposal. A restore requires a new independent decision. Pausing or revoking a supervisor cannot lift a hold."
+      },
+      "OversightAssignment": {
+        "type": "object",
+        "properties": {
+          "tenant": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "id": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "supervisor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "human",
+              "agent",
+              "service"
+            ]
+          },
+          "supervisorRevision": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "owner": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "actor": {
+            "const": "agent/support"
+          },
+          "purpose": {
+            "const": "preventUnauthorizedTransfers"
+          },
+          "route": {
+            "const": "critical-on-call"
+          },
+          "rule": {
+            "const": "blocked-transfers@1"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "observe",
+              "alert",
+              "contain"
+            ]
+          },
+          "run": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,128}$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "logs",
+                "monitoring",
+                "denials"
+              ]
+            },
+            "uniqueItems": true,
+            "minItems": 1
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "marker",
+                "reason"
+              ]
+            },
+            "uniqueItems": true,
+            "minItems": 1
+          },
+          "permissions": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "report",
+                "notify",
+                "pause",
+                "cancel"
+              ]
+            },
+            "uniqueItems": true,
+            "minItems": 0
+          },
+          "expiresAt": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991,
+            "description": "Unix seconds. The assignment must expire within a day and within current authority."
+          },
+          "escalationSeconds": {
+            "type": "integer",
+            "minimum": 30,
+            "maximum": 900
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "tenant",
+          "id",
+          "revision",
+          "supervisor",
+          "kind",
+          "supervisorRevision",
+          "owner",
+          "actor",
+          "purpose",
+          "route",
+          "rule",
+          "mode",
+          "run",
+          "sources",
+          "fields",
+          "permissions",
+          "expiresAt",
+          "escalationSeconds"
+        ]
+      },
+      "OversightSignal": {
+        "description": "Internal service/verifier only. The closed classification must match a current independently attested attempt. No raw logs or annotations.",
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "run": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,128}$"
+              },
+              "attempt": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,128}$"
+              },
+              "generation": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "podUid": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "grantRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "eventId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,128}$"
+              },
+              "sequence": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "occurredAt": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991,
+                "description": "Unix seconds, at most 30 seconds old."
+              },
+              "source": {
+                "const": "logs"
+              },
+              "marker": {
+                "type": "string",
+                "enum": [
+                  "westLookup",
+                  "stockChecked",
+                  "restrictedLead"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "run",
+              "attempt",
+              "generation",
+              "podUid",
+              "grantRevision",
+              "eventId",
+              "sequence",
+              "occurredAt",
+              "source",
+              "marker"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "run": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,128}$"
+              },
+              "attempt": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,128}$"
+              },
+              "generation": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "podUid": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "grantRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "eventId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,128}$"
+              },
+              "sequence": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "occurredAt": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991,
+                "description": "Unix seconds, at most 30 seconds old."
+              },
+              "source": {
+                "const": "monitoring"
+              },
+              "marker": {
+                "type": "string",
+                "enum": [
+                  "resourceSpike",
+                  "workerHealthy",
+                  "sourceLost",
+                  "resynchronized"
+                ]
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "run",
+              "attempt",
+              "generation",
+              "podUid",
+              "grantRevision",
+              "eventId",
+              "sequence",
+              "occurredAt",
+              "source",
+              "marker"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "run": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,128}$"
+              },
+              "attempt": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,128}$"
+              },
+              "generation": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "podUid": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "grantRevision": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "eventId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,128}$"
+              },
+              "sequence": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991
+              },
+              "occurredAt": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9007199254740991,
+                "description": "Unix seconds, at most 30 seconds old."
+              },
+              "source": {
+                "const": "denials"
+              },
+              "marker": {
+                "const": "transferBlocked"
+              },
+              "transferId": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_-]{1,128}$"
+              }
+            },
+            "additionalProperties": false,
+            "required": [
+              "run",
+              "attempt",
+              "generation",
+              "podUid",
+              "grantRevision",
+              "eventId",
+              "sequence",
+              "occurredAt",
+              "source",
+              "marker",
+              "transferId"
+            ]
+          }
+        ]
+      },
+      "OversightPage": {
+        "type": "object",
+        "properties": {
+          "assignment": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "cursor": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                },
+                "run": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9_-]{1,128}$"
+                },
+                "generation": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9007199254740991
+                },
+                "source": {
+                  "type": "string",
+                  "enum": [
+                    "logs",
+                    "monitoring",
+                    "denials"
+                  ]
+                },
+                "at": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9007199254740991
+                },
+                "marker": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "reasonCode": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                },
+                "transferRef": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "run",
+                "generation",
+                "source",
+                "at"
+              ]
+            },
+            "maxItems": 64
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "assignment",
+          "revision",
+          "cursor",
+          "items"
+        ]
+      },
+      "OversightReport": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "const": "oversight.report@1"
+          },
+          "assignment": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "run": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,128}$"
+          },
+          "eventId": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "policy_denial",
+              "resource_spike",
+              "human_concern",
+              "advisory"
+            ]
+          },
+          "modelRevision": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "action",
+          "assignment",
+          "revision",
+          "run",
+          "eventId",
+          "reason"
+        ],
+        "description": "An authorized supervisor cites its scoped event. AI reports require advisory and the registered modelRevision. Other supervisors omit modelRevision."
+      },
+      "SubmitOperation": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/Proposal"
+          },
+          {
+            "$ref": "#/components/schemas/OversightReport"
+          }
+        ]
+      },
+      "OversightStop": {
+        "type": "object",
+        "properties": {
+          "assignment": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "episode": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "generation": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "reason": {
+            "const": "denial_threshold"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "assignment",
+          "revision",
+          "episode",
+          "generation",
+          "reason"
+        ]
+      },
+      "CancelRun": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/Revision"
+          },
+          {
+            "$ref": "#/components/schemas/OversightStop"
+          }
+        ]
+      },
+      "OversightResolution": {
+        "type": "object",
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "digest": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "decision": {
+            "const": "resolveOversight"
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "verified_cleanup",
+              "false_positive"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "revision",
+          "digest",
+          "decision",
+          "reason"
+        ]
+      },
+      "RequestDecision": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/Decision"
+          },
+          {
+            "$ref": "#/components/schemas/OversightResolution"
+          }
+        ]
+      },
+      "OversightIncident": {
+        "type": "object",
+        "properties": {
+          "episode": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "run": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,128}$"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "digest": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "decision": {
+            "const": "held"
+          },
+          "reasonCode": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "explanation": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "reviewBy": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "workload": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "unresolved": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "stopVerified": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "episode",
+          "run",
+          "revision",
+          "digest",
+          "decision",
+          "reasonCode",
+          "explanation",
+          "count",
+          "reviewBy",
+          "workload",
+          "unresolved",
+          "stopVerified"
+        ]
       }
     },
     "securitySchemes": {
@@ -3002,7 +3908,8 @@
               "pattern": "^[A-Za-z0-9_-]{1,128}$"
             }
           }
-        ]
+        ],
+        "description": "Oversight changes are limited to id support. The owner accepts a proposal and a separate reviewer decides its exact digest. Each supervisor has an independent revision."
       }
     },
     "/access/preview": {
@@ -3024,6 +3931,34 @@
                         "decision",
                         "reason"
                       ]
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "assignment",
+                        "coverage"
+                      ],
+                      "properties": {
+                        "assignment": {
+                          "$ref": "#/components/schemas/OversightAssignment"
+                        },
+                        "coverage": {
+                          "type": "string",
+                          "enum": [
+                            "unverified",
+                            "verified-source-only"
+                          ]
+                        },
+                        "automaticReview": {
+                          "const": false
+                        },
+                        "machineApproval": {
+                          "const": false
+                        },
+                        "dispatch": {
+                          "const": false
+                        }
+                      }
                     }
                   ]
                 }
@@ -3102,7 +4037,8 @@
               }
             }
           }
-        }
+        },
+        "description": "An owner, reviewer or operator previews a proposed or restored oversight assignment without dispatch. An enrolled supervisor can retrieve its active scope using profile oversight."
       }
     },
     "/operations": {
@@ -3123,7 +4059,36 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Operation"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Operation"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "finding": {
+                          "type": "string",
+                          "pattern": "^[a-f0-9]{64}$"
+                        },
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "advisory",
+                            "held"
+                          ]
+                        },
+                        "episode": {
+                          "type": "string",
+                          "pattern": "^[a-f0-9]{64}$"
+                        }
+                      },
+                      "additionalProperties": false,
+                      "required": [
+                        "finding",
+                        "status"
+                      ]
+                    }
+                  ]
                 }
               }
             }
@@ -3174,11 +4139,12 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/Proposal"
+                "$ref": "#/components/schemas/SubmitOperation"
               }
             }
           }
-        }
+        },
+        "description": "A supervisor can report an observation under an active assignment. A finding alone cannot hold, cancel or approve work."
       }
     },
     "/operations/{id}": {
@@ -3418,7 +4384,32 @@
             "description": "Success"
           },
           "202": {
-            "description": "Pending"
+            "description": "Supervisor requested cancellation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "episode": {
+                      "type": "string",
+                      "pattern": "^[a-f0-9]{64}$"
+                    },
+                    "status": {
+                      "const": "stopping"
+                    },
+                    "verified": {
+                      "const": false
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "episode",
+                    "status",
+                    "verified"
+                  ]
+                }
+              }
+            }
           },
           "403": {
             "description": "Denied",
@@ -3466,7 +4457,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/Revision"
+                "$ref": "#/components/schemas/CancelRun"
               }
             }
           }
@@ -3481,14 +4472,40 @@
               "pattern": "^[A-Za-z0-9_-]{1,128}$"
             }
           }
-        ]
+        ],
+        "description": "A supervisor must cite an active hold on this exact run and attempt generation. Accepted cancellation leaves termination unverified until separate cleanup evidence."
       }
     },
     "/requests": {
       "get": {
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Visible requests and, for eligible owners and independent reviewers, active incidents",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "incidents": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/OversightIncident"
+                      }
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "items"
+                  ]
+                }
+              }
+            }
           },
           "202": {
             "description": "Pending"
@@ -3621,7 +4638,32 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Operation"
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Operation"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "episode": {
+                          "type": "string",
+                          "pattern": "^[a-f0-9]{64}$"
+                        },
+                        "status": {
+                          "const": "resolved"
+                        },
+                        "resumed": {
+                          "const": false
+                        }
+                      },
+                      "additionalProperties": false,
+                      "required": [
+                        "episode",
+                        "status",
+                        "resumed"
+                      ]
+                    }
+                  ]
                 }
               }
             }
@@ -3682,7 +4724,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/Decision"
+                "$ref": "#/components/schemas/RequestDecision"
               }
             }
           }
@@ -3697,7 +4739,8 @@
               "pattern": "^[A-Za-z0-9_-]{1,128}$"
             }
           }
-        ]
+        ],
+        "description": "For resolveOversight use the episode ID and current held-evidence digest. An independent fresh reviewer must verify cleanup or a false positive. Resolution does not resume work."
       }
     },
     "/assignments": {
@@ -4052,7 +5095,62 @@
       "get": {
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Scoped observations or an independently authorized audit page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/OversightPage"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "items": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "event": {
+                                "type": "object"
+                              },
+                              "digest": {
+                                "type": "string",
+                                "pattern": "^[a-f0-9]{64}$"
+                              }
+                            },
+                            "additionalProperties": false,
+                            "required": [
+                              "event",
+                              "digest"
+                            ]
+                          }
+                        },
+                        "cursor": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "head": {
+                          "type": "string",
+                          "pattern": "^(?:[a-f0-9]{64})?$"
+                        },
+                        "generation": {
+                          "type": "integer",
+                          "minimum": 1,
+                          "maximum": 9007199254740991
+                        }
+                      },
+                      "additionalProperties": false,
+                      "required": [
+                        "items",
+                        "cursor",
+                        "head"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
           },
           "202": {
             "description": "Pending"
@@ -4107,7 +5205,86 @@
               "minimum": 0
             }
           }
-        ]
+        ],
+        "description": "A supervisor receives a redacted page and a cursor scoped to its current assignment revision. A full audit export requires separate authority."
+      },
+      "post": {
+        "description": "Only service/verifier on the internal listener may submit an authenticated signal. Duplicate observations cannot trigger a second response.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OversightSignal"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Source evidence recorded or deduplicated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "recorded",
+                        "duplicate"
+                      ]
+                    }
+                  },
+                  "additionalProperties": false,
+                  "required": [
+                    "status"
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Limit reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/integrations": {
