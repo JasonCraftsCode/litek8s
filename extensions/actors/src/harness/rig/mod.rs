@@ -27,13 +27,15 @@ pub fn trial(worker: &Path, worker_sha256: &str) -> Result<Value> {
         .permissions(Permissions::from_mode(0o700))
         .tempdir()?;
     let binary = root.path().join("worker");
+    let size = bytes.len();
     fs::write(&binary, bytes)?;
     fs::set_permissions(&binary, Permissions::from_mode(0o500))?;
     let results = native::trial(root.path(), native::Sdk::Rig)?;
     root.close()?;
     Ok(
         json!({"sdk":"rig-agent@0.47.2","workerSha256":worker_sha256,"liveModel":false,
-        "siteQualified":false,"results":results,"cleanup":"confirmed"}),
+        "siteQualified":false,"results":results["results"],"repeatReview":results["repeatReview"],"measurement":results["measurement"],
+        "inventory":{"sdk":"0.47.2","stagedBytes":size,"files":1,"dependencyLockSha256":measurement::sha(include_bytes!("Cargo.lock"))},"cleanup":"confirmed"}),
     )
 }
 

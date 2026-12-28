@@ -23,7 +23,11 @@ pub fn trial(
     ensure!(cfg!(target_os = "macos"), "missing_macos_process_sandbox");
     let results = native::trial(installed.root.path(), native::Sdk::Pi)?;
     installed.root.close()?;
-    output["results"] = json!(results);
+    output["results"] = results["results"].clone();
+    output["repeatReview"] = results["repeatReview"].clone();
+    output["measurement"] = results["measurement"].clone();
+    output["inventory"] = json!({"runtime":"Node 24","sdk":"1.12.0","stagedBytes":installed.bytes,
+        "files":installed.files,"workerSha256":measurement::sha(include_bytes!("worker.mjs"))});
     output["executed"] = json!(true);
     output["cleanup"] = json!("confirmed");
     Ok(output)

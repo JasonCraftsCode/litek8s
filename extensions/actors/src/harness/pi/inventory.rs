@@ -14,6 +14,8 @@ pub(super) struct Installation {
     pub root: TempDir,
     pub node: String,
     pub sdk: String,
+    pub bytes: usize,
+    pub files: usize,
 }
 
 fn read(path: &Path, remaining: &mut usize) -> Result<Vec<u8>> {
@@ -79,6 +81,7 @@ impl Installation {
         let mut files = Vec::new();
         collect(&sdk, Path::new(""), &mut files)?;
         files.sort();
+        let count = files.len();
         let mut hash = Sha256::new();
         let dest = root.path().join("sdk");
         for relative in files {
@@ -95,6 +98,8 @@ impl Installation {
             root,
             node,
             sdk: hex::encode(hash.finalize()),
+            bytes: 512 * 1024 * 1024 - remaining + include_bytes!("worker.mjs").len(),
+            files: count + 2,
         })
     }
 }

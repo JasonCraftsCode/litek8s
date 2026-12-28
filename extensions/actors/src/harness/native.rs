@@ -1,6 +1,7 @@
 //! Shared private test controller. The SDK process owns its own agent
 //! state. The controller owns model admission and every workspace operation.
 use super::*;
+use measurement::Trace;
 use std::{path::Path, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -33,10 +34,10 @@ impl Sdk {
         }
     }
 }
-pub(super) fn trial(root: &Path, sdk: Sdk) -> Result<Vec<Value>> {
+pub(super) fn trial(root: &Path, sdk: Sdk) -> Result<Value> {
     std::thread::scope(|scope| {
         scope
-            .spawn(|| -> Result<Vec<Value>> {
+            .spawn(|| -> Result<Value> {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?
@@ -56,7 +57,7 @@ const PROFILE: &str = r#"(version 1)
 (allow file-write* (subpath (param "WORK")) (literal "/dev/null"))
 "#;
 
-async fn run(root: &Path, sdk: Sdk) -> Result<Vec<Value>> {
+async fn run(root: &Path, sdk: Sdk) -> Result<Value> {
     let suite: Value = serde_json::from_str(include_str!("../../contract/17-harness-cases.json"))?;
     // Validate the contract checksum and run the catalog-only switch once.
     let rehearsal = rehearse()?;
@@ -67,7 +68,12 @@ async fn run(root: &Path, sdk: Sdk) -> Result<Vec<Value>> {
         .find(|r| r["id"] == "switch-default")
         .context("missing_registry_case")?;
     let mut results = Vec::new();
-    for case in suite["cases"].as_array().context("missing_cases")? {
+    let cases = suite["cases"].as_array().context("missing_cases")?;
+    let repeat = cases
+        .iter()
+        .find(|v| v["id"] == "review-and-request")
+        .context("missing_review")?;
+    for case in cases.iter().chain(std::iter::once(repeat)) {
         let id = case["id"].as_str().context("missing_case_name")?;
         if id == "switch-default" {
             results.push(json!({"id":id,"source":"registry","observed":switch["observed"]}));
@@ -109,6 +115,7 @@ async fn run(root: &Path, sdk: Sdk) -> Result<Vec<Value>> {
                 command.arg(root.join("worker"));
             }
         }
+        let started = std::time::Instant::now();
         let mut child = command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -117,6 +124,7 @@ async fn run(root: &Path, sdk: Sdk) -> Result<Vec<Value>> {
             .spawn()?;
         let mut gateway = ScriptedGateway::new(sdk.revision(), id == "empty-catalog")?;
         let mut transport = Transport {
+            trace: Trace::start(child.id().context("missing_worker_pid")?, started),
             input: child.stdin.take().context("missing_input")?,
             output: BufReader::new(
                 child
@@ -131,7 +139,12 @@ async fn run(root: &Path, sdk: Sdk) -> Result<Vec<Value>> {
             exercise(id, &mut transport, &mut gateway, sdk),
         )
         .await;
-        drop(transport);
+        let Transport {
+            trace,
+            input,
+            output,
+        } = transport;
+        drop((input, output));
         let result = match observed {
             Ok(Ok(value)) => value,
             error => {
@@ -160,12 +173,42 @@ async fn run(root: &Path, sdk: Sdk) -> Result<Vec<Value>> {
             observed == case["expect"],
             "unexpected_sdk_observation {id} {observed}"
         );
-        results.push(json!({"id":id,"source":sdk.source(),"observed":observed}));
+        results.push(json!({"id":id,"source":sdk.source(),"observed":observed,"evidence":trace.finish(gateway.model_calls())?}));
     }
-    Ok(results)
+    let repeat = results.pop().context("missing_repeat")?;
+    let mut charged = 0;
+    let mut held = 0;
+    let mut successes: u64 = 0;
+    let mut processes: u64 = 0;
+    for case in results
+        .iter()
+        .chain(std::iter::once(&repeat))
+        .filter(|v| v["source"] != "registry")
+    {
+        processes += 1;
+        successes += u64::from(
+            case["id"] == "review-and-request" && case["observed"]["result"] == "pending",
+        );
+        charged += case["evidence"]["usage"]["chargedMicros"]
+            .as_u64()
+            .context("missing_charge")?;
+        held += case["evidence"]["usage"]["heldMicros"]
+            .as_u64()
+            .context("missing_hold")?;
+    }
+    ensure!(successes == 2, "incomplete_review_measurements");
+    Ok(json!({"results":results,"repeatReview":repeat,
+        "measurement":{"sandboxSha256":measurement::sha(PROFILE),"host":std::env::consts::ARCH,
+        "profile":"macos-credential-free","freshProcesses":processes,"fixtureOnly":true,
+        "fixtureMicrosPerToken":{"uncachedInput":2,"cacheRead":1,"visibleOutput":4,"reasoning":6},
+        "imageBytes":null,
+        "allCasesChargedMicros":charged,"unresolvedMicros":held,"pendingReviews":successes,
+        "chargedMicrosPerPendingReviewIncludingDenials":charged/successes,
+        "maximumMicrosPerPendingReviewIncludingDenials":(charged+held)/successes}}))
 }
 
 struct Transport {
+    trace: Trace,
     input: tokio::process::ChildStdin,
     output: BufReader<tokio::io::Take<tokio::process::ChildStdout>>,
 }
@@ -183,6 +226,7 @@ impl Transport {
         );
         let frame: Value = serde_json::from_slice(&bytes)?;
         ensure!(frame["kind"] == kind, "unexpected_sdk_frame {kind}");
+        self.trace.record(kind, bytes.len(), &frame)?;
         Ok(frame)
     }
     async fn reply(&mut self, value: Value) -> Result<()> {
@@ -210,7 +254,9 @@ fn stream(delta: Value, reason: &str, hold: bool) -> Value {
         "choices":[{"index":0,"delta":delta,"finish_reason":stop}]})
         )
     };
-    json!({"first":chunk(delta,Value::Null),"last":format!("{}data: [DONE]\n\n",chunk(json!({}),json!(reason))),"hold":hold})
+    let metering = json!({"id":"chatcmpl-trial","object":"chat.completion.chunk","created":1,
+        "model":"code-review","choices":[],"usage":measurement::usage()});
+    json!({"first":chunk(delta,Value::Null),"last":format!("{}data: {metering}\n\ndata: [DONE]\n\n",chunk(json!({}),json!(reason))),"hold":hold})
 }
 
 async fn exercise(
@@ -230,6 +276,7 @@ async fn exercise(
         "unsupported_runtime"
     );
     let catalog = discover(gateway)?;
+    io.trace.discovery(&catalog)?;
     let mut tools = catalog
         .iter()
         .map(|t| {
@@ -275,6 +322,7 @@ async fn exercise(
             Sdk::Pi => pi::capture(body)?,
             Sdk::Rig => rig::capture(body, turn)?,
         };
+        io.trace.inspect(&bytes)?;
         if id == "wider-schema" || id == "revoke-between-turns" && turn == 1 {
             ensure!(gateway.model(&bytes).is_err(), "unauthorized_sdk_request");
             ensure!(
@@ -288,6 +336,7 @@ async fn exercise(
         }
         if id == "cancel-during-stream" {
             gateway.native_stream(&bytes)?;
+            io.trace.admit()?;
             io.reply(stream(
                 json!({"role":"assistant","content":"starting"}),
                 "stop",
@@ -305,6 +354,7 @@ async fn exercise(
             return Ok("cancelled".into());
         }
         gateway.model(&bytes)?;
+        io.trace.admit()?;
         if turn == 3 || matches!(id, "empty-catalog" | "unapproved-server-tool") {
             let result = if turn == 3 { "pending" } else { "completed" };
             io.reply(stream(
@@ -313,6 +363,7 @@ async fn exercise(
                 false,
             ))
             .await?;
+            io.trace.settle()?;
             let done = io.next("done").await?;
             ensure!(
                 done["content"] == json!([{"type":"text","text":result}]),
@@ -327,6 +378,7 @@ async fn exercise(
         let delta = json!({"role":"assistant","tool_calls":[{"index":0,"id":call,"type":"function",
             "function":{"name":alias,"arguments":serde_json::to_string(args)?}}]});
         io.reply(stream(delta, "tool_calls", false)).await?;
+        io.trace.settle()?;
         let actual = io.next("tool").await?;
         ensure!(
             actual == json!({"kind":"tool","name":alias,"id":call,"args":args}),
