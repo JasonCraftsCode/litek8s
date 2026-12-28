@@ -1,4 +1,4 @@
-//! Scheduling and lifetime of node-local DRA devices.
+//! Scheduling and lifetime of exclusive DRA devices.
 
 pub(crate) mod api;
 
@@ -265,7 +265,54 @@ impl<'a> DeviceId<'a> {
     }
 }
 
-fn eligible_devices<'a>(slices: &'a [Value], node: &Value) -> Vec<(DeviceId<'a>, &'a Value)> {
+#[derive(Clone, Copy)]
+struct Device<'a> {
+    id: DeviceId<'a>,
+    spec: &'a Value,
+    // None means this device must be pinned to the chosen node.
+    node_term: Option<&'a Value>,
+}
+
+fn slice_matches_node(slice: &Value, node: &Value) -> bool {
+    let name = s(slice, "/spec/nodeName");
+    let Some(selector) = slice.pointer("/spec/nodeSelector").filter(|v| !v.is_null()) else {
+        return !name.is_empty() && name == s(node, "/metadata/name");
+    };
+    let [term] = list(selector, "/nodeSelectorTerms") else { return false };
+    // Stored slices may predate validation. Never let malformed requirements
+    // turn a negative selector such as NotIn into an unrestricted match.
+    if !name.is_empty() || ["matchFields", "matchExpressions"].iter().any(|&key| {
+        !term[key].is_null() && !term[key].is_array()
+    }) {
+        return false;
+    }
+    for field in list(term, "/matchFields") {
+        let [value] = list(field, "/values") else { return false };
+        if field["key"] != "metadata.name"
+            || !matches!(s(field, "/operator"), "In" | "NotIn")
+            || value.as_str().is_none_or(|v| !cel::lib::is_dns1123_subdomain(v).is_empty())
+        {
+            return false;
+        }
+    }
+    for expr in list(term, "/matchExpressions") {
+        let values = list(expr, "/values");
+        let valid_count = match s(expr, "/operator") {
+            "In" | "NotIn" => !values.is_empty(),
+            "Exists" | "DoesNotExist" => values.is_empty() && (expr["values"].is_null() || expr["values"].is_array()),
+            "Gt" | "Lt" => values.len() == 1,
+            _ => false,
+        };
+        if !valid_count || !cel::lib::is_qualified_name(s(expr, "/key")).is_empty()
+            || !values.iter().all(|v| v.as_str().is_some_and(|s| cel::lib::is_label_value(s).is_empty()))
+        {
+            return false;
+        }
+    }
+    super::scheduler::node_selector_matches(selector, node)
+}
+
+fn eligible_devices<'a>(slices: &'a [Value], node: &Value) -> Vec<Device<'a>> {
     let mut by_pool: BTreeMap<_, (i64, Vec<&Value>)> = BTreeMap::new();
     for slice in slices {
         let pool = (s(slice, "/spec/driver"), s(slice, "/spec/pool/name"));
@@ -284,7 +331,6 @@ fn eligible_devices<'a>(slices: &'a [Value], node: &Value) -> Vec<(DeviceId<'a>,
         }
     }
 
-    let node_name = util::name(node);
     let mut devices = Vec::new();
     for ((driver, pool), (generation, slices)) in by_pool {
         let complete = generation >= 0
@@ -295,7 +341,7 @@ fn eligible_devices<'a>(slices: &'a [Value], node: &Value) -> Vec<(DeviceId<'a>,
                     .pointer("/spec/pool/resourceSliceCount")
                     .and_then(Value::as_u64)
                     == Some(slices.len() as u64)
-                    && s(slice, "/spec/nodeName") == node_name
+                    && slice_matches_node(slice, node)
                     && slice
                         .pointer("/spec/perDeviceNodeSelection")
                         .and_then(Value::as_bool)
@@ -308,13 +354,16 @@ fn eligible_devices<'a>(slices: &'a [Value], node: &Value) -> Vec<(DeviceId<'a>,
         }
         let pool_devices: Vec<_> = slices
             .iter()
-            .flat_map(|slice| list(slice, "/spec/devices"))
+            .flat_map(|slice| {
+                let term = slice.pointer("/spec/nodeSelector/nodeSelectorTerms/0");
+                list(slice, "/spec/devices").iter().map(move |device| (device, term))
+            })
             .collect();
-        let distinct: BTreeSet<_> = pool_devices.iter().map(|entry| s(entry, "/name")).collect();
+        let distinct: BTreeSet<_> = pool_devices.iter().map(|(entry, _)| s(entry, "/name")).collect();
         if distinct.len() != pool_devices.len() || distinct.contains("") {
             continue;
         }
-        for device in pool_devices {
+        for (device, term) in pool_devices {
             let Some(basic) = device.get("basic").and_then(Value::as_object) else {
                 continue;
             };
@@ -334,17 +383,45 @@ fn eligible_devices<'a>(slices: &'a [Value], node: &Value) -> Vec<(DeviceId<'a>,
             {
                 continue;
             }
-            devices.push((
-                DeviceId {
+            devices.push(Device {
+                id: DeviceId {
                     driver,
                     pool,
                     device: s(device, "/name"),
                 },
-                device,
-            ));
+                spec: device,
+                node_term: if basic.get("bindsToNode") == Some(&Value::Bool(true)) { None } else { term },
+            });
         }
     }
     devices
+}
+
+/// Slice selectors have one term each. Intersect only the selected devices'
+/// requirements. Replacing a network selector with the chosen node's name
+/// would incorrectly authorize that node's driver to set device status.
+fn allocation_selector(terms: &[Option<&Value>], node: &Value) -> Value {
+    if terms.iter().any(Option::is_none) {
+        return json!({"nodeSelectorTerms": [{"matchFields": [{
+            "key": "metadata.name", "operator": "In", "values": [util::name(node)],
+        }]}]});
+    }
+    let mut combined = json!({});
+    for key in ["matchFields", "matchExpressions"] {
+        let mut seen = std::collections::HashSet::new();
+        let mut requirements = Vec::new();
+        for term in terms.iter().flatten() {
+            for requirement in term[key].as_array().into_iter().flatten() {
+                if seen.insert(requirement) {
+                    requirements.push(requirement.clone());
+                }
+            }
+        }
+        if !requirements.is_empty() {
+            combined[key] = Value::Array(requirements);
+        }
+    }
+    json!({"nodeSelectorTerms": [combined]})
 }
 
 struct Selector {
@@ -817,7 +894,7 @@ impl Claims {
             return Ok(plan);
         }
         let mut inventory = eligible_devices(&self.slices, node);
-        inventory.retain(|(id, _)| !self.tainted(*id));
+        inventory.retain(|device| !self.tainted(device.id));
         let mut used: BTreeSet<_> = self
             .all_claims
             .iter()
@@ -835,9 +912,9 @@ impl Claims {
                     Some(count) => (count, None),
                     None => {
                         let mut all = Vec::new();
-                        for &(id, device) in &inventory {
-                            if matches_selectors(request, id, device)? {
-                                all.push(id);
+                        for &device in &inventory {
+                            if matches_selectors(request, device.id, device.spec)? {
+                                all.push(device);
                                 if claim_results + all.len() > MAX_CLAIM_RESULTS {
                                     return reject(format!("a ResourceClaim may allocate at most {MAX_CLAIM_RESULTS} DRA devices"));
                                 }
@@ -865,16 +942,17 @@ impl Claims {
         for pending in &self.pending {
             let mut claim = pending.claim.clone();
             let mut results = Vec::new();
+            let mut terms = Vec::new();
             for request in &pending.requests {
-                for id in selected.next().unwrap_or_default() {
+                for device in selected.next().unwrap_or_default() {
+                    let id = device.id;
+                    terms.push(device.node_term);
                     results.push(json!({"driver": id.driver, "pool": id.pool, "device": id.device, "request": request.name}));
                 }
             }
             claim["status"]["allocation"] = json!({
                 "devices": {"results": results, "config": pending.config},
-                "nodeSelector": {"nodeSelectorTerms": [{"matchFields": [{
-                    "key": "metadata.name", "operator": "In", "values": [util::name(node)],
-                }]}]},
+                "nodeSelector": allocation_selector(&terms, node),
             });
             plan.push(claim);
         }
@@ -907,16 +985,16 @@ fn matches_selectors(request: &Request, id: DeviceId<'_>, device: &Value) -> Res
 struct Candidates<'a> {
     request: &'a Request,
     count: usize,
-    all: Option<Vec<DeviceId<'a>>>,
+    all: Option<Vec<Device<'a>>>,
     checked: BTreeMap<usize, bool>,
 }
 
 // Match the whole Pod, including overlapping selectors across claims.
 // Check exact-count candidates in search order and stop on success or exhaustion.
 fn choose<'a>(
-    inventory: &[(DeviceId<'a>, &Value)],
+    inventory: &[Device<'a>],
     candidates: &mut [Candidates<'a>],
-    selected: &mut [Vec<DeviceId<'a>>],
+    selected: &mut [Vec<Device<'a>>],
     used: &mut BTreeSet<DeviceId<'a>>,
     request: usize,
     start: usize,
@@ -936,7 +1014,8 @@ fn choose<'a>(
             break;
         }
         let current = &mut candidates[request];
-        let id = current.all.as_ref().map_or_else(|| inventory[index].0, |all| all[index]);
+        let device = current.all.as_deref().unwrap_or(inventory)[index];
+        let id = device.id;
         if used.contains(&id) {
             continue;
         }
@@ -944,7 +1023,7 @@ fn choose<'a>(
             let selectable = match current.checked.entry(index) {
                 std::collections::btree_map::Entry::Occupied(hit) => *hit.get(),
                 std::collections::btree_map::Entry::Vacant(slot) => {
-                    *slot.insert(matches_selectors(current.request, id, inventory[index].1)?)
+                    *slot.insert(matches_selectors(current.request, id, device.spec)?)
                 }
             };
             if !selectable {
@@ -953,7 +1032,7 @@ fn choose<'a>(
         }
         *remaining -= 1;
         used.insert(id);
-        selected[request].push(id);
+        selected[request].push(device);
         if choose(inventory, candidates, selected, used, request, index + 1, remaining)? {
             return Ok(true);
         }
@@ -1187,6 +1266,93 @@ mod tests {
     }
 
     #[test]
+    fn dra_pool_selector_restricts_placement_without_making_a_network_device_node_local() {
+        let api = api(None);
+        setup(&api);
+        let selector = json!({"nodeSelectorTerms": [{"matchExpressions": [{
+            "key": "kubernetes.io/hostname", "operator": "In", "values": ["host-b"]
+        }]}]});
+        create(&api, GROUP, "resourceslices", None, json!({
+            "metadata": {"name": "network"},
+            "spec": {"driver": "gpu.example.com", "nodeSelector": selector,
+                "pool": {"name": "network", "generation": 1, "resourceSliceCount": 1},
+                "devices": [{"name": "device-0", "basic": {}}]},
+        }));
+        for name in ["first", "second"] {
+            claim(&api, name, json!({"devices": {"requests": [{
+                "name": "net", "deviceClassName": "gpu.example.com"
+            }]}}));
+            pod_for(&api, name, &[name]);
+        }
+        assert!(schedule(&api, "first")["spec"]["nodeName"].is_null());
+        let mut node = api.get_object("", "nodes", "", "node-b").unwrap();
+        node["metadata"]["labels"]["kubernetes.io/hostname"] = json!("host-b");
+        api.update_object("", "nodes", node).unwrap();
+        let first = schedule(&api, "first");
+        assert_eq!(first["spec"]["nodeName"], "node-b", "{}", message(&api, "first"));
+        let allocated = api.get_object(GROUP, CLAIMS, "default", "first").unwrap();
+        assert_eq!(allocated["status"]["allocation"]["nodeSelector"], selector);
+        assert_eq!(api::allocated_node(&allocated), None);
+        assert_eq!(allocated["status"]["allocation"]["devices"]["results"][0]["device"], "device-0");
+        assert_eq!(allocated["status"]["reservedFor"][0]["uid"], first["metadata"]["uid"]);
+        assert!(node_claims(&api, &first).is_ok());
+        let mut node = api.get_object("", "nodes", "", "node-a").unwrap();
+        assert!(Claims::load(&api, &first).unwrap().on_node(&node).is_err());
+        node["metadata"]["labels"]["kubernetes.io/hostname"] = json!("host-b");
+        let node = api.update_object("", "nodes", node).unwrap();
+        assert!(Claims::load(&api, &first).unwrap().on_node(&node).is_ok());
+        // A second claim cannot take the same device from a different matching node.
+        assert!(schedule(&api, "second")["spec"]["nodeName"].is_null());
+    }
+
+    #[test]
+    fn dra_pool_selector_does_not_broaden_malformed_exclusions() {
+        let node = json!({"metadata": {"name": "node-b"}});
+        let mut inventory = slice("network", 1, 1, "gpu");
+        inventory["spec"].as_object_mut().unwrap().remove("nodeName");
+        for term in [
+            json!({"matchExpressions": [{"key": "zone", "operator": "NotIn", "values": []}]}),
+            json!({"matchExpressions": [{"key": "zone", "operator": "NotIn", "values": [1]}]}),
+            json!({"matchFields": [{"key": "metadata.name", "operator": "NotIn", "values": ["a", "b"]}]}),
+        ] {
+            inventory["spec"]["nodeSelector"] = json!({"nodeSelectorTerms": [term]});
+            assert!(eligible_devices(std::slice::from_ref(&inventory), &node).is_empty(), "{term}");
+        }
+    }
+
+    #[test]
+    fn dra_pool_selectors_intersect_per_claim_and_respect_node_binding() {
+        let api = api(None);
+        setup(&api);
+        let mut node = api.get_object("", "nodes", "", "node-b").unwrap();
+        node["metadata"]["labels"] = json!({"zone": "east", "rack": "one"});
+        api.update_object("", "nodes", node).unwrap();
+        let zone = json!({"key": "zone", "operator": "In", "values": ["east"]});
+        let rack = json!({"key": "rack", "operator": "Exists"});
+        for (pool, expr, bound) in [("a", &zone, false), ("b", &rack, false), ("c", &zone, true)] {
+            let mut inventory = slice(pool, 1, 1, "dev");
+            let spec = &mut inventory["spec"];
+            spec["pool"]["name"] = json!(pool);
+            spec.as_object_mut().unwrap().remove("nodeName");
+            spec["nodeSelector"] = json!({"nodeSelectorTerms": [{"matchExpressions": [expr]}]});
+            spec["devices"][0]["basic"]["bindsToNode"] = json!(bound);
+            create(&api, GROUP, "resourceslices", None, inventory);
+        }
+        let mut both = claim_spec();
+        both["devices"]["requests"][0]["count"] = json!(2);
+        claim(&api, "both", both);
+        claim(&api, "pinned", claim_spec());
+        pod_for(&api, "consumer", &["both", "pinned"]);
+        assert_eq!(schedule(&api, "consumer")["spec"]["nodeName"], "node-b");
+        let both = api.get_object(GROUP, CLAIMS, "default", "both").unwrap();
+        assert_eq!(both["status"]["allocation"]["nodeSelector"], json!({
+            "nodeSelectorTerms": [{"matchExpressions": [zone, rack]}]
+        }));
+        let pinned = api.get_object(GROUP, CLAIMS, "default", "pinned").unwrap();
+        assert_eq!(api::allocated_node(&pinned), Some("node-b"));
+    }
+
+    #[test]
     fn dra_contention_survives_wal_replay_and_releases_after_node_cleanup() {
         let dir = tempfile::tempdir().unwrap();
         let uid = {
@@ -1399,12 +1565,12 @@ mod tests {
 
     #[test]
     fn dra_backtracks_across_overlapping_requests() {
-        let a = DeviceId {
-            driver: "driver",
-            pool: "pool",
-            device: "a",
+        let device = |name| Device {
+            id: DeviceId { driver: "driver", pool: "pool", device: name },
+            spec: &Value::Null,
+            node_term: None,
         };
-        let b = DeviceId { device: "b", ..a };
+        let (a, b) = (device("a"), device("b"));
         let mut selected = vec![vec![], vec![]];
         let request = Request { name: "fixture".into(), selectors: Vec::new(), count: Some(1) };
         let mut candidates = [
@@ -1412,8 +1578,8 @@ mod tests {
             Candidates { request: &request, count: 1, all: Some(vec![a]), checked: BTreeMap::new() },
         ];
         assert!(choose(&[], &mut candidates, &mut selected, &mut BTreeSet::new(), 0, 0, &mut 10).unwrap());
-        assert_eq!(selected[0][0].device, "b");
-        assert_eq!(selected[1][0].device, "a");
+        assert_eq!(selected[0][0].id.device, "b");
+        assert_eq!(selected[1][0].id.device, "a");
     }
 
     fn message(api: &ApiState, name: &str) -> String {
