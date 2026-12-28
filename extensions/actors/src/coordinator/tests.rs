@@ -1,0 +1,233 @@
+//! Exercise the complete assignment and connector contract against the real
+//! coordinator. Only the runner observations and signing identities are synthetic.
+use super::*;
+use crate::{
+    inventory::Inventory,
+    rehearsal::proposal,
+    runner::{Assignment, gateway},
+};
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode, jwk::Jwk};
+
+fn key(kid: &str) -> Result<(EncodingKey, Value)> {
+    let key = EncodingKey::from_ec_pem(
+        rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?
+            .serialize_pem()
+            .as_bytes(),
+    )?;
+    let mut jwk = json!(Jwk::from_encoding_key(&key, Algorithm::ES256)?);
+    jwk["kid"] = json!(kid);
+    Ok((key, json!({"keys":[jwk]})))
+}
+
+fn call(c: &Coordinator, role: &str, path: &str, data: Value, expected: u16) -> Result<Value> {
+    let subject = match role {
+        "requester" => "user/ana",
+        "reviewer" => "user/lee",
+        "owner" => "user/mira",
+        other => other,
+    };
+    let caller = Caller {
+        tenant: "shop-8".into(),
+        subject: subject.into(),
+        role: role.into(),
+        fresh: true,
+    };
+    let method = if data.is_null() { "GET" } else { "POST" };
+    let (code, reply) = c.handle(caller, method, &format!("/v1alpha1/{path}"), data)?;
+    ensure!(
+        code == expected,
+        "{role} {path} expected {expected}, got {code}: {reply}"
+    );
+    Ok(reply)
+}
+
+fn accept(c: &Coordinator) -> Result<()> {
+    for actor in [SUPPORT, STOCK, INVENTORY] {
+        let response = call(
+            c,
+            "operator",
+            "actors",
+            json!({"actor":actor,"requestKey":actor,"owner":"user/mira"}),
+            202,
+        )?;
+        call(
+            c,
+            "owner",
+            &format!("ownership/{}/accept", response["id"].as_str().unwrap()),
+            json!({"revision":1}),
+            200,
+        )?;
+    }
+    Ok(())
+}
+fn approve(c: &Coordinator, o: &Value) -> Result<()> {
+    call(
+        c,
+        "reviewer",
+        &format!("requests/{}/decisions", o["operationId"].as_str().unwrap()),
+        json!({"revision":o["revision"],"digest":o["digest"],"decision":"approve"}),
+        200,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn launch_review_and_effect_review_are_not_interchangeable() -> Result<()> {
+    let trial = tempfile::tempdir()?;
+    let root = trial.path();
+    let (issuer, cluster) = key("cluster")?;
+    let (signer, keys) = key("bridge")?;
+    std::fs::write(root.join("gateway.json"), keys.to_string())?;
+    let config = root.join("site.json");
+    let placement = json!({"clusterUid":"x","namespace":"actors-jobs","namespaceUid":"n",
+        "image":format!("example.test/worker@sha256:{}","c".repeat(64)),
+        "route":"inventory","node":"worker","bridge":"10.42.0.1:9443"});
+    std::fs::write(
+        &config,
+        json!({"tenant":"shop-8","profile":"trusted-http","tlsConfig":"tls.json",
+        "placement":placement,"gatewayKeys":"gateway.json","database":"journal.db"})
+        .to_string(),
+    )?;
+    let open = || Coordinator::open(Settings::load(&config)?);
+    let c = open()?;
+    accept(&c)?;
+    let p = proposal(&verify_cases(CASES)?["fixture"])?;
+    let now = i64::try_from(identity::now()?)?;
+    let launch = json!({"actor":SUPPORT,"actorVersion":1,"requestKey":"task-1","profile":"trusted","deadline":now+240,"proposal":p});
+    let run = call(&c, "requester", "runs", launch.clone(), 202)?;
+    let mut altered = launch;
+    altered["proposal"]["arguments"]["quantity"] = json!(2);
+    call(&c, "requester", "runs", altered, 409)?;
+    assert_eq!(
+        call(&c, "runner", "assignments", Value::Null, 200)?["items"],
+        json!([])
+    );
+    approve(&c, &run)?;
+    let a: Assignment =
+        parse(call(&c, "runner", "assignments", Value::Null, 200)?["items"][0].clone())?;
+    let observe = |rev, event| {
+        call(
+            &c,
+            "runner",
+            &format!("attempts/{}/observations", a.attempt),
+            json!({"revision":rev,"generation":1,"observedAt":identity::now()?,"event":event}),
+            200,
+        )
+    };
+    observe(
+        1,
+        json!({"type":"registered","jobUid":"job","accountUid":"sa"}),
+    )?;
+    observe(2, json!({"type":"starting"}))?;
+    let name = format!("agent-{}", a.attempt);
+    let mut header = Header::new(Algorithm::ES256);
+    header.kid = Some("cluster".into());
+    let token = encode(
+        &header,
+        &json!({"iss":"https://kubernetes.default.svc.cluster.local",
+        "aud":["litek8s.dev/agentgateway"],"nbf":now,"iat":now,"exp":now+600,
+        "sub":format!("system:serviceaccount:actors-jobs:{name}"),
+        "kubernetes.io":{"namespace":"actors-jobs","serviceaccount":{"name":name,"uid":"sa"},"pod":{"uid":"p","name":"worker-pod"}},
+        "litek8s.dev":{"attempt":a.attempt,"route":"inventory","run":a.run,"jobUid":"job"}}),
+        &issuer,
+    )?;
+    let proof = gateway::attest(
+        "shop-8",
+        &a.placement,
+        &a.attempt,
+        &token,
+        &cluster,
+        &signer,
+        "bridge",
+        now,
+    )?;
+    let probe = format!("attempts/{}/readiness", a.attempt);
+    call(&c, "gateway", &probe, json!({"projection":proof}), 503)?;
+    observe(
+        3,
+        json!({"type":"running","podUid":"p","podName":"worker-pod","guardExpiry":now+30}),
+    )?;
+    let a: Assignment = parse(call(
+        &c,
+        "gateway",
+        &probe,
+        json!({"projection":proof}),
+        200,
+    )?)?;
+    let sign = |op: Option<&str>| -> Result<_> {
+        let mut body = json!({"proposal":p,"attempt":a.attempt});
+        if let Some(id) = op {
+            body["operationId"] = json!(id);
+        }
+        body["assertion"] = json!(gateway::sign(
+            &a,
+            &token,
+            &cluster,
+            &signer,
+            "bridge",
+            "POST",
+            &body,
+            i64::try_from(identity::now()?)?
+        )?);
+        Ok(body)
+    };
+    let request = sign(None)?;
+    let proposed = call(&c, "connector", "operations", request.clone(), 202)?;
+    call(&c, "connector", "operations", request, 403)?;
+    let repeated = call(&c, "connector", "operations", sign(None)?, 202)?;
+    assert_eq!(proposed, repeated);
+    let id = proposed["operationId"].as_str().unwrap();
+    let claim = format!("operations/{id}/claim");
+    let pending = call(&c, "connector", &claim, sign(Some(id))?, 202)?;
+    assert!(pending.get("issued").is_none());
+    approve(&c, &proposed)?;
+    let issued = call(&c, "connector", &claim, sign(Some(id))?, 200)?;
+    assert_eq!(issued["issued"], true);
+    let store = Inventory::open(&root.join("provider"))?;
+    store.deliver(&issued["order"])?;
+    drop(c);
+    let c = open()?;
+    let duplicate = call(&c, "connector", &claim, sign(Some(id))?, 202)?;
+    assert_eq!(duplicate["status"], "unknown");
+    assert!(duplicate.get("order").is_none());
+    let close = call(
+        &c,
+        "recovery",
+        &format!("operations/{id}/close"),
+        json!({"revision":duplicate["revision"]}),
+        200,
+    )?;
+    let receipt = store.close(&close["order"])?;
+    for _ in 0..2 {
+        let done = call(
+            &c,
+            "connector",
+            &format!("operations/{id}/receipts"),
+            receipt.clone(),
+            200,
+        )?;
+        assert_eq!(done["status"], "completed");
+    }
+    let balance =
+        c.db.lock()
+            .unwrap()
+            .write("shop-8", now, |s| s.balance(id))?;
+    assert_eq!(balance["spentMicros"], 42);
+    assert_eq!(balance["claims"], 1);
+    assert_eq!(store.counts("shop-8", "inventory/shop-8")?, (1, 0));
+    let revoke = call(&c, "owner", "integrations", Value::Null, 200)?;
+    assert_eq!(revoke["owners"][SUPPORT], "user/mira");
+    call(
+        &c,
+        "operator",
+        "actors/support/changes",
+        json!({"revision":4,"change":"revoke"}),
+        200,
+    )?;
+    call(&c, "connector", &claim, sign(Some(id))?, 403)?;
+    assert_eq!(
+        call(&c, "runner", "assignments", Value::Null, 200)?["items"][0]["phase"],
+        "stopping"
+    );
+    Ok(())
+}

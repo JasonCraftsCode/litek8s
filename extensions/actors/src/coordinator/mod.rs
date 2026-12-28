@@ -491,3 +491,6 @@ fn visible(s: &Site<'_>, c: &Caller, o: &Operation) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+mod tests;
