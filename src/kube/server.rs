@@ -2951,6 +2951,7 @@ fn uses_etcd_writer(req: &Req) -> bool {
         ["apis", "agent.litek8s.dev", _, "connect"]
         | ["api", _, "namespaces", _, "pods", _, "log" | "exec" | "attach" | "portforward" | "proxy", ..]
         | ["api", _, "namespaces", _, "services", _, "proxy", ..])
+        || matches!(segs.as_slice(), ["api", "v1", rest @ ..] if kubelet_pods_node(&req.method, rest).is_some())
 }
 
 /// Whether `/readyz` may advertise this frontend.
@@ -3303,6 +3304,12 @@ async fn ha_route(state: &Arc<ApiState>, cluster: &super::ha::Cluster, path: &st
         ["apis", group, _, rest @ ..] => (false, group, rest),
         _ => return Ok(None),
     };
+    if core && segs[1] == "v1" && let Some(node) = kubelet_pods_node(&req.method, rest) {
+        if !forwarded && !state.hub.is_connected(node) && let Some(addr) = state.node_server_addr(node) {
+            return state.forward_to(&addr, req, None, false).await.map(Some).map_err(|(e, _)| e);
+        }
+        return Ok(None);
+    }
     if let (true, ["namespaces", ns, "pods", name, sub, ..]) = (core, rest) {
         if matches!(*sub, "log" | "exec" | "attach" | "portforward" | "proxy") {
             let name = name.split(':').find(|p| !p.is_empty() && *p != "http" && *p != "https").unwrap_or_default();
@@ -3633,6 +3640,37 @@ fn validate_token_request(obj: &Value, namespace: &str, account: &str, expiratio
     Err(token_request_invalid("", "spec.expirationSeconds", &format!("Invalid value: {expiration}: {message}")))
 }
 
+/// Only the kubelet's read-only Pod inventory is available through the node
+/// proxy. Never interpret user input as a URL, alternate port or scheme.
+fn kubelet_pods_node<'a>(method: &Method, rest: &[&'a str]) -> Option<&'a str> {
+    let ["nodes", id, "proxy", "pods"] = rest else { return None };
+    let node = id.strip_suffix(":10250").unwrap_or(id);
+    (method == Method::GET && super::cel::lib::is_dns1123_subdomain(node).is_empty()).then_some(node)
+}
+
+async fn kubelet_pods(state: &ApiState, node: &str) -> Result<Response<Body>, ApiError> {
+    use super::agent::{hub::StreamEvent, protocol::{self, Message, KubeletPod}};
+
+    if state.get_object("", "nodes", "", node).is_none() {
+        return Err(ApiError::not_found_path());
+    }
+    let read = async {
+        let mut stream = state.hub.open_optional_stream(node, Some(protocol::KUBELET_PODS_FEATURE), |stream| {
+            Message::KubeletPods { stream }
+        }).await.ok()?;
+        let StreamEvent::Data { channel: 1, bytes } = stream.events.recv().await? else { return None };
+        if bytes.len() > protocol::MAX_KUBELET_PODS_BYTES {
+            return None;
+        }
+        let StreamEvent::Done { error: None, exit_code: None } = stream.events.recv().await? else { return None };
+        let pods = serde_json::from_slice::<Vec<KubeletPod>>(&bytes).ok()?;
+        (pods.len() <= protocol::MAX_KUBELET_PODS).then_some(pods)
+    };
+    let pods = tokio::time::timeout(std::time::Duration::from_secs(5), read).await.ok().flatten()
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "node agent Pod inventory unavailable"))?;
+    Ok(json_response(StatusCode::OK, &protocol::kubelet_pod_list(pods)))
+}
+
 async fn resource_request(
     state: &Arc<ApiState>,
     req: &Req,
@@ -3673,6 +3711,9 @@ async fn resource_request(
         return Box::pin(state.watch(&target.rt, ns, req, seat)).await;
     }
     if group.is_empty() {
+        if version == "v1" && let Some(node) = kubelet_pods_node(&req.method, rest) {
+            return kubelet_pods(state, node).await.map(|response| req.proxied(response));
+        }
         // `.../pods/<name>[:port]/proxy/<path>`: the rest of the URL is the
         // path on the pod, trailing slash included.
         let proxied = |tail: &[&str]| {
@@ -11574,11 +11615,13 @@ mod tests {
         let logs = writer_test_request(Method::GET, "/litek8s/v1/logs");
         let pod = writer_test_request(Method::GET, "/api/v1/namespaces/default/pods/web");
         let pod_log = writer_test_request(Method::GET, "/api/v1/namespaces/default/pods/web/log");
+        let node_pods = writer_test_request(Method::GET, "/api/v1/nodes/n1:10250/proxy/pods");
         let write = writer_test_request(Method::POST, "/api/v1/namespaces/default/configmaps");
         assert!(uses_etcd_writer(&metrics));
         assert!(!uses_etcd_writer(&logs), "log search is forwarded before the local observability route");
         assert!(!uses_etcd_writer(&pod));
         assert!(uses_etcd_writer(&pod_log));
+        assert!(uses_etcd_writer(&node_pods));
         assert!(uses_etcd_writer(&write));
         assert!(is_machine_report(&Method::GET, CPU_PATH));
         assert!(is_machine_report(&Method::GET, MEMORY_PATH));

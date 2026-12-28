@@ -111,7 +111,7 @@ fn subresources(rt: &ResourceType) -> Vec<&'static str> {
             "proxy",
             "resize",
         ]),
-        ("", "services") => subs.push("proxy"),
+        ("", "nodes" | "services") => subs.push("proxy"),
         ("", "namespaces") => subs.push("finalize"),
         ("certificates.k8s.io", "certificatesigningrequests") => subs.push("approval"),
         _ => {}
@@ -131,15 +131,17 @@ fn sub_kind(rt: &ResourceType, sub: &str) -> (String, String, String) {
         "exec" => other("", "v1", "PodExecOptions"),
         "portforward" => other("", "v1", "PodPortForwardOptions"),
         "proxy" if rt.plural == "pods" => other("", "v1", "PodProxyOptions"),
+        "proxy" if rt.plural == "nodes" => other("", "v1", "NodeProxyOptions"),
         "proxy" => other("", "v1", "ServiceProxyOptions"),
         _ => own,
     }
 }
 
-fn sub_verbs(sub: &str) -> Vec<&'static str> {
+fn sub_verbs(rt: &ResourceType, sub: &str) -> Vec<&'static str> {
     match sub {
         "eviction" | "binding" => vec!["create"],
         "attach" | "exec" | "portforward" => vec!["create", "get"],
+        "proxy" if rt.plural == "nodes" => vec!["get"],
         "proxy" => vec!["create", "delete", "get", "patch", "update"],
         "log" => vec!["get"],
         "finalize" => vec!["update"],
@@ -176,7 +178,7 @@ pub fn resource_list(registry: &Registry, group: &str, version: &str) -> Value {
                 "group": sub_group,
                 "version": sub_version,
                 "kind": kind,
-                "verbs": sub_verbs(sub),
+                "verbs": sub_verbs(&rt, sub),
             }));
         }
     }
@@ -259,7 +261,7 @@ fn local_resource(rt: &ResourceType) -> Value {
         .map(|sub| {
             let (sg, sv, sk) = sub_kind(rt, sub);
             let kind = json!({"group": sg, "version": sv, "kind": sk});
-            json!({"subresource": sub, "responseKind": kind, "verbs": sub_verbs(sub)})
+            json!({"subresource": sub, "responseKind": kind, "verbs": sub_verbs(rt, sub)})
         })
         .collect();
     let mut r = json!({
@@ -336,6 +338,19 @@ pub(crate) fn gv_path(group: &str, version: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kubelet_pod_proxy_discovery_is_read_only() {
+        let registry = Registry::with_builtins();
+        let list = resource_list(&registry, "", "v1");
+        let proxy = list["resources"].as_array().unwrap().iter().find(|r| r["name"] == "nodes/proxy").unwrap();
+        assert_eq!(proxy["kind"], "NodeProxyOptions");
+        assert_eq!(proxy["verbs"], json!(["get"]));
+        let node = local_resource(&registry.find("", "v1", "nodes").unwrap());
+        let proxy = node["subresources"].as_array().unwrap().iter().find(|s| s["subresource"] == "proxy").unwrap();
+        assert_eq!(proxy["responseKind"]["kind"], "NodeProxyOptions");
+        assert_eq!(proxy["verbs"], json!(["get"]));
+    }
 
     #[test]
     fn crd_discovery_hash_tracks_the_served_storage_version() -> anyhow::Result<()> {

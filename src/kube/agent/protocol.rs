@@ -30,6 +30,10 @@ pub const PROTOCOL_VERSION: &str = "litek8s-agent/v1";
 
 /// The agent answers [`Message::MachineReport`].
 pub const MACHINE_FEATURE: &str = "machine";
+/// A fixed read of the worker views on this connection's node.
+pub const KUBELET_PODS_FEATURE: &str = "kubelet-pods-v1";
+pub(crate) const MAX_KUBELET_PODS: usize = 4096;
+pub(crate) const MAX_KUBELET_PODS_BYTES: usize = 1024 * 1024;
 /// One bounded, sandbox-local application sample for a rollout.
 pub const ROLLOUT_SAMPLE_FEATURE: &str = "rollout-sample-v1";
 /// The agent sends [`Message::PodEvent`]s.
@@ -53,6 +57,25 @@ pub struct PodIdentity {
     pub namespace: String,
     pub name: String,
     pub uid: String,
+}
+
+/// The kubelet PodList deliberately contains only identity, IP and phase.
+/// The server decodes this schema before returning any agent-supplied data.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct KubeletPod {
+    pub metadata: PodIdentity,
+    pub status: KubeletPodStatus,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct KubeletPodStatus {
+    #[serde(rename = "podIP")]
+    pub pod_ip: Option<String>,
+    pub phase: String,
+}
+
+pub(crate) fn kubelet_pod_list(items: Vec<KubeletPod>) -> Value {
+    serde_json::json!({"kind": "PodList", "apiVersion": "v1", "items": items})
 }
 
 impl PodIdentity {
@@ -311,6 +334,9 @@ pub enum Message {
     /// `cpu`, `memory` or `disk`, the bodies of `/litek8s/v1/<what>`): one
     /// JSON document on the stream. Agents announce [`MACHINE_FEATURE`].
     MachineReport { stream: u32, what: String },
+    /// One JSON array of KubeletPod on stdout, followed by StreamDone.
+    /// No path, address, HTTP headers or credentials cross this boundary.
+    KubeletPods { stream: u32 },
     Resize { stream: u32, width: u16, height: u16 },
     /// The client went away: stop the stream.
     Cancel { stream: u32 },

@@ -254,7 +254,9 @@ pub fn attributes_of(method: &str, path: &str, query: &HashMap<String, String>) 
     if group.is_empty() && a.resource == "pods" && matches!(a.subresource.as_str(), "exec" | "attach" | "portforward") {
         verb = "create".into();
     }
-    if group.is_empty() && a.subresource == "proxy" && matches!(a.resource.as_str(), "pods" | "services" | "nodes") {
+    // A nodes/proxy resourceNames grant must match the literal request
+    // name, including any :port. Only dispatch may remove the kubelet port.
+    if group.is_empty() && a.subresource == "proxy" && matches!(a.resource.as_str(), "pods" | "services") {
         // `.../pods/<name>[:port]/proxy/...`: the verb follows the method.
         a.name = a.name.split(':').find(|p| !p.is_empty() && *p != "http" && *p != "https").unwrap_or_default().to_string();
     }

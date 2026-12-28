@@ -3913,9 +3913,17 @@ impl<R: PodRuntime> Worker<R> {
     }
 
     fn pod_view(&self) -> PodView {
+        // An already completed Pod adopted for logs has no live attempts
+        // from which to recompute its recorded terminal phase.
+        let phase = match (self.terminal, s(&self.pod, "/status/phase")) {
+            (true, "Succeeded") => "Succeeded",
+            (true, "Failed") => "Failed",
+            _ => self.phase(),
+        };
         PodView {
             namespace: self.ns.clone(),
             name: self.name.clone(),
+            phase,
             terminal: self.terminal,
             workload: super::pressure::Workload::of(&self.pod, self.volumes.as_ref()),
             labels: self

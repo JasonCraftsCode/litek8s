@@ -473,6 +473,7 @@ impl Link {
 pub(crate) struct PodView {
     pub namespace: String,
     pub name: String,
+    pub phase: &'static str,
     pub terminal: bool,
     workload: pressure::Workload,
     pub ip: Option<String>,
@@ -1301,6 +1302,7 @@ impl<R: PodRuntime> Agent<R> {
         }
         features.extend([
             protocol::MACHINE_FEATURE,
+            protocol::KUBELET_PODS_FEATURE,
             protocol::POD_EVENTS_FEATURE,
             protocol::LOAD_BALANCER_OWNER_FEATURE,
             protocol::VOLUME_RECLAIM_FEATURE,
@@ -1670,6 +1672,9 @@ impl<R: PodRuntime> Agent<R> {
             }
             Message::MachineReport { stream, what } => {
                 self.spawn_stream(link, stream, move |agent, link, _input| obs::machine_report(agent, link, stream, what));
+            }
+            Message::KubeletPods { stream } => {
+                self.spawn_stream(link, stream, move |agent, link, _| kubelet::pods_stream(agent, link, stream));
             }
             Message::RolloutSample { stream, pod_uid, port, signal } => {
                 self.spawn_stream(link, stream, move |agent, link, _| obs::rollout_sample(agent, link, stream, pod_uid, port, signal));

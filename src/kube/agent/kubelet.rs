@@ -18,6 +18,7 @@ use sysinfo::System;
 use tokio_rustls::TlsAcceptor;
 
 use super::Agent;
+use super::protocol::{self, Frame, KubeletPod, KubeletPodStatus, MAX_KUBELET_PODS, MAX_KUBELET_PODS_BYTES, PodIdentity};
 use super::runtime::PodRuntime;
 
 pub(crate) const PORT: u16 = 10250;
@@ -155,17 +156,38 @@ async fn handle<R: PodRuntime, B>(agent: Arc<Agent<R>>, req: Request<B>) -> Resp
         "/healthz" => "ok".into(),
         "/metrics" => kubelet_metrics(&agent),
         "/metrics/resource" => resource_metrics(&agent).await,
-        "/pods" => {
-            let views = agent.views.lock().unwrap().clone();
-            let items: Vec<_> = views
-                .iter()
-                .map(|(uid, v)| json!({"metadata": {"name": v.name, "namespace": v.namespace, "uid": uid}, "status": {"podIP": v.ip}}))
-                .collect();
-            json!({"kind": "PodList", "apiVersion": "v1", "items": items}).to_string()
-        }
+        "/pods" => match pod_views(&agent) {
+            Some(items) => protocol::kubelet_pod_list(items).to_string(),
+            None => return text(StatusCode::SERVICE_UNAVAILABLE, "text/plain", "pod inventory too large".into()),
+        },
         _ => unreachable!("checked kubelet path"),
     };
     text(StatusCode::OK, content_type, body)
+}
+
+fn pod_views<R: PodRuntime>(agent: &Agent<R>) -> Option<Vec<KubeletPod>> {
+    let views = agent.views.lock().unwrap();
+    if views.len() > MAX_KUBELET_PODS {
+        return None;
+    }
+    let mut budget = MAX_KUBELET_PODS_BYTES;
+    views.iter().map(|(uid, v)| {
+        budget = budget.checked_sub(uid.len() + v.name.len() + v.namespace.len() + v.ip.as_ref().map_or(0, String::len))?;
+        Some(KubeletPod {
+            metadata: PodIdentity { uid: uid.clone(), name: v.name.clone(), namespace: v.namespace.clone() },
+            status: KubeletPodStatus { pod_ip: v.ip.clone(), phase: v.phase.into() },
+        })
+    }).collect()
+}
+
+pub(super) async fn pods_stream<R: PodRuntime>(agent: Arc<Agent<R>>, link: Arc<super::Link>, stream: u32) {
+    let data = pod_views(&agent).and_then(|pods| serde_json::to_vec(&pods).ok());
+    let Some(data) = data.filter(|v| v.len() <= MAX_KUBELET_PODS_BYTES) else {
+        return super::finish(&link, stream, None, Some("pod inventory too large".into())).await;
+    };
+    if link.tx.send(Frame::Data { stream, channel: 1, bytes: data.into() }).await.is_ok() {
+        super::finish(&link, stream, None, None).await;
+    }
 }
 
 /// Node identity and the number of Pods with a live sandbox on this agent.
@@ -266,6 +288,132 @@ fn grant_token(api: &crate::kube::server::ApiState, name: &str, verb: &str, reso
         "subjects": [{"kind": "ServiceAccount", "namespace": "default", "name": name}]
     }))?;
     Ok(api.mint_token("default", name, vec![], 600, None)?.0)
+}
+
+#[tokio::test]
+async fn kubelet_pod_proxy_authorizes_the_exact_node_and_port() -> anyhow::Result<()> {
+    use crate::kube::{authn, rbac, server::ApiState};
+
+    let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+    api.set_authorization_mode(rbac::Mode::Rbac);
+    let api = Arc::new(api);
+    let proxy = grant_token(&api, "proxy", "get", "nodes/proxy", "n1:10250")?;
+    let bare = grant_token(&api, "bare", "get", "nodes/proxy", "n1")?;
+    let direct = grant_token(&api, "direct", "get", "nodes/pods", "n1:10250")?;
+    let node = grant_token(&api, "node", "get", "nodes", "n1:10250")?;
+    for (token, target, allowed) in [
+        (&proxy, "n1:10250", true), (&proxy, "n2:10250", false), (&proxy, "n1", false),
+        (&bare, "n1", true), (&bare, "n1:10250", false),
+        (&direct, "n1:10250", false), (&node, "n1:10250", false),
+    ] {
+        let path = format!("/api/v1/nodes/{target}/proxy/pods");
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(hyper::header::AUTHORIZATION, format!("Bearer {token}").parse()?);
+        let result = authn::check(&api, &hyper::Method::GET, &path, &Default::default(), &headers, &Default::default(), None).await;
+        assert_eq!(result.err().map(|e| e.code), (!allowed).then_some(StatusCode::FORBIDDEN), "{target}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn kubelet_pod_proxy_reports_worker_phase_during_pre_stop() -> anyhow::Result<()> {
+    use crate::kube::server::{Req, route};
+    use super::podcert_e2e::{connected_agent, eventually};
+    use http_body_util::BodyExt;
+    use hyper::Method;
+    use serde_json::Value;
+
+    let root = tempfile::tempdir()?;
+    let (api, agent) = connected_agent(root.path()).await;
+    // Only the agent has these Pods. The hookless sibling confirms that
+    // teardown has started while the main process remains in preStop.
+    let mut pod = json!({
+        "metadata": {"name": "draining", "namespace": "default", "uid": "running"},
+        "spec": {"containers": [
+            {"name": "app", "image": "cached:test", "lifecycle": {"preStop": {"sleep": {"seconds": 60}}}},
+            {"name": "short", "image": "cached:test"}
+        ]}
+    });
+    agent.upsert(pod.clone());
+    agent.upsert(json!({
+        "metadata": {"name": "waiting", "namespace": "default", "uid": "pending"},
+        "spec": {"containers": [{"name": "app", "image": "missing:test", "imagePullPolicy": "Never"}]}
+    }));
+    eventually("the running and waiting workers", || {
+        let views = agent.views.lock().unwrap();
+        (views.contains_key("pending") && views.get("running")?.containers.values().filter(|(id, _)| id.is_some()).count() == 2).then_some(())
+    }).await;
+    pod["metadata"]["deletionTimestamp"] = json!(chrono::Utc::now().to_rfc3339());
+    agent.upsert(pod);
+    eventually("the hookless sibling to stop", || (agent.runtime().stops.lock().unwrap().len() == 1).then_some(())).await;
+    let token = grant_token(&api, "kubelet", "get", "nodes/pods", "n1")?;
+    let direct = Request::builder().uri("/pods").header(hyper::header::AUTHORIZATION, format!("Bearer {token}")).body(())?;
+    let direct = handle(agent.clone(), direct).await;
+    assert_eq!(direct.status(), StatusCode::OK);
+    let direct: Value = serde_json::from_slice(&direct.into_body().collect().await?.to_bytes())?;
+    let request = Req::for_test(Method::GET, "", "", b"");
+    for path in ["/api/v1/nodes/n1:10250/proxy/pods", "/api/v1/nodes/n1/proxy/pods"] {
+        let response = route(&api, path, &request, None).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let list: Value = serde_json::from_slice(&body)?;
+        assert_eq!(list["kind"], "PodList");
+        assert_eq!(list["apiVersion"], "v1");
+        assert_eq!(list, direct);
+        let items = list["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        for (id, phase) in [("running", "Running"), ("pending", "Pending")] {
+            let item = items.iter().find(|p| p["metadata"]["uid"] == id).unwrap();
+            assert_eq!(item["status"]["phase"], phase);
+            assert!(item.get("spec").is_none());
+        }
+    }
+    for path in [
+        "/api/v2/nodes/n1/proxy/pods",
+        "/api/v1/nodes/n1:10255/proxy/pods", "/api/v1/nodes/https:n1:10250/proxy/pods",
+        "/api/v1/nodes/n1/proxy/pods/other", "/api/v1/nodes/n1/proxy/metrics",
+    ] {
+        assert!(route(&api, path, &request, None).await.is_err(), "{path}");
+    }
+    let post = Req::for_test(Method::POST, "", "", b"");
+    assert!(route(&api, "/api/v1/nodes/n1/proxy/pods", &post, None).await.is_err());
+    agent.tell("running", super::pod::PodMsg::Delete { force: true });
+    agent.tell("pending", super::pod::PodMsg::Delete { force: true });
+    eventually("both workers to exit", || agent.views.lock().unwrap().is_empty().then_some(())).await;
+    agent.views.lock().unwrap().insert("oversized".into(), super::PodView {
+        name: "x".repeat(MAX_KUBELET_PODS_BYTES), ..Default::default()
+    });
+    let response = route(&api, "/api/v1/nodes/n1/proxy/pods", &request, None).await;
+    assert_eq!(response.err().unwrap().code, StatusCode::SERVICE_UNAVAILABLE);
+    Ok(())
+}
+
+#[tokio::test]
+async fn kubelet_pod_proxy_requires_the_requested_agents_capability() -> anyhow::Result<()> {
+    use crate::kube::server::{Req, route};
+    use super::hub::AgentHub;
+    use super::protocol::{Message, write_frame};
+
+    let root = tempfile::tempdir()?;
+    let (api, _connected) = super::podcert_e2e::connected_agent(root.path()).await;
+    let request = Req::for_test(hyper::Method::GET, "", "", b"");
+    let (mut old, server) = tokio::io::duplex(8192);
+    let task = tokio::spawn(AgentHub::serve_agent(api.clone(), server, "10.0.0.1".into(), 6443, None));
+    write_frame(&mut old, &Frame::Control(Message::Hello {
+        node: json!({"metadata": {"name": "old"}}), features: vec![],
+    })).await?;
+    super::podcert_e2e::eventually("legacy agent connection", || api.hub.is_connected("old").then_some(())).await;
+    api.create_object("", "nodes", None, json!({"metadata": {"name": "offline"}}))?;
+    for (name, code) in [
+        ("missing", StatusCode::NOT_FOUND), ("old", StatusCode::SERVICE_UNAVAILABLE), ("offline", StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let path = format!("/api/v1/nodes/{name}:10250/proxy/pods");
+        let response = route(&api, &path, &request, None).await;
+        assert_eq!(response.err().unwrap().code, code, "{name}");
+    }
+    assert_eq!(api.hub.stream_count(), 0);
+    task.abort();
+    Ok(())
 }
 
 #[tokio::test]
