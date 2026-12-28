@@ -1,9 +1,9 @@
 name: actors
 on:
   pull_request:
-    paths: ['extensions/actors/**', 'docs/specs/17*.json', '.github/workflows/actors.yml']
+    paths: ['extensions/actors/**', 'docs/specs/17*.json', 'docs/specs/17*.yaml', '.github/workflows/actors.yml']
   push:
-    paths: ['extensions/actors/**', 'docs/specs/17*.json', '.github/workflows/actors.yml']
+    paths: ['extensions/actors/**', 'docs/specs/17*.json', 'docs/specs/17*.yaml', '.github/workflows/actors.yml']
     tags: ['actors-v*']
   workflow_dispatch:
 
@@ -77,7 +77,7 @@ jobs:
           esac
           mkdir -p dist
           bin="dist/litek8s-actors-linux-$arch"
-          for program in litek8s-actors site-verifier helm-adapter; do
+          for program in litek8s-actors site-verifier helm-adapter notify timeline; do
             artifact="dist/$program-linux-$arch"
             cp "target/$CARGO_BUILD_TARGET/release/$program" "$artifact"
             readelf -l "$artifact" > "$RUNNER_TEMP/$program.elf"

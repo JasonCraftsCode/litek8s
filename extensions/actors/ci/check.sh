@@ -26,7 +26,7 @@ if len(report["harness"]["results"]) != 22 or report["pilot"]["liveExecution"] i
     raise SystemExit("harness or pilot rehearsal incomplete")
 PY
 python3 -m unittest discover -s tests/site -v
-binary=$(cargo build --locked --bin litek8s-actors --message-format=json | python3 -c '
+binary=$(cargo build --locked --bins --message-format=json | python3 -c '
 import json,sys
 artifacts = [json.loads(line) for line in sys.stdin]
 [executable] = [a["executable"] for a in artifacts if a.get("executable") and a.get("target",{}).get("name") == "litek8s-actors"]
@@ -35,3 +35,4 @@ python3 tests/site/management.py "$binary"
 python3 -IB tests/site/saas.py "$binary"
 python3 -IB tests/site/lifecycle.py "$binary"
 python3 -IB tests/site/callback.py "$binary"
+python3 -IB tests/site/oversight.py --binary "$binary"
