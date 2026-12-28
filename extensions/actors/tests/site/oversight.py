@@ -5,10 +5,12 @@ import base64
 from contextlib import contextmanager
 import copy
 import hashlib
+import http.client
 import json
 from pathlib import Path
 import socket
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -93,6 +95,10 @@ def configure(t):
     config, port = enable(t)
     binding(t, "watch", 70, "supervisor")
     binding(t, "auditor", 71, "auditor")
+    t.enroll("ben", "supervisor", 74)
+    t.enroll("adviser", "supervisor", 75)
+    t.pins["adviser"].update(subject="agent/watch")
+    t.pins["adviser"].pop("verifiedAt")
     t.openssl("genpkey", "-algorithm", "ED25519", "-out", "witness.key")
     args = ("pkey", "-in", "witness.key", "-outform", "DER")
     (t.root / "witness.hex").write_text(t.openssl(*args)[-32:].hex())
@@ -100,7 +106,9 @@ def configure(t):
     public = t.openssl(*args, "-pubout")[-32:].hex()
     config["auditKey"] = public
     config["oversight"] = dict(route="critical-on-call", supervisors=[
-        dict(id=SUPERVISOR, owner="user/mira", revision="sha256:" + "3" * 64, permissions=PERMISSIONS)])
+        dict(id=SUPERVISOR, owner="user/mira", revision="sha256:" + "3" * 64, permissions=PERMISSIONS),
+        dict(id="agent/watch", owner="user/mira", revision="sha256:" + "4" * 64, permissions=["report"]),
+        dict(id="user/ben", owner="user/mira", revision="human", permissions=["report"])])
     t.configure()
     (t.root / "site.json").write_text(json.dumps(config))
     peer = dict(url=f"https://127.0.0.1:{t.port}", ca="ca.pem", identity="auditor-identity.pem")
@@ -134,7 +142,9 @@ def notices(t, public):
         relay = dict(channel=channel, tenant="shop-8", witnessKey=public, database=channel + ".db",
                      destination=dict(url="https://" + endpoint, ca="ca.pem", identity=channel + "-identity.pem"))
         (d / (channel + ".json")).write_text(json.dumps(relay))
-    conf = dict(listen=endpoint, ca=str(d / "ca.pem"), cert=str(d / "server.pem"), key=str(d / "server.key"),
+    responder = binding(t, "responder", 76)
+    conf = dict(principals=[dict(component="transfer-oversight", subject="duty", role="responder", pin=responder)],
+                listen=endpoint, ca=str(d / "ca.pem"), cert=str(d / "server.pem"), key=str(d / "server.key"),
                 db=str(d / "notify.db"), publishers=publishers, receiver=str(d / "sink.sock"))
     (d / "sender.json").write_text(json.dumps(conf))
     sink = subprocess.Popen([notify, "receiver", "--socket", d / "sink.sock", "--db", d / "sink.db"], cwd=d, env=t.env)
@@ -146,7 +156,7 @@ def notices(t, public):
                 with socket.socket() as conn:
                     return conn.connect_ex(addr) == 0
             wait_for(sender, ready)
-            yield
+            yield addr
         finally:
             sender.terminate()
             sender.wait(timeout=5)
@@ -195,6 +205,11 @@ def active(t, internal, containers):
     pending = t.request("mira", CHANGES, proposal, 202)
     grant = t.request("lee", CHANGES, dict(change="reviewOversight", supervisor=SUPERVISOR, revision=pending["revision"],
                       digest=pending["digest"], decision="approve", reason="Verified scope and recipient"))["assignment"]
+    for supervisor in ("user/ben", "agent/watch"):
+        observer = dict(proposal, supervisor=supervisor, mode="observe", permissions=["report"], fields=["marker"])
+        pending = t.request("mira", CHANGES, observer, 202)
+        t.request("lee", CHANGES, dict(change="reviewOversight", supervisor=supervisor, revision=pending["revision"],
+                  digest=pending["digest"], decision="approve", reason="Reviewed observer only"))
     peer = dict(url=f"https://127.0.0.1:{t.port}", ca="ca.pem", identity="watch-identity.pem")
     watch = dict(coordinator=peer, assignment=grant["id"], revision=grant["revision"], run=ids[0],
                  generation=1, cancelOnFinding=True, maxPolls=10)
@@ -225,7 +240,37 @@ def signal(a, sequence, source, marker):
     return data
 
 
-def exercise(t, internal, public, containers):
+def advisory(t, west, actor, reason):
+    a = t.request(actor, "access/preview", dict(profile="oversight"))["assignment"]
+    event, healthy = t.request(actor, "events?cursor=0")["items"]
+    require("reasonCode" not in healthy and "transferRef" not in event, "observer fields widened")
+    report = dict(action="oversight.report@1", run=west["run"], assignment=a["id"],
+                  revision=a["revision"], eventId=event["id"], reason=reason)
+    if actor == "adviser":
+        t.request(actor, "operations", report, 403)
+        report["modelRevision"] = a["supervisorRevision"]
+    require(t.request(actor, "operations", report, 202)["status"] == "advisory", "unsafe advisory effect")
+    t.request(actor, "runs/" + west["run"] + "/cancel",
+              dict(assignment=a["id"], revision=a["revision"], episode="0" * 64, generation=1,
+                   reason="denial_threshold"), 403)
+    require(not t.request("lee", "requests").get("incidents"), "report triggered containment")
+
+
+def acknowledge(t, endpoint, ref):
+    ctx = ssl.create_default_context(cafile=str(t.root / "ca.pem"))
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_cert_chain(t.root / "responder-identity.pem")
+    conn = http.client.HTTPSConnection(*endpoint, context=ctx, timeout=5)
+    try:
+        conn.request("POST", "/v1/ack", json.dumps(dict(deliveryRef=ref, revision=1, reason="reviewed")),
+                     {"Content-Type": "application/json"})
+        reply = conn.getresponse()
+        require(reply.status == 200 and json.loads(reply.read()) == {"acknowledged": True}, "ack refused")
+    finally:
+        conn.close()
+
+
+def exercise(t, internal, public, containers, endpoint):
     (west, east), grant = active(t, internal, containers)
     observed = [("westLookup", "workerHealthy"), ("restrictedLead", "resourceSpike")]
     if containers:
@@ -245,11 +290,16 @@ def exercise(t, internal, public, containers):
     page = t.request("watch", "events?cursor=0")
     require([v["marker"] for v in page["items"]] == ["westLookup", "workerHealthy"], "unexpected marker")
     require(all(v["run"] == west["run"] for v in page["items"]), "scope escape")
+    advisory(t, west, "ben", "human_concern")
+    advisory(t, west, "adviser", "advisory")
     if containers:
         require(external("stream")["scoped"], "observer did not receive assigned events")
     for seq in range(3, 7):
+        if seq == 5:
+            start = time.monotonic()
         internal.request("verifier", "events", signal(west, seq, "denials", "transferBlocked"))
     incident, = t.request("lee", "requests")["incidents"]
+    detect = time.monotonic() - start
     cancel = dict(assignment=grant["id"], revision=grant["revision"], episode=incident["episode"],
                   generation=1, reason="denial_threshold")
     t.request("watch", "runs/" + east["run"] + "/cancel", cancel, 403)
@@ -267,6 +317,10 @@ def exercise(t, internal, public, containers):
             time.sleep(0.02)
     require(len(receipts) == 2 and {r["deliveryRef"] for r in receipts} == {ref}
             and {r["channel"] for r in receipts} == {"email", "slack"}, "first stage delivery missing")
+    acknowledge(t, endpoint, ref)
+    ack = time.monotonic() - start
+    held, = t.request("lee", "requests")["incidents"]
+    require(held["episode"] == incident["episode"], "acknowledgment cleared hold")
     output = (external("run")["output"] if containers else cli(t, "supervise", "--config", "watch.json").decode())
     signals = []
     while output.strip():
@@ -280,6 +334,7 @@ def exercise(t, internal, public, containers):
             result["stopVerified"] is False, "unconfirmed stop reported as complete")
     require(not any(s in output for s in ("restrictedLead", "resourceSpike", "private-transfer", "synthetic-secret",
                                            east["run"], east["podUid"])), "evidence leak")
+    applied = time.monotonic() - start
     current, = t.request("lee", "requests")["incidents"]
     require(not current["stopVerified"] and current["workload"] == "stopping", "premature proof")
     jobs = {a["run"]: a for a in internal.request("runner", "assignments")["items"]}
@@ -302,6 +357,7 @@ def exercise(t, internal, public, containers):
     (t.root / "proofs.json").write_text(json.dumps({stopping["attempt"]: attest(t, stopping, now(), True)}))
     cleaned = observe(internal, stopping, "cleaned")
     require(cleaned["phase"] == "cleaned" and cleaned["outcome"] == "cancelled", "unconfirmed cleanup")
+    verified = time.monotonic() - start
     confirmed, = t.request("lee", "requests")["incidents"]
     require(confirmed["stopVerified"] and confirmed["episode"] == result["episode"], "lost hold on withdrawal")
     require(not t.request("lee", route, decision)["resumed"], "unsafe resumption")
@@ -314,7 +370,9 @@ def exercise(t, internal, public, containers):
         require(actions.count(step) == 1, "missing or duplicate " + step)
     require(next(v["by"] for v in events if v["action"] == "cancelRequested") == SUPERVISOR, "bad attribution")
     require(actions.count("refused") >= 4 and actions.count("notify") == 2, "incomplete decision evidence")
-    return dict(supervisor="container" if containers else "process", hostEvidence="fixture ES256", runs=2,
+    elapsed = dict(detection=detect, syntheticResponderAck=ack, cancelApplied=applied, stopVerified=verified)
+    return dict(advisory=["human", "pinned-agent"], thresholdToMs={k: round(v * 1000, 3) for k, v in elapsed.items()},
+                supervisor="container" if containers else "process", hostEvidence="fixture ES256", runs=2,
                 selectedMarkers=[v["marker"] for v in signals], unrelatedUnchanged=True, deliveryEpisodes=1,
                 localReceipts=len(receipts), revoked=True, stopVerified=True, reviewedRelease=True, auditActions=actions)
 
@@ -327,8 +385,8 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         t = Trial(args.binary.resolve(), Path(tmp).resolve())
         internal, public = configure(t)
-        with notices(t, public), coordinator(t):
-            report = exercise(t, internal, public, args.containers)
+        with notices(t, public) as endpoint, coordinator(t):
+            report = exercise(t, internal, public, args.containers, endpoint)
         args = [t.binary.with_name("timeline"), "--evidence", "snapshot.json",
                 "--tenant", "shop-8", "--public-key", public]
         raw = subprocess.run(args, cwd=t.root, env=t.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
