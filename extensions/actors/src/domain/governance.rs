@@ -572,6 +572,10 @@ impl Authority {
     pub(crate) fn governance_basis(&self, generation: i64) -> Result<String> {
         let mut snapshot = self.clone();
         snapshot.governance.pending = None;
+        // Separate monitoring assignments and external observation counters
+        // cannot grant inventory rights or veto an unrelated grant review.
+        snapshot.oversight.clear();
+        snapshot.external_grants.clear();
         // Key rotation and a renewed timestamp alone do not change the
         // persons, membership or approval rights under review.
         if let Some(pin) = snapshot.issuer_snapshot.as_mut() {

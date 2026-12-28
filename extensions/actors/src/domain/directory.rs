@@ -219,6 +219,7 @@ impl SiteDirectory {
             scope: Some(scope),
             issuer_snapshot: None,
             external_grants: Map::new(),
+            oversight: Map::new(),
         };
         a.catalog_probe()?.validate()?;
         Ok(a)

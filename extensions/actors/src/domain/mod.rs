@@ -2,6 +2,7 @@
 //! its own invocation scope, execution grant, reviewer and result projection.
 pub(crate) mod directory;
 pub(crate) mod governance;
+pub mod oversight;
 use crate::{
     contract::{Proposal, digest},
     policy::{Catalog, Engine, Evidence, Prepared, Reason, combine},
@@ -241,6 +242,8 @@ pub struct Authority {
     pub(crate) issuer_snapshot: Option<directory::IssuerSnapshot>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub(crate) external_grants: Map<String, directory::ExternalGrant>,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub(crate) oversight: Map<String, oversight::Record>,
 }
 impl Authority {
     pub fn fixture(f: &Value, engine: Engine) -> Result<Self> {
@@ -329,6 +332,7 @@ impl Authority {
             scope: None,
             issuer_snapshot: None,
             external_grants: Map::new(),
+            oversight: Map::new(),
         })
     }
     pub fn person<'a>(&'a self, id: &'a str) -> &'a str {
