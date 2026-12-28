@@ -16,8 +16,7 @@
         "properties": {
           "requestKey": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 128
+            "pattern": "^[A-Za-z0-9._-]{1,128}$"
           },
           "action": {
             "type": "string",
@@ -32,8 +31,7 @@
             "properties": {
               "order": {
                 "type": "string",
-                "minLength": 1,
-                "maxLength": 128
+                "pattern": "^[A-Za-z0-9._-]{1,128}$"
               },
               "revision": {
                 "type": "integer",
@@ -60,8 +58,7 @@
             "properties": {
               "sku": {
                 "type": "string",
-                "minLength": 1,
-                "maxLength": 128
+                "pattern": "^[A-Za-z0-9._-]{1,128}$"
               },
               "quantity": {
                 "type": "integer",
@@ -80,8 +77,7 @@
             "properties": {
               "id": {
                 "type": "string",
-                "minLength": 1,
-                "maxLength": 128
+                "pattern": "^[A-Za-z0-9._-]{1,128}$"
               },
               "revision": {
                 "type": "integer",
@@ -228,8 +224,7 @@
           },
           "receiptId": {
             "type": "string",
-            "minLength": 1,
-            "maxLength": 128
+            "pattern": "^[A-Za-z0-9_-]{1,128}$"
           },
           "quantity": {
             "type": "integer",
@@ -480,6 +475,283 @@
           "depth",
           "deadline"
         ]
+      },
+      "Invitation": {
+        "type": "object",
+        "properties": {
+          "subject": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "subject"
+        ]
+      },
+      "InvitationAcceptance": {
+        "type": "object",
+        "properties": {
+          "token": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "token"
+        ]
+      },
+      "ActorChange": {
+        "type": "object",
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "change": {
+            "type": "string",
+            "enum": [
+              "suspend",
+              "revoke"
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "revision",
+          "change"
+        ]
+      },
+      "Correction": {
+        "type": "object",
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "proposal": {
+            "$ref": "#/components/schemas/Proposal"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "revision",
+          "proposal"
+        ]
+      },
+      "Readiness": {
+        "type": "object",
+        "properties": {
+          "projection": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16384
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "projection"
+        ]
+      },
+      "Claim": {
+        "type": "object",
+        "properties": {
+          "assertion": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 16384
+          },
+          "attempt": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,128}$"
+          },
+          "operationId": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_-]{1,128}$"
+          },
+          "proposal": {
+            "$ref": "#/components/schemas/Proposal"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "assertion",
+          "attempt",
+          "operationId",
+          "proposal"
+        ]
+      },
+      "Environment": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "profile"
+        ],
+        "properties": {
+          "profile": {
+            "type": "string",
+            "enum": [
+              "action",
+              "review",
+              "test",
+              "plugin"
+            ]
+          },
+          "harness": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        }
+      },
+      "Observation": {
+        "type": "object",
+        "properties": {
+          "generation": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "observedAt": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "event": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "registered"
+                    ]
+                  },
+                  "jobUid": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "accountUid": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "type",
+                  "jobUid",
+                  "accountUid"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "running"
+                    ]
+                  },
+                  "podName": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "podUid": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  },
+                  "guardExpiry": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 9007199254740991
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "type",
+                  "podName",
+                  "podUid",
+                  "guardExpiry"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "exited"
+                    ]
+                  },
+                  "success": {
+                    "type": "boolean"
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "type",
+                  "success"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "fence",
+                      "cleaned",
+                      "starting"
+                    ]
+                  }
+                },
+                "additionalProperties": false,
+                "required": [
+                  "type"
+                ]
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "generation",
+          "revision",
+          "observedAt",
+          "event"
+        ]
+      },
+      "Preview": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/Proposal"
+          },
+          {
+            "$ref": "#/components/schemas/Environment"
+          }
+        ]
       }
     },
     "securitySchemes": {
@@ -623,8 +895,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "minLength": 1,
-              "maxLength": 128
+              "pattern": "^[A-Za-z0-9_-]{1,128}$"
             }
           }
         ]
@@ -685,7 +956,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "$ref": "#/components/schemas/ActorChange"
               }
             }
           }
@@ -697,8 +968,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "minLength": 1,
-              "maxLength": 128
+              "pattern": "^[A-Za-z0-9_-]{1,128}$"
             }
           }
         ]
@@ -708,10 +978,48 @@
       "post": {
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Operation"
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "profile",
+                        "decision",
+                        "reason"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
           },
           "202": {
-            "description": "Pending"
+            "description": "Pending",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Operation"
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "profile",
+                        "decision",
+                        "reason"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
           },
           "403": {
             "description": "Denied",
@@ -759,7 +1067,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/Proposal"
+                "$ref": "#/components/schemas/Preview"
               }
             }
           }
@@ -770,10 +1078,24 @@
       "post": {
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
           },
           "202": {
-            "description": "Pending"
+            "description": "Pending",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
           },
           "403": {
             "description": "Denied",
@@ -832,10 +1154,24 @@
       "get": {
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
           },
           "202": {
-            "description": "Pending"
+            "description": "Pending",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
           },
           "403": {
             "description": "Denied",
@@ -885,8 +1221,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "minLength": 1,
-              "maxLength": 128
+              "pattern": "^[A-Za-z0-9_-]{1,128}$"
             }
           }
         ]
@@ -896,10 +1231,24 @@
       "post": {
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
           },
           "202": {
-            "description": "Pending"
+            "description": "Pending",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
           },
           "403": {
             "description": "Denied",
@@ -958,10 +1307,24 @@
       "get": {
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
           },
           "202": {
-            "description": "Pending"
+            "description": "Pending",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
           },
           "403": {
             "description": "Denied",
@@ -1011,8 +1374,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "minLength": 1,
-              "maxLength": 128
+              "pattern": "^[A-Za-z0-9_-]{1,128}$"
             }
           }
         ]
@@ -1085,8 +1447,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "minLength": 1,
-              "maxLength": 128
+              "pattern": "^[A-Za-z0-9_-]{1,128}$"
             }
           }
         ]
@@ -1148,10 +1509,24 @@
       "get": {
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
           },
           "202": {
-            "description": "Pending"
+            "description": "Pending",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
           },
           "403": {
             "description": "Denied",
@@ -1201,8 +1576,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "minLength": 1,
-              "maxLength": 128
+              "pattern": "^[A-Za-z0-9_-]{1,128}$"
             }
           }
         ]
@@ -1212,10 +1586,24 @@
       "post": {
         "responses": {
           "200": {
-            "description": "Success"
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
           },
           "202": {
-            "description": "Pending"
+            "description": "Pending",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
           },
           "403": {
             "description": "Denied",
@@ -1275,8 +1663,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "minLength": 1,
-              "maxLength": 128
+              "pattern": "^[A-Za-z0-9_-]{1,128}$"
             }
           }
         ]
@@ -1331,7 +1718,8 @@
               }
             }
           }
-        }
+        },
+        "x-listener": "internal"
       }
     },
     "/attempts/{id}/observations": {
@@ -1389,7 +1777,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "$ref": "#/components/schemas/Observation"
               }
             }
           }
@@ -1401,11 +1789,11 @@
             "required": true,
             "schema": {
               "type": "string",
-              "minLength": 1,
-              "maxLength": 128
+              "pattern": "^[A-Za-z0-9_-]{1,128}$"
             }
           }
-        ]
+        ],
+        "x-listener": "internal"
       }
     },
     "/operations/{id}/claim": {
@@ -1463,7 +1851,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "$ref": "#/components/schemas/Claim"
               }
             }
           }
@@ -1475,11 +1863,11 @@
             "required": true,
             "schema": {
               "type": "string",
-              "minLength": 1,
-              "maxLength": 128
+              "pattern": "^[A-Za-z0-9_-]{1,128}$"
             }
           }
-        ]
+        ],
+        "x-listener": "internal"
       }
     },
     "/operations/{id}/receipts": {
@@ -1549,11 +1937,11 @@
             "required": true,
             "schema": {
               "type": "string",
-              "minLength": 1,
-              "maxLength": 128
+              "pattern": "^[A-Za-z0-9_-]{1,128}$"
             }
           }
-        ]
+        ],
+        "x-listener": "internal"
       }
     },
     "/operations/{id}/close": {
@@ -1623,8 +2011,7 @@
             "required": true,
             "schema": {
               "type": "string",
-              "minLength": 1,
-              "maxLength": 128
+              "pattern": "^[A-Za-z0-9_-]{1,128}$"
             }
           }
         ]
@@ -1679,7 +2066,17 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ]
       }
     },
     "/integrations": {
@@ -1789,7 +2186,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "$ref": "#/components/schemas/Invitation"
               }
             }
           }
@@ -1851,11 +2248,172 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "$ref": "#/components/schemas/InvitationAcceptance"
               }
             }
           }
         }
+      }
+    },
+    "/attempts/{id}/readiness": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "202": {
+            "description": "Pending"
+          },
+          "403": {
+            "description": "Denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Limit reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Readiness"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,128}$"
+            }
+          }
+        ],
+        "x-listener": "internal"
+      }
+    },
+    "/requests/{id}/correct": {
+      "post": {
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Pending",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Limit reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Correction"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,128}$"
+            }
+          }
+        ]
       }
     }
   }

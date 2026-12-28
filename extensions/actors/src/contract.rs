@@ -113,6 +113,7 @@ pub fn verify_cases(raw: &str) -> Result<Value> {
     );
     for (name, data) in [
         ("17-actor-cases.json", raw),
+        ("openapi.json", OPENAPI),
         (
             "17-harness-cases.json",
             include_str!("../contract/17-harness-cases.json"),
@@ -141,6 +142,38 @@ pub fn verify_cases(raw: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn all_schema_references_resolve_and_every_post_has_a_typed_body() -> Result<()> {
+        let api: Value = serde_json::from_str(OPENAPI)?;
+        fn verify(api: &Value, item: &Value) {
+            if let Some(reference) = item.get("$ref").and_then(Value::as_str) {
+                assert!(
+                    api.pointer(reference.strip_prefix('#').unwrap()).is_some(),
+                    "{reference}"
+                );
+            }
+            if let Some(map) = item.as_object() {
+                for value in map.values() {
+                    verify(api, value);
+                }
+            } else if let Some(list) = item.as_array() {
+                for value in list {
+                    verify(api, value);
+                }
+            }
+        }
+        verify(&api, &api);
+        for (path, methods) in api["paths"].as_object().unwrap() {
+            if let Some(post) = methods.get("post") {
+                assert!(
+                    post["requestBody"]["content"]["application/json"]["schema"]["$ref"]
+                        .is_string(),
+                    "{path}"
+                );
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn pin_all_cases_and_assertions() {
         let suite = verify_cases(CASES).unwrap();

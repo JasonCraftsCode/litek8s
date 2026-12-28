@@ -125,6 +125,7 @@
     "17-harness-cases.json": "4498a6da7cdc362d99a053741f876765b69c1e090ca632904b721bfe802a1785",
     "17-policy-input.schema.json": "30ebac5e8fb8b91e01619d34621881b56de46c0454f33dbafe0cd7856a59541f",
     "17-policy-result.schema.json": "93a62296d37d4f30b0eea5519edfe4c681a66457bdc4c743a5ea016cd216331d",
-    "17-warehouse-input.schema.json": "5a839d37ee3422d357c7f49096d9006c242fab02c05c410c22b355d1ac55ca0a"
+    "17-warehouse-input.schema.json": "5a839d37ee3422d357c7f49096d9006c242fab02c05c410c22b355d1ac55ca0a",
+    "openapi.json": "1dbbb758aabe0a1b3658917b0cda7947e892469cff66717a0e1911b517abf441"
   }
 }
