@@ -27,6 +27,60 @@ Las pruebas requieren Git en un directorio absoluto de PATH. En Linux también s
 
 El resultado debe incluir `publication.pullRequests = 1`, dos operaciones distintas con `response = lost`, `livePublication = false` y `projectCodeExecuted = false`. Si falta un recibo se mantienen el registro del envío y la reserva del gasto. El comando destruye el repositorio, la plataforma y el diario temporales al terminar normalmente. Cada consulta usa una sesión de publicación nueva con las mismas identidades del revisor, el supervisor y la plataforma. El conector vuelve a comprobar la firma y la operación exacta antes de usar un recibo guardado. Revocar la revisión bloquea las instantáneas, los cambios y los envíos nuevos. Aún se pueden conciliar los envíos ya registrados. La ausencia del diario impide el acceso. Quedan fuera del conector la recuperación tras reinicios en producción, las solicitudes de cambios externas, la integración continua, las fusiones y los despliegues.
 
+## Ejecutar las pruebas desechables de KVM en x86_64
+
+Usa un anfitrión Linux dedicado como usuario sin privilegios con acceso a KVM. El [preparador](src/environment/kvm/stage.py) necesita una instalación de confianza de Rust 1.99 para GNU con el destino x86_64 musl, rust-lld, GNU ldd, Python 3, OpenSSL 3 y QEMU con KVM y seccomp. El anfitrión debe permitir ejecutar programas en un directorio temporal privado. Las tres primeras baterías comprueban el controlador y el conector Git real con firmantes simulados, sin arrancar ninguna máquina virtual. La última espera rechazos explícitos de un desafío obsoleto y una medición alterada.
+
+```bash
+kvm=extensions/actors/src/environment/kvm
+dev/cargo build --locked --manifest-path extensions/actors/Cargo.toml --bin litek8s-actors
+export ACTORS_BIN="${CARGO_TARGET_DIR:-$PWD/extensions/actors/target}/debug/litek8s-actors"
+python3 -B "$kvm/test_trial.py"
+python3 -B "$kvm/test_resources.py"
+python3 -B "$kvm/test_repository.py"
+```
+
+Asigna a `KERNEL` un núcleo de Linux x86_64 aprobado con consola serie, initramfs, tmpfs y devtmpfs integrados. El SHA-256 predeterminado es `873e0d21a2ab30d22e60529865381218d927cbf69c7b544eccc23b8dfd0bd279`. Usa `--kernel-sha256` en `assets` solo para un sustituto aprobado por separado. La fase de inventario compila el supervisor fijo de la máquina invitada en el anfitrión. Nunca compila entradas de proyectos. Inspecciona los tres manifiestos antes de arrancar las máquinas.
+
+```bash
+assets=(--kernel "$KERNEL" --sysroot "$(rustc --print sysroot)" --qemu "$(command -v qemu-system-x86_64)")
+paired=(--actors "$ACTORS_BIN" --git "$(command -v git)")
+python3 -B "$kvm/trial.py" "${assets[@]}"
+python3 -B "$kvm/resources.py" "${assets[@]}"
+python3 -B "$kvm/repository.py" "${assets[@]}" "${paired[@]}"
+```
+
+Cada manifiesto cubre ejecutables distintos. Asigna a `RECIPE_PIN`, `PROBES_PIN` y `PAIRED_PIN` los tres valores `sha256` revisados de forma independiente. Un cambio de entrada requiere una revisión nueva. Todas las cargas son ejemplos sintéticos fijos. El comando de QEMU desactiva la red, el monitor, los recursos compartidos del anfitrión y la redirección de puertos. El supervisor controla el inicio mediante un canal serie Unix privado.
+
+```bash
+umask 077
+records=$(mktemp -d)
+python3 -B "$kvm/trial.py" "${assets[@]}" --approved "$RECIPE_PIN" > "$records/recipe.json"
+python3 -B "$kvm/resources.py" "${assets[@]}" --approved "$PROBES_PIN" > "$records/probes.json"
+python3 -B "$kvm/repository.py" "${assets[@]}" "${paired[@]}" --approved "$PAIRED_PIN" > "$records/paired.json"
+```
+
+| Registro | Qué verifica una ejecución satisfactoria |
+| --- | --- |
+| Receta | Seis arranques independientes prueban un test de Rust satisfactorio y otro fallido, una dependencia ausente, la cancelación y la caducidad abreviada antes de la autorización, y la pérdida del canal tras ella. Un programa separado de preparación de dependencias y la prueba de Cargo sin conexión y con bloqueo se ejecutan en la máquina invitada. |
+| Límites | Otra máquina invitada mínima comprueba el límite de 48 procesos, el espacio de direcciones de 2 GiB, el volumen temporal de 128 MiB, los plazos reducidos de CPU y del anfitrión y el descarte de 32 769 bytes de salida. El arranque siguiente comprueba que el volumen temporal está vacío y rechaza la escritura en entradas inmutables. |
+| Integración | Un repositorio Git privado suministra el código Rust editado, el manifiesto y el archivo de bloqueo exactos. El firmante del código verifica el candidato y emite una autorización nueva antes del arranque. El conector Rust comprueba el informe original de la máquina y una segunda firma que vincula las mediciones al candidato y la concesión. Dos aprobaciones simuladas y consultas de recibos independientes producen una solicitud de cambios local. |
+
+Los auditores de la receta y de los límites aceptan claves públicas del supervisor. Guarda `sourceKey` y `supervisorKey` de la receta en `SOURCE_KEY` y `RECIPE_KEY`, y `supervisorKey` de los límites en `PROBES_KEY`. Para el registro de integración utiliza sus propios valores de `sourceKey` y `supervisorKey` en `PAIRED_SOURCE_KEY` y `PAIRED_KEY`. La prueba crea claves de firma efímeras fuera de la máquina virtual. Copiar las claves públicas del documento que se comprueba solo demuestra coherencia interna. Un sitio necesita inscripción y custodia independientes.
+
+```bash
+python3 -B "$kvm/audit.py" "$records/recipe.json" --approved "$RECIPE_PIN" \
+  --source-key "$SOURCE_KEY" --supervisor-key "$RECIPE_KEY"
+python3 -B "$kvm/resources.py" --audit "$records/probes.json" --approved "$PROBES_PIN" \
+  --supervisor-key "$PROBES_KEY"
+python3 -B "$kvm/audit_repository.py" "$records/paired.json" --approved "$PAIRED_PIN" \
+  --source-key "$PAIRED_SOURCE_KEY" --supervisor-key "$PAIRED_KEY"
+```
+
+El auditor de integración comprueba las firmas del código y del supervisor y el candidato exacto de Git. Verifica la coherencia interna de los dos registros de publicación simulados. Solo la sesión de la plataforma desechable verifica las firmas de los recibos.
+
+Las siete pruebas de límites superaron la auditoría firmada en Fedora 45 x86_64 con KVM. El anfitrión mide el tiempo de CPU de QEMU y la memoria máxima con `wait4`. Los recuentos de almacenamiento temporal y procesos en el informe de la receta son límites superiores conservadores. Los resultados de las comprobaciones de la máquina invitada describen el ejecutable fijo de prueba. El sitio local, el aislamiento de producción, la ejecución de proyectos arbitrarios y la publicación externa siguen sin cualificar. La prueba nunca concede autoridad de publicación a partir de un informe archivado.
+
 ## Probar Pi nativo en macOS
 
 Usa un binario de confianza de Node 24 y una instalación autónoma de `@earendil-works/pi-coding-agent` 1.12.0 con sus dependencias. Asigna a `NODE_BIN` la ruta absoluta del ejecutable y a `PI_SDK` el directorio del paquete. El comando siguiente crea un inventario de ambos sin ejecutarlos.

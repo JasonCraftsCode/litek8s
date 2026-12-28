@@ -27,6 +27,60 @@ The tests require Git in an absolute PATH directory. On Linux, `sha256sum` also 
 
 The result must contain `publication.pullRequests = 1`, two distinct operations with `response = lost`, `livePublication = false` and `projectCodeExecuted = false`. A missing receipt leaves its issue and charge reservation in place. The command destroys the temporary repository, forge and journal on normal return. Every lookup uses a fresh publisher session with the same reviewer, supervisor and forge identities. The connector rechecks the signature and exact expected operation before using a cached receipt. Revoking the review blocks snapshots, edits and new issues. Existing issues can still be reconciled. A missing journal stops access. Production restart recovery, external pull requests, CI, merge and deployment are outside this connector.
 
+## Run the disposable x86_64 KVM trials
+
+Use a dedicated Linux host as an unprivileged user with KVM access. The [stager](src/environment/kvm/stage.py) needs a trusted GNU Rust 1.99 installation with the x86_64 musl target, rust-lld, GNU ldd, Python 3, OpenSSL 3 and QEMU with KVM and seccomp support. The host must allow execution in a private temporary directory. The first three suites exercise controller checks and the real Git connector with synthetic signers, without booting a VM. The last suite expects explicit refusals for a stale challenge and a modified measurement.
+
+```bash
+kvm=extensions/actors/src/environment/kvm
+dev/cargo build --locked --manifest-path extensions/actors/Cargo.toml --bin litek8s-actors
+export ACTORS_BIN="${CARGO_TARGET_DIR:-$PWD/extensions/actors/target}/debug/litek8s-actors"
+python3 -B "$kvm/test_trial.py"
+python3 -B "$kvm/test_resources.py"
+python3 -B "$kvm/test_repository.py"
+```
+
+Set `KERNEL` to an approved x86_64 Linux kernel with built-in serial console, initramfs, tmpfs and devtmpfs support. The default SHA-256 is `873e0d21a2ab30d22e60529865381218d927cbf69c7b544eccc23b8dfd0bd279`. Pass `--kernel-sha256` in `assets` only for a separately approved replacement. The inventory phase compiles the fixed guest supervisor on the host. It never compiles project inputs. Inspect the three manifests before booting anything.
+
+```bash
+assets=(--kernel "$KERNEL" --sysroot "$(rustc --print sysroot)" --qemu "$(command -v qemu-system-x86_64)")
+paired=(--actors "$ACTORS_BIN" --git "$(command -v git)")
+python3 -B "$kvm/trial.py" "${assets[@]}"
+python3 -B "$kvm/resources.py" "${assets[@]}"
+python3 -B "$kvm/repository.py" "${assets[@]}" "${paired[@]}"
+```
+
+Each manifest covers different executable inputs. Set `RECIPE_PIN`, `PROBES_PIN` and `PAIRED_PIN` to the three independently reviewed `sha256` values. A changed input requires a new review. All workloads are fixed synthetic examples. The QEMU command disables networking, monitor access, host shares and forwarding. The supervisor controls release through a private Unix serial channel.
+
+```bash
+umask 077
+records=$(mktemp -d)
+python3 -B "$kvm/trial.py" "${assets[@]}" --approved "$RECIPE_PIN" > "$records/recipe.json"
+python3 -B "$kvm/resources.py" "${assets[@]}" --approved "$PROBES_PIN" > "$records/probes.json"
+python3 -B "$kvm/repository.py" "${assets[@]}" "${paired[@]}" --approved "$PAIRED_PIN" > "$records/paired.json"
+```
+
+| Record | What a successful run verifies |
+| --- | --- |
+| Recipe | Six fresh boots exercise a passing and failing Rust test, missing dependency, cancellation and shortened expiry before release, and channel loss after release. A separate dependency preparation program and the locked, offline Cargo test run inside the guest. |
+| Probes | A separate minimal guest exercises the 48-process limit, 2 GiB address-space limit, 128 MiB scratch volume, shortened CPU and host deadlines, and disposal of 32,769 output bytes. The next boot checks for a fresh scratch volume and rejects writes to immutable input. |
+| Paired | A private Git repository supplies the exact edited Rust source, manifest and lockfile. The source signer verifies the candidate and issues a fresh release before boot. The Rust connector checks the original machine report and a second signature binding those measurements to the candidate and grant. Two simulated reviewer approvals and separate receipt lookups yield one local pull request. |
+
+The recipe and probe auditors accept public keys from the supervisor. Record the recipe's `sourceKey` and `supervisorKey` as `SOURCE_KEY` and `RECIPE_KEY`, and the probe's `supervisorKey` as `PROBES_KEY`. For the paired record use its own `sourceKey` and `supervisorKey` as `PAIRED_SOURCE_KEY` and `PAIRED_KEY`. The trial creates ephemeral signing keys outside the VM. Copying the public keys from a document being checked establishes internal consistency only. A site needs independent enrollment and custody.
+
+```bash
+python3 -B "$kvm/audit.py" "$records/recipe.json" --approved "$RECIPE_PIN" \
+  --source-key "$SOURCE_KEY" --supervisor-key "$RECIPE_KEY"
+python3 -B "$kvm/resources.py" --audit "$records/probes.json" --approved "$PROBES_PIN" \
+  --supervisor-key "$PROBES_KEY"
+python3 -B "$kvm/audit_repository.py" "$records/paired.json" --approved "$PAIRED_PIN" \
+  --source-key "$PAIRED_SOURCE_KEY" --supervisor-key "$PAIRED_KEY"
+```
+
+The paired auditor verifies the source and supervisor signatures and the exact Git candidate. It checks the internal consistency of the two simulated publication records. Only the disposable forge session verifies the receipt signatures.
+
+All seven resource probes passed the signed audit on Fedora 45 x86_64 with KVM. The host records QEMU CPU and peak memory with `wait4`. Scratch and process counts in the recipe report are conservative ceilings. Guest probe outcomes describe the fixed test executable. The local site, production isolation, arbitrary-project execution and external publication all remain unqualified. The trial never grants publication authority from an archived report.
+
 ## Exercise native Pi on macOS
 
 Use a trusted Node 24 binary and an installed, self-contained `@earendil-works/pi-coding-agent` 1.12.0 package, including dependencies. Set `NODE_BIN` to the absolute executable path and `PI_SDK` to the package directory. The following command inventories both without starting either.
