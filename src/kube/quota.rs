@@ -272,6 +272,10 @@ fn format_usage(resource: &str, amount: i128) -> String {
     if pod_resource_key(resource).is_none() {
         return format(resource, amount);
     }
+    format_nanos(resource, amount)
+}
+
+pub(super) fn format_nanos(resource: &str, amount: i128) -> String {
     if amount % resources::NANOS_PER_MILLI == 0 {
         format(resource, amount / resources::NANOS_PER_MILLI)
     } else if amount % 1000 == 0 {

@@ -51,6 +51,58 @@ pub(super) fn container_request_peak(spec: &Map<String, Value>, resource: &str) 
     container_peak(spec, |_, container| container_request(container, resource))
 }
 
+/// Complete an opted-in Pod budget after container defaults and admission.
+/// Like Kubernetes' registry strategy, exclude overhead and ephemeral containers.
+pub(super) fn default_pod_level_resources(pod: &mut Value) {
+    let Some(spec) = pod["spec"].as_object() else { return };
+    let Some(budget) = spec.get("resources").filter(|v| v.is_object()) else { return };
+    let fields = ["requests", "limits"];
+    if fields.iter().any(|field| !budget[*field].is_null() && !budget[*field].is_object())
+        || !fields.iter().any(|field| budget[*field].as_object().is_some_and(|list| !list.is_empty()))
+    {
+        return;
+    }
+
+    let containers = || ["containers", "initContainers"].into_iter()
+        .flat_map(|key| spec.get(key).and_then(Value::as_array).into_iter().flatten());
+    let mut names = std::collections::BTreeSet::from(["cpu", "memory"]);
+    for resources in std::iter::once(budget).chain(containers().map(|c| &c["resources"])) {
+        for field in fields {
+            if let Some(list) = resources[field].as_object() {
+                names.extend(list.keys().map(String::as_str).filter(|key| key.starts_with("hugepages-")));
+            }
+        }
+    }
+
+    let mut completed = budget.clone();
+    for name in names {
+        let huge = name.starts_with("hugepages-");
+        let limit = |c: &Value| c["resources"]["limits"].get(name).and_then(nanos_of);
+        let peak = || container_peak(spec, |_, c| limit(c));
+        let quantity = |amount| Value::String(super::quota::format_nanos(name, amount));
+        // Huge pages cannot be overcommitted. Infer their limit first, even
+        // if only some containers use this page size.
+        if completed["requests"].get(name).is_none() {
+            if huge && completed["limits"].get(name).is_none() && let Some(amount) = peak() {
+                completed["limits"][name] = quantity(amount);
+            }
+            if !huge && let Some(amount) = container_request_peak(spec, name) {
+                completed["requests"][name] = quantity(amount);
+            } else if let Some(value) = completed["limits"].get(name) {
+                completed["requests"][name] = value.clone();
+            }
+        }
+        if completed["limits"].get(name).is_none()
+            && let Some(request) = completed["requests"].get(name).and_then(nanos_of)
+            && containers().all(|c| limit(c).is_some())
+            && let Some(amount) = peak()
+        {
+            completed["limits"][name] = quantity(request.max(amount));
+        }
+    }
+    pod["spec"]["resources"] = completed;
+}
+
 fn overhead(spec: &Value, resource: &str) -> i128 {
     spec["overhead"].get(resource).and_then(nanos_of).unwrap_or(0)
 }
@@ -165,6 +217,28 @@ pub(super) fn oom_score_adj(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn pod_level_defaults_require_opt_in_and_complete_limits() {
+        let mut pod = json!({"spec": {
+            "overhead": {"cpu": "1", "memory": "100Mi"},
+            "containers": [
+                {"resources": {"limits": {"cpu": "150u", "hugepages-2Mi": "4Mi", "ephemeral-storage": "1Gi"}}},
+                {"resources": {"requests": {"cpu": "250u"}}}
+            ]
+        }});
+        default_pod_level_resources(&mut pod);
+        assert!(pod["spec"].get("resources").is_none());
+        pod["spec"]["resources"] = json!({});
+        default_pod_level_resources(&mut pod);
+        assert_eq!(pod["spec"]["resources"], json!({}));
+        pod["spec"]["resources"] = json!({"limits": {"memory": "1Gi"}});
+        default_pod_level_resources(&mut pod);
+        assert_eq!(pod["spec"]["resources"], json!({
+            "requests": {"cpu": "400u", "memory": "1Gi", "hugepages-2Mi": "4Mi"},
+            "limits": {"memory": "1Gi", "hugepages-2Mi": "4Mi"}
+        }));
+    }
 
     #[test]
     fn oom_score_respects_qos_capacity_and_the_granted_request() {

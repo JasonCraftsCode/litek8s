@@ -9887,6 +9887,12 @@ fn enforce_effective_pod_affinity(attrs: &admission::Attributes<'_>, obj: &mut V
         }
         return Ok(());
     }
+    // Clients predating Pod-level resources can omit the whole budget on update.
+    if let Some(budget) = attrs.old.and_then(|old| old.pointer("/spec/resources")).filter(|v| v.is_object())
+        && obj["spec"].is_object() && obj["spec"]["resources"].is_null()
+    {
+        obj["spec"]["resources"] = budget.clone();
+    }
     // Keep the pre-binding resource edits supported by earlier litek8s
     // releases. A bound Pod needs the resize strategy and node admission.
     if attrs.old.is_some_and(|old| pod_node_assignment(old).is_some()
@@ -10204,6 +10210,14 @@ impl ApiState {
             let (ranges, _) = self.store.list("", "limitranges", Some(attrs.namespace));
             if mutated {
                 default_pod_resources(obj, &ranges, super::podsecurity::untrusted(namespace.as_ref()));
+            }
+            // Derive the Pod budget only after admission has finalized all containers.
+            if obj["spec"]["resources"].is_object() {
+                super::resources::default_pod_level_resources(obj);
+                let qos = defaults::qos_class(obj["spec"].as_object().unwrap());
+                obj["status"] = json!({"phase": "Pending", "qosClass": qos});
+            }
+            if mutated {
                 validate_builtin(attrs.rt, obj, None, &name_of(obj))?;
             }
             let errors = super::validation::limit_range_errors(obj, &ranges);
@@ -11617,6 +11631,58 @@ mod tests {
         pod["metadata"]["annotations"]["container.apparmor.security.beta.kubernetes.io/app"] = json!("localhost/other");
         let updated = api.update_object("", "pods", pod)?;
         assert_eq!(updated["spec"]["containers"][1]["securityContext"]["appArmorProfile"], profile);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pod_level_defaults_survive_annotation_patch_and_stay_out_of_templates() -> anyhow::Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let budget = json!({"cpu": "50m", "memory": "50Mi"});
+        let expected = json!({"requests": budget, "limits": budget});
+        let mut template = json!({"metadata": {"name": "partial"}, "spec": {
+            "resources": {"requests": {"cpu": "50m"}},
+            "containers": [{"name": "app", "image": "busybox", "resources": expected}]
+        }});
+        defaults::pod_template(&mut template, "");
+        assert_eq!(template["spec"]["resources"], json!({"requests": {"cpu": "50m"}}));
+        let pod = api.create_object("", "pods", Some("default"), template)?;
+        assert_eq!(pod["spec"]["resources"], expected);
+        assert_eq!(pod["status"]["qosClass"], "Guaranteed");
+        let req = Req::for_test(Method::PATCH, "", "application/merge-patch+json",
+            br#"{"metadata":{"annotations":{"test":"updated"}}}"#);
+        api.patch(&api.builtin("", "pods"), Some("default"), "partial", None, &req).await?;
+        let mut updated = api.get_object("", "pods", "default", "partial").unwrap();
+        assert_eq!(updated["metadata"]["annotations"]["test"], "updated");
+        assert_eq!(updated["spec"]["resources"], expected);
+        assert_eq!(updated["metadata"]["generation"], pod["metadata"]["generation"]);
+        updated["spec"].as_object_mut().unwrap().remove("resources");
+        let preserved = api.update_object("", "pods", updated)?;
+        assert_eq!(preserved["spec"]["resources"], expected);
+        Ok(())
+    }
+
+    #[test]
+    fn pod_level_defaults_use_container_peaks_after_limit_range_admission() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.create_object("", "limitranges", Some("default"), json!({
+            "metadata": {"name": "defaults"}, "spec": {"limits": [
+                {"type": "Container", "default": {"cpu": "100m"}, "defaultRequest": {"cpu": "50m"}}
+            ]}
+        }))?;
+        let pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "peaks"}, "spec": {
+                "resources": {"requests": {"memory": "200Mi"}},
+                "initContainers": [
+                    {"name": "sidecar", "image": "x", "restartPolicy": "Always", "resources": {"limits": {"memory": "20Mi"}}},
+                    {"name": "init", "image": "x", "resources": {"limits": {"cpu": "250m", "memory": "40Mi"}}}
+                ],
+                "containers": [{"name": "app", "image": "x", "resources": {"limits": {"memory": "100Mi"}}}]
+            }
+        }))?;
+        assert_eq!(pod["spec"]["resources"], json!({
+            "requests": {"cpu": "300m", "memory": "200Mi"},
+            "limits": {"cpu": "350m", "memory": "200Mi"}
+        }));
         Ok(())
     }
 
