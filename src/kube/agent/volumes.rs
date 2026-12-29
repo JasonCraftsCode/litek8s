@@ -694,7 +694,13 @@ impl<R: PodRuntime> Agent<R> {
         let uid = s(pod, "/metadata/uid");
         let (pvc, pv_obj) = self.claim_volume(pod, claim).await?;
         // Reject mismatches before touching the backing path or publishing a CSI volume.
-        check_volume_mode(pod, s(volume, "/name"), csi::volume_mode(&pv_obj))?;
+        if let Err(mismatch) = check_volume_mode(pod, s(volume, "/name"), csi::volume_mode(&pv_obj)) {
+            // Report this local validation error without forwarding arbitrary
+            // driver or volume lookup errors to namespace events.
+            self.pod_event(ns, s(pod, "/metadata/name"), uid, "Warning", "FailedMount",
+                format!("Unable to attach or mount volumes: {mismatch}")).await;
+            return Err(mismatch);
+        }
         let pv = s(&pvc, "/spec/volumeName");
         let has_csi = csi::has_csi_source(&pv_obj);
         if microvm && (has_csi || csi::volume_mode(&pvc) != "Filesystem"

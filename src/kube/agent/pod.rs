@@ -6355,6 +6355,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claim_mode_mismatch_emits_failed_mount_before_sandbox_creation() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let agent = lifecycle_agent(root.path());
+        let mut frames = agent.install_test_link();
+        agent.pod_events.store(true, std::sync::atomic::Ordering::Relaxed);
+        for (mode, field) in [("Filesystem", "volumeDevices"), ("Block", "volumeMounts")] {
+            let mut pod = lifecycle_pod();
+            pod["spec"]["volumes"] = json!([{"name":"data","persistentVolumeClaim":{"claimName":"data"}}]);
+            pod["spec"]["containers"][0][field] = json!([{"name":"data"}]);
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let mut worker = new_worker(agent.clone(), pod, tx);
+            let respond = async {
+                for (expected, spec) in [
+                    ("persistentvolumeclaims", json!({"volumeName":"pv","volumeMode":mode})),
+                    ("persistentvolumes", json!({"volumeMode":mode})),
+                ] {
+                    let Some(Frame::Control(Message::Get {id, resource, ..})) = frames.recv().await else {
+                        panic!("expected volume lookup");
+                    };
+                    assert_eq!(resource, expected);
+                    agent.link().unwrap().pending.lock().unwrap().remove(&id).unwrap()
+                        .send(Some(json!({"spec":spec}))).unwrap();
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(worker.step(), respond) }).await?;
+            let mismatch = format!("has volumeMode {mode}, but is specified in {field}");
+            assert!(worker.blocked.as_ref().is_some_and(|(_, msg)| msg.contains(&mismatch)), "{:?}", worker.blocked);
+            assert!(worker.sandbox.is_none() && worker.volumes.is_none());
+            assert!(matches!(frames.try_recv(), Ok(Frame::Control(Message::PodEvent {
+                reason, event_type, uid, message, ..
+            })) if reason == "FailedMount" && event_type == "Warning"
+                && uid == "pod-1" && message.contains(&mismatch)));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn missing_dra_driver_emits_preparation_warning_without_creating_a_claim_record() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let agent = Agent::new(FakeRuntime::default(), AgentConfig {
