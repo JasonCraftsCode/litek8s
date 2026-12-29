@@ -15,6 +15,18 @@ python3 compat/nonconformance_review.py --state open --csv
 python3 compat/nonconformance_review.py --state candidate --csv
 ```
 
+To skip prior passes, filter the complete run plan from the repository
+root. Use the resulting `ids` for each step. `--state candidate` selects
+regression candidates instead. The tool checks that every inventory ID
+appears exactly once before emitting any groups. It retains the original
+fixture, setup gate and group instructions. Check prerequisites for the
+selected IDs before running them. This command only writes CSV to stdout.
+
+```sh
+plan=docs/specs/13a-nonconformance-plan-v1.37.3.csv
+python3 compat/nonconformance_review.py --plan "$plan" --state open --csv
+```
+
 At `bfe2f703`, 861 cases had credited historical passes and 106 more
 had passed during this campaign. The review began with the remaining
 1,777 IDs. A candidate needs a litek8s pass. Keep its fixture and

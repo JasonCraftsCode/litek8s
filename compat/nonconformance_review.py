@@ -121,20 +121,55 @@ def review(archive=None):
     return rows
 
 
+def filter_plan(plan, rows, state):
+    """Keep the fixture and instructions for each selected group, in plan order."""
+    remaining = {str(row["id"]): row for row in rows}
+    steps = set()
+    result = []
+    for group in plan:
+        step = group["step"]
+        ids = group["ids"].split(",")
+        if not step or step in steps or str(len(ids)) != group["count"]:
+            raise ValueError(f"invalid step or count for {step}")
+        steps.add(step)
+        selected = []
+        for item in ids:
+            row = remaining.pop(item, None)
+            if row is None:
+                raise ValueError(f"duplicate or unknown plan ID {item} in {step}")
+            if row["state"] == state:
+                if (group["gate"] not in ("verify", "prepare") or not group["config"]
+                        or group["selection"] == "review only" or group["catalog_profile"] != row["profile"]):
+                    raise ValueError(f"review fixture for {item} in {step} before selecting it")
+                selected.append(item)
+        if selected:
+            result.append(dict(group, ids=",".join(selected), count=str(len(selected))))
+    if remaining:
+        raise ValueError(f"plan missing {len(remaining)} catalog IDs")
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verify-archive", type=Path, help="verify local Kubernetes CI JUnit files")
     parser.add_argument("--state", choices=STATES)
+    parser.add_argument("--plan", type=Path, metavar="CSV",
+                        help="filter the complete fixture plan by --state open or candidate, preserving setup and gates")
     parser.add_argument("--ids", help="comma-separated catalog IDs")
     parser.add_argument("--csv", action="store_true")
     args = parser.parse_args()
     rows = review(args.verify_archive)
-    if args.ids is not None:
+    if args.plan:
+        if args.ids is not None or not args.csv or args.state not in ("open", "candidate"):
+            parser.error("--plan requires --csv and --state open or candidate without --ids")
+        with args.plan.open(newline="") as source:
+            rows = filter_plan(csv.DictReader(source), rows, args.state)
+    elif args.ids is not None:
         ids = args.ids.split(",")
         if len(ids) != len(set(ids)) or set(ids) - {str(row["id"]) for row in rows}:
             parser.error("expected unique catalog IDs")
         rows = [rows[int(i)] for i in ids]
-    if args.state:
+    if args.state and not args.plan:
         rows = [r for r in rows if r["state"] == args.state]
     if not rows:
         parser.error("no matching cases")

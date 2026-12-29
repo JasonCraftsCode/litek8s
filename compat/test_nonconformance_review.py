@@ -7,6 +7,29 @@ import nonconformance_review as review
 
 
 class RegressionReview(unittest.TestCase):
+    def test_plan_separates_retests_from_open_cases_within_a_fixture(self):
+        rows = [dict(id=i, state=state, profile="dra")
+                for i, state in enumerate(("candidate", "open", "capability", "candidate"))]
+        group = dict(step="E10", selection="catalog", config="E-DRA", catalog_profile="dra",
+                     gate="verify", count="3", ids="2,1,0")
+        other = dict(group, step="E58", config="E-DRA-CRI", count="1", ids="3")
+        plan = [group, other]
+        self.assertEqual(review.filter_plan(plan, rows, "open"), [dict(group, ids="1", count="1")])
+        self.assertEqual(review.filter_plan(plan, rows, "candidate"),
+                         [dict(group, ids="0", count="1"), other])
+        self.assertEqual(group["ids"], "2,1,0")
+
+    def test_plan_checks_entire_inventory_before_filtering(self):
+        rows = [dict(id=0, state="open", profile="bundled"), dict(id=1, state="fixture", profile="bundled")]
+        group = dict(step="B01", selection="catalog", config="B", catalog_profile="bundled",
+                     gate="verify", count="2", ids="0,1")
+        for changes in (dict(count="1"), dict(count="1", ids="0"), dict(ids="0,2"),
+                        dict(ids="0,0"), dict(config=""), dict(gate="hold"), dict(catalog_profile="dra")):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                review.filter_plan([dict(group, **changes)], rows, "open")
+        with self.assertRaises(ValueError):
+            review.filter_plan([dict(group, ids="0", count="1"), dict(group, ids="1", count="1")], rows, "open")
+
     def test_pinned_partition(self):
         rows = review.review()
         self.assertEqual(len(rows), 2744)

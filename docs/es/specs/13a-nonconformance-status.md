@@ -15,6 +15,19 @@ python3 compat/nonconformance_review.py --state open --csv
 python3 compat/nonconformance_review.py --state candidate --csv
 ```
 
+Para omitir los éxitos previos, filtre el plan completo desde la raíz del
+repositorio. Use los `ids` resultantes para cada paso. Con `--state candidate`
+se eligen los candidatos de regresión. Antes de emitir los grupos, la
+herramienta verifica que cada ID del inventario aparezca exactamente una
+vez. Conserva el entorno, la condición de preparación y las instrucciones
+del grupo original. Compruebe los requisitos de los ID seleccionados
+antes de ejecutarlos. Este comando solo escribe CSV en la salida estándar.
+
+```sh
+plan=docs/specs/13a-nonconformance-plan-v1.37.3.csv
+python3 compat/nonconformance_review.py --plan "$plan" --state open --csv
+```
+
 En `bfe2f703`, 861 casos tenían éxitos históricos acreditados y otros 106
 habían pasado durante esta campaña. La revisión comenzó con los 1.777 ID
 restantes. Un candidato requiere un éxito en litek8s. Conservar su entorno
