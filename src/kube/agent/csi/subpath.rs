@@ -40,6 +40,26 @@ pub(super) fn ensure_published(target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Keep the journal operation locked even if the Pod worker is cancelled
+/// while the blocking ownership walk is still in progress.
+pub(super) async fn finish_publish(
+    target: &Path,
+    group: Option<super::super::runtime::FilesystemGroup>,
+    operation: tokio::sync::OwnedMutexGuard<()>,
+) -> Result<()> {
+    let Some(group) = group else { return ensure_published(target) };
+    let (root, mount) = open_publish_root(target)
+        .context("CSI NodePublishVolume completed but its mount is not visible on the node")?;
+    let target = target.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let _operation = operation;
+        super::super::volume_group::apply_filesystem_group(&root, group)
+            .context("apply fsGroup to CSI filesystem")?;
+        ensure!(publish_mount_id(&root, &target)? == mount, "CSI publish mount changed");
+        Ok(())
+    }).await?
+}
+
 fn open_publish_root(published: &Path) -> Result<(File, u64)> {
     let root = OpenOptions::new()
         .read(true)
@@ -605,6 +625,21 @@ mod tests {
         let message = format!("{error:#}");
         assert!(message.contains("publish mount"), "{message}");
         assert!(!published.join("child").exists());
+    }
+
+    #[tokio::test]
+    async fn csi_group_policy_never_changes_an_unmounted_placeholder() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        let group = super::super::super::runtime::FilesystemGroup {
+            gid: dir.path().metadata()?.gid(),
+            only_on_mismatch: false,
+        };
+        let operations = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let err = finish_publish(dir.path(), Some(group), operations.lock_owned().await).await.unwrap_err();
+        assert!(format!("{err:#}").contains("CSI publish mount is missing"));
+        assert_eq!(dir.path().metadata()?.mode() & 0o2777, 0o700);
+        Ok(())
     }
 
     #[test]

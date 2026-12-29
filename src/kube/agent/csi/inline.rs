@@ -33,7 +33,7 @@ impl NodeVolumes {
             .cloned()
             .context("CSI driver is not registered on this node")?;
         let volume_mount_group = driver.mount_group(pod)?;
-        let _operation = self.operations.lock().await;
+        let _operation = self.operations.clone().lock_owned().await;
         // Separate this name from PV names even when both are used by one Pod.
         let target = self
             .kubelet
@@ -83,7 +83,7 @@ impl NodeVolumes {
         )
         .await?;
         #[cfg(target_os = "linux")]
-        subpath::ensure_published(&target)?;
+        subpath::finish_publish(&target, driver.filesystem_group(pod, inputs, source["readOnly"] == true)?, _operation).await?;
         Ok(target)
     }
 }

@@ -651,9 +651,18 @@ and enables group inheritance on `emptyDir` directories. Memory-backed
 For inline and persistent CSI filesystems, drivers that advertise
 `VOLUME_MOUNT_GROUP` receive the Pod's `fsGroup` in `NodePublishVolume`
 and, when applicable, `NodeStageVolume`. The driver applies the group.
-Raw block devices receive no mount group. For drivers without this
-capability the agent does not apply `CSIDriver.spec.fsGroupPolicy`
-or change file ownership.
+Raw block devices receive no mount group.
+
+For drivers without that capability, the Linux agent checks
+`CSIDriver.spec.fsGroupPolicy` on each publication. `File` enables
+ownership changes on writable filesystem volumes. `None` disables them.
+The default, `ReadWriteOnceWithFSType`, requires a filesystem type
+and either an inline volume or a PV with `ReadWriteOnce` or
+`ReadWriteOncePod`. The agent verifies the published mount first and
+honors `fsGroupChangePolicy: OnRootMismatch`. It skips nested mounts,
+symlinks and multiply linked files. Group and permission changes persist.
+On large volumes a recursive walk can delay other CSI operations on
+the node.
 
 At terminal phase, the agent removes a Docker
 sandbox or stops a crun or CRI sandbox to release its networking. Exited

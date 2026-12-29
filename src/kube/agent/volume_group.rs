@@ -1,4 +1,4 @@
-//! Set ownership on the first publication of a static local filesystem.
+//! Set ownership on static local and verified CSI filesystems.
 //! The administrator can name the root through a symlink or bind mount.
 //! Once opened, walk only pinned descendants on that mount.
 
@@ -65,15 +65,25 @@ impl LocalMounts {
         // an overlapping consumer must never take ownership from the first.
         let mut initialized = lease.initialized.lock().unwrap();
         if !*initialized && let Some(group) = group {
-            ensure!(group.gid != libc::gid_t::MAX, "invalid local volume fsGroup");
-            if !group.only_on_mismatch || metadata.gid() != group.gid || metadata.mode() & 0o2770 != 0o2770 {
-                set_group_within_mount(&dir, group.gid, 0o660, mount_id(&dir)?, Some(0))?;
-            }
+            apply_filesystem_group(&dir, group)?;
         }
         *initialized = true;
         drop(initialized);
         Ok(lease)
     }
+}
+
+/// The caller pins the volume root before checking the mount. Reopen the
+/// descriptor for chown/chmod because CSI validation uses O_PATH.
+pub(super) fn apply_filesystem_group(root: &File, group: FilesystemGroup) -> Result<()> {
+    let metadata = root.metadata()?;
+    ensure!(metadata.is_dir() && identity(&metadata) != identity(&fs::metadata("/")?), "invalid volume root");
+    ensure!(group.gid != libc::gid_t::MAX, "invalid volume fsGroup");
+    if group.only_on_mismatch && metadata.gid() == group.gid && metadata.mode() & 0o2770 == 0o2770 {
+        return Ok(());
+    }
+    let dir = File::open(format!("/proc/self/fd/{}", root.as_raw_fd()))?;
+    set_group_within_mount(&dir, group.gid, 0o660, mount_id(&dir)?, Some(0))
 }
 
 // Managed microVM volumes have a private backing and retain their

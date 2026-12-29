@@ -139,6 +139,23 @@ pub(in crate::kube::agent) fn update_node(
     Ok(())
 }
 
+/// Inline volumes use ReadWriteOnce. A missing driver or policy gets
+/// the Kubernetes default. The node still checks delegation and read-only.
+fn apply_fs_group(driver: Option<&Value>, fs_type: &str, pv: Option<&Value>) -> bool {
+    if pv.is_some_and(|pv| csi::volume_mode(pv) == "Block") {
+        return false;
+    }
+    match driver.and_then(|d| d.pointer("/spec/fsGroupPolicy")).filter(|p| !p.is_null()) {
+        Some(policy) if policy == "File" => return true,
+        Some(policy) if policy != "ReadWriteOnceWithFSType" => return false,
+        _ => {}
+    }
+    !fs_type.is_empty() && pv.is_none_or(|pv| {
+        pv.pointer("/spec/accessModes").and_then(Value::as_array)
+            .is_some_and(|modes| modes.iter().any(|m| m == "ReadWriteOnce" || m == "ReadWriteOncePod"))
+    })
+}
+
 pub(in crate::kube::agent) fn volume_context(
     api: &ApiState,
     node: &str,
@@ -187,6 +204,7 @@ pub(in crate::kube::agent) fn volume_context(
     let mut result = json!({
         "podInfoOnMount": driver.as_ref().and_then(|d| d.pointer("/spec/podInfoOnMount")).and_then(Value::as_bool).unwrap_or(false),
         "readWriteOncePod": exclusive,
+        "applyFSGroup": apply_fs_group(driver.as_ref(), s(&pv, "/spec/csi/fsType"), Some(&pv)),
     });
     if csi::attach_required(api, name) {
         // Name, driver, and node are not the volume. The attachment has to
@@ -265,6 +283,7 @@ pub(in crate::kube::agent) fn inline_volume_context_fenced(
     }
     let mut result = json!({
         "source": source,
+        "applyFSGroup": apply_fs_group(driver.as_ref(), source.get("fsType").and_then(Value::as_str).unwrap_or_default(), None),
         "podInfoOnMount": driver.as_ref().and_then(|d| d.pointer("/spec/podInfoOnMount")).and_then(Value::as_bool).unwrap_or(false),
     });
     if let Some(reference) = source.get("nodePublishSecretRef") {
@@ -323,6 +342,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn csi_group_policy_distinguishes_access_modes_and_untyped_sources() {
+        let file = json!({"spec":{"fsGroupPolicy":"File"}});
+        let none = json!({"spec":{"fsGroupPolicy":"None"}});
+        let default = json!({"spec":{"fsGroupPolicy":"ReadWriteOnceWithFSType"}});
+        for mode in ["ReadWriteOnce", "ReadWriteOncePod", "ReadWriteMany", "ReadOnlyMany"] {
+            let pv = json!({"spec":{"accessModes":[mode]}});
+            let single = matches!(mode, "ReadWriteOnce" | "ReadWriteOncePod");
+            assert_eq!(apply_fs_group(None, "ext4", Some(&pv)), single);
+            assert_eq!(apply_fs_group(Some(&default), "ext4", Some(&pv)), single);
+            assert!(!apply_fs_group(None, "", Some(&pv)));
+            assert!(apply_fs_group(Some(&file), "", Some(&pv)));
+            assert!(!apply_fs_group(Some(&none), "ext4", Some(&pv)));
+        }
+        assert!(!apply_fs_group(Some(&file), "", Some(&json!({"spec":{"volumeMode":"Block"}}))));
+        assert!(!apply_fs_group(None, "ext4", Some(&json!({}))));
+        assert!(!apply_fs_group(None, "", None));
+        assert!(apply_fs_group(None, "ext4", None));
+        assert!(!apply_fs_group(Some(&none), "ext4", None));
+    }
+
+    #[test]
     fn publish_context_is_for_the_claim_and_volume_selected_by_the_agent() -> anyhow::Result<()> {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
         api.create_object(csi::GROUP, "csidrivers", None, json!({
@@ -352,6 +392,15 @@ mod tests {
             "driver": "test.csi", "volumeHandle": "handle",
         });
         assert!(context(&selected).get("error").is_none());
+        // An untyped filesystem is ineligible by default. A driver can
+        // opt in and back out again between publications of the same PV.
+        assert_eq!(context(&selected)["applyFSGroup"], false);
+        for (policy, apply) in [("File", true), ("None", false)] {
+            let mut driver = api.get_object(csi::GROUP, "csidrivers", "", "test.csi").unwrap();
+            driver["spec"]["fsGroupPolicy"] = json!(policy);
+            api.update_object(csi::GROUP, "csidrivers", driver)?;
+            assert_eq!(context(&selected)["applyFSGroup"], apply);
+        }
         for field in ["claimUid", "volumeUid", "driver", "volumeHandle"] {
             let mut stale = selected.clone();
             stale[field] = json!("old-generation");
@@ -411,7 +460,7 @@ mod tests {
         api.delete_named(csi::GROUP, "csidrivers", "", driver)?;
         api.create_object(csi::GROUP, "csidrivers", None, json!({
             "metadata": {"name": driver},
-            "spec": {"attachRequired": true, "podInfoOnMount": true, "volumeLifecycleModes": ["Ephemeral"]},
+            "spec": {"attachRequired": true, "podInfoOnMount": true, "volumeLifecycleModes": ["Ephemeral"], "fsGroupPolicy": "File"},
         }))?;
         for (node, ns, request) in [
             ("another-node", "default", request.clone()),
@@ -440,6 +489,7 @@ mod tests {
         assert_eq!(mounted["source"]["driver"], driver);
         assert_eq!(mounted["publishSecrets"]["key"], "scoped");
         assert_eq!(mounted["podInfoOnMount"], true);
+        assert_eq!(mounted["applyFSGroup"], true);
         assert!(mounted.get("publishContext").is_none());
         assert!(
             api.store()

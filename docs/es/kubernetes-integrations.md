@@ -330,7 +330,9 @@ Un Pod que ya tiene el volumen de scratch más antiguo para la misma entrada `vo
 
 Con crun y containerd, el `fsGroup` del Pod define el grupo de los archivos proyectados y activa la herencia del grupo en los directorios `emptyDir`. Los volúmenes `emptyDir` en memoria respetan un `sizeLimit` positivo al montarse.
 
-Para los sistemas de archivos CSI en línea y persistentes, los controladores que anuncian `VOLUME_MOUNT_GROUP` reciben el `fsGroup` del Pod en `NodePublishVolume` y, cuando corresponde, en `NodeStageVolume`. El controlador aplica el grupo. Los dispositivos de bloque sin formato no reciben un grupo de montaje. Si el controlador no ofrece esta capacidad, el agente no aplica `CSIDriver.spec.fsGroupPolicy` ni cambia la propiedad de los archivos.
+Para los sistemas de archivos CSI en línea y persistentes, los controladores que anuncian `VOLUME_MOUNT_GROUP` reciben el `fsGroup` del Pod en `NodePublishVolume` y, cuando corresponde, en `NodeStageVolume`. El controlador aplica el grupo. Los dispositivos de bloque sin formato no reciben un grupo de montaje.
+
+Si el controlador no ofrece esa capacidad, el agente de Linux comprueba `CSIDriver.spec.fsGroupPolicy` en cada publicación. `File` activa los cambios de propiedad para volúmenes de sistema de archivos con escritura. `None` los desactiva. La opción predeterminada, `ReadWriteOnceWithFSType`, requiere un tipo de sistema de archivos y un volumen en línea o un PV con `ReadWriteOnce` o `ReadWriteOncePod`. El agente verifica primero el montaje publicado y respeta `fsGroupChangePolicy: OnRootMismatch`. Omite montajes anidados, enlaces simbólicos y archivos con varios enlaces físicos. Los cambios de grupo y permisos persisten. En volúmenes grandes, el recorrido recursivo puede retrasar otras operaciones CSI en el nodo.
 
 En la fase de finalización, el agente elimina un sandbox de Docker o detiene un crun o sandbox de CRI para liberar su red. Los contenedores de tareas que finalizan permanecen disponibles para los registros.
 

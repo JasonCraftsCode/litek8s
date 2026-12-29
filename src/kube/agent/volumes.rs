@@ -267,13 +267,13 @@ fn static_mount_path(path: &str, ty: &str) -> Result<(), String> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn local_filesystem_group(pod: &Value, read_only: bool) -> Result<Option<super::runtime::FilesystemGroup>, String> {
+pub(super) fn filesystem_group(pod: &Value, read_only: bool) -> Result<Option<super::runtime::FilesystemGroup>, String> {
     let security = &pod["spec"]["securityContext"];
     if read_only || security["fsGroup"].is_null() {
         return Ok(None);
     }
     let gid = security["fsGroup"].as_u64().and_then(|gid| u32::try_from(gid).ok())
-        .filter(|gid| *gid != u32::MAX).ok_or("invalid local volume fsGroup")?;
+        .filter(|gid| *gid != u32::MAX).ok_or("invalid volume fsGroup")?;
     Ok(Some(super::runtime::FilesystemGroup {
         gid, only_on_mismatch: security["fsGroupChangePolicy"] == "OnRootMismatch",
     }))
@@ -680,7 +680,7 @@ impl<R: PodRuntime> Agent<R> {
                 let data = (runtime != "docker").then(|| PathBuf::from(path));
                 #[cfg(target_os = "linux")]
                 let lease = if host_path_type.is_none() && mounted_volume_names(pod).contains(s(volume, "/name")) {
-                    let group = local_filesystem_group(pod, read_only)?;
+                    let group = filesystem_group(pod, read_only)?;
                     let mounts = self.local_mounts.clone();
                     let directory = PathBuf::from(path);
                     Some(tokio::task::spawn_blocking(move || mounts.prepare(&directory, group)).await
@@ -1194,16 +1194,16 @@ mod tests {
     #[test]
     fn local_filesystem_group_respects_read_only_and_root_mismatch() {
         let mut pod = json!({"spec":{"securityContext":{"fsGroup":1234}}});
-        assert!(local_filesystem_group(&pod, true).unwrap().is_none());
-        assert!(local_filesystem_group(&json!({}), false).unwrap().is_none());
-        let group = local_filesystem_group(&pod, false).unwrap().unwrap();
+        assert!(filesystem_group(&pod, true).unwrap().is_none());
+        assert!(filesystem_group(&json!({}), false).unwrap().is_none());
+        let group = filesystem_group(&pod, false).unwrap().unwrap();
         assert_eq!(group.gid, 1234);
         assert!(!group.only_on_mismatch);
         pod["spec"]["securityContext"]["fsGroupChangePolicy"] = json!("OnRootMismatch");
-        assert!(local_filesystem_group(&pod, false).unwrap().unwrap().only_on_mismatch);
+        assert!(filesystem_group(&pod, false).unwrap().unwrap().only_on_mismatch);
         for invalid in [json!(-1), json!(u32::MAX), json!(u64::MAX)] {
             pod["spec"]["securityContext"]["fsGroup"] = invalid;
-            assert!(local_filesystem_group(&pod, false).is_err());
+            assert!(filesystem_group(&pod, false).is_err());
         }
     }
 

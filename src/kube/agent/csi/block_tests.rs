@@ -160,11 +160,18 @@ async fn csi_mount_group_requires_node_support_and_a_pod_group() -> Result<()> {
             endpoint: path_str(&node.kubelet.join("plugins/driver.sock"))?.into(),
             versions: vec!["1.0".into()],
         }).await?;
+        let pod = json!({"metadata":{"uid":"first"}, "spec":{"securityContext":{"fsGroup":group,"fsGroupChangePolicy":"OnRootMismatch"}}});
+        let policy = json!({"applyFSGroup":true});
+        let ownership = plugin.filesystem_group(&pod, &policy, false)?;
+        assert_eq!(ownership.map(|g| g.gid), group.filter(|_| !supported));
+        assert!(ownership.is_none_or(|g| g.only_on_mismatch));
+        assert!(plugin.filesystem_group(&pod, &policy, true)?.is_none());
+        assert!(plugin.filesystem_group(&pod, &json!({}), false)?.is_none());
+        assert!(plugin.filesystem_group(&pod, &json!({"applyFSGroup":false}), false)?.is_none());
         node.drivers.get_mut().insert("test.csi".into(), Arc::new(plugin));
-        let pod = json!({"metadata":{"uid":"first"}, "spec":{"securityContext":{"fsGroup":group}}});
         let pv = json!({"metadata":{"name":"disk","uid":"pv-uid"},
             "spec":{"csi":{"driver":"test.csi","volumeHandle":"disk"}}});
-        let result = node.publish(&pod, &pv, &json!({}), false).await;
+        let result = node.publish(&pod, &pv, &policy, false).await;
         // Our RPC recorder creates no mount. Linux must still reject the target.
         #[cfg(target_os = "linux")]
         assert!(format!("{:#}", result.unwrap_err()).contains("CSI publish mount is missing"));

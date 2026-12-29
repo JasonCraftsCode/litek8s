@@ -90,7 +90,7 @@ pub(super) struct NodeVolumes {
     kubelet: PathBuf,
     journal: PathBuf,
     drivers: tokio::sync::RwLock<BTreeMap<String, Arc<Driver>>>,
-    operations: tokio::sync::Mutex<()>,
+    operations: Arc<tokio::sync::Mutex<()>>,
     /// Mounts whose last NodeExpandVolume returned FailedPrecondition.
     expansion_blocked: Mutex<BTreeMap<String, HashSet<String>>>,
     enabled_by_server: AtomicBool,
@@ -219,7 +219,7 @@ impl NodeVolumes {
         if let Some(wire::AccessType::Mount(mount)) = &mut capability.access_type {
             mount.volume_mount_group = driver.mount_group(pod)?;
         }
-        let _operation = self.operations.lock().await;
+        let _operation = self.operations.clone().lock_owned().await;
 
         let [standard, alternate, legacy_alternate] =
             self.persistent_targets(uid, pv_name, Some(pv_uid), driver_name, &id, block);
@@ -333,7 +333,7 @@ impl NodeVolumes {
         } else {
             // Verify the opened root in the calling thread's mount namespace.
             #[cfg(target_os = "linux")]
-            subpath::ensure_published(&target)?;
+            subpath::finish_publish(&target, driver.filesystem_group(pod, inputs, readonly)?, _operation).await?;
         }
         Ok(target)
     }
@@ -679,6 +679,14 @@ impl NodeVolumes {
 }
 
 impl Driver {
+    #[cfg(any(target_os = "linux", test))]
+    fn filesystem_group(&self, pod: &Value, inputs: &Value, readonly: bool) -> Result<Option<super::runtime::FilesystemGroup>> {
+        if self.volume_mount_group || inputs["applyFSGroup"] != true {
+            return Ok(None);
+        }
+        super::volumes::filesystem_group(pod, readonly).map_err(anyhow::Error::msg)
+    }
+
     // Only drivers advertising VOLUME_MOUNT_GROUP own fsGroup delegation.
     // An empty string omits the field on the wire. GID zero is explicit.
     fn mount_group(&self, pod: &Value) -> Result<String> {
