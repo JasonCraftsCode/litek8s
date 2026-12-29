@@ -212,6 +212,14 @@ activos de los Pods del agente. Usa GET para recopilar métricas. Como en
 Kubernetes 1.37, el autorizador de kubelet deja vacío el verbo para HEAD,
 así que un permiso limitado a `get` devuelve 403 para HEAD.
 
+Tras la primera terminación confirmada de un contenedor, `/metrics` también
+expone `kubelet_terminated_containers_total` por `container_type`, `exit_code`
+y `reason`. Cada intento se cuenta una vez, incluidos los reinicios y los
+contenedores de inicio y efímeros. El contador vuelve a cero cuando se
+reinicia el agente del nodo. Se usa el código de salida del entorno de
+ejecución. El código 139 por sí solo no permite distinguir un `exit 139`
+explícito de una terminación por la señal SIGSEGV.
+
 Para `/pods`
 se requiere `get` sobre `nodes/pods` o `nodes/proxy`. Las sondas de
 `/healthz` en el puerto 10250 necesitan un token de portador con permiso
@@ -221,7 +229,7 @@ del servidor de API son independientes.
 
 El servidor de API admite tres rutas de solo lectura al agente conectado al nodo.
 
-- `GET /api/v1/nodes/<nodo>/proxy/metrics` devuelve los indicadores de kubelet.
+- `GET /api/v1/nodes/<nodo>/proxy/metrics` devuelve los indicadores y contadores de terminaciones de kubelet.
 - `GET /api/v1/nodes/<nodo>/proxy/metrics/resource` devuelve muestras de CPU
   y memoria del nodo, los Pods y los contenedores en formato de texto de Prometheus.
 - `GET /api/v1/nodes/<nodo>/proxy/pods` indica el nombre, espacio de nombres,

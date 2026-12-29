@@ -200,18 +200,27 @@ pub(super) async fn metrics_stream<R: PodRuntime>(agent: Arc<Agent<R>>, link: Ar
     }
 }
 
-/// Node identity and the number of Pods with a live sandbox on this agent.
+/// Worker gauges and cumulative container terminations on this agent.
 fn kubelet_metrics<R: PodRuntime>(agent: &Agent<R>) -> String {
     let node = agent.config().node_name.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
     let running = agent.views.lock().unwrap().values().filter(|v| v.sandbox.is_some() && !v.terminal).count();
-    format!(
+    let mut out = format!(
         "# HELP kubelet_node_name Name of this node.\n\
          # TYPE kubelet_node_name gauge\n\
          kubelet_node_name{{node=\"{node}\"}} 1\n\
          # HELP kubelet_running_pods Pods with a running sandbox.\n\
          # TYPE kubelet_running_pods gauge\n\
          kubelet_running_pods {running}\n"
-    )
+    );
+    let counts = agent.terminated_containers.lock().unwrap();
+    if !counts.is_empty() {
+        out.push_str("# HELP kubelet_terminated_containers_total [ALPHA] Cumulative number of container terminations.\n\
+                      # TYPE kubelet_terminated_containers_total counter\n");
+        for ((kind, code, reason), count) in counts.iter() {
+            let _ = writeln!(out, r#"kubelet_terminated_containers_total{{container_type="{kind}",exit_code="{code}",reason="{reason}"}} {count}"#);
+        }
+    }
+    out
 }
 
 /// The kubelet's `/metrics/resource` in Prometheus text format.

@@ -114,7 +114,7 @@ fn microvm_address(
 enum State {
     Waiting { reason: String, message: Option<String> },
     Running { started_at: String },
-    Terminated { exit_code: i64, reason: String, message: Option<String>, started_at: Option<String>, finished_at: String, id: String },
+    Terminated { exit_code: i64, reason: &'static str, message: Option<String>, started_at: Option<String>, finished_at: String, id: String },
 }
 
 struct Container {
@@ -1476,7 +1476,7 @@ impl<R: PodRuntime> Worker<R> {
         for c in self.init[..inits_completed_before].iter_mut().filter(|c| !c.sidecar && c.id.is_none() && c.exit_code().is_none()) {
             c.state = State::Terminated {
                 exit_code: 0,
-                reason: "Completed".into(),
+                reason: "Completed",
                 message: None,
                 started_at: Some(now_str()),
                 finished_at: now_str(),
@@ -3198,7 +3198,31 @@ impl<R: PodRuntime> Worker<R> {
         let initial_user = info.initial_user.take();
         let resize_restart = c.restarting_for_resize || info.restarting_for_resize;
         let effective = info.pod_resources.clone();
+        let confirmed = info.state == RuntimeContainerState::Exited && info.exit_code.is_some();
         let terminated = self.terminated_state(c, id, c.attempts.saturating_sub(1), info).await;
+        // Count the attempt before restart policy can replace its status. A
+        // lost sandbox's fallback 137 is not an observed runtime exit.
+        if confirmed && let State::Terminated { exit_code, reason, .. } = &terminated
+            && !matches!(&c.last_state, Some(State::Terminated { id: previous, .. }) if previous == id)
+        {
+            let (kind, statuses) = if c.init {
+                ("init_container", "initContainerStatuses")
+            } else if c.ephemeral {
+                ("ephemeral_container", "ephemeralContainerStatuses")
+            } else {
+                ("container", "containerStatuses")
+            };
+            // An adopted attempt may have been reported by a previous worker.
+            let reported = matches!(c.pending_start, Some(PendingStart::Adopted))
+                && resize::status_for(&self.pod, statuses, &c.spec["name"]).is_some_and(|status| {
+                    ["state", "lastState"].iter().any(|field| status[*field]["terminated"]["containerID"]
+                        .as_str().and_then(|value| value.split_once("://")).is_some_and(|(_, prior)| prior == id))
+                });
+            if !reported {
+                let mut counts = self.agent.terminated_containers.lock().unwrap();
+                *counts.entry((kind, *exit_code, *reason)).or_default() += 1;
+            }
+        }
         let policy = self.restart_policy().to_string();
         let deleting = self.deleting();
         let c = self.main.iter_mut().chain(&mut self.init).nth(index).unwrap();
@@ -3268,7 +3292,7 @@ impl<R: PodRuntime> Worker<R> {
         let message = self.termination_message(c, id, attempt, exit_code).await.or(info.error);
         State::Terminated {
             exit_code,
-            reason: reason.into(),
+            reason,
             message,
             started_at,
             finished_at: info.finished_at.as_deref().map(normalize_time).unwrap_or_else(now_str),
@@ -6342,6 +6366,73 @@ mod tests {
         let mut debug = Container::new(&json!({}), false);
         debug.ephemeral = true;
         assert!(!debug.should_restart("Always", 1));
+    }
+
+    #[tokio::test]
+    async fn kubelet_termination_counter_tracks_confirmed_attempts_once() -> anyhow::Result<()> {
+        use crate::kube::server::{Req, route};
+        use http_body_util::BodyExt;
+
+        let root = tempfile::tempdir()?;
+        let (api, agent) = crate::kube::agent::podcert_e2e::connected_agent(root.path()).await;
+        let mut pod = lifecycle_pod();
+        pod["spec"]["initContainers"] = json!([{"name": "setup", "image": "x"}]);
+        pod["spec"]["ephemeralContainers"] = json!([{"name": "debug", "image": "x"}]);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut worker = new_worker(agent.clone(), pod, tx);
+        let observe = |id: &str, code, oom_killed| {
+            agent.runtime().inspect_results.lock().unwrap().insert(id.to_string(), [Ok(Some(ContainerInfo {
+                state: RuntimeContainerState::Exited, exit_code: Some(code), oom_killed, ..Default::default()
+            }))].into());
+        };
+        for (id, code, oom_killed) in [("setup", 0, false), ("first", 139, false), ("retry", 139, false),
+            ("debug", 137, true), ("stopped", 143, false)] {
+            let c = match id {
+                "setup" => &mut worker.init[0],
+                "debug" => &mut worker.main[1],
+                _ => &mut worker.main[0],
+            };
+            c.id = Some(id.into());
+            c.attempts += 1;
+            c.state = State::Running { started_at: now_str() };
+            observe(id, code, oom_killed);
+            worker.on_exit(id).await;
+            worker.on_exit(id).await;
+        }
+        // A fresh inspection during adoption can see the same stopped attempt.
+        worker.main[0].pending_start = Some(PendingStart::Adopted);
+        observe("stopped", 143, false);
+        worker.on_exit("stopped").await;
+        // A new worker can recover the same attempt from stored Pod status.
+        let mut stored = lifecycle_pod();
+        stored["status"]["containerStatuses"] = json!([worker.container_status(&worker.main[0])]);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut worker = new_worker(agent.clone(), stored, tx);
+        worker.main[0].id = Some("stopped".into());
+        worker.main[0].pending_start = Some(PendingStart::Adopted);
+        observe("stopped", 143, false);
+        worker.on_exit("stopped").await;
+        // Lost attempts have a fallback exit code in Pod status, not a runtime exit.
+        worker.main[0].id = Some("lost".into());
+        worker.main[0].state = State::Running { started_at: now_str() };
+        worker.on_exit("lost").await;
+        drop(worker);
+        for _ in 0..2 {
+            let req = Req::for_test(hyper::Method::GET, "", "", b"");
+            let response = route(&api, "/api/v1/nodes/n1:10250/proxy/metrics", &req, None).await?;
+            let body = response.into_body().collect().await?.to_bytes();
+            let samples: Vec<_> = std::str::from_utf8(&body)?.lines()
+                .filter(|line| line.starts_with("kubelet_terminated_containers_total{")).collect();
+            assert_eq!(samples.len(), 4, "{samples:?}");
+            for (kind, code, reason, count) in [
+                ("container", 139, "Error", 2), ("container", 143, "Error", 1),
+                ("init_container", 0, "Completed", 1), ("ephemeral_container", 137, "OOMKilled", 1),
+            ] {
+                let sample = format!(r#"kubelet_terminated_containers_total{{container_type="{kind}",exit_code="{code}",reason="{reason}"}} {count}"#);
+                assert!(samples.contains(&sample.as_str()), "{samples:?}");
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

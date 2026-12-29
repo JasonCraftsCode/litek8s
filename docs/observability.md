@@ -203,6 +203,13 @@ agent's node identity and active Pod sandboxes. Use GET for a scrape.
 As in Kubernetes 1.37, the kubelet authorizer leaves the verb empty
 for HEAD, so a grant limited to `get` returns 403 for HEAD.
 
+After the first confirmed container exit, `/metrics` also exposes
+`kubelet_terminated_containers_total` by `container_type`, `exit_code`
+and `reason`. Each attempt counts once, including restarts, init containers
+and ephemeral containers. The counter resets when the node agent restarts.
+It uses the runtime's exit code. Code 139 alone cannot distinguish an
+explicit `exit 139` from a process killed by SIGSEGV.
+
 `/pods` requires `get` on
 `nodes/pods` or `nodes/proxy`. Probes of `/healthz` on port 10250 need a
 bearer token with `get` on `nodes/healthz` or `nodes/proxy` for that node.
@@ -211,7 +218,7 @@ server's own health checks are separate.
 
 The API server supports three read-only routes to the connected node agent.
 
-- `GET /api/v1/nodes/<node>/proxy/metrics` returns the kubelet gauges.
+- `GET /api/v1/nodes/<node>/proxy/metrics` returns the kubelet gauges and termination counters.
 - `GET /api/v1/nodes/<node>/proxy/metrics/resource` returns CPU and memory
   samples for the node, Pods and containers in Prometheus text format.
 - `GET /api/v1/nodes/<node>/proxy/pods` lists each worker's Pod name,

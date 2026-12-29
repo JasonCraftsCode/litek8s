@@ -545,6 +545,7 @@ pub struct Agent<R: PodRuntime> {
     api: Mutex<Option<ApiEndpoint>>,
     workers: Mutex<HashMap<String, WorkerMailbox>>,
     views: Mutex<HashMap<String, PodView>>,
+    terminated_containers: Mutex<BTreeMap<(&'static str, i64, &'static str), u64>>,
     view_changes: watch::Sender<()>,
     resources: Mutex<Option<pressure::Report>>,
     /// container id → pod uid, to route exits.
@@ -859,6 +860,7 @@ impl<R: PodRuntime> Agent<R> {
             api: Mutex::new(None),
             workers: Mutex::new(HashMap::new()),
             views: Mutex::new(HashMap::new()),
+            terminated_containers: Mutex::default(),
             view_changes: watch::Sender::new(()),
             resources: Mutex::default(),
             containers: Mutex::new(HashMap::new()),
