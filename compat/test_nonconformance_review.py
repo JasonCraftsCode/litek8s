@@ -75,6 +75,15 @@ class RegressionReview(unittest.TestCase):
         self.assertEqual(rows[169]["state"], "candidate")
         self.assertEqual(rows[179]["assessed"], "failed")
 
+    def test_pod_budget_changes_are_separate_from_container_resize(self):
+        rows = review.review()
+        for i in (580, 610, 611, 642, 690, 697, 698):
+            self.assertEqual(rows[i]["state"], "capability")
+            self.assertEqual(rows[i]["ci_passed"], 23)
+            self.assertEqual(rows[i]["assessed"], "failed")
+        for i in (576, 606, 649, 677, 702, 717):
+            self.assertIn(rows[i]["state"], ("open", "candidate"))
+
     def test_dra_capability_gaps_preserve_independent_controls(self):
         rows = review.review()
         for i in (938, 943, 947, 951, 954, 990, 991, 994, 1004, 1005, 1045, 1052):
