@@ -3200,6 +3200,7 @@ impl<R: PodRuntime> Worker<R> {
         let effective = info.pod_resources.clone();
         let terminated = self.terminated_state(c, id, c.attempts.saturating_sub(1), info).await;
         let policy = self.restart_policy().to_string();
+        let deleting = self.deleting();
         let c = self.main.iter_mut().chain(&mut self.init).nth(index).unwrap();
         if initial_user.is_some() {
             c.initial_user = initial_user;
@@ -3210,6 +3211,11 @@ impl<R: PodRuntime> Worker<R> {
         c.started = false;
         c.last_state = Some(terminated.clone());
         c.state = terminated;
+        if deleting {
+            // Neither normal retries nor pending replacements can run now.
+            c.next_start = None;
+            return;
+        }
         let image_restart = c.image_stop_deadline.take().is_some();
         if image_restart {
             let field = if c.init { "initContainers" } else { "containers" };
@@ -3778,7 +3784,7 @@ impl<R: PodRuntime> Worker<R> {
         let regular = || self.main.iter().filter(|c| !c.ephemeral);
         let all_done = regular().next().is_some()
             && regular().all(|c| match c.exit_code() {
-                Some(code) => !c.should_restart(policy, code),
+                Some(code) => self.terminal || !c.should_restart(policy, code),
                 None => false,
             });
         if all_done {
@@ -4152,7 +4158,9 @@ impl<R: PodRuntime> Worker<R> {
         // A terminating endpoint may still serve traffic. Keep its readiness
         // checks and their existing thresholds until the process stops, but
         // a startup or liveness failure must never restart it during grace.
-        let draining = !removed && !self.terminal && self.deleting() && initial_deadline > Instant::now();
+        let terminating = !removed && !self.terminal && self.deleting();
+        let draining = terminating && initial_deadline > Instant::now();
+        let held = terminating && self.pod.pointer("/metadata/finalizers").and_then(Value::as_array).is_some_and(|f| !f.is_empty());
         for c in self.main.iter_mut().chain(&mut self.init) {
             if draining && c.running() && c.started {
                 for kind in [ProbeKind::Startup, ProbeKind::Liveness] {
@@ -4188,6 +4196,7 @@ impl<R: PodRuntime> Worker<R> {
                 let rt = rt.clone();
                 let mut deadline = deadline.clone();
                 let mut notify = (draining && current && c.running()).then(|| self.tx.clone());
+                let inspect_exit = held && current && c.running();
                 stops.push(tokio::spawn(async move {
                     if let Some((hook, target)) = hook {
                         let budget = deadline.borrow().saturating_duration_since(Instant::now());
@@ -4213,26 +4222,41 @@ impl<R: PodRuntime> Worker<R> {
                             let _ = tx.send(PodMsg::Died(id.clone()));
                         }
                     }
+                    // Removal discards the exit record. A completed stop alone
+                    // does not prove the process exited or supply finishedAt.
+                    let exit = if inspect_exit
+                        && let Ok(Ok(Some(info))) = tokio::time::timeout(TERMINAL_RELEASE_RETRY, rt.inspect(&id)).await
+                        && info.state == RuntimeContainerState::Exited && info.exit_code.is_some()
+                    {
+                        Some(info)
+                    } else {
+                        None
+                    };
                     while let Err(error) = rt.remove(&id).await {
                         eprintln!("node-agent: removing container {id}: {error:#}");
                         tokio::time::sleep(Duration::from_secs(5)).await;
                     }
                     if let Some(tx) = notify {
-                        let _ = tx.send(PodMsg::Died(id));
+                        let _ = tx.send(PodMsg::Died(id.clone()));
                     }
+                    exit.map(|info| (id, info))
                 }));
             }
         }
         drop(main_stops);
         let drained = async {
+            let mut exits = Vec::new();
             for stop in stops {
-                let _ = stop.await;
+                if let Ok(Some(exit)) = stop.await {
+                    exits.push(exit);
+                }
             }
+            exits
         };
         tokio::pin!(drained);
-        loop {
+        let exits = loop {
             let message = tokio::select! {
-                () = &mut drained => break,
+                exits = &mut drained => break exits,
                 message = messages.recv() => message,
             };
             let next = match message {
@@ -4261,7 +4285,7 @@ impl<R: PodRuntime> Worker<R> {
                     self.pod = pod;
                     Some(next)
                 }
-                None => { drained.await; break; },
+                None => break drained.await,
                 _ => None,
             };
             if let Some(next) = next {
@@ -4274,6 +4298,15 @@ impl<R: PodRuntime> Worker<R> {
                 });
             }
         };
+        if !removed && !exits.is_empty() {
+            // A finalizer may keep the Pod visible after cleanup. Publish
+            // confirmed exits before sending the PodTerminated notice.
+            for (id, info) in exits {
+                self.record_container_exit(&id, Some(info)).await;
+            }
+            self.terminal = self.main.iter().filter(|c| !c.ephemeral).all(|c| c.exit_code().is_some());
+            self.report().await;
+        }
         for mut c in self.main.drain(..).chain(self.init.drain(..)) {
             c.stop_probes();
         }
@@ -6680,6 +6713,54 @@ mod tests {
             .all(|c| c.labels.get(LABEL_POD_UID).is_none_or(|uid| uid != "pod-1") || is_sandbox(c))).await;
         agent.tell("pod-1", PodMsg::Delete { force: true });
         until("evicted worker cleanup", || !agent.has_worker("pod-1")).await;
+    }
+
+    #[tokio::test]
+    async fn graceful_deletion_reports_confirmed_exit_before_cleanup_notice() {
+        for (code, phase) in [(Some(0), "Succeeded"), (Some(143), "Failed"), (None, "")] {
+            let root = tempfile::tempdir().unwrap();
+            let agent = lifecycle_agent(root.path());
+            let mut frames = agent.install_test_link();
+            let mut pod = lifecycle_pod();
+            pod["metadata"]["finalizers"] = json!(["example.com/hold"]);
+            agent.upsert(pod.clone());
+            wait_for_pod_status(&mut frames, "initial start", |s| s["phase"] == "Running").await;
+            let id = agent.container_id("pod-1", "app", false).unwrap();
+            let finished = "2026-01-01T00:00:50Z";
+            let info = ContainerInfo {
+                state: if code.is_some() { RuntimeContainerState::Exited } else { RuntimeContainerState::Running },
+                exit_code: code,
+                finished_at: code.map(|_| finished.to_string()),
+                ..Default::default()
+            };
+            agent.runtime().inspect_results.lock().unwrap().insert(id.clone(), [Ok(Some(info))].into());
+            pod["metadata"]["deletionTimestamp"] = json!(now_str());
+            pod["metadata"]["deletionGracePeriodSeconds"] = json!(30);
+            agent.upsert(pod);
+
+            let mut last = Value::Null;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(frame) = frames.recv().await {
+                    match frame {
+                        Frame::Control(Message::PodStatus { status, .. }) => last = status,
+                        Frame::Control(Message::PodTerminated { .. }) => return,
+                        _ => {}
+                    }
+                }
+                panic!("missing cleanup notice");
+            }).await.unwrap();
+            let app = &last["containerStatuses"][0];
+            if let Some(code) = code {
+                assert_eq!(last["phase"], phase, "{last}");
+                assert_eq!(app["ready"], false);
+                assert_eq!(app["restartCount"], 0);
+                assert_eq!(app["state"]["terminated"]["exitCode"], code);
+                assert_eq!(app["state"]["terminated"]["finishedAt"], finished);
+                assert_eq!(app["state"]["terminated"]["containerID"], app["containerID"]);
+            } else {
+                assert!(app["state"]["terminated"].is_null(), "{last}");
+            }
+        }
     }
 
     #[tokio::test]
