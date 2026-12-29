@@ -52,6 +52,7 @@ pub(crate) enum Kind {
     StatefulSet,
     DaemonSet,
     Job,
+    JobTracking,
     CronJob,
     /// Bind a pending pod to a node.
     Schedule,
@@ -480,6 +481,9 @@ impl Manager {
             self.enqueue(Kind::Node, "", &key.name);
         }
         for pod in store.values("", "pods", None).0 {
+            if job::tracked(&pod) {
+                self.enqueue(Kind::JobTracking, util::s(&pod, "/metadata/namespace"), util::s(&pod, "/metadata/name"));
+            }
             if ephemeral_volume::requested(&pod) {
                 self.enqueue(Kind::EphemeralVolume, util::s(&pod, "/metadata/namespace"), util::s(&pod, "/metadata/name"));
             }
@@ -648,6 +652,9 @@ impl Manager {
                 }
                 if event.event != EventType::Deleted && ephemeral_volume::requested(obj) {
                     self.enqueue(Kind::EphemeralVolume, ns, name);
+                }
+                if event.event != EventType::Deleted && job::tracked(obj) {
+                    self.enqueue(Kind::JobTracking, ns, name);
                 }
                 for name in csi::claims(obj) {
                     self.enqueue(Kind::LocalClaim, ns, &name);
@@ -1080,6 +1087,7 @@ impl Manager {
             Kind::StatefulSet => statefulset::reconcile(&api, ns, name),
             Kind::DaemonSet => daemonset::reconcile(&api, ns, name),
             Kind::Job => job::reconcile(&api, ns, name),
+            Kind::JobTracking => job::reconcile_tracking(&api, ns, name),
             Kind::CronJob => cronjob::reconcile(&api, ns, name),
             Kind::Schedule => match scheduler::schedule(&api, ns, name) {
                 Ok(scheduler::Outcome::Unschedulable) => {

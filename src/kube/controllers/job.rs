@@ -12,6 +12,43 @@ use crate::kube::server::{ApiError, ApiState};
 const INDEX_ANNOTATION: &str = "batch.kubernetes.io/job-completion-index";
 const FAILURE_COUNT: &str = "batch.kubernetes.io/job-index-failure-count";
 const IGNORED_COUNT: &str = "batch.kubernetes.io/job-index-ignored-failure-count";
+const TRACKING: &str = "batch.kubernetes.io/job-tracking";
+
+pub(super) fn tracked(pod: &Value) -> bool {
+    super::local_volume::has_finalizer(pod, TRACKING)
+}
+
+fn release(api: &ApiState, mut pod: Value) -> Result<(), ApiError> {
+    if super::csi::set_finalizer(&mut pod, TRACKING, false) {
+        match api.update_object("", "pods", pod) {
+            Err(e) if !e.is_not_found() => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// A deleted, orphaned or finished Job can no longer account for this Pod.
+/// Resolve its current owner, including the UID, even on a resync.
+pub(super) fn reconcile_tracking(api: &ApiState, ns: &str, name: &str) -> Result<Requeue, ApiError> {
+    let Some(pod) = api.get_object("", "pods", ns, name).filter(tracked) else { return Ok(None) };
+    if let Some((kind, owner)) = util::controller_of(&pod)
+        && kind == "Job"
+        && let Some(job) = api.get_object("batch", "jobs", ns, &owner)
+        && util::controlled_by(&pod, &util::uid(&job))
+        && !util::is_deleting(&job) && !finished(&job)
+    {
+        return Ok(None);
+    }
+    release(api, pod)?;
+    Ok(None)
+}
+
+// The agent acknowledges a graceful stop by clearing the remaining
+// grace period, even when it has no terminal container status to send.
+fn stopped(pod: &Value) -> bool {
+    util::is_deleting(pod) && i(pod, "/metadata/deletionGracePeriodSeconds") == Some(0)
+}
 
 fn finished(job: &Value) -> bool {
     util::condition_true(job, "Complete") || util::condition_true(job, "Failed")
@@ -39,23 +76,26 @@ fn format_indexes(set: &BTreeSet<i64>) -> String {
 }
 
 pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue, ApiError> {
-    let Some(job) = api.get_object("batch", "jobs", ns, name) else {
+    let Some(mut job) = api.get_object("batch", "jobs", ns, name) else {
         return Ok(None);
     };
-    if util::is_deleting(&job) {
-        return Ok(None);
-    }
-    let now = util::now();
-    if finished(&job) {
-        return ttl_after_finished(api, &job);
-    }
     // TTL collection applies to finished Jobs regardless of which
     // controller owns Pod management and Job status.
     let manager = &job["spec"]["managedBy"];
     if !manager.is_null() && manager != "kubernetes.io/job-controller" {
-        return Ok(None);
+        return if !util::is_deleting(&job) && finished(&job) { ttl_after_finished(api, &job) } else { Ok(None) };
+    }
+    let wait_for_failure = s(&job, "/spec/podReplacementPolicy") == "Failed" || !job["spec"]["podFailurePolicy"].is_null();
+    if util::is_deleting(&job) || finished(&job) {
+        if wait_for_failure {
+            for pod in util::owned(api, "", "pods", ns, &job).into_iter().filter(tracked) {
+                release(api, pod)?;
+            }
+        }
+        return if util::is_deleting(&job) { Ok(None) } else { ttl_after_finished(api, &job) };
     }
 
+    let now = util::now();
     let selector = crate::kube::selector::LabelSelector::from_object(job.pointer("/spec/selector"));
     let pods = super::replicaset::adopt_and_release(api, ns, &job, selector.as_ref())?;
     let indexed = s(&job, "/spec/completionMode") == "Indexed";
@@ -73,8 +113,17 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
     let mut failed_per_index = BTreeMap::<i64, i64>::new();
     let mut ignored_per_index = BTreeMap::<i64, i64>::new();
     let mut failed_indexes: BTreeSet<i64> = BTreeSet::new();
-    for pod in pods.iter().filter(|p| util::phase(p) == "Failed") {
-        match failure_action(&job, pod) {
+    let mut pending: BTreeSet<String> = job.pointer("/status/uncountedTerminatedPods/failed")
+        .and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    let mut flush = false;
+    for pod in pods.iter().filter(|p| util::phase(p) == "Failed"
+        || (tracked(p) && !util::is_terminal(p) && stopped(p) && !suspended && !s(p, "/spec/nodeName").is_empty()))
+    {
+        let action = failure_action(&job, pod);
+        if tracked(pod) && !matches!(action, Some(("Ignore", _))) {
+            flush |= pending.insert(util::uid(pod));
+        }
+        match action {
             Some(("FailJob", rule)) => {
                 fail_job.get_or_insert(format!("Container {} for pod {}/{} failed with exit code {} matching FailJob rule at index {rule}",
                     failed_container(pod).0, ns, util::name(pod), failed_container(pod).1));
@@ -99,6 +148,20 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
             }
         }
     }
+    // Persist each new UID before releasing the finalizer. A conflict,
+    // restart or partial release replays the same set. The final status
+    // write folds it into the counter and clears it in one update.
+    if flush {
+        job["status"]["uncountedTerminatedPods"]["failed"] = json!(pending);
+        job = api.update_status("batch", "jobs", job)?;
+    }
+    for pod in pods.iter().filter(|p| tracked(p) && (util::is_terminal(p) || stopped(p))) {
+        release(api, pod.clone())?;
+    }
+    if wait_for_failure || !pending.is_empty() {
+        // Older Pods and adopted Pods may already lack the finalizer.
+        failed = failed.max(i(&job, "/status/failed").unwrap_or_default().saturating_add(pending.len() as i64));
+    }
     if let Some(limit) = per_index_limit {
         for (idx, n) in &failed_per_index {
             if *n > limit {
@@ -108,8 +171,8 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
     }
     let succeeded_pods: Vec<&Value> = pods.iter().filter(|p| util::phase(p) == "Succeeded").collect();
     let active: Vec<&Value> = pods.iter().filter(|p| util::is_active(p)).collect();
-    let terminating: Vec<_> = pods.iter().filter(|p| util::is_deleting(p) && !util::is_terminal(p)).collect();
-    let wait_for_failure = s(&job, "/spec/podReplacementPolicy") == "Failed" || !job["spec"]["podFailurePolicy"].is_null();
+    let terminating: Vec<_> = pods.iter().filter(|p| util::is_deleting(p) && !util::is_terminal(p)
+        && !(stopped(p) && (tracked(p) || !s(p, "/spec/nodeName").is_empty()))).collect();
 
     let succeeded_indexes: BTreeSet<i64> = succeeded_pods.iter().filter_map(|p| pod_index(p)).collect();
     let succeeded = if indexed { succeeded_indexes.len() as i64 } else { succeeded_pods.len() as i64 };
@@ -225,6 +288,9 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
                 });
                 for _ in 0..missing {
                     let mut pod = util::pod_from_template(&template, &job, &[]);
+                    if wait_for_failure {
+                        super::csi::set_finalizer(&mut pod, TRACKING, true);
+                    }
                     if indexed {
                         let Some(idx) = free_indexes.next() else { break };
                         pod["metadata"]["generateName"] = json!(format!("{name}-{idx}-"));
@@ -547,6 +613,79 @@ mod tests {
             assert_eq!(status["failed"], 1);
             assert_eq!(status["active"], 1);
         }
+    }
+
+    #[test]
+    fn job_counts_a_graceful_deletion_once_after_node_confirmation() {
+        let api = api();
+        let node = api.create_object("", "nodes", None, json!({"metadata":{"name":"worker"}})).unwrap();
+        util::write_status(&api, "", "nodes", &node, json!({"conditions":[{"type":"Ready","status":"True"}]})).unwrap();
+        create_job(&api, json!({"podReplacementPolicy":"Failed","backoffLimit":1}));
+        reconcile_job(&api);
+        for attempt in 1..=2 {
+            let pod = api.bind_scheduled_pod(active_pods(&api).pop().unwrap(), "worker").unwrap();
+            let name = util::name(&pod);
+            api.delete_named("", "pods", "default", &name).unwrap();
+            api.finish_pod_deletion("worker", "default", &name, "stale-uid", false, false);
+            reconcile_job(&api);
+            assert_eq!(job(&api)["status"]["terminating"], 1);
+            assert_eq!(job(&api)["status"]["failed"], attempt - 1);
+            assert!(active_pods(&api).is_empty());
+            api.finish_pod_deletion("worker", "default", &name, &util::uid(&pod), false, false);
+            reconcile_job(&api);
+            reconcile_job(&api);
+            assert!(api.get_object("", "pods", "default", &name).is_none());
+            let status = &job(&api)["status"];
+            assert_eq!(status["failed"], attempt);
+            assert_eq!(status["terminating"], 0);
+            assert_eq!(status["active"], 2 - attempt);
+            assert_eq!(status["uncountedTerminatedPods"], json!({}));
+        }
+        assert!(util::condition_true(&job(&api), "Failed"));
+    }
+
+    #[test]
+    fn job_replays_pending_failures_before_and_after_finalizer_removal() {
+        for removed in [false, true] {
+            let api = api();
+            create_job(&api, json!({"podReplacementPolicy":"Failed"}));
+            reconcile_job(&api);
+            let pod = active_pods(&api).pop().unwrap();
+            fail(&api, &pod, 1);
+            let mut j = job(&api);
+            j["status"]["uncountedTerminatedPods"]["failed"] = json!([util::uid(&pod)]);
+            api.update_status("batch", "jobs", j).unwrap();
+            let name = util::name(&pod);
+            api.delete_named("", "pods", "default", &name).unwrap();
+            if removed {
+                release(&api, api.get_object("", "pods", "default", &name).unwrap()).unwrap();
+            }
+            reconcile_job(&api);
+            reconcile_job(&api);
+            assert!(api.get_object("", "pods", "default", &name).is_none());
+            assert_eq!(job(&api)["status"]["failed"], 1);
+            assert_eq!(job(&api)["status"]["uncountedTerminatedPods"], json!({}));
+            assert_eq!(active_pods(&api).len(), 1);
+        }
+    }
+
+    #[test]
+    fn job_tracking_checks_owner_uid_and_preserves_other_finalizers() {
+        let api = api();
+        create_job(&api, json!({"podReplacementPolicy":"Failed"}));
+        reconcile_job(&api);
+        let mut pod = active_pods(&api).pop().unwrap();
+        let name = util::name(&pod);
+        super::super::csi::set_finalizer(&mut pod, "example.org/hold", true);
+        api.update_object("", "pods", pod).unwrap();
+        reconcile_tracking(&api, "default", &name).unwrap();
+        assert!(tracked(&active_pods(&api)[0]));
+        api.delete_named("batch", "jobs", "default", "pi").unwrap();
+        create_job(&api, json!({"podReplacementPolicy":"Failed"}));
+        reconcile_tracking(&api, "default", &name).unwrap();
+        assert_eq!(active_pods(&api)[0]["metadata"]["finalizers"], json!(["example.org/hold"]));
+        reconcile_job(&api);
+        assert_eq!(job(&api)["status"]["failed"], 0);
     }
 
     #[test]
