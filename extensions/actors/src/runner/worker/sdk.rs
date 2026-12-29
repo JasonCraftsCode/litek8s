@@ -31,7 +31,13 @@ fn isolate(work: &Path, pi: bool) -> Result<()> {
         }
     }
     let rights = if pi {
-        read | AccessFs::WriteFile | AccessFs::MakeReg | AccessFs::RemoveFile | AccessFs::Truncate
+        // Pi uses a lock directory for its ephemeral credentials store.
+        read | AccessFs::MakeDir
+            | AccessFs::RemoveDir
+            | AccessFs::WriteFile
+            | AccessFs::MakeReg
+            | AccessFs::RemoveFile
+            | AccessFs::Truncate
     } else {
         read
     };
@@ -85,12 +91,19 @@ pub fn sdk(revision: &str) -> Result<()> {
     };
     command.env_clear().env("HOME", &work).env("TMPDIR", &work);
     if revision == "pi@1" {
+        // Node normally reads /etc/ssl/openssl.cnf before the SDK starts.
+        // This offline runtime has no operator or system TLS configuration.
+        let openssl = work.join("openssl.cnf");
+        std::fs::File::create_new(&openssl)?;
         command
+            .env("OPENSSL_CONF", openssl)
             .env("PI_CODING_AGENT_DIR", &work)
             .env("PI_OFFLINE", "1")
             .env("PI_SKIP_VERSION_CHECK", "1")
             .arg("--permission")
-            .arg(format!("--allow-fs-read={}", work.display()))
+            // Node resolves the parent directory when it stats private files.
+            // Landlock restricts actual reads to this fresh subdirectory.
+            .arg("--allow-fs-read=/workspace")
             .arg("--allow-fs-read=/opt/actors/sdk")
             .arg(format!("--allow-fs-write={}", work.display()))
             .arg("--max-old-space-size=80")

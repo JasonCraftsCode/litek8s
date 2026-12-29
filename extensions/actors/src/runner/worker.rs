@@ -17,6 +17,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+mod connected;
 #[cfg(target_os = "linux")]
 mod sdk;
 #[cfg(target_os = "linux")]
@@ -32,6 +33,7 @@ struct Task {
     bridge: SocketAddrV4,
     #[serde(default)]
     proposal: Option<Proposal>,
+    harness: Option<String>,
 }
 
 trait Gateway {
@@ -191,6 +193,13 @@ async fn download(
 }
 
 async fn start(gateway: &impl Gateway, attempt: &str, deadline: i64, task: Task) -> Result<()> {
+    if let Some(harness) = task.harness {
+        ensure!(
+            task.proposal.is_none() && matches!(harness.as_str(), "rig@1" | "pi@1"),
+            "unsupported worker image"
+        );
+        return connected::run(gateway, attempt, deadline, &harness).await;
+    }
     if let Some(p) = task.proposal {
         return execute(gateway, attempt, &p).await;
     }
