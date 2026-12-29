@@ -26,7 +26,8 @@ Scope decisions name the specific prerequisite, source lines in
 kubernetes/kubernetes v1.37.3 and a condition for reopening. They cover
 unconditional skips (`disabled`), retired APIs (`removed`), combinations
 the pinned suite excludes (`pattern`), unavailable platforms or providers
-(`fixture`) and standalone processes or Pods the integrated server lacks
+(`fixture`), deprecated paths without a supported implementation
+(`legacy`) and standalone processes or Pods the integrated server lacks
 (`component`). These are decisions for this regression set. They do not
 alter runner filters or historical verdicts. For example, the two node
 SCTP cases still skip at the [upstream helper limitation](https://github.com/kubernetes/kubernetes/issues/96482).

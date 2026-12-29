@@ -14,7 +14,7 @@ import nonconformance_setup as setup
 
 
 OUTCOMES = ("passed", "failed", "reason_skip", "unspecified")
-EXCLUSIONS = ("disabled", "removed", "pattern", "fixture", "component")
+EXCLUSIONS = ("disabled", "removed", "pattern", "fixture", "component", "legacy")
 STATES = ("open", "candidate", *EXCLUSIONS)
 
 

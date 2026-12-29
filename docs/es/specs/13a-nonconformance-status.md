@@ -27,7 +27,8 @@ Cada decisión indica el requisito, las líneas de código en
 kubernetes/kubernetes v1.37.3 y una condición de reapertura. Incluyen
 omisiones incondicionales (`disabled`), API retiradas (`removed`),
 combinaciones excluidas por la propia suite (`pattern`), plataformas o
-proveedores no disponibles (`fixture`) y procesos o Pods independientes
+proveedores no disponibles (`fixture`), mecanismos obsoletos sin una
+implementación compatible (`legacy`) y procesos o Pods independientes
 ausentes en el servidor integrado (`component`). Estas decisiones se aplican
 al conjunto de regresión. No cambian los filtros del ejecutor ni los
 resultados históricos. Por ejemplo, los dos casos SCTP desde el nodo

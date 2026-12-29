@@ -18,6 +18,8 @@ class RegressionReview(unittest.TestCase):
         self.assertEqual(rows[9]["state"], "disabled")
         self.assertEqual(rows[175]["state"], "removed")
         self.assertEqual(rows[1908]["state"], "pattern")
+        self.assertEqual(rows[1551]["state"], "legacy")
+        self.assertEqual(rows[1551]["ci_passed"], 24)
         self.assertEqual(rows[467]["state"], "component")
         self.assertGreater(rows[467]["ci_passed"], 0)
         self.assertEqual(rows[401]["ci_reason_skip"], 0)
