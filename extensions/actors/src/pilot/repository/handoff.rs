@@ -38,6 +38,14 @@ impl Export {
         let snapshot: Snapshot = serde_json::from_value(artifacts["snapshot"].clone())?;
         ensure!(
             document["status"] == "approved"
+                && document["assignment"]["attempt"] == binding.attempt
+                && document["assignment"]["phase"] == "cleaned"
+                && document["assignment"]["outcome"] == "succeeded"
+                && document["unresolved"] == false
+                && document["result"]["output"]
+                    .as_str()
+                    .is_some_and(|text| (1..=4096).contains(&text.len()))
+                && document["result"] == json!({"output":artifacts["output"]})
                 && document["digest"] == digest(intent)?
                 && document["runId"] == binding.run
                 && run["run"] == binding.run

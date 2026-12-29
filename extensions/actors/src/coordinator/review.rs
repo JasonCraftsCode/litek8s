@@ -422,7 +422,14 @@ impl Coordinator {
                     && let Some(result) = &r.session.terminal
                 {
                     v["result"] = result.clone();
+                    // A worker's result is only an observation. Exporting the
+                    // snapshot requires a successful exit and host cleanup.
                     if let Some(output) = result.get("output")
+                        && v["assignment"]["phase"] == "cleaned"
+                        && v["assignment"]["outcome"] == "succeeded"
+                        && r.session.pending.is_none()
+                        && r.session.patch.is_some()
+                        && r.intent["authority"] == s.a.basis("review")
                         && r.intent["snapshotDigest"] == cfg.snapshot.digest()?
                     {
                         v["artifacts"] = json!({"output":output,"patch":r.session.patch,"snapshot":cfg.snapshot});

@@ -225,6 +225,7 @@ fn reviewed_channel_rejects_extra_tools_replays_and_late_completions() -> Result
         assert_eq!(send(&c, result, None)?.0, 200);
         let view = call(&c, "requester", &path, Value::Null, 200)?;
         assert_eq!(view["result"]["output"], "ready");
+        assert!(view.get("artifacts").is_none());
         assert_eq!(view["usage"].as_array().unwrap().len(), 2);
         assert_eq!(
             send(

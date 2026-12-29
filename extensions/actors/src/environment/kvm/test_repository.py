@@ -49,7 +49,9 @@ def review_export(source=stage.SOURCE):
     request = {"recipe": recipe, "status": "pending", "snapshotDigest": pin(snapshot),
                "patchDigest": pin([scope, pin(files), patch]), "reference": pin([scope, recipe, pin(files), [patch]])}
     return {"runId": run["run"], "digest": stage.sha(stage.canonical(intent)), "status": "approved",
-            "intent": intent, "artifacts": {"patch": patch, "snapshot": snapshot, "testRequest": request}}
+            "assignment": {"attempt": run["attempt"], "phase": "cleaned", "outcome": "succeeded"},
+            "result": {"output": "Ready"}, "unresolved": False, "intent": intent,
+            "artifacts": {"output": "Ready", "patch": patch, "snapshot": snapshot, "testRequest": request}}
 
 
 class RepositoryTests(unittest.TestCase):
@@ -104,6 +106,10 @@ class RepositoryTests(unittest.TestCase):
             self.assertFalse(inspected[field])
         self.assertEqual(inspected["candidate"]["proposed_sha256"], stage.fixture("pass")[1]["reviewed"])
         self.assertNotEqual(stage_review(review_export(), "0" * 64).returncode, 0)
+        for field, value in [("phase", "stopping"), ("outcome", "failed"), ("attempt", "other")]:
+            document = review_export()
+            document["assignment"][field] = value
+            self.assertNotEqual(stage_review(document).returncode, 0)
         for field, change in (("patch", {"after": "= 4;"}), ("testRequest", {"status": "approved"}),
                               ("snapshot", {"editable": "Cargo.toml"})):
             document = review_export()
