@@ -33,6 +33,11 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
         ("", "Service") => service(obj, old, &mut errs),
         (super::netpol::GROUP, "NetworkPolicy") => network_policy_port_ranges(obj, &mut errs),
         ("", "PersistentVolumeClaim") => pvc_snapshot_source(obj, old, &mut errs),
+        ("storage.k8s.io", "CSIDriver") => {
+            if let Err(error) = csi_token_requests(&obj["spec"]) {
+                errs.push(error);
+            }
+        }
         ("storage.k8s.io", "VolumeAttributesClass") => volume_attributes_class(obj, old, &mut errs),
         ("node.k8s.io", "RuntimeClass") => runtime_class(obj, old, &mut errs),
         ("storagemigration.k8s.io", "StorageVersionMigration") => storage_version_migration(obj, old, &mut errs),
@@ -194,6 +199,38 @@ fn runtime_class_overhead(obj: &Value, errs: &mut Vec<String>) {
             }
         }
     }
+}
+
+/// Also check stored drivers before issuance. Older servers could persist
+/// malformed requests, including a non-boolean secrets-only setting.
+pub(super) fn csi_token_requests(spec: &Value) -> Result<BTreeMap<&str, i64>, String> {
+    let mut requests = BTreeMap::new();
+    if !spec["tokenRequests"].is_null() {
+        let list = spec["tokenRequests"].as_array().ok_or("spec.tokenRequests: expected an array")?;
+        for (i, request) in list.iter().enumerate() {
+            let path = format!("spec.tokenRequests[{i}]");
+            if !request.is_object() {
+                return Err(format!("{path}: expected an object"));
+            }
+            let audience = match request.get("audience") {
+                None => "",
+                Some(a) => a.as_str().ok_or_else(|| format!("{path}.audience: expected a string"))?,
+            };
+            let seconds = match &request["expirationSeconds"] {
+                Value::Null => 3600,
+                n => n.as_i64().filter(|s| (600..=1_i64 << 32).contains(s))
+                    .ok_or_else(|| format!("{path}.expirationSeconds: expected 600 to 4294967296 seconds"))?,
+            };
+            if requests.insert(audience, seconds).is_some() {
+                return Err(format!("{path}.audience: Duplicate value: {}", quote(audience)));
+            }
+        }
+    }
+    let secrets = &spec["serviceAccountTokenInSecrets"];
+    if !secrets.is_null() && (!secrets.is_boolean() || requests.is_empty()) {
+        return Err("spec.serviceAccountTokenInSecrets: requires a boolean and non-empty tokenRequests".into());
+    }
+    Ok(requests)
 }
 
 fn volume_attributes_class(obj: &Value, old: Option<&Value>, errs: &mut Vec<String>) {
@@ -1296,6 +1333,29 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn csi_token_requests_validate_audiences_lifetimes_and_delivery() {
+        let check = |spec| {
+            let driver = json!({"metadata":{"name":"disk.example"}, "spec":spec});
+            validate("storage.k8s.io", "CSIDriver", &driver, None)
+        };
+        assert!(check(json!({})).is_empty());
+        assert!(check(json!({"tokenRequests":[{}, {"audience":"other","expirationSeconds":600}],
+            "serviceAccountTokenInSecrets":true})).is_empty());
+        for spec in [
+            json!({"tokenRequests":[{},{"audience":""}]}),
+            json!({"tokenRequests":[{"audience":"storage"},{"audience":"storage"}]}),
+            json!({"tokenRequests":[{"expirationSeconds":599}]}),
+            json!({"tokenRequests":[{"expirationSeconds":4294967297_i64}]}),
+            json!({"tokenRequests":[{"audience":false}]}),
+            json!({"tokenRequests":[null]}),
+            json!({"tokenRequests":[{}],"serviceAccountTokenInSecrets":"true"}),
+            json!({"tokenRequests":[],"serviceAccountTokenInSecrets":false}),
+        ] {
+            assert!(!check(spec.clone()).is_empty(), "accepted {spec}");
+        }
+    }
 
     #[test]
     fn preferred_affinity_weights_are_between_1_and_100_and_edits_are_immutable() {
