@@ -1013,17 +1013,50 @@ fn renew_agent_lease(api: &ApiState, node: &str, uid: &str, credential: &CommitF
 /// whether it did, so the agent re-reports its pods.
 fn ensure_ready(api: &ApiState, node: &str, uid: &str, announced: &Value, fence: &CommitFence) -> bool {
     let Some(current) = current_node(api, node, uid) else { return false };
-    if util::condition_true(&current, "Ready") {
-        return false;
+    let recovering = !util::condition_true(&current, "Ready");
+    let mut next = recovering.then(|| {
+        let mut status = announced.clone();
+        let now = util::rfc3339(util::now());
+        for c in status.get_mut("conditions").and_then(Value::as_array_mut).into_iter().flatten() {
+            c["lastHeartbeatTime"] = json!(now);
+            c["lastTransitionTime"] = json!(now);
+        }
+        node_status(api, &current, status)
+    });
+
+    reconcile_manual_capacity(&current["status"], announced, &mut next);
+    let Some(status) = next else { return false };
+    write_node_status(api, current, status, fence).is_ok() && recovering
+}
+
+fn reconcile_manual_capacity(live: &Value, announced: &Value, next: &mut Option<Value>) {
+    // Administrators advertise scalar resources through capacity alone.
+    // Keep them out of the session snapshot so removal takes effect, and
+    // never replace the agent's own (possibly lower) healthy device count.
+    let recovering = next.is_some();
+    let target = next.as_ref().unwrap_or(live);
+    if !target.is_object() || ["capacity", "allocatable"].iter().any(|key| !target[*key].is_null() && !target[*key].is_object()) {
+        return;
     }
-    let mut status = announced.clone();
-    let now = util::rfc3339(util::now());
-    for c in status.get_mut("conditions").and_then(Value::as_array_mut).into_iter().flatten() {
-        c["lastHeartbeatTime"] = json!(now);
-        c["lastTransitionTime"] = json!(now);
+    let manual = |name: &str| announced["capacity"].get(name).is_none()
+        && announced["allocatable"].get(name).is_none() && device_plugin::valid_resource(name);
+    let valid = |count: &Value| crate::kube::quantity::nonnegative_nano_value(count).is_some_and(|n| n % 1_000_000_000 == 0);
+    for (name, count) in live["capacity"].as_object().into_iter().flatten() {
+        if manual(name) && (recovering || live["allocatable"].get(name) != Some(count)) && valid(count) {
+            let status = next.get_or_insert_with(|| live.clone());
+            if recovering {
+                status["capacity"][name] = count.clone();
+            }
+            status["allocatable"][name] = count.clone();
+        }
     }
-    let status = node_status(api, &current, status);
-    write_node_status(api, current, status, fence).is_ok()
+    for (name, _) in live["allocatable"].as_object().into_iter().flatten() {
+        if manual(name) && !live["capacity"].get(name).is_some_and(valid)
+            && let Some(values) = next.get_or_insert_with(|| live.clone())["allocatable"].as_object_mut()
+        {
+            values.remove(name);
+        }
+    }
 }
 
 fn mark_runtime_unready(api: &ApiState, node: &str, uid: &str, fence: &CommitFence) {
@@ -4022,6 +4055,49 @@ mod tests {
         wait_for(1, "").await?;
         server.abort();
         Ok(())
+    }
+
+    #[test]
+    fn heartbeats_reconcile_manual_extended_capacity_without_overriding_device_health() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let announced = json!({
+            "capacity": {"cpu": "4", "example.com/device": "2"},
+            "allocatable": {"cpu": "3", "example.com/device": "1"},
+            "conditions": [{"type": "Ready", "status": "True"}]
+        });
+        let node = api.create_object("", "nodes", None, json!({
+            "metadata": {"name": "worker"}, "status": announced
+        })).unwrap();
+        let uid = util::uid(&node);
+        let current = || api.get_object("", "nodes", "", "worker").unwrap();
+        let fence = CommitFence::default();
+        let heartbeat = || ensure_ready(&api, "worker", &uid, &announced, &fence);
+        heartbeat();
+        assert!(util::condition_true(&current(), "Ready"));
+        let resource = "example.com/units";
+        for count in ["1000", "750"] {
+            let mut worker = current();
+            worker["status"]["capacity"][resource] = json!(count);
+            api.update_status("", "nodes", worker).unwrap();
+            assert!(!heartbeat());
+            let updated = current();
+            assert_eq!(updated["status"]["allocatable"][resource], count);
+            assert_eq!(updated["status"]["allocatable"]["example.com/device"], "1");
+            assert_eq!(updated["status"]["allocatable"]["cpu"], "3");
+            assert!(!heartbeat());
+            assert_eq!(current(), updated);
+        }
+        mark_runtime_unready(&api, "worker", &uid, &fence);
+        assert!(heartbeat());
+        let mut worker = current();
+        assert_eq!(worker["status"]["capacity"][resource], "750");
+        assert_eq!(worker["status"]["allocatable"][resource], "750");
+        worker["status"]["capacity"].as_object_mut().unwrap().remove(resource);
+        worker["status"]["capacity"]["example.com/fraction"] = json!("100m");
+        worker["status"]["capacity"]["kubernetes.io/reserved"] = json!("2");
+        api.update_status("", "nodes", worker).unwrap();
+        assert!(!heartbeat());
+        assert_eq!(current()["status"]["allocatable"], announced["allocatable"]);
     }
 
     #[tokio::test]
