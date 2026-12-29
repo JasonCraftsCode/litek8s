@@ -347,13 +347,29 @@ La prueba utiliza un bloque PVC de una clase `WaitForFirstConsumer`. Verifica la
 ### Orígenes de volumen no admitidos
 
 El nodo necesita reconocer el origen del volumen que va a montar. Los
-orígenes integrados NFS, iSCSI y FlexVolume, así como las plantillas de
-solicitudes efímeras genéricas, ahora bloquean la preparación del volumen
+orígenes integrados NFS, iSCSI y FlexVolume ahora bloquean la preparación del volumen
 con un error explícito. Las versiones anteriores podían escribir en
 almacenamiento local temporal. Antes de actualizar los Pods afectados,
 copia los datos que necesites y comprueba el almacenamiento de destino.
 Un volumen sin origen sigue usando `emptyDir`. Para el almacenamiento
 aprovisionado, usa una PVC admitida o un controlador CSI en línea.
+
+### Volúmenes efímeros genéricos
+
+Para `volumes[].ephemeral.volumeClaimTemplate`, el controlador crea una
+PVC llamada `<nombre-del-pod>-<nombre-del-volumen>` en el espacio de
+nombres del Pod. Usa las etiquetas, anotaciones y solicitud de almacenamiento
+de la plantilla. Se aplican las comprobaciones habituales de cuota,
+planificación, vinculación y montaje de PVC. El UID del Pod debe coincidir
+con el del propietario controlador. Si hay otra PVC con el mismo nombre,
+el Pod espera.
+
+Al eliminar el Pod, el recolector de basura elimina su PVC. La política
+de recuperación del PV determina si se elimina o conserva el almacenamiento.
+Revisa las cuotas y clases de almacenamiento antes de actualizar. Los Pods
+pendientes con plantillas válidas pueden empezar a aprovisionar almacenamiento.
+Actualiza el servidor y el agente. El perfil microVM sigue excluyendo los
+volúmenes efímeros genéricos.
 
 ### Volúmenes CSI efímeros en línea
 

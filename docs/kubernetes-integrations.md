@@ -641,12 +641,26 @@ before unpublishing.
 ### Unsupported volume sources
 
 A mounted volume needs a backing the node understands. An in-tree NFS,
-iSCSI or FlexVolume source, or a generic ephemeral claim template, now
+iSCSI or FlexVolume source now
 blocks volume preparation with an explicit error. Earlier builds could
 write to local scratch space for those sources. Before upgrading affected
 Pods, copy out data you need and verify storage on the intended backend.
 A volume with no source still defaults to `emptyDir`. Use a supported
 PVC or an inline CSI driver for provisioned storage.
+
+### Generic ephemeral volumes
+
+For `volumes[].ephemeral.volumeClaimTemplate`, the controller creates a
+PVC named `<pod-name>-<volume-name>` in the Pod namespace. The claim
+uses the template's labels, annotations and storage request. Normal PVC
+quota, scheduling, binding and mount checks apply. The Pod must control
+the claim by UID. A conflicting claim keeps the Pod waiting.
+
+Deleting the Pod triggers garbage collection of its claim. The PV reclaim
+policy determines whether the storage is deleted or retained. Check quota
+and storage classes before upgrading. Existing pending Pods with valid
+templates can start provisioning storage. Upgrade both server and agent.
+The microVM profile still excludes generic ephemeral volumes.
 
 ### Inline ephemeral CSI
 

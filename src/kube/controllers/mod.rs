@@ -59,6 +59,7 @@ pub(crate) enum Kind {
     Service,
     /// Per-namespace bootstrap objects (`kube-root-ca.crt`).
     Namespace,
+    EphemeralVolume,
     LocalClaim,
     LocalVolume,
     VolumeAttributesClass,
@@ -478,13 +479,13 @@ impl Manager {
             self.health.insert(key.name.clone(), health);
             self.enqueue(Kind::Node, "", &key.name);
         }
-        if api.integrations().scheduler == crate::integrations::Scheduler::Builtin {
-            let (pods, _) = store.list("", "pods", None);
-            for pod in &pods {
-                if scheduler::needs_scheduling(&api, pod) {
-                    let (ns, name) = util::ns_name(pod);
-                    self.enqueue(Kind::Schedule, &ns, &name);
-                }
+        for pod in store.values("", "pods", None).0 {
+            if ephemeral_volume::requested(&pod) {
+                self.enqueue(Kind::EphemeralVolume, util::s(&pod, "/metadata/namespace"), util::s(&pod, "/metadata/name"));
+            }
+            if api.integrations().scheduler == crate::integrations::Scheduler::Builtin && scheduler::needs_scheduling(&api, &pod) {
+                let (ns, name) = util::ns_name(&pod);
+                self.enqueue(Kind::Schedule, &ns, &name);
             }
         }
         self.start_gc_scan();
@@ -645,10 +646,13 @@ impl Manager {
                         self.enqueue(Kind::DraClaim, ns, name);
                     }
                 }
+                if event.event != EventType::Deleted && ephemeral_volume::requested(obj) {
+                    self.enqueue(Kind::EphemeralVolume, ns, name);
+                }
                 for name in csi::claims(obj) {
-                    self.enqueue(Kind::LocalClaim, ns, name);
+                    self.enqueue(Kind::LocalClaim, ns, &name);
                     if self.api.integrations().enable_csi {
-                        self.enqueue_csi_claim(ns, name);
+                        self.enqueue_csi_claim(ns, &name);
                     }
                 }
                 let node = util::s(obj, "/spec/nodeName").to_string();
@@ -755,6 +759,9 @@ impl Manager {
                 let volume = util::s(obj, "/spec/volumeName");
                 let claim = WorkKey::new(Kind::LocalClaim, ns, name);
                 if event.event == EventType::Deleted {
+                    if let Some((kind, owner)) = util::controller_of(obj) && kind == "Pod" {
+                        self.enqueue(Kind::EphemeralVolume, ns, &owner);
+                    }
                     self.bound_claims.set(claim, "");
                     let pv_name = if volume.is_empty() { format!("pvc-{}", util::uid(obj)) } else { volume.to_owned() };
                     self.enqueue(Kind::LocalVolume, "", &pv_name);
@@ -972,7 +979,7 @@ impl Manager {
                 return false;
             };
             let affected = csi::claims(&pod).any(|name| {
-                self.api.get_object("", "persistentvolumeclaims", ns, name).is_some_and(|claim| {
+                self.api.get_object("", "persistentvolumeclaims", ns, &name).is_some_and(|claim| {
                     util::s(&claim, "/spec/storageClassName") == class && !local_volume::binding_completed(&claim)
                 })
             });
@@ -1018,7 +1025,7 @@ impl Manager {
             if util::s(&pod, "/spec/nodeName") == name {
                 let namespace = util::s(&pod, "/metadata/namespace");
                 for claim in csi::claims(&pod) {
-                    self.enqueue_csi_claim(namespace, claim);
+                    self.enqueue_csi_claim(namespace, &claim);
                 }
             }
         }
@@ -1115,6 +1122,7 @@ impl Manager {
                 }) => csi::reconcile_namespace(&api, name),
             Kind::Namespace => misc::reconcile_namespace(&api, name),
             Kind::CrdCleanup => api.reconcile_crd_cleanup(name),
+            Kind::EphemeralVolume => ephemeral_volume::reconcile(&api, ns, name),
             Kind::LocalClaim => local_volume::reconcile_claim(&api, ns, name),
             Kind::LocalVolume => local_volume::reconcile_volume(&api, name),
             Kind::VolumeAttributesClass => csi::reconcile_attributes_class(&api, name),
@@ -1155,6 +1163,39 @@ mod tests {
 
     use super::*;
     use crate::kube::store::ObjectKey;
+
+    #[tokio::test]
+    async fn generic_ephemeral_claim_follows_pod_creation_resync_and_deletion() -> anyhow::Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let mut manager = Manager::new(api.clone());
+        let mut events = api.store().subscribe(None).unwrap().live;
+        let pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata":{"name":"consumer"},
+            "spec":{"schedulerName":"external","containers":[{"name":"app","image":"busybox"}],
+                "volumes":[{"name":"scratch","ephemeral":{"volumeClaimTemplate":{
+                    "metadata":{"labels":{"kind":"temporary"},"annotations":{"example.org/source":"pod"}},
+                    "spec":{"accessModes":["ReadWriteOnce"], "storageClassName":"test-csi",
+                        "resources":{"requests":{"storage":"1Gi"}}}
+                }}}]}
+        }))?;
+        while let Ok(event) = events.try_recv() { manager.observe(&event); }
+        manager.process().await;
+        let get = || api.get_object("", "persistentvolumeclaims", "default", "consumer-scratch");
+        let claim = get().expect("missing generated claim");
+        assert!(util::controlled_by(&claim, &util::uid(&pod)));
+        assert_eq!(claim["metadata"]["labels"]["kind"], "temporary");
+        assert_eq!(claim["metadata"]["annotations"]["example.org/source"], "pod");
+        assert_eq!(claim["spec"]["storageClassName"], "test-csi");
+        assert_eq!(claim["spec"]["resources"]["requests"]["storage"], "1Gi");
+        manager.resync();
+        manager.process().await;
+        assert_eq!(util::uid(&claim), util::uid(&get().unwrap()));
+        api.delete_named("", "pods", "default", "consumer")?;
+        while let Ok(event) = events.try_recv() { manager.observe(&event); }
+        manager.process().await;
+        assert!(get().is_none());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn volume_attributes_class_protection_survives_claim_and_retained_volume() -> anyhow::Result<()> {

@@ -259,14 +259,15 @@ fn bound_filesystem(
         || !util::is_active(&pod)
         || !csi::pod_protected(&pod)
         || !pod["spec"]["volumes"].as_array()?.iter().any(|volume| {
-            s(volume, "/persistentVolumeClaim/claimName") == consumer.claim
+            csi::claim_name(&pod, volume).as_deref() == Some(consumer.claim)
                 && volume["persistentVolumeClaim"]["readOnly"] != true
         })
     {
         return None;
     }
     let claim = api.get_object("", "persistentvolumeclaims", namespace, consumer.claim)?;
-    if s(&claim, "/status/phase") != "Bound"
+    if !crate::kube::controllers::ephemeral_volume::allows(&pod, &claim)
+        || s(&claim, "/status/phase") != "Bound"
         || util::is_deleting(&claim)
         || !node_resize_requested(&claim)
     {
@@ -338,14 +339,14 @@ pub(in crate::kube::agent) async fn reconcile<R: PodRuntime>(
         else {
             continue;
         };
-        let claim = s(volume, "/persistentVolumeClaim/claimName");
-        if !attempted.insert(claim) {
+        let Some(claim) = csi::claim_name(pod, volume) else { continue };
+        if !attempted.insert(claim.clone()) {
             continue;
         }
         let consumer = Consumer {
             pod: &name,
             uid,
-            claim,
+            claim: &claim,
         };
         match csi.expand(agent, &namespace, consumer, path).await {
             Ok(Attempt::Settled) => {}

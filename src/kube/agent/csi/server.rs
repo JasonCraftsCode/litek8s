@@ -216,6 +216,9 @@ pub(in crate::kube::agent) fn volume_context(
         return Some(json!({"error": "waiting for CSI pod mount protection"}));
     }
     let claim = api.get_object("", "persistentvolumeclaims", namespace, claim)?;
+    if !crate::kube::controllers::ephemeral_volume::allows(&pod, &claim) {
+        return None;
+    }
     if s(&claim, "/status/phase") != "Bound" {
         return Some(json!({"error": "CSI claim is not bound"}));
     }
@@ -294,7 +297,7 @@ pub(in crate::kube::agent) fn volume_context(
     }
     Some(publish_inputs(api, &pod, driver.as_ref(), |mounted| {
         pod["spec"]["volumes"].as_array().into_iter().flatten().any(|v| {
-            s(v, "/persistentVolumeClaim/claimName") == s(&claim, "/metadata/name")
+            csi::claim_name(&pod, v).as_deref() == Some(s(&claim, "/metadata/name"))
                 && mounted.contains(s(v, "/name"))
         })
     }, result))

@@ -173,7 +173,7 @@ pub(crate) fn reconcile_namespace(
         .map(|child| child.name.clone())
         .collect();
     for pod in api.store().list("", "pods", Some(namespace)).0 {
-        if claims(&pod).any(|name| claims_to_delete.contains(name))
+        if claims(&pod).any(|name| claims_to_delete.contains(name.as_ref()))
             || (api.integrations().enable_dra && super::dra::has_claims(&pod))
         {
             let key = crate::kube::store::ObjectKey::new("", "pods", namespace, &util::name(&pod));
@@ -192,15 +192,14 @@ pub(crate) fn reconcile_namespace(
     Ok(Some(std::time::Duration::from_secs(2)))
 }
 
-pub(crate) fn claims(pod: &Value) -> impl Iterator<Item = &str> {
-    pod.pointer("/spec/volumes")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|v| {
-            v.pointer("/persistentVolumeClaim/claimName")
-                .and_then(Value::as_str)
-        })
+pub(crate) fn claim_name<'a>(pod: &Value, volume: &'a Value) -> Option<std::borrow::Cow<'a, str>> {
+    volume.pointer("/persistentVolumeClaim/claimName").and_then(Value::as_str)
+        .map(std::borrow::Cow::Borrowed)
+        .or_else(|| super::ephemeral_volume::name(pod, volume).map(std::borrow::Cow::Owned))
+}
+
+pub(crate) fn claims(pod: &Value) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
+    pod["spec"]["volumes"].as_array().into_iter().flatten().filter_map(|v| claim_name(pod, v))
 }
 
 pub(crate) fn pod_protected(pod: &Value) -> bool {
@@ -278,7 +277,7 @@ pub(crate) fn prepare_volume_assignment(
     }
     let mut records = Vec::new();
     for claim_name in claims(pod) {
-        let Some(uid) = reserve_claim(api, ns, claim_name, &pod_uid, commit && api.integrations().enable_csi)? else {
+        let Some(uid) = reserve_claim(api, ns, &claim_name, pod, commit && api.integrations().enable_csi)? else {
             continue;
         };
         records.push(format!("{claim_name}={uid}"));
@@ -371,9 +370,10 @@ fn reserve_claim(
     api: &ApiState,
     ns: &str,
     claim_name: &str,
-    pod_uid: &str,
+    pod: &Value,
     commit: bool,
 ) -> Result<Option<String>, ApiError> {
+    let pod_uid = s(pod, "/metadata/uid");
     let mut observed_uid = None;
     for _ in 0..8 {
         let Some(mut claim) = api.get_object("", "persistentvolumeclaims", ns, claim_name) else {
@@ -382,6 +382,9 @@ fn reserve_claim(
             }
             return Ok(None);
         };
+        if !super::ephemeral_volume::allows(pod, &claim) {
+            return Err(ApiError::bad_request("ephemeral claim belongs to another owner"));
+        }
         if util::is_deleting(&claim) {
             return Err(ApiError::bad_request(format!(
                 "persistentvolumeclaim \"{claim_name}\" is being deleted"
@@ -956,7 +959,7 @@ fn attachment_has_protected_holder(api: &ApiState, attachment: &Value) -> bool {
         let volume = s(attachment, "/spec/source/persistentVolumeName");
         return api.store().any("", "pods", None, |pod| {
             s(pod, "/spec/nodeName") == node && pod_protected(pod) && claims(pod).any(|name| {
-                api.get_object("", "persistentvolumeclaims", s(pod, "/metadata/namespace"), name)
+                api.get_object("", "persistentvolumeclaims", s(pod, "/metadata/namespace"), &name)
                     .is_some_and(|claim| s(&claim, "/spec/volumeName") == volume)
             })
         });
@@ -983,7 +986,7 @@ fn legacy_publication_holder(api: &ApiState, pv: &Value) -> bool {
     let volume = s(pv, "/metadata/name");
     api.store().any("", "pods", None, |pod| {
         pod_protected(pod) && !s(pod, "/spec/nodeName").is_empty() && claims(pod).any(|claim| {
-            api.get_object("", "persistentvolumeclaims", s(pod, "/metadata/namespace"), claim)
+            api.get_object("", "persistentvolumeclaims", s(pod, "/metadata/namespace"), &claim)
                 .is_some_and(|claim| {
                     s(&claim, "/spec/volumeName") == volume
                         && binding_completed(&claim)
@@ -1205,6 +1208,7 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
             let conflicts = assignment_conflicts(pod, &claim_name, &claim_uid);
             let admitted_before_claim_deletion = !claim_deleting || covers;
             let eligible = util::is_active(pod)
+                && claim.as_ref().is_some_and(|pvc| super::ephemeral_volume::allows(pod, pvc))
                 && usable_by_assigned_pods
                 && admitted_before_claim_deletion
                 && !conflicts
@@ -2097,13 +2101,13 @@ mod tests {
         api.delete_named("", "persistentvolumes", "", "disk")?;
         assert!(util::is_deleting(&api.get_object("", "persistentvolumes", "", "disk").unwrap()));
         let uid = util::uid(&claim);
-        assert_eq!(reserve_claim(&api, "default", "data", "pod-in-flight", true)?, Some(uid.clone()));
+        assert_eq!(reserve_claim(&api, "default", "data", &json!({"metadata":{"uid":"pod-in-flight"}}), true)?, Some(uid.clone()));
         let reserved = api.get_object("", "persistentvolumeclaims", "default", "data").unwrap();
         assert!(claim_protected(&reserved));
         assert!(reservations(&reserved).any(|(pod, claim, _)| pod == "pod-in-flight" && claim == uid));
         api.delete_named("", "persistentvolumeclaims", "default", "data")?;
         assert!(super::super::local_volume::reconcile_claim(&api, "default", "data")?.is_some());
-        assert!(reserve_claim(&api, "default", "data", "too-late", true).is_err());
+        assert!(reserve_claim(&api, "default", "data", &json!({"metadata":{"uid":"too-late"}}), true).is_err());
 
         let key = ObjectKey::new("", "persistentvolumeclaims", "default", "data");
         let mut claim = api.store().get(&key).unwrap();

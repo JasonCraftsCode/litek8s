@@ -2795,7 +2795,7 @@ impl<R: PodRuntime> Worker<R> {
             .map(|mount| s(mount, "/name"))
             .collect();
         let sources: BTreeMap<_, _> = self.pod["spec"]["volumes"].as_array().into_iter().flatten()
-            .filter(|volume| volume.pointer("/persistentVolumeClaim/claimName").is_some())
+            .filter(|volume| crate::kube::controllers::csi::claim_name(&self.pod, volume).is_some())
             .filter_map(|volume| {
                 let name = s(volume, "/name");
                 let prepared = self.volumes.as_ref()?.get(name)?;

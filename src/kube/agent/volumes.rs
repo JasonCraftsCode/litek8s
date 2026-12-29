@@ -508,6 +508,9 @@ impl<R: PodRuntime> Agent<R> {
         let ns = s(pod, "/metadata/namespace");
         let pvc = self.lookup_for_pod(pod, "persistentvolumeclaims", ns, claim).await?
             .ok_or_else(|| format!("persistentvolumeclaim {claim:?} not found"))?;
+        if !crate::kube::controllers::ephemeral_volume::allows(pod, &pvc) {
+            return Err(format!("ephemeral claim {claim:?} is not controlled by this Pod"));
+        }
         let pv = s(&pvc, "/spec/volumeName");
         if pv.is_empty() {
             return Err(format!("persistentvolumeclaim {claim:?} is not bound"));
@@ -589,8 +592,8 @@ impl<R: PodRuntime> Agent<R> {
         if self.verify_claim_mount(prepared, pod).await.is_err() {
             let volume = pod["spec"]["volumes"].as_array().into_iter().flatten()
                 .find(|volume| s(volume, "/name") == name).ok_or_else(|| format!("volume {name:?} not found"))?;
-            let claim = s(volume, "/persistentVolumeClaim/claimName");
-            *prepared = self.prepare_claim_volume(pod, volume, claim, microvm).await?;
+            let claim = csi::claim_name(pod, volume).ok_or("missing claim reference")?;
+            *prepared = self.prepare_claim_volume(pod, volume, &claim, microvm).await?;
         }
         Ok(())
     }
@@ -796,7 +799,7 @@ impl<R: PodRuntime> Agent<R> {
             }
             // A declaration alone must not publish a CSI volume or claim.
             // An ephemeral container can request it on a later preparation.
-            if !mounted.contains(&name) && (!volume["csi"].is_null() || !volume["persistentVolumeClaim"].is_null()) {
+            if !mounted.contains(&name) && (!volume["csi"].is_null() || !volume["persistentVolumeClaim"].is_null() || !volume["ephemeral"].is_null()) {
                 continue;
             }
             let dir = pod_dir.join("volumes").join(&name);
@@ -817,8 +820,9 @@ impl<R: PodRuntime> Agent<R> {
                         .map_err(|e| format!("{e:#}"))?;
                     Prepared::Named { volume: v, fresh, claim: None, read_only: false }
                 }
-            } else if let Some(claim) = volume.pointer("/persistentVolumeClaim/claimName").and_then(Value::as_str) {
-                self.prepare_claim_volume(pod, volume, claim, microvm).await?
+            } else if let Some(claim) = csi::claim_name(pod, volume) {
+                self.prepare_claim_volume(pod, volume, &claim, microvm).await
+                    .map_err(|err| if volume["ephemeral"].is_null() { err } else { format!("ephemeral volume {name:?}: {err}") })?
             } else if let Some(source) = volume.get("csi").filter(|source| !source.is_null()) {
                 // A Pod that already has the pre-publication scratch volume keeps
                 // that one store until teardown. Publishing beside it would split

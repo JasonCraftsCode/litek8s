@@ -698,13 +698,17 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     let mut external_bound = Vec::new();
     let mut exclusive_claims = HashMap::new();
     for volume in spec.get("volumes").and_then(Value::as_array).into_iter().flatten() {
-        let claim = s(volume, "/persistentVolumeClaim/claimName");
-        if claim.is_empty() || !seen_claims.insert(claim) {
+        let Some(claim_name) = super::csi::claim_name(&pod, volume) else { continue };
+        let claim = claim_name.as_ref();
+        if claim.is_empty() || !seen_claims.insert(claim_name.clone()) {
             continue;
         }
         let Some(mut pvc) = api.get_object("", "persistentvolumeclaims", ns, claim) else {
             return blocked_by_prerequisite(api, &pod, &format!("persistentvolumeclaim \"{claim}\" not found"));
         };
+        if !super::ephemeral_volume::allows(&pod, &pvc) {
+            return blocked_by_prerequisite(api, &pod, "ephemeral persistentvolumeclaim is not controlled by this Pod");
+        }
         if util::is_deleting(&pvc) {
             return blocked_by_prerequisite(api, &pod, "persistentvolumeclaim is being deleted");
         }
@@ -724,7 +728,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             if external
                 && (super::csi::read_write_once_pod(&pvc) || pv.as_ref().is_some_and(super::csi::read_write_once_pod))
             {
-                exclusive_claims.insert(claim, util::uid(&pvc));
+                exclusive_claims.insert(claim_name.clone(), util::uid(&pvc));
             }
             if let Some(pv) = pv.as_ref().filter(|p| !super::csi::driver(p).is_empty()) {
                 if !util::claim_bound_to_volume(&pvc, pv)
@@ -841,7 +845,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         {
             // A replacement must not take the claim while the nominee waits for cleanup.
             if !exclusive_claims.is_empty() && s(peer, "/metadata/namespace") == ns
-                && super::csi::claims(peer).any(|name| exclusive_claims.contains_key(name))
+                && super::csi::claims(peer).any(|name| exclusive_claims.contains_key(name.as_ref()))
             {
                 return blocked_by_prerequisite(api, &pod, EXCLUSIVE_IN_USE);
             }
@@ -2589,6 +2593,35 @@ mod tests {
 
     fn claim_pod(claim: &str) -> Value {
         json!({"containers": [{"name": "c", "image": "x"}], "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": claim}}]})
+    }
+
+    #[test]
+    fn generic_ephemeral_claim_waits_for_ownership_before_binding() -> anyhow::Result<()> {
+        let api = new_api();
+        add_node(&api, node("a"));
+        let mut spec = claim_pod("unused");
+        spec["volumes"] = json!([{"name":"data","ephemeral":{
+            "volumeClaimTemplate":{"spec":pvc("unused", "local-path", "")["spec"]}
+        }}]);
+        add_pod(&api, "consumer", spec);
+        let ns = "default";
+        let foreign = api.create_object("", "persistentvolumeclaims", Some(ns), pvc("consumer-data", "local-path", ""))?;
+        let reconcile = || crate::kube::controllers::ephemeral_volume::reconcile(&api, ns, "consumer");
+        assert!(reconcile()?.is_some());
+        assert!(matches!(schedule(&api, ns, "consumer")?, Outcome::Unschedulable));
+        assert!(scheduled_message(&api, "consumer").contains("not controlled"));
+        let get = || api.get_object("", "persistentvolumeclaims", ns, "consumer-data").unwrap();
+        assert_eq!(get(), foreign);
+        api.delete_named("", "persistentvolumeclaims", ns, "consumer-data")?;
+        local_volume::reconcile_claim(&api, ns, "consumer-data")?;
+        assert!(reconcile()?.is_none());
+        let claim = get();
+        assert_ne!(util::uid(&foreign), util::uid(&claim));
+        assert!(matches!(schedule(&api, ns, "consumer")?, Outcome::Done));
+        let assigned = get_pod(&api, "consumer").unwrap();
+        assert_eq!(assigned["spec"]["nodeName"], "a");
+        assert!(super::super::csi::assignment_covers(&assigned, "consumer-data", &util::uid(&claim)));
+        Ok(())
     }
 
     fn reserve_test_volume(api: &ApiState, claim_name: &str, class: &str, mut pv: Value) -> Value {

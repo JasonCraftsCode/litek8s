@@ -29,7 +29,17 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
         }
         ("", "PodTemplate") => pod_template(obj.get("template"), "template", &mut errs),
         ("", "ReplicationController") => pod_template(obj.pointer("/spec/template"), "spec.template", &mut errs),
-        ("", "Pod") => pod_spec(obj.get("spec"), "spec", &mut errs),
+        ("", "Pod") => {
+            pod_spec(obj.get("spec"), "spec", &mut errs);
+            let volumes = obj["spec"]["volumes"].as_array().into_iter().flatten();
+            let generated: std::collections::HashSet<_> = volumes.clone()
+                .filter_map(|v| super::controllers::ephemeral_volume::name(obj, v)).collect();
+            for (i, volume) in volumes.enumerate() {
+                if volume["persistentVolumeClaim"]["claimName"].as_str().is_some_and(|n| generated.contains(n)) {
+                    errs.push(format!("spec.volumes[{i}].persistentVolumeClaim.claimName: cannot reference a generated ephemeral claim"));
+                }
+            }
+        }
         ("", "Service") => service(obj, old, &mut errs),
         (super::netpol::GROUP, "NetworkPolicy") => network_policy_port_ranges(obj, &mut errs),
         ("", "PersistentVolumeClaim") => pvc_snapshot_source(obj, old, &mut errs),
@@ -649,6 +659,29 @@ fn pod_template(template: Option<&Value>, path: &str, errs: &mut Vec<String>) {
     affinity_preference_weights(template.and_then(|t| t.get("spec")), &format!("{path}.spec"), errs);
 }
 
+pub(super) fn ephemeral_template(volume: &Value) -> Result<(), &'static str> {
+    if !is_dns1123_label(volume["name"].as_str().unwrap_or_default()).is_empty() {
+        return Err("invalid volume name");
+    }
+    if volume.as_object().is_some_and(|v| v.iter().any(|(k, v)| k != "name" && k != "ephemeral" && !v.is_null())) {
+        return Err("may not specify more than one volume source");
+    }
+    let template = &volume["ephemeral"]["volumeClaimTemplate"];
+    if !template["spec"].is_object() {
+        return Err("volumeClaimTemplate.spec is required");
+    }
+    if template["metadata"].as_object().is_some_and(|m| m.iter().any(|(k,v)| !matches!(k.as_str(), "labels" | "annotations") && !v.is_null())) {
+        return Err("only labels and annotations are allowed in volumeClaimTemplate.metadata");
+    }
+    let spec = &template["spec"];
+    if spec["accessModes"].as_array().is_none_or(Vec::is_empty)
+        || quantity::positive_units(&spec["resources"]["requests"]["storage"]).is_none()
+    {
+        return Err("volumeClaimTemplate requires access modes and a positive storage request");
+    }
+    Ok(())
+}
+
 /// The parts of `ValidatePodSpec` clients run into most: containers (at
 /// least one, unique valid names, an image, valid ports) and the restart
 /// policy.
@@ -680,6 +713,15 @@ fn pod_spec(spec: Option<&Value>, path: &str, errs: &mut Vec<String>) {
         }
     }
     for (i, volume) in list("volumes").iter().enumerate() {
+        if !volume["ephemeral"].is_null() {
+            let field = format!("{path}.volumes[{i}].ephemeral");
+            if let Err(message) = ephemeral_template(volume) {
+                errs.push(format!("{field}: {message}"));
+            }
+            let meta = &volume["ephemeral"]["volumeClaimTemplate"]["metadata"];
+            labels(meta.get("labels"), &format!("{field}.volumeClaimTemplate.metadata.labels"), errs);
+            annotations(meta.get("annotations"), &format!("{field}.volumeClaimTemplate.metadata.annotations"), errs);
+        }
         let Some(csi) = volume.get("csi").filter(|source| !source.is_null()) else { continue };
         let field = format!("{path}.volumes[{i}].csi.driver");
         let driver = csi.get("driver").and_then(Value::as_str).unwrap_or_default();
@@ -1406,6 +1448,32 @@ mod tests {
         super::super::defaults::pod_affinity_selectors(&mut pod);
         let errs = pod_affinity_errors(&pod, None);
         assert!(errs.iter().any(|e| e.contains("exists in both matchLabelKeys and labelSelector")), "{errs:?}");
+    }
+
+    #[test]
+    fn generic_ephemeral_claim_rejects_conflicts_and_invalid_templates() {
+        let volume = json!({"name":"data","ephemeral":{"volumeClaimTemplate":{
+            "spec":{"accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Gi"}}}
+        }}});
+        let check = |volumes| validate("", "Pod", &json!({"metadata":{"name":"job"},
+            "spec":{"containers":[{"name":"app","image":"test"}],"volumes":volumes}}), None);
+        assert!(check(json!([volume])).is_empty());
+        assert!(!check(json!([volume,{"name":"alias","persistentVolumeClaim":{"claimName":"job-data"}}])).is_empty());
+        for (path, bad) in [
+            ("/ephemeral/volumeClaimTemplate", Value::Null),
+            ("/ephemeral/volumeClaimTemplate/spec/resources/requests/storage", json!("0")),
+            ("/ephemeral/volumeClaimTemplate/spec/accessModes", json!([])),
+        ] {
+            let mut invalid = volume.clone();
+            *invalid.pointer_mut(path).unwrap() = bad;
+            assert!(!check(json!([invalid])).is_empty());
+        }
+        let mut invalid = volume.clone();
+        invalid["emptyDir"] = json!({});
+        assert!(!check(json!([invalid])).is_empty());
+        let mut invalid = volume;
+        invalid["ephemeral"]["volumeClaimTemplate"]["metadata"] = json!({"name":"other"});
+        assert!(!check(json!([invalid])).is_empty());
     }
 
     #[test]
