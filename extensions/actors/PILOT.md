@@ -27,14 +27,16 @@ The tests require Git in an absolute PATH directory. On Linux, `sha256sum` also 
 
 The result must contain `publication.pullRequests = 1`, two distinct operations with `response = lost`, `livePublication = false` and `projectCodeExecuted = false`. A missing receipt leaves its issue and charge reservation in place. The command destroys the temporary repository, forge and journal on normal return. Every lookup uses a fresh publisher session with the same reviewer, supervisor and forge identities. The connector rechecks the signature and exact expected operation before using a cached receipt. Revoking the review blocks snapshots, edits and new issues. Existing issues can still be reconciled. A missing journal stops access. Production restart recovery, external pull requests, CI, merge and deployment are outside this connector.
 
+See [connected review exports](deploy/review-export.md) to inspect a proposed change or enroll the exact stock inputs in a separately approved paired run.
+
 ## Run the disposable x86_64 KVM trials
 
 Use a dedicated Linux host as an unprivileged user with KVM access. The [stager](src/environment/kvm/stage.py) needs a trusted GNU Rust 1.99 installation with the x86_64 musl target, rust-lld, GNU ldd, Python 3, OpenSSL 3 and QEMU with KVM and seccomp support. The host must allow execution in a private temporary directory. The first three suites exercise controller checks and the real Git connector with synthetic signers, without booting a VM. The last suite expects explicit refusals for a stale challenge and a modified measurement.
 
 ```bash
 kvm=extensions/actors/src/environment/kvm
-dev/cargo build --locked --manifest-path extensions/actors/Cargo.toml --bin litek8s-actors
-export ACTORS_BIN="${CARGO_TARGET_DIR:-$PWD/extensions/actors/target}/debug/litek8s-actors"
+dev/cargo build --release --locked --manifest-path extensions/actors/Cargo.toml --bin litek8s-actors
+export ACTORS_BIN="${CARGO_TARGET_DIR:-$PWD/extensions/actors/target}/release/litek8s-actors"
 python3 -B "$kvm/test_trial.py"
 python3 -B "$kvm/test_resources.py"
 python3 -B "$kvm/test_repository.py"

@@ -19,11 +19,16 @@ from stage import canonical, digest, require, sha
 DOMAIN = "litek8s.actors/repository-release/v1"
 
 
-def validate(challenge, approved, now):
+def validate(challenge, approved, now, review_pin=None):
     _, inputs = stage.fixture("pass")
     item = challenge["candidate"]
-    require(set(challenge) == {"candidate", "candidateId", "approved", "fixture", "generation",
-                               "recipient", "issuedAt", "reviewExpiresAt"}
+    fields = {"candidate", "candidateId", "approved", "fixture", "generation",
+              "recipient", "issuedAt", "reviewExpiresAt"}
+    if review_pin is not None:
+        fields.add("reviewSha256")
+        require(re.fullmatch("[0-9a-f]{64}", review_pin) and challenge["reviewSha256"] == review_pin,
+                "wrong connected review")
+    require(set(challenge) == fields
             and challenge["approved"] == approved and challenge["fixture"] == sha(canonical(inputs))
             and challenge["generation"] == 4 and challenge["recipient"] == "user/disposable"
             and challenge["reviewExpiresAt"] == challenge["issuedAt"] + 180
@@ -81,7 +86,7 @@ def receive(pipe):
     return json.loads(frame, object_pairs_hook=audit.unique)
 
 
-def pair(work, actors, git, openssl, manifest, approved, execute):
+def pair(work, actors, git, openssl, manifest, approved, execute, review=None):
     require(sha(canonical(manifest)) == approved and digest(actors) == manifest["actors"]
             and digest(git) == manifest["git"] and digest(openssl) == manifest["openssl"],
             "unapproved supervisor or connector")
@@ -89,12 +94,18 @@ def pair(work, actors, git, openssl, manifest, approved, execute):
     host = trial.Issuer(work, openssl, "host")
     command = [actors, "repository-kvm-trial", "--git", git, "--git-sha256", manifest["git"],
                "--approved", approved, "--source-key", source.public, "--supervisor-key", host.public]
+    review_pin = manifest.get("reviewSha256")
+    require((review_pin is None) == (review is None), "missing or unexpected review export")
+    if review is not None:
+        require(review.is_file() and review.stat().st_size <= 65536 and digest(review) == review_pin,
+                "review export changed")
+        command += ["--review", review.resolve(strict=True), "--review-sha256", review_pin]
     with tempfile.TemporaryDirectory(prefix="actors-bridge-") as directory:
         child = subprocess.Popen(command, cwd=directory, env={"TMPDIR": directory, "HOME": directory, "LC_ALL": "C"},
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, close_fds=True)
         try:
             challenge = receive(child.stdout)
-            validate(challenge, approved, int(time.time()))
+            validate(challenge, approved, int(time.time()), review_pin)
             permission = source.sign(DOMAIN, {"challenge": sha(canonical(challenge)), "fixture": challenge["fixture"]})
             run = execute(source, host)
             reply = bind(challenge, permission, run, manifest["recipe"], source, host)
@@ -125,6 +136,7 @@ def main():
     parser.add_argument("--qemu", type=Path, default=Path("/usr/bin/qemu-system-x86_64"))
     parser.add_argument("--openssl", type=Path, default=Path("/usr/bin/openssl"))
     parser.add_argument("--approved")
+    parser.add_argument("--review", type=Path)
     args = parser.parse_args()
     require(platform.system() == "Linux" and platform.machine() == "x86_64" and os.geteuid() != 0
             and os.access("/dev/kvm", os.R_OK | os.W_OK), "requires unprivileged x86_64 KVM")
@@ -136,6 +148,9 @@ def main():
         require(runtime["kernel"] == args.kernel_sha256, "kernel changed")
         manifest = {"actors": digest(actors), "git": digest(git), "openssl": digest(openssl),
                     "supervisor": digest(Path(__file__)), "recipe": runtime}
+        if args.review is not None:
+            require(args.review.is_file() and args.review.stat().st_size <= 65536, "invalid review export")
+            manifest["reviewSha256"] = digest(args.review)
         pin = sha(canonical(manifest))
         result = {"manifest": manifest, "sha256": pin, "siteQualified": False, "executed": False}
         if args.approved:
@@ -144,7 +159,7 @@ def main():
             def execute(source, host):
                 return trial.exercise(work, qemu, runtime, "pass", set(), source, host)
 
-            result.update(executed=True, **pair(work, actors, git, openssl, manifest, pin, execute))
+            result.update(executed=True, **pair(work, actors, git, openssl, manifest, pin, execute, args.review))
     print(json.dumps(result, indent=2, sort_keys=True))
 
 

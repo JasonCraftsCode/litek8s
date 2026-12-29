@@ -27,14 +27,16 @@ Las pruebas requieren Git en un directorio absoluto de PATH. En Linux también s
 
 El resultado debe incluir `publication.pullRequests = 1`, dos operaciones distintas con `response = lost`, `livePublication = false` y `projectCodeExecuted = false`. Si falta un recibo se mantienen el registro del envío y la reserva del gasto. El comando destruye el repositorio, la plataforma y el diario temporales al terminar normalmente. Cada consulta usa una sesión de publicación nueva con las mismas identidades del revisor, el supervisor y la plataforma. El conector vuelve a comprobar la firma y la operación exacta antes de usar un recibo guardado. Revocar la revisión bloquea las instantáneas, los cambios y los envíos nuevos. Aún se pueden conciliar los envíos ya registrados. La ausencia del diario impide el acceso. Quedan fuera del conector la recuperación tras reinicios en producción, las solicitudes de cambios externas, la integración continua, las fusiones y los despliegues.
 
+Consulta las [exportaciones de revisiones conectadas](deploy/review-export.es.md) para inspeccionar un cambio propuesto o registrar las entradas exactas del ejemplo de inventario en una prueba combinada con aprobación independiente.
+
 ## Ejecutar las pruebas desechables de KVM en x86_64
 
 Usa un anfitrión Linux dedicado como usuario sin privilegios con acceso a KVM. El [preparador](src/environment/kvm/stage.py) necesita una instalación de confianza de Rust 1.99 para GNU con el destino x86_64 musl, rust-lld, GNU ldd, Python 3, OpenSSL 3 y QEMU con KVM y seccomp. El anfitrión debe permitir ejecutar programas en un directorio temporal privado. Las tres primeras baterías comprueban el controlador y el conector Git real con firmantes simulados, sin arrancar ninguna máquina virtual. La última espera rechazos explícitos de un desafío obsoleto y una medición alterada.
 
 ```bash
 kvm=extensions/actors/src/environment/kvm
-dev/cargo build --locked --manifest-path extensions/actors/Cargo.toml --bin litek8s-actors
-export ACTORS_BIN="${CARGO_TARGET_DIR:-$PWD/extensions/actors/target}/debug/litek8s-actors"
+dev/cargo build --release --locked --manifest-path extensions/actors/Cargo.toml --bin litek8s-actors
+export ACTORS_BIN="${CARGO_TARGET_DIR:-$PWD/extensions/actors/target}/release/litek8s-actors"
 python3 -B "$kvm/test_trial.py"
 python3 -B "$kvm/test_resources.py"
 python3 -B "$kvm/test_repository.py"

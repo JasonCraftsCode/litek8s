@@ -57,8 +57,8 @@ pub struct Selection {
 }
 
 /// Resolved references supplied by the coordinator, never by an MCP caller.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Binding {
     pub tenant: String,
     pub actor: String,

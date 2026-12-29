@@ -34,6 +34,17 @@ enum Command {
         #[arg(long)]
         git_sha256: String,
     },
+    /// Inspect one connected review export without starting a build or publishing.
+    RepositoryStage {
+        #[arg(long)]
+        git: PathBuf,
+        #[arg(long)]
+        git_sha256: String,
+        #[arg(long)]
+        review: PathBuf,
+        #[arg(long)]
+        review_sha256: String,
+    },
     /// Private paired command for the disposable, offline repository.py supervisor.
     RepositoryKvmTrial {
         #[arg(long)]
@@ -46,6 +57,10 @@ enum Command {
         source_key: String,
         #[arg(long)]
         supervisor_key: String,
+        #[arg(long, requires = "review_sha256")]
+        review: Option<PathBuf>,
+        #[arg(long, requires = "review")]
+        review_sha256: Option<String>,
     },
     /// Inspect the native Goose tool catalog before admitting a model request.
     GooseTrial {
@@ -151,18 +166,27 @@ async fn run() -> Result<()> {
         Command::RepositoryTrial { git, git_sha256 } => {
             pilot::repository::trial(&git, &git_sha256)?
         }
+        Command::RepositoryStage {
+            git,
+            git_sha256,
+            review,
+            review_sha256,
+        } => pilot::repository::stage(&git, &git_sha256, &review, &review_sha256)?,
         Command::RepositoryKvmTrial {
             git,
             git_sha256,
             approved,
             source_key,
             supervisor_key,
+            review,
+            review_sha256,
         } => pilot::repository::kvm::paired(
             &git,
             &git_sha256,
             &approved,
             &source_key,
             &supervisor_key,
+            review.as_deref().zip(review_sha256.as_deref()),
         )?,
         Command::GooseTrial {
             goose,

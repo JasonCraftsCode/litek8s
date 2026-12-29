@@ -3,6 +3,8 @@
 mod evidence;
 mod forge;
 mod git;
+mod handoff;
+pub use handoff::stage;
 pub mod kvm;
 pub mod publication;
 pub use forge::{Action, Receipt, Target};

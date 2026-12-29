@@ -59,9 +59,12 @@ def verify(doc, approved, source, host, openssl):
     challenge = result["challenge"]
     run = doc["machine"]
     original = run["assignment"]
-    repository.validate(challenge, approved, original["issuedAt"])
+    review_pin = manifest.get("reviewSha256")
+    repository.validate(challenge, approved, original["issuedAt"], review_pin)
     candidate = challenge["candidate"]
     review = result["review"]
+    if review_pin is not None:
+        require(review["binding"]["run"] == review_pin, "review not bound to connected export")
     require(result["mode"] == "disposable-kvm" and result["siteQualified"] is False
             and result["projectCodeExecuted"] is False and result["livePublication"] is False
             and result["syntheticRecipeExecuted"] is True and review["binding"]["owner"] == challenge["recipient"]

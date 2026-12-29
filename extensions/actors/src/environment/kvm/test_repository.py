@@ -1,8 +1,10 @@
 """Run the real paired Rust connector against ephemeral fixture signers only."""
+import json
 import os
 from pathlib import Path
 import secrets
 import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -13,6 +15,41 @@ import audit_repository
 import repository as bridge
 import stage
 import trial
+
+
+def review_export(source=stage.SOURCE):
+    """Reconstruct the workspace references independently of the Rust connector."""
+    def pin(item):
+        return "sha256:" + stage.sha(stage.canonical(item))
+
+    def tool(name, properties):
+        schema = {"type": "object", "additionalProperties": False,
+                  "required": list(properties), "properties": properties}
+        return {"server": "workspace", "protocol": "2026-07-28", "audience": "litek8s.dev/actors/workspace",
+                "name": name, "inputSchema": schema}
+
+    run = {"run": "development", "generation": 1, "attempt": "review-1", "deadline": 1798409100}
+    binding = {"tenant": "test", "actor": "agent/ana", "owner": "user/test", "budget": "trial",
+               "grantRevision": 1, "policyRevision": 1, "run": run["run"], "attempt": run["attempt"],
+               "generation": run["generation"], "expiresAt": run["deadline"]}
+    patch = {"path": "src/lib.rs", "before": "= 2;", "after": "= 3;"}
+    scope = pin(binding)
+    files = {"src/lib.rs": source.decode(), "Cargo.toml": stage.MANIFEST.decode()}
+    snapshot = {"files": files, "editable": patch["path"]}
+    recipe = "rust-test@3"
+    tools = [tool("propose_patch", {"path": {"type": "string", "enum": [patch["path"]]},
+                                   "before": {"type": "string", "minLength": 1, "maxLength": 4096},
+                                   "after": {"type": "string", "maxLength": 4096}}),
+             tool("request_test", {"recipe": {"type": "string", "enum": [recipe]}})]
+    catalog = {"run": run["run"], "attempt": run["attempt"], "generation": run["generation"],
+               "scope": scope, "model": "code-review", "revision": 19, "expiresAt": run["deadline"],
+               "tools": tools}
+    intent = {"run": run, "binding": binding, "catalog": catalog, "catalogDigest": pin(catalog),
+              "snapshotDigest": pin(snapshot)}
+    request = {"recipe": recipe, "status": "pending", "snapshotDigest": pin(snapshot),
+               "patchDigest": pin([scope, pin(files), patch]), "reference": pin([scope, recipe, pin(files), [patch]])}
+    return {"runId": run["run"], "digest": stage.sha(stage.canonical(intent)), "status": "approved",
+            "intent": intent, "artifacts": {"patch": patch, "snapshot": snapshot, "testRequest": request}}
 
 
 class RepositoryTests(unittest.TestCase):
@@ -49,6 +86,58 @@ class RepositoryTests(unittest.TestCase):
 
     def paired(self):
         return bridge.pair(self.work, self.actors, self.git, self.openssl, self.manifest, self.pin, self.exercise)
+
+    def test_stage_is_read_only_and_rejects_changed_artifacts(self):
+        path = self.work / "review.json"
+
+        def stage_review(document, pin=None):
+            path.write_bytes(stage.canonical(document))
+            command = [self.actors, "repository-stage", "--git", self.git, "--git-sha256", self.manifest["git"],
+                       "--review", path, "--review-sha256", pin or stage.digest(path)]
+            return subprocess.run(command, capture_output=True, timeout=20, check=False)
+
+        result = stage_review(review_export())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        inspected = json.loads(result.stdout)
+        self.assertFalse(inspected["reviewExport"]["authorityImported"])
+        for field in ("testStarted", "publicationAuthorized", "projectCodeExecuted", "livePublication"):
+            self.assertFalse(inspected[field])
+        self.assertEqual(inspected["candidate"]["proposed_sha256"], stage.fixture("pass")[1]["reviewed"])
+        self.assertNotEqual(stage_review(review_export(), "0" * 64).returncode, 0)
+        for field, change in (("patch", {"after": "= 4;"}), ("testRequest", {"status": "approved"}),
+                              ("snapshot", {"editable": "Cargo.toml"})):
+            document = review_export()
+            document["artifacts"][field].update(change)
+            self.assertNotEqual(stage_review(document).returncode, 0)
+
+    def test_connected_export_is_pinned_in_the_release_and_grant(self):
+        path = self.work / "review.json"
+        path.write_bytes(stage.canonical(review_export()))
+        pin = stage.digest(path)
+        manifest = {**self.manifest, "reviewSha256": pin}
+        approved = stage.sha(stage.canonical(manifest))
+        evidence = bridge.pair(self.work, self.actors, self.git, self.openssl, manifest, approved, self.exercise, path)
+        result = evidence["repository"]
+        command = [self.actors, "repository-stage", "--git", self.git, "--git-sha256", manifest["git"],
+                   "--review", path, "--review-sha256", pin]
+        inspected = json.loads(subprocess.check_output(command, timeout=20))
+        for key in ("base", "head", "patch", "offset", "original_sha256", "proposed_sha256"):
+            self.assertEqual(result["challenge"]["candidate"][key], inspected["candidate"][key])
+        self.assertEqual(result["challenge"]["reviewSha256"], pin)
+        self.assertEqual(result["review"]["binding"]["run"], pin)
+        doc = {"executed": True, "siteQualified": False, "manifest": manifest, "sha256": approved, **evidence}
+        audit_repository.verify(doc, approved, evidence["sourceKey"], evidence["supervisorKey"], self.openssl)
+        with self.assertRaises(ValueError):
+            bridge.validate(result["challenge"], approved, int(time.time()), "0" * 64)
+
+    def test_unqualified_source_never_reaches_the_build(self):
+        path = self.work / "review.json"
+        path.write_bytes(stage.canonical(review_export(stage.SOURCE + b"// different base\n")))
+        manifest = {**self.manifest, "reviewSha256": stage.digest(path)}
+        approved = stage.sha(stage.canonical(manifest))
+        with self.assertRaisesRegex(ValueError, "empty or oversize challenge"):
+            bridge.pair(self.work, self.actors, self.git, self.openssl, manifest, approved,
+                        lambda *_: self.fail("unexpected build"), path)
 
     def test_git_candidate_and_both_lost_replies(self):
         result = self.paired()["repository"]

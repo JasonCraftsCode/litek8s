@@ -22,6 +22,10 @@ impl Catalog {
 }
 
 impl Snapshot {
+    pub(crate) fn into_files(self) -> BTreeMap<String, String> {
+        self.files
+    }
+
     pub(crate) fn digest(&self) -> Result<String> {
         ensure!(
             self.files.len() == 2 && self.files.contains_key(&self.editable),

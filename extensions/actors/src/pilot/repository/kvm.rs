@@ -29,6 +29,21 @@ fn sha(data: impl AsRef<[u8]>) -> String {
 }
 
 impl Stock {
+    fn files(&self) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("src/lib.rs".into(), self.source.clone()),
+            ("Cargo.lock".into(), self.lock.clone()),
+            ("Cargo.toml".into(), self.manifest.clone()),
+            ("private.txt".into(), "excluded\n".into()),
+        ])
+    }
+
+    fn matches(&self, export: &handoff::Export) -> bool {
+        export.requested
+            && export.files.get("src/lib.rs") == Some(&self.source)
+            && export.files.get("Cargo.toml") == Some(&self.manifest)
+    }
+
     fn verify_git_inputs(&self, repo: &Disposable, candidate: &Candidate) -> Result<Staged> {
         let blob = |name| repo.git.file(&candidate.head, name);
         let source = blob("src/lib.rs")?;
@@ -161,17 +176,38 @@ fn verify(
     Ok(build)
 }
 
+/// The two visible inputs of the paired fixture must yield exactly the
+/// same base and proposed commit IDs at inspection and build release.
+pub(super) fn inspection_files(export: &handoff::Export) -> Result<BTreeMap<String, String>> {
+    let stock: Stock = serde_json::from_str(include_str!("stock.json"))?;
+    Ok(if stock.matches(export) {
+        stock.files()
+    } else {
+        export.files.clone()
+    })
+}
+
 fn exercise(
     git: &Path,
     git_pin: &str,
     approved: &str,
     source: VerifyingKey,
     host: VerifyingKey,
+    export: Option<(&Path, &str)>,
     exchange: impl FnOnce(&Value) -> Result<Vec<u8>>,
 ) -> Result<Value> {
     ensure!(is_hash(approved) && source != host, "invalid_kvm_pins");
     let stock: Stock = serde_json::from_str(include_str!("stock.json"))?;
-    let (mut review, _, patch) = fixture();
+    let (mut review, _, mut patch) = fixture();
+    if let Some((path, pin)) = export {
+        // A worker may propose an edit. This host is only qualified for
+        // the pinned synthetic recipe and two exact input blobs. The lock
+        // and dependency inventory always come from the supervisor.
+        let data = handoff::Export::load(path, pin)?;
+        ensure!(stock.matches(&data), "unsupported_offline_inputs");
+        patch = data.patch;
+        review.binding.run = pin.to_owned();
+    }
     let issued = clock();
     review.binding.owner = "user/disposable".into();
     review.binding.expires_at = issued + 180;
@@ -180,21 +216,18 @@ fn exercise(
         "Cargo.toml".into(),
         "Cargo.lock".into(),
     ]);
-    let files = BTreeMap::from([
-        ("src/lib.rs".into(), stock.source.clone()),
-        ("Cargo.lock".into(), stock.lock.clone()),
-        ("Cargo.toml".into(), stock.manifest.clone()),
-        ("private.txt".into(), "excluded\n".into()),
-    ]);
-    let repo = Disposable::create(git, git_pin, files, &review)?;
+    let repo = Disposable::create(git, git_pin, stock.files(), &review)?;
     let snapshot = repo.snapshot(&review, clock())?;
     ensure!(snapshot.read("private.txt").is_err(), "unapproved_read");
     let candidate = repo.stage(&review, clock(), patch)?;
     let staged = stock.verify_git_inputs(&repo, &candidate)?;
-    let challenge = json!({"approved":approved,"candidate":candidate,"candidateId":digest(&candidate)?,
+    let mut challenge = json!({"approved":approved,"candidate":candidate,"candidateId":digest(&candidate)?,
         "fixture":stock.fixture,"generation":review.binding.generation+1,
         "issuedAt":issued,"recipient":review.binding.owner,
         "reviewExpiresAt":review.binding.expires_at});
+    if let Some((_, pin)) = export {
+        challenge["reviewSha256"] = json!(pin);
+    }
     let bytes = exchange(&challenge)?;
     ensure!(bytes.len() <= MAX_REPLY as usize, "excessive_kvm_reply");
     let reply: Reply = serde_json::from_slice(&bytes)?;
@@ -223,6 +256,7 @@ pub fn paired(
     approved: &str,
     source_key: &str,
     supervisor_key: &str,
+    export: Option<(&Path, &str)>,
 ) -> Result<Value> {
     ensure!(
         !io::stdin().is_terminal() && !io::stdout().is_terminal(),
@@ -234,6 +268,7 @@ pub fn paired(
         approved,
         parse_key(source_key)?,
         parse_key(supervisor_key)?,
+        export,
         |challenge| {
             let mut out = io::stdout().lock();
             writeln!(out, "{challenge}")?;
