@@ -36,6 +36,16 @@ class RegressionReview(unittest.TestCase):
         with self.assertRaises(ValueError):
             review.decisions([row, row], 3)
 
+    def test_storage_guards_do_not_exclude_whole_drivers(self):
+        rows = review.review()
+        for i in (2252, 2644):
+            self.assertEqual(rows[i]["state"], "fixture")
+            self.assertEqual(rows[i]["ci_reason_skip"], 22)
+        for i in (1961, 2007, 2330, 2378, 2445):
+            self.assertEqual(rows[i]["state"], "pattern")
+        for i in (1965, 2008, 2329, 2395):
+            self.assertIn(rows[i]["state"], ("open", "candidate"))
+
     def test_junit_evidence(self):
         for xml, expected in [
                 ('<testcase status="passed"/>', "passed"),
