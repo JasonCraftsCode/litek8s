@@ -1,0 +1,358 @@
+{
+  "executed": true,
+  "machine": {
+    "assignment": {
+      "architecture": "x86_64",
+      "attempt": "34291ef273e1e422cfd9cf5170e87d78",
+      "boot": "ca5fbbb4-8182-4903-9053-3e1a6aee561c",
+      "candidate": "19e4a0351dc3988d4e90afa2682454d70651840411e8bc34093199c3546bced5",
+      "dependencies": {
+        "lockfile": "dc1d4d3be0607a1371e082f03d41fd3ae0500f7807c7df368e16a606df93c5de",
+        "vendor": "85699e8f28241200e24b3eb5c80129f7c81e4c6c05dacc0d55f3a47de043656d"
+      },
+      "expiresAt": 1798528743,
+      "generation": 1,
+      "image": "c5a4c55dcad597dfd94da2a355acde7e92f1390fc3dc9aa9f777ae2691e1baef",
+      "inventory": "77ef5c9ab303fc0cd5e87e66802d410f681fe6cb093b1e2f1b55537e11fb4c99",
+      "issuedAt": 1798528653,
+      "limits": {
+        "cpu": 2,
+        "maximumMicros": 1,
+        "memoryMiB": 3072,
+        "outputBytes": 32768,
+        "processes": 48,
+        "scratchMiB": 128,
+        "seconds": 90
+      },
+      "recipient": "user/disposable",
+      "runtimeQualification": "8b686a1ed4c020fc3449b96729b44d3edffa897633603cdcf7ff0d2c5a38d335"
+    },
+    "observation": {
+      "payload": {
+        "authorized": true,
+        "hostCpuAndMemory": "wait4",
+        "outcome": "passed",
+        "report": "55437f02dcc43b3ce88379827cb6a6c23721855cba7c24fc49adc7511a54ba34",
+        "scope": "synthetic-only",
+        "scratchAndProcessCounts": "upper-bounds",
+        "vmExit": 0
+      },
+      "signature": "eef0fbc23d33b4257e61503b358e6c7362429b3f8e2d91a3058cd5b538c3673386b16d604122c4993e5d7204d026e06184cc7f523f11fb8adbedcaa974fca90d"
+    },
+    "report": {
+      "payload": {
+        "assignment": "032f0e3aecb561ba7a4dc2859ab17d3ec8160499e79d2ae649155ae0586f8316",
+        "boot": "ca5fbbb4-8182-4903-9053-3e1a6aee561c",
+        "cancelled": false,
+        "costMicros": 0,
+        "cpuMillis": 2738,
+        "credentials": 0,
+        "dedicatedMicrovm": true,
+        "destroyed": true,
+        "destroyedAt": 1798528655,
+        "exitCode": 0,
+        "hostLeaseEnforced": true,
+        "interfaces": 0,
+        "outboundBytes": 0,
+        "outputBytes": 409,
+        "peakMemoryBytes": 2241728512,
+        "peakProcesses": 48,
+        "peakScratchBytes": 134217728,
+        "privateScratch": true,
+        "readOnlyInputs": true,
+        "startedAt": 1798528653
+      },
+      "signature": "7dc5bb0c3414ef10495cf91af9a0849c496fcf8c26a05ff5d7e233a14fdb64d7c240ebeff9f3602b3093e3b379601a8e41870d1825ab38b2dfdb321bf47ab60a"
+    },
+    "source": {
+      "payload": {
+        "case": "pass",
+        "files": {
+          "Cargo.lock": "dc1d4d3be0607a1371e082f03d41fd3ae0500f7807c7df368e16a606df93c5de",
+          "Cargo.toml": "23885b1ae68d7d76a0de8830a32b0447e12737cdbc98a1ec656164fee649ab65",
+          "prepare.rs": "e390c8066b25b9c3da2d34c6b995f94943a5416391705ebddc4fe92b3d30144b",
+          "src/lib.rs": "78cfee8b7b66ca9c1bc9b1ecafeed72b538669e3820c7f62de502c80c91c9d15",
+          "vendor/Cargo.toml": "28378d00ffa44c29cc145f90347402a968cf4887d1801f5dc9251fbdf7118fb5",
+          "vendor/src/lib.rs": "71e02a13f085c50e0b8da1f8940ec81c863828650a139779fed32a85b5db4e12"
+        },
+        "lockfile": "dc1d4d3be0607a1371e082f03d41fd3ae0500f7807c7df368e16a606df93c5de",
+        "patch": "e3e8ae4e32818f72bd07c5504262c77f389f43fcaf4afbf20487db0719d3e708",
+        "recipe": [
+          "cargo",
+          "test",
+          "--locked",
+          "--offline"
+        ],
+        "reviewed": "78cfee8b7b66ca9c1bc9b1ecafeed72b538669e3820c7f62de502c80c91c9d15",
+        "source": "40c9bd0475f6f662c0cb21ea7ff0ad2b58ae0dddb3c50280bb7da3e1798f8578",
+        "vendor": "85699e8f28241200e24b3eb5c80129f7c81e4c6c05dacc0d55f3a47de043656d"
+      },
+      "signature": "94ffaab55fca28f6b7f21913953f76ba86edb028ee9c81dfa2e582dca8b71304afa6b5516b986e04b73625f9504146e3897d61b7e8453d8ac19c7bcce550110e"
+    }
+  },
+  "manifest": {
+    "actors": "af82108abba780c6877bd4f2d591d0408fbb5fb13815ceeec2dff3a7af4fc271",
+    "git": "97b262a6299313508bf8aab0bcad0f7251bd0aabfd6d27ba044a2c9b4a423433",
+    "openssl": "7280512cd6c663bb24559433318a333a27487ebdec8be33bb3328ec8546a44ca",
+    "recipe": {
+      "architecture": "x86_64",
+      "fixtures": {
+        "cancel": "be1627f24a532530e7513ef0d8d47123089af4b65f57505fbf93af0e4fef8f57",
+        "expire": "db04dbcdaff47dd65037e3300aa21c9a32cff8f40d8d3fd14191d7f8f5d573cc",
+        "fail": "90b9ce3ae1f958064fcb1cf3d2fdb2c83aba6ebbf13fd63c5aebe23d011ab9c0",
+        "missing": "ea4d93d5e06210aefbb90c721b9900ea0595e2d3a92be641482b9f2ff97c7e1f",
+        "partition": "f2436e7e33f47aec10ecaca4a3fcd148862c033f4ecc70e4c61342886244d2ea",
+        "pass": "19e4a0351dc3988d4e90afa2682454d70651840411e8bc34093199c3546bced5"
+      },
+      "guest": "4f4073c29ca667ab18738d7778a87996deb1307dd2fef1d6bb07903940477b01",
+      "host": "e65ca2356d6deeaf9f1c63fae44b1d2f0b0d7fb2ee0f93a324d6f5c1ff41c57d",
+      "initrd": "31e083fe5a0eac61618f10de3b6e718f7463fe600dbf34439a72c94e0ccb0adb",
+      "inventory": "77ef5c9ab303fc0cd5e87e66802d410f681fe6cb093b1e2f1b55537e11fb4c99",
+      "kernel": "873e0d21a2ab30d22e60529865381218d927cbf69c7b544eccc23b8dfd0bd279",
+      "runtime": "qemu-kvm/no-nic",
+      "stager": "5e94cc2bee63ca37fda611ec2ee880c36c19368f4c35c560e75f128417aa80b0",
+      "vmm": "c4f7078e00d65df738e446945417e44a1a7ed9d90e644c5298446581485fa508"
+    },
+    "reviewSha256": "f4035b9afc02e9b6984f092855a1e30b8b3ffd8375a98ca69521a93b69498d8c",
+    "supervisor": "d2fe052eab27e9e593d5f360ac5cfacddbfcfab6caa77069c344137d793eaf39"
+  },
+  "repository": {
+    "assignment": {
+      "architecture": "x86_64",
+      "attempt": "34291ef273e1e422cfd9cf5170e87d78",
+      "boot": "ca5fbbb4-8182-4903-9053-3e1a6aee561c",
+      "candidate": "d7bdf8ae30fc57ca5898ca1138bb73739dc608ef58b8ae1639d1a91c697b55fa",
+      "dependencies": {
+        "lockfile": "dc1d4d3be0607a1371e082f03d41fd3ae0500f7807c7df368e16a606df93c5de",
+        "vendor": "85699e8f28241200e24b3eb5c80129f7c81e4c6c05dacc0d55f3a47de043656d"
+      },
+      "expiresAt": 1798528743,
+      "generation": 4,
+      "image": "c5a4c55dcad597dfd94da2a355acde7e92f1390fc3dc9aa9f777ae2691e1baef",
+      "inventory": "77ef5c9ab303fc0cd5e87e66802d410f681fe6cb093b1e2f1b55537e11fb4c99",
+      "issuedAt": 1798528653,
+      "limits": {
+        "cpu": 2,
+        "maximumMicros": 1,
+        "memoryMiB": 3072,
+        "outputBytes": 32768,
+        "processes": 48,
+        "scratchMiB": 128,
+        "seconds": 90
+      },
+      "recipient": "user/disposable",
+      "runtimeQualification": "0a48096690828a5ffab2e3a57411d4c4babd241676cfd06f4790dd955181ceb5"
+    },
+    "challenge": {
+      "approved": "0a48096690828a5ffab2e3a57411d4c4babd241676cfd06f4790dd955181ceb5",
+      "candidate": {
+        "base": "fcf76b04b589ef68a1c7da90818fbea99933a599",
+        "grant": "13ec144142218f24d5e15ab492e369f7a7ed69b2148dc85753ce6c1ffd08cb4c",
+        "head": "738f52bb79041abb5becb68def8fc998f687342d",
+        "offset": 20,
+        "original_sha256": "40c9bd0475f6f662c0cb21ea7ff0ad2b58ae0dddb3c50280bb7da3e1798f8578",
+        "patch": {
+          "after": "= 3;",
+          "before": "= 2;",
+          "path": "src/lib.rs"
+        },
+        "proposed_sha256": "78cfee8b7b66ca9c1bc9b1ecafeed72b538669e3820c7f62de502c80c91c9d15",
+        "repository": "3294acd286a1c16416018d03764be9a3"
+      },
+      "candidateId": "d7bdf8ae30fc57ca5898ca1138bb73739dc608ef58b8ae1639d1a91c697b55fa",
+      "fixture": "19e4a0351dc3988d4e90afa2682454d70651840411e8bc34093199c3546bced5",
+      "generation": 4,
+      "issuedAt": 1798528648,
+      "recipient": "user/disposable",
+      "reviewExpiresAt": 1798528828,
+      "reviewSha256": "f4035b9afc02e9b6984f092855a1e30b8b3ffd8375a98ca69521a93b69498d8c"
+    },
+    "evidence": {
+      "attempt": "34291ef273e1e422cfd9cf5170e87d78",
+      "boot": "ca5fbbb4-8182-4903-9053-3e1a6aee561c",
+      "image": "c5a4c55dcad597dfd94da2a355acde7e92f1390fc3dc9aa9f777ae2691e1baef",
+      "inventory": "77ef5c9ab303fc0cd5e87e66802d410f681fe6cb093b1e2f1b55537e11fb4c99",
+      "issuedAt": 1798528653,
+      "machineReport": {
+        "payload": {
+          "assignment": "032f0e3aecb561ba7a4dc2859ab17d3ec8160499e79d2ae649155ae0586f8316",
+          "boot": "ca5fbbb4-8182-4903-9053-3e1a6aee561c",
+          "cancelled": false,
+          "costMicros": 0,
+          "cpuMillis": 2738,
+          "credentials": 0,
+          "dedicatedMicrovm": true,
+          "destroyed": true,
+          "destroyedAt": 1798528655,
+          "exitCode": 0,
+          "hostLeaseEnforced": true,
+          "interfaces": 0,
+          "outboundBytes": 0,
+          "outputBytes": 409,
+          "peakMemoryBytes": 2241728512,
+          "peakProcesses": 48,
+          "peakScratchBytes": 134217728,
+          "privateScratch": true,
+          "readOnlyInputs": true,
+          "startedAt": 1798528653
+        },
+        "signature": "7dc5bb0c3414ef10495cf91af9a0849c496fcf8c26a05ff5d7e233a14fdb64d7c240ebeff9f3602b3093e3b379601a8e41870d1825ab38b2dfdb321bf47ab60a"
+      },
+      "permission": {
+        "payload": {
+          "challenge": "d074181c2b97fc58e9158a5e9283f416cbeab15fe286b1864e662fae1d00a408",
+          "fixture": "19e4a0351dc3988d4e90afa2682454d70651840411e8bc34093199c3546bced5"
+        },
+        "signature": "ec20d970265ce9bb801970920f825904cc1d350f3650fc3eb9fdf7e6794a12981aeaf6de4db29da817a02f0ba54ccae831068e5ea8f5605a30dbb22c8643d409"
+      },
+      "report": {
+        "payload": {
+          "assignment": "5903ec26aaa6d6a965b98989630dfa9db5eaa87a568c2563c3467f995dc7154a",
+          "boot": "ca5fbbb4-8182-4903-9053-3e1a6aee561c",
+          "cancelled": false,
+          "costMicros": 0,
+          "cpuMillis": 2738,
+          "credentials": 0,
+          "dedicatedMicrovm": true,
+          "destroyed": true,
+          "destroyedAt": 1798528655,
+          "exitCode": 0,
+          "hostLeaseEnforced": true,
+          "interfaces": 0,
+          "outboundBytes": 0,
+          "outputBytes": 409,
+          "peakMemoryBytes": 2241728512,
+          "peakProcesses": 48,
+          "peakScratchBytes": 134217728,
+          "privateScratch": true,
+          "readOnlyInputs": true,
+          "startedAt": 1798528653
+        },
+        "signature": "f6685f0619f0bfebf0085cd709e05db1dca0cc97d976a0fde3dafe4d7618422d71ee16c77743b27c6776e4f51e869ca35e7c0e1b5ce28ef6d12aa75c190ce80f"
+      },
+      "runtime": "8b686a1ed4c020fc3449b96729b44d3edffa897633603cdcf7ff0d2c5a38d335"
+    },
+    "livePublication": false,
+    "mode": "disposable-kvm",
+    "projectCodeExecuted": false,
+    "publication": {
+      "downstreamCi": [],
+      "events": [
+        {
+          "approval": "1d724df05ae474aae2005634f57bf5772d1daaa77a81350f5880c52e17840d55",
+          "freshLookupSession": true,
+          "intent": {
+            "baseBranch": "refs/heads/main",
+            "downstreamCi": [],
+            "expiresAt": 1798528743,
+            "operation": "41af78b8e60b64b1e1097db536295f1e20bb95d261c0e05bcbbf74239fed6486",
+            "projectedMicros": 1,
+            "report": "5bf89052876e1f3be5874ec79f39c1f18f9897f167d92dbb3d956a014714c3ed",
+            "reviewer": "user/fixture-reviewer",
+            "target": {
+              "action": "createBranch",
+              "base": "fcf76b04b589ef68a1c7da90818fbea99933a599",
+              "branch": "refs/heads/agent/d7bdf8ae30fc57ca5898ca1138bb73739dc608ef58b8ae1639d1a91c697b55fa",
+              "branchReceipt": null,
+              "candidate": "d7bdf8ae30fc57ca5898ca1138bb73739dc608ef58b8ae1639d1a91c697b55fa",
+              "head": "738f52bb79041abb5becb68def8fc998f687342d",
+              "repository": "3294acd286a1c16416018d03764be9a3"
+            }
+          },
+          "reconciled": {
+            "payload": {
+              "approval": "1d724df05ae474aae2005634f57bf5772d1daaa77a81350f5880c52e17840d55",
+              "operation": "41af78b8e60b64b1e1097db536295f1e20bb95d261c0e05bcbbf74239fed6486",
+              "pullRequest": null,
+              "target": {
+                "action": "createBranch",
+                "base": "fcf76b04b589ef68a1c7da90818fbea99933a599",
+                "branch": "refs/heads/agent/d7bdf8ae30fc57ca5898ca1138bb73739dc608ef58b8ae1639d1a91c697b55fa",
+                "branchReceipt": null,
+                "candidate": "d7bdf8ae30fc57ca5898ca1138bb73739dc608ef58b8ae1639d1a91c697b55fa",
+                "head": "738f52bb79041abb5becb68def8fc998f687342d",
+                "repository": "3294acd286a1c16416018d03764be9a3"
+              }
+            },
+            "signature": "95b0c5fa57a7557bbdda1dee306f42eb2ea0812e7892c70ec6561656a74f5daa77716d07b998ccb3d92a6404c93cd016d44c9238906482bb3c38f093e923900e"
+          },
+          "response": "lost"
+        },
+        {
+          "approval": "7d4487eb7a151efc9706620cbfb69f00777db471fbccdb0700cdb01a153b175e",
+          "freshLookupSession": true,
+          "intent": {
+            "baseBranch": "refs/heads/main",
+            "downstreamCi": [],
+            "expiresAt": 1798528743,
+            "operation": "a7d5ed04e7ac292fe88dafdfe7e4205f0ac3eafd48d20755043d0f87388a33ee",
+            "projectedMicros": 2,
+            "report": "5bf89052876e1f3be5874ec79f39c1f18f9897f167d92dbb3d956a014714c3ed",
+            "reviewer": "user/fixture-reviewer",
+            "target": {
+              "action": "openPullRequest",
+              "base": "fcf76b04b589ef68a1c7da90818fbea99933a599",
+              "branch": "refs/heads/agent/d7bdf8ae30fc57ca5898ca1138bb73739dc608ef58b8ae1639d1a91c697b55fa",
+              "branchReceipt": "420d9528864449ee5661c8c098b63ae8acdf8cf6f27f58d4da7feb20b834c170",
+              "candidate": "d7bdf8ae30fc57ca5898ca1138bb73739dc608ef58b8ae1639d1a91c697b55fa",
+              "head": "738f52bb79041abb5becb68def8fc998f687342d",
+              "repository": "3294acd286a1c16416018d03764be9a3"
+            }
+          },
+          "reconciled": {
+            "payload": {
+              "approval": "7d4487eb7a151efc9706620cbfb69f00777db471fbccdb0700cdb01a153b175e",
+              "operation": "a7d5ed04e7ac292fe88dafdfe7e4205f0ac3eafd48d20755043d0f87388a33ee",
+              "pullRequest": 1,
+              "target": {
+                "action": "openPullRequest",
+                "base": "fcf76b04b589ef68a1c7da90818fbea99933a599",
+                "branch": "refs/heads/agent/d7bdf8ae30fc57ca5898ca1138bb73739dc608ef58b8ae1639d1a91c697b55fa",
+                "branchReceipt": "420d9528864449ee5661c8c098b63ae8acdf8cf6f27f58d4da7feb20b834c170",
+                "candidate": "d7bdf8ae30fc57ca5898ca1138bb73739dc608ef58b8ae1639d1a91c697b55fa",
+                "head": "738f52bb79041abb5becb68def8fc998f687342d",
+                "repository": "3294acd286a1c16416018d03764be9a3"
+              }
+            },
+            "signature": "70b73af48c8d1e98d7d91a1237c31cb813d8a3095f62524fab1b53ff975ed8bdababda96ad53af7d8ccb9bbe812a72f1c4913f493e56c2a00b7ee0f538a70d01"
+          },
+          "response": "lost"
+        }
+      ],
+      "live": false,
+      "provider": "local-test-forge",
+      "pullRequests": 1,
+      "reviewer": "simulated"
+    },
+    "review": {
+      "binding": {
+        "actor": "agent/support",
+        "attempt": "review-8",
+        "budget": "account/shop-8",
+        "expiresAt": 1798528828,
+        "generation": 3,
+        "grantRevision": 27,
+        "owner": "user/disposable",
+        "policyRevision": 27,
+        "run": "f4035b9afc02e9b6984f092855a1e30b8b3ffd8375a98ca69521a93b69498d8c",
+        "tenant": "shop-8"
+      },
+      "ceiling_micros": 200,
+      "editable": [
+        "src/lib.rs"
+      ],
+      "model_route": "scripted/review@1",
+      "readable": [
+        "Cargo.lock",
+        "Cargo.toml",
+        "src/lib.rs"
+      ]
+    },
+    "siteQualified": false,
+    "syntheticRecipeExecuted": true
+  },
+  "sha256": "0a48096690828a5ffab2e3a57411d4c4babd241676cfd06f4790dd955181ceb5",
+  "siteQualified": false,
+  "sourceKey": "3cfa1fee609d948a6e77e663935331b820c856d1b7c3ceda20bc78ebe764b00b",
+  "supervisorKey": "f1caaf0c7da20f6bc969372997cba1a76bc5b0c7f4596e9e6f223f8fff102e25"
+}
