@@ -159,6 +159,27 @@ python3 -IB extensions/actors/tests/site/builds.py --site-server "$TRIAL/server-
   < "$TRIAL/actor-messages.jsonl" > "$TRIAL/builds.json"
 ```
 
+<a id="actor-pgo"></a>
+
+**PGO opcional para actores**
+
+En Linux x86_64, el [perfil opcional de actores](../../../bench/results/2026-12-28-spec17-actor-pgo/README.es.md) cubre el coordinador, la aplicación de inventario y el trabajador. Para compararlo con el perfil del servidor, ejecuta `export LITEK8S_PGO_ORDER=off` antes de las compilaciones anteriores, usa un entorno sin opciones adicionales de Rust y guarda el manifiesto y los binarios de referencia por separado. Desde la raíz del repositorio, recompila solo `litek8s-actors` con el perfil de actores y actualiza el manifiesto con estos comandos. Conserva el mismo servidor, shim y Agentgateway. Vuelve a crear las imágenes y actualiza los resúmenes fijados antes de desplegarlas.
+
+```sh
+(
+  set -eu
+  test "$(dev/cargo --print-target)" = x86_64-unknown-linux-musl
+  profile=litek8s-actors-x86_64-unknown-linux-musl.profdata
+  gzip -dc "pgo/$profile.gz" > "$TRIAL/$profile"
+  (cd "$TRIAL" && sha256sum --check -) < "pgo/$profile.sha256"
+  LITEK8S_PGO_PROFILE="$(cd "$TRIAL" && pwd)/$profile" LITEK8S_PGO_ORDER=off \
+    dev/cargo build --release --locked --manifest-path extensions/actors/Cargo.toml \
+      --bin litek8s-actors --message-format=json > "$TRIAL/actor-messages.jsonl"
+  python3 -IB extensions/actors/tests/site/builds.py --site-server "$TRIAL/server-messages.jsonl" \
+    < "$TRIAL/actor-messages.jsonl" > "$TRIAL/builds.json"
+)
+```
+
 Guarda el manifiesto con los artefactos verificados y cópialo al entorno Linux de prueba. Ambos perfiles de lanzamiento usan `opt-level = "s"` y `codegen-units = 1`. El generador exige la optimización de tamaño y rechaza las aserciones de depuración. El muestreador verifica el resumen de cada `/proc/PID/exe` antes y después de la medición, incluida la suma fijada de Agentgateway 1.8.1 para la arquitectura. Sin compilaciones optimizadas verificadas, realiza solo comprobaciones funcionales. Ejecuta los siguientes comandos desde `extensions/actors`.
 
 ```sh
