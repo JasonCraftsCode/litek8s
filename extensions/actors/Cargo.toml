@@ -68,3 +68,8 @@ libc = "0.2"
 [[example]]
 name = "postgres-trial"
 required-features = ["postgres"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.8"
+libc = "0.2"
+seccompiler = "0.5"

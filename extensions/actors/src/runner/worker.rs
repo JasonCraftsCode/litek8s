@@ -17,6 +17,11 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+#[cfg(target_os = "linux")]
+mod sdk;
+#[cfg(target_os = "linux")]
+pub use sdk::sdk;
+
 const TOKEN: &str = "/var/run/litek8s/egress/token";
 const CONFIG: &str = "/etc/actors/worker.json";
 const CA: &str = "/etc/actors/gateway-ca.pem";

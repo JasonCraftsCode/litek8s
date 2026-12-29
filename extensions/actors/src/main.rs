@@ -108,7 +108,10 @@ enum Command {
     Preflight(Config),
     /// Private actor HTTPS and MCP endpoints.
     Coordinator(Config),
-    /// Run a single inventory task from a pinned, trusted demonstration image.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    WorkerSdk { revision: String },
+    /// Retrieve and process one approved task through the pinned gateway.
     Worker {
         #[arg(long)]
         attempt: String,
@@ -188,6 +191,8 @@ async fn run() -> Result<()> {
         Command::ProvisionPostgres(c) => coordinator::provision_postgres(&c.config)?,
         Command::Preflight(c) => coordinator::preflight(&c.config)?,
         Command::Coordinator(c) => return coordinator::run(&c.config).await,
+        #[cfg(target_os = "linux")]
+        Command::WorkerSdk { revision } => return runner::worker::sdk(&revision),
         Command::Worker {
             attempt,
             deadline,
