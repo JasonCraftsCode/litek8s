@@ -46,6 +46,7 @@ pub(crate) mod net;
 pub(crate) mod monitor;
 mod monitor_lifecycle;
 mod monitor_state;
+mod pod_cgroup;
 use monitor_state::{Launch, Monitor, Process};
 #[cfg(target_os = "linux")]
 mod shim_sys;
@@ -2006,6 +2007,11 @@ impl PodRuntime for CrunPods {
         !microvm_id(id)
     }
 
+    fn apply_pod_cgroup(&self, uid: &str, spec: &Value) -> Result<()> {
+        pod_cgroup::apply(&self.inner.cgroup_root, uid, spec)
+            .with_context(|| format!("configure Pod {uid} cgroup"))
+    }
+
     async fn update_resources(&self, id: &str, actual: &Value, desired: &Value, spec_hash: &str) -> Result<()> {
         anyhow::ensure!(!microvm_id(id), "microVM containers do not support in-place resize");
         let Some(mut meta) = self.read_container_meta_strict(id)? else { bail!("container {id} not found") };
@@ -3176,6 +3182,49 @@ mod tests {
         let after = runtime.inspect(&meta.id).await?.context("saved container")?;
         assert_eq!(serde_json::to_value(after)?["initial_user"],
             json!({"uid": 1200, "gid": 1300, "supplementalGroups": [1300, 4200, 4300]}));
+        Ok(())
+    }
+
+    #[test]
+    fn crun_pod_cgroup_enforces_pod_and_complete_aggregate_limits() -> Result<()> {
+        use std::fs;
+        let root = tempfile::tempdir()?;
+        let pods = open(root.path());
+        let base = &pods.inner.cgroup_root;
+        let pod = base.join("litek8s/podtest_uid");
+        fs::create_dir_all(&pod)?;
+        for dir in [base.clone(), base.join("litek8s"), pod.clone()] {
+            fs::write(dir.join("cgroup.subtree_control"), "cpu memory pids")?;
+        }
+        fs::write(pod.join("cpu.weight"), "100")?;
+        fs::write(pod.join("cpu.max"), "max 100000")?;
+        fs::write(pod.join("memory.max"), "max")?;
+        fs::write(pod.join("memory.current"), "0")?;
+        let runtime = crate::kube::agent::runtime::NodeRuntime::Crun(pods);
+        let apply = |spec: Value| runtime.apply_pod_cgroup("test-uid", &spec);
+        let values = || ["cpu.weight", "cpu.max", "memory.max"].map(|file| fs::read_to_string(pod.join(file)).unwrap());
+        let limit = json!({"cpu":"100m","memory":"100Mi"});
+        apply(json!({"resources":{"requests":{"cpu":"50m","memory":"50Mi"},"limits":limit},"containers":[{}]}))?;
+        assert_eq!(values(), ["2", "10000 100000", "104857600"]);
+        apply(json!({"resources":{"requests":limit,"limits":limit},"containers":[{}]}))?;
+        assert_eq!(values(), ["4", "10000 100000", "104857600"]);
+        let app = json!({"resources":{"limits":limit}});
+        let helper = json!({"resources":{"limits":{"cpu":"20m","memory":"20Mi"}}});
+        apply(json!({"containers":[app, helper]}))?;
+        assert_eq!(values(), ["5", "12000 100000", "125829120"]);
+        apply(json!({"containers":[app],"initContainers":[
+            {"restartPolicy":"Always","resources":helper["resources"]},
+            {"resources":{"limits":{"cpu":"150m","memory":"125Mi"}}}
+        ]}))?;
+        assert_eq!(values(), ["7", "17000 100000", "152043520"]);
+        apply(json!({"containers":[app, {"resources":{"limits":{"cpu":"20m"}}}]}))?;
+        assert_eq!(values(), ["5", "12000 100000", "max"]);
+        apply(json!({"resources":{"requests":limit},"containers":[{}]}))?;
+        assert_eq!(values(), ["4", "max 100000", "max"]);
+        fs::write(pod.join("memory.current"), "104857600")?;
+        assert!(apply(json!({"containers":[app]})).is_err());
+        assert_eq!(values(), ["4", "max 100000", "max"]);
+        assert!(runtime.apply_pod_cgroup("a/../../b", &json!({"containers":[app]})).is_err());
         Ok(())
     }
 

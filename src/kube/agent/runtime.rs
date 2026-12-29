@@ -669,6 +669,10 @@ pub trait PodRuntime: Send + Sync + 'static {
     fn supports_resize_for(&self, _id: &str) -> bool {
         self.supports_resize()
     }
+    /// Apply the granted Pod budget when this runtime manages the parent cgroup.
+    fn apply_pod_cgroup(&self, _uid: &str, _spec: &serde_json::Value) -> Result<()> {
+        Ok(())
+    }
     fn update_resources(
         &self, _id: &str, _actual: &serde_json::Value, _desired: &serde_json::Value, _spec_hash: &str,
     ) -> impl Future<Output = Result<()>> + Send {
@@ -1835,6 +1839,9 @@ impl PodRuntime for NodeRuntime {
     }
     fn supports_resize_for(&self, id: &str) -> bool {
         each!(self, rt => rt.supports_resize_for(id))
+    }
+    fn apply_pod_cgroup(&self, uid: &str, spec: &serde_json::Value) -> Result<()> {
+        each!(self, rt => rt.apply_pod_cgroup(uid, spec))
     }
     async fn update_resources(&self, id: &str, actual: &serde_json::Value, desired: &serde_json::Value, spec_hash: &str) -> Result<()> {
         each!(self, rt => rt.update_resources(id, actual, desired, spec_hash).await)

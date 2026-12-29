@@ -340,6 +340,7 @@ struct Worker<R: PodRuntime> {
     pull_secrets: Option<Vec<Value>>,
     /// Device plugins allocated every container before the first start.
     devices_admitted: bool,
+    pod_cgroup_ready: bool,
     resize_requested: bool,
     resize_grant: Option<String>,
     resize_condition: Option<(&'static str, Option<&'static str>, String)>,
@@ -436,6 +437,7 @@ fn new_worker<R: PodRuntime>(
         certs_due_now: false,
         pull_secrets: None,
         devices_admitted: false,
+        pod_cgroup_ready: false,
         resize_requested,
         resize_grant: None,
         resize_condition: None,
@@ -1689,6 +1691,29 @@ impl<R: PodRuntime> Worker<R> {
         }
     }
 
+    fn prepare_pod_cgroup(&mut self) -> anyhow::Result<()> {
+        if self.pod_cgroup_ready || !self.sandbox_supports_resize() {
+            return Ok(());
+        }
+        let mut spec = &self.pod["spec"];
+        let mut granted;
+        if self.resize_requested || self.resize_condition.is_some() {
+            // Recovery can race a pending grant. Recreate the budget from
+            // the resources that new attempts may actually start with.
+            granted = spec.clone();
+            for (field, slots) in [("containers", &self.main), ("initContainers", &self.init)] {
+                for (index, slot) in slots.iter().filter(|slot| !slot.ephemeral).enumerate() {
+                    granted[field][index]["resources"] = slot.start_resources.clone()
+                        .context("waiting for Pod resource allocation")?;
+                }
+            }
+            spec = &granted;
+        }
+        self.agent.runtime().apply_pod_cgroup(&self.uid, spec)?;
+        self.pod_cgroup_ready = true;
+        Ok(())
+    }
+
     async fn reconcile_resource_resize(&mut self) {
         if !self.sandbox_supports_resize() || self.main.iter().chain(&self.init).any(|c| c.image_stop_deadline.is_some()) {
             return;
@@ -1783,6 +1808,13 @@ impl<R: PodRuntime> Worker<R> {
             self.wake_in(Duration::from_secs(2));
             return;
         }
+        // Release child memory before shrinking the parent, and raise
+        // the parent ceiling before granting any larger attempts.
+        if let Err(error) = self.agent.runtime().apply_pod_cgroup(&self.uid, &self.pod["spec"]) {
+            self.resource_resize_error(error);
+            return;
+        }
+        self.pod_cgroup_ready = true;
         for slot in self.init.iter_mut().chain(&mut self.main).filter(|c| !c.ephemeral) {
             slot.start_resources = Some(resize::requirements(&slot.spec));
         }
@@ -2111,7 +2143,10 @@ impl<R: PodRuntime> Worker<R> {
         }
         if self.sandbox.is_none() {
             match self.run_sandbox(runtime_handler, shared_vm, sysctls).await {
-                Ok(sb) => self.sandbox = Some(sb),
+                Ok(sb) => {
+                    self.sandbox = Some(sb);
+                    self.pod_cgroup_ready = false;
+                }
                 Err(error) => {
                     self.failed_sandbox(error).await;
                     return;
@@ -2120,6 +2155,11 @@ impl<R: PodRuntime> Worker<R> {
         }
 
         self.reconcile_resource_resize().await;
+        if let Err(error) = self.prepare_pod_cgroup() {
+            self.blocked = Some(("ContainerCreating".into(), format!("Pod cgroup setup failed: {error:#}")));
+            self.wake_in(Duration::from_secs(2));
+            return;
+        }
         if !self.initialized {
             for i in 0..self.init.len() {
                 let c = &self.init[i];
@@ -9109,6 +9149,61 @@ mod tests {
 
     fn resize_test_ready(status: &Value) -> bool {
         status["containerStatuses"].as_array().is_some_and(|entries| entries.iter().all(|entry| entry["ready"] == true))
+    }
+
+    #[tokio::test]
+    async fn pod_cgroup_recovery_uses_the_grant_while_resize_is_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = resize_test_agent(dir.path());
+        let mut pod = lifecycle_pod();
+        let old = json!({"requests":{"cpu":"100m"},"limits":{"cpu":"100m"}});
+        pod["spec"]["containers"][0]["resources"] = json!({"limits":{"cpu":"200m"}});
+        pod["status"]["containerStatuses"] = json!([{
+            "name":"app", "resources":old, "allocatedResources":old["requests"]
+        }]);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut worker = new_worker(agent.clone(), pod, tx);
+        assert!(worker.resize_requested);
+        worker.prepare_pod_cgroup().unwrap();
+        assert_eq!(agent.runtime().pod_cgroups.lock().unwrap()[0]["containers"][0]["resources"], old);
+        assert_eq!(worker.pod["spec"]["containers"][0]["resources"]["limits"]["cpu"], "200m");
+    }
+
+    #[tokio::test]
+    async fn pod_cgroup_must_be_ready_before_start_and_resize() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let agent = resize_test_agent(dir.path());
+        let (server, mut frames) = resize_test_link(&agent, json!({}));
+        let rt = agent.runtime();
+        rt.reject_pod_cgroup.store(true, Ordering::Relaxed);
+        let mut pod = lifecycle_pod();
+        pod["spec"]["containers"][0]["resources"] = json!({"limits":{"cpu":"100m"}});
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut worker = new_worker(agent.clone(), pod.clone(), tx.clone());
+        worker.step().await;
+        assert!(worker.blocked.as_ref().is_some_and(|(_, msg)| msg.contains("failed to apply Pod limit")));
+        assert!(rt.containers.lock().unwrap().is_empty());
+        rt.reject_pod_cgroup.store(false, Ordering::Relaxed);
+        let task = tokio::spawn(run(agent.clone(), pod.clone(), tx.clone(), rx));
+        wait_for_pod_status(&mut frames, "initial startup", resize_test_ready).await;
+        assert_eq!(rt.pod_cgroups.lock().unwrap().last().unwrap()["containers"][0]["resources"]["limits"]["cpu"], "100m");
+        pod["spec"]["containers"][0]["resources"]["limits"]["cpu"] = json!("200m");
+        rt.reject_pod_cgroup.store(true, Ordering::Relaxed);
+        tx.send(PodMsg::Update(pod.clone())).unwrap();
+        wait_for_pod_status(&mut frames, "parent update error", |status| {
+            status["conditions"].as_array().is_some_and(|list| list.iter().any(|v| v["reason"] == "Error"))
+        }).await;
+        assert_eq!(rt.containers.lock().unwrap().values().next().unwrap().pod_resources.as_ref().unwrap()["limits"]["cpu"], "100m");
+        rt.reject_pod_cgroup.store(false, Ordering::Relaxed);
+        tx.send(PodMsg::Update(pod)).unwrap();
+        wait_for_pod_status(&mut frames, "successful resize", |status| {
+            status["containerStatuses"][0]["resources"]["limits"]["cpu"] == "200m"
+        }).await;
+        assert_eq!(rt.pod_cgroups.lock().unwrap().last().unwrap()["containers"][0]["resources"]["limits"]["cpu"], "200m");
+        tx.send(PodMsg::Delete { force: true }).unwrap();
+        task.await.unwrap();
+        server.abort();
     }
 
     #[tokio::test]

@@ -29,6 +29,8 @@ pub(super) struct FakeRuntime {
     pub(super) cri: bool,
     pub(super) microvm: bool,
     resize: bool,
+    pub(super) pod_cgroups: Mutex<Vec<Value>>,
+    pub(super) reject_pod_cgroup: std::sync::atomic::AtomicBool,
     pub(super) resize_failures: Mutex<usize>,
     pub(super) blocked_resize: Mutex<Option<String>>,
     resize_restarts: Mutex<Vec<String>>,
@@ -334,6 +336,14 @@ impl PodRuntime for FakeRuntime {
     }
     fn supports_resize(&self) -> bool {
         self.resize
+    }
+
+    fn apply_pod_cgroup(&self, _uid: &str, spec: &Value) -> Result<()> {
+        if self.reject_pod_cgroup.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!("failed to apply Pod limit");
+        }
+        self.pod_cgroups.lock().unwrap().push(spec.clone());
+        Ok(())
     }
 
     async fn update_resources(&self, id: &str, _: &Value, desired: &Value, spec_hash: &str) -> Result<()> {
