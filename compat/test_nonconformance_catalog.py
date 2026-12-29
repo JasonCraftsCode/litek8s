@@ -37,6 +37,24 @@ class DeploymentTests(unittest.TestCase):
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 catalog.main()
 
+    def test_restart_readback_and_csi_cleanup_require_different_workers(self):
+        groups = ("2093,2130,2167,2204,2241,2317", "1552,1553,1554")
+        rows = self.query("--ids", ",".join(groups) + ",2092,2564")
+        for ids in groups:
+            focus = io.StringIO()
+            with patch("sys.argv", ["catalog", "--focus", "--ids", ids]), contextlib.redirect_stdout(focus):
+                catalog.main()
+            selected = set(map(int, ids.split(",")))
+            self.assertEqual({i for i, r in rows.items() if re.search(focus.getvalue().strip(), r["spec"])}, selected)
+            for i in selected:
+                self.assertEqual(rows[i]["setup"], "fixture")
+                self.assertEqual(rows[i]["assessed_outcome"], "incompatible")
+                self.assertIn("heartbeat", rows[i]["setup_note"])
+        for ids in ("2093,1552", "2093,2092", "1554,2564", "2564", "2093,2064"):
+            with self.subTest(ids=ids), patch("sys.argv", ["catalog", "--focus", "--ids", ids]), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                catalog.main()
+
     def test_local_loop_controls_require_a_bound_filesystem_claim(self):
         rows = self.query("--ids", "2025,2026,2064,2065")
         focus = io.StringIO()

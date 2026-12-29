@@ -65,6 +65,13 @@ def validate(rows):
 def selection_fixture(row):
     # Preserve historical profiles. Only reviewed controls can run without
     # the unsupported source, and their fixture prerequisites can differ.
+    if row["profile"] == "infrastructure":
+        control = setup.annotate(row)
+        if control["setup"] == "fixture" and control["extensions"] in {
+            "Local PV worker restart", "Default CSI worker restart",
+        }:
+            return control["extensions"]
+        return None
     if row["profile"] == "unsupported":
         control = setup.annotate(row)
         if control["setup"] == "fixture" and control["extensions"] == "Disposable loop device":
@@ -76,7 +83,7 @@ def selection_fixture(row):
         if control["setup"] == "extension" and control["extensions"] == "External NFS provisioner":
             return "nfs-provisioner"
         return None
-    if row["profile"] in {"windows", "infrastructure", "upstream"} or row["x86_64"] == "incompatible":
+    if row["profile"] in {"windows", "upstream"} or row["x86_64"] == "incompatible":
         return None
     return row["profile"]
 

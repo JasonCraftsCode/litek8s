@@ -135,6 +135,14 @@ def requirements(row):
         return ("fixture", "containerd CRI, runc, CNI in the recorded run",
                 "Built-in HPA on 2 vCPU, 2.5 GiB nodes. Retest at equal capacity with crun to establish a bundled pass.")
     if p == "infrastructure":
+        if i in (2093, 2130, 2167, 2204, 2241, 2317):
+            return ("fixture", "Local PV worker restart",
+                    "Use isolated SSH workers with kubelet.service controlling the actual node agent. "
+                    "Verify a new PID and heartbeat, then read back the original bytes from the same Pod.")
+        if i in (1552, 1553, 1554):
+            return ("fixture", "Default CSI worker restart",
+                    "Use isolated SSH workers with a default CSI class and kubelet.service controlling the actual "
+                    "node agent. Verify a new PID and heartbeat, data recovery or UID mount removal after deletion.")
         if i == 2679:
             return "fixture", "Kind and CSI", "Requires static Pod manifests and control over kubelet shutdown."
         extra = "NFS server and client" if 2564 <= i <= 2566 else ""
