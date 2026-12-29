@@ -1122,7 +1122,12 @@ impl CrunPods {
             }
         };
         let user_str = spec.user.clone().or_else(|| image.user.clone()).unwrap_or_default();
-        let user = spec::resolve_user(&user_str, &etc("passwd"), &etc("group"))?;
+        let mut user = spec::resolve_user(&user_str, &etc("passwd"), &etc("group"))?;
+        // runAsGroup also overrides the image's primary group when the Pod
+        // keeps the image user instead of supplying runAsUser.
+        if spec.supplemental_groups_policy.is_some() && let Some(group) = spec.run_as_group {
+            user.gid = group.try_into().context("invalid runAsGroup")?;
+        }
         // The image's passwd file names the uid here, so a named user is
         // checked too (the kubelet can only refuse those).
         if spec.run_as_non_root && user.uid == 0 {
@@ -3096,6 +3101,54 @@ mod tests {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             microvm: None,
         }
+    }
+
+    #[tokio::test]
+    async fn supplemental_groups_policy_applies_to_the_bundle_and_saved_exec_process() -> Result<()> {
+        use crate::kube::agent::{Agent, AgentConfig, podcert_e2e::{FakeRuntime, eventually}, pod::PodMsg};
+
+        for (policy, use_image_user) in [(Some("Strict"), false), (Some("Merge"), false), (None, false), (Some("Strict"), true)] {
+            let root = tempfile::tempdir()?;
+            let agent = Agent::new(FakeRuntime::with_resize(), AgentConfig {
+                node_name: "test".into(), root_dir: root.path().into(), node: json!({"metadata": {"name": "test"}}),
+                node_ip: "10.0.0.1".into(), devices: Default::default(), enable_csi: false,
+                enable_dra: false, service_dataplane: Default::default(),
+            });
+            let _frames = agent.install_test_link();
+            let mut security = json!({"supplementalGroups": [4200, 4200], "fsGroup": 4300});
+            if use_image_user {
+                security["runAsGroup"] = json!(1400);
+            } else {
+                security["runAsUser"] = json!(1200);
+            }
+            if let Some(policy) = policy {
+                security["supplementalGroupsPolicy"] = json!(policy);
+            }
+            agent.upsert(json!({
+                "metadata": {"uid": "pod-1", "name": "job", "namespace": "app"},
+                "spec": {"securityContext": security, "containers": [{"name": "app", "image": "cached:test", "command": ["id"]}]},
+            }));
+            let spec = eventually("Pod container spec", || agent.runtime().containers.lock().unwrap().values().next().cloned()).await;
+            agent.tell("pod-1", PodMsg::Delete { force: false });
+            eventually("Pod cleanup", || (!agent.has_worker("pod-1")).then_some(())).await;
+
+            let runtime = open(root.path());
+            let dir = runtime.container_dir("test");
+            let etc = dir.join("rootfs/etc");
+            std::fs::create_dir_all(&etc)?;
+            std::fs::write(etc.join("passwd"), "app:x:1200:1300::/:/bin/sh\n")?;
+            std::fs::write(etc.join("group"), "sensitive:x:4100:app\n")?;
+            let meta = runtime.configure_container(ContainerBundle {
+                id: "test", dir: &dir, sandbox: &SandboxMeta::default(), spec: &spec, pid: spec::PidNamespace::New,
+                image: &spec::ImageConfig { user: Some("app".into()), ..Default::default() }, image_id: "image",
+            }, || Ok(Vec::new()))?;
+            let config: Value = serde_json::from_slice(&std::fs::read(dir.join("config.json"))?)?;
+            let gid = if use_image_user { 1400 } else { 1300 };
+            let groups = if policy == Some("Strict") { vec![gid, 4200, 4300] } else { vec![gid, 4100, 4200, 4300] };
+            assert_eq!(config["process"]["user"], json!({"uid": 1200, "gid": gid, "additionalGids": groups}), "{policy:?}");
+            assert_eq!(meta.process["user"], config["process"]["user"]);
+        }
+        Ok(())
     }
 
     #[tokio::test]

@@ -8,7 +8,7 @@
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use super::super::runtime::{ContainerSpec, block_device_metadata};
+use super::super::runtime::{ContainerSpec, SupplementalGroupsPolicy, block_device_metadata};
 
 /// What the image's config says about how to run it.
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -658,9 +658,21 @@ fn config_with_oom_policy(p: &BundleParams, can_lower: impl FnOnce() -> bool) ->
         process["oomScoreAdj"] = json!(score);
     }
     let mut gids = p.user.additional_gids.clone();
-    for g in &spec.supplemental_groups {
-        if !gids.contains(g) && *g != p.user.gid {
-            gids.push(*g);
+    if let Some(policy) = spec.supplemental_groups_policy {
+        // Kubernetes includes the primary GID in the initial group list.
+        // Strict omits only the memberships inferred from /etc/group.
+        if policy == SupplementalGroupsPolicy::Strict {
+            gids.clear();
+        }
+        gids.push(p.user.gid);
+        gids.extend(&spec.supplemental_groups);
+        gids.sort_unstable();
+        gids.dedup();
+    } else {
+        for g in &spec.supplemental_groups {
+            if !gids.contains(g) && *g != p.user.gid {
+                gids.push(*g);
+            }
         }
     }
     if !gids.is_empty() {

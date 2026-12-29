@@ -25,7 +25,7 @@ use super::protocol::{Frame, Message};
 use super::runtime::{
     ContainerInfo, ContainerSpec, GuestMemoryVolume, LABEL_ATTEMPT, LABEL_CONTAINER, LABEL_HASH, LABEL_NODE, LABEL_POD_NAME, LABEL_POD_NAMESPACE, LABEL_POD_UID, LABEL_ROLE,
     LABEL_RUNTIME_HANDLER, LABEL_SERVICE_ENV_HASH, LABEL_VOLUME_SOURCES_HASH, MountSource, MountSpec, PodRuntime, Propagation,
-    RuntimeContainer, RuntimeContainerState, RuntimeHandlers, SandboxInfo, SandboxSpec,
+    RuntimeContainer, RuntimeContainerState, RuntimeHandlers, SandboxInfo, SandboxSpec, SupplementalGroupsPolicy,
 };
 use super::volumes::{self, Prepared};
 use super::{Agent, ImageError, ImagePull, ImagePullPolicy, Link, PodView};
@@ -1161,11 +1161,24 @@ impl<R: PodRuntime> Worker<R> {
         (id, gone)
     }
 
+    fn supplemental_groups_policy(&self) -> Result<Option<SupplementalGroupsPolicy>, String> {
+        let supported = self.agent.runtime().runtime_handlers().supports_supplemental_groups_policy();
+        match self.pod.pointer("/spec/securityContext/supplementalGroupsPolicy").filter(|v| !v.is_null()) {
+            None => Ok(supported.then_some(SupplementalGroupsPolicy::Merge)),
+            Some(v) if v == "Merge" => Ok(supported.then_some(SupplementalGroupsPolicy::Merge)),
+            Some(v) if v == "Strict" && supported => Ok(Some(SupplementalGroupsPolicy::Strict)),
+            Some(v) => Err(format!("SupplementalGroupsPolicy={v} is not supported on this node")),
+        }
+    }
+
     fn admission_failure(&self) -> Option<(String, String)> {
         let requested = s(&self.pod, "/spec/os/name");
         let os = s(&self.node, "/status/nodeInfo/operatingSystem");
         if !requested.is_empty() && requested != os {
             return Some(("PodOSNotSupported".into(), format!("Pod OS {requested} does not match node OS {os}")));
+        }
+        if let Err(message) = self.supplemental_groups_policy() {
+            return Some(("SupplementalGroupsPolicyNotSupported".into(), message));
         }
         // The resize controller arbitrates changes to an existing allocation.
         if self.resize_requested || !s(&self.pod, "/status/startTime").is_empty() {
@@ -3618,6 +3631,7 @@ impl<R: PodRuntime> Worker<R> {
                 .and_then(|v| v.trim().parse::<i64>().ok())
                 .filter(|n| *n > 0),
             supplemental_groups,
+            supplemental_groups_policy: self.supplemental_groups_policy()?,
             // Namespaced sysctls belong to the sandbox's network namespace,
             // which joined containers cannot set; they are skipped.
             sysctls: HashMap::new(),
@@ -6156,6 +6170,22 @@ mod tests {
             node_ip: "10.0.0.1".into(), devices: Default::default(), enable_csi: false,
             enable_dra: false, service_dataplane: Default::default(),
         })
+    }
+
+    #[tokio::test]
+    async fn supplemental_groups_policy_strict_requires_runtime_support() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let agent = lifecycle_agent(root.path());
+        for policy in ["Merge", "Strict"] {
+            let mut pod = lifecycle_pod();
+            pod["spec"]["securityContext"] = json!({"supplementalGroupsPolicy": policy});
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let mut worker = new_worker(agent.clone(), pod, tx);
+            worker.adopt().await?;
+            assert_eq!(worker.failed.as_ref().map(|(reason, _)| reason.as_str()),
+                (policy == "Strict").then_some("SupplementalGroupsPolicyNotSupported"));
+        }
+        Ok(())
     }
 
     #[tokio::test]

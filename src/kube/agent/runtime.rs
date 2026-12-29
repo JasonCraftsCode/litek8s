@@ -373,6 +373,12 @@ pub struct DeviceMapping {
     pub permissions: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum SupplementalGroupsPolicy {
+    Merge,
+    Strict,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ContainerSpec {
     pub name: String,
@@ -421,6 +427,10 @@ pub struct ContainerSpec {
     pub pids_limit: Option<i64>,
     /// The pod's `fsGroup` and `supplementalGroups`.
     pub supplemental_groups: Vec<u32>,
+    /// Only Pod launches opt into Kubernetes group resolution. The Docker
+    /// API also creates crun bundles and keeps Docker's USER semantics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supplemental_groups_policy: Option<SupplementalGroupsPolicy>,
     /// `spec.shareProcessNamespace`: join the sandbox's PID namespace.
     pub share_process_namespace: bool,
     /// `spec.hostPID`: use the node's PID namespace.
@@ -550,6 +560,11 @@ pub enum RuntimeHandlers {
 }
 
 impl RuntimeHandlers {
+    pub(super) fn supports_supplemental_groups_policy(self) -> bool {
+        // The Node feature covers all handlers. A guest may run older code.
+        matches!(self, Self::Builtin("crun"))
+    }
+
     pub(super) fn supports(self, handler: &str) -> bool {
         match self {
             Self::Builtin(name) => handler.is_empty() || handler == name,
