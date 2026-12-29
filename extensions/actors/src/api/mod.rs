@@ -713,11 +713,7 @@ async fn route(app: Arc<App>, purpose: Purpose, request: Request) -> Result<Resp
             }
             json!({"projection":projection,"request":msg,"protocol":if current{modern::VERSION}else{"2025-06-18"}})
         } else {
-            if value.as_object().is_none_or(|m| {
-                !m.contains_key("attempt")
-                    || m.keys()
-                        .any(|k| !matches!(k.as_str(), "attempt" | "proposal" | "operationId"))
-            }) {
+            if !worker_envelope(&value) {
                 return Err(forbidden());
             }
             json!({"projection":projection,"request":value})
@@ -736,6 +732,42 @@ async fn route(app: Arc<App>, purpose: Purpose, request: Request) -> Result<Resp
         return Ok(StatusCode::ACCEPTED.into_response());
     }
     Ok(response(reply))
+}
+
+fn worker_envelope(body: &Value) -> bool {
+    let Some(fields) = body.as_object() else {
+        return false;
+    };
+    body["attempt"].is_string()
+        && if let Some(worker) = body.get("worker") {
+            fields.len() == 2 && worker.is_object()
+        } else {
+            fields
+                .keys()
+                .all(|k| matches!(k.as_str(), "attempt" | "proposal" | "operationId"))
+        }
+}
+
+#[test]
+fn gateway_worker_and_effect_envelopes_are_disjoint() {
+    let mut ready = json!({"attempt":"a","worker":{"kind":"ready","harness":"rig@1"}});
+    assert!(worker_envelope(&ready));
+    for key in [
+        "proposal",
+        "operationId",
+        "projection",
+        "completion",
+        "assertion",
+    ] {
+        ready[key] = json!({});
+        assert!(!worker_envelope(&ready));
+        ready.as_object_mut().unwrap().remove(key);
+    }
+    assert!(!worker_envelope(&json!({"worker":{}})));
+    assert!(!worker_envelope(&json!({"attempt":"a","worker":null})));
+    assert!(worker_envelope(
+        &json!({"attempt":"a","proposal":{},"operationId":"op"})
+    ));
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
