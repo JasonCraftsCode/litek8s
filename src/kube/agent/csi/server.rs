@@ -429,6 +429,67 @@ mod tests {
     }
 
     #[test]
+    fn csi_attach_policy_change_allows_publish_but_preserves_the_holder_until_cleanup() -> anyhow::Result<()> {
+        for attached in [false, true] {
+            let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+            let driver = |required| api.create_object(csi::GROUP, "csidrivers", None, json!({
+                "metadata":{"name":"test.csi"}, "spec":{"attachRequired":required}
+            }));
+            if attached {
+                driver(true)?;
+            }
+            api.create_object(csi::GROUP, "csinodes", None, json!({
+                "metadata":{"name":"work"}, "spec":{"drivers":[{"name":"test.csi","nodeID":"work"}]}
+            }))?;
+            let claim = api.create_object("", "persistentvolumeclaims", Some("default"), json!({
+                "metadata":{"name":"data"}, "spec":{"storageClassName":"","accessModes":["ReadWriteOnce"],
+                    "resources":{"requests":{"storage":"1Gi"}}}
+            }))?;
+            let pv = api.create_object("", "persistentvolumes", None, json!({
+                "metadata":{"name":"disk"}, "spec":{"capacity":{"storage":"1Gi"},"accessModes":["ReadWriteOnce"],
+                    "csi":{"driver":"test.csi","volumeHandle":"handle"}}
+            }))?;
+            csi::bind(&api, &claim, pv.clone())?;
+            let pod = api.create_object("", "pods", Some("default"), json!({
+                "metadata":{"name":"consumer"},
+                "spec":{"nodeName":"work","containers":[{"name":"app","image":"busybox",
+                    "volumeMounts":[{"name":"disk","mountPath":"/data"}]}],
+                    "volumes":[{"name":"disk","persistentVolumeClaim":{"claimName":"data"}}]}
+            }))?;
+            let query = json!({"pod":"consumer","uid":util::uid(&pod),"claim":"data","claimUid":util::uid(&claim),
+                "volumeUid":util::uid(&pv),"driver":"test.csi","volumeHandle":"handle"}).to_string();
+            let context = || volume_context(&api, "work", "default", &query).unwrap();
+            let attachments = || api.store().list(csi::GROUP, "volumeattachments", None).0;
+            csi::reconcile_volume(&api, "disk")?;
+            let mut current = attachments();
+            assert_eq!(current.len(), 1);
+            let mut attachment = current.pop().unwrap();
+            assert_eq!(context()["error"], "waiting for CSI volume attachment");
+            if attached {
+                attachment["status"] = json!({"attached":true,"attachmentMetadata":{"device":"old"}});
+                api.update_status(csi::GROUP, "volumeattachments", attachment.clone())?;
+                assert_eq!(context()["publishContext"]["device"], "old");
+                api.delete_named(csi::GROUP, "csidrivers", "", "test.csi")?;
+            }
+            driver(false)?;
+            csi::reconcile_volume(&api, "disk")?;
+            let inputs = context();
+            assert!(inputs.get("error").is_none() && inputs.get("publishContext").is_none());
+            let held = attachments();
+            assert_eq!(held.len(), 1);
+            assert_eq!(util::uid(&held[0]), util::uid(&attachment));
+            assert!(!util::is_deleting(&held[0]));
+            api.delete_named("", "pods", "default", "consumer")?;
+            csi::reconcile_volume(&api, "disk")?;
+            assert_eq!(attachments().len(), 1);
+            api.finish_pod_deletion("work", "default", "consumer", &util::uid(&pod), true, false);
+            csi::reconcile_volume(&api, "disk")?;
+            assert!(attachments().is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn publish_context_is_for_the_claim_and_volume_selected_by_the_agent() -> anyhow::Result<()> {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
         api.create_object(csi::GROUP, "csidrivers", None, json!({
