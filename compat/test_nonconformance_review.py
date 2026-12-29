@@ -91,6 +91,17 @@ class RegressionReview(unittest.TestCase):
         for i in (1361, 1367, 1372, 2025, 2065):
             self.assertIn(rows[i]["state"], ("open", "candidate"))
 
+    def test_feature_labels_leave_default_controls_runnable(self):
+        rows = review.review()
+        for i in (165, 703, 715, 806, 850, 936, 1084, 1109, 1111, 1538):
+            self.assertEqual(rows[i]["state"], "opt_in")
+            self.assertEqual(rows[i]["ci_unspecified"], 159)
+        # Plaintext against a TLS server and volume health disabled both
+        # test defaults despite sharing their suite's off-by-default label.
+        for i in (854, 1112):
+            self.assertIn("[Feature:OffByDefault]", rows[i]["spec"])
+            self.assertIn(rows[i]["state"], ("open", "candidate"))
+
     def test_junit_evidence(self):
         for xml, expected in [
                 ('<testcase status="passed"/>', "passed"),
