@@ -14764,8 +14764,9 @@ mod tests {
         let approved = read();
         assert_eq!(approved["status"]["conditions"][0]["type"], "Approved");
         assert!(approved["status"]["certificate"].is_null());
+        let (pem, _) = api.tls().unwrap().client_ca().issue("alice", None)?;
         let mut patch = storage_test_request(Method::PATCH, "application/merge-patch+json", &json!({
-            "status":{"certificate":"ZmFrZQ=="}
+            "status":{"certificate":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, pem)}
         }));
         patch.user = put.user;
         let err = api.patch(&rt, None, "client", Some("status"), &patch).await.unwrap_err();

@@ -89,6 +89,9 @@ pub(super) fn prepare_csr(obj: &mut Value, old: Option<&Value>, user: Option<&su
 /// through status. Neither endpoint may undo a terminal condition.
 pub(super) fn prepare_csr_status(obj: &mut Value, old: &Value, approval: bool) -> Result<(), String> {
     use super::controllers::util;
+    if !obj["status"].is_null() && !obj["status"].is_object() {
+        return Err("status: expected an object".into());
+    }
     let mut conditions = match obj.pointer("/status/conditions") {
         Some(Value::Array(values)) => values.clone(),
         None | Some(Value::Null) => Vec::new(),
@@ -96,8 +99,25 @@ pub(super) fn prepare_csr_status(obj: &mut Value, old: &Value, approval: bool) -
     };
     if approval {
         obj["status"] = old.get("status").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
+        obj["status"].as_object_mut().unwrap().remove("conditions");
     } else if !s(old, "/status/certificate").is_empty() && obj["status"]["certificate"] != old["status"]["certificate"] {
         return Err("status.certificate: cannot replace an issued certificate".into());
+    } else if obj["status"]["certificate"] != old["status"]["certificate"] && !obj["status"]["certificate"].is_null() {
+        if !obj["status"]["certificate"].is_string() {
+            return Err("status.certificate: expected base64 data".into());
+        }
+        let bytes = b64(obj, "/status/certificate")?;
+        if !bytes.is_empty() {
+            let invalid = || "status.certificate: expected a PEM certificate chain".to_string();
+            let pem = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+            let blocks = x509::pem_blocks(pem).map_err(|_| invalid())?;
+            if blocks.is_empty() || blocks.iter().any(|block| {
+                let der = rustls::pki_types::CertificateDer::from(block.der.as_slice());
+                block.label != "CERTIFICATE" || block.has_headers || rustls::server::ParsedCertificate::try_from(&der).is_err()
+            }) {
+                return Err(invalid());
+            }
+        }
     }
     let now = util::rfc3339(util::now());
     let mut seen = std::collections::BTreeSet::new();
@@ -113,6 +133,9 @@ pub(super) fn prepare_csr_status(obj: &mut Value, old: &Value, approval: bool) -
         }
         if matches!(kind.as_str(), "Approved" | "Denied" | "Failed") && condition["status"] != "True" {
             return Err(format!("status.conditions: {kind} must have status True"));
+        }
+        if !matches!(s(condition, "/status"), "True" | "False" | "Unknown") {
+            return Err(format!("status.conditions: invalid status for {kind}"));
         }
         if condition["lastUpdateTime"].is_null() {
             condition["lastUpdateTime"] = json!(now);
@@ -772,6 +795,28 @@ mod tests {
         issue_client(&ca, &mut control)?;
         assert!(!s(&control, "/status/certificate").is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn csr_status_requires_certificate_pem_and_valid_conditions() {
+        use base64::engine::general_purpose::STANDARD;
+        let old = json!({"status":{"conditions":[{"type":"Reviewing","status":"Unknown"}]}});
+        for status in [
+            json!({"conditions":[{"type":"Reviewing","status":"Maybe"}]}),
+            json!({"certificate":123}),
+            json!({"certificate":"not base64"}),
+            json!({"certificate":STANDARD.encode("unparseable")}),
+            json!({"certificate":STANDARD.encode(x509::pem_encode("CERTIFICATE", b"invalid"))}),
+        ] {
+            assert!(prepare_csr_status(&mut json!({"status":status}), &old, false).is_err(), "{status}");
+        }
+        let mut clear = json!({"status":{"conditions":[]}});
+        prepare_csr_status(&mut clear, &old, true).unwrap();
+        assert!(clear["status"]["conditions"].as_array().is_none_or(Vec::is_empty));
+        let (pem, _, _) = ca_pem(&rcgen::PKCS_ECDSA_P256_SHA256);
+        let mut issued = json!({"status":{"certificate":STANDARD.encode(pem)}});
+        prepare_csr_status(&mut issued, &old, false).unwrap();
+        assert!(prepare_csr_status(&mut old.clone(), &issued, false).is_err());
     }
 
     #[test]
