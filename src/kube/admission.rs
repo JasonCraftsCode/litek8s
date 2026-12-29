@@ -2050,6 +2050,38 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn csr_approval_patch_is_bound_to_the_version_reviewed() {
+        use crate::kube::{certificates::GROUP, server::{Req, route}, store::resource_version};
+        let api = api();
+        let plural = "certificatesigningrequests";
+        let original = api.create_object(GROUP, plural, None, json!({
+            "metadata":{"name":"client"}, "spec":{"signerName":"example.org/client","usages":["client auth"]}
+        })).unwrap();
+        let rv = resource_version(&original).unwrap();
+        let concurrent = api.clone();
+        let hook = server(Duration::ZERO, Box::new(move |_, body| {
+            let mut newer = concurrent.get_object(GROUP, plural, "", "client").unwrap();
+            newer["status"] = json!({"conditions":[{"type":"Denied","status":"True"}]});
+            concurrent.store().update(ObjectKey::new(GROUP, plural, "", "client"), newer, Some(rv)).unwrap();
+            review(body, json!({"allowed":true}))
+        })).await;
+        let rules = json!([{"operations":["UPDATE"],"apiGroups":[GROUP],"apiVersions":["v1"],"resources":["certificatesigningrequests/approval"]}]);
+        webhook_config(&api, false, "csr", json!([url_hook("csr.example.org", &hook, "/validate", json!({"rules":rules}))]));
+        let path = format!("/apis/{GROUP}/v1/{plural}/client/approval");
+        for version in [rv - 1, rv + 1, rv] {
+            let body = json!({"metadata":{"resourceVersion":version.to_string()},
+                "status":{"conditions":[{"type":"Approved","status":"True"}]}}).to_string();
+            let req = Req::for_test(hyper::Method::PATCH, "", "application/merge-patch+json", body.as_bytes());
+            let err = route(&api, &path, &req, None).await.unwrap_err();
+            assert_eq!(err.code, hyper::StatusCode::CONFLICT, "{err}");
+            assert_eq!(hook.seen.lock().unwrap().len(), usize::from(version == rv));
+        }
+        let stored = api.get_object(GROUP, plural, "", "client").unwrap();
+        assert!(util::condition_true(&stored, "Denied"));
+        assert!(!util::condition_true(&stored, "Approved"));
+    }
+
+    #[tokio::test]
     async fn dra_ordinary_put_preserves_mutated_and_concurrent_status() {
         const GROUP: &str = "resource.k8s.io";
         const CLAIMS: &str = "resourceclaims";

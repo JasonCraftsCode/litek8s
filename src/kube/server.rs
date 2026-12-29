@@ -5442,7 +5442,9 @@ impl ApiState {
             };
             let stored_rv = resource_version(&old);
             let explicit_rv = explicit_rv.filter(|rv| *rv != 0 || !is_pod_spec_preserving_subresource(rt, sub));
-            if (is_pods(rt) || is_service(rt) || peer.is_some()) && explicit_rv.is_some() && explicit_rv != stored_rv {
+            if (is_pods(rt) || is_service(rt) || super::certificates::is_csr(rt) || peer.is_some())
+                && explicit_rv.is_some() && explicit_rv != stored_rv
+            {
                 return Err(ApiError::from_store(StoreError::Conflict, rt, name));
             }
             let old = self.served_as(rt, vec![old]).await?.remove(0);
