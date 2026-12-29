@@ -1991,7 +1991,7 @@ El SHA-256 del proceso auxiliar independiente fue
 | `b1bcee6d` ext4 | `/var/tmp/lk13a-owner-b1bcee6d.UPoA1pzB/CONTENTS.sha256` | `70b4340e4621b8c64f525460e33cca6ea3ebc38fb68389a64c85b83f5d4ff6dd` |
 | `9b7aa232` 1124, 1123 | `/var/tmp/lk13a-9b7aa232.SJXxwyzm/CONTENTS.sha256` | `c21cd294c78b39321d859256f9fca7d317c3d09479b72ecdb94bbc90420b9f5b` |
 
-### Punto de control
+### Octavo punto de control
 
 **965 casos distintos han pasado entre revisiones de litek8s.** Esta
 ronda añadió 23 casos P0 con fallos anteriores. De los 217 éxitos de la
@@ -2015,10 +2015,233 @@ Esta ronda verificó dos éxitos nuevos en `ef019683`, uno en `22b2ee52`,
 Solo 1124 y 1123 se ejecutaron en `9b7aa232`. Ambos fallaron y quedan
 2742 casos sin verificar en esa compilación.
 
-La **siguiente ejecución** es 343 por separado con Fedora en reposo.
-En caso contrario, empezar por las comprobaciones de conexión E09
-1177 y 1178. Registrar el controlador, el estado de VolumeAttachment y
-los montajes reales antes de atribuir un fallo de arranque a la política
-de conexión. Mantener abiertos los NodePorts UDP 303 y 308 y el control
-de política Local de 448. Reservar los éxitos anteriores, el inventario
-completo y las 462 pruebas de conformidad para la verificación final.
+## 2026-12-29 · Publicación CSI e identidad de las solicitudes DRA
+
+La comprobación de inactividad de Fedora para 343 terminó con código 2
+antes de iniciar las máquinas. Midió 26,537 CPU libres frente al mínimo
+de 26,6 y una presión de CPU del 1,95 % frente al límite del 0,1 %.
+No había compilaciones ni otras máquinas virtuales activas.
+
+### Comprobaciones de conexión y propiedad
+
+Cada selección en vivo usó un ID, v1.37.3, la semilla 137003 y un
+trabajador. Los códigos son los del ejecutor y de `--check-live`.
+Las pruebas con kubeadm estándar sirven de comparación. Los cinco Pods
+llegaron a Running sin que mountinfo mostrara un montaje CSI de
+preparación o publicación.
+
+| Compilación | ID | Observación | Códigos |
+| --- | --- | --- | --- |
+| Estándar v1.37.3 | 1177 | Con `attachRequired=false` no apareció ningún VolumeAttachment. | 0 / 0 |
+| Estándar v1.37.3 | 1178 | Sin objeto CSIDriver, se confirmó la conexión y el objeto se eliminó durante la limpieza. | 0 / 0 |
+| Estándar v1.37.3 | 1203 | Con File el directorio de publicación y el archivo tenían el GID solicitado, 18830. | 0 / 0 |
+| Estándar v1.37.3 | 1197 | File dio el GID 14374. Tras el cambio a None, el nuevo Pod pidió 8662 y se observó el GID 0 en disco. | 0 / 0 |
+| `9b7aa232` | 1177 | No hubo conexión, como se pidió. Tras 150 pares de llamadas de preparación y publicación correctas, el Pod seguía Pending a los 300 segundos. | 1 / 1 |
+| `9b7aa232` | 1178 | Se creó el objeto, se conectó el volumen, se desconectó y se eliminó el objeto. Se agotó el mismo plazo tras 149 pares de llamadas correctas. | 1 / 1 |
+| `9b7aa232` | 1203 | En lk1 recién instalado, el controlador exigió un hostPath Directory en `/var/lib/kubelet/pods`. No existía. Se agotó el plazo de registro antes de crear una solicitud o publicar el volumen. | 1 / 1 |
+| `4bf52f4f` | 1203 | Al crear manualmente el directorio vacío como root con modo 0750 en los tres invitados se logró el registro y aprovisionamiento. El montaje quedó en el espacio de nombres del complemento. El Pod que pidió el GID 4907 agotó el plazo de 300 segundos. La validación del invitado se detuvo antes de confirmar la limpieza del socket. El vaciado de la API y el desmontaje del entorno tuvieron éxito. | 1 / 1 |
+| `a0e9e2b0` | 1203 | El nodo creó el directorio automáticamente. El registro y la publicación en lk3 tuvieron éxito. El montaje quedó en el espacio de nombres del complemento. El Pod que pidió el GID 1674 agotó el plazo antes de comprobar la propiedad. | 1 / 1 |
+| `a0e9e2b0` | 1197 | La configuración automática volvió a funcionar. Las 30 muestras mostraron la publicación solo en el complemento. El Pod que pidió el GID 19376 agotó el plazo antes del cambio a None. | 1 / 1 |
+
+Ambos entornos nuevos verificaron propietario root y modo 0750 en los
+tres nodos. Ambos Pods esperaron 300 segundos. El directorio subyacente
+conservó el GID 0 y el modo 0755. Las dos validaciones posteriores
+fallaron porque el controlador simulado dejó `csi.sock` en lk3 después
+de anular el registro. El vaciado de la API y la eliminación del entorno
+tuvieron éxito. Se liberaron todos los discos y puertos reservados.
+
+La [prueba de conexión](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_attach_volume.go#L46-L109)
+espera a que el Pod llegue a Running antes de consultar el objeto.
+La publicación era visible dentro del controlador, pero el montaje
+no llegó al nodo. El [manifiesto de prueba](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/testing-manifests/storage-csi/mock/csi-mock-driver.yaml#L86-L107)
+omite la propagación bidireccional. Aceptar solo el éxito de la RPC
+permitiría al Pod escribir en un directorio vacío del host en lugar
+del volumen. Se conserva la comprobación del montaje. En 1178 el nombre
+generado también difería del calculado por la prueba. Se conservan
+los [nombres únicos](../../../src/kube/controllers/csi.rs#L480-L485)
+para impedir que parches tardíos de estado modifiquen un objeto nuevo.
+
+### Propiedad en volúmenes CSI reales
+
+Para [1203 y 1197](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_fsgroup_policy.go#L48-L185),
+el control independiente usó `hostpath.csi.k8s.io` en lk2 con
+solicitudes RWO distintas de sistemas de archivos con escritura y
+sin fsType en el PV. El controlador no anunció `VOLUME_MOUNT_GROUP`.
+Las medidas del invitado y el Pod coincidieron en montajes ext4 reales.
+La carga pidió el GID 1234. La comparación terminó con código 1 antes
+del cambio y 0 después.
+
+| Revisión | Política | GID / modo raíz | Subdirectorio | Archivo |
+| --- | --- | --- | --- | --- |
+| `9b7aa232` | File y después None | 0 / 0755 | 0 / 0755 | 0 / 0644 |
+| `4bf52f4f` | File | 1234 / 2775 | 1234 / 2755 | 1234 / 0644 |
+| `4bf52f4f` | None y después predeterminada | 0 / 0755 | 0 / 0755 | 0 / 0644 |
+| `4bf52f4f` | OnRootMismatch inicial | 1234 / 2775 | 1234 / 2755 | 1234 / 0644 |
+| `4bf52f4f` | OnRootMismatch al volver a montar | 1234 / 2775 | 1234 / 2755 | 3210 / 0600 |
+
+Se conservaron los permisos y el grupo modificados a propósito porque
+la raíz ya coincidía. Se restauró la política del controlador y se
+eliminaron los volúmenes. Estos controles no cuentan como éxitos de
+las pruebas originales.
+
+Con `a0e9e2b0` los tres invitados crearon el directorio de Pods antes
+del registro del controlador. Un proceso con UID y GID principal 10001,
+grupo suplementario 1234, sin capacidades y con `NoNewPrivs=1` creó un
+directorio y un archivo con GID 1234 y leyó los datos con File. Con
+None en otro volumen nuevo, la raíz mantuvo GID 0 y modo 0755. Se
+denegaron la creación del directorio y la escritura directa.
+
+### Preparación y limpieza de DRA
+
+| Compilación | ID | Observación | Códigos |
+| --- | --- | --- | --- |
+| `9b7aa232` | 1011 | El controlador anunció ambas versiones. El Pod se ejecutó con device-0 por v1beta1. Falló la comprobación del entorno. La limpieza normal liberó el dispositivo. | 1 / 1 |
+| Estándar v1.37.3 | 1011 | La misma variable figuraba al final de la configuración OCI, pero le seguía otra línea en la salida de exec. Hubo tres fallos inyectados al liberar recursos por v1 y dos advertencias en el nuevo Pod antes de recuperarse. | 0 / 0 |
+| `4bf52f4f` | 1011 | La preparación y liberación por v1 tuvieron éxito. La ejecución directa vio el marcador y la variable esperada seguida de LF al final. Volvió a fallar la comprobación inicial antes de la eliminación forzada. | 1 / 1 |
+
+Ambos informes iniciales muestran `user_a=b` al final. La
+[función de ejecución](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/framework/pod/exec_util.go#L82-L85)
+recorta los espacios y saltos de línea finales y luego la
+[comprobación del entorno](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/utils/builder.go#L552-L590)
+exige un salto de línea tras el valor. La prueba inicial carecía de
+los bytes originales. En la repetición se verificó el LF final por
+separado. Una reproducción en Go con dos líneas encontró la cadena en
+ambos órdenes antes del recorte y solo si la variable iba primero
+después del recorte. Se mantiene el orden del entorno. Ninguna ejecución
+de litek8s llegó
+a la [eliminación forzada y sustitución](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L512-L588).
+Se conserva la protección hasta confirmar la limpieza. Liberar la
+reserva antes podría exponer el dispositivo a otro consumidor.
+
+### Cambios y riesgos
+
+- `b7224815` aplica la [política de grupo CSI](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/csi/csi_mounter.go#L474-L506) en sistemas de archivos Linux verificados con escritura cuando el controlador no gestiona el grupo. En la regresión faltaba la decisión en el contexto de publicación. Se recomienda para el acceso sin privilegios. Riesgo moderado por los permisos persistentes y la demora en árboles grandes. Se conservan los [límites del recorrido](../kubernetes-integrations.md) y se omiten los volúmenes delegados o de solo lectura.
+- `56b31a0b` prefiere el [servicio estable DRA](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/kubelet/cm/dra/plugin/dra_plugin.go#L45-L57). La regresión con sockets rechazaba el registro exclusivo de v1. El controlador inicial ofrecía ambas versiones y usaba beta, lo que habría evitado el fallo inyectado en v1. Se recomienda para controladores estables. Puede fallar si se anuncia una implementación defectuosa de v1. No se repiten solicitudes de resultado incierto por otra versión.
+- `4bf52f4f` bloquea [la solicitud de reemplazo](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/kubelet/cm/dra/manager.go#L350-L368) si el nodo aún debe limpiar otro UID con el mismo nombre en ese espacio de nombres. Antes la regresión tras reinicio llegaba a buscar el controlador. Se recomienda para evitar preparaciones simultáneas. Una entrada antigua del [registro](../dra.md) puede retrasar la reutilización hasta completar la limpieza. Se respeta el uso compartido del mismo UID y no se afectan otros espacios de nombres.
+- `a0e9e2b0` crea [el directorio de Pods de CSI](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/kubelet/kubelet.go#L1673-L1691) antes del registro. En un nodo nuevo 1203 necesitaba ese directorio para iniciar el controlador que lo crearía en la primera publicación. La regresión reprodujo su ausencia. Se recomienda para el inicio de controladores. Riesgo bajo a moderado al actualizar rutas inseguras. El agente verifica propietario, permisos y enlaces simbólicos, conserva el contenido y no modifica nodos que solo usan DRA. Las rutas inseguras desactivan CSI automático e impiden el inicio con CSI explícito.
+
+Pasaron las 127 pruebas locales seleccionadas y 22 en Linux. Los grupos
+se solapan. Cubren la política y el rechazo de montajes CSI, la
+negociación DRA, la limpieza tras reinicio y el texto de la advertencia
+de conflicto.
+
+### Controles de reinicio H03
+
+Los [casos de subPath](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/subpath.go#L340-L366)
+y las [pruebas de recuperación de volúmenes](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/utils/utils.go#L89-L127)
+usan [systemctl por SSH](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/utils/pod.go#L108-L147)
+para controlar un kubelet independiente. Los controles de `9b7aa232`
+usaron el agente real de litek8s en lk2 y solicitudes hostpath CSI
+nuevas. No se les atribuye ningún éxito en el catálogo.
+
+En 1335 el nuevo PID y un nuevo latido confirmaron el reinicio y el
+mismo contenedor leyó datos idénticos. En 1318 y 1317 la API recibió
+la eliminación con o sin plazo de gracia mientras el agente estaba
+detenido. Sin plazo, el Pod quedó protegido hasta la limpieza.
+Al reiniciar desaparecieron los montajes de publicación y de subPath.
+Los tres controles terminaron con código 0, sin obligaciones pendientes
+en el registro ni objetos de almacenamiento.
+
+Se verificaron los dispositivos de bucle de solicitudes de bloques
+independientes de 64 MiB. En 1255 el mismo Pod y contenedor recuperaron
+los 64 bytes después de un nuevo latido del agente y una espera de
+20 segundos. Tras la eliminación con plazo en 1253 y sin plazo en 1254
+con el agente detenido, no quedaron dispositivos, anclajes, montajes
+ni entradas en el registro al recuperarse. Los tres terminaron con código 0.
+
+En [1238](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_kubelet_restart.go#L47-L105),
+el PVC protegido siguió en eliminación y conectado al Pod en ejecución
+durante 61,9 segundos tras recuperar el latido. Las 370 muestras previas
+a la eliminación del Pod conservaron el montaje y el inodo de control.
+Falló una ejecución durante la reconexión y luego coincidieron 63
+lecturas. El montaje desapareció después de eliminar el Pod. El controlador
+no registró llamadas individuales, por lo que no se verificó el momento
+exacto de NodeUnpublishVolume.
+
+Para [1331–1334](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/disruptive.go#L209-L279),
+el Pod sustituto pidió el mismo volumen ReadWriteOncePod con el agente
+detenido. Se probaron la eliminación con y sin plazo de gracia y, para
+cada una, niveles SELinux solicitados iguales y diferentes. Cada
+sustituto recuperó los datos. En 1465 muestras no se observaron
+consumidores ni montajes simultáneos. Los cuatro controles de ciclo
+de vida terminaron con código 0. SELinux estaba inactivo en los
+invitados y no se comprobó la aplicación de las etiquetas.
+
+### Notas de los entornos
+
+Las ejecuciones usaron invitados amd64 KVM desechables y en litek8s
+se usó crun integrado. Antes de iniciar las pruebas se interrumpió la
+preparación por una suma de verificación incorrecta del ejecutor en
+1011 y por la validación previa del observador en 1203. Se corrigieron
+en entornos nuevos. Se restauraron el concentrador de red y la réplica
+antes de los controles iniciales de propiedad y reinicio del sistema
+de archivos. También se reiniciaron los procesos auxiliares de red
+antes del control sin privilegios. Se eliminaron todos los entornos,
+incluidos los de los intentos interrumpidos.
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `9b7aa232` | `e258fe2f05d4b012539f2032a79410aa2236adb6` | `5d04c205a5afc47b8701122f57029250bf810e09acc89d0c93ea9efc854e78fb` |
+| `4bf52f4f` | `2b77a765d24f1741e9a9ff88f471e5cc8aa79f44` | `159ed65d7c03e13a2702e9b805ceb187bc5bb202b144f3e33251c1fbd699b11c` |
+| `a0e9e2b0` | `0e4bed9d9a508584d3bc8d5fd51c1a80b2756423` | `f9789c091d78b653e4dd3aca363ebe7738deba90ae0f965dcc9f94ca40d09c40` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| B06 343 | `/var/tmp/lk-r8-b06.cvMJmJDW/CONTENTS.sha256` | `5027e2767fe89f6ad4de20f56bb982ce666e75ed0e4e0d62ad474f7f70b58ce5` |
+| E-CSI 9b7aa232 | `/var/tmp/lk13a-fsgroup-csi.YMbYwn5K/CONTENTS.sha256` | `ef7ca0e69700de16ddf788406b1e7e4cf4e1a5b45a1fc2183b1af9d8bb123376` |
+| E10 1011 | `/var/tmp/lk13a-dra1011-9b7aa232.Xe1rxLxV/CONTENTS.sha256` | `edfa9422c08004a0dbe6653e2d38494d411577681a530a07185d632a35ccb597` |
+| Estándar 1177, 1178, 1203, 1197 | `/var/tmp/lk-stock-attach-fsg.IxDBEI28/evidence/SHA256SUMS` | `083c81502e8308d534db3f81002deea4071b7aad8198fbaa8858037a053d11b1` |
+| E09 1177, 1178 | `/var/tmp/lk-attach.QCmuCnmY/CONTENTS.sha256` | `821f11525502f4db18b0465374b4aff48bbaaec4ff39d6995012e6139f5ff93f` |
+| Linux 4bf52f4f | `/var/tmp/lk-4bf52f4f-unit.jxc9FAlQ/evidence/SHA256SUMS` | `a8d3c9f71d45d3afb7faf5836c8f5641da8f786cd1d301f637e3d30c41c9dba9` |
+| Estándar 1011 | `/var/tmp/lk-stock-dra1011.NHDwThds/evidence/SHA256SUMS` | `42dc53bb31b2a07d39346bbc580477581147dbea68108c2e32ba3ac3fb19ff97` |
+| H03 1335, 1318, 1317 | `/var/tmp/lk-h03.GfGSABfH/CONTENTS.sha256` | `c04e30948cd95b29a65cb0147e9aa9af48b232274778b1f98849fcc650de5542` |
+| E09 1203 | `/var/tmp/lk13a-e09-1203.XcWdQC2T/CONTENTS.sha256` | `c49c1a60833249ed2b08197330a62b681b74b2bb353a1941e9b90b7c438daf41` |
+| E-CSI 4bf52f4f | `/var/tmp/lk13a-4bf52f4f.Ifl0oqse/CONTENTS.sha256` | `8fb5d758cbbd8cef1e6a3138ac8e2fdccedfd1818253607f2cd10497b17cb3d4` |
+| H03 1255, 1253, 1254 | `/var/tmp/lk-block.OTCLoGrq/CONTENTS.sha256` | `c2cb0d34f8258db6429d9523bea9e7ad82aca1bd5001f0b82c57963c72ea6352` |
+| E10 1011 4bf52f4f | `/var/tmp/lk13a-1011-4bf52f4f.vleUBzTR/CONTENTS.sha256` | `2d6b5376163787a9cbc478b501766443751f3f8336381f1a780a7dd8535fad7d` |
+| H03 1238 | `/var/tmp/lk-1238.sD3WKSRm/CONTENTS.sha256` | `d109a6e13c77f6f4e76ca4442604add55e2f4094472bbc88c538e64b79789145` |
+| E09 1203 4bf52f4f | `/var/tmp/lk1203.yHk3O6vv/CONTENTS.sha256` | `26808752b76736eb65d2209c1f8304081c58600ab83231be2be3c31abfbb5358` |
+| Linux a0e9e2b0 | `/var/tmp/lk-a0e9e2b0-unit.wGqQtkCp/evidence/SHA256SUMS` | `bbdb94cc1e4472089f64e9a9586d7a8724ccee2f9807966aa610aaf557aaad34` |
+| Build a0e9e2b0 | `/var/tmp/lk13a-a0e9e2b0.pu5IfjTz/CONTENTS.sha256` | `4286bf827484b9c831b4328dfb6eea89a037991a88dc791bd62f9f8ce386f070` |
+| H03 1331–1334 | `/var/tmp/lk-rwop.JARvpED9/CONTENTS.sha256` | `70282ca00413999c55e29ef5a96c758da99f5ad1e827efcb97b5e4a53b6345dc` |
+| E-CSI a0e9e2b0 | `/var/tmp/lk-real-a0e9e2b0.MTvCTgns/CONTENTS.sha256` | `1ef3693c0e40bc6a633b299815f191aa145052f887f1812d9a87803fdb8d8718` |
+| E09 1203 a0e9e2b0 | `/var/tmp/lk1203-a0.OEV8UEzl/CONTENTS.sha256` | `2143aade1055321b8d372928dda51713a4d50214384f581627c809408d9dc2b3` |
+| E09 1197 a0e9e2b0 | `/var/tmp/lk13a-e09-1197.fiPtFACr/CONTENTS.sha256` | `931cf955439ce2d37423993d5ae9bb390ede30d8a2b1101505dcd3e2385aaee4` |
+
+### Punto de control
+
+**965 casos distintos han pasado entre revisiones de litek8s.** Esta
+ronda no añadió éxitos en las pruebas originales. De los 217 éxitos de
+la campaña, 113 coinciden con los 861 [éxitos históricos](../../../compat/NONCONFORMANCE.md)
+acreditados.
+
+| Ámbito | Con éxito | Sin éxito | Total |
+| --- | ---: | ---: | ---: |
+| Integrado | 821 | 352 | 1173 |
+| Ampliado | 144 | 155 | 299 |
+| Subtotal planificado | 965 | 507 | 1472 |
+| Revisión | 0 | 1272 | 1272 |
+
+La cola P0 del plan tiene 33 fallos sin éxito registrado, 12 integrados
+y 21 ampliados. No quedan omisiones P0 del plan sin éxito registrado.
+En revisión hay 18 fallos P0 y 78 omisiones P0. No se ha aceptado
+ninguna exclusión para la publicación.
+
+Esta ronda fallaron cinco ID P0 distintos en litek8s. Los cinco
+pasaron en Kubernetes estándar. En `a0e9e2b0` solo se ejecutaron 1203
+y 1197. Quedan 2742 casos sin verificar en esa compilación. Los once
+controles de almacenamiento H03 mantienen abiertas las omisiones originales.
+
+La **siguiente ejecución** es 343 por separado cuando se cumpla el
+requisito de inactividad. En caso contrario, verificar la entrega de
+tokens en 1217–1219 con un montaje real, incluida la entrega exclusiva
+en secretos y el control sin CSIDriver. Mantener abiertos los fallos
+del controlador simulado y 1011. Reservar los éxitos anteriores, el
+inventario completo y las 462 pruebas de conformidad para el final.

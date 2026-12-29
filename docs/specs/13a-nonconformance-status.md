@@ -1869,7 +1869,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | `b1bcee6d` ext4 | `/var/tmp/lk13a-owner-b1bcee6d.UPoA1pzB/CONTENTS.sha256` | `70b4340e4621b8c64f525460e33cca6ea3ebc38fb68389a64c85b83f5d4ff6dd` |
 | `9b7aa232` 1124, 1123 | `/var/tmp/lk13a-9b7aa232.SJXxwyzm/CONTENTS.sha256` | `c21cd294c78b39321d859256f9fca7d317c3d09479b72ecdb94bbc90420b9f5b` |
 
-### Checkpoint
+### Eighth checkpoint
 
 **965 distinct cases have passed across litek8s revisions.** This round
 added 23 previously failing P0 cases. Of 217 campaign passes, 113 overlap
@@ -1891,9 +1891,215 @@ This round verified two new passes on `ef019683`, one on `22b2ee52`,
 Only 1124 and 1123 ran on `9b7aa232`. Both failed, leaving 2,742 cases
 unverified on that build.
 
-**Next run** is 343 alone on idle Fedora. Otherwise start with the
-E09 attachment checks 1177 and 1178. Capture driver registration,
-VolumeAttachment state and actual mounts before attributing a startup
-failure to attachment policy. Keep UDP NodePorts 303 and 308 and the
-Local policy comparison for 448 open. Defer previous passes, the full
-inventory and the separate 462-case conformance gate to final verification.
+## 2026-12-29 · CSI publication and DRA claim identity
+
+The Fedora idle gate for 343 exited 2 before starting any guests.
+It measured 26.537 idle CPUs against a minimum of 26.6 and CPU pressure
+of 1.95% against a limit of 0.1%. No builds or other guests were active.
+
+### Attachment and ownership checks
+
+Each live selection used one ID, v1.37.3, seed 137003 and one worker.
+The exits are the driver and `--check-live`. The stock kubeadm runs
+are comparisons. On stock, all five workload Pods reached Running
+without an actual CSI staging or publication mount in mountinfo.
+
+| Build | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| Stock v1.37.3 | 1177 | With `attachRequired=false`, no VolumeAttachment appeared. | 0 / 0 |
+| Stock v1.37.3 | 1178 | Without a CSIDriver object, the attachment became attached and was deleted during cleanup. | 0 / 0 |
+| Stock v1.37.3 | 1203 | Under File the publish directory and file matched the requested GID 18830. | 0 / 0 |
+| Stock v1.37.3 | 1197 | File gave GID 14374. After the switch to None, the next Pod requested 8662 and got GID 0 on disk. | 0 / 0 |
+| `9b7aa232` | 1177 | No attachment, as requested. After 150 successful stage and publish pairs the Pod was still Pending at 300 seconds. | 1 / 1 |
+| `9b7aa232` | 1178 | The attachment was created, attached, detached and deleted. The same startup timeout followed 149 successful pairs. | 1 / 1 |
+| `9b7aa232` | 1203 | On fresh lk1, the driver required a Directory hostPath at `/var/lib/kubelet/pods`. The path was absent. Registration timed out before any claim or publication. | 1 / 1 |
+| `4bf52f4f` | 1203 | Manually creating the absent empty directory as root with mode 0750 on all three guests allowed registration and provisioning. The bind mount stayed in the plugin namespace. The Pod requesting GID 4907 timed out at 300 seconds. Guest validation stopped before socket cleanup was confirmed. API drain and teardown succeeded. | 1 / 1 |
+| `a0e9e2b0` | 1203 | The node created the directory automatically. Registration and publish succeeded on lk3. The mount stayed in the plugin namespace. The Pod requesting GID 1674 timed out before the ownership assertion. | 1 / 1 |
+| `a0e9e2b0` | 1197 | Automatic setup worked again. All 30 samples showed publication only in the plugin. The Pod requesting GID 19376 timed out before the change to None. | 1 / 1 |
+
+Both fresh fixtures verified root ownership and mode 0750 on all three
+nodes. Both Pods waited 300 seconds. The underlying directory stayed
+at GID 0 and mode 0755. Post-run validation failed in each fixture
+because the deregistered mock left `csi.sock` on lk3. API drain and
+teardown succeeded. All guest disks and reserved ports were released.
+
+The [attachment test](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_attach_volume.go#L46-L109)
+waits for Running before looking up the attachment. Publication was
+visible inside the driver but no mount reached the node. The
+[mock manifest](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/testing-manifests/storage-csi/mock/csi-mock-driver.yaml#L86-L107)
+omits bidirectional propagation. A successful RPC alone would allow
+the Pod to write to an empty host directory instead of the volume.
+Keep the mount check. In 1178 the generated attachment name also
+differed from the one the test computes. Keep [unique names](../../src/kube/controllers/csi.rs#L480-L485)
+to prevent late status patches from updating a replacement attachment.
+
+### Real CSI ownership
+
+For [1203 and 1197](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_fsgroup_policy.go#L48-L185),
+the independent control used `hostpath.csi.k8s.io` on lk2, with
+distinct writable RWO filesystem claims and no PV fsType. The
+driver did not advertise `VOLUME_MOUNT_GROUP`. The guest and Pod
+agreed on ownership on real ext4 mounts. The workload requested
+GID 1234. The comparison exited 1 before the fix and 0 afterwards.
+
+| Revision | Policy | Root GID / mode | Child directory | File |
+| --- | --- | --- | --- | --- |
+| `9b7aa232` | File, then None | 0 / 0755 | 0 / 0755 | 0 / 0644 |
+| `4bf52f4f` | File | 1234 / 2775 | 1234 / 2755 | 1234 / 0644 |
+| `4bf52f4f` | None, then default | 0 / 0755 | 0 / 0755 | 0 / 0644 |
+| `4bf52f4f` | OnRootMismatch, fresh | 1234 / 2775 | 1234 / 2755 | 1234 / 0644 |
+| `4bf52f4f` | OnRootMismatch, remount | 1234 / 2775 | 1234 / 2755 | 3210 / 0600 |
+
+The deliberately changed file survived remount because the root
+already matched. The driver policy was restored and the volumes
+were removed. These controls do not count as upstream passes.
+
+On `a0e9e2b0` all three guests created the Pod directory before driver
+registration. A process with UID and primary GID 10001, supplemental
+group 1234, no capabilities and `NoNewPrivs=1` created a directory
+and file with GID 1234 and read its data back under File. With None
+on a fresh volume, the root retained GID 0 and mode 0755. Directory
+creation and direct writes were both denied.
+
+### DRA preparation and cleanup
+
+| Build | ID | Observation | Exits |
+| --- | --- | --- | --- |
+| `9b7aa232` | 1011 | The driver advertised both versions. The Pod ran with device-0 over v1beta1. The environment assertion failed. Ordinary cleanup released the device. | 1 / 1 |
+| Stock v1.37.3 | 1011 | The same variable came last in the OCI configuration but had another line after it in exec output. Three injected v1 unprepare failures and two replacement Pod warnings preceded successful recovery. | 0 / 0 |
+| `4bf52f4f` | 1011 | Both prepare and unprepare succeeded over v1. Direct exec saw the claim marker and the expected variable followed by LF at the very end. The initial assertion still failed before force deletion. | 1 / 1 |
+
+Both baseline failure reports show `user_a=b` last. The
+[exec helper](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/framework/pod/exec_util.go#L82-L85)
+trims trailing whitespace, then the
+[environment assertion](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/utils/builder.go#L552-L590)
+requires a newline after the value. The baseline lacked raw bytes.
+The retest independently verified the final LF. A two-line Go
+reproduction found the required substring in both orders before
+trimming, then only when the variable came first. Leave environment
+ordering unchanged. Neither litek8s run
+reached the [force deletion and replacement](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L512-L588).
+Keep protection until cleanup is confirmed. Releasing device
+reservations early could expose the device to another consumer.
+
+### Changes and risks
+
+- `b7224815` applies [CSI group policy](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/csi/csi_mounter.go#L474-L506) on verified writable Linux filesystem mounts when the driver does not handle the group. The publish context lacked the policy decision in the regression. Ship for non-root access. Moderate risk from persistent permission changes and latency during large recursive walks. Keep [the traversal limits](../kubernetes-integrations.md) and skip delegated and read-only volumes.
+- `56b31a0b` prefers the [stable DRA service](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/kubelet/cm/dra/plugin/dra_plugin.go#L45-L57). The socket regression rejected v1-only registration before the fix. The original dual-version driver used beta, bypassing the v1 fault if reached. Ship for stable drivers. A driver advertising a broken v1 service may now fail. Never replay uncertain requests through another version.
+- `4bf52f4f` blocks [a replacement claim](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/kubelet/cm/dra/manager.go#L350-L368) while the node owes cleanup for an older UID under that name. The restart regression previously reached driver lookup. Ship to avoid overlapping preparations. A stale [journal](../dra.md) can delay reuse until cleanup succeeds. Other namespaces and sharing the same UID remain independent of this check.
+- `a0e9e2b0` creates [the CSI Pod directory](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/kubelet/kubelet.go#L1673-L1691) before registration. On a fresh node 1203 required that directory to start the driver that would create it on first publication. The regression reproduced the missing path. Ship for driver startup. Low to moderate upgrade risk on unsafe paths. The agent checks ownership, permissions and symlinks, preserves existing contents and leaves DRA-only nodes alone. Unsafe paths disable automatic CSI and fail explicit CSI startup.
+
+All 127 selected local tests and 22 Linux tests passed. The sets overlap.
+They cover CSI policy and mount rejection, DRA service negotiation,
+restart cleanup and the claim conflict warning text.
+
+### H03 restart controls
+
+The [subPath cases](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/subpath.go#L340-L366)
+and [volume recovery checks](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/utils/utils.go#L89-L127)
+use [systemctl over SSH](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/utils/pod.go#L108-L147)
+to control a standalone kubelet. The separate controls on `9b7aa232`
+used the real litek8s agent on lk2 and fresh hostpath CSI claims.
+These checks receive no catalog credit.
+
+For 1335, a new PID and heartbeat confirmed restart and the same
+container read back identical data. For 1318 and 1317, the API received
+a graceful or zero-grace deletion while the agent was stopped. With
+zero grace the Pod remained protected until cleanup. After restart
+both publication and subPath mounts disappeared. All three checks
+exited 0 with no remaining journal obligations or storage objects.
+
+Separate 64 MiB block claims used verified loop devices. In 1255 the
+same Pod and container read back all 64 bytes after a new agent
+heartbeat and a 20-second wait. Graceful deletion in 1253 and
+zero-grace deletion in 1254 while the agent was down left no devices,
+pins, mounts or journal entries after recovery. All three exited 0.
+
+For [1238](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_kubelet_restart.go#L47-L105),
+the protected PVC stayed terminating and attached to the running Pod
+for 61.9 seconds after heartbeat recovery. All 370 samples before Pod
+deletion kept the same mount and sentinel inode. One exec failed during
+reconnection, then 63 reads matched. The mount disappeared after
+Pod deletion. The driver did not log individual calls, so the exact
+timing of NodeUnpublishVolume remains unverified.
+
+For [1331–1334](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/disruptive.go#L209-L279),
+the replacement Pod requested the same ReadWriteOncePod volume while
+the agent was down. Graceful and zero-grace deletion each ran with
+unchanged and different requested SELinux levels. Each replacement
+recovered its data. No simultaneous consumers or mounts appeared in
+1,465 samples. All four lifecycle checks exited 0. SELinux was
+inactive in the guests, so label enforcement remains untested.
+
+### Fixture notes
+
+All runs used disposable amd64 KVM guests. The litek8s fixtures used
+bundled crun. Setup interruptions before live selection included a
+runner checksum mismatch for 1011 and observer preflight for 1203.
+Both were corrected on fresh fixtures. The network hub and mirror
+were restored before the initial real ownership and filesystem restart
+controls. Private network helpers also restarted before the non-root
+control. Each fixture was torn down, including the interrupted setups.
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `9b7aa232` | `e258fe2f05d4b012539f2032a79410aa2236adb6` | `5d04c205a5afc47b8701122f57029250bf810e09acc89d0c93ea9efc854e78fb` |
+| `4bf52f4f` | `2b77a765d24f1741e9a9ff88f471e5cc8aa79f44` | `159ed65d7c03e13a2702e9b805ceb187bc5bb202b144f3e33251c1fbd699b11c` |
+| `a0e9e2b0` | `0e4bed9d9a508584d3bc8d5fd51c1a80b2756423` | `f9789c091d78b653e4dd3aca363ebe7738deba90ae0f965dcc9f94ca40d09c40` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| B06 343 | `/var/tmp/lk-r8-b06.cvMJmJDW/CONTENTS.sha256` | `5027e2767fe89f6ad4de20f56bb982ce666e75ed0e4e0d62ad474f7f70b58ce5` |
+| E-CSI 9b7aa232 | `/var/tmp/lk13a-fsgroup-csi.YMbYwn5K/CONTENTS.sha256` | `ef7ca0e69700de16ddf788406b1e7e4cf4e1a5b45a1fc2183b1af9d8bb123376` |
+| E10 1011 | `/var/tmp/lk13a-dra1011-9b7aa232.Xe1rxLxV/CONTENTS.sha256` | `edfa9422c08004a0dbe6653e2d38494d411577681a530a07185d632a35ccb597` |
+| Stock 1177, 1178, 1203, 1197 | `/var/tmp/lk-stock-attach-fsg.IxDBEI28/evidence/SHA256SUMS` | `083c81502e8308d534db3f81002deea4071b7aad8198fbaa8858037a053d11b1` |
+| E09 1177, 1178 | `/var/tmp/lk-attach.QCmuCnmY/CONTENTS.sha256` | `821f11525502f4db18b0465374b4aff48bbaaec4ff39d6995012e6139f5ff93f` |
+| Linux 4bf52f4f | `/var/tmp/lk-4bf52f4f-unit.jxc9FAlQ/evidence/SHA256SUMS` | `a8d3c9f71d45d3afb7faf5836c8f5641da8f786cd1d301f637e3d30c41c9dba9` |
+| Stock 1011 | `/var/tmp/lk-stock-dra1011.NHDwThds/evidence/SHA256SUMS` | `42dc53bb31b2a07d39346bbc580477581147dbea68108c2e32ba3ac3fb19ff97` |
+| H03 1335, 1318, 1317 | `/var/tmp/lk-h03.GfGSABfH/CONTENTS.sha256` | `c04e30948cd95b29a65cb0147e9aa9af48b232274778b1f98849fcc650de5542` |
+| E09 1203 | `/var/tmp/lk13a-e09-1203.XcWdQC2T/CONTENTS.sha256` | `c49c1a60833249ed2b08197330a62b681b74b2bb353a1941e9b90b7c438daf41` |
+| E-CSI 4bf52f4f | `/var/tmp/lk13a-4bf52f4f.Ifl0oqse/CONTENTS.sha256` | `8fb5d758cbbd8cef1e6a3138ac8e2fdccedfd1818253607f2cd10497b17cb3d4` |
+| H03 1255, 1253, 1254 | `/var/tmp/lk-block.OTCLoGrq/CONTENTS.sha256` | `c2cb0d34f8258db6429d9523bea9e7ad82aca1bd5001f0b82c57963c72ea6352` |
+| E10 1011 4bf52f4f | `/var/tmp/lk13a-1011-4bf52f4f.vleUBzTR/CONTENTS.sha256` | `2d6b5376163787a9cbc478b501766443751f3f8336381f1a780a7dd8535fad7d` |
+| H03 1238 | `/var/tmp/lk-1238.sD3WKSRm/CONTENTS.sha256` | `d109a6e13c77f6f4e76ca4442604add55e2f4094472bbc88c538e64b79789145` |
+| E09 1203 4bf52f4f | `/var/tmp/lk1203.yHk3O6vv/CONTENTS.sha256` | `26808752b76736eb65d2209c1f8304081c58600ab83231be2be3c31abfbb5358` |
+| Linux a0e9e2b0 | `/var/tmp/lk-a0e9e2b0-unit.wGqQtkCp/evidence/SHA256SUMS` | `bbdb94cc1e4472089f64e9a9586d7a8724ccee2f9807966aa610aaf557aaad34` |
+| Build a0e9e2b0 | `/var/tmp/lk13a-a0e9e2b0.pu5IfjTz/CONTENTS.sha256` | `4286bf827484b9c831b4328dfb6eea89a037991a88dc791bd62f9f8ce386f070` |
+| H03 1331–1334 | `/var/tmp/lk-rwop.JARvpED9/CONTENTS.sha256` | `70282ca00413999c55e29ef5a96c758da99f5ad1e827efcb97b5e4a53b6345dc` |
+| E-CSI a0e9e2b0 | `/var/tmp/lk-real-a0e9e2b0.MTvCTgns/CONTENTS.sha256` | `1ef3693c0e40bc6a633b299815f191aa145052f887f1812d9a87803fdb8d8718` |
+| E09 1203 a0e9e2b0 | `/var/tmp/lk1203-a0.OEV8UEzl/CONTENTS.sha256` | `2143aade1055321b8d372928dda51713a4d50214384f581627c809408d9dc2b3` |
+| E09 1197 a0e9e2b0 | `/var/tmp/lk13a-e09-1197.fiPtFACr/CONTENTS.sha256` | `931cf955439ce2d37423993d5ae9bb390ede30d8a2b1101505dcd3e2385aaee4` |
+
+### Checkpoint
+
+**965 distinct cases have passed across litek8s revisions.** This round
+added no upstream passes. Of 217 campaign passes, 113 overlap
+the 861 credited [historical passes](../../compat/NONCONFORMANCE.md).
+
+| Scope | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 821 | 352 | 1,173 |
+| Extended | 144 | 155 | 299 |
+| Planned subtotal | 965 | 507 | 1,472 |
+| Review | 0 | 1,272 | 1,272 |
+
+The planned P0 queue has 33 failures without a pass, 12 bundled and 21
+extended. No planned P0 skips remain without a pass. Review has 18 P0
+failures and 78 P0 skips. No release exclusions have been accepted.
+
+Five distinct P0 IDs failed on litek8s this round. Stock passed all
+five. Only 1203 and 1197 ran on `a0e9e2b0`, leaving 2,742 cases
+unverified on that build. The eleven H03 storage controls leave the
+original skips open.
+
+**Next run** is 343 alone when the idle gate passes. Otherwise check
+the token delivery paths for 1217–1219 with an actual mount, including
+secrets-only delivery and the negative control without a CSIDriver.
+Keep the unmodified mock failures and 1011 open. Defer earlier passes,
+the full inventory and the separate 462-case gate to final verification.
