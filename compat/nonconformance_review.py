@@ -1,0 +1,149 @@
+"""Join the pinned case inventory, historical CI sample and regression decisions."""
+
+import argparse
+from collections import Counter
+import csv
+import hashlib
+from pathlib import Path
+import re
+import sys
+import xml.etree.ElementTree as ET
+
+import nonconformance_catalog as catalog
+import nonconformance_setup as setup
+
+
+OUTCOMES = ("passed", "failed", "reason_skip", "unspecified")
+EXCLUSIONS = ("disabled", "removed", "pattern", "fixture", "component")
+STATES = ("open", "candidate", *EXCLUSIONS)
+
+
+def read(name):
+    path = Path(__file__).with_name(f"nonconformance-{name}-v1.37.3.csv")
+    with path.open(newline="") as source:
+        return list(csv.DictReader(source))
+
+
+def decisions(groups, size):
+    result = {}
+    for group in groups:
+        if (group["state"] not in EXCLUSIONS or not group["reason"].strip()
+                or not group["reopen"].strip() or not group["source"].strip()
+                or not all(re.fullmatch(r"[\w./-]+\.go:\d+", ref)
+                           for ref in group["source"].split())):
+            raise ValueError(f"invalid scope decision for {group['ids']}")
+        for item in group["ids"].split(","):
+            i = int(item)
+            if i in result or not 0 <= i < size:
+                raise ValueError(f"duplicate or unknown scope ID {i}")
+            result[i] = group
+    return result
+
+
+def outcome(test):
+    skipped = test.find("skipped")
+    if skipped is not None:
+        reason = skipped.get("message", "").removeprefix("skipped - ").strip()
+        return "unspecified" if reason in ("", "skipped") else "reason_skip"
+    if test.find("failure") is not None or test.find("error") is not None:
+        return "failed"
+    if test.get("status") in ("failed", "panicked", "timedout", "aborted", "interrupted"):
+        return "failed"
+    if test.get("status") != "passed":
+        raise ValueError(f"unknown JUnit status for {test.get('name')}")
+    return "passed"
+
+
+def verify_archive(directory, cases, reports, history):
+    """Recompute counts from cached <job>/<build>/junit_01.xml reports."""
+    names = {catalog.junit_name(case): i for i, case in enumerate(cases)}
+    counts = [Counter() for _ in cases]
+    for report in reports:
+        job, build, _, filename = report["source"].split("/")[-4:]
+        path = directory / job / build / filename
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != report["sha256"]:
+            raise ValueError(f"report digest mismatch for {path}")
+        seen = set()
+        for test in ET.fromstring(data).iter("testcase"):
+            i = names.get(test.get("name", "").removeprefix("[It] "))
+            if i is None:
+                continue
+            if i in seen:
+                raise ValueError(f"duplicate case {i} in {path}")
+            seen.add(i)
+            counts[i][outcome(test)] += 1
+    for i, row in enumerate(history):
+        if any(counts[i][key] != int(row[key]) for key in OUTCOMES):
+            raise ValueError(f"upstream history mismatch for {i}")
+
+
+def review(archive=None):
+    cases = read("catalog")
+    catalog.validate(cases)
+    history = read("history")
+    reports = read("reports")
+    for key in ("sha256", "source"):
+        if len({r[key] for r in reports}) != len(reports) or not reports:
+            raise ValueError(f"empty or duplicate report {key}")
+    groups = decisions(read("scope"), len(cases))
+    if len(cases) != len(history):
+        raise ValueError("incomplete case history")
+    if archive is not None:
+        verify_archive(archive, cases, reports, history)
+    rows = []
+    for i, (case, record) in enumerate(zip(cases, history)):
+        case = setup.annotate(case)
+        counts = [int(record[key]) for key in OUTCOMES]
+        if record["id"] != str(i) or min(counts) < 0 or sum(counts) > len(reports):
+            raise ValueError(f"invalid CI history for {i}")
+        baseline = record["baseline"]
+        if (baseline not in ("historical", "campaign", "open")
+                or (baseline == "historical") != (case["assessed_outcome"] == "passed")):
+            raise ValueError(f"invalid baseline for {i}")
+        group = groups.get(i, {})
+        state = group.get("state", "open")
+        revision = record["pass_revision"]
+        if revision and (baseline != "open" or not re.fullmatch("[0-9a-f]{8,40}", revision)):
+            raise ValueError(f"invalid pass revision for {i}")
+        if baseline != "open" or revision:
+            if group:
+                raise ValueError(f"conflicting pass evidence for {i}")
+            state = "candidate"
+        rows.append(dict(id=i, state=state, priority=case["priority"], profile=case["profile"],
+                         assessed=case["assessed_outcome"], baseline=baseline,
+                         pass_revision=revision, **{f"ci_{k}": int(record[k]) for k in OUTCOMES},
+                         reason=group.get("reason", ""), evidence=group.get("source", ""),
+                         reopen=group.get("reopen", ""), requirement=case["requirement"],
+                         source=case["source"], spec=case["spec"]))
+    return rows
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verify-archive", type=Path, help="verify local Kubernetes CI JUnit files")
+    parser.add_argument("--state", choices=STATES)
+    parser.add_argument("--ids", help="comma-separated catalog IDs")
+    parser.add_argument("--csv", action="store_true")
+    args = parser.parse_args()
+    rows = review(args.verify_archive)
+    if args.ids is not None:
+        ids = args.ids.split(",")
+        if len(ids) != len(set(ids)) or set(ids) - {str(row["id"]) for row in rows}:
+            parser.error("expected unique catalog IDs")
+        rows = [rows[int(i)] for i in ids]
+    if args.state:
+        rows = [r for r in rows if r["state"] == args.state]
+    if not rows:
+        parser.error("no matching cases")
+    if args.csv:
+        writer = csv.DictWriter(sys.stdout, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    else:
+        for state, count in Counter(r["state"] for r in rows).items():
+            print(state, count)
+
+
+if __name__ == "__main__":
+    main()

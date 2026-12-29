@@ -2,6 +2,51 @@
 
 [Punto de control](#punto-de-control) · [English](../../specs/13a-nonconformance-status.md) · [Catálogo fijado](../../../compat/nonconformance-catalog-v1.37.3.csv)
 
+## Candidatos de regresión y alcance
+
+La [herramienta de revisión](../../../compat/nonconformance_review.py) combina
+el catálogo fijado con el [historial de casos](../../../compat/nonconformance-history-v1.37.3.csv)
+y las [decisiones de alcance](../../../compat/nonconformance-scope-v1.37.3.csv).
+
+```sh
+python3 compat/nonconformance_review.py
+python3 compat/nonconformance_review.py --ids 9,175,467,1180,1357 --csv
+python3 compat/nonconformance_review.py --state open --csv
+python3 compat/nonconformance_review.py --state candidate --csv
+```
+
+En `bfe2f703`, 861 casos tenían éxitos históricos acreditados y otros 106
+habían pasado durante esta campaña. La revisión comenzó con los 1.777 ID
+restantes. Un candidato requiere un éxito en litek8s. Conservar su entorno
+y comprobar la aserción original en la compilación de publicación. Un caso
+abierto aún requiere investigación. Registrar un éxito en `pass_revision`
+solo tras verificar la selección, la aserción y la limpieza. Conservar
+todos los intentos a continuación.
+
+Cada decisión indica el requisito, las líneas de código en
+kubernetes/kubernetes v1.37.3 y una condición de reapertura. Incluyen
+omisiones incondicionales (`disabled`), API retiradas (`removed`),
+combinaciones excluidas por la propia suite (`pattern`), plataformas o
+proveedores no disponibles (`fixture`) y procesos o Pods independientes
+ausentes en el servidor integrado (`component`). Estas decisiones se aplican
+al conjunto de regresión. No cambian los filtros del ejecutor ni los
+resultados históricos. Por ejemplo, los dos casos SCTP desde el nodo
+siguen omitiéndose por la [limitación del cliente original](https://github.com/kubernetes/kubernetes/issues/96482).
+Los casos de reinicio de almacenamiento requieren una comprobación aparte
+porque SSH local puede acceder al nodo y el agente puede detenerse de
+forma independiente.
+
+Los [159 informes archivados de CI de Kubernetes](../../../compat/nonconformance-reports-v1.37.3.csv)
+abarcan 13 nombres de tareas del 26 de noviembre al 28 de diciembre de
+2026 UTC con distintas compilaciones. Las columnas `ci_` cuentan
+coincidencias exactas de JUnit con el sufijo del catálogo. Una entrada
+ausente carece de resultado. Una omisión sin motivo se registra como
+`unspecified`. La falta de evidencia o la antigüedad no justifican una
+exclusión. Para verificar los hashes y reproducir los recuentos, guardar
+los XML enlazados bajo `<archivo>/<tarea>/<compilación>/junit_01.xml`
+con el nombre completo de la tarea y pasar `--verify-archive <archivo>`
+a la herramienta de revisión.
+
 ## 2026-12-28 · Controles de acceso, aislamiento de volúmenes y descubrimiento de Services
 
 La revisión inicial fue `300eaf6d`. La primera candidata fue `2faab104`.

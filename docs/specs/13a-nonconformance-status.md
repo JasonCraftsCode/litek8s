@@ -2,6 +2,46 @@
 
 [Current checkpoint](#checkpoint) · [Español](../es/specs/13a-nonconformance-status.md) · [Pinned catalog](../../compat/nonconformance-catalog-v1.37.3.csv)
 
+## Regression candidates and scope
+
+Use the [review tool](../../compat/nonconformance_review.py) to join the
+pinned catalog with [case history](../../compat/nonconformance-history-v1.37.3.csv)
+and [scope decisions](../../compat/nonconformance-scope-v1.37.3.csv).
+
+```sh
+python3 compat/nonconformance_review.py
+python3 compat/nonconformance_review.py --ids 9,175,467,1180,1357 --csv
+python3 compat/nonconformance_review.py --state open --csv
+python3 compat/nonconformance_review.py --state candidate --csv
+```
+
+At `bfe2f703`, 861 cases had credited historical passes and 106 more
+had passed during this campaign. The review began with the remaining
+1,777 IDs. A candidate needs a litek8s pass. Keep its fixture and
+recheck the original assertion on the release build. An open case still
+needs investigation. Record a new pass in `pass_revision` only after
+verifying selection, assertion and cleanup. Keep all attempts below.
+
+Scope decisions name the specific prerequisite, source lines in
+kubernetes/kubernetes v1.37.3 and a condition for reopening. They cover
+unconditional skips (`disabled`), retired APIs (`removed`), combinations
+the pinned suite excludes (`pattern`), unavailable platforms or providers
+(`fixture`) and standalone processes or Pods the integrated server lacks
+(`component`). These are decisions for this regression set. They do not
+alter runner filters or historical verdicts. For example, the two node
+SCTP cases still skip at the [upstream helper limitation](https://github.com/kubernetes/kubernetes/issues/96482).
+The storage restart cases need a separate check because local SSH can
+reach a worker and the agent can stop independently.
+
+The [159 archived Kubernetes CI reports](../../compat/nonconformance-reports-v1.37.3.csv)
+span 13 job names from November 26 through December 28, 2026 UTC.
+The builds vary. The `ci_` columns count exact JUnit matches with the
+catalog suffix. A missing entry carries no outcome. A skip without a
+reason is `unspecified`. Neither missing evidence nor age establishes
+an exclusion. To verify the hashes and reproduce the counts, store the
+linked XML files under `<archive>/<job>/<build>/junit_01.xml` using the
+full job name and pass `--verify-archive <archive>` to the review tool.
+
 ## 2026-12-28 · Access controls, volume isolation and Service discovery
 
 The starting revision was `300eaf6d`. The first candidate was `2faab104`.

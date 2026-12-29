@@ -1,0 +1,47 @@
+"""The review must not turn filtered CI entries or exclusions into passes."""
+
+import unittest
+import xml.etree.ElementTree as ET
+
+import nonconformance_review as review
+
+
+class RegressionReview(unittest.TestCase):
+    def test_pinned_partition(self):
+        rows = review.review()
+        self.assertEqual(len(rows), 2744)
+        self.assertEqual(sum(r["baseline"] == "open" for r in rows), 1777)
+        self.assertEqual(sum(r["baseline"] == "campaign" for r in rows), 106)
+        # Local provisioning can iterate over zero provider-specific inputs.
+        self.assertEqual(rows[1534]["assessed"], "unverified")
+        self.assertEqual(rows[1534]["state"], "fixture")
+        self.assertEqual(rows[9]["state"], "disabled")
+        self.assertEqual(rows[175]["state"], "removed")
+        self.assertEqual(rows[1908]["state"], "pattern")
+        self.assertEqual(rows[467]["state"], "component")
+        self.assertGreater(rows[467]["ci_passed"], 0)
+        self.assertEqual(rows[401]["ci_reason_skip"], 0)
+        self.assertEqual(sum(r["ci_unspecified"] for r in rows), 367009)
+
+    def test_conflicting_or_incomplete_exclusions(self):
+        row = dict(ids="1,2", state="pattern", reason="guard", source="test/e2e/test.go:2",
+                   reopen="guard removed")
+        self.assertEqual(set(review.decisions([row], 3)), {1, 2})
+        for change in (dict(ids="2,2"), dict(ids="3"), dict(state="candidate"),
+                       dict(reason=""), dict(source=""), dict(reopen="")):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                review.decisions([{**row, **change}], 3)
+        with self.assertRaises(ValueError):
+            review.decisions([row, row], 3)
+
+    def test_junit_evidence(self):
+        for xml, expected in [
+                ('<testcase status="passed"/>', "passed"),
+                ('<testcase><skipped/></testcase>', "unspecified"),
+                ('<testcase><skipped message="skipped"/></testcase>', "unspecified"),
+                ('<testcase><skipped message="skipped - missing driver"/></testcase>', "reason_skip"),
+                ('<testcase><error/></testcase>', "failed"),
+                ('<testcase status="interrupted"/>', "failed")]:
+            self.assertEqual(review.outcome(ET.fromstring(xml)), expected)
+        with self.assertRaises(ValueError):
+            review.outcome(ET.fromstring("<testcase/>"))
