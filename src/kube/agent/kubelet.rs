@@ -601,3 +601,18 @@ async fn kubelet_volume_filesystem_gauges_are_per_claim() -> anyhow::Result<()> 
     assert!(!proxy_volume_metrics(&api).await?.contains("kubelet_volume_stats_"));
     Ok(())
 }
+
+#[tokio::test]
+async fn kubelet_volume_block_reports_only_published_capacity() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (api, agent) = super::podcert_e2e::connected_agent(root.path()).await;
+    for (name, capacity) in [("pod-disk", Some(2147483648)), ("unknown", None)] {
+        agent.track_claim("pod", crate::obs::node::ClaimRef {
+            namespace: "ns".into(), claim: name.into(), path: root.path().join(name), capacity, block: true,
+        });
+    }
+    let text = proxy_volume_metrics(&api).await?;
+    let samples: Vec<_> = text.lines().filter(|line| line.starts_with("kubelet_volume_stats_")).collect();
+    assert_eq!(samples, [r#"kubelet_volume_stats_capacity_bytes{namespace="ns",persistentvolumeclaim="pod-disk"} 2147483648"#]);
+    Ok(())
+}

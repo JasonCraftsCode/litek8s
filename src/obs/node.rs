@@ -46,6 +46,7 @@ pub struct ClaimRef {
     pub claim: String,
     pub path: PathBuf,
     pub capacity: Option<u64>,
+    pub block: bool,
 }
 
 pub struct Collector {
@@ -83,6 +84,23 @@ fn l(pairs: &[(&str, &str)]) -> Labels {
     pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
 }
 
+/// Linux exposes device size in 512-byte sectors. Never open the raw device.
+#[cfg(target_os = "linux")]
+fn block_capacity(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.file_type().is_block_device() {
+        return None;
+    }
+    let (major, minor) = (libc::major(meta.rdev()), libc::minor(meta.rdev()));
+    read_u64(Path::new(&format!("/sys/dev/block/{major}:{minor}/size")))?.checked_mul(512)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn block_capacity(_: &Path) -> Option<u64> {
+    None
+}
+
 impl VolumeStats {
     pub(crate) fn samples(&mut self, claims: &[ClaimRef]) -> Vec<(Labels, f64)> {
         let mut out = Vec::new();
@@ -91,6 +109,16 @@ impl VolumeStats {
         self.volumes.retain(|p, _| wanted.contains(p));
         for c in claims {
             if seen.contains(&(&c.namespace, &c.claim)) {
+                continue;
+            }
+            let labels = |name: &str| {
+                l(&[("__name__", name), ("namespace", &c.namespace), ("persistentvolumeclaim", &c.claim)])
+            };
+            if c.block {
+                if let Some(capacity) = block_capacity(&c.path).or(c.capacity) {
+                    seen.insert((&c.namespace, &c.claim));
+                    out.push((labels("kubelet_volume_stats_capacity_bytes"), capacity as f64));
+                }
                 continue;
             }
             let Some(fs) = filesystem_stats(&c.path) else { continue };
@@ -105,9 +133,6 @@ impl VolumeStats {
             };
             let capacity = c.capacity.unwrap_or(fs.f_blocks as u64 * fs.f_frsize as u64);
             let available = capacity.saturating_sub(used).min(fs.f_bavail as u64 * fs.f_frsize as u64);
-            let labels = |name: &str| {
-                l(&[("__name__", name), ("namespace", &c.namespace), ("persistentvolumeclaim", &c.claim)])
-            };
             out.push((labels("kubelet_volume_stats_used_bytes"), used as f64));
             out.push((labels("kubelet_volume_stats_capacity_bytes"), capacity as f64));
             out.push((labels("kubelet_volume_stats_available_bytes"), available as f64));
