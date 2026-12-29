@@ -144,6 +144,11 @@ def requirements(row):
         if i == 1536:
             # empty_dir.go passes nil to createEmptyDirModePod for the default control.
             return "bundled", "", "Check mode 0777 on Linux with emptyDir.mode omitted. Explicit modes require feature support."
+        if i in (2328, 2391):
+            # volumemode.go creates only a claim. An idle provisioner also leaves it Pending.
+            return ("extension", "External NFS provisioner",
+                    "Verify rejection of block mode by the test provisioner with a matching ProvisioningFailed "
+                    "event or driver log. Pending alone is insufficient.")
         if 1934 <= i <= 2012:
             return "feature", "iSCSI target and node initiator", "Requires in-tree iSCSI support. CSI uses another source."
         if 2328 <= i <= 2453 or 2573 <= i <= 2584:

@@ -62,12 +62,19 @@ def validate(rows):
             raise ValueError(f"missing outcome explanation at {i}")
 
 
-def selectable(row):
-    # A reviewed default control can run without its suite's optional feature.
-    # Keep the historical profile and verdict intact.
+def selection_fixture(row):
+    # Preserve historical profiles. Only reviewed controls can run without
+    # the unsupported source, and their fixture prerequisites can differ.
     if row["profile"] == "unsupported":
-        return setup.annotate(row)["setup"] == "bundled"
-    return row["profile"] not in {"windows", "infrastructure", "upstream"} and row["x86_64"] != "incompatible"
+        control = setup.annotate(row)
+        if control["setup"] == "bundled":
+            return "default-control"
+        if control["setup"] == "extension" and control["extensions"] == "External NFS provisioner":
+            return "nfs-provisioner"
+        return None
+    if row["profile"] in {"windows", "infrastructure", "upstream"} or row["x86_64"] == "incompatible":
+        return None
+    return row["profile"]
 
 
 def check_report(root, rows, *, live):
@@ -144,9 +151,10 @@ def main():
     if args.check_live or args.focus:
         if not args.ids or filtered:
             parser.error("use explicit --ids without other filters")
-        if len({r["profile"] for r in rows}) != 1:
+        fixtures = {selection_fixture(r) for r in rows}
+        if len(fixtures) != 1:
             parser.error("select one fixture per run")
-        if not all(selectable(r) for r in rows):
+        if None in fixtures:
             parser.error("incompatible selection, see the catalog prerequisites")
         if args.focus:
             # Ginkgo focuses the listed spec before it adds JUnit version labels.

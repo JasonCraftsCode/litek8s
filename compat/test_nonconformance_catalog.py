@@ -21,6 +21,22 @@ class DeploymentTests(unittest.TestCase):
             catalog.main()
         return {int(r["id"]): r for r in csv.DictReader(io.StringIO(out.getvalue()))}
 
+    def test_dynamic_nfs_rejection_needs_only_the_external_provisioner(self):
+        rows = self.query("--ids", "2328,2387,2391,2450")
+        focus = io.StringIO()
+        with patch("sys.argv", ["catalog", "--focus", "--ids", "2328,2391"]), contextlib.redirect_stdout(focus):
+            catalog.main()
+        self.assertEqual({i for i, r in rows.items() if re.search(focus.getvalue().strip(), r["spec"])},
+                         {2328, 2391})
+        for i in (2328, 2391):
+            self.assertEqual(rows[i]["setup"], "extension")
+            self.assertEqual(rows[i]["assessed_outcome"], "incompatible")
+            self.assertIn("ProvisioningFailed", rows[i]["setup_note"])
+        for ids in ("2328,1536", "2328,2387", "2450"):
+            with self.subTest(ids=ids), patch("sys.argv", ["catalog", "--focus", "--ids", ids]), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                catalog.main()
+
     def test_full_inventory_and_bundled_evidence(self):
         rows = self.query()
         self.assertEqual(set(rows), set(range(2744)))
