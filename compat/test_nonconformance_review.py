@@ -83,6 +83,16 @@ class RegressionReview(unittest.TestCase):
             self.assertEqual(rows[i]["ci_reason_skip"], 44)
             self.assertEqual(rows[i]["ci_passed"], 0)
 
+    def test_udp_port_boundaries_do_not_hide_cluster_ip_coverage(self):
+        rows = review.review()
+        for i in (303, 308, 334, 336, 337, 408, 412, 415, 416, 417, 421, 438):
+            self.assertEqual(rows[i]["state"], "capability")
+            self.assertEqual(rows[i]["assessed"], "failed")
+            self.assertIn("UDP", rows[i]["reason"])
+        for i in (305, 306, 307, 410, 413):
+            self.assertEqual(rows[i]["state"], "candidate")
+        self.assertIn(rows[448]["state"], ("open", "candidate"))
+
     def test_node_prerequisites_preserve_outcomes_and_negative_controls(self):
         rows = review.review()
         for i in (99, 429, 549, 553, 559, 911, 912, 932, 1078, 1083, 1150):
