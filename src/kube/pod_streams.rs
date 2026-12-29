@@ -376,8 +376,166 @@ async fn microvm_attach_disconnect_cancels_a_quiet_websocket_stream() {
         .await.expect("quiet attach retained the relay after the WebSocket disconnected");
 }
 
-/// `kubectl port-forward`: SPDY, tunneled through a WebSocket or over a
-/// plain `SPDY/3.1` upgrade.
+const TUNNEL: &str = "SPDY/3.1+portforward.k8s.io";
+const PORT_CHANNELS: &str = "v4.channel.k8s.io";
+
+fn port_protocol(offered: &str) -> Result<&'static str, ApiError> {
+    [TUNNEL, PORT_CHANNELS].into_iter()
+        .find(|protocol| offered.split(',').any(|p| p.trim() == *protocol))
+        .ok_or_else(|| ApiError::bad_request("no supported WebSocket port forwarding protocol offered"))
+}
+
+fn channel_ports(values: Vec<String>) -> Result<Vec<u16>, ApiError> {
+    let mut ports = Vec::new();
+    for raw in &values {
+        for field in raw.split(',') {
+            // Each port occupies a data/error pair in the one-byte channel space.
+            if ports.len() >= 128 {
+                return Err(ApiError::bad_request("at most 128 ports may be forwarded over WebSocket"));
+            }
+            let port = field.parse::<u16>().ok()
+                .filter(|p| *p > 0 && field.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or_else(|| ApiError::bad_request("ports must be integers between 1 and 65535"))?;
+            ports.push(port);
+        }
+    }
+    if ports.is_empty() {
+        return Err(ApiError::bad_request("ports is required for channel port forwarding"));
+    }
+    Ok(ports)
+}
+
+/// Kubernetes binary WebSocket port forwarding. Announce every pair before
+/// any Pod can send a response. Dropping the forwarding futures on disconnect
+/// cancels their agent streams, including a quiet or backpressured port.
+async fn forward_channels<S>(socket: S, ports: Vec<u16>, open: super::spdy::Opener) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite,
+{
+    let (mut reader, mut writer) = ws::split(socket);
+    for (i, port) in ports.iter().enumerate() {
+        let [lo, hi] = port.to_le_bytes();
+        let channel = (2 * i) as u8;
+        writer.binary(&[channel, lo, hi]).await?;
+        writer.binary(&[channel + 1, lo, hi]).await?;
+    }
+
+    let writer = tokio::sync::Mutex::new(writer);
+    let mut inputs = Vec::new();
+    let mut forwards = Vec::new();
+    for (i, port) in ports.into_iter().enumerate() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+        inputs.push(tx);
+        let writer = &writer;
+        let open = &open;
+        forwards.push(async move {
+            let channel = (2 * i) as u8;
+            let error = match open(port).await {
+                Err(e) => Some(format!("{e:#}")),
+                Ok(mut handle) => {
+                    let input = handle.input();
+                    let upload = async {
+                        while let Some(bytes) = rx.recv().await {
+                            let _ = input.send(0, bytes).await;
+                        }
+                    };
+                    let download = async {
+                        while let Some(event) = handle.events.recv().await {
+                            match event {
+                                StreamEvent::Data { channel: 2, .. } => continue,
+                                StreamEvent::Data { bytes, .. } => {
+                                    let mut msg = vec![channel];
+                                    msg.extend_from_slice(&bytes);
+                                    writer.lock().await.binary(&msg).await?;
+                                }
+                                StreamEvent::Done { error, .. } => return Ok::<_, anyhow::Error>(error),
+                            }
+                        }
+                        Ok(None)
+                    };
+                    tokio::select! {
+                        _ = upload => None,
+                        result = download => result?,
+                    }
+                }
+            };
+            if let Some(error) = error {
+                let mut msg = vec![channel + 1];
+                msg.extend_from_slice(error.as_bytes());
+                writer.lock().await.binary(&msg).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+    }
+    let incoming = async {
+        while let ws::Incoming::Binary(msg) | ws::Incoming::Text(msg) = reader.next().await? {
+            if let Some(&channel) = msg.first()
+                && channel % 2 == 0
+                && let Some(input) = inputs.get(usize::from(channel / 2))
+            {
+                let _ = input.send(Bytes::from(msg).slice(1..)).await;
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        result = incoming => result?,
+        result = futures_util::future::try_join_all(forwards) => { result?; }
+    }
+    writer.into_inner().close().await
+}
+
+#[test]
+fn port_forward_websocket_validates_channel_numbers() {
+    assert_eq!(channel_ports(vec!["80,443".into(), "65535".into()]).unwrap(), [80, 443, 65535]);
+    for raw in ["", "0", "65536", "80,", "+80", "abc"] {
+        assert!(channel_ports(vec![raw.into()]).is_err());
+    }
+    assert!(channel_ports(Vec::new()).is_err());
+    assert!(channel_ports(vec!["1".into(); 129]).is_err());
+}
+
+#[tokio::test]
+async fn port_forward_websocket_routes_pairs_and_closes_quiet_streams() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let open: super::spdy::Opener = Arc::new(|port| Box::pin(async move {
+        if port == 443 {
+            anyhow::bail!("refused");
+        }
+        Ok(StreamHandle::echo_upper_for_tests())
+    }));
+    let (server, mut client) = tokio::io::duplex(512);
+    let server = tokio::spawn(forward_channels(server, vec![443, 80], open));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        // WebSocket binary frames, each containing a channel and little-endian port.
+        let mut buf = [0; 5];
+        for frame in [[0, 187, 1], [1, 187, 1], [2, 80, 0], [3, 80, 0]] {
+            client.read_exact(&mut buf).await?;
+            assert_eq!(&buf[..2], &[0x82, 3]);
+            assert_eq!(buf[2..], frame);
+        }
+        let mut error = [0; 10];
+        client.read_exact(&mut error).await?;
+        assert_eq!(&error, b"\x82\x08\x01refused");
+        // A fragmented, masked message. The Pod receives only the payload.
+        client.write_all(&[0x02, 0x82, 0, 0, 0, 0, 2, b'd', 0x80, 0x82, 0, 0, 0, 0, b'e', b'f']).await?;
+        let mut data = [0; 6];
+        client.read_exact(&mut data).await?;
+        assert_eq!(&data, b"\x82\x04\x02DEF");
+        client.write_all(&[0x88, 0x80, 0, 0, 0, 0]).await?;
+        server.await??;
+        Ok::<_, anyhow::Error>(())
+    }).await?
+}
+
+#[test]
+fn port_forward_websocket_negotiates_direct_channels_and_prefers_tunnel() {
+    assert_eq!(port_protocol(PORT_CHANNELS).unwrap(), PORT_CHANNELS);
+    assert_eq!(port_protocol(&format!("{PORT_CHANNELS}, {TUNNEL}")).unwrap(), TUNNEL);
+    assert!(port_protocol("v5.channel.k8s.io").is_err());
+}
+
+/// Direct WebSocket channels, SPDY over WebSocket, or a plain SPDY upgrade.
 pub(crate) async fn port_forward(state: &Arc<ApiState>, ns: &str, name: &str, req: &Req) -> Result<Response<Body>, ApiError> {
     let pod = state
         .get_object("", "pods", ns, name)
@@ -399,19 +557,20 @@ pub(crate) async fn port_forward(state: &Arc<ApiState>, ns: &str, name: &str, re
     let mut resp = Response::new(super::server::full(Bytes::new()));
     *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
     if upgrade == "websocket" {
-        const TUNNEL: &str = "SPDY/3.1+portforward.k8s.io";
-        let offered = req.header("sec-websocket-protocol");
-        if !offered.split(',').any(|p| p.trim() == TUNNEL) {
-            return Err(ApiError::bad_request(format!("port-forward over WebSocket needs the {TUNNEL} subprotocol")));
-        }
+        let protocol = port_protocol(req.header("sec-websocket-protocol"))?;
+        let ports = (protocol == PORT_CHANNELS).then(|| channel_ports(req.query_all("ports"))).transpose()?;
         let key = req.header("sec-websocket-key");
         let h = resp.headers_mut();
         h.insert(UPGRADE, HeaderValue::from_static("websocket"));
         h.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
         h.insert("sec-websocket-accept", HeaderValue::from_str(&ws::accept_key(key)).unwrap());
-        h.insert("sec-websocket-protocol", HeaderValue::from_static(TUNNEL));
+        h.insert("sec-websocket-protocol", HeaderValue::from_static(protocol));
         tokio::spawn(async move {
             let Ok((upgraded, _audit)) = on_upgrade.wait().await else { return };
+            if let Some(ports) = ports {
+                let _ = forward_channels(TokioIo::new(upgraded), ports, open).await;
+                return;
+            }
             let (mut reader, mut writer) = ws::split(TokioIo::new(upgraded));
             // The SPDY byte stream is carried in binary messages.
             let (spdy_side, tunnel_side) = tokio::io::duplex(256 * 1024);
