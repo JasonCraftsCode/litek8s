@@ -1462,13 +1462,23 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
             }
         }
     } else if claim.is_none()
-        && !uid.is_empty()
         && desired.is_empty()
         && current.is_empty()
         && previous.is_empty()
         && !publication_blocks
         && !legacy_held
     {
+        if uid.is_empty() {
+            // An administrator can release a retained volume for reuse
+            // by clearing the entire reference after the old claim is gone.
+            if pv["spec"]["claimRef"].is_null()
+                && s(&pv, "/status/phase") == "Released"
+                && !util::is_deleting(&pv)
+            {
+                util::write_status(api, "", "persistentvolumes", &pv, json!({"phase":"Available"}))?;
+            }
+            return Ok(None);
+        }
         pv = protect(api, "persistentvolumes", pv, VOLUME_PROTECTION, false)?;
         if s(&pv, "/status/phase") != "Released" {
             util::write_status(
@@ -2700,6 +2710,33 @@ mod tests {
         assert!(!pod_protected(&get("first")));
         assert!(pod_protected(&get("second")));
         assert_eq!(get("first")["status"]["phase"], "Succeeded");
+        Ok(())
+    }
+
+    #[test]
+    fn retained_csi_volume_becomes_available_after_clearing_the_claim() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let (claim, mut pv) = claim_and_volume(&api, "ReadWriteOnce")?;
+        pv["spec"]["persistentVolumeReclaimPolicy"] = json!("Retain");
+        set_annotation(&mut pv, PRE_RESIZE_CAPACITY, "512Mi");
+        let pv = api.update_object("", "persistentvolumes", pv)?;
+        bind(&api, &claim, pv)?;
+        api.delete_named("", "persistentvolumeclaims", "default", "data")?;
+        super::super::local_volume::reconcile_claim(&api, "default", "data")?;
+        let get = || api.get_object("", "persistentvolumes", "", "disk").unwrap();
+        reconcile_volume(&api, "disk")?;
+        let mut released = get();
+        assert_eq!(released["status"]["phase"], "Released");
+        assert_eq!(released["spec"]["claimRef"]["uid"], util::uid(&claim));
+        released["spec"].as_object_mut().unwrap().remove("claimRef");
+        api.update_object("", "persistentvolumes", released)?;
+        reconcile_volume(&api, "disk")?;
+        let available = get();
+        assert_eq!(available["status"]["phase"], "Available");
+        assert_eq!(available["metadata"]["annotations"][PRE_RESIZE_CAPACITY], "512Mi");
+        assert!(!util::is_deleting(&available));
+        reconcile_volume(&api, "disk")?;
+        assert_eq!(get(), available);
         Ok(())
     }
 
