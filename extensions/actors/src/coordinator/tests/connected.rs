@@ -191,6 +191,20 @@ fn reviewed_channel_rejects_extra_tools_replays_and_late_completions() -> Result
                 call(&c, "requester", &path, Value::Null, 200)?["unresolved"],
                 true
             );
+            let usage = json!({"providerRequest":"m1"});
+            c.late_model_usage(&a.run, "other-operation", &usage)?;
+            assert_eq!(
+                call(&c, "requester", &path, Value::Null, 200)?["unresolved"],
+                true
+            );
+            for _ in 0..2 {
+                c.late_model_usage(&a.run, &digest(&(&a.attempt, model(2)))?, &usage)?;
+            }
+            let v = call(&c, "requester", &path, Value::Null, 200)?;
+            assert_eq!(v["unresolved"], false);
+            assert_eq!(v["usage"], json!([usage]));
+            assert_eq!(v["status"], "cancelled");
+            assert!(v.get("result").is_none());
             continue;
         }
         let model_reply = send(&c, model(2), Some(answer))?;

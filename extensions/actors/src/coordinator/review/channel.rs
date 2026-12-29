@@ -4,6 +4,42 @@ use super::*;
 use crate::runner::Assignment;
 
 impl Coordinator {
+    // Only the private model transport calls this method. A revoked worker
+    // must not receive an answer, but revocation cannot erase actual usage.
+    // Cancel the channel as well when an otherwise-live lease went stale.
+    pub(in crate::coordinator) fn late_model_usage(
+        &self,
+        run: &str,
+        operation: &str,
+        usage: &Value,
+    ) -> Result<()> {
+        let mut db = self
+            .db
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal unavailable"))?;
+        db.write(&self.cfg.tenant, i64::try_from(identity::now()?)?, |s| {
+            ensure!(!s.locked, "journal fenced");
+            let Some(mut r) = load(s, run)? else {
+                return Ok(());
+            };
+            if r.session.pending.as_deref() != Some(operation)
+                || r.session
+                    .usage
+                    .iter()
+                    .any(|u| u["providerRequest"] == usage["providerRequest"])
+            {
+                return Ok(());
+            }
+            if r.status == "approved" {
+                Queue::cancel(s.db, &s.a.tenant, run)?;
+                r.status = "cancelled".into();
+            }
+            r.session.pending = None;
+            r.session.usage.push(usage.clone());
+            r.save(s, "reviewLateUsage", "service/gateway")
+        })
+    }
+
     pub(in crate::coordinator) fn review_worker(
         &self,
         s: &Site<'_>,

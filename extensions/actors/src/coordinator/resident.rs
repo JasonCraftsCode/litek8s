@@ -169,8 +169,17 @@ impl Transport for Local {
             )
             .await?;
         let mut result = body.clone();
+        let usage = completion["usage"].clone();
         result["completion"] = completion;
-        self.dispatch("POST", path, result, handoff)
+        let reply = self.dispatch("POST", path, result, handoff);
+        if !matches!(reply, Ok((200, _))) {
+            self.site.late_model_usage(
+                body["worker"]["run"].as_str().context("run")?,
+                ticket["id"].as_str().context("operation")?,
+                &usage,
+            )?;
+        }
+        reply
     }
 }
 
