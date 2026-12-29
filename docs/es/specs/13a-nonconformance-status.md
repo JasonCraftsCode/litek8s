@@ -54,6 +54,32 @@ los XML enlazados bajo `<archivo>/<tarea>/<compilación>/junit_01.xml`
 con el nombre completo de la tarea y pasar `--verify-archive <archivo>`
 a la herramienta de revisión.
 
+### Montajes del simulador CSI desplegado
+
+Usar la [política de montaje](../../../compat/fixtures/spec13a-csi-mock-mounts.yaml)
+solo para diagnósticos ampliados en máquinas aisladas y desechables.
+Verificar el contexto y la ausencia de los dos objetos de admisión.
+Instalar el archivo con `kubectl create -f` antes de la prueba y eliminar
+por nombre exacto primero el vínculo y luego la política al finalizar.
+La política comprueba la imagen privilegiada y las rutas antes de activar
+la propagación bidireccional. Confirmar ambos montajes en el StatefulSet
+y el Pod. Esto permite que los montajes del complemento sean visibles en
+el nodo. Nunca instalar en un clúster compartido. El proxy integrado no
+crea ningún montaje que se pueda propagar.
+
+Registrar nombre del controlador, nodo, propietario del socket, dispositivo
+e inodo durante el registro. Exigir un consumidor real y comparar la raíz
+de montaje, dispositivo e inodo del volumen en consumidor, controlador y
+nodo. Registrar los residuos tras la limpieza de la prueba. Solo se puede
+eliminar un `csi.sock` inactivo en la ruta original bajo
+`/var/lib/kubelet/plugins/<driver>/`. Exigir una ruta canónica sin enlaces
+simbólicos, la misma identidad del socket y ausencia de Pod, proceso,
+registro, montaje o entrada de diario. Comprobar que no haya escuchas ni
+descriptores abiertos en ningún espacio de nombres del huésped. Repetir
+las comprobaciones justo antes de desvincular ese único socket. Ante la
+duda, conservarlo y marcar el fallo. Repetir la verificación de todos los
+huéspedes y exigir que la API quede limpia.
+
 ## 2026-12-28 · Controles de acceso, aislamiento de volúmenes y descubrimiento de Services
 
 La revisión inicial fue `300eaf6d`. La primera candidata fue `2faab104`.

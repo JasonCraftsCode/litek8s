@@ -1,0 +1,42 @@
+# Extended diagnostic only. Install on a fresh isolated v1.37.3 mock fixture.
+# The embedded proxy is directory-only. Only the privileged hostpathplugin
+# in the deployed mock can propagate a real publish mount to the worker.
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: spec13a-csi-mock-mounts
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["apps"]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["statefulsets"]
+  matchConditions:
+  - name: deployed-mock
+    expression: >-
+      object.metadata.name == "csi-mockplugin" &&
+      object.spec.template.spec.serviceAccountName == "csi-mock" &&
+      object.spec.template.spec.containers.exists(c,
+        c.name == "mock" && c.image == "registry.k8s.io/sig-storage/hostpathplugin:v1.17.1")
+  mutations:
+  - patchType: JSONPatch
+    jsonPatch:
+      expression: >-
+        [
+          JSONPatch{op:'test', path:'/spec/template/spec/containers/2/name', value:'mock'},
+          JSONPatch{op:'test', path:'/spec/template/spec/containers/2/securityContext/privileged', value:true},
+          JSONPatch{op:'test', path:'/spec/template/spec/containers/2/volumeMounts/1/mountPath', value:'/var/lib/kubelet/pods'},
+          JSONPatch{op:'test', path:'/spec/template/spec/containers/2/volumeMounts/2/mountPath', value:'/var/lib/kubelet/plugins/kubernetes.io/csi'},
+          JSONPatch{op:'add', path:'/spec/template/spec/containers/2/volumeMounts/1/mountPropagation', value:'Bidirectional'},
+          JSONPatch{op:'add', path:'/spec/template/spec/containers/2/volumeMounts/2/mountPropagation', value:'Bidirectional'}
+        ]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: spec13a-csi-mock-mounts
+spec:
+  policyName: spec13a-csi-mock-mounts

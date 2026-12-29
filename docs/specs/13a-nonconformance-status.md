@@ -49,6 +49,29 @@ an exclusion. To verify the hashes and reproduce the counts, store the
 linked XML files under `<archive>/<job>/<build>/junit_01.xml` using the
 full job name and pass `--verify-archive <archive>` to the review tool.
 
+### Deployed mock CSI mounts
+
+Use the [mount overlay](../../compat/fixtures/spec13a-csi-mock-mounts.yaml)
+only for extended diagnostics on disposable, isolated guests. Verify the
+fixture context and an empty baseline for both named policy objects.
+Install the file with `kubectl create -f` before the upstream test and
+delete the binding then the policy by exact name during teardown.
+The policy checks the privileged mock image and paths before enabling
+bidirectional propagation. Confirm both mounts on the StatefulSet and
+Pod. This lets the plugin make mounts visible on the node. Never install
+this on a shared cluster. The embedded proxy makes no mount to propagate.
+
+Record the driver name, node, socket owner, device and inode while the
+driver is registered. Require a real consumer and match its volume to the
+driver and host by mount root, device and inode. After upstream cleanup,
+record residue before any fixture cleanup. Only a dead `csi.sock` at the
+original path under `/var/lib/kubelet/plugins/<driver>/` may be removed.
+Require a canonical path without symlinks, the same socket identity, no
+remaining Pod, process, registration, mount or journal entry, and no
+listener or open descriptor across guest namespaces. Recheck immediately
+before unlinking that single socket. On uncertainty, leave it and fail
+the run. Repeat all guest checks and require the API to drain.
+
 ## 2026-12-28 · Access controls, volume isolation and Service discovery
 
 The starting revision was `300eaf6d`. The first candidate was `2faab104`.
