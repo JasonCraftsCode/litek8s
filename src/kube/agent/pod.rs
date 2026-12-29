@@ -2274,11 +2274,7 @@ impl<R: PodRuntime> Worker<R> {
                 extra_hosts.push(format!("{}:{ip}", hosts.join("\t")));
             }
         }
-        let hostname = match s(&self.pod, "/spec/hostname") {
-            "" => self.name.clone(),
-            h => h.to_string(),
-        };
-        let hostname: String = hostname.chars().take(63).collect();
+        let (hostname, fqdn) = sandbox_hostname(&self.pod, &self.name, &self.ns)?;
         let mut host_ports = Vec::new();
         let mut host_port_ips = Vec::new();
         for c in self.pod.pointer("/spec/containers").and_then(Value::as_array).into_iter().flatten() {
@@ -2358,10 +2354,7 @@ impl<R: PodRuntime> Worker<R> {
         let spec = SandboxSpec {
             boot_cancel: super::runtime::BootCancellation(boot_cancel),
             name: format!("k8s_POD_{}_{}_{}", self.name, self.ns, &self.uid[..8.min(self.uid.len())]),
-            fqdn: match s(&self.pod, "/spec/subdomain") {
-                "" => None,
-                sub => Some(format!("{hostname}.{sub}.{}.svc.{}", self.ns, crate::kube::dns::DOMAIN)),
-            },
+            fqdn,
             hostname,
             labels,
             host_network: self.host_network(),
@@ -4390,6 +4383,26 @@ pub(crate) enum ClusterDns {
     Unresolved(String),
 }
 
+fn sandbox_hostname(pod: &Value, name: &str, ns: &str) -> anyhow::Result<(String, Option<String>)> {
+    if let Some(host) = pod["spec"]["hostnameOverride"].as_str() {
+        // Recheck before writing /etc/hosts, including for stored Pods
+        // admitted before hostnameOverride was validated. DNS names are ASCII.
+        anyhow::ensure!(crate::kube::cel::lib::is_dns1123_subdomain(host).is_empty(), "invalid Pod hostnameOverride");
+        let host = host.get(..63).map_or(host, |prefix| prefix.trim_end_matches(['-', '.']));
+        return Ok((host.to_owned(), None));
+    }
+    let hostname = match s(pod, "/spec/hostname") {
+        "" => name,
+        h => h,
+    };
+    let hostname: String = hostname.chars().take(63).collect();
+    let fqdn = match s(pod, "/spec/subdomain") {
+        "" => None,
+        sub => Some(format!("{hostname}.{sub}.{ns}.svc.{}", crate::kube::dns::DOMAIN)),
+    };
+    Ok((hostname, fqdn))
+}
+
 /// A pod's resolver: nameservers, search domains, options, and the address
 /// `kube-dns` names stand for. Empty: the runtime gives the node's own.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -5362,6 +5375,20 @@ mod tests {
         assert!(!init_shows_initializing(true, "ErrImagePull"));
         assert!(!init_shows_initializing(true, "ImagePullBackOff"));
         assert!(!init_shows_initializing(false, "ContainerCreating"), "app containers show ContainerCreating");
+    }
+
+    #[test]
+    fn hostname_override_replaces_both_hostname_and_domain() -> anyhow::Result<()> {
+        let resolve = |pod: &Value| sandbox_hostname(pod, "my-pod", "default");
+        let mut pod = json!({"spec":{"hostname":"original","subdomain":"app"}});
+        assert_eq!(resolve(&pod)?, ("original".into(), Some("original.app.default.svc.cluster.local".into())));
+        pod["spec"]["hostnameOverride"] = json!("override.example");
+        assert_eq!(resolve(&pod)?, ("override.example".into(), None));
+        pod["spec"]["hostnameOverride"] = json!(format!("{}.a", "a".repeat(62)));
+        assert_eq!(resolve(&pod)?, ("a".repeat(62), None));
+        pod["spec"]["hostnameOverride"] = json!("bad\nentry");
+        assert!(resolve(&pod).is_err());
+        Ok(())
     }
 
     #[test]
