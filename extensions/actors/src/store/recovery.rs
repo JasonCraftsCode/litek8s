@@ -146,6 +146,7 @@ pub(super) const TABLES: &[(&str, &str)] = &[
     ),
     ("attempt_events", "sequence,record"),
     ("gateway_nonces", "nonce,expires"),
+    ("review_runs", "run,record"),
 ];
 
 /// A missing ledger must not be interpreted as an empty budget. Prepare

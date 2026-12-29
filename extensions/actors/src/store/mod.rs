@@ -205,6 +205,11 @@ impl Journal {
             tx.execute_batch(include_str!("../../migrations/002-children.sql"))?;
             tx.pragma_update(None, "user_version", 2)?;
         }
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS review_runs(
+            tenant TEXT NOT NULL,run TEXT NOT NULL,record TEXT NOT NULL,
+            PRIMARY KEY(tenant,run))",
+        )?;
         crate::runner::Queue::migrate(&tx)?;
         oversight::index(&tx)?;
         recovery::check_schema(&tx)?;

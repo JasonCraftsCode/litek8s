@@ -13,6 +13,7 @@ mod oversight_grants;
 pub(crate) mod resident;
 pub(crate) use issuer::Proof;
 mod policies;
+mod review;
 mod stock_review;
 mod succession;
 pub mod watch;
@@ -113,8 +114,9 @@ struct Settings {
 }
 impl Settings {
     fn load(path: &Path) -> Result<Self> {
-        let mut cfg: Self =
-            serde_json::from_slice(&std::fs::read(path).context("coordinator configuration")?)?;
+        let mut cfg: Self = serde_json::from_value(api::parse_object(
+            &std::fs::read(path).context("coordinator configuration")?,
+        )?)?;
         let base = path.parent().context("config path")?;
         #[cfg(feature = "postgres")]
         let remote = cfg.postgres.is_some();
@@ -191,6 +193,12 @@ impl Settings {
                 cfg.proofs()?;
                 if let Some(config) = &mut cfg.execution {
                     config.resolve(base, &cfg.tenant, &verifier)?;
+                    if config.review.is_some() {
+                        let peers = config.peers()?;
+                        if let Some(review) = &mut config.review {
+                            review.resolve(base, place, peers)?;
+                        }
+                    }
                 }
             }
             _ => anyhow::bail!("unsupported profile"),
@@ -375,6 +383,9 @@ impl Settings {
         if let Some(dir) = &self.directory {
             view["directoryDigest"] = json!(digest(dir).ok());
             view["limits"] = json!({"maxMicros":dir.inventory.maximum_micros,"budgetMicros":dir.inventory.budget_micros,"units":dir.inventory.quantity_limit,"reviewSeconds":300});
+        }
+        if let Some(review) = self.execution.as_ref().and_then(|c| c.review.as_ref()) {
+            view["connectedReview"] = review.report();
         }
         if let Some(config) = &self.stock_review {
             view["stockReview"] = config.report();
@@ -781,6 +792,9 @@ impl Coordinator {
             "runner" | "connector" | "recovery" | "gateway" | "verifier"
         ) {
             return self.execution(s, c, method, parts, body, handoff);
+        }
+        if review::matches(method, parts, &body) {
+            return self.review_management(s, c, method, parts, body);
         }
         // Enrollment authorizes a human to accept a proposal. Only a current
         // assignment gives access to operator diagnostics and owner actions.

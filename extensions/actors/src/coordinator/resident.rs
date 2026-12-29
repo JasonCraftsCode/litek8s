@@ -30,6 +30,7 @@ pub(crate) struct Config {
     #[serde(default)]
     pub execution_mcp: bool,
     pub generation: i64,
+    pub(super) review: Option<review::Config>,
     inventory: Endpoint,
     reconciliation: Endpoint,
     #[serde(skip)]

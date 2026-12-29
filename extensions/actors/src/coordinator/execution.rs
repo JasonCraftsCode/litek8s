@@ -143,6 +143,9 @@ impl Coordinator {
         let tenant = &c.tenant;
         match (method, parts, c.role.as_str()) {
             ("POST", ["runs"], "requester") => {
+                if self.review_config().is_some() {
+                    return Ok(denied());
+                }
                 let req: Run = parse(body)?;
                 let Some((run_id, attempt, launch)) = req.launch(tenant, &c.subject, s.now)? else {
                     return Ok(denied());
@@ -289,13 +292,17 @@ impl Coordinator {
                 let feed = std::cell::OnceCell::new();
                 for a in items["items"].as_array().context("assignments")? {
                     let run = a["run"].as_str().context("run")?;
-                    let o = s.get(run)?;
-                    let withdrawn = s.locked
-                        || s.a.suspended
-                        || s.generation != o.generation
-                        || a["placement"] != json!(placement)
-                        || o.cancelled
-                        || !o.valid_review(&s.a, s.now);
+                    let withdrawn = if run.starts_with("review-") {
+                        !self.review_active(s, placement, run)?
+                    } else {
+                        let o = s.get(run)?;
+                        s.locked
+                            || s.a.suspended
+                            || s.generation != o.generation
+                            || a["placement"] != json!(placement)
+                            || o.cancelled
+                            || !o.valid_review(&s.a, s.now)
+                    };
                     if withdrawn {
                         Queue::cancel(s.db, tenant, run)?;
                     }
