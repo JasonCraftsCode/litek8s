@@ -1,10 +1,10 @@
 """Pack a separate immutable Pi runtime layer without copying operator state."""
-from hashlib import sha256
 import gzip
 import io
 import json
-from pathlib import Path
 import tarfile
+from hashlib import sha256
+from pathlib import Path
 
 NODE_SHA256 = "0f8949d1028f6d61506b2d5bc57e7e6fe893d7b1997509b7847294fc9c616584"
 SDK_SHA256 = "e091d05822ac1f015aba10db808e736544e22538ff8f5104dd1c6222188f2c6f"
@@ -56,9 +56,11 @@ def stage(guest, node, sdk):
     if inventory.hexdigest() != SDK_SHA256:
         raise ValueError("requires the inventoried Pi 1.12.0 SDK and dependencies")
     digest = builds.digest(layer)
-    metadata = dict(diff="sha256:" + diff.hexdigest(),
-                    layer=dict(mediaType="application/vnd.oci.image.layer.v1.tar+gzip", size=layer.stat().st_size,
-                               digest="sha256:" + digest))
+    metadata = {
+        "diff": "sha256:" + diff.hexdigest(),
+        "layer": {"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                  "size": layer.stat().st_size, "digest": "sha256:" + digest},
+    }
     layer.rename(registry / digest)
     (guest / "fixture/pi-runtime.json").write_text(json.dumps(metadata))
     return {"node": {"version": "24.21.0", "sha256": NODE_SHA256},
@@ -75,7 +77,7 @@ def extend(image, registry):
         raw = json.dumps(content, sort_keys=True).encode()
         digest = sha256(raw).hexdigest()
         (registry / digest).write_bytes(raw)
-        return dict(mediaType=f"application/vnd.oci.image.{kind}.v1+json", digest="sha256:" + digest, size=len(raw))
+        return {"mediaType": f"application/vnd.oci.image.{kind}.v1+json", "digest": "sha256:" + digest, "size": len(raw)}
 
     manifest["layers"].append(runtime["layer"])
     config["rootfs"]["diff_ids"].append(runtime["diff"])

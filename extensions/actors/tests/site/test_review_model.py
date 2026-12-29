@@ -1,12 +1,12 @@
 """Check the network model's transcript, evidence and pin without a cluster."""
-from contextlib import redirect_stdout
 import http.client
-from io import StringIO
 import json
-from pathlib import Path
 import tempfile
-from threading import Thread
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from threading import Thread
 
 from management import Trial
 from review_model import check_script, complete, listener

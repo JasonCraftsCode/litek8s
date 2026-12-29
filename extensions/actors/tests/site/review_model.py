@@ -21,13 +21,13 @@ preceding tool calls and results. Counters are synthetic. Stdout emits JSON
 lines with the listening port and cumulative call count, never task content.
 """
 import argparse
+import json
+import re
+import ssl
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from ipaddress import IPv4Address, IPv4Network
-import json
 from pathlib import Path
-import re
-import ssl
 
 TOOLS = {"read_file", "propose_patch", "request_test"}
 

@@ -2,12 +2,12 @@
 """Build an ARM64 fixture archive using the pinned Spec 17 installation scripts."""
 import argparse
 import json
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ACTORS = HERE.parents[1]

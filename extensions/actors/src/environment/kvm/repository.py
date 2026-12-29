@@ -3,13 +3,13 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import platform
 import re
 import select
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 import audit
 import stage

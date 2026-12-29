@@ -37,8 +37,8 @@ class Deployment(unittest.TestCase):
         self.assertEqual(coordinator["auditKey"], selection["auditKey"])
         with self.assertRaises(ValueError):
             render(self.site, "supervisor")
-        watch = selection["watch"] = dict(assignment="b" * 64, revision=1, run="support-41", generation=1,
-                                           cancelOnFinding=True, maxPolls=120)
+        watch = selection["watch"] = {"assignment": "b" * 64, "revision": 1, "run": "support-41", "generation": 1,
+                                           "cancelOnFinding": True, "maxPolls": 120}
         data = render(self.site, "supervisor")
         objects = index(data)
         self.assertEqual({kind for kind, _ in objects}, {"NetworkPolicy", "ConfigMap", "ServiceAccount", "Job"})
@@ -81,11 +81,11 @@ class Deployment(unittest.TestCase):
                          ["ReadWriteOnce"])
 
     def test_private_review_model_route_never_reaches_workers_or_gateway(self):
-        cfg = self.site["review"] = dict(
-            requester="user/ana", owner="user/mira", image=self.site["placement"]["image"],
-            harness="rig@1", tools=["read_file", "propose_patch", "request_test"],
-            snapshot={"files": {"src/lib.rs": "source text", "Cargo.toml": "manifest"}, "editable": "src/lib.rs"},
-            modelAddress="10.42.0.1:19447")
+        cfg = self.site["review"] = {
+            "requester": "user/ana", "owner": "user/mira", "image": self.site["placement"]["image"],
+            "harness": "rig@1", "tools": ["read_file", "propose_patch", "request_test"],
+            "snapshot": {"files": {"src/lib.rs": "source text", "Cargo.toml": "manifest"}, "editable": "src/lib.rs"},
+            "modelAddress": "10.42.0.1:19447"}
         rendered = index(render(self.site, "trusted-http"))
         config = json.loads(rendered["ConfigMap", "actors-coordinator"]["data"]["config.json"])
         self.assertEqual(config["execution"]["review"]["model"]["url"], "https://10.42.0.1:19447")
@@ -107,13 +107,13 @@ class Deployment(unittest.TestCase):
 
     def test_stock_review_binds_the_base_and_exact_two_files(self):
         stock = json.loads((DEPLOY.parent / "src/pilot/repository/stock.json").read_text())
-        repo = dict(id="example/stock", base="fcf76b04b589ef68a1c7da90818fbea99933a599",
-                    snapshotDigest="sha256:9cf119f62ff023485affa951a37e6f40e31329a7c28d48f54f7da91b775fae79")
+        repo = {"id": "example/stock", "base": "fcf76b04b589ef68a1c7da90818fbea99933a599",
+                    "snapshotDigest": "sha256:9cf119f62ff023485affa951a37e6f40e31329a7c28d48f54f7da91b775fae79"}
         files = {"src/lib.rs": stock["source"], "Cargo.toml": stock["manifest"]}
-        self.site["review"] = dict(
-            requester="user/ana", owner="user/mira", image=self.site["placement"]["image"],
-            harness="pi@1", tools=["read_file"], repository=repo, modelAddress="10.42.0.1:19447",
-            snapshot={"files": files, "editable": "src/lib.rs"})
+        self.site["review"] = {
+            "requester": "user/ana", "owner": "user/mira", "image": self.site["placement"]["image"],
+            "harness": "pi@1", "tools": ["read_file"], "repository": repo, "modelAddress": "10.42.0.1:19447",
+            "snapshot": {"files": files, "editable": "src/lib.rs"}}
         rendered = index(render(self.site, "trusted-http"))
         config = json.loads(rendered["ConfigMap", "actors-coordinator"]["data"]["config.json"])
         self.assertEqual(config["execution"]["review"]["repository"], repo)

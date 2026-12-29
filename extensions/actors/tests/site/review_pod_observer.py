@@ -1,7 +1,8 @@
 """Guest-side observer for verified release Pods. No SDK self-reporting."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event
 
 PERIOD_MS = 25
 SCOPE = "worker-pod-cgroup-v2-eth0-tx-sampled"
@@ -45,22 +46,17 @@ def report(rows, uid):
 def observe():
     rows = {}
     stop = Event()
-    failures = []
 
     def capture():
-        try:
-            while not stop.is_set():
-                sample(Path("/sys/fs/cgroup/litek8s"), Path("/proc"), rows)
-                stop.wait(PERIOD_MS / 1000)
-        except Exception as error:
-            failures.append(error)
+        while not stop.is_set():
+            sample(Path("/sys/fs/cgroup/litek8s"), Path("/proc"), rows)
+            stop.wait(PERIOD_MS / 1000)
 
-    thread = Thread(target=capture, daemon=True)
-    thread.start()
+    executor = ThreadPoolExecutor(max_workers=1)
+    task = executor.submit(capture)
     try:
         yield rows
     finally:
         stop.set()
-        thread.join(2)
-    if thread.is_alive() or failures:
-        raise RuntimeError("worker sampling failed") from (failures[0] if failures else None)
+        executor.shutdown(wait=False)
+        task.result(timeout=2)

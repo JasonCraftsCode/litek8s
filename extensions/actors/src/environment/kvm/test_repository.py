@@ -1,7 +1,6 @@
 """Run the real paired Rust connector against ephemeral fixture signers only."""
 import json
 import os
-from pathlib import Path
 import secrets
 import shutil
 import subprocess
@@ -9,6 +8,7 @@ import tempfile
 import time
 import unittest
 import uuid
+from pathlib import Path
 from unittest.mock import patch
 
 import audit_repository

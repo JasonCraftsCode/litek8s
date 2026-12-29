@@ -1,8 +1,8 @@
 """Run only in the isolated guest using the approved synthetic task."""
-from hashlib import sha256
 import json
-from pathlib import Path
 import time
+from hashlib import sha256
+from pathlib import Path
 
 TOOLS = ["read_file", "propose_patch", "request_test"]
 PRIVATE = Path("/state/private")
@@ -22,16 +22,16 @@ def config(site):
     files = {"src/lib.rs": stock["source"], "Cargo.toml": stock["manifest"]}
     if REFERENCE.is_file():
         files["docs/reference.txt"] = REFERENCE.read_text()
-    return dict(harness=HARNESS, image=site["placement"]["image"], requester="user/ana", owner="user/mira",
-                tools=TOOLS, snapshot={"editable": "src/lib.rs", "files": files},
-                repository=REPOSITORY, modelAddress="10.42.0.1:19447")
+    return {"harness": HARNESS, "image": site["placement"]["image"], "requester": "user/ana", "owner": "user/mira",
+            "tools": TOOLS, "snapshot": {"editable": "src/lib.rs", "files": files},
+            "repository": REPOSITORY, "modelAddress": "10.42.0.1:19447"}
 
 
 def launch_review():
-    from netcheck import request, approve, tool
-    body = dict(requestKey="review-1", actor="agent/support", actorVersion=1, profile="review", tools=TOOLS,
-                input=f"Read {', '.join(READS)}, propose the change to 3 and request a reviewed test.",
-                deadline=int(time.time()) + 270, optionalTools=["shell"])
+    from netcheck import approve, request, tool
+    body = {"requestKey": "review-1", "actor": "agent/support", "actorVersion": 1, "profile": "review", "tools": TOOLS,
+            "input": f"Read {', '.join(READS)}, propose the change to 3 and request a reviewed test.",
+            "deadline": int(time.time()) + 270, "optionalTools": ["shell"]}
     preview = request("requester", "access/preview", body)
     assert preview["dispatch"] is False and preview["intent"]["repository"] == REPOSITORY
     assert preview["intent"]["omitted"] == ["shell"] and preview["intent"]["harness"] == HARNESS
@@ -56,9 +56,25 @@ def read_review():
 
 def trial():
     from threading import Thread
-    from waves import build, choice, cost, pids, netcheck, ro, workers, watch, api, ns, v, issue, root, write_result
+
     from review_model import listener
     from review_pod_observer import observe, report
+    from waves import (
+        api,
+        build,
+        choice,
+        cost,
+        issue,
+        netcheck,
+        ns,
+        pids,
+        ro,
+        root,
+        v,
+        watch,
+        workers,
+        write_result,
+    )
 
     actors = pids()
     tested = cost.verify_processes(actors, build)
