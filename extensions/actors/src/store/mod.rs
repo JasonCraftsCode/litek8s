@@ -162,6 +162,21 @@ impl Operation {
             )
     }
 }
+// A pre-review v2 journal can be upgraded additively. Never reconstruct
+// a lost ledger as empty when a reviewed run was already journaled.
+fn migrate_reviews(db: &Connection) -> Result<()> {
+    if !db.table_exists(None, "review_runs")? {
+        let previous:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM audit WHERE json_extract(payload,'$.kind')='reviewRequested')",[],|r|r.get(0))?;
+        ensure!(!previous, "missing review ledger");
+        db.execute_batch(
+            "CREATE TABLE review_runs(
+            tenant TEXT NOT NULL,run TEXT NOT NULL,record TEXT NOT NULL,
+            PRIMARY KEY(tenant,run))",
+        )?;
+    }
+    Ok(())
+}
+
 pub struct Journal {
     #[cfg(feature = "postgres")]
     remote: Option<postgres::Remote>,
@@ -205,11 +220,7 @@ impl Journal {
             tx.execute_batch(include_str!("../../migrations/002-children.sql"))?;
             tx.pragma_update(None, "user_version", 2)?;
         }
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS review_runs(
-            tenant TEXT NOT NULL,run TEXT NOT NULL,record TEXT NOT NULL,
-            PRIMARY KEY(tenant,run))",
-        )?;
+        migrate_reviews(&tx)?;
         crate::runner::Queue::migrate(&tx)?;
         oversight::index(&tx)?;
         recovery::check_schema(&tx)?;

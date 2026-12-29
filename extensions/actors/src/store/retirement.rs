@@ -181,6 +181,12 @@ fn require_drained(site: &Site<'_>, events: &[Value]) -> Result<()> {
     );
     ensure!(
         !exists(
+            "SELECT EXISTS(SELECT 1 FROM review_runs WHERE tenant=?1 AND json_extract(record,'$.session.pending') IS NOT NULL)"
+        )?,
+        "unresolved model reservation"
+    );
+    ensure!(
+        !exists(
             "SELECT EXISTS(SELECT 1 FROM children WHERE tenant=?1 AND reserved<>0 AND retired=0)"
         )?,
         "active child reservation"

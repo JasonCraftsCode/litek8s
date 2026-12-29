@@ -152,6 +152,7 @@ impl Remote {
                     && r.get::<_, String>(1)? == tenant))?,
             "wrong projection schema or tenant"
         );
+        migrate_reviews(db)?;
         recovery::check_schema(db)?;
         Ok(version)
     }

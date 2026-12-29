@@ -194,6 +194,11 @@ impl Image {
         db.execute("DELETE FROM receipts WHERE tenant=?1", [tenant])?;
         for &(table, columns) in TABLES {
             db.execute(&format!("DELETE FROM {table} WHERE tenant=?1"), [tenant])?;
+            // Older sealed images predate review runs. The state check
+            // below also requires one record per audited review.
+            if table == "review_runs" && !self.tables.contains_key(table) {
+                continue;
+            }
             let fields = columns
                 .split(',')
                 .enumerate()
@@ -414,9 +419,24 @@ impl Custody {
 pub(super) fn check_state(site: &Site<'_>, events: &[Value]) -> Result<()> {
     let mut seen = BTreeSet::new();
     let mut children = BTreeSet::new();
+    let mut reviews = BTreeSet::new();
     let mut authority_checked = false;
     for event in events.iter().rev() {
         let entry = &event["evidence"];
+        if let Some(expected) = entry.get("reviewRecordDigest") {
+            let id = entry["run"].as_str().context("missing review run")?;
+            if reviews.insert(id) {
+                let raw: String = site.db.query_row(
+                    "SELECT record FROM review_runs WHERE tenant=?1 AND run=?2",
+                    params![site.a.tenant, id],
+                    |row| row.get(0),
+                )?;
+                ensure!(
+                    *expected == digest(&crate::api::parse_object(raw.as_bytes())?)?,
+                    "review ledger history gap"
+                );
+            }
+        }
         if !authority_checked && event["kind"] == "authority" {
             ensure!(
                 entry["factsDigest"] == digest(&site.a)?,
@@ -469,6 +489,15 @@ pub(super) fn check_state(site: &Site<'_>, events: &[Value]) -> Result<()> {
         |r| r.get(0),
     )?;
     ensure!(count == i64::try_from(seen.len())?, "unaudited operation");
+    let review_count: i64 = site.db.query_row(
+        "SELECT count(*) FROM review_runs WHERE tenant=?1",
+        [&site.a.tenant],
+        |r| r.get(0),
+    )?;
+    ensure!(
+        review_count == i64::try_from(reviews.len())?,
+        "unaudited review"
+    );
     let child_count: i64 = site.db.query_row(
         "SELECT count(*) FROM child_instances WHERE tenant=?1",
         [&site.a.tenant],
@@ -600,6 +629,39 @@ mod tests {
         let mut seed = [0; 32];
         getrandom::fill(&mut seed).expect("test signing key");
         SigningKey::from_bytes(&seed)
+    }
+
+    #[test]
+    fn review_history_detects_corrupt_state_and_missing_reservations() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("journal");
+        let a = fixture()?;
+        let tenant = &a.tenant;
+        let mut journal = Journal::open(&path)?;
+        journal.enroll(&a)?;
+        let record = json!({"session":{"pending":"unresolved"}});
+        journal.write(tenant, 100, |s| {
+            s.db.execute(
+                "INSERT INTO review_runs VALUES(?1,'review-a',?2)",
+                params![tenant, record.to_string()],
+            )?;
+            s.event(
+                "reviewRequested",
+                json!({"run":"review-a","reviewRecordDigest":digest(&record)?}),
+            )?;
+            let (events, _) = read_audit(s.db, tenant)?;
+            check_state(s, &events)?;
+            s.db.execute(
+                "UPDATE review_runs SET record='{}' WHERE tenant=?1",
+                [tenant],
+            )?;
+            assert!(check_state(s, &events).is_err());
+            Ok(())
+        })?;
+        journal.db.execute_batch("DROP TABLE review_runs")?;
+        drop(journal);
+        assert!(Journal::open(&path).is_err());
+        Ok(())
     }
 
     #[test]

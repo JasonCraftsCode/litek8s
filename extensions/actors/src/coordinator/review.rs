@@ -165,7 +165,8 @@ impl Review {
         )?;
         s.event(kind,json!({"subject":subject,"run":run["run"],"attempt":run["attempt"],"digest":self.digest,
             "status":self.status,"sequence":self.session.events.len(),"eventDigest":self.session.events.last().map(|e|&e.0),
-            "pending":self.session.pending,"turns":self.session.usage.len(),"resultDigest":digest(&self.session.terminal)?}))
+            "pending":self.session.pending,"turns":self.session.usage.len(),"reviewRecordDigest":digest(self)?,
+            "usageDigest":digest(&self.session.usage)?,"resultDigest":digest(&self.session.terminal)?}))
     }
     fn preview(&self) -> Value {
         let id = &self.intent["run"]["run"];
@@ -355,7 +356,7 @@ impl Coordinator {
             }
             r.status = "cancelled".into();
             r.save(s, "reviewCancelled", who)?;
-            return Ok((200, r.preview()));
+            return Ok((200, json!({"runId":id,"status":"cancelled","revision":1})));
         }
         let (Some(cfg), Some(place)) = (self.review_config(), self.cfg.placement.as_ref()) else {
             return Ok(denied());
