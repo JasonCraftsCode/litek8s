@@ -993,9 +993,7 @@ pub(crate) fn reconcile_claim(
         if !has_finalizer(&claim, CLAIM_PROTECTION) {
             return Ok(None);
         }
-        // The claim stays protected while a scheduled Pod references it.
-        // CSI separately keeps each publication until unpublish is confirmed.
-        if !claim_in_use(api, ns, name) {
+        if !claim_needs_protection(api, ns, &claim) {
             if super::csi::has_pending_assignment(&claim) {
                 return Ok(Some(std::time::Duration::from_secs(2)));
             }
@@ -1076,6 +1074,32 @@ pub(crate) fn is_managed_claim(claim: &Value) -> bool {
 fn claim_in_use(api: &ApiState, ns: &str, name: &str) -> bool {
     api.store().any("", "pods", Some(ns), |pod| {
         !s(pod, "/spec/nodeName").is_empty() && super::csi::claims(pod).any(|claim| claim == name)
+    })
+}
+
+fn claim_needs_protection(api: &ApiState, ns: &str, claim: &Value) -> bool {
+    let name = s(claim, "/metadata/name");
+    api.store().any("", "pods", Some(ns), |pod| {
+        if s(pod, "/spec/nodeName").is_empty() {
+            return false;
+        }
+        pod["spec"]["volumes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|volume| {
+                if super::csi::claim_name(pod, volume).as_deref() != Some(name) {
+                    return false;
+                }
+                // Foreground deletion keeps the Pod until its generated PVC is
+                // gone. Stop counting that reference after shutdown, while still
+                // requiring CSI unpublish confirmation even on force deletion.
+                !volume["persistentVolumeClaim"].is_null()
+                    || (super::ephemeral_volume::owned(pod, claim)
+                        && (!util::is_deleting(pod)
+                            || pod["metadata"]["deletionGracePeriodSeconds"] != 0
+                            || super::csi::pod_protected(pod)))
+            })
     })
 }
 
@@ -1178,6 +1202,55 @@ mod tests {
 
     fn open(dir: Option<&std::path::Path>) -> ApiState {
         ApiState::open(dir, "127.0.0.1:0".into(), false).unwrap()
+    }
+
+    #[test]
+    fn foreground_ephemeral_claim_waits_for_node_cleanup_then_releases_owner() -> anyhow::Result<()> {
+        use super::super::{csi, ephemeral_volume, gc};
+        let api = open(None);
+        let ns = "default";
+        let pod = api.create_object("", "pods", Some(ns), json!({
+            "metadata":{"name":"job","finalizers":["foregroundDeletion"]},
+            "spec":{"nodeName":"worker","containers":[{"name":"app","image":"busybox"}],
+                "volumes":[{"name":"data","ephemeral":{"volumeClaimTemplate":{"spec":{
+                    "accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Gi"}}
+                }}}}]}
+        }))?;
+        let uid = util::uid(&pod);
+        protect(&api, "pods", pod, csi::POD_PROTECTION, true)?;
+        ephemeral_volume::reconcile(&api, ns, "job")?;
+        let claim = || api.get_object("", "persistentvolumeclaims", ns, "job-data");
+        protect(&api, "persistentvolumeclaims", claim().unwrap(), CLAIM_PROTECTION, true)?;
+        api.delete_named("", "pods", ns, "job")?;
+        assert!(gc::foreground(&api, ns, "|pods|job")?.is_some());
+        assert!(util::is_deleting(&claim().unwrap()));
+        reconcile_claim(&api, ns, "job-data")?;
+        assert!(claim().is_some());
+        api.finish_pod_deletion("worker", ns, "job", &uid, false, false);
+        reconcile_claim(&api, ns, "job-data")?;
+        assert!(claim().is_some(), "still waiting for CSI unpublish");
+        api.finish_pod_deletion("worker", ns, "job", &uid, true, false);
+        reconcile_claim(&api, ns, "job-data")?;
+        assert!(claim().is_none(), "PVC and Pod finalizers are waiting on each other");
+        gc::foreground(&api, ns, "|pods|job")?;
+        assert!(api.get_object("", "pods", ns, "job").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn stopped_pod_with_an_explicit_reference_still_protects_its_claim() -> anyhow::Result<()> {
+        let api = open(None);
+        let ns = "default";
+        let pvc = claim(&api, "", "1Gi");
+        let explicit = api.create_object("", "pods", Some(ns), json!({
+            "metadata":{"name":"other","finalizers":["example.org/hold"]},
+            "spec":{"nodeName":"worker","containers":[{"name":"app","image":"busybox"}],
+                "volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"data"}}]}
+        }))?;
+        api.delete_named("", "pods", ns, "other")?;
+        api.finish_pod_deletion("worker", ns, "other", &util::uid(&explicit), true, false);
+        assert!(claim_needs_protection(&api, ns, &pvc));
+        Ok(())
     }
 
     #[test]
