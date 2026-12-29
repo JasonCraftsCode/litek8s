@@ -54,6 +54,44 @@ const MAX_RETIRED_ATTEMPTS: usize = 32;
 const TERMINAL_RELEASE_RETRY: Duration = Duration::from_secs(1);
 const EFFECTIVE_SERVICE_ENV: &str = "effective-v1:";
 
+/// Kubelet's default safe sysctls. Pod Security can be privileged, but a
+/// sandbox must still own the namespace affected by every requested write.
+/// The runtime's kernel (possibly inside a VM) determines isolation.
+fn sandbox_sysctls(pod: &Value, release: &str) -> Result<Vec<(String, String)>, String> {
+    let Some(entries) = pod.pointer("/spec/securityContext/sysctls").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let kernel = release.split_once('.').and_then(|(major, rest)| {
+        let minor = rest.split(['.', '-', '+']).next()?;
+        Some((major.parse::<u32>().ok()?, minor.parse::<u32>().ok()?))
+    });
+    let mut allowed = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let raw = s(entry, "/name");
+        // Safe names have no embedded separators. Mixed notation can name
+        // a different key, so only normalize an entirely slash-separated path.
+        let key = if raw.contains('.') { raw.to_owned() } else { raw.replace('/', ".") };
+        let minimum = match key.as_str() {
+            "kernel.shm_rmid_forced" | "net.ipv4.ip_local_port_range" | "net.ipv4.tcp_syncookies" |
+            "net.ipv4.ping_group_range" | "net.ipv4.ip_unprivileged_port_start" => None,
+            "net.ipv4.ip_local_reserved_ports" => Some((3, 16)),
+            "net.ipv4.tcp_keepalive_time" | "net.ipv4.tcp_keepalive_intvl" | "net.ipv4.tcp_keepalive_probes" => Some((4, 5)),
+            "net.ipv4.tcp_fin_timeout" | "net.ipv4.tcp_notsent_lowat" => Some((4, 6)),
+            "net.ipv4.tcp_rmem" | "net.ipv4.tcp_wmem" | "net.ipv4.tcp_slow_start_after_idle" => Some((4, 15)),
+            _ => return Err(format!("forbidden sysctl: {key:?} not allowlisted")),
+        };
+        if minimum.is_some_and(|min| kernel.is_none_or(|version| version < min)) {
+            return Err(format!("forbidden sysctl: {key:?} requires a newer known kernel"));
+        }
+        let shared = if key.starts_with("net.") { "hostNetwork" } else { "hostIPC" };
+        if pod["spec"][shared] == true {
+            return Err(format!("forbidden sysctl: {key:?} not allowed with {shared} enabled"));
+        }
+        allowed.push((key, s(entry, "/value").to_string()));
+    }
+    Ok(allowed)
+}
+
 fn runtime_attempt(container: &RuntimeContainer) -> u32 {
     container.labels.get(LABEL_ATTEMPT).and_then(|a| a.parse().ok()).unwrap_or(0)
 }
@@ -1765,6 +1803,19 @@ impl<R: PodRuntime> Worker<R> {
                 return;
             }
         }
+        // Check replacement sandboxes too. Leave running sandboxes alone
+        // during adoption and allow normal teardown of older Pods.
+        let sysctls = if self.sandbox.is_none() {
+            match sandbox_sysctls(&self.pod, s(&self.node, "/status/nodeInfo/kernelVersion")) {
+                Ok(sysctls) => sysctls,
+                Err(message) => {
+                    self.failed = Some(("SysctlForbidden".into(), message));
+                    return;
+                }
+            }
+        } else {
+            Vec::new()
+        };
         if self.untrusted() {
             let guarded = self.agent.runtime().scheme() == "crun"
                 && self.agent.netpol().is_some_and(|policy| policy.guard_ready(&self.uid))
@@ -1885,7 +1936,7 @@ impl<R: PodRuntime> Worker<R> {
             }
         }
         if self.sandbox.is_none() {
-            match self.run_sandbox(runtime_handler, shared_vm).await {
+            match self.run_sandbox(runtime_handler, shared_vm, sysctls).await {
                 Ok(sb) => self.sandbox = Some(sb),
                 Err(error) => {
                     self.failed_sandbox(error).await;
@@ -2193,7 +2244,9 @@ impl<R: PodRuntime> Worker<R> {
         Ok(())
     }
 
-    async fn run_sandbox(&mut self, runtime_handler: String, shared_vm: Option<super::runtime::SharedVmSpec>) -> anyhow::Result<SandboxInfo> {
+    async fn run_sandbox(
+        &mut self, runtime_handler: String, shared_vm: Option<super::runtime::SharedVmSpec>, sysctls: Vec<(String, String)>,
+    ) -> anyhow::Result<SandboxInfo> {
         let mut labels = self.labels();
         labels.insert(LABEL_ROLE.into(), "sandbox".into());
         labels.insert(LABEL_RUNTIME_HANDLER.into(), runtime_handler.clone());
@@ -2321,15 +2374,7 @@ impl<R: PodRuntime> Worker<R> {
             mounts,
             filesystem_group,
             guest_memory_volumes,
-            sysctls: self
-                .pod
-                .pointer("/spec/securityContext/sysctls")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(|kv| (s(kv, "/name").to_string(), s(kv, "/value").to_string()))
-                .filter(|(k, _)| !k.is_empty())
-                .collect(),
+            sysctls,
         };
         let reservation = if let Some(group) = &spec.shared_vm {
             let link = self.agent.link().context("disconnected from the API server")?;
@@ -6234,6 +6279,67 @@ mod tests {
                 (policy == "Strict").then_some("SupplementalGroupsPolicyNotSupported"));
         }
         Ok(())
+    }
+
+    #[test]
+    fn sandbox_sysctls_require_kernel_support_and_validate_the_whole_list() {
+        let mut pod = json!({"spec": {"securityContext": {"sysctls": [
+            {"name": "kernel/shm_rmid_forced", "value": "1"}, {"name": "net.ipv4.tcp_syncookies", "value": "42"}
+        ]}}});
+        assert_eq!(sandbox_sysctls(&pod, "").unwrap()[0], ("kernel.shm_rmid_forced".into(), "1".into()));
+        for (key, old, minimum) in [
+            ("ip_local_reserved_ports", "3.15.12", "3.16.0"),
+            ("tcp_keepalive_intvl", "4.4", "4.5-rc1"),
+            ("tcp_fin_timeout", "4.5", "4.6.0"),
+            ("tcp_notsent_lowat", "4.5", "4.6"),
+            ("tcp_slow_start_after_idle", "4.14.31", "4.15.0"),
+            ("tcp_rmem", "4.9", "4.15"),
+        ] {
+            pod["spec"]["securityContext"]["sysctls"][1]["name"] = json!(format!("net/ipv4/{key}"));
+            for release in ["", "unknown", old] {
+                assert!(sandbox_sysctls(&pod, release).is_err(), "{key} on {release}");
+            }
+            for release in [minimum, "6.17.5-300.fc43.x86_64"] {
+                assert_eq!(sandbox_sysctls(&pod, release).unwrap()[1], (format!("net.ipv4.{key}"), "42".into()));
+            }
+        }
+        for key in ["kernel.msgmax", "net.ipv4/tcp_syncookies", "net/ipv4.tcp_syncookies"] {
+            pod["spec"]["securityContext"]["sysctls"][1]["name"] = json!(key);
+            assert!(sandbox_sysctls(&pod, "6.17").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn node_admission_rejects_forbidden_sysctls_before_sandbox_creation() {
+        for (key, host_ipc, host_network, accepted) in [
+            ("kernel.msgmax", false, false, false),
+            ("kernel/msgmax", false, false, false),
+            ("kernel.shm_rmid_forced", true, false, false),
+            ("net/ipv4/tcp_syncookies", false, true, false),
+            ("net/ipv4/tcp_syncookies", true, false, true),
+            ("kernel/shm_rmid_forced", false, true, true),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let agent = admission_agent(root.path());
+            let mut frames = agent.install_test_link();
+            let mut pod = lifecycle_pod();
+            pod["spec"]["hostIPC"] = json!(host_ipc);
+            pod["spec"]["hostNetwork"] = json!(host_network);
+            pod["spec"]["securityContext"] = json!({"sysctls": [{"name": key, "value": "1"}]});
+            agent.upsert(pod);
+            let status = wait_for_pod_status(&mut frames, "sysctl admission", |s| s["phase"] != "Pending").await;
+            if accepted {
+                assert_eq!(status["phase"], "Running", "{key}");
+                assert_eq!(agent.runtime().sandboxes.lock().unwrap()[0].sysctls, [(key.replace('/', "."), "1".into())]);
+            } else {
+                assert_eq!(status["phase"], "Failed", "{key}");
+                assert_eq!(status["reason"], "SysctlForbidden");
+                assert!(agent.runtime().sandboxes.lock().unwrap().is_empty());
+                assert!(agent.runtime().create_calls.lock().unwrap().is_empty());
+            }
+            agent.tell("pod-1", PodMsg::Delete { force: false });
+            until("worker cleanup", || !agent.has_worker("pod-1")).await;
+        }
     }
 
     #[tokio::test]
