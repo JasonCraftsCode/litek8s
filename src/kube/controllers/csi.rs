@@ -363,6 +363,33 @@ pub(super) fn has_pending_assignment(claim: &Value) -> bool {
     reservations(claim).any(|(_, claim_uid, expires)| claim_uid == uid && expires > now)
 }
 
+/// The reservation covers the gap before nodeName and VOLUME_ASSIGNMENT
+/// commit together. Once that exact Pod and claim UID pair is visible,
+/// scheduled-Pod and publication protection take over. Leaving the hold
+/// until expiry can outlive a short-lived workload and its provisioner.
+fn retire_observed_assignments(api: &ApiState, claim: &Value, pods: &[Value]) -> Result<(), ApiError> {
+    let record = reservation_annotation(claim);
+    if record.is_empty() {
+        return Ok(());
+    }
+    let name = s(claim, "/metadata/name");
+    let uid = s(claim, "/metadata/uid");
+    let observed: BTreeSet<_> = pods.iter()
+        .filter(|pod| assigned_consumer(pod, name) && assignment_covers(pod, name, uid))
+        .map(|pod| s(pod, "/metadata/uid"))
+        .collect();
+    let pending = reservations(claim)
+        .filter(|(pod, reserved, _)| *reserved != uid || !observed.contains(pod))
+        .map(|(pod, reserved, expiry)| format!("{pod}={reserved}@{expiry}"))
+        .collect::<Vec<_>>().join(",");
+    if pending != record {
+        let mut updated = claim.clone();
+        restore_claim_reservations(&pending, &mut updated);
+        api.update_object("", "persistentvolumeclaims", updated)?;
+    }
+    Ok(())
+}
+
 /// Commit a short pending hold before assigning the Pod. The ordinary
 /// scheduled-Pod check takes over once the Pod write is observed. If the
 /// request fails or the leader crashes, the pending hold expires.
@@ -1445,6 +1472,9 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
             return Err(error);
         }
     }
+    if bound && let Some(claim) = &claim {
+        retire_observed_assignments(api, claim, &pods)?;
+    }
     Ok(None)
 }
 
@@ -2088,6 +2118,29 @@ mod tests {
             assert_eq!(validate_resize(&api, &unsupported, &reduced),
                 Err("CSI expansion requires a writable ReadWriteOnce or ReadWriteOncePod filesystem"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn observed_assignment_releases_only_its_own_pending_hold() -> anyhow::Result<()> {
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.test_enable_csi();
+        let (claim, pv) = claim_and_volume(&api, "ReadWriteOnce")?;
+        bind(&api, &claim, pv)?;
+        let get = || api.get_object("", "persistentvolumeclaims", "default", "data").unwrap();
+        reserve_claim(&api, "default", "data", &json!({"metadata":{"uid":"in-flight"}}), true)?;
+        let pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata":{"name":"work"},
+            "spec":{"nodeName":"worker","containers":[{"name":"app","image":"busybox"}],
+                "volumes":[{"name":"input","persistentVolumeClaim":{"claimName":"data"}}]}
+        }))?;
+        assert!(assignment_covers(&pod, "data", &util::uid(&claim)));
+        assert_eq!(reservations(&get()).count(), 2);
+        reconcile_volume(&api, "disk")?;
+        let current = get();
+        assert_eq!(reservations(&current).map(|r| r.0).collect::<Vec<_>>(), ["in-flight"]);
+        assert!(claim_protected(&current));
+        assert!(has_pending_assignment(&current));
         Ok(())
     }
 
