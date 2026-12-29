@@ -1941,8 +1941,16 @@ fn service_update(api: &ApiState, ns: &str, name: &str, bundled: bool) -> Messag
 /// Keep fallback candidates separate from ready addresses for health checks
 /// and agents that do not know about terminating endpoints.
 pub(super) fn bundled_endpoints<'a>(api: &ApiState, ns: &str, name: &str, slices: impl Iterator<Item = &'a Value>) -> Option<Value> {
+    let mut slices = slices.filter(|slice| slice["addressType"] == "IPv4").peekable();
+    if slices.peek().is_none() {
+        // Legacy Endpoints do not carry serving or terminating conditions.
+        return api.get_object("", "endpoints", ns, name).map(|ep| json!({"subsets": ep["subsets"]}));
+    }
+    // The headless marker is presence-based and commonly empty. Do not
+    // resurrect excluded backends via the legacy Endpoints fallback.
+    let slices = slices.filter(|slice| slice["metadata"]["labels"].get("service.kubernetes.io/headless").is_none());
     let mut fallback = Vec::new();
-    let subsets: Vec<_> = slices.filter(|slice| slice["addressType"] == "IPv4").map(|slice| {
+    let subsets: Vec<_> = slices.map(|slice| {
         let mut ready = Vec::new();
         let mut draining = Vec::new();
         for endpoint in slice["endpoints"].as_array().into_iter().flatten() {
@@ -1964,8 +1972,7 @@ pub(super) fn bundled_endpoints<'a>(api: &ApiState, ns: &str, name: &str, slices
         json!({"addresses": ready, "ports": slice["ports"]})
     }).collect();
     if subsets.is_empty() {
-        // Legacy Endpoints do not carry serving or terminating conditions.
-        return api.get_object("", "endpoints", ns, name).map(|ep| json!({"subsets": ep["subsets"]}));
+        return None;
     }
     let mut endpoints = json!({"subsets": subsets});
     if !fallback.is_empty() {
@@ -3459,6 +3466,23 @@ mod tests {
         server.abort();
     }
 
+    #[test]
+    fn headless_slices_neither_override_other_slices_nor_reactivate_legacy_endpoints() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.create_object("", "endpoints", Some("default"), json!({
+            "metadata":{"name":"web"}, "subsets":[{"addresses":[{"ip":"10.42.1.9"}],"ports":[{"port":80}]}]
+        })).unwrap();
+        let hidden = json!({"addressType":"IPv4", "metadata":{"labels":{"service.kubernetes.io/headless":""}},
+            "endpoints":[{"addresses":["10.42.1.8"]}]});
+        let visible = json!({"addressType":"IPv4","endpoints":[{"addresses":["10.42.1.7"]}]});
+        let resolve = |slices: &[Value]| bundled_endpoints(&api, "default", "web", slices.iter());
+        assert_eq!(resolve(&[]).unwrap()["subsets"][0]["addresses"][0]["ip"], "10.42.1.9");
+        assert!(resolve(std::slice::from_ref(&hidden)).is_none());
+        let active = resolve(&[hidden, visible]).unwrap();
+        assert_eq!(active["subsets"].as_array().unwrap().len(), 1);
+        assert_eq!(active["subsets"][0]["addresses"][0]["ip"], "10.42.1.7");
+    }
+
     #[tokio::test]
     async fn bundled_service_updates_follow_slice_changes_after_wal_replay() {
         let data = tempfile::tempdir().unwrap();
@@ -3495,6 +3519,13 @@ mod tests {
                 }
             }
             assert!(synced);
+            slice["metadata"]["labels"]["service.kubernetes.io/headless"] = json!("");
+            slice = api.update_object("discovery.k8s.io", "endpointslices", slice).unwrap();
+            assert!(matches!(rx.recv().await, Some(Frame::Control(Message::ServiceUpdate { name, endpoints: None, .. })) if name == "web"));
+            slice["metadata"]["labels"].as_object_mut().unwrap().remove("service.kubernetes.io/headless");
+            slice = api.update_object("discovery.k8s.io", "endpointslices", slice).unwrap();
+            assert!(matches!(rx.recv().await, Some(Frame::Control(Message::ServiceUpdate { name, endpoints: Some(endpoints), .. }))
+                if name == "web" && endpoints["subsets"][0]["addresses"] == expected));
             slice["metadata"]["labels"]["kubernetes.io/service-name"] = json!("other");
             api.update_object("discovery.k8s.io", "endpointslices", slice).unwrap();
             assert!(matches!(rx.recv().await, Some(Frame::Control(Message::ServiceUpdate { name, endpoints: None, .. })) if name == "web"));
