@@ -2076,7 +2076,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | E09 1203 a0e9e2b0 | `/var/tmp/lk1203-a0.OEV8UEzl/CONTENTS.sha256` | `2143aade1055321b8d372928dda51713a4d50214384f581627c809408d9dc2b3` |
 | E09 1197 a0e9e2b0 | `/var/tmp/lk13a-e09-1197.fiPtFACr/CONTENTS.sha256` | `931cf955439ce2d37423993d5ae9bb390ede30d8a2b1101505dcd3e2385aaee4` |
 
-### Checkpoint
+### Ninth checkpoint
 
 **965 distinct cases have passed across litek8s revisions.** This round
 added no upstream passes. Of 217 campaign passes, 113 overlap
@@ -2098,8 +2098,177 @@ five. Only 1203 and 1197 ran on `a0e9e2b0`, leaving 2,742 cases
 unverified on that build. The eleven H03 storage controls leave the
 original skips open.
 
-**Next run** is 343 alone when the idle gate passes. Otherwise check
-the token delivery paths for 1217–1219 with an actual mount, including
-secrets-only delivery and the negative control without a CSIDriver.
-Keep the unmodified mock failures and 1011 open. Defer earlier passes,
-the full inventory and the separate 462-case gate to final verification.
+## 2026-12-29 · CSI workload credentials and class protection
+
+The first Fedora idle check for 343 exited 2. One other guest used
+2.818 CPUs. The host had 24.096 idle CPUs against a minimum of 26.6.
+CPU pressure reached 0.52% against the 0.1% limit. No fixture started.
+After teardown there were no active guests, builds or tests.
+The second check measured 26.608 idle CPUs and 1.97% CPU pressure.
+It exited 2. Neither gate counts as a test attempt.
+
+### CSI token delivery
+
+Each v1.37.3 selection used one ID, one worker and seed 137003.
+Exits are the driver and `--check-live`. The [upstream test](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_service_account_token.go#L37-L103)
+waits for Pod startup before [checking publish fields](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/base.go#L995-L1061).
+The key is `csi.storage.k8s.io/serviceAccount.tokens`. The two positive
+cases request 600 seconds. The negative case omits the CSIDriver object.
+
+| Build | ID | Observation | Exits |
+| --- | --- | --- | --- |
+| Stock v1.37.3 | 1217 | Three publishes with the key only in secrets. | 0 / 0 |
+| Stock v1.37.3 | 1218 | Three publishes with the key only in volume context. | 0 / 0 |
+| Stock v1.37.3 | 1219 | One publish without the key. | 0 / 0 |
+| `a0e9e2b0` | 1217 | No key in 149 logged publishes. No independent capture of secrets. | 1 / 1 |
+| `a0e9e2b0` | 1218 | No key in 104 logged publish contexts. The mock omitted the secrets map. | 1 / 1 |
+| `a0e9e2b0` | 1219 | No key in 148 logged publishes, as expected. | 1 / 1 |
+| `8f949a59` | 1217 | Key only in secrets in all 148 logged publishes. | 1 / 1 |
+| `8f949a59` | 1218 | Key in all 112 logged publish contexts. Secrets omitted from the logs. | 1 / 1 |
+| `8f949a59` | 1219 | No key in 150 logged publish contexts. Secrets omitted from the logs. | 1 / 1 |
+
+All six litek8s attempts registered and attached. Each timed out after
+300 seconds at line 86 with the Pod Pending. The driver saw a mount,
+but the node saw only a directory. The [mock deployment](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/testing-manifests/storage-csi/mock/csi-mock-driver.yaml#L86-L107)
+omits bidirectional propagation. Retain the node mount check to keep
+workloads from writing into an empty host directory. Revisit these
+three failures when a real publication is visible on the node. No
+stage log showed the key. The successful calls on Pending Pods are
+setup retries and cannot establish periodic renewal.
+
+The fixed 1217 auxiliary check lacked a separate dry-run file. Catalog
+selection and JUnit were checked independently. One 1219 setup lacked
+a verification script and stopped before selection. A fresh fixture
+ran the case once. For 1217 and 1218 residual driver sockets failed
+post-run guest checks on both builds. API cleanup and teardown completed.
+
+### Real CSI token rotation
+
+Separate E-CSI controls used `hostpath.csi.k8s.io` on lk2. Each used
+a fresh RWO claim, a bound PV, an actual ext4 mount and a successful
+file write and read. The dedicated ServiceAccount had no role grants
+or automatic token mount. The API retained the test audience, distinct
+from the API audience, the 600-second lifetime and the requested delivery
+mode. A transparent guest relay checked field presence. The rotation
+check compared values in memory. No token values were retained.
+
+| Build | Driver setting | Stage calls | Publishes | Key in secrets | Key in context | Exit |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `a0e9e2b0` | No requests | 1 | 1 | 0 | 0 | 0 |
+| `a0e9e2b0` | Secrets | 1 | 1 | 0 | 0 | 1 |
+| `a0e9e2b0` | Context | 1 | 1 | 0 | 0 | 1 |
+| `8f949a59` | No requests | 1 | 1 | 0 | 0 | 0 |
+| `8f949a59` | Secrets | 1 | 2 | 2 | 0 | 0 |
+| `8f949a59` | Context | 1 | 1 | 0 | 1 | 0 |
+
+No stage request carried the key. Over 75 seconds the baseline secrets
+case never republished. The fixed driver received a changed token after
+60.019 seconds with the same Pod, container, mount and file. The policy
+and socket were restored. Workload mounts and storage objects were
+removed. Empty parent directories remained until guest disposal. The
+negative control kept the driver registered without token requests.
+These checks establish real delivery and renewal separately from the
+three mock tests.
+
+### VolumeAttributesClass protection
+
+The [block and filesystem tests](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/volume_modify.go#L276-L385)
+require protection at creation, through claim modification and while
+a retained PV references the class. The [per-test driver](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/drivers/csi.go#L291-L306)
+uses hostpath 1.17.1 with ControllerModifyVolume, provisioner 6.3.0
+and resizer 2.2.0. Both sidecars enabled VolumeAttributesClass.
+Each attempt ran separately on the E-CSI fixture.
+
+| Build | ID | Observation | Exits |
+| --- | --- | --- | --- |
+| `a0e9e2b0` | 1276 | Block PV provisioned. Both classes lacked protection. Failed at line 288 before Pod creation. | 1 / 1 |
+| `a0e9e2b0` | 1321 | Filesystem PV bound. Same failure at line 288. | 1 / 1 |
+| `37fb0b32` | 1276 | Both classes protected on create. Pod used device `7:0` at `/mnt/volume1`. Modification and retention passed. | 0 / 0 |
+| `37fb0b32` | 1321 | Both classes protected on create. The Pod mounted the filesystem. Modification and retention passed. | 0 / 0 |
+
+In each retest the PVC moved through InProgress to the requested class.
+The class survived PVC deletion and PV retention, then disappeared after
+PV deletion. The live checker, strict validation, fixture checks and
+teardown all passed. No test volumes, attachments or classes remained.
+Inert driver sockets remained until guest disposal. Move 1276 and 1321
+from H01 to E37 and E38 respectively. Both exact selections passed
+offline validation before and after promotion.
+
+Independent API controls used a Pending PVC and an unbound Retain PV
+without a workload. On `a0e9e2b0` both classes were gone after five
+seconds with the references still present. On `37fb0b32` the launcher
+first failed a permission check. On a fresh fixture both classes stayed
+terminating with the finalizer after five seconds. GET returned 404
+within 5.5 seconds of removing each reference. Both controls exited 0.
+
+### Shipping assessment
+
+- `05d57188` applies [request validation](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/apis/storage/validation/validation.go#L559-L582) at admission and before issuance. The regression accepted duplicate default audiences. Ship to prevent ambiguous delivery. Low risk for valid drivers. Older invalid settings can now block publication.
+- `773631e1` supplies [Pod credentials](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/csi/csi_mounter.go#L363-L421) to the selected publish field for persistent and inline filesystems. Three regressions exposed missing tokens and a spoofed attribute reaching stage. Ship for authenticated mounts. Moderate risk because legacy volume context can appear in driver logs. [Limit driver administration](../kubernetes-integrations.md) and prefer secrets. Upgrade both server and agent.
+- `8f949a59` renews only existing filesystem publications for drivers requesting republication. Two regressions exposed the ignored flag. Ship to avoid credential expiry on long-running Pods. Moderate risk from driver latency and extra calls. Drivers must handle repeated publishes on the same mount. On failure retain the publication and retry after ten seconds.
+- `37fb0b32` protects [all class references](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/controller/volume/vacprotection/vac_protection_controller.go#L428-L453). The create regression lacked the finalizer. Ship to keep the class available through modification and PV retention. Moderate risk from delayed deletion and periodic scans while blocked. Check stale references before removing retained volumes.
+
+All 146 focused Rust tests passed together on the final tree. Linux
+passed eight targeted tests on `8f949a59` and ten on `37fb0b32`,
+including both class regressions. No full suite ran.
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `a0e9e2b0` | `0e4bed9d9a508584d3bc8d5fd51c1a80b2756423` | `f9789c091d78b653e4dd3aca363ebe7738deba90ae0f965dcc9f94ca40d09c40` |
+| `8f949a59` | `880d7e67740506de151449fa18f377426f234ae3` | `1d84ce69321cecb76bd0e6ab8e818aaf78f0166ca3f7475e3201ab61756bba44` |
+| `37fb0b32` | `6a853776ebc5abb482855b29cbf4348d8476ab1c` | `730e0c23dcbef948ccc91c32bbc867bd34887f8def5e8426a21d690753beb3ab` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| B06 343 | `/var/tmp/lk-r9-b06.jgdm3Cxo/CONTENTS.sha256` | `2d0c5579d6925a4d39a814f2394a66602f5812ecfe507ec3073bae82a6235a1d` |
+| Stock 1217–1219 | `/var/tmp/lk-stock-token.JtBLJBKF/CONTENTS.sha256` | `f41b9d90cfc1984263e4c175bcf3d0fcf421d7793e55e8bbdd997a6f7ebfcac2` |
+| E06 1217 a0e9e2b0 | `/var/tmp/lk1217.bllzu4By/CONTENTS.sha256` | `2736dd70a5221c976d98f9ba0a87ecd031a3707dc102234af793b40fb00cd98b` |
+| E09 1218 a0e9e2b0 | `/var/tmp/lk13a-r9-1218.7rv8ilIb/CONTENTS.sha256` | `c5478534ea3c3b9e1034375f6e64ec221c103e20ce6af93882ad5c038a6635fd` |
+| E06 1219 a0e9e2b0 | `/var/tmp/lk-1219.IBdXKTRn/CONTENTS.sha256` | `8a691fb0ba921155cb9c6d5edd2ed22fc7fe700a7b6358d00dc785e9b80b3efb` |
+| E-CSI a0e9e2b0 | `/var/tmp/lkidentity.3imdfmR5/CONTENTS.sha256` | `c5e3e42c49d3fbd1b07c0b7a887ed504cefb7ad8a883c8014953fb91f92f5066` |
+| Linux 8f949a59 | `/var/tmp/lk-8f949a59-unit.bNYc3T6P/CONTENTS.sha256` | `2fe930663289985a8329a9363ab273cf7c97b7aac7c6e233a543032df16210fc` |
+| PGO 8f949a59 | `/var/tmp/lk13a-8f949a59.3McYlaRJ/CONTENTS.sha256` | `700e88e1b9c54ea581c9923bf623911d0d6c8f0a60a933305e1b2c82828d36f9` |
+| E06 1217 8f949a59 | `/var/tmp/lk1217-fixed.AD6aC8Ph/CONTENTS.sha256` | `16133fd06b15c461a1dc2dc4769731dbfe61f9487e21c91a8fb28ef577edd687` |
+| E09 1218 8f949a59 | `/var/tmp/lk13a-8f949a59-1218.FDgToUV9/CONTENTS.sha256` | `60d7e5231536bb1ff636e626e8fbdf734bd2e0f976c0ab9d8b0779a45e2623d6` |
+| E06 1219 8f949a59 | `/var/tmp/lk-1219-8f949a59.lHaazd3Q/CONTENTS.sha256` | `e830e7b09d915bf8017027913f939c82af0807572f3c6bb2b5265e9b5de6068e` |
+| E-CSI 8f949a59 | `/var/tmp/lkidentity-8f.wtTu86Td/CONTENTS.sha256` | `83398f3083814a81d0cbb39ca5968baae6a52684c8f66a436d928c928db5e4d8` |
+| VAC a0e9e2b0 | `/var/tmp/lk-vac-a0.gbHSIJj3/CONTENTS.sha256` | `72aeb52f296e0b1bde256f5fe267e2d4b73cdd2ee8653e1fc202e7f511e70406` |
+| H01 1276 a0e9e2b0 | `/var/tmp/lk-1276-a0.poj5GIoh/CONTENTS.sha256` | `d94cd00b34e9626abad2314a8a3886969b8c97c5f56f7a87a380ef918624f1a1` |
+| H01 1321 a0e9e2b0 | `/var/tmp/lk1321.RRFLyae9/CONTENTS.sha256` | `0f13f5448d6d79bfbd7736aadcc20d2c4f2cd8f8e03c84d4706c13adefdecd44` |
+| Linux 37fb0b32 | `/var/tmp/lk-37fb0b32-unit.tRLuHhzZ/CONTENTS.sha256` | `07fe162fc3daaaa9f50f8b200d8b2788000a1582fd4d0bce68b8bec825b5a056` |
+| PGO 37fb0b32 | `/var/tmp/lk13a-37fb0b32.KsjliXy7/CONTENTS.sha256` | `f75e92182697e2dd7725f4fb0bea2fad9b917de1e1abbac40467a016ec24e2c2` |
+| VAC 37fb0b32 | `/var/tmp/lk-vac-37.hz6Q6JMs/CONTENTS.sha256` | `61622c1b739b8039efee8cf1c528a7b6c1543eb74343c4421e1786b8f5227b26` |
+| H01 1276 37fb0b32 | `/var/tmp/lk13a-37fb0b32-1276.Rp4k6SoG/CONTENTS.sha256` | `8a6e343c4198184e8de63f51f7f82367e489fa4fc90b87ec425ea84a94aac092` |
+| H01 1321 37fb0b32 | `/var/tmp/lk1321-37.VAkgAkht/CONTENTS.sha256` | `f2a60b1138326d16eeb7d8b0d19841b1c21f7a41ecc20199fc1d124776b5d3b4` |
+| B06 343 37fb0b32 | `/var/tmp/lk-r9-343.GzhYkXtB/CONTENTS.sha256` | `b7878d645b8c8f283142b5cb633bca4fb1653dafbce6d6c287e5f849164240dd` |
+
+### Checkpoint
+
+**967 distinct cases have passed across litek8s revisions.** The two
+new passes are 1276 and 1321. Of 219 campaign passes, 113 overlap
+the 861 credited [historical passes](../../compat/NONCONFORMANCE.md).
+
+| Scope | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 821 | 352 | 1,173 |
+| Extended | 146 | 155 | 301 |
+| Planned subtotal | 967 | 507 | 1,474 |
+| Review | 0 | 1,270 | 1,270 |
+
+The planned P0 queue has 33 failures without a pass, 12 bundled and
+21 extended. No planned P0 skips remain without a pass. Review has
+16 P0 failures and 78 P0 skips. No release exclusions have been accepted.
+Only 1276 and 1321 ran upstream on `37fb0b32`. The other 2,742 cases
+remain unverified on that build.
+
+**Next run** is 343 alone when Fedora meets the idle thresholds.
+Otherwise investigate changes to CSI attachment requirements in
+1176 and 1181. Keep 1217–1219 open until the node sees the mock mount.
+Reserve previous passes, the full inventory and the 462-case gate
+for final verification.

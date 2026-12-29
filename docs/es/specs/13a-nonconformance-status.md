@@ -2215,7 +2215,7 @@ El SHA-256 del proceso auxiliar independiente fue
 | E09 1203 a0e9e2b0 | `/var/tmp/lk1203-a0.OEV8UEzl/CONTENTS.sha256` | `2143aade1055321b8d372928dda51713a4d50214384f581627c809408d9dc2b3` |
 | E09 1197 a0e9e2b0 | `/var/tmp/lk13a-e09-1197.fiPtFACr/CONTENTS.sha256` | `931cf955439ce2d37423993d5ae9bb390ede30d8a2b1101505dcd3e2385aaee4` |
 
-### Punto de control
+### Noveno punto de control
 
 **965 casos distintos han pasado entre revisiones de litek8s.** Esta
 ronda no añadió éxitos en las pruebas originales. De los 217 éxitos de
@@ -2239,9 +2239,190 @@ pasaron en Kubernetes estándar. En `a0e9e2b0` solo se ejecutaron 1203
 y 1197. Quedan 2742 casos sin verificar en esa compilación. Los once
 controles de almacenamiento H03 mantienen abiertas las omisiones originales.
 
-La **siguiente ejecución** es 343 por separado cuando se cumpla el
-requisito de inactividad. En caso contrario, verificar la entrega de
-tokens en 1217–1219 con un montaje real, incluida la entrega exclusiva
-en secretos y el control sin CSIDriver. Mantener abiertos los fallos
-del controlador simulado y 1011. Reservar los éxitos anteriores, el
-inventario completo y las 462 pruebas de conformidad para el final.
+## 2026-12-29 · Credenciales de cargas CSI y protección de clases
+
+La primera comprobación de inactividad de Fedora para 343 terminó con
+código 2. Otra máquina virtual usaba 2,818 CPU. Había 24,096 CPU libres
+frente al mínimo de 26,6. La presión de CPU llegó al 0,52 % frente al
+límite del 0,1 %. No se inició el entorno de prueba.
+Tras el desmontaje ya no había máquinas virtuales, compilaciones ni
+pruebas activas. La segunda comprobación registró 26,608 CPU libres y
+presión de CPU del 1,97 %. Terminó con código 2. Ninguna comprobación
+cuenta como intento de la prueba.
+
+### Entrega de tokens CSI
+
+Cada selección de v1.37.3 usó un ID, un ejecutor y la semilla 137003.
+Los códigos corresponden al ejecutor y a `--check-live`. La [prueba original](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_service_account_token.go#L37-L103)
+espera el arranque del Pod antes de [verificar los campos de publicación](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/base.go#L995-L1061).
+La clave es `csi.storage.k8s.io/serviceAccount.tokens`. Los dos casos
+positivos solicitan 600 segundos. El negativo omite el objeto CSIDriver.
+
+| Compilación | ID | Observación | Códigos |
+| --- | --- | --- | --- |
+| Estándar v1.37.3 | 1217 | Tres publicaciones con la clave solo en secretos. | 0 / 0 |
+| Estándar v1.37.3 | 1218 | Tres publicaciones con la clave solo en el contexto del volumen. | 0 / 0 |
+| Estándar v1.37.3 | 1219 | Una publicación sin la clave. | 0 / 0 |
+| `a0e9e2b0` | 1217 | Sin clave en 149 publicaciones registradas. Sin captura independiente de los secretos. | 1 / 1 |
+| `a0e9e2b0` | 1218 | Sin clave en 104 contextos de publicación registrados. El simulador omitió el mapa de secretos. | 1 / 1 |
+| `a0e9e2b0` | 1219 | Sin clave en 148 publicaciones registradas, como se esperaba. | 1 / 1 |
+| `8f949a59` | 1217 | Clave solo en secretos en las 148 publicaciones registradas. | 1 / 1 |
+| `8f949a59` | 1218 | Clave en los 112 contextos de publicación registrados. Los registros omitieron los secretos. | 1 / 1 |
+| `8f949a59` | 1219 | Sin clave en 150 contextos de publicación registrados. Los registros omitieron los secretos. | 1 / 1 |
+
+En los seis intentos de litek8s funcionaron el registro y la conexión.
+Todos agotaron 300 segundos en la línea 86 con el Pod en Pending. El
+controlador veía el montaje y el nodo solo veía un directorio. El
+[despliegue simulado](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/testing-manifests/storage-csi/mock/csi-mock-driver.yaml#L86-L107)
+omite la propagación bidireccional. Se mantiene la comprobación del
+montaje en el nodo para evitar escrituras en un directorio vacío del
+host. Repetir estos tres casos cuando el nodo vea la publicación real.
+Ningún registro de preparación mostró la clave. Los reintentos durante
+el arranque del Pod no demuestran la renovación periódica.
+
+En 1217 con la corrección faltó un archivo de simulación para una
+verificación auxiliar. Se comprobaron el catálogo y JUnit por separado.
+Un entorno de 1219 carecía de un script de verificación y se detuvo
+antes de la selección. Se ejecutó el caso una vez en un entorno nuevo.
+En 1217 y 1218 los sockets residuales hicieron fallar las comprobaciones
+posteriores en ambas compilaciones. La limpieza de la API y el desmontaje
+terminaron correctamente.
+
+### Rotación de tokens con CSI real
+
+Los controles E-CSI independientes usaron `hostpath.csi.k8s.io` en lk2.
+Cada uno usó un PVC RWO nuevo, un PV vinculado y un montaje ext4 real.
+La escritura y lectura de un archivo funcionaron. La ServiceAccount
+dedicada no tenía roles asignados ni montaje automático de tokens.
+La API conservó el destinatario de prueba, distinto al de la API,
+los 600 segundos de vigencia y el modo de entrega solicitado. Un
+intermediario transparente en la máquina virtual comprobó la presencia
+de los campos. La rotación se verificó en memoria sin guardar los tokens.
+
+| Compilación | Configuración | Preparaciones | Publicaciones | Clave en secretos | Clave en contexto | Código |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `a0e9e2b0` | Sin solicitudes | 1 | 1 | 0 | 0 | 0 |
+| `a0e9e2b0` | Secretos | 1 | 1 | 0 | 0 | 1 |
+| `a0e9e2b0` | Contexto | 1 | 1 | 0 | 0 | 1 |
+| `8f949a59` | Sin solicitudes | 1 | 1 | 0 | 0 | 0 |
+| `8f949a59` | Secretos | 1 | 2 | 2 | 0 | 0 |
+| `8f949a59` | Contexto | 1 | 1 | 0 | 1 | 0 |
+
+Ninguna preparación llevó la clave. En 75 segundos el caso de secretos
+inicial no repitió la publicación. Con la corrección, el controlador
+recibió un token distinto tras 60,019 segundos con el mismo Pod,
+contenedor, montaje y archivo. Se restauraron la política y el socket.
+Se eliminaron los montajes de la carga y los objetos de almacenamiento.
+Quedaron directorios vacíos hasta eliminar las máquinas virtuales.
+El control negativo conservó el controlador registrado sin solicitudes
+de tokens. Estas comprobaciones demuestran la entrega y renovación
+reales por separado de las tres pruebas con el simulador.
+
+### Protección de VolumeAttributesClass
+
+Las [pruebas de bloques y sistemas de archivos](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/volume_modify.go#L276-L385)
+exigen protección desde la creación, durante la modificación del PVC
+y mientras un PV retenido use la clase. El [controlador de cada prueba](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/drivers/csi.go#L291-L306)
+usa hostpath 1.17.1 con ControllerModifyVolume, provisioner 6.3.0
+y resizer 2.2.0. Ambos componentes habilitaron VolumeAttributesClass.
+Cada intento se ejecutó por separado en el entorno E-CSI.
+
+| Compilación | ID | Observación | Códigos |
+| --- | --- | --- | --- |
+| `a0e9e2b0` | 1276 | Se aprovisionó el PV de bloques. Faltó protección en ambas clases. Falló en la línea 288 antes de crear el Pod. | 1 / 1 |
+| `a0e9e2b0` | 1321 | Se vinculó el PV de sistema de archivos. Mismo fallo en la línea 288. | 1 / 1 |
+| `37fb0b32` | 1276 | Ambas clases protegidas al crearlas. El Pod usó el dispositivo `7:0` en `/mnt/volume1`. Pasaron la modificación y la retención. | 0 / 0 |
+| `37fb0b32` | 1321 | Ambas clases protegidas al crearlas. El Pod montó el sistema de archivos. Pasaron la modificación y la retención. | 0 / 0 |
+
+En ambas repeticiones el PVC pasó por InProgress hasta alcanzar la clase
+solicitada. La clase se conservó al eliminar el PVC y retener el PV.
+Desapareció tras eliminar el PV. Pasaron la verificación en vivo, la
+validación estricta, la revisión del entorno y el desmontaje. No quedaron
+volúmenes, conexiones ni clases de prueba. Quedaron sockets inactivos
+hasta eliminar las máquinas virtuales. Se trasladan 1276 y 1321 de H01 a
+E37 y E38 respectivamente. Ambas selecciones exactas pasaron la validación
+sin clúster antes y después del traslado.
+
+Los controles independientes de la API usaron un PVC Pending y un PV
+Retain sin vincular y sin carga. En `a0e9e2b0` ambas clases habían
+desaparecido tras cinco segundos pese a mantenerse las referencias.
+En `37fb0b32` hubo primero un fallo de permisos del lanzador. En un
+entorno nuevo se mantuvieron las dos clases en eliminación con el
+finalizador tras cinco segundos. GET devolvió 404 antes de 5,5 segundos
+tras retirar cada referencia. Ambos controles terminaron con código 0.
+
+### Evaluación para la publicación
+
+- `05d57188` aplica la [validación de solicitudes](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/apis/storage/validation/validation.go#L559-L582) en la admisión y antes de la emisión. La prueba aceptaba destinatarios predeterminados duplicados. Conviene publicarlo para evitar entregas ambiguas. Riesgo bajo para controladores válidos. Una configuración antigua incorrecta puede bloquear la publicación del volumen.
+- `773631e1` entrega las [credenciales del Pod](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/csi/csi_mounter.go#L363-L421) en el campo elegido al publicar sistemas de archivos persistentes e integrados. Tres pruebas detectaron la ausencia de tokens y un atributo suplantado que llegaba a la preparación. Conviene publicarlo para montajes autenticados. Riesgo moderado porque el contexto del volumen puede aparecer en los registros. [Limita la administración de controladores](../kubernetes-integrations.md) y usa secretos de preferencia. Actualiza el servidor y el agente.
+- `8f949a59` renueva las publicaciones existentes de sistemas de archivos solo si lo solicita el controlador. Dos pruebas detectaron que se ignoraba la opción. Conviene publicarlo para evitar que caduquen las credenciales de Pods de larga duración. Riesgo moderado por la latencia y las llamadas adicionales. Los controladores deben admitir publicaciones repetidas del mismo montaje. Si fallan, se conserva la publicación y se reintenta a los diez segundos.
+- `37fb0b32` protege [todas las referencias a la clase](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/controller/volume/vacprotection/vac_protection_controller.go#L428-L453). Faltaba el finalizador en la prueba de creación. Conviene publicarlo para conservar la clase durante la modificación y la retención del PV. Riesgo moderado por la demora al eliminar y las búsquedas periódicas durante el bloqueo. Revisa las referencias obsoletas antes de eliminar volúmenes retenidos.
+
+Pasaron juntas las 146 pruebas específicas de Rust en el árbol final.
+En Linux pasaron ocho pruebas en `8f949a59` y diez en `37fb0b32`,
+incluidas las dos de protección de clases. Se aplazó la batería completa.
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `a0e9e2b0` | `0e4bed9d9a508584d3bc8d5fd51c1a80b2756423` | `f9789c091d78b653e4dd3aca363ebe7738deba90ae0f965dcc9f94ca40d09c40` |
+| `8f949a59` | `880d7e67740506de151449fa18f377426f234ae3` | `1d84ce69321cecb76bd0e6ab8e818aaf78f0166ca3f7475e3201ab61756bba44` |
+| `37fb0b32` | `6a853776ebc5abb482855b29cbf4348d8476ab1c` | `730e0c23dcbef948ccc91c32bbc867bd34887f8def5e8426a21d690753beb3ab` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| B06 343 | `/var/tmp/lk-r9-b06.jgdm3Cxo/CONTENTS.sha256` | `2d0c5579d6925a4d39a814f2394a66602f5812ecfe507ec3073bae82a6235a1d` |
+| Estándar 1217–1219 | `/var/tmp/lk-stock-token.JtBLJBKF/CONTENTS.sha256` | `f41b9d90cfc1984263e4c175bcf3d0fcf421d7793e55e8bbdd997a6f7ebfcac2` |
+| E06 1217 a0e9e2b0 | `/var/tmp/lk1217.bllzu4By/CONTENTS.sha256` | `2736dd70a5221c976d98f9ba0a87ecd031a3707dc102234af793b40fb00cd98b` |
+| E09 1218 a0e9e2b0 | `/var/tmp/lk13a-r9-1218.7rv8ilIb/CONTENTS.sha256` | `c5478534ea3c3b9e1034375f6e64ec221c103e20ce6af93882ad5c038a6635fd` |
+| E06 1219 a0e9e2b0 | `/var/tmp/lk-1219.IBdXKTRn/CONTENTS.sha256` | `8a691fb0ba921155cb9c6d5edd2ed22fc7fe700a7b6358d00dc785e9b80b3efb` |
+| E-CSI a0e9e2b0 | `/var/tmp/lkidentity.3imdfmR5/CONTENTS.sha256` | `c5e3e42c49d3fbd1b07c0b7a887ed504cefb7ad8a883c8014953fb91f92f5066` |
+| Linux 8f949a59 | `/var/tmp/lk-8f949a59-unit.bNYc3T6P/CONTENTS.sha256` | `2fe930663289985a8329a9363ab273cf7c97b7aac7c6e233a543032df16210fc` |
+| PGO 8f949a59 | `/var/tmp/lk13a-8f949a59.3McYlaRJ/CONTENTS.sha256` | `700e88e1b9c54ea581c9923bf623911d0d6c8f0a60a933305e1b2c82828d36f9` |
+| E06 1217 8f949a59 | `/var/tmp/lk1217-fixed.AD6aC8Ph/CONTENTS.sha256` | `16133fd06b15c461a1dc2dc4769731dbfe61f9487e21c91a8fb28ef577edd687` |
+| E09 1218 8f949a59 | `/var/tmp/lk13a-8f949a59-1218.FDgToUV9/CONTENTS.sha256` | `60d7e5231536bb1ff636e626e8fbdf734bd2e0f976c0ab9d8b0779a45e2623d6` |
+| E06 1219 8f949a59 | `/var/tmp/lk-1219-8f949a59.lHaazd3Q/CONTENTS.sha256` | `e830e7b09d915bf8017027913f939c82af0807572f3c6bb2b5265e9b5de6068e` |
+| E-CSI 8f949a59 | `/var/tmp/lkidentity-8f.wtTu86Td/CONTENTS.sha256` | `83398f3083814a81d0cbb39ca5968baae6a52684c8f66a436d928c928db5e4d8` |
+| VAC a0e9e2b0 | `/var/tmp/lk-vac-a0.gbHSIJj3/CONTENTS.sha256` | `72aeb52f296e0b1bde256f5fe267e2d4b73cdd2ee8653e1fc202e7f511e70406` |
+| H01 1276 a0e9e2b0 | `/var/tmp/lk-1276-a0.poj5GIoh/CONTENTS.sha256` | `d94cd00b34e9626abad2314a8a3886969b8c97c5f56f7a87a380ef918624f1a1` |
+| H01 1321 a0e9e2b0 | `/var/tmp/lk1321.RRFLyae9/CONTENTS.sha256` | `0f13f5448d6d79bfbd7736aadcc20d2c4f2cd8f8e03c84d4706c13adefdecd44` |
+| Linux 37fb0b32 | `/var/tmp/lk-37fb0b32-unit.tRLuHhzZ/CONTENTS.sha256` | `07fe162fc3daaaa9f50f8b200d8b2788000a1582fd4d0bce68b8bec825b5a056` |
+| PGO 37fb0b32 | `/var/tmp/lk13a-37fb0b32.KsjliXy7/CONTENTS.sha256` | `f75e92182697e2dd7725f4fb0bea2fad9b917de1e1abbac40467a016ec24e2c2` |
+| VAC 37fb0b32 | `/var/tmp/lk-vac-37.hz6Q6JMs/CONTENTS.sha256` | `61622c1b739b8039efee8cf1c528a7b6c1543eb74343c4421e1786b8f5227b26` |
+| H01 1276 37fb0b32 | `/var/tmp/lk13a-37fb0b32-1276.Rp4k6SoG/CONTENTS.sha256` | `8a6e343c4198184e8de63f51f7f82367e489fa4fc90b87ec425ea84a94aac092` |
+| H01 1321 37fb0b32 | `/var/tmp/lk1321-37.VAkgAkht/CONTENTS.sha256` | `f2a60b1138326d16eeb7d8b0d19841b1c21f7a41ecc20199fc1d124776b5d3b4` |
+| B06 343 37fb0b32 | `/var/tmp/lk-r9-343.GzhYkXtB/CONTENTS.sha256` | `b7878d645b8c8f283142b5cb633bca4fb1653dafbce6d6c287e5f849164240dd` |
+
+### Punto de control
+
+**967 casos distintos han pasado entre revisiones de litek8s.** Los
+dos éxitos nuevos son 1276 y 1321. De los 219 éxitos de la campaña,
+113 coinciden con los 861 [éxitos históricos](../../../compat/NONCONFORMANCE.md)
+acreditados.
+
+| Ámbito | Con éxito | Sin éxito | Total |
+| --- | ---: | ---: | ---: |
+| Integrado | 821 | 352 | 1173 |
+| Ampliado | 146 | 155 | 301 |
+| Subtotal planificado | 967 | 507 | 1474 |
+| Revisión | 0 | 1270 | 1270 |
+
+La cola P0 del plan tiene 33 fallos sin éxito registrado, 12 integrados
+y 21 ampliados. No quedan omisiones P0 del plan sin éxito registrado.
+En revisión hay 16 fallos P0 y 78 omisiones P0. No se ha aceptado
+ninguna exclusión para la publicación. En `37fb0b32` solo se ejecutaron
+las pruebas originales 1276 y 1321. Quedan 2742 casos sin verificar en
+esa compilación.
+
+La **siguiente ejecución** es 343 por separado cuando Fedora cumpla los
+umbrales de inactividad. En caso contrario, investigar los cambios en
+los requisitos de conexión CSI en 1176 y 1181. Mantener abiertos
+1217–1219 hasta que el nodo vea el montaje simulado. Reservar los
+éxitos anteriores, el inventario completo y el control de 462 casos
+para la verificación final.
