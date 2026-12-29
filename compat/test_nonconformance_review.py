@@ -112,10 +112,12 @@ class RegressionReview(unittest.TestCase):
             self.assertEqual(rows[i]["state"], "capability")
             self.assertIn(detail, rows[i]["reason"])
             self.assertEqual(rows[i]["assessed"], "failed")
-        for i in (1176, 1181):
+        for i in (1176, 1178, 1179, 1180, 1181):
             self.assertEqual(rows[i]["state"], "pattern")
             self.assertIn("versionless", rows[i]["reason"])
-            self.assertEqual(rows[i]["ci_passed"], 23)
+            self.assertEqual(rows[i]["ci_passed"], 23 if i in (1176, 1181) else 44)
+        self.assertEqual(rows[1179]["assessed"], "blocked")
+        self.assertIn("404", rows[1180]["reason"])
         for i in (1112, 1137):
             self.assertEqual(rows[i]["state"], "fixture")
             self.assertIn("embedded NodePublish", rows[i]["reason"])
