@@ -2289,7 +2289,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | H01 1321 37fb0b32 | `/var/tmp/lk1321-37.VAkgAkht/CONTENTS.sha256` | `f2a60b1138326d16eeb7d8b0d19841b1c21f7a41ecc20199fc1d124776b5d3b4` |
 | B06 343 37fb0b32 | `/var/tmp/lk-r9-343.GzhYkXtB/CONTENTS.sha256` | `b7878d645b8c8f283142b5cb633bca4fb1653dafbce6d6c287e5f849164240dd` |
 
-### Checkpoint
+### Tenth checkpoint
 
 **967 distinct cases have passed across litek8s revisions.** The two
 new passes are 1276 and 1321. Of 219 campaign passes, 113 overlap
@@ -2308,8 +2308,182 @@ The planned P0 queue has 33 failures without a pass, 12 bundled and
 Only 1276 and 1321 ran upstream on `37fb0b32`. The other 2,742 cases
 remain unverified on that build.
 
-**Next run** is 343 alone when Fedora meets the idle thresholds.
-Otherwise investigate changes to CSI attachment requirements in
-1176 and 1181. Keep 1217–1219 open until the node sees the mock mount.
-Reserve previous passes, the full inventory and the 462-case gate
-for final verification.
+## 2026-12-29 · Generic ephemeral volumes and CSI attachment changes
+
+The B06 gate for 343 exited 2 before launch. Two other guests used
+1.813 CPUs. Fedora measured 25.177 idle CPUs against the 26.6 minimum
+and 0.75% CPU pressure against the 0.1% limit.
+
+### CSI attachment changes
+
+Each [upstream mock selection](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_attach_volume.go#L64-L225)
+used one ID, v1.37.3, seed 137003 and one worker. Exits are the driver
+and `--check-live`. The reference runs used stock kubeadm. The litek8s
+runs used the bundled crun fixture with the upstream driver.
+
+| Build | ID | Observation | Exits |
+| --- | --- | --- | --- |
+| `37fb0b32` | 1176 | Without a CSIDriver, an attachment existed with no attached status, error or FailedAttachVolume event. The computed name returned NotFound at line 199. | 1 / 1 |
+| `37fb0b32` | 1181 | Attachment succeeded. The mount appeared only in the driver. Line 134 timed out after 420 seconds waiting for the computed name. | 1 / 1 |
+| `37fb0b32` | 1180 | The scheduled consumer rejected the ephemeral source. No claim, PV or attachment appeared. Pod startup timed out at line 88 after 300 seconds. | 1 / 1 |
+| Stock v1.37.3 | 1176 | FailedAttachVolume after 120 seconds. The Pod ran when the driver appeared with attachment disabled. | 0 / 0 |
+| Stock v1.37.3 | 1181 | The driver changed from true to false. The attachment disappeared about 55 seconds later. | 0 / 0 |
+| Stock v1.37.3 | 1180 | The generated PVC had the Pod as controller and bound. The consumer mounted the attached volume. | 0 / 0 |
+| `903250ae` | 1180 | The Pod owned the bound PVC. An initial attachment error cleared. Only the driver saw the mount and the consumer timed out at line 88. | 1 / 1 |
+
+All three stock names matched the expected hashes. The first two drains
+passed. After 1180 the reference fixture still had a Released PV and
+a terminating attachment. Its final drain exited 1. All four litek8s
+selections drained API objects but left a mock socket, failing guest
+verification. Teardown released the guests and ports in each fixture.
+Neither policy change ran upstream on litek8s. Keep the node mount
+check so an empty directory cannot stand in for the requested volume.
+
+### Real CSI controls
+
+On both builds the explicit RWO control mounted and read back a written
+file. On `37fb0b32`, the same 64 MiB template on a Pod produced no claim
+in 45 seconds. Both the positive Pod and the one colliding with a
+foreign PVC were scheduled. Neither mounted data.
+
+On `903250ae`, the controller generated the PVC with the correct owner,
+label, annotation and size. Deleting the Pod removed its storage. The
+collision stayed unscheduled for 45 seconds with FailedScheduling.
+Both builds preserved the foreign PVC and PV identities, handle, inode
+and sentinel. On the fixed build a setup shell exited 143 during cleanup.
+The fixture helpers restarted after ownership checks. Teardown and final
+port checks passed. These controls have no upstream case credit.
+
+### Generic ephemeral snapshots
+
+Both [snapshot patterns](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/snapshottable.go#L154-L249)
+had 159 unspecified entries in the CI sample. The test waits for the
+source Pod to succeed and snapshots its generated PVC. It checks fields,
+restore startup and content deletion policy. It deliberately omits byte
+comparison. Each fresh E-CSI fixture used a default CSI class, the
+v8.2.0 snapshot CRDs and controller, and the upstream test's hostpath
+v1.17.1 driver and v8.6.0 snapshotter.
+
+| Build | ID | Observation | Exits |
+| --- | --- | --- | --- |
+| `37fb0b32` | 1357 | Delete. No source claim or mount on lk3. Line 173 timed out after 900 seconds. | 1 / 1 |
+| `37fb0b32` | 1359 | Retain. Same failure on lk1. A driver socket persisted until teardown. | 1 / 1 |
+| `903250ae` | 1357 | Both Pod-owned claims bound and mounted. Snapshot Ready. Content and class deleted. Two PVCs were terminating in the last sample. | 0 / 0 |
+| `903250ae` | 1359 | Restore mounted. Retained content survived until the test set Delete. Two Released PVs remained. | 0 / 0 |
+| `903250ae` | 1357 | Repeat with a 240-second drain. The PVCs disappeared after 43 and 50 seconds. Both Released PVs remained. | 0 / 0 |
+
+On the first fixed Delete run setup exited 143 and resumed after an
+ownership check, before controller deployment. The repeat drain exited
+2 and the overall run exited 1. Only the external provisioner finalizer
+remained on both PVs. Do not credit either snapshot case until a clean
+drain. Keep the finalizer to protect backend storage.
+
+### CSI stage recovery
+
+Each [stage test](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_node_stage_error_cases.go#L49-L202)
+had 23 passes in the sampled slow jobs. The upstream mock lacks
+bidirectional propagation. Both Pods timed out after 300 seconds at
+line 179. Each trace included one unpublish and one unstage. API drain
+and teardown succeeded.
+
+| Build | ID | Observation | Exits |
+| --- | --- | --- | --- |
+| `903250ae` | 1210 | All 151 stage and publish pairs succeeded. Only the driver saw the mount. A residual socket on lk2 failed guest verification. | 1 / 1 |
+| `903250ae` | 1213 | Three InvalidArgument replies followed by 146 successful stage and publish pairs. Node mount missing. Guest verification passed. | 1 / 1 |
+
+### Immediate binding and isolation
+
+The [ephemeral tests](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/ephemeral.go#L183-L345)
+had 44 passes per ID in the sampled CI jobs. Earlier results lacked
+proof of backing storage. The three cases below verified four complete
+Pod UID, PVC, PV and attachment chains with real ext4 mounts.
+
+| Build | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| `903250ae` | 1365, 1366, 1369 | Read-only on lk3, read/write on lk2 and two simultaneous Pods with distinct claims, volumes, handles and mount roots. | 0 / 0 |
+
+The two-Pod case checked that a file created on the first mount was
+absent on the second. All workload objects and mounts disappeared.
+Three socket entries remained before guest disposal. Strict and fixture
+checks and teardown passed.
+
+### Fixes and shipping assessment
+
+- `e5158dcf` closes a node read path found while tracing 1180. A test
+  obtained a foreign PVC by matching the generated name. Both PVC and
+  PV lookup now require the Pod's namespace and controlling UID. All
+  41 targeted tests passed after the fix. Ship this independently.
+  Risk is low because explicit claim references are unchanged.
+- `903250ae` implements the [generic ephemeral claim lifecycle](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/controller/volume/ephemeral/controller.go#L244-L309).
+  The controller regression initially failed with a missing claim. The
+  controller now copies the template through PVC admission and quota,
+  checks the Pod revision on creation and leaves deletion to owner
+  garbage collection. Scheduling, binding and publication check ownership.
+  The 280 focused tests included quota rejection, collision recovery,
+  resync and cleanup. Eight targeted tests passed on Linux. Ship for
+  workloads that need temporary provisioned storage. Risk is moderate.
+  Pending Pods can now allocate disks on upgrade. Check quota and reclaim
+  policies and upgrade the server and agents together.
+- `41838ecf` adds coverage for 1176 and 1181. The test exercises both
+  a late driver and replacement of a driver that required attachment.
+  Publication proceeds without stale metadata when attachment becomes
+  optional. An existing attachment stays until the node confirms cleanup.
+  Unique names guard against delayed status writes to a replacement.
+  All 281 focused tests passed. This test adds no runtime risk and gives
+  neither upstream case pass credit.
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `37fb0b32` | `6a853776ebc5abb482855b29cbf4348d8476ab1c` | `730e0c23dcbef948ccc91c32bbc867bd34887f8def5e8426a21d690753beb3ab` |
+| `903250ae` | `08aafa9977848ed563b530ce945a26a3df20c564` | `8ab23390eef4b00d2cb23c698abf3296db678d5cd606a5c0b43821df94a9f82f` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| B06 343 | `/var/tmp/lk-r10-343.rE2JHy0l/CONTENTS.sha256` | `8ddcf7954513cb50dd4b0ef79b68ea3b64280f6865aa3fd6e6b9337925a54935` |
+| Stock 1176, 1181, 1180 | `/var/tmp/lk-stock-r10.bEEBri85/CONTENTS.sha256` | `6fc1a1de12a5d259fead5989a3ba695cbd1f1ce85e9fd0b9b6879a45c7bc5e1d` |
+| E09 1176 37fb0b32 | `/var/tmp/lk1176.IUnuGHJh/CONTENTS.sha256` | `575c4e0a7712c4636b6e7736776ffc34c8636ab3dccc3224ca07e7cebd8ae7b1` |
+| E09 1181 37fb0b32 | `/var/tmp/lk1181.8xBEUeLv/CONTENTS.sha256` | `4d3413c85ca9c658bc3e1a53b7382593d88f41d048e1fad83ea041ed9369fa66` |
+| E09 1180 37fb0b32 | `/var/tmp/lk13a-37fb0b32-1180.TwQAockj/CONTENTS.sha256` | `643874700888c83c39b3dd0233922a485b7779356e39b1763d25cec0f3333d4e` |
+| E-CSI 37fb0b32 | `/var/tmp/lkephemeral.FfVZjUVm/CONTENTS.sha256` | `66e8b99be140e086b7417f2fab4560474a648015f3f2fa270698c76213523204` |
+| Linux 903250ae | `/var/tmp/lk-903250ae-unit.y7rSQEcs/CONTENTS.sha256` | `c592124abc20a31882474f5608b6fc2ef8ed53abf0f12d04dd1c6b634977256a` |
+| PGO 903250ae | `/var/tmp/lk13a-903250ae.uJT9XnEb/CONTENTS.sha256` | `0a46c45484b283aebcc6d9e445aa3ed1041d56fa20589ad6970afe2748f69735` |
+| H01 1357 37fb0b32 | `/var/tmp/lk1357.wh2rZDWj/CONTENTS.sha256` | `7ef639980b56689919ab83310a9c77c833fa9ecd643bd07aac842adaa6384489` |
+| H01 1359 37fb0b32 | `/var/tmp/lk1359.lENAFdn4/CONTENTS.sha256` | `881862d7ab98f317e88be6f5f7f9453d87f1515c4d595ddd0cab31b44cd0d982` |
+| E09 1180 903250ae | `/var/tmp/lk13a-903250ae-1180.sMmGMEli/CONTENTS.sha256` | `288fe1168fadc3b0ee478a79aeb5286f143bdaf0fb8d92b6105dcc6cdd6f80fe` |
+| E-CSI 903250ae | `/var/tmp/lk-eph-903250ae.xYxqEk7J/CONTENTS.sha256` | `9e477b1f1a997d31efe2c1f45fcc727de5bdb2308053da2e7e954ef9999bc1c2` |
+| H01 1357 903250ae | `/var/tmp/lk1357-fixed.Lq7YwCje/CONTENTS.sha256` | `6b1071686c57d434bb740c72ac0001394ea8dfd4db9146dd562669d0db7c89f8` |
+| H01 1359 903250ae | `/var/tmp/lk1359-903250ae.QFVcmigW/CONTENTS.sha256` | `4e87aac0053cd403253ef3580cb76aaa7353264147232a16f69a750504f4a305` |
+| E09 1210 903250ae | `/var/tmp/lk13a-903250ae-1210.4nHCd779/CONTENTS.sha256` | `fd6acc31e9c56fd2b0ac592e9d3eb41bde51b5a78842334ffddfe37fd6004518` |
+| E09 1213 903250ae | `/var/tmp/lk1213.cehY3uP5/CONTENTS.sha256` | `d820adb261731150ac7c8693fac316e9f44e3aa11c03d453c6d24efbf8bb4168` |
+| CSI 1357 drain 903250ae | `/var/tmp/lk1357-drain.fQt26SeZ/CONTENTS.sha256` | `4a6cc4dd385a9f23df4368045a9487e7a10dfeafa9ae765970cd009f6d58f486` |
+| CSI 1365,1366,1369 903250ae | `/var/tmp/lk-r11-immediate.jAjUjqgj/CONTENTS.sha256` | `8f3ad6fe1e88706af517cf5320243c541eb07c1e31ef2704e0fc6ed4d7c09559` |
+
+### Checkpoint
+
+**970 distinct litek8s candidates, 720 exclusions and 1,054 open cases.**
+The three new candidates are 1365, 1366 and 1369. Of 222 campaign
+passes, 113 overlap the 861 credited [historical passes](../../compat/NONCONFORMANCE.md).
+The plan records the original route even for reviewed exclusions.
+
+| Route | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 821 | 352 | 1,173 |
+| Extended | 149 | 155 | 304 |
+| Planned subtotal | 970 | 507 | 1,477 |
+| Review | 0 | 1,267 | 1,267 |
+
+The [scope review](#regression-candidates-and-scope) leaves 49 P0
+failures and 12 P0 skips open. The plan accounts for 12 bundled failures
+and 21 extended failures. Review accounts for 16 failures and 12 skips
+after 66 scope decisions on skipped P0 cases. No new credit for the
+snapshot or mock cases. The separate conformance gate remains unchanged.
+
+**Next run** checks 1357 and 1359 after assignment cleanup, then the
+remaining generic ephemeral groups. Recheck the Job failures in B19.
+Run 343 alone on idle Fedora. Reserve previous passes for final verification.

@@ -2445,7 +2445,7 @@ El SHA-256 del proceso auxiliar independiente fue
 | H01 1321 37fb0b32 | `/var/tmp/lk1321-37.VAkgAkht/CONTENTS.sha256` | `f2a60b1138326d16eeb7d8b0d19841b1c21f7a41ecc20199fc1d124776b5d3b4` |
 | B06 343 37fb0b32 | `/var/tmp/lk-r9-343.GzhYkXtB/CONTENTS.sha256` | `b7878d645b8c8f283142b5cb633bca4fb1653dafbce6d6c287e5f849164240dd` |
 
-### Punto de control
+### Décimo punto de control
 
 **967 casos distintos han pasado entre revisiones de litek8s.** Los
 dos éxitos nuevos son 1276 y 1321. De los 219 éxitos de la campaña,
@@ -2466,9 +2466,201 @@ ninguna exclusión para la publicación. En `37fb0b32` solo se ejecutaron
 las pruebas originales 1276 y 1321. Quedan 2742 casos sin verificar en
 esa compilación.
 
-La **siguiente ejecución** es 343 por separado cuando Fedora cumpla los
-umbrales de inactividad. En caso contrario, investigar los cambios en
-los requisitos de conexión CSI en 1176 y 1181. Mantener abiertos
-1217–1219 hasta que el nodo vea el montaje simulado. Reservar los
-éxitos anteriores, el inventario completo y el control de 462 casos
+## 2026-12-29 · Volúmenes efímeros genéricos y cambios de conexión CSI
+
+El control B06 para 343 terminó con código 2 antes del arranque. Otras
+dos máquinas virtuales usaban 1,813 CPU. Fedora registró 25,177 CPU
+libres frente al mínimo de 26,6 y un 0,75 % de presión de CPU frente
+al límite del 0,1 %.
+
+### Cambios de conexión CSI
+
+Cada [prueba original con el simulador](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_attach_volume.go#L64-L225)
+usó un ID, v1.37.3, semilla 137003 y un ejecutor. Los códigos
+corresponden al ejecutor y a `--check-live`. La referencia usó kubeadm
+estándar. Las ejecuciones de litek8s usaron el entorno integrado con
+crun y el controlador de la prueba.
+
+| Compilación | ID | Observación | Códigos |
+| --- | --- | --- | --- |
+| `37fb0b32` | 1176 | Sin CSIDriver existía una conexión sin estado de conexión, error ni evento FailedAttachVolume. La consulta del nombre calculado devolvió NotFound en la línea 199. | 1 / 1 |
+| `37fb0b32` | 1181 | La conexión se completó. Solo el controlador vio el montaje. La línea 134 agotó 420 segundos esperando el nombre calculado. | 1 / 1 |
+| `37fb0b32` | 1180 | El Pod asignado rechazó el origen efímero. No apareció ninguna PVC, PV ni conexión. El arranque agotó 300 segundos en la línea 88. | 1 / 1 |
+| Estándar v1.37.3 | 1176 | FailedAttachVolume tras 120 segundos. El Pod arrancó al aparecer el controlador con la conexión desactivada. | 0 / 0 |
+| Estándar v1.37.3 | 1181 | El controlador cambió de true a false. La conexión desapareció unos 55 segundos después. | 0 / 0 |
+| Estándar v1.37.3 | 1180 | La PVC generada tenía al Pod como controlador y se vinculó. El consumidor montó el volumen conectado. | 0 / 0 |
+| `903250ae` | 1180 | El Pod controlaba la PVC vinculada. Se resolvió un error de conexión inicial. Solo el controlador vio el montaje y el consumidor agotó el tiempo en la línea 88. | 1 / 1 |
+
+Los tres nombres estándar coincidieron con los hashes previstos. Las
+dos primeras limpiezas pasaron. Tras 1180 quedaron un PV Released y
+una conexión en proceso de borrado en el entorno de referencia. La
+limpieza final terminó con código 1. Las cuatro selecciones de litek8s
+limpiaron los objetos de la API pero dejaron un socket del simulador y
+falló la verificación del entorno. El desmontaje liberó las máquinas y
+los puertos en todos los entornos. Ningún cambio de política llegó a
+ejecutarse en las pruebas originales de litek8s. Mantener el control
+de montaje del nodo para evitar sustituir el volumen por un directorio
+vacío.
+
+### Controles con CSI real
+
+En ambas compilaciones el control RWO explícito montó el volumen y leyó
+el archivo escrito. En `37fb0b32` la misma plantilla de 64 MiB en un Pod
+no produjo ninguna PVC en 45 segundos. Se asignaron tanto el Pod positivo
+como el que coincidía con una PVC ajena. Ninguno montó datos.
+
+En `903250ae` el controlador generó la PVC con el propietario, la
+etiqueta, la anotación y el tamaño correctos. Al eliminar el Pod se
+eliminó su almacenamiento. La colisión quedó sin asignar durante 45
+segundos con FailedScheduling. Ambas compilaciones conservaron las
+identidades de la PVC y del PV ajenos, el identificador del volumen,
+el inodo y el contenido de control. En la compilación corregida un
+intérprete de preparación terminó con código 143 durante la limpieza.
+Se reiniciaron los auxiliares tras verificar la propiedad. Pasaron el
+desmontaje y el control de puertos. Estos controles no acreditan casos
+de la suite original.
+
+### Instantáneas de volúmenes efímeros genéricos
+
+Los dos [patrones de instantánea](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/snapshottable.go#L154-L249)
+tenían 159 entradas sin motivo en la muestra de CI. La prueba espera
+el éxito del Pod de origen y toma una instantánea de su PVC generada.
+Comprueba los campos, el arranque tras restaurar y la política de borrado
+del contenido. Omite expresamente la comparación de bytes. Cada entorno
+E-CSI nuevo usó una clase CSI predeterminada, los CRD y el controlador
+de instantáneas v8.2.0, el controlador hostpath v1.17.1 de la prueba
+original y su snapshotter v8.6.0.
+
+| Compilación | ID | Observación | Códigos |
+| --- | --- | --- | --- |
+| `37fb0b32` | 1357 | Delete. Sin PVC de origen ni montaje en lk3. La línea 173 agotó 900 segundos. | 1 / 1 |
+| `37fb0b32` | 1359 | Retain. Mismo fallo en lk1. Un socket del controlador persistió hasta el desmontaje. | 1 / 1 |
+| `903250ae` | 1357 | Ambas PVC controladas por sus Pods se vincularon y montaron. Instantánea Ready. Se eliminaron el contenido y la clase. Dos PVC seguían en proceso de borrado en la última muestra. | 0 / 0 |
+| `903250ae` | 1359 | Se montó la restauración. El contenido retenido persistió hasta cambiar a Delete. Quedaron dos PV Released. | 0 / 0 |
+| `903250ae` | 1357 | Repetición con 240 segundos de espera. Las PVC desaparecieron a los 43 y 50 segundos. Persistieron ambos PV Released. | 0 / 0 |
+
+En la primera ejecución corregida con Delete, la preparación terminó
+con código 143 y se reanudó tras verificar la propiedad antes de desplegar
+el controlador. La limpieza repetida terminó con código 2 y el resultado
+global fue 1. En ambos PV solo quedó el finalizador del aprovisionador
+externo. No acreditar ninguna de las dos instantáneas hasta verificar la
+limpieza completa. Conservar el finalizador para proteger los datos.
+
+### Recuperación de la preparación CSI
+
+Cada [prueba de preparación](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_node_stage_error_cases.go#L49-L202)
+tuvo 23 éxitos en las tareas lentas de la muestra. El simulador original
+carece de propagación bidireccional. Ambos Pods agotaron 300 segundos
+en la línea 179. Cada traza contenía una llamada de retirada de
+publicación y otra de desmontaje del área de preparación. Pasaron la
+limpieza de la API y el desmontaje.
+
+| Compilación | ID | Observación | Códigos |
+| --- | --- | --- | --- |
+| `903250ae` | 1210 | Pasaron los 151 pares de preparación y publicación. Solo el controlador vio el montaje. Un socket residual en lk2 impidió verificar el entorno. | 1 / 1 |
+| `903250ae` | 1213 | Tres respuestas InvalidArgument seguidas de 146 pares correctos. Faltó el montaje en el nodo. Pasó la verificación del entorno. | 1 / 1 |
+
+### Vinculación inmediata y aislamiento
+
+Las [pruebas efímeras](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/ephemeral.go#L183-L345)
+tuvieron 44 éxitos por ID en la muestra de CI. Faltaba acreditar el
+almacenamiento real en los resultados previos. Los tres casos verificaron
+cuatro cadenas completas de UID de Pod, PVC, PV y conexión con montajes
+ext4 reales.
+
+| Compilación | ID | Observación | Códigos |
+| --- | --- | --- | --- |
+| `903250ae` | 1365, 1366, 1369 | Solo lectura en lk3, lectura y escritura en lk2 y dos Pods simultáneos con PVC, volúmenes, identificadores y raíces de montaje distintos. | 0 / 0 |
+
+La prueba de dos Pods comprobó la ausencia en el segundo montaje del
+archivo creado en el primero. Desaparecieron los objetos de la carga
+y los montajes. Quedaban tres entradas de socket antes de descartar
+las máquinas. Pasaron las comprobaciones estrictas, la verificación
+del entorno y el desmontaje.
+
+### Correcciones y evaluación para publicación
+
+- `e5158dcf` cierra una vía de lectura del nodo detectada al investigar
+  1180. Una prueba obtuvo una PVC ajena por coincidencia del nombre
+  generado. Ahora la consulta de PVC y PV exige el espacio de nombres
+  del Pod y su UID de controlador. Pasaron las 41 pruebas específicas.
+  Conviene publicar este cambio por separado. El riesgo es bajo porque
+  las referencias explícitas a PVC no cambian.
+- `903250ae` implementa el [ciclo de vida de la PVC efímera genérica](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/controller/volume/ephemeral/controller.go#L244-L309).
+  La prueba inicial falló por falta de PVC. El controlador copia la
+  plantilla mediante admisión y cuotas de PVC, comprueba la revisión
+  del Pod al crear la PVC y delega su borrado en la recolección de
+  objetos dependientes. La planificación, la vinculación y la
+  publicación verifican la propiedad. Las 280 pruebas incluyeron rechazo
+  por cuota, recuperación tras colisión, resincronización y limpieza.
+  Pasaron ocho pruebas específicas en Linux. Conviene publicarlo para
+  cargas que necesitan almacenamiento temporal aprovisionado. El riesgo
+  es moderado. Los Pods pendientes pueden asignar discos al actualizar.
+  Revisar las cuotas y las políticas de recuperación y actualizar juntos
+  el servidor y los agentes.
+- `41838ecf` añade cobertura para 1176 y 1181. La prueba cubre tanto
+  un controlador tardío como el reemplazo de uno que exigía conexión.
+  La publicación continúa sin metadatos obsoletos cuando la conexión
+  pasa a ser opcional. La conexión existente se conserva hasta que el
+  nodo confirma la limpieza. Los nombres únicos protegen al reemplazo
+  frente a escrituras tardías de estado. Pasaron las 281 pruebas
+  específicas. Esta prueba no añade riesgo en ejecución y ninguno de
+  los dos casos originales se acredita como aprobado.
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `37fb0b32` | `6a853776ebc5abb482855b29cbf4348d8476ab1c` | `730e0c23dcbef948ccc91c32bbc867bd34887f8def5e8426a21d690753beb3ab` |
+| `903250ae` | `08aafa9977848ed563b530ce945a26a3df20c564` | `8ab23390eef4b00d2cb23c698abf3296db678d5cd606a5c0b43821df94a9f82f` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| B06 343 | `/var/tmp/lk-r10-343.rE2JHy0l/CONTENTS.sha256` | `8ddcf7954513cb50dd4b0ef79b68ea3b64280f6865aa3fd6e6b9337925a54935` |
+| Estándar 1176, 1181, 1180 | `/var/tmp/lk-stock-r10.bEEBri85/CONTENTS.sha256` | `6fc1a1de12a5d259fead5989a3ba695cbd1f1ce85e9fd0b9b6879a45c7bc5e1d` |
+| E09 1176 37fb0b32 | `/var/tmp/lk1176.IUnuGHJh/CONTENTS.sha256` | `575c4e0a7712c4636b6e7736776ffc34c8636ab3dccc3224ca07e7cebd8ae7b1` |
+| E09 1181 37fb0b32 | `/var/tmp/lk1181.8xBEUeLv/CONTENTS.sha256` | `4d3413c85ca9c658bc3e1a53b7382593d88f41d048e1fad83ea041ed9369fa66` |
+| E09 1180 37fb0b32 | `/var/tmp/lk13a-37fb0b32-1180.TwQAockj/CONTENTS.sha256` | `643874700888c83c39b3dd0233922a485b7779356e39b1763d25cec0f3333d4e` |
+| E-CSI 37fb0b32 | `/var/tmp/lkephemeral.FfVZjUVm/CONTENTS.sha256` | `66e8b99be140e086b7417f2fab4560474a648015f3f2fa270698c76213523204` |
+| Linux 903250ae | `/var/tmp/lk-903250ae-unit.y7rSQEcs/CONTENTS.sha256` | `c592124abc20a31882474f5608b6fc2ef8ed53abf0f12d04dd1c6b634977256a` |
+| PGO 903250ae | `/var/tmp/lk13a-903250ae.uJT9XnEb/CONTENTS.sha256` | `0a46c45484b283aebcc6d9e445aa3ed1041d56fa20589ad6970afe2748f69735` |
+| H01 1357 37fb0b32 | `/var/tmp/lk1357.wh2rZDWj/CONTENTS.sha256` | `7ef639980b56689919ab83310a9c77c833fa9ecd643bd07aac842adaa6384489` |
+| H01 1359 37fb0b32 | `/var/tmp/lk1359.lENAFdn4/CONTENTS.sha256` | `881862d7ab98f317e88be6f5f7f9453d87f1515c4d595ddd0cab31b44cd0d982` |
+| E09 1180 903250ae | `/var/tmp/lk13a-903250ae-1180.sMmGMEli/CONTENTS.sha256` | `288fe1168fadc3b0ee478a79aeb5286f143bdaf0fb8d92b6105dcc6cdd6f80fe` |
+| E-CSI 903250ae | `/var/tmp/lk-eph-903250ae.xYxqEk7J/CONTENTS.sha256` | `9e477b1f1a997d31efe2c1f45fcc727de5bdb2308053da2e7e954ef9999bc1c2` |
+| H01 1357 903250ae | `/var/tmp/lk1357-fixed.Lq7YwCje/CONTENTS.sha256` | `6b1071686c57d434bb740c72ac0001394ea8dfd4db9146dd562669d0db7c89f8` |
+| H01 1359 903250ae | `/var/tmp/lk1359-903250ae.QFVcmigW/CONTENTS.sha256` | `4e87aac0053cd403253ef3580cb76aaa7353264147232a16f69a750504f4a305` |
+| E09 1210 903250ae | `/var/tmp/lk13a-903250ae-1210.4nHCd779/CONTENTS.sha256` | `fd6acc31e9c56fd2b0ac592e9d3eb41bde51b5a78842334ffddfe37fd6004518` |
+| E09 1213 903250ae | `/var/tmp/lk1213.cehY3uP5/CONTENTS.sha256` | `d820adb261731150ac7c8693fac316e9f44e3aa11c03d453c6d24efbf8bb4168` |
+| CSI 1357 drain 903250ae | `/var/tmp/lk1357-drain.fQt26SeZ/CONTENTS.sha256` | `4a6cc4dd385a9f23df4368045a9487e7a10dfeafa9ae765970cd009f6d58f486` |
+| CSI 1365,1366,1369 903250ae | `/var/tmp/lk-r11-immediate.jAjUjqgj/CONTENTS.sha256` | `8f3ad6fe1e88706af517cf5320243c541eb07c1e31ef2704e0fc6ed4d7c09559` |
+
+### Punto de control
+
+**970 candidatos distintos de litek8s, 720 exclusiones y 1054 casos abiertos.**
+Los tres nuevos son 1365, 1366 y 1369. De los 222 éxitos de la campaña,
+113 coinciden con los 861 [éxitos históricos](../../../compat/NONCONFORMANCE.md)
+acreditados. El plan conserva la ruta original incluso para las exclusiones.
+
+| Ruta | Con éxito | Sin éxito | Total |
+| --- | ---: | ---: | ---: |
+| Integrado | 821 | 352 | 1173 |
+| Ampliado | 149 | 155 | 304 |
+| Subtotal planificado | 970 | 507 | 1477 |
+| Revisión | 0 | 1267 | 1267 |
+
+La [revisión de alcance](#candidatos-de-regresión-y-alcance) deja abiertos
+49 fallos P0 y 12 omisiones P0. El plan incluye 12 fallos integrados y
+21 ampliados. Quedan en revisión 16 fallos y 12 omisiones tras 66 decisiones
+de alcance sobre casos P0 omitidos. Las instantáneas y el simulador no
+suman éxitos. El control de conformidad independiente sigue sin cambios.
+
+La **siguiente ejecución** comprueba 1357 y 1359 tras limpiar las asignaciones
+y después los demás grupos efímeros genéricos. Revisar los fallos de Job en B19.
+Ejecutar 343 por separado con Fedora en reposo. Reservar los éxitos anteriores
 para la verificación final.
