@@ -1285,6 +1285,9 @@ impl<R: PodRuntime> Agent<R> {
         let (tx, mut rx) = mpsc::channel::<Frame>(1024);
         let mut features: Vec<String> = crate::obs::AGENT_FEATURES.iter().map(|f| f.to_string()).collect();
         features.push(protocol::ROLLOUT_SAMPLE_FEATURE.into());
+        if self.runtime().runtime_handlers().supports_supplemental_groups_policy() {
+            features.push(protocol::SUPPLEMENTAL_GROUPS_POLICY_FEATURE.into());
+        }
         let mut node = self.config.node.clone();
         if let Some(report) = self.resources.lock().unwrap().as_ref() {
             features.push(pressure::FEATURE.into());

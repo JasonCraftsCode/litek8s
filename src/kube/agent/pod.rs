@@ -94,6 +94,7 @@ struct Container {
     state: State,
     last_state: Option<State>,
     image_id: String,
+    initial_user: Option<super::runtime::LinuxContainerUser>,
     image_pull: Option<ImagePull>,
     approval: Option<super::image_trust::Approved>,
     ready: bool,
@@ -146,6 +147,7 @@ impl Container {
             state: State::Waiting { reason: if init { "PodInitializing" } else { "ContainerCreating" }.into(), message: None },
             last_state: None,
             image_id: String::new(),
+            initial_user: None,
             image_pull: None,
             approval: None,
             ready: false,
@@ -2507,6 +2509,7 @@ impl<R: PodRuntime> Worker<R> {
                 c.attempts += 1;
                 self.agent.track_container(&id, &uid);
                 c.id = Some(id.clone());
+                c.initial_user = None;
                 c.state = State::Waiting { reason: "ContainerCreating".into(), message: None };
                 c.next_start = None;
                 c.ready = false;
@@ -2643,6 +2646,7 @@ impl<R: PodRuntime> Worker<R> {
         match result {
             Ok(Some(info)) if info.state == RuntimeContainerState::Running => {
                 slot.image_id = info.image_id;
+                slot.initial_user = info.initial_user;
                 let finishing_resize_restart = slot.restarting_for_resize && !info.restarting_for_resize;
                 if runtime.supports_resize_for(&id) && !slot.ephemeral {
                     let field = if init { "initContainerStatuses" } else { "containerStatuses" };
@@ -3112,12 +3116,16 @@ impl<R: PodRuntime> Worker<R> {
             return;
         };
         let c = self.main.iter().chain(&self.init).nth(index).unwrap();
-        let info = info.unwrap_or_default();
+        let mut info = info.unwrap_or_default();
+        let initial_user = info.initial_user.take();
         let resize_restart = c.restarting_for_resize || info.restarting_for_resize;
         let effective = info.pod_resources.clone();
         let terminated = self.terminated_state(c, id, c.attempts.saturating_sub(1), info).await;
         let policy = self.restart_policy().to_string();
         let c = self.main.iter_mut().chain(&mut self.init).nth(index).unwrap();
+        if initial_user.is_some() {
+            c.initial_user = initial_user;
+        }
         c.pending_start = None;
         c.stop_probes();
         c.ready = false;
@@ -3783,6 +3791,9 @@ impl<R: PodRuntime> Worker<R> {
         });
         if let Some(id) = &c.id {
             status["containerID"] = json!(format!("{}://{id}", self.agent.runtime().container_scheme(id)));
+            if let Some(user) = &c.initial_user {
+                status["user"] = json!({"linux": user});
+            }
         }
         if let Some(resources) = &c.effective_resources {
             status["resources"] = resources.clone();
@@ -6170,6 +6181,43 @@ mod tests {
             node_ip: "10.0.0.1".into(), devices: Default::default(), enable_csi: false,
             enable_dra: false, service_dataplane: Default::default(),
         })
+    }
+
+    #[tokio::test]
+    async fn supplemental_groups_policy_node_feature_tracks_the_active_runtime() -> anyhow::Result<()> {
+        use super::super::podcert_e2e::eventually;
+
+        let root = tempfile::tempdir()?;
+        let api = Arc::new(crate::kube::ApiState::open(None, "127.0.0.1:6443".into(), false)?);
+        let feature = || api.get_object("", "nodes", "", "test")?
+            .pointer("/status/features/supplementalGroupsPolicy")?.as_bool();
+        for (agent, expected) in [(admission_agent(root.path()), true), (lifecycle_agent(root.path()), false)] {
+            let task = tokio::spawn(super::super::run_local(api.clone(), agent, 6443));
+            eventually("agent's supplemental group support", || feature().filter(|enabled| *enabled == expected)).await;
+            task.abort();
+            let _ = task.await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn supplemental_groups_policy_reports_only_the_current_attempts_initial_user() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let agent = admission_agent(root.path());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut worker = new_worker(agent.clone(), lifecycle_pod(), tx);
+        let user = json!({"uid": 1200, "gid": 1300, "supplementalGroups": [1300, 4300]});
+        for (id, initial) in [("one", Some(&user)), ("two", None)] {
+            let mut info = serde_json::to_value(ContainerInfo { state: RuntimeContainerState::Running, ..Default::default() })?;
+            info["initial_user"] = json!(initial);
+            agent.runtime().inspect_results.lock().unwrap().insert(id.into(), [Ok(Some(serde_json::from_value(info)?))].into());
+            worker.main[0].id = Some(id.into());
+            worker.main[0].pending_start = Some(PendingStart::Adopted);
+            worker.reconcile_pending_start(false, 0, StartPreparation::Observe).await;
+            let status = worker.container_status(&worker.main[0]);
+            assert_eq!(status.pointer("/user/linux"), initial);
+        }
+        Ok(())
     }
 
     #[tokio::test]

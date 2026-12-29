@@ -38,6 +38,8 @@ pub(crate) const MAX_KUBELET_PODS_BYTES: usize = 1024 * 1024;
 pub const ROLLOUT_SAMPLE_FEATURE: &str = "rollout-sample-v1";
 /// The agent sends [`Message::PodEvent`]s.
 pub const POD_EVENTS_FEATURE: &str = "pod-events";
+/// All Pod handlers enforce Strict and report initial Linux credentials.
+pub const SUPPLEMENTAL_GROUPS_POLICY_FEATURE: &str = "supplemental-groups-policy";
 /// The agent applies [`Message::ServiceSnapshot`] before rebuilding a container environment.
 pub const SERVICE_SNAPSHOT_FEATURE: &str = "service-snapshot";
 /// Batched snapshots use a separate feature so one-frame decoders receive

@@ -507,6 +507,17 @@ impl RuntimeContainerState {
     }
 }
 
+/// Credentials attached to the first process, before the workload can
+/// change them. OCI uses `additionalGids` for the supplementary group list.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxContainerUser {
+    pub uid: u32,
+    pub gid: u32,
+    #[serde(default, alias = "additionalGids")]
+    pub supplemental_groups: Vec<u32>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ContainerInfo {
     pub state: RuntimeContainerState,
@@ -515,6 +526,8 @@ pub struct ContainerInfo {
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
     pub image_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_user: Option<LinuxContainerUser>,
     pub error: Option<String>,
     /// Service environment captured at creation, if Start has never been issued.
     pub unstarted_service_env_hash: Option<String>,

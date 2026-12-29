@@ -337,6 +337,9 @@ impl AgentHub {
         }
         // Publish the negotiated capability with the fenced registration.
         // An older agent can replace a newer one on the same Node.
+        node["status"]["features"] = json!({
+            "supplementalGroupsPolicy": features.iter().any(|f| f == super::protocol::SUPPLEMENTAL_GROUPS_POLICY_FEATURE),
+        });
         if bundled_routes && features.iter().any(|f| f == super::WIREGUARD_PSK_FEATURE) {
             node["metadata"]["annotations"][ANNOTATION_PSK] = json!("true");
         } else if let Some(annotations) = node["metadata"]["annotations"].as_object_mut() {

@@ -1962,6 +1962,10 @@ impl PodRuntime for CrunPods {
             let running = self.container_running(&meta)?;
             let mut info = ContainerInfo {
                 state: if running { RuntimeContainerState::Running } else { RuntimeContainerState::Exited },
+                // The shim records start only after crun launched the process.
+                // Use the final OCI credentials (including device edits), never
+                // a fresh lookup against a possibly modified /etc/group.
+                initial_user: started_at.as_ref().and_then(|_| serde_json::from_value(meta.process["user"].clone()).ok()),
                 started_at,
                 image_id: meta.image_id,
                 pod_resources: meta.pod_resources,
@@ -3148,6 +3152,23 @@ mod tests {
             assert_eq!(config["process"]["user"], json!({"uid": 1200, "gid": gid, "additionalGids": groups}), "{policy:?}");
             assert_eq!(meta.process["user"], config["process"]["user"]);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn supplemental_groups_policy_inspects_the_saved_process_only_after_start() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let runtime = open(root.path());
+        let (mut meta, _) = monitor_bundle(&runtime)?;
+        let dir = runtime.container_dir(&meta.id);
+        meta.process = json!({"user": {"uid": 1200, "gid": 1300, "additionalGids": [1300, 4200, 4300]}});
+        write_json(&dir.join("meta.json"), &meta)?;
+        let before = runtime.inspect(&meta.id).await?.context("unstarted container")?;
+        assert!(serde_json::to_value(before)?["initial_user"].is_null());
+        std::fs::write(dir.join("started"), "2026-01-01T00:00:00Z")?;
+        let after = runtime.inspect(&meta.id).await?.context("saved container")?;
+        assert_eq!(serde_json::to_value(after)?["initial_user"],
+            json!({"uid": 1200, "gid": 1300, "supplementalGroups": [1300, 4200, 4300]}));
         Ok(())
     }
 
