@@ -141,14 +141,14 @@ fn catalog(read_only: bool) -> Result<ListToolsResult, ErrorData> {
             .as_object()
             .ok_or_else(|| ErrorData::internal_error("Missing proposal schema", None))?;
         let preview = json!({
-            "type":"object", "oneOf":[schema,review,{
+            "type":"object", "oneOf":[schema,{
                 "type":"object","required":["profile"],"additionalProperties":false,
                 "properties":{
                     "profile":{"type":"string","enum":["action","review","test","plugin"]},
                     "harness":{"type":"string"},
                     "tools":{"type":"array","items":{"type":"string"}}
                 }
-            }]
+            },review]
         });
         tools.push(Tool::new(
             "access_preview",
