@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use super::super::util;
 use super::adapter;
 use super::metrics::{PodSamples, Sample};
-use crate::kube::quantity;
+use crate::kube::{quantity, resources};
 
 const CPU_INITIALIZATION_MS: i64 = 5 * 60 * 1000;
 const CPU_READINESS_DELAY_MS: i64 = 30 * 1000;
@@ -78,6 +78,27 @@ fn cpu_ready(pod: &Value, sample: &Sample, now: i64) -> bool {
     } else {
         ready["status"] == "True" || transition >= start + CPU_READINESS_DELAY_MS
     }
+}
+
+// A Pod budget opts whole-Pod utilization into PodRequests accounting,
+// including overhead and the init peak for resources outside the budget.
+fn pod_request(spec: &Value, resource: &str, pod: &str) -> Option<Result<f64, String>> {
+    let requests = spec["resources"]["requests"].as_object()?;
+    if !requests.keys().any(|key| {
+        matches!(key.as_str(), "cpu" | "memory") || key.starts_with("hugepages-")
+    }) {
+        return None;
+    }
+    let amount = resources::request_nanos(spec, resource);
+    // Preserve the distinction between an explicit zero and a missing key.
+    if amount == 0
+        && !requests.contains_key(resource)
+        && spec["overhead"].get(resource).is_none()
+        && resources::container_request_peak(spec.as_object()?, resource).is_none()
+    {
+        return Some(Err(format!("missing pod-level request for {resource} in Pod {pod}")));
+    }
+    Some(Ok(resources::milli_units(amount) as f64))
 }
 
 fn sum_requests<'a>(
@@ -345,10 +366,14 @@ pub(super) fn recommendation(
                 "no eligible containers for {resource} in Pod {name}"
             ));
         }
-        let request = if utilization {
-            sum_requests(containers(), resource, name)?
-        } else {
+        let request = if !utilization {
             1.0
+        } else if container.is_none()
+            && let Some(request) = pod_request(&pod["spec"], resource, name)
+        {
+            request?
+        } else {
+            sum_requests(containers(), resource, name)?
         };
         if util::phase(pod) == "Pending" {
             unready.push(request);
@@ -924,6 +949,40 @@ mod tests {
         assert_eq!(recommend(&samples), 2);
         samples.get_mut("b").unwrap().get_mut("app").unwrap().window = 4_000;
         assert_eq!(recommend(&samples), 1);
+    }
+
+    #[test]
+    fn utilization_uses_pod_requests_only_for_whole_pod_metrics() {
+        let mut p = pod("a");
+        p["status"]["startTime"] = json!("1970-01-01T00:00:01Z");
+        p["status"]["conditions"] = json!([{
+            "type":"Ready", "status":"True", "lastTransitionTime":"1970-01-01T00:00:02Z"
+        }]);
+        p["spec"]["resources"]["requests"] = json!({"cpu":"500m","memory":"500Mi"});
+        let mut samples = memory(100.0, 100_000);
+        samples.get_mut("app").unwrap().cpu = Some(250.0);
+        let samples = PodSamples::from([("a".into(), samples)]);
+        let source = json!({"name":"cpu","target":{"type":"Utilization","averageUtilization":20}});
+        let whole = json!({"type":"Resource","resource":source});
+        let mut app = json!({"type":"ContainerResource","containerResource":source});
+        app["containerResource"]["container"] = json!("app");
+        let evaluate = |p: &Value, metric: &Value| {
+            recommendation(&json!({}), metric, std::slice::from_ref(p), &samples, 1, 100_000, 30_000)
+        };
+        let result = evaluate(&p, &whole).unwrap();
+        assert_eq!(result.metric["resource"]["current"]["averageUtilization"], 50);
+        assert_eq!(result.replicas, 3);
+        assert!(evaluate(&p, &app).is_err());
+
+        p["spec"]["containers"][0]["resources"]["requests"]["cpu"] = json!("250m");
+        p["spec"]["overhead"] = json!({"cpu":"125m"});
+        assert_eq!(evaluate(&p, &whole).unwrap().replicas, 2);
+        assert_eq!(evaluate(&p, &app).unwrap().replicas, 5);
+        p["spec"]["resources"]["requests"] = json!({"memory":"500Mi"});
+        assert_eq!(evaluate(&p, &whole).unwrap().replicas, 4);
+        p["spec"]["overhead"] = Value::Null;
+        p["spec"]["containers"][0]["resources"] = Value::Null;
+        assert!(evaluate(&p, &whole).is_err());
     }
 
     #[test]
