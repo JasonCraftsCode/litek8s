@@ -48,6 +48,7 @@ struct Driver {
     stage: bool,
     expand: bool,
     single_node_modes: bool,
+    volume_mount_group: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -172,6 +173,7 @@ impl NodeVolumes {
             stage: supports(1),
             expand: supports(3),
             single_node_modes: supports(5),
+            volume_mount_group: supports(6),
             report: DriverReport {
                 name: info.name.clone(),
                 node_id: node.id,
@@ -213,6 +215,10 @@ impl NodeVolumes {
             .get(driver_name)
             .cloned()
             .context("CSI driver is not registered on this node")?;
+        let mut capability = driver.volume_capability(pv, inputs["readWriteOncePod"] == true);
+        if let Some(wire::AccessType::Mount(mount)) = &mut capability.access_type {
+            mount.volume_mount_group = driver.mount_group(pod)?;
+        }
         let _operation = self.operations.lock().await;
 
         let [standard, alternate, legacy_alternate] =
@@ -281,7 +287,6 @@ impl NodeVolumes {
         if block {
             self.check_block_target(&target)?;
         }
-        let capability = driver.volume_capability(pv, inputs["readWriteOncePod"] == true);
         let mut context = string_map(pv.pointer("/spec/csi/volumeAttributes"));
         let publish_context = string_map(inputs.pointer("/publishContext"));
         if driver.stage {
@@ -674,6 +679,18 @@ impl NodeVolumes {
 }
 
 impl Driver {
+    // Only drivers advertising VOLUME_MOUNT_GROUP own fsGroup delegation.
+    // An empty string omits the field on the wire. GID zero is explicit.
+    fn mount_group(&self, pod: &Value) -> Result<String> {
+        let group = &pod["spec"]["securityContext"]["fsGroup"];
+        if !self.volume_mount_group || group.is_null() {
+            return Ok(String::new());
+        }
+        let gid = group.as_u64().filter(|&gid| gid < u64::from(u32::MAX))
+            .context("invalid CSI volume fsGroup")?;
+        Ok(gid.to_string())
+    }
+
     fn volume_capability(&self, pv: &Value, exclusive: bool) -> wire::VolumeCapability {
         let modes = pv.pointer("/spec/accessModes").and_then(Value::as_array);
         let mode = if exclusive {
@@ -691,6 +708,7 @@ impl Driver {
             wire::AccessType::Mount(wire::Mount {
                 fs_type: s(pv, "/spec/csi/fsType").into(),
                 flags: strings(pv.pointer("/spec/mountOptions")),
+                volume_mount_group: String::new(),
             })
         };
         wire::VolumeCapability {
@@ -866,6 +884,7 @@ mod tests {
             stage: false,
             expand: false,
             single_node_modes: false,
+            volume_mount_group: false,
         };
         let drivers = unique_drivers(["a","b","a","a"].map(|name| Arc::new(driver(name))).into());
         assert_eq!(drivers.len(), 1);

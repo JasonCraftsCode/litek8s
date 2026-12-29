@@ -32,6 +32,7 @@ impl NodeVolumes {
             .get(driver_name)
             .cloned()
             .context("CSI driver is not registered on this node")?;
+        let volume_mount_group = driver.mount_group(pod)?;
         let _operation = self.operations.lock().await;
         // Separate this name from PV names even when both are used by one Pod.
         let target = self
@@ -68,6 +69,7 @@ impl NodeVolumes {
                     access_type: Some(wire::AccessType::Mount(wire::Mount {
                         fs_type: s(source, "/fsType").into(),
                         flags: Vec::new(),
+                        volume_mount_group,
                     })),
                     // ReadWriteOnce on the Kubernetes side.
                     access: Some(wire::Capability {
@@ -187,6 +189,7 @@ mod tests {
                     stage: true,
                     expand: false,
                     single_node_modes: true,
+                    volume_mount_group: true,
                     report: DriverReport {
                         name: DRIVER.into(),
                         node_id: "node".into(),
@@ -199,7 +202,7 @@ mod tests {
         };
         let pod = json!({
             "metadata": {"uid": UID, "name": "writer", "namespace": "demo"},
-            "spec": {"serviceAccountName": "worker"},
+            "spec": {"serviceAccountName": "worker", "securityContext": {"fsGroup": 1234}},
         });
         let source = json!({
             "driver": DRIVER, "fsType": "ext4", "readOnly": true,
@@ -226,6 +229,7 @@ mod tests {
             panic!("expected a filesystem volume");
         };
         assert_eq!(mount.fs_type, "ext4");
+        assert_eq!(mount.volume_mount_group, "1234");
         assert_eq!(capability.access.unwrap().kind, 7);
         assert_eq!(publish.secrets["credential"], "test-value");
         for (key, value) in [

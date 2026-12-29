@@ -775,8 +775,7 @@ impl<R: PodRuntime> Agent<R> {
                 // A Pod that already has the pre-publication scratch volume keeps
                 // that one store until teardown. Publishing beside it would split
                 // the same UID onto new storage at the next container start.
-                // `fsGroup` is not applied: the driver owns CSI mount contents,
-                // the same limit as persistent volumes.
+                // Drivers with VOLUME_MOUNT_GROUP receive fsGroup at publish.
                 if let Some(volume) = self.legacy_scratch(uid, &name).await? {
                     // The lookup above is the Pod UID label plus the legacy
                     // name. Carry the source readOnly into the same store so

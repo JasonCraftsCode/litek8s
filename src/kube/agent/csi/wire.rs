@@ -87,6 +87,8 @@ pub(super) struct Mount {
     pub fs_type: String,
     #[prost(string, repeated, tag = "2")]
     pub flags: Vec<String>,
+    #[prost(string, tag = "3")]
+    pub volume_mount_group: String,
 }
 
 #[derive(Clone, prost::Message)]

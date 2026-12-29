@@ -646,10 +646,16 @@ to be registered. A pending unpublish or unstage still does.
 
 On crun and containerd, Pod `fsGroup` sets the group on projected files
 and enables group inheritance on `emptyDir` directories. Memory-backed
-`emptyDir` volumes honor a positive `sizeLimit` at mount time. Inline
-and persistent CSI mounts do not apply `CSIDriver.spec.fsGroupPolicy`
-or pass a mount group to the driver. That ownership limit belongs to
-the persistent mounter. At terminal phase, the agent removes a Docker
+`emptyDir` volumes honor a positive `sizeLimit` at mount time.
+
+For inline and persistent CSI filesystems, drivers that advertise
+`VOLUME_MOUNT_GROUP` receive the Pod's `fsGroup` in `NodePublishVolume`
+and, when applicable, `NodeStageVolume`. The driver applies the group.
+Raw block devices receive no mount group. For drivers without this
+capability the agent does not apply `CSIDriver.spec.fsGroupPolicy`
+or change file ownership.
+
+At terminal phase, the agent removes a Docker
 sandbox or stops a crun or CRI sandbox to release its networking. Exited
 workload containers remain available for logs.
 

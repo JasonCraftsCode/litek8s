@@ -21,8 +21,14 @@ struct TestDriver {
 
 impl TestDriver {
     fn start() -> Result<Self> {
+        Self::start_with_mount_group(false)
+    }
+
+    fn start_with_mount_group(mount_group: bool) -> Result<Self> {
         let dir = tempfile::tempdir_in("/tmp")?;
-        let socket = dir.path().join("driver.sock");
+        let plugins = dir.path().join("kubelet/plugins");
+        std::fs::create_dir_all(&plugins)?;
+        let socket = plugins.join("driver.sock");
         let listener = UnixListener::bind(&socket)?;
         let (tx, calls) = mpsc::unbounded_channel();
         let single_publication: Arc<Mutex<Option<(String, String)>>> = Arc::default();
@@ -60,11 +66,32 @@ impl TestDriver {
                                     std::fs::write(request.target, "")?;
                                 }
                             }
-                            tx.send((method, payload)).unwrap();
+                            let response = match method.as_str() {
+                                "GetPluginInfo" => wire::DriverInfo { name: "test.csi".into() }.encode_to_vec(),
+                                "NodeGetInfo" => wire::NodeInfo { id: "node".into(), ..Default::default() }.encode_to_vec(),
+                                "NodeGetCapabilities" => {
+                                    let mut capabilities = vec![1]; // STAGE_UNSTAGE_VOLUME
+                                    if mount_group {
+                                        capabilities.push(6); // VOLUME_MOUNT_GROUP
+                                    }
+                                    wire::Capabilities {
+                                        capabilities: capabilities.into_iter().map(|kind| wire::ServiceCapability {
+                                            rpc: Some(wire::Capability { kind }),
+                                        }).collect(),
+                                    }.encode_to_vec()
+                                }
+                                _ => {
+                                    tx.send((method, payload)).unwrap();
+                                    Vec::new()
+                                }
+                            };
+                            let mut record = vec![0];
+                            record.extend((response.len() as u32).to_be_bytes());
+                            record.extend(response);
                             let mut trailers = HeaderMap::new();
                             trailers.insert("grpc-status", status.into());
                             let body = StreamBody::new(futures_util::stream::iter([
-                                Ok::<_, Infallible>(Frame::data(Bytes::from_static(&[0; 5]))),
+                                Ok::<_, Infallible>(Frame::data(Bytes::from(record))),
                                 Ok(Frame::trailers(trailers)),
                             ]));
                             Ok::<_, std::io::Error>(
@@ -95,7 +122,7 @@ impl TestDriver {
         volumes.drivers.get_mut().insert(
             "test.csi".into(),
             Arc::new(Driver {
-                client: GrpcClient::unix(self.dir.path().join("driver.sock")),
+                client: GrpcClient::unix(self.dir.path().join("kubelet/plugins/driver.sock")),
                 report: DriverReport {
                     name: "test.csi".into(),
                     node_id: "node".into(),
@@ -105,6 +132,7 @@ impl TestDriver {
                 stage,
                 expand: false,
                 single_node_modes: false,
+                volume_mount_group: false,
             }),
         );
         volumes
@@ -115,6 +143,46 @@ impl Drop for TestDriver {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+#[tokio::test]
+async fn csi_mount_group_requires_node_support_and_a_pod_group() -> Result<()> {
+    for (supported, group, expected) in [
+        (false, Some(1234), &[][..]),
+        (true, None, &[][..]),
+        (true, Some(0), &b"\x1a\x010"[..]),
+        (true, Some(1234), &b"\x1a\x041234"[..]),
+    ] {
+        let mut driver = TestDriver::start_with_mount_group(supported)?;
+        let mut node = driver.open();
+        let plugin = node.connect_driver(&wire::PluginInfo {
+            kind: "CSIPlugin".into(), name: "test.csi".into(),
+            endpoint: path_str(&node.kubelet.join("plugins/driver.sock"))?.into(),
+            versions: vec!["1.0".into()],
+        }).await?;
+        node.drivers.get_mut().insert("test.csi".into(), Arc::new(plugin));
+        let pod = json!({"metadata":{"uid":"first"}, "spec":{"securityContext":{"fsGroup":group}}});
+        let pv = json!({"metadata":{"name":"disk","uid":"pv-uid"},
+            "spec":{"csi":{"driver":"test.csi","volumeHandle":"disk"}}});
+        let result = node.publish(&pod, &pv, &json!({}), false).await;
+        // Our RPC recorder creates no mount. Linux must still reject the target.
+        #[cfg(target_os = "linux")]
+        assert!(format!("{:#}", result.unwrap_err()).contains("CSI publish mount is missing"));
+        #[cfg(not(target_os = "linux"))]
+        result?;
+        let (method, stage) = driver.calls.try_recv()?;
+        assert_eq!(method, "NodeStageVolume");
+        let (method, publish) = driver.calls.try_recv()?;
+        assert_eq!(method, "NodePublishVolume");
+        for capability in [wire::Stage::decode(stage)?.capability, wire::Publish::decode(publish)?.capability] {
+            let Some(wire::AccessType::Mount(mount)) = capability.unwrap().access_type else {
+                panic!("expected a filesystem mount");
+            };
+            // MountVolume.volume_mount_group is protobuf string field 3.
+            assert_eq!(mount.encode_to_vec(), expected);
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
