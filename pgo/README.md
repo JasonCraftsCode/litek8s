@@ -60,14 +60,17 @@ The release workflow performs these steps automatically.
 )
 ```
 
-## Experimental actor profile on AMD64
+## Actor releases on AMD64
 
 The independent [actor profile](litek8s-actors-x86_64-unknown-linux-musl.profdata.gz)
 covers one short trusted HTTP trial with Rust 1.99.0 and LLVM 23.1.1.
-The [deployment guide](../extensions/actors/deploy/README.md#actor-pgo)
-shows how to check the digest and select it for `litek8s-actors` only.
-It is opt-in and has no server role map. Retrain when the workload,
-target, compiler or release settings change.
+For x86_64 Linux musl releases of the actor workspace, `dev/cargo`
+automatically verifies and applies this profile without the server role map.
+The site server retains the server profile. ARM64 actor releases use size
+optimization without PGO until they have their own training data.
+See the [deployment guide](../extensions/actors/deploy/README.md#actor-pgo)
+for build commands. Retrain when the workload, target, compiler or
+release settings change.
 
 [Earlier server measurements](../bench/results/2026-12-26-native-pgo/README.md) ·
 [VMM measurements](../bench/results/2026-12-15-standalone-pgo/vmm.md) ·

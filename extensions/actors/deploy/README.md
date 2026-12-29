@@ -143,41 +143,23 @@ Run the access checks from a client with private reachability. The certificate d
 
 For memory or performance measurements, generate a manifest on the builder before installing the binaries. Run these commands from the repository root with an existing private directory in `$TRIAL`.
 
-On the Linux builder, install Rust’s `llvm-tools-preview` and unpack the checked litek8s profile for the target. Both release builds below use the same profile through `dev/cargo`. Keep the exported variable in the same shell.
+<a id="actor-pgo"></a>
+
+On Linux, install Rust’s `llvm-tools-preview` for the server. For x86_64 musl release builds, `dev/cargo` automatically decompresses and verifies the [actor profile](../../../bench/results/2026-12-28-spec17-actor-pgo/README.md) for the actor workspace. It covers the coordinator, inventory application and worker. On ARM64, actor releases retain size optimization without PGO until a native actor profile is available. Pass the server profile only to the site server build. An explicit `LITEK8S_PGO_PROFILE` overrides automatic selection.
 
 ```sh
+unset LITEK8S_PGO_PROFILE
 target=$(dev/cargo --print-target) &&
 profile="$target.profdata" &&
 gzip -dc "pgo/$profile.gz" > "$TRIAL/$profile" &&
 (cd "$TRIAL" && sha256sum --check -) < "pgo/$profile.sha256" &&
-export LITEK8S_PGO_PROFILE="$(cd "$TRIAL" && pwd)/$profile" &&
 dev/cargo build --release --locked --manifest-path extensions/actors/Cargo.toml --bins \
   --message-format=json > "$TRIAL/actor-messages.jsonl" &&
-dev/cargo build --release --locked --manifest-path extensions/actors/site-server/Cargo.toml \
-  --bin litek8s --target-dir target/actor-site --message-format=json > "$TRIAL/server-messages.jsonl" &&
+LITEK8S_PGO_PROFILE="$(cd "$TRIAL" && pwd)/$profile" \
+  dev/cargo build --release --locked --manifest-path extensions/actors/site-server/Cargo.toml \
+    --bin litek8s --target-dir target/actor-site --message-format=json > "$TRIAL/server-messages.jsonl" &&
 python3 -IB extensions/actors/tests/site/builds.py --site-server "$TRIAL/server-messages.jsonl" \
   < "$TRIAL/actor-messages.jsonl" > "$TRIAL/builds.json"
-```
-
-<a id="actor-pgo"></a>
-
-**Optional actor PGO**
-
-On Linux x86_64, the optional [actor profile](../../../bench/results/2026-12-28-spec17-actor-pgo/README.md) covers the coordinator, inventory application and worker. To compare it with the server profile, set `export LITEK8S_PGO_ORDER=off` before the preceding builds, use a clean Rust flag environment and save the baseline manifest and binaries separately. Run the following from the repository root to rebuild only `litek8s-actors` with the actor profile and refresh the manifest. Keep the same server, shim and Agentgateway. Rebuild the images and update the pinned digests before deployment.
-
-```sh
-(
-  set -eu
-  test "$(dev/cargo --print-target)" = x86_64-unknown-linux-musl
-  profile=litek8s-actors-x86_64-unknown-linux-musl.profdata
-  gzip -dc "pgo/$profile.gz" > "$TRIAL/$profile"
-  (cd "$TRIAL" && sha256sum --check -) < "pgo/$profile.sha256"
-  LITEK8S_PGO_PROFILE="$(cd "$TRIAL" && pwd)/$profile" LITEK8S_PGO_ORDER=off \
-    dev/cargo build --release --locked --manifest-path extensions/actors/Cargo.toml \
-      --bin litek8s-actors --message-format=json > "$TRIAL/actor-messages.jsonl"
-  python3 -IB extensions/actors/tests/site/builds.py --site-server "$TRIAL/server-messages.jsonl" \
-    < "$TRIAL/actor-messages.jsonl" > "$TRIAL/builds.json"
-)
 ```
 
 Keep the manifest with the verified artifacts and copy it to the Linux fixture. Both release profiles use `opt-level = "s"` and `codegen-units = 1`. The generator requires the size optimization setting and rejects debug assertions. The sampler verifies each `/proc/PID/exe` digest before and after the window, including the pinned Agentgateway 1.8.1 digest for the architecture. Without verified optimized builds, run functional checks only. Run the next commands from `extensions/actors`.

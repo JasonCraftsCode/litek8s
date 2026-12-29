@@ -4,7 +4,7 @@
 
 El 28 de diciembre de 2026 probamos tres compilaciones de lanzamiento optimizadas del coordinador combinado en Fedora x86_64. La primera firmaba las solicitudes internas. La segunda pasó un valor privado de Rust por las mismas comprobaciones de autorización y registro. Ambas usaron el perfil del servidor. La tercera cambió solo el perfil de actores y usó contadores de una prueba breve de despliegue. Los seis Jobs medidos y el Job independiente de entrenamiento terminaron correctamente.
 
-**Conviene mantener las llamadas locales y el PGO de actores opcional.** Al eliminar las firmas internas se quitaron dos archivos de claves y la mediana de las solicitudes pendientes repetidas bajó 6 ms en esta muestra. La diferencia adicional de 0,5 ms con PGO de actores es pequeña frente a la resolución de un milisegundo. En comparación con el control local, el PGO de actores redujo el PSS del coordinador en reposo en 0,80 MiB, lo aumentó en 0,68 MiB tras la limpieza y añadió 1,13 MiB al ejecutable. No observamos una mejora sistemática de la latencia de extremo a extremo.
+**El espacio de trabajo de actores para x86_64 musl ahora usa llamadas locales y PGO de actores de forma predeterminada.** Al eliminar las firmas internas se quitaron dos archivos de claves y la mediana de las solicitudes pendientes repetidas bajó 6 ms en esta muestra. La diferencia adicional de 0,5 ms con PGO de actores es pequeña frente a la resolución de un milisegundo. En comparación con el control local, el PGO de actores redujo el PSS del coordinador en reposo en 0,80 MiB, lo aumentó en 0,68 MiB tras la limpieza y añadió 1,13 MiB al ejecutable. No observamos una mejora sistemática de la latencia de extremo a extremo.
 
 ## Memoria y CPU
 

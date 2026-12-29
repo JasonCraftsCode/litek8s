@@ -143,41 +143,23 @@ Ejecuta las comprobaciones de acceso desde un cliente con conectividad privada. 
 
 Para medir memoria o rendimiento, genera el manifiesto en el equipo de compilación antes de instalar los binarios. Desde la raíz del repositorio, usa un directorio privado existente en `$TRIAL` y ejecuta los siguientes comandos.
 
-En el equipo Linux de compilación, instala `llvm-tools-preview` de Rust y descomprime el perfil verificado de litek8s para la arquitectura. Las dos compilaciones de lanzamiento usan el mismo perfil mediante `dev/cargo`. Conserva la variable exportada en la misma sesión.
+<a id="actor-pgo"></a>
+
+En Linux, instala `llvm-tools-preview` de Rust para el servidor. En compilaciones de lanzamiento para x86_64 musl, `dev/cargo` descomprime y verifica automáticamente el [perfil de actores](../../../bench/results/2026-12-28-spec17-actor-pgo/README.es.md) para el espacio de trabajo de actores. Cubre el coordinador, la aplicación de inventario y el trabajador. En ARM64, los actores conservan la optimización de tamaño sin PGO hasta que exista un perfil nativo de actores. Pasa el perfil del servidor solo a la compilación del servidor del sitio. Si se define `LITEK8S_PGO_PROFILE`, se anula la selección automática.
 
 ```sh
+unset LITEK8S_PGO_PROFILE
 target=$(dev/cargo --print-target) &&
 profile="$target.profdata" &&
 gzip -dc "pgo/$profile.gz" > "$TRIAL/$profile" &&
 (cd "$TRIAL" && sha256sum --check -) < "pgo/$profile.sha256" &&
-export LITEK8S_PGO_PROFILE="$(cd "$TRIAL" && pwd)/$profile" &&
 dev/cargo build --release --locked --manifest-path extensions/actors/Cargo.toml --bins \
   --message-format=json > "$TRIAL/actor-messages.jsonl" &&
-dev/cargo build --release --locked --manifest-path extensions/actors/site-server/Cargo.toml \
-  --bin litek8s --target-dir target/actor-site --message-format=json > "$TRIAL/server-messages.jsonl" &&
+LITEK8S_PGO_PROFILE="$(cd "$TRIAL" && pwd)/$profile" \
+  dev/cargo build --release --locked --manifest-path extensions/actors/site-server/Cargo.toml \
+    --bin litek8s --target-dir target/actor-site --message-format=json > "$TRIAL/server-messages.jsonl" &&
 python3 -IB extensions/actors/tests/site/builds.py --site-server "$TRIAL/server-messages.jsonl" \
   < "$TRIAL/actor-messages.jsonl" > "$TRIAL/builds.json"
-```
-
-<a id="actor-pgo"></a>
-
-**PGO opcional para actores**
-
-En Linux x86_64, el [perfil opcional de actores](../../../bench/results/2026-12-28-spec17-actor-pgo/README.es.md) cubre el coordinador, la aplicación de inventario y el trabajador. Para compararlo con el perfil del servidor, ejecuta `export LITEK8S_PGO_ORDER=off` antes de las compilaciones anteriores, usa un entorno sin opciones adicionales de Rust y guarda el manifiesto y los binarios de referencia por separado. Desde la raíz del repositorio, recompila solo `litek8s-actors` con el perfil de actores y actualiza el manifiesto con estos comandos. Conserva el mismo servidor, shim y Agentgateway. Vuelve a crear las imágenes y actualiza los resúmenes fijados antes de desplegarlas.
-
-```sh
-(
-  set -eu
-  test "$(dev/cargo --print-target)" = x86_64-unknown-linux-musl
-  profile=litek8s-actors-x86_64-unknown-linux-musl.profdata
-  gzip -dc "pgo/$profile.gz" > "$TRIAL/$profile"
-  (cd "$TRIAL" && sha256sum --check -) < "pgo/$profile.sha256"
-  LITEK8S_PGO_PROFILE="$(cd "$TRIAL" && pwd)/$profile" LITEK8S_PGO_ORDER=off \
-    dev/cargo build --release --locked --manifest-path extensions/actors/Cargo.toml \
-      --bin litek8s-actors --message-format=json > "$TRIAL/actor-messages.jsonl"
-  python3 -IB extensions/actors/tests/site/builds.py --site-server "$TRIAL/server-messages.jsonl" \
-    < "$TRIAL/actor-messages.jsonl" > "$TRIAL/builds.json"
-)
 ```
 
 Guarda el manifiesto con los artefactos verificados y cópialo al entorno Linux de prueba. Ambos perfiles de lanzamiento usan `opt-level = "s"` y `codegen-units = 1`. El generador exige la optimización de tamaño y rechaza las aserciones de depuración. El muestreador verifica el resumen de cada `/proc/PID/exe` antes y después de la medición, incluida la suma fijada de Agentgateway 1.8.1 para la arquitectura. Sin compilaciones optimizadas verificadas, realiza solo comprobaciones funcionales. Ejecuta los siguientes comandos desde `extensions/actors`.
