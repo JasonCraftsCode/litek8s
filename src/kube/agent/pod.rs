@@ -3382,6 +3382,11 @@ impl<R: PodRuntime> Worker<R> {
                         n => n,
                     };
                     volumes::env_resource_ref(&self.pod, cname, s(r, "/resource"), r.get("divisor"), &self.node)
+                } else if let Some(selector) = from.get("fileKeyRef").filter(|v| !v.is_null()) {
+                    let Some(value) = volumes::env_file::resolve(
+                        self.agent.runtime().as_ref(), &self.pod, self.volumes.as_ref(), selector,
+                    ).await? else { continue };
+                    value
                 } else {
                     let (resource, r) = match (from.get("configMapKeyRef"), from.get("secretKeyRef")) {
                         (Some(r), _) => ("configmaps", r),
@@ -6368,6 +6373,35 @@ mod tests {
         assert_eq!(done["containerStatuses"][0]["restartCount"], 1);
         tx.send(PodMsg::Delete { force: false }).unwrap();
         worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_key_ref_reads_prepared_empty_dir_at_each_container_start() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let agent = lifecycle_agent(root.path());
+        let _frames = agent.install_test_link();
+        let mut pod = lifecycle_pod();
+        pod["spec"]["volumes"] = json!([{"name":"config", "emptyDir":{}}]);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut worker = new_worker(agent.clone(), pod, tx);
+        let mut spec = json!({"name":"app","env":[
+            {"name":"VALUE","valueFrom":{"fileKeyRef":{"volumeName":"config","path":"config.env","key":"KEY"}}},
+            {"name":"OPTION","valueFrom":{"fileKeyRef":{"volumeName":"config","path":"config.env","key":"NONE","optional":true}}},
+            {"name":"COPY","value":"$(VALUE)"}
+        ]});
+        agent.runtime().volume_paths.lock().unwrap()
+            .insert(volumes::empty_dir_volume("pod-1", "config"), root.path().to_owned());
+        worker.volumes = Some(agent.prepare_volumes(&worker.pod, root.path(), &agent.config().node, false)
+            .await.map_err(anyhow::Error::msg)?);
+        for value in ["first", "second"] {
+            std::fs::write(root.path().join("config.env"), format!("KEY='{value}'\n"))?;
+            let (env, _) = worker.container_env(&spec, vec![]).await.map_err(anyhow::Error::msg)?;
+            assert!(env.contains(&format!("VALUE={value}")) && env.contains(&format!("COPY={value}")), "{env:?}");
+            assert!(!env.iter().any(|s| s.starts_with("OPTION=")));
+        }
+        spec["env"][1]["valueFrom"]["fileKeyRef"]["optional"] = json!(false);
+        assert!(worker.container_env(&spec, vec![]).await.unwrap_err().contains("NONE"));
+        Ok(())
     }
 
     #[tokio::test]

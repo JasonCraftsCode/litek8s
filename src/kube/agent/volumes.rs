@@ -26,6 +26,8 @@ use crate::kube::controllers::local_volume::{self, Backing};
 use crate::kube::controllers::{csi, scheduler, util};
 use crate::kube::quantity;
 
+pub(super) mod env_file;
+
 #[derive(Debug, Clone)]
 pub(crate) enum Prepared {
     /// Files on the node, bind-mounted.

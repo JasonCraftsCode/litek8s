@@ -90,13 +90,13 @@ pub(in crate::kube::agent) fn open_scoped(base: &Path, rel: &str, staging: Optio
 }
 
 /// Kubelet-style projections use relative `..data` symlinks inside the Pod root.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(target_os = "linux")]
 pub(in crate::kube::agent) fn open_projection(base: &Path, rel: &str) -> Result<Opened> {
     components(rel)?;
-    let root = open_scoped(base, "", None, None)?;
+    let root = open_inner(base, "", false, None, true)?;
     let name = CString::new(if rel.is_empty() { "." } else { rel })?;
     let fd = open_same_mount(&root.fd, &name, libc::O_PATH | libc::O_CLOEXEC, libc::RESOLVE_NO_MAGICLINKS)
-        .with_context(|| format!("open scoped microVM projection {rel:?}"))?;
+        .with_context(|| format!("open scoped volume file {rel:?}"))?;
     let file = std::fs::File::from(fd);
     let is_dir = file.metadata()?.is_dir();
     Ok(Opened { fd: file.into(), is_dir })
