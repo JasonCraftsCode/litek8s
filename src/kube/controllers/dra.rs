@@ -712,9 +712,10 @@ struct PendingClaim {
 pub(crate) enum AllocationError {
     /// The node cannot satisfy the claims. Another node may.
     Unschedulable(String),
-    /// A selector failed to compile, convert, or evaluate. Kubernetes aborts
-    /// the scheduling cycle instead of binding some other node.
+    /// Compilation and device conversion errors abort the whole cycle.
     Failed(String),
+    /// Evaluation errors also abort the cycle, with a distinct Pod diagnostic.
+    SelectorRuntime(String),
 }
 
 pub(super) struct Claims {
@@ -1017,8 +1018,8 @@ fn matches_selectors(request: &Request, id: DeviceId<'_>, device: &Value) -> Res
         match program.eval(env) {
             Ok(Val::Bool(true)) => {}
             Ok(Val::Bool(false)) => return Ok(false),
-            Ok(_) => return Err(AllocationError::Failed("DRA selector did not return a boolean".into())),
-            Err(err) => return Err(AllocationError::Failed(err)),
+            Ok(_) => return Err(AllocationError::SelectorRuntime("DRA selector did not return a boolean".into())),
+            Err(err) => return Err(AllocationError::SelectorRuntime(err)),
         }
     }
     Ok(true)
@@ -2124,6 +2125,41 @@ mod tests {
         assert_eq!(bound["spec"]["nodeName"], "node-b", "{}", message(&api, "consumer"));
         let allocated = api.get_object(GROUP, CLAIMS, "default", "gpu").unwrap();
         assert_eq!(allocated["status"]["allocation"]["devices"]["results"][0]["device"], "plain");
+    }
+
+    #[test]
+    fn dra_selector_runtime_error_reports_pending_until_the_bad_slice_disappears() {
+        let api = api(None);
+        setup(&api);
+        for (node, attribute) in [("node-a", "exists"), ("node-b", "other")] {
+            let mut slice = slice_with(node, vec![device("gpu", json!({
+                "attributes": {(attribute): {"bool": true}},
+            }))]);
+            slice["spec"]["nodeName"] = json!(node);
+            slice["spec"]["pool"]["name"] = json!(node);
+            create(&api, GROUP, "resourceslices", None, slice);
+        }
+        claim(&api, "gpu", json!({"devices": {"requests": [{
+            "name": "gpu", "deviceClassName": "gpu.example.com",
+            "selectors": [{"cel": {"expression": "device.attributes['gpu.example.com'].exists"}}],
+        }]}}));
+        pod_for(&api, "consumer", &["gpu"]);
+        let attempt = || {
+            assert!(super::super::scheduler::schedule(&api, "default", "consumer").is_err());
+            let pod = api.get_object("", "pods", "default", "consumer").unwrap();
+            assert!(pod["spec"]["nodeName"].is_null());
+            assert!(api.get_object(GROUP, CLAIMS, "default", "gpu").unwrap().pointer("/status/allocation").is_none());
+            let condition = util::condition(&pod, "PodScheduled").expect("missing scheduling failure");
+            assert_eq!(condition["status"], "False");
+            assert_eq!(condition["reason"], "SchedulerError");
+            assert!(s(condition, "/message").contains("CEL runtime error"));
+            pod["metadata"]["resourceVersion"].clone()
+        };
+        assert_eq!(attempt(), attempt(), "retries must not rewrite the same condition");
+        api.delete_named(GROUP, "resourceslices", "", "node-b").unwrap();
+        let bound = schedule(&api, "consumer");
+        assert_eq!(bound["spec"]["nodeName"], "node-a");
+        assert_eq!(util::condition(&bound, "PodScheduled").unwrap()["status"], "True");
     }
 
     #[test]

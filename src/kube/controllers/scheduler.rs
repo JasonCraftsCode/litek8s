@@ -977,11 +977,21 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         let plan = match dra_claims.as_ref().map(|claims| claims.on_node(node)) {
             None => Vec::new(),
             Some(Ok(plan)) => plan,
-            Some(Err(dra::AllocationError::Unschedulable(reason))) => {
-                reasons.push(reason);
-                continue;
-            }
-            Some(Err(dra::AllocationError::Failed(reason))) => {
+            Some(Err(error)) => {
+                // Keep driver-supplied attributes and evaluator details out of
+                // the Pod and its Events, but retain the cause for the worker.
+                let (reason, message) = match error {
+                    dra::AllocationError::SelectorRuntime(reason) =>
+                        (reason, "CEL runtime error evaluating a DRA device selector"),
+                    dra::AllocationError::Failed(reason) =>
+                        (reason, "Failed to prepare a DRA device selector"),
+                    dra::AllocationError::Unschedulable(reason) => {
+                        reasons.push(reason);
+                        continue;
+                    }
+                };
+                let updated = set_nomination(api, &pod, "")?;
+                scheduling_failure(api, updated.as_ref().unwrap_or(&pod), "SchedulerError", message)?;
                 return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", reason));
             }
         };
@@ -1084,12 +1094,17 @@ fn controller_uid(pod: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-fn unschedulable(api: &ApiState, pod: &Value, message: &str) -> Result<Outcome, ApiError> {
+fn scheduling_failure(api: &ApiState, pod: &Value, reason: &str, message: &str) -> Result<(), ApiError> {
     let first = util::condition(pod, "PodScheduled").is_none_or(|c| s(c, "/message") != message);
-    set_scheduled(api, pod.clone(), "False", "Unschedulable", message)?;
+    set_scheduled(api, pod.clone(), "False", reason, message)?;
     if first {
         util::record_event(api, pod, "Warning", "FailedScheduling", message, "default-scheduler");
     }
+    Ok(())
+}
+
+fn unschedulable(api: &ApiState, pod: &Value, message: &str) -> Result<Outcome, ApiError> {
+    scheduling_failure(api, pod, "Unschedulable", message)?;
     Ok(Outcome::Unschedulable)
 }
 
