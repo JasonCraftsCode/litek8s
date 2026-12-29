@@ -5315,7 +5315,7 @@ impl ApiState {
                 return Ok(json_response(StatusCode::OK, &dry_run_object(rt, sub, new)));
             }
             if sub == Some("approval") && requested.is_some() && super::controllers::util::condition_true(&obj, "Approved") {
-                self.issue_approved_client(&attrs, &mut new)?;
+                self.issue_approved_client(&attrs, &mut new).await?;
             }
             let new = self.to_storage(rt, new).await?;
             let _service_ips = self.lock_service_ips(rt, &new, Some(&old)).await?;
@@ -5542,7 +5542,7 @@ impl ApiState {
                 return Ok(json_response(StatusCode::OK, &dry_run_object(rt, sub, new)));
             }
             if approving {
-                self.issue_approved_client(&attrs, &mut new)?;
+                self.issue_approved_client(&attrs, &mut new).await?;
             }
             let new = self.to_storage(rt, new).await?;
             let _service_ips = self.lock_service_ips(rt, &new, Some(&old)).await?;
@@ -6907,7 +6907,7 @@ impl ApiState {
     /// Only combine review and issuance for a versioned, explicit approval
     /// by a principal already allowed to sign and publish the certificate.
     /// Commit both together so a conflict cannot release a stale credential.
-    fn issue_approved_client(&self, a: &admission::Attributes<'_>, obj: &mut Value) -> Result<(), ApiError> {
+    async fn issue_approved_client(&self, a: &admission::Attributes<'_>, obj: &mut Value) -> Result<(), ApiError> {
         use super::{authn, certificates, controllers::util, rbac};
         let (Some(old), Some(user), Some(tls)) = (a.old, a.user, self.tls()) else { return Ok(()) };
         if !certificates::is_csr(a.rt) || self.authz.mode != rbac::Mode::Rbac || user.is_anonymous()
@@ -6923,8 +6923,21 @@ impl ApiState {
         if allowed("update", "certificatesigningrequests/status", a.name)
             && (allowed("sign", "signers", certificates::CLIENT_SIGNER) || allowed("sign", "signers", "kubernetes.io/*"))
         {
-            certificates::issue_client(tls.client_ca(), obj)
+            let mut candidate = obj.clone();
+            certificates::issue_client(tls.client_ca(), &mut candidate)
                 .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "unable to issue client certificate"))?;
+            if candidate == *obj {
+                return Ok(());
+            }
+            // Publication is a status operation even when it shares the
+            // approval's commit. Run its policies under the same caller.
+            let status = admission::Attributes { sub: Some("status"), old: Some(obj), ..*a };
+            let mut allocation = self.service_allocation(false);
+            let admitted = self.admit_write(&status, candidate.clone(), &mut allocation).await?;
+            if admitted != candidate {
+                return Err(ApiError::invalid(a.rt, a.name, "admission changed the signed certificate publication"));
+            }
+            *obj = admitted;
         }
         Ok(())
     }
@@ -14818,6 +14831,10 @@ mod tests {
                 let stored = api.get_object(GROUP, &rt.plural, "", "delegated").unwrap();
                 assert!(super::super::controllers::util::condition_true(&stored, "Approved"));
                 assert!(stored["status"]["certificate"].is_null());
+                let mut retry = storage_test_request(Method::PUT, "application/json", &stored);
+                retry.user = put.user.clone();
+                api.update(&rt, None, "delegated", Some("approval"), &retry).await?;
+                assert!(api.get_object(GROUP, &rt.plural, "", "delegated").unwrap()["status"]["certificate"].is_null());
             }
             api.update(&rt, None, "client", Some("approval"), &put).await?;
             let issued = read();
@@ -14846,6 +14863,46 @@ mod tests {
             api.update(&rt, None, "client", Some("approval"), &again).await?;
             assert_eq!(read()["status"]["certificate"], issued["status"]["certificate"]);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn csr_client_publication_obeys_status_admission() -> anyhow::Result<()> {
+        use super::super::{certificates::GROUP, rbac};
+        use base64::Engine;
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.set_authorization_mode(rbac::Mode::Rbac);
+        let api = Arc::new(api);
+        let rt = api.builtin(GROUP, "certificatesigningrequests");
+        let key = rcgen::KeyPair::generate()?;
+        let request = rcgen::CertificateParams::default().serialize_request(&key)?;
+        let original = api.create_object(GROUP, &rt.plural, None, json!({
+            "metadata":{"name":"client"},"spec":{"signerName":"kubernetes.io/kube-apiserver-client",
+                "usages":["client auth","digital signature"],
+                "request":base64::engine::general_purpose::STANDARD.encode(request.pem()?)}
+        }))?;
+        let group = "admissionregistration.k8s.io";
+        api.store.create(ObjectKey::new(group, "validatingadmissionpolicies", "", "review"), json!({
+            "apiVersion":"admissionregistration.k8s.io/v1", "kind":"ValidatingAdmissionPolicy",
+            "metadata":{"name":"review"},
+            "spec":{"matchConstraints":{"resourceRules":[{
+                "operations":["UPDATE"],"apiGroups":[GROUP],"apiVersions":["v1"],"resources":["certificatesigningrequests/status"]
+            }]},"validations":[{
+                "expression":"!has(object.status.certificate) || request.userInfo.username != 'operator'",
+                "message":"certificate publication denied"
+            }]}
+        })).unwrap();
+        api.store.create(ObjectKey::new(group, "validatingadmissionpolicybindings", "", "review"), json!({
+            "apiVersion":"admissionregistration.k8s.io/v1", "kind":"ValidatingAdmissionPolicyBinding",
+            "metadata":{"name":"review"}, "spec":{"policyName":"review","validationActions":["Deny"]}
+        })).unwrap();
+        let patch = json!({"metadata":{"resourceVersion":original["metadata"]["resourceVersion"]},
+            "status":{"conditions":[{"type":"Approved","status":"True"}]}});
+        let mut req = storage_test_request(Method::PATCH, "application/merge-patch+json", &patch);
+        req.user = Some(rbac::UserInfo { username:"operator".into(), groups:vec![rbac::MASTERS.into()], ..Default::default() });
+        let err = api.patch(&rt, None, "client", Some("approval"), &req).await.unwrap_err();
+        assert!(err.message.contains("certificate publication denied"), "{err}");
+        assert_eq!(api.get_object(GROUP, &rt.plural, "", "client").unwrap(), original);
         Ok(())
     }
 
