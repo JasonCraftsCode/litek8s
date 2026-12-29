@@ -389,10 +389,13 @@ impl SharedDemand {
     }
 }
 
-/// A manual binding bypasses scheduler preferences, never node capacity.
 /// Ordinary Pods can be preassigned before registration. VM placement
 /// needs the registered runtime and capacity to price the sandbox.
 pub(crate) fn check_assignment(api: &ApiState, pod: &Value) -> Result<(), String> {
+    check_assignment_capacity(api, pod, false)
+}
+
+pub(crate) fn check_assignment_capacity(api: &ApiState, pod: &Value, external_binding: bool) -> Result<(), String> {
     let name = s(pod, "/spec/nodeName");
     if name.is_empty() {
         return Ok(());
@@ -413,6 +416,14 @@ pub(crate) fn check_assignment(api: &ApiState, pod: &Value) -> Result<(), String
     let assigned = |p: &Value| s(p, "/spec/nodeName") == name && !util::is_terminal(p);
     let bundled = bundled_node(&node);
     let dedicated = bundled && microvm_shared::dedicated(pod);
+    // A forced binding must reach the node for a terminal OutOfcpu status
+    // when the Pod alone exceeds the whole node. Keep checking residents'
+    // reservations, all other resources and the VM host budgets here.
+    if external_binding && bundled && !dedicated && demand.shared.is_none()
+        && quantity::milli_of(&node["status"]["allocatable"]["cpu"]).is_some_and(|cap| cap > 0 && demand.cpu > cap)
+    {
+        demand.cpu = 0;
+    }
     let nominate = |p: &Value| (dedicated || (bundled && microvm_shared::dedicated(p)) || !microvm_shared::class_uid(p).is_null())
         && nominated_node(api, p) == Some(name)
         && s(p, "/metadata/uid") != s(pod, "/metadata/uid") && priority(p) >= priority(pod);

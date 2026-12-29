@@ -4981,7 +4981,7 @@ impl ApiState {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden", "the target node lacks the required egress gateway"));
         }
         super::isolation::assignment(self, ns, pod)?;
-        super::controllers::scheduler::check_assignment(self, pod)
+        super::controllers::scheduler::check_assignment_capacity(self, pod, sub == Some("binding"))
             .map_err(|reason| ApiError::new(StatusCode::FORBIDDEN, "Forbidden", reason))?;
         csi::prepare_volume_assignment(self, ns, pod, !dry_run)
     }
@@ -5052,7 +5052,7 @@ impl ApiState {
             }
             // Serialize external bindings with pinned creates and scheduler commits.
             let _placement = self.isolation_write.lock().await;
-            self.finish_volume_assignment(rt, ns, None, &mut pod, None, req.dry_run())?;
+            self.finish_volume_assignment(rt, ns, None, &mut pod, Some("binding"), req.dry_run())?;
             mark_pod_scheduled(&mut pod);
             if !req.dry_run() {
                 match self.commit_http_update(rt, key.clone(), pod, expected, None).await {
@@ -15540,6 +15540,40 @@ mod tests {
         assert!(api.get_object("", "events", "default", "old").is_none());
         assert!(api.get_object("events.k8s.io", "events", "default", "old").is_none());
         assert!(api.get_object("", "events", "default", "new").is_some());
+    }
+
+    #[tokio::test]
+    async fn binding_defers_an_impossible_cpu_request_to_node_admission() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let mut node = api.create_object("", "nodes", None, json!({"metadata":{"name":"worker"}})).unwrap();
+        node["status"] = json!({"allocatable":{"cpu":"1"}, "nodeInfo":{"containerRuntimeVersion":"crun://1"}});
+        api.update_status("", "nodes", node).unwrap();
+        let rt = api.builtin("", "pods");
+        for (name, cpu) in [("resident", "600m"), ("competing", "500m"), ("oversized", "1000000000000")] {
+            let original = api.create_object("", "pods", Some("default"), json!({
+                "metadata":{"name":name}, "spec":{"containers":[{"name":"c","image":"x",
+                    "resources":{"requests":{"cpu":cpu}}}]}
+            })).unwrap();
+            let binding = json!({"apiVersion":"v1", "kind":"Binding", "metadata":{"name":name,"uid":original["metadata"]["uid"]},
+                "target":{"kind":"Node", "name":"worker"}}).to_string();
+            for query in ["dryRun=All", ""] {
+                let req = Req::for_test(Method::POST, query, "application/json", binding.as_bytes());
+                let result = api.bind(&rt, "default", name, &req).await;
+                if name == "competing" {
+                    assert!(result.unwrap_err().message.contains("Insufficient cpu"));
+                } else {
+                    result.unwrap();
+                }
+                let pod = api.get_object("", "pods", "default", name).unwrap();
+                if query.is_empty() && name != "competing" {
+                    assert_eq!(pod["spec"]["nodeName"], "worker");
+                    assert_eq!(pod["metadata"]["generation"], 1);
+                    assert_eq!(pod["status"]["qosClass"], original["status"]["qosClass"]);
+                } else {
+                    assert_eq!(pod, original);
+                }
+            }
+        }
     }
 
     #[tokio::test]
