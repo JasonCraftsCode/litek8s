@@ -5744,7 +5744,14 @@ impl ApiState {
             return Ok(json_response(StatusCode::OK, admitted));
         }
         let policy = opts.get("propagationPolicy").and_then(Value::as_str).or(req.q("propagationPolicy"));
-        let orphan = policy == Some("Orphan") || opts.get("orphanDependents").and_then(Value::as_bool) == Some(true);
+        let legacy_orphan = opts.get("orphanDependents").and_then(Value::as_bool)
+            .or_else(|| req.q("orphanDependents").and_then(|v| v.parse().ok()));
+        // Core v1 retains the historical ReplicationController default.
+        // Explicit delete options and an existing foreground hold take precedence.
+        let orphan = policy == Some("Orphan") || legacy_orphan == Some(true)
+            || (policy.is_none() && legacy_orphan.is_none()
+                && rt.group.is_empty() && rt.version == "v1" && rt.plural == "replicationcontrollers"
+                && !super::controllers::local_volume::has_finalizer(&old, "foregroundDeletion"));
         // Foreground: the object stays, marked, until the garbage collector
         // has deleted its blocking dependents. Orphan: until it has dropped
         // the dependents' references (also of ones created meanwhile).
@@ -13079,6 +13086,40 @@ mod tests {
             api.update_object(other, "events", mirror)?;
             assert!(api.get_object(other, "events", "default", "event").is_none());
             assert!(api.get_object(group, "events", "default", "event").is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn replication_controller_delete_defaults_to_orphan_unless_overridden() -> anyhow::Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let rt = api.resource("", "replicationcontrollers").unwrap();
+        for (name, query, mut opts, expected) in [
+            ("default", "", json!({}), Some("orphan")),
+            ("old-cascade", "", json!({"orphanDependents":false}), None),
+            ("query-cascade", "orphanDependents=false", json!({}), None),
+            ("existing", "", json!({}), Some("foregroundDeletion")),
+            ("background", "", json!({"propagationPolicy":"Background"}), None),
+            ("foreground", "propagationPolicy=Foreground", json!({}), Some("foregroundDeletion")),
+            ("orphan", "", json!({"propagationPolicy":"Orphan"}), Some("orphan")),
+        ] {
+            let finalizers = if name == "existing" { json!(["foregroundDeletion"]) } else { json!([]) };
+            let rc = api.create_object("", "replicationcontrollers", Some("default"), json!({
+                "metadata":{"name":name,"finalizers":finalizers},
+                "spec":{"selector":{"app":name},"template":{"metadata":{"labels":{"app":name}},
+                    "spec":{"containers":[{"name":"app","image":"busybox"}]}}}
+            }))?;
+            opts["preconditions"] = json!({"uid":rc["metadata"]["uid"]});
+            let req = Req::for_test(Method::DELETE, query, "application/json", &serde_json::to_vec(&opts)?);
+            api.delete(&rt, Some("default"), name, &req).await?;
+            let marked = api.get_object("", "replicationcontrollers", "default", name);
+            if let Some(finalizer) = expected {
+                let marked = marked.expect("GC must decide dependent ownership before removing the controller");
+                assert!(marked["metadata"]["deletionTimestamp"].is_string());
+                assert_eq!(marked["metadata"]["finalizers"], json!([finalizer]), "{name}");
+            } else {
+                assert!(marked.is_none(), "{name}");
+            }
         }
         Ok(())
     }
