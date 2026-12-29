@@ -3940,7 +3940,7 @@ El SHA-256 del proceso auxiliar independiente fue
 | 2241 local 4cdf2821 | `/var/tmp/lk2241local.BfXuoVbB/CONTENTS.sha256` | `c586da83de77fa5dd05ffb858a89a9505413c6734ad63ad3c084f46be25d73cd` |
 | 2064 79e60181 | `/var/tmp/lk-2064.0A9EtDZa/CONTENTS.sha256` | `9cb834a086e74280abb26dd293667de578c4c77a329c84099791a9d1b20ffc5c` |
 
-### Punto de control
+### Vigésimo punto de control
 
 **1.188 candidatos distintos de litek8s, 1.392 exclusiones y 164 casos abiertos.**
 De los 440 éxitos de la campaña, 113 coinciden con los 861
@@ -3955,5 +3955,140 @@ Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 | Subtotal planificado | 1.188 | 356 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
+## 2026-12-29 · Recuperación de volúmenes y reenvío externo
+
+Los diagnósticos v1.37.3 usaron un proceso y la semilla 137003 en
+máquinas desechables de Fedora. Los pares de códigos corresponden al
+ejecutor y al verificador en vivo. El [plan de ejecución](../../specs/13a-nonconformance-plan-v1.37.3.csv)
+separa los entornos de la IP virtual externa y del complemento de
+dispositivos de ejemplo.
+
+### Persistencia tras el reinicio de un nodo
+
+El proveedor local detuvo el servicio del nodo mediante su alias de
+systemd. La API en lk1 conservó el PID 2120. Se actualizó la señal
+Ready de cada nodo tras reiniciar. El UID del Pod, la identidad del
+contenedor, el inodo y el resumen de los 64 bytes escritos antes del
+reinicio coincidieron tras la espera de 20 segundos de la prueba.
+No quedaron dispositivos de bucle ni montajes.
+
+| Revisión | ID | Volumen local | Nodo y PID del agente | Lectura | Salidas |
+| --- | --- | --- | --- | ---: | --- |
+| `79e60181` | 2093 | blockfs | lk2, 3623 → 3953 | 22.40 s | 0 / 0 |
+| `79e60181` | 2130 | dir-bindmounted | lk3, 3850 → 4169 | 22.64 s | 0 / 0 |
+| `79e60181` | 2167 | dir-link-bindmounted | lk2, 3296 → 3623 | 22.82 s | 0 / 0 |
+| `79e60181` | 2204 | dir-link | lk3, 3230 → 3542 | 22.48 s | 0 / 0 |
+| `79e60181` | 2317 | tmpfs | lk3, 3542 → 3850 | 22.40 s | 0 / 0 |
+
+### IP virtual externa con un Pod cliente
+
+El caso 332 pasó en `79e60181` con código 0 en el ejecutor y el
+verificador en vivo. E60 combina un frontal externo con comprobaciones
+de estado y reenvío de Services exclusivamente mediante kube-proxy
+v1.33.13 en los tres nodos. La [solicitud del Pod](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/loadbalancer.go#L1221-L1284)
+a 192.168.77.90:80 pasó por DNAT en el cliente y WireGuard.
+El servidor 10.42.0.2 en lk1 vio 10.42.1.2 en lk2. Se verificó por
+separado el reenvío a través del puerto externo. No hubo una muestra
+con ambos Pods en el mismo nodo.
+
+En la ejecución integrada anterior se perdió el origen del Pod en
+cada solicitud. Acreditar el resultado solo en E60. Un cambio global
+del enmascaramiento también afectaría a otras salidas. Instalar
+`ipset` antes de ejecutar. Su ausencia causó el código 1 en la
+limpieza del proxy. Tras retirar las cadenas restantes del entorno,
+todas las máquinas pasaron los controles de limpieza IPv4 e IPv6 y
+el desmontaje devolvió 0.
+
+### Capacidad CSI y montajes obsoletos
+
+| Revisión | IDs | Observación | Salidas |
+| --- | --- | --- | --- |
+| `5ae348ce` | 1225, 1226, 1227 | Con storageCapacity falso o ausente, lk2 aceptó al consumidor sin objeto de capacidad. Con storageCapacity activo, lk1 anunció 100 GiB y ejecutó al consumidor. | 0 / 0 |
+| `4e9e9efb` | 1306 | Con containerd y crictl, el volumen hostpath se vinculó y se adjuntó. El nivel SELinux solicitado `s0:c0,c1` provocó CreateContainerConfigError antes de la parada de la prueba. | 1 / 1 |
+
+Cada caso de capacidad verificó la topología, la conexión del volumen,
+un montaje visible en el nodo y llamadas de publicación y retirada
+para el UID correcto. Tres sockets inactivos causaron el código 1 en
+la primera comprobación de máquinas y en el proceso global. Tras la
+limpieza protegida del entorno, los mismos controles y el desmontaje
+devolvieron 0.
+
+En 1306 el consumidor nunca arrancó. Quedaba un socket inactivo antes
+de destruir las máquinas. Mantener la exclusión por capacidad de
+`18a9e3f2` hasta que el entorno aislado CRI, los contenedores y los
+montajes CSI admitan el contexto solicitado. El motor integrado también
+carece del punto de acceso CRI para la [prueba de recuperación](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/subpath.go#L366).
+
+### Recursos ampliados
+
+| Revisión | IDs | Observación | Salidas |
+| --- | --- | --- | --- |
+| `5ae348ce` | 944, 1001 | La API rechazó el nombre de recurso inválido con 422. El Pod asignado al nodo sin controlador notificó FailedPrepareDynamicResources. Ambos casos paralelos pasaron. | 1 / 1 |
+| `5ae348ce` | 941 | El complemento obtuvo la asignación. Su Dev-1 existía solo dentro del complemento. El consumidor agotó el plazo de 300 segundos con CreateContainerError. | 1 / 1 |
+| `4cdf2821` | 1091, 1092 | 1091 pasó. Diez Pods de carga por nodo dejaron ocho bytes asignables. El Pod adicional notificó almacenamiento efímero insuficiente. En 1092 ambas escrituras de estado del nodo devolvieron 409 antes de crear la RuntimeClass o contabilizar la sobrecarga. | 1 / 1 |
+
+Se limpiaron ambas ejecuciones mixtas. En 941 quedaron metadatos del
+complemento y cero dispositivos asignables hasta destruir las máquinas.
+Verificar el [cambio del entorno](#archivos-del-complemento-de-dispositivos-de-ejemplo)
+de `67b986a9` antes de acreditar el caso.
+
+El [caso 1092](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/scheduling/predicates.go#L218-L314)
+usa la versión de recurso cero para añadir y quitar capacidad manual.
+`90c1ce66` acepta esa versión al actualizar el estado del nodo por PUT,
+comprueba el UID y conserva la especificación vigente. `6e1784d6`
+publica la capacidad manual como asignable en cada latido. Al principio
+la regresión no encontró ningún valor asignable para 1.000 unidades.
+Pasaron las 50 pruebas específicas. Comprobar el consumo de 700 unidades
+y el rechazo de un Pod de 200 unidades con una sobrecarga de 250.
+Verificar que ambos campos queden limpios al terminar.
+
+### Métricas de terminación
+
+El caso 512 pasó en `4e9e9efb` con códigos 0 / 0. El comando terminó
+explícitamente con 139. Solo lk1 registró la terminación del contenedor
+con motivo Error. El contador siguió en uno tras la eliminación. Ningún
+contenedor se reinició y las 378 lecturas por proxy devolvieron HTTP 200.
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `4cdf2821` | `affd6dd2d2fe596fd69e2ea5539b02384d1e247d` | `75ca8368510e4f55a282ca569871b58e2d3e37824fec84fe733b63a7cff807a0` |
+| `4e9e9efb` | `f98ccb1f6db063042e601c498e9cfa82452fb769` | `432f60e44326e897c1cced0ff86f4f716b6b04a134e02d97d4daf5c47d5ee656` |
+| `5ae348ce` | `a4884f40eae9284a08d6a03a9df1750784cf2571` | `6195784f22e04a9a73f2721b9bf5fdde7c9f56122dc9e89e4b50e803f6afb599` |
+| `79e60181` | `b676d62796ac671d3f2da169e0b3e7dbe5fe18e5` | `b91e59cd2fd92a957a3d4524a04ce159b977a5e4c7bf4e9a4e48578e933ac62a` |
+| `a0437e15` | `c422277bb7ba118644b7e469ab2e7ebf0c67ba32` | `f3d0d97251a8f8b29ffebe213bce9d4139d8a24dd38b0faf4c756c10a8441c59` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| 1091,1092 4cdf2821 | `/var/tmp/lk-sched1091.OXP3N57e/CONTENTS.sha256` | `4e8ed39ba9deae92955f9a32c6ace801aaf364c849648edaf2d89d420d26d249` |
+| 512 4e9e9efb | `/var/tmp/lk-term512.ROaRjZSl/CONTENTS.sha256` | `653cf3c5bd20cd596cc254b4d8c91f6a06e2fd894a6cf229b5cb763f4106e8d2` |
+| PGO a0437e15 | `/var/tmp/lk13a-a0437e15.pZC84fJK/CONTENTS.sha256` | `2265ad349a506e39bcf49bf58517d2a1d12289661ce247279f5e2ec3517a9454` |
+| 1306 4e9e9efb | `/var/tmp/lk1306.XaY6YVKI/CONTENTS.sha256` | `45ebe26216720a3336eab855c9ffb74f8cad4d6178dbbc4f15442bb4cd5f7c9f` |
+| 941,944,1001 5ae348ce | `/var/tmp/lkedra3.ZunRZosE/CONTENTS.sha256` | `ec16d99344b7703a168c12814dc95b7ba5ddc348fe8bb08699892e4f8479325e` |
+| MAP 1225,1226,1227 5ae348ce | `/var/tmp/lk1225.YLXYMSgW/CONTENTS.sha256` | `7d734cef3556a82c8e472cc40492b21a50dde3f6709144faaf5a3d40cf1826a8` |
+| 332 79e60181 | `/var/tmp/lk-external332.hMrjzrzv/CONTENTS.sha256` | `e24e0a29fd270d1a71a6d628ead7f2f614b117106c1331cce4f9a04bcd09959e` |
+| 2093,2130,2167,2204,2317 local 79e60181 | `/var/tmp/lkworker5.rCsOkCA0/CONTENTS.sha256` | `903eab10f5099e436758d94a337de722abf26dad473b2633dfa0454f1f2fe2bc` |
+
+### Punto de control
+
+**1.201 candidatos distintos de litek8s, 1.393 exclusiones y 150 casos abiertos.**
+De los 453 éxitos de la campaña, 113 coinciden con los 861
+[éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
+casos iniciales, 234 tienen éxitos nuevos y 1.393 una decisión de alcance.
+Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
+
+| Ruta | Con éxito | Sin éxito | Total |
+| --- | ---: | ---: | ---: |
+| Integrada | 992 | 206 | 1.198 |
+| Ampliada | 209 | 137 | 346 |
+| Subtotal planificado | 1.201 | 343 | 1.544 |
+| Revisión | 0 | 1.200 | 1.200 |
+
 La **siguiente ejecución** comprueba los demás reinicios de nodos, la
-dirección de origen del Pod, la limpieza de CSI y los límites de asignación.
+sobrecarga de RuntimeClass, la limpieza de CSI y los límites de asignación.

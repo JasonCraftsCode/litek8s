@@ -3692,7 +3692,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | 2241 local 4cdf2821 | `/var/tmp/lk2241local.BfXuoVbB/CONTENTS.sha256` | `c586da83de77fa5dd05ffb858a89a9505413c6734ad63ad3c084f46be25d73cd` |
 | 2064 79e60181 | `/var/tmp/lk-2064.0A9EtDZa/CONTENTS.sha256` | `9cb834a086e74280abb26dd293667de578c4c77a329c84099791a9d1b20ffc5c` |
 
-### Checkpoint
+### Twentieth checkpoint
 
 **1,188 distinct litek8s candidates, 1,392 exclusions and 164 open cases.**
 Of 440 campaign passes, 113 overlap the 861 credited
@@ -3707,5 +3707,132 @@ These figures span revisions. No full sweep ran.
 | Planned subtotal | 1,188 | 356 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-**Next run** checks the remaining worker restarts, Pod source
-preservation, CSI cleanup and allocation limits.
+## 2026-12-29 · Volume recovery and external forwarding
+
+The v1.37.3 diagnostics used one worker and seed 137003 on disposable
+Fedora guests. Exit pairs refer to the driver and live checker.
+The [run plan](13a-nonconformance-plan-v1.37.3.csv) separates the
+external VIP and sample device plugin fixtures.
+
+### Surviving a worker restart
+
+The local provider stopped the worker service through its systemd
+alias. The API on lk1 kept PID 2120. Each worker's Ready heartbeat
+advanced after restart. Pod UID, container identity, inode and the
+digest of the 64 bytes written before the restart all matched after
+the upstream 20-second wait. No loop device or mount remained.
+
+| Revision | ID | Local volume | Worker and agent PID | Readback | Exits |
+| --- | --- | --- | --- | ---: | --- |
+| `79e60181` | 2093 | blockfs | lk2, 3623 → 3953 | 22.40 s | 0 / 0 |
+| `79e60181` | 2130 | dir-bindmounted | lk3, 3850 → 4169 | 22.64 s | 0 / 0 |
+| `79e60181` | 2167 | dir-link-bindmounted | lk2, 3296 → 3623 | 22.82 s | 0 / 0 |
+| `79e60181` | 2204 | dir-link | lk3, 3230 → 3542 | 22.48 s | 0 / 0 |
+| `79e60181` | 2317 | tmpfs | lk3, 3542 → 3850 | 22.40 s | 0 / 0 |
+
+### External VIP with a Pod client
+
+Case 332 passed on `79e60181` with driver and live checker exits 0.
+E60 combines the health-checked external frontend with exclusive
+kube-proxy v1.33.13 Service forwarding on all three nodes. The
+[Pod request](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/loadbalancer.go#L1221-L1284)
+to 192.168.77.90:80 went through client-side DNAT and WireGuard.
+The backend at 10.42.0.2 on lk1 saw 10.42.1.2 on lk2. A separate
+check verified forwarding through the external listener. No same-node
+sample occurred.
+
+The earlier bundled run still lost the Pod source on every request.
+Keep this result on E60 only. Changing masquerade globally would
+also affect unrelated egress. Install `ipset` before running. Its
+absence caused proxy cleanup to exit 1. After removing the fixture's
+remaining chains, all guests passed IPv4 and IPv6 cleanup checks and
+teardown exited 0.
+
+### CSI capacity and stale mounts
+
+| Revision | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| `5ae348ce` | 1225, 1226, 1227 | With storageCapacity false or absent, lk2 accepted the consumer without a capacity object. With storageCapacity true, lk1 advertised 100 GiB and ran the consumer. | 0 / 0 |
+| `4e9e9efb` | 1306 | With containerd and crictl, the hostpath volume bound and attached. The requested SELinux level `s0:c0,c1` caused CreateContainerConfigError before the upstream stop. | 1 / 1 |
+
+Each capacity case verified topology, attachment, a node-visible mount
+and publish and unpublish calls for the correct UID. The first guest
+check and wrapper exited 1 on three dead sockets. After the guarded
+fixture cleanup the unchanged checks and teardown exited 0.
+
+In 1306 the consumer never started. One dead socket remained before
+guest destruction. Keep `18a9e3f2` as a capability exclusion until
+the CRI sandbox, containers and CSI mounts support the requested
+context. The bundled runtime also lacks the CRI endpoint for the
+[recovery test](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/subpath.go#L366).
+
+### Extended resources
+
+| Revision | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| `5ae348ce` | 944, 1001 | The API rejected the invalid resource name with 422. The Pod assigned to a node without the driver reported FailedPrepareDynamicResources. Both parallel cases passed. | 1 / 1 |
+| `5ae348ce` | 941 | The plugin won the allocation. Its Dev-1 existed only inside the plugin. The consumer timed out with CreateContainerError after 300 seconds. | 1 / 1 |
+| `4cdf2821` | 1091, 1092 | 1091 passed. Ten filler Pods on each node left eight allocatable bytes. The extra Pod reported insufficient ephemeral storage. In 1092 both Node status writes returned 409 before RuntimeClass creation or overhead accounting. | 1 / 1 |
+
+Both mixed runs drained. For 941 the plugin left checkpoint metadata
+and zero allocatable devices until guest destruction. Verify the
+[fixture change](#sample-device-files) in `67b986a9` before credit.
+
+[Case 1092](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/scheduling/predicates.go#L218-L314)
+uses resource version zero to add and remove manual capacity.
+`90c1ce66` accepts that version for Node status PUT while checking
+the UID and preserving the live spec. `6e1784d6` publishes manual
+capacity as allocatable on heartbeats. The regression initially saw
+no allocatable value for 1,000 units. All 50 focused tests passed.
+Recheck the 700-unit filler and refusal of a 200-unit Pod with
+250 units of overhead. Verify both fields drain after the test.
+
+### Termination metrics
+
+Case 512 passed on `4e9e9efb` with exits 0 / 0. The command explicitly
+exited 139. Only lk1 recorded the container termination with reason
+Error. The counter remained at one after deletion. No container
+restarted and all 378 proxy reads returned HTTP 200.
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `4cdf2821` | `affd6dd2d2fe596fd69e2ea5539b02384d1e247d` | `75ca8368510e4f55a282ca569871b58e2d3e37824fec84fe733b63a7cff807a0` |
+| `4e9e9efb` | `f98ccb1f6db063042e601c498e9cfa82452fb769` | `432f60e44326e897c1cced0ff86f4f716b6b04a134e02d97d4daf5c47d5ee656` |
+| `5ae348ce` | `a4884f40eae9284a08d6a03a9df1750784cf2571` | `6195784f22e04a9a73f2721b9bf5fdde7c9f56122dc9e89e4b50e803f6afb599` |
+| `79e60181` | `b676d62796ac671d3f2da169e0b3e7dbe5fe18e5` | `b91e59cd2fd92a957a3d4524a04ce159b977a5e4c7bf4e9a4e48578e933ac62a` |
+| `a0437e15` | `c422277bb7ba118644b7e469ab2e7ebf0c67ba32` | `f3d0d97251a8f8b29ffebe213bce9d4139d8a24dd38b0faf4c756c10a8441c59` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| 1091,1092 4cdf2821 | `/var/tmp/lk-sched1091.OXP3N57e/CONTENTS.sha256` | `4e8ed39ba9deae92955f9a32c6ace801aaf364c849648edaf2d89d420d26d249` |
+| 512 4e9e9efb | `/var/tmp/lk-term512.ROaRjZSl/CONTENTS.sha256` | `653cf3c5bd20cd596cc254b4d8c91f6a06e2fd894a6cf229b5cb763f4106e8d2` |
+| PGO a0437e15 | `/var/tmp/lk13a-a0437e15.pZC84fJK/CONTENTS.sha256` | `2265ad349a506e39bcf49bf58517d2a1d12289661ce247279f5e2ec3517a9454` |
+| 1306 4e9e9efb | `/var/tmp/lk1306.XaY6YVKI/CONTENTS.sha256` | `45ebe26216720a3336eab855c9ffb74f8cad4d6178dbbc4f15442bb4cd5f7c9f` |
+| 941,944,1001 5ae348ce | `/var/tmp/lkedra3.ZunRZosE/CONTENTS.sha256` | `ec16d99344b7703a168c12814dc95b7ba5ddc348fe8bb08699892e4f8479325e` |
+| MAP 1225,1226,1227 5ae348ce | `/var/tmp/lk1225.YLXYMSgW/CONTENTS.sha256` | `7d734cef3556a82c8e472cc40492b21a50dde3f6709144faaf5a3d40cf1826a8` |
+| 332 79e60181 | `/var/tmp/lk-external332.hMrjzrzv/CONTENTS.sha256` | `e24e0a29fd270d1a71a6d628ead7f2f614b117106c1331cce4f9a04bcd09959e` |
+| 2093,2130,2167,2204,2317 local 79e60181 | `/var/tmp/lkworker5.rCsOkCA0/CONTENTS.sha256` | `903eab10f5099e436758d94a337de722abf26dad473b2633dfa0454f1f2fe2bc` |
+
+### Checkpoint
+
+**1,201 distinct litek8s candidates, 1,393 exclusions and 150 open cases.**
+Of 453 campaign passes, 113 overlap the 861 credited
+[historical passes](../../compat/NONCONFORMANCE.md). Of the original
+1,777 cases, 234 have new passes and 1,393 have scope decisions.
+These figures span revisions. No full sweep ran.
+
+| Route | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 992 | 206 | 1,198 |
+| Extended | 209 | 137 | 346 |
+| Planned subtotal | 1,201 | 343 | 1,544 |
+| Review | 0 | 1,200 | 1,200 |
+
+**Next run** checks the remaining worker restarts, RuntimeClass
+overhead, CSI cleanup and allocation limits.
