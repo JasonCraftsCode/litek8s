@@ -357,6 +357,27 @@ class ProfileTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
+    def test_local_provider_is_explicit_and_consistent_across_phases(self):
+        for options, provider in [([], "skeleton"), (["--provider=local"], "local")]:
+            with patch("sys.argv", ["runner", "--focus", "kubelet restart", *options]), \
+                    patch.dict("os.environ", {"KUBECONFIG": "fixture"}):
+                args = runner.arguments()
+            for phase in runner.PHASES:
+                for dry_run in (True, False):
+                    command = runner.phase_command(Path("bin"), args, phase, Path("report"),
+                                                   kubeconfig="fixture", dry_run=dry_run)
+                    flags = command[command.index("--") + 1:]
+                    self.assertEqual([f for f in flags if f.startswith("--provider=")], [f"--provider={provider}"])
+
+    def test_local_provider_requires_focused_diagnostic_and_explicit_live_fixture(self):
+        for options in ([], ["--qualify"], ["--focus", runner.DEFAULT_FOCUS], ["--focus", "restart"],
+                        ["--non-conformance", next(iter(nonconformance.suites())), "--list-only"]):
+            with patch("sys.argv", ["runner", "--provider=local", *options]), \
+                    patch.dict("os.environ", {}, clear=True), patch("sys.stderr", new_callable=io.StringIO) as err:
+                with self.assertRaises(SystemExit):
+                    runner.arguments()
+                self.assertIn("--provider=local requires", err.getvalue())
+
     def test_node_distro_reaches_e2e_only_when_requested(self):
         for options in ([], ["--node-os-distro=ubuntu"]):
             with patch("sys.argv", ["runner", "--focus", "AppArmor", *options]):

@@ -32,6 +32,8 @@ def arguments():
     parser.add_argument("--version", default=os.environ.get("CONFORMANCE_VERSION") or DEFAULT_VERSION,
                         choices=RELEASES, help=f"pinned suite version (default {DEFAULT_VERSION})")
     parser.add_argument("--target", default="cluster", help="label for the results")
+    parser.add_argument("--provider", choices=("skeleton", "local"), default="skeleton",
+                        help="use local only for focused diagnostics on a prepared local fixture")
     parser.add_argument("--node-os-distro", choices=("debian", "ubuntu", "gci", "coreos", "windows", "custom"),
                         help="actual node distribution for upstream OS-specific tests (defaults to e2e.test's choice)")
     parser.add_argument("--nodes", type=int, help="parallel Ginkgo workers (1 for named non-conformance suites, otherwise 8)")
@@ -63,6 +65,11 @@ def arguments():
         parser.error("--nodes must be positive")
     if not 0 < args.seed < 2**63:
         parser.error("--seed must be a positive 64-bit signed integer")
+    if args.provider == "local":
+        if not args.focus or args.focus == DEFAULT_FOCUS or args.qualify or args.non_conformance:
+            parser.error("--provider=local requires a focused diagnostic run")
+        if not args.list_only and not os.environ.get("KUBECONFIG"):
+            parser.error("--provider=local requires an explicit fixture KUBECONFIG")
     if args.non_conformance:
         if args.version != nonconformance.VERSION or args.qualify or args.focus is not None or args.skip or args.no_serial:
             parser.error("--non-conformance requires v1.37.3 without --qualify or selection overrides")
@@ -151,7 +158,7 @@ def phase_command(binary, args, phase, path, *, kubeconfig, dry_run=False):
     else:
         command.extend(["--fail-on-empty", f"--procs={args.nodes if phase == 'parallel' else 1}"])
     command.extend([binary / "e2e.test", "--", f"--kubeconfig={kubeconfig}",
-                    f"--kubectl-path={binary / 'kubectl'}", "--provider=skeleton",
+                    f"--kubectl-path={binary / 'kubectl'}", f"--provider={args.provider}",
                     "--disable-log-dump", "--dump-logs-on-failure=false", f"--report-dir={path}"])
     if args.node_os_distro:
         command.append(f"--node-os-distro={args.node_os_distro}")
@@ -241,6 +248,7 @@ def main():
         "runtime": args.runtime,
         "network_profile": args.network_profile,
         "node_os_distro": args.node_os_distro,
+        "provider": args.provider,
         "node_count": None,
         "seed": args.seed,
         "parallel_workers": args.nodes,
