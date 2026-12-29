@@ -254,6 +254,24 @@ impl CriPods {
         ])
     }
 
+    fn workload_labels(&self, spec: &HashMap<String, String>) -> HashMap<String, String> {
+        let mut labels = spec.clone();
+        labels.extend(self.selector());
+        // CRI clients such as crictl use Kubernetes identity labels. Keep
+        // the agent's ownership and recovery selectors private and unchanged.
+        for (key, standard) in [
+            (LABEL_POD_UID, "io.kubernetes.pod.uid"),
+            (LABEL_POD_NAME, "io.kubernetes.pod.name"),
+            (LABEL_POD_NAMESPACE, "io.kubernetes.pod.namespace"),
+            (LABEL_CONTAINER, "io.kubernetes.container.name"),
+        ] {
+            if let Some(value) = spec.get(key) {
+                labels.insert(standard.into(), value.clone());
+            }
+        }
+        labels
+    }
+
     fn owns(&self, labels: &HashMap<String, String>) -> bool {
         labels.get(OWNER) == Some(&self.inner.owner)
             && labels.get(LABEL_NODE) == Some(&self.inner.node)
@@ -886,8 +904,7 @@ impl PodRuntime for CriPods {
     }
 
     async fn run_sandbox(&self, spec: &SandboxSpec) -> Result<SandboxInfo> {
-        let mut labels = spec.labels.clone();
-        labels.extend(self.selector());
+        let labels = self.workload_labels(&spec.labels);
         let uid = labels
             .get(LABEL_POD_UID)
             .context("CRI sandbox requires a Pod UID")?
@@ -1056,8 +1073,7 @@ impl PodRuntime for CriPods {
             .get(LABEL_ATTEMPT)
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
-        let mut labels = spec.labels.clone();
-        labels.extend(self.selector());
+        let mut labels = self.workload_labels(&spec.labels);
         let log_path = format!("{name}/{attempt}.log");
         labels.insert(
             LOG_PATH.into(),
@@ -2146,6 +2162,30 @@ mod observed_state_tests {
         assert!(mount("escape").is_err());
         assert!(mount("escape/untouched").is_err());
         assert!(!old.join("untouched").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn cri_workload_labels_support_kubernetes_identity_filters() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pods = test_pods(dir.path(), dir.path().join("cri.sock"));
+        let mut spec = HashMap::from([
+            (LABEL_POD_UID.into(), "test-pod".into()),
+            (LABEL_POD_NAME.into(), "demo".into()),
+            (LABEL_POD_NAMESPACE.into(), "default".into()),
+        ]);
+        let sandbox = pods.workload_labels(&spec);
+        spec.insert(LABEL_CONTAINER.into(), "app".into());
+        let container = pods.workload_labels(&spec);
+        for labels in [&sandbox, &container] {
+            assert_eq!(labels.get("io.kubernetes.pod.uid"), Some(&labels[LABEL_POD_UID]));
+            assert_eq!(labels["io.kubernetes.pod.name"], "demo");
+            assert_eq!(labels["io.kubernetes.pod.namespace"], "default");
+            assert!(pods.owns(labels));
+        }
+        assert!(!sandbox.contains_key("io.kubernetes.container.name"));
+        assert_eq!(container["io.kubernetes.container.name"], "app");
+        assert!(!pods.owns(&HashMap::from([("io.kubernetes.pod.uid".into(), "test-pod".into())])));
         Ok(())
     }
 
