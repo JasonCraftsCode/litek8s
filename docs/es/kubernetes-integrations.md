@@ -243,6 +243,18 @@ no permitir escritura al grupo ni a otros usuarios. Un enlace simbólico
 o un directorio inseguro desactiva CSI automático e impide el inicio
 con `--enable-csi` explícito. Se conserva el contenido existente.
 
+Un CSIDriver de confianza puede solicitar tokens de cuenta de servicio
+vinculados al Pod para sistemas de archivos persistentes e integrados
+mediante `spec.tokenRequests`. Usa destinatarios distintos. Un destinatario
+vacío selecciona los predeterminados de la API. La duración predeterminada
+es de una hora. Configura `spec.serviceAccountTokenInSecrets: true` para
+entregar `csi.storage.k8s.io/serviceAccount.tokens` solo en el mapa de
+secretos de `NodePublishVolume`. En otro caso se envía en el contexto
+del volumen, que el controlador puede registrar. Protege los registros y
+restringe la modificación de objetos CSIDriver. Estos tokens no se envían
+en la preparación ni se guardan en el registro local de montajes. Los
+volúmenes de bloques sin formato no los solicitan.
+
 Para un volumen CSI vinculado, el planificador integrado prefiere un nodo
 donde el controlador esté registrado. Si ninguno es apto, el Pod puede
 asignarse mientras se espera el registro. Para exigir el registro antes

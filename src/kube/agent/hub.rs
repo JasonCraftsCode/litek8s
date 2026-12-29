@@ -2311,7 +2311,7 @@ pub(in crate::kube) fn projections<'a>(pod: &'a Value, field: &'a str) -> impl I
         .filter_map(move |source| source.get(field))
 }
 
-fn service_account(pod: &Value) -> &str {
+pub(super) fn service_account(pod: &Value) -> &str {
     match util::s(pod, "/spec/serviceAccountName") {
         "" => "default",
         name => name,

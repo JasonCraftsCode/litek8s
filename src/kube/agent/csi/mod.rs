@@ -33,6 +33,7 @@ use super::protocol::Message;
 pub(crate) const FEATURE: &str = "csi-node-v1";
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DRIVERS: usize = 32;
+const SERVICE_ACCOUNT_TOKENS: &str = "csi.storage.k8s.io/serviceAccount.tokens";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriverReport {
@@ -288,6 +289,7 @@ impl NodeVolumes {
             self.check_block_target(&target)?;
         }
         let mut context = string_map(pv.pointer("/spec/csi/volumeAttributes"));
+        context.remove(SERVICE_ACCOUNT_TOKENS);
         let publish_context = string_map(inputs.pointer("/publishContext"));
         if driver.stage {
             let staged = rpc::<wire::Empty>(
@@ -315,6 +317,7 @@ impl NodeVolumes {
         add_pod_context(&mut context, pod, inputs, "false");
         publish_mount(
             &driver,
+            inputs,
             wire::Publish {
                 id: intent.id,
                 publish_context,
@@ -760,7 +763,19 @@ async fn rpc<T: prost::Message + Default>(
     Ok(T::decode(data)?)
 }
 
-async fn publish_mount(driver: &Driver, request: wire::Publish) -> Result<()> {
+async fn publish_mount(driver: &Driver, inputs: &Value, mut request: wire::Publish) -> Result<()> {
+    // Only the server can supply this reserved key. Never let attributes
+    // or a referenced Secret put it in the other field.
+    request.context.remove(SERVICE_ACCOUNT_TOKENS);
+    request.secrets.remove(SERVICE_ACCOUNT_TOKENS);
+    if let Some(tokens) = inputs.get("serviceAccountTokens").and_then(Value::as_str) {
+        let dest = match inputs["tokensInSecrets"].as_bool() {
+            Some(true) => &mut request.secrets,
+            Some(false) => &mut request.context,
+            None => bail!("missing CSI token delivery policy"),
+        };
+        dest.insert(SERVICE_ACCOUNT_TOKENS.into(), tokens.into());
+    }
     rpc::<wire::Empty>(&driver.client, "/csi.v1.Node/NodePublishVolume", request).await?;
     Ok(())
 }

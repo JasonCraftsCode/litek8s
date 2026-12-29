@@ -146,6 +146,35 @@ impl Drop for TestDriver {
 }
 
 #[tokio::test]
+async fn csi_tokens_reach_only_the_selected_publish_field() -> Result<()> {
+    let key = "csi.storage.k8s.io/serviceAccount.tokens";
+    for secrets in [false, true] {
+        let mut driver = TestDriver::start()?;
+        let node = driver.open();
+        let pod = json!({"metadata":{"uid":"first"}});
+        let pv = json!({"metadata":{"name":"disk","uid":"id"},"spec":{"csi":{
+            "driver":"test.csi","volumeHandle":"vol","volumeAttributes":{(key):"spoof","profile":"test"}
+        }}});
+        let inputs = json!({"serviceAccountTokens":"minted", "tokensInSecrets":secrets,
+            "publishSecrets":{"existing":"value"}});
+        let result = node.publish(&pod, &pv, &inputs, false).await;
+        #[cfg(target_os = "linux")]
+        assert!(format!("{:#}", result.unwrap_err()).contains("CSI publish mount is missing"));
+        #[cfg(not(target_os = "linux"))]
+        result?;
+        let stage = wire::Stage::decode(driver.calls.try_recv()?.1)?;
+        assert!(!stage.context.contains_key(key) && !stage.secrets.contains_key(key));
+        let publish = wire::Publish::decode(driver.calls.try_recv()?.1)?;
+        assert_eq!(publish.context["profile"], "test");
+        assert_eq!(publish.secrets["existing"], "value");
+        assert_eq!(publish.secrets.get(key).map(String::as_str), secrets.then_some("minted"));
+        assert_eq!(publish.context.get(key).map(String::as_str), (!secrets).then_some("minted"));
+        assert!(!std::fs::read_to_string(&node.journal)?.contains("minted"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn csi_mount_group_requires_node_support_and_a_pod_group() -> Result<()> {
     for (supported, group, expected) in [
         (false, Some(1234), &[][..]),

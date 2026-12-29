@@ -156,6 +156,44 @@ fn apply_fs_group(driver: Option<&Value>, fs_type: &str, pv: Option<&Value>) -> 
     })
 }
 
+// The server chooses the account and audiences from the live Pod and
+// driver, never from the node's lookup request. Only return credentials
+// after the publication and cleanup fences have succeeded.
+fn publish_inputs(
+    api: &ApiState,
+    pod: &Value,
+    driver: Option<&Value>,
+    used: impl FnOnce(&std::collections::BTreeSet<String>) -> bool,
+    mut inputs: Value,
+) -> Value {
+    let Some(driver) = driver else { return inputs };
+    let spec = &driver["spec"];
+    let Ok(requests) = crate::kube::validation::csi_token_requests(spec) else {
+        return json!({"error":"invalid CSI driver token requests"});
+    };
+    if requests.is_empty() {
+        return inputs;
+    }
+    if util::is_deleting(driver) || !used(&super::super::volumes::mounted_volume_names(pod)) {
+        return json!({"error":"CSI token request requires a live driver and volume consumer"});
+    }
+    let account = super::super::hub::service_account(pod);
+    let mut statuses = Map::new();
+    for (audience, lifetime) in requests {
+        let Some((token, expires)) = api.mint_agent_token_with_expiry(pod, account, audience, lifetime) else {
+            return json!({"error":"CSI service account token unavailable"});
+        };
+        let Some(expiration) = chrono::DateTime::from_timestamp(expires, 0) else {
+            return json!({"error":"invalid CSI token expiration"});
+        };
+        statuses.insert(audience.to_owned(), json!({"token":token,
+            "expirationTimestamp":expiration.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)}));
+    }
+    inputs["serviceAccountTokens"] = Value::String(Value::Object(statuses).to_string());
+    inputs["tokensInSecrets"] = json!(spec["serviceAccountTokenInSecrets"] == true);
+    inputs
+}
+
 pub(in crate::kube::agent) fn volume_context(
     api: &ApiState,
     node: &str,
@@ -246,7 +284,17 @@ pub(in crate::kube::agent) fn volume_context(
             result[key] = Value::Object(data);
         }
     }
-    Some(result)
+    // Kubernetes requests Pod credentials for the filesystem mounter,
+    // not the raw block mapper.
+    if csi::volume_mode(&pv) == "Block" {
+        return Some(result);
+    }
+    Some(publish_inputs(api, &pod, driver.as_ref(), |mounted| {
+        pod["spec"]["volumes"].as_array().into_iter().flatten().any(|v| {
+            s(v, "/persistentVolumeClaim/claimName") == s(&claim, "/metadata/name")
+                && mounted.contains(s(v, "/name"))
+        })
+    }, result))
 }
 
 #[cfg(test)]
@@ -298,7 +346,7 @@ pub(in crate::kube::agent) fn inline_volume_context_fenced(
     if csi::protect_fenced(api, "pods", pod.clone(), csi::POD_PROTECTION, true, fence.clone())
         .is_ok_and(|protected| csi::pod_protected(&protected) && protected["spec"] == pod["spec"])
     {
-        Some(result)
+        Some(publish_inputs(api, &pod, driver.as_ref(), |mounted| mounted.contains(volume_name), result))
     } else {
         Some(json!({"error": "waiting for CSI pod mount protection"}))
     }
@@ -363,6 +411,18 @@ mod tests {
     }
 
     #[test]
+    fn csi_credentials_require_a_request_and_a_mounted_volume() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let pod = json!({"spec":{"volumes":[{"name":"unused"}]}});
+        let inputs = |driver: Option<&Value>| publish_inputs(&api, &pod, driver, |used| used.contains("unused"), json!({}));
+        assert_eq!(inputs(None), json!({}));
+        assert_eq!(inputs(Some(&json!({"spec":{}}))), json!({}));
+        let driver = json!({"spec":{"tokenRequests":[{}]}});
+        assert!(inputs(Some(&driver))["error"].as_str().unwrap().contains("consumer"));
+        Ok(())
+    }
+
+    #[test]
     fn publish_context_is_for_the_claim_and_volume_selected_by_the_agent() -> anyhow::Result<()> {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
         api.create_object(csi::GROUP, "csidrivers", None, json!({
@@ -381,7 +441,8 @@ mod tests {
         csi::bind(&api, &claim, pv.clone())?;
         let pod = api.create_object("", "pods", Some("default"), json!({
             "metadata": {"name": "consumer"},
-            "spec": {"nodeName": "work", "containers": [{"name": "app", "image": "busybox"}],
+            "spec": {"nodeName": "work", "serviceAccountName":"reader",
+                "containers": [{"name": "app", "image": "busybox", "volumeMounts":[{"name":"disk","mountPath":"/data"}]}],
                 "volumes": [{"name": "disk", "persistentVolumeClaim": {"claimName": "data"}}]},
         }))?;
         csi::reconcile_volume(&api, "disk")?;
@@ -406,6 +467,36 @@ mod tests {
             stale[field] = json!("old-generation");
             assert!(context(&stale)["error"].as_str().unwrap().contains("identity has changed"));
         }
+        assert!(context(&selected).get("serviceAccountTokens").is_none());
+        let mut driver = api.get_object(csi::GROUP, "csidrivers", "", "test.csi").unwrap();
+        driver["spec"]["tokenRequests"] = json!([{}, {"audience":"storage", "expirationSeconds":600}]);
+        api.update_object(csi::GROUP, "csidrivers", driver)?;
+        assert!(context(&selected)["error"].is_string(), "missing account or node must block publish");
+        api.create_object("", "nodes", None, json!({"metadata":{"name":"work"}}))?;
+        let account = api.create_object("", "serviceaccounts", Some("default"), json!({"metadata":{"name":"reader"}}))?;
+        let inputs = context(&selected);
+        assert_eq!(inputs["tokensInSecrets"], false);
+        let tokens: Value = serde_json::from_str(inputs["serviceAccountTokens"].as_str().unwrap())?;
+        assert_eq!(tokens.as_object().unwrap().len(), 2);
+        for (audience, lifetime) in [("", 3600), ("storage", 600)] {
+            let status = &tokens[audience];
+            let claims = api.verified_service_account_claims(status["token"].as_str().unwrap()).unwrap();
+            let binding = &claims["kubernetes.io"];
+            assert_eq!(binding["pod"]["uid"], util::uid(&pod));
+            assert_eq!(binding["node"]["name"], "work");
+            assert_eq!(binding["serviceaccount"]["uid"], util::uid(&account));
+            assert_eq!(claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap(), lifetime);
+            assert_eq!(claims["exp"], util::parse_time(status["expirationTimestamp"].as_str().unwrap()).unwrap().timestamp());
+            if audience.is_empty() {
+                assert_eq!(claims["aud"], json!(crate::kube::sa_token::DEFAULT_AUDIENCES));
+            } else {
+                assert_eq!(claims["aud"], json!([audience]));
+            }
+        }
+        let mut stale = selected.clone();
+        stale["volumeUid"] = json!("old");
+        assert!(context(&stale).get("serviceAccountTokens").is_none());
+        assert!(volume_context(&api, "other", "default", &selected.to_string()).is_none());
         Ok(())
     }
 
@@ -430,7 +521,7 @@ mod tests {
             "metadata": {"name": "writer"},
             "spec": {
                 "nodeName": "worker",
-                "containers": [{"name": "test", "image": "busybox"}],
+                "containers": [{"name": "test", "image": "busybox", "volumeMounts":[{"name":"data","mountPath":"/data"}]}],
                 "volumes": [{
                     "name": "data",
                     "csi": {"driver": driver, "nodePublishSecretRef": {"name": "credentials", "namespace": "kube-system"}}
@@ -490,6 +581,18 @@ mod tests {
         assert_eq!(mounted["publishSecrets"]["key"], "scoped");
         assert_eq!(mounted["podInfoOnMount"], true);
         assert_eq!(mounted["applyFSGroup"], true);
+        api.create_object("", "nodes", None, json!({"metadata":{"name":"worker"}}))?;
+        if api.get_object("", "serviceaccounts", "default", "default").is_none() {
+            api.create_object("", "serviceaccounts", Some("default"), json!({"metadata":{"name":"default"}}))?;
+        }
+        let mut updated = api.get_object(csi::GROUP, "csidrivers", "", driver).unwrap();
+        updated["spec"]["tokenRequests"] = json!([{"audience":"inline"}]);
+        updated["spec"]["serviceAccountTokenInSecrets"] = json!(true);
+        api.update_object(csi::GROUP, "csidrivers", updated)?;
+        let credentials = context();
+        assert_eq!(credentials["tokensInSecrets"], true);
+        assert!(credentials["serviceAccountTokens"].is_string());
+        assert_eq!(credentials["publishSecrets"]["key"], "scoped");
         assert!(mounted.get("publishContext").is_none());
         assert!(
             api.store()

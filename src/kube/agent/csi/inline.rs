@@ -60,6 +60,7 @@ impl NodeVolumes {
         add_pod_context(&mut context, pod, inputs, "true");
         publish_mount(
             &driver,
+            inputs,
             wire::Publish {
                 id: intent.id,
                 publish_context: Default::default(),
@@ -210,6 +211,7 @@ mod tests {
         });
         let inputs = json!({
             "source": source, "podInfoOnMount": true,
+            "serviceAccountTokens": "inline-token", "tokensInSecrets": true,
             "publishSecrets": {"credential": "test-value"},
         });
         let first = node();
@@ -232,6 +234,8 @@ mod tests {
         assert_eq!(mount.volume_mount_group, "1234");
         assert_eq!(capability.access.unwrap().kind, 7);
         assert_eq!(publish.secrets["credential"], "test-value");
+        assert_eq!(publish.secrets[SERVICE_ACCOUNT_TOKENS], "inline-token");
+        assert!(!publish.context.contains_key(SERVICE_ACCOUNT_TOKENS));
         for (key, value) in [
             ("profile", "scratch"),
             ("csi.storage.k8s.io/ephemeral", "true"),

@@ -7239,6 +7239,10 @@ impl ApiState {
     /// Projected credentials use the already authorized Pod snapshot and its
     /// UID. A same-name replacement cannot inherit this token.
     pub(super) fn mint_agent_token(&self, pod: &Value, sa: &str, audience: &str, lifetime: i64) -> Option<String> {
+        self.mint_agent_token_with_expiry(pod, sa, audience, lifetime).map(|(token, _)| token)
+    }
+
+    pub(super) fn mint_agent_token_with_expiry(&self, pod: &Value, sa: &str, audience: &str, lifetime: i64) -> Option<(String, i64)> {
         use super::controllers::util;
         let ns = util::s(pod, "/metadata/namespace");
         let node = util::s(pod, "/spec/nodeName");
@@ -7257,7 +7261,7 @@ impl ApiState {
         let lifetime = lifetime.clamp(600, 1_i64 << 32);
         let mut claims = super::sa_token::claims(ns, sa, &util::uid(&account), &audiences, lifetime, &binding);
         super::egress::bind_claims(self, pod, &mut claims);
-        Some(self.signer.sign(&claims))
+        Some((self.signer.sign(&claims), claims["exp"].as_i64()?))
     }
 
     pub(super) fn verified_service_account_claims(&self, token: &str) -> Option<Value> {

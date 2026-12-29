@@ -443,6 +443,16 @@ owned by the node agent user, with no group or other write access.
 A symlink or unsafe directory disables automatic CSI and prevents
 startup with explicit `--enable-csi`. Existing contents are preserved.
 
+A trusted CSIDriver can request Pod-bound service account tokens for
+persistent and inline filesystems through `spec.tokenRequests`. Use
+distinct audiences. An empty audience selects the API defaults. The
+default lifetime is one hour. Set `spec.serviceAccountTokenInSecrets: true`
+to deliver `csi.storage.k8s.io/serviceAccount.tokens` only in the
+`NodePublishVolume` secrets map. Otherwise it goes in volume context,
+which drivers may log. Keep driver logs private and restrict who can
+change CSIDriver objects. Neither stage requests nor the mount journal
+receive these tokens. Raw block volumes do not request them.
+
 For a bound CSI volume, the built-in scheduler prefers a node where the
 driver is registered. If none is eligible, a Pod can be assigned while
 registration is pending. To require registration before placement, set
