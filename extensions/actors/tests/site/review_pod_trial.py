@@ -13,18 +13,24 @@ REPOSITORY = {
 HARNESS = "pi@1" if Path("pi-runtime.json").is_file() else "rig@1"
 
 
+REFERENCE = Path("review-reference.txt")
+READS = ["src/lib.rs"] + (["Cargo.toml", "docs/reference.txt"] if REFERENCE.is_file() else [])
+
+
 def config(site):
     stock = json.loads(Path("stock.json").read_text())
+    files = {"src/lib.rs": stock["source"], "Cargo.toml": stock["manifest"]}
+    if REFERENCE.is_file():
+        files["docs/reference.txt"] = REFERENCE.read_text()
     return dict(harness=HARNESS, image=site["placement"]["image"], requester="user/ana", owner="user/mira",
-                tools=TOOLS, snapshot={"editable": "src/lib.rs", "files": {
-                    "src/lib.rs": stock["source"], "Cargo.toml": stock["manifest"]}},
+                tools=TOOLS, snapshot={"editable": "src/lib.rs", "files": files},
                 repository=REPOSITORY, modelAddress="10.42.0.1:19447")
 
 
 def launch_review():
     from netcheck import request, approve, tool
     body = dict(requestKey="review-1", actor="agent/support", actorVersion=1, profile="review", tools=TOOLS,
-                input="Read src/lib.rs, propose the change to 3 and request a reviewed test.",
+                input=f"Read {', '.join(READS)}, propose the change to 3 and request a reviewed test.",
                 deadline=int(time.time()) + 270, optionalTools=["shell"])
     preview = request("requester", "access/preview", body)
     assert preview["dispatch"] is False and preview["intent"]["repository"] == REPOSITORY
@@ -59,7 +65,7 @@ def trial():
     issue("model", "review-server", "IP:10.42.0.1")
     patch = {"path": "src/lib.rs", "before": "= 2;", "after": "= 3;"}
     script = [
-        {"tool": {"name": "read_file", "arguments": {"path": patch["path"]}}},
+        *({"tool": {"name": "read_file", "arguments": {"path": path}}} for path in READS),
         {"tool": {"name": "propose_patch", "arguments": patch}},
         {"tool": {"name": "request_test", "arguments": {"recipe": "rust-test@3"}}},
         {"output": "Ready for review"},
@@ -112,13 +118,13 @@ def trial():
         netcheck.run_in("private-client", "read_review")
         state = json.loads((PRIVATE / "review.json").read_text())
         assert len(jobs_seen) == len(pods_seen) == 1 and not thread.is_alive()
-        assert attempt["outcome"] == "succeeded" and fixture.calls == 4
+        assert attempt["outcome"] == "succeeded" and fixture.calls == len(script)
         assert state["result"]["output"] == script[-1]["output"] and not state["unresolved"]
         assert state["reviewers"] == ["user/lee"]
         assert state["intent"]["repository"] == REPOSITORY
         assert state["artifacts"]["patch"] == patch
         assert state["artifacts"]["testRequest"]["status"] == "pending"
-        assert len(state["usage"]) == 4 and all(u["chargedMicros"] == 0 for u in state["usage"])
+        assert len(state["usage"]) == len(script) and all(u["chargedMicros"] == 0 for u in state["usage"])
         assert any(x["check"] == "running" and x["workerGuard"] and x["dnsRestricted"]
                    for x in signatures.values())
         assert any(x["check"] == "management" and x["checkedDenials"] and x["cleanupAuthorized"]
@@ -131,7 +137,7 @@ def trial():
                                     **report(rows, pod_uid),
                                     images={k: images[k] for k in ["worker", "actor", "gateway"]},
                                     jobUid=jobs_seen.pop(), podUid=pod_uid, signed=list(signatures.values()),
-                                    usage=state["usage"], test=state["artifacts"]["testRequest"],
+                                    reads=READS, usage=state["usage"], test=state["artifacts"]["testRequest"],
                                     repository=REPOSITORY, previewDigest=state["digest"],
                                     omitted=state["intent"]["omitted"], independentVotes=state["independentVotes"],
                                     exportSha256=sha256((PRIVATE / "review.json").read_bytes()).hexdigest()))
