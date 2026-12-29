@@ -38,6 +38,11 @@ Los casos de reinicio de almacenamiento requieren una comprobación aparte
 porque SSH local puede acceder al nodo y el agente puede detenerse de
 forma independiente.
 
+Usar `capability` para operaciones fuera de un perfil de almacenamiento
+documentado. Conservar juntos el fallo observado, la operación no admitida
+y las condiciones de reapertura. Comprobar los [volúmenes locales](../local-volumes.md)
+por separado de la [ampliación CSI](../kubernetes-integrations.md#ampliación-del-sistema-de-archivos-con-csi).
+
 Los [159 informes archivados de CI de Kubernetes](../../../compat/nonconformance-reports-v1.37.3.csv)
 abarcan 13 nombres de tareas del 26 de noviembre al 28 de diciembre de
 2026 UTC con distintas compilaciones. Las columnas `ci_` cuentan

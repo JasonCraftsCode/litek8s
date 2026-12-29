@@ -35,6 +35,11 @@ SCTP cases still skip at the [upstream helper limitation](https://github.com/kub
 The storage restart cases need a separate check because local SSH can
 reach a worker and the agent can stop independently.
 
+Use `capability` for operations outside a documented storage profile.
+Keep the observed failure, the unsupported operation and its reopening
+criteria together. Check [local volumes](../local-volumes.md) separately
+from [CSI expansion](../kubernetes-integrations.md#csi-filesystem-expansion).
+
 The [159 archived Kubernetes CI reports](../../compat/nonconformance-reports-v1.37.3.csv)
 span 13 job names from November 26 through December 28, 2026 UTC.
 The builds vary. The `ci_` columns count exact JUnit matches with the

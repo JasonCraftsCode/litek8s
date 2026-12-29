@@ -73,6 +73,15 @@ class RegressionReview(unittest.TestCase):
         self.assertIn("SkipNodeOperations is not set", rows[1001]["spec"])
         self.assertIn(rows[1001]["state"], ("open", "candidate"))
 
+    def test_block_expansion_is_distinct_from_device_publication(self):
+        rows = review.review()
+        for i in (1250, 1362, 2585, 2609):
+            self.assertEqual(rows[i]["state"], "capability")
+            self.assertGreater(rows[i]["ci_passed"], 0)
+        self.assertEqual(rows[1362]["assessed"], "failed")
+        for i in (1361, 1367, 1372, 2025, 2065):
+            self.assertIn(rows[i]["state"], ("open", "candidate"))
+
     def test_junit_evidence(self):
         for xml, expected in [
                 ('<testcase status="passed"/>', "passed"),
