@@ -694,6 +694,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     // Claims: all must exist; bound ones pin the node.
     let mut unbound = Vec::new();
     let mut local_volumes = Vec::new();
+    let mut local_blocks = Vec::new();
     let mut delayed = Vec::new();
     let mut seen_claims = std::collections::HashSet::new();
     let mut external_waiting = Vec::new();
@@ -756,6 +757,10 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             return blocked_by_prerequisite(api, &pod, "snapshot restore requires a CSI provisioner");
         }
         if super::csi::volume_mode(&pvc) == "Block" {
+            if let Some(pv) = pv.filter(|pv| local_volume::bound_to(pv, &pvc)) {
+                local_blocks.push(pv);
+                continue;
+            }
             return blocked_by_prerequisite(api, &pod, "raw block volumes require a CSI driver");
         }
         if pv.is_none() && let Some(reserved) = local_volume::reserved_volume(api, &pvc) {
@@ -877,7 +882,9 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     let mut best: Option<Placement> = None;
     let volume_constraints = |node: &Value| -> Result<(bool, i64), String> {
         let node_name = util::name(node);
-        if local_volumes.iter().any(|pv| local_volume::backing(pv).is_none_or(|source| !source.fits_node(pv, node))) {
+        if local_volumes.iter().any(|pv| local_volume::backing(pv).is_none_or(|source| !source.fits_node(pv, node)))
+            || local_blocks.iter().any(|pv| !volume_fits_node(pv, node))
+        {
             return Err("node(s) had volume node affinity conflict".into());
         }
         if delayed.plan(node).is_none() {
@@ -1023,7 +1030,8 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             dra::unreserve_pending(api, &pod)?;
             set_nomination(api, &pod, "")?
         } else {
-            preempt(api, &pod, &nodes, &placements, |node| volume_constraints(node).is_ok(),
+            // Do not evict other workloads for a local block device the agent cannot expose.
+            preempt(api, &pod, &nodes, &placements, |node| local_blocks.is_empty() && volume_constraints(node).is_ok(),
                 Some(&mut affinity), hard_spread)?
         };
         let outcome = unschedulable(api, updated.as_ref().unwrap_or(&pod), &message)?;
@@ -3064,6 +3072,47 @@ mod tests {
             },
         })).unwrap();
         local_volume::reconcile_volume(api, name).unwrap();
+    }
+
+    #[test]
+    fn prebound_local_block_schedules_only_at_its_affinity_without_a_mountable_backing() -> anyhow::Result<()> {
+        let api = new_api();
+        add_node(&api, node("a"));
+        api.create_object("storage.k8s.io", "storageclasses", None, json!({
+            "metadata": {"name": "disks"}, "provisioner": "kubernetes.io/no-provisioner", "volumeBindingMode": "Immediate"
+        }))?;
+        api.create_object("", "persistentvolumes", None, json!({
+            "metadata": {"name":"disk"}, "spec": {"volumeMode":"Block", "storageClassName":"disks",
+                "capacity":{"storage":"2Gi"}, "accessModes":["ReadWriteOnce"], "persistentVolumeReclaimPolicy":"Retain",
+                "local":{"path":"/srv/disk", "fsType":""},
+                "nodeAffinity":{"required":{"nodeSelectorTerms":[{"matchExpressions":[
+                    {"key":"kubernetes.io/hostname","operator":"In","values":["b"]}
+                ]}]}}
+            }
+        }))?;
+        let mut claim = pvc("data", "disks", "disk");
+        claim["spec"]["volumeMode"] = json!("Block");
+        api.create_object("", "persistentvolumeclaims", Some("default"), claim)?;
+        for _ in 0..2 {
+            local_volume::reconcile_volume(&api, "disk")?;
+            local_volume::reconcile_claim(&api, "default", "data")?;
+        }
+        let claim = api.get_object("", "persistentvolumeclaims", "default", "data").unwrap();
+        let pv = api.get_object("", "persistentvolumes", "", "disk").unwrap();
+        assert!(local_volume::bound_to(&pv, &claim));
+        assert_eq!(local_volume::recorded_volume_uid(&claim), util::uid(&pv));
+        assert!(local_volume::backing(&pv).is_none());
+        assert!(!local_volume::mountable(&pv, &claim));
+        assert!(!local_volume::has_finalizer(&pv, local_volume::RECLAIM_FINALIZER));
+        let mut spec = claim_pod("data");
+        spec["containers"][0]["volumeDevices"] = json!([{"name":"data","devicePath":"/dev/data"}]);
+        add_pod(&api, "consumer", spec);
+        schedule(&api, "default", "consumer")?;
+        assert!(scheduled_message(&api, "consumer").contains("volume node affinity conflict"));
+        add_node(&api, node("b"));
+        schedule(&api, "default", "consumer")?;
+        assert_eq!(node_of(&api, "consumer"), "b");
+        Ok(())
     }
 
     #[test]

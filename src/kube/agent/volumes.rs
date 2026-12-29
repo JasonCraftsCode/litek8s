@@ -713,6 +713,8 @@ impl<R: PodRuntime> Agent<R> {
         let read_only = volume.pointer("/persistentVolumeClaim/readOnly").and_then(Value::as_bool) == Some(true);
         let block = csi::volume_mode(&pv_obj) == "Block";
         if !has_csi && (block || csi::volume_mode(&pvc) == "Block") {
+            self.pod_event(ns, s(pod, "/metadata/name"), uid, "Warning", "FailedMount",
+                "Unable to attach or mount volumes: raw block volumes require a CSI driver".into()).await;
             return Err(format!("raw block volume {pv:?} requires a CSI driver"));
         }
         let mut binding = ClaimMount {
@@ -1537,6 +1539,57 @@ mod tests {
         assert!(!dir.path().join("untouched").exists());
     }
     use serde_json::json;
+
+    #[tokio::test]
+    async fn prebound_local_block_rejects_device_use_before_path_setup() -> anyhow::Result<()> {
+        use super::super::{AgentConfig, podcert_e2e::FakeRuntime, run_local};
+        use crate::kube::ApiState;
+        use std::{sync::Arc, time::Duration};
+
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let root = tempfile::tempdir()?;
+        let agent = Agent::new(FakeRuntime::default(), AgentConfig {
+            node_name: "worker".into(), root_dir: root.path().to_owned(),
+            node: json!({"metadata":{"name":"worker"}}), node_ip: "10.0.0.1".into(),
+            devices: Default::default(), enable_csi: false, enable_dra: false,
+            service_dataplane: Default::default(),
+        });
+        let session = tokio::spawn(run_local(api.clone(), agent.clone(), 6443));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while agent.link().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await?;
+        let path = root.path().join("unavailable");
+        api.create_object("", "persistentvolumes", None, json!({"metadata":{"name":"disk"}, "spec":{
+            "volumeMode":"Block", "storageClassName":"disks", "accessModes":["ReadWriteOnce"],
+            "capacity":{"storage":"1Gi"}, "local":{"path":path},
+            "nodeAffinity":{"required":{"nodeSelectorTerms":[{"matchExpressions":[
+                {"key":"kubernetes.io/hostname","operator":"In","values":["worker"]}
+            ]}]}}
+        }}))?;
+        api.create_object("", "persistentvolumeclaims", Some("default"), json!({
+            "metadata":{"name":"data"}, "spec":{"volumeMode":"Block","volumeName":"disk",
+                "storageClassName":"disks","accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Gi"}}}
+        }))?;
+        local_volume::reconcile_claim(&api, "default", "data")?;
+        let pod = api.create_object("", "pods", Some("default"), json!({"metadata":{"name":"consumer"},
+            "spec":{"nodeName":"worker","volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"data"}}],
+                "containers":[{"name":"app","image":"busybox","volumeDevices":[{"name":"data","devicePath":"/dev/data"}]}]}}))?;
+        let err = agent.prepare_volumes(&pod, root.path(), &agent.config().node, false).await.unwrap_err();
+        assert!(err.contains("raw block volume") && err.contains("requires a CSI driver"), "{err}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !api.store().any("", "events", Some("default"), |event| {
+                event["reason"] == "FailedMount" && event["involvedObject"]["uid"] == pod["metadata"]["uid"]
+                    && s(event, "/message").contains("Unable to attach or mount volumes")
+            }) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await?;
+        assert!(!path.exists());
+        session.abort();
+        Ok(())
+    }
 
     #[tokio::test]
     async fn directly_assigned_pod_requires_bound_claim_identity_and_live_node_affinity() -> anyhow::Result<()> {

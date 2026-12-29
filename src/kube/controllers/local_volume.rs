@@ -196,11 +196,38 @@ pub(crate) fn source_fields(pv: &Value) -> impl Iterator<Item = (&String, &Value
         })
 }
 
-/// The binder and agent use the same supported PV sources.
+/// Only filesystem volumes can supply a local mount source.
 pub(crate) fn backing(pv: &Value) -> Option<Backing<'_>> {
     if !filesystem(pv) {
         return None;
     }
+    checked_source(pv)
+}
+
+// A Block claim naming a specific static local PV can bind without granting
+// the agent a mount source. Reuse path and affinity validation without any I/O.
+fn static_block(pv: &Value) -> bool {
+    volume_mode(pv) == "Block"
+        && static_local(pv)
+        && provisioner(pv).is_empty()
+        && !Path::new(s(pv, "/spec/local/path")).starts_with("/var/lib/litek8s/volumes")
+        && pv["spec"]["volumeAttributesClassName"].is_null()
+        && matches!(checked_source(pv), Some(Backing::Path { .. }))
+}
+
+fn prebound_block(pv: &Value, claim: &Value) -> bool {
+    volume_mode(claim) == "Block"
+        && static_block(pv)
+        && !s(claim, "/spec/volumeName").is_empty()
+        && s(claim, "/spec/volumeName") == s(pv, "/metadata/name")
+        && claim["spec"]["dataSource"].is_null()
+        && claim["spec"]["dataSourceRef"].is_null()
+        && claim["spec"]["volumeAttributesClassName"].is_null()
+        // Capacity requests can grow after a binding has been recorded.
+        && ((!recorded_volume_uid(claim).is_empty() && same_volume(pv, claim)) || fits_claim(pv, claim))
+}
+
+fn checked_source(pv: &Value) -> Option<Backing<'_>> {
     let spec = pv.get("spec")?.as_object()?;
     let mut sources = source_fields(pv);
     let (kind, source) = sources.next()?;
@@ -317,7 +344,7 @@ pub(crate) fn has_finalizer(obj: &Value, finalizer: &str) -> bool {
 pub(crate) fn default_finalizers(pv: &mut Value) {
     if managed_node(pv).is_some() {
         add_finalizers(pv, &[VOLUME_PROTECTION, RECLAIM_FINALIZER]);
-    } else if backing(pv).is_some() {
+    } else if backing(pv).is_some() || static_block(pv) {
         add_finalizers(pv, &[VOLUME_PROTECTION]);
     }
 }
@@ -537,11 +564,13 @@ pub(crate) fn bound_to(pv: &Value, claim: &Value) -> bool {
         && s(claim, "/spec/volumeName") == s(pv, "/metadata/name")
         && reserved_uid_matches(pv, claim)
         && same_volume(pv, claim)
-        && filesystem(claim)
+        && ((filesystem(claim) && filesystem(pv)) || prebound_block(pv, claim))
 }
 
 pub(crate) fn mountable(pv: &Value, claim: &Value) -> bool {
-    bound_to(pv, claim) && (!util::is_deleting(claim) || has_finalizer(claim, CLAIM_PROTECTION))
+    filesystem(claim)
+        && bound_to(pv, claim)
+        && (!util::is_deleting(claim) || has_finalizer(claim, CLAIM_PROTECTION))
 }
 
 pub(super) fn provisioned_for(pv: &Value, claim: &Value) -> bool {
@@ -838,19 +867,17 @@ pub(super) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), A
     }
     let pv_name = util::name(&pv);
     let requested = s(claim, "/spec/volumeName");
-    let Some(source) = backing(&pv) else {
-        return Ok(());
-    };
-    let managed = match source {
-        Backing::Managed(node) => Some(node.to_owned()),
-        Backing::Path { .. } | Backing::LegacyRuntime | Backing::UnselectedLocal => None,
+    let managed = match backing(&pv) {
+        Some(Backing::Managed(node)) if filesystem(claim) => Some(node.to_owned()),
+        Some(_) if filesystem(claim) => None,
+        None if prebound_block(&pv, claim) => None,
+        _ => return Ok(()),
     };
     let free = pv["spec"]["claimRef"].is_null();
     if util::is_deleting(claim)
         || (!requested.is_empty() && requested != pv_name)
         || !same_volume(&pv, claim)
         || (!free && !reserved_for(&pv, claim))
-        || !filesystem(claim)
         || (util::is_deleting(&pv) && !bound_to(&pv, claim))
         // An explicit request for a free PV must satisfy the claim. An
         // existing matching reservation is completed as in syncUnboundClaim.
@@ -1028,7 +1055,7 @@ pub(crate) fn reconcile_claim(
                     "PersistentVolume no longer matches this claim's binding",
                 )?;
             }
-            Some(pv) if backing(&pv).is_none() || !filesystem(&claim) => {
+            Some(pv) if !(filesystem(&claim) && backing(&pv).is_some() || prebound_block(&pv, &claim)) => {
                 claim_lost(
                     api,
                     &claim,
@@ -1130,7 +1157,7 @@ pub(super) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
         if managed {
             pv = protect(api, "persistentvolumes", pv, RECLAIM_FINALIZER, true)?;
         }
-        if backing(&pv).is_some() {
+        if backing(&pv).is_some() || static_block(&pv) {
             pv = protect(api, "persistentvolumes", pv, VOLUME_PROTECTION, true)?;
         }
         if !is_local(&pv) {
@@ -1943,6 +1970,56 @@ mod tests {
         reconcile_volume(&api, "original").unwrap();
         assert!(reclaim_requested(&get_pv(&api, "original"), "worker"));
         assert_eq!(get_claim(&api), lost);
+    }
+
+    #[test]
+    fn prebound_local_block_checks_requirements_and_protects_only_the_api_object() -> anyhow::Result<()> {
+        let api = open(None);
+        let pv = api.create_object("", "persistentvolumes", None, json!({
+            "metadata":{"name":"disk"}, "spec":{
+                "local":{"path":"/srv/disk"}, "volumeMode":"Block", "storageClassName":"disks",
+                "persistentVolumeReclaimPolicy":"Delete", "accessModes":["ReadWriteOnce"],
+                "capacity":{"storage":"1Gi"}, "nodeAffinity":{"required":{"nodeSelectorTerms":[
+                    {"matchExpressions":[{"key":"kubernetes.io/hostname","operator":"In","values":["worker"]}]}
+                ]}}
+            }
+        }))?;
+        let claim = api.create_object("", "persistentvolumeclaims", Some("default"), json!({
+            "metadata":{"name":"data"}, "spec":{"volumeName":"disk", "storageClassName":"disks",
+                "volumeMode":"Block", "accessModes":["ReadWriteOnce"], "resources":{"requests":{"storage":"1Gi"}}}
+        }))?;
+        assert!(prebound_block(&pv, &claim));
+        for (field, value) in [
+            ("volumeMode", json!("Filesystem")), ("volumeName", json!("")),
+            ("storageClassName", json!("other")), ("accessModes", json!(["ReadWriteMany"])),
+            ("resources", json!({"requests":{"storage":"2Gi"}})),
+            ("dataSource", json!({"kind":"PersistentVolumeClaim","name":"other"})),
+        ] {
+            let mut wrong = claim.clone();
+            wrong["spec"][field] = value;
+            assert!(!prebound_block(&pv, &wrong), "{field}");
+        }
+        for (field, value) in [
+            ("volumeMode", json!("Filesystem")), ("nodeAffinity", Value::Null),
+            ("local", json!({"path":"/var/lib/litek8s/volumes/disk"})),
+            ("local", json!({"path":"/srv/../disk"})), ("hostPath", json!({"path":"/extra"})),
+        ] {
+            let mut wrong = pv.clone();
+            wrong["spec"][field] = value;
+            assert!(!prebound_block(&wrong, &claim), "{field}");
+        }
+        reconcile_claim(&api, "default", "data")?;
+        api.delete_named("", "persistentvolumes", "", "disk")?;
+        reconcile_volume(&api, "disk")?;
+        let deleting = get_pv(&api, "disk");
+        assert!(has_finalizer(&deleting, VOLUME_PROTECTION));
+        assert!(!has_finalizer(&deleting, RECLAIM_FINALIZER));
+        assert!(!reclaim_requested(&deleting, "worker"));
+        api.delete_named("", "persistentvolumeclaims", "default", "data")?;
+        reconcile_claim(&api, "default", "data")?;
+        reconcile_volume(&api, "disk")?;
+        assert!(api.get_object("", "persistentvolumes", "", "disk").is_none());
+        Ok(())
     }
 
     #[test]
