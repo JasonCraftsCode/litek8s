@@ -14,7 +14,7 @@ import nonconformance_setup as setup
 
 
 OUTCOMES = ("passed", "failed", "reason_skip", "unspecified")
-EXCLUSIONS = ("disabled", "removed", "pattern", "fixture", "component", "legacy")
+EXCLUSIONS = ("disabled", "removed", "pattern", "fixture", "component", "legacy", "opt_in")
 STATES = ("open", "candidate", *EXCLUSIONS)
 
 
@@ -103,6 +103,8 @@ def review(archive=None):
             raise ValueError(f"invalid baseline for {i}")
         group = groups.get(i, {})
         state = group.get("state", "open")
+        if state == "opt_in" and "[Feature:OffByDefault]" not in case["spec"]:
+            raise ValueError(f"missing off-by-default label for {i}")
         revision = record["pass_revision"]
         if revision and (baseline != "open" or not re.fullmatch("[0-9a-f]{8,40}", revision)):
             raise ValueError(f"invalid pass revision for {i}")

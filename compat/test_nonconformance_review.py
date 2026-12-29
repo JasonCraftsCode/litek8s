@@ -58,6 +58,14 @@ class RegressionReview(unittest.TestCase):
         self.assertEqual(rows[1136]["assessed"], "failed")
         self.assertIn(rows[1137]["state"], ("open", "candidate"))
 
+    def test_optional_ownership_is_separate_from_ordinary_projection(self):
+        rows = review.review()
+        for i in (172, 179, 189, 1521, 1529, 2662, 2678):
+            self.assertIn("[FeatureGate:AtomicWriteVolumeUserFields]", rows[i]["spec"])
+            self.assertEqual(rows[i]["state"], "opt_in")
+        self.assertEqual(rows[169]["state"], "candidate")
+        self.assertEqual(rows[179]["assessed"], "failed")
+
     def test_junit_evidence(self):
         for xml, expected in [
                 ('<testcase status="passed"/>', "passed"),

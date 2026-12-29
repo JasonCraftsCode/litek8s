@@ -28,9 +28,10 @@ kubernetes/kubernetes v1.37.3 y una condición de reapertura. Incluyen
 omisiones incondicionales (`disabled`), API retiradas (`removed`),
 combinaciones excluidas por la propia suite (`pattern`), plataformas o
 proveedores no disponibles (`fixture`), mecanismos obsoletos sin una
-implementación compatible (`legacy`) y procesos o Pods independientes
-ausentes en el servidor integrado (`component`). Estas decisiones se aplican
-al conjunto de regresión. No cambian los filtros del ejecutor ni los
+implementación compatible (`legacy`), componentes ausentes (`component`) y
+funciones opcionales desactivadas por defecto en Kubernetes sin implementación
+local equivalente (`opt_in`). La etiqueta de la función por sí sola nunca
+excluye un caso. Estas decisiones no cambian los filtros del ejecutor ni los
 resultados históricos. Por ejemplo, los dos casos SCTP desde el nodo
 siguen omitiéndose por la [limitación del cliente original](https://github.com/kubernetes/kubernetes/issues/96482).
 Los casos de reinicio de almacenamiento requieren una comprobación aparte
