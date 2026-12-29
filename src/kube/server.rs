@@ -2110,6 +2110,18 @@ async fn openapi_blocking<T: Send + 'static>(seat: Option<apf::Seat>, render: im
 /// (the URL `/openapi/v3` lists), it never changes, so clients may cache it
 /// (kubectl's disk cache does), as the API server allows.
 async fn openapi_v3_response(state: &Arc<ApiState>, req: &Req, group: &str, version: &str, seat: Option<apf::Seat>) -> Result<Response<Body>, ApiError> {
+    use super::aggregator::{self, SchemaSource};
+    match aggregator::schema_source(state, group, version) {
+        SchemaSource::Local => {}
+        SchemaSource::Missing => return Err(ApiError::not_found_path()),
+        SchemaSource::Extension(api) => {
+            let doc = aggregator::extension_schema(state, &api, req, group, version).await?;
+            let mut resp = Response::new(full(doc));
+            resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            resp.headers_mut().insert(hyper::header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return Ok(resp);
+        }
+    }
     let crds = state.crds();
     let hash = openapi::registry_hash(&state.registry, &crds);
     let (st, group, version) = (state.clone(), group.to_string(), version.to_string());
@@ -3507,7 +3519,12 @@ pub(crate) async fn route(state: &Arc<ApiState>, path: &str, req: &Req, seat: Op
                 Err(ApiError::not_found_path())
             }
         }
-        ["openapi", "v3"] if get => Ok(json_response(StatusCode::OK, &openapi::openapi_root(&state.registry, &state.crds()))),
+        ["openapi", "v3"] if get => {
+            let root = openapi::root_with_sources(&state.registry, &state.crds(), |group, version| {
+                super::aggregator::schema_source(state, group, version)
+            });
+            Ok(json_response(StatusCode::OK, &root))
+        }
         ["openapi", "v3", "api", version] if get => openapi_v3_response(state, req, "", version, seat).await,
         ["openapi", "v3", "apis", group, version] if get => openapi_v3_response(state, req, group, version, seat).await,
         // client-go's OpenAPISchema() (kubectl, Argo CD) asks for the gnostic

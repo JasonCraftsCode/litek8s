@@ -291,6 +291,70 @@ fn proxy_user<'a>(
     }
 }
 
+pub(super) enum SchemaSource {
+    Local,
+    Extension(Value),
+    Missing,
+}
+
+/// Never let an APIService shadow a locally defined schema. Local resource
+/// metrics use the aggregated registry too, without remote discovery data.
+pub(super) fn schema_source(state: &ApiState, group: &str, version: &str) -> SchemaSource {
+    use super::cel::lib::{is_dns1123_label, is_dns1123_subdomain};
+
+    let resources = state.registry.resources(group, version);
+    if resources.iter().any(|r| !r.aggregated || r.legacy_discovery.is_none()) {
+        return SchemaSource::Local;
+    }
+    if !resources.is_empty()
+        && is_dns1123_subdomain(group).is_empty()
+        && is_dns1123_label(version).is_empty()
+        && let Some(api) = service_for(state, group, version)
+        && api["spec"]["group"] == group
+        && api["spec"]["version"] == version
+        && !util::is_deleting(&api)
+        && util::condition_true(&api, "Available")
+    {
+        return SchemaSource::Extension(api);
+    }
+    SchemaSource::Missing
+}
+
+/// Fetch only the canonical schema for the registered group. Do not forward
+/// caller headers, follow redirects or trust a backend-provided URL or hash.
+pub(super) async fn extension_schema(
+    state: &ApiState,
+    api: &Value,
+    req: &Req,
+    group: &str,
+    version: &str,
+) -> Result<Bytes, ApiError> {
+    #[derive(serde::Deserialize)]
+    struct Document<'a> {
+        openapi: &'a str,
+        #[serde(borrow)]
+        paths: &'a serde_json::value::RawValue,
+    }
+    let unavailable = || ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable",
+        "aggregated OpenAPI v3 schema is unavailable");
+    let request = Request::get(format!("/openapi/v3/apis/{group}/{version}"))
+        .header(hyper::header::ACCEPT, "application/json")
+        .header(CONNECTION, "close")
+        .body(Full::new(Bytes::new())).map_err(|_| unavailable())?;
+    let user = proxy_user(state, api, req.user.as_ref());
+    let limit = Instant::now() + Duration::from_secs(5);
+    let deadline = req.deadline().unwrap_or(limit).min(limit);
+    let bytes = tokio::time::timeout_at(deadline, read_limited(state, api, request, user))
+        .await.map_err(|_| unavailable())?.map_err(|_| unavailable())?;
+    let doc: Document<'_> = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+    if !doc.openapi.starts_with("3.") || !doc.paths.get().starts_with('{')
+        || !matches!(schema_source(state, group, version), SchemaSource::Extension(current) if current == *api)
+    {
+        return Err(unavailable());
+    }
+    Ok(bytes)
+}
+
 pub(crate) async fn adapter_metrics(
     state: &Arc<ApiState>,
     api: &Value,
@@ -318,7 +382,7 @@ pub(crate) async fn adapter_metrics(
         } else {
             "MetricValueList"
         };
-        let bytes = read_metrics(state, api, request, Some(user)).await?;
+        let bytes = read_limited(state, api, request, Some(user)).await?;
         let bytes = super::quantity_json::ADAPTER_METRICS.preserve(&bytes)?;
         let mut list: Value = serde_json::from_slice(&bytes)?;
         if list["kind"] != kind {
@@ -333,7 +397,7 @@ pub(crate) async fn adapter_metrics(
     .context("the metric adapter timed out")?
 }
 
-async fn read_metrics(
+async fn read_limited(
     state: &ApiState,
     api: &Value,
     request: Request<Full<Bytes>>,
@@ -344,7 +408,7 @@ async fn read_metrics(
     // closes the socket, including while an adapter stalls in the body.
     let response = async {
         let response = sender.send_request(request).await?;
-        metric_response(response).await
+        limited_response(response).await
     };
     tokio::pin!(response);
     tokio::select! {
@@ -357,16 +421,16 @@ async fn read_metrics(
     }
 }
 
-async fn metric_response(response: Response<Incoming>) -> Result<Bytes> {
+async fn limited_response(response: Response<Incoming>) -> Result<Bytes> {
     let status = response.status();
     if !status.is_success() {
-        bail!("the metrics APIService returned {status}");
+        bail!("the APIService returned {status}");
     }
     let bytes = Limited::new(response.into_body(), 8 * 1024 * 1024)
         .collect()
         .await
         .map_err(|err| anyhow::anyhow!("{err}"))
-        .context("reading metrics")?
+        .context("reading APIService response")?
         .to_bytes();
     Ok(bytes)
 }
@@ -400,7 +464,7 @@ pub(crate) async fn pod_metrics(
     .header(CONNECTION, "close")
     .body(Full::new(Bytes::new()))?;
     tokio::time::timeout(Duration::from_secs(5), async {
-        let bytes = read_metrics(state, api, request, None).await?;
+        let bytes = read_limited(state, api, request, None).await?;
         let bytes = super::quantity_json::POD_METRICS.preserve(&bytes)?;
         let mut list: Value = serde_json::from_slice(&bytes)?;
         if list["kind"] != "PodMetricsList" {
@@ -809,6 +873,92 @@ mod tests {
             assert_eq!(subresources[0]["verbs"], json!(["get"]));
             assert_eq!(subresources[0]["responseKind"]["kind"], "MetricValueList");
         }
+    }
+
+    #[tokio::test]
+    async fn openapi_v3_serves_current_extension_schema_and_withdraws_it() -> Result<()> {
+        use hyper::service::service_fn;
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+        use tokio::net::{TcpListener, TcpStream};
+
+        const GV: &str = "apis/wardle.example.com/v1beta1";
+        const PATH: &str = "/openapi/v3/apis/wardle.example.com/v1beta1";
+        let api = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = api.local_addr()?;
+        let state = Arc::new(ApiState::open(None, addr.to_string(), false)?);
+        let backend = TcpListener::bind("127.0.0.1:0").await?;
+        let cert = rcgen::generate_simple_self_signed(vec!["sample.default.svc".into()])?;
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        )).with_safe_default_protocol_versions()?.with_no_client_auth().with_single_cert(
+            vec![cert.cert.der().clone()],
+            PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        )?;
+        state.create_object("", "services", Some("default"), json!({
+            "metadata":{"name":"sample"}, "spec":{"ports":[{"port":443}]}
+        }))?;
+        state.create_object("", "endpoints", Some("default"), json!({
+            "metadata":{"name":"sample"},
+            "subsets":[{"addresses":[{"ip":"127.0.0.1"}],"ports":[{"port":backend.local_addr()?.port()}]}]
+        }))?;
+        let registration = state.create_object(GROUP, PLURAL, None, json!({
+            "metadata":{"name":"v1beta1.wardle.example.com"},
+            "spec":{"group":"wardle.example.com","version":"v1beta1",
+                "groupPriorityMinimum":100,"versionPriority":100,
+                "service":{"name":"sample","namespace":"default","port":443},
+                "caBundle":base64::engine::general_purpose::STANDARD.encode(cert.cert.pem())}
+        }))?;
+        let registration_state = state.clone();
+        let extension = tokio::spawn(async move {
+            let accept = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+            for (path, withdraw) in [("/apis/wardle.example.com/v1beta1", false), (PATH, false), (PATH, true)] {
+                let io = accept.accept(backend.accept().await?.0).await?;
+                if withdraw {
+                    // The last request is in flight when the registration disappears.
+                    registration_state.delete_named(GROUP, PLURAL, "", "v1beta1.wardle.example.com")?;
+                }
+                let service = service_fn(move |req: Request<Incoming>| async move {
+                    assert_eq!(req.uri(), path);
+                    assert!(!req.headers().contains_key("authorization"));
+                    let body = if path == PATH {
+                        json!({"openapi":"3.0.0","info":{"title":"sample","version":"v1beta1"},
+                            "paths":{},"components":{"schemas":{"Flunder":{"type":"object"}}}})
+                    } else {
+                        json!({"kind":"APIResourceList","groupVersion":"wardle.example.com/v1beta1",
+                            "resources":[{"name":"flunders","kind":"Flunder","namespaced":true}]})
+                    };
+                    Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::from(body.to_string()))))
+                });
+                hyper::server::conn::http1::Builder::new().keep_alive(false)
+                    .serve_connection(TokioIo::new(io), service).await?;
+            }
+            anyhow::Ok(())
+        });
+        let listener = tokio::spawn(super::super::server::serve_listener(state.clone(), api));
+        let get = |path: &'static str| async move {
+            let (mut sender, conn) = http1::handshake(TokioIo::new(TcpStream::connect(addr).await?)).await?;
+            tokio::spawn(conn);
+            let response = sender.send_request(Request::get(path).header(HOST, "localhost")
+                .body(Full::new(Bytes::new()))?).await?;
+            let status = response.status();
+            let bytes = response.into_body().collect().await?.to_bytes();
+            anyhow::Ok((status, serde_json::from_slice::<Value>(&bytes)?))
+        };
+        check(&state, &registration).await.unwrap();
+        let (_, root) = get("/openapi/v3").await?;
+        assert!(root["paths"][GV].is_object());
+        assert!(root["paths"]["apis/apps/v1"]["serverRelativeURL"].as_str().unwrap().contains("?hash="));
+        let (status, schema) = get("/openapi/v3/apis/wardle.example.com/v1beta1?hash=stale").await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(schema["components"]["schemas"]["Flunder"]["type"], "object");
+        assert_eq!(root["paths"][GV]["serverRelativeURL"], PATH);
+        assert_eq!(get(PATH).await?.0, StatusCode::SERVICE_UNAVAILABLE);
+        extension.await??;
+        // The availability loop has not yet removed its discovery entry.
+        assert!(get("/openapi/v3").await?.1["paths"].get(GV).is_none());
+        assert_eq!(get(PATH).await?.0, StatusCode::NOT_FOUND);
+        listener.abort();
+        Ok(())
     }
 
     #[tokio::test]

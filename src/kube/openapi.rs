@@ -232,12 +232,27 @@ pub fn openapi_v2_protobuf(crds: &[Value]) -> Vec<u8> {
 
 /// `/openapi/v3`: one entry per group version.
 pub fn openapi_root(registry: &Registry, crds: &[Value]) -> Value {
+    root_with_sources(registry, crds, |_, _| super::aggregator::SchemaSource::Local)
+}
+
+pub(super) fn root_with_sources(
+    registry: &Registry,
+    crds: &[Value],
+    source: impl Fn(&str, &str) -> super::aggregator::SchemaSource,
+) -> Value {
+    use super::aggregator::SchemaSource;
     let hash = registry_hash(registry, crds);
     let mut paths = Map::new();
     for (g, versions) in registry.groups() {
         for v in versions {
             let p = gv_path(&g, &v);
-            paths.insert(p.clone(), json!({"serverRelativeURL": format!("/openapi/v3/{p}?hash={hash}")}));
+            // A remote schema can change without a local registry update.
+            let url = match source(&g, &v) {
+                SchemaSource::Local => format!("/openapi/v3/{p}?hash={hash}"),
+                SchemaSource::Extension(_) => format!("/openapi/v3/{p}"),
+                SchemaSource::Missing => continue,
+            };
+            paths.insert(p, json!({"serverRelativeURL": url}));
         }
     }
     json!({"paths": paths})
@@ -341,6 +356,9 @@ pub fn openapi_group_version(registry: &Registry, crds: &[Value], group: &str, v
     let mut paths = Map::new();
     let base = format!("/{}", gv_path(group, version));
     for rt in registry.resources(group, version) {
+        if rt.aggregated && rt.legacy_discovery.is_some() {
+            continue;
+        }
         let (collection, item) = if rt.namespaced {
             (
                 format!("{base}/namespaces/{{namespace}}/{}", rt.plural),
