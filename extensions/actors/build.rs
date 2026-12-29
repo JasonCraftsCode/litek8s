@@ -13,6 +13,11 @@ pub fn main() {
         )
         && !flags.contains("opt-level")
         && !flags.contains("opt_level")
+        // An instrumented release is for collecting counters only.
+        && !flags.contains("profile-generate")
+        && !flags.contains("profile_generate")
+        && !flags.contains("instrument-coverage")
+        && !flags.contains("instrument_coverage")
     {
         println!("cargo::rustc-cfg=actors_optimized_release");
     }
