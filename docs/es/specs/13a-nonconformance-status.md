@@ -3797,7 +3797,7 @@ El SHA-256 del proceso auxiliar independiente fue
 | 2562 4cdf2821 | `/var/tmp/lk-2562.tkDKxh3j/CONTENTS.sha256` | `e9527d1f0b004d3d9049bf56495882ff72be8c3a34951d508c45e8495fac7d7e` |
 | 1036 evidence only | `/var/tmp/lkforce.bep7R7CX/CONTENTS.sha256` | `ff2e5dbd2c75fe16215801021fbff64f0ada4406db52a66e182a465ecf268cfe` |
 
-### Punto de control
+### Decimonoveno punto de control
 
 **1.172 candidatos distintos de litek8s, 1.392 exclusiones y 180 casos abiertos.**
 De los 424 éxitos de la campaña, 113 coinciden con los 861
@@ -3812,5 +3812,126 @@ Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 | Subtotal planificado | 1.172 | 372 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
-La **siguiente ejecución** comprueba reinicios de nodos, direcciones
-de origen de LoadBalancer, agotamiento de conexiones CSI y límites de Pod.
+## 2026-12-29 · Recuperación del nodo y direcciones de origen de LoadBalancer
+
+Los diagnósticos de v1.37.3 usaron la semilla 137003 y un proceso.
+Los códigos corresponden al ejecutor y al verificador en vivo. Cada
+prueba usó un clúster desechable o compartió un entorno aislado con su grupo.
+
+### Recuperación de volúmenes locales
+
+| Revisión | ID | Observación | Códigos |
+| --- | --- | --- | --- |
+| `4cdf2821` | 2230, 2231 | Ambos volúmenes estáticos reales conservaron dispositivo e inodo tras dos reinicios por la sonda de actividad. Los consumidores del directorio y del archivo permanecieron Ready durante 63 y 62 segundos respectivamente. | 0 / 0 |
+| `4cdf2821` | 2241 | Con `ef3375a0` y el proveedor local, el PID del agente pasó de 3126 a 3437. El mismo Pod y contenedor conservaron el PID 3261. Los 64 bytes coincidieron tras 20 segundos. | 0 / 0 |
+
+La ejecución conservada de `d715b365` sigue fallida. Una auditoría de
+solo lectura confirmó un éxito en vivo por nombre exacto sin reintentos
+y pruebas de limpieza para 2081, 2082, 2119, 2120, 2156, 2157, 2193,
+2194, 2305 y 2306. Solo hubo que repetir 2230 y 2231.
+
+En 2241 se usaron identidades SSH temporales en la red aislada.
+El alias de systemd controló el agente real en lk3. La API siguió
+disponible y avanzó el latido Ready. El controlador registró
+`--provider=local` en el comando y los metadatos.
+
+### Clientes externos y de Pod
+
+Ambas versiones comprueban el origen que observa el servidor HTTP real.
+Compare el [cliente externo](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/loadbalancer.go#L1016-L1078)
+y el [cliente de Pod](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/loadbalancer.go#L1221-L1284).
+Ambos usaron la política Local y la VIP de lk1 con un destino local
+listo. Esta ubicación no prueba la conmutación por error.
+
+| Revisión | ID | Observación | Códigos |
+| --- | --- | --- | --- |
+| `4cdf2821` | 331 | Una ruta interna de las máquinas situó al cliente fuera del /16 de los nodos. El servidor vio la dirección original 172.30.77.99. Todos los nodos liberaron el puerto de salud 30001. | 0 / 0 |
+| `4cdf2821` | 332 | Las 301 peticiones de 10.42.1.2 en lk2 llegaron a 10.42.0.2 con origen 192.168.77.82. El enmascaramiento de salida ocurrió antes de llegar a la VIP de lk1. | 1 / 1 |
+
+Mantenga abierto 332. Eliminar el enmascaramiento de forma general
+afectaría a otro tráfico de salida. Compare el [plano de datos externo](../kubernetes-integrations.md#reenvío-externo-de-tráfico-de-services)
+antes de cambiar la política, el propietario del puerto o las rutas de retorno.
+
+### Evento de modo de volumen y métricas de instantáneas
+
+| Revisión | ID | Observación | Códigos |
+| --- | --- | --- | --- |
+| `79e60181` | 2064 | Se vinculó la solicitud Filesystem y se asignó el consumidor. El evento FailedMount del UID indicó el uso incompatible de volumeDevices. Se liberaron todos los dispositivos de bucle. | 0 / 0 |
+| `4e9e9efb` | 1221, 1222 | Las instantáneas dinámica y preaprovisionada llegaron a Ready. CreateSnapshot, CreateSnapshotAndReady y DeleteSnapshot aumentaron en uno para cada controlador. Dos PV en Released conservaron los finalizadores del aprovisionador externo. | 0 / 0 |
+
+El caso 2064 verifica `d71c92c7`. El agente rechaza el modo incompatible
+antes de acceder al volumen. El observador tomó 17 muestras del dispositivo
+vinculado, pero ninguna durante los 23 ms de vida del Pod. El muestreo
+por sí solo no descarta un montaje transitorio.
+
+Mantenga abiertos 1221 y 1222. La verificación original del entorno
+terminó con código 1 y la limpieza de la API con código 2. Tras verificar
+la identidad y eliminar dos clases propias y dos sockets inactivos,
+las máquinas pasaron los controles. Los PV persistieron hasta destruir
+el entorno. Las [pruebas de métricas](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_snapshot.go#L349-L382)
+no añaden la PVC a la lista que usa la [limpieza del simulador](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/base.go#L233-L253).
+Compare la secuencia con Kubernetes original antes de decidir el alcance.
+Conserve los finalizadores del aprovisionador externo.
+
+### Frontal externo con comprobaciones de salud
+
+El [caso 329](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/loadbalancer.go#L1081-L1172)
+conserva una dirección de entrada antes de mover el único destino.
+Use `--loadbalancer-owner=external` con el reenvío integrado de Services.
+Abra el puerto en la máquina dedicada antes de publicar la dirección.
+Envíe TCP al NodePort solo en nodos que devuelvan 200 en el puerto
+de salud. Obtenga ambos puertos del Service. Nunca elija un destino
+directamente a partir de la carga de prueba.
+
+| Revisión | ID | Observación | Códigos |
+| --- | --- | --- | --- |
+| `5ae348ce` | 329 | Primer éxito. La VIP permaneció en 192.168.77.90:8081 al pasar por lk1, lk2 y lk3. Las nueve respuestas HTTP devolvieron 200. | 0 / 0 |
+| `5ae348ce` | 329 | Segundo éxito. El puerto de salud 30001 seleccionó el nodo correcto para las nueve peticiones por el NodePort 30000. | 0 / 0 |
+| `5ae348ce` | 329 | Tercer éxito. Volvieron a pasar las nueve peticiones. El controlador retiró los puertos y se limpió la API. | 0 / 0 |
+
+Se reutilizaron los tres nodos con máquinas nuevas para el frontal y el
+ejecutor. Se acredita 329 una vez en este entorno ampliado. El controlador
+integrado publica un nodo independientemente de la ubicación del destino.
+El filtro del plan de `e1792199` excluye los ID verificados de los grupos abiertos.
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `79e60181` | `b676d62796ac671d3f2da169e0b3e7dbe5fe18e5` | `b91e59cd2fd92a957a3d4524a04ce159b977a5e4c7bf4e9a4e48578e933ac62a` |
+| `aff32ff2` | `d753b44943cec7d7c86382da4bfd871b9b52c385` | `1201990ae1468826ecd8a177a9b17e4e4e54102fc71afba34dbefd4c50141bb5` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| 2230,2231 4cdf2821 | `/var/tmp/lkbindpair.1CNIZOTr/CONTENTS.sha256` | `7d9c07a511dfa069aeebfa1f60d0609e61973dd73631b36a6aec7dd3931bb767` |
+| PGO 79e60181 | `/var/tmp/lk13a-79e60181.Cju8gg96/CONTENTS.sha256` | `a27586682244c08823504bd2800db9617447e4c26d1ead027e417fcb0e4140ba` |
+| 332 4cdf2821 | `/var/tmp/lk-lb332.FTRH0lVp/CONTENTS.sha256` | `993058ca9e37ca7832af4c1b11bde7433fbeb07d4865c8ba671523e5eb4642c3` |
+| 331 4cdf2821 | `/var/tmp/lk-lb331.lqguZm4L/CONTENTS.sha256` | `0373eb1b3ed7841aa5db3844af1c815b8f231bdd3e04c5e869e59c056425a661` |
+| PGO aff32ff2 | `/var/tmp/lk13a-aff32ff2.oiVe8zxq/CONTENTS.sha256` | `f758282c8cc8f5a73d052633cdca3a10079203e7681567701dc1412e4048de63` |
+| 1221,1222 4e9e9efb | `/var/tmp/lk-snapmetrics.Tw2VVCN6/CONTENTS.sha256` | `83bf655d4b9c84b514e76292685b4fb844e20ba4280214a5cb744daf7e17977f` |
+| 329 5ae348ce | `/var/tmp/lk-elb329.ujkscmgy/CONTENTS.sha256` | `69463dc0cae42911765ea7503cb25ab0eedd6c8b4ebc89521c98487649f30308` |
+| 2241 local 4cdf2821 | `/var/tmp/lk2241local.BfXuoVbB/CONTENTS.sha256` | `c586da83de77fa5dd05ffb858a89a9505413c6734ad63ad3c084f46be25d73cd` |
+| 2064 79e60181 | `/var/tmp/lk-2064.0A9EtDZa/CONTENTS.sha256` | `9cb834a086e74280abb26dd293667de578c4c77a329c84099791a9d1b20ffc5c` |
+
+### Punto de control
+
+**1.188 candidatos distintos de litek8s, 1.392 exclusiones y 164 casos abiertos.**
+De los 440 éxitos de la campaña, 113 coinciden con los 861
+[éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
+casos iniciales, 221 tienen éxitos nuevos y 1.392 una decisión de alcance.
+Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
+
+| Ruta | Con éxito | Sin éxito | Total |
+| --- | ---: | ---: | ---: |
+| Integrada | 990 | 209 | 1.199 |
+| Ampliada | 198 | 147 | 345 |
+| Subtotal planificado | 1.188 | 356 | 1.544 |
+| Revisión | 0 | 1.200 | 1.200 |
+
+La **siguiente ejecución** comprueba los demás reinicios de nodos, la
+dirección de origen del Pod, la limpieza de CSI y los límites de asignación.

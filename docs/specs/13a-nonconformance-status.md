@@ -3552,7 +3552,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | 2562 4cdf2821 | `/var/tmp/lk-2562.tkDKxh3j/CONTENTS.sha256` | `e9527d1f0b004d3d9049bf56495882ff72be8c3a34951d508c45e8495fac7d7e` |
 | 1036 evidence only | `/var/tmp/lkforce.bep7R7CX/CONTENTS.sha256` | `ff2e5dbd2c75fe16215801021fbff64f0ada4406db52a66e182a465ecf268cfe` |
 
-### Checkpoint
+### Nineteenth checkpoint
 
 **1,172 distinct litek8s candidates, 1,392 exclusions and 180 open cases.**
 Of 424 campaign passes, 113 overlap the 861 credited
@@ -3567,5 +3567,124 @@ These figures span revisions. No full sweep ran.
 | Planned subtotal | 1,172 | 372 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-**Next run** checks worker restart, LoadBalancer source addresses,
-CSI attachment exhaustion and Pod limits.
+## 2026-12-29 · Worker recovery and LoadBalancer source addresses
+
+The v1.37.3 diagnostics used seed 137003 and one worker. Exit pairs
+show the runner and live checker. Each test used a disposable cluster
+or shared an isolated fixture with its listed group.
+
+### Local volume recovery
+
+| Revision | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| `4cdf2821` | 2230, 2231 | Both real static volumes retained device and inode across two liveness restarts. The directory and file consumers remained Ready for 63 and 62 seconds respectively. | 0 / 0 |
+| `4cdf2821` | 2241 | With `ef3375a0` and the local provider, the worker agent PID changed from 3126 to 3437. The same Pod and container retained PID 3261. All 64 bytes matched after 20 seconds. | 0 / 0 |
+
+The retained `d715b365` run still failed. A read-only audit found one
+live pass per exact name without retries, plus cleanup evidence for
+2081, 2082, 2119, 2120, 2156, 2157, 2193, 2194, 2305 and 2306.
+Only 2230 and 2231 needed new attempts.
+
+For 2241 the driver and workers used temporary SSH identities inside
+the isolated LAN. The systemd alias controlled the real agent on lk3.
+The API remained available and the Ready heartbeat advanced. The
+driver recorded `--provider=local` in the command and run metadata.
+
+### External and Pod clients
+
+Both pins check the source reported by the real HTTP backend. Compare
+the [external client](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/loadbalancer.go#L1016-L1078)
+and the [Pod client](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/loadbalancer.go#L1221-L1284).
+Each used Local traffic policy and the VIP on lk1 with a ready local
+backend. This placement does not test frontend failover.
+
+| Revision | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| `4cdf2821` | 331 | A guest-only route put the driver outside the worker /16. The backend saw the original 172.30.77.99 address. All nodes released health port 30001. | 0 / 0 |
+| `4cdf2821` | 332 | All 301 requests from 10.42.1.2 on lk2 reached 10.42.0.2 with source 192.168.77.82. The outbound masquerade preceded arrival at the VIP on lk1. | 1 / 1 |
+
+Keep 332 open. Removing masquerade broadly would change unrelated
+egress. Compare the [external Service dataplane](../kubernetes-integrations.md#external-service-forwarding)
+before changing policy, listener ownership or return paths.
+
+### Volume-mode event and snapshot metrics
+
+| Revision | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| `79e60181` | 2064 | The Filesystem claim bound and the consumer was scheduled. The UID-specific FailedMount event named the incompatible volumeDevices use. All loop devices were released. | 0 / 0 |
+| `4e9e9efb` | 1221, 1222 | The dynamic and pre-provisioned snapshots reached Ready. CreateSnapshot, CreateSnapshotAndReady and DeleteSnapshot each advanced by one for each driver. Two Released PVs retained external provisioner finalizers. | 0 / 0 |
+
+Case 2064 verifies `d71c92c7`. The worker rejects the mismatch before
+backing access. The observer sampled the bound device 17 times, but
+missed the 23 ms Pod lifetime. Sampling alone cannot exclude a transient
+mount.
+
+Keep 1221 and 1222 open. The original fixture check exited 1 and API
+drain exited 2. Removing two owned classes and two dead sockets after
+identity checks cleared the guest checks. The PVs remained until
+fixture destruction. The [metrics tests](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_snapshot.go#L349-L382)
+do not add the PVC to the list used by [mock cleanup](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/base.go#L233-L253).
+Check the sequence against stock before deciding scope. Keep the
+external provisioner's finalizers intact.
+
+### Health-aware external frontend
+
+[Case 329](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/loadbalancer.go#L1081-L1172)
+uses a single ingress captured before moving the sole backend. Use
+`--loadbalancer-owner=external` with bundled Service forwarding. Bind
+the dedicated guest listener before publishing its address. Send TCP
+to the allocated NodePort only on nodes returning 200 on the allocated
+health port. Derive both ports from the Service. Never choose a backend
+directly from the test workload.
+
+| Revision | ID | Observation | Exits |
+| --- | --- | --- | --- |
+| `5ae348ce` | 329 | First pass. The VIP stayed at 192.168.77.90:8081 through lk1, lk2 and lk3. Nine HTTP responses returned 200. | 0 / 0 |
+| `5ae348ce` | 329 | Second pass. Health port 30001 selected the correct node for all nine requests through NodePort 30000. | 0 / 0 |
+| `5ae348ce` | 329 | Third pass. All nine requests succeeded again. The controller withdrew the listeners and the API drained. | 0 / 0 |
+
+The attempts reused the same three nodes with fresh frontend and
+runner guests. Credit 329 once on this extended fixture. The bundled
+controller publishes one node independently of endpoint placement.
+The plan filter in `e1792199` keeps verified IDs out of open groups.
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `79e60181` | `b676d62796ac671d3f2da169e0b3e7dbe5fe18e5` | `b91e59cd2fd92a957a3d4524a04ce159b977a5e4c7bf4e9a4e48578e933ac62a` |
+| `aff32ff2` | `d753b44943cec7d7c86382da4bfd871b9b52c385` | `1201990ae1468826ecd8a177a9b17e4e4e54102fc71afba34dbefd4c50141bb5` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| 2230,2231 4cdf2821 | `/var/tmp/lkbindpair.1CNIZOTr/CONTENTS.sha256` | `7d9c07a511dfa069aeebfa1f60d0609e61973dd73631b36a6aec7dd3931bb767` |
+| PGO 79e60181 | `/var/tmp/lk13a-79e60181.Cju8gg96/CONTENTS.sha256` | `a27586682244c08823504bd2800db9617447e4c26d1ead027e417fcb0e4140ba` |
+| 332 4cdf2821 | `/var/tmp/lk-lb332.FTRH0lVp/CONTENTS.sha256` | `993058ca9e37ca7832af4c1b11bde7433fbeb07d4865c8ba671523e5eb4642c3` |
+| 331 4cdf2821 | `/var/tmp/lk-lb331.lqguZm4L/CONTENTS.sha256` | `0373eb1b3ed7841aa5db3844af1c815b8f231bdd3e04c5e869e59c056425a661` |
+| PGO aff32ff2 | `/var/tmp/lk13a-aff32ff2.oiVe8zxq/CONTENTS.sha256` | `f758282c8cc8f5a73d052633cdca3a10079203e7681567701dc1412e4048de63` |
+| 1221,1222 4e9e9efb | `/var/tmp/lk-snapmetrics.Tw2VVCN6/CONTENTS.sha256` | `83bf655d4b9c84b514e76292685b4fb844e20ba4280214a5cb744daf7e17977f` |
+| 329 5ae348ce | `/var/tmp/lk-elb329.ujkscmgy/CONTENTS.sha256` | `69463dc0cae42911765ea7503cb25ab0eedd6c8b4ebc89521c98487649f30308` |
+| 2241 local 4cdf2821 | `/var/tmp/lk2241local.BfXuoVbB/CONTENTS.sha256` | `c586da83de77fa5dd05ffb858a89a9505413c6734ad63ad3c084f46be25d73cd` |
+| 2064 79e60181 | `/var/tmp/lk-2064.0A9EtDZa/CONTENTS.sha256` | `9cb834a086e74280abb26dd293667de578c4c77a329c84099791a9d1b20ffc5c` |
+
+### Checkpoint
+
+**1,188 distinct litek8s candidates, 1,392 exclusions and 164 open cases.**
+Of 440 campaign passes, 113 overlap the 861 credited
+[historical passes](../../compat/NONCONFORMANCE.md). Of the original
+1,777 cases, 221 have new passes and 1,392 have scope decisions.
+These figures span revisions. No full sweep ran.
+
+| Route | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 990 | 209 | 1,199 |
+| Extended | 198 | 147 | 345 |
+| Planned subtotal | 1,188 | 356 | 1,544 |
+| Review | 0 | 1,200 | 1,200 |
+
+**Next run** checks the remaining worker restarts, Pod source
+preservation, CSI cleanup and allocation limits.
