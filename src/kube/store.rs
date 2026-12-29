@@ -11,7 +11,8 @@
 //! compacted to one record per object on startup and when it grows large;
 //! nothing is rewritten in place, which matters on SD cards and slow disks.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::net::IpAddr;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -379,6 +380,20 @@ fn index_slices(objects: &BTreeMap<ObjectKey, Stored>) -> SliceIndex {
         .collect()
 }
 
+// Count owners so that deleting one duplicate from a restored or external
+// snapshot never frees an address still owned by another Service.
+fn index_service_ips(objects: &BTreeMap<ObjectKey, Stored>) -> Arc<HashMap<IpAddr, usize>> {
+    let mut usage = HashMap::new();
+    for (_, stored) in objects.range(range_start("", "services", None)..)
+        .take_while(|(key, _)| key.group.is_empty() && key.resource == "services")
+    {
+        for ip in super::ip::service_ips(&stored.value()) {
+            *usage.entry(ip).or_default() += 1;
+        }
+    }
+    Arc::new(usage)
+}
+
 fn index_isolation(objects: &BTreeMap<ObjectKey, Stored>) -> HashSet<String> {
     objects.range(range_start("", "namespaces", None)..)
         .take_while(|(key, _)| key.group.is_empty() && key.resource == "namespaces")
@@ -391,6 +406,7 @@ struct Inner {
     object_bytes: usize,
     objects: BTreeMap<ObjectKey, Stored>,
     slices: SliceIndex,
+    service_ips: Arc<HashMap<IpAddr, usize>>,
     rv: u64,
     external_crds_rv: u64,
     history: VecDeque<HistoryEntry>,
@@ -545,6 +561,7 @@ impl Store {
                 object_bytes: objects.values().map(Stored::bytes).sum(),
                 isolated: index_isolation(&objects),
                 slices: index_slices(&objects),
+                service_ips: index_service_ips(&objects),
                 objects,
                 rv,
                 external_crds_rv: 0,
@@ -815,6 +832,12 @@ impl Store {
 
     pub(super) fn any(&self, group: &str, resource: &str, namespace: Option<&str>, mut matches: impl FnMut(&Value) -> bool) -> bool {
         self.values(group, resource, namespace).0.any(|object| matches(&object))
+    }
+
+    /// Snapshot the allocation set without decoding every Service or holding
+    /// the store mutex while searching for a free address.
+    pub(super) fn service_ip_usage(&self) -> Arc<HashMap<IpAddr, usize>> {
+        self.inner.lock().unwrap().service_ips.clone()
     }
 
     /// None checks a cluster-wide request. Never scan or decode every
@@ -1161,6 +1184,7 @@ impl Store {
         inner.object_bytes = inner.objects.values().map(Stored::bytes).sum();
         inner.isolated = index_isolation(&inner.objects);
         inner.slices = index_slices(&inner.objects);
+        inner.service_ips = index_service_ips(&inner.objects);
         inner.rv = rv;
         inner.external_crds_rv = rv;
         inner.history.clear();
@@ -1326,6 +1350,24 @@ impl Store {
             inner.object_bytes += current.bytes();
             inner.objects.insert(key.clone(), current)
         };
+        if key.group.is_empty() && key.resource == "services" {
+            let usage = Arc::make_mut(&mut inner.service_ips);
+            if let Some(old) = &previous {
+                for ip in super::ip::service_ips(&old.value()) {
+                    if let Some(count) = usage.get_mut(&ip) {
+                        *count -= 1;
+                        if *count == 0 {
+                            usage.remove(&ip);
+                        }
+                    }
+                }
+            }
+            if event != EventType::Deleted {
+                for ip in super::ip::service_ips(&stored) {
+                    *usage.entry(ip).or_default() += 1;
+                }
+            }
+        }
         match (key.group.as_str(), key.resource.as_str()) {
             ("apiregistration.k8s.io", "apiservices") => {
                 if event != EventType::Modified || previous.as_ref().is_none_or(|old| {
@@ -1934,6 +1976,40 @@ impl Drop for Wal {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn service_ip_ownership_tracks_replay_address_changes_and_external_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = ObjectKey::new("", "services", "one", "svc");
+        let b = ObjectKey::new("", "services", "two", "svc");
+        let v4 = "10.43.0.10".parse::<IpAddr>().unwrap();
+        let v6 = "fd43::a".parse::<IpAddr>().unwrap();
+        let dual = json!({"metadata":{"name":"svc"}, "spec":{"clusterIP":v4, "clusterIPs":[v4,v6]}});
+        let single = json!({"metadata":{"name":"svc"}, "spec":{"clusterIP":v4}});
+        let headless = json!({"metadata":{"name":"svc"}, "spec":{"clusterIP":"None"}});
+        let store = Store::open(Some(dir.path())).unwrap();
+        store.create(a.clone(), dual.clone()).unwrap();
+        let snapshot = store.service_ip_usage();
+        store.update(a.clone(), single.clone(), None).unwrap();
+        assert_eq!(*snapshot, HashMap::from([(v4, 1), (v6, 1)]));
+        assert_eq!(*store.service_ip_usage(), HashMap::from([(v4, 1)]));
+        drop(store);
+        let store = Store::open(Some(dir.path())).unwrap();
+        assert_eq!(*store.service_ip_usage(), HashMap::from([(v4, 1)]));
+        store.delete(&a, None).unwrap();
+        assert!(store.service_ip_usage().is_empty());
+
+        let store = Store::open(None).unwrap();
+        store.apply_external(vec![(a.clone(), Some(dual.clone()), 1)]);
+        store.restore(vec![(a.clone(), single.clone()), (b.clone(), single)], 2);
+        assert_eq!(*store.service_ip_usage(), HashMap::from([(v4, 2)]));
+        store.apply_external(vec![(b, None, 3)]);
+        assert_eq!(*store.service_ip_usage(), HashMap::from([(v4, 1)]));
+        store.apply_external(vec![(a.clone(), Some(dual), 4)]);
+        assert_eq!(*store.service_ip_usage(), *snapshot);
+        store.apply_external(vec![(a, Some(headless), 5)]);
+        assert!(store.service_ip_usage().is_empty());
+    }
 
     #[test]
     fn service_slice_index_tracks_labels_replay_restore_and_external_changes() {

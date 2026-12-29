@@ -8765,8 +8765,8 @@ impl ApiState {
                 return Ok(Some(lock));
             }
         }
-        let (services, _) = self.store.list("", "services", None);
-        if let Some(ip) = services.iter().flat_map(super::ip::service_ips).find(|ip| ips.contains(ip)) {
+        let used = self.store.service_ip_usage();
+        if let Some(ip) = ips.iter().find(|ip| used.contains_key(*ip)) {
             return Err(ApiError::invalid(rt, &name_of(obj), format!("spec.clusterIPs: {ip} is already allocated")));
         }
         Ok(Some(lock))
@@ -17470,6 +17470,25 @@ mod tests {
         assert!(csi::reconcile_namespace(&api, "localns").unwrap().is_none());
         assert!(api.get_object("", "namespaces", "", "localns").is_none());
         assert!(api.get_object(SNAPSHOT_GROUP, SNAPSHOTS, "localns", "backup").is_none());
+    }
+
+    #[tokio::test]
+    async fn service_ip_commit_rechecks_a_concurrent_owner_and_allows_reuse() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let rt = api.resource("", "services").unwrap();
+        let mut svc = json!({"metadata":{"name":"sample","namespace":"default"},"spec":{"ports":[{"port":80}]}});
+        let mut allocation = api.service_allocation(false);
+        api.default_service(&rt, &mut svc, None, &mut allocation).unwrap();
+        let key = ObjectKey::new("", "services", "other", "concurrent");
+        let ip = &svc["spec"]["clusterIP"];
+        api.store().create(key.clone(), json!({
+            "metadata":{"name":"concurrent","namespace":"other"}, "spec":{"clusterIP":ip}
+        })).unwrap();
+        let err = api.lock_service_ips(&rt, &svc, None).await.unwrap_err();
+        assert_eq!(err.reason, "Invalid");
+        assert!(err.message.contains("already allocated"));
+        api.store().delete(&key, None).unwrap();
+        let _guard = api.lock_service_ips(&rt, &svc, None).await.unwrap().unwrap();
     }
 
     #[test]

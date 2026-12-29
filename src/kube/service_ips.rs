@@ -4,7 +4,7 @@ use std::{collections::HashSet, net::IpAddr};
 
 use serde_json::{Value, json};
 
-use super::ip::{Cidr, Family, service_ips};
+use super::ip::{Cidr, Family};
 use super::server::{ApiState, ServiceAllocation};
 
 pub(crate) fn default(
@@ -210,8 +210,7 @@ fn allocate(
     }
     let mut ips = Vec::new();
     let mut pending = allocation.pool.lock().unwrap();
-    let (services, _) = api.store().list("", "services", None);
-    let used: HashSet<_> = services.iter().flat_map(service_ips).collect();
+    let used = api.store().service_ip_usage();
     let reserved: HashSet<IpAddr> = pending
         .iter()
         .filter_map(|claim| claim.strip_prefix("ip:")?.parse().ok())
@@ -232,7 +231,7 @@ fn allocate(
                         "spec.clusterIPs[1] is immutable while both families are enabled".into(),
                     );
                 }
-                if !usable(range, ip) || used.contains(&ip) || reserved.contains(&ip) {
+                if !usable(range, ip) || used.contains_key(&ip) || reserved.contains(&ip) {
                     return Err(format!(
                         "spec.clusterIPs[{i}]: {ip} is outside the available Service addresses or already allocated"
                     ));
@@ -248,7 +247,7 @@ fn allocate(
             (10..=bound)
                 .map_while(|offset| range.at(offset))
                 .chain((1..10).map_while(|offset| range.at(offset)))
-                .find(|ip| usable(range, *ip) && !used.contains(ip) && !reserved.contains(ip))
+                .find(|ip| usable(range, *ip) && !used.contains_key(ip) && !reserved.contains(ip))
                 .ok_or_else(|| format!("no free {family} Service IPs in {range}"))?
         };
         if Some(ip) != previous {
