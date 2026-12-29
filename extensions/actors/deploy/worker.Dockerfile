@@ -9,6 +9,9 @@ ENTRYPOINT ["/litek8s-actors"]
 FROM inventory AS rig
 COPY --chmod=0555 actors-rig-worker /opt/actors/actors-rig-worker
 
+FROM inventory AS goose-managed
+COPY --chmod=0555 actors-goose-worker /opt/actors/actors-goose-worker
+
 # Pin a minimal runtime with the shared libraries required by Node.
 FROM ${PI_RUNTIME} AS pi
 COPY --from=inventory /litek8s-actors /litek8s-actors

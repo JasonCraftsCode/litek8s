@@ -25,7 +25,11 @@ build() {
         --message-format=json > "$out/$1-release.jsonl"
     cp "$CARGO_TARGET_DIR/$CARGO_BUILD_TARGET/release/$3" "$out/$3"
 }
-build sdk src/harness/rig/Cargo.toml actors-rig-worker
+case "${2:-rig}" in
+    rig) build sdk src/harness/rig/Cargo.toml actors-rig-worker ;;
+    goose-managed) build goose src/harness/goose/Cargo.toml actors-goose-worker ;;
+    *) echo 'expected rig or goose-managed' >&2; exit 2 ;;
+esac
 build actors Cargo.toml litek8s-actors
 gzip -dc "pgo/$CARGO_BUILD_TARGET.profdata.gz" > "$out/server.profdata"
 export LITEK8S_PGO_PROFILE="$out/server.profdata"

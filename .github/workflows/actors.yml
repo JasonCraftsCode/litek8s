@@ -49,7 +49,8 @@ jobs:
               return tomllib.loads(Path(path).read_text())["profile"]["release"]
 
           for path in ("extensions/actors/Cargo.toml", "extensions/actors/site-server/Cargo.toml",
-                       "extensions/actors/src/harness/rig/Cargo.toml"):
+                       "extensions/actors/src/harness/rig/Cargo.toml",
+                       "extensions/actors/src/harness/goose/Cargo.toml"):
               if profile(path) != profile("Cargo.toml"):
                   raise SystemExit(f"{path} differs from the litek8s release profile")
           PYTHON
@@ -59,6 +60,12 @@ jobs:
       - name: Test the independent Rig adapter
         if: runner.os == 'Linux'
         run: dev/cargo test --locked --release --manifest-path extensions/actors/src/harness/rig/Cargo.toml
+      - name: Test the managed Goose adapter
+        if: runner.os == 'Linux'
+        run: |
+          manifest=extensions/actors/src/harness/goose/Cargo.toml
+          dev/cargo fmt --manifest-path "$manifest" --check
+          dev/cargo test --locked --release --manifest-path "$manifest"
       - run: extensions/actors/ci/check.sh
       - name: Test the native site server and restricted gateway relay
         if: matrix.os == 'ubuntu-24.04'
