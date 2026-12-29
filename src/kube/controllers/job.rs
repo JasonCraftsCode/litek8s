@@ -1,6 +1,6 @@
 //! Job: run pods until `completions` succeed or `backoffLimit` failures.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -10,6 +10,8 @@ use super::util::{self, i, s};
 use crate::kube::server::{ApiError, ApiState};
 
 const INDEX_ANNOTATION: &str = "batch.kubernetes.io/job-completion-index";
+const FAILURE_COUNT: &str = "batch.kubernetes.io/job-index-failure-count";
+const IGNORED_COUNT: &str = "batch.kubernetes.io/job-index-ignored-failure-count";
 
 fn finished(job: &Value) -> bool {
     util::condition_true(job, "Complete") || util::condition_true(job, "Failed")
@@ -68,7 +70,8 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
     // means (fail the job, fail its index, ignore it, or count it).
     let mut fail_job: Option<String> = None;
     let mut failed = 0i64;
-    let mut failed_per_index: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
+    let mut failed_per_index = BTreeMap::<i64, i64>::new();
+    let mut ignored_per_index = BTreeMap::<i64, i64>::new();
     let mut failed_indexes: BTreeSet<i64> = BTreeSet::new();
     for pod in pods.iter().filter(|p| util::phase(p) == "Failed") {
         match failure_action(&job, pod) {
@@ -77,7 +80,11 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
                     failed_container(pod).0, ns, util::name(pod), failed_container(pod).1));
                 failed += 1;
             }
-            Some(("Ignore", _)) => {}
+            Some(("Ignore", _)) => {
+                if per_index_limit.is_some() && let Some(idx) = pod_index(pod) {
+                    *ignored_per_index.entry(idx).or_default() += 1;
+                }
+            }
             Some(("FailIndex", _)) => {
                 failed += 1;
                 if let Some(idx) = pod_index(pod) {
@@ -220,6 +227,16 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
                             pod["metadata"]["annotations"] = json!({});
                         }
                         pod["metadata"]["annotations"][INDEX_ANNOTATION] = json!(idx.to_string());
+                        if per_index_limit.is_some() {
+                            let annotations = &mut pod["metadata"]["annotations"];
+                            let count = failed_per_index.get(&idx).copied().unwrap_or_default();
+                            annotations[FAILURE_COUNT] = json!(count.to_string());
+                            if let Some(ignored) = ignored_per_index.get(&idx) {
+                                annotations[IGNORED_COUNT] = json!(ignored.to_string());
+                            } else {
+                                annotations.as_object_mut().unwrap().remove(IGNORED_COUNT);
+                            }
+                        }
                         pod["spec"]["hostname"] = json!(format!("{name}-{idx}"));
                         add_env(&mut pod, "JOB_COMPLETION_INDEX", &idx.to_string());
                     } else {
@@ -684,6 +701,32 @@ mod tests {
         assert_eq!(j["status"]["succeeded"], 3);
         assert_eq!(j["status"]["failed"], 1);
         assert!(j["status"].get("failedIndexes").is_none());
+    }
+
+    #[test]
+    fn indexed_job_records_counted_and_ignored_failures_on_replacements() {
+        let api = api();
+        create_job(&api, json!({"completions":2, "parallelism":2, "completionMode":"Indexed",
+            "backoffLimitPerIndex":1, "podFailurePolicy":{"rules":[
+                {"action":"Ignore","onExitCodes":{"operator":"In","values":[42]}}
+            ]}}));
+        reconcile_job(&api);
+        let pods = active_pods(&api);
+        let count = "batch.kubernetes.io/job-index-failure-count";
+        let ignored = "batch.kubernetes.io/job-index-ignored-failure-count";
+        for pod in &pods {
+            assert_eq!(pod["metadata"]["annotations"][count], "0");
+            assert!(pod["metadata"]["annotations"].get(ignored).is_none());
+        }
+        fail(&api, &pods[0], 1);
+        fail(&api, &pods[1], 42);
+        reconcile_job(&api);
+        let retries = active_pods(&api);
+        assert_eq!(retries[0]["metadata"]["annotations"][count], "1");
+        assert!(retries[0]["metadata"]["annotations"].get(ignored).is_none());
+        assert_eq!(retries[1]["metadata"]["annotations"][count], "0");
+        assert_eq!(retries[1]["metadata"]["annotations"][ignored], "1");
+        assert_eq!(job(&api)["status"]["failed"], 1);
     }
 
     #[test]
