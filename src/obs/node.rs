@@ -52,6 +52,12 @@ pub struct Collector {
     node: String,
     root: PathBuf,
     disk: Option<(Instant, crate::dev::disk::NodeDisk)>,
+    pub(crate) volume_stats: std::sync::Arc<std::sync::Mutex<VolumeStats>>,
+}
+
+/// Share the bounded directory walk across periodic collection and kubelet scrapes.
+#[derive(Default)]
+pub(crate) struct VolumeStats {
     volumes: HashMap<PathBuf, (Instant, u64)>,
 }
 
@@ -77,9 +83,45 @@ fn l(pairs: &[(&str, &str)]) -> Labels {
     pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
 }
 
+impl VolumeStats {
+    pub(crate) fn samples(&mut self, claims: &[ClaimRef]) -> Vec<(Labels, f64)> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let wanted: HashSet<&PathBuf> = claims.iter().map(|c| &c.path).collect();
+        self.volumes.retain(|p, _| wanted.contains(p));
+        for c in claims {
+            if seen.contains(&(&c.namespace, &c.claim)) {
+                continue;
+            }
+            let Some(fs) = filesystem_stats(&c.path) else { continue };
+            seen.insert((&c.namespace, &c.claim));
+            let used = match self.volumes.get(&c.path) {
+                Some((at, used)) if at.elapsed() < VOLUME_EVERY => *used,
+                _ => {
+                    let used = dir_size(&c.path, 200_000);
+                    self.volumes.insert(c.path.clone(), (Instant::now(), used));
+                    used
+                }
+            };
+            let capacity = c.capacity.unwrap_or(fs.f_blocks as u64 * fs.f_frsize as u64);
+            let available = capacity.saturating_sub(used).min(fs.f_bavail as u64 * fs.f_frsize as u64);
+            let labels = |name: &str| {
+                l(&[("__name__", name), ("namespace", &c.namespace), ("persistentvolumeclaim", &c.claim)])
+            };
+            out.push((labels("kubelet_volume_stats_used_bytes"), used as f64));
+            out.push((labels("kubelet_volume_stats_capacity_bytes"), capacity as f64));
+            out.push((labels("kubelet_volume_stats_available_bytes"), available as f64));
+            out.push((labels("kubelet_volume_stats_inodes"), fs.f_files as f64));
+            out.push((labels("kubelet_volume_stats_inodes_free"), fs.f_ffree as f64));
+            out.push((labels("kubelet_volume_stats_inodes_used"), fs.f_files.saturating_sub(fs.f_ffree) as f64));
+        }
+        out
+    }
+}
+
 impl Collector {
     pub fn new(node: &str, root: &Path) -> Self {
-        Collector { node: node.to_string(), root: root.to_path_buf(), disk: None, volumes: HashMap::new() }
+        Collector { node: node.to_string(), root: root.to_path_buf(), disk: None, volume_stats: Default::default() }
     }
 
     pub fn microvm_metrics(&self, vms: &[(String, PathBuf)], out: &mut Vec<(Labels, f64)>) {
@@ -106,7 +148,10 @@ impl Collector {
         for pod in pods {
             self.pod_metrics(pod, &mut out);
         }
-        self.volume_metrics(claims, &mut out);
+        for (mut labels, value) in self.volume_stats.lock().unwrap().samples(claims) {
+            labels.extend(l(&[("job", "kubelet"), ("metrics_path", "/metrics"), ("instance", &self.node), ("node", &self.node)]));
+            out.push((labels, value));
+        }
         self.breakdown(&mut out);
         out
     }
@@ -279,30 +324,6 @@ impl Collector {
         }
     }
 
-    fn volume_metrics(&mut self, claims: &[ClaimRef], out: &mut Vec<(Labels, f64)>) {
-        let wanted: HashSet<&PathBuf> = claims.iter().map(|c| &c.path).collect();
-        self.volumes.retain(|p, _| wanted.contains(p));
-        for c in claims {
-            let used = match self.volumes.get(&c.path) {
-                Some((at, used)) if at.elapsed() < VOLUME_EVERY => *used,
-                _ => {
-                    let used = dir_size(&c.path, 200_000);
-                    self.volumes.insert(c.path.clone(), (Instant::now(), used));
-                    used
-                }
-            };
-            let fs = statvfs(&c.path);
-            let capacity = c.capacity.or(fs.map(|f| f.0)).unwrap_or(0);
-            let available = capacity.saturating_sub(used).min(fs.map_or(u64::MAX, |f| f.2));
-            let labels = |name: &str| {
-                l(&[("__name__", name), ("job", "kubelet"), ("metrics_path", "/metrics"), ("instance", &self.node), ("node", &self.node), ("namespace", &c.namespace), ("persistentvolumeclaim", &c.claim)])
-            };
-            out.push((labels("kubelet_volume_stats_used_bytes"), used as f64));
-            out.push((labels("kubelet_volume_stats_capacity_bytes"), capacity as f64));
-            out.push((labels("kubelet_volume_stats_available_bytes"), available as f64));
-        }
-    }
-
     /// Where the node's memory, CPU and disk go (as `litek8s ui` shows).
     fn breakdown(&mut self, out: &mut Vec<(Labels, f64)>) {
         let labels = |name: &str, key: &str, value: &str| l(&[("__name__", name), ("job", "litek8s"), ("instance", &self.node), ("node", &self.node), (key, value)]);
@@ -350,6 +371,12 @@ fn whole_disk(name: &str) -> bool {
 
 /// (size, free, available to unprivileged users) of the filesystem.
 pub fn statvfs(path: &Path) -> Option<(u64, u64, u64)> {
+    let st = filesystem_stats(path)?;
+    let f = st.f_frsize as u64;
+    Some((st.f_blocks as u64 * f, st.f_bfree as u64 * f, st.f_bavail as u64 * f))
+}
+
+fn filesystem_stats(path: &Path) -> Option<libc::statvfs> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: statvfs fills the struct we own.
@@ -358,8 +385,7 @@ pub fn statvfs(path: &Path) -> Option<(u64, u64, u64)> {
         if libc::statvfs(c.as_ptr(), &mut st) != 0 {
             return None;
         }
-        let f = st.f_frsize as u64;
-        Some((st.f_blocks as u64 * f, st.f_bfree as u64 * f, st.f_bavail as u64 * f))
+        Some(st)
     }
 }
 

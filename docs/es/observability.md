@@ -73,7 +73,7 @@ habituales de Prometheus, así que los selectores de los dashboards coinciden.
 | job | dónde | series (labels) |
 |---|---|---|
 | `kubelet`, `metrics_path="/metrics/cadvisor"` | cada agente de nodo, cada contenedor (crun: su cgroup; runtime de Docker: solo CPU y working set) | `container_cpu_usage_seconds_total`, `container_cpu_user_seconds_total`, `container_cpu_system_seconds_total`, `container_cpu_cfs_periods_total`, `container_cpu_cfs_throttled_periods_total`, `container_cpu_cfs_throttled_seconds_total`, `container_memory_working_set_bytes`, `container_memory_usage_bytes`, `container_memory_rss` (anónima), `container_memory_cache` (page cache), `container_spec_memory_limit_bytes`, `container_oom_events_total`, `container_fs_reads_bytes_total`, `container_fs_writes_bytes_total` (`namespace`, `pod`, `container`, `image`, `node`); por pod: `container_network_{receive,transmit}_{bytes,packets}_total`, `..._packets_dropped_total` (`interface="eth0"`) |
-| `kubelet`, `metrics_path="/metrics"` | cada agente de nodo, cada persistent volume claim montado | `kubelet_volume_stats_used_bytes`, `_capacity_bytes`, `_available_bytes` (`namespace`, `persistentvolumeclaim`) |
+| `kubelet`, `metrics_path="/metrics"` | cada agente de nodo, cada PVC de sistema de archivos montado | `kubelet_volume_stats_used_bytes`, `_capacity_bytes`, `_available_bytes`, `_inodes`, `_inodes_free`, `_inodes_used` (`namespace`, `persistentvolumeclaim`) |
 | `node-exporter` | cada agente de nodo | `node_cpu_seconds_total{mode}`, `node_memory_{MemTotal,MemAvailable,MemFree,Cached,Buffers,SwapTotal,SwapFree}_bytes`, `node_load{1,5,15}`, `node_filesystem_{size,free,avail}_bytes` (el directorio de datos del nodo), `node_network_{receive,transmit}_{bytes,packets,errs}_total{device}`, `node_disk_{read,written}_bytes_total`, `node_disk_io_time_seconds_total`, `machine_cpu_cores`, `up` |
 | `litek8s` | cada agente de nodo | a dónde van los recursos del nodo, tal como los explica Home en `litek8s ui`: `litek8s_node_memory_bytes{owner="litek8s|pods|cache"}`, `litek8s_node_cpu_seconds_total{owner="litek8s|pods"}`, `litek8s_node_disk_bytes{category}` (cada 15 min) |
 | `kube-state-metrics` | el API server, desde su almacén de objetos | `kube_pod_info`, `kube_pod_status_phase`, `kube_pod_status_ready`, `kube_pod_status_scheduled`, `kube_pod_container_info`, `kube_pod_container_status_{restarts_total,ready,running,waiting,terminated}`, `..._waiting_reason`, `..._terminated_reason`, `..._last_terminated_reason`, `..._last_terminated_exitcode`, `kube_pod_container_resource_{requests,limits}`, `kube_node_info`, `kube_node_status_condition`, `kube_node_status_{capacity,allocatable}`, `kube_node_spec_unschedulable`, `kube_deployment_*`, `kube_statefulset_*`, `kube_daemonset_*`, `kube_job_status_*`, `kube_job_failed`, `kube_cronjob_*`, `kube_persistentvolumeclaim_*`, `kube_persistentvolume_*`, `kube_namespace_status_phase` |
@@ -218,9 +218,12 @@ ConfigMap `kube-system/litek8s-kubelet-ca` publica la CA del servidor. Usa
 un nombre de host del Node incluido en el certificado o una IP del Node
 verificada en la conexión de su agente. Para acceder a `/metrics/resource`
 y `/metrics`, concede al recolector el permiso `get` sobre `nodes/metrics`.
-La segunda ruta ofrece dos indicadores, `kubelet_node_name` y
+La segunda ruta ofrece los indicadores `kubelet_node_name` y
 `kubelet_running_pods`, a partir de la identidad del nodo y los entornos
-activos de los Pods del agente. Usa GET para recopilar métricas. Como en
+activos de los Pods del agente. También ofrece los indicadores de volumen
+de la tabla una vez por cada PVC montado. Los recuentos de inodos abarcan
+el sistema de archivos subyacente. El cálculo de bytes usados recorre hasta
+200 000 entradas de directorio y se guarda en caché un minuto. Usa GET para recopilar métricas. Como en
 Kubernetes 1.37, el autorizador de kubelet deja vacío el verbo para HEAD,
 así que un permiso limitado a `get` devuelve 403 para HEAD.
 

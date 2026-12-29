@@ -116,7 +116,9 @@ async fn metrics_reannounce_on_reconnect_and_send_empty_ticks() {
 async fn sample_loop<R: PodRuntime>(agent: Arc<Agent<R>>) {
     let root = agent.config().root_dir.clone();
     let node = agent.config().node_name.clone();
-    let mut collector = Some(Collector::new(&node, &root));
+    let mut collector = Collector::new(&node, &root);
+    collector.volume_stats = agent.volume_stats.clone();
+    let mut collector = Some(collector);
     let mut metrics = MetricSender::default();
     let mut last_sweep: Option<std::time::Instant> = None;
     loop {

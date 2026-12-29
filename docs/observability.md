@@ -70,7 +70,7 @@ scrape jobs would, so dashboards' selectors match.
 | job | where | series (labels) |
 |---|---|---|
 | `kubelet`, `metrics_path="/metrics/cadvisor"` | each node agent, every container (crun: its cgroup; Docker runtime: CPU and working set only) | `container_cpu_usage_seconds_total`, `container_cpu_user_seconds_total`, `container_cpu_system_seconds_total`, `container_cpu_cfs_periods_total`, `container_cpu_cfs_throttled_periods_total`, `container_cpu_cfs_throttled_seconds_total`, `container_memory_working_set_bytes`, `container_memory_usage_bytes`, `container_memory_rss` (anonymous), `container_memory_cache` (page cache), `container_spec_memory_limit_bytes`, `container_oom_events_total`, `container_fs_reads_bytes_total`, `container_fs_writes_bytes_total` (`namespace`, `pod`, `container`, `image`, `node`); per pod: `container_network_{receive,transmit}_{bytes,packets}_total`, `..._packets_dropped_total` (`interface="eth0"`) |
-| `kubelet`, `metrics_path="/metrics"` | each node agent, every mounted persistent volume claim | `kubelet_volume_stats_used_bytes`, `_capacity_bytes`, `_available_bytes` (`namespace`, `persistentvolumeclaim`) |
+| `kubelet`, `metrics_path="/metrics"` | each node agent, every mounted filesystem PVC | `kubelet_volume_stats_used_bytes`, `_capacity_bytes`, `_available_bytes`, `_inodes`, `_inodes_free`, `_inodes_used` (`namespace`, `persistentvolumeclaim`) |
 | `node-exporter` | each node agent | `node_cpu_seconds_total{mode}`, `node_memory_{MemTotal,MemAvailable,MemFree,Cached,Buffers,SwapTotal,SwapFree}_bytes`, `node_load{1,5,15}`, `node_filesystem_{size,free,avail}_bytes` (the node's data directory), `node_network_{receive,transmit}_{bytes,packets,errs}_total{device}`, `node_disk_{read,written}_bytes_total`, `node_disk_io_time_seconds_total`, `machine_cpu_cores`, `up` |
 | `litek8s` | each node agent | where the node's resources go, as `litek8s ui`'s Home explains them: `litek8s_node_memory_bytes{owner="litek8s|pods|cache"}`, `litek8s_node_cpu_seconds_total{owner="litek8s|pods"}`, `litek8s_node_disk_bytes{category}` (every 15 min) |
 | `kube-state-metrics` | the API server, from its object store | `kube_pod_info`, `kube_pod_status_phase`, `kube_pod_status_ready`, `kube_pod_status_scheduled`, `kube_pod_container_info`, `kube_pod_container_status_{restarts_total,ready,running,waiting,terminated}`, `..._waiting_reason`, `..._terminated_reason`, `..._last_terminated_reason`, `..._last_terminated_exitcode`, `kube_pod_container_resource_{requests,limits}`, `kube_node_info`, `kube_node_status_condition`, `kube_node_status_{capacity,allocatable}`, `kube_node_spec_unschedulable`, `kube_deployment_*`, `kube_statefulset_*`, `kube_daemonset_*`, `kube_job_status_*`, `kube_job_failed`, `kube_cronjob_*`, `kube_persistentvolumeclaim_*`, `kube_persistentvolume_*`, `kube_namespace_status_phase` |
@@ -209,8 +209,11 @@ The kubelet-compatible listener serves HTTPS on port 10250. The
 Use a Node hostname covered by the certificate or a Node IP that was
 verified on its agent connection. Grant a scraper `get` on
 `nodes/metrics` for `/metrics/resource` and `/metrics`. The latter exposes
-two gauges, `kubelet_node_name` and `kubelet_running_pods`, from the
-agent's node identity and active Pod sandboxes. Use GET for a scrape.
+the gauges `kubelet_node_name` and `kubelet_running_pods`, from the
+agent's node identity and active Pod sandboxes. It also reports the volume
+gauges above once per mounted claim. Inode counts cover the backing
+filesystem. Used bytes come from a directory walk capped at 200,000 entries
+and cached for one minute. Use GET for a scrape.
 As in Kubernetes 1.37, the kubelet authorizer leaves the verb empty
 for HEAD, so a grant limited to `get` returns 403 for HEAD.
 

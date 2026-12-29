@@ -571,6 +571,7 @@ pub struct Agent<R: PodRuntime> {
     pod_events: std::sync::atomic::AtomicBool,
     /// pod uid → its persistent volume claims (volume metrics).
     claims: Mutex<HashMap<String, Vec<crate::obs::node::ClaimRef>>>,
+    volume_stats: Arc<Mutex<crate::obs::node::VolumeStats>>,
     #[cfg(target_os = "linux")]
     local_mounts: Arc<volume_group::LocalMounts>,
     volume_reclaim: tokio::sync::Mutex<()>,
@@ -879,6 +880,7 @@ impl<R: PodRuntime> Agent<R> {
             overlay_reports: Default::default(),
             pod_events: Default::default(),
             claims: Mutex::default(),
+            volume_stats: Default::default(),
             #[cfg(target_os = "linux")]
             local_mounts: Default::default(),
             volume_reclaim: Default::default(),

@@ -154,7 +154,7 @@ async fn handle<R: PodRuntime, B>(agent: Arc<Agent<R>>, req: Request<B>) -> Resp
     }
     let body = match path {
         "/healthz" => "ok".into(),
-        "/metrics" => kubelet_metrics(&agent),
+        "/metrics" => kubelet_metrics(&agent).await,
         "/metrics/resource" => resource_metrics(&agent).await,
         "/pods" => match pod_views(&agent) {
             Some(items) => protocol::kubelet_pod_list(items).to_string(),
@@ -191,7 +191,7 @@ pub(super) async fn pods_stream<R: PodRuntime>(agent: Arc<Agent<R>>, link: Arc<s
 }
 
 pub(super) async fn metrics_stream<R: PodRuntime>(agent: Arc<Agent<R>>, link: Arc<super::Link>, stream: u32, resource: bool) {
-    let data = if resource { resource_metrics(&agent).await } else { kubelet_metrics(&agent) };
+    let data = if resource { resource_metrics(&agent).await } else { kubelet_metrics(&agent).await };
     if data.len() > protocol::MAX_KUBELET_METRICS_BYTES {
         return super::finish(&link, stream, None, Some("kubelet metrics too large".into())).await;
     }
@@ -200,8 +200,11 @@ pub(super) async fn metrics_stream<R: PodRuntime>(agent: Arc<Agent<R>>, link: Ar
     }
 }
 
-/// Worker gauges and cumulative container terminations on this agent.
-fn kubelet_metrics<R: PodRuntime>(agent: &Agent<R>) -> String {
+/// Node, Pod and volume gauges and cumulative container terminations.
+async fn kubelet_metrics<R: PodRuntime>(agent: &Agent<R>) -> String {
+    let claims: Vec<_> = agent.claims.lock().unwrap().values().flatten().cloned().collect();
+    let stats = agent.volume_stats.clone();
+    let volumes = tokio::task::spawn_blocking(move || stats.lock().unwrap().samples(&claims)).await.unwrap_or_default();
     let node = agent.config().node_name.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
     let running = agent.views.lock().unwrap().values().filter(|v| v.sandbox.is_some() && !v.terminal).count();
     let mut out = format!(
@@ -212,6 +215,9 @@ fn kubelet_metrics<R: PodRuntime>(agent: &Agent<R>) -> String {
          # TYPE kubelet_running_pods gauge\n\
          kubelet_running_pods {running}\n"
     );
+    for (labels, value) in volumes {
+        crate::obs::expo::write_sample(&mut out, &labels, value, None);
+    }
     let counts = agent.terminated_containers.lock().unwrap();
     if !counts.is_empty() {
         out.push_str("# HELP kubelet_terminated_containers_total [ALPHA] Cumulative number of container terminations.\n\
@@ -293,7 +299,7 @@ async fn resource_metrics<R: PodRuntime>(agent: &Agent<R>) -> String {
 }
 
 #[cfg(test)]
-fn grant_token(api: &crate::kube::server::ApiState, name: &str, verb: &str, resource: &str, node: &str) -> anyhow::Result<String> {
+fn grant_token(api: &Arc<crate::kube::ApiState>, name: &str, verb: &str, resource: &str, node: &str) -> anyhow::Result<String> {
     use crate::kube::rbac::GROUP;
 
     api.create_object("", "serviceaccounts", Some("default"), json!({"metadata": {"name": name}}))?;
@@ -458,7 +464,7 @@ async fn kubelet_proxy_reads_agent_metrics_on_fixed_get_routes() -> anyhow::Resu
             let body = response.into_body().collect().await?.to_bytes();
             let text = std::str::from_utf8(&body)?;
             if suffix == "metrics" {
-                assert_eq!(text, kubelet_metrics(&agent));
+                assert_eq!(text, kubelet_metrics(&agent).await);
                 assert!(text.contains("kubelet_node_name{node=\"n1\"} 1"));
             } else {
                 for metric in ["node_cpu_usage_seconds_total", "node_memory_working_set_bytes"] {
@@ -554,5 +560,44 @@ async fn kubelet_healthz_reviews_bearer_access_for_the_serving_node() -> anyhow:
     assert_eq!(get("/pods", &health).await.status(), StatusCode::FORBIDDEN);
     assert_eq!(get("/pods", &proxy).await.status(), StatusCode::OK);
     assert_eq!(get("/metrics/resource", &proxy).await.status(), StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+#[cfg(test)]
+async fn proxy_volume_metrics(api: &Arc<crate::kube::ApiState>) -> anyhow::Result<String> {
+    use crate::kube::server::{Req, route};
+    use http_body_util::BodyExt;
+    let get = Req::for_test(hyper::Method::GET, "", "", b"");
+    let response = route(api, "/api/v1/nodes/n1/proxy/metrics", &get, None).await?;
+    Ok(String::from_utf8(response.into_body().collect().await?.to_bytes().to_vec())?)
+}
+
+#[tokio::test]
+async fn kubelet_volume_filesystem_gauges_are_per_claim() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let (api, agent) = super::podcert_e2e::connected_agent(root.path()).await;
+    let dir = tempfile::tempdir()?;
+    std::fs::write(dir.path().join("payload"), vec![7; 8192])?;
+    let used = crate::obs::node::dir_size(dir.path(), 10);
+    for uid in ["p1", "p2"] {
+        agent.track_claim(uid, crate::obs::node::ClaimRef {
+            namespace: "a".into(), claim: "shared".into(), path: dir.path().into(), capacity: Some(1048576),
+            ..Default::default()
+        });
+    }
+    let text = proxy_volume_metrics(&api).await?;
+    let value = |suffix: &str| {
+        let key = format!(r#"kubelet_volume_stats_{suffix}{{namespace="a",persistentvolumeclaim="shared"}} "#);
+        let mut matches = text.lines().filter_map(|line| line.strip_prefix(&key));
+        let first = matches.next().unwrap_or_else(|| panic!("missing {key} in {text}"));
+        assert!(matches.next().is_none());
+        first.parse::<u64>().unwrap()
+    };
+    assert_eq!(value("used_bytes"), used);
+    assert_eq!(value("capacity_bytes"), 1048576);
+    assert_eq!(value("available_bytes"), 1048576 - used);
+    assert_eq!(value("inodes"), value("inodes_used") + value("inodes_free"));
+    agent.claims.lock().unwrap().clear();
+    assert!(!proxy_volume_metrics(&api).await?.contains("kubelet_volume_stats_"));
     Ok(())
 }
