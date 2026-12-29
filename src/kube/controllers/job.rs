@@ -173,6 +173,7 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
         }
         util::set_condition(&mut conditions, "Suspended", "True", "JobSuspended", "Job suspended");
         status["active"] = json!(0);
+        status["ready"] = json!(0);
     } else {
         if util::condition_true(&job, "Suspended") {
             util::set_condition(&mut conditions, "Suspended", "False", "JobResumed", "Job resumed");
@@ -783,6 +784,7 @@ mod tests {
         assert!(active_pods(&api).is_empty());
         assert_eq!(condition_of(&j, "Suspended"), Some(("True".into(), "JobSuspended".into())));
         assert!(j["status"].get("startTime").is_none());
+        assert_eq!(j["status"]["ready"], 0);
 
         set_spec(&api, |s| s["suspend"] = json!(false));
         reconcile_job(&api);
@@ -791,11 +793,19 @@ mod tests {
         assert_eq!(condition_of(&j, "Suspended"), Some(("False".into(), "JobResumed".into())));
         assert!(j["status"]["startTime"].is_string());
 
+        for pod in active_pods(&api) {
+            util::write_status(&api, "", "pods", &pod, json!({
+                "phase":"Running", "conditions":[{"type":"Ready","status":"True"}]
+            })).unwrap();
+        }
+        reconcile_job(&api);
+        assert_eq!(job(&api)["status"]["ready"], 2);
         set_spec(&api, |s| s["suspend"] = json!(true));
         reconcile_job(&api);
         assert!(active_pods(&api).is_empty());
         assert_eq!(condition_of(&job(&api), "Suspended"), Some(("True".into(), "JobSuspended".into())));
         assert_eq!(job(&api)["status"]["active"], 0);
+        assert_eq!(job(&api)["status"]["ready"], 0);
     }
 
     #[test]
