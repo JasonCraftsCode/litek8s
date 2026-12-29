@@ -671,7 +671,15 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     let (pod, dra_claims) = if dra::needs_allocation(&pod) {
         let pod = match dra::resolve_templates(api, &pod)? {
             Ok(pod) => pod,
-            Err(reason) => return blocked_by_prerequisite(api, &pod, &reason),
+            Err(dra::TemplateError::Missing(reason)) => {
+                // Upstream gates unresolved claims before scheduling. Writing a
+                // PodScheduled condition here races the claim controller's first
+                // status update. Pod and template changes both wake this Pod.
+                set_nomination(api, &pod, "")?;
+                util::record_event_counted(api, &pod, "Warning", "FailedResourceClaimCreation", &reason, "resourceclaim-controller");
+                return Ok(Outcome::Unschedulable);
+            }
+            Err(dra::TemplateError::WrongOwner(reason)) => return blocked_by_prerequisite(api, &pod, &reason),
         };
         let claims = match dra::Claims::load(api, &pod) {
             Ok(claims) => claims,

@@ -222,12 +222,17 @@ fn owned_by_pod(claim: &Value, pod: &Value) -> bool {
         })
 }
 
+pub(super) enum TemplateError {
+    Missing(String),
+    WrongOwner(String),
+}
+
 /// Materialize a template once per Pod UID. The UID in the generated name
 /// lets the scheduler recover a create even if the status write was interrupted.
-pub(crate) fn resolve_templates(
+pub(super) fn resolve_templates(
     api: &ApiState,
     pod: &Value,
-) -> Result<Result<Value, String>, ApiError> {
+) -> Result<Result<Value, TemplateError>, ApiError> {
     let (ns, _) = util::ns_name(pod);
     let mut statuses = Vec::new();
     for entry in list(pod, "/spec/resourceClaims") {
@@ -246,7 +251,7 @@ pub(crate) fn resolve_templates(
             None => {
                 let Some(template) = api.get_object(GROUP, "resourceclaimtemplates", &ns, template)
                 else {
-                    return Ok(Err(format!("ResourceClaimTemplate {template:?} not found")));
+                    return Ok(Err(TemplateError::Missing(format!("ResourceClaimTemplate {template:?} not found"))));
                 };
                 api.create_object(GROUP, CLAIMS, Some(&ns), json!({
                     "metadata": {
@@ -263,7 +268,7 @@ pub(crate) fn resolve_templates(
             }
         };
         if !owned_by_pod(&claim, pod) {
-            return Ok(Err(format!("ResourceClaim {name:?} has a different owner")));
+            return Ok(Err(TemplateError::WrongOwner(format!("ResourceClaim {name:?} has a different owner"))));
         }
         statuses.push(json!({"name": alias, "resourceClaimName": name}));
     }
@@ -1367,8 +1372,13 @@ mod tests {
         let mut node = create(&api, "", "nodes", None, json!({"metadata": {"name": "plain"}}));
         node["status"]["conditions"] = json!([{"type": "Ready", "status": "True"}]);
         api.update_status("", "nodes", node).unwrap();
-        pod(&api, "consumer", json!({"name": "gpu", "resourceClaimTemplateName": "missing"}));
+        let mut created = pod(&api, "consumer", json!({"name": "gpu", "resourceClaimTemplateName": "missing"}));
         let mut pending = schedule(&api, "consumer");
+        // The claim controller publishes the status using the create response.
+        assert_eq!(pending["metadata"]["resourceVersion"], created["metadata"]["resourceVersion"]);
+        assert!(api.store().list("", "events", None).0.iter().any(|event| {
+            event["reason"] == "FailedResourceClaimCreation" && event["involvedObject"]["uid"] == created["metadata"]["uid"]
+        }));
         assert!(pending["spec"]["nodeName"].is_null());
         assert!(Claims::load(&api, &pending).is_err());
         for status in [
@@ -1382,8 +1392,8 @@ mod tests {
         pending["status"]["resourceClaimStatuses"] = json!([{"name": "gpu"}, {"name": "gpu"}]);
         assert!(needs_allocation(&pending));
         // A nil pointer is omitted by the Go client's JSON encoder.
-        pending["status"]["resourceClaimStatuses"] = json!([{"name": "gpu"}]);
-        api.update_status("", "pods", pending).unwrap();
+        created["status"]["resourceClaimStatuses"] = json!([{"name": "gpu"}]);
+        api.update_status("", "pods", created).unwrap();
         let bound = schedule(&api, "consumer");
         assert_eq!(bound["spec"]["nodeName"], "plain");
         assert!(!pod_protected(&bound));
