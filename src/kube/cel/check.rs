@@ -136,6 +136,8 @@ pub enum DeclKind {
 
 pub const MAX_REQUEST_SIZE_BYTES: i64 = 3 * 1024 * 1024;
 
+type BuiltinCache = HashMap<String, Option<Rc<Decl>>>;
+
 impl Decl {
     pub fn ty(self: &Rc<Self>) -> Ty {
         match &self.kind {
@@ -174,15 +176,39 @@ impl Decl {
     /// `SchemaDeclType`: the declared type of a structural schema node, or
     /// `None` when rules cannot see it (no type, not int-or-string).
     pub fn from_schema(s: &Json, resource_root: bool, name: &str) -> Option<Rc<Decl>> {
+        Self::schema(s, resource_root, name, None)
+    }
+
+    /// Only embedded Kubernetes definitions can refer to other built-ins.
+    /// Treat recursive tails as dynamic rather than following cycles.
+    pub(crate) fn from_builtin(s: &Json, name: &str) -> Option<Rc<Decl>> {
+        Self::schema(s, true, name, Some(&mut HashMap::new()))
+    }
+
+    fn schema(s: &Json, resource_root: bool, name: &str, mut refs: Option<&mut BuiltinCache>) -> Option<Rc<Decl>> {
+        if let Some(cache) = refs.as_deref_mut()
+            && let Some(key) = s.get("$ref").and_then(Json::as_str).and_then(|r| r.strip_prefix("#/definitions/"))
+        {
+            if let Some(cached) = cache.get(key) {
+                return cached.clone();
+            }
+            let definition = crate::kube::openapi::builtin_definition(key)?;
+            cache.insert(key.to_owned(), Some(Decl::scalar(Ty::Dyn, 0, 1)));
+            let decl = Self::schema(definition, resource_root, key, Some(cache));
+            cache.insert(key.to_owned(), decl.clone());
+            return decl;
+        }
         let flag = |k: &str| s.get(k).and_then(Json::as_bool) == Some(true);
         if flag("x-kubernetes-int-or-string") {
             return Some(Decl::scalar(Ty::Dyn, (MAX_REQUEST_SIZE_BYTES - 2) as u64, 1));
         }
-        let ty = s.get("type").and_then(Json::as_str).unwrap_or_default();
+        let ty = s.get("type").and_then(Json::as_str).unwrap_or_else(|| {
+            if refs.is_some() && s.get("properties").is_some() { "object" } else { "" }
+        });
         let max_len = s.get("maxLength").and_then(Json::as_i64);
         match ty {
             "array" => {
-                let items = Decl::from_schema(s.get("items")?, s.pointer("/items/x-kubernetes-embedded-resource").and_then(Json::as_bool) == Some(true), &format!("{name}.@idx"))?;
+                let items = Self::schema(s.get("items")?, s.pointer("/items/x-kubernetes-embedded-resource").and_then(Json::as_bool) == Some(true), &format!("{name}.@idx"), refs)?;
                 let max = match s.get("maxItems").and_then(Json::as_i64) {
                     Some(m) => m.max(0),
                     None => (MAX_REQUEST_SIZE_BYTES - 2) / (items.min_size + 1),
@@ -192,7 +218,7 @@ impl Decl {
             "object" => {
                 if let Some(add) = s.get("additionalProperties").filter(|a| a.is_object()) {
                     let embedded = add.get("x-kubernetes-embedded-resource").and_then(Json::as_bool) == Some(true);
-                    let vals = Decl::from_schema(add, embedded, &format!("{name}.@idx"))?;
+                    let vals = Self::schema(add, embedded, &format!("{name}.@idx"), refs)?;
                     let max = match s.get("maxProperties").and_then(Json::as_i64) {
                         Some(m) => m.max(0),
                         // A map entry is at least `"":` and `,` plus the value.
@@ -207,7 +233,7 @@ impl Decl {
                 if let Some(props) = s.get("properties").and_then(Json::as_object) {
                     for (k, p) in props {
                         let embedded = p.get("x-kubernetes-embedded-resource").and_then(Json::as_bool) == Some(true);
-                        let Some(d) = Decl::from_schema(p, embedded, &format!("{name}.{k}")) else { continue };
+                        let Some(d) = Self::schema(p, embedded, &format!("{name}.{k}"), refs.as_deref_mut()) else { continue };
                         if required.contains(&k.as_str()) && p.get("default").is_none() {
                             min_size += k.len() as i64 + d.min_size + 4;
                         }

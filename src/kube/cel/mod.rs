@@ -251,19 +251,28 @@ fn admission_namespace() -> check::Var {
 }
 
 pub fn compile_admission(src: &str, semver: check::SemverLib, result: AdmissionResult, env: AdmissionEnv<'_>) -> Result<(Program, check::Ty), String> {
+    compile_with_types(src, semver, result, env, None, None)
+}
+
+/// Policy status can narrow object and params to one concrete resource
+/// schema. Admission itself must still compile with dynamic objects.
+pub(super) fn compile_with_types(
+    src: &str, semver: check::SemverLib, result: AdmissionResult, env: AdmissionEnv<'_>,
+    object: Option<&check::Var>, params: Option<&check::Var>,
+) -> Result<(Program, check::Ty), String> {
     use check::{Ty, Var};
 
     let patches = matches!(result, AdmissionResult::ApplyConfiguration | AdmissionResult::JsonPatch);
     let program = if patches { parse::parse_patch(src) } else { parse::parse(src) }.map_err(|e| e.render(src))?;
     let mut vars = BTreeMap::new();
     for name in ["object", "oldObject"] {
-        vars.insert(name.into(), Var { ty: Ty::Dyn, decl: None });
+        vars.insert(name.into(), object.cloned().unwrap_or(Var { ty: Ty::Dyn, decl: None }));
     }
     if !matches!(result, AdmissionResult::String) {
         vars.insert("authorizer".into(), Var { ty: Ty::Authz(authz::Kind::Authorizer), decl: None });
     }
     if env.params {
-        vars.insert("params".into(), Var { ty: Ty::Dyn, decl: None });
+        vars.insert("params".into(), params.cloned().unwrap_or(Var { ty: Ty::Dyn, decl: None }));
     }
     vars.insert("request".into(), admission_request());
     vars.insert("namespaceObject".into(), admission_namespace());

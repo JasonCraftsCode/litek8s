@@ -23,6 +23,7 @@ mod job;
 pub(crate) mod local_volume;
 mod misc;
 mod node_lifecycle;
+mod policy_status;
 mod replicaset;
 pub(crate) mod rollout;
 pub(crate) mod scheduler;
@@ -77,6 +78,7 @@ pub(crate) enum Kind {
     EventCleanup,
     /// `status.used` of a ResourceQuota.
     Quota,
+    PolicyStatus,
     /// Status of a PodDisruptionBudget.
     Pdb,
     /// Evict pods a node's NoExecute taints no longer let run.
@@ -404,6 +406,7 @@ impl Manager {
             ("", "services", Kind::Service),
             (CRD_GROUP, CRD_RESOURCE, Kind::CrdCleanup),
             ("", "resourcequotas", Kind::Quota),
+            (policy_status::GROUP, policy_status::POLICIES, Kind::PolicyStatus),
             ("policy", "poddisruptionbudgets", Kind::Pdb),
         ] {
             for key in store.keys_of_resource(group, plural) {
@@ -545,6 +548,11 @@ impl Manager {
             && obj.pointer("/metadata/finalizers").and_then(Value::as_array).is_some_and(|f| f.iter().any(|x| x == "foregroundDeletion" || x == "orphan"))
         {
             self.enqueue(Kind::Foreground, ns, &format!("{}|{}|{}", key.group, key.resource, name));
+        }
+        if key.group == policy_status::GROUP && key.resource == policy_status::POLICIES
+            && event.event != EventType::Deleted && self.changed(event, &["/spec"])
+        {
+            self.enqueue(Kind::PolicyStatus, "", name);
         }
         // A policy change can unblock placement without changing the Pod.
         if !self.unschedulable.is_empty() && key.group.is_empty()
@@ -1141,6 +1149,7 @@ impl Manager {
             Kind::EventTtl => api.expire_event(ns, name),
             Kind::EventCleanup => api.reconcile_event_delete(ns, name),
             Kind::Quota => misc::reconcile_quota(&api, ns, name),
+            Kind::PolicyStatus => policy_status::reconcile(&api, name),
             Kind::Pdb => misc::reconcile_pdb(&api, ns, name),
             Kind::Taints => scheduler::evict_for_taints(&api, name),
             Kind::GarbageCollect => Ok(gc::retry_dependent(&api, ns, name)),
