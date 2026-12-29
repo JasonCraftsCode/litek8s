@@ -269,6 +269,10 @@ pub struct Report {
 }
 
 impl Report {
+    pub(super) fn allocatable_cpu_milli(&self) -> Option<u64> {
+        self.sample.capacity.cpu.map(|cpu| cpu.saturating_sub(self.reserves.total(|v| v.cpu)))
+    }
+
     pub(super) fn memory_capacity(&self) -> Option<u64> {
         self.sample.capacity.memory
     }
@@ -606,6 +610,7 @@ mod tests {
         assert_eq!(status["capacity"]["example.com/device"], "2");
         assert_eq!(status["capacity"]["cpu"], "1500m");
         assert_eq!(status["allocatable"]["cpu"], "1350m");
+        assert_eq!(report.allocatable_cpu_milli(), Some(1350));
         assert_eq!(status["allocatable"]["memory"], (200 << 20).to_string());
         assert_eq!(status["allocatable"]["ephemeral-storage"], (944 << 20).to_string());
         assert_eq!(status["conditions"].as_array().unwrap().len(), 4);

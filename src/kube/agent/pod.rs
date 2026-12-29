@@ -30,7 +30,7 @@ use super::runtime::{
 use super::volumes::{self, Prepared};
 use super::{Agent, ImageError, ImagePull, ImagePullPolicy, Link, PodView};
 use crate::kube::controllers::util::hash_of;
-use crate::kube::{microvm_shared, quantity, resize};
+use crate::kube::{microvm_shared, quantity, resize, resources};
 
 pub(crate) enum PodMsg {
     Update(Value),
@@ -1161,6 +1161,23 @@ impl<R: PodRuntime> Worker<R> {
         (id, gone)
     }
 
+    fn admission_failure(&self) -> Option<(String, String)> {
+        let requested = s(&self.pod, "/spec/os/name");
+        let os = s(&self.node, "/status/nodeInfo/operatingSystem");
+        if !requested.is_empty() && requested != os {
+            return Some(("PodOSNotSupported".into(), format!("Pod OS {requested} does not match node OS {os}")));
+        }
+        // The resize controller arbitrates changes to an existing allocation.
+        if self.resize_requested || !s(&self.pod, "/status/startTime").is_empty() {
+            return None;
+        }
+        let cpu = resources::milli_units(resources::request_nanos(&self.pod["spec"], "cpu"));
+        let allocatable = self.agent.resources.lock().unwrap().as_ref()
+            .and_then(super::pressure::Report::allocatable_cpu_milli).map(i128::from)
+            .or_else(|| quantity::milli_of(&self.node["status"]["allocatable"]["cpu"]))?;
+        (cpu > allocatable).then(|| ("OutOfcpu".into(), format!("Pod requests {cpu}m CPU, node has {allocatable}m allocatable")))
+    }
+
     /// Pick up a sandbox and container attempts left by a previous agent
     /// (the API server restarted with its pods intact).
     async fn adopt(&mut self) -> anyhow::Result<()> {
@@ -1175,13 +1192,11 @@ impl<R: PodRuntime> Worker<R> {
         }
         // A direct node assignment bypasses scheduling. Check admission before
         // the first sandbox, without disturbing adoption or deletion cleanup.
-        if mine.is_empty() && !self.deleting() && matches!(s(&self.pod, "/status/phase"), "" | "Pending") {
-            let requested = s(&self.pod, "/spec/os/name");
-            let os = s(&self.node, "/status/nodeInfo/operatingSystem");
-            if !requested.is_empty() && requested != os {
-                self.failed = Some(("PodOSNotSupported".into(), format!("Pod OS {requested} does not match node OS {os}")));
-                return Ok(());
-            }
+        if mine.is_empty() && !self.deleting() && matches!(s(&self.pod, "/status/phase"), "" | "Pending")
+            && let Some(failure) = self.admission_failure()
+        {
+            self.failed = Some(failure);
+            return Ok(());
         }
         if mine.iter().any(|sandbox| is_sandbox(sandbox) && sandbox.state == RuntimeContainerState::Unknown
             && runtime.container_scheme(&sandbox.id) == "microvm") {
@@ -6133,9 +6148,11 @@ mod tests {
     }
 
     fn admission_agent(root: &Path) -> Arc<Agent<FakeRuntime>> {
-        Agent::new(FakeRuntime::default(), AgentConfig {
+        Agent::new(FakeRuntime::with_resize(), AgentConfig {
             node_name: "test".into(), root_dir: root.into(),
-            node: json!({"metadata": {"name": "test"}, "status": {"nodeInfo": {"operatingSystem": "linux"}}}),
+            node: json!({"metadata": {"name": "test"}, "status": {
+                "nodeInfo": {"operatingSystem": "linux"}, "capacity": {"cpu": "2"}, "allocatable": {"cpu": "1500m"}
+            }}),
             node_ip: "10.0.0.1".into(), devices: Default::default(), enable_csi: false,
             enable_dra: false, service_dataplane: Default::default(),
         })
@@ -6163,6 +6180,73 @@ mod tests {
             agent.tell("pod-1", PodMsg::Delete { force: false });
             until("worker cleanup", || !agent.has_worker("pod-1")).await;
         }
+    }
+
+    #[tokio::test]
+    async fn node_admission_rejects_impossible_cpu_after_binding_and_preserves_status() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let agent = admission_agent(root.path());
+        let api = Arc::new(crate::kube::ApiState::open(None, "127.0.0.1:6443".into(), false)?);
+        let pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "app"}, "spec": {"automountServiceAccountToken": false, "containers": [{
+                "name": "app", "image": "cached:test", "resources": {"requests": {"cpu": "1000000000000"}}
+            }]}
+        }))?;
+        assert_eq!(pod["status"]["qosClass"], "Burstable");
+        // Bind before the node registers, so the worker must enforce its own limit.
+        api.bind_scheduled_pod(pod, "test")?;
+        tokio::spawn(super::super::run_local(api.clone(), agent.clone(), 6443));
+        let current = super::super::podcert_e2e::eventually("CPU admission", || {
+            api.get_object("", "pods", "default", "app").filter(|pod| pod["status"]["phase"] != "Pending")
+        }).await;
+        let status = &current["status"];
+        assert_eq!(status["phase"], "Failed");
+        assert_eq!(status["reason"], "OutOfcpu");
+        assert_eq!(current["metadata"]["generation"], 1);
+        assert_eq!(status["observedGeneration"], 1);
+        assert_eq!(status["qosClass"], "Burstable");
+        assert!(agent.runtime().sandboxes.lock().unwrap().is_empty());
+        assert!(agent.runtime().create_calls.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn node_admission_checks_effective_cpu_against_allocatable_only_on_initial_assignment() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let agent = admission_agent(root.path());
+        let mut pod = lifecycle_pod();
+        pod["spec"]["containers"][0]["resources"] = json!({"requests": {"cpu": "1"}});
+        pod["spec"]["initContainers"] = json!([{"name": "init", "image": "cached:test", "resources": {"requests": {"cpu": "1400m"}}}]);
+        for (overhead, phase, rejected) in [("100m", "Pending", false), ("101m", "Pending", true), ("101m", "Running", false)] {
+            pod["spec"]["overhead"] = json!({"cpu": overhead});
+            pod["status"]["phase"] = json!(phase);
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let mut worker = new_worker(agent.clone(), pod.clone(), tx);
+            worker.adopt().await?;
+            assert_eq!(worker.failed.is_some(), rejected, "{overhead} {phase}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn node_admission_leaves_pending_resize_and_deletion_to_the_worker() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let agent = admission_agent(root.path());
+        let mut pod = lifecycle_pod();
+        pod["spec"]["containers"][0]["resources"] = json!({"requests": {"cpu": "2"}});
+        pod["status"] = json!({"phase": "Pending", "containerStatuses": [{"name": "app", "allocatedResources": {"cpu": "1"}}]});
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut resizing = new_worker(agent.clone(), pod.clone(), tx.clone());
+        resizing.adopt().await?;
+        assert!(resizing.resize_requested);
+        assert!(resizing.failed.is_none());
+
+        pod["status"] = json!({"phase": "Pending"});
+        pod["metadata"]["deletionTimestamp"] = json!(now_str());
+        let mut deleting = new_worker(agent, pod, tx);
+        deleting.adopt().await?;
+        assert!(deleting.failed.is_none());
+        Ok(())
     }
 
     #[tokio::test]
