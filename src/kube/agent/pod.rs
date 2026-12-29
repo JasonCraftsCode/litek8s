@@ -305,6 +305,7 @@ struct Worker<R: PodRuntime> {
     image_volumes: HashMap<String, Prepared>,
     image_volume_setup: Option<tokio::task::JoinHandle<Result<HashMap<String, Prepared>, String>>>,
     image_volume_retry: Option<(Instant, String)>,
+    volume_wait_started: Option<Instant>,
     sandbox: Option<SandboxInfo>,
     /// A failed policy setup must be rolled back before another sandbox starts.
     rejected_sandbox: Option<String>,
@@ -413,6 +414,7 @@ fn new_worker<R: PodRuntime>(
         image_volumes: HashMap::new(),
         image_volume_setup: None,
         image_volume_retry: None,
+        volume_wait_started: None,
         sandbox: None,
         rejected_sandbox: None,
         microvm: false,
@@ -951,6 +953,31 @@ impl<R: PodRuntime> Worker<R> {
     fn volumes_cover_mounts(&self) -> bool {
         let Some(volumes) = &self.volumes else { return false };
         volumes::mounted_volume_names(&self.pod).iter().all(|name| volumes.contains_key(name))
+    }
+
+    // Match kubelet's Pod-wide attach and mount wait. A timeout alone
+    // never rejects a Pod. Query the current binding over the live session.
+    async fn attachment_exhausted(&mut self) -> bool {
+        const WAIT: Duration = Duration::from_secs(123);
+        if self.sandbox.is_some() || self.microvm || self.deleting() || self.phase() != "Pending"
+            || self.volume_wait_started.is_none_or(|start| start.elapsed() < WAIT)
+        {
+            return false;
+        }
+        let (Some(csi), Some(link)) = (&self.agent.csi, self.agent.link()) else { return false };
+        // Include queueing in the deadline. Never act on a reply from
+        // a replaced session or turn an unavailable lookup into a verdict.
+        let query = link.get_for_pod(&self.pod, super::csi::ATTACHMENT_EXHAUSTED, &self.ns, &self.name);
+        let result = tokio::time::timeout(Duration::from_secs(5), query).await;
+        if !self.agent.link().is_some_and(|current| Arc::ptr_eq(&link, &current)) {
+            return false;
+        }
+        self.volume_wait_started = Some(Instant::now());
+        if !matches!(result, Ok(Ok(Some(Value::Bool(true))))) {
+            return false;
+        }
+        csi.refresh_limits.notify_one();
+        true
     }
 
     async fn prepare_volumes(&self) -> Result<HashMap<String, Prepared>, String> {
@@ -2058,9 +2085,24 @@ impl<R: PodRuntime> Worker<R> {
             if !self.image_volumes_ready() {
                 return;
             }
+            if self.sandbox.is_none() && self.agent.csi.is_some()
+                && crate::kube::controllers::csi::claims(&self.pod).next().is_some()
+            {
+                self.volume_wait_started.get_or_insert_with(Instant::now);
+            }
             match self.prepare_volumes().await {
-                Ok(v) => self.volumes = Some(v),
+                Ok(v) => {
+                    self.volume_wait_started = None;
+                    self.volumes = Some(v);
+                }
                 Err(e) => {
+                    if self.attachment_exhausted().await {
+                        let reason = "VolumeAttachmentLimitExceeded";
+                        let message = "Pod was rejected: the node reached its CSI volume attachment limit";
+                        self.failed = Some((reason.into(), message.into()));
+                        self.agent.pod_event(&self.ns, &self.name, &self.uid, "Warning", reason, message.into()).await;
+                        return;
+                    }
                     self.blocked = Some(("ContainerCreating".into(), format!("MountVolume.SetUp failed: {e}")));
                     self.wake_in(Duration::from_secs(2));
                     return;
@@ -6471,6 +6513,100 @@ mod tests {
             "metadata": {"uid": "pod-1", "name": "job", "namespace": "app"},
             "spec": {"restartPolicy": "Always", "containers": [{"name": "app", "image": "cached:test"}]},
         })
+    }
+
+    #[tokio::test]
+    async fn csi_attachment_exhaustion_rechecks_after_wait_and_reports_before_cleanup() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let agent = Agent::new(FakeRuntime::default(), AgentConfig {
+            node_name:"test".into(), root_dir:root.path().into(), node:json!({"metadata":{"name":"test"}}),
+            node_ip:"10.0.0.1".into(), devices:Default::default(), enable_csi:true, enable_dra:false,
+            service_dataplane:Default::default(),
+        });
+        let mut frames = agent.install_test_link();
+        agent.pod_events.store(true, std::sync::atomic::Ordering::Relaxed);
+        agent.csi.as_ref().unwrap().welcomed(true);
+        let mut pod = lifecycle_pod();
+        pod["metadata"]["finalizers"] = json!([crate::kube::controllers::csi::POD_PROTECTION]);
+        pod["spec"]["nodeName"] = json!("test");
+        pod["spec"]["volumes"] = json!([{"name":"data","persistentVolumeClaim":{"claimName":"data"}}]);
+        pod["spec"]["containers"][0]["volumeMounts"] = json!([{"name":"data","mountPath":"/data"}]);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut w = new_worker(agent.clone(), pod, tx);
+        let link = agent.link().unwrap();
+        for (elapsed, reply) in [(0, None), (124, Some(false)), (124, Some(true))] {
+            if elapsed > 0 {
+                w.volume_wait_started = Some(Instant::now() - Duration::from_secs(elapsed));
+            }
+            let respond = async {
+                let mut data = vec![
+                    ("persistentvolumeclaims", json!({"metadata":{"name":"data","uid":"uid","namespace":"app",
+                        "annotations":{"pv.kubernetes.io/bind-completed":"yes"}},"spec":{"volumeName":"disk"},"status":{"phase":"Bound"}})),
+                    ("persistentvolumes", json!({"metadata":{"name":"disk","uid":"pv"},"spec":{
+                        "claimRef":{"namespace":"app","name":"data","uid":"uid"},"csi":{"driver":"test.csi","volumeHandle":"id"}}})),
+                    ("csi-volume-context", json!({"error":"waiting for CSI volume attachment"})),
+                ];
+                if let Some(value) = reply {
+                    data.push(("csi-attachment-exhausted", json!(value)));
+                }
+                for (expected, value) in data {
+                    let Some(Frame::Control(Message::Get {id, resource, pod, ..})) = frames.recv().await else {
+                        panic!("expected {expected}");
+                    };
+                    assert_eq!(resource, expected);
+                    if expected == "csi-attachment-exhausted" {
+                        assert_eq!(pod.unwrap().uid, "pod-1");
+                    }
+                    link.pending.lock().unwrap().remove(&id).unwrap().send(Some(value)).unwrap();
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(w.step(), respond) }).await?;
+            if reply != Some(true) {
+                assert_eq!(w.phase(), "Pending");
+                assert!(w.volume_wait_started.is_some());
+                assert!(frames.try_recv().is_err());
+            }
+        }
+        assert!(w.sandbox.is_none() && w.volumes.is_none());
+        assert_eq!(w.phase(), "Failed");
+        tokio::time::timeout(Duration::from_secs(1), agent.csi.as_ref().unwrap().refresh_limits.notified()).await?;
+        assert!(matches!(frames.try_recv(), Ok(Frame::Control(Message::PodEvent { reason, .. }))
+            if reason == "VolumeAttachmentLimitExceeded"));
+        let report = w.report().await;
+        w.release_completed_resources(report.as_deref()).await;
+        assert!(matches!(frames.try_recv(), Ok(Frame::Control(Message::PodStatus {status, ..}))
+            if status["phase"] == "Failed" && status["reason"] == "VolumeAttachmentLimitExceeded"));
+        assert!(matches!(frames.try_recv(), Ok(Frame::Control(Message::PodTerminated {csi_released:true,..}))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn csi_attachment_exhaustion_ignores_stale_session_and_deleting_pod() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let agent = Agent::new(FakeRuntime::default(), AgentConfig {
+            node_name:"test".into(), root_dir:root.path().into(), node:json!({"metadata":{"name":"test"}}),
+            node_ip:"10.0.0.1".into(), devices:Default::default(), enable_csi:true, enable_dra:false,
+            service_dataplane:Default::default(),
+        });
+        let mut old = agent.install_test_link();
+        let link = agent.link().unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut w = new_worker(agent.clone(), lifecycle_pod(), tx);
+        w.volume_wait_started = Some(Instant::now() - Duration::from_secs(124));
+        let reconnect = async {
+            let Some(Frame::Control(Message::Get {id, ..})) = old.recv().await else { panic!("missing probe") };
+            let frames = agent.install_test_link();
+            link.pending.lock().unwrap().remove(&id).unwrap().send(Some(json!(true))).unwrap();
+            frames
+        };
+        let (exhausted, mut frames) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(w.attachment_exhausted(), reconnect)
+        }).await?;
+        assert!(!exhausted);
+        w.pod["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+        assert!(!w.attachment_exhausted().await);
+        assert!(frames.try_recv().is_err());
+        Ok(())
     }
 
     #[tokio::test]

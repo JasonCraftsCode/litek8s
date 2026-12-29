@@ -1107,12 +1107,37 @@ pub(crate) fn publish_authorized(
     driver: &str,
 ) -> bool {
     attachment.pointer("/status/attached").and_then(Value::as_bool) == Some(true)
-        && !util::is_deleting(attachment)
+        && attachment_matches(attachment, pv_uid, claim_ns, claim_name, claim_uid, node, driver)
+}
+
+fn attachment_matches(
+    attachment: &Value,
+    pv_uid: &str,
+    claim_ns: &str,
+    claim_name: &str,
+    claim_uid: &str,
+    node: &str,
+    driver: &str,
+) -> bool {
+    !util::is_deleting(attachment)
         && s(attachment, "/spec/nodeName") == node
         && s(attachment, "/spec/attacher") == driver
         && attachment_annotation(attachment, ATTACHMENT_PV_UID) == pv_uid
         && !pv_uid.is_empty()
         && recorded_claim(attachment) == Some((claim_ns, claim_name, claim_uid))
+}
+
+/// Only an unattached record for this protected consumer can be evidence
+/// of exhaustion. This never authorizes publication or exposes driver data.
+pub(crate) fn attachment_exhausted(attachment: &Value, pv: &Value, claim: &Value, pod: &Value) -> bool {
+    // An error-only merge patch may omit the zero-value attached field.
+    matches!(attachment.pointer("/status/attached"), None | Some(Value::Bool(false)))
+        && attachment.pointer("/status/attachError/errorCode").and_then(Value::as_i64) == Some(8)
+        && !s(attachment, "/metadata/uid").is_empty()
+        && s(attachment, "/spec/source/persistentVolumeName") == s(pv, "/metadata/name")
+        && attachment_matches(attachment, s(pv, "/metadata/uid"), s(claim, "/metadata/namespace"),
+            s(claim, "/metadata/name"), s(claim, "/metadata/uid"), s(pod, "/spec/nodeName"), driver(pv))
+        && recorded_pod_uids(attachment).contains(&s(pod, "/metadata/uid"))
 }
 
 #[derive(Clone, PartialEq, Eq)]

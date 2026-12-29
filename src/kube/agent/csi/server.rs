@@ -197,6 +197,77 @@ fn publish_inputs(
     inputs
 }
 
+/// Recheck live attachment state at the end of the Pod's mount wait.
+/// Resolve all used claims, even if preparation stopped at an earlier volume.
+pub(in crate::kube::agent) fn attachment_exhausted(api: &ApiState, pod: &Value) -> bool {
+    use super::super::volumes;
+    use crate::kube::controllers::{ephemeral_volume, scheduler};
+
+    if !csi::pod_protected(pod) || !matches!(s(pod, "/status/phase"), "" | "Pending") {
+        return false;
+    }
+    let node = s(pod, "/spec/nodeName");
+    let Some(current) = api.get_object("", "nodes", "", node).filter(|n| !util::is_deleting(n)) else { return false };
+    let Some(registration) = api.get_object(csi::GROUP, "csinodes", "", node) else { return false };
+    if util::is_deleting(&registration)
+        || !registration["metadata"]["ownerReferences"].as_array().is_some_and(|owners| owners.iter().any(|owner|
+            owner["kind"] == "Node" && owner["name"] == node && owner["uid"] == current["metadata"]["uid"]))
+    {
+        return false;
+    }
+
+    let ns = s(pod, "/metadata/namespace");
+    let mounted = volumes::mounted_volume_names(pod);
+    let mut candidates = BTreeMap::new();
+    for volume in pod["spec"]["volumes"].as_array().into_iter().flatten() {
+        let name = s(volume, "/name");
+        if !mounted.contains(name) {
+            continue;
+        }
+        let Some(key) = csi::claim_name(pod, volume) else { continue };
+        let Some(claim) = api.get_object("", "persistentvolumeclaims", ns, &key) else { continue };
+        let uid = s(&claim, "/metadata/uid");
+        if util::is_deleting(&claim) || !ephemeral_volume::allows(pod, &claim)
+            || !csi::assignment_covers(pod, &key, uid) || csi::assignment_conflicts(pod, &key, uid)
+        {
+            continue;
+        }
+        let Some(pv) = api.get_object("", "persistentvolumes", "", s(&claim, "/spec/volumeName")) else { continue };
+        let driver = csi::driver(&pv);
+        if driver.is_empty() || s(&pv, "/spec/csi/volumeHandle").is_empty()
+            || util::is_deleting(&pv) || pv["status"]["phase"] != "Bound"
+            || !util::claim_bound_to_volume(&claim, &pv) || csi::volume_mode(&claim) != csi::volume_mode(&pv)
+            || volumes::check_volume_mode(pod, name, csi::volume_mode(&pv)).is_err()
+            || !scheduler::volume_fits_node(&pv, &current) || !csi::publication_authorizes(&pv, pod, &claim, node)
+            || ((csi::read_write_once_pod(&claim) || csi::read_write_once_pod(&pv))
+                && csi::exclusive_consumer(&pv) != s(pod, "/metadata/uid"))
+            || !registration["spec"]["drivers"].as_array().is_some_and(|entries| entries.iter().any(|d|
+                d["name"] == driver && !s(d, "/nodeID").is_empty()))
+        {
+            continue;
+        }
+        let Some(policy) = api.get_object(csi::GROUP, "csidrivers", "", driver) else { continue };
+        if !util::is_deleting(&policy) && matches!(policy.pointer("/spec/attachRequired"), None | Some(Value::Bool(true)))
+            && policy["spec"]["nodeAllocatableUpdatePeriodSeconds"].as_i64().is_some_and(|period| period >= 10)
+        {
+            candidates.insert(util::name(&pv), (pv, claim, None));
+        }
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+    // Scan once and retain no attachment payloads. Ambiguous or superseded
+    // records cannot turn a retry into an irreversible Pod failure.
+    for a in api.store().values(csi::GROUP, "volumeattachments", None).0 {
+        if s(&a, "/spec/nodeName") == node
+            && let Some((pv, claim, result)) = candidates.get_mut(s(&a, "/spec/source/persistentVolumeName"))
+        {
+            *result = Some(result.is_none() && csi::attachment_exhausted(&a, pv, claim, pod));
+        }
+    }
+    candidates.values().any(|(_, _, result)| *result == Some(true))
+}
+
 pub(in crate::kube::agent) fn volume_context(
     api: &ApiState,
     node: &str,

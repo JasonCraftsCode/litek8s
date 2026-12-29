@@ -405,6 +405,9 @@ async fn follow_registry(
         }
         tokio::select! {
             _=link_changes.changed()=>{rescan=true;report_due=true;}
+            // Coalesce exhaustion reports and refresh through normal socket
+            // verification and full inventory publication.
+            _=async { csi.unwrap().refresh_limits.notified().await }, if csi.is_some()=>{refresh=Instant::now();}
             _=watch.wait(Duration::from_secs(3),RESCAN)=>{rescan=true;}
             _=endpoints.wait(Duration::from_secs(3),RESCAN)=>{rescan=true;}
             _=tokio::time::sleep_until(deadline)=>{rescan=Instant::now()>=checked+RESCAN;}

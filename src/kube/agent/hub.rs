@@ -2037,14 +2037,15 @@ async fn handle_message(
             let needs_fresh = (resource == "nodes" && namespace.is_empty() && name == node)
                 || (resource == "runtimeclasses" && namespace.is_empty())
                 || matches!(resource.as_str(), "local-volume-reclaim" | "persistentvolumes");
-            let stale_shared_group = matches!(resource.as_str(), microvm_shared::RESOURCE | super::image_trust::RESOURCE)
+            let stale_worker_read = matches!(resource.as_str(),
+                microvm_shared::RESOURCE | super::image_trust::RESOURCE | super::csi::ATTACHMENT_EXHAUSTED)
                 && api.confirm_worker_reads().await.is_err();
             let stale_object = needs_fresh && if let Some(cluster) = api.ha() {
                 cluster.read_barrier().await.is_err()
             } else {
                 false
             };
-            let (mut object, denied) = if stale_shared_group || stale_object {
+            let (mut object, denied) = if stale_worker_read || stale_object {
                 (None, false)
             } else {
                 lookup_for_session(api, node, uid, &resource, &namespace, &name, pod.as_ref(), credential_fence)
@@ -2252,6 +2253,13 @@ fn lookup_fenced(
                 Ok(claims) => json!({"claims": claims}),
                 Err(error) => json!({"error": error}),
             })
+        }
+        super::csi::ATTACHMENT_EXHAUSTED if api.integrations().enable_csi => {
+            let pod = scoped.as_ref()?;
+            if util::s(pod, "/metadata/namespace") != namespace || util::s(pod, "/metadata/name") != name {
+                return None;
+            }
+            Some(Value::Bool(super::csi::server::attachment_exhausted(api, pod)))
         }
         "csi-volume-context" if api.integrations().enable_csi => super::csi::server::volume_context(api, node, namespace, name),
         super::csi::expansion::RESOURCE if api.integrations().enable_csi => super::csi::expansion::handle(api, node, namespace, name, fence),
@@ -2646,6 +2654,113 @@ mod tests {
         assert_eq!(current["status"]["phase"], "Pending");
         assert!(agent.runtime().sandboxes.lock().unwrap().is_empty());
         assert!(agent.runtime().containers.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn csi_attachment_exhaustion_requires_live_scoped_typed_evidence() -> Result<()> {
+        use crate::kube::{controllers::csi, server::{Req, route}, store::ObjectKey};
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.test_enable_csi();
+        let api = Arc::new(api);
+        let node = api.create_object("", "nodes", None, json!({"metadata":{"name":"worker"}}))?;
+        super::super::csi::server::update_node(&api, "worker", Some(&util::uid(&node)), &[
+            super::super::csi::DriverReport {
+                name:"test.csi".into(), node_id:"work".into(), max_volumes:0, topology:Default::default(),
+            }
+        ], &Default::default())?;
+        let mut driver = api.create_object(csi::GROUP, "csidrivers", None, json!({
+            "metadata":{"name":"test.csi"}, "spec":{"attachRequired":true, "nodeAllocatableUpdatePeriodSeconds":10}
+        }))?;
+        let claim = api.create_object("", "persistentvolumeclaims", Some("default"), json!({
+            "metadata":{"name":"data"}, "spec":{"storageClassName":"","accessModes":["ReadWriteOnce"],
+                "resources":{"requests":{"storage":"1Gi"}}}
+        }))?;
+        let pv = api.create_object("", "persistentvolumes", None, json!({
+            "metadata":{"name":"disk"}, "spec":{"capacity":{"storage":"1Gi"},"accessModes":["ReadWriteOnce"],
+                "csi":{"driver":"test.csi","volumeHandle":"handle"}}
+        }))?;
+        csi::bind(&api, &claim, pv)?;
+        let pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata":{"name":"consumer"}, "spec":{"nodeName":"worker",
+                "containers":[{"name":"app","image":"busybox","volumeMounts":[{"name":"disk","mountPath":"/data"}]}],
+                "volumes":[{"name":"disk","persistentVolumeClaim":{"claimName":"data"}}]}
+        }))?;
+        csi::reconcile_volume(&api, "disk")?;
+        let identity = PodIdentity::of(&pod);
+        let query = |who| lookup_for_session(&api, "worker", Some(&util::uid(&node)), "csi-attachment-exhausted",
+            "default", "consumer", who, &CommitFence::default()).0;
+        let exhausted = || query(Some(&identity)) == Some(json!(true));
+        let attachment = api.store().list(csi::GROUP, "volumeattachments", None).0.pop().unwrap();
+        let name = util::name(&attachment);
+        let path = format!("/apis/storage.k8s.io/v1/volumeattachments/{name}/status");
+        let patch = async |status: Value| -> Result<()> {
+            let req = Req::for_test(hyper::Method::PATCH, "", "application/merge-patch+json",
+                &serde_json::to_vec(&json!({"status":status}))?);
+            assert!(route(&api, &path, &req, None).await?.status().is_success());
+            Ok(())
+        };
+        patch(json!({"attachError":{"message":"rpc error: code = ResourceExhausted"}})).await?;
+        assert!(!exhausted());
+        patch(json!({"attachError":{"errorCode":8}})).await?;
+        let current = || api.get_object(csi::GROUP, "volumeattachments", "", &name).unwrap();
+        assert_eq!(current()["status"]["attachError"]["errorCode"], 8);
+        assert!(exhausted());
+        assert!(query(None).is_none());
+        let mut stale = PodIdentity::of(&pod);
+        stale.uid = "old".into();
+        assert!(query(Some(&stale)).is_none());
+        patch(json!({"attached":true})).await?;
+        assert!(!exhausted());
+        patch(json!({"attached":false,"attachError":null,"detachError":{"errorCode":8}})).await?;
+        assert!(!exhausted());
+        patch(json!({"attachError":{"errorCode":8}})).await?;
+        assert!(exhausted());
+        let key = ObjectKey::new(csi::GROUP, "volumeattachments", "", &name);
+        let original = current();
+        for (field, value) in [
+            ("/status/attachError/errorCode", json!("8")), ("/status/attachError/errorCode", json!(14)),
+            ("/status/attached", json!("false")), ("/spec/nodeName", json!("other")),
+            ("/spec/attacher", json!("other.csi")), ("/spec/source/persistentVolumeName", json!("other")),
+            ("/metadata/annotations/storage.litek8s.dev~1pv-uid", json!("other")),
+            ("/metadata/annotations/storage.litek8s.dev~1claim-binding", json!("default/data/other")),
+            ("/metadata/annotations/storage.litek8s.dev~1pod-uids", json!("other")),
+        ] {
+            let mut wrong = original.clone();
+            *wrong.pointer_mut(field).unwrap_or_else(|| panic!("missing {field}")) = value;
+            api.store().update(key.clone(), wrong, None).unwrap();
+            assert!(!exhausted(), "{field}");
+        }
+        api.store().update(key.clone(), original.clone(), None).unwrap();
+        assert!(exhausted());
+        let mut stale = original.clone();
+        stale["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+        api.store().update(key.clone(), stale, None).unwrap();
+        assert!(!exhausted());
+        api.store().update(key, original.clone(), None).unwrap();
+        let duplicate = ObjectKey::new(csi::GROUP, "volumeattachments", "", "duplicate");
+        let mut other = original;
+        other["metadata"]["name"] = json!("duplicate");
+        other["metadata"]["uid"] = json!("duplicate");
+        api.store().create(duplicate.clone(), other).unwrap();
+        assert!(!exhausted());
+        api.store().delete(&duplicate, None).unwrap();
+        assert!(exhausted());
+        let pod_key = ObjectKey::new("", "pods", "default", "consumer");
+        let protected = api.get_object("", "pods", "default", "consumer").unwrap();
+        let mut unused = protected.clone();
+        unused["spec"]["containers"][0]["volumeMounts"] = json!([]);
+        api.store().update(pod_key.clone(), unused, None).unwrap();
+        assert!(!exhausted());
+        api.store().update(pod_key, protected, None).unwrap();
+        for period in [Value::Null, json!(0), json!(9), json!(10)] {
+            driver["spec"]["nodeAllocatableUpdatePeriodSeconds"] = period.clone();
+            driver = api.update_object(csi::GROUP, "csidrivers", driver)?;
+            assert_eq!(exhausted(), period == 10);
+        }
+        driver["spec"]["attachRequired"] = json!(false);
+        api.update_object(csi::GROUP, "csidrivers", driver)?;
+        assert!(!exhausted());
         Ok(())
     }
 

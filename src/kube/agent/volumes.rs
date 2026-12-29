@@ -234,7 +234,7 @@ pub(crate) fn mounted_volume_names(pod: &Value) -> BTreeSet<String> {
     volume_uses(pod).map(|(name, _)| name.to_owned()).collect()
 }
 
-fn check_volume_mode(pod: &Value, name: &str, mode: &str) -> Result<(), String> {
+pub(super) fn check_volume_mode(pod: &Value, name: &str, mode: &str) -> Result<(), String> {
     for (used, field) in volume_uses(pod) {
         if used == name && (field == "volumeDevices") != (mode == "Block") {
             return Err(format!("volume {name} has volumeMode {mode}, but is specified in {field}"));

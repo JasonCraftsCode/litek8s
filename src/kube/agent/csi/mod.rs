@@ -30,6 +30,7 @@ use crate::kube::grpc::{GrpcClient, GrpcStatus};
 use super::protocol::Message;
 
 
+pub(super) const ATTACHMENT_EXHAUSTED: &str = "csi-attachment-exhausted";
 pub(crate) const FEATURE: &str = "csi-node-v1";
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DRIVERS: usize = 32;
@@ -110,6 +111,7 @@ pub(super) struct NodeVolumes {
     /// Mounts whose last NodeExpandVolume returned FailedPrecondition.
     expansion_blocked: Mutex<BTreeMap<String, HashSet<String>>>,
     enabled_by_server: AtomicBool,
+    pub(super) refresh_limits: tokio::sync::Notify,
 }
 
 /// Registrations finish in arbitrary order. Never choose a storage driver
@@ -139,6 +141,7 @@ impl NodeVolumes {
             published: Default::default(),
             expansion_blocked: Default::default(),
             enabled_by_server: Default::default(),
+            refresh_limits: Default::default(),
         }
     }
 

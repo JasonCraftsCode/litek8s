@@ -110,8 +110,10 @@ async fn measure(installed: bool) -> Result<()> {
     let link = Link::new(tx);
     link.csi_empty_repair.store(true, Ordering::Release);
     let (links, changes) = watch::channel(Some(Arc::new(link)));
+    let node = Arc::new(node);
+    let registry_node = node.clone();
     let task =
-        tokio::spawn(async move { follow_registry(changes, Some(&node), None, &registry).await });
+        tokio::spawn(async move { follow_registry(changes, Some(&registry_node), None, &registry).await });
     assert!(inventory(&mut rx).await?.is_empty());
     if installed {
         assert_eq!(inventory(&mut rx).await?[0].max_volumes, 8);
@@ -150,6 +152,11 @@ async fn measure(installed: bool) -> Result<()> {
             bail!("missing changed CSI limit")
         };
         assert_eq!(drivers[0].max_volumes, 12);
+        // A failed attachment requests another NodeGetInfo ahead of the
+        // next five-second health pass, without changing either socket.
+        limit.store(7, Ordering::Relaxed);
+        node.refresh_limits.notify_one();
+        assert_eq!(inventory(&mut new_rx).await?[0].max_volumes, 7);
         std::fs::remove_file(&registrar)?;
         assert!(inventory(&mut new_rx).await?.is_empty());
     }
