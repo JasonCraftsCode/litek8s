@@ -1554,7 +1554,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | `a7741550` 169 | `/var/tmp/lk13a-a7741550.VPMppU2F/CONTENTS.sha256` | `c31bade85c22bbbba2195b63428b98dbb2ec7fe21132cf7360c5a67b326f3592` |
 | B06 · 343 | `/var/tmp/lk13a-b06.WFLZPoFg/CONTENTS.sha256` | `a044c9f5dd0de5d3005839055cb19cf143a0cde45ae5b2f8fc71722b004b7179` |
 
-### Checkpoint
+### Sixth checkpoint
 
 **922 distinct cases have passed across litek8s revisions.**
 This round added 16 to the historical and campaign union. Of the
@@ -1577,9 +1577,139 @@ only 169 on `a7741550`. **2,743 cases remain unverified on that last
 build.** The earlier results guide triage only. No skip or exclusion
 has been accepted for release.
 
-**Next run** is 343 alone when Fedora is idle. In parallel with planning
-for that window, investigate 305 with read-only flow observations in an
-isolated network namespace. Compare 306 and 307 before choosing a UDP
-cleanup strategy. Keep 303 and 308 with the unresolved UDP NodePorts
-and 448 with the terminating endpoint investigation. Defer full runs
-and the separate 462-case conformance gate to the end.
+## 2026-12-29 · UDP backend replacement and node sysctls
+
+This round used exact selections from the v1.37.3 catalog, seed 137003
+and one worker. The two exit codes are for the driver and the live
+selection checker. Only successful litek8s runs earn credit. The B06
+idle gate exited 2 because Fedora was busy. No rollout started for 343.
+
+### UDP flow observations
+
+| Build | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| `a7741550` | 305, 306, 307 | The ClusterIP, hostNetwork and Local clients received 7, 7 and 11 replies respectively from the first backend and none from its replacement. | 1 / 1 |
+| Stock v1.37.3 | 306, 307 | Both clients received replies from both backends. Each logged a transient failure during replacement. Case 306 also logged a failure after ten replies from the replacement. | 0 / 0 |
+| `ea638305` | 305, 306, 307 | All three clients reached both backends from port 12345. Each replacement got a new flow ID. | 0 / 0 |
+
+The bundled guests supported read-only conntrack queries through
+netfilter netlink. In each failed case the replacement DNAT rule was
+present while the original UDP tuple still pointed to the removed
+backend. The earlier first-response failure in 305 did not recur.
+The [earlier stock run](#baselines-and-controls) already covered 305.
+
+On the new build, kernel records confirmed replies from ready endpoints
+in all three cases. Both 307 backends were local to lk2. The client
+log filter omitted the DaemonSet names in 307. There were no conntrack
+cleanup errors or guest OOM events.
+
+### Node and local volume checks
+
+| Build | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| Stock v1.37.3 | 930 | The Pod failed with `SysctlForbidden` at observed generation 1. | 0 / 0 |
+| Stock v1.37.3 | 559 | The mount matrix and kubelet lookup succeeded. | 0 / 0 |
+| `a7741550` | 559 | All 20 Pod checks passed. The final namespace checks could not start because `pidof kubelet` exited 1. | 1 / 1 |
+| `a7741550` | 2105, 2112, 2117, 2118 | The four local `dir-bindmounted` subPath cases passed, including unmount after deletion and read-only paths. | 0 / 0 |
+| `a7741550` | 2179, 2186, 2191, 2192 | All four `dir-link` cases passed with verified symlinks. | 0 / 0 |
+| `a7741550` | 2142, 2149, 2154, 2155 | All four `dir-link-bindmounted` cases passed with verified links and bind mounts. | 0 / 0 |
+| `a7741550` | 2067, 2074, 2079, 2080 | All four `blockfs` cases passed on ext4 loop devices. No test mounts, loop associations, PVs or claims remained. | 0 / 0 |
+| `ef019683` | 930 | Pending → Failed with `SysctlForbidden` at observed generation 1. No container started on any guest. | 0 / 0 |
+
+A separate BusyBox Pod with private IPC set `kernel/shm_rmid_forced`
+to 1, read back 1 and exited 0. All live fixtures were removed.
+
+After teardown the B06 gate again exited 2. With no other guests or
+builds, Fedora had 26.521 of 28 CPUs idle, load 2.133 and ten-second
+CPU pressure 1.79. Neither gate counts as a run of 343.
+
+### Independent controls and release assessment
+
+Two controls on `a7741550` exited 0 without changing catalog credit.
+
+- [559](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/mount_propagation.go#L88-L210) uses [a process name lookup](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/kubelet.go#L794-L808).
+  With the actual agent's mount namespace, all 20 Pod and five agent
+  checks matched. All five mounts and unmounts succeeded. Keep the
+  original failure and the existing propagation rules.
+- [467](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/service.go#L1240-L1278) requires deletable API server Pods. Restarting the
+  embedded server changed its PID from 2143 to 2955. Health returned
+  in 0.679 seconds. The original VIP and UIDs stayed stable. A second
+  Service got a distinct VIP. Regular and hostNetwork clients received
+  240 of 240 expected responses across the checks. Each Service reached
+  its own three backends. Keep the upstream skip in review.
+
+[912](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/security_context.go#L128-L174)
+checks subordinate IDs for kubelet before creating four Pods. The
+[runtime](../../src/kube/agent/runtime.rs) rejects `hostUsers=false`.
+Installing the lookup tool alone would leave the isolation requirement
+unmet. Keep 911 and 912 together in review pending real user namespace
+support. Neither case ran here.
+
+**UDP · `ea638305`.** Ship to prevent active clients sending traffic to
+removed backends indefinitely. The bundled Linux agent reconciles stale flows
+after applying Service rules. It checks both tuples and deletes only by
+original tuple and kernel ID. It preserves serving backends across
+nodes and during termination. Regression risk is moderate because a
+bad match could break a valid flow. Missing kernel support leaves
+timeout-based recovery in place. This change does not publish UDP
+NodePorts.
+
+**Sysctls · `ef019683`.** The [930 assertion](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/sysctl.go#L162-L181)
+requires a terminal rejection. The worker regression previously
+reached Running on a fake runtime. Ship the node check to keep
+unapproved settings out of new and replacement sandboxes. It checks
+the runtime kernel and shared namespaces even under privileged Pod
+Security. Existing running sandboxes stay intact. Compatibility risk
+is moderate for users relying on unchecked settings. All 159 distinct
+focused Rust tests passed.
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `a7741550` | `7f5a3074e12fbf4b0ce4d17fdc97f1f071bf1e9a` | `967cd7067e6eda98e557b7cca54082fe897d2ce1c1bcb84bfe42026a67293362` |
+| `ea638305` | `82a83fef4a691aff8699d554945129230e0696cc` | `3372142ecd535c4d2ea45f01a9240259e7efefb29141c8e484fc95afadbabdfa` |
+| `ef019683` | `5c48b45be109283a9f041cceb97792b3622fdf16` | `2ba0638ec6458888abc9a78e0ce83dc21fb786167f9b97a83139ede8c0904370` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| `a7741550` 305–307, B06 | `/var/tmp/lk13a-a774-udp.Z5W5yRQZ/CONTENTS.sha256` | `aecb9e0fc07405795e6515d758c929d0a2550c7c34c58589c36e38dfa6f68984` |
+| Stock 306, 307 | `/var/tmp/lk-stock-udp-local.gncQXvkX/evidence/SHA256SUMS` | `9368c8523481bc4ecd97ee1950d82d0284649ce5c8e5ad2a3fcb7aba5c067bf0` |
+| Stock 930, 559 | `/var/tmp/lk-stock-node.eaXemgSN/evidence/SHA256SUMS` | `a85552c623725e706fca2923b08006cc2d15225afe6789ab5d44bf025a9e97c0` |
+| `a7741550` 559, 2105, 2112, 2117, 2118 | `/var/tmp/lk13a-b17.lBpPpTwm/CONTENTS.sha256` | `a134d79d606b87798eddc7ffe691459d1cd5c18445882a7e97e21b6bc87b3194` |
+| `a7741550` 559, 467 | `/var/tmp/lk13a-controls.bPsM9y19/CONTENTS.sha256` | `f2cb8858f0c43f43ce02408919ca26042d0e1aa7fda6d6051146c21c2f822272` |
+| `a7741550` 2067, 2074, 2079, 2080, 2142, 2149, 2154, 2155, 2179, 2186, 2191, 2192 | `/var/tmp/lk13a-b17more.E1177hXV/CONTENTS.sha256` | `8c9ec860eea72f63d56a0b6af1939ca3f23be7dbe1798b81408037c066a14a86` |
+| `ea638305` 305–307 | `/var/tmp/lk13a-ea638305.nOENidVD/CONTENTS.sha256` | `0733dc44d42f4e98f58ed9d754812aecc3db1e0ce726569323ff7b4bd8ad5963` |
+| `ef019683` 930 | `/var/tmp/lk13a-ef019683.9Cd7b4qq/CONTENTS.sha256` | `232cc74ea0e69fd87c995ea55e5371b073e61e2f9ef1695b3bf76f2dbfc727bd` |
+| B06 · 343 | `/var/tmp/lk13a-b06final.PgZbI6m9/CONTENTS.sha256` | `24dcd3c935a7fb1b6875a108184080c9e654ede5384021a9b874420007df5a29` |
+
+### Checkpoint
+
+**942 distinct cases have passed across litek8s revisions.** This round
+added 20 previously failing P0 cases. Of 194 campaign passes, 113 overlap
+the 861 credited [historical passes](../../compat/NONCONFORMANCE.md).
+
+| Scope | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 799 | 374 | 1,173 |
+| Extended | 143 | 156 | 299 |
+| Planned subtotal | 942 | 530 | 1,472 |
+| Review | 0 | 1,272 | 1,272 |
+
+The planned P0 queue has 56 previous failures without a pass, 34 bundled
+and 22 extended. No planned P0 skips remain without a pass. Review
+still has 18 P0 failures and 78 P0 skips.
+
+The 16 storage passes ran on `a7741550`, the three UDP passes on
+`ea638305` and only 930 on `ef019683`. **2,743 cases remain unverified
+on the last build.** No skips or exclusions have been accepted for release.
+
+**Next run** is 343 alone when Fedora is idle. Otherwise check group
+ownership on local volumes in 2618–2620 and 2604–2606. Keep 303 and 308
+with the unresolved UDP NodePorts. Revisit 448 alongside the Local
+policy checks. Defer prior passes, full runs and the separate 462-case
+conformance gate to final verification.

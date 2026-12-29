@@ -1655,7 +1655,7 @@ El SHA-256 del proceso auxiliar independiente fue
 | `a7741550` 169 | `/var/tmp/lk13a-a7741550.VPMppU2F/CONTENTS.sha256` | `c31bade85c22bbbba2195b63428b98dbb2ec7fe21132cf7360c5a67b326f3592` |
 | B06 · 343 | `/var/tmp/lk13a-b06.WFLZPoFg/CONTENTS.sha256` | `a044c9f5dd0de5d3005839055cb19cf143a0cde45ae5b2f8fc71722b004b7179` |
 
-### Punto de control
+### Sexto punto de control
 
 **922 casos distintos han pasado entre revisiones de litek8s.**
 Esta ronda añadió 16 casos a la unión del histórico y la campaña. De los
@@ -1679,11 +1679,149 @@ y solo 169 a `a7741550`. **Quedan 2743 casos sin verificar en esa última
 compilación.** Los resultados anteriores solo orientan la priorización.
 No se han aceptado omisiones ni exclusiones para la publicación.
 
+## 2026-12-29 · Reemplazo de destinos UDP y parámetros sysctl del nodo
+
+Esta ronda usó selecciones exactas del catálogo v1.37.3, semilla 137003
+y un proceso de prueba. Los códigos de salida corresponden al ejecutor
+y al verificador de selección en vivo. Solo cuentan las ejecuciones
+exitosas de litek8s. El control de reposo B06 salió con código 2 por
+actividad en Fedora. No se inició la actualización de 343.
+
+### Observaciones de flujos UDP
+
+| Compilación | Casos | Observación | Salidas |
+| --- | --- | --- | --- |
+| `a7741550` | 305, 306, 307 | Los clientes ClusterIP, hostNetwork y Local recibieron 7, 7 y 11 respuestas del primer destino, respectivamente, y ninguna de su reemplazo. | 1 / 1 |
+| Stock v1.37.3 | 306, 307 | Ambos clientes recibieron respuestas de los dos destinos. Cada uno registró un fallo transitorio durante el reemplazo. En 306 también hubo un fallo tras diez respuestas del reemplazo. | 0 / 0 |
+| `ea638305` | 305, 306, 307 | Los tres clientes llegaron a ambos destinos desde el puerto 12345. Cada reemplazo recibió un ID de flujo nuevo. | 0 / 0 |
+
+Los invitados integrados admitían consultas de solo lectura de
+conntrack mediante netlink de netfilter. En cada fallo ya existía la
+nueva regla DNAT, pero la tupla UDP original seguía apuntando al destino
+eliminado. No se repitió el fallo de la primera respuesta de 305. La
+[ejecución estándar anterior](#referencias-y-controles) ya cubrió 305.
+
+En la nueva compilación los registros del kernel confirmaron respuestas
+de destinos listos para los tres casos. Los dos destinos de 307 eran
+locales a lk2. El filtro de registros del cliente omitió los nombres
+del DaemonSet de 307. No se registraron errores de limpieza de
+conntrack ni falta de memoria en los invitados.
+
+### Comprobaciones del nodo y de volúmenes locales
+
+| Compilación | Casos | Observación | Salidas |
+| --- | --- | --- | --- |
+| Estándar v1.37.3 | 930 | El Pod falló con `SysctlForbidden` y generación observada 1. | 0 / 0 |
+| Estándar v1.37.3 | 559 | Pasaron la matriz de montajes y la búsqueda de kubelet. | 0 / 0 |
+| `a7741550` | 559 | Pasaron las 20 comprobaciones en Pods. Las finales en el espacio de nombres no se iniciaron porque `pidof kubelet` salió con código 1. | 1 / 1 |
+| `a7741550` | 2105, 2112, 2117, 2118 | Pasaron los cuatro casos locales de subPath con `dir-bindmounted`, incluidos el desmontaje tras eliminar y las rutas de solo lectura. | 0 / 0 |
+| `a7741550` | 2179, 2186, 2191, 2192 | Pasaron los cuatro casos de `dir-link` con enlaces simbólicos verificados. | 0 / 0 |
+| `a7741550` | 2142, 2149, 2154, 2155 | Pasaron los cuatro casos de `dir-link-bindmounted` con enlaces y montajes de enlace verificados. | 0 / 0 |
+| `a7741550` | 2067, 2074, 2079, 2080 | Pasaron los cuatro casos de `blockfs` con ext4 en dispositivos de bucle. No quedaron montajes de prueba, asociaciones de bucle, PV ni solicitudes. | 0 / 0 |
+| `ef019683` | 930 | Pending → Failed con `SysctlForbidden` y generación observada 1. No se inició ningún contenedor en los invitados. | 0 / 0 |
+
+Un Pod BusyBox independiente con IPC privado fijó `kernel/shm_rmid_forced`
+en 1, leyó 1 y salió con código 0. Se eliminaron todos los entornos de prueba.
+
+Tras la limpieza el control B06 volvió a salir con código 2. Sin otros
+invitados ni compilaciones, Fedora tenía 26,521 de 28 CPU libres, carga
+2,133 y presión de CPU de 1,79 en diez segundos. Ninguno de los dos
+controles cuenta como ejecución de 343.
+
+### Controles independientes y evaluación para publicación
+
+Dos controles en `a7741550` salieron con código 0 sin cambiar el recuento del catálogo.
+
+- [559](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/mount_propagation.go#L88-L210) usa [una búsqueda por nombre de proceso](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/kubelet.go#L794-L808).
+  Con el espacio de nombres de montaje del agente real coincidieron
+  las 20 comprobaciones de Pods y las cinco del agente. Se completaron
+  los cinco montajes y desmontajes. Conservar el fallo original y las
+  reglas de propagación actuales.
+- [467](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/service.go#L1240-L1278) requiere Pods del servidor de API que se puedan eliminar.
+  Al reiniciar el servidor integrado su PID pasó de 2143 a 2955.
+  Recuperó la salud en 0,679 segundos. La VIP y los UID originales
+  siguieron estables. Un segundo Service obtuvo otra VIP. Los clientes
+  normales y hostNetwork recibieron las 240 respuestas previstas.
+  Cada Service alcanzó sus propios tres destinos. Mantener la omisión
+  original en revisión.
+
+[912](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/security_context.go#L128-L174)
+comprueba los identificadores subordinados de kubelet antes de crear
+cuatro Pods. El [entorno de ejecución](../../../src/kube/agent/runtime.rs)
+rechaza `hostUsers=false`. Instalar solamente la herramienta de consulta
+dejaría el requisito de aislamiento sin cubrir. Mantener 911 y 912 en
+revisión hasta disponer de espacios de nombres de usuario reales.
+Ninguno de los dos se ejecutó en esta ronda.
+
+**UDP · `ea638305`.** Publicar para evitar que los clientes activos sigan
+enviando tráfico indefinidamente a destinos eliminados. El agente Linux integrado reconcilia los flujos
+obsoletos tras aplicar las reglas de Service. Comprueba ambas tuplas
+y elimina solo con la tupla original y el ID del kernel. Conserva los
+destinos que siguen sirviendo entre nodos y durante la terminación.
+El riesgo de regresión es moderado porque una coincidencia errónea
+podría interrumpir un flujo válido. Sin soporte del kernel se mantiene
+la recuperación por caducidad. Este cambio no publica NodePorts UDP.
+
+**Sysctl · `ef019683`.** La [comprobación de 930](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/sysctl.go#L162-L181)
+exige un rechazo terminal. Antes el agente de prueba alcanzaba Running
+con un entorno simulado. Publicar la validación del nodo para excluir
+parámetros no autorizados de entornos nuevos y de reemplazo. Comprueba
+el kernel y los espacios de nombres compartidos incluso con Pod Security
+privilegiado. Respeta los entornos en ejecución. El riesgo de
+incompatibilidad es moderado para quienes dependían de parámetros sin
+validar. Pasaron las 159 pruebas específicas distintas de Rust.
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `a7741550` | `7f5a3074e12fbf4b0ce4d17fdc97f1f071bf1e9a` | `967cd7067e6eda98e557b7cca54082fe897d2ce1c1bcb84bfe42026a67293362` |
+| `ea638305` | `82a83fef4a691aff8699d554945129230e0696cc` | `3372142ecd535c4d2ea45f01a9240259e7efefb29141c8e484fc95afadbabdfa` |
+| `ef019683` | `5c48b45be109283a9f041cceb97792b3622fdf16` | `2ba0638ec6458888abc9a78e0ce83dc21fb786167f9b97a83139ede8c0904370` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| `a7741550` 305–307, B06 | `/var/tmp/lk13a-a774-udp.Z5W5yRQZ/CONTENTS.sha256` | `aecb9e0fc07405795e6515d758c929d0a2550c7c34c58589c36e38dfa6f68984` |
+| Estándar 306, 307 | `/var/tmp/lk-stock-udp-local.gncQXvkX/evidence/SHA256SUMS` | `9368c8523481bc4ecd97ee1950d82d0284649ce5c8e5ad2a3fcb7aba5c067bf0` |
+| Estándar 930, 559 | `/var/tmp/lk-stock-node.eaXemgSN/evidence/SHA256SUMS` | `a85552c623725e706fca2923b08006cc2d15225afe6789ab5d44bf025a9e97c0` |
+| `a7741550` 559, 2105, 2112, 2117, 2118 | `/var/tmp/lk13a-b17.lBpPpTwm/CONTENTS.sha256` | `a134d79d606b87798eddc7ffe691459d1cd5c18445882a7e97e21b6bc87b3194` |
+| `a7741550` 559, 467 | `/var/tmp/lk13a-controls.bPsM9y19/CONTENTS.sha256` | `f2cb8858f0c43f43ce02408919ca26042d0e1aa7fda6d6051146c21c2f822272` |
+| `a7741550` 2067, 2074, 2079, 2080, 2142, 2149, 2154, 2155, 2179, 2186, 2191, 2192 | `/var/tmp/lk13a-b17more.E1177hXV/CONTENTS.sha256` | `8c9ec860eea72f63d56a0b6af1939ca3f23be7dbe1798b81408037c066a14a86` |
+| `ea638305` 305–307 | `/var/tmp/lk13a-ea638305.nOENidVD/CONTENTS.sha256` | `0733dc44d42f4e98f58ed9d754812aecc3db1e0ce726569323ff7b4bd8ad5963` |
+| `ef019683` 930 | `/var/tmp/lk13a-ef019683.9Cd7b4qq/CONTENTS.sha256` | `232cc74ea0e69fd87c995ea55e5371b073e61e2f9ef1695b3bf76f2dbfc727bd` |
+| B06 · 343 | `/var/tmp/lk13a-b06final.PgZbI6m9/CONTENTS.sha256` | `24dcd3c935a7fb1b6875a108184080c9e654ede5384021a9b874420007df5a29` |
+
+### Punto de control
+
+**942 casos distintos han pasado entre revisiones de litek8s.** Esta
+ronda añadió 20 casos P0 con fallos anteriores. De los 194 éxitos de la
+campaña, 113 coinciden con los 861 [éxitos históricos](../../../compat/NONCONFORMANCE.md)
+acreditados.
+
+| Ámbito | Con éxito | Sin éxito | Total |
+| --- | ---: | ---: | ---: |
+| Integrado | 799 | 374 | 1173 |
+| Ampliado | 143 | 156 | 299 |
+| Subtotal planificado | 942 | 530 | 1472 |
+| Revisión | 0 | 1272 | 1272 |
+
+La cola P0 del plan tiene 56 fallos anteriores sin éxito registrado,
+34 integrados y 22 ampliados. No quedan omisiones P0 del plan sin
+éxito registrado. En revisión siguen 18 fallos P0 y 78 omisiones P0.
+
+Los 16 éxitos de almacenamiento corresponden a `a7741550`, los tres
+de UDP a `ea638305` y solo 930 a `ef019683`. **Quedan 2743 casos sin
+verificar en la última compilación.** No se han aceptado omisiones
+ni exclusiones para la publicación.
+
 La **siguiente ejecución** es 343 por separado con Fedora en reposo.
-Mientras se planifica esa ventana, investigar 305 mediante observaciones
-de solo lectura de los flujos en un espacio de nombres de red aislado.
-Comparar 306 y 307 antes de elegir una estrategia de limpieza de UDP.
-Mantener 303 y 308 con los NodePorts UDP pendientes y 448 con la
-investigación de destinos en terminación. Reservar para el final las
-ejecuciones completas y la verificación aparte de los 462 casos de
-conformidad.
+En caso contrario, comprobar el grupo propietario de los volúmenes
+locales en 2618–2620 y 2604–2606. Mantener 303 y 308 con los NodePorts
+UDP pendientes. Revisar 448 junto con los controles de política Local.
+Reservar para la verificación final los éxitos previos, las ejecuciones
+completas y la verificación aparte de los 462 casos de conformidad.
