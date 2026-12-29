@@ -170,15 +170,16 @@ def management(site, internal):
         if internal:
             peers.append(ingress(8443, source(SYSTEM, "supervise")))
     if internal:
-        config.update(profile="trusted-http", placement=site["placement"], gatewayKeys=TLS + "/gateway-jwks.json",
+        config.update(profile="trusted-http", placement=site["placement"],
                       verifierKeys=TLS + "/verifier-jwks.json", evidence="/etc/host-evidence/proofs.json",
                       execution={
                           "tlsConfig": TLS + "/bridge.json", "clusterKeys": TLS + "/cluster-jwks.json",
-                          "signingKey": TLS + "/gateway-key.pem", "keyId": "bridge-1",
                           "executionMcp": site.get("executionMcp", False), "generation": site["writerGeneration"],
                           "inventory": endpoint(INVENTORY, "inventory"),
                           "reconciliation": endpoint(INVENTORY, "reconciliation"),
                       })
+        if config["execution"]["executionMcp"]:
+            config["execution"].update(continuationKey=TLS + "/mcp-continuation.pem", continuationKeyId="mcp-1")
         yield service("coordinator", SYSTEM, "actors-internal", 9443)
         yield service("coordinator", SYSTEM, "actors-gateway", 19444)
         peers.extend([ingress(9443, bridge_peer(site)), ingress(19444, source(SYSTEM, "agentgateway"))])

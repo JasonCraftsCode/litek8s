@@ -1,5 +1,5 @@
 //! One optional stateless private MCP tool. Translate the negotiated wire
-//! format to the same typed operation before signing or allocating any ID.
+//! format to the same typed operation before allocating any ID.
 use super::*;
 use crate::contract::{OPENAPI, Proposal, digest};
 use crate::mcp::modern;
@@ -67,16 +67,9 @@ impl<T: Transport, C: Transport> Bridge<T, C> {
         else {
             return Ok(denied());
         };
-        let Ok(proof) = attest(
-            &self.tenant,
-            &self.placement,
-            attempt,
-            projection,
-            &keys,
-            &self.signer,
-            &self.kid,
-            now(),
-        ) else {
+        let Ok(proof) =
+            Projection::verify(&self.tenant, &self.placement, attempt, token.clone(), now())
+        else {
             // A valid signature alone cannot bind a Secret, old route or
             // different account to this workload. Match the HTTP refusal.
             return Ok(denied());
@@ -84,7 +77,11 @@ impl<T: Transport, C: Transport> Bridge<T, C> {
         let path = format!("/v1alpha1/attempts/{attempt}/readiness");
         let (status, scope) = self
             .coordinator
-            .post(&path, &json!({"projection":proof,"toolScope":protocol}))
+            .post(
+                &path,
+                &json!({"toolScope":protocol}),
+                Some(Handoff::Readiness(&proof)),
+            )
             .await?;
         if status != 200 {
             return Ok(if status == 403 {
@@ -177,12 +174,16 @@ impl<T: Transport, C: Transport> Bridge<T, C> {
                     TOOL,
                     protocol,
                 ))?;
+                let (signer, kid) = self
+                    .continuation
+                    .as_ref()
+                    .context("missing MCP continuation signer")?;
                 if let Some(opaque) = state {
                     let mut key = serde_json::to_value(jsonwebtoken::jwk::Jwk::from_encoding_key(
-                        &self.signer,
+                        signer,
                         Algorithm::ES256,
                     )?)?;
-                    key["kid"] = json!(self.kid);
+                    key["kid"] = json!(kid);
                     let Ok(claims) = signed(
                         opaque.as_str().unwrap_or_default(),
                         &json!({"keys":[key]}),
@@ -237,12 +238,12 @@ impl<T: Transport, C: Transport> Bridge<T, C> {
                         .min(result["expires"].as_i64().unwrap_or(i64::MAX));
                     ensure!(expiry > time, "expired continuation");
                     let mut header = Header::new(Algorithm::ES256);
-                    header.kid = Some(self.kid.clone());
+                    header.kid = Some(kid.clone());
                     let state = encode(
                         &header,
                         &json!({"iss":GATEWAY,"aud":[CONTINUATION],"iat":time,"nbf":time,"exp":expiry,
                          "binding":binding,"previous":digest(&id)?,"operationId":operation}),
-                        &self.signer,
+                        signer,
                     )?;
                     return Ok((
                         200,

@@ -1,6 +1,5 @@
-//! Request binding for a trusted synthetic Job. The projection terminates
-//! at the bridge. Only a short-lived assertion can cross to the connector.
-//! A plain Agentgateway JWT allow rule does not perform this handoff.
+//! Process-local request binding for a trusted synthetic Job. Only the
+//! protocol fixtures encode these values for a network hop.
 pub(crate) mod bridge;
 use super::*;
 pub use bridge::run;
@@ -148,8 +147,76 @@ fn match_projection(a: &Assignment, c: &Value) -> Result<()> {
 
 const READINESS: &str = "litek8s.dev/actors/readiness";
 
-/// This attestation is a read-only statement about a verified projected
-/// token. Never forward the Job's bearer token beyond the gateway.
+// Neither type can be deserialized from an incoming request. Only this
+// module can construct one, after checking a projected Kubernetes token.
+pub(crate) struct Projection {
+    claims: Value,
+    issued: i64,
+    expires: i64,
+}
+
+pub(crate) struct Binding {
+    assignment: Assignment,
+    digest: String,
+    nonce: String,
+    issued: i64,
+    expires: i64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Handoff<'a> {
+    Readiness(&'a Projection),
+    Operation(&'a Binding),
+}
+
+impl Projection {
+    fn verify(
+        tenant: &str,
+        placement: &Placement,
+        attempt: &str,
+        c: Value,
+        now: i64,
+    ) -> Result<Self> {
+        let k = &c["kubernetes.io"];
+        let l = &c["litek8s.dev"];
+        ensure!(
+            label(attempt)
+                && l["attempt"] == attempt
+                && l["route"] == placement.route
+                && k["namespace"] == placement.namespace
+                && k["secret"].is_null()
+                && k["serviceaccount"]["name"] == format!("agent-{attempt}"),
+            "invalid workload binding"
+        );
+        let exp = c["exp"]
+            .as_i64()
+            .context("missing expiry")?
+            .min(now.saturating_add(MAX_LEASE));
+        let claims = json!({"tenant":tenant,"clusterUid":placement.cluster_uid,"namespaceUid":placement.namespace_uid,
+        "sub":c["sub"],"kubernetes.io":k,"litek8s.dev":l});
+        Ok(Self {
+            claims,
+            issued: now,
+            expires: exp,
+        })
+    }
+
+    pub(crate) fn ready(
+        &self,
+        db: &Connection,
+        tenant: &str,
+        attempt: &str,
+        now: i64,
+    ) -> Result<Option<Assignment>> {
+        ensure!(
+            self.issued <= now && now < self.expires,
+            "expired projection"
+        );
+        ready(db, tenant, attempt, &self.claims, now)
+    }
+}
+
+// Signed adapters are used by the cross-process protocol tests only.
 #[allow(clippy::too_many_arguments)]
 pub fn attest(
     tenant: &str,
@@ -161,29 +228,9 @@ pub fn attest(
     kid: &str,
     now: i64,
 ) -> Result<String> {
-    let c = signed(projection, cluster_keys, CLUSTER, AUDIENCE, now, 600)?;
-    let k = &c["kubernetes.io"];
-    let l = &c["litek8s.dev"];
-    ensure!(
-        identifier(kid)
-            && label(attempt)
-            && l["attempt"] == attempt
-            && l["route"] == placement.route
-            && k["namespace"] == placement.namespace
-            && k["secret"].is_null()
-            && k["serviceaccount"]["name"] == format!("agent-{attempt}"),
-        "invalid workload binding"
-    );
-    let exp = c["exp"]
-        .as_i64()
-        .context("missing expiry")?
-        .min(now.saturating_add(MAX_LEASE));
-    let claims = json!({"iss":GATEWAY,"aud":[READINESS],"iat":now,"nbf":now,"exp":exp,
-        "tenant":tenant,"clusterUid":placement.cluster_uid,"namespaceUid":placement.namespace_uid,
-        "sub":c["sub"],"kubernetes.io":k,"litek8s.dev":l});
-    let mut h = Header::new(Algorithm::ES256);
-    h.kid = Some(kid.into());
-    Ok(encode(&h, &claims, signer)?)
+    let claims = signed(projection, cluster_keys, CLUSTER, AUDIENCE, now, 600)?;
+    let proof = Projection::verify(tenant, placement, attempt, claims, now)?;
+    Handoff::Readiness(&proof).encode(signer, kid)
 }
 
 /// The gateway cannot select the Pod. While waiting for independent
@@ -197,6 +244,16 @@ pub fn readiness(
     now: i64,
 ) -> Result<Option<Assignment>> {
     let c = signed(projection, gateway_keys, GATEWAY, READINESS, now, MAX_LEASE)?;
+    ready(db, tenant, attempt, &c, now)
+}
+
+fn ready(
+    db: &Connection,
+    tenant: &str,
+    attempt: &str,
+    c: &Value,
+    now: i64,
+) -> Result<Option<Assignment>> {
     ensure!(
         c["tenant"] == tenant && c["litek8s.dev"]["attempt"] == attempt,
         "wrong attempt"
@@ -209,7 +266,7 @@ pub fn readiness(
             && a.deadline > now,
         "inactive attempt"
     );
-    match_projection(&a, &c)?;
+    match_projection(&a, c)?;
     Ok(a.is_ready(now).then_some(a))
 }
 
@@ -245,23 +302,93 @@ pub fn sign(
     body: &Value,
     now: i64,
 ) -> Result<String> {
-    a.validate()?;
-    ensure!(
-        a.is_ready(now) && identifier(kid),
-        "attempt unready or signing key missing"
-    );
-    let expiry = projected(a, projection, cluster_keys, now)?;
-    let mut h = Header::new(Algorithm::ES256);
-    h.kid = Some(kid.into());
-    let mut nonce = [0u8; 24];
-    getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("gateway nonce unavailable"))?;
-    let nonce = hex::encode(nonce);
-    let claims = json!({
-        "iss":GATEWAY,"aud":[CONNECTOR],"iat":now,"nbf":now,
-        "exp":expiry.min(a.valid_until).min(now.saturating_add(MAX_LEASE)),
-        "jti":nonce,"assignment":a,"requestDigest":request(a,method,body)?
-    });
-    Ok(encode(&h, &claims, signer)?)
+    let proof = Binding::new(a, projection, cluster_keys, method, body, now)?;
+    Handoff::Operation(&proof).encode(signer, kid)
+}
+
+impl Binding {
+    fn new(
+        a: &Assignment,
+        projection: &str,
+        cluster_keys: &Value,
+        method: &str,
+        body: &Value,
+        now: i64,
+    ) -> Result<Self> {
+        a.validate()?;
+        ensure!(a.is_ready(now), "attempt unready");
+        let expiry = projected(a, projection, cluster_keys, now)?;
+        let mut nonce = [0u8; 24];
+        getrandom::fill(&mut nonce).map_err(|_| anyhow::anyhow!("gateway nonce unavailable"))?;
+        let nonce = hex::encode(nonce);
+        Ok(Self {
+            assignment: a.clone(),
+            digest: request(a, method, body)?,
+            nonce,
+            issued: now,
+            expires: expiry.min(a.valid_until).min(now.saturating_add(MAX_LEASE)),
+        })
+    }
+
+    pub(crate) fn check(
+        &self,
+        tenant: &str,
+        method: &str,
+        body: &Value,
+        now: i64,
+    ) -> Result<&Assignment> {
+        ensure!(
+            self.issued <= now
+                && now < self.expires
+                && self.assignment.tenant == tenant
+                && self.assignment.is_ready(now)
+                && self.digest == request(&self.assignment, method, body)?,
+            "invalid local binding"
+        );
+        Ok(&self.assignment)
+    }
+
+    pub(crate) fn consume(
+        &self,
+        db: &Connection,
+        tenant: &str,
+        method: &str,
+        body: &Value,
+        now: i64,
+    ) -> Result<Assignment> {
+        let assignment = self.check(tenant, method, body, now)?;
+        consume(
+            db,
+            tenant,
+            assignment.clone(),
+            &self.nonce,
+            self.expires,
+            now,
+        )
+    }
+}
+
+impl Handoff<'_> {
+    fn encode(self, key: &EncodingKey, kid: &str) -> Result<String> {
+        ensure!(identifier(kid), "invalid signer");
+        let (mut claims, audience, issued, expires) = match self {
+            Self::Readiness(p) => (p.claims.clone(), READINESS, p.issued, p.expires),
+            Self::Operation(b) => (
+                json!({"jti":b.nonce,"assignment":b.assignment,"requestDigest":b.digest}),
+                CONNECTOR,
+                b.issued,
+                b.expires,
+            ),
+        };
+        claims["iss"] = json!(GATEWAY);
+        claims["aud"] = json!([audience]);
+        claims["iat"] = json!(issued);
+        claims["nbf"] = json!(issued);
+        claims["exp"] = json!(expires);
+        let mut h = Header::new(Algorithm::ES256);
+        h.kid = Some(kid.into());
+        Ok(encode(&h, &claims, key)?)
+    }
 }
 
 fn binding(
@@ -314,7 +441,18 @@ pub fn verify(
     body: &Value,
     now: i64,
 ) -> Result<Assignment> {
-    let (mut signed, nonce, expiry) = binding(tenant, assertion, keys, method, body, now)?;
+    let (assignment, nonce, expiry) = binding(tenant, assertion, keys, method, body, now)?;
+    consume(db, tenant, assignment, &nonce, expiry, now)
+}
+
+fn consume(
+    db: &Connection,
+    tenant: &str,
+    mut signed: Assignment,
+    nonce: &str,
+    expiry: i64,
+    now: i64,
+) -> Result<Assignment> {
     let live = Queue::ready(db, tenant, &signed.attempt, now)?;
     ensure!(
         signed.revision <= live.revision && signed.observed_at <= live.observed_at,

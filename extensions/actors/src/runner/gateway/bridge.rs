@@ -29,11 +29,12 @@ struct Settings {
 }
 
 pub(crate) trait Transport {
-    async fn post(&self, path: &str, body: &Value) -> Result<Reply>;
+    async fn post(&self, path: &str, body: &Value, proof: Option<Handoff<'_>>) -> Result<Reply>;
 }
 
 impl Transport for Peer {
-    async fn post(&self, path: &str, body: &Value) -> Result<Reply> {
+    async fn post(&self, path: &str, body: &Value, proof: Option<Handoff<'_>>) -> Result<Reply> {
+        ensure!(proof.is_none(), "local binding cannot cross the network");
         Peer::post(self, path, body).await
     }
 }
@@ -44,8 +45,7 @@ pub(crate) struct Bridge<T, C = T> {
     gateway: String,
     placement: Placement,
     cluster_keys: PathBuf,
-    signer: EncodingKey,
-    kid: String,
+    continuation: Option<(EncodingKey, String)>,
     coordinator: T,
     connector: C,
 }
@@ -75,8 +75,7 @@ impl<T: Transport, C: Transport> Bridge<T, C> {
             gateway: "service/agentgateway".into(),
             placement,
             cluster_keys: config.cluster_keys.clone(),
-            signer: config.signer()?,
-            kid: config.key_id.clone(),
+            continuation: config.continuation()?,
             coordinator,
             connector,
         })
@@ -125,7 +124,7 @@ impl<T: Transport, C: Transport> Bridge<T, C> {
         let Some(projection) = input["projection"].as_str() else {
             return Ok(denied());
         };
-        let mut body = input["request"].clone();
+        let body = input["request"].clone();
         let Some(attempt) = body["attempt"]
             .as_str()
             .filter(|id| label(id) && id.len() <= 50)
@@ -133,22 +132,17 @@ impl<T: Transport, C: Transport> Bridge<T, C> {
             return Ok(denied());
         };
         let keys = self.keys()?;
-        let Ok(proof) = attest(
-            &self.tenant,
-            &self.placement,
-            attempt,
-            projection,
-            &keys,
-            &self.signer,
-            &self.kid,
-            now(),
-        ) else {
+        let Ok(proof) =
+            signed(projection, &keys, CLUSTER, AUDIENCE, now(), 600).and_then(|claims| {
+                Projection::verify(&self.tenant, &self.placement, attempt, claims, now())
+            })
+        else {
             return Ok(denied());
         };
         let path = format!("/v1alpha1/attempts/{attempt}/readiness");
         let (status, reply) = self
             .coordinator
-            .post(&path, &json!({"projection":proof}))
+            .post(&path, &json!({}), Some(Handoff::Readiness(&proof)))
             .await?;
         if status != 200 {
             return Ok(if status == 403 {
@@ -173,20 +167,13 @@ impl<T: Transport, C: Transport> Bridge<T, C> {
             projected(&a, projection, &self.keys()?, now())?;
             return Ok((200, json!({"ready":true})));
         }
-        let Ok(assertion) = sign(
-            &a,
-            projection,
-            &self.keys()?,
-            &self.signer,
-            &self.kid,
-            method,
-            &body,
-            now(),
-        ) else {
+        let Ok(binding) = Binding::new(&a, projection, &self.keys()?, method, &body, now()) else {
             return Ok(denied());
         };
-        body["assertion"] = json!(assertion);
-        let (status, reply) = self.connector.post(OPERATIONS, &body).await?;
+        let (status, reply) = self
+            .connector
+            .post(OPERATIONS, &body, Some(Handoff::Operation(&binding)))
+            .await?;
         if !matches!(status, 200 | 202 | 400 | 403 | 404 | 409 | 429 | 503) {
             return Ok(unavailable());
         }
@@ -240,6 +227,26 @@ fn stock_result(body: &Value, stock: &Value) -> Result<Value> {
     Ok(expected)
 }
 
+// Only the loopback integration tests send these calls over HTTPS.
+struct FixturePeer {
+    peer: Peer,
+    signer: EncodingKey,
+    kid: String,
+}
+
+impl Transport for FixturePeer {
+    async fn post(&self, path: &str, body: &Value, proof: Option<Handoff<'_>>) -> Result<Reply> {
+        let proof = proof.context("missing fixture binding")?;
+        let mut payload = body.clone();
+        let field = match proof {
+            Handoff::Readiness(_) => "projection",
+            Handoff::Operation(_) => "assertion",
+        };
+        payload[field] = json!(proof.encode(&self.signer, &self.kid)?);
+        self.peer.post(path, &payload).await
+    }
+}
+
 /// Loopback protocol fixture for exercising independently authenticated peers.
 #[doc(hidden)]
 pub async fn run(path: &Path) -> Result<()> {
@@ -256,16 +263,21 @@ pub async fn run(path: &Path) -> Result<()> {
         !coordinator.same_credential(&connector) && !coordinator.same_origin(&connector),
         "separate gateway credentials required"
     );
+    let key = EncodingKey::from_ec_pem(&std::fs::read(base.join(cfg.signing_key))?)?;
+    let fixture = |peer| FixturePeer {
+        peer,
+        signer: key.clone(),
+        kid: cfg.key_id.clone(),
+    };
     let bridge = Bridge {
         execution_mcp: cfg.execution_mcp,
         tenant: cfg.tenant,
         gateway: cfg.gateway,
         placement: cfg.placement,
         cluster_keys: base.join(cfg.cluster_keys),
-        signer: EncodingKey::from_ec_pem(&std::fs::read(base.join(cfg.signing_key))?)?,
-        kid: cfg.key_id,
-        coordinator,
-        connector,
+        coordinator: fixture(coordinator),
+        connector: fixture(connector),
+        continuation: Some((key, cfg.key_id)),
     };
     bridge.keys()?;
     std::sync::Arc::new(bridge)
@@ -295,40 +307,38 @@ mod tests {
     struct Trial {
         db: Connection,
         projection: String,
-        keys: Value,
         calls: Cell<usize>,
     }
 
     impl Transport for Rc<Trial> {
-        async fn post(&self, path: &str, body: &Value) -> Result<Reply> {
+        async fn post(
+            &self,
+            path: &str,
+            body: &Value,
+            proof: Option<Handoff<'_>>,
+        ) -> Result<Reply> {
             assert!(!body.to_string().contains(&self.projection));
             if path == "/v1alpha1/attempts/a/readiness" {
-                return Ok(
-                    match readiness(
-                        &self.db,
-                        "tenant",
-                        "a",
-                        body["projection"].as_str().unwrap(),
-                        &self.keys,
-                        now(),
-                    )? {
-                        Some(a) => (200, json!(a)),
-                        None => (503, json!({})),
-                    },
-                );
+                assert_eq!(body, &json!({}));
+                let Some(Handoff::Readiness(proof)) = proof else {
+                    panic!("missing local projection")
+                };
+                return Ok(match proof.ready(&self.db, "tenant", "a", now())? {
+                    Some(a) => (200, json!(a)),
+                    None => (503, json!({})),
+                });
             }
             assert_eq!(path, OPERATIONS);
-            let mut q = body.clone();
-            let token = q.as_object_mut().unwrap().remove("assertion").unwrap();
-            verify(
-                &self.db,
-                "tenant",
-                token.as_str().unwrap(),
-                &self.keys,
-                "POST",
-                &q,
-                now(),
-            )?;
+            assert!(body.get("assertion").is_none());
+            let Some(Handoff::Operation(binding)) = proof else {
+                panic!("missing local binding")
+            };
+            binding.consume(&self.db, "tenant", "POST", body, now())?;
+            assert!(
+                binding
+                    .consume(&self.db, "tenant", "POST", body, now())
+                    .is_err()
+            );
             self.calls.set(self.calls.get() + 1);
             Ok((202, json!({"status":"pending","secret":"redact"})))
         }
@@ -380,7 +390,6 @@ mod tests {
                 t,
             )?;
         }
-        let (signer, keys) = signing_key("gateway")?;
         let (cluster_signer, cluster_keys) = signing_key("cluster")?;
         let mut h = Header::new(Algorithm::ES256);
         h.kid = Some("cluster".into());
@@ -398,7 +407,6 @@ mod tests {
         let trial = Rc::new(Trial {
             db,
             projection: projection.clone(),
-            keys,
             calls: Cell::new(0),
         });
         let bridge = Bridge {
@@ -407,8 +415,7 @@ mod tests {
             gateway: "parent".into(),
             placement: serde_json::from_value(a["placement"].clone())?,
             cluster_keys: file.clone(),
-            signer,
-            kid: "gateway".into(),
+            continuation: None,
             coordinator: trial.clone(),
             connector: trial.clone(),
         };
@@ -458,7 +465,7 @@ mod tests {
             (202, json!({"status":"pending"}))
         );
         assert_eq!(trial.calls.get(), 1);
-        std::fs::write(file, serde_json::to_vec(&trial.keys)?)?;
+        std::fs::write(file, serde_json::to_vec(&signing_key("replacement")?.1)?)?;
         assert_eq!(submit(action).await?.0, 403);
         assert_eq!(trial.calls.get(), 1);
         Ok(())

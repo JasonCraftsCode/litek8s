@@ -187,6 +187,7 @@ impl Runtime {
         method: &str,
         parts: &[&str],
         body: &Value,
+        handoff: Option<gateway::Handoff<'_>>,
     ) -> Result<(Arc<Catalog>, Evidence)> {
         if self.providers.is_empty()
             || !(method == "POST" || (method == "GET" && parts == ["assignments"]))
@@ -208,7 +209,7 @@ impl Runtime {
                 // A malformed or ineligible request produces no provider
                 // traffic. The real handler still returns its scoped error.
                 let inputs = coordinator
-                    .inputs(s, c, method, parts, body)
+                    .inputs(s, c, method, parts, body, handoff)
                     .unwrap_or_default();
                 Ok((inputs, s.a.revision, now))
             })?
@@ -236,6 +237,7 @@ impl Coordinator {
         method: &str,
         parts: &[&str],
         body: &Value,
+        handoff: Option<gateway::Handoff<'_>>,
     ) -> Result<Vec<Value>> {
         ensure!(
             !s.locked && !s.a.suspended && s.now < s.a.expires && s.a.revision >= s.a.minimum,
@@ -352,18 +354,26 @@ impl Coordinator {
                 if self.cfg.placement.is_some() =>
             {
                 let mut request = body.clone();
-                let assertion = request
-                    .as_object_mut()
-                    .and_then(|r| r.remove("assertion"))
-                    .context("no assertion")?;
-                let signed = gateway::verify_binding(
-                    tenant,
-                    assertion.as_str().context("assertion")?,
-                    &self.gateway_keys()?,
-                    method,
-                    &request,
-                    s.now,
-                )?;
+                let signed = match handoff {
+                    Some(gateway::Handoff::Operation(binding)) => {
+                        binding.check(tenant, method, &request, s.now)?.clone()
+                    }
+                    None if self.cfg.execution.is_none() => {
+                        let assertion = request
+                            .as_object_mut()
+                            .and_then(|r| r.remove("assertion"))
+                            .context("no assertion")?;
+                        gateway::verify_binding(
+                            tenant,
+                            assertion.as_str().context("assertion")?,
+                            &self.gateway_keys()?,
+                            method,
+                            &request,
+                            s.now,
+                        )?
+                    }
+                    _ => anyhow::bail!("missing operation binding"),
+                };
                 let live = Queue::ready(s.db, tenant, &signed.attempt, s.now)?;
                 ensure!(
                     Some(&live.placement) == self.cfg.placement.as_ref()

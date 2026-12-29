@@ -30,8 +30,9 @@ def check(binary, root):
         (root / identity).write_bytes((root / (name + ".pem")).read_bytes() + (root / (name + ".key")).read_bytes())
         return dict(url="https://inventory.actors-inventory.svc:8443", ca="ca.pem", identity=identity)
 
-    runtime = dict(tlsConfig="bridge.json", clusterKeys=jwks(t, "cluster"), signingKey="bridge-signer.key",
-                   keyId="bridge-signer", generation=1, inventory=peer("dispatch", 57),
+    old_keys = config.pop("gatewayKeys")
+    runtime = dict(tlsConfig="bridge.json", clusterKeys=jwks(t, "cluster"),
+                   generation=1, inventory=peer("dispatch", 57),
                    reconciliation=peer("reconciliation", 58))
     config["execution"] = runtime
     site = root / "site.json"
@@ -40,7 +41,15 @@ def check(binary, root):
     require(result["inProcessExecution"] and result["dispatch"], "expected combined execution")
     require(not list(root.glob("*.db*")), "preflight opened the journal")
 
-    for invalid in [dict(generation=0), dict(signingKey="site-signer.key"), dict(keyId="wrong-id"),
+    # No private key is required for HTTP. Only MCP requestState leaves the process.
+    site.write_text(json.dumps(dict(config, gatewayKeys=old_keys)))
+    t.check(False)
+    mcp = dict(executionMcp=True, continuationKey="bridge-signer.key", continuationKeyId="mcp-1")
+    site.write_text(json.dumps(dict(config, execution=dict(runtime, **mcp))))
+    t.check(True)
+    for invalid in [dict(generation=0), dict(signingKey="bridge-signer.key"), dict(keyId="bridge-signer"),
+                    dict(executionMcp=True), dict(mcp, executionMcp=False), dict(mcp, continuationKeyId=""),
+                    dict(mcp, continuationKey="site-signer.key"), dict(mcp, continuationKey="cluster.key"),
                     dict(reconciliation=runtime["inventory"]), dict(tlsConfig="tls.json"),
                     dict(reconciliation=dict(runtime["reconciliation"], url="https://other.test"))]:
         site.write_text(json.dumps(dict(config, execution=dict(runtime, **invalid))))

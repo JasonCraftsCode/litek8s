@@ -35,6 +35,11 @@ use std::{
 };
 
 type Reply = (u16, Value);
+
+enum Source<'a> {
+    Peer(Option<&'a Proof>, Option<&'a identity::Directory>),
+    Local(Option<crate::runner::gateway::Handoff<'a>>),
+}
 fn refuse(status: u16, reason: &str) -> Reply {
     (status, json!({"reason":reason}))
 }
@@ -182,10 +187,10 @@ impl Settings {
                         && !place.namespace_uid.starts_with("replace-"),
                     "unbound placement"
                 );
-                let (gateway, _) = cfg.verification_keys()?;
+                let (_, verifier) = cfg.verification_keys()?;
                 cfg.proofs()?;
                 if let Some(config) = &mut cfg.execution {
-                    config.resolve(base, &cfg.tenant, &gateway)?;
+                    config.resolve(base, &cfg.tenant, &verifier)?;
                 }
             }
             _ => anyhow::bail!("unsupported profile"),
@@ -201,17 +206,25 @@ impl Settings {
         }
         Ok(cfg)
     }
-    fn verification_keys(&self) -> Result<(Value, Value)> {
+    fn verification_keys(&self) -> Result<(Option<Value>, Value)> {
         use crate::runner::gateway::load_keys;
-        let gateway = load_keys(
-            self.gateway_keys
-                .as_ref()
-                .context("gateway keys required")?,
-        )?;
         let verifier = load_keys(
             self.verifier_keys
                 .as_ref()
                 .context("verifier keys required")?,
+        )?;
+        if self.execution.is_some() {
+            ensure!(
+                self.gateway_keys.is_none(),
+                "remove obsolete gateway verification keys"
+            );
+            return Ok((None, verifier));
+        }
+        // Only loopback protocol fixtures have separate signing peers.
+        let gateway = load_keys(
+            self.gateway_keys
+                .as_ref()
+                .context("gateway keys required")?,
         )?;
         for signing in gateway["keys"].as_array().context("gateway key list")? {
             ensure!(
@@ -223,7 +236,7 @@ impl Settings {
                 "site verifier and gateway must use independent keys"
             );
         }
-        Ok((gateway, verifier))
+        Ok((Some(gateway), verifier))
     }
     fn proofs(&self) -> Result<Value> {
         use std::io::Read;
@@ -563,6 +576,20 @@ impl Coordinator {
         proof: Option<&Proof>,
         directory: Option<&identity::Directory>,
     ) -> Result<Reply> {
+        self.handle_call(c, method, path, body, Source::Peer(proof, directory))
+    }
+    fn handle_call(
+        &self,
+        c: Caller,
+        method: &str,
+        path: &str,
+        body: Value,
+        source: Source<'_>,
+    ) -> Result<Reply> {
+        let (proof, directory, handoff) = match source {
+            Source::Peer(proof, directory) => (proof, directory, None),
+            Source::Local(handoff) => (None, None, handoff),
+        };
         if c.tenant != self.cfg.tenant || self.needs_issuer(&c) != proof.is_some() {
             return Ok(denied());
         }
@@ -571,7 +598,7 @@ impl Coordinator {
         };
         let parts: Vec<_> = path.split('/').collect();
         let prepared = match &self.cfg.active_policy {
-            Some(runtime) => Some(runtime.prepare(self, &c, method, &parts, &body)?),
+            Some(runtime) => Some(runtime.prepare(self, &c, method, &parts, &body, handoff)?),
             None => None,
         };
         // An MCP handler or policy prefetch can outlive a login. Read the
@@ -624,7 +651,7 @@ impl Coordinator {
             } else if matches!(c.role.as_str(), "externalCaller" | "externalAgent") {
                 denied()
             } else {
-                self.route(s, &c, method, &parts, body)?
+                self.route(s, &c, method, &parts, body, handoff)?
             };
             if out.0 >= 400 {
                 s.event(
@@ -690,6 +717,7 @@ impl Coordinator {
         method: &str,
         parts: &[&str],
         body: Value,
+        handoff: Option<crate::runner::gateway::Handoff<'_>>,
     ) -> Result<Reply> {
         let who = c.subject.as_str();
         let role = c.role.as_str();
@@ -752,7 +780,7 @@ impl Coordinator {
             role,
             "runner" | "connector" | "recovery" | "gateway" | "verifier"
         ) {
-            return self.execution(s, c, method, parts, body);
+            return self.execution(s, c, method, parts, body, handoff);
         }
         // Enrollment authorizes a human to accept a proposal. Only a current
         // assignment gives access to operator diagnostics and owner actions.
@@ -1070,7 +1098,7 @@ impl Coordinator {
                 Ok((200, reply))
             }
             ("POST", ["runs"], "requester") | ("GET", ["runs", _], "requester") => {
-                self.execution(s, c, method, parts, body)
+                self.execution(s, c, method, parts, body, handoff)
             }
             _ => Ok(denied()),
         }

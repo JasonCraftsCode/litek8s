@@ -17,7 +17,7 @@ use crate::{
         },
     },
 };
-use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use jsonwebtoken::{Algorithm, EncodingKey, jwk::Jwk};
 use std::sync::Arc;
 
 #[derive(Deserialize)]
@@ -25,8 +25,8 @@ use std::sync::Arc;
 pub(crate) struct Config {
     tls_config: PathBuf,
     pub cluster_keys: PathBuf,
-    signing_key: PathBuf,
-    pub key_id: String,
+    continuation_key: Option<PathBuf>,
+    continuation_key_id: Option<String>,
     #[serde(default)]
     pub execution_mcp: bool,
     pub generation: i64,
@@ -41,37 +41,49 @@ impl Config {
         &mut self,
         base: &Path,
         tenant: &str,
-        gateway_keys: &Value,
+        verifier_keys: &Value,
     ) -> Result<()> {
         ensure!(self.generation > 0, "invalid writer generation");
         self.base = base.to_owned();
-        for file in [
-            &mut self.tls_config,
-            &mut self.cluster_keys,
-            &mut self.signing_key,
-        ] {
+        for file in [&mut self.tls_config, &mut self.cluster_keys]
+            .into_iter()
+            .chain(self.continuation_key.iter_mut())
+        {
             ensure!(!file.as_os_str().is_empty(), "missing execution path");
             *file = base.join(&*file);
         }
         api::inspect_gateway(&self.tls_config, tenant)?;
-        gateway::load_keys(&self.cluster_keys)?;
-        // Reject a mismatched private key before starting any reconciler.
-        let mut header = Header::new(Algorithm::ES256);
-        header.kid = Some(self.key_id.clone());
-        let test = encode(
-            &header,
-            &json!({"iss":"preflight","aud":["preflight"],"iat":0,"nbf":0,"exp":1}),
-            &self.signer()?,
-        )?;
-        gateway::signed(&test, gateway_keys, "preflight", "preflight", 0, 1)?;
+        let cluster = gateway::load_keys(&self.cluster_keys)?;
+        if let Some((key, _)) = self.continuation()? {
+            let public = json!(Jwk::from_encoding_key(&key, Algorithm::ES256)?);
+            for keys in [&cluster, verifier_keys] {
+                ensure!(
+                    !keys["keys"]
+                        .as_array()
+                        .context("expected keys")?
+                        .iter()
+                        .any(|k| k["x"] == public["x"] && k["y"] == public["y"]),
+                    "MCP continuation key must be independent"
+                );
+            }
+        }
         self.peers()?;
         Ok(())
     }
 
-    pub(crate) fn signer(&self) -> Result<EncodingKey> {
-        Ok(EncodingKey::from_ec_pem(&std::fs::read(
-            &self.signing_key,
-        )?)?)
+    pub(crate) fn continuation(&self) -> Result<Option<(EncodingKey, String)>> {
+        match (
+            self.execution_mcp,
+            &self.continuation_key,
+            &self.continuation_key_id,
+        ) {
+            (false, None, None) => Ok(None),
+            (true, Some(path), Some(kid)) if api::valid_id(kid) => Ok(Some((
+                EncodingKey::from_ec_pem(&std::fs::read(path)?)?,
+                kid.clone(),
+            ))),
+            _ => anyhow::bail!("only MCP execution requires a continuation key and key ID"),
+        }
     }
 
     pub(crate) fn peers(&self) -> Result<(Peer, Peer)> {
@@ -94,6 +106,16 @@ pub(crate) struct Local {
 
 impl Local {
     pub(crate) fn call(&self, method: &str, path: &str, body: Value) -> Result<Reply> {
+        self.dispatch(method, path, body, None)
+    }
+
+    fn dispatch(
+        &self,
+        method: &str,
+        path: &str,
+        body: Value,
+        handoff: Option<gateway::Handoff<'_>>,
+    ) -> Result<Reply> {
         let recovery = self.caller.role == "recovery";
         let purpose = if recovery {
             Purpose::Management
@@ -106,26 +128,44 @@ impl Local {
         {
             return Ok(denied());
         }
-        self.site.handle(self.caller.clone(), method, path, body)
+        self.site.handle_call(
+            self.caller.clone(),
+            method,
+            path,
+            body,
+            Source::Local(handoff),
+        )
     }
 }
 
 impl Transport for Local {
-    async fn post(&self, path: &str, body: &Value) -> Result<Reply> {
+    async fn post(
+        &self,
+        path: &str,
+        body: &Value,
+        handoff: Option<gateway::Handoff<'_>>,
+    ) -> Result<Reply> {
         // Gateway and recovery handlers already run in bounded blocking slots.
-        self.call("POST", path, body.clone())
+        self.dispatch("POST", path, body.clone(), handoff)
     }
 }
 
 impl Transport for Arc<Connector<Local>> {
-    async fn post(&self, path: &str, body: &Value) -> Result<Reply> {
+    async fn post(
+        &self,
+        path: &str,
+        body: &Value,
+        handoff: Option<gateway::Handoff<'_>>,
+    ) -> Result<Reply> {
         let caller = Caller {
             tenant: self.tenant().into(),
             role: "gateway".into(),
             subject: "service/gateway".into(),
             fresh: false,
         };
-        Ok(self.handle(caller, "POST", path, body.clone()).await)
+        Ok(self
+            .handle(caller, "POST", path, body.clone(), handoff)
+            .await)
     }
 }
 
@@ -167,7 +207,6 @@ impl Runtime {
             config,
             &cfg.tenant,
             &placement.route,
-            cfg.gateway_keys.clone().context("gateway keys")?,
             local("connector"),
             local("recovery"),
         )?);
@@ -194,7 +233,9 @@ impl Runtime {
     }
 
     pub(crate) async fn recover(&self, caller: Caller, path: &str, body: Value) -> Reply {
-        self.connector.handle(caller, "POST", path, body).await
+        self.connector
+            .handle(caller, "POST", path, body, None)
+            .await
     }
 }
 

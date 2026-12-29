@@ -113,7 +113,10 @@ impl Coordinator {
         )
     }
     pub(super) fn gateway_keys(&self) -> Result<Value> {
-        Ok(self.cfg.verification_keys()?.0)
+        self.cfg
+            .verification_keys()?
+            .0
+            .context("no network gateway configured")
     }
     // The runner cannot assert its own permissions. Reload the independent
     // verifier's grant on every readiness check, observation, read and claim.
@@ -132,6 +135,7 @@ impl Coordinator {
         method: &str,
         parts: &[&str],
         mut body: Value,
+        handoff: Option<gateway::Handoff<'_>>,
     ) -> Result<Reply> {
         let Some(placement) = &self.cfg.placement else {
             return Ok(refuse(403, "management_only"));
@@ -194,25 +198,36 @@ impl Coordinator {
                     body["toolScope"].as_str(),
                     Some("2025-06-18" | "2026-07-28")
                 );
-                if s.locked
-                    || s.a.suspended
-                    || body
-                        .as_object()
-                        .is_none_or(|v| v.len() != 1 + usize::from(tool_scope))
-                {
+                if s.locked || s.a.suspended {
                     return Ok(denied());
                 }
-                let Some(projection) = body["projection"].as_str() else {
+                let Some(fields) = body.as_object() else {
                     return Ok(denied());
                 };
-                match gateway::readiness(
-                    s.db,
-                    tenant,
-                    attempt,
-                    projection,
-                    &self.gateway_keys()?,
-                    s.now,
-                ) {
+                let ready = match handoff {
+                    Some(gateway::Handoff::Readiness(p))
+                        if fields.len() == usize::from(tool_scope) =>
+                    {
+                        p.ready(s.db, tenant, attempt, s.now)
+                    }
+                    None if self.cfg.execution.is_none()
+                        && fields.len() == 1 + usize::from(tool_scope) =>
+                    {
+                        let Some(projection) = body["projection"].as_str() else {
+                            return Ok(denied());
+                        };
+                        gateway::readiness(
+                            s.db,
+                            tenant,
+                            attempt,
+                            projection,
+                            &self.gateway_keys()?,
+                            s.now,
+                        )
+                    }
+                    _ => return Ok(denied()),
+                };
+                match ready {
                     Ok(Some(assignment)) if assignment.placement == *placement => {
                         if s.oversight_held(&assignment.attempt)? {
                             return Ok(refuse(403, "security_hold"));
@@ -368,17 +383,29 @@ impl Coordinator {
                 if s.locked || s.a.suspended {
                     return Ok(denied());
                 }
-                let Some(assertion) = body.as_object_mut().and_then(|b| b.remove("assertion"))
-                else {
-                    return Ok(denied());
+                let bound = match handoff {
+                    Some(gateway::Handoff::Operation(binding)) => {
+                        binding.consume(s.db, tenant, method, &body, s.now)
+                    }
+                    None if self.cfg.execution.is_none() => {
+                        let Some(Value::String(assertion)) =
+                            body.as_object_mut().and_then(|b| b.remove("assertion"))
+                        else {
+                            return Ok(denied());
+                        };
+                        gateway::verify(
+                            s.db,
+                            tenant,
+                            &assertion,
+                            &self.gateway_keys()?,
+                            method,
+                            &body,
+                            s.now,
+                        )
+                    }
+                    _ => return Ok(denied()),
                 };
-                let Some(assertion) = assertion.as_str() else {
-                    return Ok(denied());
-                };
-                let keys = self.gateway_keys()?;
-                let Ok(assignment) =
-                    gateway::verify(s.db, tenant, assertion, &keys, method, &body, s.now)
-                else {
+                let Ok(assignment) = bound else {
                     return Ok(denied());
                 };
                 if &assignment.placement != placement

@@ -1,4 +1,4 @@
-//! The protected connector translates a single signed gateway request into a
+//! The protected connector translates a single bound gateway request into a
 //! single coordinator call. Only the winner of a claim can reach dispatch.
 //! Recovery is a separate mTLS capability, never an action exposed to the Job.
 pub(crate) mod https;
@@ -7,7 +7,7 @@ use crate::{
     api::{self, Caller},
     contract::Proposal,
     inventory::{INITIAL_STOCK, Order, valid_id},
-    runner::gateway::{self, bridge::Transport},
+    runner::gateway::{self, Handoff, bridge::Transport},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -44,7 +44,7 @@ pub(crate) struct Connector<T = Peer> {
     tenant: String,
     gateway: String,
     route: String,
-    gateway_keys: PathBuf,
+    gateway_keys: Option<PathBuf>,
     generation: i64,
     coordinator: T,
     inventory: Peer,
@@ -141,7 +141,7 @@ impl Connector {
             tenant: cfg.tenant,
             gateway: cfg.gateway,
             route: cfg.route,
-            gateway_keys: base.join(cfg.gateway_keys),
+            gateway_keys: Some(base.join(cfg.gateway_keys)),
             generation: cfg.generation,
             coordinator,
             inventory,
@@ -160,7 +160,6 @@ impl<T: Transport> Connector<T> {
         config: &crate::coordinator::resident::Config,
         tenant: &str,
         route: &str,
-        gateway_keys: PathBuf,
         coordinator: T,
         close: T,
     ) -> Result<Self> {
@@ -169,7 +168,7 @@ impl<T: Transport> Connector<T> {
             tenant: tenant.to_owned(),
             gateway: "service/gateway".into(),
             route: route.to_owned(),
-            gateway_keys,
+            gateway_keys: None,
             generation: config.generation,
             coordinator,
             inventory,
@@ -184,10 +183,31 @@ impl<T: Transport> Connector<T> {
     // Re-open on each verification so atomically replacing the mounted JWKS
     // withdraws a key even when a claim response is already in flight.
     fn keys(&self) -> Result<Value> {
-        gateway::load_keys(&self.gateway_keys)
+        gateway::load_keys(
+            self.gateway_keys
+                .as_deref()
+                .context("missing fixture keys")?,
+        )
     }
 
-    fn verify(&self, body: &Value) -> Result<()> {
+    fn verify(&self, body: &Value, proof: Option<Handoff<'_>>) -> Result<()> {
+        if let Some(proof) = proof {
+            let Handoff::Operation(binding) = proof else {
+                anyhow::bail!("expected operation")
+            };
+            let a = binding.check(
+                &self.tenant,
+                "POST",
+                body,
+                crate::identity::now()?.try_into()?,
+            )?;
+            ensure!(
+                self.gateway_keys.is_none() && a.placement.route == self.route,
+                "wrong gateway route"
+            );
+            return Ok(());
+        }
+        ensure!(self.gateway_keys.is_some(), "missing local binding");
         let mut signed = body.clone();
         let assertion = signed
             .as_object_mut()
@@ -211,6 +231,7 @@ impl<T: Transport> Connector<T> {
         method: &str,
         path: &str,
         body: Value,
+        proof: Option<Handoff<'_>>,
     ) -> Reply {
         if caller.tenant != self.tenant || method != "POST" {
             return denied();
@@ -221,7 +242,7 @@ impl<T: Transport> Connector<T> {
         if caller.role != "gateway"
             || caller.subject != self.gateway
             || path != OPERATIONS
-            || self.verify(&body).is_err()
+            || self.verify(&body, proof).is_err()
         {
             return denied();
         }
@@ -233,13 +254,13 @@ impl<T: Transport> Connector<T> {
         }
         match proposal.action.as_str() {
             "inventory.lookup@1" if body.get("operationId").is_none() => {
-                return self.stock(&proposal, &body).await;
+                return self.stock(&proposal, &body, proof).await;
             }
             "inventory.reserve@1" | "support.reserveOwnOrder@1" => {}
             _ => return denied(),
         }
         let Some(id) = body.get("operationId") else {
-            return match self.coordinator.post(OPERATIONS, &body).await {
+            return match self.coordinator.post(OPERATIONS, &body, proof).await {
                 Ok(response) => status(response, None),
                 Err(_) => unavailable(),
             };
@@ -248,7 +269,7 @@ impl<T: Transport> Connector<T> {
             return denied();
         };
         let claim = format!("{OPERATIONS}/{id}/claim");
-        let Ok((code, reply)) = self.coordinator.post(&claim, &body).await else {
+        let Ok((code, reply)) = self.coordinator.post(&claim, &body, proof).await else {
             // The issue transaction might have committed. There is no order
             // available to look up and the caller must not obtain another send.
             return unknown(id);
@@ -263,7 +284,7 @@ impl<T: Transport> Connector<T> {
             || order.operation_id != id
             || reply.get("digest").is_some_and(|v| v != order.digest)
             || reply.get("operationId").is_some_and(|v| v != id)
-            || self.verify(&body).is_err()
+            || self.verify(&body, proof).is_err()
         {
             return unknown(id);
         }
@@ -281,10 +302,10 @@ impl<T: Transport> Connector<T> {
             && u64::from(order.quantity) == proposal.arguments.quantity
     }
 
-    async fn stock(&self, proposal: &Proposal, body: &Value) -> Reply {
+    async fn stock(&self, proposal: &Proposal, body: &Value, proof: Option<Handoff<'_>>) -> Reply {
         // Only a committed source record permits a read. Never turn a stock
         // request into a claim, reservation, receipt lookup, or settlement.
-        let Ok((code, reply)) = self.coordinator.post(OPERATIONS, body).await else {
+        let Ok((code, reply)) = self.coordinator.post(OPERATIONS, body, proof).await else {
             return unavailable();
         };
         if code >= 400 {
@@ -299,7 +320,7 @@ impl<T: Transport> Connector<T> {
             || reply["operationId"] != order.operation_id
             || reply["digest"] != order.digest
             || !self.matches_proposal(&order, proposal)
-            || self.verify(body).is_err()
+            || self.verify(body, proof).is_err()
         {
             return denied();
         }
@@ -318,7 +339,7 @@ impl<T: Transport> Connector<T> {
         else {
             return unavailable();
         };
-        if result != *original || self.verify(body).is_err() {
+        if result != *original || self.verify(body, proof).is_err() {
             return unavailable();
         }
         (
@@ -348,7 +369,7 @@ impl<T: Transport> Connector<T> {
         {
             return denied();
         }
-        let Ok((code, mut reply)) = recovery.coordinator.post(path, body).await else {
+        let Ok((code, mut reply)) = recovery.coordinator.post(path, body, None).await else {
             return unavailable();
         };
         if code != 200 || reply.get("order").is_none() {
@@ -401,7 +422,7 @@ impl<T: Transport> Connector<T> {
         }
         match self
             .coordinator
-            .post(&format!("{OPERATIONS}/{id}/receipts"), &evidence)
+            .post(&format!("{OPERATIONS}/{id}/receipts"), &evidence, None)
             .await
         {
             Ok((code @ (200 | 202), summary)) if summary["digest"] == order.digest => {
@@ -427,7 +448,7 @@ pub async fn run(config: &Path) -> Result<()> {
     // Drive reqwest on that same runtime, with a separate pool per identity.
     let runtime = Handle::current();
     api::serve(&tls, move |caller, method, path, body| {
-        Ok(runtime.block_on(connector.handle(caller, method, path, body)))
+        Ok(runtime.block_on(connector.handle(caller, method, path, body, None)))
     })
     .await
 }

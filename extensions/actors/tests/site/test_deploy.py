@@ -146,7 +146,9 @@ class Deployment(unittest.TestCase):
         self.assertEqual(settings["evidence"], "/etc/host-evidence/proofs.json")
         execution = settings["execution"]
         self.assertEqual(execution["tlsConfig"], "/etc/actors/tls/bridge.json")
-        self.assertEqual(execution["signingKey"], "/etc/actors/tls/gateway-key.pem")
+        self.assertNotIn("gatewayKeys", settings)
+        self.assertNotIn("signingKey", execution)
+        self.assertNotIn("keyId", execution)
         self.assertEqual(execution["inventory"]["url"], execution["reconciliation"]["url"])
         self.assertNotEqual(execution["inventory"]["identity"], execution["reconciliation"]["identity"])
         self.assertFalse(execution["executionMcp"])
@@ -163,6 +165,12 @@ class Deployment(unittest.TestCase):
                 self.assertEqual(spec["ports"], [{"name": "https", "port": port, "targetPort": port}])
             coordinator = json.loads(objects["ConfigMap", "actors-coordinator"]["data"]["config.json"])
             self.assertEqual(coordinator["execution"]["executionMcp"], mcp)
+            self.assertNotIn("gatewayKeys", coordinator)
+            self.assertNotIn("signingKey", coordinator["execution"])
+            self.assertEqual("continuationKey" in coordinator["execution"], mcp)
+            self.assertEqual("continuationKeyId" in coordinator["execution"], mcp)
+            if mcp:
+                self.assertEqual(coordinator["execution"]["continuationKey"], "/etc/actors/tls/mcp-continuation.pem")
             config = json.loads(objects["ConfigMap", "actors-agentgateway"]["data"]["config.json"])
             self.assertNotIn("gateway-key.pem", json.dumps(config))
             self.assertNotIn("inventory-client.pem", json.dumps(config))
