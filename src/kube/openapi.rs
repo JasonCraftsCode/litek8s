@@ -248,6 +248,8 @@ pub fn openapi_root(registry: &Registry, crds: &[Value]) -> Value {
 pub fn registry_hash(registry: &Registry, crds: &[Value]) -> String {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut h = DefaultHasher::new();
+    // Invalidate immutable URLs when the document layout changes.
+    "v3-omit-empty-schemas".hash(&mut h);
     DEFINITIONS_HASH.hash(&mut h);
     for crd in crds {
         crd.pointer("/metadata/resourceVersion").map(|v| v.to_string()).hash(&mut h);
@@ -312,6 +314,7 @@ struct V3Document {
 
 #[derive(Serialize)]
 struct V3Components {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     schemas: BTreeMap<String, Box<RawValue>>,
 }
 
@@ -560,6 +563,18 @@ mod tests {
         assert!(schemas.contains_key("io.k8s.apimachinery.pkg.apis.meta.v1.ManagedFieldsEntry"));
         assert!(!schemas.contains_key("io.k8s.api.core.v1.Pod"));
         assert!(openapi_group_version(&registry, &[crd()], "example.com", "v2").is_none());
+    }
+
+    #[test]
+    fn v3_metrics_omits_empty_schemas_for_client_go_round_trip() {
+        use crate::obs::resource_metrics::{GROUP, VERSION, types};
+        let registry = Registry::with_builtins();
+        registry.set_aggregated(GROUP, VERSION, types());
+        let doc: Value = serde_json::from_slice(&openapi_group_version(&registry, &[], GROUP, VERSION).unwrap()).unwrap();
+        assert!(doc["paths"]["/apis/metrics.k8s.io/v1beta1/nodes"].is_object());
+        // spec3.Components uses omitempty. An explicit {} becomes a nil map
+        // after the client marshals the document and reads it back.
+        assert!(doc["components"].get("schemas").is_none());
     }
 
     #[test]
