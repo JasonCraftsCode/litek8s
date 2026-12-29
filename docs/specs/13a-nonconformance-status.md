@@ -2881,7 +2881,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | 1177 MAP 2 | `/var/tmp/lk-1177.TGYs6sWp/CONTENTS.sha256` | `e391136462defec36dd9e1cec091a34ac87b188795c61bdaca2ccb1cc46980ae` |
 | 2328,2391 18245ff7 + f34bfdcc | `/var/tmp/lknfs.Y72UWy80/CONTENTS.sha256` | `784408fb48caf05e26f9fe79a00d37188a44c8f3bf49148f8ee77969cf35bc62` |
 
-### Checkpoint
+### Fourteenth checkpoint
 
 **1,047 distinct litek8s candidates, 1,300 exclusions and 397 open cases.**
 Of 299 campaign passes, 113 overlap the 861 credited
@@ -2895,6 +2895,151 @@ cases, 80 have new passes and 1,300 have scope decisions.
 | Planned subtotal | 1,047 | 443 | 1,490 |
 | Review | 0 | 1,254 | 1,254 |
 
-**Next run** checks admission warnings, DRA administration, snapshot
-cleanup and static local volume controls. Keep the 23 open P0 failures
-and seven P0 skips separate from previous passes.
+## 2026-12-29 · Admission diagnostics and driver-backed checks
+
+The following v1.37.3 selections used fresh Fedora x86-64 crun guests
+(three nodes, one CPU, 512 MiB and two 8 GiB disks each), seed 137003
+and one worker. Exit pairs refer to the driver and exact live checker.
+The teardown checks are separate.
+
+### Admission and DRA
+
+| Revision | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| `8dff3155` | 983 | ResourceClaim and template each returned 422 before namespace authorization and 201 after it. | 0 / 0 |
+| `8dff3155` | 989 | One Ready monitor on lk3 and zero misscheduled. The generated admin claim received device-0 and the correct Pod reservation. | 0 / 0 |
+| `ad7a0a3a` | 80, 81, 443 | All four policies observed generation 1. The valid NodePort 30000 remained after rejected writes. | 0 / 0 |
+
+Both pins include the [admin label check](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L3734-L3776)
+and [monitor](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L591-L633).
+They had 54 and ten upstream CI passes respectively. The 983 loop
+depended on the exact denial diagnostic fixed in `ed370ebf`. Its driver
+disables kubelet integration. Case 989 used DRA v1, CDI and successful
+prepare and unprepare. It did not prove concurrent device sharing or
+inspect the process environment. Both fixtures drained automatically.
+
+For [80 and 81](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/apimachinery/validatingadmissionpolicy.go#L142-L309)
+the correct policies had empty type checking. The invalid CRD policy
+reported an integer/string mismatch and undefined maxRetries. The
+built-in policy reported both type mismatches at the expected fields.
+Both cases had 44 upstream CI passes. [443](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/service.go#L1664-L1692)
+checked range diagnostics on create and update after `32104332`.
+The report retained the assertion results without raw rejection bodies.
+The CRD, policies, Service, EndpointSlice and namespaces drained.
+
+### Snapshot cleanup and Pod identity
+
+| Revision | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| `18245ff7` | 1223, 1224 | Both passed on attempt eight of CreateSnapshot. The first API drain exited 2 with one snapshot class from 1224. | 0 / 0 |
+| `18245ff7` | 1224 | Reproduced the leftover class. Guarded fixture teardown restored the baseline. | 0 / 0 |
+| `18245ff7` | 1241, 1242 | Inline on lk3 and PVC on lk2 reached Ready. Two dead sockets required guarded cleanup. | 0 / 0 |
+
+E27 adds the three snapshot APIs and snapshot controller v8.2.0.
+Both [snapshot tests](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_snapshot.go#L103-L285)
+exist in v1.33.13. All 159 sampled reports per case were unspecified.
+The first case retained the terminating PVC's source protection for
+about 128 seconds and protected snapshot content during deletion.
+The second does not retain its class for framework cleanup. Independently
+check the deletion Secret references and that the Secret has data,
+without recording its values. Credit the clean rerun for 1224.
+After the namespace and driver are gone, compare against the baseline.
+Require exactly the observed class UID, unchanged resourceVersion,
+driver and namespace attribution, no references, finalizers or deletion
+timestamp. Delete once with both UID and resourceVersion preconditions
+and verify the original inventory. Stop on any difference.
+
+For [Pod information](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_workload.go#L73-L159)
+both versions use a deployed driver. The extended mount fixture
+proved node-visible mounts and matching Pod name, namespace, UID,
+service account and ephemeral flag on publish. Both unpublish paths
+matched. Initial fixture validation exited 1. Use the guarded procedure
+from 1177 for each deregistered driver. All three unchanged guest checks
+and teardown then exited 0. These are extended fixture passes only.
+
+### Pending live validation
+
+| Revision | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| `d715b365` | 717 | On lk1 Pod 4 got 666m and Pod 2 stayed at 62m despite priority 1000. The API and cgroups agreed. The serial assertion timed out at 312.57 s. | 1 / 1 |
+
+The [ordering test](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/pod_resize.go#L821-L1042)
+was absent from v1.33.13 and had 22 CI passes. The API drained, with four
+cgroups still in the last sample before guest teardown. `bb0d916c`
+reserves space for feasible earlier retries by priority, Guaranteed QoS
+and deferred time. The local reproduction failed before the fix and
+12 focused tests passed afterward. Require live grant order 2, 3, 4, 5.
+
+Other changes awaiting their upstream checks include hostname override
+admission and runtime (`3bdbe02a`, `46120bc2`), environment limit
+fallback (`c313ba16`) and default IngressClass (`9e743b71`).
+The quota cases 57, 58 and 64 had 53 upstream passes each. `37085b43`
+handles cross-namespace affinity. `aaebf496` accounts for referenced
+volume classes and `0ef1140f` seeds the confirmed class at binding.
+The external resizer owns later changes. All 51 focused checks passed.
+For 92, `7ea47caf` drops missing Job references and reports MissingJob.
+
+The loop controls in `cf4f48d2` require bound Filesystem claims.
+In 2064, `65b7947d` rejects volumeDevices before preparing storage.
+The old unit reproduction returned a prepared path. All 22 volume tests
+passed afterward. Require the specific mismatch and prove no preparation
+for the unused volume in 2065. Local Block claims remain unsupported.
+
+### Scope decisions
+
+The [scope ledger](../../compat/nonconformance-scope-v1.37.3.csv)
+retains the exact requirements, source locations and conditions for
+reopening each case. Both upstream versions include these families.
+
+- `855adcac` separates 13 native NFS consumer cases and seven stale
+  subPath tests needing both the kubelet bind layout and real CRI
+  discovery. The PV timestamp and dynamic rejection controls stay open.
+- `0df14721` separates 23 cases including mutable DNS installations,
+  provider cleanup, scheduler and node handlers, density benchmarks,
+  user namespaces, NFS disruption and node or zone routing. The seven
+  routing tests each had 44 explicit CI skips. Their missing endpoint
+  selection logic matters even on labeled nodes.
+- An interrupted local subPath selection produced no usable results for
+  2068–2071, 2106–2109, 2143–2146, 2180–2183, 2217, 2219, 2220 and
+  2292–2295. The guests and ports were released. Keep all 23 open.
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `8dff3155` | `4c18cdea3f9b6400150b51913d831c728476c807` | `d3787b8396745b1b0b6bce0a84642c0f23cca4f5d783c2d472300da12474e582` |
+| `ad7a0a3a` | `3106aac7e8243531c8a186449f2d3b1c393cccb3` | `5fd1737cb183bd319fc9619b48dc01bbe9976a04c2e6603d7af5e22c65faacbb` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| E27 1223,1224 18245ff7 | `/var/tmp/lkE27.SbK2L9Qn/CONTENTS.sha256` | `653b57bf71b481039fc36d92e54c76696617d5f12d24b62435e293242a2a6914` |
+| E27 1224 18245ff7 | `/var/tmp/lk1224.6rugSqMm/CONTENTS.sha256` | `7690268b16c9c51dc879fc9d73c346aa909cc3c2b84cf91a86f5ebbd62f6e132` |
+| PGO 8dff3155 | `/var/tmp/lk13a-8dff3155.GDoT5iKE/CONTENTS.sha256` | `821a76d9eaaedabd3d78e9a0faa44fc4da0ecc08d7cd5db1eadab257edcaa112` |
+| 983 8dff3155 | `/var/tmp/lk983.lyfK75ut/CONTENTS.sha256` | `266700178da950b7f0ccd0219c4e0bb3e41a395b580e39b2f73aafa363ad50a2` |
+| 989 8dff3155 | `/var/tmp/lk989.6c2sbLaC/CONTENTS.sha256` | `d54acc10fe7c487ac95504765e5540f44021a2b2f1e3b765952e359dc0105e21` |
+| 717 d715b365 | `/var/tmp/lk-717.a15R1avk/CONTENTS.sha256` | `f48b4d182be2f7ae0a0dc4fd1be705378f30f55c963799a1ec3497aaa580cbca` |
+| 1241,1242 18245ff7 | `/var/tmp/lk-workload.iYC7ZH7B/CONTENTS.sha256` | `e47c14b2c27cb828532e1fc19f4e745b737dbe1845d680460b467f97a27ba21b` |
+| PGO ad7a0a3a | `/var/tmp/lk13a-ad7a0a3a.YDtmR5En/CONTENTS.sha256` | `bb0c196cdf4a7c4aa0273d8c746d332b9af4b7cf77b57c9e1aa7376e9b69016c` |
+| 80,81,443 ad7a0a3a | `/var/tmp/lkvap-ad7a0a3a.Gck7MAbk/CONTENTS.sha256` | `dcbaf5647efa69e823d2d0038b4e22d6d99df523c6c06464aa8ff8f41d2f5c76` |
+
+### Checkpoint
+
+**1,056 distinct litek8s candidates, 1,343 exclusions and 345 open cases.**
+Of 308 campaign passes, 113 overlap the 861 credited
+[historical passes](../../compat/NONCONFORMANCE.md). Of the original 1,777
+cases, 89 have new passes and 1,343 have scope decisions.
+
+| Route | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 890 | 293 | 1,183 |
+| Extended | 166 | 150 | 316 |
+| Planned subtotal | 1,056 | 443 | 1,499 |
+| Review | 0 | 1,245 | 1,245 |
+
+**Next run** checks resize order, hostname overrides, class quotas,
+driver publication and static local volumes. Prioritize the 18 open P0
+failures and seven skips.
