@@ -1173,6 +1173,16 @@ impl<R: PodRuntime> Worker<R> {
             self.publish_terminal_logs(&mine);
             return Ok(());
         }
+        // A direct node assignment bypasses scheduling. Check admission before
+        // the first sandbox, without disturbing adoption or deletion cleanup.
+        if mine.is_empty() && !self.deleting() && matches!(s(&self.pod, "/status/phase"), "" | "Pending") {
+            let requested = s(&self.pod, "/spec/os/name");
+            let os = s(&self.node, "/status/nodeInfo/operatingSystem");
+            if !requested.is_empty() && requested != os {
+                self.failed = Some(("PodOSNotSupported".into(), format!("Pod OS {requested} does not match node OS {os}")));
+                return Ok(());
+            }
+        }
         if mine.iter().any(|sandbox| is_sandbox(sandbox) && sandbox.state == RuntimeContainerState::Unknown
             && runtime.container_scheme(&sandbox.id) == "microvm") {
             if self.deleting() {
@@ -6120,6 +6130,39 @@ mod tests {
             "metadata": {"uid": "pod-1", "name": "job", "namespace": "app"},
             "spec": {"restartPolicy": "Always", "containers": [{"name": "app", "image": "cached:test"}]},
         })
+    }
+
+    fn admission_agent(root: &Path) -> Arc<Agent<FakeRuntime>> {
+        Agent::new(FakeRuntime::default(), AgentConfig {
+            node_name: "test".into(), root_dir: root.into(),
+            node: json!({"metadata": {"name": "test"}, "status": {"nodeInfo": {"operatingSystem": "linux"}}}),
+            node_ip: "10.0.0.1".into(), devices: Default::default(), enable_csi: false,
+            enable_dra: false, service_dataplane: Default::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn node_admission_rejects_a_preassigned_pod_for_another_os() {
+        for os in ["linux", "windows"] {
+            let root = tempfile::tempdir().unwrap();
+            let agent = admission_agent(root.path());
+            let mut frames = agent.install_test_link();
+            let mut pod = lifecycle_pod();
+            pod["spec"]["nodeName"] = json!("test");
+            pod["spec"]["os"] = json!({"name": os});
+            agent.upsert(pod);
+            let status = wait_for_pod_status(&mut frames, "OS admission", |s| s["phase"] != "Pending").await;
+            if os == "linux" {
+                assert_eq!(status["phase"], "Running");
+            } else {
+                assert_eq!(status["phase"], "Failed");
+                assert_eq!(status["reason"], "PodOSNotSupported");
+                assert!(agent.runtime().sandboxes.lock().unwrap().is_empty());
+                assert!(agent.runtime().create_calls.lock().unwrap().is_empty());
+            }
+            agent.tell("pod-1", PodMsg::Delete { force: false });
+            until("worker cleanup", || !agent.has_worker("pod-1")).await;
+        }
     }
 
     #[tokio::test]
