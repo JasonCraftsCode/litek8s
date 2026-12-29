@@ -220,6 +220,39 @@ impl Container {
         }
     }
 
+    /// Successful plain init containers advance to the next init. For other
+    /// exits, the first matching rule takes priority over the container policy.
+    fn should_restart(&self, pod_policy: &str, code: i64) -> bool {
+        if self.ephemeral || (self.init && !self.sidecar && code == 0) {
+            return false;
+        }
+        if let Some(policy) = self.spec["restartPolicy"].as_str() {
+            for rule in self.spec["restartPolicyRules"].as_array().into_iter().flatten() {
+                let codes = &rule["exitCodes"];
+                let contains = codes["values"].as_array().into_iter().flatten().any(|v| v.as_i64() == Some(code));
+                let matches = match codes["operator"].as_str() {
+                    Some("In") => contains,
+                    Some("NotIn") => !contains,
+                    _ => false,
+                };
+                if matches {
+                    if rule["action"] == "Restart" {
+                        return true;
+                    }
+                    // Whole-Pod restart is not a single-container retry.
+                    break;
+                }
+            }
+            match policy {
+                "Always" => return true,
+                "Never" => return false,
+                "OnFailure" => return code != 0,
+                _ => {}
+            }
+        }
+        pod_policy == "Always" || (pod_policy == "OnFailure" && code != 0)
+    }
+
     fn stop_probes(&mut self) {
         for (_, p) in self.probes.drain() {
             p.abort();
@@ -1488,14 +1521,14 @@ impl<R: PodRuntime> Worker<R> {
             }
         }
         if stopped && !mine.is_empty() {
-            if self.restart_policy() == "Never" {
-                if let Some(init) = self.init.iter().find(|c| !c.sidecar && c.exit_code().is_some_and(|code| code != 0)) {
-                    self.failed = Some(("Failed".into(), format!("init container {} failed", init.name)));
-                } else if !matches!(self.phase(), "Succeeded" | "Failed")
-                    && self.main.iter().any(|c| !c.ephemeral && c.exit_code().is_some())
-                {
-                    self.failed = Some(("PodSandboxLost".into(), "Pod sandbox stopped before all containers finished".into()));
-                }
+            let policy = self.restart_policy();
+            if let Some(init) = self.init.iter().find(|c| c.exit_code().is_some_and(|code| code != 0 && !c.should_restart(policy, code))) {
+                self.failed = Some(("Failed".into(), format!("init container {} failed", init.name)));
+            } else if policy == "Never" && !matches!(self.phase(), "Succeeded" | "Failed")
+                && self.main.iter().any(|c| !c.ephemeral && c.exit_code().is_some())
+                && !self.main.iter().any(|c| c.exit_code().is_some_and(|code| c.should_restart(policy, code)))
+            {
+                self.failed = Some(("PodSandboxLost".into(), "Pod sandbox stopped before all containers finished".into()));
             }
             if !matches!(self.phase(), "Succeeded" | "Failed") {
                 self.stop_runtime_sandboxes().await?;
@@ -1973,7 +2006,7 @@ impl<R: PodRuntime> Worker<R> {
                 }
                 match c.exit_code() {
                     Some(0) => continue,
-                    Some(_) if self.restart_policy() == "Never" => {
+                    Some(code) if !c.should_restart(self.restart_policy(), code) => {
                         self.failed = Some(("Failed".into(), format!("init container {} failed", c.name)));
                         return;
                     }
@@ -2000,8 +2033,7 @@ impl<R: PodRuntime> Worker<R> {
             let wants_start = match &c.state {
                 State::Running { .. } => false,
                 State::Waiting { .. } => !c.ephemeral || c.attempts == 0,
-                State::Terminated { .. } if c.ephemeral => false,
-                State::Terminated { exit_code, .. } => policy == "Always" || (policy == "OnFailure" && *exit_code != 0),
+                State::Terminated { exit_code, .. } => c.should_restart(&policy, *exit_code),
             };
             if wants_start {
                 let first = c.attempts == 0 && !c.ephemeral;
@@ -3201,14 +3233,7 @@ impl<R: PodRuntime> Worker<R> {
             return;
         }
         let exit_code = c.exit_code().unwrap();
-        let restarts = if c.init && !c.sidecar {
-            exit_code != 0 && policy != "Never"
-        } else if c.sidecar {
-            true
-        } else {
-            policy == "Always" || (policy == "OnFailure" && exit_code != 0)
-        };
-        if restarts {
+        if c.should_restart(&policy, exit_code) {
             // Back off 0s, 10s, 20s, ... up to 5 minutes; a container that ran
             // for 10 minutes starts over.
             if c.running_since.is_some_and(|t| t.elapsed() > Duration::from_secs(600)) {
@@ -3748,7 +3773,7 @@ impl<R: PodRuntime> Worker<R> {
         let regular = || self.main.iter().filter(|c| !c.ephemeral);
         let all_done = regular().next().is_some()
             && regular().all(|c| match c.exit_code() {
-                Some(code) => !(policy == "Always" || (policy == "OnFailure" && code != 0)),
+                Some(code) => !c.should_restart(policy, code),
                 None => false,
             });
         if all_done {
@@ -6264,6 +6289,85 @@ mod tests {
             "metadata": {"uid": "pod-1", "name": "job", "namespace": "app"},
             "spec": {"restartPolicy": "Always", "containers": [{"name": "app", "image": "cached:test"}]},
         })
+    }
+
+    #[test]
+    fn container_restart_policy_preserves_init_sidecar_and_ephemeral_lifecycles() {
+        let init = Container::new(&json!({
+            "restartPolicy": "Never",
+            "restartPolicyRules": [{"action": "Restart", "exitCodes": {"operator": "NotIn"}}],
+        }), true);
+        assert!(init.should_restart("Never", 1));
+        assert!(!init.should_restart("Always", 0));
+        let sidecar = Container::new(&json!({"restartPolicy": "Always"}), true);
+        assert!(sidecar.should_restart("Never", 0));
+        let mut debug = Container::new(&json!({}), false);
+        debug.ephemeral = true;
+        assert!(!debug.should_restart("Always", 1));
+    }
+
+    #[tokio::test]
+    async fn container_restart_policy_drives_exit_backoff_and_phase() {
+        let root = tempfile::tempdir().unwrap();
+        let rule = |op| json!([{"action": "Restart", "exitCodes": {"operator": op, "values": [42]}}]);
+        for (pod_policy, container_policy, rules, code, restart) in [
+            ("Never", "Always", json!([]), 1, true),
+            ("Always", "Never", json!([]), 1, false),
+            ("Never", "Never", rule("In"), 42, true),
+            ("Never", "Never", rule("In"), 1, false),
+            ("Always", "Never", rule("NotIn"), 42, false),
+            ("Never", "Never", rule("NotIn"), 1, true),
+            ("Never", "OnFailure", rule("In"), 1, true),
+            ("Always", "OnFailure", json!([]), 0, false),
+            ("Always", "", json!([]), 1, true),
+        ] {
+            let mut pod = lifecycle_pod();
+            pod["spec"]["restartPolicy"] = json!(pod_policy);
+            if !container_policy.is_empty() {
+                pod["spec"]["containers"][0]["restartPolicy"] = json!(container_policy);
+                pod["spec"]["containers"][0]["restartPolicyRules"] = rules;
+            }
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let mut w = new_worker(lifecycle_agent(root.path()), pod, tx);
+            w.initialized = true;
+            w.main[0].id = Some("app".into());
+            w.main[0].pending_start = Some(PendingStart::Launched);
+            w.main[0].attempts = 1;
+            w.record_container_exit("app", Some(ContainerInfo { exit_code: Some(code), ..Default::default() })).await;
+            assert_eq!(w.main[0].next_start.is_some(), restart, "{pod_policy}/{container_policy}, exit {code}");
+            assert_eq!(w.phase(), if restart { "Running" } else if code == 0 { "Succeeded" } else { "Failed" });
+        }
+    }
+
+    #[tokio::test]
+    async fn container_restart_policy_retries_in_the_same_never_pod_then_succeeds() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = lifecycle_agent(root.path());
+        let mut frames = agent.install_test_link();
+        let mut pod = lifecycle_pod();
+        pod["spec"]["restartPolicy"] = json!("Never");
+        pod["spec"]["containers"][0]["restartPolicy"] = json!("OnFailure");
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(agent.clone(), pod, tx.clone(), rx));
+        let exit = |code| {
+            let id = agent.container_id("pod-1", "app", false).unwrap();
+            agent.runtime().inspect_results.lock().unwrap().insert(id.clone(), [Ok(Some(ContainerInfo {
+                state: RuntimeContainerState::Exited, exit_code: Some(code), ..Default::default()
+            }))].into());
+            tx.send(PodMsg::Died(id)).unwrap();
+        };
+        wait_for_pod_status(&mut frames, "initial attempt", |s| s["phase"] == "Running").await;
+        exit(1);
+        let retry = wait_for_pod_status(&mut frames, "second attempt", |s| {
+            s["phase"] == "Failed" || s["containerStatuses"][0]["restartCount"] == 1
+        }).await;
+        assert_eq!(retry["phase"], "Running");
+        assert_eq!(retry["containerStatuses"][0]["lastState"]["terminated"]["exitCode"], 1);
+        exit(0);
+        let done = wait_for_pod_status(&mut frames, "successful retry", |s| s["phase"] == "Succeeded").await;
+        assert_eq!(done["containerStatuses"][0]["restartCount"], 1);
+        tx.send(PodMsg::Delete { force: false }).unwrap();
+        worker.await.unwrap();
     }
 
     #[tokio::test]
