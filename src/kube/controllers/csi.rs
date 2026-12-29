@@ -925,9 +925,14 @@ pub(crate) fn reconcile_claim(
     claim = protect(api, "persistentvolumeclaims", claim, CLAIM_PROTECTION, true)?;
     if let Some(class) = class {
         let provisioner = s(&class, "/provisioner");
-        let mut annotated = claim.clone();
-        set_annotation(&mut annotated, PROVISIONER, provisioner);
-        claim = update_if_changed(api, "persistentvolumeclaims", &claim, annotated)?;
+        if claim["metadata"]["annotations"][PROVISIONER] != provisioner {
+            // Match setClaimProvisioner: older external provisioners watch
+            // only the beta key. Publish both in the same claim revision.
+            let mut annotated = claim.clone();
+            set_annotation(&mut annotated, PROVISIONER, provisioner);
+            set_annotation(&mut annotated, "volume.beta.kubernetes.io/storage-provisioner", provisioner);
+            claim = update_if_changed(api, "persistentvolumeclaims", &claim, annotated)?;
+        }
         if s(&class, "/volumeBindingMode") == "WaitForFirstConsumer"
             && selected_node(&claim).is_empty()
             && !explicitly_csi
@@ -1931,7 +1936,10 @@ mod tests {
         api.create_object("", "persistentvolumeclaims", Some("default"), json!({
             "metadata": {
                 "name": "restored",
-                "annotations": { (PROVISIONER): super::super::local_volume::PROVISIONER }
+                "annotations": {
+                    (PROVISIONER): super::super::local_volume::PROVISIONER,
+                    "volume.beta.kubernetes.io/storage-provisioner": "old.example.com"
+                }
             },
             "spec": {
                 "storageClassName": "external",
@@ -1942,6 +1950,9 @@ mod tests {
         reconcile_claim(&api, "default", "restored", true)?;
         let claim = api.get_object("", "persistentvolumeclaims", "default", "restored").unwrap();
         assert_eq!(claim["metadata"]["annotations"][PROVISIONER], "test.csi");
+        assert_eq!(claim["metadata"]["annotations"]["volume.beta.kubernetes.io/storage-provisioner"], "test.csi");
+        reconcile_claim(&api, "default", "restored", true)?;
+        assert_eq!(api.get_object("", "persistentvolumeclaims", "default", "restored"), Some(claim));
         Ok(())
     }
 
