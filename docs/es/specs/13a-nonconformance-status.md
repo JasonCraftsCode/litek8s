@@ -3686,7 +3686,7 @@ El SHA-256 del proceso auxiliar independiente fue
 | 1011,1036 4e9e9efb | `/var/tmp/lkforce.bep7R7CX/CONTENTS.sha256` | `ff2e5dbd2c75fe16215801021fbff64f0ada4406db52a66e182a465ecf268cfe` |
 | 1012,1017,1040 4e9e9efb | `/var/tmp/lk-edra.7ybAFhV9/CONTENTS.sha256` | `c73eb270c0b0ba2d4d46a56a9bdb79824043971dfbc2c1c06de4c4a9555da66a` |
 
-### Punto de control
+### Decimoctavo punto de control
 
 **1.154 candidatos distintos de litek8s, 1.392 exclusiones y 198 casos abiertos.**
 De los 406 éxitos de la campaña, 113 coinciden con los 861
@@ -3702,7 +3702,102 @@ batería completa.
 | Subtotal planificado | 1.154 | 390 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
-La **siguiente ejecución** prioriza reinicios de nodos, tráfico
-LoadBalancer, estado de solicitudes y capacidad CSI. Siguen abiertos
-cuatro fallos y cinco omisiones P0 además de los casos que necesitan
-verificar el entorno o las condiciones de la prueba.
+## 2026-12-29 · Límites de Pod, archivos de entorno y recuperación de almacenamiento
+
+Las ejecuciones usaron el binario v1.37.3, semilla 137003 y un proceso
+en tres máquinas desechables. Los códigos corresponden al controlador y
+al verificador en vivo. Cada grupo conserva sus códigos originales.
+
+### Cargas y almacenamiento
+
+| Revisión | ID | Observación | Códigos |
+| --- | --- | --- | --- |
+| `4cdf2821` | 537–543, 545–548 | Pasaron las once pruebas de EnvFiles. Se ejecutaron ambos ganchos. La clave ausente impidió el arranque en 543, los dos Pods no válidos devolvieron 422 y se omitieron las claves opcionales. | 0 / 0 |
+| `4cdf2821` | 702, 809, 814, 822, 824, 827 | Los seis Pods llegaron a Ready con la QoS correcta. Solo pasó el control 822 con solicitudes sin límites. A los otros cinco les faltaban límites del contenedor o del grupo padre. Se eliminaron todos los cgroups. | 1 / 1 |
+| `18245ff7` | 1188–1190, 1196, 1237 | Los cinco consumidores conservaron los ID y montajes sin reinicios. Tres crecieron de 1 a 6 GiB. En 1196 la asignación llegó a 4 GiB antes que la capacidad. El control sin límites no solicitó ampliaciones. | 0 / 0 |
+| `4cdf2821` | 2562 | El controlador de conexión devolvió el código entero 8 con un periodo de actualización de diez segundos. El registro sin conexión omitió attached. El Pod siguió Pending durante cuatro minutos sin montaje. | 1 / 1 |
+| `4cdf2821` | 2241 | Ambos nodos superaron las comprobaciones de SSH y reinicio. El filtro de proveedor omitió la prueba antes de crear el Pod. | 0 / 1 |
+
+El observador de EnvFiles obtuvo seis hashes directos. Los comandos de
+inicio, códigos de salida y resultados del entorno cubrieron los demás
+casos. Los cuerpos de las dos respuestas 422 no estaban disponibles.
+El grupo CSI terminó con código 1 en la primera verificación. Tras
+comprobar su identidad se eliminaron cinco sockets inactivos. Las
+mismas comprobaciones finales, la limpieza de la API y el desmontaje
+terminaron con código 0.
+
+### Solicitudes en línea con containerd
+
+La revisión de solo lectura de la [solicitud en línea](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L1613-L1626)
+en `4e9e9efb` verificó 9.250 entradas del manifiesto. El caso 1036 apareció
+una sola vez en JUnit en vivo, pasó en 41,41 segundos sin reintentos y
+liberó el dispositivo, registro, archivo CDI, sockets, solicitud y segmento.
+Su espacio de nombres desapareció antes del inicio de 1011. Se acredita
+1036 solo para containerd externo. La ejecución mixta sigue fallida.
+Aún no se ha repetido por separado.
+
+### Selección de reinicios de nodos
+
+Ambas versiones de Kubernetes incluyen local en ProvidersWithSSH.
+`ef3375a0` permite `--provider=local` para diagnósticos específicos con
+un entorno explícito en vivo. El valor predeterminado sigue siendo
+skeleton. El ejecutor registra el proveedor y lo usa en la comprobación
+previa y ambas fases en vivo. Pasaron las 69 pruebas de compatibilidad
+y las selecciones exactas sin clúster de 14 casos de reinicio. Se exige
+un reinicio real del nodo y la comprobación original de datos o limpieza
+para acreditar cada caso.
+
+### Cambios pendientes de verificación en vivo
+
+Para 702, `0dd14435` aplica los límites heredados a los contenedores.
+Para 809, 814, 824 y 827, `ac1c23eb` configura los controladores de CPU
+y memoria del grupo padre. Las 32 pruebas específicas usaron controles
+locales. Verifique la delegación de escritura en cgroup v2 y conserve
+822 como control sin límites. Repita 2562 con `b1ef1725` después de
+los 123 segundos de espera del volumen.
+
+Para el caso 500 de escala DNS, `f1b3071b` indexa la titularidad de las
+IP de Service. Una muestra local de depuración de 16 asignaciones y
+comprobaciones de escritura con 10.000 Services existentes tardó
+2,22 segundos antes y 40,54 ms después. Pasaron 52 pruebas específicas
+y la prueba de memoria existente necesitaba su propio entorno.
+El caso en vivo de 10.000 Services sigue abierto.
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `5ae348ce` | `a4884f40eae9284a08d6a03a9df1750784cf2571` | `6195784f22e04a9a73f2721b9bf5fdde7c9f56122dc9e89e4b50e803f6afb599` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| PGO 5ae348ce | `/var/tmp/lk13a-5ae348ce.7R3sz4f9/CONTENTS.sha256` | `0d7877ca8ad9db1e9d535e2b124d8a107efb2e3c8011d2d4560e68d289a997c3` |
+| 537,538,539,540,541,542,543,545,546,547,548 4cdf2821 | `/var/tmp/lk-envfiles.ahNcRIiG/CONTENTS.sha256` | `8e949f9911da68b4dc1dab8c02652125e11ee83e963fa006d71ef2d8b5a43ed0` |
+| 702,809,814,822,824,827 4cdf2821 | `/var/tmp/lkcg.N2bmLVKU/CONTENTS.sha256` | `e499b6843a9fb39d41cc2454ecd376d121252f9fef1655a21be77220902708b4` |
+| MAP 1188,1189,1190,1196,1237 18245ff7 | `/var/tmp/lk-expand.VtCSd2yt/CONTENTS.sha256` | `f960e92812f8ae78743afcee05f0540f92a73f87a197140ce13acd41797a7f85` |
+| 2241 4cdf2821 | `/var/tmp/lk2241.mSe3TPYn/CONTENTS.sha256` | `00acb89cb7f6f2d1eac9be7ed2d9100f534126b1a9ef92ad2e4db146eb7d981d` |
+| 2562 4cdf2821 | `/var/tmp/lk-2562.tkDKxh3j/CONTENTS.sha256` | `e9527d1f0b004d3d9049bf56495882ff72be8c3a34951d508c45e8495fac7d7e` |
+| 1036 evidence only | `/var/tmp/lkforce.bep7R7CX/CONTENTS.sha256` | `ff2e5dbd2c75fe16215801021fbff64f0ada4406db52a66e182a465ecf268cfe` |
+
+### Punto de control
+
+**1.172 candidatos distintos de litek8s, 1.392 exclusiones y 180 casos abiertos.**
+De los 424 éxitos de la campaña, 113 coinciden con los 861
+[éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
+casos iniciales, 205 tienen éxitos nuevos y 1.392 una decisión de alcance.
+Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
+
+| Ruta | Con éxito | Sin éxito | Total |
+| --- | ---: | ---: | ---: |
+| Integrada | 976 | 224 | 1.200 |
+| Ampliada | 196 | 148 | 344 |
+| Subtotal planificado | 1.172 | 372 | 1.544 |
+| Revisión | 0 | 1.200 | 1.200 |
+
+La **siguiente ejecución** comprueba reinicios de nodos, direcciones
+de origen de LoadBalancer, agotamiento de conexiones CSI y límites de Pod.

@@ -3450,7 +3450,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | 1011,1036 4e9e9efb | `/var/tmp/lkforce.bep7R7CX/CONTENTS.sha256` | `ff2e5dbd2c75fe16215801021fbff64f0ada4406db52a66e182a465ecf268cfe` |
 | 1012,1017,1040 4e9e9efb | `/var/tmp/lk-edra.7ybAFhV9/CONTENTS.sha256` | `c73eb270c0b0ba2d4d46a56a9bdb79824043971dfbc2c1c06de4c4a9555da66a` |
 
-### Checkpoint
+### Eighteenth checkpoint
 
 **1,154 distinct litek8s candidates, 1,392 exclusions and 198 open cases.**
 Of 406 campaign passes, 113 overlap the 861 credited
@@ -3465,6 +3465,95 @@ These figures span revisions. No full sweep ran.
 | Planned subtotal | 1,154 | 390 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-**Next run** prioritizes worker restarts, LoadBalancer traffic,
-claim status and CSI capacity. Four P0 failures and five P0 skips
-remain open alongside cases awaiting fixture or assertion checks.
+## 2026-12-29 · Pod limits, environment files and storage recovery
+
+The live runs used the v1.37.3 binary, seed 137003 and one worker on
+three disposable guests. Exit pairs show the driver and live checker.
+A mixed result retains its original exit codes.
+
+### Workloads and storage
+
+| Revision | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| `4cdf2821` | 537–543, 545–548 | All eleven EnvFiles checks passed. Both hooks ran. The missing key blocked startup in 543, both invalid Pods returned 422 and optional keys were omitted. | 0 / 0 |
+| `4cdf2821` | 702, 809, 814, 822, 824, 827 | All six Pods reached Ready with the right QoS. Only the requests-only control 822 passed. The other five lacked child or parent limits. All cgroups drained. | 1 / 1 |
+| `18245ff7` | 1188–1190, 1196, 1237 | All five consumers retained their IDs and mounts without restarts. Three expanded from 1 to 6 GiB. In 1196 allocation reached 4 GiB before capacity. The unlimited control made no expansion calls. | 0 / 0 |
+| `4cdf2821` | 2562 | The attacher returned integer code 8 with a ten-second driver update period. The unattached record omitted attached. The Pod stayed Pending for four minutes without mounting. | 1 / 1 |
+| `4cdf2821` | 2241 | Both workers passed SSH and restart preflight. The provider gate skipped the test before Pod creation. | 0 / 1 |
+
+The EnvFiles observer captured six direct hashes. Init commands, exit
+status and runtime output covered the remaining instances. The two 422
+response bodies were unavailable. The CSI group exited 1 on the first
+fixture check. Five dead sockets passed the identity guard and were
+removed. The unchanged final checks, API drain and teardown exited 0.
+
+### Inline claims on containerd
+
+A read-only review of the [inline claim](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L1613-L1626)
+on `4e9e9efb` verified 9,250 manifest entries. Case 1036 appeared once
+in live JUnit, passed in 41.41 seconds without retry and released its
+device, journal entry, CDI file, sockets, claim and slice. Its namespace
+disappeared before 1011 began. Credit 1036 only for external containerd.
+The mixed run still failed. There is no standalone repeat yet.
+
+### Worker restart selection
+
+Both Kubernetes pins include local in ProvidersWithSSH.
+`ef3375a0` allows `--provider=local` for focused diagnostics with
+an explicit live fixture. The default stays skeleton. The runner
+records the provider and passes it to preflight and both live phases.
+All 69 compatibility tests and exact offline selections of 14 restart
+cases passed. Require an actual worker restart and the original data
+or cleanup assertion for live credit.
+
+### Changes awaiting live verification
+
+For 702, `0dd14435` applies inherited limits to containers. For 809,
+814, 824 and 827, `ac1c23eb` configures the parent CPU and memory
+controllers. The 32 focused tests used local controls. Verify writable
+cgroup v2 delegation and keep 822 as the uncapped control.
+Recheck 2562 with `b1ef1725` after the 123-second volume wait.
+
+For DNS scale case 500, `f1b3071b` indexes Service IP ownership.
+A local debug sample of 16 allocations and commit checks with 10,000
+existing Services took 2.22 seconds before and 40.54 ms after.
+Of the focused tests, 52 passed and the existing memory benchmark
+needed its own fixture. The 10,000-Service live case remains open.
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `5ae348ce` | `a4884f40eae9284a08d6a03a9df1750784cf2571` | `6195784f22e04a9a73f2721b9bf5fdde7c9f56122dc9e89e4b50e803f6afb599` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| PGO 5ae348ce | `/var/tmp/lk13a-5ae348ce.7R3sz4f9/CONTENTS.sha256` | `0d7877ca8ad9db1e9d535e2b124d8a107efb2e3c8011d2d4560e68d289a997c3` |
+| 537,538,539,540,541,542,543,545,546,547,548 4cdf2821 | `/var/tmp/lk-envfiles.ahNcRIiG/CONTENTS.sha256` | `8e949f9911da68b4dc1dab8c02652125e11ee83e963fa006d71ef2d8b5a43ed0` |
+| 702,809,814,822,824,827 4cdf2821 | `/var/tmp/lkcg.N2bmLVKU/CONTENTS.sha256` | `e499b6843a9fb39d41cc2454ecd376d121252f9fef1655a21be77220902708b4` |
+| MAP 1188,1189,1190,1196,1237 18245ff7 | `/var/tmp/lk-expand.VtCSd2yt/CONTENTS.sha256` | `f960e92812f8ae78743afcee05f0540f92a73f87a197140ce13acd41797a7f85` |
+| 2241 4cdf2821 | `/var/tmp/lk2241.mSe3TPYn/CONTENTS.sha256` | `00acb89cb7f6f2d1eac9be7ed2d9100f534126b1a9ef92ad2e4db146eb7d981d` |
+| 2562 4cdf2821 | `/var/tmp/lk-2562.tkDKxh3j/CONTENTS.sha256` | `e9527d1f0b004d3d9049bf56495882ff72be8c3a34951d508c45e8495fac7d7e` |
+| 1036 evidence only | `/var/tmp/lkforce.bep7R7CX/CONTENTS.sha256` | `ff2e5dbd2c75fe16215801021fbff64f0ada4406db52a66e182a465ecf268cfe` |
+
+### Checkpoint
+
+**1,172 distinct litek8s candidates, 1,392 exclusions and 180 open cases.**
+Of 424 campaign passes, 113 overlap the 861 credited
+[historical passes](../../compat/NONCONFORMANCE.md). Of the original
+1,777 cases, 205 have new passes and 1,392 have scope decisions.
+These figures span revisions. No full sweep ran.
+
+| Route | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 976 | 224 | 1,200 |
+| Extended | 196 | 148 | 344 |
+| Planned subtotal | 1,172 | 372 | 1,544 |
+| Review | 0 | 1,200 | 1,200 |
+
+**Next run** checks worker restart, LoadBalancer source addresses,
+CSI attachment exhaustion and Pod limits.
