@@ -2605,6 +2605,50 @@ fn apply_pod_status(api: &ApiState, node: &str, ns: &str, name: &str, uid: &str,
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn dra_preassigned_external_claim_blocks_the_worker_before_sandbox_creation() -> Result<()> {
+        use super::super::{Agent, AgentConfig, podcert_e2e::{FakeRuntime, eventually}, run_local};
+        let root = tempfile::tempdir()?;
+        let mut api = ApiState::open(None, "127.0.0.1:6443".into(), false)?;
+        api.enable_dra_for_test();
+        let api = Arc::new(api);
+        let agent = Agent::new(FakeRuntime::default(), AgentConfig {
+            node_name: "worker".into(), root_dir: root.path().into(), node: json!({"metadata": {"name": "worker"}}),
+            node_ip: "10.0.0.1".into(), devices: Default::default(), enable_csi: false, enable_dra: true,
+            service_dataplane: Default::default(),
+        });
+        tokio::spawn(run_local(api.clone(), agent.clone(), 6443));
+        eventually("worker registration", || api.get_object("", "nodes", "", "worker")).await;
+        api.create_object("resource.k8s.io", "resourceclaims", Some("default"), json!({
+            "metadata": {"name": "card"},
+            "spec": {"devices": {"requests": [{"name": "gpu", "deviceClassName": "gpu.example.com"}]}}
+        }))?;
+        let pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "consumer"},
+            "spec": {"nodeName": "worker", "containers": [{
+                "name": "app", "image": "busybox", "resources": {"claims": [{"name": "gpu"}]}
+            }], "resourceClaims": [{"name": "gpu", "resourceClaimName": "card"}]}
+        }))?;
+        let context = |node: &str, uid: &str| {
+            let request = json!({"name": "consumer", "uid": uid}).to_string();
+            lookup(&api, node, "dra-claim-context", "default", &request, None).0
+        };
+        let uid = util::uid(&pod);
+        assert!(context("other", &uid).is_none());
+        assert!(context("worker", "stale").is_none());
+        assert_eq!(context("worker", &uid), Some(json!({"error": "Pod has no active DRA allocation"})));
+        eventually("DRA preparation failure", || {
+            api.store().list("", "events", Some("default")).0.into_iter().find(|event| {
+                event["reason"] == "FailedPrepareDynamicResources" && event["involvedObject"]["uid"] == uid
+            })
+        }).await;
+        let current = api.get_object("", "pods", "default", "consumer").unwrap();
+        assert_eq!(current["status"]["phase"], "Pending");
+        assert!(agent.runtime().sandboxes.lock().unwrap().is_empty());
+        assert!(agent.runtime().containers.lock().unwrap().is_empty());
+        Ok(())
+    }
+
     #[test]
     fn ephemeral_claim_lookup_requires_the_pod_controller_uid() -> Result<()> {
         use crate::kube::store::ObjectKey;

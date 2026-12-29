@@ -97,9 +97,13 @@ pub(crate) fn validate_pod(pod: &Value, old: Option<&Value>, enabled: bool) -> R
     }
     if !s(pod, "/spec/nodeName").is_empty()
         && !pod_protected(pod)
-        // Only an existing Pod with persisted nil statuses can be assigned
-        // by the scheduler without a reservation and cleanup finalizer.
-        && old.is_none_or(|old| s(old, "/spec/nodeName") != s(pod, "/spec/nodeName") && needs_allocation(old))
+        && match old {
+            // Direct claims always require node preparation. A preassigned
+            // Pod stays Pending without a verified allocation. Templates
+            // require the scheduler to resolve the claim or its nil status.
+            None => entries.iter().any(|entry| s(entry, "/resourceClaimName").is_empty()),
+            Some(old) => s(old, "/spec/nodeName") != s(pod, "/spec/nodeName") && needs_allocation(old),
+        }
     {
         validate_external_binding(pod)?;
     }
@@ -1313,6 +1317,48 @@ mod tests {
     fn schedule(api: &ApiState, name: &str) -> Value {
         super::super::scheduler::schedule(api, "default", name).unwrap();
         api.get_object("", "pods", "default", name).unwrap()
+    }
+
+    #[test]
+    fn dra_preassigned_external_claim_stays_pending_without_reserving_devices() {
+        let api = api(None);
+        setup(&api);
+        create(&api, GROUP, "resourceslices", None, slice("pool", 1, 1, "gpu-0"));
+        let external = claim(&api, "gpu", claim_spec());
+        let preassigned = create(&api, "", "pods", Some("default"), json!({
+            "metadata": {"name": "direct"},
+            "spec": {"nodeName": "node-b", "containers": [{
+                "name": "app", "image": "busybox", "resources": {"claims": [{"name": "gpu"}]}
+            }], "resourceClaims": [{"name": "gpu", "resourceClaimName": "gpu"}]}
+        }));
+        assert_eq!(preassigned["status"]["phase"], "Pending");
+        assert_eq!(schedule(&api, "direct"), preassigned);
+        assert_eq!(api.get_object(GROUP, CLAIMS, "default", "gpu").unwrap(), external);
+        assert!(!pod_protected(&preassigned));
+        assert!(needs_preparation(&preassigned));
+        assert!(node_claims(&api, &preassigned).is_err());
+        assert!(validate_pod(&preassigned, None, false).is_err());
+        let mut mixed = preassigned.clone();
+        mixed["spec"]["resourceClaims"].as_array_mut().unwrap().push(
+            json!({"name": "other", "resourceClaimTemplateName": "card"}),
+        );
+        assert!(validate_pod(&mixed, None, true).is_err());
+        let pending = pod_for(&api, "scheduled", &["gpu"]);
+        let mut assigned = pending.clone();
+        assigned["spec"]["nodeName"] = json!("node-b");
+        assert!(validate_pod(&assigned, Some(&pending), true).is_err());
+
+        // Even an allocation on the same node belongs only to its reserved Pod.
+        let holder = schedule(&api, "scheduled");
+        assert!(node_claims(&api, &holder).is_ok());
+        let mut forged = preassigned.clone();
+        protect_pod(&mut forged);
+        assert!(node_claims(&api, &forged).unwrap_err().contains("not reserved"));
+        api.delete_named("", "pods", "default", "direct").unwrap();
+        api.finish_pod_deletion("node-b", "default", "direct", &util::uid(&preassigned), false, true);
+        assert!(api.get_object("", "pods", "default", "direct").is_none());
+        reconcile_claim(&api, "default", "gpu").unwrap();
+        assert!(node_claims(&api, &holder).is_ok());
     }
 
     #[test]
