@@ -70,7 +70,14 @@ fn format_indexes(set: &BTreeSet<i64>) -> String {
         while iter.peek() == Some(&(end + 1)) {
             end = iter.next().unwrap();
         }
-        parts.push(if start == end { start.to_string() } else { format!("{start}-{end}") });
+        // Kubernetes compresses only runs of at least three indexes.
+        parts.push(if start == end {
+            start.to_string()
+        } else if end == start + 1 {
+            format!("{start},{end}")
+        } else {
+            format!("{start}-{end}")
+        });
     }
     parts.join(",")
 }
@@ -485,6 +492,8 @@ mod tests {
 
     #[test]
     fn formats_index_ranges() {
+        assert_eq!(format_indexes(&BTreeSet::from([0, 1, 3, 4, 5, 7, 8])), "0,1,3-5,7,8");
+        assert_eq!(parse_indexes("0-1"), parse_indexes("0,1"));
         let set: BTreeSet<i64> = [0, 2, 3, 4, 7].into_iter().collect();
         assert_eq!(format_indexes(&set), "0,2-4,7");
         assert_eq!(parse_indexes("0,2-4,7"), set);
@@ -880,7 +889,7 @@ mod tests {
         succeed(&api, &pods[1]);
         reconcile_job(&api);
         assert_eq!(active_pods(&api).iter().map(pod_index).collect::<Vec<_>>(), [Some(0)]);
-        assert_eq!(job(&api)["status"]["completedIndexes"], "1-2");
+        assert_eq!(job(&api)["status"]["completedIndexes"], "1,2");
         succeed(&api, &active_pods(&api)[0]);
         reconcile_job(&api);
         let j = job(&api);
@@ -991,7 +1000,7 @@ mod tests {
         assert_eq!(condition_of(&j, "SuccessCriteriaMet"), Some(("True".into(), "SuccessPolicy".into())));
         // Index 0 was still running and is stopped.
         assert!(active_pods(&api).is_empty());
-        assert_eq!(j["status"]["completedIndexes"], "1-2");
+        assert_eq!(j["status"]["completedIndexes"], "1,2");
     }
 
     #[test]
