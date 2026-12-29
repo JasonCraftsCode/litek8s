@@ -2,10 +2,12 @@
 //! the same definitions for discovery and the model request. Native worker
 //! images need their own external capture and host qualification.
 mod cases;
+pub mod connected;
 pub mod goose;
 mod measurement;
 mod native;
 pub mod pi;
+pub mod provider;
 pub mod rig;
 pub mod worker;
 pub mod workspace;
@@ -76,7 +78,7 @@ impl Tool {
         })
     }
 
-    fn validate(&self, args: &Value) -> Result<()> {
+    pub(crate) fn validate(&self, args: &Value) -> Result<()> {
         let fields = args.as_object().context("invalid_arguments")?;
         let required = self.input_schema["required"]
             .as_array()
@@ -195,7 +197,7 @@ impl Catalog {
         })
     }
 
-    fn verify(&self, plan: &Plan) -> Result<()> {
+    pub(crate) fn verify_schemas(&self) -> Result<()> {
         let mut names = BTreeSet::new();
         for tool in &self.tools {
             let properties = &tool.input_schema["properties"];
@@ -208,6 +210,11 @@ impl Catalog {
                 "invalid_schema"
             );
         }
+        Ok(())
+    }
+
+    fn verify(&self, plan: &Plan) -> Result<()> {
+        self.verify_schemas()?;
         ensure!(
             self.scope == digest(&plan.binding)?
                 && plan.profile == Profile::Review
