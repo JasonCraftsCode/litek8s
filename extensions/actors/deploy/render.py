@@ -156,6 +156,41 @@ def bridge_peer(site):
     return {"ipBlock": {"cidr": site["placement"]["bridge"].split(":")[0] + "/32"}}
 
 
+def review(site):
+    selection = site["review"]
+    require(isinstance(selection, dict) and set(selection) ==
+            {"requester", "owner", "image", "harness", "tools", "snapshot", "modelAddress"},
+            "invalid review profile")
+    require(selection["image"] == site["placement"]["image"]
+            and selection["harness"] in ("rig@1", "pi@1")
+            and all(isinstance(selection[k], str) and re.fullmatch(r"user/[A-Za-z0-9._-]{1,128}", selection[k])
+                    for k in ("requester", "owner")), "invalid adapter or subject")
+    tools = selection["tools"]
+    require(isinstance(tools, list) and all(t in ("read_file", "propose_patch", "request_test") for t in tools)
+            and len(set(tools)) == len(tools)
+            and ("request_test" not in tools or "propose_patch" in tools), "invalid review tools")
+    snapshot = selection["snapshot"]
+    require(isinstance(snapshot, dict) and set(snapshot) == {"files", "editable"}
+            and isinstance(snapshot["files"], dict) and len(snapshot["files"]) == 2
+            and snapshot["editable"] in snapshot["files"], "invalid snapshot")
+    for name, content in snapshot["files"].items():
+        require(len(name) <= 256 and all(re.fullmatch(r"[A-Za-z0-9_.-]+", part) and part not in (".", "..", ".git")
+                                        for part in name.split("/"))
+                and isinstance(content, str) and "\0" not in content
+                and len(json.dumps(content, ensure_ascii=False).encode()) <= 4096, "invalid snapshot file")
+    address = selection["modelAddress"]
+    require(isinstance(address, str) and re.fullmatch(r"[0-9.]+:[1-9][0-9]{3,4}", address),
+            "private IPv4 model endpoint required")
+    ip, port = address.split(":")
+    require(any(ipaddress.IPv4Address(ip) in ipaddress.ip_network(block)
+                for block in ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"])
+            and 1024 <= int(port) <= 65535 and int(port) not in (1053, 6443, 9443, 19444)
+            and not 30000 <= int(port) <= 32767 and address != site["placement"]["bridge"], "invalid model route")
+    config = dict(selection)
+    config["model"] = endpoint(config.pop("modelAddress"), "model")
+    return config, egress(int(port), {"ipBlock": {"cidr": ip + "/32"}})
+
+
 def management(site, internal):
     yield namespace(SYSTEM)
     config = {"tlsConfig": TLS + "/server.json", "tenant": site["tenant"],
@@ -191,6 +226,9 @@ def management(site, internal):
             dns_egress(), egress(8443, source(STOCK, "inventory")),
             egress(443, {"ipBlock": {"cidr": "10.43.0.1/32"}}), egress(6443, bridge_peer(site)),
         ]
+        if "review" in site:
+            config["execution"]["review"], route = review(site)
+            net["spec"]["egress"].append(route)
     yield net
     yield service("coordinator", SYSTEM, "actors", 8443)
     yield from application(site, "coordinator", config, persistent=True, internal=internal)
@@ -293,7 +331,7 @@ def supervisor(site):
 def render(site, profile):
     require(type(site) is dict and not set(site) - {
         "tenant", "image", "gatewayImage", "encryptedStorageClass", "writerGeneration", "placement", "existingBridge",
-        "oversight", "executionMcp"
+        "oversight", "executionMcp", "review"
     }, "unknown site settings")
     require(site["tenant"] == "shop-8", "only the shop-8 trial catalog is installed")
     pinned(site["image"])

@@ -80,6 +80,31 @@ class Deployment(unittest.TestCase):
         self.assertEqual(objects["PersistentVolumeClaim", "actors-coordinator"]["spec"]["accessModes"],
                          ["ReadWriteOnce"])
 
+    def test_private_review_model_route_never_reaches_workers_or_gateway(self):
+        cfg = self.site["review"] = dict(
+            requester="user/ana", owner="user/mira", image=self.site["placement"]["image"],
+            harness="rig@1", tools=["read_file", "propose_patch", "request_test"],
+            snapshot={"files": {"src/lib.rs": "source text", "Cargo.toml": "manifest"}, "editable": "src/lib.rs"},
+            modelAddress="10.42.0.1:19447")
+        rendered = index(render(self.site, "trusted-http"))
+        config = json.loads(rendered["ConfigMap", "actors-coordinator"]["data"]["config.json"])
+        self.assertEqual(config["execution"]["review"]["model"]["url"], "https://10.42.0.1:19447")
+        policy = rendered["NetworkPolicy", "actors-coordinator"]["spec"]["egress"][-1]
+        self.assertEqual(policy, {"ports": [{"port": 19447, "protocol": "TCP"}],
+                                  "to": [{"ipBlock": {"cidr": "10.42.0.1/32"}}]})
+        for (_, name), obj in rendered.items():
+            if name != "actors-coordinator":
+                self.assertNotIn("19447", json.dumps(obj))
+                self.assertNotIn("source text", json.dumps(obj))
+        self.assertNotIn("source text", json.dumps(render(self.site, "management")))
+        for key, value in [("tools", ["shell"]), ("tools", ["request_test"]), ("harness", "goose@1"),
+                           ("image", self.site["image"]), ("modelAddress", "8.8.8.8:9444"),
+                           ("modelAddress", "10.42.0.1:6443"), ("modelAddress", "https://private:8443"),
+                           ("snapshot", dict(cfg["snapshot"], files={"../lib": "data", "src/lib.rs": "text"}))]:
+            changed = dict(self.site, review=dict(cfg, **{key: value}))
+            with self.assertRaises(ValueError):
+                render(changed, "trusted-http")
+
     def test_component_scoping(self):
         site = render(self.site, "trusted-http")
         stock = render(self.site, "inventory")
