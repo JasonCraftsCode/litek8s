@@ -55,6 +55,19 @@ class RegressionReview(unittest.TestCase):
             self.assertEqual(rows[i]["ci_passed"], 23)
             self.assertIn(rows[i]["state"], ("open", "candidate"))
 
+    def test_native_publication_and_stale_binds_have_specific_guards(self):
+        rows = review.review()
+        for i in (2564, 2566, 2574, 2575, 2578, 2580, 2584):
+            self.assertEqual(rows[i]["state"], "capability")
+            self.assertIn("NFS", rows[i]["reason"])
+        for i in (1875, 2072, 2296):
+            self.assertEqual(rows[i]["state"], "fixture")
+            self.assertIn("crictl", rows[i]["reason"])
+        # PV availability needs no client mount. Ordinary subpath reads and
+        # liveness restarts need neither crictl nor an induced stale bind.
+        for i in (2577, 2075, 2081, 2306):
+            self.assertIn(rows[i]["state"], ("open", "candidate"))
+
     def test_node_prerequisites_preserve_outcomes_and_negative_controls(self):
         rows = review.review()
         for i in (99, 429, 549, 553, 559, 911, 912, 932, 1078, 1083, 1150):
