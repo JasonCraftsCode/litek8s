@@ -69,6 +69,19 @@ struct Mount {
 }
 
 impl Mount {
+    fn check_republish(&self, journal: &[Mount], target: &Path) -> Result<()> {
+        ensure!(
+            Path::new(&self.target) == target && journal.iter().any(|old| {
+                old.target == self.target && !old.unpublished && old.pv_uid == self.pv_uid
+                    && old.same_publication(self)
+            }),
+            "CSI publication changed before refresh"
+        );
+        #[cfg(target_os = "linux")]
+        subpath::ensure_published(target)?;
+        Ok(())
+    }
+
     fn same_publication(&self, other: &Self) -> bool {
         self.pod == other.pod
             && self.driver == other.driver
@@ -191,6 +204,17 @@ impl NodeVolumes {
         inputs: &Value,
         readonly: bool,
     ) -> Result<PathBuf> {
+        self.publish_persistent(pod, pv, inputs, readonly, None).await
+    }
+
+    pub(super) async fn publish_persistent(
+        &self,
+        pod: &Value,
+        pv: &Value,
+        inputs: &Value,
+        readonly: bool,
+        refresh: Option<&Path>,
+    ) -> Result<PathBuf> {
         ensure!(
             self.enabled_by_server.load(Ordering::Acquire),
             "CSI is disabled on the API server"
@@ -253,6 +277,7 @@ impl NodeVolumes {
                         && mount.id == intent.id
                 })
             });
+        ensure!(refresh.is_none() || (!block && recorded.is_some()), "CSI refresh requires an existing filesystem");
         let target = if let Some(path) = recorded {
             path.clone()
         } else if let Some(legacy) = journal
@@ -277,13 +302,18 @@ impl NodeVolumes {
             standard
         };
         intent.target = path_str(&target)?.into();
-        if !block {
-            checked_dir(&self.kubelet, &target)?;
-        }
-        if driver.stage {
-            checked_dir(&self.kubelet, &staging)?;
-        }
-        let fresh = self.record_mount(journal, &intent)?;
+        let fresh = if let Some(path) = refresh {
+            intent.check_republish(&journal, path)?;
+            false
+        } else {
+            if !block {
+                checked_dir(&self.kubelet, &target)?;
+            }
+            if driver.stage {
+                checked_dir(&self.kubelet, &staging)?;
+            }
+            self.record_mount(journal, &intent)?
+        };
 
         if block {
             self.check_block_target(&target)?;
@@ -291,7 +321,7 @@ impl NodeVolumes {
         let mut context = string_map(pv.pointer("/spec/csi/volumeAttributes"));
         context.remove(SERVICE_ACCOUNT_TOKENS);
         let publish_context = string_map(inputs.pointer("/publishContext"));
-        if driver.stage {
+        if driver.stage && refresh.is_none() {
             let staged = rpc::<wire::Empty>(
                 &driver.client,
                 "/csi.v1.Node/NodeStageVolume",
@@ -333,6 +363,9 @@ impl NodeVolumes {
         if block {
             super::runtime::block_device_metadata(&target)?;
             block::pin(&target).await?;
+        } else if refresh.is_some() {
+            #[cfg(target_os = "linux")]
+            subpath::ensure_published(&target)?;
         } else {
             // Verify the opened root in the calling thread's mount namespace.
             #[cfg(target_os = "linux")]

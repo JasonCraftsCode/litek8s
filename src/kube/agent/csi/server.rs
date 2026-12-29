@@ -168,6 +168,9 @@ fn publish_inputs(
 ) -> Value {
     let Some(driver) = driver else { return inputs };
     let spec = &driver["spec"];
+    if spec["requiresRepublish"] == true && !util::is_deleting(driver) {
+        inputs["requiresRepublish"] = json!(true);
+    }
     let Ok(requests) = crate::kube::validation::csi_token_requests(spec) else {
         return json!({"error":"invalid CSI driver token requests"});
     };
@@ -470,11 +473,13 @@ mod tests {
         assert!(context(&selected).get("serviceAccountTokens").is_none());
         let mut driver = api.get_object(csi::GROUP, "csidrivers", "", "test.csi").unwrap();
         driver["spec"]["tokenRequests"] = json!([{}, {"audience":"storage", "expirationSeconds":600}]);
+        driver["spec"]["requiresRepublish"] = json!(true);
         api.update_object(csi::GROUP, "csidrivers", driver)?;
         assert!(context(&selected)["error"].is_string(), "missing account or node must block publish");
         api.create_object("", "nodes", None, json!({"metadata":{"name":"work"}}))?;
         let account = api.create_object("", "serviceaccounts", Some("default"), json!({"metadata":{"name":"reader"}}))?;
         let inputs = context(&selected);
+        assert_eq!(inputs["requiresRepublish"], true);
         assert_eq!(inputs["tokensInSecrets"], false);
         let tokens: Value = serde_json::from_str(inputs["serviceAccountTokens"].as_str().unwrap())?;
         assert_eq!(tokens.as_object().unwrap().len(), 2);
@@ -587,9 +592,11 @@ mod tests {
         }
         let mut updated = api.get_object(csi::GROUP, "csidrivers", "", driver).unwrap();
         updated["spec"]["tokenRequests"] = json!([{"audience":"inline"}]);
+        updated["spec"]["requiresRepublish"] = json!(true);
         updated["spec"]["serviceAccountTokenInSecrets"] = json!(true);
         api.update_object(csi::GROUP, "csidrivers", updated)?;
         let credentials = context();
+        assert_eq!(credentials["requiresRepublish"], true);
         assert_eq!(credentials["tokensInSecrets"], true);
         assert!(credentials["serviceAccountTokens"].is_string());
         assert_eq!(credentials["publishSecrets"]["key"], "scoped");

@@ -453,6 +453,13 @@ which drivers may log. Keep driver logs private and restrict who can
 change CSIDriver objects. Neither stage requests nor the mount journal
 receive these tokens. Raw block volumes do not request them.
 
+For long-running workloads, set `spec.requiresRepublish: true` before
+mounting the volume. The node requests fresh publish inputs about
+once a minute, including new tokens if requested. Failed refreshes
+retry after ten seconds and leave the existing mount in place. The
+driver must update credentials without replacing the live mount.
+If the driver or API remains unavailable, credentials can expire.
+
 For a bound CSI volume, the built-in scheduler prefers a node where the
 driver is registered. If none is eligible, a Pod can be assigned while
 registration is pending. To require registration before placement, set

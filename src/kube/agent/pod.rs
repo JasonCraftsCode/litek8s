@@ -4042,10 +4042,24 @@ impl<R: PodRuntime> Worker<R> {
         }
     }
 
-    /// Renew service-account tokens and Pod certificates on their own schedules.
+    /// Renew CSI publications, service-account tokens and Pod certificates independently.
     async fn refresh_projections(&mut self) {
-        if self.volumes.is_none() {
-            return;
+        let deleting = self.deleting();
+        let Some(volumes) = self.volumes.as_mut() else { return };
+        if !deleting {
+            for (name, volume) in volumes {
+                let Prepared::Csi { republish_at: Some(mut due), .. } = *volume else { continue };
+                if due <= Instant::now() {
+                    let next = self.agent.republish_csi(&self.pod, name, volume).await
+                        .unwrap_or_else(|_| Some(Instant::now() + Duration::from_secs(10)));
+                    if let Prepared::Csi { republish_at, .. } = volume {
+                        *republish_at = next;
+                    }
+                    let Some(next) = next else { continue };
+                    due = next;
+                }
+                self.wake_at = Some(self.wake_at.map_or(due, |other| other.min(due)));
+            }
         }
         let now = chrono::Utc::now().timestamp();
         if let Some(due) = self.agent.refresh_tokens(&self.pod, &self.dir, &self.node, now).await {
@@ -6223,6 +6237,38 @@ mod tests {
             "metadata": {"uid": "pod-1", "name": "job", "namespace": "app"},
             "spec": {"restartPolicy": "Always", "containers": [{"name": "app", "image": "cached:test"}]},
         })
+    }
+
+    #[tokio::test]
+    async fn csi_republish_obeys_deadlines_and_stops_on_deletion() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut worker = new_worker(lifecycle_agent(root.path()), lifecycle_pod(), tx);
+        let now = Instant::now();
+        let volume = |republish_at| Prepared::Csi {
+            path: root.path().into(), claim: None, read_only: false, republish_at,
+        };
+        worker.volumes = Some(HashMap::from([
+            ("once".into(), volume(None)),
+            ("later".into(), volume(Some(now + Duration::from_secs(60)))),
+            ("due".into(), volume(Some(now))),
+        ]));
+        // No driver is available. Retain the live mount and retry only
+        // the due publication without waiting for an unrelated Pod event.
+        worker.wake_at = None;
+        worker.refresh_projections().await;
+        let retry = worker.wake_at.unwrap();
+        assert!(retry >= now + Duration::from_secs(10));
+        assert!(retry <= Instant::now() + Duration::from_secs(10));
+        let volumes = worker.volumes.as_ref().unwrap();
+        assert!(matches!(volumes["once"], Prepared::Csi { republish_at: None, .. }));
+        assert!(matches!(volumes["due"], Prepared::Csi { republish_at: Some(t), .. } if t == retry));
+        assert!(matches!(volumes["later"], Prepared::Csi { republish_at: Some(t), .. } if t == now + Duration::from_secs(60)));
+        worker.pod["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+        worker.wake_at = None;
+        worker.refresh_projections().await;
+        assert!(worker.wake_at.is_none());
+        Ok(())
     }
 
     fn admission_agent(root: &Path) -> Arc<Agent<FakeRuntime>> {

@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use serde_json::Value;
+use tokio::time::{Duration, Instant};
 
 use super::{Agent, ImagePullPolicy, pull_secrets};
 use super::runtime::{BlockDeviceSpec, LABEL_POD_UID, MountSpec, PodRuntime};
@@ -48,12 +49,17 @@ pub(crate) enum Prepared {
         path: PathBuf,
         read_only: bool,
         claim: Option<ClaimMount>,
+        republish_at: Option<Instant>,
     },
     CsiBlock {
         path: PathBuf,
         read_only: bool,
         claim: Option<ClaimMount>,
     },
+}
+
+fn next_republish(inputs: &Value) -> Option<Instant> {
+    (inputs["requiresRepublish"] == true).then(|| Instant::now() + Duration::from_secs(60))
 }
 
 pub(super) fn block_devices(
@@ -606,6 +612,55 @@ impl<R: PodRuntime> Agent<R> {
         Ok(())
     }
 
+    async fn csi_inputs(&self, pod: &Value, name: &str, claim: Option<&ClaimMount>) -> Result<Value, String> {
+        let mut request = serde_json::json!({"pod": s(pod, "/metadata/name"), "uid": util::uid(pod)});
+        let resource = if let Some(binding) = claim {
+            let (driver, handle) = binding.csi_source.as_ref().ok_or("missing CSI identity")?;
+            request["claim"] = Value::String(binding.name.clone());
+            request["claimUid"] = Value::String(binding.claim_uid.clone());
+            request["volumeUid"] = Value::String(binding.pv_uid.clone());
+            request["driver"] = Value::String(driver.clone());
+            request["volumeHandle"] = Value::String(handle.clone());
+            "csi-volume-context"
+        } else {
+            request["volume"] = Value::String(name.to_owned());
+            "csi-inline-volume-context"
+        };
+        let inputs = self.lookup(resource, s(pod, "/metadata/namespace"), &request.to_string()).await?
+            .ok_or("CSI volume is unavailable for this Pod")?;
+        if let Some(error) = inputs["error"].as_str() {
+            return Err(error.to_owned());
+        }
+        Ok(inputs)
+    }
+
+    // Renew only the existing publication. Never adopt a replacement PVC
+    // or re-run volume setup for unrelated mounts in a running container.
+    pub(super) async fn republish_csi(
+        &self, pod: &Value, name: &str, prepared: &Prepared,
+    ) -> Result<Option<Instant>, String> {
+        let Prepared::Csi { path, claim, read_only, .. } = prepared else { return Ok(None) };
+        let node = self.csi.as_ref().ok_or("CSI is disabled on this node")?;
+        let inputs = self.csi_inputs(pod, name, claim.as_ref()).await?;
+        let Some(next) = next_republish(&inputs) else { return Ok(None) };
+        if let Some(binding) = claim {
+            let (pvc, pv) = self.claim_volume(pod, &binding.name).await?;
+            self.validate_csi_binding(s(pod, "/metadata/namespace"), &binding.name, &pvc, &pv).await?;
+            if binding.claim_uid != util::uid(&pvc) || binding.pv_uid != util::uid(&pv)
+                || (binding.read_only || pv["spec"]["csi"]["readOnly"] == true) != *read_only
+            {
+                return Err("CSI volume changed before refresh".into());
+            }
+            node.publish_persistent(pod, &pv, &inputs, *read_only, Some(path)).await.map_err(|e| e.to_string())?;
+        } else {
+            let source = pod["spec"]["volumes"].as_array().into_iter().flatten()
+                .find(|v| s(v, "/name") == name).and_then(|v| v.get("csi"))
+                .ok_or("missing inline CSI source")?;
+            node.publish_inline_at(pod, name, source, &inputs, Some(path)).await.map_err(|e| e.to_string())?;
+        }
+        Ok(Some(next))
+    }
+
     async fn prepare_claim_volume(&self, pod: &Value, volume: &Value, claim: &str, microvm: bool) -> Result<Prepared, String> {
         let ns = s(pod, "/metadata/namespace");
         let uid = s(pod, "/metadata/uid");
@@ -633,14 +688,7 @@ impl<R: PodRuntime> Agent<R> {
             binding.csi_source = Some((s(&pv_obj, "/spec/csi/driver").into(), s(&pv_obj, "/spec/csi/volumeHandle").into()));
             let csi = self.csi.as_ref().ok_or("CSI is disabled on this node")?;
             let read_only = read_only || pv_obj.pointer("/spec/csi/readOnly").and_then(Value::as_bool) == Some(true);
-            let request = serde_json::json!({
-                "pod": s(pod, "/metadata/name"), "uid": uid,
-                "claim": claim, "claimUid": util::uid(&pvc),
-                "volumeUid": util::uid(&pv_obj),
-                "driver": s(&pv_obj, "/spec/csi/driver"),
-                "volumeHandle": s(&pv_obj, "/spec/csi/volumeHandle"),
-            });
-            let inputs = self.lookup("csi-volume-context", ns, &request.to_string()).await?.ok_or("CSI volume is unavailable for this pod")?;
+            let inputs = self.csi_inputs(pod, s(volume, "/name"), Some(&binding)).await?;
             let path = csi.publish(pod, &pv_obj, &inputs, read_only).await.map_err(|e| e.to_string())?;
             let prepared = if block {
                 Prepared::CsiBlock { path, read_only, claim: Some(binding) }
@@ -654,7 +702,7 @@ impl<R: PodRuntime> Agent<R> {
                         capacity: capacity.map(|c| c as u64),
                     },
                 );
-                Prepared::Csi { path, read_only, claim: Some(binding) }
+                Prepared::Csi { path, read_only, claim: Some(binding), republish_at: next_republish(&inputs) }
             };
             return Ok(prepared);
         }
@@ -784,12 +832,10 @@ impl<R: PodRuntime> Agent<R> {
                     Prepared::Named { volume, fresh: false, claim: None, read_only }
                 } else {
                     let csi = self.csi.as_ref().ok_or("CSI is disabled on this node")?;
-                    let request = serde_json::json!({"pod": s(pod, "/metadata/name"), "uid": uid, "volume": name});
-                    let inputs = self.lookup("csi-inline-volume-context", ns, &request.to_string()).await?
-                        .ok_or("inline CSI volume is unavailable for this Pod")?;
+                    let inputs = self.csi_inputs(pod, &name, None).await?;
                     let path = csi.publish_inline(pod, &name, source, &inputs).await.map_err(|e| e.to_string())?;
                     let read_only = source.get("readOnly").and_then(Value::as_bool) == Some(true);
-                    Prepared::Csi { path, read_only, claim: None }
+                    Prepared::Csi { path, read_only, claim: None, republish_at: next_republish(&inputs) }
                 }
             } else if let Some(path) = volume.pointer("/hostPath/path").and_then(Value::as_str) {
                 // Where containers see this host's files (crun): the
@@ -1328,6 +1374,7 @@ mod tests {
                     path: "/kubelet/mount".into(),
                     read_only: false,
                     claim: None,
+                    republish_at: None,
                 },
             ),
         ]);

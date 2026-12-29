@@ -170,6 +170,34 @@ async fn csi_tokens_reach_only_the_selected_publish_field() -> Result<()> {
         assert_eq!(publish.secrets.get(key).map(String::as_str), secrets.then_some("minted"));
         assert_eq!(publish.context.get(key).map(String::as_str), (!secrets).then_some("minted"));
         assert!(!std::fs::read_to_string(&node.journal)?.contains("minted"));
+
+        let before = std::fs::read(&node.journal)?;
+        let target = Path::new(&publish.target);
+        let refreshed = json!({"serviceAccountTokens":"renewed", "tokensInSecrets":true});
+        let renewal = node.publish_persistent(&pod, &pv, &refreshed, false, Some(target)).await;
+        // The socket recorder deliberately does not mount anything. Linux
+        // must reject a vanished mount before sending fresh credentials.
+        #[cfg(target_os = "linux")]
+        assert!(format!("{:#}", renewal.unwrap_err()).contains("CSI publish mount is missing"));
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(renewal?, target);
+            let (method, body) = driver.calls.try_recv()?;
+            assert_eq!(method, "NodePublishVolume");
+            let request = wire::Publish::decode(body)?;
+            assert_eq!(request.secrets[key], "renewed");
+            assert!(!request.context.contains_key(key));
+        }
+        assert_eq!(std::fs::read(&node.journal)?, before);
+        let mut changed = pv.clone();
+        changed["metadata"]["uid"] = json!("replacement");
+        assert!(node.publish_persistent(&pod, &changed, &refreshed, false, Some(target)).await.is_err());
+        let mut journal = node.load()?;
+        journal[0].unpublished = true;
+        node.save(&journal)?;
+        assert!(node.publish_persistent(&pod, &pv, &refreshed, false, Some(target)).await.is_err());
+        assert!(node.load()?[0].unpublished);
+        assert!(driver.calls.is_empty());
     }
     Ok(())
 }

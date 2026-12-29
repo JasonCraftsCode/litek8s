@@ -10,6 +10,17 @@ impl NodeVolumes {
         source: &Value,
         inputs: &Value,
     ) -> Result<PathBuf> {
+        self.publish_inline_at(pod, name, source, inputs, None).await
+    }
+
+    pub(in crate::kube::agent) async fn publish_inline_at(
+        &self,
+        pod: &Value,
+        name: &str,
+        source: &Value,
+        inputs: &Value,
+        refresh: Option<&Path>,
+    ) -> Result<PathBuf> {
         ensure!(
             self.enabled_by_server.load(Ordering::Acquire),
             "CSI is disabled on the API server"
@@ -42,7 +53,6 @@ impl NodeVolumes {
             .join("volumes/kubernetes.io~csi")
             .join(format!("inline~{name}"))
             .join("mount");
-        checked_dir(&self.kubelet, &target)?;
         let intent = Mount {
             pod: uid.into(),
             driver: driver_name.into(),
@@ -54,7 +64,12 @@ impl NodeVolumes {
             block_pv: None,
             pv_uid: None,
         };
-        self.record_mount(self.load()?, &intent)?;
+        if let Some(path) = refresh {
+            intent.check_republish(&self.load()?, path)?;
+        } else {
+            checked_dir(&self.kubelet, &target)?;
+            self.record_mount(self.load()?, &intent)?;
+        }
 
         let mut context = string_map(source.get("volumeAttributes"));
         add_pod_context(&mut context, pod, inputs, "true");
@@ -84,7 +99,11 @@ impl NodeVolumes {
         )
         .await?;
         #[cfg(target_os = "linux")]
-        subpath::finish_publish(&target, driver.filesystem_group(pod, inputs, source["readOnly"] == true)?, _operation).await?;
+        if refresh.is_some() {
+            subpath::ensure_published(&target)?;
+        } else {
+            subpath::finish_publish(&target, driver.filesystem_group(pod, inputs, source["readOnly"] == true)?, _operation).await?;
+        }
         Ok(target)
     }
 }

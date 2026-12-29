@@ -255,6 +255,14 @@ restringe la modificación de objetos CSIDriver. Estos tokens no se envían
 en la preparación ni se guardan en el registro local de montajes. Los
 volúmenes de bloques sin formato no los solicitan.
 
+Para cargas de larga duración, configura `spec.requiresRepublish: true`
+antes de montar el volumen. El nodo solicita datos nuevos de publicación
+aproximadamente cada minuto, incluidos tokens nuevos si se solicitaron.
+Si falla la actualización, se reintenta tras diez segundos y se conserva
+el montaje. El controlador debe actualizar las credenciales sin sustituir
+el montaje activo. Las credenciales pueden caducar si el controlador o
+la API siguen sin estar disponibles.
+
 Para un volumen CSI vinculado, el planificador integrado prefiere un nodo
 donde el controlador esté registrado. Si ninguno es apto, el Pod puede
 asignarse mientras se espera el registro. Para exigir el registro antes
