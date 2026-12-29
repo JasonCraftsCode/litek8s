@@ -8112,6 +8112,24 @@ impl ApiState {
                     super::podsecurity::keep_annotations(obj, old);
                 }
             }
+            ("networking.k8s.io", "Ingress") if old.is_none()
+                && obj["spec"]["ingressClassName"].is_null()
+                && obj["metadata"]["annotations"].get("kubernetes.io/ingress.class").is_none()
+                && (obj["spec"].is_object() || obj["spec"].is_null()) =>
+            {
+                // DefaultIngressClass picks the newest default, preferring
+                // the lexically first name for equal creation timestamps.
+                use super::controllers::util::s;
+                let class = self.store.values("networking.k8s.io", "ingressclasses", None).0
+                    .filter(|c| c["metadata"]["annotations"]["ingressclass.kubernetes.io/is-default-class"] == "true")
+                    .max_by(|a, b| {
+                        s(a, "/metadata/creationTimestamp").cmp(s(b, "/metadata/creationTimestamp"))
+                            .then_with(|| s(b, "/metadata/name").cmp(s(a, "/metadata/name")))
+                    });
+                if let Some(class) = class {
+                    obj["spec"]["ingressClassName"] = json!(name_of(&class));
+                }
+            }
             ("storage.k8s.io", "StorageClass") => {
                 // The CSI sidecar copies the class policy onto each dynamically
                 // provisioned PV. Static PVs have a separate retention policy.
@@ -12147,6 +12165,39 @@ mod tests {
         );
         assert!(is_writer_probe(WRITER_READY_PATH, &hyper::HeaderMap::new()));
         assert!(!is_writer_probe("/readyz", &hyper::HeaderMap::new()));
+    }
+
+    #[test]
+    fn default_ingress_class_is_create_only_with_newest_then_lowest_name() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let group = "networking.k8s.io";
+        let create = |name: &str| api.create_object(group, "ingresses", Some("default"),
+            json!({"metadata":{"name":name},"spec":{}}));
+        let original = create("none")?;
+        assert!(original["spec"]["ingressClassName"].is_null());
+        let class = |name: &str, timestamp: &str| {
+            api.store.create(ObjectKey::new(group, "ingressclasses", "", name), json!({
+                "metadata":{"name":name, "creationTimestamp":timestamp,
+                    "annotations":{"ingressclass.kubernetes.io/is-default-class":"true"}},
+                "spec":{"controller":"example.com/ingress"}
+            }))
+        };
+        class("a", "2026-01-01T00:00:00Z").unwrap();
+        assert_eq!(create("one")?["spec"]["ingressClassName"], "a");
+        class("c", "2026-01-02T00:00:00Z").unwrap();
+        class("b", "2026-01-02T00:00:00Z").unwrap();
+        assert_eq!(create("many")?["spec"]["ingressClassName"], "b");
+        let updated = api.update_object(group, "ingresses", original)?;
+        assert!(updated["spec"]["ingressClassName"].is_null());
+        let explicit = api.create_object(group, "ingresses", Some("default"), json!({
+            "metadata":{"name":"explicit"}, "spec":{"ingressClassName":"custom"}
+        }))?;
+        assert_eq!(explicit["spec"]["ingressClassName"], "custom");
+        let legacy = api.create_object(group, "ingresses", Some("default"), json!({
+            "metadata":{"name":"legacy","annotations":{"kubernetes.io/ingress.class":""}}, "spec":{}
+        }))?;
+        assert!(legacy["spec"]["ingressClassName"].is_null());
+        Ok(())
     }
 
     #[test]
