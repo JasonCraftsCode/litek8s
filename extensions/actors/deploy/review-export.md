@@ -15,7 +15,7 @@ jq --slurpfile stock stock.json '.review += $stock[0]' site.json > site-with-sto
 
 The connector creates a disposable bare Git repository from the fixed stock fixture and reads only `src/lib.rs` and `Cargo.toml` through the Git adapter. It checks the base commit and the snapshot digest before returning `repository` and `snapshot`. The lockfile and private fixture file stay outside the worker snapshot. Only `src/lib.rs` is editable. The command accepts no user checkout, remote or ref.
 
-Render the new site and check that the launch preview pins `example/stock`, base `fcf76b04b589ef68a1c7da90818fbea99933a599` and the same snapshot digest as `stock.json`. Inspect the model destination, payer, budget, tool paths and separate test approval before approving the run.
+Render the new site and check that the launch preview pins `example/stock`, base `fcf76b04b589ef68a1c7da90818fbea99933a599` and the same `repository.snapshotDigest` as `stock.json`. Adding an [approved document](document.md) changes the full `snapshotDigest` and read catalog while preserving the Git digest. Inspect the model destination, payer, budget, tool paths and separate test approval before approving the run.
 
 ## Inspect without execution
 

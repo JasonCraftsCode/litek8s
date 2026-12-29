@@ -15,7 +15,7 @@ jq --slurpfile stock stock.json '.review += $stock[0]' site.json > site-with-sto
 
 El conector crea un repositorio Git desechable sin árbol de trabajo con los datos fijos del ejemplo de inventario. Solo lee `src/lib.rs` y `Cargo.toml` mediante el adaptador de Git. Comprueba el commit base y el resumen de la instantánea antes de devolver `repository` y `snapshot`. El archivo de bloqueo y el archivo privado del ejemplo quedan fuera de la instantánea del trabajador. Solo se puede editar `src/lib.rs`. El comando no admite copias de trabajo, repositorios remotos ni referencias del usuario.
 
-Genera la configuración del sitio y comprueba que la vista previa de inicio fije `example/stock`, la base `fcf76b04b589ef68a1c7da90818fbea99933a599` y el mismo resumen de la instantánea que `stock.json`. Antes de aprobar la ejecución revisa el destino del modelo, el pagador, el presupuesto, las rutas de las herramientas y la aprobación independiente de pruebas.
+Genera la configuración del sitio y comprueba que la vista previa de inicio fije `example/stock`, la base `fcf76b04b589ef68a1c7da90818fbea99933a599` y el mismo valor de `repository.snapshotDigest` que `stock.json`. Al añadir un [documento aprobado](document.es.md) cambian el `snapshotDigest` completo y el catálogo de lectura. Se conserva el resumen de Git. Antes de aprobar la ejecución revisa el destino del modelo, el pagador, el presupuesto, las rutas de las herramientas y la aprobación independiente de pruebas.
 
 ## Inspección sin ejecutar código
 

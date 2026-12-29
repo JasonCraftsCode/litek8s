@@ -154,7 +154,7 @@ The [saved observations](tests/evidence/native-harness.json) identify the Node b
 | After parent revocation | Stale model request, `tools/list` and direct test request denied | Same denials | Untested |
 | During cancellation | Discovery and direct patch denied, worker stopped | Same denials | Untested |
 
-The registry switch preserved the published revision. The harnesses used the fixture workspace independently of the Git and VM trials. ZeroClaw, the separate restricted-license Rust Pi implementation and connected profiles remain unqualified.
+The registry switch preserved the published revision. The harnesses used the fixture workspace independently of the Git and VM trials. The [installed Rig and Pi trials](../../bench/results/2026-12-28-spec17-connected/README.md) use a separate connected profile with a scripted model. ZeroClaw and the separate restricted-license Rust Pi implementation remain unqualified.
 
 The controller and Rig used Rust `release` builds with `opt-level = "s"` and `codegen-units = 1`. Node reported `Release` with debugging disabled. The capture includes SHA-256 digests of all three executables.
 

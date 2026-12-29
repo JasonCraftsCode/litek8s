@@ -8,6 +8,8 @@
 
 This Rust 2024 package has its own workspace, dependency lock, migrations, tests and image. It implements the synthetic `shop-8` trial. No changes to the Kubernetes binary or credentials from an existing cluster are needed for rehearsal. Production execution and real development work remain unqualified. The installed `trusted-http` profile adds two Pods. [Agentgateway](gateway/README.md) authenticates workers. A single coordinator reconciles Jobs, verifies worker identity, checks approvals and calls inventory. The [native site server](site-server/README.md) hosts the independent verifier. Inventory represents a separate application. Each worker runs in its own temporary Job.
 
+The [review profile](deploy/review.md) connects Rig or Pi to a private scripted model. The worker can read approved files, propose a change and request a test. The [offline handoff](deploy/review-export.md) requires separate approval. See the [timeline](deploy/review-timeline.md) and [trial results](../../bench/results/2026-12-28-spec17-connected/README.md).
+
 ## Run a disposable trial
 
 From the repository root, with Rust 1.99, a native compiler, Python with TLS 1.3 support and OpenSSL available, run the following. On Linux use the matching musl target and compiler. These are functional checks. Use the [optimized builds and verification steps](deploy/README.md#check-and-reverse) for all memory and performance measurements.

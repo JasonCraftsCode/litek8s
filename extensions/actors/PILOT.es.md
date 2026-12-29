@@ -154,7 +154,7 @@ Las [observaciones guardadas](tests/evidence/native-harness.json) identifican el
 | Tras revocar la concesión superior | Se rechazan la solicitud obsoleta al modelo, `tools/list` y la solicitud directa de prueba | Mismos rechazos | Sin probar |
 | Durante la cancelación | Se rechazan el descubrimiento y el parche directo, se detiene el proceso | Mismos rechazos | Sin probar |
 
-El cambio del registro conservó la revisión publicada. Los agentes usaron el espacio de prueba independientemente de los ensayos de Git y de la máquina virtual. ZeroClaw, la implementación independiente de Pi en Rust con licencia restringida y los perfiles conectados siguen sin cualificar.
+El cambio del registro conservó la revisión publicada. Los agentes usaron el espacio de prueba independientemente de los ensayos de Git y de la máquina virtual. Los [ensayos instalados de Rig y Pi](../../bench/results/2026-12-28-spec17-connected/README.es.md) usan un perfil conectado independiente con un modelo programado. ZeroClaw y la implementación independiente de Pi en Rust con licencia restringida siguen sin cualificar.
 
 El controlador y Rig usaron compilaciones de Rust `release` con `opt-level = "s"` y `codegen-units = 1`. Node informó `Release` sin depuración. El registro incluye los resúmenes SHA-256 de los tres ejecutables.
 
