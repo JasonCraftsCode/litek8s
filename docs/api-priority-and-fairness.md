@@ -74,6 +74,12 @@ Responses that pass through APF carry the matching object UIDs in
 `X-Kubernetes-PF-FlowSchema-UID` and `X-Kubernetes-PF-PriorityLevel-UID` when
 available. Use a non-privileged identity to measure a limited workload.
 
+Use `apiserver_flowcontrol_nominal_limit_seats` with the `priority_level`
+label to read each configured level's nominal allocation. When a level
+is deleted, its sample disappears even if earlier requests are draining.
+The existing `litek8s_apf_nominal_seats` metric remains available for
+limited levels.
+
 ## Differences from upstream v1.33.13
 
 - litek8s uses one seat per executing limited request and redistributes

@@ -70,6 +70,12 @@ las respuestas incluyen los UID correspondientes en
 `X-Kubernetes-PF-FlowSchema-UID` y `X-Kubernetes-PF-PriorityLevel-UID`.
 Para medir cargas limitadas, usa una identidad sin privilegios.
 
+Consulta `apiserver_flowcontrol_nominal_limit_seats` con la etiqueta
+`priority_level` para ver las plazas nominales de cada nivel configurado.
+Al eliminar un nivel, su muestra desaparece aunque aún queden solicitudes
+en ejecución. La métrica `litek8s_apf_nominal_seats` sigue disponible
+para los niveles limitados.
+
 ## Diferencias con Kubernetes v1.33.13
 
 - litek8s usa una plaza por solicitud limitada en ejecución y redistribuye

@@ -278,6 +278,14 @@ impl Apf {
     pub fn render(&self, out: &mut String) {
         use std::fmt::Write;
         let state = self.state.lock().unwrap();
+        // A removed level may still own seats while requests drain. Only
+        // advertise nominal allocations for the current configuration.
+        out.push_str("# TYPE apiserver_flowcontrol_nominal_limit_seats gauge\n");
+        for (name, level) in &state.levels {
+            if level.configured {
+                let _ = writeln!(out, "apiserver_flowcontrol_nominal_limit_seats{{priority_level={name:?}}} {}", level.nominal);
+            }
+        }
         for (name, level) in &state.levels {
             if level.mode == Mode::Exempt {
                 continue;
@@ -639,6 +647,56 @@ mod tests {
                 .unwrap();
         }
         (Apf::default(), store)
+    }
+
+    #[tokio::test]
+    async fn apf_nominal_metric_tracks_configured_levels_and_version_classification() {
+        let (apf, store) = configured();
+        let level = ObjectKey::new(GROUP, config::LEVELS, "", "test");
+        store.create(level.clone(), json!({
+            "metadata": {"name": "test", "uid": "test-uid"},
+            "spec": {"type": "Limited", "limited": {"nominalConcurrencyShares": 1,
+                "limitResponse": {"type": "Reject"}}}
+        })).unwrap();
+        store.create(ObjectKey::new(GROUP, config::SCHEMAS, "", "sample"), json!({
+            "metadata": {"name": "sample", "uid": "sample-uid"},
+            "spec": {"matchingPrecedence": 1000, "priorityLevelConfiguration": {"name": "test"},
+                "distinguisherMethod": {"type": "ByUser"},
+                "rules": [{"subjects": [{"kind": "User", "user": {"name": "noxu"}}],
+                    "nonResourceRules": [{"verbs": ["*"], "nonResourceURLs": ["*"]}]}]}
+        })).unwrap();
+        let attrs = rbac::attributes_of("GET", "/version", &Default::default());
+        let user = UserInfo { username: "noxu".into(), ..Default::default() }.authenticated();
+        let (matched, seat) = apf.admit(&store, Some(&user), &attrs, None).await;
+        let _active = seat.unwrap().unwrap();
+        let mut headers = HeaderMap::new();
+        matched.set_headers(&mut headers);
+        assert_eq!(headers["x-kubernetes-pf-flowschema-uid"], "sample-uid");
+        assert_eq!(headers["x-kubernetes-pf-prioritylevel-uid"], "test-uid");
+        let metrics = || {
+            let mut text = String::new();
+            apf.render(&mut text);
+            text
+        };
+        let sample = r#"apiserver_flowcontrol_nominal_limit_seats{priority_level="test"}"#;
+        let text = metrics();
+        assert!(text.contains(&format!("{sample} 1\n")), "{text}");
+        assert!(text.contains("litek8s_apf_nominal_seats{priority_level=\"test\"} 1\n"));
+
+        let mut policy = store.get(&level).unwrap();
+        policy["spec"]["limited"]["nominalConcurrencyShares"] = json!(100);
+        store.update(level.clone(), policy, None).unwrap();
+        refresh(&apf, &store);
+        let nominal = apf.state.lock().unwrap().levels["test"].nominal;
+        assert!(nominal > 1);
+        assert!(metrics().contains(&format!("{sample} {nominal}\n")));
+
+        // The outstanding seat keeps the deleted level alive until it drains.
+        store.delete(&level, None).unwrap();
+        let (fallback, _) = apf.admit(&store, Some(&user), &attrs, None).await;
+        assert!(!fallback.flow_uid.is_empty() && fallback.flow_uid != "sample-uid");
+        assert!(!fallback.priority_uid.is_empty() && fallback.priority_uid != "test-uid");
+        assert!(!metrics().contains(sample));
     }
 
     #[tokio::test]
