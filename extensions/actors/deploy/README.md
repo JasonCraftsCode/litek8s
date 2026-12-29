@@ -79,6 +79,8 @@ Rotate the service identities, update the inventory policy and pins, install the
 
 ### Trusted demonstration image
 
+For a reusable inventory image or a connected Rig or Pi review Job, follow the [worker image instructions](worker.md). The example below retains the older fixed proposal for compatibility.
+
 Use the pinned actor image as the build argument `BASE` with the Dockerfile fragment below. Preserve its entrypoint. Package the following synthetic `worker.json` and the public CA bundle `gateway-ca.pem`. The gateway certificate needs the bridge IP in its SANs. Set `placement.image` to the digest of this derived image and approve it in the dedicated namespace. The runner supplies fixed `worker` arguments for attempt, deadline and bridge only. Drain older assignments before changing the template or image.
 
 ```json
@@ -100,7 +102,7 @@ FROM ${BASE}
 COPY --chmod=0444 worker.json gateway-ca.pem /etc/actors/
 ```
 
-Request `POST /v1alpha1/runs` with a unique launch `requestKey`, `actor` set to `agent/support`, `actorVersion` 1, `profile` set to `trusted`, a Unix `deadline` within one hour and the exact `proposal` above. The coordinator compares the actual proposal with the reviewed launch input. The worker uses only the projected bearer over TLS 1.3. It polls readiness and the keyed proposal once a second for up to 300 rounds within the deadline. A second independent review authorizes the reservation. The worker sends one continuation and stops on an unknown outcome. Reconcile through the journal. For a separate lookup trial, use `inventory.lookup@1` and a distinct request key in both image and launch. One image pins one synthetic input. Reusing the same key across attempts fails.
+Request `POST /v1alpha1/runs` with a unique launch `requestKey`, `actor` set to `agent/support`, `actorVersion` 1, `profile` set to `trusted`, a Unix `deadline` within one hour and the exact `proposal` above. The coordinator compares the actual proposal with the reviewed launch input. The worker uses only the projected bearer over TLS 1.3. It polls readiness and the keyed proposal once a second for up to 300 rounds within the deadline. A second independent review authorizes the reservation. The worker sends one continuation and stops on an unknown outcome. Reconcile through the journal. For a separate lookup trial, use `inventory.lookup@1` and a distinct request key in both image and launch. This legacy image pins one synthetic input. Reusing the same key across attempts fails.
 
 ### Administrator handoff
 

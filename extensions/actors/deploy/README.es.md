@@ -79,6 +79,8 @@ Rota las identidades de servicio, actualiza la política y las huellas del inven
 
 ### Imagen de demostración de confianza
 
+Para una imagen de inventario reutilizable o un Job de revisión conectado con Rig o Pi, sigue las [instrucciones de imagen](worker.es.md). El ejemplo siguiente conserva la propuesta fija anterior por compatibilidad.
+
 Usa la imagen de actores fijada como argumento de compilación `BASE` con el fragmento de Dockerfile siguiente. Conserva su punto de entrada. Empaqueta el archivo sintético `worker.json` y el conjunto de CA públicas `gateway-ca.pem`. El certificado de la pasarela requiere la IP del puente entre sus SAN. Configura `placement.image` con el identificador de la imagen derivada y apruébala en el espacio de nombres dedicado. El ejecutor solo proporciona a `worker` los argumentos fijos de intento, plazo y puente. Drena las asignaciones anteriores antes de cambiar la plantilla o la imagen.
 
 ```json
@@ -100,7 +102,7 @@ FROM ${BASE}
 COPY --chmod=0444 worker.json gateway-ca.pem /etc/actors/
 ```
 
-Solicita `POST /v1alpha1/runs` con una clave de inicio `requestKey` única, `actor` igual a `agent/support`, `actorVersion` 1, `profile` igual a `trusted`, un `deadline` Unix dentro de una hora y la `proposal` anterior exacta. El coordinador compara la propuesta real con la entrada de inicio revisada. El proceso usa solo el token proyectado mediante TLS 1.3. Consulta la disponibilidad y la propuesta por clave cada segundo, hasta 300 rondas dentro del plazo. Una segunda revisión independiente autoriza la reserva. El proceso envía una sola continuación y se detiene si desconoce el resultado. Concilia mediante el diario. Para un ensayo independiente de lectura, usa `inventory.lookup@1` y otra clave en la imagen y el inicio. Cada imagen fija una entrada sintética. Reutilizar la clave entre intentos provoca un rechazo.
+Solicita `POST /v1alpha1/runs` con una clave de inicio `requestKey` única, `actor` igual a `agent/support`, `actorVersion` 1, `profile` igual a `trusted`, un `deadline` Unix dentro de una hora y la `proposal` anterior exacta. El coordinador compara la propuesta real con la entrada de inicio revisada. El proceso usa solo el token proyectado mediante TLS 1.3. Consulta la disponibilidad y la propuesta por clave cada segundo, hasta 300 rondas dentro del plazo. Una segunda revisión independiente autoriza la reserva. El proceso envía una sola continuación y se detiene si desconoce el resultado. Concilia mediante el diario. Para un ensayo independiente de lectura, usa `inventory.lookup@1` y otra clave en la imagen y el inicio. Esta imagen anterior fija una entrada sintética. Reutilizar la clave entre intentos provoca un rechazo.
 
 ### Traspaso por el administrador
 
