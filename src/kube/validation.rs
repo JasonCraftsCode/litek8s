@@ -707,6 +707,25 @@ pub(super) fn ephemeral_template(volume: &Value) -> Result<(), &'static str> {
 /// least one, unique valid names, an image, valid ports) and the restart
 /// policy.
 fn pod_spec(spec: Option<&Value>, path: &str, errs: &mut Vec<String>) {
+    if let Some(spec) = spec
+        && let Some(value) = spec.get("hostnameOverride").filter(|v| !v.is_null())
+    {
+        for field in ["setHostnameAsFQDN", "hostNetwork"] {
+            if spec[field] == true {
+                errs.push(format!("{path}.hostnameOverride: Forbidden: may not be specified when {field} is true"));
+            }
+        }
+        if let Some(host) = value.as_str() {
+            if host.len() > 64 {
+                errs.push(format!("{path}.hostnameOverride: Too long: may not be more than 64 bytes"));
+            }
+            for msg in is_dns1123_subdomain(host) {
+                errs.push(format!("{path}.hostnameOverride: Invalid value: {}: {msg}", quote(host)));
+            }
+        } else {
+            errs.push(format!("{path}.hostnameOverride: Invalid value: expected a string"));
+        }
+    }
     let list = |f: &str| spec.and_then(|s| s.get(f)).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let mut names = std::collections::HashSet::new();
     let containers = list("containers");
@@ -1653,6 +1672,26 @@ mod tests {
             validate("apps", "DaemonSet", &never, None),
             vec!["spec.template.spec.restartPolicy: Unsupported value: \"Never\": supported values: \"Always\""]
         );
+    }
+
+    #[test]
+    fn hostname_override_validates_dns_length_and_conflicts() {
+        let pod = |name: Value| json!({"spec":{"hostnameOverride":name,"containers":[{"name":"app","image":"busybox"}]}});
+        for name in [json!("a.b"), json!("a".repeat(64)), Value::Null] {
+            assert!(validate("", "Pod", &pod(name), None).is_empty());
+        }
+        for name in [json!(""), json!("Not-RFC1123"), json!("a..b"), json!("b".repeat(65)), json!(42)] {
+            let errs = validate("", "Pod", &pod(name), None);
+            assert!(errs.iter().any(|e| e.starts_with("spec.hostnameOverride:")), "{errs:?}");
+        }
+        for field in ["hostNetwork", "setHostnameAsFQDN"] {
+            let mut p = pod(json!("test.example"));
+            p["spec"][field] = json!(true);
+            let errs = validate("", "Pod", &p, None);
+            assert!(errs.iter().any(|e| e.starts_with("spec.hostnameOverride: Forbidden") && e.contains(field)));
+            let errs = validate("", "PodTemplate", &json!({"template":p}), None);
+            assert!(errs.iter().any(|e| e.starts_with("template.spec.hostnameOverride: Forbidden")));
+        }
     }
 
     #[test]
