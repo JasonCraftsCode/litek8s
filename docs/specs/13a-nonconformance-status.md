@@ -2776,7 +2776,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | PGO bc156823 | `/var/tmp/lk13a-bc156823.RIPf5l87/CONTENTS.sha256` | `4ba67f853a7f9af3c5c22fd174eb0edd410ae2bc0fc8aebd9926b2185d29d2f1` |
 | B18 40 bc156823 | `/var/tmp/lk40-bc156823.LPQy8Pp1/CONTENTS.sha256` | `1bf93b379ef016ec3c61eaa7058725f62a6f6e490918fa0122dd3f381ed25bfc` |
 
-### Checkpoint
+### Thirteenth checkpoint
 
 **990 distinct litek8s candidates, 1,185 exclusions and 569 open cases.**
 The nine new passes are 40, 121, 133, 134, 139, 751, 767, 780 and 784.
@@ -2791,6 +2791,110 @@ original 1,777 cases accounts for 23 new passes and 1,185 exclusions.
 | Planned subtotal | 990 | 498 | 1,488 |
 | Review | 0 | 1,256 | 1,256 |
 
-**Next run** checks the remaining restart cases, mock snapshot controls,
-gRPC probes and the two NFS provisioner controls. Revisit the 28 failures
-and seven skips still open at P0. Reserve previous passes for final verification.
+## 2026-12-29 · Container grants, health probes and mock mounts
+
+Three fresh Fedora crun guests per run used 1 CPU, 512 MiB and two
+8 GiB disks each. Exits are the v1.37.3 driver and exact live checker,
+one worker and seed 137003. All runs released their processes and 11 ports.
+
+### Container resize and reversal
+
+Container resize was beta in v1.33.13. The newer [Pod budget suite](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/pod_level_resources_resize.go)
+also includes cases that leave Pod requests and limits absent. The
+first selection below had 24 reference passes per case, the second 23.
+Every application restarted once per change and recovered readiness.
+Both selections passed CPU, memory, OOM score and cleanup checks.
+
+| Revision | IDs | Evidence | Exits |
+| --- | --- | --- | --- |
+| `18245ff7` | 748, 749, 750, 752, 753, 754, 755, 756, 757, 758, 761, 762, 766, 768, 781, 782, 783, 785, 786, 787, 788, 789, 790, 794, 795 | Three init containers restarted twice. Eight others retained their identities. | 0 / 0 |
+| `d715b365` | 576, 577, 578, 579, 586, 587, 588, 589, 596, 597, 598, 606, 607, 609, 636, 637, 638, 639, 640, 641, 649, 650, 651, 652, 653, 663, 664, 668, 677 | Four init containers restarted twice, ten stayed unchanged. Checked 129 container generations. | 0 / 0 |
+
+The 69 cases changing Pod budgets require parent cgroup enforcement
+and safe grants. The resize strategy explicitly rejects these changes.
+Keep creation control 702 and deferred ordering 717 independent.
+
+### gRPC liveness
+
+The [TLS probes](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/container_probe.go#L580-L630)
+extend the plaintext checks present in v1.33.13. All 159 CI entries
+per case were unspecified. Both targets served TLS on port 5000.
+
+| Revision | IDs | Evidence | Exits |
+| --- | --- | --- | --- |
+| `d715b365` | 854, 856 | 23 TCP connects per case, no payload or restarts. Both timed out. | 1 / 1 |
+| `9a5ae91b` | 854, 856 | Plaintext failed at 14.98 s. TLS Check succeeded at 15.01 s, then failed at 25.12 s after the 20 s transition. One restart each. | 0 / 0 |
+
+The TLS sequence uses timing and lifecycle observations. The encrypted
+response was not decoded. The baseline observer raised an exception at
+shutdown after both deletions. Independent cleanup checks passed.
+
+### Mount and rejection evidence
+
+[1177](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_attach_volume.go#L74-L105)
+had 44 reference passes. Both attempts used the [extended fixture](#deployed-mock-csi-mounts).
+The consumer, node and driver shared the publication root, device and
+inode. Both initial guest checks detected a dead plugin socket.
+
+| Revision | IDs | Evidence | Exits |
+| --- | --- | --- | --- |
+| `18245ff7` | 1177 | First attempt. No attachments in 168 lists. API drained but the socket remained. | 0 / 0 |
+| `18245ff7` | 1177 | Second attempt. No attachments in 175 lists. Final checks on all three guests passed after guarded socket cleanup. | 0 / 0 |
+| `18245ff7` | 2328, 2391 | Ready NFS v3 and v4.0 provisioners, Pending for 300 s each. No explicit Block rejection. | 0 / 0 |
+
+Credit only the second 1177 attempt. Both NFS cases remain open. The
+selector used `f34bfdcc`. Only the stable provisioner annotation was
+present and the binary contained only the beta key. Check for a
+claim-specific rejection after `79514f40`.
+
+### Scope decisions
+
+The [DRA profile](../dra.md) lacks the capabilities required by 27
+cases, each with ten CI passes. v1.33.13 already exercised taints,
+prioritized requests and beta APIs. Extended resource translation and
+consumable capacity arrived in 1.34 and custom health messages in 1.36.
+Keep plugin precedence, invalid resource names and simple v1beta1 claims
+separate. The other 19 exclusions concern embedded CSI consumers. Both
+versions create a directory in the mock RPC without a real mount.
+The deployed driver overlay cannot help those consumers.
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `18245ff7` | `884a2c6388026dde9157af2c99e87d986edb4098` | `af640f39c686b90c71699ab0af40fa3fa6f3ecd9e8a0ac510ca3f63ba4e95731` |
+| `d715b365` | `3563ee87c98c0fef6e30e7543afd4d585be2dbef` | `385de64942c91454b19cc3ba5184fa3584f422f5310a2dbe1be4bca952425a90` |
+| `9a5ae91b` | `9dd5331a5f590eea2870498ea8e69852e12f1d0d` | `57e2248d828d07263465f1956485afcb9cb02983479be87627f0784bf84d3ab3` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| 25 · 18245ff7 | `/var/tmp/lk-resize25.WPTcHoqF/CONTENTS.sha256` | `c1c079ee06f76ab5024126b44964903ecbe38e35f4cd4c2260200cee1fae02f9` |
+| 29 · d715b365 | `/var/tmp/lk-resize-29.TbT1kFPe/CONTENTS.sha256` | `54a1d05967f4ad4384c17155bc1e23d50638a8403a234b29d36742ae083c998a` |
+| 854,856 d715b365 | `/var/tmp/lk-probe-854-856.kWD9MzLh/CONTENTS.sha256` | `e5456e6ad28b296db9bf1e195cbc244a68e837d2ee88c67839f4f988fac26e80` |
+| PGO 9a5ae91b | `/var/tmp/lk13a-9a5ae91b.zBkrCQEX/CONTENTS.sha256` | `936fe70a666228c9f09e965ba078b32af997b02b5143fa86ae1c54288e2b88ad` |
+| 854,856 9a5ae91b | `/var/tmp/lkprobe-9a5ae91b.j1LEDDqe/CONTENTS.sha256` | `da6f0cf01e8d47d518047ab8d071d379d4720f5ca0374d149acaca6b7e8bd707` |
+| 1177 MAP 1 | `/var/tmp/lk-map.tcQWUWsg/CONTENTS.sha256` | `b1010a99a108917e39792dc364d1b60901502af9c1d09b295b2dd0a8fd21b7c9` |
+| 1177 MAP 2 | `/var/tmp/lk-1177.TGYs6sWp/CONTENTS.sha256` | `e391136462defec36dd9e1cec091a34ac87b188795c61bdaca2ccb1cc46980ae` |
+| 2328,2391 18245ff7 + f34bfdcc | `/var/tmp/lknfs.Y72UWy80/CONTENTS.sha256` | `784408fb48caf05e26f9fe79a00d37188a44c8f3bf49148f8ee77969cf35bc62` |
+
+### Checkpoint
+
+**1,047 distinct litek8s candidates, 1,300 exclusions and 397 open cases.**
+Of 299 campaign passes, 113 overlap the 861 credited
+[historical passes](../../compat/NONCONFORMANCE.md). Of the original 1,777
+cases, 80 have new passes and 1,300 have scope decisions.
+
+| Route | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 886 | 289 | 1,175 |
+| Extended | 161 | 154 | 315 |
+| Planned subtotal | 1,047 | 443 | 1,490 |
+| Review | 0 | 1,254 | 1,254 |
+
+**Next run** checks admission warnings, DRA administration, snapshot
+cleanup and static local volume controls. Keep the 23 open P0 failures
+and seven P0 skips separate from previous passes.

@@ -2971,7 +2971,7 @@ El SHA-256 del proceso auxiliar independiente fue
 | PGO bc156823 | `/var/tmp/lk13a-bc156823.RIPf5l87/CONTENTS.sha256` | `4ba67f853a7f9af3c5c22fd174eb0edd410ae2bc0fc8aebd9926b2185d29d2f1` |
 | B18 40 bc156823 | `/var/tmp/lk40-bc156823.LPQy8Pp1/CONTENTS.sha256` | `1bf93b379ef016ec3c61eaa7058725f62a6f6e490918fa0122dd3f381ed25bfc` |
 
-### Punto de control
+### Decimotercer punto de control
 
 **990 candidatos distintos de litek8s, 1185 exclusiones y 569 casos abiertos.**
 Los nueve nuevos son 40, 121, 133, 134, 139, 751, 767, 780 y 784. De los
@@ -2986,7 +2986,115 @@ de los 1777 casos iniciales registra 23 éxitos nuevos y 1185 exclusiones.
 | Subtotal planificado | 990 | 498 | 1488 |
 | Revisión | 0 | 1256 | 1256 |
 
-La **siguiente ejecución** comprueba los demás reinicios, las instantáneas
-del simulador, las sondas gRPC y los dos controles del aprovisionador NFS.
-Revisar los 28 fallos y siete omisiones P0 abiertos. Reservar los éxitos
-anteriores para la verificación final.
+## 2026-12-29 · Recursos de contenedores, sondas y montajes simulados
+
+Cada ejecución en Fedora usó tres máquinas nuevas con crun, 1 CPU,
+512 MiB y dos discos de 8 GiB por máquina. Las salidas son las del
+ejecutor v1.37.3 y el verificador exacto, con un proceso y semilla
+137003. Se liberaron todos los procesos y los 11 puertos.
+
+### Redimensionamiento y reversión de contenedores
+
+El redimensionamiento de contenedores era beta en v1.33.13. La nueva
+[serie de recursos del Pod](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/pod_level_resources_resize.go)
+también incluye casos sin solicitudes ni límites a nivel de Pod. La
+primera selección tuvo 24 éxitos de referencia por caso y la segunda 23.
+Cada aplicación se reinició una vez por cambio y recuperó la disponibilidad.
+Ambas selecciones superaron los controles de CPU, memoria, OOM y limpieza.
+
+| Revisión | IDs | Evidencia | Salidas |
+| --- | --- | --- | --- |
+| `18245ff7` | 748, 749, 750, 752, 753, 754, 755, 756, 757, 758, 761, 762, 766, 768, 781, 782, 783, 785, 786, 787, 788, 789, 790, 794, 795 | Tres contenedores de inicio se reiniciaron dos veces. Otros ocho conservaron su identidad. | 0 / 0 |
+| `d715b365` | 576, 577, 578, 579, 586, 587, 588, 589, 596, 597, 598, 606, 607, 609, 636, 637, 638, 639, 640, 641, 649, 650, 651, 652, 653, 663, 664, 668, 677 | Cuatro contenedores de inicio se reiniciaron dos veces y diez no cambiaron. Se comprobaron 129 generaciones. | 0 / 0 |
+
+Los 69 casos que cambian los recursos del Pod requieren aplicarlos al
+cgroup padre y asignarlos con seguridad. La estrategia de redimensionamiento
+rechaza estos cambios explícitamente. Mantener separados el control de
+creación 702 y el orden de solicitudes diferidas 717.
+
+### Sondas de actividad gRPC
+
+Las [sondas TLS](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/container_probe.go#L580-L630)
+amplían las comprobaciones sin cifrar de v1.33.13. Las 159 entradas de CI
+por caso quedaron sin especificar. Ambos destinos usaron TLS en el puerto 5000.
+
+| Revisión | IDs | Evidencia | Salidas |
+| --- | --- | --- | --- |
+| `d715b365` | 854, 856 | 23 conexiones TCP por caso, sin datos ni reinicios. Ambas agotaron el tiempo. | 1 / 1 |
+| `9a5ae91b` | 854, 856 | La sonda sin cifrar falló a los 14,98 s. Check por TLS funcionó a los 15,01 s y falló a los 25,12 s tras la transición a los 20 s. Un reinicio por caso. | 0 / 0 |
+
+La secuencia TLS se basa en tiempos y ciclo de vida. No se descifró la
+respuesta. El observador inicial produjo una excepción al cerrarse tras
+ambas eliminaciones. La limpieza se verificó por separado.
+
+### Evidencia de montaje y rechazo
+
+[1177](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_attach_volume.go#L74-L105)
+tuvo 44 éxitos de referencia. Ambos intentos usaron el [entorno ampliado](#montajes-del-simulador-csi-desplegado).
+Consumidor, nodo y controlador compartían raíz del montaje, dispositivo
+e inodo. Ambas verificaciones iniciales detectaron un socket inactivo.
+
+| Revisión | IDs | Evidencia | Salidas |
+| --- | --- | --- | --- |
+| `18245ff7` | 1177 | Primer intento. Sin adjuntos en 168 listas. Se vació la API pero quedó el socket. | 0 / 0 |
+| `18245ff7` | 1177 | Segundo intento. Sin adjuntos en 175 listas. Los tres huéspedes superaron las verificaciones tras la limpieza controlada del socket. | 0 / 0 |
+| `18245ff7` | 2328, 2391 | Aprovisionadores NFS v3 y v4.0 listos, solicitudes Pending durante 300 s cada una. Sin rechazo explícito de Block. | 0 / 0 |
+
+Solo se acredita el segundo intento de 1177. Los dos casos NFS siguen
+abiertos. Se usó el selector `f34bfdcc`. Solo estaba presente la anotación
+estable y el binario solo contenía la clave beta. Verificar que el rechazo
+corresponda a la solicitud tras `79514f40`.
+
+### Decisiones de alcance
+
+El [perfil DRA](../dra.md) carece de las capacidades necesarias para
+27 casos con diez éxitos en CI cada uno. v1.33.13 ya probaba marcas de
+dispositivos, solicitudes priorizadas y API beta. La traducción de recursos
+extendidos y la capacidad consumible llegaron en 1.34 y los mensajes de
+estado personalizados en 1.36. Mantener separados la precedencia del
+complemento, los nombres inválidos y las solicitudes sencillas v1beta1.
+Las otras 19 exclusiones corresponden a consumidores del simulador CSI
+integrado. Ambas versiones crean un directorio en la RPC sin un montaje
+real. La política para el controlador desplegado no les sirve.
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `18245ff7` | `884a2c6388026dde9157af2c99e87d986edb4098` | `af640f39c686b90c71699ab0af40fa3fa6f3ecd9e8a0ac510ca3f63ba4e95731` |
+| `d715b365` | `3563ee87c98c0fef6e30e7543afd4d585be2dbef` | `385de64942c91454b19cc3ba5184fa3584f422f5310a2dbe1be4bca952425a90` |
+| `9a5ae91b` | `9dd5331a5f590eea2870498ea8e69852e12f1d0d` | `57e2248d828d07263465f1956485afcb9cb02983479be87627f0784bf84d3ab3` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| 25 · 18245ff7 | `/var/tmp/lk-resize25.WPTcHoqF/CONTENTS.sha256` | `c1c079ee06f76ab5024126b44964903ecbe38e35f4cd4c2260200cee1fae02f9` |
+| 29 · d715b365 | `/var/tmp/lk-resize-29.TbT1kFPe/CONTENTS.sha256` | `54a1d05967f4ad4384c17155bc1e23d50638a8403a234b29d36742ae083c998a` |
+| 854,856 d715b365 | `/var/tmp/lk-probe-854-856.kWD9MzLh/CONTENTS.sha256` | `e5456e6ad28b296db9bf1e195cbc244a68e837d2ee88c67839f4f988fac26e80` |
+| PGO 9a5ae91b | `/var/tmp/lk13a-9a5ae91b.zBkrCQEX/CONTENTS.sha256` | `936fe70a666228c9f09e965ba078b32af997b02b5143fa86ae1c54288e2b88ad` |
+| 854,856 9a5ae91b | `/var/tmp/lkprobe-9a5ae91b.j1LEDDqe/CONTENTS.sha256` | `da6f0cf01e8d47d518047ab8d071d379d4720f5ca0374d149acaca6b7e8bd707` |
+| 1177 MAP 1 | `/var/tmp/lk-map.tcQWUWsg/CONTENTS.sha256` | `b1010a99a108917e39792dc364d1b60901502af9c1d09b295b2dd0a8fd21b7c9` |
+| 1177 MAP 2 | `/var/tmp/lk-1177.TGYs6sWp/CONTENTS.sha256` | `e391136462defec36dd9e1cec091a34ac87b188795c61bdaca2ccb1cc46980ae` |
+| 2328,2391 18245ff7 + f34bfdcc | `/var/tmp/lknfs.Y72UWy80/CONTENTS.sha256` | `784408fb48caf05e26f9fe79a00d37188a44c8f3bf49148f8ee77969cf35bc62` |
+
+### Punto de control
+
+**1047 candidatos distintos de litek8s, 1300 exclusiones y 397 casos abiertos.**
+De los 299 éxitos de la campaña, 113 coinciden con los 861
+[éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1777 casos
+originales, 80 tienen éxitos nuevos y 1300 tienen decisiones de alcance.
+
+| Ruta | Con éxito | Sin éxito | Total |
+| --- | ---: | ---: | ---: |
+| Integrado | 886 | 289 | 1175 |
+| Ampliado | 161 | 154 | 315 |
+| Subtotal planificado | 1047 | 443 | 1490 |
+| Revisión | 0 | 1254 | 1254 |
+
+La **siguiente ejecución** comprueba avisos de admisión, administración
+DRA, limpieza de instantáneas y volúmenes locales estáticos. Separar los
+23 fallos y siete omisiones P0 abiertos de los éxitos anteriores.
