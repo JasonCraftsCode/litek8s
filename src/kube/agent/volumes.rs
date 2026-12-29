@@ -217,22 +217,28 @@ fn memory_empty_dir_limit(pod_spec: &Value, empty_dir: &Value) -> Result<Option<
         .min())
 }
 
+fn volume_uses(pod: &Value) -> impl Iterator<Item = (&str, &'static str)> {
+    ["/spec/initContainers", "/spec/containers", "/spec/ephemeralContainers"]
+        .into_iter()
+        .flat_map(|path| pod.pointer(path).and_then(Value::as_array).into_iter().flatten())
+        .flat_map(|container| ["volumeMounts", "volumeDevices"].into_iter().flat_map(move |field| {
+            container[field].as_array().into_iter().flatten()
+                .filter_map(move |entry| entry["name"].as_str().filter(|n| !n.is_empty()).map(|n| (n, field)))
+        }))
+}
+
 /// Filesystems and block devices requested by init, app, or ephemeral containers.
 pub(crate) fn mounted_volume_names(pod: &Value) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    for field in ["/spec/initContainers", "/spec/containers", "/spec/ephemeralContainers"] {
-        for container in pod.pointer(field).and_then(Value::as_array).into_iter().flatten() {
-            for mount in ["volumeMounts", "volumeDevices"].into_iter()
-                .filter_map(|field| container.get(field).and_then(Value::as_array))
-                .flatten()
-            {
-                if let Some(name) = mount.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()) {
-                    names.insert(name.to_string());
-                }
-            }
+    volume_uses(pod).map(|(name, _)| name.to_owned()).collect()
+}
+
+fn check_volume_mode(pod: &Value, name: &str, mode: &str) -> Result<(), String> {
+    for (used, field) in volume_uses(pod) {
+        if used == name && (field == "volumeDevices") != (mode == "Block") {
+            return Err(format!("volume {name} has volumeMode {mode}, but is specified in {field}"));
         }
     }
-    names
+    Ok(())
 }
 
 pub(super) fn image_volumes(pod: &Value) -> impl Iterator<Item = (&str, &Value)> {
@@ -599,6 +605,10 @@ impl<R: PodRuntime> Agent<R> {
     /// Refresh only the affected claim. Keep the old preparation if lookup
     /// or setup fails, and let pod teardown retire any previous CSI mounts.
     pub(super) async fn refresh_claim_mount(&self, pod: &Value, name: &str, prepared: &mut Prepared, microvm: bool) -> Result<(), String> {
+        if prepared.claim().is_some() {
+            let mode = if matches!(prepared, Prepared::CsiBlock { .. }) { "Block" } else { "Filesystem" };
+            check_volume_mode(pod, name, mode)?;
+        }
         if microvm && prepared.claim().is_some() && !matches!(prepared, Prepared::Named { .. }) {
             return Err(format!("microVM volume {name:?} requires a managed local filesystem PVC"));
         }
@@ -681,6 +691,8 @@ impl<R: PodRuntime> Agent<R> {
         let ns = s(pod, "/metadata/namespace");
         let uid = s(pod, "/metadata/uid");
         let (pvc, pv_obj) = self.claim_volume(pod, claim).await?;
+        // Reject mismatches before touching the backing path or publishing a CSI volume.
+        check_volume_mode(pod, s(volume, "/name"), csi::volume_mode(&pv_obj))?;
         let pv = s(&pvc, "/spec/volumeName");
         let has_csi = csi::has_csi_source(&pv_obj);
         if microvm && (has_csi || csi::volume_mode(&pvc) != "Filesystem"
@@ -1576,6 +1588,12 @@ mod tests {
         api.update_object("", "nodes", node)?;
         let volumes = prepare().await.map_err(anyhow::Error::msg)?;
         assert!(matches!(&volumes["data"], Prepared::Static { path, .. } if path == "/volume"));
+        let mut mismatched = pod.clone();
+        let app = &mut mismatched["spec"]["containers"][0];
+        app.as_object_mut().unwrap().remove("volumeMounts");
+        app["volumeDevices"] = json!([{"name": "data", "devicePath": "/dev/data"}]);
+        let err = agent.prepare_volumes(&mismatched, root.path(), &agent.config().node, false).await.unwrap_err();
+        assert!(err.contains("volume data has volumeMode Filesystem, but is specified in volumeDevices"), "{err}");
         session.abort();
         Ok(())
     }
@@ -1646,6 +1664,10 @@ mod tests {
             "volumes": [{"name": "unused", "csi": {"driver": "inline.test.csi"}}],
         }});
         assert_eq!(mounted_volume_names(&pod), BTreeSet::from(["debug".into(), "inline".into(), "raw".into()]));
+        assert!(check_volume_mode(&pod, "unused", "Block").is_ok());
+        assert!(check_volume_mode(&pod, "raw", "Block").is_ok());
+        assert!(check_volume_mode(&pod, "raw", "Filesystem").unwrap_err().contains("volumeDevices"));
+        assert!(check_volume_mode(&pod, "debug", "Block").unwrap_err().contains("volumeMounts"));
     }
 
     #[tokio::test]
