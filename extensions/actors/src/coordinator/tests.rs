@@ -504,3 +504,5 @@ fn independent_quorum_survives_restart_and_rechecks_every_reviewer() -> Result<(
         Ok(())
     })
 }
+
+mod connected;
