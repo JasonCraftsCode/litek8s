@@ -53,6 +53,38 @@ pub fn versioned(rt: &ResourceType) -> bool {
     rt.group == GROUP && matches!(rt.plural.as_str(), "clustertrustbundles" | "podcertificaterequests")
 }
 
+pub(super) fn is_csr(rt: &ResourceType) -> bool {
+    rt.group == GROUP && rt.plural == "certificatesigningrequests"
+}
+
+/// Only the authenticated requester can supply identity, even after mutation.
+/// Later metadata edits and approval/status writes retain the original request.
+pub(super) fn prepare_csr(obj: &mut Value, old: Option<&Value>, user: Option<&super::rbac::UserInfo>) -> Result<(), String> {
+    if let Some(old) = old {
+        obj["spec"] = old["spec"].clone();
+        obj["metadata"]["generation"] = old["metadata"]["generation"].clone();
+    } else {
+        let spec = obj.get_mut("spec").and_then(Value::as_object_mut).ok_or_else(|| required("spec"))?;
+        for field in ["username", "uid", "groups", "extra"] {
+            spec.remove(field);
+        }
+        if let Some(user) = user {
+            spec.insert("username".into(), json!(user.username));
+            if !user.uid.is_empty() {
+                spec.insert("uid".into(), json!(user.uid));
+            }
+            if !user.groups.is_empty() {
+                spec.insert("groups".into(), json!(user.groups));
+            }
+            if !user.extra.is_empty() {
+                spec.insert("extra".into(), json!(user.extra));
+            }
+        }
+        obj["status"] = json!({});
+    }
+    Ok(())
+}
+
 /// Serve the requested apiVersion, the typed PCR status, and the PCR spec
 /// fields supported in that version.
 pub fn serve_as(rt: &ResourceType, mut obj: Value) -> Value {

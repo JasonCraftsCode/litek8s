@@ -10026,6 +10026,10 @@ impl ApiState {
         &self, attrs: &admission::Attributes<'_>, obj: &mut Value, allocation: &mut ServiceAllocation<'_>, mutated: bool,
     ) -> Result<(), ApiError> {
         enforce_effective_pod_affinity(attrs, obj)?;
+        if super::certificates::is_csr(attrs.rt) {
+            super::certificates::prepare_csr(obj, attrs.old, attrs.user)
+                .map_err(|error| ApiError::invalid(attrs.rt, attrs.name, error))?;
+        }
         super::isolation::admit(self, attrs, obj)?;
         if is_pods(attrs.rt) {
             super::egress::admit(self, obj, attrs.old)?;
@@ -14601,6 +14605,50 @@ mod tests {
         let updated = api.update_object("", "pods", update)?;
         assert!(csi::pod_protected(&updated));
         assert_eq!(csi::assignment_annotation(&updated), csi::assignment_annotation(&pod));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn csr_identifies_the_requester_and_preserves_the_original_request() -> anyhow::Result<()> {
+        use super::super::{certificates::GROUP, rbac::UserInfo};
+        use base64::Engine;
+
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let rt = api.builtin(GROUP, "certificatesigningrequests");
+        let key = rcgen::KeyPair::generate()?;
+        let csr = rcgen::CertificateParams::default().serialize_request(&key)?;
+        let user = UserInfo {
+            username: "requester".into(), uid: "123".into(), groups: vec!["developers".into()],
+            extra: [("example.com/project".into(), vec!["app".into()])].into(),
+            ..Default::default()
+        };
+        let mut req = storage_test_request(Method::POST, "application/json", &json!({
+            "metadata":{"name":"client"},
+            "spec":{
+                "request":base64::engine::general_purpose::STANDARD.encode(csr.pem()?),
+                "signerName":"kubernetes.io/kube-apiserver-client", "usages":["client auth"],
+                "username":"other", "uid":"fake", "groups":["other"], "extra":{"test":["other"]}
+            },
+            "status":{"conditions":[{"type":"Approved","status":"True"}]}
+        }));
+        req.user = Some(user.clone());
+        api.create(&rt, None, &req).await?;
+        let read = || api.get_object(GROUP, &rt.plural, "", "client").unwrap();
+        let created = read();
+        for field in ["username", "uid", "groups", "extra"] {
+            assert_eq!(created["spec"][field], user.to_json()[field], "{field}");
+        }
+        assert!(created["status"]["conditions"].as_array().is_none_or(Vec::is_empty));
+        let mut patch = storage_test_request(Method::PATCH, "application/merge-patch+json", &json!({
+            "metadata":{"labels":{"updated":"true"}},
+            "spec":{"username":"other", "request":"changed", "signerName":"example.org/changed"}
+        }));
+        patch.user = Some(UserInfo::anonymous());
+        api.patch(&rt, None, "client", None, &patch).await?;
+        let updated = read();
+        assert_eq!(updated["metadata"]["labels"]["updated"], "true");
+        assert_eq!(updated["spec"], created["spec"]);
+        assert_eq!(updated["metadata"]["generation"], created["metadata"]["generation"]);
         Ok(())
     }
 
