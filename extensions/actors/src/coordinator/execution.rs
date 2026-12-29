@@ -204,9 +204,11 @@ impl Coordinator {
                 let Some(fields) = body.as_object() else {
                     return Ok(denied());
                 };
+                let worker = body.get("worker");
                 let ready = match handoff {
                     Some(gateway::Handoff::Readiness(p))
-                        if fields.len() == usize::from(tool_scope) =>
+                        if fields.len() == usize::from(tool_scope)
+                            || (fields.len() == 1 && worker.is_some()) =>
                     {
                         p.ready(s.db, tenant, attempt, s.now)
                     }
@@ -236,7 +238,7 @@ impl Coordinator {
                             Queue::cancel(s.db, tenant, &assignment.run)?;
                             return Ok(refuse(503, "unverified_management"));
                         }
-                        if tool_scope {
+                        if tool_scope || worker.is_some() {
                             let launch = s.get(&assignment.run)?;
                             let input = &launch.intent["approvedInput"];
                             if !launch.valid_review(&s.a, s.now)
@@ -247,6 +249,21 @@ impl Coordinator {
                                 || digest(&launch.intent)? != launch.digest
                             {
                                 return Ok(denied());
+                            }
+                            if let Some(request) = worker {
+                                if request != &json!({"kind":"ready","harness":"inventory@1"}) {
+                                    return Ok(denied());
+                                }
+                                let input: Proposal = parse(input.clone())?;
+                                input.validate()?;
+                                return Ok((
+                                    200,
+                                    json!({"ready":true,"plan":{
+                                        "harness":"inventory@1","attempt":assignment.attempt,
+                                        "run":assignment.run,"generation":assignment.generation,
+                                        "deadline":assignment.deadline,"input":input
+                                    }}),
+                                ));
                             }
                             return Ok((
                                 200,

@@ -140,6 +140,30 @@ impl<T: Transport, C: Transport> Bridge<T, C> {
             return Ok(denied());
         };
         let path = format!("/v1alpha1/attempts/{attempt}/readiness");
+        // Worker envelopes never enter the effect connector. Construct the
+        // private request here so a Pod cannot supply a provider completion.
+        if let Some(worker) = body.get("worker") {
+            if body.as_object().is_none_or(|fields| fields.len() != 2) {
+                return Ok(denied());
+            }
+            let (code, out) = self
+                .coordinator
+                .post(
+                    &path,
+                    &json!({"worker":worker}),
+                    Some(Handoff::Readiness(&proof)),
+                )
+                .await?;
+            return Ok(match code {
+                200 => {
+                    signed(projection, &self.keys()?, CLUSTER, AUDIENCE, now(), 600)?;
+                    (200, out)
+                }
+                503 if out["reason"] == "unready" => (503, json!({"reason":"attempt_unready"})),
+                409 | 429 => (code, json!({"reason":"worker_stopped"})),
+                _ => denied(),
+            });
+        }
         let (status, reply) = self
             .coordinator
             .post(&path, &json!({}), Some(Handoff::Readiness(&proof)))

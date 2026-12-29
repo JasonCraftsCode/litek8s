@@ -170,6 +170,12 @@ pub(crate) enum Handoff<'a> {
 }
 
 impl Projection {
+    #[cfg(test)]
+    pub(crate) fn from_token(a: &Assignment, token: &str, keys: &Value, now: i64) -> Result<Self> {
+        let claims = signed(token, keys, CLUSTER, AUDIENCE, now, 600)?;
+        Self::verify(&a.tenant, &a.placement, &a.attempt, claims, now)
+    }
+
     fn verify(
         tenant: &str,
         placement: &Placement,

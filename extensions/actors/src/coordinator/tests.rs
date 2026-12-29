@@ -203,6 +203,34 @@ fn reviewed_attempt(withdraw: bool) -> Result<()> {
         json!({"projection":proof}),
         200,
     )?)?;
+    let local = gateway::Projection::from_token(&a, &token, &cluster, now)?;
+    let ready = |worker: Value| {
+        c.handle_call(
+            Caller {
+                role: "gateway".into(),
+                subject: "service/gateway".into(),
+                tenant: "shop-8".into(),
+                fresh: false,
+            },
+            "POST",
+            &format!("/v1alpha1/{probe}"),
+            json!({"worker":worker}),
+            Source::Local(Some(gateway::Handoff::Readiness(&local))),
+        )
+    };
+    assert_eq!(ready(json!({"kind":"ready","harness":"rig@1"}))?.0, 403);
+    assert_eq!(
+        ready(json!({"kind":"ready","harness":"inventory@1","proposal":p}))?.0,
+        403
+    );
+    assert_eq!(
+        ready(json!({"kind":"ready","harness":"inventory@1"}))?,
+        (
+            200,
+            json!({"ready":true,"plan":{"run":a.run,"attempt":a.attempt,
+        "generation":1,"deadline":a.deadline,"harness":"inventory@1","input":p}})
+        )
+    );
     let sign = |op: Option<&str>| -> Result<_> {
         let mut body = json!({"proposal":p,"attempt":a.attempt});
         if let Some(id) = op {
