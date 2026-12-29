@@ -665,30 +665,34 @@ pub(crate) fn allocated_node(obj: &Value) -> Option<&str> {
     value.as_str().filter(|node| !node.is_empty())
 }
 
-pub(crate) fn new_admin_request(
+pub(crate) fn new_admin_field(
     rt: &ResourceType,
     obj: &Value,
     old: Option<&Value>,
     status: bool,
-) -> bool {
+) -> Option<String> {
     let admin_access = |request: &Value| request["adminAccess"] == true;
     if status {
-        return list(obj, RESULTS).iter().any(admin_access)
-            && !old.is_some_and(|old| list(old, RESULTS).iter().any(admin_access));
+        if old.is_some_and(|old| list(old, RESULTS).iter().any(admin_access)) {
+            return None;
+        }
+        let i = list(obj, RESULTS).iter().position(admin_access)?;
+        return Some(format!("status.allocation.devices.results[{i}].adminAccess"));
     }
     if old.is_some() {
-        return false;
+        return None;
     }
-    let Some(spec) = claim_spec_path(&rt.kind).and_then(|path| obj.pointer(path)) else {
-        return false;
-    };
-    list(spec, "/devices/requests").iter().any(|request| {
+    let spec = obj.pointer(claim_spec_path(&rt.kind)?)?;
+    let i = list(spec, "/devices/requests").iter().position(|request| {
         if rt.version == "v1beta1" {
             admin_access(request)
         } else {
             admin_access(&request["exactly"])
         }
-    })
+    })?;
+    // The upstream field cause is relative to the claim spec, including
+    // for templates and versions that nest the option under exactly.
+    Some(format!("spec.devices.requests[{i}].adminAccess"))
 }
 
 #[cfg(test)]
@@ -701,6 +705,32 @@ mod tests {
     };
     use hyper::{Method, StatusCode};
     use std::sync::Arc;
+
+    #[test]
+    fn dra_admin_access_denial_identifies_the_request_and_namespace_label() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        for (ns, label) in [("ordinary", "false"), ("privileged", "true")] {
+            api.create_object("", "namespaces", None, json!({
+                "metadata":{"name":ns,"labels":{"resource.kubernetes.io/admin-access":label}}
+            }))?;
+        }
+        let spec = json!({"devices":{"requests":[
+            {"name":"ordinary","exactly":{"deviceClassName":"gpu"}},
+            {"name":"admin","exactly":{"deviceClassName":"gpu","adminAccess":true}}
+        ]}});
+        for (resource, body) in [(CLAIMS, spec.clone()), ("resourceclaimtemplates", json!({"spec":spec}))] {
+            let object = json!({"metadata":{"name":"devices"},"spec":body});
+            let denied = api.create_object(GROUP, resource, Some("ordinary"), object.clone()).unwrap_err();
+            assert_eq!(denied.code, StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(denied.message.contains(concat!(
+                "spec.devices.requests[1].adminAccess: Forbidden: admin access to devices requires ",
+                "the `resource.kubernetes.io/admin-access: true` label on the containing namespace"
+            )), "{denied}");
+            assert!(api.get_object(GROUP, resource, "ordinary", "devices").is_none());
+            api.create_object(GROUP, resource, Some("privileged"), object)?;
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn dra_typed_device_status_preserves_allocation_and_driver_permissions()

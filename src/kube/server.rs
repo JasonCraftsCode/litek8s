@@ -6868,13 +6868,14 @@ impl ApiState {
             }
         }
         self.validate_dra_shape(a.rt, obj, a.old, a.sub)?;
-        if dra_api::new_admin_request(a.rt, obj, a.old, status)
+        if let Some(field) = dra_api::new_admin_field(a.rt, obj, a.old, status)
             && !self.get_object("", "namespaces", "", a.namespace).is_some_and(|ns| {
                 ns.pointer("/metadata/labels/resource.kubernetes.io~1admin-access").and_then(Value::as_str) == Some("true")
             })
         {
-            return Err(ApiError::invalid(a.rt, a.name,
-                "admin access to devices requires the resource.kubernetes.io/admin-access=true namespace label"));
+            return Err(ApiError::invalid_fields(a.rt, a.name, &[format!(
+                "{field}: Forbidden: admin access to devices requires the `resource.kubernetes.io/admin-access: true` label on the containing namespace"
+            )]));
         }
         if status && let Some(old) = a.old {
             if claim {
