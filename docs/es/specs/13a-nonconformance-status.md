@@ -3232,7 +3232,7 @@ El SHA-256 del proceso auxiliar independiente fue
 | PGO ad7a0a3a | `/var/tmp/lk13a-ad7a0a3a.YDtmR5En/CONTENTS.sha256` | `bb0c196cdf4a7c4aa0273d8c746d332b9af4b7cf77b57c9e1aa7376e9b69016c` |
 | 80,81,443 ad7a0a3a | `/var/tmp/lkvap-ad7a0a3a.Gck7MAbk/CONTENTS.sha256` | `dcbaf5647efa69e823d2d0038b4e22d6d99df523c6c06464aa8ff8f41d2f5c76` |
 
-### Punto de control
+### Decimoquinto punto de control
 
 **1.056 candidatos distintos de litek8s, 1.343 exclusiones y 345 casos abiertos.**
 De los 308 casos aprobados en la campaña, 113 coinciden con los 861
@@ -3246,6 +3246,186 @@ De los 308 casos aprobados en la campaña, 113 coinciden con los 861
 | Subtotal planificado | 1.056 | 443 | 1.499 |
 | Revisión | 0 | 1.245 | 1.245 |
 
-La **siguiente ejecución** comprueba el orden de redimensionamiento,
-los nombres de host, las cuotas de clase, la publicación y los volúmenes
-locales estáticos. Priorice los 18 fallos P0 abiertos y las siete omisiones.
+## 2026-12-29 · Almacenamiento local y ciclo de vida de los nodos
+
+Estas selecciones de v1.37.3 usaron un proceso, la semilla 137003 e
+invitados privados nuevos en Fedora. La configuración habitual fue de
+tres nodos crun con una CPU, 512 MiB y dos discos de 8 GiB por nodo.
+Los pares de códigos corresponden al ejecutor y al verificador en vivo.
+La limpieza se registra por separado.
+
+### Volúmenes locales y controles de NFS
+
+| Revisión | IDs | Observación | Salidas |
+| --- | --- | --- | --- |
+| `d715b365` | 2073, 2075, 2076, 2077, 2078, 2111, 2113, 2114, 2115, 2116, 2148, 2150, 2151, 2152, 2153, 2185, 2187, 2188, 2189, 2190, 2222, 2225, 2226, 2227, 2297, 2299, 2300, 2301, 2302 | 29 enlaces estáticos y consumidores distintos. Coincidieron las 35 lecturas, incluidas las de seis montajes dobles. | 0 / 0 |
+| `d715b365` | 2085, 2123, 2160, 2197, 2234, 2309 | La preparación con escritura funcionó. Cada montaje de solo lectura rechazó la escritura con código 1 y el archivo quedó ausente. | 0 / 0 |
+| `ad7a0a3a` | 2328, 2391 | Los aprovisionadores NFS v3 y v4.0 rechazaron Block explícitamente tras 4.002 y 5.978 segundos. | 0 / 0 |
+
+Los [casos de subPath](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/subpath.go#L193-L338)
+también aparecen en v1.33.13. Cada uno tuvo 23 o 44 éxitos en la muestra
+de CI. Se usaron un directorio, un enlace simbólico al directorio,
+montajes bind de ambos, tmpfs y ext4 en un dispositivo de bucle.
+Los controles de solo lectura exigieron un error real del sistema de
+archivos. No quedaron rutas, dispositivos de bucle ni montajes de prueba.
+
+Los dos [controles de Block](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/volumemode.go#L112-L144)
+tuvieron 23 éxitos de CI cada uno. E46 exige un aprovisionador externo
+Ready y un evento ProvisioningFailed con el UID exacto del PVC. Ambas
+solicitudes tenían anotaciones estables y beta coincidentes y quedaron
+Pending sin PV. Antes, esperar cinco minutos ocultaba la falta del evento.
+El entorno exporta un emptyDir y no prueba la E/S de un cliente NFS.
+
+### Política CSI e información del Pod
+
+| Revisión | IDs | Observación | Salidas |
+| --- | --- | --- | --- |
+| `18245ff7` | 1197, 1203 | File cambió los GID raíz de 0 a 3504 y 17159. None conservó el GID 0 pese a la solicitud de 10394. | 0 / 0 |
+| `18245ff7` | 1239, 1240, 1243, 1244 | Seis consumidores recibieron el contexto esperado en ambas transiciones de PodInfoOnMount, sin CSIDriver y con false explícito. | 0 / 0 |
+
+Ambas versiones incluyen estas pruebas. Cada una tuvo 44 éxitos en CI.
+Use la propagación temporal de montajes de 1177. Los nueve consumidores
+funcionaron con raíces de montaje visibles en el nodo y llamadas de
+publicación y retirada asociadas al UID. En 1197 el archivo original
+conservó el GID 3504. Solo la comprobación de Kubernetes observó el
+archivo efímero con None.
+
+La API quedó limpia, pero la verificación inicial de los invitados
+devolvió 1 por dos y cuatro sockets inactivos respectivamente. Aplique
+las comprobaciones de cierre de 1177 a cada socket registrado tras la
+baja del controlador. La eliminación protegida, las verificaciones
+finales en los tres invitados y el cierre devolvieron 0.
+
+### Resultados de nodos e Ingress
+
+| Revisión | IDs | Observación | Salidas |
+| --- | --- | --- | --- |
+| `ad7a0a3a` | 554, 556, 557, 835, 838, 883, 884 | Pasaron cinco. Ambas esperas eliminaron el contenedor a tiempo pero la API mantuvo Running. | 1 / 1 |
+| `9e743b71` | 322, 324, 533, 534, 569, 571–575 | Pasaron los diez. Dos solicitudes con nombres de host inválidos devolvieron 422. | 0 / 0 |
+
+Las [esperas de preStop](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/lifecycle_hook.go#L594-L688)
+también aparecen en v1.33.13 y cada una tuvo 53 éxitos en CI. La retirada
+tardó 30.095 y 50.105 segundos. Ninguno de los Pods retenidos informó
+finishedAt. Se acreditan solo 554 por alias, 835 por eliminación ordenada,
+838 por expulsión con 10 MiB frente al límite de 5 MiB y 883–884 por la
+disponibilidad de los contenedores auxiliares durante la terminación.
+La limpieza de la API y del runtime fue correcta.
+
+Ambos comandos de nombre de host coincidieron. Los valores fueron 2 CPU y
+67108864 o 446910464 bytes, el último según la memoria asignable del nodo.
+Ingress eligió la única clase predeterminada o ingressclass1 en caso de
+empate. Queda sin verificar la rama con marcas de tiempo distintas.
+
+### Retirada de controladores y referencia de admisión
+
+| Revisión | IDs | Observación | Salidas |
+| --- | --- | --- | --- |
+| `8dff3155` | 1012, 1013, 1015–1017, 1019, 1022, 1040 | Interrupción tras dos esperas agotadas al limpiar ResourceSlice. Sin JUnit en vivo. | 1 / 1 |
+| `8dff3155` | 1036 | Containerd superó la comprobación del entorno y conservó un segmento del nodo durante 120 segundos. | 1 / 1 |
+| `bc156823` | 80, 81 | La referencia anterior se detuvo tras 1203.81 segundos en 80. El ejecutor no llegó a 81. | 1 / 1 |
+
+En la primera ejecución, 1040 liberó su reserva y 1012 eliminó la
+solicitud generada. Ambos liberaron los dispositivos y dejaron tres
+segmentos cada uno. 1017 mostró una marca de éxito y tres liberaciones.
+1015 se interrumpió durante la preparación. Ninguno de los ocho recibe
+crédito. Fallaron ambas limpiezas de la API de DRA. Se liberaron los
+invitados, los sockets, los archivos CDI y los puertos. El control de
+containerd conservó la línea final esperada sin modificar el comando
+ni el entorno.
+
+La referencia de 80 tomó 236 muestras de la política tras establecerse
+la CRD, sin observar el estado. La limpieza funcionó. Se conservan los
+éxitos ya registrados en `ad7a0a3a`.
+
+### Cambios pendientes de verificación en vivo
+
+- `e3a07ad8` separa 2577 de las pruebas del cliente NFS nativo.
+  `760eff0c` registra la hora de los cambios de fase del PV.
+  `4a743628` completa los recursos del Pod tras admitir los contenedores
+  en 810. `5e2f6cf3` usa esas solicitudes para calcular la utilización
+  del Pod en 208. Una muestra local de 250m sobre 500m con objetivo
+  del 20% recomendó tres réplicas.
+- `ca7fd609` y `6cb37045` retiran los EndpointSlices sin IP de servicio
+  y liberan las rutas del proxy al cambiar el proveedor (455–456).
+- `f1521083` valida fileKeyRef en 545–546 y `e40bffe7` lee asignaciones
+  entre comillas en cada arranque desde un emptyDir preparado y visible
+  en el nodo. El archivo se limita a 1 MiB. Las pruebas de
+  [file_key.go](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/file_key.go)
+  son posteriores a v1.33.13. Hay 159 resultados sin especificar por caso.
+- `e0179b0e` aplica políticas individuales de reinicio y reglas por código
+  de salida para 120, 711, 712 y 714. `536394b5` comunica las salidas
+  observadas antes de la retirada en 556–557. `5c49a10b` agrega dos rutas
+  fijas de métricas del kubelet para 292 y 295. `4419e2cf` cuenta salidas
+  confirmadas en 512.
+- `7511b13f` publica los cupos nominales de APF y `c18e4f5e` actualiza
+  la condición Dangling de FlowSchema en 8. Para 27, una prueba local
+  con kubectl 1.36.1 solo falló con la caché de descubrimiento obsoleta.
+  Repita primero con caché vacía y el cliente fijado.
+- `0879b74a` respeta nombres de solicitud nulos explícitos en 971 y 1026.
+  `4e9e9efb` concede el [intervalo de reinicio de 30 segundos](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/kubelet/cm/dra/manager.go#L63-L75)
+  antes de eliminar segmentos sin cambios controlados por el nodo que
+  informa. Un cambio de sesión cancela la limpieza pendiente.
+  `4cdf2821` añade el selector CRI estándar por UID de Pod para localizar
+  la carga en 1306. E47 aún exige un montaje CSI real y su restauración.
+
+### Decisiones de alcance
+
+El [registro](../../../compat/nonconformance-scope-v1.37.3.csv) conserva
+los resultados originales, las fuentes y los criterios de reapertura.
+
+- `2901eff3` separa 12 comprobaciones de publicación UDP. El caso TCP
+  448 sigue abierto.
+- `ea73e3ef` separa dos enlaces Block locales no admitidos y 16 casos
+  de interrupción sin los montajes iniciales identificables por UID.
+- `5b3caf5e` separa la recolección de StorageVersion por identidad (79),
+  tareas específicas de inicio (86), adaptadores sin verificación TLS
+  (190, 223), ComponentStatus obsoleto (243) e histogramas nativos (298).
+  El adaptador de Kubernetes desactiva la verificación del certificado.
+  Mantenga el transporte verificado para la identidad del autoescalador.
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `9e743b71` | `23d59334d769032a142abf91ae59c5dfb397b441` | `d05825f4e17ad83295aa443c8c831b9f842200ea31821aedb095a1dfb91c38b7` |
+| `6cb37045` | `493b044fb5a3cb9b5b4b8c7225cfcf27bac2fc67` | `ec793e0967572bd243251c02a2a2d137bca201a4637e666e76b08192effcc923` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| 80,81 bc156823 | `/var/tmp/lkvap.sBXKo3lE/CONTENTS.sha256` | `29beaba50a29f9a6bb57212eb20893457c1aa0a16bd6a9be97399aba9ea36627` |
+| Local subPath (+) d715b365 | `/var/tmp/lksub.CJBwHH2C/CONTENTS.sha256` | `a2f5fab5f327e1f68704979fd0d03fdb5ed8499c68204866139ca9082091485e` |
+| Local subPath RO d715b365 | `/var/tmp/lk-readonly.jscHJIOs/CONTENTS.sha256` | `32884ed27018142f3b93974ea140d258f562938e7358acd3c970688a863aad2a` |
+| PGO 9e743b71 | `/var/tmp/lk13a-9e743b71.OWF5ExT5/CONTENTS.sha256` | `5658edf96781cc51c200b97691acdaef974b802b37e3899301fe1000aaad314f` |
+| 2328,2391 ad7a0a3a | `/var/tmp/lknfs-ad7a0a3a.PwFYiqSQ/CONTENTS.sha256` | `fcb79267ecc029b19898c157226f99d84734a2c21a17b8b608a23cbcf7ee37ed` |
+| MAP 1197,1203 18245ff7 | `/var/tmp/lk-fspolicy.yGCyTXXP/CONTENTS.sha256` | `65fdf6de863847a4f47c5a2f8017e1a8464455a5c92126ca6da385b6afead2f1` |
+| 1016,1015,1019,1017,1012,1013,1040,1022 8dff3155 | `/var/tmp/lk-claims.CmetIVGd/CONTENTS.sha256` | `e65f557fdf9acb0b6b91e7e468e52bc4b1f88741e50e2b7cc13121d0678a4b6b` |
+| 554,835,838,556,557,883,884 ad7a0a3a | `/var/tmp/lknode-ad7a0a3a.6AJJ8tiA/CONTENTS.sha256` | `93870c8fd40f657a6b5060daf1bb9cb3cba6bbe1aead53ddebdf6102e587d7b0` |
+| PGO 6cb37045 | `/var/tmp/lk13a-6cb37045.mQgN8AVn/CONTENTS.sha256` | `7d348169839fb9529687f1907f76c86e7c6b73ede031815839a325230a525ff3` |
+| CRI 1036 8dff3155 | `/var/tmp/lk1036.cgz7cPbZ/CONTENTS.sha256` | `60139a1a0423f6173ac88d54f62e0439784c7be2155f1e06e10cd3eac17231c5` |
+| 569,571,572,573,574,575,533,534,322,324 9e743b71 | `/var/tmp/lkhost-9e743b71.bpUdG9sY/CONTENTS.sha256` | `714860c4c3f8aa108d299ca35ce4b9e6de24d1aa60c606f6a36fbce21132d222` |
+| MAP 1239,1240,1243,1244 18245ff7 | `/var/tmp/lk-context.FHIOtsof/CONTENTS.sha256` | `21c63ed46242dfee890b80489323ba35d913cb64835ec3ca81f2cee159f8e634` |
+
+### Punto de control
+
+**1.114 candidatos distintos de litek8s, 1.379 exclusiones y 251 casos abiertos.**
+De los 366 éxitos de la campaña, 113 coinciden con los 861
+[históricos](../../../compat/NONCONFORMANCE.md). De los 1.777 originales,
+147 tienen nuevos resultados positivos y 1.379 tienen decisiones de alcance.
+Las cifras combinan varias revisiones. No se ejecutó la batería completa.
+
+| Ruta | Con éxito | Sin éxito registrado | Total |
+| --- | ---: | ---: | ---: |
+| Integrada | 940 | 255 | 1.195 |
+| Ampliada | 174 | 145 | 319 |
+| Subtotal planificado | 1.114 | 400 | 1.514 |
+| Revisión | 0 | 1.230 | 1.230 |
+
+La **siguiente ejecución** comprueba la preparación y conexión de CSI,
+las solicitudes locales, el orden de redimensionamiento y las cuotas.
+Revise la limpieza de DRA y el estado final de los Pods con sus respectivas
+correcciones. Quedan abiertos 14 fallos y cinco omisiones P0.
