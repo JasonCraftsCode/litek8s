@@ -194,7 +194,7 @@ if $release; then
   [[ -z $profile || -s $profile ]] || { echo "Missing PGO profile $profile" >&2; exit 1; }
   if [[ $manifest -ef "$root/extensions/actors/Cargo.toml" ]]; then
     # Keep the server profile and linker role map out of actor releases.
-    if [[ -z $profile && $pgo_target == x86_64-unknown-linux-musl ]]; then
+    if [[ -z $profile && $pgo_target == @(x86_64|aarch64)-unknown-linux-musl ]]; then
       profile="$root/pgo/litek8s-actors-$pgo_target.profdata.gz"
     fi
     if [[ -n $profile ]]; then add_pgo_profile "$profile" litek8s-actors; fi
