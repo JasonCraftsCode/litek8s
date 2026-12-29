@@ -46,6 +46,16 @@ class RegressionReview(unittest.TestCase):
         for i in (1965, 2008, 2329, 2395):
             self.assertIn(rows[i]["state"], ("open", "candidate"))
 
+    def test_node_prerequisites_preserve_outcomes_and_negative_controls(self):
+        rows = review.review()
+        for i in (549, 911, 912, 932, 1150):
+            self.assertEqual(rows[i]["state"], "component")
+        for i in (924, 1136, 1331):
+            self.assertEqual(rows[i]["state"], "fixture")
+        self.assertEqual(rows[1331]["assessed"], "skipped")
+        self.assertEqual(rows[1136]["assessed"], "failed")
+        self.assertIn(rows[1137]["state"], ("open", "candidate"))
+
     def test_junit_evidence(self):
         for xml, expected in [
                 ('<testcase status="passed"/>', "passed"),
