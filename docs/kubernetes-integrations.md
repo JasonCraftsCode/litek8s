@@ -436,6 +436,13 @@ published RBAC. Use the registrar socket directory
 between its container and the node. Driver registration publishes
 `CSINode`, including the driver node IDs and topology keys.
 
+After claiming the plugin directories, a CSI node prepares
+`/var/lib/kubelet/pods` before driver registration. Drivers can mount
+it as a `Directory` hostPath on a fresh node. The directory must be
+owned by the node agent user, with no group or other write access.
+A symlink or unsafe directory disables automatic CSI and prevents
+startup with explicit `--enable-csi`. Existing contents are preserved.
+
 For a bound CSI volume, the built-in scheduler prefers a node where the
 driver is registered. If none is eligible, a Pod can be assigned while
 registration is pending. To require registration before placement, set

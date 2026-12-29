@@ -235,6 +235,14 @@ Los PV existentes conservan su propia política.
 
 Habilita CSI en el servidor y en los nodos Linux privilegiados que ejecutan el controlador y los consumidores de volúmenes. Instala los "sidecars" del controlador con su RBAC publicado. Utiliza el directorio de socket del registrador: `/var/lib/kubelet/plugins_registry` y coloca cada socket del controlador en `/var/lib/kubelet/plugins`. El controlador necesita propagación compartida de montajes entre su contenedor y el nodo. La inscripción del controlador publica `CSINode`, incluyendo los IDs de los nodos del controlador y las claves de topología.
 
+Tras reservar los directorios de complementos, el nodo CSI prepara
+`/var/lib/kubelet/pods` antes del registro del controlador. En un nodo
+nuevo, los controladores pueden montarlo como hostPath de tipo
+`Directory`. El directorio debe pertenecer al usuario del agente y
+no permitir escritura al grupo ni a otros usuarios. Un enlace simbólico
+o un directorio inseguro desactiva CSI automático e impide el inicio
+con `--enable-csi` explícito. Se conserva el contenido existente.
+
 Para un volumen CSI vinculado, el planificador integrado prefiere un nodo
 donde el controlador esté registrado. Si ninguno es apto, el Pod puede
 asignarse mientras se espera el registro. Para exigir el registro antes

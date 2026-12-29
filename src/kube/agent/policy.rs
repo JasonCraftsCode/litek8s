@@ -103,7 +103,8 @@ impl Options {
                 "dra-claims.json",
             ],
         )?;
-        let required = (self.enable_csi || self.enable_dra, self.device_required());
+        let require_csi = self.enable_csi;
+        let required = (require_csi || self.enable_dra, self.device_required());
         let reason = if !new {
             "legacy opt-in policy"
         } else if !crun_or_cri {
@@ -134,6 +135,16 @@ impl Options {
                     reasons.push(format!("CSI/DRA inactive: {e:#}"));
                 }
                 Err(e) => return Err(e.context("CSI/DRA require dedicated kubelet paths")),
+            }
+        }
+        if self.enable_csi && let Err(error) = prepare_csi_pod_root(kubelet) {
+            if require_csi {
+                return Err(error.context("CSI requires a dedicated Pod directory"));
+            }
+            self.enable_csi = false;
+            reasons.push(format!("CSI inactive: {error:#}"));
+            if !self.enable_dra {
+                locks.clear();
             }
         }
         if self.enable_device_plugins {
@@ -278,6 +289,18 @@ fn claim_registry(root: &Path, kubelet: &Path, explicit: bool) -> Result<Vec<Fil
     Ok(locks)
 }
 
+// Called only after claiming the registry. Drivers can require a Directory
+// hostPath here before registration, long before the first publication.
+fn prepare_csi_pod_root(kubelet: &Path) -> Result<()> {
+    let pods = kubelet.join("pods");
+    match fs::DirBuilder::new().mode(0o750).create(&pods) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    check_dir(&pods)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,6 +339,31 @@ mod tests {
         assert!(server_defaults(dir).is_err());
         Ok(())
     }
+    #[test]
+    fn csi_prepares_pod_root_before_driver_registration() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let node = tempfile::tempdir()?;
+        let dir = tmp.path().canonicalize()?.join("kubelet");
+        let pods = dir.join("pods");
+        let _locks = claim_registry(node.path(), &dir, false)?;
+        // Registry ownership alone (DRA only) needs no CSI paths.
+        assert!(!pods.exists());
+        prepare_csi_pod_root(&dir)?;
+        assert!(pods.is_dir());
+        assert_eq!(fs::metadata(&pods)?.mode() & 0o027, 0);
+        fs::create_dir(pods.join("existing"))?;
+        prepare_csi_pod_root(&dir)?;
+        assert!(pods.join("existing").is_dir());
+        fs::rename(&pods, dir.join("old-pods"))?;
+        std::os::unix::fs::symlink(dir.join("old-pods"), &pods)?;
+        assert!(prepare_csi_pod_root(&dir).is_err());
+        fs::remove_file(&pods)?;
+        fs::write(&pods, "unrelated")?;
+        assert!(prepare_csi_pod_root(&dir).is_err());
+        assert_eq!(fs::read_to_string(&pods)?, "unrelated");
+        Ok(())
+    }
+
     #[test]
     fn reject_ambiguous_or_busy_paths() -> Result<()> {
         let tmp = tempfile::tempdir()?;
