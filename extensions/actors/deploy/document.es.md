@@ -37,7 +37,7 @@ En el entorno privado de despliegue, inspecciona `staged.json` como datos no fia
 ```sh
 umask 077
 jq --slurpfile doc staged.json '
-  .review.snapshot |= (
+  del(.review.repository) | .review.snapshot |= (
     select(.editable != "docs/reference.txt" and (.files[.editable] | type == "string"))
     | .files = {(.editable): .files[.editable], "docs/reference.txt": $doc[0].files["docs/reference.txt"]}
   )' site.json > site-with-document.json

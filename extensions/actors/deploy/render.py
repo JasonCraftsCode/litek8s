@@ -158,7 +158,7 @@ def bridge_peer(site):
 
 def review(site):
     selection = site["review"]
-    require(isinstance(selection, dict) and set(selection) ==
+    require(isinstance(selection, dict) and set(selection) - {"repository"} ==
             {"requester", "owner", "image", "harness", "tools", "snapshot", "modelAddress"},
             "invalid review profile")
     require(selection["image"] == site["placement"]["image"]
@@ -178,6 +178,14 @@ def review(site):
                                         for part in name.split("/"))
                 and isinstance(content, str) and "\0" not in content
                 and len(json.dumps(content, ensure_ascii=False).encode()) <= 4096, "invalid snapshot file")
+    if "repository" in selection:
+        repository = selection["repository"]
+        pin = hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(",", ":"),
+                                        ensure_ascii=False).encode()).hexdigest()
+        require(repository == {"id": "example/stock", "base": "fcf76b04b589ef68a1c7da90818fbea99933a599",
+                               "snapshotDigest": "sha256:" + pin}
+                and pin == "9cf119f62ff023485affa951a37e6f40e31329a7c28d48f54f7da91b775fae79",
+                "unexpected stock snapshot or Git base")
     address = selection["modelAddress"]
     require(isinstance(address, str) and re.fullmatch(r"[0-9.]+:[1-9][0-9]{3,4}", address),
             "private IPv4 model endpoint required")

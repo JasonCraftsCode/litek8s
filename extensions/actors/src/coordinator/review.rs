@@ -26,6 +26,7 @@ pub(super) struct Config {
     owner: String,
     tools: Vec<String>,
     snapshot: Snapshot,
+    repository: Option<Value>,
     model: Endpoint,
     #[serde(skip)]
     provider: Option<Provider>,
@@ -45,7 +46,14 @@ impl Config {
                 && self.requester.starts_with("user/"),
             "unavailable review harness or identity"
         );
-        self.snapshot.digest()?;
+        let snapshot = self.snapshot.digest()?;
+        if let Some(repository) = &self.repository {
+            ensure!(
+                *repository == crate::pilot::repository::stock_repository()
+                    && repository["snapshotDigest"] == snapshot,
+                "unverified repository base"
+            );
+        }
         let tools = self
             .tools
             .iter()
@@ -250,12 +258,19 @@ impl Config {
         let catalog = self.snapshot.catalog(&binding, &tools)?;
         let driver = Driver::resolve(&self.harness)?;
         Worker::project(driver, &catalog)?;
-        let intent = json!({"requester":self.requester,"owner":self.owner,"actor":SUPPORT,"profile":"review","binding":binding,
+        let mut intent = json!({"requester":self.requester,"owner":self.owner,"actor":SUPPORT,"profile":"review","binding":binding,
             "run":{"run":binding.run,"attempt":binding.attempt,"generation":1,"deadline":d.deadline,"placement":place},
             "generation":s.generation,"authority":s.a.basis("review"),"harness":self.harness,"upstream":driver.inventory(),
             "catalog":catalog,"catalogDigest":environment::digest(&catalog)?,"snapshotDigest":self.snapshot.digest()?,
             "input":d.input,"omitted":omitted,"provider":self.provider()?.pin(),"destination":self.provider()?.peer().origin(),
             "maximumMicros":0,"maximumTurns":MAX_TURNS,"reviewQuorum":s.a.quorum()});
+        intent["payer"] = json!(s.a.payer);
+        if let Some(repository) = &self.repository {
+            intent["repository"] = repository.clone();
+            if tools.iter().any(|t| t == "request_test") {
+                intent["testScope"] = crate::pilot::repository::stock_test_scope();
+            }
+        }
         Ok((intent, binding, catalog))
     }
     fn current(&self, s: &Site<'_>, place: &Placement, r: &Review) -> Result<(Binding, Catalog)> {
@@ -416,6 +431,7 @@ impl Coordinator {
                     v["assignment"] =
                         json!({"phase":a["phase"],"attempt":a["attempt"],"outcome":a["outcome"]});
                 }
+                v["reviewers"] = json!(r.votes);
                 v["usage"] = json!(r.session.usage);
                 v["unresolved"] = json!(r.session.pending.is_some());
                 if r.status == "approved"
