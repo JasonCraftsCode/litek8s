@@ -104,6 +104,7 @@ impl NodeVolumes {
         } else {
             subpath::finish_publish(&target, driver.filesystem_group(pod, inputs, source["readOnly"] == true)?, _operation).await?;
         }
+        self.record_publication(&target, driver_name);
         Ok(target)
     }
 }

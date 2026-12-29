@@ -638,3 +638,26 @@ fn csi_block_capability_uses_the_block_oneof_tag() {
     };
     assert_eq!(capability.encode_to_vec(), [0x0a, 0, 0x1a, 2, 8, 1]);
 }
+
+#[tokio::test]
+async fn csi_volume_manager_tracks_successful_publication_until_unpublish() -> Result<()> {
+    let driver = TestDriver::start()?;
+    let node = driver.open();
+    let pod = json!({"metadata":{"uid":"writer"}});
+    let pv = json!({"metadata":{"name":"disk","uid":"id"},"spec":{"csi":{
+        "driver":"test.csi","volumeHandle":"vol"
+    }}});
+    let result = node.publish(&pod, &pv, &json!({}), false).await;
+    // The socket recorder creates a directory. Linux also requires a mount.
+    #[cfg(target_os = "linux")]
+    {
+        assert!(format!("{:#}", result.unwrap_err()).contains("CSI publish mount is missing"));
+        assert!(node.published.lock().unwrap().is_empty());
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert_eq!(node.published.lock().unwrap().get(&result?).map(String::as_str), Some("test.csi"));
+    assert_eq!(node.load()?.len(), 1);
+    node.cleanup_pod("writer").await?;
+    assert!(node.published.lock().unwrap().is_empty());
+    Ok(())
+}

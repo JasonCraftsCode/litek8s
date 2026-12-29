@@ -113,6 +113,19 @@ async fn metrics_reannounce_on_reconnect_and_send_empty_ticks() {
         if series.is_empty() && values.is_empty() && retired.is_empty()));
 }
 
+/// Count each verified CSI publish target once, even when Pods share a PVC.
+pub(super) fn volume_manager_metrics<R: PodRuntime>(agent: &Agent<R>) -> Vec<(Labels, f64)> {
+    let Some(csi) = &agent.csi else { return Vec::new() };
+    csi.published_counts().into_iter().map(|(driver, count)| {
+        let labels = vec![
+            ("__name__".into(), "volume_manager_total_volumes".into()),
+            ("plugin_name".into(), format!("kubernetes.io/csi:{driver}")),
+            ("state".into(), "actual_state_of_world".into()),
+        ];
+        (labels, count as f64)
+    }).collect()
+}
+
 async fn sample_loop<R: PodRuntime>(agent: Arc<Agent<R>>) {
     let root = agent.config().root_dir.clone();
     let node = agent.config().node_name.clone();
@@ -147,6 +160,13 @@ async fn sample_loop<R: PodRuntime>(agent: Arc<Agent<R>>) {
         };
         collector = Some(c);
         let mut samples = samples;
+        for (mut labels, count) in volume_manager_metrics(&agent) {
+            labels.extend([
+                ("job".into(), "kubelet".into()), ("metrics_path".into(), "/metrics".into()),
+                ("instance".into(), node.clone()), ("node".into(), node.clone()),
+            ]);
+            samples.push((labels, count));
+        }
         if let Some(overlay) = &agent.overlay {
             samples.extend(overlay.metrics(&node));
         }

@@ -105,6 +105,8 @@ pub(super) struct NodeVolumes {
     journal: PathBuf,
     drivers: tokio::sync::RwLock<BTreeMap<String, Arc<Driver>>>,
     operations: Arc<tokio::sync::Mutex<()>>,
+    /// Successful publications by target. The cleanup journal also contains pending intents.
+    published: Mutex<BTreeMap<PathBuf, String>>,
     /// Mounts whose last NodeExpandVolume returned FailedPrecondition.
     expansion_blocked: Mutex<BTreeMap<String, HashSet<String>>>,
     enabled_by_server: AtomicBool,
@@ -134,9 +136,22 @@ impl NodeVolumes {
             journal: agent_dir.join("csi-mounts.json"),
             drivers: Default::default(),
             operations: Default::default(),
+            published: Default::default(),
             expansion_blocked: Default::default(),
             enabled_by_server: Default::default(),
         }
+    }
+
+    pub(super) fn record_publication(&self, target: &Path, driver: &str) {
+        self.published.lock().unwrap().insert(target.to_owned(), driver.to_owned());
+    }
+
+    pub(super) fn published_counts(&self) -> BTreeMap<String, usize> {
+        let mut counts = BTreeMap::new();
+        for driver in self.published.lock().unwrap().values() {
+            *counts.entry(driver.clone()).or_default() += 1;
+        }
+        counts
     }
 
     pub fn welcomed(&self, enabled: bool) {
@@ -371,6 +386,7 @@ impl NodeVolumes {
             #[cfg(target_os = "linux")]
             subpath::finish_publish(&target, driver.filesystem_group(pod, inputs, readonly)?, _operation).await?;
         }
+        self.record_publication(&target, driver_name);
         Ok(target)
     }
 
@@ -602,6 +618,7 @@ impl NodeVolumes {
                 if block {
                     remove_block_path(Path::new(&mount.target), std::fs::remove_file)?;
                 }
+                self.published.lock().unwrap().remove(Path::new(&mount.target));
                 journal[index].unpublished = true;
                 self.save(&journal)?;
                 self.clear_expansion_block(&mount, &journal);

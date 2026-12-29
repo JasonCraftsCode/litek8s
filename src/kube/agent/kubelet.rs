@@ -215,7 +215,7 @@ async fn kubelet_metrics<R: PodRuntime>(agent: &Agent<R>) -> String {
          # TYPE kubelet_running_pods gauge\n\
          kubelet_running_pods {running}\n"
     );
-    for (labels, value) in volumes {
+    for (labels, value) in volumes.into_iter().chain(super::obs::volume_manager_metrics(agent)) {
         crate::obs::expo::write_sample(&mut out, &labels, value, None);
     }
     let counts = agent.terminated_containers.lock().unwrap();
@@ -614,5 +614,28 @@ async fn kubelet_volume_block_reports_only_published_capacity() -> anyhow::Resul
     let text = proxy_volume_metrics(&api).await?;
     let samples: Vec<_> = text.lines().filter(|line| line.starts_with("kubelet_volume_stats_")).collect();
     assert_eq!(samples, [r#"kubelet_volume_stats_capacity_bytes{namespace="ns",persistentvolumeclaim="pod-disk"} 2147483648"#]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn kubelet_volume_manager_counts_each_published_csi_target_once() -> anyhow::Result<()> {
+    use super::{AgentConfig, podcert_e2e::FakeRuntime};
+
+    let root = tempfile::tempdir()?;
+    let agent = Agent::new(FakeRuntime::default(), AgentConfig {
+        node_name: "test".into(), root_dir: root.path().to_owned(), node: json!({"metadata":{"name":"test"}}),
+        node_ip: "10.0.0.1".into(), devices: Default::default(), enable_csi: true, enable_dra: false,
+        service_dataplane: Default::default(),
+    });
+    let csi = agent.csi.as_ref().unwrap();
+    for (target, driver) in [("p1", "a.csi"), ("p1", "a.csi"), ("p2", "a.csi"), ("p3", "b.csi")] {
+        csi.record_publication(&root.path().join(target), driver);
+    }
+    let text = kubelet_metrics(&agent).await;
+    let samples: Vec<_> = text.lines().filter(|line| line.starts_with("volume_manager_total_volumes")).collect();
+    assert_eq!(samples, [
+        r#"volume_manager_total_volumes{plugin_name="kubernetes.io/csi:a.csi",state="actual_state_of_world"} 2"#,
+        r#"volume_manager_total_volumes{plugin_name="kubernetes.io/csi:b.csi",state="actual_state_of_world"} 1"#,
+    ]);
     Ok(())
 }
