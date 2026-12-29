@@ -23,7 +23,7 @@ def replace(path, old, new):
     path.write_text(text.replace(old, new))
 
 
-def setup(base, guest):
+def setup(base, guest, pi):
     if builds.digest(ARCHIVE) != "fa4d1b8aefc8344573838f02cb21063898ac367142f48a283f6865aa6d3a9b37":
         raise RuntimeError("unexpected installation fixture")
     with tarfile.open(ARCHIVE) as archive:
@@ -60,14 +60,22 @@ def setup(base, guest):
                             .replace("/usr/bin/nft", "/usr/sbin/nft")
                             .replace(builds.GATEWAY["x86_64"], builds.GATEWAY["aarch64"]))
     replace(fixture / "trial.py", "if name=='litek8s-actors' else",
-            "if name in ('litek8s-actors','opt/actors/actors-rig-worker') else")
+            "if name in ('litek8s-actors','opt/actors/actors-rig-worker','lib/ld-linux-aarch64.so.1') else")
     replace(fixture / "trial.py", "    store(coord,data)",
             """    if internal: data.update(client("model", "model-client", "model"))
     store(coord,data)""")
     replace(fixture / "benchsite.py", "fixed=dict(bridge='10.42.0.1:9443',proposal=proposal)",
             "fixed=dict(bridge='10.42.0.1:9443',harness='rig@1')")
-    replace(fixture / "benchsite.py", "worker=image('worker',{",
-            "worker=image('worker',{'opt/actors/actors-rig-worker':Path('/usr/bin/actors-rig-worker').read_bytes(),")
+    if pi:
+        shutil.copy(HERE / "review_pod_pi.py", fixture)
+        replace(fixture / "benchsite.py", "harness='rig@1'", "harness='pi@1'")
+        replace(fixture / "benchsite.py", "worker=image('worker',{",
+                "import review_pod_pi as pi\n        worker=image('worker',{**pi.libraries(),")
+        replace(fixture / "benchsite.py", "        write(p/(tag+",
+                "        worker=pi.extend(worker, Path('/registry'))\n        write(p/(tag+")
+    else:
+        replace(fixture / "benchsite.py", "worker=image('worker',{",
+                "worker=image('worker',{'opt/actors/actors-rig-worker':Path('/usr/bin/actors-rig-worker').read_bytes(),")
     replace(fixture / "trial.py", "    return s\ndef disk", """    from review_pod_trial import config
     s["review"] = config(s)
     return s
@@ -93,17 +101,20 @@ def disk""")
 def stage(args, base):
     guest = base / "guest"
     guest.mkdir()
-    echo = setup(base, guest)
+    if bool(args.node) != bool(args.pi_sdk):
+        raise ValueError("Pi requires both Node and the SDK archive")
+    echo = setup(base, guest, bool(args.node))
     fixture = guest / "fixture"
     with (args.artifacts / "actors-release.jsonl").open() as actor, (args.artifacts / "server-release.jsonl").open() as server:
         release = builds.combined(map(json.loads, actor), map(json.loads, server))
-    sdk = list(map(json.loads, (args.artifacts / "sdk-release.jsonl").read_text().splitlines()))
-    worker, = [a for a in sdk if a.get("executable") and a["target"]["name"] == "actors-rig-worker"]
-    if (sdk[-1] != {"reason": "build-finished", "success": True} or worker["profile"]["opt_level"] != "s"
-            or any(worker["profile"][k] for k in ["test", "debug_assertions", "overflow_checks"])):
-        raise ValueError("requires optimized Rig release")
     verified = dict(release)
-    verified["actors-rig-worker"] = {"sha256": builds.digest(Path(worker["executable"])), "optLevel": "s"}
+    if not args.node:
+        sdk = list(map(json.loads, (args.artifacts / "sdk-release.jsonl").read_text().splitlines()))
+        worker, = [a for a in sdk if a.get("executable") and a["target"]["name"] == "actors-rig-worker"]
+        if (sdk[-1] != {"reason": "build-finished", "success": True} or worker["profile"]["opt_level"] != "s"
+                or any(worker["profile"][k] for k in ["test", "debug_assertions", "overflow_checks"])):
+            raise ValueError("requires optimized Rig release")
+        verified["actors-rig-worker"] = {"sha256": builds.digest(Path(worker["executable"])), "optLevel": "s"}
     verified["litek8s-shim"] = {"sha256": builds.digest(args.shim)}
     verified["agentgateway-linux-arm64"] = {"sha256": builds.GATEWAY["aarch64"], "release": "1.8.1"}
     paths = {"agentgateway-linux-arm64": args.gateway, "litek8s-shim": args.shim}
@@ -117,6 +128,9 @@ def stage(args, base):
         if builds.digest(binary) != record["sha256"]:
             raise ValueError(f"unexpected {name} digest")
         checks.append(f"{record['sha256']}  /usr/bin/{name}\n")
+    if args.node:
+        import review_pod_pi
+        verified.update(review_pod_pi.stage(guest, args.node, args.pi_sdk))
     verified["site-echo"] = {"sha256": echo}
     (fixture / "installed.sha256").write_text("".join(checks))
     (fixture / "verified.json").write_text(json.dumps(verified))
@@ -128,6 +142,8 @@ def stage(args, base):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--node", type=Path)
+    parser.add_argument("--pi-sdk", type=Path)
     for flag in ("artifacts", "shim", "gateway", "archive"):
         parser.add_argument("--" + flag, type=Path, required=True)
     with tempfile.TemporaryDirectory() as tmp:

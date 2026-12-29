@@ -6,11 +6,12 @@ import time
 
 TOOLS = ["read_file", "propose_patch", "request_test"]
 PRIVATE = Path("/state/private")
+HARNESS = "pi@1" if Path("pi-runtime.json").is_file() else "rig@1"
 
 
 def config(site):
     stock = json.loads(Path("stock.json").read_text())
-    return dict(harness="rig@1", image=site["placement"]["image"], requester="user/ana", owner="user/mira",
+    return dict(harness=HARNESS, image=site["placement"]["image"], requester="user/ana", owner="user/mira",
                 tools=TOOLS, snapshot={"editable": "src/lib.rs", "files": {
                     "src/lib.rs": stock["source"], "Cargo.toml": stock["manifest"]}},
                 modelAddress="10.42.0.1:19447")
@@ -105,7 +106,7 @@ def trial():
         assert any(x["check"] == "destroyed" and x["stopped"] and x["workspaceRemoved"]
                    for x in signatures.values())
         assert actors == pids() and tested == cost.verify_processes(actors, build)
-        write_result("review", dict(run=run, builds=v, profile="rig@1", observed=observed,
+        write_result("review", dict(run=run, builds=v, profile=HARNESS, observed=observed,
                                     images={k: images[k] for k in ["worker", "actor", "gateway"]},
                                     jobUid=jobs_seen.pop(), podUid=pods_seen.pop(), signed=list(signatures.values()),
                                     usage=state["usage"], test=state["artifacts"]["testRequest"],

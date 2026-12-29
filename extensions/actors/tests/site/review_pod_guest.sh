@@ -23,13 +23,9 @@ ip addr add 192.0.2.2/24 dev guest0
 ip link set guest0 up
 sysctl -q -w net.ipv4.ip_forward=1 net.bridge.bridge-nf-call-iptables=1
 chmod 600 egress.json
-cat > /run/review.env <<'ENV'
-cd /fixture
 export LITEK8S_HOME=/state/home KUBECONFIG=/state/home/kubeconfig DOCKER_HOST=unix:///state/home/unused.sock
 export RUST_MIN_STACK=8388608 OPENSSL_CONF=/dev/null PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 export LITEK8S_ACTOR_VERIFIER=/etc/litek8s-actors-verifier/verifier.json LITEK8S_EGRESS_CONFIG=/fixture/egress.json
-ENV
-source /run/review.env
 python3 registry.py >/state/log/registry 2>&1 &
 umask 022
 /usr/bin/litek8s apiserver --listen 127.0.0.1:6443 --data-dir /state/core --kubeconfig "$KUBECONFIG" \
