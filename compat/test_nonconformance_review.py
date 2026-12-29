@@ -66,6 +66,13 @@ class RegressionReview(unittest.TestCase):
         self.assertEqual(rows[169]["state"], "candidate")
         self.assertEqual(rows[179]["assessed"], "failed")
 
+    def test_optional_node_operations_keep_the_unset_control(self):
+        rows = review.review()
+        for i in (999, 1000, 1002, 1003):
+            self.assertEqual(rows[i]["state"], "opt_in")
+        self.assertIn("SkipNodeOperations is not set", rows[1001]["spec"])
+        self.assertIn(rows[1001]["state"], ("open", "candidate"))
+
     def test_junit_evidence(self):
         for xml, expected in [
                 ('<testcase status="passed"/>', "passed"),
