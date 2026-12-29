@@ -11,6 +11,7 @@
 mod affinity;
 mod capacity;
 mod topology;
+mod volume_limits;
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -854,6 +855,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             placements.nominations.entry(nominated_node).or_default().push(peer);
         }
     }
+    let over_limit = volume_limits::blocked_nodes(api, &external_bound, &external_waiting, &placements);
     let spread = topology::Spread::new(&pod, &nodes, &pods);
     let hard_spread = spread.as_ref().filter(|spread| spread.has_hard());
     let soft_spread = spread.as_ref().filter(|spread| spread.has_soft());
@@ -907,6 +909,9 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
                 || !super::csi::driver_on_node(api, &node_name, s(class, "/provisioner"))
         }) {
             return Err("node did not support delayed CSI provisioning".into());
+        }
+        if over_limit.contains(&node_name) {
+            return Err("node(s) exceed max volume count".into());
         }
         let storage_score = capacity.score(node).ok_or("node(s) did not have enough free storage")?;
         Ok((waiting_for_driver, storage_score))
@@ -2624,6 +2629,91 @@ mod tests {
     fn selected_node(api: &ApiState) -> String {
         let claim = api.get_object("", "persistentvolumeclaims", "default", "data").unwrap();
         crate::kube::controllers::csi::selected_node(&claim).to_owned()
+    }
+
+    fn limit_cluster(limit: i32) -> anyhow::Result<ApiState> {
+        let mut api = new_api();
+        api.test_enable_csi();
+        add_node(&api, node("a"));
+        api.create_object("storage.k8s.io", "csinodes", None, json!({
+            "metadata": {"name": "a"}, "spec": {"drivers": [
+                {"name": "test.csi", "nodeID": "a", "allocatable": {"count": limit}},
+                {"name": "other.csi", "nodeID": "a"}
+            ]}
+        }))?;
+        Ok(api)
+    }
+
+    fn limit_consumer(api: &ApiState, name: &str, ephemeral: bool, driver: &str) -> anyhow::Result<()> {
+        let mut spec = claim_pod(name);
+        let claim = if ephemeral {
+            spec["volumes"] = json!([{"name":"data","ephemeral":{
+                "volumeClaimTemplate":{"spec":pvc(name, "external", "")["spec"]}
+            }}]);
+            add_pod(api, name, spec);
+            super::super::ephemeral_volume::reconcile(api, "default", name)?;
+            api.get_object("", "persistentvolumeclaims", "default", &format!("{name}-data")).unwrap()
+        } else {
+            add_pod(api, name, spec);
+            api.create_object("", "persistentvolumeclaims", Some("default"), pvc(name, "external", ""))?
+        };
+        let pv = api.create_object("", "persistentvolumes", None, json!({
+            "metadata": {"name": name}, "spec": {"storageClassName": "external",
+                "capacity": {"storage": "2Gi"}, "accessModes": ["ReadWriteOnce"],
+                "csi": {"driver": driver, "volumeHandle": name}}
+        }))?;
+        super::super::csi::bind(api, &claim, pv)?;
+        Ok(())
+    }
+
+    #[test]
+    fn csi_limit_counts_bound_and_generic_ephemeral_volumes_in_either_order() -> anyhow::Result<()> {
+        for (first, second) in [(false, true), (true, false)] {
+            let api = limit_cluster(1)?;
+            limit_consumer(&api, "one", first, "test.csi")?;
+            limit_consumer(&api, "two", second, "test.csi")?;
+            schedule(&api, "default", "one")?;
+            assert_eq!(get_pod(&api, "one").unwrap()["spec"]["nodeName"], "a");
+            assert!(matches!(schedule(&api, "default", "two")?, Outcome::Unschedulable));
+            assert!(scheduled_message(&api, "two").contains("node(s) exceed max volume count"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn csi_limit_counts_distinct_handles_across_pods_and_pending_attachments() -> anyhow::Result<()> {
+        let api = limit_cluster(2)?;
+        let place = |name| schedule(&api, "default", name);
+        for name in ["one", "two", "three"] {
+            limit_consumer(&api, name, false, "test.csi")?;
+        }
+        let attach = |name| api.create_object("storage.k8s.io", "volumeattachments", None, json!({
+            "metadata": {"name": name}, "spec": {"nodeName":"a", "attacher":"test.csi",
+                "source":{"persistentVolumeName":name}}
+        }));
+        attach("one")?;
+        assert!(matches!(place("one")?, Outcome::Done));
+        add_pod(&api, "shared", claim_pod("one"));
+        assert!(matches!(place("shared")?, Outcome::Done));
+        attach("two")?;
+        assert!(matches!(place("three")?, Outcome::Unschedulable));
+        api.delete_named("storage.k8s.io", "volumeattachments", "", "two")?;
+        assert!(matches!(place("two")?, Outcome::Done));
+        assert!(matches!(place("three")?, Outcome::Unschedulable));
+        limit_consumer(&api, "other", false, "other.csi")?;
+        assert!(matches!(place("other")?, Outcome::Done));
+        Ok(())
+    }
+
+    #[test]
+    fn csi_limit_blocks_delayed_provisioning_only_on_full_nodes() -> anyhow::Result<()> {
+        let api = capacity_cluster(&["a", "b"], false)?;
+        let mut node = api.get_object("storage.k8s.io", "csinodes", "", "a").unwrap();
+        node["spec"]["drivers"][0]["allocatable"] = json!({"count":0});
+        api.update_object("storage.k8s.io", "csinodes", node)?;
+        schedule(&api, "default", "consumer")?;
+        assert_eq!(selected_node(&api), "b");
+        Ok(())
     }
 
     #[test]
