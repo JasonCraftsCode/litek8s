@@ -5307,8 +5307,11 @@ impl ApiState {
         let publication_keys = super::controllers::csi::publication_keys(&rt.group, &rt.plural);
         let fenced_storage = is_persistent_volume_claim(rt) || !publication_keys.is_empty();
         let protected = is_pod_spec_preserving_subresource(rt, sub);
-        let allow_zero_rv = protected || fenced_storage || is_service(rt);
-        let fenced = dra_api::versioned(rt) || is_pods(rt) || fenced_storage || is_service(rt) || super::certificates::is_csr(rt);
+        // The upstream Node status strategy accepts version zero. Still fence
+        // the stored spec and identity used to prepare each update attempt.
+        let node_status = rt.group.is_empty() && rt.plural == "nodes" && sub == Some("status");
+        let allow_zero_rv = protected || fenced_storage || is_service(rt) || node_status;
+        let fenced = allow_zero_rv || dra_api::versioned(rt) || is_pods(rt) || super::certificates::is_csr(rt);
         if is_device_taint_rule(rt) && requested.is_none_or(|rv| rv == 0) {
             return Err(ApiError::invalid(rt, name, "metadata.resourceVersion: must be specified for an update"));
         }
@@ -17246,6 +17249,34 @@ mod tests {
             port,
             ca: base64::engine::general_purpose::STANDARD.encode(ca.pem()),
         }
+    }
+
+    #[tokio::test]
+    async fn node_status_zero_version_preserves_spec_and_checks_identity() {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let nodes = api.resource("", "nodes").unwrap();
+        let original = api.create_object("", "nodes", None, json!({
+            "metadata": {"name": "worker"}, "spec": {"unschedulable": true}
+        })).unwrap();
+        let put = |body: &Value| storage_test_request(Method::PUT, "application/json", body);
+        let mut body = original.clone();
+        body["metadata"]["resourceVersion"] = json!("0");
+        body["spec"]["unschedulable"] = json!(false);
+        body["status"]["capacity"] = json!({"example.com/units": "1000"});
+        let stored = response_json(api.update(&nodes, None, "worker", Some("status"), &put(&body)).await.unwrap()).await;
+        assert_eq!(stored["spec"], original["spec"]);
+        assert_eq!(stored["status"]["capacity"]["example.com/units"], "1000");
+        assert_ne!(resource_version(&stored), resource_version(&original));
+
+        let mut foreign = body.clone();
+        foreign["metadata"]["uid"] = json!("different-worker");
+        for rejected in [original, foreign] {
+            let error = api.update(&nodes, None, "worker", Some("status"), &put(&rejected)).await.unwrap_err();
+            assert!(error.is_conflict());
+        }
+        body["status"]["capacity"] = json!({});
+        let removed = response_json(api.update(&nodes, None, "worker", Some("status"), &put(&body)).await.unwrap()).await;
+        assert!(removed["status"]["capacity"].get("example.com/units").is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
