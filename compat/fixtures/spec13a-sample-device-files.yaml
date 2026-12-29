@@ -1,0 +1,43 @@
+# Extended diagnostic only. Never install on a shared cluster.
+# The sample plugin creates /tmp/Dev-* and returns the same node path
+# in Allocate. Match the isolated guest setup in bench/device-plugin-e2e.sh.
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: spec13a-sample-device-files
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["apps"]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["daemonsets"]
+  matchConditions:
+  - name: sample-plugin
+    expression: >-
+      object.metadata.namespace.startsWith("dra-") &&
+      object.metadata.name == "sample-device-plugin-beta" &&
+      object.spec.template.spec.containers.size() == 1 &&
+      object.spec.template.spec.containers[0].name == "sample-device-plugin" &&
+      object.spec.template.spec.containers[0].image == "registry.k8s.io/e2e-test-images/sample-device-plugin:1.8.0"
+  mutations:
+  - patchType: JSONPatch
+    jsonPatch:
+      expression: >-
+        [
+          JSONPatch{op:'test', path:'/spec/template/spec/containers/0/securityContext/privileged', value:true},
+          JSONPatch{op:'test', path:'/spec/template/spec/volumes/0/hostPath/path', value:'/var/lib/kubelet/device-plugins'},
+          JSONPatch{op:'add', path:'/spec/template/spec/volumes/-', value:Object.spec.template.spec.volumes{
+            name:'device-files', hostPath:Object.spec.template.spec.volumes.hostPath{path:'/tmp', type:'Directory'}}},
+          JSONPatch{op:'add', path:'/spec/template/spec/containers/0/volumeMounts/-', value:Object.spec.template.spec.containers.volumeMounts{
+            name:'device-files', mountPath:'/tmp'}}
+        ]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: spec13a-sample-device-files
+spec:
+  policyName: spec13a-sample-device-files

@@ -61,6 +61,27 @@ an exclusion. To verify the hashes and reproduce the counts, store the
 linked XML files under `<archive>/<job>/<build>/junit_01.xml` using the
 full job name and pass `--verify-archive <archive>` to the review tool.
 
+### Sample device files
+
+Case 941 compares device-plugin and DRA allocation. The upstream
+[sample plugin](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/images/sample-device-plugin/sampledeviceplugin.go#L56-L76)
+creates its device files under `/tmp` and returns those paths as node
+bind sources. Its [DaemonSet](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/testing-manifests/sample-device-plugin/sample-device-plugin.yaml)
+does not share that directory. Use the [fixture policy](../../compat/fixtures/spec13a-sample-device-files.yaml)
+only for this separate diagnostic on fresh disposable guests. It gives
+the privileged sample plugin write access to the guest's temporary
+directory, as in the [device plugin check](../../bench/device-plugin-e2e.sh).
+Never install it on shared nodes.
+
+Verify the fixture context, an empty baseline for both named policy
+objects, no sensitive files in the guest temporary directory and no
+existing files or symlinks at `/tmp/Dev-1` or `/tmp/Dev-2`. Create the
+policy and binding before the test. Leave Allocate to create the file.
+Verify that the plugin, node and Running consumer see the same device
+and inode. Check coexisting DRA inventory and absence of a generated
+claim. Delete the binding then the policy by exact name, check plugin
+withdrawal and allocation cleanup, then destroy the guests.
+
 ### Deployed mock CSI mounts
 
 Use the [mount overlay](../../compat/fixtures/spec13a-csi-mock-mounts.yaml)
