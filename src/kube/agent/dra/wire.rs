@@ -1,4 +1,5 @@
-//! Kubelet plugin registration v1 and DRA v1beta1 messages from Kubernetes v1.33.13.
+//! Kubelet plugin registration v1 and the common DRA v1/v1beta1 wire
+//! fields for exclusive devices. The v1 share_id field is unused.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

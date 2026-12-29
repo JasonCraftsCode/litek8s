@@ -25,7 +25,7 @@ use crate::kube::grpc::GrpcClient;
 pub(super) const FEATURE: &str = "dra-node-v1beta1";
 // Kubelet plugin registration uses the short service identifier. The
 // protobuf RPC service name includes the package.
-const REGISTRATION_SERVICE: &str = "v1beta1.DRAPlugin";
+const SERVICES: [&str; 2] = ["v1.DRAPlugin", "v1beta1.DRAPlugin"];
 pub(super) const JOURNAL: &str = "dra-claims.json";
 const TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const MAX_SOCKETS: usize = 128;
@@ -110,6 +110,7 @@ impl SocketId {
 
 pub(super) struct Plugin {
     pub(super) name: String,
+    service: &'static str,
     endpoint: PathBuf,
     endpoint_id: SocketId,
     client: GrpcClient,
@@ -251,7 +252,7 @@ impl NodeResources {
                 let plugin = self.plugin(&name).await?;
                 let response: wire::PrepareResponse = rpc(
                     &plugin.client,
-                    "/k8s.io.kubelet.pkg.apis.dra.v1beta1.DRAPlugin/NodePrepareResources",
+                    &format!("/k8s.io.kubelet.pkg.apis.dra.{}/NodePrepareResources", plugin.service),
                     wire::Claims {
                         claims: vec![context.claim.clone()],
                     },
@@ -318,7 +319,7 @@ impl NodeResources {
                 let plugin = self.plugin(name).await?;
                 let response: wire::UnprepareResponse = rpc(
                     &plugin.client,
-                    "/k8s.io.kubelet.pkg.apis.dra.v1beta1.DRAPlugin/NodeUnprepareResources",
+                    &format!("/k8s.io.kubelet.pkg.apis.dra.{}/NodeUnprepareResources", plugin.service),
                     wire::Claims {
                         claims: vec![journal[&uid].claim.clone()],
                     },
@@ -363,14 +364,12 @@ impl NodeResources {
     }
 
     fn connect_driver(&self, info: wire::PluginInfo) -> Result<Plugin> {
-        ensure!(
-            !info.name.is_empty()
-                && info
-                    .services
-                    .iter()
-                    .any(|service| service == REGISTRATION_SERVICE),
-            "DRA registrar does not advertise {REGISTRATION_SERVICE}"
-        );
+        ensure!(!info.name.is_empty(), "DRA registrar has no driver name");
+        // Negotiate once per registration. A failed prepare may already
+        // have changed the device, so never retry it on another service.
+        let service = SERVICES.into_iter()
+            .find(|version| info.services.iter().any(|service| service == version))
+            .context("DRA registrar advertises no supported service")?;
         let root = self.kubelet.join("plugins").canonicalize()?;
         let endpoint = PathBuf::from(info.endpoint)
             .canonicalize()
@@ -383,6 +382,7 @@ impl NodeResources {
         let client = GrpcClient::unix(endpoint.clone());
         Ok(Plugin {
             name: info.name,
+            service,
             endpoint,
             endpoint_id,
             client,
@@ -587,6 +587,7 @@ mod tests {
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let plugin = Plugin {
             name: "gpu.example.com".into(),
+            service: "v1beta1.DRAPlugin",
             endpoint_id: SocketId::of(&path).unwrap(),
             client: GrpcClient::unix(path.clone()),
             endpoint: path,
@@ -871,6 +872,7 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let plugin = Plugin {
             name: "gpu.example.com".into(),
+            service: "v1beta1.DRAPlugin",
             endpoint_id: SocketId::of(&path).unwrap(),
             client: GrpcClient::unix(path.clone()),
             endpoint: path,
@@ -888,6 +890,16 @@ mod tests {
 
     #[tokio::test]
     async fn dra_prepare_and_unprepare_resume_with_shared_claim_and_request_scoped_cdi() {
+        exercise_driver(&["v1beta1.DRAPlugin"], "v1beta1").await;
+    }
+
+    #[tokio::test]
+    async fn dra_uses_stable_service_when_advertised() {
+        exercise_driver(&["v1.DRAPlugin"], "v1").await;
+        exercise_driver(&["v1beta1.DRAPlugin", "v1.DRAPlugin"], "v1").await;
+    }
+
+    async fn exercise_driver(services: &[&str], expected_version: &'static str) {
         let root = tempfile::tempdir().unwrap();
         let kubelet = root.path().join("kubelet");
         let plugins = kubelet.join("plugins");
@@ -915,9 +927,9 @@ mod tests {
                                     let claims = wire::Claims::decode(body.slice(5..)).unwrap();
                                     assert_eq!(claims.claims, [context("gpu").claim]);
                                     let uid = claims.claims[0].uid.clone();
-                                    let message = match path.as_str() {
-                                        // Literal method paths from the upstream v1.33.13 Go bindings.
-                                        "/k8s.io.kubelet.pkg.apis.dra.v1beta1.DRAPlugin/NodePrepareResources" =>
+                                    let prefix = format!("/k8s.io.kubelet.pkg.apis.dra.{expected_version}.DRAPlugin/");
+                                    let message = match path.strip_prefix(&prefix).expect("unexpected DRA service") {
+                                        "NodePrepareResources" =>
                                         {
                                             let attempt = prepare.fetch_add(1, Ordering::Relaxed);
                                             let result = if attempt == 0 {
@@ -943,7 +955,7 @@ mod tests {
                                             }
                                             .encode_to_vec()
                                         }
-                                        "/k8s.io.kubelet.pkg.apis.dra.v1beta1.DRAPlugin/NodeUnprepareResources" =>
+                                        "NodeUnprepareResources" =>
                                         {
                                             let attempt = unprepare.fetch_add(1, Ordering::Relaxed);
                                             let error = if attempt == 0 {
@@ -995,7 +1007,7 @@ mod tests {
                     kind: "DRAPlugin".into(),
                     name: "gpu.example.com".into(),
                     endpoint: path.to_str().unwrap().into(),
-                    services: vec!["v1beta1.DRAPlugin".into()],
+                    services: services.iter().copied().map(str::to_string).collect(),
                 })
                 .unwrap();
             manager

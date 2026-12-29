@@ -1,6 +1,6 @@
 # Dynamic Resource Allocation
 
-litek8s serves `resource.k8s.io/v1` by default for DeviceClass, DeviceTaintRule, ResourceClaim, ResourceClaimTemplate, and ResourceSlice. The DRA scheduling profile for Linux with crun or a CDI-enabled CRI runtime also serves `resource.k8s.io/v1beta1`. It uses the Kubernetes v1.33 kubelet plugin registration and `v1beta1.DRAPlugin` APIs. The example workload uses the Kubernetes SIGs synthetic GPU driver and needs no physical GPU. [Kubernetes v1.33 DRA tutorial](https://v1-33.docs.kubernetes.io/docs/tutorials/cluster-management/install-use-dra/) · [Driver v0.1.0 release](https://github.com/kubernetes-sigs/dra-example-driver/releases/tag/v0.1.0)
+litek8s serves `resource.k8s.io/v1` by default for DeviceClass, DeviceTaintRule, ResourceClaim, ResourceClaimTemplate, and ResourceSlice. The DRA scheduling profile for Linux with crun or a CDI-enabled CRI runtime also serves `resource.k8s.io/v1beta1`. At kubelet plugin registration, the agent prefers `v1.DRAPlugin` and also accepts drivers that advertise only `v1beta1.DRAPlugin`. This choice is independent of the ResourceClaim API version. The example workload uses the Kubernetes SIGs synthetic GPU driver and needs no physical GPU. [Kubernetes v1.33 DRA tutorial](https://v1-33.docs.kubernetes.io/docs/tutorials/cluster-management/install-use-dra/) · [Driver v0.1.0 release](https://github.com/kubernetes-sigs/dra-example-driver/releases/tag/v0.1.0)
 
 ## Enable and operate
 

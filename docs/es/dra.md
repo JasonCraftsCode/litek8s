@@ -3,8 +3,10 @@
 litek8s sirve `resource.k8s.io/v1` por defecto para DeviceClass, DeviceTaintRule,
 ResourceClaim, ResourceClaimTemplate y ResourceSlice. El perfil de
 planificación DRA para Linux con crun o con un runtime CRI compatible con
-CDI también sirve `resource.k8s.io/v1beta1`. Usa las API de registro de
-plugins del kubelet y `v1beta1.DRAPlugin` de Kubernetes v1.33. El ejemplo usa
+CDI también sirve `resource.k8s.io/v1beta1`. Al registrar el complemento
+del kubelet, el agente prefiere `v1.DRAPlugin` y acepta controladores que
+solo anuncian `v1beta1.DRAPlugin`. Esta elección es independiente de la
+versión de la API de ResourceClaim. El ejemplo usa
 el controlador de GPU sintética de Kubernetes SIGs y no necesita una GPU
 física. [Tutorial de DRA de Kubernetes v1.33](https://v1-33.docs.kubernetes.io/docs/tutorials/cluster-management/install-use-dra/) · [Versión 0.1.0 del controlador](https://github.com/kubernetes-sigs/dra-example-driver/releases/tag/v0.1.0)
 
