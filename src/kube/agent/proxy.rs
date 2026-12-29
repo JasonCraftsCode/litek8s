@@ -18,6 +18,8 @@
 //!   When the node cannot reach the endpoint's address (Docker in a VM, see
 //!   `probe.rs`), the relay goes through the pod's sandbox instead.
 
+#[cfg(any(target_os = "linux", test))]
+mod conntrack;
 pub(super) mod kernel;
 pub(super) mod transparent;
 #[cfg(target_os = "linux")]
@@ -936,6 +938,8 @@ impl Proxy {
 /// Keep the node's rules and listeners in line with the Services, forever.
 pub(crate) async fn run<R: PodRuntime>(proxy: Arc<Proxy>, rt: Arc<R>) {
     let cidr = rt.bundled_pod_cidr();
+    #[cfg(target_os = "linux")]
+    let mut udp = conntrack::Cleanup::default();
     let mut service_sync = kernel::RuleSync::default();
     let mut peer_sync = kernel::RuleSync::default();
     let mut retry = false;
@@ -969,6 +973,8 @@ pub(crate) async fn run<R: PodRuntime>(proxy: Arc<Proxy>, rt: Arc<R>) {
             sync_ports(&proxy, true, true, false);
         }
         let mut failures = false;
+        #[cfg(target_os = "linux")]
+        let udp_targets;
         let (authoritative, rules, peer_rules, claimed_node_ports) = {
             let services = proxy.services.lock().unwrap();
             if !services.ready() {
@@ -980,6 +986,11 @@ pub(crate) async fn run<R: PodRuntime>(proxy: Arc<Proxy>, rt: Arc<R>) {
                 listeners.iter().filter(|(_, listener)| !listener.task.is_finished())
                     .map(|(port, listener)| (*port, listener.kind)).collect()
             });
+            #[cfg(target_os = "linux")]
+            {
+                // Only the bundled bridge routes these Services in our netns.
+                udp_targets = if cidr.is_some() && !cfg!(test) { conntrack::targets(&services) } else { None };
+            }
             let rules = proxy.service_rules(&services, bound.as_ref());
             let peer_rules = cidr.as_ref().map(|cidr| {
                 let ports = listeners.iter().filter(|(_, listener)| {
@@ -1006,6 +1017,12 @@ pub(crate) async fn run<R: PodRuntime>(proxy: Arc<Proxy>, rt: Arc<R>) {
                 failures = true;
             }
         }
+        // Retry cleanup independently. An unavailable conntrack interface
+        // must not mark successfully installed rules unhealthy.
+        #[cfg(target_os = "linux")]
+        let udp_retry = udp.reconcile(&proxy, udp_targets.filter(|_| !failures)).await;
+        #[cfg(not(target_os = "linux"))]
+        let udp_retry = false;
         if let Some(rules) = peer_rules {
             if let Some(update) = peer_sync.update(&rules, authoritative, &claimed_node_ports) {
                 let result = rt.apply_peer_node_port_rules(update).await;
@@ -1022,7 +1039,7 @@ pub(crate) async fn run<R: PodRuntime>(proxy: Arc<Proxy>, rt: Arc<R>) {
         } else {
             *pending = None;
         }
-        retry = failures || listener_retry;
+        retry = failures || listener_retry || udp_retry;
     }
 }
 
