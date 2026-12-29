@@ -4,6 +4,8 @@
 
 These opt-in tests exercise different boundaries. The Git test owns its entire repository and forge. The Pi test exercises the installed SDK against the fixed workspace and scripted inference. No command accepts a checkout, project instructions, user credentials or a real provider address. Run the commands from the repository root.
 
+For an approved task running as a Job, see [connected review](deploy/review.md). The [offline handoff](deploy/review-export.md) pins the returned snapshot and edit before a separate test decision.
+
 ## Test repository operations
 
 Use a trusted Git 2.29 or newer with the built-in plumbing commands and a private temporary directory on an executable filesystem. The binary digest must match the approved installation. The command below measures the local executable for a disposable trial. For an independently reviewed installation, compare the measurement with the approved digest first.

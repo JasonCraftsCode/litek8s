@@ -4,6 +4,8 @@
 
 Estas pruebas opcionales cubren límites distintos. La de Git controla todo el repositorio y la plataforma de revisión. La de Pi usa el SDK instalado, un espacio de trabajo fijo e inferencia simulada. Ningún comando acepta un repositorio de usuario, instrucciones de proyecto, credenciales ni la dirección de un proveedor real. Ejecuta los comandos desde la raíz del repositorio.
 
+Para ejecutar una tarea aprobada en un Job, consulta la [revisión conectada](deploy/review.es.md). El [traspaso sin conexión](deploy/review-export.es.md) fija la instantánea y el cambio antes de la decisión de prueba independiente.
+
 ## Probar las operaciones de repositorio
 
 Usa Git 2.29 o posterior de una fuente de confianza, con sus comandos internos y un directorio temporal privado en un sistema de archivos que permita ejecutar binarios. El resumen del ejecutable debe coincidir con la instalación aprobada. El siguiente comando mide el binario local para una prueba desechable. Si la instalación tiene una revisión independiente, compara primero la medición con el resumen aprobado.
