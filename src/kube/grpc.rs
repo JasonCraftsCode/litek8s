@@ -43,6 +43,7 @@ impl std::fmt::Display for GrpcStatus {
 impl std::error::Error for GrpcStatus {}
 
 enum Endpoint {
+    Connected,
     Unix(PathBuf),
     Tcp {
         tls: Option<Arc<rustls::ClientConfig>>,
@@ -57,6 +58,21 @@ pub(crate) struct GrpcClient {
 }
 
 impl GrpcClient {
+    /// Use a caller-supplied transport (for example a Pod network namespace).
+    /// Never redial through the node if that transport closes.
+    pub(crate) async fn connected(
+        io: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+        authority: Authority,
+        scheme: Scheme,
+    ) -> Result<Self> {
+        Ok(Self {
+            endpoint: Endpoint::Connected,
+            scheme,
+            authority,
+            connection: Mutex::new(Some(handshake(io).await?)),
+        })
+    }
+
     pub fn unix(path: PathBuf) -> Self {
         Self {
             endpoint: Endpoint::Unix(path),
@@ -100,6 +116,7 @@ impl GrpcClient {
             return Ok(sender.clone());
         }
         let sender = match &self.endpoint {
+            Endpoint::Connected => bail!("gRPC transport closed"),
             Endpoint::Unix(path) => {
                 let socket = UnixStream::connect(path)
                     .await

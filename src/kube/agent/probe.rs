@@ -1,5 +1,7 @@
 //! Container probes (startup, readiness, liveness): exec, httpGet,
-//! tcpSocket and grpc (checked as a TCP connect).
+//! tcpSocket and gRPC health checks.
+
+mod grpc;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -106,7 +108,7 @@ pub(crate) fn describe(probe: &Value) -> String {
         return format!("TCP connect to port {} failed", port(tcp.get("port")));
     }
     if let Some(grpc) = probe.get("grpc") {
-        return format!("gRPC port {} not reachable", port(grpc.get("port")));
+        return format!("gRPC health check on port {} failed", port(grpc.get("port")));
     }
     "no handler".into()
 }
@@ -251,9 +253,10 @@ async fn check_network<R: PodRuntime>(rt: &R, probe: &Value, target: &ProbeTarge
             }
         };
     }
-    let port = probe
-        .pointer("/tcpSocket/port")
-        .or_else(|| probe.pointer("/grpc/port"));
+    if let Some(action) = probe.get("grpc").filter(|v| v.is_object()) {
+        return grpc::check(rt, action, target, timeout).await.unwrap_or(false).into();
+    }
+    let port = probe.pointer("/tcpSocket/port");
     if let Some(port) = resolve_port(port, target) {
         let host = probe.pointer("/tcpSocket/host").and_then(Value::as_str).filter(|h| !h.is_empty()).unwrap_or(&target.host);
         return match dial(host, port, target).await {
@@ -429,6 +432,13 @@ pub(crate) async fn tls_connect_any<IO>(tcp: IO, host: &str) -> std::io::Result<
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    probe_tls(tcp, host, vec![]).await
+}
+
+async fn probe_tls<IO>(tcp: IO, host: &str, alpn: Vec<Vec<u8>>) -> std::io::Result<tokio_rustls::client::TlsStream<IO>>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
     use rustls::{DigitallySignedStruct, SignatureScheme};
@@ -457,12 +467,13 @@ where
         }
     }
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+    let mut config = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(std::io::Error::other)?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AnyCert(provider)))
         .with_no_client_auth();
+    config.alpn_protocols = alpn;
     let name = ServerName::try_from(host.to_string()).map_err(std::io::Error::other)?;
     tokio_rustls::TlsConnector::from(Arc::new(config)).connect(name, tcp).await
 }
@@ -473,6 +484,22 @@ mod tests {
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn grpc_probe_requires_a_health_response_even_on_an_open_port() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rt = super::super::podcert_e2e::FakeRuntime::default();
+        let target = ProbeTarget {
+            container: "app".into(), container_id: "id".into(), sandbox_id: None,
+            host_network: false, host: addr.ip().to_string(), ports: vec![],
+        };
+        let timeout = Duration::from_millis(200);
+        let tcp = json!({"tcpSocket":{"port":addr.port()}});
+        assert_eq!(sample(&rt, &tcp, &target, timeout).await, Some(Outcome::Success));
+        let grpc = json!({"grpc":{"port":addr.port()}});
+        assert_eq!(sample(&rt, &grpc, &target, timeout).await, Some(Outcome::Failure));
+    }
 
     async fn probe_listener(listener: &TcpListener, timeout: Duration) -> Outcome {
         let addr = listener.local_addr().unwrap();
@@ -560,7 +587,7 @@ mod tests {
         assert_eq!(describe(&json!({"httpGet": {"port": "web", "scheme": "HTTPS"}})), "HTTPS GET on port web/ failed or timed out");
         assert_eq!(describe(&json!({"tcpSocket": {"port": 5432}})), "TCP connect to port 5432 failed");
         assert_eq!(describe(&json!({"exec": {"command": ["cat", "/tmp/ok"]}})), r#"command ["cat", "/tmp/ok"] failed or timed out"#);
-        assert_eq!(describe(&json!({"grpc": {"port": 9000}})), "gRPC port 9000 not reachable");
+        assert_eq!(describe(&json!({"grpc": {"port": 9000}})), "gRPC health check on port 9000 failed");
     }
 
     #[test]
