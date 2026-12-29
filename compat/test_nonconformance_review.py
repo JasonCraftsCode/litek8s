@@ -106,6 +106,24 @@ class RegressionReview(unittest.TestCase):
             self.assertEqual(rows[i]["state"], "candidate")
         self.assertIn(rows[448]["state"], ("open", "candidate"))
 
+    def test_fixture_limits_preserve_the_original_failure_and_controls(self):
+        rows = review.review()
+        for i, detail in ((433, "ServiceCIDR"), (439, "externalIP"), (1533, "NFS")):
+            self.assertEqual(rows[i]["state"], "capability")
+            self.assertIn(detail, rows[i]["reason"])
+            self.assertEqual(rows[i]["assessed"], "failed")
+        for i in (1176, 1181):
+            self.assertEqual(rows[i]["state"], "pattern")
+            self.assertIn("versionless", rows[i]["reason"])
+            self.assertEqual(rows[i]["ci_passed"], 23)
+        for i in (1112, 1137):
+            self.assertEqual(rows[i]["state"], "fixture")
+            self.assertIn("embedded NodePublish", rows[i]["reason"])
+            self.assertEqual(rows[i]["assessed"], "blocked")
+        self.assertIn("1000", rows[831]["reason"])
+        for i in (1177, 2328, 2391):
+            self.assertEqual(rows[i]["state"], "candidate")
+
     def test_node_prerequisites_preserve_outcomes_and_negative_controls(self):
         rows = review.review()
         for i in (99, 429, 549, 553, 559, 911, 912, 932, 1078, 1083, 1150):
@@ -116,7 +134,8 @@ class RegressionReview(unittest.TestCase):
             self.assertEqual(rows[i]["state"], "fixture")
         self.assertEqual(rows[1331]["assessed"], "skipped")
         self.assertEqual(rows[1136]["assessed"], "failed")
-        self.assertIn(rows[1137]["state"], ("open", "candidate"))
+        self.assertEqual(rows[1137]["state"], "fixture")
+        self.assertIn("unlabeled Pod", rows[1137]["reason"])
 
     def test_optional_ownership_is_separate_from_ordinary_projection(self):
         rows = review.review()
@@ -185,7 +204,10 @@ class RegressionReview(unittest.TestCase):
         # test defaults despite sharing their suite's off-by-default label.
         for i in (854, 1112):
             self.assertIn("[Feature:OffByDefault]", rows[i]["spec"])
-            self.assertIn(rows[i]["state"], ("open", "candidate"))
+            self.assertNotEqual(rows[i]["state"], "opt_in")
+        self.assertIn(rows[854]["state"], ("open", "candidate"))
+        self.assertEqual(rows[1112]["state"], "fixture")
+        self.assertIn("NodeGetVolumeStats without NodeGetVolumeHealth", rows[1112]["reopen"])
 
     def test_embedded_publish_barrier_is_specific_to_consumers(self):
         rows = review.review()
