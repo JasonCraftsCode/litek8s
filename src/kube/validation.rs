@@ -28,6 +28,10 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
             job_restart_policy(template, "spec.template.spec.restartPolicy", &mut errs);
         }
         ("batch", "CronJob") => {
+            let zone = &obj["spec"]["timeZone"];
+            if old.is_none_or(|prev| &prev["spec"]["timeZone"] != zone) && cronjob_time_zone(zone).is_none() {
+                errs.push("spec.timeZone: Invalid value: expected an explicit IANA time zone".into());
+            }
             job_manager(&obj["spec"]["jobTemplate"]["spec"]["managedBy"], "spec.jobTemplate.spec.managedBy", &mut errs);
             let template = obj.pointer("/spec/jobTemplate/spec/template");
             pod_template(template, "spec.jobTemplate.spec.template", &mut errs);
@@ -658,6 +662,14 @@ fn go_label_selector(selector: Option<&Value>) -> String {
         None => "[]v1.LabelSelectorRequirement(nil)",
     };
     format!("v1.LabelSelector{{MatchLabels:{}, MatchExpressions:{exprs}}}", go_map(labels))
+}
+
+pub(crate) fn cronjob_time_zone(zone: &Value) -> Option<chrono_tz::Tz> {
+    if zone.is_null() {
+        return Some(chrono_tz::UTC);
+    }
+    // Use the same IANA database on minimal guests without host zoneinfo.
+    zone.as_str()?.parse().ok()
 }
 
 fn job_manager(value: &Value, field: &str, errs: &mut Vec<String>) {

@@ -56,6 +56,7 @@ anyhow = "1.0.97"
 base64 = "0.22.1"
 bollard = "0.18.1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
 clap = { version = "4.5.32", features = ["derive", "env"] }
 # `litek8s completion <shell>`: shell completion scripts from the clap tree.
 clap_complete = "4.5"

@@ -1,4 +1,4 @@
-//! CronJob: create a Job at each scheduled time (UTC), keep history limits.
+//! CronJob: create a Job at each scheduled time and keep history limits.
 
 use std::time::Duration;
 
@@ -18,10 +18,15 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
     if util::is_deleting(&cj) {
         return Ok(None);
     }
-    let Some(schedule) = Schedule::parse(s(&cj, "/spec/schedule")) else {
+    let Some(mut schedule) = Schedule::parse(s(&cj, "/spec/schedule")) else {
         eprintln!("controllers: cronjob {ns}/{name}: unparseable schedule `{}`", s(&cj, "/spec/schedule"));
         return Ok(None);
     };
+    let Some(zone) = crate::kube::validation::cronjob_time_zone(&cj["spec"]["timeZone"]) else {
+        util::record_event_counted(api, &cj, "Warning", "UnknownTimeZone", "Invalid spec.timeZone", "cronjob-controller");
+        return Ok(None);
+    };
+    schedule.zone = zone;
     let now = util::now();
     let jobs = util::owned(api, "batch", "jobs", ns, &cj);
     let is_finished = |j: &Value| util::condition_true(j, "Complete") || util::condition_true(j, "Failed");
@@ -139,9 +144,10 @@ fn job_for(cj: &Value, name: &str, scheduled: DateTime<Utc>) -> Value {
 }
 
 /// A standard 5-field cron schedule (minute hour day-of-month month
-/// day-of-week), plus the `@hourly`-style macros. Evaluated in UTC.
+/// day-of-week), plus the `@hourly`-style macros. Defaults to UTC.
 #[derive(Debug, Clone)]
 pub(crate) struct Schedule {
+    zone: chrono_tz::Tz,
     minutes: Vec<bool>,
     hours: Vec<bool>,
     days: Vec<bool>,
@@ -154,7 +160,7 @@ pub(crate) struct Schedule {
 impl Schedule {
     pub(crate) fn parse(raw: &str) -> Option<Self> {
         let raw = raw.trim();
-        // A `CRON_TZ=`/`TZ=` prefix is accepted; times stay UTC.
+        // Accept legacy prefixes as before. Only spec.timeZone selects a zone.
         let raw = match raw.split_once(' ') {
             Some((tz, rest)) if tz.starts_with("TZ=") || tz.starts_with("CRON_TZ=") => rest.trim(),
             _ => raw,
@@ -179,6 +185,7 @@ impl Schedule {
         }
         weekdays.truncate(7);
         Some(Self {
+            zone: chrono_tz::UTC,
             minutes: parse_field(fields[0], 0, 59, &[], 0)?,
             hours: parse_field(fields[1], 0, 23, &[], 0)?,
             days: parse_field(fields[2], 1, 31, &[], 0)?,
@@ -189,7 +196,7 @@ impl Schedule {
         })
     }
 
-    fn day_matches(&self, t: &DateTime<Utc>) -> bool {
+    fn day_matches(&self, t: &impl Datelike) -> bool {
         let dom = self.days[t.day() as usize];
         let dow = self.weekdays[t.weekday().num_days_from_sunday() as usize];
         match (self.days_restricted, self.weekdays_restricted) {
@@ -200,7 +207,6 @@ impl Schedule {
         }
     }
 
-    /// The first matching minute strictly after `after`.
     /// The most recent schedule time in (earliest, now], if any. Searched
     /// back from `now` in doubling windows, so a CronJob that missed many
     /// runs starts the latest one, as Kubernetes does, not one from where a
@@ -231,25 +237,30 @@ impl Schedule {
         let mut t = after.with_second(0)?.with_nanosecond(0)? + ChronoDuration::minutes(1);
         let limit = after + ChronoDuration::days(366 * 5);
         while t <= limit {
-            if !self.months[t.month() as usize] {
+            if self.zone == chrono_tz::UTC && !self.months[t.month() as usize] {
                 // Jump to the first day of the next month.
                 let (y, m) = if t.month() == 12 { (t.year() + 1, 1) } else { (t.year(), t.month() + 1) };
                 t = t.with_day(1)?.with_hour(0)?.with_minute(0)?.with_month(m)?.with_year(y)?;
                 continue;
             }
-            if !self.day_matches(&t) {
-                t = (t + ChronoDuration::days(1)).with_hour(0)?.with_minute(0)?;
-                continue;
-            }
-            if !self.hours[t.hour() as usize] {
-                t = (t + ChronoDuration::hours(1)).with_minute(0)?;
-                continue;
-            }
-            if !self.minutes[t.minute() as usize] {
-                t += ChronoDuration::minutes(1);
-                continue;
-            }
-            return Some(t);
+            // Match local fields but advance on the UTC timeline. Walk through
+            // offset changes so a skipped or repeated hour is handled naturally.
+            let local = t.with_timezone(&self.zone);
+            let minutes = if !self.months[local.month() as usize] || !self.day_matches(&local) {
+                1440 - local.hour() * 60 - local.minute()
+            } else if !self.hours[local.hour() as usize] {
+                60 - local.minute()
+            } else if !self.minutes[local.minute() as usize] {
+                1
+            } else {
+                return Some(t);
+            };
+            let next = t + ChronoDuration::minutes(minutes.into());
+            t = if minutes > 1 && next.with_timezone(&self.zone).offset() != local.offset() {
+                t + ChronoDuration::minutes(1)
+            } else {
+                next
+            };
         }
         None
     }
@@ -661,6 +672,56 @@ mod tests {
         assert_eq!(st["lastSuccessfulTime"], "2026-01-03T00:00:00Z");
         assert_eq!(st["active"].as_array().unwrap().len(), 1);
         assert_eq!(st["active"][0]["name"], "tick-running");
+    }
+
+    #[test]
+    fn named_zone_matches_local_minutes_across_clock_changes() {
+        let mut schedule = Schedule::parse("0 9 * * *").unwrap();
+        schedule.zone = chrono_tz::Asia::Kathmandu;
+        assert_eq!(schedule.next_after(at(2026, 1, 1, 3, 14)), Some(at(2026, 1, 1, 3, 15)));
+        let mut spring = Schedule::parse("30 2 * * *").unwrap();
+        spring.zone = chrono_tz::America::New_York;
+        assert_eq!(spring.next_after(at(2026, 3, 8, 5, 0)), Some(at(2026, 3, 9, 6, 30)));
+        let mut fall = Schedule::parse("30 1 * * *").unwrap();
+        fall.zone = spring.zone;
+        let first = fall.next_after(at(2026, 11, 1, 4, 0)).unwrap();
+        assert_eq!(first, at(2026, 11, 1, 5, 30));
+        assert_eq!(fall.next_after(first), Some(at(2026, 11, 1, 6, 30)));
+    }
+
+    #[test]
+    fn cronjob_matches_local_time_and_keeps_the_utc_job_identity() {
+        let api = api();
+        let minute = this_minute();
+        let local = minute.with_timezone(&chrono_tz::Asia::Kathmandu);
+        create_cj(&api, json!({
+            "schedule": format!("{} {} * * *", local.minute(), local.hour()),
+            "timeZone": "Asia/Kathmandu"
+        }));
+        set_last_schedule(&api, minute - ChronoDuration::minutes(1));
+        reconcile_cj(&api);
+        assert_eq!(job_names(&api), [job_name_at(minute)]);
+        assert_eq!(cj(&api)["status"]["lastScheduleTime"], util::rfc3339(minute));
+    }
+
+    #[test]
+    fn cronjob_rejects_invalid_time_zone_on_create_and_update() {
+        let api = api();
+        let mut cron = json!({"metadata":{"name":"invalid"}, "spec":{
+            "schedule":"*/1 * * * ?", "jobTemplate":{"spec":{"template":{"spec":{
+                "restartPolicy":"Never", "containers":[{"name":"app","image":"busybox"}]
+            }}}}
+        }});
+        for zone in [json!("bad-time-zone"), json!("Local"), json!(""), json!("Europe/../UTC"), json!(42)] {
+            cron["spec"]["timeZone"] = zone;
+            let error = api.create_object("batch", "cronjobs", Some("default"), cron.clone()).unwrap_err();
+            assert_eq!(error.reason, "Invalid");
+            assert!(error.message.contains("spec.timeZone"), "{error}");
+        }
+        let mut valid = create_cj(&api, json!({"schedule":"0 9 * * *", "timeZone":"Asia/Kathmandu"}));
+        valid["spec"]["timeZone"] = json!("bad-time-zone");
+        assert_eq!(api.update_object("batch", "cronjobs", valid).unwrap_err().reason, "Invalid");
+        assert_eq!(cj(&api)["spec"]["timeZone"], "Asia/Kathmandu");
     }
 
     #[test]
