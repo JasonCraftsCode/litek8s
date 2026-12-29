@@ -2551,7 +2551,7 @@ fn apply_pod_status(api: &ApiState, node: &str, ns: &str, name: &str, uid: &str,
             .into_iter()
             .filter(|c| !matches!(util::s(c, "/type"),
                 "PodReadyToStartContainers" | "Initialized" | "Ready" | "ContainersReady"
-                | "PodResizePending" | "PodResizeInProgress"))
+                | "PodResizePending" | "PodResizeInProgress" | "AllContainersRestarting"))
             .collect();
         if let Some(generation) = observed
             && let Some(scheduled) = conditions.iter_mut().find(|condition| condition["type"] == "PodScheduled")
@@ -2821,6 +2821,23 @@ mod tests {
         assert!(get().is_some());
         api.finish_pod_deletion("worker", "default", "app", &uid, false, false);
         assert!(get().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn restart_all_containers_condition_clears_on_next_worker_report() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata":{"name":"app"}, "spec":{"nodeName":"worker","containers":[{"name":"app","image":"busybox"}]}
+        }))?;
+        let uid = util::uid(&pod);
+        for status in ["True", "False"] {
+            apply_pod_status(&api, "worker", "default", "app", &uid, json!({
+                "phase":"Running","conditions":[{"type":"AllContainersRestarting","status":status}]
+            }), &CommitFence::default());
+            let current = api.get_object("", "pods", "default", "app").unwrap();
+            assert_eq!(util::condition(&current, "AllContainersRestarting").unwrap()["status"], status);
+        }
         Ok(())
     }
 

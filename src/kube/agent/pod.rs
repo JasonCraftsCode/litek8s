@@ -47,6 +47,9 @@ pub(crate) enum PodMsg {
     Resync,
 }
 
+// Older attempts stay available for logs. A newer generation means the
+// worker finished stopping every peer before it began the next init sequence.
+const RESTART_GENERATION: &str = "litek8s.container.restart-generation";
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 const MIN_STOP_GRACE_SECONDS: u64 = 2;
 const CLEANUP_RETRY: Duration = Duration::from_secs(5);
@@ -131,6 +134,8 @@ struct Container {
     attempts: u32,
     state: State,
     last_state: Option<State>,
+    // Last termination before the current attempt, even after it completes.
+    previous_exit: Option<Box<State>>,
     image_id: String,
     initial_user: Option<super::runtime::LinuxContainerUser>,
     image_pull: Option<ImagePull>,
@@ -184,6 +189,7 @@ impl Container {
             attempts: 0,
             state: State::Waiting { reason: if init { "PodInitializing" } else { "ContainerCreating" }.into(), message: None },
             last_state: None,
+            previous_exit: None,
             image_id: String::new(),
             initial_user: None,
             image_pull: None,
@@ -209,6 +215,14 @@ impl Container {
         self.spec.get("image").and_then(Value::as_str).unwrap_or_default()
     }
 
+    fn pull_policy(&self) -> ImagePullPolicy {
+        match s(&self.spec, "/imagePullPolicy") {
+            "Always" => ImagePullPolicy::Always,
+            "Never" => ImagePullPolicy::Never,
+            _ => ImagePullPolicy::IfNotPresent,
+        }
+    }
+
     fn running(&self) -> bool {
         matches!(self.state, State::Running { .. })
     }
@@ -220,6 +234,25 @@ impl Container {
         }
     }
 
+    fn matching_restart_action(&self, code: i64) -> Option<&str> {
+        if self.ephemeral || !self.spec["restartPolicy"].is_string() {
+            return None;
+        }
+        for rule in self.spec["restartPolicyRules"].as_array().into_iter().flatten() {
+            let codes = &rule["exitCodes"];
+            let contains = codes["values"].as_array().into_iter().flatten().any(|v| v.as_i64() == Some(code));
+            let matches = match codes["operator"].as_str() {
+                Some("In") => contains,
+                Some("NotIn") => !contains,
+                _ => false,
+            };
+            if matches {
+                return rule["action"].as_str();
+            }
+        }
+        None
+    }
+
     /// Successful plain init containers advance to the next init. For other
     /// exits, the first matching rule takes priority over the container policy.
     fn should_restart(&self, pod_policy: &str, code: i64) -> bool {
@@ -227,21 +260,8 @@ impl Container {
             return false;
         }
         if let Some(policy) = self.spec["restartPolicy"].as_str() {
-            for rule in self.spec["restartPolicyRules"].as_array().into_iter().flatten() {
-                let codes = &rule["exitCodes"];
-                let contains = codes["values"].as_array().into_iter().flatten().any(|v| v.as_i64() == Some(code));
-                let matches = match codes["operator"].as_str() {
-                    Some("In") => contains,
-                    Some("NotIn") => !contains,
-                    _ => false,
-                };
-                if matches {
-                    if rule["action"] == "Restart" {
-                        return true;
-                    }
-                    // Whole-Pod restart is not a single-container retry.
-                    break;
-                }
+            if self.matching_restart_action(code) == Some("Restart") {
+                return true;
             }
             match policy {
                 "Always" => return true,
@@ -291,6 +311,9 @@ struct Worker<R: PodRuntime> {
     microvm: bool,
     sandbox_stopped: bool,
     terminal: bool,
+    restart_all: bool,
+    restart_generation: u64,
+    last_reset: Option<(Instant, Duration)>,
     pending_exits: HashSet<String>,
     exit_retry_at: Option<Instant>,
     /// Attempts older than the current and previous log slots, by next retry.
@@ -395,6 +418,9 @@ fn new_worker<R: PodRuntime>(
         microvm: false,
         sandbox_stopped: false,
         terminal: finished,
+        restart_all: false,
+        restart_generation: 0,
+        last_reset: None,
         pending_exits: HashSet::new(),
         exit_retry_at: None,
         retired: HashMap::new(),
@@ -1424,6 +1450,8 @@ impl<R: PodRuntime> Worker<R> {
             );
             key(b).cmp(&key(a)).then_with(|| a.id.cmp(&b.id))
         });
+        let generation = |c: &RuntimeContainer| c.labels.get(RESTART_GENERATION).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        self.restart_generation = mine.iter().map(generation).max().unwrap_or(0);
         let mut kept = HashSet::new();
         for slot in self.main.iter_mut().chain(self.init.iter_mut()) {
             let named = || mine.iter().filter(|c| !is_sandbox(c)
@@ -1445,8 +1473,14 @@ impl<R: PodRuntime> Worker<R> {
             let previous = named().find(|c| c.state == RuntimeContainerState::Exited
                 && runtime_attempt(c) < attempt && (!stopped || stopped_exits.contains_key(&c.id)));
             kept.insert(&current.id);
-            slot.id = Some(current.id.clone());
             slot.attempts = attempt.saturating_add(1);
+            if !slot.ephemeral && current.state == RuntimeContainerState::Exited && generation(current) < self.restart_generation {
+                // This slot has not started in the new generation. Its old
+                // exit cannot complete initialization or trigger another reset.
+                slot.previous_id = Some(current.id.clone());
+                continue;
+            }
+            slot.id = Some(current.id.clone());
             slot.pending_start = Some(PendingStart::Adopted);
             self.agent.track_container(&current.id, &self.uid);
             if let Some(previous) = previous {
@@ -1487,9 +1521,9 @@ impl<R: PodRuntime> Worker<R> {
             .main
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.pending_start.is_some())
+            .filter(|(_, c)| c.pending_start.is_some() || c.previous_id.is_some())
             .map(|(i, _)| (false, i))
-            .chain(self.init.iter().enumerate().filter(|(_, c)| c.pending_start.is_some()).map(|(i, _)| (true, i)))
+            .chain(self.init.iter().enumerate().filter(|(_, c)| c.pending_start.is_some() || c.previous_id.is_some()).map(|(i, _)| (true, i)))
             .collect();
         for (init, i) in indices {
             let slot = if init { &self.init[i] } else { &self.main[i] };
@@ -1504,6 +1538,9 @@ impl<R: PodRuntime> Worker<R> {
                     let slot = if init { &mut self.init[i] } else { &mut self.main[i] };
                     slot.last_state = Some(state);
                 }
+            }
+            if (if init { &self.init[i] } else { &self.main[i] }).pending_start.is_none() {
+                continue;
             }
             if stopped {
                 let slot = if init { &mut self.init[i] } else { &mut self.main[i] };
@@ -1522,9 +1559,9 @@ impl<R: PodRuntime> Worker<R> {
         }
         if stopped && !mine.is_empty() {
             let policy = self.restart_policy();
-            if let Some(init) = self.init.iter().find(|c| c.exit_code().is_some_and(|code| code != 0 && !c.should_restart(policy, code))) {
+            if !self.restart_all && let Some(init) = self.init.iter().find(|c| c.exit_code().is_some_and(|code| code != 0 && !c.should_restart(policy, code))) {
                 self.failed = Some(("Failed".into(), format!("init container {} failed", init.name)));
-            } else if policy == "Never" && !matches!(self.phase(), "Succeeded" | "Failed")
+            } else if !self.restart_all && policy == "Never" && !matches!(self.phase(), "Succeeded" | "Failed")
                 && self.main.iter().any(|c| !c.ephemeral && c.exit_code().is_some())
                 && !self.main.iter().any(|c| c.exit_code().is_some_and(|code| c.should_restart(policy, code)))
             {
@@ -1796,6 +1833,54 @@ impl<R: PodRuntime> Worker<R> {
         Ok(())
     }
 
+    /// Restart in the same sandbox. Stop application containers before
+    /// sidecars and never launch a replacement while any old attempt is
+    /// active or its exit is uncertain. Keep the ordinary log rotation.
+    async fn reset_containers(&mut self) {
+        let rt = self.agent.runtime().clone();
+        let mut targets = Vec::new();
+        for c in self.main.iter_mut().chain(self.init.iter_mut().rev()).filter(|c| !c.ephemeral) {
+            c.stop_probes();
+            c.ready = false;
+            if (c.running() || c.pending_start.is_some()) && let Some(id) = &c.id {
+                targets.push(id.clone());
+            }
+        }
+        for id in targets {
+            let _ = rt.stop(&id, Duration::ZERO).await;
+            let mut status = rt.inspect(&id).await;
+            if matches!(&status, Ok(Some(info)) if info.state == RuntimeContainerState::Created) {
+                let _ = rt.remove(&id).await;
+                status = rt.inspect(&id).await;
+            }
+            match status {
+                Ok(info) if info.as_ref().is_none_or(|c| !c.state.is_active()) => {
+                    self.pending_exits.remove(&id);
+                    self.record_container_exit(&id, info).await;
+                }
+                _ => {
+                    self.wake_in(TERMINAL_RELEASE_RETRY);
+                    return;
+                }
+            }
+        }
+        let delay = self.last_reset.filter(|(at, _)| at.elapsed() < Duration::from_secs(600))
+            .map_or(Duration::ZERO, |(_, next)| next);
+        let next = if delay.is_zero() { Duration::from_secs(10) } else { (delay * 2).min(MAX_BACKOFF) };
+        self.last_reset = Some((Instant::now(), next));
+        self.restart_generation = self.restart_generation.saturating_add(1);
+        self.restart_all = false;
+        self.initialized = self.init.is_empty();
+        for c in self.main.iter_mut().chain(&mut self.init).filter(|c| !c.ephemeral) {
+            c.state = State::Waiting { reason: "RestartingAllContainers".into(), message: None };
+            c.running_since = None;
+            c.started = false;
+            c.next_start = Some(Instant::now() + delay);
+            c.backoff = Duration::ZERO;
+        }
+        self.wake_in(delay);
+    }
+
     async fn step(&mut self) {
         // spec.activeDeadlineSeconds: the pod fails once it has been active
         // that long, and its containers are stopped.
@@ -1814,6 +1899,11 @@ impl<R: PodRuntime> Worker<R> {
             return;
         }
         self.blocked = None;
+        if self.restart_all {
+            self.report().await;
+            self.reset_containers().await;
+            return;
+        }
         if let Err(error) = self.rollback_rejected_sandbox().await {
             self.failed_sandbox(error).await;
             return;
@@ -2490,12 +2580,7 @@ impl<R: PodRuntime> Worker<R> {
             if self.sandbox_supports_resize() && !c.ephemeral && c.start_resources.is_none() {
                 return false;
             }
-            let policy = match s(&c.spec, "/imagePullPolicy") {
-                "Always" => ImagePullPolicy::Always,
-                "Never" => ImagePullPolicy::Never,
-                _ => ImagePullPolicy::IfNotPresent,
-            };
-            (c.image().to_string(), policy, c.image_pull.is_none())
+            (c.image().to_string(), c.pull_policy(), c.image_pull.is_none())
         };
         if new_pull {
             let auth = if policy == ImagePullPolicy::Never {
@@ -2503,6 +2588,20 @@ impl<R: PodRuntime> Worker<R> {
             } else {
                 super::pull_secrets::credentials_for(&image, self.pull_secrets().await)
             };
+            // A short-lived source may already have exited at the first
+            // inspection. Join peers to the same pull so they can start in
+            // this sync, in spec order, before acting on the exit. Each
+            // still goes through its own image authorization and start.
+            if !init && self.main[i].attempts == 0 && !self.main[i].ephemeral
+                && self.main[i].spec["restartPolicyRules"].as_array().into_iter().flatten()
+                    .any(|rule| rule["action"] == "RestartAllContainers")
+            {
+                for peer in self.main.iter_mut().skip(i + 1).filter(|c| !c.ephemeral && c.attempts == 0
+                    && c.image_pull.is_none() && c.image() == image && c.pull_policy() == policy)
+                {
+                    peer.image_pull = Some(self.agent.request_pod_image(&self.pod, &image, policy, auth.clone(), &self.tx));
+                }
+            }
             let c = if init { &mut self.init[i] } else { &mut self.main[i] };
             c.image_pull = Some(self.agent.request_pod_image(&self.pod, &image, policy, auth, &self.tx));
         }
@@ -2629,7 +2728,7 @@ impl<R: PodRuntime> Worker<R> {
             && info.state == RuntimeContainerState::Created
             && !matches!(pending, PendingStart::Confirmed)
             && preparation != StartPreparation::Observe
-            && !self.terminal && !self.deleting()
+            && !self.terminal && !self.deleting() && !self.restart_all
             && self.sandbox.is_some() && self.volumes_cover_mounts()
             && (self.dra.is_some() || !crate::kube::controllers::dra::needs_preparation(&self.pod))
             && self.agent.external_policy_ready()
@@ -3234,6 +3333,9 @@ impl<R: PodRuntime> Worker<R> {
         c.stop_probes();
         c.ready = false;
         c.started = false;
+        if c.attempts > 1 {
+            c.previous_exit = c.last_state.take().map(Box::new);
+        }
         c.last_state = Some(terminated.clone());
         c.state = terminated;
         if deleting {
@@ -3264,6 +3366,11 @@ impl<R: PodRuntime> Worker<R> {
             return;
         }
         let exit_code = c.exit_code().unwrap();
+        if !self.terminal && confirmed && c.matching_restart_action(exit_code) == Some("RestartAllContainers") {
+            self.restart_all = true;
+            self.wake_in(Duration::ZERO);
+            return;
+        }
         if c.should_restart(&policy, exit_code) {
             // Back off 0s, 10s, 20s, ... up to 5 minutes; a container that ran
             // for 10 minutes starts over.
@@ -3653,6 +3760,9 @@ impl<R: PodRuntime> Worker<R> {
         let mut labels = self.labels();
         labels.insert(LABEL_CONTAINER.into(), c.name.clone());
         labels.insert(LABEL_ATTEMPT.into(), c.attempts.to_string());
+        if self.restart_generation > 0 && !c.ephemeral {
+            labels.insert(RESTART_GENERATION.into(), self.restart_generation.to_string());
+        }
         let can_resize = self.sandbox_supports_resize();
         let hash = if can_resize { Self::resize_hash(spec) } else { Self::container_hash(spec) };
         labels.insert(LABEL_HASH.into(), hash);
@@ -3802,7 +3912,7 @@ impl<R: PodRuntime> Worker<R> {
         if self.failed.is_some() {
             return "Failed";
         }
-        if !self.initialized {
+        if self.restart_all || !self.initialized {
             return "Pending";
         }
         let policy = self.restart_policy();
@@ -3883,6 +3993,7 @@ impl<R: PodRuntime> Worker<R> {
         };
         let last_state = match (&c.last_state, &state) {
             (Some(last), State::Waiting { .. } | State::Running { .. }) => render(last),
+            (_, State::Terminated { .. }) => c.previous_exit.as_deref().map(render).unwrap_or_else(|| json!({})),
             _ => json!({}),
         };
         let mut status = json!({
@@ -3941,7 +4052,7 @@ impl<R: PodRuntime> Worker<R> {
         let main_ready = self.main.iter().any(|c| !c.ephemeral)
             && self.main.iter().filter(|c| !c.ephemeral).all(|c| c.ready && c.running())
             && self.init.iter().filter(|c| c.sidecar).all(|c| c.ready && c.running());
-        let containers_ready = main_ready && !terminal;
+        let containers_ready = main_ready && !terminal && !self.restart_all;
         let sandbox_ok = self.sandbox.is_some() && !terminal;
         let initialized = self.initialized;
         let incomplete: Vec<String> = self
@@ -3967,6 +4078,14 @@ impl<R: PodRuntime> Worker<R> {
             self.condition_msg("Ready", containers_ready, Some(not_ready), unready_msg.clone()),
             self.condition_msg("ContainersReady", containers_ready, Some(not_ready), unready_msg),
         ];
+        if self.restart_all || self.restart_generation > 0 {
+            let mut condition = self.condition("AllContainersRestarting", self.restart_all && !terminal, None);
+            if self.restart_all && !terminal {
+                condition["reason"] = json!("RestartAllContainersStarted");
+                condition["message"] = json!("container exited with restart policy rule");
+            }
+            conditions.push(condition);
+        }
         if let Some((condition, reason, message)) = self.resize_condition.clone() {
             let mut resize_condition = self.condition(condition, true, None);
             if let Some(generation) = self.pod.pointer("/metadata/generation") {
@@ -6539,6 +6658,188 @@ mod tests {
             assert_eq!(w.main[0].next_start.is_some(), restart, "{pod_policy}/{container_policy}, exit {code}");
             assert_eq!(w.phase(), if restart { "Running" } else if code == 0 { "Succeeded" } else { "Failed" });
         }
+    }
+
+    async fn running_attempt(w: &mut Worker<FakeRuntime>, name: &str, attempt: u32) -> String {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                w.step().await;
+                let c = w.main.iter().chain(&w.init).find(|c| c.name == name).unwrap();
+                assert!(w.failed.is_none(), "{:?}", w.failed);
+                if c.running() && c.attempts == attempt {
+                    return c.id.clone().unwrap();
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap_or_else(|_| panic!("waiting for {name} attempt {attempt}: {}", w.status()))
+    }
+
+    async fn finish_attempt(w: &mut Worker<FakeRuntime>, id: &str, code: i64) {
+        let rt = w.agent.runtime();
+        rt.listed.lock().unwrap().iter_mut().find(|c| c.id == id).unwrap().state = RuntimeContainerState::Exited;
+        rt.inspect_results.lock().unwrap().insert(id.into(), [Ok(Some(ContainerInfo {
+            state: RuntimeContainerState::Exited, exit_code: Some(code), ..Default::default()
+        }))].into());
+        w.on_exit(id).await;
+    }
+
+    #[tokio::test]
+    async fn restart_all_containers_preserves_sandbox_history_and_init_order() {
+        for trigger in ["init", "sidecar", "app"] {
+            let root = tempfile::tempdir().unwrap();
+            let agent = lifecycle_agent(root.path());
+            let _frames = agent.install_test_link();
+            let rt = agent.runtime();
+            rt.split_start.store(true, std::sync::atomic::Ordering::Relaxed);
+            let container = |name: &str| json!({
+                "name": name, "image":"cached:test",
+                "restartPolicy": if name == "sidecar" { "Always" } else { "Never" },
+                "restartPolicyRules": [{"action":"RestartAllContainers","exitCodes":{"operator":"In","values":[42]}}],
+                "volumeMounts": [{"name":"work","mountPath":"/work"}]
+            });
+            let mut pod = lifecycle_pod();
+            pod["spec"]["restartPolicy"] = json!("Never");
+            pod["spec"]["initContainers"] = json!([container("sidecar"),container("init")]);
+            pod["spec"]["containers"] = json!([container("app"),container("peer")]);
+            pod["spec"]["volumes"] = json!([{"name":"work","emptyDir":{}}]);
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let mut w = new_worker(agent.clone(), pod, tx);
+            let sidecar = running_attempt(&mut w, "sidecar", 1).await;
+            let init = running_attempt(&mut w, "init", 1).await;
+            if trigger != "init" {
+                finish_attempt(&mut w, &init, 0).await;
+                running_attempt(&mut w, "peer", 1).await;
+            }
+            let source = match trigger {
+                "init" => init,
+                "sidecar" => sidecar,
+                _ => w.main[0].id.clone().unwrap(),
+            };
+            let volumes = rt.ensured.lock().unwrap().clone();
+            assert!(!volumes.is_empty());
+            finish_attempt(&mut w, &source, 42).await;
+            *rt.stop_errors.lock().unwrap() = 1;
+            w.step().await;
+            assert!(w.status()["conditions"].as_array().unwrap().iter()
+                .any(|c| c["type"] == "AllContainersRestarting" && c["status"] == "True"));
+            assert_eq!(rt.create_calls.lock().unwrap().len(), if trigger == "init" { 2 } else { 4 });
+            running_attempt(&mut w, "sidecar", 2).await;
+            let second_init = running_attempt(&mut w, "init", 2).await;
+            assert!(!w.main.iter().any(Container::running));
+            finish_attempt(&mut w, &second_init, 0).await;
+            let main_attempt = if trigger == "init" { 1 } else { 2 };
+            running_attempt(&mut w, "peer", main_attempt).await;
+            w.on_exit(&source).await;
+            w.step().await;
+            assert_eq!(w.phase(), "Running");
+            let status = w.status();
+            for c in status["initContainerStatuses"].as_array().unwrap().iter()
+                .chain(status["containerStatuses"].as_array().unwrap())
+            {
+                let restarted = trigger != "init" || matches!(c["name"].as_str(), Some("sidecar" | "init"));
+                assert_eq!(c["restartCount"], u32::from(restarted), "{c}");
+                assert_eq!(c["lastState"]["terminated"].is_object(), restarted, "{c}");
+                if c["name"] == trigger {
+                    assert_eq!(c["lastState"]["terminated"]["exitCode"], 42);
+                }
+            }
+            assert_eq!(*rt.ensured.lock().unwrap(), volumes);
+            assert_eq!(rt.sandboxes.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_all_containers_adoption_during_init_keeps_old_trigger_as_history() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let agent = lifecycle_agent(root.path());
+        let _frames = agent.install_test_link();
+        let rt = agent.runtime();
+        rt.split_start.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut pod = lifecycle_pod();
+        pod["spec"]["restartPolicy"] = json!("Never");
+        pod["spec"]["initContainers"] = json!([{"name":"init","image":"cached:test"}]);
+        pod["spec"]["containers"][0]["restartPolicy"] = json!("Never");
+        pod["spec"]["containers"][0]["restartPolicyRules"] = json!([
+            {"action":"RestartAllContainers","exitCodes":{"operator":"In","values":[42]}}
+        ]);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut w = new_worker(agent.clone(), pod.clone(), tx.clone());
+        let init = running_attempt(&mut w, "init", 1).await;
+        finish_attempt(&mut w, &init, 0).await;
+        let app = running_attempt(&mut w, "app", 1).await;
+        finish_attempt(&mut w, &app, 42).await;
+        let current = running_attempt(&mut w, "init", 2).await;
+        rt.listed.lock().unwrap().push(RuntimeContainer {
+            id: w.sandbox.as_ref().unwrap().id.clone(),
+            labels: rt.sandboxes.lock().unwrap()[0].labels.clone(),
+            state: RuntimeContainerState::Running,
+        });
+        rt.inspect_results.lock().unwrap().insert(app, [Ok(Some(ContainerInfo {
+            state: RuntimeContainerState::Exited, exit_code: Some(42), ..Default::default()
+        }))].into());
+        drop(w);
+        let mut adopted = new_worker(agent.clone(), pod, tx);
+        adopted.adopt().await?;
+        assert!(!adopted.initialized);
+        assert_eq!(running_attempt(&mut adopted, "init", 2).await, current);
+        finish_attempt(&mut adopted, &current, 0).await;
+        running_attempt(&mut adopted, "app", 2).await;
+        assert_eq!(adopted.status()["containerStatuses"][0]["lastState"]["terminated"]["exitCode"], 42);
+        assert_eq!(rt.create_calls.lock().unwrap().len(), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restart_all_containers_fast_exit_preserves_sibling_first_start() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = lifecycle_agent(root.path());
+        let _frames = agent.install_test_link();
+        let mut pod = lifecycle_pod();
+        pod["spec"]["restartPolicy"] = json!("Never");
+        pod["spec"]["containers"][0]["restartPolicy"] = json!("Never");
+        pod["spec"]["containers"][0]["restartPolicyRules"] = json!([
+            {"action":"RestartAllContainers","exitCodes":{"operator":"In","values":[1]}}
+        ]);
+        pod["spec"]["containers"].as_array_mut().unwrap().push(json!({"name":"peer","image":"cached:test"}));
+        agent.runtime().force_exited.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut w = new_worker(agent.clone(), pod, tx);
+        w.step().await;
+        tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+        w.step().await;
+        assert_eq!(w.main[0].exit_code(), Some(1));
+        assert!(w.main[1].running());
+        assert_eq!(w.main[1].attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn restart_all_containers_after_ordinary_retry_ignores_duplicate_exits() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = lifecycle_agent(root.path());
+        let _frames = agent.install_test_link();
+        agent.runtime().split_start.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut pod = lifecycle_pod();
+        pod["spec"]["containers"] = json!(["app","peer"].map(|name| json!({
+            "name":name,"image":"cached:test","restartPolicy":"Always",
+            "restartPolicyRules":[
+                {"action":"Restart","exitCodes":{"operator":"In","values":[1]}},
+                {"action":"RestartAllContainers","exitCodes":{"operator":"NotIn","values":[0]}}
+            ]
+        })));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut w = new_worker(agent.clone(), pod, tx);
+        running_attempt(&mut w, "peer", 1).await;
+        let first = w.main[0].id.clone().unwrap();
+        finish_attempt(&mut w, &first, 1).await;
+        let second = running_attempt(&mut w, "app", 2).await;
+        assert_eq!(w.main[1].attempts, 1);
+        finish_attempt(&mut w, &second, 42).await;
+        running_attempt(&mut w, "peer", 2).await;
+        running_attempt(&mut w, "app", 3).await;
+        w.on_exit(&second).await;
+        w.step().await;
+        assert_eq!(agent.runtime().create_calls.lock().unwrap().len(), 5);
+        assert_eq!(w.status()["containerStatuses"][0]["lastState"]["terminated"]["exitCode"], 42);
     }
 
     #[tokio::test]
