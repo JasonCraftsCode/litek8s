@@ -626,7 +626,6 @@ pub(super) fn matching_candidate<'a>(
             if driver(pv).is_empty()
                 || util::is_deleting(pv)
                 || volume_mode(pv) != volume_mode(claim)
-                || s(pv, "/spec/storageClassName") != s(claim, "/spec/storageClassName")
                 || node.is_some_and(|n| !super::scheduler::volume_fits_node(pv, n))
             {
                 return None;
@@ -639,6 +638,20 @@ pub(super) fn matching_candidate<'a>(
             });
             if claim_ref.is_some() && !prebound {
                 return None;
+            }
+            // A PV-side reservation identifies the consumer before the
+            // StorageClass filter for free volumes. A PVC naming a volume
+            // does not establish such a reservation on its own.
+            if s(pv, "/spec/storageClassName") != s(claim, "/spec/storageClassName") {
+                if !prebound {
+                    return None;
+                }
+                // The requested attributes class can change after binding.
+                if !binding_completed(claim)
+                    && s(pv, "/spec/volumeAttributesClassName") != s(claim, "/spec/volumeAttributesClassName")
+                {
+                    return None;
+                }
             }
             // A retry can complete the status write for the existing
             // reservation. Never adopt a replacement by name alone.
@@ -1606,6 +1619,55 @@ mod tests {
         let remaining = api.store().get(&key).unwrap();
         assert!(util::is_deleting(&remaining));
         assert_eq!(remaining["metadata"]["finalizers"], json!(["example.com/other"]));
+        Ok(())
+    }
+
+    #[test]
+    fn csi_pv_reservation_takes_precedence_over_storage_class() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let claim = api.create_object("", "persistentvolumeclaims", Some("default"), json!({
+            "metadata": {"name": "second"},
+            "spec": {"storageClassName": "default", "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "1Gi"}}}
+        }))?;
+        let pv = api.create_object("", "persistentvolumes", None, json!({
+            "metadata": {"name": "alias"},
+            "spec": {"storageClassName": "default-generated", "accessModes": ["ReadWriteOnce"],
+                "capacity": {"storage": "1Gi"}, "persistentVolumeReclaimPolicy": "Retain",
+                "claimRef": {"namespace": "default", "name": "second"},
+                "csi": {"driver": "test.csi", "volumeHandle": "existing"}}
+        }))?;
+        let matches = |candidate: &Value| matching_candidate(&claim, None, std::iter::once(candidate)).is_some();
+        for (path, value) in [
+            ("/spec/claimRef", Value::Null),
+            ("/spec/claimRef/name", json!("first")),
+            ("/spec/claimRef/namespace", json!("elsewhere")),
+            ("/spec/capacity/storage", json!("512Mi")),
+            ("/spec/accessModes", json!(["ReadOnlyMany"])),
+        ] {
+            let mut other = pv.clone();
+            *other.pointer_mut(path).unwrap() = value;
+            assert!(!matches(&other), "{path}");
+        }
+        let mut stale = pv.clone();
+        stale["spec"]["claimRef"]["uid"] = json!("previous");
+        assert!(!matches(&stale));
+        let mut different = pv.clone();
+        different["spec"]["volumeAttributesClassName"] = json!("gold");
+        assert!(!matches(&different));
+        let mut named = claim.clone();
+        named["spec"]["volumeName"] = json!("alias");
+        let mut free = pv.clone();
+        free["spec"]["claimRef"] = Value::Null;
+        assert!(matching_candidate(&named, None, std::iter::once(&free)).is_none());
+        assert!(matches(&pv));
+        reconcile_claim(&api, "default", "second", true)?;
+        let bound = api.get_object("", "persistentvolumeclaims", "default", "second").unwrap();
+        let reserved = api.get_object("", "persistentvolumes", "", "alias").unwrap();
+        assert!(util::claim_bound_to_volume(&bound, &reserved));
+        assert_eq!(bound["spec"]["storageClassName"], "default");
+        assert_eq!(reserved["spec"]["storageClassName"], "default-generated");
+        assert_eq!(matching_volume(&api, &bound, None), Some(reserved));
         Ok(())
     }
 
