@@ -695,7 +695,10 @@ pub(crate) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), A
         pv = api.update_object("", "persistentvolumes", pv)?;
     }
     pv = protect(api, "persistentvolumes", pv, VOLUME_PROTECTION, true)?;
-    util::write_status(api, "", "persistentvolumes", &pv, json!({"phase": "Bound"}))?;
+    // Reconciliation must not continually replace the phase timestamp.
+    if s(&pv, "/status/phase") != "Bound" {
+        util::write_status(api, "", "persistentvolumes", &pv, json!({"phase": "Bound"}))?;
+    }
 
     let mut bound = claim.clone();
     bound["spec"]["volumeName"] = json!(pv_name);

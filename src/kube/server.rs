@@ -7107,6 +7107,20 @@ impl ApiState {
                     result_fields.insert("status".into(), json!({"observedGeneration": generation}));
                 }
             }
+            if rt.group.is_empty() && rt.plural == "persistentvolumes"
+                && let Some(status) = result_fields.get_mut("status").filter(|v| v.is_object())
+            {
+                let previous = &old["status"]["lastPhaseTransitionTime"];
+                let supplied = &status["lastPhaseTransitionTime"];
+                if status["phase"] != old["status"]["phase"] {
+                    // A read-modify-write client may echo the previous timestamp.
+                    if supplied.is_null() || supplied == previous {
+                        status["lastPhaseTransitionTime"] = json!(now_rfc3339());
+                    }
+                } else if supplied.is_null() && !previous.is_null() {
+                    status["lastPhaseTransitionTime"] = previous.clone();
+                }
+            }
             if is_dra_claim(rt) || is_device_taint_rule(rt) {
                 // Mutating admission sees the submitted spec and metadata.
                 // The status strategy restores the stored values afterwards.
@@ -8183,7 +8197,10 @@ impl ApiState {
                     } else {
                         bound
                     };
-                    obj["status"] = json!({"phase": if bound { "Bound" } else { "Available" }});
+                    obj["status"] = json!({
+                        "phase": if bound { "Bound" } else { "Available" },
+                        "lastPhaseTransitionTime": now_rfc3339(),
+                    });
                 }
             }
             ("batch", "Job") => {
@@ -15061,6 +15078,34 @@ mod tests {
             accept: String::new(), content_type: content_type.into(), body: Bytes::from(value.to_string()),
             headers: hyper::HeaderMap::new(), upgrade: std::sync::Mutex::new(None), user: None, impersonator: None, etcd_forwarded: false, peer: None,
         }
+    }
+
+    #[test]
+    fn persistent_volume_timestamps_follow_phase_transitions() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let mut pv = api.create_object("", "persistentvolumes", None, json!({
+            "metadata": {"name": "disk"},
+            "spec": {"nfs": {"server": "storage.example", "path": "/exports"},
+                "capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"]},
+        }))?;
+        assert_eq!(pv["status"]["phase"], "Available");
+        let valid_time = |pv: &Value| pv["status"]["lastPhaseTransitionTime"].as_str()
+            .is_some_and(|t| chrono::DateTime::parse_from_rfc3339(t).is_ok());
+        assert!(valid_time(&pv));
+        let old = "2020-01-01T00:00:00Z";
+        pv["status"]["lastPhaseTransitionTime"] = json!(old);
+        let mut pv = api.update_status("", "persistentvolumes", pv)?;
+        assert_eq!(pv["status"]["lastPhaseTransitionTime"], old);
+        pv["status"] = json!({"phase":"Available", "message":"unchanged phase"});
+        let mut pv = api.update_status("", "persistentvolumes", pv)?;
+        assert_eq!(pv["status"]["lastPhaseTransitionTime"], old);
+        pv["status"]["phase"] = json!("Bound");
+        let mut pv = api.update_status("", "persistentvolumes", pv)?;
+        assert!(valid_time(&pv));
+        assert_ne!(pv["status"]["lastPhaseTransitionTime"], old);
+        pv["status"] = json!({"phase":"Released"});
+        assert!(valid_time(&api.update_status("", "persistentvolumes", pv)?));
+        Ok(())
     }
 
     #[tokio::test]
