@@ -706,6 +706,15 @@ pub(crate) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), A
     if s(&bound, "/status/phase") != "Bound" {
         status["capacity"] = pv["spec"]["capacity"].clone();
     }
+    // A static binding can complete before the first Pending status.
+    // After binding the external resizer owns the confirmed class.
+    if matches!(s(&bound, "/status/phase"), "" | "Pending") {
+        if let Some(class) = pv["spec"]["volumeAttributesClassName"].as_str() {
+            status["currentVolumeAttributesClassName"] = json!(class);
+        } else if let Some(fields) = status.as_object_mut() {
+            fields.remove("currentVolumeAttributesClassName");
+        }
+    }
     status["phase"] = json!("Bound");
     status["accessModes"] = pv["spec"]["accessModes"].clone();
     util::write_status(api, "", "persistentvolumeclaims", &bound, status)
@@ -2180,6 +2189,29 @@ mod tests {
         api.store().update(key.clone(), claim, expected).unwrap();
         super::super::local_volume::reconcile_claim(&api, "default", "data")?;
         assert!(api.store().get(&key).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn binding_initializes_current_attributes_class_once_from_the_volume() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let (mut claim, mut pv) = claim_and_volume(&api, "ReadWriteOnce")?;
+        claim["spec"]["volumeAttributesClassName"] = json!("gold");
+        let claim = api.update_object("", "persistentvolumeclaims", claim)?;
+        pv["spec"]["volumeAttributesClassName"] = json!("gold");
+        let pv = api.update_object("", "persistentvolumes", pv)?;
+        bind(&api, &claim, pv)?;
+        let get = || api.get_object("", "persistentvolumeclaims", "default", "data").unwrap();
+        let mut bound = get();
+        assert_eq!(bound["status"]["currentVolumeAttributesClassName"], "gold");
+        bound["spec"]["volumeAttributesClassName"] = json!("silver");
+        let bound = api.update_object("", "persistentvolumeclaims", bound)?;
+        let mut pv = api.get_object("", "persistentvolumes", "", "disk").unwrap();
+        pv["spec"]["volumeAttributesClassName"] = json!("silver");
+        let pv = api.update_object("", "persistentvolumes", pv)?;
+        bind(&api, &bound, pv)?;
+        // Only the external resizer can confirm the change after binding.
+        assert_eq!(get()["status"]["currentVolumeAttributesClassName"], "gold");
         Ok(())
     }
 
