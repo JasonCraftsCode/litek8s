@@ -28,6 +28,11 @@ A stored FlowSchema change affects new admissions. The built-in `exempt` and
 missing. Their fixed specifications protect recovery access and a fallback
 policy.
 
+The controller updates each FlowSchema's `Dangling` condition when the
+reference or its priority level changes. `True` means that the stored
+priority level is missing or unusable. The in-memory recovery policies
+remain available if their stored objects are missing.
+
 ## Seats and overload
 
 Each server uses 64 seats to compute each level's nominal share, rounding up
@@ -94,9 +99,8 @@ limited levels.
   one quarter of its deadline, measured from receipt. Watches have a
   ten-second queue limit. Queue rejection returns a fixed retry interval.
 - Bootstrap stores the default objects at startup and during HA leader
-  bootstrap. Continuous reconciliation of bootstrap objects, automatic
-  `Dangling` status conditions, upstream APF debug endpoints and full
-  upstream metrics are outside this implementation.
+  bootstrap. Continuous reconciliation of bootstrap specifications, upstream
+  APF debug endpoints and full upstream metrics are outside this implementation.
 - APF sees requests after authentication and authorization. The etcd
   authentication read barrier, intra-cluster RPCs and litek8s image and
   machine-report endpoints run outside its queue. Forwarded HA writes are

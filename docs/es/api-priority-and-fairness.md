@@ -21,6 +21,11 @@ objetos `exempt` o `catch-all`, se usan valores predeterminados en memoria.
 Sus especificaciones fijas garantizan el acceso de recuperación y una
 política de último recurso.
 
+El controlador actualiza la condición `Dangling` de cada FlowSchema cuando
+cambia la referencia o su nivel de prioridad. El valor `True` indica que
+el nivel almacenado falta o no se puede usar. Las políticas de recuperación
+en memoria siguen disponibles si faltan sus objetos almacenados.
+
 ## Plazas y sobrecarga
 
 Cada servidor parte de 64 plazas y redondea hacia arriba la cuota nominal
@@ -91,9 +96,9 @@ para los niveles limitados.
   esperar una cuarta parte de su plazo desde la recepción. Los watches
   pueden esperar diez segundos. El intervalo de reintento es fijo.
 - Los objetos predeterminados se guardan al arrancar y al asumir el liderazgo
-  en HA. Quedan fuera la reconciliación continua de esos objetos, las
-  condiciones automáticas `Dangling`, los endpoints de depuración de APF y
-  el conjunto completo de métricas de Kubernetes.
+  en HA. Quedan fuera la reconciliación continua de sus especificaciones,
+  los endpoints de depuración de APF y el conjunto completo de métricas de
+  Kubernetes.
 - APF actúa después de autenticar y autorizar. La barrera de lectura de
   autenticación de etcd, las RPC internas y los endpoints de imágenes e
   informes de máquinas de litek8s quedan fuera de la cola. En HA, cada

@@ -16,7 +16,7 @@ use super::rbac::{Attributes, UserInfo};
 use super::store::Store;
 use config::{Flow, Mode, Priority, Queuing};
 
-pub(crate) use config::{GROUP, bootstrap_objects, default_kind, validate};
+pub(crate) use config::{GROUP, LEVELS, SCHEMAS, bootstrap_objects, default_kind, validate};
 
 const NOMINAL_SEATS: u64 = 64;
 const MAX_WAITING: usize = 4096;
@@ -24,6 +24,48 @@ const MAX_WAITING_PER_LEVEL: usize = 1024;
 pub(super) const WAIT_LIMIT: Duration = Duration::from_secs(10);
 
 static ANONYMOUS: LazyLock<UserInfo> = LazyLock::new(UserInfo::anonymous);
+
+/// Check the stored reference before applying the in-memory recovery defaults.
+pub(super) fn reconcile_schema(
+    api: &super::server::ApiState,
+    name: &str,
+) -> Result<super::controllers::Requeue, super::server::ApiError> {
+    use super::controllers::util;
+    use serde_json::json;
+
+    let Some(schema) = api.get_object(GROUP, SCHEMAS, "", name) else {
+        return Ok(None);
+    };
+    let level = util::s(&schema, "/spec/priorityLevelConfiguration/name");
+    let found = api.get_object(GROUP, LEVELS, "", level).is_some_and(|mut obj| {
+        default_kind("PriorityLevelConfiguration", &mut obj);
+        Priority::parse(&obj).is_ok()
+    });
+    let (status, reason, detail) = if found {
+        ("False", "Found", "and it exists")
+    } else {
+        ("True", "NotFound", "but there is no such object")
+    };
+    let message = format!("This FlowSchema references the PriorityLevelConfiguration object named {level:?} {detail}");
+    let mut conditions = util::conditions_of(&schema);
+    let current = conditions.iter_mut().find(|c| c["type"] == "Dangling");
+    if current.as_ref().is_some_and(|c| {
+        c["status"] == status && c["reason"] == reason && c["message"] == message
+    }) {
+        return Ok(None);
+    }
+    let condition = json!({
+        "type": "Dangling", "status": status, "reason": reason, "message": message,
+        "lastTransitionTime": util::rfc3339(util::now())
+    });
+    if let Some(existing) = current {
+        *existing = condition;
+    } else {
+        conditions.push(condition);
+    }
+    util::write_status(api, GROUP, SCHEMAS, &schema, json!({"conditions": conditions}))?;
+    Ok(None)
+}
 
 pub(crate) struct Apf {
     state: Arc<Mutex<State>>,

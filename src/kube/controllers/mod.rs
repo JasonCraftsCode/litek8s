@@ -38,6 +38,7 @@ use serde_json::Value;
 use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::time::Instant;
 
+use super::apf;
 use super::server::{ApiState, CRD_GROUP, CRD_RESOURCE, EVENT_GROUPS};
 use super::store::{EventType, WatchEvent};
 
@@ -78,6 +79,7 @@ pub(crate) enum Kind {
     EventCleanup,
     /// `status.used` of a ResourceQuota.
     Quota,
+    FlowSchema,
     PolicyStatus,
     /// Status of a PodDisruptionBudget.
     Pdb,
@@ -406,6 +408,7 @@ impl Manager {
             ("", "services", Kind::Service),
             (CRD_GROUP, CRD_RESOURCE, Kind::CrdCleanup),
             ("", "resourcequotas", Kind::Quota),
+            (apf::GROUP, apf::SCHEMAS, Kind::FlowSchema),
             (policy_status::GROUP, policy_status::POLICIES, Kind::PolicyStatus),
             ("policy", "poddisruptionbudgets", Kind::Pdb),
         ] {
@@ -597,6 +600,16 @@ impl Manager {
             }
         }
         match (key.group.as_str(), key.resource.as_str()) {
+            (apf::GROUP, apf::SCHEMAS) if event.event != EventType::Deleted => {
+                self.enqueue(Kind::FlowSchema, "", name);
+            }
+            (apf::GROUP, apf::LEVELS) if event.event != EventType::Modified || self.changed(event, &["/spec"]) => {
+                for schema in self.api.store().values(apf::GROUP, apf::SCHEMAS, None).0 {
+                    if util::s(&schema, "/spec/priorityLevelConfiguration/name") == name {
+                        self.enqueue(Kind::FlowSchema, "", &util::name(&schema));
+                    }
+                }
+            }
             (CRD_GROUP, CRD_RESOURCE) if event.event != EventType::Deleted && util::is_deleting(obj) => {
                 self.enqueue(Kind::CrdCleanup, "", name);
             }
@@ -1149,6 +1162,7 @@ impl Manager {
             Kind::EventTtl => api.expire_event(ns, name),
             Kind::EventCleanup => api.reconcile_event_delete(ns, name),
             Kind::Quota => misc::reconcile_quota(&api, ns, name),
+            Kind::FlowSchema => apf::reconcile_schema(&api, name),
             Kind::PolicyStatus => policy_status::reconcile(&api, name),
             Kind::Pdb => misc::reconcile_pdb(&api, ns, name),
             Kind::Taints => scheduler::evict_for_taints(&api, name),
@@ -1180,6 +1194,57 @@ mod tests {
 
     use super::*;
     use crate::kube::store::ObjectKey;
+
+    #[tokio::test]
+    async fn apf_reconciles_dangling_references_on_resync_and_level_changes() -> anyhow::Result<()> {
+        use crate::kube::apf::GROUP;
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let mut manager = Manager::new(api.clone());
+        let mut schema = api.create_object(GROUP, "flowschemas", None, json!({
+            "metadata":{"name":"sample"},
+            "spec":{"matchingPrecedence":1000, "priorityLevelConfiguration":{"name":"test"},
+                "rules":[{"subjects":[{"kind":"User","user":{"name":"noxu"}}],
+                    "nonResourceRules":[{"verbs":["*"],"nonResourceURLs":["*"]}]}]}
+        }))?;
+        schema["status"] = json!({"conditions":[{"type":"Other","status":"True"}]});
+        api.update_status(GROUP, "flowschemas", schema)?;
+        let get = || api.get_object(GROUP, "flowschemas", "", "sample").unwrap();
+        manager.resync();
+        manager.process().await;
+        let missing = get();
+        let condition = util::condition(&missing, "Dangling").expect("missing Dangling condition");
+        assert_eq!(condition["status"], "True");
+        assert_eq!(condition["reason"], "NotFound");
+        assert!(condition["lastTransitionTime"].is_string());
+        assert!(condition.get("lastUpdateTime").is_none());
+        let mut events = api.store().subscribe(None).unwrap().live;
+        api.create_object(GROUP, "prioritylevelconfigurations", None, json!({
+            "metadata":{"name":"test"},
+            "spec":{"type":"Limited","limited":{"nominalConcurrencyShares":1,"limitResponse":{"type":"Reject"}}}
+        }))?;
+        while let Ok(event) = events.try_recv() { manager.observe(&event); }
+        manager.process().await;
+        let found = get();
+        let condition = util::condition(&found, "Dangling").unwrap();
+        assert_eq!(condition["status"], "False");
+        assert_eq!(condition["reason"], "Found");
+        assert!(util::condition_true(&found, "Other"));
+        while let Ok(event) = events.try_recv() { manager.observe(&event); }
+        manager.process().await;
+        assert_eq!(get(), found, "status must converge without additional writes");
+
+        api.delete_named(GROUP, "prioritylevelconfigurations", "", "test")?;
+        while let Ok(event) = events.try_recv() { manager.observe(&event); }
+        manager.process().await;
+        assert!(util::condition_true(&get(), "Dangling"));
+        let mut changed = get();
+        changed["spec"]["priorityLevelConfiguration"]["name"] = json!("global-default");
+        api.update_object(GROUP, "flowschemas", changed)?;
+        while let Ok(event) = events.try_recv() { manager.observe(&event); }
+        manager.process().await;
+        assert_eq!(util::condition(&get(), "Dangling").unwrap()["status"], "False");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn generic_ephemeral_claim_follows_pod_creation_resync_and_deletion() -> anyhow::Result<()> {
