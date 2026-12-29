@@ -876,6 +876,11 @@ impl Manager {
                 if !volume.is_empty() {
                     self.enqueue(Kind::CsiVolume, "", volume);
                 }
+                // The Pod may have gone away before its driver released
+                // the final attachment slot on this node.
+                if event.event == EventType::Deleted {
+                    self.retry_unschedulable();
+                }
             }
             (csi::GROUP, "csidrivers" | "csinodes") if self.api.integrations().enable_csi => {
                 self.enqueue_csi_volumes();
@@ -1893,6 +1898,25 @@ mod tests {
         assert!(restore["metadata"].get("deletionTimestamp").is_some());
         assert_eq!(restore["metadata"]["finalizers"], json!(["example.com/restore"]));
         assert!(api.get_object("", "namespaces", "", namespace).is_some());
+    }
+
+    #[test]
+    fn only_attachment_deletion_releases_a_scheduler_slot() {
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.test_enable_csi();
+        let mut manager = Manager::new(Arc::new(api));
+        manager.unschedulable.insert(("tenant".into(), "pending".into()));
+        for event in [EventType::Added, EventType::Modified, EventType::Deleted] {
+            manager.queue.clear();
+            manager.observe(&WatchEvent {
+                rv: 1, key: ObjectKey::new(csi::GROUP, "volumeattachments", "", "attachment"),
+                event, object: json!({"spec":{"attacher":"example.org","nodeName":"worker",
+                    "source":{"persistentVolumeName":"disk"}}}),
+            });
+            assert!(manager.queue.contains(&WorkKey::new(Kind::CsiVolume, "", "disk")));
+            assert_eq!(manager.queue.contains(&WorkKey::new(Kind::Schedule, "tenant", "pending")),
+                       event == EventType::Deleted);
+        }
     }
 
     #[test]
