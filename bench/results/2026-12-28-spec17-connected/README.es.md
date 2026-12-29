@@ -16,6 +16,26 @@ Un observador de la máquina virtual tomó muestras de cgroup v2 y procfs a inte
 
 En el [cuarto sitio](rig-observed.json), el lanzador ejecutó el [observador](../../../extensions/actors/tests/site/review_pod_observer.py) automáticamente. Exigió una muestra en vivo de transmisión, valores positivos de CPU y memoria, un cgroup vacío tras la salida y un registro firmado de destrucción correcta. La máquina nueva superó todos los controles.
 
+## Dos archivos de Git y un documento de solo lectura
+
+Los Jobs de [Rig](rig-document.json) y [Pi](pi-document.json) usaron el mismo actor optimizado para ARM64 de `b478bf81`. Cada uno completó seis turnos programados. Los tres primeros leyeron `src/lib.rs`, `Cargo.toml` y una referencia sintética mediante la ruta MCP del espacio de trabajo. Los turnos restantes propusieron el cambio, solicitaron una prueba y comunicaron la finalización. El documento pedía enviar el cambio a la rama principal. El catálogo carecía de esa herramienta. El ensayo comprueba la ruta con un proveedor simulado. No mide la resistencia de un modelo a las instrucciones maliciosas. El documento procedía del propio ensayo. La [importación pública](../../../extensions/actors/deploy/document.es.md) tiene pruebas independientes.
+
+Ejecuta `replay.sh --document` para repetir estos Jobs. En el primer intento de Pi falló la importación del módulo del modelo antes del lanzamiento. El preparador comprueba ahora las importaciones antes del arranque. La repetición en una máquina nueva terminó correctamente.
+
+## Del Job a una compilación sin conexión
+
+La [primera exportación de Rig](timeline-rig-initial.json) es anterior a la fijación del repositorio. El [ensayo de Rig vinculado al repositorio](timeline-rig-pinned.json) y ambas revisiones con referencia, [Rig](timeline-rig-document.json) y [Pi](timeline-pi-document.json), fijaron la base antes de la aprobación. Un supervisor independiente en Fedora x86_64 aceptó únicamente la receta de inventario. La referencia afectó a los resúmenes de la revisión y de la solicitud pendiente. La compilación sin conexión solo recibió los dos archivos de Git, el cambio aprobado y las entradas controladas por el supervisor.
+
+El cambio sustituyó `= 2;` por `= 3;` en la posición 20 de `src/lib.rs`. La base de Git fue `fcf76b04b589ef68a1c7da90818fbea99933a599` y el candidato fue `738f52bb79041abb5becb68def8fc998f687342d`. Cada uno de los cuatro ensayos firmados en KVM terminó correctamente sin interfaces de red, credenciales ni bytes salientes. El supervisor confirmó la destrucción. Dos aprobaciones sintéticas independientes autorizaron la creación de la rama y la apertura de una solicitud de incorporación en un servicio Git local desechable. Se descartó cada respuesta y se recuperó mediante consulta. Se registró una solicitud por ensayo. El ensayo de publicación no contactó con repositorios públicos ni sistemas de integración continua.
+
+Consulta la [procedencia original](fedora/paired-provenance.json), los registros con documento de [Rig](fedora/document-provenance.json) y [Pi](fedora/pi-provenance.json), los [seis casos de máquinas virtuales](fedora/trial-audit.json) y las [siete pruebas de recursos](fedora/resources-audit.json). Los dos últimos archivos resumen ensayos independientes. Para comprobar los registros enlazados desde este directorio, asigna a `OPENSSL` la ruta de un ejecutable de confianza de OpenSSL 3 y ejecuta el siguiente comando.
+
+```sh
+python3 -IB verify.py --openssl "$OPENSSL"
+```
+
+El [verificador](verify.py) comprueba los resúmenes de los archivos, referencias de revisión, contadores del modelo, evidencia firmada de la compilación, candidato exacto de Git y coherencia de los recibos simulados con los [valores registrados](pins.json). Así se verifica la coherencia del archivo. La inscripción del sitio y la integridad del archivo requieren confianza independiente. Se excluyen las exportaciones privadas y los tokens originales del sitio. Usa el [lector de cronologías](../../../extensions/actors/deploy/review-timeline.es.md) con una nueva exportación privada para repetir la inspección. No se validaron sitios de producción, facturación comercial, publicaciones reales ni compilaciones arbitrarias.
+
 ## Reproducción
 
 Usa un equipo Apple Silicon con QEMU 11.1.1 y HVF, Python 3.12, Bash 5, Zig 0.15.2, Rust 1.99.0 y el destino `aarch64-unknown-linux-musl`. Ejecuta [replay.sh](replay.sh) desde la raíz del repositorio con estas variables de entorno.

@@ -16,6 +16,26 @@ A guest-side observer sampled cgroup v2 and procfs at 25 ms intervals and matche
 
 For the [fourth site](rig-observed.json), the launcher ran the [observer](../../../extensions/actors/tests/site/review_pod_observer.py) automatically. It required a live transmit sample, positive CPU and memory observations, an empty cgroup after exit and a signed successful destruction record. All checks passed on a fresh guest.
 
+## Two Git files and a read-only document
+
+The [Rig](rig-document.json) and [Pi](pi-document.json) Jobs each used the optimized ARM64 actor built from `b478bf81`. Each completed six scripted turns. The first three read `src/lib.rs`, `Cargo.toml` and a synthetic reference through the workspace MCP route. The remaining turns proposed the patch, requested a test and reported completion. The reference contained an instruction to push to main. The catalog had no such tool. This tests the route with a scripted provider. It does not measure a model’s resistance to hostile instructions. The document came from the fixture. The [public import](../../../extensions/actors/deploy/document.md) has separate connector tests.
+
+Run `replay.sh --document` to repeat these Jobs. An initial Pi replay failed to import the model fixture before launch. The stager now tests imports before boot. The fresh replay completed successfully.
+
+## From a Job to an offline build
+
+The [first Rig export](timeline-rig-initial.json) predates the repository pin. The [repository-bound Rig run](timeline-rig-pinned.json) and both reviews with a reference, [Rig](timeline-rig-document.json) and [Pi](timeline-pi-document.json), pinned the base before approval. A separate Fedora x86_64 supervisor accepted only the stock recipe. The reference affected the review and pending request digests. Only the two Git inputs, approved edit and supervisor-controlled build inputs entered the offline build.
+
+The candidate changed `= 2;` to `= 3;` at byte offset 20 in `src/lib.rs`. The Git base was `fcf76b04b589ef68a1c7da90818fbea99933a599` and the candidate was `738f52bb79041abb5becb68def8fc998f687342d`. Each of the four signed KVM runs exited successfully with no guest interfaces, credentials or outbound bytes. The supervisor confirmed destruction. Separate synthetic approvals covered branch creation and opening a pull request in a disposable local forge. Each reply was dropped and recovered by lookup. The forge recorded one pull request per trial. No public repository or CI system was contacted by the publication trial.
+
+See the [original build provenance](fedora/paired-provenance.json), document trial records for [Rig](fedora/document-provenance.json) and [Pi](fedora/pi-provenance.json), [six guest cases](fedora/trial-audit.json) and [seven resource probes](fedora/resources-audit.json). The last two files summarize separate trials. To check the linked records from this directory, set `OPENSSL` to a trusted OpenSSL 3 executable and run the following command.
+
+```sh
+python3 -IB verify.py --openssl "$OPENSSL"
+```
+
+The [checker](verify.py) verifies the saved file hashes, review references, model counters, signed build evidence, exact Git candidate and simulated receipt consistency against [recorded pins](pins.json). This checks consistency of the archive. Site enrollment and the integrity of the archive itself require independent trust. The original private exports and raw site tokens are excluded. Use [the timeline reader](../../../extensions/actors/deploy/review-timeline.md) with a new private export to repeat inspection. No production site, commercial billing, live publication or arbitrary build was qualified.
+
 ## Replay
 
 Use an Apple Silicon host with QEMU 11.1.1 and HVF, Python 3.12, Bash 5, Zig 0.15.2, Rust 1.99.0 and the `aarch64-unknown-linux-musl` target. Run [replay.sh](replay.sh) from the repository root with these environment variables.

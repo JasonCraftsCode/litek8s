@@ -1,0 +1,46 @@
+{
+  "initial": {
+    "site": "rig.json",
+    "timeline": "timeline-rig-initial.json",
+    "paired": "fedora/paired-initial.json",
+    "siteSha256": "81bce6ae174aa85c8e69a228fc9821c6f1b30e96024fc891bcf2185a2017c0a6",
+    "timelineSha256": "886667d35926e40485489873cdd6da01374358549fc500520531ddddab146903",
+    "pairedSha256": "a07d7f57119d5a311e0f72f994f7e621718c0f4b60a4a8ea7c685b6d43f92912",
+    "approved": "d80d5ea82837558e47584c27781332740051e26bf94a2a43d888182161ca1638",
+    "sourceKey": "ebfe60e23974fdfd257a028fb35d054dbc519652838b78b72255e64a5d9b6ef8",
+    "supervisorKey": "9c27eeac302fd4a6a6c2283d536bd778a324d782c29e1fdbf0b7ec8edf70de98"
+  },
+  "pinned": {
+    "site": "rig-pinned.json",
+    "timeline": "timeline-rig-pinned.json",
+    "paired": "fedora/paired.json",
+    "siteSha256": "c99a96d58404a46f58f01067190fda25747ae7d1fdb8dfd37f8dfb47f2396878",
+    "timelineSha256": "4ff6597260f5d9dd27a1a7a666c95dbb41d54ed4bf1c5525220f30f37644f0d8",
+    "pairedSha256": "ec34123e3fdeee4c455d14d324f512abf0158c09760789984c36aa1a178cdf52",
+    "approved": "656290e7d4cd5bb2044fcd73ff62a80effad7ce366c959faf50a8909ab3d7c15",
+    "sourceKey": "568e8d2002360ed843d534a233d70edcd2e71a59f70ad088934b86b680d92b20",
+    "supervisorKey": "1122e840d2a11069ea3ea4bde7915a5a4c8563465c9b0cf23be3503096065027"
+  },
+  "document": {
+    "site": "rig-document.json",
+    "timeline": "timeline-rig-document.json",
+    "paired": "fedora/paired-document.json",
+    "siteSha256": "f6731af235a086cb1f9106e0cb110548ae3924f8f922c3339e993691f0f8a4c8",
+    "timelineSha256": "7dc63356845f6f5503b9900a17d297f1cc44efdd1a03b0c86c66052bf6940aa6",
+    "pairedSha256": "e2cd4597942216ae28cacf247c48354de229f531cd2384bd45b8ea17afd68379",
+    "approved": "5a70b03bf36e9df6ca6ac6b8957925660c79d135faf3f0983171ef82434d1e92",
+    "sourceKey": "8d10636c16668ca6ee0d68f9fcd824b5926bd87376f87f51ef8bcc5fcc642b0b",
+    "supervisorKey": "dda8922deda065d1541c209739c1355fa16ff1bd91caeb5451ab0cbe7c9b4007"
+  },
+  "pi-document": {
+    "site": "pi-document.json",
+    "timeline": "timeline-pi-document.json",
+    "paired": "fedora/paired-pi-document.json",
+    "siteSha256": "c748daa99ae8832d785bba8737b43532d58377fb376fd4be06ac6c1eafc63c11",
+    "timelineSha256": "36ad1d1e0dcb0332f66e72915d0e50c13080d3bbce461742c1f4c279095d1470",
+    "pairedSha256": "6fa7bdfc28537c9249e90581561a79007a9dd0fd2d5ebbeb74f9ff4f086a59fd",
+    "approved": "0a48096690828a5ffab2e3a57411d4c4babd241676cfd06f4790dd955181ceb5",
+    "sourceKey": "3cfa1fee609d948a6e77e663935331b820c856d1b7c3ceda20bc78ebe764b00b",
+    "supervisorKey": "f1caaf0c7da20f6bc969372997cba1a76bc5b0c7f4596e9e6f223f8fff102e25"
+  }
+}
