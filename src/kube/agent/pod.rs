@@ -3356,7 +3356,7 @@ impl<R: PodRuntime> Worker<R> {
                         "" => s(spec, "/name"),
                         n => n,
                     };
-                    volumes::resource_ref(&self.pod, cname, s(r, "/resource"), r.get("divisor"), &self.node)
+                    volumes::env_resource_ref(&self.pod, cname, s(r, "/resource"), r.get("divisor"), &self.node)
                 } else {
                     let (resource, r) = match (from.get("configMapKeyRef"), from.get("secretKeyRef")) {
                         (Some(r), _) => ("configmaps", r),

@@ -341,9 +341,13 @@ pub(crate) fn field_ref(pod: &Value, path: &str, pod_ips: &[&str], host_ips: &[&
     })
 }
 
-/// A downward API `resourceFieldRef` value for `container` (limits fall
-/// back to the node's allocatable, as in Kubernetes).
-pub(crate) fn resource_ref(pod: &Value, container_name: &str, resource: &str, divisor: Option<&Value>, node: &Value) -> String {
+/// The kubelet defaults environment limits from Pod resources, but
+/// downward API files use the node's allocatable directly.
+pub(crate) fn env_resource_ref(pod: &Value, container_name: &str, resource: &str, divisor: Option<&Value>, node: &Value) -> String {
+    resource_ref(pod, container_name, resource, divisor, node, &pod["spec"]["resources"]["limits"])
+}
+
+fn resource_ref(pod: &Value, container_name: &str, resource: &str, divisor: Option<&Value>, node: &Value, pod_limits: &Value) -> String {
     let container = ["/spec/containers", "/spec/initContainers"]
         .iter()
         .filter_map(|p| pod.pointer(p).and_then(Value::as_array))
@@ -354,7 +358,16 @@ pub(crate) fn resource_ref(pod: &Value, container_name: &str, resource: &str, di
     let value = container
         .and_then(|c| c.pointer(&format!("/resources/{kind}/{res}")))
         .and_then(quantity::milli_of)
-        .or_else(|| node.pointer(&format!("/status/allocatable/{res}")).and_then(quantity::milli_of))
+        .filter(|v| *v != 0 || kind != "limits")
+        .or_else(|| {
+            let allocatable = quantity::milli_of(&node["status"]["allocatable"][res])?;
+            if kind == "limits" && matches!(res, "cpu" | "memory")
+                && let Some(limit) = quantity::milli_of(&pod_limits[res]).filter(|v| *v > 0)
+            {
+                return Some(limit);
+            }
+            Some(allocatable)
+        })
         .unwrap_or(0);
     let divisor = divisor.and_then(quantity::milli_of).filter(|d| *d > 0).unwrap_or(1000);
     // Round up, as the kubelet does.
@@ -1055,7 +1068,7 @@ impl<R: PodRuntime> Agent<R> {
             let value = if let Some(f) = item.pointer("/fieldRef/fieldPath").and_then(Value::as_str) {
                 field_ref(pod, f, &[], &host_ips).unwrap_or_default()
             } else if let Some(r) = item.get("resourceFieldRef") {
-                resource_ref(pod, s(r, "/containerName"), s(r, "/resource"), r.get("divisor"), node)
+                resource_ref(pod, s(r, "/containerName"), s(r, "/resource"), r.get("divisor"), node, &Value::Null)
             } else {
                 continue;
             };
@@ -1597,13 +1610,31 @@ mod tests {
     }
 
     #[test]
+    fn resource_refs_default_env_limits_per_resource() {
+        let mut pod = json!({"spec":{
+            "resources":{"limits":{"cpu":"1250m","memory":"64Mi"}},
+            "containers":[{"name":"app"},{"name":"sidecar","resources":{"limits":{"cpu":"400m","memory":"0"}}}]
+        }});
+        let node = json!({"status":{"allocatable":{"cpu":"1","memory":"512Mi"}}});
+        assert_eq!(env_resource_ref(&pod, "app", "limits.cpu", None, &node), "2");
+        assert_eq!(env_resource_ref(&pod, "app", "limits.memory", None, &node), "67108864");
+        assert_eq!(env_resource_ref(&pod, "sidecar", "limits.cpu", Some(&json!("1m")), &node), "400");
+        assert_eq!(env_resource_ref(&pod, "sidecar", "limits.memory", Some(&json!("1Mi")), &node), "64");
+        assert_eq!(resource_ref(&pod, "app", "limits.cpu", None, &node, &Value::Null), "1");
+        pod["spec"]["resources"]["limits"].as_object_mut().unwrap().remove("memory");
+        assert_eq!(env_resource_ref(&pod, "app", "limits.memory", Some(&json!("1Mi")), &node), "512");
+        pod["spec"]["resources"]["limits"]["cpu"] = json!("0");
+        assert_eq!(env_resource_ref(&pod, "app", "limits.cpu", None, &node), "1");
+    }
+
+    #[test]
     fn resource_refs_round_up() {
         let pod = json!({"spec": {"containers": [{"name": "c", "resources": {"limits": {"cpu": "250m", "memory": "64Mi"}}}]}});
         let node = json!({"status": {"allocatable": {"cpu": "4", "memory": "8Gi"}}});
-        assert_eq!(resource_ref(&pod, "c", "limits.cpu", None, &node), "1");
-        assert_eq!(resource_ref(&pod, "c", "limits.memory", None, &node), (64 * 1024 * 1024).to_string());
-        assert_eq!(resource_ref(&pod, "c", "limits.memory", Some(&json!("1Mi")), &node), "64");
-        assert_eq!(resource_ref(&pod, "c", "requests.cpu", Some(&json!("1m")), &node), "4000");
+        assert_eq!(env_resource_ref(&pod, "c", "limits.cpu", None, &node), "1");
+        assert_eq!(env_resource_ref(&pod, "c", "limits.memory", None, &node), (64 * 1024 * 1024).to_string());
+        assert_eq!(env_resource_ref(&pod, "c", "limits.memory", Some(&json!("1Mi")), &node), "64");
+        assert_eq!(env_resource_ref(&pod, "c", "requests.cpu", Some(&json!("1m")), &node), "4000");
     }
 
     #[test]
