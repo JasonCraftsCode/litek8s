@@ -213,6 +213,7 @@ async fn follow_registry(
     registry: &Path,
 ) {
     let mut entries = Inventory::new();
+    let mut dra_report = None;
     let mut mode = (false, false);
     let mut reports = Vec::new();
     let mut report_due = true;
@@ -368,6 +369,22 @@ async fn follow_registry(
         }
         if rescan {
             continue;
+        }
+        // Publish only after all handshakes finish. A duplicate registration
+        // can block new prepares but is not evidence of driver removal.
+        if mode.1 && let Some(link) = &link
+            && link.dra_driver_reports.load(Ordering::Acquire)
+        {
+            let drivers = entries.values().filter_map(|entry| match &entry.binding {
+                Binding::Dra(plugin) => Some(plugin.name.clone()),
+                _ => None,
+            }).collect::<std::collections::BTreeSet<_>>();
+            let snapshot = (Arc::downgrade(link), drivers);
+            if dra_report.as_ref().is_none_or(|(last, names)| {
+                !std::sync::Weak::ptr_eq(last, &snapshot.0) || names != &snapshot.1
+            }) && link.send(Message::DraDrivers { drivers: snapshot.1.iter().cloned().collect() }).await {
+                dra_report = Some(snapshot);
+            }
         }
         if retry.is_some() {
             delay = (delay * 2).min(Duration::from_secs(3));

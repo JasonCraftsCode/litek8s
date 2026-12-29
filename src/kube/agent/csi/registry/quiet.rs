@@ -16,6 +16,45 @@ async fn inventory(rx: &mut mpsc::Receiver<Frame>) -> Result<Vec<DriverReport>> 
 }
 
 #[tokio::test]
+async fn dra_registration_reports_complete_inventory_and_removal() -> Result<()> {
+    let dir = tempfile::tempdir_in("/tmp")?;
+    let root = dir.path().canonicalize()?;
+    let registry = root.join("plugins_registry");
+    std::fs::create_dir(&registry)?;
+    std::fs::create_dir(root.join("plugins"))?;
+    let socket = root.join("plugins/example");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket)?;
+    let registrar = registry.join("registrar");
+    let calls = Calls::default();
+    calls.serve(&registrar, move |method| {
+        Some(match method {
+            "GetInfo" => wire::PluginInfo {
+                kind: "DRAPlugin".into(),
+                name: "device.example".into(),
+                endpoint: socket.to_string_lossy().into_owned(),
+                versions: vec!["v1.DRAPlugin".into()],
+            }.encode_to_vec(),
+            "NotifyRegistrationStatus" => vec![],
+            _ => panic!("unexpected registrar call {method}"),
+        })
+    })?;
+    let node = dra::NodeResources::at_test_root(&root);
+    node.welcomed(true);
+    let (tx, mut rx) = mpsc::channel(8);
+    let link = Link::new(tx);
+    link.dra_driver_reports.store(true, Ordering::Release);
+    let (_links, changes) = watch::channel(Some(Arc::new(link)));
+    let task = tokio::spawn(async move { follow_registry(changes, None, Some(&node), &registry).await });
+    let first = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await?;
+    assert!(matches!(first, Some(Frame::Control(Message::DraDrivers { drivers })) if drivers == ["device.example"]));
+    std::fs::remove_file(registrar)?;
+    let last = tokio::time::timeout(Duration::from_secs(6), rx.recv()).await?;
+    assert!(matches!(last, Some(Frame::Control(Message::DraDrivers { drivers })) if drivers.is_empty()));
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn spec18_quiet_csi() -> Result<()> {
     tokio::try_join!(measure(false), measure(true))?;
     Ok(())

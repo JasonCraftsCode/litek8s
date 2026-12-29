@@ -11,6 +11,8 @@
 //! (after a grace period, so a laptop that sleeps or a node that restarts
 //! quickly keeps its pods).
 
+mod slices;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -435,6 +437,7 @@ impl AgentHub {
                 resource_reports,
                 loadbalancer_owner: Some(api.integrations().loadbalancer_owner),
                 dra_enabled,
+                dra_driver_reports: dra_enabled,
             }))
             .await;
         let policies = features.iter().any(|f| f == netpol::FEATURE);
@@ -455,6 +458,7 @@ impl AgentHub {
         let retry_empty = Notify::new();
         let messages = async {
             let mut access_reviews = tokio::task::JoinSet::new();
+            let mut inventory = slices::Inventory::default();
             loop {
                 let frame = match tokio::time::timeout(AGENT_SILENCE, read_frame(&mut reader)).await {
                     Ok(frame) => frame?,
@@ -462,7 +466,7 @@ impl AgentHub {
                 };
                 let Some(frame) = frame else { break };
                 if matches!(&frame, Frame::Control(Message::Get { .. } | Message::Heartbeat
-                    | Message::RuntimeHeartbeat { .. } | Message::Metrics { .. }))
+                    | Message::RuntimeHeartbeat { .. } | Message::Metrics { .. } | Message::DraDrivers { .. }))
                 {
                     api.confirm_worker_reads().await?;
                 }
@@ -472,7 +476,13 @@ impl AgentHub {
                     api.audit_agent_denial(&node_name, "stale-session");
                     bail!("agent Node identity has changed");
                 }
+                if matches!(&frame, Frame::Control(Message::Heartbeat | Message::RuntimeHeartbeat { .. })) {
+                    inventory.expire(&api, &node_name, &node_uid, &credential_fence, tokio::time::Instant::now());
+                }
                 match frame {
+                    Frame::Control(Message::DraDrivers { drivers }) if dra_enabled => {
+                        inventory.observe(&api, &node_name, &node_uid, drivers, tokio::time::Instant::now())?;
+                    }
                     Frame::Control(Message::NodeResources { report }) if resource_reports => {
                         for attempt in 0..5 {
                             let Some(current) = current_node(&api, &node_name, &node_uid) else { break };

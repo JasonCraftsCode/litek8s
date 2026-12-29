@@ -8,6 +8,8 @@ New servers and eligible Linux nodes enable DRA automatically. Use `--enable-dra
 
 The driver publishes `ResourceSlice` inventory. A `DeviceClass` and the claim's selectors determine eligible devices. The built-in scheduler evaluates all claims against the same eligible node, records the allocation and Pod UID in each claim, and binds the Pod. A `ResourceClaimTemplate` creates a claim owned by its Pod. Containers receive CDI devices for their own `resources.claims` entries and request names. Driver pods, CDI specs, resource slices, and claim status can be inspected with the standard Kubernetes tools.
 
+When a registered driver disappears, the server waits 30 seconds for it to return. On subsequent agent heartbeats it requests deletion of unchanged `ResourceSlice` objects controlled by that Node for that driver. Re-registration cancels pending cleanup. A new agent session starts with no pending deletions. Check for stale inventory after a disconnect or a server restart.
+
 ```sh
 kubectl api-resources --api-group=resource.k8s.io
 kubectl get resourceslices --field-selector spec.driver=gpu.example.com -o yaml

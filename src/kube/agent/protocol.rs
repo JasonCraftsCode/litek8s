@@ -129,6 +129,8 @@ pub enum Message {
     },
     /// The registered CSI drivers and their topology on this node.
     CsiNode { drivers: Vec<super::csi::DriverReport> },
+    /// Complete local registration inventory after a successful registry scan.
+    DraDrivers { drivers: Vec<String> },
     /// The complete set of extended resources supplied by device plugins.
     DevicePluginResources { resources: super::device_plugin::Resources },
     NodeResources { report: Box<super::pressure::Report> },
@@ -230,6 +232,9 @@ pub enum Message {
         loadbalancer_owner: Option<crate::integrations::LoadBalancerOwner>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         dra_enabled: bool,
+        /// Older servers cannot decode DraDrivers.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dra_driver_reports: bool,
     },
     HeartbeatAck,
     /// The other nodes of the pod overlay (all of them, each time), with

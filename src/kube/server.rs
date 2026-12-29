@@ -10721,6 +10721,15 @@ impl ApiState {
 
     pub(crate) fn delete_worker_pcr(&self, obj: &Value, fence: super::store::CommitFence) -> Result<(), ApiError> {
         let rt = self.internal_rt(super::certificates::GROUP, "podcertificaterequests")?;
+        self.delete_worker_object(rt, obj, fence)
+    }
+
+    pub(crate) fn delete_worker_slice(&self, obj: &Value, fence: super::store::CommitFence) -> Result<(), ApiError> {
+        let rt = self.internal_rt(super::controllers::dra::GROUP, "resourceslices")?;
+        self.delete_worker_object(rt, obj, fence)
+    }
+
+    fn delete_worker_object(&self, rt: ResourceType, obj: &Value, fence: super::store::CommitFence) -> Result<(), ApiError> {
         let ns = super::controllers::util::s(obj, "/metadata/namespace");
         let name = name_of(obj);
         let key = key_for(&rt, Some(ns), &name);

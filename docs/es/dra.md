@@ -16,6 +16,8 @@ Los servidores y nodos Linux compatibles nuevos activan DRA automáticamente. Us
 
 El controlador publica el inventario de `ResourceSlice`. Una `DeviceClass` y los selectores de la solicitud determinan los dispositivos elegibles. El scheduler integrado evalúa todas las solicitudes contra el mismo nodo elegible, registra la asignación y el UID del Pod en cada solicitud, y vincula el Pod. Una `ResourceClaimTemplate` crea una solicitud propiedad del Pod. Los contenedores reciben dispositivos CDI para sus entradas `resources.claims` y solicitan nombres. Los pods del controlador, las especificaciones CDI, los slices de recursos y el estado de la solicitud pueden ser inspeccionados con las herramientas estándar de Kubernetes.
 
+Cuando desaparece un controlador registrado, el servidor espera 30 segundos por si vuelve a registrarse. Con los siguientes latidos del agente, solicita la eliminación de los objetos `ResourceSlice` de ese controlador que pertenecen al nodo y que no han cambiado. Si el controlador vuelve a registrarse, se cancela la limpieza pendiente. Cada sesión del agente empieza sin eliminaciones pendientes. Comprueba si queda inventario obsoleto tras una desconexión o un reinicio del servidor.
+
 ```sh
 kubectl api-resources --api-group=resource.k8s.io
 kubectl get resourceslices --field-selector spec.driver=gpu.example.com -o yaml

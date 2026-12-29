@@ -152,6 +152,11 @@ impl NodeResources {
         self.enabled.store(enabled, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub(super) fn at_test_root(root: &Path) -> Self {
+        Self { kubelet: root.to_owned(), ..Self::new(root) }
+    }
+
     pub fn verify_disabled(root: &Path) -> Result<()> {
         ensure!(
             Self::new(root).load()?.is_empty(),
