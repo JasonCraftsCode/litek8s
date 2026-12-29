@@ -79,7 +79,7 @@ Rotate the service identities, update the inventory policy and pins, install the
 
 ### Trusted demonstration image
 
-For a reusable inventory image or a connected Rig or Pi review Job, follow the [worker image instructions](worker.md). The example below retains the older fixed proposal for compatibility.
+For a reusable inventory image or a connected Rig, Pi or [managed Goose](skills.md) review Job, follow the [worker image instructions](worker.md). The example below retains the older fixed proposal for compatibility.
 
 Use the pinned actor image as the build argument `BASE` with the Dockerfile fragment below. Preserve its entrypoint. Package the following synthetic `worker.json` and the public CA bundle `gateway-ca.pem`. The gateway certificate needs the bridge IP in its SANs. Set `placement.image` to the digest of this derived image and approve it in the dedicated namespace. The runner supplies fixed `worker` arguments for attempt, deadline and bridge only. Drain older assignments before changing the template or image.
 

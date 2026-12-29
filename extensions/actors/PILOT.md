@@ -107,6 +107,8 @@ Each worker case runs a fresh SDK process under macOS `sandbox-exec` and Node pe
 
 ## Check Goose before admission
 
+This check covers the stock CLI (`goose@1`), which remains disabled. For a connected review, use the separate [managed Goose worker](deploy/skills.md) (`goose-managed@1`) with coordinator-approved tools.
+
 For Apple arm64, set `GOOSE_BIN` to the absolute path of `Goose.app/Contents/Resources/bin/goose` from the [1.64.0 desktop release](https://github.com/aaif-goose/goose/releases/tag/v1.64.0). The command checks the exact binary hash and Apple Developer ID team `5N2JF58U87`. The standalone tarball has an ad-hoc signature and fails this check.
 
 ```sh

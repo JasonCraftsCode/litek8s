@@ -2,7 +2,7 @@
 
 [Español](review.es.md) · [Site deployment](README.md) · [Worker images](worker.md) · [Offline handoff](review-export.md) · [Timeline](review-timeline.md)
 
-Use a disposable, enrolled `shop-8` site. This profile runs one pinned Rig or Pi SDK with a private, zero-charge model. The coordinator owns the transcript, checks the tool calls and holds the model credential. Agentgateway authenticates each worker request. The worker has no cluster API token, model credential, checkout, terminal or permission to run tests. Host enforcement and the independent verifier are still required.
+Use a disposable, enrolled `shop-8` site. This profile runs a pinned SDK for Rig, Pi or [managed Goose](skills.md) with a private, zero-charge model. The coordinator owns the transcript, checks the tool calls and holds the model credential. Agentgateway authenticates each worker request. The worker has no cluster API token, model credential, checkout, terminal or permission to run tests. Host enforcement and the independent verifier are still required.
 
 ## Enroll the image and route
 

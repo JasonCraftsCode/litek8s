@@ -8,7 +8,7 @@
 
 Este paquete Rust 2024 tiene su propio espacio de trabajo, archivo de bloqueo de dependencias, migraciones, pruebas e imagen. Implementa el ensayo sintético de `shop-8`. El ensayo funciona sin modificar el binario de Kubernetes ni utilizar credenciales de un clúster existente. La ejecución en producción y el desarrollo real siguen pendientes de validación. El perfil `trusted-http` instalado añade dos Pods. [Agentgateway](gateway/README.es.md) autentica a los trabajadores. Un único coordinador concilia los Jobs, verifica la identidad de los trabajadores, comprueba las aprobaciones y llama al inventario. El [servidor nativo del sitio](site-server/README.es.md) aloja el verificador independiente. El inventario representa una aplicación separada. Cada trabajador se ejecuta en su propio Job temporal.
 
-El [perfil de revisión](deploy/review.es.md) conecta Rig o Pi a un modelo privado simulado. El trabajador puede leer archivos autorizados, proponer un cambio y solicitar una prueba. El [traspaso sin conexión](deploy/review-export.es.md) exige una aprobación independiente. Consulta la [cronología](deploy/review-timeline.es.md) y los [resultados](../../bench/results/2026-12-28-spec17-connected/README.es.md).
+El [perfil de revisión](deploy/review.es.md) conecta Rig, Pi o [Goose gestionado](deploy/skills.es.md) a un modelo privado simulado. El trabajador puede leer archivos autorizados, proponer un cambio y solicitar una prueba. El [traspaso sin conexión](deploy/review-export.es.md) exige una aprobación independiente. Consulta la [cronología](deploy/review-timeline.es.md) y los [resultados](../../bench/results/2026-12-28-spec17-connected/README.es.md).
 
 ## Ejecutar un ensayo desechable
 

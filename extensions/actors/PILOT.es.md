@@ -107,6 +107,8 @@ Cada caso ejecuta el SDK en un proceso nuevo con `sandbox-exec` de macOS y los p
 
 ## Comprobar Goose antes de admitirlo
 
+Esta comprobación cubre la CLI original (`goose@1`), que sigue deshabilitada. Para una revisión conectada, usa el [trabajador de Goose gestionado](deploy/skills.es.md) (`goose-managed@1`) con las herramientas aprobadas por el coordinador.
+
 En Apple arm64, asigna a `GOOSE_BIN` la ruta absoluta de `Goose.app/Contents/Resources/bin/goose` de la [versión de escritorio 1.64.0](https://github.com/aaif-goose/goose/releases/tag/v1.64.0). El comando verifica el resumen exacto del binario y el equipo de Apple Developer ID `5N2JF58U87`. El archivo tar independiente tiene una firma ad hoc y no supera esta comprobación.
 
 ```sh

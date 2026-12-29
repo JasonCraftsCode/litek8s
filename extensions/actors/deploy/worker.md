@@ -12,6 +12,7 @@ A reusable worker image pins the gateway address, its public trust bundle and on
 | --- | --- | --- |
 | `inventory` | `{"bridge":"10.42.0.1:9443"}` | None |
 | `rig` | `{"bridge":"10.42.0.1:9443","harness":"rig@1"}` | Static `actors-rig-worker` built below |
+| `goose-managed` | `{"bridge":"10.42.0.1:9443","harness":"goose-managed@1"}` | Static `actors-goose-worker` from the [skill guide](skills.md) |
 | `pi` | `{"bridge":"10.42.0.1:9443","harness":"pi@1"}` | Node 24 release as `node`, self-contained Pi 1.12.0 installation as `sdk/` |
 
 For Rig 0.47.2, run from the repository root on a matching Linux builder. Its independent workspace uses the same release optimization and code generation settings as the actor. Verify the binary and dependency lock against the approved build before packaging.
@@ -40,9 +41,9 @@ Enroll the resulting image digest in `placement.image` and the matching review c
 
 ## Execution boundary
 
-Use the [trusted Job template](../src/runner/template.rs) with read-only root, a fresh `/workspace` emptyDir and short-lived gateway projection. The SDK child uses private stdio. Linux must enforce Landlock ABI 3 or newer and allow the additional seccomp filter. The launcher restricts file access to the runtime and fresh directory and denies socket creation. Pi receives a private models file and uses an in-memory session. Both SDKs must confirm a denied loopback listener before plan delivery. Missing isolation or a mismatched revision stops the Job.
+Use the [trusted Job template](../src/runner/template.rs) with read-only root, a fresh `/workspace` emptyDir and short-lived gateway projection. The SDK child uses private stdio. Linux must enforce Landlock ABI 3 or newer and allow the additional seccomp filter. The launcher restricts file access to the runtime and fresh directory and denies socket creation. Pi receives a private models file and uses an in-memory session. All SDKs must confirm a denied loopback listener before plan delivery. Missing isolation or a mismatched revision stops the Job.
 
-The client authenticates over TLS 1.3 on every call. It verifies the attempt, deadline, revision 19 catalog digest and schema shapes, checks MCP discovery and checks the native SDK aliases on each model turn. The coordinator owns history, model credentials, usage accounting and the workspace. It independently authorizes each call. A review allows up to eight turns. A patch stays private and a test request requires separate review. No checkout, terminal or native build is provided. Goose stays disabled.
+The client authenticates over TLS 1.3 on every call. It verifies the attempt, deadline, revision 19 catalog digest and schema shapes, checks MCP discovery and checks the native SDK aliases on each model turn. The coordinator owns history, model credentials, usage accounting and the workspace. It independently authorizes each call. A review allows up to eight turns. A patch stays private and a test request requires separate review. No checkout, terminal or native build is provided. The stock Goose CLI stays disabled. [Managed Goose](skills.md) can expose `load_skill` for an explicitly approved set of names.
 
 ## Exercise the installed runtime
 
@@ -52,4 +53,4 @@ In a disposable Linux guest, stage one image's files at their absolute paths, wi
 python3 -IB tests/site/worker_sdk.py --binary /litek8s-actors --cert "$CERT" --key "$KEY"
 ```
 
-The [fixture](../tests/site/worker_sdk.py) checks 13 messages through two file reads, a patch proposal, a test request and a terminal result. A fresh process then receives a denial on message six and must stop. Both runs must leave scratch empty. Rig and Pi passed on an ARM64 Ubuntu 24.04 guest using Linux 6.8. This test uses a synthetic TLS gateway. Verify the actual Pod, Agentgateway, admission, resource limits, egress and cleanup separately on the target site.
+The [fixture](../tests/site/worker_sdk.py) checks 13 messages for Rig or Pi through two file reads, a patch proposal, a test request and a terminal result. A fresh process then receives a denial on message six and must stop. Managed Goose adds a skill call for 15 messages. An empty catalog takes five messages. The [Goose runs](../../../bench/results/2026-12-28-spec17-connected/goose-sdk.jsonl) passed on ARM64. Every run must leave scratch empty. Rig and Pi passed on an ARM64 Ubuntu 24.04 guest using Linux 6.8. This test uses a synthetic TLS gateway. Verify the actual Pod, Agentgateway, admission, resource limits, egress and cleanup separately on the target site.

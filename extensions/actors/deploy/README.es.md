@@ -79,7 +79,7 @@ Rota las identidades de servicio, actualiza la política y las huellas del inven
 
 ### Imagen de demostración de confianza
 
-Para una imagen de inventario reutilizable o un Job de revisión conectado con Rig o Pi, sigue las [instrucciones de imagen](worker.es.md). El ejemplo siguiente conserva la propuesta fija anterior por compatibilidad.
+Para una imagen de inventario reutilizable o un Job de revisión conectado con Rig, Pi o [Goose gestionado](skills.es.md), sigue las [instrucciones de imagen](worker.es.md). El ejemplo siguiente conserva la propuesta fija anterior por compatibilidad.
 
 Usa la imagen de actores fijada como argumento de compilación `BASE` con el fragmento de Dockerfile siguiente. Conserva su punto de entrada. Empaqueta el archivo sintético `worker.json` y el conjunto de CA públicas `gateway-ca.pem`. El certificado de la pasarela requiere la IP del puente entre sus SAN. Configura `placement.image` con el identificador de la imagen derivada y apruébala en el espacio de nombres dedicado. El ejecutor solo proporciona a `worker` los argumentos fijos de intento, plazo y puente. Drena las asignaciones anteriores antes de cambiar la plantilla o la imagen.
 

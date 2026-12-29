@@ -2,7 +2,7 @@
 
 [English](review.md) · [Despliegue del sitio](README.es.md) · [Imágenes de trabajo](worker.es.md) · [Traspaso sin conexión](review-export.es.md) · [Cronología](review-timeline.es.md)
 
-Usa un sitio desechable `shop-8` ya inscrito. Este perfil ejecuta una versión fijada del SDK de Rig o Pi con un modelo privado y gratuito. El coordinador mantiene la conversación, comprueba las llamadas a herramientas y custodia la credencial del modelo. Agentgateway autentica cada solicitud. El trabajador carece de token de la API del clúster, credencial del modelo, copia del repositorio, terminal y permiso para ejecutar pruebas. Se requieren los controles del host y el verificador independiente.
+Usa un sitio desechable `shop-8` ya inscrito. Este perfil ejecuta una versión fijada del SDK de Rig, Pi o [Goose gestionado](skills.es.md) con un modelo privado y gratuito. El coordinador mantiene la conversación, comprueba las llamadas a herramientas y custodia la credencial del modelo. Agentgateway autentica cada solicitud. El trabajador carece de token de la API del clúster, credencial del modelo, copia del repositorio, terminal y permiso para ejecutar pruebas. Se requieren los controles del host y el verificador independiente.
 
 ## Inscribir la imagen y la ruta
 
