@@ -52,7 +52,7 @@ def setup(base, guest, pi):
         shutil.copytree(ACTORS / folder, fixture / folder, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     shutil.copy(fixture / "deploy/verify_host.py", fixture)
     shutil.copy(ACTORS / "src/pilot/repository/stock.json", fixture)
-    for name in ("review_pod_guest.sh", "review_pod_trial.py"):
+    for name in ("review_pod_guest.sh", "review_pod_trial.py", "review_pod_observer.py"):
         shutil.copy(HERE / name, fixture)
     for path in fixture.iterdir():
         if path.suffix in {".sh", ".py"}:

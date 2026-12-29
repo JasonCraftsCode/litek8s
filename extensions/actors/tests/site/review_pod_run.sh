@@ -39,3 +39,13 @@ sudo -n systemd-run --unit=review17 --wait --property=RuntimeMaxSec=600 /bin/bas
 GUEST
 bench/vm.sh ssh review17 'sudo -n cat /results/review.json' > "$output"
 python3 -IB -m json.tool "$output" >/dev/null
+if [[ -n "${ACTORS_REVIEW_EXPORT:-}" ]]; then
+    (umask 077; set -C; bench/vm.sh ssh review17 'sudo -n cat /state/private/review.json' > "$ACTORS_REVIEW_EXPORT")
+    python3 -IB - "$output" "$ACTORS_REVIEW_EXPORT" <<'PYTHON'
+from hashlib import sha256
+from pathlib import Path
+import json, sys
+if sha256(Path(sys.argv[2]).read_bytes()).hexdigest() != json.loads(Path(sys.argv[1]).read_text())["exportSha256"]:
+    raise ValueError("review export changed")
+PYTHON
+fi
