@@ -3575,7 +3575,7 @@ El SHA-256 del proceso auxiliar independiente fue
 | 2577 6cb37045 | `/var/tmp/lk-nfs2577.a4COYtSR/CONTENTS.sha256` | `e91379b4ca405d80acd48f9ae881221dbf7f5475891be9a773352a9d9c680cde` |
 | 27 6cb37045 | `/var/tmp/lk-crd27.up4f9C0i/CONTENTS.sha256` | `c41ae0f5acb81c58f557bce8637e586c299f03f7eee168e1faf2880a3fde59fa` |
 
-### Punto de control
+### Decimoséptimo punto de control
 
 **1.138 candidatos distintos de litek8s, 1.391 exclusiones y 215 casos abiertos.**
 De los 390 éxitos de la campaña, 113 coinciden con los 861
@@ -3590,7 +3590,119 @@ Las cifras combinan varias revisiones. No se ejecutó la batería completa.
 | Subtotal planificado | 1.138 | 406 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
-La **siguiente ejecución** comprueba los casos abiertos de controladores,
-recuperación de almacenamiento y redes. Verificar la limpieza DRA, los
-presupuestos de CPU y el estado final en las compilaciones correspondientes.
-Siguen abiertos cinco fallos y cinco omisiones P0.
+## 2026-12-29 · Limpieza de dispositivos y cargas programadas
+
+Todas las selecciones usaron v1.37.3 con semilla 137003, un proceso
+de prueba y tres máquinas aisladas en Fedora. Los pares indican las
+salidas del ejecutor y del verificador en vivo. La prueba original de
+clasificación de la API comprobó los objetos personalizados. La captura
+independiente de cabeceras solo cubrió las clases iniciales.
+
+### Comprobaciones de servicios y cargas
+
+| Revisión | IDs | Observación | Salidas |
+| --- | --- | --- | --- |
+| `4cdf2821` | 8, 292, 295, 556, 557 | Pasaron la clasificación y ambas rutas de métricas de kubelet. Los dos Pods terminaron con código 0 y el finalizador presente, uno al vencer el plazo reducido y otro tras su acción de 50 segundos. | 0 / 0 |
+| `4cdf2821` | 120, 711, 712, 714 | El Job tuvo éxito en el segundo intento del mismo Pod. Always, Never y la regla para el código 42 produjeron uno, cero y un reinicio respectivamente. | 0 / 0 |
+| `6cb37045` | 436, 437, 452, 453 | El destino en terminación siguió atendiendo peticiones. El segundo Service siguió disponible mientras cambiaban los demás. NodePort y ClusterIP cambiaron de destino tras uno y cuatro intervalos de inactividad de unos 130 segundos. | 0 / 0 |
+
+Hay que permitir más de 300 segundos para la limpieza de 436. La revisión
+a los 240 segundos terminó con código 2 dentro del periodo de gracia
+del Pod. La siguiente terminó con código 0 tras la eliminación natural.
+No se modificaron los ajustes de afinidad ni de terminación.
+
+### Solicitudes de dispositivos y limpieza
+
+| Revisión | IDs | Observación | Salidas |
+| --- | --- | --- | --- |
+| `6cb37045` | 971, 1026 | El planificador cambió las versiones de los Pods de 187 a 188 y de 235 a 236 antes de UpdateStatus. Ambas solicitudes dieron conflicto. En 1026 también quedó un ResourceSlice del nodo. | 1 / 1 |
+| `4e9e9efb` | 1012, 1017, 1040 | Se eliminó la solicitud generada, nueve entradas CDI se asignaron a los contenedores previstos y se liberó la reserva con nombre. Cinco solicitudes completaron la preparación y su reversión. Se eliminaron los siete ResourceSlices. | 0 / 0 |
+| `4e9e9efb` | 1011, 1036 | Con containerd ambos superaron la comprobación del entorno. El ResourceSlice de 1036 desapareció 33,814 segundos tras retirar el socket. El Pod anterior de 1011 seguía visible. | 1 / 1 |
+
+El intento completo con containerd sigue fallido. Hay que separar 1036
+del entorno integrado y verificar su limpieza individual antes de
+contabilizarlo.
+
+### Eliminación forzada y propiedad de dispositivos
+
+La [prueba de eliminación forzada](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L510-L588)
+requiere kubelet 1.34 o posterior. Pasó en Kubernetes v1.37.3 estándar.
+En litek8s el primer GET tras la eliminación incumplió la condición
+NotFound. Tras doce fallos inducidos de reversión v1 quedaron el Pod
+anterior, su reserva, el archivo CDI, el registro local y el espacio
+de nombres en terminación hasta destruir las máquinas. Desaparecieron
+ambos ResourceSlices. No se llegó al reemplazo.
+
+`59d81f67` conserva el fallo de 1011 como capacidad pendiente. El
+[contrato de limpieza](../dra.md) mantiene la reserva hasta recibir
+confirmación. Se podrá reabrir cuando la propiedad sobreviva a la
+eliminación de los objetos de la API y al reinicio del nodo. Hay que
+verificar ambos UID, el bloqueo del reemplazo y la recuperación.
+
+### Cambios pendientes de verificación con las pruebas originales
+
+- `b265703f` y `60bb4af4` tratan 49 y 47. El cliente Go conservó
+  los 24 grupos integrados tras la conversión de ida y vuelta con
+  observabilidad activa. OpenAPI v3 agregado solicita los esquemas
+  disponibles bajo demanda con límites de cinco segundos y 8 MiB.
+  Falta comprobar una extensión en vivo.
+- `fd39c88b` indica errores de evaluación de selectores en 987 y 1021.
+  `0b6b72db` admite Pods preasignados con solicitudes directas en 1018
+  sin cambiar la autorización del nodo. Pueden quedar Pending y
+  consumir cuota. `a0437e15` indica las plantillas ausentes con un
+  Event para que la [actualización de estado de 971 y 1026](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L1594-L1611)
+  pueda usar la versión original del Pod. La prueba reprodujo el cambio
+  de 68 a 69 antes de la corrección.
+- `517f4132` rechaza zonas inválidas en CronJob para 94. Ambas versiones
+  solo comprueban el rechazo. El controlador ya respeta las zonas
+  válidas. Hay que probar los cambios de hora por separado y actualizar
+  los datos IANA incorporados. Las zonas antes ignoradas pueden cambiar
+  la hora de inicio.
+- `b1ef1725` comprueba el error numérico 8 de conexión CSI en el enlace
+  vigente tras esperar 123 segundos al montaje en 2562. Solo los drivers
+  que activan la función pueden provocar el rechazo. `de069611` respeta
+  la reserva administrativa del PV de 1290 aunque difieran las clases.
+  Ambas versiones indican las dos clases explícitamente. Falta verificar
+  que eliminar el segundo consumidor no interrumpa el primer montaje.
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `4e9e9efb` | `f98ccb1f6db063042e601c498e9cfa82452fb769` | `432f60e44326e897c1cced0ff86f4f716b6b04a134e02d97d4daf5c47d5ee656` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| PGO 4e9e9efb | `/var/tmp/lk13a-4e9e9efb.34RLbiEw/CONTENTS.sha256` | `224939aa8a546d1921aebc5082b6e87a12efb4103ac487a53985420863a856ba` |
+| 971,1026 6cb37045 | `/var/tmp/lknil.Df0ptDWs/CONTENTS.sha256` | `76295f8bca4f71b14a698e9fb5584ed254ef29ec5dac84b3464917982da9095b` |
+| 436,437,452,453 6cb37045 | `/var/tmp/lk-affinity.Ic93v6CI/CONTENTS.sha256` | `f42a49d6ce85f6389d22fb782ef262fcb3b6bb379197264e38ff2bf89336c21d` |
+| 8,292,295,556,557 4cdf2821 | `/var/tmp/lk-five.ZhEklU9Z/CONTENTS.sha256` | `9e39d94ff1baab9ededb842fda441df9b7c51420bbf30b0c3fb408853a6f1385` |
+| 120,711,712,714 4cdf2821 | `/var/tmp/lk-restart.wHxAoquZ/CONTENTS.sha256` | `366855f2d45571f8dec396fc925a9c622e163b5279e9c7a8f248d08e3e42b453` |
+| 1011,1036 4e9e9efb | `/var/tmp/lkforce.bep7R7CX/CONTENTS.sha256` | `ff2e5dbd2c75fe16215801021fbff64f0ada4406db52a66e182a465ecf268cfe` |
+| 1012,1017,1040 4e9e9efb | `/var/tmp/lk-edra.7ybAFhV9/CONTENTS.sha256` | `c73eb270c0b0ba2d4d46a56a9bdb79824043971dfbc2c1c06de4c4a9555da66a` |
+
+### Punto de control
+
+**1.154 candidatos distintos de litek8s, 1.392 exclusiones y 198 casos abiertos.**
+De los 406 éxitos de la campaña, 113 coinciden con los 861
+[éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
+casos originales, 187 tienen nuevos éxitos y 1.392 tienen decisiones
+de alcance. Las cifras abarcan varias revisiones. No se ejecutó la
+batería completa.
+
+| Ruta | Con éxito | Sin éxito | Total |
+| --- | ---: | ---: | ---: |
+| Integrada | 964 | 236 | 1.200 |
+| Ampliada | 190 | 154 | 344 |
+| Subtotal planificado | 1.154 | 390 | 1.544 |
+| Revisión | 0 | 1.200 | 1.200 |
+
+La **siguiente ejecución** prioriza reinicios de nodos, tráfico
+LoadBalancer, estado de solicitudes y capacidad CSI. Siguen abiertos
+cuatro fallos y cinco omisiones P0 además de los casos que necesitan
+verificar el entorno o las condiciones de la prueba.

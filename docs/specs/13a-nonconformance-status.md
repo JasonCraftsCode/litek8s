@@ -3346,7 +3346,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | 2577 6cb37045 | `/var/tmp/lk-nfs2577.a4COYtSR/CONTENTS.sha256` | `e91379b4ca405d80acd48f9ae881221dbf7f5475891be9a773352a9d9c680cde` |
 | 27 6cb37045 | `/var/tmp/lk-crd27.up4f9C0i/CONTENTS.sha256` | `c41ae0f5acb81c58f557bce8637e586c299f03f7eee168e1faf2880a3fde59fa` |
 
-### Checkpoint
+### Seventeenth checkpoint
 
 **1,138 distinct litek8s candidates, 1,391 exclusions and 215 open cases.**
 Of 390 campaign passes, 113 overlap the 861 credited
@@ -3361,6 +3361,110 @@ These figures span revisions. No full sweep ran.
 | Planned subtotal | 1,138 | 406 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-**Next run** checks the open driver, storage recovery and networking
-cases. Recheck DRA cleanup, CPU budgets and terminal status on the
-corresponding builds. Five P0 failures and five P0 skips remain open.
+## 2026-12-29 · Device cleanup and scheduled workloads
+
+All selections used v1.37.3 with seed 137003, one worker and three
+isolated Fedora guests. Exit pairs show the runner and live checker.
+The API classification case checked custom objects upstream. Independent
+response headers were captured only for the baseline classes.
+
+### Service and workload checks
+
+| Revision | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| `4cdf2821` | 8, 292, 295, 556, 557 | Classification and both kubelet metrics paths passed. Both Pods exited 0 with the finalizer present, one at the shortened deadline and one after its 50-second hook. | 0 / 0 |
+| `4cdf2821` | 120, 711, 712, 714 | The Job succeeded on the same Pod's second attempt. Container Always, Never and the matching exit 42 rule produced one, zero and one restarts respectively. | 0 / 0 |
+| `6cb37045` | 436, 437, 452, 453 | The terminating endpoint still served. The second Service survived changes to its peers. NodePort and ClusterIP switched backends after one and four idle intervals of about 130 seconds. | 0 / 0 |
+
+Allow more than 300 seconds for cleanup in 436. The 240-second check
+exited 2 within the Pod's grace period. The follow-up exited 0 after
+natural deletion. No affinity or termination settings changed.
+
+### Device claims and cleanup
+
+| Revision | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| `6cb37045` | 971, 1026 | The scheduler advanced Pod versions 187 to 188 and 235 to 236 before UpdateStatus. Both requests conflicted. One node-owned slice also remained in 1026. | 1 / 1 |
+| `4e9e9efb` | 1012, 1017, 1040 | The generated claim was deleted, nine CDI entries mapped to the expected containers and the named reservation cleared. Five claims completed prepare and unprepare. All seven slices disappeared. | 0 / 0 |
+| `4e9e9efb` | 1011, 1036 | On containerd both reached the environment assertion and passed it. The slice from 1036 disappeared 33.814 seconds after socket removal. The old Pod in 1011 remained readable. | 1 / 1 |
+
+The entire containerd attempt remains failed. Keep 1036 separate from
+the bundled runtime and verify its individual cleanup before credit.
+
+### Force deletion and device ownership
+
+The [force-delete test](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L510-L588)
+requires a kubelet at least as new as 1.34. It passed on stock
+v1.37.3. On litek8s, the first GET after deletion failed the NotFound
+assertion. Twelve injected v1 unprepare failures left the old Pod,
+claim reservation, CDI file, journal entry and terminating namespace
+until guest destruction. Both slices drained. Replacement never ran.
+
+`59d81f67` preserves 1011 as a failed capability gap. The
+[device cleanup contract](../dra.md) keeps the reservation until
+acknowledgment. Reopen once ownership can survive deletion of the
+API objects and a node restart. Verify both UIDs, blocked replacement
+and eventual recovery.
+
+### Fixes pending upstream verification
+
+- `b265703f` and `60bb4af4` address 49 and 47. The Go client
+  round-tripped 24 of 24 built-in groups with observability enabled.
+  Aggregated OpenAPI v3 now fetches available schemas on demand
+  with a five-second timeout and 8 MiB limit. Check a live extension.
+- `fd39c88b` reports selector evaluation failures for 987 and 1021.
+  `0b6b72db` admits preassigned Pods with direct claims in 1018 while
+  retaining node authorization. They can stay Pending and consume
+  quota. `a0437e15` reports missing templates through an Event so the
+  [status update in 971 and 1026](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L1594-L1611)
+  can use the original Pod version. The regression reproduced the
+  change from 68 to 69 before the fix.
+- `517f4132` rejects invalid CronJob zones in 94. Both pins check
+  rejection only. The controller now honors valid named zones.
+  Test the clock changes separately and keep the embedded IANA
+  data current. Previously ignored zones can change launch times.
+- `b1ef1725` checks numeric CSI attachment error 8 on the current
+  binding after the 123-second mount wait in 2562. Only opted-in
+  drivers can trigger rejection. `de069611` honors the administrator's
+  PV reservation in 1290 across different class names. The two pins
+  explicitly supply both classes. Check that deleting the second
+  consumer leaves the first mount usable.
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `4e9e9efb` | `f98ccb1f6db063042e601c498e9cfa82452fb769` | `432f60e44326e897c1cced0ff86f4f716b6b04a134e02d97d4daf5c47d5ee656` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| PGO 4e9e9efb | `/var/tmp/lk13a-4e9e9efb.34RLbiEw/CONTENTS.sha256` | `224939aa8a546d1921aebc5082b6e87a12efb4103ac487a53985420863a856ba` |
+| 971,1026 6cb37045 | `/var/tmp/lknil.Df0ptDWs/CONTENTS.sha256` | `76295f8bca4f71b14a698e9fb5584ed254ef29ec5dac84b3464917982da9095b` |
+| 436,437,452,453 6cb37045 | `/var/tmp/lk-affinity.Ic93v6CI/CONTENTS.sha256` | `f42a49d6ce85f6389d22fb782ef262fcb3b6bb379197264e38ff2bf89336c21d` |
+| 8,292,295,556,557 4cdf2821 | `/var/tmp/lk-five.ZhEklU9Z/CONTENTS.sha256` | `9e39d94ff1baab9ededb842fda441df9b7c51420bbf30b0c3fb408853a6f1385` |
+| 120,711,712,714 4cdf2821 | `/var/tmp/lk-restart.wHxAoquZ/CONTENTS.sha256` | `366855f2d45571f8dec396fc925a9c622e163b5279e9c7a8f248d08e3e42b453` |
+| 1011,1036 4e9e9efb | `/var/tmp/lkforce.bep7R7CX/CONTENTS.sha256` | `ff2e5dbd2c75fe16215801021fbff64f0ada4406db52a66e182a465ecf268cfe` |
+| 1012,1017,1040 4e9e9efb | `/var/tmp/lk-edra.7ybAFhV9/CONTENTS.sha256` | `c73eb270c0b0ba2d4d46a56a9bdb79824043971dfbc2c1c06de4c4a9555da66a` |
+
+### Checkpoint
+
+**1,154 distinct litek8s candidates, 1,392 exclusions and 198 open cases.**
+Of 406 campaign passes, 113 overlap the 861 credited
+[historical passes](../../compat/NONCONFORMANCE.md). Of the original
+1,777 cases, 187 have new passes and 1,392 have scope decisions.
+These figures span revisions. No full sweep ran.
+
+| Route | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 964 | 236 | 1,200 |
+| Extended | 190 | 154 | 344 |
+| Planned subtotal | 1,154 | 390 | 1,544 |
+| Review | 0 | 1,200 | 1,200 |
+
+**Next run** prioritizes worker restarts, LoadBalancer traffic,
+claim status and CSI capacity. Four P0 failures and five P0 skips
+remain open alongside cases awaiting fixture or assertion checks.
