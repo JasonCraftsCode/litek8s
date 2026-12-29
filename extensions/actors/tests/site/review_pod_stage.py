@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Build an ARM64 fixture archive using the pinned Spec 17 installation scripts."""
+import argparse
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+ACTORS = HERE.parents[1]
+ARCHIVE = ACTORS.parents[1] / "bench/results/2026-12-28-spec17-actor-pgo/signing.tar.xz"
+sys.path.insert(0, str(HERE))
+import builds
+
+
+def replace(path, old, new):
+    text = path.read_text()
+    if text.count(old) != 1:
+        raise RuntimeError(f"fixture no longer matches {path.name}")
+    path.write_text(text.replace(old, new))
+
+
+def setup(base, guest):
+    if builds.digest(ARCHIVE) != "fa4d1b8aefc8344573838f02cb21063898ac367142f48a283f6865aa6d3a9b37":
+        raise RuntimeError("unexpected installation fixture")
+    with tarfile.open(ARCHIVE) as archive:
+        archive.extractall(base, (m for m in archive if m.name.startswith(("signing/repro/", "signing/build/"))),
+                           filter="data")
+    source = base / "signing"
+    home = source / "unsigned"
+    home.mkdir()
+    (source / "repro").rename(home / "repro")
+    site = home / "extensions/actors/tests/site"
+    site.mkdir(parents=True)
+    for name in ("cost", "live", "builds", "review_model"):
+        shutil.copy(HERE / f"{name}.py", site)
+    for folder in [home / "repro", source / "build"]:
+        for path in folder.rglob("*"):
+            if path.is_file():
+                path.write_bytes(path.read_bytes().replace(b"__LOCAL_TEST_HTTPS__", b"https://")
+                                 .replace(b"__UNUSED_UNIX__", b"unix://"))
+    for stage in ("combined", "unsigned", "enhance"):
+        subprocess.run([sys.executable, "-IB", f"build/{stage}.py", "unsigned"], cwd=source, check=True)
+    fixture = guest / "fixture"
+    (home / "repro/fixture").rename(fixture)
+    (fixture / "tests").mkdir()
+    site.rename(fixture / "tests/site")
+    for folder in ["deploy", "gateway"]:
+        shutil.copytree(ACTORS / folder, fixture / folder, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    shutil.copy(fixture / "deploy/verify_host.py", fixture)
+    shutil.copy(ACTORS / "src/pilot/repository/stock.json", fixture)
+    for name in ("review_pod_guest.sh", "review_pod_trial.py"):
+        shutil.copy(HERE / name, fixture)
+    for path in fixture.iterdir():
+        if path.suffix in {".sh", ".py"}:
+            path.write_text(path.read_text().replace("site17", "review17").replace("amd64", "arm64")
+                            .replace("/usr/bin/nft", "/usr/sbin/nft")
+                            .replace(builds.GATEWAY["x86_64"], builds.GATEWAY["aarch64"]))
+    replace(fixture / "trial.py", "if name=='litek8s-actors' else",
+            "if name in ('litek8s-actors','opt/actors/actors-rig-worker') else")
+    replace(fixture / "trial.py", "    store(coord,data)",
+            """    if internal: data.update(client("model", "model-client", "model"))
+    store(coord,data)""")
+    replace(fixture / "benchsite.py", "fixed=dict(bridge='10.42.0.1:9443',proposal=proposal)",
+            "fixed=dict(bridge='10.42.0.1:9443',harness='rig@1')")
+    replace(fixture / "benchsite.py", "worker=image('worker',{",
+            "worker=image('worker',{'opt/actors/actors-rig-worker':Path('/usr/bin/actors-rig-worker').read_bytes(),")
+    replace(fixture / "trial.py", "    return s\ndef disk", """    from review_pod_trial import config
+    s["review"] = config(s)
+    return s
+def disk""")
+    replace(fixture / "netcheck.py", "from client import wave",
+            "from client import wave\nfrom review_pod_trial import launch_review, read_review")
+    # Require synthesized edits to compile before copying a guest image.
+    for path in fixture.glob("*.py"):
+        compile(path.read_text(), str(path), "exec")
+    (guest / "registry").mkdir()
+    echo = home / "repro/tools/echo.py"
+    replace(echo, "'amd64'", "'arm64'")
+    (home / "repro/root").symlink_to(guest)
+    binary = home / "repro/registry-build/site-echo"
+    binary.parent.mkdir()
+    subprocess.run(["zig", "cc", "-target", "aarch64-linux-musl", "-O2", "-DNDEBUG", "-static", "-s",
+                    str(home / "repro/listener.c"), "-o", str(binary)], check=True)
+    binary.chmod(0o555)
+    subprocess.run([sys.executable, "-IB", str(echo)], check=True)
+    return builds.digest(binary)
+
+
+def stage(args, base):
+    guest = base / "guest"
+    guest.mkdir()
+    echo = setup(base, guest)
+    fixture = guest / "fixture"
+    with (args.artifacts / "actors-release.jsonl").open() as actor, (args.artifacts / "server-release.jsonl").open() as server:
+        release = builds.combined(map(json.loads, actor), map(json.loads, server))
+    sdk = list(map(json.loads, (args.artifacts / "sdk-release.jsonl").read_text().splitlines()))
+    worker, = [a for a in sdk if a.get("executable") and a["target"]["name"] == "actors-rig-worker"]
+    if (sdk[-1] != {"reason": "build-finished", "success": True} or worker["profile"]["opt_level"] != "s"
+            or any(worker["profile"][k] for k in ["test", "debug_assertions", "overflow_checks"])):
+        raise ValueError("requires optimized Rig release")
+    verified = dict(release)
+    verified["actors-rig-worker"] = {"sha256": builds.digest(Path(worker["executable"])), "optLevel": "s"}
+    verified["litek8s-shim"] = {"sha256": builds.digest(args.shim)}
+    verified["agentgateway-linux-arm64"] = {"sha256": builds.GATEWAY["aarch64"], "release": "1.8.1"}
+    paths = {"agentgateway-linux-arm64": args.gateway, "litek8s-shim": args.shim}
+    bindir = guest / "usr/bin"
+    bindir.mkdir(parents=True)
+    checks = []
+    for name, record in verified.items():
+        binary = bindir / name
+        shutil.copy(paths.get(name, args.artifacts / name), binary)
+        binary.chmod(0o555)
+        if builds.digest(binary) != record["sha256"]:
+            raise ValueError(f"unexpected {name} digest")
+        checks.append(f"{record['sha256']}  /usr/bin/{name}\n")
+    verified["site-echo"] = {"sha256": echo}
+    (fixture / "installed.sha256").write_text("".join(checks))
+    (fixture / "verified.json").write_text(json.dumps(verified))
+    (fixture / "builds.json").write_text(json.dumps(release))
+    with tarfile.open(args.archive, mode="x") as out:
+        for child in sorted(guest.iterdir()):
+            out.add(child, arcname=child.name)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for flag in ("artifacts", "shim", "gateway", "archive"):
+        parser.add_argument("--" + flag, type=Path, required=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        stage(parser.parse_args(), Path(tmp))
