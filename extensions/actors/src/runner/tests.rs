@@ -47,7 +47,7 @@ fn running(pod: &str) -> Event {
     }
 }
 
-fn ready(db: &Connection) -> Result<Assignment> {
+pub(super) fn ready(db: &Connection) -> Result<Assignment> {
     let a = queue(db)?;
     let a = send(db, &a, register(), 1000)?;
     let a = send(db, &a, Event::Starting, 1001)?;

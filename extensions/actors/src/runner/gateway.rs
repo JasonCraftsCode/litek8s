@@ -473,3 +473,64 @@ fn consume(
     ensure!(accepted == 1, "replayed assertion");
     Ok(live)
 }
+
+#[cfg(test)]
+mod local_tests {
+    use super::*;
+    use crate::runner::tests::{ready, signing_key};
+
+    #[test]
+    fn local_binding_requires_exact_input_and_live_authority() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        let a = ready(&db)?;
+        let (cluster, keys) = signing_key("cluster")?;
+        let mut header = Header::new(Algorithm::ES256);
+        header.kid = Some("cluster".into());
+        let claims = json!({
+            "iss":CLUSTER,"aud":[AUDIENCE],"iat":1000,"nbf":1000,"exp":1006,
+            "sub":"system:serviceaccount:actors-jobs:agent-a",
+            "kubernetes.io":{"namespace":"actors-jobs","serviceaccount":{"name":"agent-a","uid":"sa"},
+                "pod":{"name":"agent-a-123","uid":"p"}},
+            "litek8s.dev":{"route":"inventory","run":"run-1","attempt":"a","jobUid":"j"}
+        });
+        let token = encode(&header, &claims, &cluster)?;
+        let body = json!({"attempt":"a","proposal":{"quantity":3},"operationId":"op41"});
+        let bind = || Binding::new(&a, &token, &keys, "POST", &body, 1003);
+        let read = Projection::verify("tenant", &a.placement, "a", claims, 1003)?;
+        assert_eq!(read.ready(&db, "tenant", "a", 1004)?, Some(a.clone()));
+        assert!(read.ready(&db, "foreign", "a", 1004).is_err());
+        assert!(read.ready(&db, "tenant", "b", 1004).is_err());
+        assert!(read.ready(&db, "tenant", "a", 1006).is_err());
+
+        let bound = bind()?;
+        for (tenant, method, when) in [
+            ("tenant", "GET", 1004),
+            ("other", "POST", 1004),
+            ("tenant", "POST", 1002),
+            ("tenant", "POST", 1006),
+        ] {
+            assert!(bound.consume(&db, tenant, method, &body, when).is_err());
+        }
+        for (field, value) in [
+            ("proposal", json!({"quantity":2})),
+            ("operationId", json!("op42")),
+            ("attempt", json!("b")),
+            ("assertion", json!("injected")),
+        ] {
+            let mut changed = body.clone();
+            changed[field] = value;
+            assert!(
+                bound
+                    .consume(&db, "tenant", "POST", &changed, 1004)
+                    .is_err()
+            );
+        }
+        let consume = |b: &Binding| b.consume(&db, "tenant", "POST", &body, 1004);
+        assert_eq!(consume(&bound)?, a);
+        assert!(consume(&bound).is_err());
+        let pending = bind()?;
+        Queue::cancel(&db, "tenant", "run-1")?;
+        assert!(consume(&pending).is_err());
+        Ok(())
+    }
+}
