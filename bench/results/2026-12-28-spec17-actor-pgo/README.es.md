@@ -1,10 +1,20 @@
 # Especificación 17 · Llamadas locales del coordinador y PGO de actores
 
-[English](README.md) · [Resumen](summary.json) · [Evidencia](signing.tar.xz) · [Perfil de actores](../../../pgo/litek8s-actors-x86_64-unknown-linux-musl.profdata.gz)
+[English](README.md) · [Resumen](summary.json) · [Evidencia](signing.tar.xz) · [Perfil AMD64](../../../pgo/litek8s-actors-x86_64-unknown-linux-musl.profdata.gz) · [Perfil ARM64](../../../pgo/litek8s-actors-aarch64-unknown-linux-musl.profdata.gz)
+
+## Entrenamiento por arquitectura
+
+El espacio de trabajo de actores usa perfiles separados para los lanzamientos de Linux con musl en AMD64 y ARM64. Cada entrenamiento incluyó tandas de 1, 5 y 20 propuestas simultáneas y un Job con aprobación independiente. Se combinaron los contadores del coordinador, el inventario y el trabajador de cada arquitectura. Ambos perfiles registran actividad en las mismas diez funciones de producción comprobadas, incluidas la vinculación de solicitudes, la ejecución local y la finalización del trabajador.
+
+El [registro de ARM64](arm64.json) documenta el ensayo posterior en un equipo Apple Silicon. Rust 1.99.0 generó el binario de Linux mediante compilación cruzada desde macOS. El binario instrumentado se ejecutó en Ubuntu 24.04.5 ARM64 con QEMU y HVF. La VM usó la configuración de equipo pequeño y los tres [paquetes de nftables](../2026-12-28-spec17-release/linux-arm64/environment.json) del ensayo anterior de ARM64. Se usó el mismo código temporal de volcado de contadores de `signing/build/instrument.py` que en AMD64. La prueba seleccionó imágenes ARM64 y la versión fijada de Agentgateway para ARM64. LLVM 23.1.1 conservó 6250 funciones tras la combinación con `--sparse`.
+
+Una segunda VM ARM64 nueva ejecutó la misma carga funcional con la versión de lanzamiento sin instrumentación compilada con el perfil verificado. Los binarios del servidor, el shim, Agentgateway y el servicio de eco coincidieron en ambas ejecuciones. Las comprobaciones de ARM64 solo cubren la funcionalidad y la selección del perfil. Todas las cifras de rendimiento siguientes proceden de la comparación original en AMD64.
+
+## Comparación en AMD64
 
 El 28 de diciembre de 2026 probamos tres compilaciones de lanzamiento optimizadas del coordinador combinado en Fedora x86_64. La primera firmaba las solicitudes internas. La segunda pasó un valor privado de Rust por las mismas comprobaciones de autorización y registro. Ambas usaron el perfil del servidor. La tercera cambió solo el perfil de actores y usó contadores de una prueba breve de despliegue. Los seis Jobs medidos y el Job independiente de entrenamiento terminaron correctamente.
 
-**El espacio de trabajo de actores para x86_64 musl ahora usa llamadas locales y PGO de actores de forma predeterminada.** Al eliminar las firmas internas se quitaron dos archivos de claves y la mediana de las solicitudes pendientes repetidas bajó 6 ms en esta muestra. La diferencia adicional de 0,5 ms con PGO de actores es pequeña frente a la resolución de un milisegundo. En comparación con el control local, el PGO de actores redujo el PSS del coordinador en reposo en 0,80 MiB, lo aumentó en 0,68 MiB tras la limpieza y añadió 1,13 MiB al ejecutable. No observamos una mejora sistemática de la latencia de extremo a extremo.
+Al eliminar las firmas internas se quitaron dos archivos de claves y la mediana de las solicitudes pendientes repetidas bajó 6 ms en esta muestra. La diferencia adicional de 0,5 ms con PGO de actores es pequeña frente a la resolución de un milisegundo. En comparación con el control local, el PGO de actores redujo el PSS del coordinador en reposo en 0,80 MiB, lo aumentó en 0,68 MiB tras la limpieza y añadió 1,13 MiB al ejecutable. No observamos una mejora sistemática de la latencia de extremo a extremo.
 
 ## Memoria y CPU
 

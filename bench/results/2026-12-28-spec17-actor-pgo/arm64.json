@@ -1,0 +1,179 @@
+{
+  "target": "aarch64-unknown-linux-musl",
+  "actorSource": "5330f861efa941883a59e6975064f7b0b43d387b",
+  "actorLockSha256": "030004809f10aba0dd174d9d2b431d55a72a976d3a5b1b55f2180d4e149e74aa",
+  "toolchain": {
+    "rustc": "1.99.0",
+    "llvm": "23.1.1",
+    "host": "aarch64-apple-darwin",
+    "cCompiler": "Zig 0.15.2",
+    "linker": "rust-lld"
+  },
+  "guest": {
+    "os": "Ubuntu 24.04.5 LTS",
+    "kernel": "6.8.0-147-generic",
+    "architecture": "aarch64",
+    "hypervisor": "QEMU 11.1.1 HVF",
+    "vcpus": 1,
+    "ramMiB": 512,
+    "swapMiB": 0,
+    "osDiskGiB": 8,
+    "dataDiskGiB": 8,
+    "encryptedStateGiB": 6,
+    "cloudImageSha256": "50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e",
+    "crun": "1.14.1",
+    "nftables": "1.1.6-1",
+    "agentgateway": "1.8.1"
+  },
+  "release": {
+    "opt-level": "s",
+    "codegen-units": 1
+  },
+  "training": {
+    "rustflags": [
+      "-Cprofile-generate=/workspace"
+    ],
+    "instrumentScriptSha256": "013b94423e813d0ae81877c42de127381d3855c4a7789122fce751da20a2ca84",
+    "instrumentedMainSha256": "1184a44eabcac6611bef81e62eb838f0e4726fa29e9150e58301e025323d330e",
+    "executableSha256": "7f9d1ca40e9ce078253ea2534a860d6652bf66f7a41d1696606929ce67d1ce44",
+    "workload": {
+      "proposals": [
+        1,
+        5,
+        20
+      ],
+      "readyChecks": 6,
+      "profileFlushes": 2,
+      "approved": true,
+      "receiptCount": 1,
+      "settledUnits": 3,
+      "workerStatus": "cleaned/succeeded",
+      "activeAfter": 0,
+      "apiReadyAfterRemoval": true
+    },
+    "raw": {
+      "coordinator": {
+        "sha256": "ae7f5ef02264e53c8e7ccdef3c840c6e1fe55696c2c25aeb89beba8414998de6",
+        "totalCount": 28042526
+      },
+      "inventory": {
+        "sha256": "fd961b51680c69951cb8749c5ae33e6d64ad9a76d6a70aa949568aabcedcdbef",
+        "totalCount": 102684
+      },
+      "worker": {
+        "sha256": "c760258dc3b656ac8ddae02cc41674c871806780d40ff5744b066b8b6b5edafd",
+        "totalCount": 174917
+      }
+    }
+  },
+  "merge": {
+    "options": [
+      "--sparse",
+      "--failure-mode=any"
+    ],
+    "totalCount": 28320127,
+    "sha256": "469c8aad270eae44e7e8b794a58e777cc45ccc38877d3034e63c587736b17be6",
+    "coveredFunctions": 6250,
+    "note": "Block counts are LLVM IR counters, not request counts.",
+    "productionFunctions": {
+      "<litek8s_actors::runner::gateway::Projection>::verify": {
+        "hash": "0x06653f964d109256",
+        "counters": 105,
+        "maxBlock": 5,
+        "nonzero": 37
+      },
+      "<litek8s_actors::coordinator::Coordinator>::handle_call": {
+        "hash": "0x0bea2fdcbaa643ed",
+        "counters": 199,
+        "maxBlock": 173,
+        "nonzero": 14
+      },
+      "litek8s_actors::runner::worker::result": {
+        "hash": "0x06532ac9775fdf62",
+        "counters": 52,
+        "maxBlock": 1,
+        "nonzero": 1
+      },
+      "<litek8s_actors::runner::gateway::Binding>::consume": {
+        "hash": "0x0209aa3e3852da94",
+        "counters": 2,
+        "maxBlock": 3,
+        "nonzero": 1
+      },
+      "<litek8s_actors::coordinator::resident::Local>::dispatch": {
+        "hash": "0x01c69e3abe5e788f",
+        "counters": 15,
+        "maxBlock": 25,
+        "nonzero": 9
+      },
+      "<litek8s_actors::runner::gateway::bridge::Bridge<litek8s_actors::coordinator::resident::Local, alloc::sync::Arc<litek8s_actors::connector::Connector<litek8s_actors::coordinator::resident::Local>>>>::forward::{closure#0}": {
+        "hash": "0x0d112be728cf6083",
+        "counters": 243,
+        "maxBlock": 24,
+        "nonzero": 59
+      },
+      "litek8s_actors::inventory::service::run::{closure#0}::{closure#0}": {
+        "hash": "0x0a4d0ad3efffffff",
+        "counters": 1,
+        "maxBlock": 1,
+        "nonzero": 1
+      },
+      "<litek8s_actors::connector::Connector<litek8s_actors::coordinator::resident::Local>>::handle::{closure#0}": {
+        "hash": "0x0a3b24031811041f",
+        "counters": 366,
+        "maxBlock": 3,
+        "nonzero": 31
+      },
+      "<litek8s_actors::coordinator::Coordinator>::execution": {
+        "hash": "0x0321bdd9439fe65d",
+        "counters": 1013,
+        "maxBlock": 43,
+        "nonzero": 254
+      },
+      "<litek8s_actors::runner::gateway::Binding>::check": {
+        "hash": "0x0687eb5563df6d45",
+        "counters": 9,
+        "maxBlock": 7,
+        "nonzero": 7
+      }
+    }
+  },
+  "validation": {
+    "rustflags": [
+      "-Cprofile-use=$WORK/use/pgo-profiles/469c8aad270eae44e7e8b794a58e777cc45ccc38877d3034e63c587736b17be6.profdata"
+    ],
+    "serverProfileSha256": "09928d60b6f5fc4b0303f411dd0880388565ef470398403cdb12677b7b570758",
+    "binaries": {
+      "litek8s": {
+        "sha256": "663301e9a386e0e22cc299d28fdc6def24ada36639353b22714fa3d6985e3a8f"
+      },
+      "litek8s-actors": {
+        "sha256": "68efbebacad115b747c2bb98399f37a640a0552f8bed7530360ba96355f6aab2"
+      },
+      "litek8s-shim": {
+        "sha256": "82c9bff75ae508f96f85a5d58356522583ede71ef00b137d822f740afbf39fea"
+      },
+      "agentgateway-linux-arm64": {
+        "sha256": "c80655859647440468679f93644503860ac232016ebda57364db57cfc22c4a5e"
+      },
+      "site-echo": {
+        "sha256": "c3b98df293b6e2d25af1cd4642fa6e95b359d968cbbaf5534c75092cc585bc07"
+      }
+    },
+    "workload": {
+      "proposals": [
+        1,
+        5,
+        20
+      ],
+      "readyChecks": 6,
+      "profileFlushes": 0,
+      "approved": true,
+      "receiptCount": 1,
+      "settledUnits": 3,
+      "workerStatus": "cleaned/succeeded",
+      "activeAfter": 0,
+      "apiReadyAfterRemoval": true
+    }
+  }
+}

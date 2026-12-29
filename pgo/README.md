@@ -60,17 +60,20 @@ The release workflow performs these steps automatically.
 )
 ```
 
-## Actor releases on AMD64
+## Actor releases on ARM64 and AMD64
 
-The independent [actor profile](litek8s-actors-x86_64-unknown-linux-musl.profdata.gz)
-covers one short trusted HTTP trial with Rust 1.99.0 and LLVM 23.1.1.
-For x86_64 Linux musl releases of the actor workspace, `dev/cargo`
-automatically verifies and applies this profile without the server role map.
-The site server retains the server profile. ARM64 actor releases use size
-optimization without PGO until they have their own training data.
-See the [deployment guide](../extensions/actors/deploy/README.md#actor-pgo)
-for build commands. Retrain when the workload, target, compiler or
-release settings change.
+For Linux musl releases of the actor workspace, `dev/cargo` verifies and
+applies the [ARM64](litek8s-actors-aarch64-unknown-linux-musl.profdata.gz)
+or [AMD64](litek8s-actors-x86_64-unknown-linux-musl.profdata.gz) profile
+for the selected target. Each profile comes from a separate trusted HTTP
+trial running the coordinator, inventory service and worker on that
+architecture with Rust 1.99.0 and LLVM 23.1.1. The site server retains
+the server profile and linker role map.
+
+See the [training record](../bench/results/2026-12-28-spec17-actor-pgo/README.md)
+and [deployment guide](../extensions/actors/deploy/README.md#actor-pgo).
+Retrain on each architecture when the workload, compiler or release
+settings change.
 
 [Earlier server measurements](../bench/results/2026-12-26-native-pgo/README.md) ·
 [VMM measurements](../bench/results/2026-12-15-standalone-pgo/vmm.md) ·

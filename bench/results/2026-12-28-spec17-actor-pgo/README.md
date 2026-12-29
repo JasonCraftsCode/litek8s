@@ -1,10 +1,20 @@
 # Spec 17 · Local coordinator calls and actor PGO
 
-[Español](README.es.md) · [Summary](summary.json) · [Evidence](signing.tar.xz) · [Actor profile](../../../pgo/litek8s-actors-x86_64-unknown-linux-musl.profdata.gz)
+[Español](README.es.md) · [Summary](summary.json) · [Evidence](signing.tar.xz) · [AMD64 profile](../../../pgo/litek8s-actors-x86_64-unknown-linux-musl.profdata.gz) · [ARM64 profile](../../../pgo/litek8s-actors-aarch64-unknown-linux-musl.profdata.gz)
+
+## Training by architecture
+
+The actor workspace uses separate profiles for AMD64 and ARM64 Linux musl releases. Each training run exercised 1, 5 and 20 concurrent proposals and one independently approved Job. Each merged the coordinator, inventory and worker counters from that architecture. Both profiles have nonzero counts in the same ten checked production functions, including request binding, local dispatch and worker completion.
+
+The [ARM64 record](arm64.json) covers the follow-up trial on an Apple Silicon host. Rust 1.99.0 cross-compiled the Linux binary on macOS. The instrumented binary ran on ARM64 Ubuntu 24.04.5 under QEMU with HVF. The guest used the small-host configuration and the three [nftables packages](../2026-12-28-spec17-release/linux-arm64/environment.json) from the earlier ARM64 trial. The training source used the same temporary flush hook in `signing/build/instrument.py` as AMD64. The fixture selected ARM64 images and the pinned ARM64 Agentgateway release. LLVM 23.1.1 retained 6,250 functions after the sparse merge.
+
+A second fresh ARM64 guest ran the same functional workload with an uninstrumented release built from the verified profile. The server, shim, Agentgateway and echo binaries matched across both runs. The ARM64 checks cover functionality and profile selection only. All performance figures below are from the original AMD64 comparison.
+
+## AMD64 comparison
 
 On 28 December 2026, the combined coordinator ran with three optimized release builds on Fedora x86_64. The first signed its internal requests. The second passed a private Rust value through the same authorization and journal checks. Both used the server profile. The third changed only the actor profile, using counters from a short deployment trial. All six measured Jobs and the independent training Job succeeded.
 
-**The x86_64 musl actor workspace now defaults to local calls and actor PGO.** Removing internal signing eliminated two key files and reduced the median time for repeated pending requests by 6 ms in this sample. The additional 0.5 ms difference with actor PGO is small against integer-millisecond observations. Actor PGO lowered idle coordinator PSS by 0.80 MiB compared with the local control, raised it by 0.68 MiB after cleanup and added 1.13 MiB to the executable. We saw no consistent improvement in end-to-end latency.
+Removing internal signing eliminated two key files and reduced the median time for repeated pending requests by 6 ms in this sample. The additional 0.5 ms difference with actor PGO is small against integer-millisecond observations. Actor PGO lowered idle coordinator PSS by 0.80 MiB compared with the local control, raised it by 0.68 MiB after cleanup and added 1.13 MiB to the executable. We saw no consistent improvement in end-to-end latency.
 
 ## Memory and CPU
 

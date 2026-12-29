@@ -145,7 +145,7 @@ Para medir memoria o rendimiento, genera el manifiesto en el equipo de compilaci
 
 <a id="actor-pgo"></a>
 
-En Linux, instala `llvm-tools-preview` de Rust para el servidor. En compilaciones de lanzamiento para x86_64 musl, `dev/cargo` descomprime y verifica automáticamente el [perfil de actores](../../../bench/results/2026-12-28-spec17-actor-pgo/README.es.md) para el espacio de trabajo de actores. Cubre el coordinador, la aplicación de inventario y el trabajador. En ARM64, los actores conservan la optimización de tamaño sin PGO hasta que exista un perfil nativo de actores. Pasa el perfil del servidor solo a la compilación del servidor del sitio. Si se define `LITEK8S_PGO_PROFILE`, se anula la selección automática.
+En Linux, instala `llvm-tools-preview` de Rust para el servidor. En compilaciones de lanzamiento con musl para ARM64 y AMD64, `dev/cargo` descomprime y verifica automáticamente el [perfil de actores](../../../bench/results/2026-12-28-spec17-actor-pgo/README.es.md) de la arquitectura elegida para el espacio de trabajo de actores. Cubre el coordinador, la aplicación de inventario y el trabajador. Pasa el perfil del servidor solo a la compilación del servidor del sitio. Si se define `LITEK8S_PGO_PROFILE`, se anula la selección automática.
 
 ```sh
 unset LITEK8S_PGO_PROFILE

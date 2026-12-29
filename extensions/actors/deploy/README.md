@@ -145,7 +145,7 @@ For memory or performance measurements, generate a manifest on the builder befor
 
 <a id="actor-pgo"></a>
 
-On Linux, install Rust’s `llvm-tools-preview` for the server. For x86_64 musl release builds, `dev/cargo` automatically decompresses and verifies the [actor profile](../../../bench/results/2026-12-28-spec17-actor-pgo/README.md) for the actor workspace. It covers the coordinator, inventory application and worker. On ARM64, actor releases retain size optimization without PGO until a native actor profile is available. Pass the server profile only to the site server build. An explicit `LITEK8S_PGO_PROFILE` overrides automatic selection.
+On Linux, install Rust’s `llvm-tools-preview` for the server. For ARM64 and AMD64 musl release builds, `dev/cargo` automatically decompresses and verifies the target-specific [actor profile](../../../bench/results/2026-12-28-spec17-actor-pgo/README.md) for the actor workspace. It covers the coordinator, inventory application and worker. Pass the server profile only to the site server build. An explicit `LITEK8S_PGO_PROFILE` overrides automatic selection.
 
 ```sh
 unset LITEK8S_PGO_PROFILE
