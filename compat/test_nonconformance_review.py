@@ -48,8 +48,10 @@ class RegressionReview(unittest.TestCase):
 
     def test_node_prerequisites_preserve_outcomes_and_negative_controls(self):
         rows = review.review()
-        for i in (549, 911, 912, 932, 1150):
+        for i in (99, 429, 549, 553, 559, 911, 912, 932, 1078, 1083, 1150):
             self.assertEqual(rows[i]["state"], "component")
+        self.assertEqual(rows[559]["ci_passed"], 44)
+        self.assertEqual(rows[559]["assessed"], "failed")
         for i in (924, 1136, 1331):
             self.assertEqual(rows[i]["state"], "fixture")
         self.assertEqual(rows[1331]["assessed"], "skipped")
