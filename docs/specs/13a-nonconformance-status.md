@@ -2621,7 +2621,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | CSI 1359 drain f73e68af | `/var/tmp/lk1359-f73.HBZCGUJK/CONTENTS.sha256` | `672974fe506390b1cf47c7b711fdd09b87def5740ecd3e736ae1a6b0c2ed6c4c` |
 | CSI 1362,1367,1372 f73e68af | `/var/tmp/lk-expand.Gemm03hT/CONTENTS.sha256` | `f2eb734180b76ea0cd89f654f8b4167da9c2d9c9b3c1be8fa958e76acbf2e44f` |
 
-### Checkpoint
+### Twelfth checkpoint
 
 **981 distinct litek8s candidates, 1,018 exclusions and 745 open cases.**
 The new candidates are 1357, 1359, 1361, 1363–1364, 1367 and 1370–1374.
@@ -2639,5 +2639,135 @@ The [scope review](#regression-candidates-and-scope) leaves 28 P0 failures
 and seven P0 skips open. Seven failures use bundled fixtures, 20 use
 extended fixtures and one remains in review with the seven skips.
 
-**Next run** checks the four B19 Jobs and B18 case 40. Reserve previous
-passes for final verification. Run 343 alone on idle Fedora.
+## 2026-12-29 · Controller fixes and resize rollback
+
+Bundled Fedora runs used three fresh crun guests with 1 CPU, 512 MiB
+and two 8 GiB disks each. The two exit codes are the driver and
+`--check-live` for v1.37.3 with one worker and seed 137003. All runs
+released their objects, processes and 11 fixture ports.
+
+### Job retests
+
+After the [four failures](#job-controller-baseline), observe the exact
+[Job assertions](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/apps/job.go)
+and Pod UIDs during reconciliation.
+
+| Revision | IDs | Evidence | Exits |
+| --- | --- | --- | --- |
+| `18245ff7` | 121, 134, 139 | External manager retained, no status or Pods. Active/failed/terminating went from 0/0/1 to 1/1/0 with replacement after 5.51 s. Ready went from 0 through 1 and 2 back to 0. | 0 / 0 |
+| `d715b365` | 133 | Both indexes carried counts 0 then 1. Four Pods exited 1. The final failedIndexes value was `0,1`. | 0 / 0 |
+
+134 passed the [Job state assertions](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/apps/job.go#L500-L550).
+The deletion event still showed Running for the original Pod. The watch
+did not establish a terminal Failed phase on the Pod itself.
+
+### ReplicationController default deletion
+
+The [garbage collector test](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/apimachinery/garbage_collector.go#L446-L485)
+also appeared in v1.33.13 and had 44 reference passes. Inspection of
+the binary confirmed a UID precondition and no propagation policy.
+The [core/v1 strategy](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/registry/core/replicationcontroller/strategy.go#L58-L72)
+defaults to orphaning. Watches tracked the same two Pod UIDs per attempt.
+
+| Revision | ID | Evidence | Exits |
+| --- | --- | --- | --- |
+| `f73e68af` | 40 | Both Pods retained the reference and disappeared within 5 ms of controller deletion. Zero remained at 30 s. | 1 / 1 |
+| `bc156823` | 40 | Both references cleared. Both original Pods survived to the 30 s check without replacement or adoption. | 0 / 0 |
+
+### Container restart controls
+
+The [resize suite](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/pod_resize.go#L85-L255)
+already had restart scenarios in v1.33.13. Each case had 24 exact CI
+passes. Check the original cgroup v2, OOM score, restart and status
+assertions and verify readiness after reversal.
+
+| Revision | IDs | Evidence | Exits |
+| --- | --- | --- | --- |
+| `18245ff7` | 751, 767, 780, 784 | CPU 20→25→20m or memory 35→40→35 MiB. Each application restarted twice. The init container restarted twice in 780 and zero times in 784. | 0 / 0 |
+
+All temporary extended resources drained. These are container grants.
+Pod-level resource changes require a separate admission and cgroup path.
+
+### Release assessment
+
+- `4783fa24` hands off custom managedBy Jobs and validates the immutable
+  manager. Ship to prevent duplicate work. Existing users of a custom
+  value must have their controller running. All 60 focused tests passed.
+- `28cb697e` writes ready zero on suspension. Ship for accurate status.
+  Low risk. All 21 Job tests passed.
+- `f73e68af` adds per-index failure counts, including zero on the first
+  Pod. `d715b365` encodes adjacent pairs separately as in the
+  [upstream formatter](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/controller/job/indexed_job_utils.go#L165-L179).
+  Ship for correct retry metadata and interoperability. Low risk to
+  clients comparing strings. Counts still depend on retained history.
+  The focused runs passed 61 and 48 tests.
+- `d5453c87` holds the slot during deletion under Failed replacement.
+  `18245ff7` records pending failed UIDs before releasing the tracking
+  finalizer, then folds them into the aggregate. Ship to avoid overlap
+  and skipped retry limits. Moderate risk from extra writes and delayed
+  deletion if status updates fail. Zero grace can leave no exit code.
+  The focused runs passed 67 and 66 tests.
+- `bc156823` uses the orphan finalizer for named core/v1
+  ReplicationController deletes without an explicit choice. Ship to
+  prevent Pod loss. Moderate risk for clients relying on cascading
+  deletion by default. Request Background or Foreground explicitly.
+  All 30 focused checks passed.
+
+### Storage and optional features
+
+The [in-tree drivers](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/drivers/in_tree.go#L102-L386)
+already included iSCSI and NFS in v1.33.13. The pinned version registers
+NFS v3 separately. The 61 iSCSI cases had unspecified results throughout
+the CI sample. Each NFS case passed 22–44 times. The 149 exclusions
+need [unsupported native storage](../kubernetes-integrations.md#unsupported-volume-sources)
+or binding, including unused claims and static negative controls.
+`f34bfdcc` enables isolated selection of 2328 and 2391. These check
+[dynamic rejection](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/volumemode.go#L260-L295)
+before binding. Require evidence of rejection beyond Pending.
+
+The other 18 decisions require optional node, controller, API or storage
+features. All 159 reports were unspecified per case. Keep plaintext
+gRPC 854, health disabled 1112 and default node operations 1001 separate.
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `f73e68af` | `e4f5e7ce638701b45936a1340a1e8fcb2d0396fd` | `b3bc4a81b2817c4a2ee674129618ed8dfc3f07583a79af84f1f1358a516b833e` |
+| `18245ff7` | `884a2c6388026dde9157af2c99e87d986edb4098` | `af640f39c686b90c71699ab0af40fa3fa6f3ecd9e8a0ac510ca3f63ba4e95731` |
+| `d715b365` | `3563ee87c98c0fef6e30e7543afd4d585be2dbef` | `385de64942c91454b19cc3ba5184fa3584f422f5310a2dbe1be4bca952425a90` |
+| `bc156823` | `b1c2a56f33c83878f76dd1f33f19e97c10a55d8a` | `65c1299283d3abe280b579ef0bba2141987470490cc0a4eeea0955960f0d0d3f` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| B18 40 f73e68af | `/var/tmp/lk40.HtxMLCVS/CONTENTS.sha256` | `c0688a14dbbbf8d674fde9de99a93d18d66f638900e660d0be9da53359deb62e` |
+| PGO 18245ff7 | `/var/tmp/lk13a-18245ff7.IvNNqeoK/CONTENTS.sha256` | `19554207d8a3d9a65e40a339010ece68c92d093c966d09e2b3c8d8c7645caa56` |
+| B19 121,134,139 18245ff7 | `/var/tmp/lk-b19.hUdgzqlI/CONTENTS.sha256` | `cec56c7eeef10b7b7d755f81613c28600f8b687ee8d9a6dcb0a70a30c4d2e3f0` |
+| PGO d715b365 | `/var/tmp/lk13a-d715b365.wzPVrsqn/CONTENTS.sha256` | `9b65846bd318e10ef956529aaf14e42f40084e560a9cec27674e008349a12270` |
+| B19 133 d715b365 | `/var/tmp/lk-b19-133.FlpOWqh5/CONTENTS.sha256` | `445f8a974e24b461a96a85e915a3e2b0327c61ab5e4c2fffd8774cae5f04abcc` |
+| Resize 751,767,780,784 18245ff7 | `/var/tmp/lk-resize.XidRBIkV/CONTENTS.sha256` | `7264e8f09d7dd8f0722ba3e8baa6d6e6dabd8fd159d643914e8dc065137155e5` |
+| PGO bc156823 | `/var/tmp/lk13a-bc156823.RIPf5l87/CONTENTS.sha256` | `4ba67f853a7f9af3c5c22fd174eb0edd410ae2bc0fc8aebd9926b2185d29d2f1` |
+| B18 40 bc156823 | `/var/tmp/lk40-bc156823.LPQy8Pp1/CONTENTS.sha256` | `1bf93b379ef016ec3c61eaa7058725f62a6f6e490918fa0122dd3f381ed25bfc` |
+
+### Checkpoint
+
+**990 distinct litek8s candidates, 1,185 exclusions and 569 open cases.**
+The nine new passes are 40, 121, 133, 134, 139, 751, 767, 780 and 784.
+Of 242 campaign passes, 113 overlap the 861 credited
+[historical passes](../../compat/NONCONFORMANCE.md). The review of the
+original 1,777 cases accounts for 23 new passes and 1,185 exclusions.
+
+| Route | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 830 | 343 | 1,173 |
+| Extended | 160 | 155 | 315 |
+| Planned subtotal | 990 | 498 | 1,488 |
+| Review | 0 | 1,256 | 1,256 |
+
+**Next run** checks the remaining restart cases, mock snapshot controls,
+gRPC probes and the two NFS provisioner controls. Revisit the 28 failures
+and seven skips still open at P0. Reserve previous passes for final verification.

@@ -2807,7 +2807,7 @@ El SHA-256 del proceso auxiliar independiente fue
 | CSI 1359 drain f73e68af | `/var/tmp/lk1359-f73.HBZCGUJK/CONTENTS.sha256` | `672974fe506390b1cf47c7b711fdd09b87def5740ecd3e736ae1a6b0c2ed6c4c` |
 | CSI 1362,1367,1372 f73e68af | `/var/tmp/lk-expand.Gemm03hT/CONTENTS.sha256` | `f2eb734180b76ea0cd89f654f8b4167da9c2d9c9b3c1be8fa958e76acbf2e44f` |
 
-### Punto de control
+### Duodécimo punto de control
 
 **981 candidatos distintos de litek8s, 1018 exclusiones y 745 casos abiertos.**
 Los nuevos candidatos son 1357, 1359, 1361, 1363–1364, 1367 y 1370–1374.
@@ -2825,6 +2825,142 @@ La [revisión de alcance](#candidatos-de-regresión-y-alcance) deja abiertos
 28 fallos P0 y siete omisiones P0. Siete fallos usan entornos integrados,
 20 usan entornos ampliados y uno sigue en revisión con las siete omisiones.
 
-La **siguiente ejecución** comprueba los cuatro Job de B19 y el caso 40 de B18.
-Reservar los éxitos anteriores para la verificación final. Ejecutar 343 por
-separado con Fedora en reposo.
+## 2026-12-29 · Correcciones de controladores y reversión de recursos
+
+Cada ejecución integrada en Fedora usó tres máquinas crun nuevas con
+1 CPU, 512 MiB y dos discos de 8 GiB cada una. Las dos salidas corresponden
+al ejecutor y a `--check-live` para v1.37.3 con un trabajador y semilla
+137003. Se liberaron los objetos, los procesos y los 11 puertos del entorno.
+
+### Repetición de casos de Job
+
+Tras los [cuatro fallos](#referencia-del-controlador-de-jobs), se observaron
+las [comprobaciones de Job](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/apps/job.go)
+y los UID de Pod durante la reconciliación.
+
+| Revisión | IDs | Evidencia | Salidas |
+| --- | --- | --- | --- |
+| `18245ff7` | 121, 134, 139 | Se conservó el gestor externo sin estado ni Pods. Active/failed/terminating pasó de 0/0/1 a 1/1/0 con sustitución tras 5,51 s. Ready pasó de 0 por 1 y 2 y volvió a 0. | 0 / 0 |
+| `d715b365` | 133 | Ambos índices tuvieron contadores 0 y 1. Cuatro Pods terminaron con código 1. El valor final de failedIndexes fue `0,1`. | 0 / 0 |
+
+134 pasó las [comprobaciones de estado del Job](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/apps/job.go#L500-L550).
+El evento de borrado aún mostraba Running para el Pod original. No se
+observó una fase terminal Failed en el propio Pod.
+
+### Borrado predeterminado de ReplicationController
+
+La [prueba del recolector](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/apimachinery/garbage_collector.go#L446-L485)
+también existía en v1.33.13 y tuvo 44 éxitos de referencia. La inspección
+del binario confirmó la precondición de UID sin política de propagación.
+La [estrategia de core/v1](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/registry/core/replicationcontroller/strategy.go#L58-L72)
+deja huérfanos a los dependientes. Se siguieron los dos UID originales
+de Pod en cada intento.
+
+| Revisión | ID | Evidencia | Salidas |
+| --- | --- | --- | --- |
+| `f73e68af` | 40 | Ambos Pods conservaron la referencia y desaparecieron en los 5 ms posteriores al borrado del controlador. No quedaba ninguno a los 30 s. | 1 / 1 |
+| `bc156823` | 40 | Se retiraron ambas referencias. Los dos Pods originales seguían presentes a los 30 s sin sustitución ni adopción. | 0 / 0 |
+
+### Controles de reinicio de contenedores
+
+Las [pruebas de redimensionamiento](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/pod_resize.go#L85-L255)
+ya incluían reinicios en v1.33.13. Cada caso tuvo 24 éxitos exactos en CI.
+Se verificaron cgroup v2, puntuación OOM, reinicios, estado y disponibilidad
+tras la reversión.
+
+| Revisión | IDs | Evidencia | Salidas |
+| --- | --- | --- | --- |
+| `18245ff7` | 751, 767, 780, 784 | CPU 20→25→20m o memoria 35→40→35 MiB. Cada aplicación se reinició dos veces. El contenedor de inicio se reinició dos veces en 780 y ninguna en 784. | 0 / 0 |
+
+Se eliminaron los recursos extendidos temporales. Los recursos son del
+contenedor. Cambiar los del Pod requiere admisión y gestión de cgroups
+independientes.
+
+### Evaluación para publicación
+
+- `4783fa24` delega los Job con managedBy personalizado y valida el gestor
+  inmutable. Publicar para evitar trabajo duplicado. Los usuarios que ya
+  usan un valor personalizado necesitan su controlador activo. Pasaron
+  las 60 pruebas específicas.
+- `28cb697e` escribe cero en ready al suspender. Publicar para reflejar
+  el estado correcto. Riesgo bajo. Pasaron las 21 pruebas de Job.
+- `f73e68af` incluye el número de fallos por índice desde el primer Pod
+  con cero. `d715b365` separa los pares adyacentes como el
+  [formateador original](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/controller/job/indexed_job_utils.go#L165-L179).
+  Publicar por los metadatos de reintentos y la interoperabilidad.
+  Riesgo bajo para clientes que comparan cadenas. El recuento aún
+  depende del historial conservado. Pasaron 61 y 48 pruebas específicas.
+- `d5453c87` reserva la plaza durante el borrado con sustitución Failed.
+  `18245ff7` guarda los UID fallidos antes de liberar el finalizador de
+  seguimiento y luego los suma al total. Publicar para evitar solapamientos
+  y respetar el límite de reintentos. Riesgo moderado por escrituras
+  adicionales y retraso del borrado si falla la actualización de estado.
+  Sin periodo de gracia puede faltar el código de salida. Pasaron 67 y
+  66 pruebas específicas.
+- `bc156823` usa el finalizador de orfandad al borrar por nombre un
+  ReplicationController core/v1 sin opción explícita. Publicar para
+  prevenir la pérdida de Pods. Riesgo moderado para clientes que esperaban
+  borrado en cascada por omisión. Solicitar Background o Foreground
+  explícitamente. Pasaron las 30 pruebas específicas.
+
+### Almacenamiento y funciones opcionales
+
+Los [controladores integrados](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/drivers/in_tree.go#L102-L386)
+ya incluían iSCSI y NFS en v1.33.13. La versión fijada registra NFS v3
+por separado. Los 61 casos de iSCSI carecían de resultado específico en
+toda la muestra de CI. Cada caso de NFS pasó entre 22 y 44 veces. Las
+149 exclusiones requieren [almacenamiento nativo no admitido](../kubernetes-integrations.md#orígenes-de-volumen-no-admitidos)
+o vinculación, incluso para PVC sin usar y controles negativos estáticos.
+`f34bfdcc` permite seleccionar por separado 2328 y 2391. Comprueban el
+[rechazo dinámico](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/volumemode.go#L260-L295)
+antes de la vinculación. Exigir prueba del rechazo además de Pending.
+
+Las otras 18 decisiones requieren funciones opcionales del nodo, controlador,
+API o almacenamiento. Los 159 informes carecían de resultado específico por
+caso. Mantener separados gRPC en texto claro 854, salud desactivada 1112 y
+operaciones predeterminadas del nodo 1001.
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `f73e68af` | `e4f5e7ce638701b45936a1340a1e8fcb2d0396fd` | `b3bc4a81b2817c4a2ee674129618ed8dfc3f07583a79af84f1f1358a516b833e` |
+| `18245ff7` | `884a2c6388026dde9157af2c99e87d986edb4098` | `af640f39c686b90c71699ab0af40fa3fa6f3ecd9e8a0ac510ca3f63ba4e95731` |
+| `d715b365` | `3563ee87c98c0fef6e30e7543afd4d585be2dbef` | `385de64942c91454b19cc3ba5184fa3584f422f5310a2dbe1be4bca952425a90` |
+| `bc156823` | `b1c2a56f33c83878f76dd1f33f19e97c10a55d8a` | `65c1299283d3abe280b579ef0bba2141987470490cc0a4eeea0955960f0d0d3f` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| B18 40 f73e68af | `/var/tmp/lk40.HtxMLCVS/CONTENTS.sha256` | `c0688a14dbbbf8d674fde9de99a93d18d66f638900e660d0be9da53359deb62e` |
+| PGO 18245ff7 | `/var/tmp/lk13a-18245ff7.IvNNqeoK/CONTENTS.sha256` | `19554207d8a3d9a65e40a339010ece68c92d093c966d09e2b3c8d8c7645caa56` |
+| B19 121,134,139 18245ff7 | `/var/tmp/lk-b19.hUdgzqlI/CONTENTS.sha256` | `cec56c7eeef10b7b7d755f81613c28600f8b687ee8d9a6dcb0a70a30c4d2e3f0` |
+| PGO d715b365 | `/var/tmp/lk13a-d715b365.wzPVrsqn/CONTENTS.sha256` | `9b65846bd318e10ef956529aaf14e42f40084e560a9cec27674e008349a12270` |
+| B19 133 d715b365 | `/var/tmp/lk-b19-133.FlpOWqh5/CONTENTS.sha256` | `445f8a974e24b461a96a85e915a3e2b0327c61ab5e4c2fffd8774cae5f04abcc` |
+| Resize 751,767,780,784 18245ff7 | `/var/tmp/lk-resize.XidRBIkV/CONTENTS.sha256` | `7264e8f09d7dd8f0722ba3e8baa6d6e6dabd8fd159d643914e8dc065137155e5` |
+| PGO bc156823 | `/var/tmp/lk13a-bc156823.RIPf5l87/CONTENTS.sha256` | `4ba67f853a7f9af3c5c22fd174eb0edd410ae2bc0fc8aebd9926b2185d29d2f1` |
+| B18 40 bc156823 | `/var/tmp/lk40-bc156823.LPQy8Pp1/CONTENTS.sha256` | `1bf93b379ef016ec3c61eaa7058725f62a6f6e490918fa0122dd3f381ed25bfc` |
+
+### Punto de control
+
+**990 candidatos distintos de litek8s, 1185 exclusiones y 569 casos abiertos.**
+Los nueve nuevos son 40, 121, 133, 134, 139, 751, 767, 780 y 784. De los
+242 éxitos de la campaña, 113 coinciden con los 861
+[éxitos históricos](../../../compat/NONCONFORMANCE.md) acreditados. La revisión
+de los 1777 casos iniciales registra 23 éxitos nuevos y 1185 exclusiones.
+
+| Ruta | Con éxito | Sin éxito | Total |
+| --- | ---: | ---: | ---: |
+| Integrado | 830 | 343 | 1173 |
+| Ampliado | 160 | 155 | 315 |
+| Subtotal planificado | 990 | 498 | 1488 |
+| Revisión | 0 | 1256 | 1256 |
+
+La **siguiente ejecución** comprueba los demás reinicios, las instantáneas
+del simulador, las sondas gRPC y los dos controles del aprovisionador NFS.
+Revisar los 28 fallos y siete omisiones P0 abiertos. Reservar los éxitos
+anteriores para la verificación final.
