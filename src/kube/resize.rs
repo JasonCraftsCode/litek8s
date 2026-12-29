@@ -482,6 +482,28 @@ pub(crate) fn preserve_allocations(pod: &Value, status: &mut Value) {
     }
 }
 
+fn deferred(pod: &Value) -> Option<&Value> {
+    let c = util::condition(pod, "PodResizePending")?;
+    (c["status"] == "True" && c["reason"] == "Deferred"
+        && c.get("observedGeneration").is_none_or(|g| *g == pod["metadata"]["generation"]))
+        .then_some(c)
+}
+
+fn retry_order(pod: &Value) -> impl Ord + '_ {
+    let priority = util::i(pod, "/spec/priority").unwrap_or_default();
+    let qos = pod["status"]["qosClass"]
+        .as_str()
+        .or_else(|| pod["spec"].as_object().map(super::defaults::qos_class));
+    let since = deferred(pod).and_then(|c| util::parse_time(util::s(c, "/lastTransitionTime")));
+    (
+        std::cmp::Reverse(priority),
+        qos != Some("Guaranteed"),
+        since.is_none(),
+        since,
+        util::s(pod, "/metadata/uid"),
+    )
+}
+
 /// Reserve a resize for the bound Pod before the worker touches its cgroups.
 /// The status write is fenced by resourceVersion and replicated with the Pod.
 pub(crate) fn allocate(
@@ -560,7 +582,7 @@ pub(crate) fn allocate(
                     && util::s(p, "/spec/nodeName") == node
                     && !util::is_terminal(p)
             });
-            let (used_cpu, used_mem) = match scheduler::allocated_host_requests(&node_obj, peers) {
+            let (mut used_cpu, mut used_mem) = match scheduler::allocated_host_requests(&node_obj, peers.clone()) {
                 Ok(used) => used,
                 Err(message) => return Some(json!({"reason": "Deferred", "message": message})),
             };
@@ -568,6 +590,30 @@ pub(crate) fn allocate(
                 return Some(
                     json!({"reason": "Deferred", "message": "Insufficient CPU or memory available on the node for Pod resize"}),
                 );
+            }
+            // Workers retry independently. Leave room for earlier feasible
+            // resizes, without promising capacity before a fenced grant.
+            // Count only growth over held resources, since an earlier grant
+            // may already be visible while its condition is still pending.
+            let order = retry_order(&pod);
+            let mut earlier: Vec<_> = peers
+                .filter(|p| util::is_active(p) && deferred(p).is_some() && retry_order(p) < order)
+                .collect();
+            earlier.sort_unstable_by_key(|p| retry_order(p));
+            let (held_cpu, held_mem) = scheduler::allocated_pod_requests(&pod);
+            for peer in earlier {
+                let (want_cpu, want_mem) = scheduler::pod_requests(&peer["spec"]);
+                let (have_cpu, have_mem) = scheduler::allocated_pod_requests(peer);
+                let next_cpu = used_cpu.saturating_add((want_cpu - have_cpu).max(0));
+                let next_mem = used_mem.saturating_add((want_mem - have_mem).max(0));
+                if exceeds(next_cpu.saturating_add(held_cpu), next_mem.saturating_add(held_mem)) {
+                    continue;
+                }
+                used_cpu = next_cpu;
+                used_mem = next_mem;
+                if exceeds(cpu.saturating_add(used_cpu), mem.saturating_add(used_mem)) {
+                    return Some(json!({"reason": "Deferred", "message": "Waiting for an earlier pending Pod resize"}));
+                }
             }
         }
         if status == pod["status"] {
@@ -618,6 +664,69 @@ mod tests {
         assert_eq!(memory_release(&before, &after), Some(intermediate.clone()));
         assert_eq!(memory_release(&after, &before), Some(intermediate));
         assert_eq!(memory_release(&before, &before), None);
+    }
+
+    #[test]
+    fn pod_resize_retry_ignores_superseded_and_infeasible_conditions() {
+        let mut pod = json!({
+            "metadata":{"generation":3},
+            "status":{"conditions":[{
+                "type":"PodResizePending","status":"True","reason":"Deferred","observedGeneration":2
+            }]}
+        });
+        assert!(deferred(&pod).is_none());
+        pod["metadata"]["generation"] = json!(2);
+        assert!(deferred(&pod).is_some());
+        pod["status"]["conditions"][0]["reason"] = json!("Infeasible");
+        assert!(deferred(&pod).is_none());
+    }
+
+    #[test]
+    fn pod_resize_retry_respects_priority_qos_and_deferred_age() -> anyhow::Result<()> {
+        use crate::kube::store::ObjectKey;
+
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let node = api.create_object("", "nodes", None, json!({"metadata":{"name":"worker"}}))?;
+        util::write_status(&api, "", "nodes", &node, json!({"allocatable":{"cpu":"1","memory":"1Gi"}}))?;
+        let key = |name: &str| ObjectKey::new("", "pods", "default", name);
+        let pending = |name: &str, priority: i32, qos: &str, time: &str, cpu: &str| {
+            let p = api.store().create(key(name), json!({
+                "apiVersion":"v1","kind":"Pod",
+                "metadata":{"name":name,"namespace":"default","uid":name,"generation":2},
+                "spec":{"nodeName":"worker","priority":priority,"containers":[{
+                    "name":"app","image":"busybox","resources":{"requests":{"cpu":cpu}}
+                }]},
+                "status":{"phase":"Running","qosClass":qos,"conditions":[{
+                    "type":"PodResizePending","status":"True","reason":"Deferred",
+                    "observedGeneration":2,"lastTransitionTime":time
+                }],"containerStatuses":[{
+                    "name":"app","containerID":"crun://app","allocatedResources":{"cpu":"62m"},
+                    "resources":{"requests":{"cpu":"62m"}},"state":{"running":{}}
+                }]}
+            })).unwrap();
+            json!({"name":name,"uid":name,"revision":revision(&p)}).to_string()
+        };
+        let early = "2026-01-01T00:00:01Z";
+        let late = "2026-01-01T00:00:03Z";
+        let fourth = pending("four", 0, "Burstable", early, "666m");
+        let third = pending("three", 0, "Guaranteed", early, "666m");
+        let second = pending("two", 1000, "Burstable", late, "666m");
+        let fifth = pending("five", 0, "Burstable", late, "666m");
+        let grant = |request: &str| allocate(&api, "worker", "default", request, &CommitFence::default()).unwrap();
+        for (winner, request, loser) in [
+            ("two", &second, &fourth), ("three", &third, &fourth), ("four", &fourth, &fifth),
+        ] {
+            assert_eq!(grant(loser)["reason"], "Deferred", "{winner} should be next");
+            assert_eq!(grant(request), json!({}));
+            assert_eq!(grant(loser)["reason"], "Deferred");
+            api.store().delete(&key(winner), None).unwrap();
+        }
+        // A higher priority request cannot fit with the current reservations.
+        // It must not prevent a smaller request from using spare capacity.
+        let large = pending("large", 2000, "Burstable", early, "950m");
+        assert_eq!(grant(&large)["reason"], "Deferred");
+        assert_eq!(grant(&fifth), json!({}));
+        Ok(())
     }
 
     #[test]
