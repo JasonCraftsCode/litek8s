@@ -47,6 +47,12 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
     if finished(&job) {
         return ttl_after_finished(api, &job);
     }
+    // TTL collection applies to finished Jobs regardless of which
+    // controller owns Pod management and Job status.
+    let manager = &job["spec"]["managedBy"];
+    if !manager.is_null() && manager != "kubernetes.io/job-controller" {
+        return Ok(None);
+    }
 
     let selector = crate::kube::selector::LabelSelector::from_object(job.pointer("/spec/selector"));
     let pods = super::replicaset::adopt_and_release(api, ns, &job, selector.as_ref())?;
@@ -492,6 +498,20 @@ mod tests {
         // Finished: nothing more happens and no TTL means no requeue.
         assert_eq!(reconcile_job(&api), None);
         assert!(active_pods(&api).is_empty());
+    }
+
+    #[test]
+    fn managed_by_delegates_job_status_and_pod_creation() {
+        let external = api();
+        let original = create_job(&external, json!({"managedBy":"example.com/custom-job-controller"}));
+        assert_eq!(reconcile_job(&external), None);
+        assert_eq!(job(&external)["status"], original["status"]);
+        assert!(active_pods(&external).is_empty());
+
+        let builtin = api();
+        create_job(&builtin, json!({"managedBy":"kubernetes.io/job-controller"}));
+        reconcile_job(&builtin);
+        assert_eq!(active_pods(&builtin).len(), 1);
     }
 
     #[test]

@@ -18,11 +18,17 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
     match (group, kind) {
         ("apps", "Deployment" | "ReplicaSet" | "StatefulSet" | "DaemonSet") => workload(kind, obj, &mut errs),
         ("batch", "Job") => {
+            let manager = &obj["spec"]["managedBy"];
+            job_manager(manager, "spec.managedBy", &mut errs);
+            if old.is_some_and(|previous| &previous["spec"]["managedBy"] != manager) {
+                errs.push("spec.managedBy: field is immutable".into());
+            }
             let template = obj.pointer("/spec/template");
             pod_template(template, "spec.template", &mut errs);
             job_restart_policy(template, "spec.template.spec.restartPolicy", &mut errs);
         }
         ("batch", "CronJob") => {
+            job_manager(&obj["spec"]["jobTemplate"]["spec"]["managedBy"], "spec.jobTemplate.spec.managedBy", &mut errs);
             let template = obj.pointer("/spec/jobTemplate/spec/template");
             pod_template(template, "spec.jobTemplate.spec.template", &mut errs);
             job_restart_policy(template, "spec.jobTemplate.spec.template.spec.restartPolicy", &mut errs);
@@ -638,6 +644,21 @@ fn go_label_selector(selector: Option<&Value>) -> String {
         None => "[]v1.LabelSelectorRequirement(nil)",
     };
     format!("v1.LabelSelector{{MatchLabels:{}, MatchExpressions:{exprs}}}", go_map(labels))
+}
+
+fn job_manager(value: &Value, field: &str, errs: &mut Vec<String>) {
+    if value.is_null() {
+        return;
+    }
+    let name = value.as_str().unwrap_or_default();
+    let valid = name.split_once('/').is_some_and(|(domain, path)| {
+        is_dns1123_subdomain(domain).is_empty()
+            && !path.is_empty()
+            && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/-._~%!$&'()*+,;=:".contains(&b))
+    });
+    if !valid || name.len() > 63 {
+        errs.push(format!("{field}: expected a domain-prefixed path of at most 63 characters"));
+    }
 }
 
 fn job_restart_policy(template: Option<&Value>, path: &str, errs: &mut Vec<String>) {
@@ -1704,6 +1725,23 @@ mod tests {
                 "spec.type: Unsupported value: \"Foo\": supported values: \"ClusterIP\", \"ExternalName\", \"LoadBalancer\", \"NodePort\"",
             ]
         );
+    }
+
+    #[test]
+    fn job_manager_is_a_domain_prefixed_path_and_immutable() {
+        let job = |manager: &str| json!({"metadata":{"name":"task"},"spec":{
+            "managedBy":manager,"template":{"spec":{"restartPolicy":"Never","containers":[{"name":"a","image":"x"}]}}
+        }});
+        let old = job("example.org/team/jobs");
+        assert!(validate("batch", "Job", &old, Some(&old)).is_empty());
+        for bad in ["", "no-domain", "Upper/jobs", "example.org/", "example.org/a?b", &format!("d/{}", "x".repeat(62))] {
+            assert!(validate("batch", "Job", &job(bad), None).iter().any(|e| e.starts_with("spec.managedBy:")));
+        }
+        let mut changed = job("kubernetes.io/job-controller");
+        for manager in [json!("kubernetes.io/job-controller"), Value::Null] {
+            changed["spec"]["managedBy"] = manager;
+            assert_eq!(validate("batch", "Job", &changed, Some(&old)), ["spec.managedBy: field is immutable"]);
+        }
     }
 
     #[test]
