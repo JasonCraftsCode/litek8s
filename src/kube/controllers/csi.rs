@@ -673,6 +673,15 @@ pub(crate) fn protect_claim(api: &ApiState, claim: &Value) -> Result<Value, ApiE
     )
 }
 
+fn pre_resize_capacity(pv: &Value) -> Option<&Value> {
+    let prior = &pv["metadata"]["annotations"][PRE_RESIZE_CAPACITY];
+    (volume_mode(pv) == "Filesystem"
+        && prior.is_string()
+        && quantity::positive_units(prior).is_some()
+        && quantity::cmp_exact(prior, &pv["spec"]["capacity"]["storage"]).is_some_and(|o| o.is_lt()))
+        .then_some(prior)
+}
+
 pub(crate) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), ApiError> {
     if !has_csi_source(&pv) {
         return Err(ApiError::bad_request("expected a CSI volume"));
@@ -693,6 +702,19 @@ pub(crate) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), A
     // and reclaim of ordinary local claims; this mark is what Piece 6's
     // resync is allowed to trust.
     let mut record_binding = false;
+    // Only a matching bound claim can confirm that the filesystem caught
+    // up. Keep the marker during recovery or a concurrent backend resize.
+    if pre_resize_capacity(&pv).is_some()
+        && util::claim_bound_to_volume(&claim, &pv)
+        && claim["status"]["allocatedResourceStatuses"]["storage"].is_null()
+        && !util::condition(&claim, "FileSystemResizePending").is_some_and(|c| c["status"] == "True")
+        && quantity::cmp_exact(&claim["status"]["capacity"]["storage"], &pv["spec"]["capacity"]["storage"])
+            .is_some_and(|o| o.is_eq())
+        && let Some(annotations) = pv["metadata"]["annotations"].as_object_mut()
+    {
+        annotations.remove(PRE_RESIZE_CAPACITY);
+        record_binding = true;
+    }
     if pv.pointer("/spec/claimRef") != Some(&reference) {
         pv["spec"]["claimRef"] = reference;
         record_binding = true;
@@ -721,12 +743,7 @@ pub(crate) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), A
         // A retained PV may have grown offline and lost the original
         // claim before NodeExpandVolume. Carry the last filesystem size
         // and the outstanding expansion across that change of owner.
-        let prior = &pv["metadata"]["annotations"][PRE_RESIZE_CAPACITY];
-        if volume_mode(&pv) == "Filesystem"
-            && prior.is_string()
-            && quantity::positive_units(prior).is_some()
-            && quantity::cmp_exact(prior, &status["capacity"]["storage"]).is_some_and(|o| o.is_lt())
-        {
+        if let Some(prior) = pre_resize_capacity(&pv) {
             status["capacity"]["storage"] = prior.clone();
             let mut conditions = util::conditions_of(&bound);
             conditions.retain(|condition| condition["type"] != "FileSystemResizePending");
@@ -2287,6 +2304,31 @@ mod tests {
             reconcile_claim(&api, "default", &name, true)?;
             assert_eq!(get()["status"], bound["status"]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_csi_growth_retires_the_old_filesystem_size_before_reuse() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let (claim, mut pv) = claim_and_volume(&api, "ReadWriteOnce")?;
+        pv["spec"]["persistentVolumeReclaimPolicy"] = json!("Retain");
+        set_annotation(&mut pv, PRE_RESIZE_CAPACITY, "512Mi");
+        let pv = api.update_object("", "persistentvolumes", pv)?;
+        bind(&api, &claim, pv)?;
+        let get = || api.get_object("", "persistentvolumes", "", "disk").unwrap();
+        reconcile_claim(&api, "default", "data", true)?;
+        assert_eq!(get()["metadata"]["annotations"][PRE_RESIZE_CAPACITY], "512Mi");
+
+        // The node reports the full size after successful filesystem expansion.
+        let mut bound = api.get_object("", "persistentvolumeclaims", "default", "data").unwrap();
+        bound["status"]["capacity"]["storage"] = json!("1024Mi");
+        bound["status"]["conditions"] = json!([]);
+        api.update_status("", "persistentvolumeclaims", bound)?;
+        reconcile_claim(&api, "default", "data", true)?;
+        let updated = get();
+        assert!(updated["metadata"]["annotations"].get(PRE_RESIZE_CAPACITY).is_none());
+        assert_eq!(updated["metadata"]["annotations"][BOUND_BY_CONTROLLER], "yes");
+        assert_eq!(updated["spec"]["claimRef"]["uid"], util::uid(&claim));
         Ok(())
     }
 
