@@ -906,15 +906,12 @@ pub(super) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), A
     if &bound != claim {
         bound = api.update_object("", "persistentvolumeclaims", bound)?;
     }
-    util::write_status(
-        api,
-        "",
-        "persistentvolumeclaims",
-        &bound,
-        json!({
-            "phase": "Bound", "accessModes": pv["spec"]["accessModes"], "capacity": pv["spec"]["capacity"],
-        }),
-    )
+    // Binding owns only these fields. Other controllers maintain conditions.
+    let mut status = bound["status"].clone();
+    status["phase"] = json!("Bound");
+    status["accessModes"] = pv["spec"]["accessModes"].clone();
+    status["capacity"] = pv["spec"]["capacity"].clone();
+    util::write_status(api, "", "persistentvolumeclaims", &bound, status)
 }
 
 pub(super) fn binding_completed(claim: &Value) -> bool {
@@ -1330,6 +1327,20 @@ mod tests {
     fn get_claim(api: &ApiState) -> Value {
         api.get_object("", "persistentvolumeclaims", "default", "data")
             .unwrap()
+    }
+
+    #[test]
+    fn rebinding_preserves_status_from_other_controllers() {
+        let api = open(None);
+        volume(&api, "original", "Retain");
+        claim(&api, "original", "1Gi");
+        reconcile_claim(&api, "default", "data").unwrap();
+        let mut bound = get_claim(&api);
+        assert_eq!(bound["status"]["phase"], "Bound");
+        bound["status"]["conditions"] = json!([{"type":"Resizing","status":"True"}]);
+        let saved = api.update_status("", "persistentvolumeclaims", bound).unwrap();
+        reconcile_claim(&api, "default", "data").unwrap();
+        assert_eq!(get_claim(&api), saved);
     }
 
     fn consumer(api: &ApiState, phase: &str) -> Value {
