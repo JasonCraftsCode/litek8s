@@ -3195,7 +3195,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | 569,571,572,573,574,575,533,534,322,324 9e743b71 | `/var/tmp/lkhost-9e743b71.bpUdG9sY/CONTENTS.sha256` | `714860c4c3f8aa108d299ca35ce4b9e6de24d1aa60c606f6a36fbce21132d222` |
 | MAP 1239,1240,1243,1244 18245ff7 | `/var/tmp/lk-context.FHIOtsof/CONTENTS.sha256` | `21c63ed46242dfee890b80489323ba35d913cb64835ec3ca81f2cee159f8e634` |
 
-### Checkpoint
+### Sixteenth checkpoint
 
 **1,114 distinct litek8s candidates, 1,379 exclusions and 251 open cases.**
 Of 366 campaign passes, 113 overlap the 861 credited
@@ -3210,7 +3210,157 @@ These are results across revisions. No full sweep ran.
 | Planned subtotal | 1,114 | 400 | 1,514 |
 | Review | 0 | 1,230 | 1,230 |
 
-**Next run** checks CSI staging and attachment policy, local claims,
-resize order and quotas. Recheck DRA cleanup and terminal Pod status
-on builds containing their respective changes. Fourteen P0 failures
-and five P0 skips remain open.
+## 2026-12-29 · CSI publication and resize order
+
+These focused v1.37.3 runs used isolated Fedora guests, one worker and
+seed 137003. Exit pairs refer to the runner and live checker. A failed
+selection stays failed even when individual assertions completed.
+
+### Published CSI volumes
+
+| Revision | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| `18245ff7` | 1198, 1199, 1200, 1201, 1202, 1204, 1205 | Seven fsGroup policies and transitions passed across 12 consumers. | 0 / 0 |
+| `18245ff7` | 1210, 1214 | Stage, publish, Running, unpublish and unstage. The reused volume completed that sequence twice. | 0 / 0 |
+| `18245ff7` | 1217, 1218, 1219, 1220 | The token key appeared only in secrets, only in context, then in neither for both controls. | 0 / 0 |
+| `18245ff7` | 1178, 1179, 1180 | All three Pods ran. The calculated attachment name returned 404 in 25 observations between reads of the actual attached object. | 1 / 1 |
+
+All four selections used the temporary propagation overlay and verified
+mount roots and publication RPCs by Pod UID. Observers confirmed all 12
+directory GIDs and 11 file GIDs. Only the upstream assertion covered the
+second file in 1200. In 1214 the first unstage finished at 22:23:57.103 UTC
+and the second stage began at 22:23:59.036. Token evidence retained only
+key placement. The API drained, but initial fixture checks failed on
+7, 2, 4 and 3 stale sockets respectively. Guarded removal and unchanged
+guest checks passed before teardown.
+
+The [stock lookup](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/framework/volume/fixtures.go#L222-L235)
+hashes the handle, driver and node. Both pins use it for a missing
+CSIDriver, explicit attachment and a generic ephemeral claim. Each had
+44 upstream CI passes. The generated claim in 1180 had the correct
+controller UID. Keep unique attachment names to fence late status
+patches. `7d2eb199` and `e54c6853` exclude these three and the two
+earlier policy transitions 1176 and 1181. None receives pass credit.
+
+### Local controls and deferred resize
+
+| Revision | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| `6cb37045` | 2064, 2065 | Both Filesystem claims bound. The first Pod remained Pending with the exact volumeDevices mismatch. The second ran without using the claim. | 0 / 0 |
+| `6cb37045` | 2577 | The NFS server exported /exports. The unclaimed PV was Available with a transition time. No client mount was requested. | 0 / 0 |
+| `6cb37045` | 717 | Requests arrived in order 4, 3, 2, 5. The API and cgroups confirmed grants in order 2, 3, 4, 5. | 0 / 0 |
+| `6cb37045` | 27 | Cold discovery started without cached files. The custom field description passed the upstream explain check and the test CRD disappeared. | 0 / 0 |
+| `6cb37045` | 57, 58, 64, 92, 455, 456, 810 | All seven passed, including quota release, MissingJob, proxy withdrawal and Pod resource defaults. | 0 / 0 |
+| `d715b365` | 2081, 2082, 2119, 2120, 2156, 2157, 2193, 2194, 2230, 2231, 2305, 2306 | Host sessions exited 143. The private network hub disappeared during 2231. The runner skipped 2230. | 1 / 1 |
+
+The [mode mismatch](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/volumemode.go#L299-L353)
+allows the event wait to expire. Both event APIs showed only Scheduled.
+Credit 2065 alone from that pair. `d71c92c7` reports the local mismatch
+as FailedMount in both directions. Require a live warning for 2064.
+The loops and backing files were removed. The [resize ordering test](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/pod_resize.go#L821-L1042)
+verified `bb0d916c` with a priority-1000 Pod, a Guaranteed Pod and two
+Burstable Pods. All test cgroups disappeared.
+
+The older pin contains 27, the three quota cases, 92 and both proxy
+cases. The sample had 159 unspecified results for 27, 53 passes each for
+the quota and CronJob tests and 44 each for the proxy checks. Quota usage
+for cross-namespace affinity went from zero to two and back. The proxy
+stopped routing headless slices and restored service after the provider
+label was removed. Case 810 preserved 50m and 50Mi across an update.
+
+Ten completed restart cases each had two restarts, the same Pod UID
+and inode, and 62–63 seconds of stable recovery. The interrupted selection
+failed strict verification. Its remaining resources disappeared only
+with guest destruction. Hold these ten for an individual JUnit check
+and retry only the unfinished directory pair.
+
+### Scope and setup decisions
+
+- The secondary ServiceCIDR in 433 was stored but never reconciled.
+  A diagnostic Ready condition still left its VIP outside the accepted
+  range. In 439 the test sends traffic to an unassigned externalIP.
+  The bundled proxy has no policy for accepting such destinations.
+- `f3bd6346` preserves the observed failure in 448. The bundled bridge
+  gives Pod clients access to a serving, terminating backend through the
+  peer NodePort. The independent external client was refused there.
+  S11 requires peer Pod access with ready backends. Reopen on a change
+  to that routing policy and repeat both client paths.
+- Case 831 needs terminated Pod GC set to exactly 100. The earlier run
+  retained 1,000. In 1533 the provisioner role and the in-tree NFS
+  binding and reclaim path are both missing. Rejecting Block claims
+  in 2328 and 2391 cannot establish successful filesystem binding.
+- The health-disabled and unlabeled controls 1112 and 1137 both wait
+  for Running. Their hooks select the embedded mock that creates a
+  directory without a mount. Keep the mount check. For 1112 verify an
+  actual NodeGetVolumeStats call when a suitable fixture is available.
+- `54d14993` permits exact selection of six local readback and three
+  default CSI recovery tests. Keep the fixtures separate. Each needs
+  real worker service control, a new PID and a fresh heartbeat.
+
+### Changes awaiting live verification
+
+- `7195e92e` serves measured API health on /metrics/slis. `2d40f0bb`,
+  `e249d13f` and `de77d998` expose filesystem statistics, block capacity
+  and verified CSI publication counts. Check Linux device sizes and
+  counts after restart. Inodes refer to the backing filesystem.
+- `a27a859c` preserves local PVC conditions and `202639bf` tracks Unused.
+  `878abd8b`, `e765e42d` and `a9cc9fe7` filter, score and retry delayed
+  claims using CSI capacity. `b313fd42` counts distinct attached or
+  requested handles and `79e60181` retries when an attachment disappears.
+  Verify actual placement and contention before counting these cases.
+- `59712c8e`, `044e2b73` and `e6028cdb` address the [retained PV case](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_volume_expansion.go#L595-L745).
+  Local tests reproduced a premature 6Gi report instead of 1Gi, a
+  Released phase after clearing claimRef and an obsolete size marker.
+  Require a fresh NodeExpandVolume call before accepting the larger size.
+  `f9c3c6c1` allows explicit static local Block prebinding while refusing
+  unsupported use before path access.
+- `d7ceb17a` reports missing DRA preparation and `5ae348ce` rejects
+  invalid container resource keys. `a98e1d90` supports direct v4 WebSocket
+  port forwarding and `afbc1b5a` preserves persistent stdin across detach.
+  Verify the actual bytes and process lifetime on Linux.
+- `aff32ff2` restarts Pod containers in place on a matching exit. Verify
+  init ordering, sibling restarts, condition clearing and loop prevention
+  together on workers with the new generation labels.
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `4cdf2821` | `affd6dd2d2fe596fd69e2ea5539b02384d1e247d` | `75ca8368510e4f55a282ca569871b58e2d3e37824fec84fe733b63a7cff807a0` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| MAP 1198,1199,1200,1201,1202,1204,1205 18245ff7 | `/var/tmp/lk-fsgroup7.tTOPe6wL/CONTENTS.sha256` | `0c09938e7bf933eb3032a7ce0a1b1e971ca01a5e7b69126144bf72dc4391172c` |
+| Local subPath restart d715b365 | `/var/tmp/lkrestart.eSRXWm1V/CONTENTS.sha256` | `026c5d526c5b92de9281feb207e23b33a3c6455c34cf3601411d348fb70efa53` |
+| MAP 1210,1214 18245ff7 | `/var/tmp/lk-stage.vofbYHsJ/CONTENTS.sha256` | `083c51c3a7a483bb634062c222deeacc467ce9f6248ee89fc7288348f8631c38` |
+| MAP 1217,1218,1219,1220 18245ff7 | `/var/tmp/lk-service.HTDsshoB/CONTENTS.sha256` | `b96f5864cd03cae2379236b1d9b42fb2f718874755f8a4f185d7dbc67eab62a5` |
+| PGO 4cdf2821 | `/var/tmp/lk13a-4cdf2821.qrXkabD5/CONTENTS.sha256` | `082c4fe77381231a1593f1b286fae9e741023b83e19ad574e83c89d31241a612` |
+| MAP 1178,1179,1180 18245ff7 | `/var/tmp/lk-attach3.TJxu9WAd/CONTENTS.sha256` | `d697ff00d7ba9e90f09ac958c39dddaef3d4f5ac2973edce55e7a3f6451786ce` |
+| 2064,2065 6cb37045 | `/var/tmp/lk-loop.0MfJxm0q/CONTENTS.sha256` | `17d6f5a8d5437b156ba94718d3b8dcad8e67a4bd98e4d0542e01e89a42c124e4` |
+| 717 6cb37045 | `/var/tmp/lk717-retest.JMiWxsAf/CONTENTS.sha256` | `73b90f13957b0c2722ccbc13eead667006ae02126ab004754966980e2d154be0` |
+| 57,58,64,92,455,456,810 6cb37045 | `/var/tmp/lkquota.EfLhkgtv/CONTENTS.sha256` | `04c853366d150a15384e55cf9c47fb6b54c519d5e938c94723ff2408cedf0db8` |
+| 2577 6cb37045 | `/var/tmp/lk-nfs2577.a4COYtSR/CONTENTS.sha256` | `e91379b4ca405d80acd48f9ae881221dbf7f5475891be9a773352a9d9c680cde` |
+| 27 6cb37045 | `/var/tmp/lk-crd27.up4f9C0i/CONTENTS.sha256` | `c41ae0f5acb81c58f557bce8637e586c299f03f7eee168e1faf2880a3fde59fa` |
+
+### Checkpoint
+
+**1,138 distinct litek8s candidates, 1,391 exclusions and 215 open cases.**
+Of 390 campaign passes, 113 overlap the 861 credited
+[historical passes](../../compat/NONCONFORMANCE.md). Of the original
+1,777 cases, 171 have new passes and 1,391 have scope decisions.
+These figures span revisions. No full sweep ran.
+
+| Route | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 951 | 249 | 1,200 |
+| Extended | 187 | 157 | 344 |
+| Planned subtotal | 1,138 | 406 | 1,544 |
+| Review | 0 | 1,200 | 1,200 |
+
+**Next run** checks the open driver, storage recovery and networking
+cases. Recheck DRA cleanup, CPU budgets and terminal status on the
+corresponding builds. Five P0 failures and five P0 skips remain open.

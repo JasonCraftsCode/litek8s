@@ -3410,7 +3410,7 @@ El SHA-256 del proceso auxiliar independiente fue
 | 569,571,572,573,574,575,533,534,322,324 9e743b71 | `/var/tmp/lkhost-9e743b71.bpUdG9sY/CONTENTS.sha256` | `714860c4c3f8aa108d299ca35ce4b9e6de24d1aa60c606f6a36fbce21132d222` |
 | MAP 1239,1240,1243,1244 18245ff7 | `/var/tmp/lk-context.FHIOtsof/CONTENTS.sha256` | `21c63ed46242dfee890b80489323ba35d913cb64835ec3ca81f2cee159f8e634` |
 
-### Punto de control
+### Decimosexto punto de control
 
 **1.114 candidatos distintos de litek8s, 1.379 exclusiones y 251 casos abiertos.**
 De los 366 éxitos de la campaña, 113 coinciden con los 861
@@ -3425,7 +3425,172 @@ Las cifras combinan varias revisiones. No se ejecutó la batería completa.
 | Subtotal planificado | 1.114 | 400 | 1.514 |
 | Revisión | 0 | 1.230 | 1.230 |
 
-La **siguiente ejecución** comprueba la preparación y conexión de CSI,
-las solicitudes locales, el orden de redimensionamiento y las cuotas.
-Revise la limpieza de DRA y el estado final de los Pods con sus respectivas
-correcciones. Quedan abiertos 14 fallos y cinco omisiones P0.
+## 2026-12-29 · Publicación CSI y orden de cambios de tamaño
+
+Estas ejecuciones específicas de v1.37.3 usaron invitados aislados en
+Fedora, un proceso y la semilla 137003. Los pares de códigos corresponden
+al ejecutor y al verificador en vivo. Una selección fallida sigue siendo
+fallida aunque se hayan completado comprobaciones individuales.
+
+### Volúmenes CSI publicados
+
+| Revisión | IDs | Observación | Salidas |
+| --- | --- | --- | --- |
+| `18245ff7` | 1198, 1199, 1200, 1201, 1202, 1204, 1205 | Pasaron siete pruebas de políticas y cambios de fsGroup con 12 consumidores. | 0 / 0 |
+| `18245ff7` | 1210, 1214 | Preparación, publicación, Running, despublicación y retirada. El volumen reutilizado completó la secuencia dos veces. | 0 / 0 |
+| `18245ff7` | 1217, 1218, 1219, 1220 | La clave del token apareció solo en secretos, solo en el contexto y en ninguno de los dos en ambos controles. | 0 / 0 |
+| `18245ff7` | 1178, 1179, 1180 | Los tres Pods funcionaron. El nombre calculado devolvió 404 en 25 observaciones entre lecturas del objeto conectado. | 1 / 1 |
+
+Las cuatro selecciones usaron la configuración temporal de propagación
+y verificaron las raíces de montaje y las RPC de publicación por UID
+del Pod. Los observadores confirmaron los 12 GID de directorios y 11 de
+archivos. Solo la comprobación original cubrió el segundo archivo de
+1200. En 1214 la primera retirada terminó a las 22:23:57.103 UTC y la
+segunda preparación empezó a las 22:23:59.036. Del token solo se registró
+la ubicación de la clave. La API quedó limpia, pero las comprobaciones
+iniciales fallaron por 7, 2, 4 y 3 sockets obsoletos respectivamente.
+La eliminación con comprobaciones previas y los controles originales de
+los invitados pasaron antes de desmontar el entorno.
+
+La [búsqueda original](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/framework/volume/fixtures.go#L222-L235)
+calcula un hash del identificador, el controlador y el nodo. Ambas
+versiones la usan sin CSIDriver, con conexión explícita y con un reclamo
+efímero genérico. Cada caso tuvo 44 éxitos en la CI de Kubernetes. El
+reclamo generado en 1180 tenía el UID de controlador correcto. Se conservan
+los nombres únicos para evitar aplicar parches de estado tardíos a otro
+objeto. `7d2eb199` y `e54c6853` excluyen estos tres casos y las dos
+transiciones de política anteriores, 1176 y 1181. Ninguno cuenta como éxito.
+
+### Controles locales y cambios de tamaño diferidos
+
+| Revisión | IDs | Observación | Salidas |
+| --- | --- | --- | --- |
+| `6cb37045` | 2064, 2065 | Ambos reclamos Filesystem se enlazaron. El primer Pod quedó Pending con la incompatibilidad exacta de volumeDevices. El segundo funcionó sin usar el reclamo. | 0 / 0 |
+| `6cb37045` | 2577 | El servidor NFS exportó /exports. El PV sin reclamo figuraba como Available con hora de transición. No se solicitó un montaje cliente. | 0 / 0 |
+| `6cb37045` | 717 | Las solicitudes llegaron en orden 4, 3, 2, 5. La API y los cgroups confirmaron la asignación en orden 2, 3, 4, 5. | 0 / 0 |
+| `6cb37045` | 27 | El descubrimiento empezó sin archivos en caché. La descripción del campo personalizado pasó la prueba de explain y se eliminó la CRD de prueba. | 0 / 0 |
+| `6cb37045` | 57, 58, 64, 92, 455, 456, 810 | Pasaron los siete, incluidas la liberación de cuota, MissingJob, la retirada del proxy y los valores predeterminados del Pod. | 0 / 0 |
+| `d715b365` | 2081, 2082, 2119, 2120, 2156, 2157, 2193, 2194, 2230, 2231, 2305, 2306 | Las sesiones del anfitrión terminaron con código 143. El concentrador privado desapareció durante 2231. El ejecutor omitió 2230. | 1 / 1 |
+
+La [incompatibilidad de modo](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/volumemode.go#L299-L353)
+permite agotar la espera del evento. Ambas API de eventos solo mostraron
+Scheduled. Del par solo se cuenta 2065. `d71c92c7` informa de la
+incompatibilidad local como FailedMount en ambos sentidos. Se exige una
+advertencia en vivo para 2064. Se eliminaron los dispositivos de bucle y
+sus archivos. La [prueba de orden](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/pod_resize.go#L821-L1042)
+verificó `bb0d916c` con un Pod de prioridad 1000, uno Guaranteed y dos
+Burstable. Desaparecieron todos los cgroups de prueba.
+
+La versión anterior incluye 27, los tres casos de cuota, 92 y ambos
+casos de proxy. En la muestra hay 159 resultados sin especificar para
+27, 53 éxitos por prueba de cuota y de CronJob y 44 por prueba del proxy.
+El uso de cuota por afinidad entre espacios de nombres pasó de cero a
+dos y volvió a cero. El proxy dejó de enrutar los segmentos sin IP de
+servicio y recuperó el servicio al retirar la etiqueta de proveedor.
+El caso 810 conservó 50m y 50Mi tras una actualización.
+
+Cada uno de los diez casos completados tuvo dos reinicios, el mismo UID
+e inodo y 62–63 segundos de recuperación estable. La selección interrumpida
+falló la verificación estricta. Los recursos restantes desaparecieron
+solo al destruir los invitados. Se espera la revisión individual de JUnit
+y se repite únicamente el par de directorio pendiente.
+
+### Decisiones de alcance y configuración
+
+- El ServiceCIDR secundario de 433 se almacenó sin reconciliarse.
+  La condición Ready de diagnóstico tampoco permitió usar su VIP.
+  En 439 se envía tráfico a una externalIP sin asignar. El proxy
+  integrado carece de una política para aceptar esos destinos.
+- `f3bd6346` conserva el fallo observado en 448. El puente integrado
+  permite que los Pods accedan por el NodePort vecino a un destino
+  en terminación que aún presta servicio. Allí se rechazó al cliente
+  externo independiente. S11 exige el acceso entre nodos para Pods con
+  destinos listos. Reabrir si cambia esa política y repetir ambas rutas.
+- El caso 831 necesita recolección de Pods terminados con umbral 100.
+  La ejecución anterior conservó 1.000. En 1533 faltan tanto el rol del
+  aprovisionador como el enlace y la recuperación de NFS nativo.
+  Rechazar reclamos Block en 2328 y 2391 no demuestra el enlace de un
+  sistema de archivos.
+- Los controles sin información de salud y sin etiqueta 1112 y 1137
+  esperan Running. Sus interceptores eligen el simulador integrado que
+  crea un directorio sin montarlo. Conservar la comprobación del montaje.
+  En 1112 verificar una llamada real a NodeGetVolumeStats cuando se
+  disponga del entorno necesario.
+- `54d14993` permite seleccionar seis pruebas de lectura local y tres
+  de recuperación CSI predeterminada. Mantener entornos separados.
+  Se exige control real del servicio de cada nodo, un PID nuevo y un
+  latido posterior al reinicio.
+
+### Cambios pendientes de verificación en vivo
+
+- `7195e92e` publica mediciones de salud de la API en /metrics/slis.
+  `2d40f0bb`, `e249d13f` y `de77d998` exponen estadísticas del sistema
+  de archivos, capacidad de bloque y recuentos de publicaciones CSI
+  verificadas. Comprobar tamaños en Linux y recuentos tras reiniciar.
+  Los inodos corresponden al sistema de archivos subyacente.
+- `a27a859c` conserva condiciones de PVC locales y `202639bf` registra
+  Unused. `878abd8b`, `e765e42d` y `a9cc9fe7` filtran, puntúan y
+  reintentan reclamos diferidos según la capacidad CSI. `b313fd42` cuenta
+  identificadores distintos conectados o solicitados y `79e60181`
+  reintenta al desaparecer una conexión. Comprobar asignación y competencia
+  reales antes de contar los casos.
+- `59712c8e`, `044e2b73` y `e6028cdb` abordan el [caso del PV retenido](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_volume_expansion.go#L595-L745).
+  Se reprodujeron localmente el informe prematuro de 6Gi en vez de 1Gi,
+  la fase Released al quitar claimRef y una marca de tamaño obsoleta.
+  Exigir una nueva llamada a NodeExpandVolume antes de aceptar el aumento.
+  `f9c3c6c1` permite el enlace previo explícito de Block local estático
+  y rechaza usos incompatibles antes de acceder a la ruta.
+- `d7ceb17a` informa de fallos de preparación DRA y `5ae348ce` rechaza
+  claves de recursos de contenedor inválidas. `a98e1d90` admite reenvío de
+  puertos por WebSocket v4 directo y `afbc1b5a` conserva la entrada
+  estándar persistente tras desconectarse. Comprobar los bytes reales y
+  la duración del proceso en Linux.
+- `aff32ff2` reinicia los contenedores del Pod al coincidir el código de
+  salida. Verificar juntos el orden de inicialización, los reinicios de
+  los demás contenedores, la retirada de la condición y la prevención
+  de bucles en nodos con las nuevas etiquetas de generación.
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `4cdf2821` | `affd6dd2d2fe596fd69e2ea5539b02384d1e247d` | `75ca8368510e4f55a282ca569871b58e2d3e37824fec84fe733b63a7cff807a0` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| MAP 1198,1199,1200,1201,1202,1204,1205 18245ff7 | `/var/tmp/lk-fsgroup7.tTOPe6wL/CONTENTS.sha256` | `0c09938e7bf933eb3032a7ce0a1b1e971ca01a5e7b69126144bf72dc4391172c` |
+| Local subPath restart d715b365 | `/var/tmp/lkrestart.eSRXWm1V/CONTENTS.sha256` | `026c5d526c5b92de9281feb207e23b33a3c6455c34cf3601411d348fb70efa53` |
+| MAP 1210,1214 18245ff7 | `/var/tmp/lk-stage.vofbYHsJ/CONTENTS.sha256` | `083c51c3a7a483bb634062c222deeacc467ce9f6248ee89fc7288348f8631c38` |
+| MAP 1217,1218,1219,1220 18245ff7 | `/var/tmp/lk-service.HTDsshoB/CONTENTS.sha256` | `b96f5864cd03cae2379236b1d9b42fb2f718874755f8a4f185d7dbc67eab62a5` |
+| PGO 4cdf2821 | `/var/tmp/lk13a-4cdf2821.qrXkabD5/CONTENTS.sha256` | `082c4fe77381231a1593f1b286fae9e741023b83e19ad574e83c89d31241a612` |
+| MAP 1178,1179,1180 18245ff7 | `/var/tmp/lk-attach3.TJxu9WAd/CONTENTS.sha256` | `d697ff00d7ba9e90f09ac958c39dddaef3d4f5ac2973edce55e7a3f6451786ce` |
+| 2064,2065 6cb37045 | `/var/tmp/lk-loop.0MfJxm0q/CONTENTS.sha256` | `17d6f5a8d5437b156ba94718d3b8dcad8e67a4bd98e4d0542e01e89a42c124e4` |
+| 717 6cb37045 | `/var/tmp/lk717-retest.JMiWxsAf/CONTENTS.sha256` | `73b90f13957b0c2722ccbc13eead667006ae02126ab004754966980e2d154be0` |
+| 57,58,64,92,455,456,810 6cb37045 | `/var/tmp/lkquota.EfLhkgtv/CONTENTS.sha256` | `04c853366d150a15384e55cf9c47fb6b54c519d5e938c94723ff2408cedf0db8` |
+| 2577 6cb37045 | `/var/tmp/lk-nfs2577.a4COYtSR/CONTENTS.sha256` | `e91379b4ca405d80acd48f9ae881221dbf7f5475891be9a773352a9d9c680cde` |
+| 27 6cb37045 | `/var/tmp/lk-crd27.up4f9C0i/CONTENTS.sha256` | `c41ae0f5acb81c58f557bce8637e586c299f03f7eee168e1faf2880a3fde59fa` |
+
+### Punto de control
+
+**1.138 candidatos distintos de litek8s, 1.391 exclusiones y 215 casos abiertos.**
+De los 390 éxitos de la campaña, 113 coinciden con los 861
+[históricos](../../../compat/NONCONFORMANCE.md). De los 1.777 originales,
+171 tienen nuevos resultados positivos y 1.391 tienen decisiones de alcance.
+Las cifras combinan varias revisiones. No se ejecutó la batería completa.
+
+| Ruta | Con éxito | Sin éxito registrado | Total |
+| --- | ---: | ---: | ---: |
+| Integrada | 951 | 249 | 1.200 |
+| Ampliada | 187 | 157 | 344 |
+| Subtotal planificado | 1.138 | 406 | 1.544 |
+| Revisión | 0 | 1.200 | 1.200 |
+
+La **siguiente ejecución** comprueba los casos abiertos de controladores,
+recuperación de almacenamiento y redes. Verificar la limpieza DRA, los
+presupuestos de CPU y el estado final en las compilaciones correspondientes.
+Siguen abiertos cinco fallos y cinco omisiones P0.
