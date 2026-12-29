@@ -43,7 +43,16 @@ class RegressionReview(unittest.TestCase):
             self.assertEqual(rows[i]["ci_reason_skip"], 22)
         for i in (1961, 2007, 2330, 2378, 2445):
             self.assertEqual(rows[i]["state"], "pattern")
-        for i in (1965, 2008, 2329, 2395):
+        for i in (1965, 2008, 2329, 2395, 2387, 2450):
+            self.assertEqual(rows[i]["state"], "capability")
+            self.assertEqual(rows[i]["assessed"], "incompatible")
+            self.assertIn("drivers/in_tree.go", rows[i]["evidence"])
+        self.assertEqual(rows[1965]["ci_unspecified"], 159)
+        self.assertEqual(rows[2329]["ci_passed"], 44)
+        # Dynamic rejection precedes binding. The static negative tests above
+        # need a bound Block PV before they can test mount failure.
+        for i in (2328, 2391):
+            self.assertEqual(rows[i]["ci_passed"], 23)
             self.assertIn(rows[i]["state"], ("open", "candidate"))
 
     def test_node_prerequisites_preserve_outcomes_and_negative_controls(self):
