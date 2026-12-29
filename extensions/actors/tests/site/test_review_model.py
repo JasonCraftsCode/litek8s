@@ -54,6 +54,23 @@ class ModelTest(unittest.TestCase):
                 complete(SCRIPT, request)
             self.assertEqual(complete(SCRIPT, prompt(prefix))[1], 0)
 
+    def test_model_observes_only_the_selected_skill_result(self):
+        script = [{"tool": {"name": "load_skill", "arguments": {"name": "check"}},
+                   "expectedText": "approved text"}, {"output": "done"}]
+        check_script(script)
+        request = prompt("")
+        request["tools"] = request["tools"][:1]
+        request["tools"][0]["function"]["name"] = "load_skill"
+        response, _ = complete(script, request)
+        message = response["choices"][0]["message"]
+        result = {"role": "tool", "tool_call_id": message["tool_calls"][0]["id"],
+                  "content": json.dumps({"content": [{"type": "text", "text": "approved text"}]})}
+        request["messages"].extend([message, result])
+        self.assertEqual(complete(script, request)[1], 1)
+        result["content"] = result["content"].replace("approved text", "changed")
+        with self.assertRaises(ValueError):
+            complete(script, request)
+
     def test_only_the_pinned_client_can_increment_counts(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

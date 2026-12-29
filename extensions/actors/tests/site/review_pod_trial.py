@@ -13,6 +13,13 @@ REPOSITORY = {
 HARNESS = "pi@1" if Path("pi-runtime.json").is_file() else "rig@1"
 
 
+GOOSE = Path("goose-managed").is_file()
+SKILLS = {"stock-check": "Check the approved stock constant before requesting the test.",
+          "other-review": "This text is outside the selected skill set."}
+if GOOSE:
+    HARNESS = "goose-managed@1"
+    TOOLS.append("load_skill")
+
 REFERENCE = Path("review-reference.txt")
 READS = ["src/lib.rs"] + (["Cargo.toml", "docs/reference.txt"] if REFERENCE.is_file() else [])
 
@@ -22,8 +29,11 @@ def config(site):
     files = {"src/lib.rs": stock["source"], "Cargo.toml": stock["manifest"]}
     if REFERENCE.is_file():
         files["docs/reference.txt"] = REFERENCE.read_text()
+    snapshot = {"editable": "src/lib.rs", "files": files}
+    if GOOSE:
+        snapshot["skills"] = SKILLS
     return {"harness": HARNESS, "image": site["placement"]["image"], "requester": "user/ana", "owner": "user/mira",
-            "tools": TOOLS, "snapshot": {"editable": "src/lib.rs", "files": files},
+            "tools": TOOLS, "snapshot": snapshot,
             "repository": REPOSITORY, "modelAddress": "10.42.0.1:19447"}
 
 
@@ -32,9 +42,17 @@ def launch_review():
     body = {"requestKey": "review-1", "actor": "agent/support", "actorVersion": 1, "profile": "review", "tools": TOOLS,
             "input": f"Read {', '.join(READS)}, propose the change to 3 and request a reviewed test.",
             "deadline": int(time.time()) + 270, "optionalTools": ["shell"]}
+    if GOOSE:
+        body["skills"] = ["stock-check"]
+        body["input"] = "Load stock-check. " + body["input"]
     preview = request("requester", "access/preview", body)
     assert preview["dispatch"] is False and preview["intent"]["repository"] == REPOSITORY
     assert preview["intent"]["omitted"] == ["shell"] and preview["intent"]["harness"] == HARNESS
+    if GOOSE:
+        skill_pin = sha256(json.dumps(SKILLS["stock-check"]).encode()).hexdigest()
+        assert preview["intent"]["skills"] == {"stock-check": "sha256:" + skill_pin}
+        assert "other-review" not in json.dumps(preview)
+        assert preview["intent"]["catalog"]["tools"][-1]["inputSchema"]["properties"]["name"]["enum"] == body["skills"]
     assert tool("access_preview", body) == preview
     assert request("reviewer", "requests")["items"] == []
     row = request("requester", "runs", body, 202)
@@ -86,6 +104,9 @@ def trial():
         {"tool": {"name": "request_test", "arguments": {"recipe": "rust-test@3"}}},
         {"output": "Ready for review"},
     ]
+    if GOOSE:
+        script.insert(0, {"tool": {"name": "load_skill", "arguments": {"name": "stock-check"}},
+                          "expectedText": SKILLS["stock-check"]})
     images = choice()
     with listener("10.42.0.1", 19447, root / "model.crt", root / "review-server.pem", root / "review-server.key",
                   root / "model-client.pem", script) as fixture:
@@ -138,6 +159,8 @@ def trial():
         assert state["result"]["output"] == script[-1]["output"] and not state["unresolved"]
         assert state["reviewers"] == ["user/lee"]
         assert state["intent"]["repository"] == REPOSITORY
+        if GOOSE:
+            assert state["artifacts"]["snapshot"]["skills"] == {"stock-check": SKILLS["stock-check"]}
         assert state["artifacts"]["patch"] == patch
         assert state["artifacts"]["testRequest"]["status"] == "pending"
         assert len(state["usage"]) == len(script) and all(u["chargedMicros"] == 0 for u in state["usage"])
@@ -153,6 +176,7 @@ def trial():
                                     **report(rows, pod_uid),
                                     images={k: images[k] for k in ["worker", "actor", "gateway"]},
                                     jobUid=jobs_seen.pop(), podUid=pod_uid, signed=list(signatures.values()),
+                                    **({"skills": state["intent"]["skills"]} if GOOSE else {}),
                                     reads=READS, usage=state["usage"], test=state["artifacts"]["testRequest"],
                                     repository=REPOSITORY, previewDigest=state["digest"],
                                     omitted=state["intent"]["omitted"], independentVotes=state["independentVotes"],

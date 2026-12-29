@@ -31,9 +31,9 @@ def digest(value):
     )
 
 
-def tool(name, **fields):
+def tool(operation, **fields):
     return {
-        "name": name,
+        "name": operation,
         "inputSchema": {
             "type": "object",
             "additionalProperties": False,
@@ -65,9 +65,15 @@ STEPS = [
 ]
 
 
-def dialogue(revision, deadline):
+def dialogue(revision, deadline, empty=False):
     """Pairs of exact requests and replies, fixed before launching the image."""
     prefix = "workspace_" if revision == "pi@1" else ""
+    tools, steps = TOOLS.copy(), STEPS.copy()
+    if revision == "goose-managed@1":
+        tools.append(tool("load_skill", name={"enum": ["stock-check"]}))
+        steps.insert(0, ("load_skill", {"name": "stock-check"}, "Review only the stock file."))
+    if empty:
+        tools, steps = [], []
     identity = {"run": "development", "generation": 3}
     catalog = dict(
         **identity,
@@ -83,7 +89,7 @@ def dialogue(revision, deadline):
                 protocol="2026-07-28",
                 **item,
             )
-            for item in TOOLS
+            for item in tools
         ],
     )
     plan = dict(
@@ -111,16 +117,16 @@ def dialogue(revision, deadline):
             request=dict(**rpc, method=method, params=params),
         )
 
-    mcp("tools/list", {}, tools=TOOLS)
+    mcp("tools/list", {}, tools=tools)
     send("progress", {"accepted": True}, stage="started")
     surface = {
         "model": "code-review",
         "tools": [
             {"name": prefix + item["name"], "parameters": item["inputSchema"]}
-            for item in TOOLS
+            for item in tools
         ],
     }
-    for name, args, text in STEPS:
+    for name, args, text in steps:
         send(
             "model",
             {"reply": {"tool": {"name": prefix + name, "arguments": args}}},
@@ -169,7 +175,7 @@ def main():
     require(Path("/var/run/litek8s/egress/token").read_bytes() == b"a.fake.sig")
     config = json.loads(Path("/etc/actors/worker.json").read_text())
     revision = config["harness"]
-    require(revision in ("rig@1", "pi@1"))
+    require(revision in ("rig@1", "pi@1", "goose-managed@1"))
     host, port = config["bridge"].split(":")
     require(
         any(
@@ -179,13 +185,13 @@ def main():
     )
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(args.cert, args.key)
-    for cancel in (False, True):
+    for cancel, empty in [(False, False), (True, False), (False, True)]:
         require(not any(Path("/workspace").iterdir()))
         deadline = int(time.time()) + 90
         with HTTPServer((host, int(port)), Handler) as server:
             server.calls = server.verified = 0
             server.cancel = cancel
-            server.frames = dialogue(revision, deadline)
+            server.frames = dialogue(revision, deadline, empty)
             server.socket = ctx.wrap_socket(server.socket, server_side=True)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
@@ -218,6 +224,7 @@ def main():
                     {
                         "harness": revision,
                         "revoked": cancel,
+                        "empty": empty,
                         "verified": server.verified,
                     }
                 )

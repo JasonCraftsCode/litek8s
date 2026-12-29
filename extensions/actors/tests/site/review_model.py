@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 
-TOOLS = {"read_file", "propose_patch", "request_test"}
+TOOLS = {"read_file", "propose_patch", "request_test", "load_skill"}
 
 
 def require(ok):
@@ -46,7 +46,9 @@ def unique(pairs):
 def check_script(script):
     require(isinstance(script, list) and 1 <= len(script) <= 33)
     for item in script[:-1]:
-        require(isinstance(item, dict) and set(item) == {"tool"})
+        require(isinstance(item, dict) and set(item) - {"expectedText"} == {"tool"})
+        if "expectedText" in item:
+            require(isinstance(item["expectedText"], str))
         tool = item["tool"]
         require(set(tool) == {"name", "arguments"} and tool["name"] in TOOLS
                 and isinstance(tool["arguments"], dict))
@@ -102,6 +104,9 @@ def complete(script, request):
                 and json.loads(call["function"]["arguments"], object_pairs_hook=unique) == previous["arguments"]
                 and result["role"] == "tool" and result["tool_call_id"] == call["id"]
                 and isinstance(json.loads(result["content"], object_pairs_hook=unique), dict))
+        if "expectedText" in script[i]:
+            require(json.loads(result["content"])["content"] == [
+                {"type": "text", "text": script[i]["expectedText"]}])
     item = script[turn]
     if "tool" in item:
         tool = item["tool"]
