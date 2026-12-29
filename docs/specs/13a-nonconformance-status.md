@@ -2470,7 +2470,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | CSI 1357 drain 903250ae | `/var/tmp/lk1357-drain.fQt26SeZ/CONTENTS.sha256` | `4a6cc4dd385a9f23df4368045a9487e7a10dfeafa9ae765970cd009f6d58f486` |
 | CSI 1365,1366,1369 903250ae | `/var/tmp/lk-r11-immediate.jAjUjqgj/CONTENTS.sha256` | `8f3ad6fe1e88706af517cf5320243c541eb07c1e31ef2704e0fc6ed4d7c09559` |
 
-### Checkpoint
+### Eleventh checkpoint
 
 **970 distinct litek8s candidates, 720 exclusions and 1,054 open cases.**
 The three new candidates are 1365, 1366 and 1369. Of 222 campaign
@@ -2490,6 +2490,154 @@ and 21 extended failures. Review accounts for 16 failures and 12 skips
 after 66 scope decisions on skipped P0 cases. No new credit for the
 snapshot or mock cases. The separate conformance gate remains unchanged.
 
-**Next run** checks 1357 and 1359 after assignment cleanup, then the
-remaining generic ephemeral groups. Recheck the Job failures in B19.
-Run 343 alone on idle Fedora. Reserve previous passes for final verification.
+## 2026-12-29 · Storage cleanup and Job failures
+
+All selections used unmodified Kubernetes v1.37.3, one worker and seed
+137003. The two exits in each row are the driver and `--check-live`.
+The Fedora fixtures used three isolated crun guests with 1 CPU and
+512 MiB each. The CSI guests used 48+8 GiB disks and a default CSI class.
+For both block and delayed filesystem runs a new image download failed
+checksum verification. Both used the cached image with the pinned digest.
+
+### Generic ephemeral block devices and delayed binding
+
+The [ephemeral suite](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/ephemeral.go#L183-L345)
+had 44 reference passes per ID. All eleven claims below had the exact
+Pod controller UID, a bound PV and a matching attachment and mount or
+device from the per-test driver. The block tests check device publication
+and omit filesystem visibility comparisons.
+
+| Build | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| `e67c45d9` | 1361, 1363, 1364 | One writable loop device on lk2, two devices in one Pod on lk3 and distinct devices in two Pods on lk1. All five released. | 0 / 0 |
+| `e67c45d9` | 1370, 1371, 1373, 1374 | Read-only and writable mounts, two volumes in one Pod and two independent claims on lk2. The second Pod could not see the first Pod's marker. | 0 / 0 |
+
+Workload objects drained without intervention. Three and four socket
+pathnames respectively remained inside the disposable guests until
+teardown. All owned processes and ports were released.
+
+### Snapshot cleanup after binding
+
+The [original snapshot attempts](#generic-ephemeral-snapshots) left
+Released volumes after the driver stopped. Repeated both policies on
+fresh E-CSI fixtures with the v8.2.0 CRDs and snapshot controller. The
+tests deployed hostpath v1.17.1 and snapshotter v8.6.0. All four claims
+had the expected Pod owner and real CSI mounts on lk3.
+
+| Build | ID | Observation | Exits |
+| --- | --- | --- | --- |
+| `f73e68af` | 1357 | Delete. Ready snapshot and matching restore source. The first drain scan found no remaining test objects or mounts in 1.266 s. | 0 / 0 |
+| `f73e68af` | 1359 | Retain. Content survived snapshot deletion until the test set Delete. The first scan found no objects or mounts across 33 mount namespaces in 1.242 s. | 0 / 0 |
+
+Both source and restore PVs, PVCs and attachments disappeared without
+forced deletion. Each run left one driver socket pathname inside the
+guest until teardown. Neither test compares the restored bytes.
+
+### Filesystem expansion and the block boundary
+
+| Build | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| `f73e68af` | 1362, 1367, 1372 | The API rejected the resize for 1362 at ephemeral.go:262. Both mounted filesystem cases passed with FileSystemResizeSuccessful and capacity changing from 1 to 1,025 MiB. | 1 / 1 |
+
+1362 reached a running Pod with a 1 MiB block device (7:0). Keep the
+filesystem guard. The hostpath v1.17.1 [controller](https://github.com/kubernetes-csi/csi-driver-host-path/blob/v1.17.1/pkg/hostpath/controllerserver.go#L717-L755)
+updates size metadata and the [node](https://github.com/kubernetes-csi/csi-driver-host-path/blob/v1.17.1/pkg/hostpath/nodeserver.go#L435-L484)
+checks the path. A larger reported capacity alone cannot establish
+device growth. All six claims, three PVs, three attachments, six
+namespaces, mounts and loops cleared. Three driver socket paths
+remained until teardown. Only 1367 and 1372 receive credit.
+
+### Job controller baseline
+
+Each [Job case](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/apps/job.go)
+had 44 reference passes. B19 ran these four IDs together. All four Jobs
+and eight Pods were deleted during cleanup.
+
+| Build | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| `903250ae` | 121, 133, 134, 139 | All failed. The built-in controller created two Pods for an external manager. Four indexed Pods lacked counts and failedIndexes was 0-1. Replacement overlapped deletion by 5.34 s. A suspended Job omitted ready for 900 s. | 1 / 1 |
+
+### Regression scope audit
+
+The 298 new decisions preserve every original outcome and record the
+requirement for reopening in the [scope ledger](../../compat/nonconformance-scope-v1.37.3.csv).
+
+- 38 cases require a GCE SCSI filesystem SSD. For 34, every one of 22
+  selected reports per ID recorded that exact skip. Four also need
+  SELinux. The guard exists in both v1.33.13 and v1.37.3.
+- 42 in-tree NFS and iSCSI combinations cannot reach the assertion
+  under the pinned driver capabilities or test pattern.
+- 91 cases require a registry plugin, user namespaces, active SELinux
+  or matching volume metrics and conflict detection. The 1331–1334
+  controls demonstrated recovery with SELinux inactive. Keep the
+  unlabeled negative control 1137 open.
+- Nine depend on a named kubelet process, its journal, kube-proxy or
+  KUBE-* firewall chains. In 559 the actual agent namespace passed all
+  five independent checks, but the upstream process lookup failed.
+- 71 need explicit opt-in support. The [pinned defaults](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/features/kube_features.go)
+  and local API and worker paths were checked for atomic volume UID
+  overrides, coordinated election, Workload and PodGroup APIs, DRA
+  resource accounting, pool status and optional node calls. The
+  unset-mode test 1001 remains open.
+- 47 require storage operations outside the documented profile. Four
+  expand raw devices (1250–1252 and 1362). Another 43 require local
+  block devices or formatting. Keep the negative controls 2025, 2026,
+  2064 and 2065 open.
+
+### Storage fixes and release assessment
+
+- `e67c45d9` breaks a deletion cycle reproduced with a foreground
+  finalizer during the ephemeral audit. After zero grace and CSI release,
+  the owning Pod no longer holds its generated claim. Explicit references
+  still protect storage. This was a focused reproduction, not an upstream
+  hang. Ship to avoid stuck cleanup. Moderate risk if release is premature.
+  All 65 targeted checks passed.
+- `0f663467` retires a pending CSI reservation once the exact assigned
+  Pod UID and claim UID are visible. Other reservations and the external
+  provisioner finalizer stay in place. Ship to avoid leaving volumes
+  behind after short-lived drivers stop. The extra write and earlier
+  reclaim carry moderate risk. All 191 targeted checks passed.
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `903250ae` | `08aafa9977848ed563b530ce945a26a3df20c564` | `8ab23390eef4b00d2cb23c698abf3296db678d5cd606a5c0b43821df94a9f82f` |
+| `e67c45d9` | `f8ae25f897085c9a90b2ac84554067c53e861318` | `cf5abc06d70611841e626865688f9851b9c1a5e5d6f063a6473d47c46d1c1b5c` |
+| `f73e68af` | `e4f5e7ce638701b45936a1340a1e8fcb2d0396fd` | `b3bc4a81b2817c4a2ee674129618ed8dfc3f07583a79af84f1f1358a516b833e` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| B19 121,133,134,139 903250ae | `/var/tmp/lkb19.GHmw54QI/CONTENTS.sha256` | `6398ecb3ed47ea3fd812e5147ad7d60708d1823190b3bc05f9b961463f39db06` |
+| PGO e67c45d9 | `/var/tmp/lk13a-e67c45d9.wVzgQ4EP/CONTENTS.sha256` | `fcfc51642b32c2a86bfe80232d65638b3db9367ec497022ae4ea3c86619f593b` |
+| CSI 1370,1371,1373,1374 e67c45d9 | `/var/tmp/lk13a-e67c45d9-late.HhsI9fx1/CONTENTS.sha256` | `9368fb7206f8956818ca7980cf978df8a008e3a755c674c3e4fd277a8f8ce8ba` |
+| CSI 1361,1363,1364 e67c45d9 | `/var/tmp/lk-r11-block.Q2CSPxUS/CONTENTS.sha256` | `60d8d1221ce6cc3f1db701ec9b3015a741e4c407c42138f2f28e77f76ae34b8c` |
+| PGO f73e68af | `/var/tmp/lk13a-f73e68af.p05JmxAh/CONTENTS.sha256` | `eb82c4dfc1474d4db8e5505d15327fb6ba203b92abe28eb21f387c72f1f0479b` |
+| CSI 1357 drain f73e68af | `/var/tmp/lk1357-f73.hDiN4C52/CONTENTS.sha256` | `9bf86e41ba463d35fcc6b9eccf6fa4bf30ad5cf2941d848177effdbbb3dae99b` |
+| CSI 1359 drain f73e68af | `/var/tmp/lk1359-f73.HBZCGUJK/CONTENTS.sha256` | `672974fe506390b1cf47c7b711fdd09b87def5740ecd3e736ae1a6b0c2ed6c4c` |
+| CSI 1362,1367,1372 f73e68af | `/var/tmp/lk-expand.Gemm03hT/CONTENTS.sha256` | `f2eb734180b76ea0cd89f654f8b4167da9c2d9c9b3c1be8fa958e76acbf2e44f` |
+
+### Checkpoint
+
+**981 distinct litek8s candidates, 1,018 exclusions and 745 open cases.**
+The new candidates are 1357, 1359, 1361, 1363–1364, 1367 and 1370–1374.
+Of 233 campaign passes, 113 overlap the 861 credited
+[historical passes](../../compat/NONCONFORMANCE.md).
+
+| Route | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 821 | 352 | 1,173 |
+| Extended | 160 | 155 | 315 |
+| Planned subtotal | 981 | 507 | 1,488 |
+| Review | 0 | 1,256 | 1,256 |
+
+The [scope review](#regression-candidates-and-scope) leaves 28 P0 failures
+and seven P0 skips open. Seven failures use bundled fixtures, 20 use
+extended fixtures and one remains in review with the seven skips.
+
+**Next run** checks the four B19 Jobs and B18 case 40. Reserve previous
+passes for final verification. Run 343 alone on idle Fedora.

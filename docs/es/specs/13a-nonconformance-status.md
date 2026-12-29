@@ -2646,7 +2646,7 @@ El SHA-256 del proceso auxiliar independiente fue
 | CSI 1357 drain 903250ae | `/var/tmp/lk1357-drain.fQt26SeZ/CONTENTS.sha256` | `4a6cc4dd385a9f23df4368045a9487e7a10dfeafa9ae765970cd009f6d58f486` |
 | CSI 1365,1366,1369 903250ae | `/var/tmp/lk-r11-immediate.jAjUjqgj/CONTENTS.sha256` | `8f3ad6fe1e88706af517cf5320243c541eb07c1e31ef2704e0fc6ed4d7c09559` |
 
-### Punto de control
+### Undécimo punto de control
 
 **970 candidatos distintos de litek8s, 720 exclusiones y 1054 casos abiertos.**
 Los tres nuevos son 1365, 1366 y 1369. De los 222 éxitos de la campaña,
@@ -2666,7 +2666,165 @@ La [revisión de alcance](#candidatos-de-regresión-y-alcance) deja abiertos
 de alcance sobre casos P0 omitidos. Las instantáneas y el simulador no
 suman éxitos. El control de conformidad independiente sigue sin cambios.
 
-La **siguiente ejecución** comprueba 1357 y 1359 tras limpiar las asignaciones
-y después los demás grupos efímeros genéricos. Revisar los fallos de Job en B19.
-Ejecutar 343 por separado con Fedora en reposo. Reservar los éxitos anteriores
-para la verificación final.
+## 2026-12-29 · Limpieza de almacenamiento y fallos de Jobs
+
+Cada selección usó Kubernetes v1.37.3 sin cambios, un proceso y la semilla
+137003. Los dos códigos de cada fila corresponden al ejecutor y a
+`--check-live`. En Fedora se usaron tres invitados aislados con crun,
+1 CPU y 512 MiB cada uno. Los invitados CSI tenían discos de 48+8 GiB y
+una clase CSI predeterminada. En las pruebas de bloque y de sistemas de
+archivos con vinculación tardía falló la verificación de la nueva imagen
+descargada. Se usó la copia en caché con el resumen fijado.
+
+### Dispositivos de bloque efímeros y vinculación tardía
+
+La [suite de volúmenes efímeros](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/ephemeral.go#L183-L345)
+registró 44 éxitos de referencia por ID. Las once solicitudes tenían el
+UID exacto del Pod controlador, un PV vinculado y la asociación y montaje
+o dispositivo del controlador de la prueba. Los casos de bloque comprueban
+la publicación del dispositivo y omiten la comparación de archivos visibles.
+
+| Versión | ID | Observación | Códigos |
+| --- | --- | --- | --- |
+| `e67c45d9` | 1361, 1363, 1364 | Un dispositivo de bucle de escritura en lk2, dos en un Pod en lk3 y dispositivos distintos en dos Pods en lk1. Se liberaron los cinco. | 0 / 0 |
+| `e67c45d9` | 1370, 1371, 1373, 1374 | Montajes de solo lectura y de escritura, dos volúmenes en un Pod y dos solicitudes independientes en lk2. El segundo Pod no vio el marcador del primero. | 0 / 0 |
+
+Los objetos se eliminaron sin intervención. Quedaron tres y cuatro rutas
+de sockets respectivamente hasta destruir los invitados desechables.
+Se liberaron todos los procesos y puertos de la prueba.
+
+### Limpieza de instantáneas tras la vinculación
+
+Los [intentos iniciales](#instantáneas-de-volúmenes-efímeros-genéricos)
+dejaron volúmenes Released tras detenerse el controlador. Se repitieron
+ambas políticas en entornos E-CSI nuevos con CRD y controlador de
+instantáneas v8.2.0. Las pruebas instalaron hostpath v1.17.1 y snapshotter
+v8.6.0. Las cuatro solicitudes tenían el Pod propietario correcto y montajes
+CSI reales en lk3.
+
+| Versión | ID | Observación | Códigos |
+| --- | --- | --- | --- |
+| `f73e68af` | 1357 | Delete. Instantánea lista y origen correcto de restauración. La primera comprobación no encontró objetos ni montajes de prueba en 1,266 s. | 0 / 0 |
+| `f73e68af` | 1359 | Retain. El contenido sobrevivió a la eliminación de la instantánea hasta cambiar a Delete. La primera comprobación no encontró objetos ni montajes en 33 espacios de nombres de montaje en 1,242 s. | 0 / 0 |
+
+Los PV, PVC y asociaciones de origen y restauración desaparecieron sin
+forzar la eliminación. En cada ejecución quedó una ruta de socket del
+controlador hasta destruir el invitado. Ninguna prueba compara los bytes
+restaurados.
+
+### Ampliación de sistemas de archivos y límite de bloques
+
+| Versión | IDs | Observación | Salidas |
+| --- | --- | --- | --- |
+| `f73e68af` | 1362, 1367, 1372 | El API rechazó la ampliación de 1362 en ephemeral.go:262. Ambos casos con sistema de archivos montado pasaron con FileSystemResizeSuccessful y capacidad de 1 a 1025 MiB. | 1 / 1 |
+
+1362 llegó a un Pod en ejecución con un dispositivo de bloques de 1 MiB
+(7:0). Se mantiene la restricción a sistemas de archivos. El
+[controlador](https://github.com/kubernetes-csi/csi-driver-host-path/blob/v1.17.1/pkg/hostpath/controllerserver.go#L717-L755)
+de hostpath v1.17.1 actualiza los metadatos de tamaño y el
+[nodo](https://github.com/kubernetes-csi/csi-driver-host-path/blob/v1.17.1/pkg/hostpath/nodeserver.go#L435-L484)
+comprueba la ruta. Una capacidad declarada mayor por sí sola no demuestra
+que el dispositivo haya crecido. Se liberaron los seis PVC, tres PV, tres
+adjuntos, seis espacios de nombres, montajes y dispositivos de bucle.
+Quedaron tres rutas de sockets hasta el desmontaje del entorno. Solo
+se acreditan 1367 y 1372.
+
+### Referencia del controlador de Jobs
+
+Cada [caso de Job](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/apps/job.go)
+registró 44 éxitos de referencia. B19 ejecutó los cuatro ID juntos.
+Se eliminaron los cuatro Jobs y los ocho Pods durante la limpieza.
+
+| Versión | ID | Observación | Códigos |
+| --- | --- | --- | --- |
+| `903250ae` | 121, 133, 134, 139 | Fallaron los cuatro. El controlador integrado creó dos Pods para un gestor externo. Cuatro Pods indexados carecían de contadores y failedIndexes era 0-1. El reemplazo se solapó con la eliminación durante 5,34 s. Un Job suspendido omitió ready durante 900 s. | 1 / 1 |
+
+### Auditoría del alcance de regresión
+
+Las 298 decisiones nuevas conservan los resultados originales y anotan
+el requisito de reapertura en el [registro de alcance](../../../compat/nonconformance-scope-v1.37.3.csv).
+
+- 38 casos necesitan un SSD SCSI de GCE con sistema de archivos. Para 34,
+  los 22 informes seleccionados por ID registraron esa omisión exacta.
+  Cuatro también requieren SELinux. La condición existe en v1.33.13 y v1.37.3.
+- 42 combinaciones de NFS e iSCSI integrados no alcanzan la comprobación
+  por las capacidades del controlador o el patrón de la prueba.
+- 91 casos requieren un complemento de registro, espacios de nombres de
+  usuario, SELinux activo o métricas de volúmenes y detección de conflictos.
+  Los controles 1331–1334 demostraron recuperación con SELinux inactivo.
+  El control negativo sin etiqueta 1137 sigue abierto.
+- Nueve dependen del proceso kubelet por nombre, su diario, kube-proxy
+  o las cadenas KUBE-* del cortafuegos. En 559 pasaron las cinco
+  comprobaciones independientes en el espacio de nombres del agente real,
+  pero falló la búsqueda del proceso original.
+- 71 necesitan funciones opcionales. Se revisaron los [valores predeterminados](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/features/kube_features.go)
+  y las rutas locales del API y del agente para UID de archivos de volúmenes
+  atómicos, elección coordinada, API de Workload y PodGroup, contabilidad
+  de recursos DRA, estado de grupos y llamadas opcionales al nodo. El
+  control 1001 sin modo explícito sigue abierto.
+- 47 necesitan operaciones de almacenamiento fuera del perfil documentado.
+  Cuatro amplían dispositivos de bloques (1250–1252 y 1362). Los otros 43
+  requieren dispositivos de bloques locales o formateo. Siguen abiertos
+  los controles negativos 2025, 2026, 2064 y 2065.
+
+### Correcciones de almacenamiento y evaluación para publicación
+
+- `e67c45d9` rompe un ciclo de eliminación reproducido con un finalizador
+  en primer plano durante la auditoría de volúmenes efímeros. Sin plazo de
+  gracia y tras liberar CSI, el Pod propietario deja de retener la solicitud
+  generada. Las referencias explícitas siguen protegiendo el almacenamiento.
+  El bloqueo se reprodujo en una prueba específica. Se recomienda publicar
+  para evitar limpiezas bloqueadas. Riesgo moderado si se libera antes de
+  tiempo. Pasaron las 65 comprobaciones específicas.
+- `0f663467` retira una reserva CSI pendiente cuando aparecen los UID
+  exactos del Pod asignado y de la solicitud. Conserva las demás reservas
+  y el finalizador del aprovisionador externo. Se recomienda publicar para
+  evitar volúmenes abandonados al detener controladores temporales. La
+  escritura adicional y la recuperación anticipada conllevan riesgo moderado.
+  Pasaron las 191 comprobaciones específicas.
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `903250ae` | `08aafa9977848ed563b530ce945a26a3df20c564` | `8ab23390eef4b00d2cb23c698abf3296db678d5cd606a5c0b43821df94a9f82f` |
+| `e67c45d9` | `f8ae25f897085c9a90b2ac84554067c53e861318` | `cf5abc06d70611841e626865688f9851b9c1a5e5d6f063a6473d47c46d1c1b5c` |
+| `f73e68af` | `e4f5e7ce638701b45936a1340a1e8fcb2d0396fd` | `b3bc4a81b2817c4a2ee674129618ed8dfc3f07583a79af84f1f1358a516b833e` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| B19 121,133,134,139 903250ae | `/var/tmp/lkb19.GHmw54QI/CONTENTS.sha256` | `6398ecb3ed47ea3fd812e5147ad7d60708d1823190b3bc05f9b961463f39db06` |
+| PGO e67c45d9 | `/var/tmp/lk13a-e67c45d9.wVzgQ4EP/CONTENTS.sha256` | `fcfc51642b32c2a86bfe80232d65638b3db9367ec497022ae4ea3c86619f593b` |
+| CSI 1370,1371,1373,1374 e67c45d9 | `/var/tmp/lk13a-e67c45d9-late.HhsI9fx1/CONTENTS.sha256` | `9368fb7206f8956818ca7980cf978df8a008e3a755c674c3e4fd277a8f8ce8ba` |
+| CSI 1361,1363,1364 e67c45d9 | `/var/tmp/lk-r11-block.Q2CSPxUS/CONTENTS.sha256` | `60d8d1221ce6cc3f1db701ec9b3015a741e4c407c42138f2f28e77f76ae34b8c` |
+| PGO f73e68af | `/var/tmp/lk13a-f73e68af.p05JmxAh/CONTENTS.sha256` | `eb82c4dfc1474d4db8e5505d15327fb6ba203b92abe28eb21f387c72f1f0479b` |
+| CSI 1357 drain f73e68af | `/var/tmp/lk1357-f73.hDiN4C52/CONTENTS.sha256` | `9bf86e41ba463d35fcc6b9eccf6fa4bf30ad5cf2941d848177effdbbb3dae99b` |
+| CSI 1359 drain f73e68af | `/var/tmp/lk1359-f73.HBZCGUJK/CONTENTS.sha256` | `672974fe506390b1cf47c7b711fdd09b87def5740ecd3e736ae1a6b0c2ed6c4c` |
+| CSI 1362,1367,1372 f73e68af | `/var/tmp/lk-expand.Gemm03hT/CONTENTS.sha256` | `f2eb734180b76ea0cd89f654f8b4167da9c2d9c9b3c1be8fa958e76acbf2e44f` |
+
+### Punto de control
+
+**981 candidatos distintos de litek8s, 1018 exclusiones y 745 casos abiertos.**
+Los nuevos candidatos son 1357, 1359, 1361, 1363–1364, 1367 y 1370–1374.
+De los 233 éxitos de la campaña, 113 coinciden con los 861
+[éxitos históricos](../../../compat/NONCONFORMANCE.md) acreditados.
+
+| Ruta | Con éxito | Sin éxito | Total |
+| --- | ---: | ---: | ---: |
+| Integrado | 821 | 352 | 1173 |
+| Ampliado | 160 | 155 | 315 |
+| Subtotal planificado | 981 | 507 | 1488 |
+| Revisión | 0 | 1256 | 1256 |
+
+La [revisión de alcance](#candidatos-de-regresión-y-alcance) deja abiertos
+28 fallos P0 y siete omisiones P0. Siete fallos usan entornos integrados,
+20 usan entornos ampliados y uno sigue en revisión con las siete omisiones.
+
+La **siguiente ejecución** comprueba los cuatro Job de B19 y el caso 40 de B18.
+Reservar los éxitos anteriores para la verificación final. Ejecutar 343 por
+separado con Fedora en reposo.
