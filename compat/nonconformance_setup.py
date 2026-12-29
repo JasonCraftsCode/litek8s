@@ -144,6 +144,11 @@ def requirements(row):
         if i == 1536:
             # empty_dir.go passes nil to createEmptyDirModePod for the default control.
             return "bundled", "", "Check mode 0777 on Linux with emptyDir.mode omitted. Explicit modes require feature support."
+        if i in (2064, 2065):
+            # Neither consumer mounts the loop device as a filesystem.
+            return ("fixture", "Disposable loop device",
+                    "Require a Bound local Filesystem claim. Prove a volumeDevices mode mismatch or a Running "
+                    "consumer with no references and no device or mount artifacts. Never format the loop device.")
         if i in (2328, 2391):
             # volumemode.go creates only a claim. An idle provisioner also leaves it Pending.
             return ("extension", "External NFS provisioner",

@@ -67,6 +67,8 @@ def selection_fixture(row):
     # the unsupported source, and their fixture prerequisites can differ.
     if row["profile"] == "unsupported":
         control = setup.annotate(row)
+        if control["setup"] == "fixture" and control["extensions"] == "Disposable loop device":
+            return "local-loop-control"
         if control["setup"] == "bundled":
             return "default-control"
         if control["setup"] == "extension" and control["extensions"] == "External NFS provisioner":

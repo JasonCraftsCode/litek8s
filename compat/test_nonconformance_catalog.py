@@ -37,6 +37,21 @@ class DeploymentTests(unittest.TestCase):
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 catalog.main()
 
+    def test_local_loop_controls_require_a_bound_filesystem_claim(self):
+        rows = self.query("--ids", "2025,2026,2064,2065")
+        focus = io.StringIO()
+        with patch("sys.argv", ["catalog", "--focus", "--ids", "2064,2065"]), contextlib.redirect_stdout(focus):
+            catalog.main()
+        self.assertEqual({i for i, r in rows.items() if re.search(focus.getvalue().strip(), r["spec"])},
+                         {2064, 2065})
+        for i in (2064, 2065):
+            self.assertEqual(rows[i]["assessed_outcome"], "incompatible")
+            self.assertEqual(rows[i]["setup"], "fixture")
+        for ids in ("2025", "2026", "2064,1536", "2065,2328"):
+            with self.subTest(ids=ids), patch("sys.argv", ["catalog", "--focus", "--ids", ids]), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                catalog.main()
+
     def test_full_inventory_and_bundled_evidence(self):
         rows = self.query()
         self.assertEqual(set(rows), set(range(2744)))
