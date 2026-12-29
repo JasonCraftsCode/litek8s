@@ -1687,7 +1687,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | `ef019683` 930 | `/var/tmp/lk13a-ef019683.9Cd7b4qq/CONTENTS.sha256` | `232cc74ea0e69fd87c995ea55e5371b073e61e2f9ef1695b3bf76f2dbfc727bd` |
 | B06 · 343 | `/var/tmp/lk13a-b06final.PgZbI6m9/CONTENTS.sha256` | `24dcd3c935a7fb1b6875a108184080c9e654ede5384021a9b874420007df5a29` |
 
-### Checkpoint
+### Seventh checkpoint
 
 **942 distinct cases have passed across litek8s revisions.** This round
 added 20 previously failing P0 cases. Of 194 campaign passes, 113 overlap
@@ -1708,8 +1708,192 @@ The 16 storage passes ran on `a7741550`, the three UDP passes on
 `ea638305` and only 930 on `ef019683`. **2,743 cases remain unverified
 on the last build.** No skips or exclusions have been accepted for release.
 
-**Next run** is 343 alone when Fedora is idle. Otherwise check group
-ownership on local volumes in 2618–2620 and 2604–2606. Keep 303 and 308
-with the unresolved UDP NodePorts. Revisit 448 alongside the Local
-policy checks. Defer prior passes, full runs and the separate 462-case
-conformance gate to final verification.
+## 2026-12-29 · Local volumes, default classes and AppArmor
+
+Each selection used v1.37.3, seed 137003 and one worker. The exit codes
+are for the driver and `--check-live`. Stock kubeadm runs are controls.
+B06 stopped at the idle check with exit 2 due to CPU pressure and
+desktop activity on Fedora. Case 343 did not start.
+
+### Storage comparisons
+
+| Build | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| `ef019683` | 2618–2620 | All first Pods ran on bound volumes. Bind-mounted directories kept GID 0 instead of 1234. | 1 / 1 |
+| `ef019683` | 2604–2606 | The same failure on formatted ext4 loop devices. Neither group reached the second Pod checks. | 1 / 1 |
+| `ef019683` | 2618 | Alone on lk2, the source and Pod mount had identical device and inode, mode 0755 and GID 0. | 1 / 1 |
+| Stock v1.37.3 | 2618–2620 | Mode 2775. The next user got 4321 after deletion. The single and overlapping users got 1234. | 0 / 0 |
+| Stock v1.37.3 | 2604–2606 | The same group transitions on ext4, mode 2777. | 0 / 0 |
+| `ef019683` | 2674 | With no default, the PVC stayed at revision 165 through 39 samples after the new default appeared at 166. Timed out at 120 seconds. | 1 / 1 |
+| Stock v1.37.3 | 2674 | The PVC acquired `test-default-sc` after about eight seconds. Both serial fixtures restored the original default and set its beta annotation. | 0 / 0 |
+| `ef019683` | 1893, 1914 | Both init containers exited 0. The dangling subPath prevented workload startup with `CreateContainerConfigError`. The outside parent directory was not monitored directly. | 0 / 0 |
+
+### Targeted retests and additional controls
+
+| Build | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| `22b2ee52` | 2674 | The same PVC went from Pending without a class at revision 161 to assigned at 163, immediately after the default appeared at 162. Cleanup restored local-path. | 0 / 0 |
+| `ef019683` | 502 | The Ubuntu kernels supported AppArmor. The profile loaded in enforce mode, but only the annotation survived on the Pod. The forbidden write succeeded. | 1 / 1 |
+| Stock v1.37.3 | 502 | The annotation and matching Localhost container profile were both present. Enforcement passed. | 0 / 0 |
+| `ef019683` | 1349 | The test driver staged and published the unused claim read-write on lk2. The Pod requested neither a mount nor a device. Empty CSI directories remained until teardown. | 1 / 1 |
+| Stock v1.37.3 | 1349 | The claim bound and attached. Three samples of the running Pod showed no publication directory, mount or device. The plugin socket remained until guest teardown. | 0 / 0 |
+| `b1bcee6d` | 2618–2620 | Bind-mounted directories. | 0 / 0 |
+| `b1bcee6d` | 2604–2606 | Formatted loop devices on ext4. | 0 / 0 |
+| `b1bcee6d` | 2639–2641 | Plain directories. | 0 / 0 |
+| `b1bcee6d` | 2632–2634 | Directory symlinks. | 0 / 0 |
+| `b1bcee6d` | 2625–2627 | Bind mounts of directory symlink targets. | 0 / 0 |
+| `b1bcee6d` | 2653–2655 | tmpfs. | 0 / 0 |
+| `767e238d` | 502 | The annotation became a container Localhost profile. The process profile matched, the forbidden write failed and the allowed write succeeded. No separate denial audit entry appeared. | 0 / 0 |
+| `767e238d` | 1349 | Ready on lk3. The volume attached but there were zero stage or publish calls and no mount or device in five samples. | 0 / 0 |
+
+On all six local volume types one Pod got GID 1234, two simultaneous
+Pods shared the same inode with GID 1234 and the next Pod after deletion
+got 4321. All 18 PV/PVC pairs bound and were removed. Between the second
+and third selections the private mirror and LAN hub stopped. The runner
+restored both and verified cluster UID, guest hashes and readiness before
+continuing. No live test was interrupted.
+
+The 502 comparisons used Ubuntu guests with AppArmor enabled and the
+`1d4a5fc9` runner option. The 1349 litek8s fixture used the 48 GiB
+CSI profile with the repository default on lk2 and a separate upstream
+test driver. The stock comparison only needed the upstream driver.
+
+### CSI mount group verification
+
+| Build | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| Stock v1.37.3 | 1124 | The driver advertised the capability. Both requests contained the Pod GID 10284. | 0 / 0 |
+| Stock v1.37.3 | 1123 | The driver lacked the capability. Neither request included the Pod GID 2036. | 0 / 0 |
+| `b1bcee6d` | 1124 | All nine replies advertised support. All 146 stage and 146 publish requests omitted GID 12132. No mount appeared in 1,829 samples. The Pod timed out at 300 seconds. | 1 / 1 |
+| `9b7aa232` | 1124 | All 146 stage and publish pairs carried GID 8840. No mount appeared. The Pod remained Pending for 300 seconds. | 1 / 1 |
+| `9b7aa232` | 1123 | Without capability support all 147 pairs omitted GID 8850. No mount appeared. The same timeout occurred. | 1 / 1 |
+
+Both stock Pods reached Running with **no CSI mount** in 635 mount
+samples across both tests. Both exited 137 during deletion without
+a guest OOM. On litek8s the mock proxy required an empty root-owned
+`/var/lib/kubelet/pods` directory on the disposable guests. The original
+passive observer decoded the wrong direction for capability fields.
+The corrected capture confirmed 97 pairs and the baseline Ginkgo and
+JUnit records agreed on all 383 RPCs.
+On the retest the observer direction was also corrected. Upstream logs
+confirmed every request, and both fixtures cleaned up successfully.
+
+The [upstream assertion](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_fsgroup_mount.go#L53-L82)
+waits for Running before inspecting the group. The [mock](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/drivers/csi-test/mock/service/node.go#L200-L234)
+records the path. Accepting the empty directory as the volume could
+send application writes to the wrong storage. Keep the mount requirement
+and retest with a driver that exposes a real mount.
+
+### Release assessment for storage and AppArmor
+
+- `22b2ee52` [assigns the new default](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/controller/volume/persistentvolume/pv_controller.go#L965-L1001) to waiting claims. Ship to avoid indefinite waits. A class change scans claims and can start provisioning. Explicit choices including `""`, existing bindings and reservations stay intact.
+- `b1bcee6d` applies [first-mount ownership](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/local/local.go#L553-L628) on writable static local filesystems. Ship for non-root access. This has the highest risk because permissions persist and walking a large directory delays startup. Use trusted, dedicated [volume roots](../local-volumes.md). The walk skips descendant symlinks, nested mounts and multiply linked files. Active consumers share the same initialization by device and inode.
+- `1d4a5fc9` adds an explicit node distribution to the runner. Select `--node-os-distro=ubuntu` only after checking the guests. The [upstream guard](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/framework/skipper/skipper.go#L203-L209) skips Debian, the default. Ship for reproducibility with low risk. Existing invocations keep their defaults.
+- `4b935fb6` [copies valid annotations](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/registry/core/pod/strategy.go#L973-L1031) into the container profile at creation. Ship because a requested restriction was lost. Moderate risk for conflicting fields, invalid annotations and nodes without the named profile. Changing Pod metadata later does not change confinement.
+- `767e238d` [skips unused claims](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/kubelet/volumemanager/populator/desired_state_of_world_populator.go#L286-L300) before lookup. Ship to avoid unnecessary publication. The main risk is a later consumer. Mount and device requests from init, regular and ephemeral containers still trigger preparation.
+- `9b7aa232` sends the Pod group in CSI [stage](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/csi/csi_attacher.go#L366-L384) and [publish](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/csi/csi_mounter.go#L251-L262) requests for filesystem drivers advertising `VOLUME_MOUNT_GROUP`. Ship for group access. Incorrect capability advertisements and different groups sharing a stage pose moderate risk. Keep [mount verification](../../src/kube/agent/csi/subpath.rs#L37-L61) and the [documented limits](../kubernetes-integrations.md) for other drivers.
+
+All 423 distinct focused Rust tests passed together on `9b7aa232`.
+The 26 Python runner tests also passed. Linux musl passed six focused
+storage tests on `b1bcee6d` and all 11 selected tests on `9b7aa232`.
+The Unix socket test captured both CSI requests, including
+explicit GID zero and omission when the group or capability was absent.
+
+### Independent local ownership control
+
+On `b1bcee6d`, five Pods used one static ext4 PV on lk2 with crun.
+UID 20000 with supplementary GID 1234 initially lacked access. With
+the writable claim, root and directory modes changed from 0700 to
+2770 and a file from 0600 to 0660. The process read and modified it
+and created a file owned by 20000:1234. An external symlink target,
+a multiply linked file and a nested bind mount retained their original
+ownership, modes and data.
+
+A second live Pod requesting 4321 left 1234 in place. A read-only
+claim preserved ownership and denied writes. With a matching root,
+`OnRootMismatch` left a child at 0:3210 mode 0600. `Always` changed
+it to 0:1234 mode 0660. Inventory and teardown passed. This control
+adds no catalog credit.
+
+### Storage skip review
+
+The 59 H04 P0 skips were checked against v1.37.3 and the
+[in-tree](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/drivers/in_tree.go#L438-L1308) and [CSI](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/drivers/csi.go#L152-L175) driver capabilities. Keep all 59
+in review. This source check adds no executions, passes or release waivers.
+
+| IDs | Test | Reason |
+| --- | --- | --- |
+| 1877, 1888, 1899, 1910, 1920, 1931 | [subpath.go](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/subpath.go#L408-L440) | No read-only inline source in the emptyDir or hostPath drivers. |
+| 2094–2097, 2131–2134, 2168–2171, 2205–2208, 2242–2245, 2318–2321 | [multivolume.go](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/multivolume.go#L141-L270) | The suite routes mixed modes to the block pattern and excludes pre-provisioned volumes from the remaining pairs. |
+| 2101, 2102, 2138, 2139, 2175, 2176, 2212, 2213, 2249, 2250, 2325, 2326 | [multivolume.go](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/multivolume.go#L325-L382) | The in-tree local driver lacks clone and snapshot support. |
+| 1256, 1258, 1336–1338 | [multivolume.go](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/multivolume.go#L170-L270) | CSI hostpath is single-node. The two mixed filesystem variants defer to block tests. |
+| 1266, 1291 | [provisioning.go](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/provisioning.go#L480-L492) | Block mode or resizing from a snapshot is excluded. |
+| 1272, 1297 | [provisioning.go](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/provisioning.go#L244-L253) | The driver does not offer ReadOnlyMany. |
+| 1344 | [multivolume.go](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/multivolume.go#L325-L334) | The filesystem pattern leaves SnapshotType empty. |
+| 1351, 1354, 1356, 1358, 1376, 1378 | [snapshottable.go](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/snapshottable.go#L153-L255) | Each snapshot pattern targets the opposite persistent or ephemeral variant. |
+| 1360 | [ephemeral.go](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/ephemeral.go#L183-L186) | The read-only test excludes raw block. |
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `ef019683` | `5c48b45be109283a9f041cceb97792b3622fdf16` | `2ba0638ec6458888abc9a78e0ce83dc21fb786167f9b97a83139ede8c0904370` |
+| `22b2ee52` | `4bd687f64b37faecc7362067d27bec19f4540fee` | `7d7aa3ce6ebd2eccf967f7a54a1622191145cf4dd56b9a0feefe82dd1b9fba6e` |
+| `b1bcee6d` | `09244017cc00302460767c8623cfa955dfe098d7` | `9a2e05f20548f3ca299f899d390882f51a0fa54bb6fc529be0906f0c9fa5758b` |
+| `767e238d` | `c8668078319f49c4f388fdca3a7b588de4ad275b` | `adfffcdfa0656158b2bbecf43a0dd1216c97813b4ede2af60317d236df718396` |
+| `9b7aa232` | `e258fe2f05d4b012539f2032a79410aa2236adb6` | `5d04c205a5afc47b8701122f57029250bf810e09acc89d0c93ea9efc854e78fb` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| `ef019683` 2618–2620, 2604–2606, B06 | `/var/tmp/lk13a-r7.1aggZASd/CONTENTS.sha256` | `01e496bc81fc6da042b51ae5f59795292f49d6d0cda755178b1aa229e1d36d68` |
+| `ef019683` 2618 | `/var/tmp/lk13a-2618.raY67Fd4/CONTENTS.sha256` | `2f259fee5deefcf58382b8ce9e0fc744d7d6402f7d51c56be35519ac70cd7f97` |
+| `ef019683` 2674 | `/var/tmp/lk13a-b55-ef019683.GxA0Jaty/CONTENTS.sha256` | `4f8f393ae045c03ece2c3d36543a6744e6c7afd8fee477aa0a594f5afb5cf1f0` |
+| `ef019683` 1893, 1914 | `/var/tmp/lk13a-subpath.WP0i6ZVB/CONTENTS.sha256` | `47857abe1d703360940b45fb50cbf42dab8f7cf0fe998b731b4c9f8a2f428059` |
+| `ef019683` 502 | `/var/tmp/lk13a-502.PYi4MgCd/CONTENTS.sha256` | `23c37fc54e07bc8e8b741ee26fbbb77e95a3017bb48ce6bc729bd18321acfee7` |
+| `ef019683` 1349 | `/var/tmp/lk-e03.ASDMxu1e/CONTENTS.sha256` | `059c114e3046cce40a01dee41ef778424946e3e9fe8ae0e71f08c54b8b728680` |
+| Stock 2618–2620, 2604–2606 | `/var/tmp/lk-stock-fs.jnSw4m11/evidence/SHA256SUMS` | `700c80a060176e0015c48d2b35c8de0d2f899b1bfcc95fd547aa5176874968ec` |
+| Stock 2674 | `/var/tmp/lk-stock-sc.837mLapn/evidence/SHA256SUMS` | `402c3b52a123889bac75dbb4eff1fe188c00f3d60b8af410d45195f9c671997b` |
+| `22b2ee52` 2674 | `/var/tmp/lk13a-22b2ee52.CMm8zT2T/CONTENTS.sha256` | `f79ed5d3f9697a3516053a2dc3b3efe6e8f6cad0cbc29c3401be78b9d5e645a5` |
+| `b1bcee6d` Linux | `/var/tmp/lk-r7-unit.r4MhG2h1/evidence/SHA256SUMS` | `6b70644a05db5f29df9f649cd479d2b92e9751a82ceba1dc1630972fa8421a18` |
+| Stock 502, 1349 | `/var/tmp/lk-stock-502-1349.43gfoahd/evidence/SHA256SUMS` | `8e3e5f76e3a66a3d093d946788f519a643494fa2878eb6a18a98e626a473517b` |
+| `b1bcee6d` B17, B18 | `/var/tmp/lk13a-b1bcee6d.CVf3YBlv/CONTENTS.sha256` | `909b1798dbc3e877f5fdbc4a120d0eae68853aa02a23c7f46a253d0266c7919f` |
+| `767e238d` 502 | `/var/tmp/lk13a-767e238d.dR7LZqjR/CONTENTS.sha256` | `2a362dfc6e182d5e8505f8e6cdc8802d58d3d211a513a4ebd9461d628cbe4a8e` |
+| Stock 1124, 1123 | `/var/tmp/lk-stock-e09.tnLZJWgJ/evidence/SHA256SUMS` | `5dc3c886dec5af7149009546ec9c59656f42ef0ba17827ffdf64c29d13138990` |
+| `b1bcee6d` 1124 | `/var/tmp/lk13a-e09-b1bcee6d.VO4qzF5K/CONTENTS.sha256` | `70520671dd8994f862030fd6e519b85dc3498e0b5d8cee6bdc78e06bd316714b` |
+| `9b7aa232` Linux | `/var/tmp/lk-9b7aa232-unit.Z9p8UEpI/evidence/SHA256SUMS` | `975733812f56188f10fb0a7d616dae7fab2fd6237d8866477c732924021775ab` |
+| `767e238d` 1349 | `/var/tmp/lk13a-e03-767e238d.kc5v9Z20/CONTENTS.sha256` | `d8165fa9de99c410af09849982e493ccb55b3190e6487016ace1a345584d22bb` |
+| `b1bcee6d` ext4 | `/var/tmp/lk13a-owner-b1bcee6d.UPoA1pzB/CONTENTS.sha256` | `70b4340e4621b8c64f525460e33cca6ea3ebc38fb68389a64c85b83f5d4ff6dd` |
+| `9b7aa232` 1124, 1123 | `/var/tmp/lk13a-9b7aa232.SJXxwyzm/CONTENTS.sha256` | `c21cd294c78b39321d859256f9fca7d317c3d09479b72ecdb94bbc90420b9f5b` |
+
+### Checkpoint
+
+**965 distinct cases have passed across litek8s revisions.** This round
+added 23 previously failing P0 cases. Of 217 campaign passes, 113 overlap
+the 861 credited [historical passes](../../compat/NONCONFORMANCE.md).
+
+| Scope | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 821 | 352 | 1,173 |
+| Extended | 144 | 155 | 299 |
+| Planned subtotal | 965 | 507 | 1,472 |
+| Review | 0 | 1,272 | 1,272 |
+
+The planned P0 queue has 33 failures without a pass, 12 bundled and 21
+extended. No planned P0 skips remain without a pass. Review has 18 P0
+failures and 78 P0 skips. No release exclusions have been accepted.
+
+This round verified two new passes on `ef019683`, one on `22b2ee52`,
+18 on `b1bcee6d` and two on `767e238d`. These are cumulative results.
+Only 1124 and 1123 ran on `9b7aa232`. Both failed, leaving 2,742 cases
+unverified on that build.
+
+**Next run** is 343 alone on idle Fedora. Otherwise start with the
+E09 attachment checks 1177 and 1178. Capture driver registration,
+VolumeAttachment state and actual mounts before attributing a startup
+failure to attachment policy. Keep UDP NodePorts 303 and 308 and the
+Local policy comparison for 448 open. Defer previous passes, the full
+inventory and the separate 462-case conformance gate to final verification.

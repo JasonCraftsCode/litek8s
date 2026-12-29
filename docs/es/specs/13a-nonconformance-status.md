@@ -1796,7 +1796,7 @@ El SHA-256 del proceso auxiliar independiente fue
 | `ef019683` 930 | `/var/tmp/lk13a-ef019683.9Cd7b4qq/CONTENTS.sha256` | `232cc74ea0e69fd87c995ea55e5371b073e61e2f9ef1695b3bf76f2dbfc727bd` |
 | B06 · 343 | `/var/tmp/lk13a-b06final.PgZbI6m9/CONTENTS.sha256` | `24dcd3c935a7fb1b6875a108184080c9e654ede5384021a9b874420007df5a29` |
 
-### Punto de control
+### Séptimo punto de control
 
 **942 casos distintos han pasado entre revisiones de litek8s.** Esta
 ronda añadió 20 casos P0 con fallos anteriores. De los 194 éxitos de la
@@ -1819,9 +1819,206 @@ de UDP a `ea638305` y solo 930 a `ef019683`. **Quedan 2743 casos sin
 verificar en la última compilación.** No se han aceptado omisiones
 ni exclusiones para la publicación.
 
+## 2026-12-29 · Volúmenes locales, clases predeterminadas y AppArmor
+
+Cada selección usó v1.37.3, semilla 137003 y un solo trabajador. Los
+códigos corresponden al controlador de pruebas y a `--check-live`.
+Las ejecuciones de kubeadm estándar sirven de control. B06 se detuvo
+con código 2 por presión de CPU y actividad de escritorio en Fedora.
+El caso 343 no llegó a iniciarse.
+
+### Comparaciones de almacenamiento
+
+| Compilación | Casos | Observación | Códigos |
+| --- | --- | --- | --- |
+| `ef019683` | 2618–2620 | Todos los primeros Pods arrancaron con volúmenes enlazados. Los directorios con montaje bind conservaron el GID 0 en vez de 1234. | 1 / 1 |
+| `ef019683` | 2604–2606 | Mismo fallo en dispositivos de bucle con formato ext4. Ningún grupo llegó a las comprobaciones del segundo Pod. | 1 / 1 |
+| `ef019683` | 2618 | Aislado en lk2, el origen y el montaje del Pod tenían el mismo dispositivo e inodo, modo 0755 y GID 0. | 1 / 1 |
+| Estándar v1.37.3 | 2618–2620 | Modo 2775. Tras la eliminación, el siguiente usuario obtuvo 4321. El usuario único y los simultáneos obtuvieron 1234. | 0 / 0 |
+| Estándar v1.37.3 | 2604–2606 | Las mismas transiciones de grupo en ext4, modo 2777. | 0 / 0 |
+| `ef019683` | 2674 | Sin clase predeterminada, el PVC siguió en la revisión 165 en 39 muestras tras aparecer la nueva clase en 166. Agotó los 120 segundos. | 1 / 1 |
+| Estándar v1.37.3 | 2674 | El PVC recibió `test-default-sc` en unos ocho segundos. Ambos entornos en serie restauraron la clase predeterminada original y añadieron su anotación beta. | 0 / 0 |
+| `ef019683` | 1893, 1914 | Los contenedores de inicio terminaron con código 0. El enlace roto de subPath impidió el arranque de las cargas con `CreateContainerConfigError`. El directorio padre externo no se supervisó directamente. | 0 / 0 |
+
+### Repeticiones específicas y controles adicionales
+
+| Compilación | Casos | Observación | Códigos |
+| --- | --- | --- | --- |
+| `22b2ee52` | 2674 | El mismo PVC pasó de Pending sin clase en la revisión 161 a tener clase en 163, justo después de aparecer la predeterminada en 162. La limpieza restauró local-path. | 0 / 0 |
+| `ef019683` | 502 | Los núcleos de Ubuntu admitían AppArmor. El perfil se cargó en modo obligatorio, pero el Pod solo conservó la anotación. La escritura prohibida tuvo éxito. | 1 / 1 |
+| Estándar v1.37.3 | 502 | Tanto la anotación como el perfil Localhost correspondiente estaban presentes en el contenedor del Pod. La comprobación de aplicación pasó. | 0 / 0 |
+| `ef019683` | 1349 | El controlador de prueba preparó y publicó la solicitud sin uso en modo lectura y escritura en lk2. El Pod no solicitó montaje ni dispositivo. Quedaron directorios CSI vacíos hasta el desmontaje del entorno. | 1 / 1 |
+| Estándar v1.37.3 | 1349 | La solicitud se enlazó y el volumen se conectó. Tres muestras del Pod en ejecución confirmaron la ausencia de directorio de publicación, montaje y dispositivo. El socket del complemento persistió hasta destruir el huésped. | 0 / 0 |
+| `b1bcee6d` | 2618–2620 | Directorios con montaje bind. | 0 / 0 |
+| `b1bcee6d` | 2604–2606 | Dispositivos de bucle con formato ext4. | 0 / 0 |
+| `b1bcee6d` | 2639–2641 | Directorios simples. | 0 / 0 |
+| `b1bcee6d` | 2632–2634 | Enlaces simbólicos a directorios. | 0 / 0 |
+| `b1bcee6d` | 2625–2627 | Montajes bind de destinos de enlaces simbólicos a directorios. | 0 / 0 |
+| `b1bcee6d` | 2653–2655 | tmpfs. | 0 / 0 |
+| `767e238d` | 502 | La anotación se tradujo en un perfil Localhost del contenedor. El perfil del proceso coincidió, la escritura prohibida falló y la permitida se completó. No hubo una entrada de auditoría separada de denegación. | 0 / 0 |
+| `767e238d` | 1349 | El Pod quedó listo en lk3. El volumen se conectó, sin llamadas de preparación ni publicación y sin montaje ni dispositivo en cinco muestras. | 0 / 0 |
+
+Para los seis tipos de volumen local, un Pod obtuvo el GID 1234, dos
+Pods simultáneos compartieron el mismo inodo con GID 1234 y el siguiente
+Pod tras la eliminación obtuvo 4321. Se enlazaron y eliminaron los 18
+pares PV/PVC. Entre la segunda y la tercera selección se detuvieron la
+réplica privada del registro y el concentrador de red. Se restauraron
+ambos y se verificaron el UID del clúster, los hashes de los huéspedes
+y su disponibilidad antes de continuar. Ninguna prueba se interrumpió.
+
+Las comparaciones de 502 usaron huéspedes Ubuntu con AppArmor activo y
+la opción del ejecutor de `1d4a5fc9`. En 1349 litek8s usó el perfil CSI
+con 48 GiB, el controlador predeterminado del repositorio en lk2 y otro
+controlador de prueba de Kubernetes. El control estándar solo necesitó
+el controlador de prueba.
+
+### Verificación del grupo de montaje CSI
+
+| Compilación | Casos | Observación | Códigos |
+| --- | --- | --- | --- |
+| Estándar v1.37.3 | 1124 | El controlador anunció la capacidad. Ambas peticiones incluyeron el GID 10284 del Pod. | 0 / 0 |
+| Estándar v1.37.3 | 1123 | El controlador carecía de la capacidad. Ninguna petición incluyó el GID 2036 del Pod. | 0 / 0 |
+| `b1bcee6d` | 1124 | Las nueve respuestas anunciaron soporte. Las 146 peticiones de preparación y las 146 de publicación omitieron el GID 12132. No apareció ningún montaje en 1829 muestras. El Pod agotó los 300 segundos. | 1 / 1 |
+| `9b7aa232` | 1124 | Los 146 pares de preparación y publicación incluyeron el GID 8840. No apareció ningún montaje. El Pod siguió en Pending durante 300 segundos. | 1 / 1 |
+| `9b7aa232` | 1123 | Sin la capacidad, los 147 pares omitieron el GID 8850. No apareció ningún montaje. Se agotó el mismo plazo. | 1 / 1 |
+
+Ambos Pods de referencia llegaron a Running **sin montaje CSI** en
+635 muestras entre las dos pruebas. Ambos terminaron con código 137
+al eliminarlos, sin falta de memoria del huésped. En litek8s el proxy
+simulado necesitó un directorio vacío `/var/lib/kubelet/pods` propiedad
+de root en los huéspedes desechables. El observador pasivo original
+decodificó la dirección equivocada para los campos de capacidades.
+La captura corregida confirmó 97 pares y los registros iniciales de
+Ginkgo y JUnit coincidieron en las 383 llamadas RPC.
+En la repetición también se corrigió la dirección del observador. Los
+registros de Kubernetes confirmaron cada solicitud y ambos entornos
+se limpiaron correctamente.
+
+La [comprobación de Kubernetes](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_fsgroup_mount.go#L53-L82)
+espera a Running antes de inspeccionar el grupo. El [simulador](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/drivers/csi-test/mock/service/node.go#L200-L234)
+registra la ruta. Aceptar el directorio vacío como volumen podría
+dirigir las escrituras de la aplicación al almacenamiento equivocado.
+Conservar el requisito de montaje y repetir la comprobación con un
+controlador que proporcione un montaje real.
+
+### Evaluación de almacenamiento y AppArmor para la publicación
+
+- `22b2ee52` [asigna la nueva clase predeterminada](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/controller/volume/persistentvolume/pv_controller.go#L965-L1001) a las solicitudes en espera. Conviene publicarlo para evitar esperas indefinidas. Un cambio de clase examina las solicitudes y puede iniciar el aprovisionamiento. Respeta las opciones explícitas, incluida `""`, los enlaces y las reservas existentes.
+- `b1bcee6d` aplica [la propiedad en el primer montaje](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/local/local.go#L553-L628) de sistemas de archivos locales estáticos con escritura. Conviene publicarlo para el acceso sin privilegios de root. Es el cambio de mayor riesgo porque los permisos persisten y recorrer un directorio grande retrasa el inicio. Usar [raíces de volumen](../local-volumes.md) dedicadas y de confianza. El recorrido omite enlaces simbólicos internos, montajes anidados y archivos con varios enlaces físicos. Los usuarios activos comparten la inicialización por dispositivo e inodo.
+- `1d4a5fc9` permite indicar la distribución de los nodos. Seleccionar `--node-os-distro=ubuntu` solo tras comprobar los huéspedes. La [condición de Kubernetes](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/framework/skipper/skipper.go#L203-L209) omite Debian, la opción predeterminada. Conviene publicarlo por reproducibilidad, con riesgo bajo. Las invocaciones existentes conservan sus valores predeterminados.
+- `4b935fb6` [copia las anotaciones válidas](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/registry/core/pod/strategy.go#L973-L1031) al perfil del contenedor durante la creación. Conviene publicarlo porque se perdía una restricción solicitada. Riesgo moderado para campos contradictorios, anotaciones no válidas y nodos sin el perfil solicitado. Editar después los metadatos del Pod no cambia el aislamiento.
+- `767e238d` [omite solicitudes sin uso](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/kubelet/volumemanager/populator/desired_state_of_world_populator.go#L286-L300) antes de consultarlas. Conviene publicarlo para evitar montajes innecesarios. El riesgo principal es la llegada de un consumidor posterior. Las peticiones de montajes y dispositivos de contenedores de inicio, normales y efímeros siguen activando la preparación.
+- `9b7aa232` envía el grupo del Pod en las peticiones CSI de [preparación](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/csi/csi_attacher.go#L366-L384) y [publicación](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/csi/csi_mounter.go#L251-L262) para sistemas de archivos con controladores que anuncian `VOLUME_MOUNT_GROUP`. Conviene publicarlo para el acceso de grupo. El anuncio incorrecto de capacidades y los grupos distintos que comparten una preparación suponen un riesgo moderado. Se conservan la [verificación del montaje](../../../src/kube/agent/csi/subpath.rs#L37-L61) y los [límites documentados](../kubernetes-integrations.md) para los demás controladores.
+
+Las 423 pruebas específicas de Rust pasaron juntas en `9b7aa232`.
+También pasaron las 26 pruebas del ejecutor en Python. En Linux musl
+pasaron seis pruebas de almacenamiento en `b1bcee6d` y las 11 pruebas
+seleccionadas en `9b7aa232`.
+La prueba de socket Unix
+capturó ambas peticiones CSI, incluido el GID cero explícito y la
+omisión cuando faltaba el grupo o la capacidad.
+
+### Control independiente de propiedad local
+
+En `b1bcee6d`, cinco Pods usaron un PV estático ext4 en lk2 con crun.
+El UID 20000 con GID suplementario 1234 carecía de acceso al principio.
+Con la solicitud de escritura, los modos de la raíz y del directorio
+cambiaron de 0700 a 2770 y el de un archivo de 0600 a 0660. El proceso
+lo leyó y modificó y creó un archivo con propietario 20000:1234.
+El destino externo de un enlace simbólico, un archivo con varios
+enlaces físicos y un montaje bind anidado conservaron propietarios,
+modos y datos originales.
+
+Un segundo Pod activo que solicitó 4321 mantuvo el grupo 1234. Una
+solicitud de solo lectura conservó la propiedad y denegó escrituras.
+Al coincidir la raíz, `OnRootMismatch` dejó un archivo en 0:3210 con
+modo 0600. `Always` lo cambió a 0:1234 con modo 0660. El inventario y
+la limpieza pasaron. Este control no añade éxitos al catálogo.
+
+### Revisión de omisiones de almacenamiento
+
+Se comprobaron las condiciones de las 59 omisiones P0 de H04 en el código
+de v1.37.3 y las capacidades de los controladores [en árbol](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/drivers/in_tree.go#L438-L1308) y
+[CSI](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/drivers/csi.go#L152-L175). Se mantienen en revisión, sin nuevas ejecuciones,
+éxitos ni excepciones de publicación.
+
+| Casos | Prueba | Motivo |
+| --- | --- | --- |
+| 1877, 1888, 1899, 1910, 1920, 1931 | [subpath.go](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/subpath.go#L408-L440) | Los controladores emptyDir y hostPath carecen de origen en línea de solo lectura. |
+| 2094–2097, 2131–2134, 2168–2171, 2205–2208, 2242–2245, 2318–2321 | [multivolume.go](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/multivolume.go#L141-L270) | La prueba remite los modos mixtos al patrón de bloque y excluye los volúmenes preaprovisionados en los demás pares. |
+| 2101, 2102, 2138, 2139, 2175, 2176, 2212, 2213, 2249, 2250, 2325, 2326 | [multivolume.go](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/multivolume.go#L325-L382) | El controlador local integrado no ofrece clones ni instantáneas. |
+| 1256, 1258, 1336–1338 | [multivolume.go](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/multivolume.go#L170-L270) | CSI hostpath usa un solo nodo. Las dos variantes mixtas de sistema de archivos se remiten a las de bloque. |
+| 1266, 1291 | [provisioning.go](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/provisioning.go#L480-L492) | Se excluyen el modo de bloque o el cambio de tamaño desde una instantánea. |
+| 1272, 1297 | [provisioning.go](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/provisioning.go#L244-L253) | El controlador no ofrece ReadOnlyMany. |
+| 1344 | [multivolume.go](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/multivolume.go#L325-L334) | El patrón de sistema de archivos deja SnapshotType vacío. |
+| 1351, 1354, 1356, 1358, 1376, 1378 | [snapshottable.go](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/snapshottable.go#L153-L255) | Cada patrón de instantánea se enfrenta a la variante opuesta, persistente o efímera. |
+| 1360 | [ephemeral.go](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/ephemeral.go#L183-L186) | La prueba de solo lectura excluye el bloque sin formato. |
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `ef019683` | `5c48b45be109283a9f041cceb97792b3622fdf16` | `2ba0638ec6458888abc9a78e0ce83dc21fb786167f9b97a83139ede8c0904370` |
+| `22b2ee52` | `4bd687f64b37faecc7362067d27bec19f4540fee` | `7d7aa3ce6ebd2eccf967f7a54a1622191145cf4dd56b9a0feefe82dd1b9fba6e` |
+| `b1bcee6d` | `09244017cc00302460767c8623cfa955dfe098d7` | `9a2e05f20548f3ca299f899d390882f51a0fa54bb6fc529be0906f0c9fa5758b` |
+| `767e238d` | `c8668078319f49c4f388fdca3a7b588de4ad275b` | `adfffcdfa0656158b2bbecf43a0dd1216c97813b4ede2af60317d236df718396` |
+| `9b7aa232` | `e258fe2f05d4b012539f2032a79410aa2236adb6` | `5d04c205a5afc47b8701122f57029250bf810e09acc89d0c93ea9efc854e78fb` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| `ef019683` 2618–2620, 2604–2606, B06 | `/var/tmp/lk13a-r7.1aggZASd/CONTENTS.sha256` | `01e496bc81fc6da042b51ae5f59795292f49d6d0cda755178b1aa229e1d36d68` |
+| `ef019683` 2618 | `/var/tmp/lk13a-2618.raY67Fd4/CONTENTS.sha256` | `2f259fee5deefcf58382b8ce9e0fc744d7d6402f7d51c56be35519ac70cd7f97` |
+| `ef019683` 2674 | `/var/tmp/lk13a-b55-ef019683.GxA0Jaty/CONTENTS.sha256` | `4f8f393ae045c03ece2c3d36543a6744e6c7afd8fee477aa0a594f5afb5cf1f0` |
+| `ef019683` 1893, 1914 | `/var/tmp/lk13a-subpath.WP0i6ZVB/CONTENTS.sha256` | `47857abe1d703360940b45fb50cbf42dab8f7cf0fe998b731b4c9f8a2f428059` |
+| `ef019683` 502 | `/var/tmp/lk13a-502.PYi4MgCd/CONTENTS.sha256` | `23c37fc54e07bc8e8b741ee26fbbb77e95a3017bb48ce6bc729bd18321acfee7` |
+| `ef019683` 1349 | `/var/tmp/lk-e03.ASDMxu1e/CONTENTS.sha256` | `059c114e3046cce40a01dee41ef778424946e3e9fe8ae0e71f08c54b8b728680` |
+| Estándar 2618–2620, 2604–2606 | `/var/tmp/lk-stock-fs.jnSw4m11/evidence/SHA256SUMS` | `700c80a060176e0015c48d2b35c8de0d2f899b1bfcc95fd547aa5176874968ec` |
+| Estándar 2674 | `/var/tmp/lk-stock-sc.837mLapn/evidence/SHA256SUMS` | `402c3b52a123889bac75dbb4eff1fe188c00f3d60b8af410d45195f9c671997b` |
+| `22b2ee52` 2674 | `/var/tmp/lk13a-22b2ee52.CMm8zT2T/CONTENTS.sha256` | `f79ed5d3f9697a3516053a2dc3b3efe6e8f6cad0cbc29c3401be78b9d5e645a5` |
+| `b1bcee6d` Linux | `/var/tmp/lk-r7-unit.r4MhG2h1/evidence/SHA256SUMS` | `6b70644a05db5f29df9f649cd479d2b92e9751a82ceba1dc1630972fa8421a18` |
+| Estándar 502, 1349 | `/var/tmp/lk-stock-502-1349.43gfoahd/evidence/SHA256SUMS` | `8e3e5f76e3a66a3d093d946788f519a643494fa2878eb6a18a98e626a473517b` |
+| `b1bcee6d` B17, B18 | `/var/tmp/lk13a-b1bcee6d.CVf3YBlv/CONTENTS.sha256` | `909b1798dbc3e877f5fdbc4a120d0eae68853aa02a23c7f46a253d0266c7919f` |
+| `767e238d` 502 | `/var/tmp/lk13a-767e238d.dR7LZqjR/CONTENTS.sha256` | `2a362dfc6e182d5e8505f8e6cdc8802d58d3d211a513a4ebd9461d628cbe4a8e` |
+| Estándar 1124, 1123 | `/var/tmp/lk-stock-e09.tnLZJWgJ/evidence/SHA256SUMS` | `5dc3c886dec5af7149009546ec9c59656f42ef0ba17827ffdf64c29d13138990` |
+| `b1bcee6d` 1124 | `/var/tmp/lk13a-e09-b1bcee6d.VO4qzF5K/CONTENTS.sha256` | `70520671dd8994f862030fd6e519b85dc3498e0b5d8cee6bdc78e06bd316714b` |
+| `9b7aa232` Linux | `/var/tmp/lk-9b7aa232-unit.Z9p8UEpI/evidence/SHA256SUMS` | `975733812f56188f10fb0a7d616dae7fab2fd6237d8866477c732924021775ab` |
+| `767e238d` 1349 | `/var/tmp/lk13a-e03-767e238d.kc5v9Z20/CONTENTS.sha256` | `d8165fa9de99c410af09849982e493ccb55b3190e6487016ace1a345584d22bb` |
+| `b1bcee6d` ext4 | `/var/tmp/lk13a-owner-b1bcee6d.UPoA1pzB/CONTENTS.sha256` | `70b4340e4621b8c64f525460e33cca6ea3ebc38fb68389a64c85b83f5d4ff6dd` |
+| `9b7aa232` 1124, 1123 | `/var/tmp/lk13a-9b7aa232.SJXxwyzm/CONTENTS.sha256` | `c21cd294c78b39321d859256f9fca7d317c3d09479b72ecdb94bbc90420b9f5b` |
+
+### Punto de control
+
+**965 casos distintos han pasado entre revisiones de litek8s.** Esta
+ronda añadió 23 casos P0 con fallos anteriores. De los 217 éxitos de la
+campaña, 113 coinciden con los 861 [éxitos históricos](../../../compat/NONCONFORMANCE.md)
+acreditados.
+
+| Ámbito | Con éxito | Sin éxito | Total |
+| --- | ---: | ---: | ---: |
+| Integrado | 821 | 352 | 1173 |
+| Ampliado | 144 | 155 | 299 |
+| Subtotal planificado | 965 | 507 | 1472 |
+| Revisión | 0 | 1272 | 1272 |
+
+La cola P0 del plan tiene 33 fallos sin éxito registrado, 12 integrados
+y 21 ampliados. No quedan omisiones P0 del plan sin éxito registrado.
+En revisión hay 18 fallos P0 y 78 omisiones P0. No se ha aceptado
+ninguna exclusión para la publicación.
+
+Esta ronda verificó dos éxitos nuevos en `ef019683`, uno en `22b2ee52`,
+18 en `b1bcee6d` y dos en `767e238d`. Son resultados acumulados.
+Solo 1124 y 1123 se ejecutaron en `9b7aa232`. Ambos fallaron y quedan
+2742 casos sin verificar en esa compilación.
+
 La **siguiente ejecución** es 343 por separado con Fedora en reposo.
-En caso contrario, comprobar el grupo propietario de los volúmenes
-locales en 2618–2620 y 2604–2606. Mantener 303 y 308 con los NodePorts
-UDP pendientes. Revisar 448 junto con los controles de política Local.
-Reservar para la verificación final los éxitos previos, las ejecuciones
-completas y la verificación aparte de los 462 casos de conformidad.
+En caso contrario, empezar por las comprobaciones de conexión E09
+1177 y 1178. Registrar el controlador, el estado de VolumeAttachment y
+los montajes reales antes de atribuir un fallo de arranque a la política
+de conexión. Mantener abiertos los NodePorts UDP 303 y 308 y el control
+de política Local de 448. Reservar los éxitos anteriores, el inventario
+completo y las 462 pruebas de conformidad para la verificación final.
