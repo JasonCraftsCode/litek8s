@@ -15,6 +15,7 @@ pub(crate) const ATTRIBUTES_CLASSES: &str = "volumeattributesclasses";
 const VAC_PROTECTION: &str = "kubernetes.io/vac-protection";
 pub(crate) const SELECTED_NODE: &str = "volume.kubernetes.io/selected-node";
 const PROVISIONER: &str = "volume.kubernetes.io/storage-provisioner";
+const PRE_RESIZE_CAPACITY: &str = "volume.alpha.kubernetes.io/pre-resize-capacity";
 pub(super) const CLAIM_PROTECTION: &str = "kubernetes.io/pvc-protection";
 pub(crate) const VOLUME_PROTECTION: &str = "kubernetes.io/pv-protection";
 pub(crate) const POD_PROTECTION: &str = "storage.litek8s.dev/csi-pod-cleanup";
@@ -717,6 +718,25 @@ pub(crate) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), A
     let mut status = bound.get("status").cloned().unwrap_or_else(|| json!({}));
     if s(&bound, "/status/phase") != "Bound" {
         status["capacity"] = pv["spec"]["capacity"].clone();
+        // A retained PV may have grown offline and lost the original
+        // claim before NodeExpandVolume. Carry the last filesystem size
+        // and the outstanding expansion across that change of owner.
+        let prior = &pv["metadata"]["annotations"][PRE_RESIZE_CAPACITY];
+        if volume_mode(&pv) == "Filesystem"
+            && prior.is_string()
+            && quantity::positive_units(prior).is_some()
+            && quantity::cmp_exact(prior, &status["capacity"]["storage"]).is_some_and(|o| o.is_lt())
+        {
+            status["capacity"]["storage"] = prior.clone();
+            let mut conditions = util::conditions_of(&bound);
+            conditions.retain(|condition| condition["type"] != "FileSystemResizePending");
+            conditions.push(json!({
+                "type": "FileSystemResizePending", "status": "True",
+                "lastTransitionTime": util::rfc3339(util::now()),
+                "message": "Waiting for node expansion of the retained filesystem",
+            }));
+            status["conditions"] = json!(conditions);
+        }
     }
     // A static binding can complete before the first Pending status.
     // After binding the external resizer owns the confirmed class.
@@ -2224,6 +2244,39 @@ mod tests {
         bind(&api, &bound, pv)?;
         // Only the external resizer can confirm the change after binding.
         assert_eq!(get()["status"]["currentVolumeAttributesClassName"], "gold");
+        Ok(())
+    }
+
+    #[test]
+    fn retained_csi_filesystem_rebind_preserves_the_last_confirmed_size() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        for (i, prior, pending) in [
+            (0, "1Gi", true),
+            (1, "invalid", false),
+            (2, "7Gi", false),
+            (3, "0", false),
+            (4, "6144Mi", false),
+        ] {
+            let name = format!("data-{i}");
+            let disk = format!("disk-{i}");
+            let (mut claim, mut pv) = named_claim_and_volume(&api, "ReadWriteOnce", &name, &disk)?;
+            claim["spec"]["resources"]["requests"]["storage"] = json!("6Gi");
+            claim["spec"]["volumeName"] = json!(disk);
+            let claim = api.update_object("", "persistentvolumeclaims", claim)?;
+            pv["spec"]["persistentVolumeReclaimPolicy"] = json!("Retain");
+            pv["spec"]["capacity"]["storage"] = json!("6Gi");
+            set_annotation(&mut pv, "volume.alpha.kubernetes.io/pre-resize-capacity", prior);
+            let pv = api.update_object("", "persistentvolumes", pv)?;
+            bind(&api, &claim, pv)?;
+            let get = || api.get_object("", "persistentvolumeclaims", "default", &name).unwrap();
+            let bound = get();
+            assert_eq!(bound["status"]["phase"], "Bound");
+            assert_eq!(bound["status"]["capacity"]["storage"], if pending { "1Gi" } else { "6Gi" });
+            assert_eq!(util::condition(&bound, "FileSystemResizePending")
+                .is_some_and(|c| c["status"] == "True"), pending);
+            reconcile_claim(&api, "default", &name, true)?;
+            assert_eq!(get()["status"], bound["status"]);
+        }
         Ok(())
     }
 
