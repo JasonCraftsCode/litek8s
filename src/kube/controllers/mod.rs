@@ -15,6 +15,7 @@ pub(crate) mod csi;
 pub(crate) mod dra;
 mod daemonset;
 mod deployment;
+pub(crate) mod ephemeral_volume;
 mod gc;
 mod history;
 pub(crate) mod hpa;

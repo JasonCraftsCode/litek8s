@@ -2177,7 +2177,7 @@ fn pod_input_lookup(
             && match resource {
                 "configmaps" | "secrets" => references_object(pod, resource, name)
                     && crate::kube::isolation::approved_input(pod, object.as_ref()),
-                "persistentvolumeclaims" => references_claim(pod, name),
+                "persistentvolumeclaims" => references_claim(pod, name, object.as_ref()),
                 "serviceaccounts" => service_account(pod) == name,
                 _ => false,
             }
@@ -2271,7 +2271,7 @@ fn lookup_fenced(
             let name = util::s(&volume, "/spec/claimRef/name");
             let claim = api.get_object("", "persistentvolumeclaims", ns, name)?;
             (util::claim_bound_to_volume(&claim, &volume)
-                && on_node(Some(ns), &|pod| references_claim(pod, name))).then_some(volume)
+                && on_node(Some(ns), &|pod| references_claim(pod, name, Some(&claim)))).then_some(volume)
         }
         "nodes" if namespace.is_empty() && name == node => api.get_object("", resource, "", node),
         "runtimeclasses" if namespace.is_empty() => {
@@ -2328,11 +2328,12 @@ fn token_lifetime(value: &Value) -> i64 {
         .unwrap_or(crate::kube::sa_token::PROJECTED_TOKEN_LIFETIME)
 }
 
-fn references_claim(pod: &Value, name: &str) -> bool {
+fn references_claim(pod: &Value, name: &str, claim: Option<&Value>) -> bool {
+    use crate::kube::controllers::ephemeral_volume;
     !name.is_empty() && array_at(pod, "/spec/volumes").iter().any(|volume| {
         util::s(volume, "/persistentVolumeClaim/claimName") == name
-            || (volume.get("ephemeral").is_some()
-                && format!("{}-{}", util::name(pod), util::s(volume, "/name")) == name)
+            || (ephemeral_volume::name(pod, volume).as_deref() == Some(name)
+                && claim.is_some_and(|claim| ephemeral_volume::owned(pod, claim)))
     })
 }
 
@@ -2586,6 +2587,41 @@ fn apply_pod_status(api: &ApiState, node: &str, ns: &str, name: &str, uid: &str,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ephemeral_claim_lookup_requires_the_pod_controller_uid() -> Result<()> {
+        use crate::kube::store::ObjectKey;
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let pod = json!({
+            "apiVersion":"v1","kind":"Pod","metadata":{"name":"job","namespace":"default","uid":"current"},
+            "spec":{"nodeName":"worker","volumes":[{"name":"data","ephemeral":{"volumeClaimTemplate":{"spec":{}}}}]}
+        });
+        api.store().create(ObjectKey::new("", "pods", "default", "job"), pod.clone()).unwrap();
+        let key = ObjectKey::new("", "persistentvolumeclaims", "default", "job-data");
+        let mut claim = api.store().create(key.clone(), json!({
+            "metadata":{"name":"job-data","namespace":"default","uid":"claim",
+                "annotations":{"pv.kubernetes.io/bind-completed":"yes"}},
+            "spec":{"volumeName":"disk"},"status":{"phase":"Bound"}
+        })).unwrap();
+        api.store().create(ObjectKey::new("", "persistentvolumes", "", "disk"), json!({
+            "metadata":{"name":"disk"},
+            "spec":{"claimRef":{"name":"job-data","namespace":"default","uid":"claim"}}
+        })).unwrap();
+        let check = |allowed| {
+            assert_eq!(lookup(&api, "worker", "persistentvolumeclaims", "default", "job-data", None).0.is_some(), allowed);
+            assert_eq!(lookup(&api, "worker", "persistentvolumes", "", "disk", None).0.is_some(), allowed);
+        };
+        check(false);
+        for (uid, controller, allowed) in [("old", true, false), ("current", false, false), ("current", true, true)] {
+            let mut owner = util::owner_ref(&pod);
+            owner["uid"] = json!(uid);
+            owner["controller"] = json!(controller);
+            claim["metadata"]["ownerReferences"] = json!([owner]);
+            claim = api.store().update(key.clone(), claim, None).unwrap();
+            check(allowed);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn metrics_retire_evicted_ids_and_release_capacity_under_churn() -> Result<()> {
