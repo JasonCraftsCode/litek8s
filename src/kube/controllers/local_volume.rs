@@ -1343,6 +1343,72 @@ mod tests {
         assert_eq!(get_claim(&api), saved);
     }
 
+    #[tokio::test]
+    async fn pvc_unused_tracks_unscheduled_running_and_completed_consumers() -> anyhow::Result<()> {
+        use super::super::Manager;
+        let api = std::sync::Arc::new(open(None));
+        volume(&api, "original", "Retain");
+        claim(&api, "original", "1Gi");
+        reconcile_claim(&api, "default", "data")?;
+        let mut bound = get_claim(&api);
+        bound["status"]["conditions"] = json!([{"type":"Resizing","status":"True"}]);
+        api.update_status("", "persistentvolumeclaims", bound)?;
+        let mut manager = Manager::new(api.clone());
+        manager.resync();
+        manager.process().await;
+        let unused = get_claim(&api);
+        let condition = util::condition(&unused, "Unused").expect("missing Unused condition");
+        assert_eq!(condition["status"], "True");
+        assert_eq!(condition["reason"], "NoPodsUsingPVC");
+        assert!(condition["lastTransitionTime"].is_string());
+        assert!(condition.get("lastUpdateTime").is_none());
+
+        let mut events = api.store().subscribe(None).unwrap().live;
+        api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name":"pending"},
+            "spec": {
+                "nodeSelector":{"missing":"node"},
+                "containers":[{"name":"app","image":"busybox"}],
+                "volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"data"}}]
+            }
+        }))?;
+        while let Ok(event) = events.try_recv() { manager.observe(&event); }
+        manager.process().await;
+        let pending = api.get_object("", "pods", "default", "pending").unwrap();
+        assert!(s(&pending, "/spec/nodeName").is_empty());
+        assert_eq!(util::condition(&pending, "PodScheduled").unwrap()["reason"], "Unschedulable");
+        let mut used = get_claim(&api);
+        let condition = util::condition(&used, "Unused").unwrap();
+        assert_eq!(condition["status"], "False");
+        assert_eq!(condition["reason"], "PodUsingPVC");
+
+        // Backdate the transition to test the timestamp without a clock delay.
+        let before = "2000-01-01T00:00:00Z";
+        used["status"]["conditions"][1]["lastTransitionTime"] = json!(before);
+        let used = api.update_status("", "persistentvolumeclaims", used)?;
+        consumer(&api, "Running");
+        api.delete_named("", "pods", "default", "pending")?;
+        while let Ok(event) = events.try_recv() { manager.observe(&event); }
+        manager.process().await;
+        assert_eq!(get_claim(&api), used, "one reference remains, no write needed");
+
+        let mut pod = api.get_object("", "pods", "default", "consumer").unwrap();
+        pod["status"]["phase"] = json!("Succeeded");
+        api.update_status("", "pods", pod)?;
+        while let Ok(event) = events.try_recv() { manager.observe(&event); }
+        manager.process().await;
+        let completed = get_claim(&api);
+        assert!(util::condition_true(&completed, "Unused"));
+        assert!(util::condition_true(&completed, "Resizing"));
+        let after = s(util::condition(&completed, "Unused").unwrap(), "/lastTransitionTime");
+        assert!(util::parse_time(after).unwrap() > util::parse_time(before).unwrap());
+        assert_eq!(completed["status"]["capacity"]["storage"], "1Gi");
+        manager.resync();
+        manager.process().await;
+        assert_eq!(get_claim(&api), completed, "stable condition on resync");
+        Ok(())
+    }
+
     fn consumer(api: &ApiState, phase: &str) -> Value {
         let mut pod = api.create_object("", "pods", Some("default"), json!({
             "metadata": {"name": "consumer"},

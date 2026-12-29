@@ -24,6 +24,7 @@ pub(crate) mod local_volume;
 mod misc;
 mod node_lifecycle;
 mod policy_status;
+mod pvc_usage;
 mod replicaset;
 pub(crate) mod rollout;
 pub(crate) mod scheduler;
@@ -71,6 +72,7 @@ pub(crate) enum Kind {
     DraClaim,
     CsiClaim,
     CsiVolume,
+    ClaimUsage,
     /// Node health: heartbeats, taints, evictions.
     Node,
     /// Delete Events older than the event TTL (as kube-apiserver does).
@@ -199,6 +201,7 @@ pub(crate) struct Manager {
     /// by many events do not multiply.
     pending: HashMap<WorkKey, Instant>,
     bound_claims: BoundClaims,
+    claim_usage: pvc_usage::Usage,
     /// The resync's garbage collection pass, on a blocking thread: over a
     /// big store it takes long enough that the loop would fall behind the
     /// change feed again (and hold a runtime worker) if it ran inline.
@@ -341,6 +344,7 @@ impl Manager {
             csi_node_labels: HashMap::new(),
             pending: HashMap::new(),
             bound_claims: BoundClaims::default(),
+            claim_usage: pvc_usage::Usage::default(),
             gc_scan: None,
             gc_rescan: false,
             hpa: Default::default(),
@@ -441,6 +445,7 @@ impl Manager {
             let key = WorkKey::new(Kind::LocalClaim, &namespace, &name);
             self.bound_claims.set(key.clone(), util::s(&claim, "/spec/volumeName"));
             self.queue.insert(key);
+            self.enqueue(Kind::ClaimUsage, &namespace, &name);
             if api.integrations().enable_csi {
                 self.enqueue(Kind::CsiClaim, &namespace, &name);
             }
@@ -679,6 +684,7 @@ impl Manager {
                 }
                 for name in csi::claims(obj) {
                     self.enqueue(Kind::LocalClaim, ns, &name);
+                    self.enqueue(Kind::ClaimUsage, ns, &name);
                     if self.api.integrations().enable_csi {
                         self.enqueue_csi_claim(ns, &name);
                     }
@@ -796,6 +802,9 @@ impl Manager {
                 } else {
                     self.bound_claims.set(claim.clone(), volume);
                     self.queue.insert(claim);
+                    if util::s(obj, "/status/phase") == "Bound" && util::condition(obj, "Unused").is_none() {
+                        self.enqueue(Kind::ClaimUsage, ns, name);
+                    }
                     if !volume.is_empty() {
                         self.enqueue(Kind::LocalVolume, "", volume);
                     }
@@ -1094,6 +1103,7 @@ impl Manager {
                 self.cancel_timer(&key);
             }
         }
+        self.claim_usage = pvc_usage::Usage::default();
     }
 
     async fn reconcile(&mut self, key: &WorkKey) -> Requeue {
@@ -1158,6 +1168,7 @@ impl Manager {
             Kind::CsiClaim => csi::reconcile_claim(&api, ns, name, true),
             Kind::DraClaim => dra::reconcile_claim(&api, ns, name),
             Kind::CsiVolume => csi::reconcile_volume(&api, name),
+            Kind::ClaimUsage => self.claim_usage.reconcile(&api, ns, name),
             Kind::Node => node_lifecycle::reconcile(&api, name, self.health.get(name)),
             Kind::EventTtl => api.expire_event(ns, name),
             Kind::EventCleanup => api.reconcile_event_delete(ns, name),
