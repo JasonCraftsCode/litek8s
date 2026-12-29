@@ -2796,7 +2796,7 @@ impl<R: PodRuntime> Worker<R> {
                 }
                 let source = match prepared {
                     Prepared::Named { volume, claim: Some(claim), .. } => json!(["named", volume, claim.read_only]),
-                    Prepared::Static { path, host_path_type, claim } => json!(["static", path, host_path_type, claim.read_only]),
+                    Prepared::Static { path, host_path_type, claim, .. } => json!(["static", path, host_path_type, claim.read_only]),
                     Prepared::Csi { path, read_only, .. } => json!(["csi", path.to_string_lossy(), read_only]),
                     Prepared::CsiBlock { path, read_only, .. } => json!(["csi-block", path.to_string_lossy(), read_only]),
                     _ => return None,

@@ -4,11 +4,12 @@ use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 
+use super::super::volume_group::set_volume_group;
 use super::super::crun::{CrunPods, beneath, image::Image, logs, spec::ImageConfig, sys};
 use super::super::runtime::{ContainerSpec, FilesystemGroup, MountSource, MountSpec, Propagation};
 
@@ -26,57 +27,6 @@ pub(super) fn apply_filesystem_group(runtime: &CrunPods, mounts: &[MountSpec], g
         set_volume_group(volume, group.gid, mask).with_context(|| format!("apply fsGroup to microVM volume {name:?}"))?;
     }
     Ok(())
-}
-
-fn set_volume_group(file: File, gid: u32, mask: u32) -> Result<()> {
-    let root_mount = mount_id(&file)?;
-    set_group_within_mount(file, gid, mask, root_mount)
-}
-
-fn mount_id(file: &File) -> Result<u64> {
-    // SAFETY: statx writes to the supplied initialized structure.
-    let mut info: libc::statx = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::syscall(libc::SYS_statx, file.as_raw_fd(), c"".as_ptr(), libc::AT_EMPTY_PATH,
-        libc::STATX_MNT_ID, &raw mut info) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error()).context("identify the microVM volume mount");
-    }
-    ensure!(info.stx_mask & libc::STATX_MNT_ID != 0, "microVM filesystem volume has no mount identity");
-    Ok(info.stx_mnt_id)
-}
-
-fn set_group_within_mount(file: File, gid: u32, mask: u32, root_mount: u64) -> Result<()> {
-    let metadata = file.metadata()?;
-    let mode = if metadata.is_dir() { mask | 0o2110 } else { mask };
-    if metadata.is_dir() {
-        let path = format!("/proc/self/fd/{}", file.as_raw_fd());
-        for entry in fs::read_dir(path)? {
-            let name = CString::new(entry?.file_name().as_bytes())?;
-            // SAFETY: the live directory descriptor pins the parent. O_PATH
-            // lets us reject non-regular inodes before opening them for I/O.
-            let fd = unsafe { libc::openat(file.as_raw_fd(), name.as_ptr(), libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-            if fd < 0 {
-                let error = std::io::Error::last_os_error();
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    continue;
-                }
-                return Err(error.into());
-            }
-            // SAFETY: openat returned a new descriptor owned here.
-            let child = unsafe { File::from_raw_fd(fd) };
-            let metadata = child.metadata()?;
-            if (metadata.is_dir() || metadata.is_file()) && mount_id(&child)? == root_mount {
-                let pinned = format!("/proc/self/fd/{}", child.as_raw_fd());
-                set_group_within_mount(File::open(pinned)?, gid, mask, root_mount)?;
-            }
-        }
-    }
-    // SAFETY: the file is open and the sentinel preserves the current UID.
-    if unsafe { libc::fchown(file.as_raw_fd(), libc::uid_t::MAX, gid) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("set the volume group");
-    }
-    let permissions = file.metadata()?.mode() & 0o7777;
-    file.set_permissions(fs::Permissions::from_mode(permissions | mode)).context("set volume group permissions")
 }
 
 pub(super) fn prepare(
@@ -200,6 +150,7 @@ pub(super) fn forget_attempt(attempt: &Path, scratch: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn filesystem_group_updates_volume_files_without_following_symlinks() -> Result<()> {

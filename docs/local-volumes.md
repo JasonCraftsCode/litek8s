@@ -46,6 +46,14 @@ any reservations. Multiple mounts of one claim use one volume.
 - A static `local` PV binds an existing directory at `spec.local.path`.
   Set node affinity to identify the nodes where that path holds the data.
   At mount time the agent checks the current Node object's name and labels.
+  On Linux with crun or containerd, the first Pod using the directory
+  can set its group with `fsGroup`. Use a dedicated directory whose path
+  and parents are controlled by the administrator. Group and permission
+  changes persist on disk. The agent skips read-only claims, symlinks
+  inside the volume, multiply linked files and nested mounts. With
+  `fsGroupChangePolicy: OnRootMismatch`, a matching group and permissions
+  on the root skip the recursive update. Use the same group for concurrent
+  consumers. To switch groups, remove the previous consumers first.
 - A static `hostPath` PV binds `spec.hostPath.path`. Supported types are
   `Directory`, `DirectoryOrCreate`, `File`, and `FileOrCreate`. An empty
   type accepts an existing directory or regular file. Set node affinity

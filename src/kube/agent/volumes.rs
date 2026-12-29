@@ -37,7 +37,13 @@ pub(crate) enum Prepared {
     Named { volume: String, fresh: bool, claim: Option<ClaimMount>, read_only: bool },
     GuestMemory { size_limit: Option<u64>, fs_group: Option<u32> },
     HostPath(String),
-    Static { path: String, host_path_type: Option<String>, claim: ClaimMount },
+    Static {
+        path: String,
+        host_path_type: Option<String>,
+        claim: ClaimMount,
+        #[cfg(target_os = "linux")]
+        lease: Option<std::sync::Arc<super::volume_group::Lease>>,
+    },
     Csi {
         path: PathBuf,
         read_only: bool,
@@ -258,6 +264,19 @@ fn static_mount_path(path: &str, ty: &str) -> Result<(), String> {
     } else {
         Err(format!("{} must refer to a directory or regular file below the host root", path.display()))
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn local_filesystem_group(pod: &Value, read_only: bool) -> Result<Option<super::runtime::FilesystemGroup>, String> {
+    let security = &pod["spec"]["securityContext"];
+    if read_only || security["fsGroup"].is_null() {
+        return Ok(None);
+    }
+    let gid = security["fsGroup"].as_u64().and_then(|gid| u32::try_from(gid).ok())
+        .filter(|gid| *gid != u32::MAX).ok_or("invalid local volume fsGroup")?;
+    Ok(Some(super::runtime::FilesystemGroup {
+        gid, only_on_mismatch: security["fsGroupChangePolicy"] == "OnRootMismatch",
+    }))
 }
 
 fn static_host_path_type<'a>(pv: &Value, ty: &'a str) -> Option<&'a str> {
@@ -543,6 +562,12 @@ impl<R: PodRuntime> Agent<R> {
             (Prepared::Static { path, host_path_type, .. }, Backing::Path { path: current, host_path_type: ty })
                 if path == current && host_path_type.as_deref() == static_host_path_type(&pv, ty) =>
             {
+                #[cfg(target_os = "linux")]
+                if let Prepared::Static { lease: Some(lease), .. } = prepared
+                    && !lease.matches(Path::new(current))
+                {
+                    return Err("static local volume directory changed".into());
+                }
                 prepare_static_mount(self.runtime().scheme(), current, host_path_type.as_deref())
             }
             _ => Err(format!("persistentvolumeclaim {:?} has a different backing", claim.name)),
@@ -653,7 +678,20 @@ impl<R: PodRuntime> Agent<R> {
                 let runtime = self.runtime().scheme();
                 prepare_static_mount(runtime, path, host_path_type)?;
                 let data = (runtime != "docker").then(|| PathBuf::from(path));
+                #[cfg(target_os = "linux")]
+                let lease = if host_path_type.is_none() && mounted_volume_names(pod).contains(s(volume, "/name")) {
+                    let group = local_filesystem_group(pod, read_only)?;
+                    let mounts = self.local_mounts.clone();
+                    let directory = PathBuf::from(path);
+                    Some(tokio::task::spawn_blocking(move || mounts.prepare(&directory, group)).await
+                        .map_err(|e| format!("prepare local volume: {e}"))?
+                        .map_err(|e| format!("prepare local volume {pv:?}: {e:#}"))?)
+                } else {
+                    None
+                };
                 let prepared = Prepared::Static {
+                    #[cfg(target_os = "linux")]
+                    lease,
                     path: path.to_string(),
                     host_path_type: host_path_type.map(str::to_string),
                     claim: binding,
@@ -1152,6 +1190,22 @@ mod tests {
         let volumes = agent.prepare_volumes(&pod(first), root.path(), &json!({}), true).await.unwrap();
         assert!(matches!(&volumes["data"], Prepared::Named { volume, fresh: false, .. } if *volume == old));
         assert_eq!(agent.runtime().volume_queries.lock().unwrap().as_slice(), [format!("{LABEL_POD_UID}={first}")]);
+    }
+
+    #[test]
+    fn local_filesystem_group_respects_read_only_and_root_mismatch() {
+        let mut pod = json!({"spec":{"securityContext":{"fsGroup":1234}}});
+        assert!(local_filesystem_group(&pod, true).unwrap().is_none());
+        assert!(local_filesystem_group(&json!({}), false).unwrap().is_none());
+        let group = local_filesystem_group(&pod, false).unwrap().unwrap();
+        assert_eq!(group.gid, 1234);
+        assert!(!group.only_on_mismatch);
+        pod["spec"]["securityContext"]["fsGroupChangePolicy"] = json!("OnRootMismatch");
+        assert!(local_filesystem_group(&pod, false).unwrap().unwrap().only_on_mismatch);
+        for invalid in [json!(-1), json!(u32::MAX), json!(u64::MAX)] {
+            pod["spec"]["securityContext"]["fsGroup"] = invalid;
+            assert!(local_filesystem_group(&pod, false).is_err());
+        }
     }
 
     #[test]

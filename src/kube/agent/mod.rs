@@ -54,6 +54,8 @@ mod pull_secrets;
 pub mod relay;
 mod rtt;
 pub mod runtime;
+#[cfg(target_os = "linux")]
+mod volume_group;
 mod volumes;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -566,6 +568,8 @@ pub struct Agent<R: PodRuntime> {
     pod_events: std::sync::atomic::AtomicBool,
     /// pod uid → its persistent volume claims (volume metrics).
     claims: Mutex<HashMap<String, Vec<crate::obs::node::ClaimRef>>>,
+    #[cfg(target_os = "linux")]
+    local_mounts: Arc<volume_group::LocalMounts>,
     volume_reclaim: tokio::sync::Mutex<()>,
     shared_starts: shared_starts::Starts,
     /// Observability settings from the server, and the sampler task.
@@ -871,6 +875,8 @@ impl<R: PodRuntime> Agent<R> {
             overlay_reports: Default::default(),
             pod_events: Default::default(),
             claims: Mutex::default(),
+            #[cfg(target_os = "linux")]
+            local_mounts: Default::default(),
             volume_reclaim: Default::default(),
             shared_starts: Default::default(),
             obs: Mutex::default(),

@@ -38,6 +38,16 @@ nodo apto. Varios montajes de una misma solicitud usan un solo volumen.
 
 - Las PVs agrupadas utilizan la fuente `/var/lib/litek8s/volumes/<pv-name>` y una afinidad basada en una sola hostname. Esta declaración se mapea al volumen de ejecución, incluyendo para PVs agrupadas existentes y copias restauradas manualmente que utilizan la misma convención. La ubicación y los puntos de montaje requieren tanto el nombre del nodo propietario como su etiqueta de hostname actual para que coincidan.
 - Una conexión `local` estática vincula un directorio existente en la ruta `spec.local.path`. Establece la afinidad de nodo para identificar los nodos donde esa ruta contiene los datos. Durante el montaje, el agente verifica el nombre y las etiquetas del objeto de nodo actual.
+  En Linux con crun o containerd, el primer Pod que usa el directorio
+  puede establecer el grupo con `fsGroup`. Usa un directorio dedicado
+  cuya ruta y directorios superiores controle el administrador. Los
+  cambios de grupo y permisos persisten en disco. El agente omite las
+  solicitudes de solo lectura, los enlaces simbólicos internos, los
+  archivos con varios enlaces físicos y los montajes anidados. Con
+  `fsGroupChangePolicy: OnRootMismatch`, si el grupo y los permisos
+  de la raíz coinciden, se omite la actualización recursiva. Usa el
+  mismo grupo para los consumidores simultáneos. Para cambiar de grupo,
+  elimina antes los consumidores anteriores.
 - Un `hostPath` PV estático asocia `spec.hostPath.path`. Los tipos admitidos son `Directory`, `DirectoryOrCreate`, `File` y `FileOrCreate`. Un tipo vacío acepta un directorio o un archivo existente. Se puede establecer la afinidad del nodo cuando la ruta solo está disponible en nodos específicos. Un provisionador externo puede gestionar el ciclo de vida de un `hostPath` PV vinculado, mientras que litek8s lo monta utilizando el UID de la solicitud existente y la ruta declarada.
 
 Los volúmenes de ruta estática utilizan una única fuente con una ruta absoluta debajo de la raíz del host, sin componentes `..` y el modo de volumen `Filesystem`. Con crun integrado, `subPath` puede seleccionar un archivo o directorio en un volumen `hostPath` en línea o en un volumen estático `local` o `hostPath`. El entorno de ejecución ancla el objeto seleccionado en su propio espacio de nombres de montaje. Docker y los demonios CRI resuelven las rutas de enlace en su propio entorno de montaje, por lo que estas plataformas rechazan estas solicitudes de `subPath` antes de enviar un montaje. crun también crea un directorio faltante `subPath` y preserva los sistemas de archivos ya montados dentro de la selección. Las opciones de montaje estáticas, el formato de sistema de archivos y los dispositivos de bloque no son compatibles. Utilice `Retain` para volúmenes de respaldo estáticos. litek8s gestiona la limpieza de los volúmenes de ejecución combinados.
