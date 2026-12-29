@@ -69,6 +69,8 @@ def selection_fixture(row):
         control = setup.annotate(row)
         if control["setup"] == "fixture" and control["extensions"] == "Disposable loop device":
             return "local-loop-control"
+        if control["setup"] == "fixture" and control["extensions"] == "NFS server Pod":
+            return "nfs-server-only"
         if control["setup"] == "bundled":
             return "default-control"
         if control["setup"] == "extension" and control["extensions"] == "External NFS provisioner":

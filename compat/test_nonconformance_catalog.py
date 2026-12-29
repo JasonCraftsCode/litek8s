@@ -52,6 +52,19 @@ class DeploymentTests(unittest.TestCase):
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 catalog.main()
 
+    def test_unclaimed_nfs_timestamp_needs_no_client_mount(self):
+        rows = self.query("--ids", "2576,2577,2578")
+        focus = io.StringIO()
+        with patch("sys.argv", ["catalog", "--focus", "--ids", "2577"]), contextlib.redirect_stdout(focus):
+            catalog.main()
+        self.assertEqual([i for i, r in rows.items() if re.search(focus.getvalue().strip(), r["spec"])], [2577])
+        self.assertEqual(rows[2577]["setup"], "fixture")
+        self.assertEqual(rows[2577]["assessed_outcome"], "incompatible")
+        for ids in ("2576", "2578", "2577,2328", "2577,2064"):
+            with self.subTest(ids=ids), patch("sys.argv", ["catalog", "--focus", "--ids", ids]), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                catalog.main()
+
     def test_full_inventory_and_bundled_evidence(self):
         rows = self.query()
         self.assertEqual(set(rows), set(range(2744)))

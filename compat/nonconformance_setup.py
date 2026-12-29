@@ -149,6 +149,10 @@ def requirements(row):
             return ("fixture", "Disposable loop device",
                     "Require a Bound local Filesystem claim. Prove a volumeDevices mode mismatch or a Running "
                     "consumer with no references and no device or mount artifacts. Never format the loop device.")
+        if i == 2577:
+            return ("fixture", "NFS server Pod",
+                    "Require the upstream NFS server, an Available PV and lastPhaseTransitionTime. "
+                    "This control creates no PVC or client mount.")
         if i in (2328, 2391):
             # volumemode.go creates only a claim. An idle provisioner also leaves it Pending.
             return ("extension", "External NFS provisioner",
