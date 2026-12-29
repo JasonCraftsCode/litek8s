@@ -29,6 +29,10 @@ fn sha(data: impl AsRef<[u8]>) -> String {
 }
 
 impl Stock {
+    fn load() -> Result<Self> {
+        Ok(serde_json::from_str(include_str!("stock.json"))?)
+    }
+
     fn files(&self) -> BTreeMap<String, String> {
         BTreeMap::from([
             ("src/lib.rs".into(), self.source.clone()),
@@ -39,8 +43,7 @@ impl Stock {
     }
 
     fn matches(&self, export: &handoff::Export) -> bool {
-        export.requested
-            && export.files.get("src/lib.rs") == Some(&self.source)
+        export.files.get("src/lib.rs") == Some(&self.source)
             && export.files.get("Cargo.toml") == Some(&self.manifest)
     }
 
@@ -176,10 +179,31 @@ fn verify(
     Ok(build)
 }
 
+/// Read the same two allowed files through Git that the isolated build
+/// connector will verify. No repository path or ref can be supplied.
+pub fn snapshot(git: &Path, git_pin: &str) -> Result<Value> {
+    let mut review = fixture().0;
+    review.binding.owner = "user/disposable".into();
+    review.binding.expires_at = clock() + 60;
+    review.readable = BTreeSet::from(["src/lib.rs".into(), "Cargo.toml".into()]);
+    review.editable.clear();
+    let repo = Disposable::create(git, git_pin, Stock::load()?.files(), &review)?;
+    let visible = repo.snapshot(&review, clock())?;
+    let snapshot: crate::harness::connected::Snapshot = serde_json::from_value(json!({
+        "files":{"src/lib.rs":visible.read("src/lib.rs")?,"Cargo.toml":visible.read("Cargo.toml")?},
+        "editable":"src/lib.rs"
+    }))?;
+    ensure!(
+        repo.base == STOCK_BASE && snapshot.digest()? == STOCK_SNAPSHOT,
+        "stock_snapshot_changed"
+    );
+    Ok(json!({"snapshot":snapshot,"repository":stock_repository()}))
+}
+
 /// The two visible inputs of the paired fixture must yield exactly the
 /// same base and proposed commit IDs at inspection and build release.
 pub(super) fn inspection_files(export: &handoff::Export) -> Result<BTreeMap<String, String>> {
-    let stock: Stock = serde_json::from_str(include_str!("stock.json"))?;
+    let stock = Stock::load()?;
     Ok(if stock.matches(export) {
         stock.files()
     } else {
@@ -197,14 +221,17 @@ fn exercise(
     exchange: impl FnOnce(&Value) -> Result<Vec<u8>>,
 ) -> Result<Value> {
     ensure!(is_hash(approved) && source != host, "invalid_kvm_pins");
-    let stock: Stock = serde_json::from_str(include_str!("stock.json"))?;
+    let stock = Stock::load()?;
     let (mut review, _, mut patch) = fixture();
     if let Some((path, pin)) = export {
         // A worker may propose an edit. This host is only qualified for
         // the pinned synthetic recipe and two exact input blobs. The lock
         // and dependency inventory always come from the supervisor.
         let data = handoff::Export::load(path, pin)?;
-        ensure!(stock.matches(&data), "unsupported_offline_inputs");
+        ensure!(
+            data.requested && stock.matches(&data),
+            "unsupported_offline_inputs"
+        );
         patch = data.patch;
         review.binding.run = pin.to_owned();
     }
@@ -217,6 +244,7 @@ fn exercise(
         "Cargo.lock".into(),
     ]);
     let repo = Disposable::create(git, git_pin, stock.files(), &review)?;
+    ensure!(repo.base == STOCK_BASE, "repository_base_changed");
     let snapshot = repo.snapshot(&review, clock())?;
     ensure!(snapshot.read("private.txt").is_err(), "unapproved_read");
     let candidate = repo.stage(&review, clock(), patch)?;

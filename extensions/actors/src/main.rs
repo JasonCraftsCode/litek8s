@@ -41,6 +41,13 @@ enum Command {
         #[arg(long)]
         approved: String,
     },
+    /// Read the pinned two-file review snapshot from the disposable stock repository.
+    RepositorySnapshot {
+        #[arg(long)]
+        git: PathBuf,
+        #[arg(long)]
+        git_sha256: String,
+    },
     /// Inspect one connected review export without starting a build or publishing.
     RepositoryStage {
         #[arg(long)]
@@ -175,6 +182,9 @@ async fn run() -> Result<()> {
         }
         Command::DocumentStage { config, approved } => {
             pilot::document::stage(&config, &approved).await?
+        }
+        Command::RepositorySnapshot { git, git_sha256 } => {
+            pilot::repository::snapshot(&git, &git_sha256)?
         }
         Command::RepositoryStage {
             git,

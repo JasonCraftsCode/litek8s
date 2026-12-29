@@ -13,6 +13,7 @@ pub(super) struct Export {
     pub files: BTreeMap<String, String>,
     pub patch: Patch,
     pub requested: bool,
+    pinned: bool,
     summary: Value,
 }
 
@@ -67,14 +68,29 @@ impl Export {
             let pending = snapshot.mcp(&binding, &catalog, Some(patch), &call)?;
             ensure!(pending["testRequest"] == *test, "changed_test_request");
         }
-        let summary = json!({
+        let mut summary = json!({
             "sha256":sha256, "intentDigest":document["digest"], "run":binding.run,
             "attempt":binding.attempt, "generation":binding.generation,
             "snapshotDigest":intent["snapshotDigest"], "catalogDigest":intent["catalogDigest"],
             "patchDigest":proposal["response"]["result"]["content"][0]["text"],
             "testRequest":request, "authorityImported":false
         });
+        let repository = intent.get("repository");
+        if let Some(pin) = repository {
+            ensure!(
+                *pin == stock_repository() && intent["snapshotDigest"] == STOCK_SNAPSHOT,
+                "repository_pin_changed"
+            );
+            if request.is_some() || intent.get("testScope").is_some() {
+                ensure!(
+                    intent["testScope"] == stock_test_scope(),
+                    "test_scope_changed"
+                );
+            }
+            summary["repository"] = pin.clone();
+        }
         Ok(Self {
+            pinned: repository.is_some(),
             files: snapshot.into_files(),
             patch: serde_json::from_value(patch.clone())?,
             requested: request.is_some(),
@@ -97,7 +113,7 @@ pub fn stage(git: &Path, git_pin: &str, path: &Path, sha256: &str) -> Result<Val
     let repo = Disposable::create(git, git_pin, kvm::inspection_files(&export)?, &review)?;
     let snapshot = repo.snapshot(&review, clock())?;
     ensure!(
-        snapshot.base() == pin(&export.files)?,
+        snapshot.base() == pin(&export.files)? && (!export.pinned || repo.base == STOCK_BASE),
         "repository_base_changed"
     );
     let candidate = repo.stage(&review, clock(), export.patch)?;

@@ -17,7 +17,7 @@ import stage
 import trial
 
 
-def review_export(source=stage.SOURCE):
+def review_export(source=stage.SOURCE, repository=None):
     """Reconstruct the workspace references independently of the Rust connector."""
     def pin(item):
         return "sha256:" + stage.sha(stage.canonical(item))
@@ -46,6 +46,10 @@ def review_export(source=stage.SOURCE):
                "tools": tools}
     intent = {"run": run, "binding": binding, "catalog": catalog, "catalogDigest": pin(catalog),
               "snapshotDigest": pin(snapshot)}
+    if repository is not None:
+        intent["repository"] = repository
+        intent["testScope"] = {"recipe": recipe, "target": "x86_64-unknown-linux-musl",
+                               "dependencies": "vendored-test-dependencies@9", "execution": "separateOfflineApproval"}
     request = {"recipe": recipe, "status": "pending", "snapshotDigest": pin(snapshot),
                "patchDigest": pin([scope, pin(files), patch]), "reference": pin([scope, recipe, pin(files), [patch]])}
     return {"runId": run["run"], "digest": stage.sha(stage.canonical(intent)), "status": "approved",
@@ -106,6 +110,10 @@ class RepositoryTests(unittest.TestCase):
             self.assertFalse(inspected[field])
         self.assertEqual(inspected["candidate"]["proposed_sha256"], stage.fixture("pass")[1]["reviewed"])
         self.assertNotEqual(stage_review(review_export(), "0" * 64).returncode, 0)
+        wrong_scope = review_export(repository=self.snapshot()["repository"])
+        wrong_scope["intent"]["testScope"]["execution"] = "automatic"
+        wrong_scope["digest"] = stage.sha(stage.canonical(wrong_scope["intent"]))
+        self.assertIn(b"test_scope_changed", stage_review(wrong_scope).stderr)
         for field, value in [("phase", "stopping"), ("outcome", "failed"), ("attempt", "other")]:
             document = review_export()
             document["assignment"][field] = value
@@ -116,9 +124,42 @@ class RepositoryTests(unittest.TestCase):
             document["artifacts"][field].update(change)
             self.assertNotEqual(stage_review(document).returncode, 0)
 
-    def test_connected_export_is_pinned_in_the_release_and_grant(self):
+    def snapshot(self):
+        command = [self.actors, "repository-snapshot", "--git", self.git, "--git-sha256", self.manifest["git"]]
+        return json.loads(subprocess.check_output(command, timeout=20))
+
+    def test_prelaunch_snapshot_and_both_handoffs_use_the_same_git_base(self):
+        staged = self.snapshot()
+        expected = review_export()
+        repository = {"id": "example/stock", "base": "fcf76b04b589ef68a1c7da90818fbea99933a599",
+                      "snapshotDigest": expected["intent"]["snapshotDigest"]}
+        self.assertEqual(staged, {"snapshot": expected["artifacts"]["snapshot"], "repository": repository})
+        self.check_handoff(staged["repository"])
+
+    def test_changed_repository_pin_rejected_before_inspection_or_release(self):
+        repository = self.snapshot()["repository"]
         path = self.work / "review.json"
-        path.write_bytes(stage.canonical(review_export()))
+        for field, value in (("id", "other"), ("snapshotDigest", "sha256:" + "0" * 64),
+                             ("extra", "unexpected"), ("base", "0" * 40)):
+            changed = {**repository, field: value}
+            path.write_bytes(stage.canonical(review_export(repository=changed)))
+            command = [self.actors, "repository-stage", "--git", self.git, "--git-sha256", self.manifest["git"],
+                       "--review", path, "--review-sha256", stage.digest(path)]
+            rejected = subprocess.run(command, capture_output=True, timeout=20, check=False)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn(b"repository_pin_changed", rejected.stderr)
+        manifest = {**self.manifest, "reviewSha256": stage.digest(path)}
+        approved = stage.sha(stage.canonical(manifest))
+        with self.assertRaisesRegex(ValueError, "empty or oversize challenge"):
+            bridge.pair(self.work, self.actors, self.git, self.openssl, manifest, approved,
+                        lambda *_: self.fail("unexpected build"), path)
+
+    def test_legacy_export_is_pinned_in_the_release_and_grant(self):
+        self.check_handoff(None)
+
+    def check_handoff(self, repository):
+        path = self.work / "review.json"
+        path.write_bytes(stage.canonical(review_export(repository=repository)))
         pin = stage.digest(path)
         manifest = {**self.manifest, "reviewSha256": pin}
         approved = stage.sha(stage.canonical(manifest))
@@ -127,6 +168,9 @@ class RepositoryTests(unittest.TestCase):
         command = [self.actors, "repository-stage", "--git", self.git, "--git-sha256", manifest["git"],
                    "--review", path, "--review-sha256", pin]
         inspected = json.loads(subprocess.check_output(command, timeout=20))
+        self.assertEqual(inspected["reviewExport"].get("repository"), repository)
+        if repository is not None:
+            self.assertEqual(repository["base"], inspected["candidate"]["base"])
         for key in ("base", "head", "patch", "offset", "original_sha256", "proposed_sha256"):
             self.assertEqual(result["challenge"]["candidate"][key], inspected["candidate"][key])
         self.assertEqual(result["challenge"]["reviewSha256"], pin)

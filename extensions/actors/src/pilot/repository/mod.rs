@@ -5,6 +5,7 @@ mod forge;
 mod git;
 mod handoff;
 pub use handoff::stage;
+pub use kvm::snapshot;
 pub mod kvm;
 pub mod publication;
 pub use forge::{Action, Receipt, Target};
@@ -24,6 +25,21 @@ use std::{
     path::Path,
     sync::OnceLock,
 };
+
+/// Deterministic stock fixture. The snapshot command also verifies both
+/// pins against the checked Git installation before releasing any files.
+pub const STOCK_BASE: &str = "fcf76b04b589ef68a1c7da90818fbea99933a599";
+pub const STOCK_SNAPSHOT: &str =
+    "sha256:9cf119f62ff023485affa951a37e6f40e31329a7c28d48f54f7da91b775fae79";
+
+pub fn stock_repository() -> Value {
+    json!({"id":super::REPO,"base":STOCK_BASE,"snapshotDigest":STOCK_SNAPSHOT})
+}
+
+pub fn stock_test_scope() -> Value {
+    json!({"recipe":"rust-test@3","target":"x86_64-unknown-linux-musl",
+        "dependencies":"vendored-test-dependencies@9","execution":"separateOfflineApproval"})
+}
 
 /// The coordinator resolves this grant from the current authenticated owner.
 /// Its exact binding includes the payer, attempt, expiry and both revisions.
