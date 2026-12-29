@@ -1397,7 +1397,7 @@ has a historical pass and was left out of triage. Private
 `/var/tmp/lk13a-b06-343.NiIg6466/`. Manifest SHA-256
 `e1d0b8e59a541b9e61712e296e3adccb45d5624ab8ec863ced135eacf24dc262`.
 
-### Checkpoint
+### Fifth checkpoint
 
 **906 of 2,744 cases have a verified pass across litek8s revisions.**
 Set those aside during diagnosis. The campaign has 158 distinct passes.
@@ -1426,10 +1426,160 @@ On `c6a54670` the only live case was 1300. It passed.
 **2,743 IDs remain unverified on that build.** No skips or exclusions
 have been accepted for release.
 
-**Next run** is 343 alone on idle Fedora. While that gate is blocked,
-investigate 169 with a real CSR approval, issuance and client request.
-Keep [the unresolved Service cases](#unresolved-service-behavior)
-448, 412, 415 and 417 visible. Select only high-priority failures
-or skips and the checks needed to verify each change. Defer the full
-test runs to the end. This triage count carries no credit into the
-final build or the separate 462-case conformance gate.
+## 2026-12-29 · Pod admission, client certificates and supplemental groups
+
+Only P0 failures and skips were selected. The pinned v1.37.3 binary
+matched the catalog and dry JUnit names for each selection below, with
+seed 137003 and one worker. Live comparisons used isolated x86-64 Ubuntu
+KVM guests on Fedora. Bundled runs used three crun nodes, each with one
+vCPU, 512 MiB and separate 8 GiB system and data disks. Stock runs used
+three kubeadm nodes, each with two vCPUs, 4096 MiB and 32 GiB of disk.
+Exit pairs give the driver and exact catalog check, in that order.
+
+### Baselines and controls
+
+| Build | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| Stock v1.37.3 | 169 | The administrator approved the request. The issued certificate authenticated the second request as `tester-csr`. | 0 / 0 |
+| Stock v1.37.3 | 832, 833 | Both Pods failed as expected, with `PodOSNotSupported` and `OutOfcpu`. The scheduler and node observed generation 1. | 0 / 0 |
+| Stock v1.37.3 | 902–904 | All nodes advertised support. Status and `id -G` agreed. Strict omitted 50000 and kept 1000 and 60000. | 0 / 0 |
+| `c6a54670` | 169 | Creation and approval succeeded. Issuance timed out. | 1 / 1 |
+| `c6a54670` | 832, 833 | 832 stayed Pending with `CreateContainerConfigError`. In 833 the generation assertion returned zero and the test stopped before binding. | 1 / 1 |
+| `c6a54670` | 303, 305 | Neither UDP probe saw its first response. Neither test reached the port change or backend replacement. | 1 / 1 |
+| Stock v1.37.3 | 303, 305 | Both recovered after seven initial unsuccessful attempts. The NodePort reached 8080 then 9090. The ClusterIP reached both servers in turn. | 0 / 0 |
+
+### Bundled retests
+
+| Build | IDs | Observation | Exits |
+| --- | --- | --- | --- |
+| `80c3d9e2` | 832, 833 | Both passed. The Pods went from Pending to Failed with the expected reasons and observed generation 1. Guest traces showed no workload execution. The CPU rejection retained Burstable QoS. | 0 / 0 |
+| `80c3d9e2` | 2223, 2229 | Both local directory cases completed with zero exit codes from init and main containers. | 0 / 0 |
+| `80c3d9e2` | 2291, 2298, 2303, 2304 | All four tmpfs cases passed, including intentional deletion with a running helper in 2291. All six static volumes across both groups bound and were released and deleted. | 0 / 0 |
+| `80c3d9e2` | 1871–1874 | All four emptyDir initialization steps succeeded and the main containers stayed blocked with `CreateContainerConfigError`. No further storage change was needed. | 0 / 0 |
+| `35473959` | 902–904 | All three nodes advertised group policy support. Status, logs and exec agreed on 1000, 50000, 60000 for omitted policy and Merge, and 1000, 60000 for Strict. | 0 / 0 |
+| `a7741550` | 169 | At 01:29:31 UTC `system:admin` created the request. Approval and issuance followed at 01:29:36. The client created another request as `tester-csr` at 01:29:41. Both requests were deleted. | 0 / 0 |
+
+The initial and final B06 capacity checks both exited 2. The final
+sample still found one unrelated guest, 26.176 of 28 CPUs idle, load
+2.489 and CPU pressure 1.25. Case 343 did not start and has no rollout
+ratio. Neither gate adds a test result. All live fixtures were removed.
+
+### Scope and release decisions
+
+**Pod admission.** A directly assigned Pod can bypass scheduler filters.
+In the worker regressions both workloads started before the fixes.
+`f29a4b5d` rejects the wrong OS before creating a sandbox.
+`c0cbe59b` records the generation evaluated by the scheduler and drops
+stale retries. `3bdfab49` rejects CPU demand greater than the entire
+node's allocatable CPU. `80c3d9e2` lets the node report that rejection
+on forced bindings while retaining checks for competing allocations,
+pressure and VM budgets. Ship the CPU changes together. A disconnected
+node can temporarily leave the oversized Pod counted against capacity.
+The [OS](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/pod_admission.go#L40-L72)
+and [CPU](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/pod_admission.go#L39-L140)
+checks require terminal reasons. The CPU check also compares the Pod's
+generation and QoS before and after rejection.
+
+**Supplemental groups.** Promote 902–904 from H01 into B62 on plain
+bundled crun nodes. The [upstream checks](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/security_context.go#L758-L915)
+compare reported credentials, logs and exec. `92a58fcf` stops Strict Pods
+from inheriting image memberships. `ab4ea16b` reports initial credentials
+from the started OCI process and negotiates support at registration.
+Ship the isolation fix with accurate capability reporting. Existing
+processes retain their credentials until recreated. Explicit Docker-style
+`uid:gid` selection retains the previous behavior under Merge. Mixed VM,
+Docker and external CRI nodes do not advertise this capability.
+
+**Client certificates.** [Case 169](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/auth/certificates.go#L61-L189)
+requires authentication with the requested key. `3564f75f` captures the
+effective requester and protects the spec. `41ca77c0` separates approval
+from signing. `35473959` signs a verified, single-CN client request only
+during a fresh, versioned approval in enforcing RBAC. The caller also
+needs signing and status update permissions. Lifetime is capped at one
+hour plus 60 seconds of backdating. Groups, reserved system names,
+extensions and past approvals are excluded. `b272713e` restores status
+after ordinary webhook mutations. `52932bfb` rejects stale and future
+patch versions before admission. `d8be6351` applies status admission to
+publication before the combined commit. `a7741550` validates certificate
+chains and condition values.
+
+Ship the requester and permission fixes. Check existing signer grants
+when upgrading. Treat CA issuance as high risk. Review interaction with
+external signers before release. Rolling back cannot revoke certificates
+already issued. The focused tests cover delegated approval, denied status
+publication, conflicting reviews, key ownership and client CA verification.
+
+**UDP.** In 303 the ClusterIP rule and EndpointSlice selected 8080.
+The node had no UDP NodePort listener or rule. In 305 the EndpointSlice
+and rule selected the first server. The guests lacked both the conntrack
+tool and procfs mapping tables. A separate
+workload on `c6a54670` isolated a failure after backend replacement.
+The two original source ports received 18 and 10 replies from the first
+server, then none from the replacement. A fresh port received 11 replies
+and was the only flow counted by the replacement DNAT rule. After 137
+seconds idle, all three ports received replies. This suggests stale UDP
+translations. It does not explain the initial silence in the catalog run.
+
+Keep both cases open. Verify the original and reply tuples before
+removing any mapping. Protect unrelated Services, serving endpoints
+and non-UDP traffic. Retain the [UDP NodePort requirements](#unresolved-service-behavior).
+
+On `a7741550`, 294 focused Rust tests passed. The compatibility tools
+passed 42 tests. All 2,744 IDs still have exactly one assignment.
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `c6a54670` | `5fef042898b3893c4280e6de17e0c892e4ea6905` | `bcad2bb278dd5c4c6b47cfc2ad95ece29647ba4b15d98ca6da3a15ccfe821215` |
+| `80c3d9e2` | `7822717629888460258e220e6ee2613db0a2ce79` | `31890d7c8523df5bb064acac345c2ee7966ce025615bb83ca26b0eb2bd67a19e` |
+| `35473959` | `b3f67aadfb5cfc0005267df1ede1d91460c1faee` | `aaa92ffabd53f13be40c53f1e670e79ac0eba96a28fdee24538d5ba7aebcad8e` |
+| `a7741550` | `7f5a3074e12fbf4b0ce4d17fdc97f1f071bf1e9a` | `967cd7067e6eda98e557b7cca54082fe897d2ce1c1bcb84bfe42026a67293362` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| Stock 169, 832, 833 | `/var/tmp/lk-stock-p0.rGdUh56f/evidence/SHA256SUMS` | `59c1c7337e3ab7213ffeeeb5b786e2cdecf8708dee63ca035d4d005467763fb5` |
+| Stock 902–904 | `/var/tmp/lk-stock-groups.axMHNCC6/evidence/SHA256SUMS` | `45226928afb082a6ab5ad078652039e08674d8b96d2e00015ae373f53e235dc2` |
+| `c6a54670` B06, 169, 832, 833 | `/var/tmp/lk13a-retry.kAYzGwzH/CONTENTS.sha256` | `1eaa8d3757eb3521eac8f56672f4d9bed8a4dda14ab6df690386f0428ee2a8a4` |
+| `c6a54670` 303, 305 | `/var/tmp/lk13a-udp.uB25N7bL/CONTENTS.sha256` | `176f43654b1602d8bbe4a8f4ae4e2e5a96cd0ece5f11d0b7573b9f26318c0fd3` |
+| `80c3d9e2` 832, 833 | `/var/tmp/lk13a-80c3d9e2.2JFPnFJ3/CONTENTS.sha256` | `912eea227581a4e45f7a8c8537529bea3ff3aa76f70f4a32b143c2491f3be4cd` |
+| Stock 303, 305 | `/var/tmp/lk-stock-udp.0DpYkSL1/evidence/SHA256SUMS` | `7ee3c0d63e2292387ba448cfd5376ca21a26d560c83adea51413e4a42a51bd11` |
+| `80c3d9e2` B17 | `/var/tmp/lk13a-b17-80c3d9e2.mJ7QhFOn/CONTENTS.sha256` | `225120600214c22a290d02d683120474583d23ec275ac7eb1897fce8608fd5ca` |
+| `c6a54670` UDP | `/var/tmp/lk13a-flow.RTFyNGIL/CONTENTS.sha256` | `2ef5e1189bb03ac30a777314e94790664e989ff59616f6b8088b5f8d922a4e4b` |
+| `35473959` 902–904 | `/var/tmp/lk13a-p0.M8Dj1LRk/CONTENTS.sha256` | `1a0c970008cf0d7d762d3cfbc25681f927235ec43df5866a694983a3a6d6d461` |
+| `a7741550` 169 | `/var/tmp/lk13a-a7741550.VPMppU2F/CONTENTS.sha256` | `c31bade85c22bbbba2195b63428b98dbb2ec7fe21132cf7360c5a67b326f3592` |
+| B06 · 343 | `/var/tmp/lk13a-b06.WFLZPoFg/CONTENTS.sha256` | `a044c9f5dd0de5d3005839055cb19cf143a0cde45ae5b2f8fc71722b004b7179` |
+
+### Checkpoint
+
+**922 distinct cases have passed across litek8s revisions.**
+This round added 16 to the historical and campaign union. Of the
+174 campaign passes, 113 overlap the 861 credited historical passes.
+Set them aside until final verification. The [historical results](../../compat/NONCONFORMANCE.md)
+remain unchanged.
+
+| Scope | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 779 | 394 | 1,173 |
+| Extended | 143 | 156 | 299 |
+| Planned subtotal | 922 | 550 | 1,472 |
+| Review | 0 | 1,272 | 1,272 |
+
+The planned P0 queue has 76 prior failures and 0 prior skips without a
+pass. Another 96 P0 cases in review include 18 failures and 78 skips.
+
+Of the 16 new passes, 12 ran on `80c3d9e2`, three on `35473959` and
+only 169 on `a7741550`. **2,743 cases remain unverified on that last
+build.** The earlier results guide triage only. No skip or exclusion
+has been accepted for release.
+
+**Next run** is 343 alone when Fedora is idle. In parallel with planning
+for that window, investigate 305 with read-only flow observations in an
+isolated network namespace. Compare 306 and 307 before choosing a UDP
+cleanup strategy. Keep 303 and 308 with the unresolved UDP NodePorts
+and 448 with the terminating endpoint investigation. Defer full runs
+and the separate 462-case conformance gate to the end.

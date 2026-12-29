@@ -1485,7 +1485,7 @@ histórico y se dejó fuera del diagnóstico. Los archivos privados
 `/var/tmp/lk13a-b06-343.NiIg6466/`. SHA-256 del manifiesto
 `e1d0b8e59a541b9e61712e296e3adccb45d5624ab8ec863ced135eacf24dc262`.
 
-### Punto de control
+### Quinto punto de control
 
 **906 de 2744 casos tienen un éxito verificado entre revisiones de litek8s.**
 Reservarlos durante el diagnóstico. La campaña tiene 158 éxitos distintos.
@@ -1515,12 +1515,175 @@ por separado y siguió fallando 1212. En `c6a54670` se ejecutó en vivo
 únicamente 1300 y pasó. **Quedan 2743 IDs sin verificar en esa compilación.**
 No se han aceptado omisiones ni exclusiones para la publicación.
 
+## 2026-12-29 · Admisión de Pods, certificados de cliente y grupos suplementarios
+
+Solo se seleccionaron fallos y omisiones P0. El binario fijado de v1.37.3
+coincidió con el catálogo y los nombres de JUnit en seco para cada
+selección, con semilla 137003 y un ejecutor. Las pruebas en vivo usaron
+máquinas KVM aisladas con Ubuntu x86-64 en Fedora. El entorno integrado
+usó tres nodos crun con una vCPU, 512 MiB y discos de sistema y datos
+de 8 GiB cada uno. El entorno estándar usó tres nodos kubeadm con dos
+vCPU, 4096 MiB y 32 GiB de disco cada uno. Las salidas corresponden
+al ejecutor y a la comprobación exacta del catálogo, en ese orden.
+
+### Referencias y controles
+
+| Compilación | ID | Observación | Salidas |
+| --- | --- | --- | --- |
+| Estándar v1.37.3 | 169 | El administrador aprobó la solicitud. El certificado emitido autenticó la segunda solicitud como `tester-csr`. | 0 / 0 |
+| Estándar v1.37.3 | 832, 833 | Ambos Pods fallaron como se esperaba, con `PodOSNotSupported` y `OutOfcpu`. El planificador y el nodo observaron la generación 1. | 0 / 0 |
+| Estándar v1.37.3 | 902–904 | Todos los nodos anunciaron compatibilidad. El estado coincidió con `id -G`. Strict excluyó 50000 y conservó 1000 y 60000. | 0 / 0 |
+| `c6a54670` | 169 | La creación y la aprobación funcionaron. Se agotó el plazo de emisión. | 1 / 1 |
+| `c6a54670` | 832, 833 | 832 quedó en Pending con `CreateContainerConfigError`. En 833 la aserción obtuvo generación cero y se detuvo antes de la asignación. | 1 / 1 |
+| `c6a54670` | 303, 305 | Ninguna sonda UDP recibió la primera respuesta. No se llegó a cambiar el puerto ni a sustituir el servidor. | 1 / 1 |
+| Estándar v1.37.3 | 303, 305 | Ambos se recuperaron tras siete intentos iniciales fallidos. NodePort llegó a 8080 y después a 9090. ClusterIP llegó a ambos servidores por turno. | 0 / 0 |
+
+### Repeticiones integradas
+
+| Compilación | ID | Observación | Salidas |
+| --- | --- | --- | --- |
+| `80c3d9e2` | 832, 833 | Ambos pasaron. Los Pods pasaron de Pending a Failed con los motivos previstos y generación observada 1. Las trazas de las máquinas confirmaron que las cargas no se ejecutaron. El rechazo por CPU conservó la clase Burstable. | 0 / 0 |
+| `80c3d9e2` | 2223, 2229 | En ambos casos de directorio local los contenedores de inicio y principales terminaron con código cero. | 0 / 0 |
+| `80c3d9e2` | 2291, 2298, 2303, 2304 | Pasaron los cuatro casos tmpfs, incluida la eliminación intencionada con un auxiliar en ejecución en 2291. Los seis volúmenes estáticos de ambos grupos se enlazaron, se liberaron y se eliminaron. | 0 / 0 |
+| `80c3d9e2` | 1871–1874 | Las cuatro inicializaciones de emptyDir funcionaron y los contenedores principales quedaron bloqueados con `CreateContainerConfigError`. No hizo falta cambiar el almacenamiento. | 0 / 0 |
+| `35473959` | 902–904 | Los tres nodos anunciaron compatibilidad con la política de grupos. Estado, registros y exec coincidieron en 1000, 50000, 60000 sin especificar política y con Merge, y 1000, 60000 con Strict. | 0 / 0 |
+| `a7741550` | 169 | A las 01:29:31 UTC `system:admin` creó la solicitud. Se aprobó y se emitió el certificado a las 01:29:36. El cliente creó otra solicitud como `tester-csr` a las 01:29:41. Ambas se eliminaron. | 0 / 0 |
+
+Las comprobaciones inicial y final de capacidad de B06 devolvieron 2.
+La última aún detectó una máquina ajena, 26,176 de 28 CPU en reposo,
+carga de 2,489 y presión de CPU de 1,25. El caso 343 no llegó a iniciarse
+y no hay proporción de éxitos de la actualización. Ninguna comprobación
+suma un resultado. Se retiraron todos los entornos de prueba.
+
+### Alcance y decisiones de publicación
+
+**Admisión de Pods.** Una asignación directa puede omitir los filtros
+del planificador. En las pruebas locales del nodo ambas cargas arrancaron
+antes de las correcciones. `f29a4b5d` rechaza el sistema operativo
+incompatible antes de crear el entorno del Pod. `c0cbe59b` registra la
+generación evaluada por el planificador y descarta reintentos obsoletos.
+`3bdfab49` rechaza demandas de CPU superiores a la CPU asignable de todo
+el nodo. `80c3d9e2` permite al nodo comunicar el rechazo en asignaciones
+forzadas y conserva los controles de reservas, presión y presupuestos de
+máquinas virtuales. Publicar juntos los cambios de CPU. Si el nodo pierde
+la conexión, el Pod puede seguir consumiendo capacidad contable un tiempo.
+Las comprobaciones de [sistema operativo](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/pod_admission.go#L40-L72)
+y [CPU](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/pod_admission.go#L39-L140)
+exigen motivos de fallo terminales. La de CPU también compara la
+generación y la clase de QoS antes y después del rechazo.
+
+**Grupos suplementarios.** Pasar 902–904 de H01 a B62 en nodos integrados
+con crun sin otros entornos de ejecución. Las [pruebas originales](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/security_context.go#L758-L915)
+comparan las credenciales declaradas, los registros y exec. `92a58fcf`
+impide que los Pods con Strict hereden grupos de la imagen. `ab4ea16b`
+informa de las credenciales iniciales del proceso OCI iniciado y negocia
+la compatibilidad al registrar el nodo. Publicar el aislamiento junto
+con el anuncio correcto de la capacidad. Los procesos actuales conservan
+sus credenciales hasta que se vuelvan a crear. La selección explícita
+`uid:gid` al estilo de Docker mantiene el comportamiento anterior con Merge.
+Los nodos mixtos con máquinas virtuales, Docker o CRI externo no anuncian
+esta capacidad.
+
+**Certificados de cliente.** El [caso 169](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/auth/certificates.go#L61-L189)
+exige autenticación con la clave solicitada. `3564f75f` registra el
+solicitante efectivo y protege la especificación. `41ca77c0` separa la
+aprobación de la firma. `35473959` firma una petición de cliente verificada
+con un único CN solo durante una aprobación nueva con versión, aplicando
+RBAC. El usuario también necesita permisos de firma y de actualización del
+estado. La vigencia máxima es de una hora con 60 segundos de antelación.
+Quedan excluidos grupos, nombres de sistema reservados, extensiones y
+aprobaciones anteriores. `b272713e` restaura el estado tras las mutaciones
+ordinarias de webhooks. `52932bfb` rechaza versiones obsoletas y futuras
+antes de admitir un parche. `d8be6351` aplica la admisión de estado a la
+publicación antes de la escritura conjunta. `a7741550` valida las cadenas
+de certificados y los valores de las condiciones.
+
+Publicar los cambios de identidad y permisos. Revisar las concesiones
+existentes al actualizar. La emisión por la CA conlleva riesgo alto.
+Revisar la interacción con firmantes externos antes de publicarla.
+Revertir los cambios no revoca los certificados emitidos. Las pruebas
+específicas cubren la aprobación delegada, la denegación de publicación,
+las revisiones simultáneas, la posesión de la clave y la validación por
+la CA de clientes.
+
+**UDP.** En 303 la regla de ClusterIP y EndpointSlice seleccionaron 8080.
+El nodo carecía de escucha y regla de NodePort UDP. En 305 EndpointSlice
+y la regla seleccionaron el primer servidor. Las máquinas carecían de la
+herramienta conntrack y de las tablas de traducción de procfs. Otra carga
+en `c6a54670` aisló un fallo tras reemplazar el servidor. Los dos
+puertos de origen iniciales recibieron 18 y 10 respuestas del primer
+servidor y ninguna del sustituto. Un puerto nuevo recibió 11 respuestas
+y fue el único flujo contabilizado por la nueva regla DNAT. Tras 137
+segundos de inactividad los tres puertos recibieron respuestas. Esto
+apunta a traducciones UDP obsoletas. El silencio inicial en la prueba
+del catálogo sigue sin explicación.
+
+Mantener abiertos ambos casos. Verificar las tuplas de origen y respuesta
+antes de retirar cualquier traducción. Proteger otros Services, los
+destinos que siguen atendiendo tráfico y los protocolos distintos de UDP.
+Conservar los [requisitos de NodePort UDP](#comportamiento-de-services-pendiente).
+
+En `a7741550` pasaron 294 pruebas específicas de Rust. Las herramientas
+de compatibilidad superaron 42 pruebas. Cada uno de los 2744 ID conserva
+una única asignación.
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `c6a54670` | `5fef042898b3893c4280e6de17e0c892e4ea6905` | `bcad2bb278dd5c4c6b47cfc2ad95ece29647ba4b15d98ca6da3a15ccfe821215` |
+| `80c3d9e2` | `7822717629888460258e220e6ee2613db0a2ce79` | `31890d7c8523df5bb064acac345c2ee7966ce025615bb83ca26b0eb2bd67a19e` |
+| `35473959` | `b3f67aadfb5cfc0005267df1ede1d91460c1faee` | `aaa92ffabd53f13be40c53f1e670e79ac0eba96a28fdee24538d5ba7aebcad8e` |
+| `a7741550` | `7f5a3074e12fbf4b0ce4d17fdc97f1f071bf1e9a` | `967cd7067e6eda98e557b7cca54082fe897d2ce1c1bcb84bfe42026a67293362` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| Estándar 169, 832, 833 | `/var/tmp/lk-stock-p0.rGdUh56f/evidence/SHA256SUMS` | `59c1c7337e3ab7213ffeeeb5b786e2cdecf8708dee63ca035d4d005467763fb5` |
+| Estándar 902–904 | `/var/tmp/lk-stock-groups.axMHNCC6/evidence/SHA256SUMS` | `45226928afb082a6ab5ad078652039e08674d8b96d2e00015ae373f53e235dc2` |
+| `c6a54670` B06, 169, 832, 833 | `/var/tmp/lk13a-retry.kAYzGwzH/CONTENTS.sha256` | `1eaa8d3757eb3521eac8f56672f4d9bed8a4dda14ab6df690386f0428ee2a8a4` |
+| `c6a54670` 303, 305 | `/var/tmp/lk13a-udp.uB25N7bL/CONTENTS.sha256` | `176f43654b1602d8bbe4a8f4ae4e2e5a96cd0ece5f11d0b7573b9f26318c0fd3` |
+| `80c3d9e2` 832, 833 | `/var/tmp/lk13a-80c3d9e2.2JFPnFJ3/CONTENTS.sha256` | `912eea227581a4e45f7a8c8537529bea3ff3aa76f70f4a32b143c2491f3be4cd` |
+| Estándar 303, 305 | `/var/tmp/lk-stock-udp.0DpYkSL1/evidence/SHA256SUMS` | `7ee3c0d63e2292387ba448cfd5376ca21a26d560c83adea51413e4a42a51bd11` |
+| `80c3d9e2` B17 | `/var/tmp/lk13a-b17-80c3d9e2.mJ7QhFOn/CONTENTS.sha256` | `225120600214c22a290d02d683120474583d23ec275ac7eb1897fce8608fd5ca` |
+| `c6a54670` UDP | `/var/tmp/lk13a-flow.RTFyNGIL/CONTENTS.sha256` | `2ef5e1189bb03ac30a777314e94790664e989ff59616f6b8088b5f8d922a4e4b` |
+| `35473959` 902–904 | `/var/tmp/lk13a-p0.M8Dj1LRk/CONTENTS.sha256` | `1a0c970008cf0d7d762d3cfbc25681f927235ec43df5866a694983a3a6d6d461` |
+| `a7741550` 169 | `/var/tmp/lk13a-a7741550.VPMppU2F/CONTENTS.sha256` | `c31bade85c22bbbba2195b63428b98dbb2ec7fe21132cf7360c5a67b326f3592` |
+| B06 · 343 | `/var/tmp/lk13a-b06.WFLZPoFg/CONTENTS.sha256` | `a044c9f5dd0de5d3005839055cb19cf143a0cde45ae5b2f8fc71722b004b7179` |
+
+### Punto de control
+
+**922 casos distintos han pasado entre revisiones de litek8s.**
+Esta ronda añadió 16 casos a la unión del histórico y la campaña. De los
+174 éxitos de la campaña, 113 coinciden con los 861 éxitos históricos
+acreditados. Reservarlos hasta la verificación final. Los
+[resultados históricos](../../../compat/NONCONFORMANCE.md) siguen intactos.
+
+| Ámbito | Con éxito | Sin éxito | Total |
+| --- | ---: | ---: | ---: |
+| Integrado | 779 | 394 | 1173 |
+| Ampliado | 143 | 156 | 299 |
+| Subtotal planificado | 922 | 550 | 1472 |
+| Revisión | 0 | 1272 | 1272 |
+
+La cola P0 del plan tiene 76 fallos y 0 omisiones anteriores sin un
+éxito registrado. Otros 96 casos P0 en revisión incluyen 18 fallos
+y 78 omisiones.
+
+De los 16 nuevos éxitos, 12 corresponden a `80c3d9e2`, tres a `35473959`
+y solo 169 a `a7741550`. **Quedan 2743 casos sin verificar en esa última
+compilación.** Los resultados anteriores solo orientan la priorización.
+No se han aceptado omisiones ni exclusiones para la publicación.
+
 La **siguiente ejecución** es 343 por separado con Fedora en reposo.
-Mientras la capacidad lo impida, investigar 169 con aprobación y emisión
-reales de un certificado a partir de una CSR y una petición del cliente.
-Mantener visibles los [casos de Services pendientes](#comportamiento-de-services-pendiente)
-448, 412, 415 y 417. Seleccionar solo fallos u omisiones de alta prioridad
-y las comprobaciones necesarias para verificar cada cambio. Reservar las
-ejecuciones completas para el final. Estas cifras no acreditan casos en
-la compilación final ni en la verificación separada de los 462 casos
-de conformidad.
+Mientras se planifica esa ventana, investigar 305 mediante observaciones
+de solo lectura de los flujos en un espacio de nombres de red aislado.
+Comparar 306 y 307 antes de elegir una estrategia de limpieza de UDP.
+Mantener 303 y 308 con los NodePorts UDP pendientes y 448 con la
+investigación de destinos en terminación. Reservar para el final las
+ejecuciones completas y la verificación aparte de los 462 casos de
+conformidad.
