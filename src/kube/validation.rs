@@ -703,6 +703,51 @@ pub(super) fn ephemeral_template(volume: &Value) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Kubernetes defaults a volume with no source to emptyDir.
+pub(super) fn is_empty_dir_volume(volume: &Value) -> bool {
+    volume.as_object().is_some_and(|fields| fields.iter().all(|(field, value)| {
+        field == "name" || value.is_null() || (field == "emptyDir" && value.is_object())
+    }))
+}
+
+fn file_key_ref(env: &Value, path: &str, volumes: &BTreeMap<&str, &Value>, errs: &mut Vec<String>) {
+    let source = &env["valueFrom"];
+    let selector = &source["fileKeyRef"];
+    let field = format!("{path}.fileKeyRef");
+    let key = selector["key"].as_str().unwrap_or_default();
+    let name = selector["volumeName"].as_str().unwrap_or_default();
+    let file = selector["path"].as_str().unwrap_or_default();
+    if key.is_empty() {
+        errs.push(format!("{field}.key: Required value"));
+    } else if !key.bytes().all(|b| (b' '..=b'~').contains(&b) && b != b'=') {
+        errs.push(format!("{field}.key: Invalid value: {}: a valid environment variable name must consist only of printable ASCII characters other than '='", quote(key)));
+    }
+    if name.is_empty() {
+        errs.push(format!("{field}.volumeName: Required value"));
+    } else {
+        for msg in is_dns1123_label(name) {
+            errs.push(format!("{field}.volumeName: Invalid value: {}: {msg}", quote(name)));
+        }
+    }
+    if file.is_empty() {
+        errs.push(format!("{field}.path: Required value"));
+    } else if file.split('/').any(|part| part == "..") {
+        errs.push(format!("{field}.path: Invalid value: {}: must not contain '..'", quote(file)));
+    }
+    if env["value"].as_str().is_some_and(|value| !value.is_empty()) {
+        errs.push(format!("{path}: Invalid value: \"\": may not be specified when `value` is not empty"));
+    } else if ["fieldRef", "resourceFieldRef", "configMapKeyRef", "secretKeyRef"].iter().any(|key| !source[*key].is_null()) {
+        errs.push(format!("{path}: Invalid value: \"\": may not have more than one field specified at a time"));
+    }
+    match volumes.get(name) {
+        None => errs.push(format!("{field}.volumeName: Not found: {}", quote(name))),
+        Some(volume) if !is_empty_dir_volume(volume) => errs.push(format!(
+            "{field}.volumeName: Invalid value: {}: referenced volume must be of type emptyDir", quote(name)
+        )),
+        _ => {}
+    }
+}
+
 /// The parts of `ValidatePodSpec` clients run into most: containers (at
 /// least one, unique valid names, an image, valid ports) and the restart
 /// policy.
@@ -749,6 +794,17 @@ fn pod_spec(spec: Option<&Value>, path: &str, errs: &mut Vec<String>) {
             container_ports(c.get("ports"), &format!("{path}.ports"), errs);
             if !names.insert(name) {
                 errs.push(format!("{path}.name: Duplicate value: {}", quote(name)));
+            }
+        }
+    }
+    let volumes = std::cell::LazyCell::new(|| list("volumes").iter()
+        .filter_map(|v| Some((v["name"].as_str()?, v))).collect::<BTreeMap<_, _>>());
+    for field in ["initContainers", "containers", "ephemeralContainers"] {
+        for (i, c) in list(field).iter().enumerate() {
+            for (j, env) in c["env"].as_array().into_iter().flatten().enumerate() {
+                if !env["valueFrom"]["fileKeyRef"].is_null() {
+                    file_key_ref(env, &format!("{path}.{field}[{i}].env[{j}].valueFrom"), &volumes, errs);
+                }
             }
         }
     }
@@ -1491,6 +1547,37 @@ mod tests {
         super::super::defaults::pod_affinity_selectors(&mut pod);
         let errs = pod_affinity_errors(&pod, None);
         assert!(errs.iter().any(|e| e.contains("exists in both matchLabelKeys and labelSelector")), "{errs:?}");
+    }
+
+    #[test]
+    fn file_key_ref_validates_init_container_selectors_in_templates() {
+        let check = |env| validate("", "PodTemplate", &json!({"metadata": {"name": "sample"}, "template": {"spec": {
+            "containers": [{"name": "main", "image": "x"}],
+            "initContainers": [{"name": "init", "image": "x", "env": [{"name": "A", "value": "one"}, env]}],
+            "volumes": [{"name": "config", "emptyDir": {"medium": "Memory"}}, {"name": "host", "hostPath": {"path": "/tmp"}}]
+        }}}), None);
+        let valid = json!({"name": "B", "valueFrom": {"fileKeyRef": {
+            "key": "a key!", "path": "sub/config..env", "volumeName": "config"
+        }}});
+        assert_eq!(check(valid.clone()), Vec::<String>::new());
+        let field = "template.spec.initContainers[0].env[1].valueFrom";
+        for (key, value, reason) in [
+            ("volumeName", "host", "Invalid value"), ("volumeName", "BAD!", "Invalid value"),
+            ("key", "KEY=bad", "Invalid value"), ("key", "bad\nkey", "Invalid value"),
+            ("path", "sub/../config", "Invalid value"), ("path", "", "Required value"),
+            ("key", "", "Required value"), ("volumeName", "", "Required value")
+        ] {
+            let mut env = valid.clone();
+            env["valueFrom"]["fileKeyRef"][key] = json!(value);
+            let errs = check(env);
+            assert!(errs[0].starts_with(&format!("{field}.fileKeyRef.{key}: {reason}")), "{errs:?}");
+        }
+        let mut env = valid.clone();
+        env["valueFrom"]["fieldRef"] = json!({"fieldPath": "metadata.name"});
+        assert!(check(env)[0].starts_with(&format!("{field}: Invalid value")));
+        let mut env = valid;
+        env["value"] = json!("literal");
+        assert!(check(env)[0].starts_with(&format!("{field}: Invalid value")));
     }
 
     #[test]

@@ -1985,6 +1985,8 @@ impl ApiError {
                 let (field, message) = err.split_once(": ").unwrap_or(("", err.as_str()));
                 let reason = if message.starts_with("Required value") {
                     "FieldValueRequired"
+                } else if message.starts_with("Not found:") {
+                    "FieldValueNotFound"
                 } else if message.starts_with("Unsupported value") {
                     "FieldValueNotSupported"
                 } else if message.starts_with("Forbidden") {
@@ -9884,6 +9886,9 @@ fn enforce_effective_pod_affinity(attrs: &admission::Attributes<'_>, obj: &mut V
             } else {
                 fields.remove("spec");
             }
+            if sub == "ephemeralcontainers" {
+                validate_builtin(attrs.rt, obj, Some(old), attrs.name)?;
+            }
         }
         return Ok(());
     }
@@ -11631,6 +11636,49 @@ mod tests {
         pod["metadata"]["annotations"]["container.apparmor.security.beta.kubernetes.io/app"] = json!("localhost/other");
         let updated = api.update_object("", "pods", pod)?;
         assert_eq!(updated["spec"]["containers"][1]["securityContext"]["appArmorProfile"], profile);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn file_key_ref_rejects_missing_and_non_empty_dir_volumes_at_admission() -> anyhow::Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let reader = |name| json!({"name": "reader", "image": "x", "env": [{
+            "name": "CONFIG", "valueFrom": {"fileKeyRef": {
+                "volumeName": name, "path": "config.env", "key": "CONFIG", "optional": true
+            }}
+        }]});
+        let create = |name| api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": name},
+            "spec": {"containers": [reader(name)], "volumes": [
+                {"name": "secret", "secret": {"secretName": "config"}},
+                {"name": "scratch", "emptyDir": {}}, {"name": "implicit"}
+            ]}
+        }));
+        for (name, reason, message) in [
+            ("secret", "FieldValueInvalid", "referenced volume must be of type emptyDir"),
+            ("absent", "FieldValueNotFound", "Not found: \"absent\""),
+        ] {
+            let error = create(name).expect_err("optional does not excuse an invalid volume");
+            assert_eq!(error.code, StatusCode::UNPROCESSABLE_ENTITY);
+            let details = error.details.unwrap();
+            let cause = &details["causes"][0];
+            assert_eq!(cause["field"], "spec.containers[0].env[0].valueFrom.fileKeyRef.volumeName");
+            assert_eq!(cause["reason"], reason);
+            assert!(cause["message"].as_str().unwrap().contains(message), "{cause}");
+        }
+        create("scratch")?;
+        create("implicit")?;
+        let mut debug = reader("secret");
+        debug["name"] = json!("debug");
+        let body = json!({"spec": {"ephemeralContainers": [debug]}}).to_string();
+        let req = Req::for_test(Method::PATCH, "", "application/merge-patch+json", body.as_bytes());
+        let err = api.patch(&api.builtin("", "pods"), Some("default"), "scratch", Some("ephemeralcontainers"), &req)
+            .await.unwrap_err();
+        assert_eq!(err.details.unwrap()["causes"][0]["field"], "spec.ephemeralContainers[0].env[0].valueFrom.fileKeyRef.volumeName");
+        debug["env"][0]["valueFrom"]["fileKeyRef"]["volumeName"] = json!("scratch");
+        let body = json!({"spec": {"ephemeralContainers": [debug]}}).to_string();
+        let req = Req::for_test(Method::PATCH, "", "application/merge-patch+json", body.as_bytes());
+        api.patch(&api.builtin("", "pods"), Some("default"), "scratch", Some("ephemeralcontainers"), &req).await?;
         Ok(())
     }
 
