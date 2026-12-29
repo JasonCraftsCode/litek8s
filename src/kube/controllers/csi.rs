@@ -11,6 +11,8 @@ use crate::kube::server::{ApiError, ApiState};
 use crate::kube::store::{ObjectKey, Store};
 
 pub(crate) const GROUP: &str = "storage.k8s.io";
+pub(crate) const ATTRIBUTES_CLASSES: &str = "volumeattributesclasses";
+const VAC_PROTECTION: &str = "kubernetes.io/vac-protection";
 pub(crate) const SELECTED_NODE: &str = "volume.kubernetes.io/selected-node";
 const PROVISIONER: &str = "volume.kubernetes.io/storage-provisioner";
 pub(super) const CLAIM_PROTECTION: &str = "kubernetes.io/pvc-protection";
@@ -784,6 +786,41 @@ pub(super) fn set_finalizer(object: &mut Value, name: &str, enabled: bool) -> bo
     true
 }
 
+pub(crate) fn protect_attributes_class(class: &mut Value) {
+    set_finalizer(class, VAC_PROTECTION, true);
+}
+
+fn claim_uses_class(claim: &Value, name: &str) -> bool {
+    [
+        "/spec/volumeAttributesClassName",
+        "/status/currentVolumeAttributesClassName",
+        "/status/modifyVolumeStatus/targetVolumeAttributesClassName",
+    ].iter().any(|path| s(claim, path) == name)
+}
+
+/// Class references can outlive both the PVC's requested setting and the
+/// PVC itself. Check all namespaces and retained PVs even with CSI disabled.
+pub(super) fn reconcile_attributes_class(api: &ApiState, name: &str) -> Result<super::Requeue, ApiError> {
+    let Some(mut class) = api.get_object(GROUP, ATTRIBUTES_CLASSES, "", name) else { return Ok(None) };
+    let deleting = util::is_deleting(&class);
+    if !set_finalizer(&mut class, VAC_PROTECTION, !deleting) {
+        return Ok(None);
+    }
+    if deleting {
+        // Recheck only terminating classes. A reference can move between
+        // objects, so never infer absence from two different revisions.
+        let (mut claims, claim_rv) = api.store().values("", "persistentvolumeclaims", None);
+        let (mut volumes, volume_rv) = api.store().values("", "persistentvolumes", None);
+        if claim_rv != volume_rv || claims.any(|claim| claim_uses_class(&claim, name))
+            || volumes.any(|pv| s(&pv, "/spec/volumeAttributesClassName") == name)
+        {
+            return Ok(Some(std::time::Duration::from_secs(5)));
+        }
+    }
+    api.update_object(GROUP, ATTRIBUTES_CLASSES, class)?;
+    Ok(None)
+}
+
 pub(crate) fn reconcile_claim(
     api: &ApiState,
     ns: &str,
@@ -1410,6 +1447,35 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_attributes_class_protection_tracks_status_and_preserves_other_finalizers() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        // An older object can be deleted before the first controller resync.
+        let key = ObjectKey::new(GROUP, ATTRIBUTES_CLASSES, "", "old");
+        api.store().create(key.clone(), json!({
+            "metadata":{"name":"old","finalizers":["example.com/other"]},
+            "driverName":"example.csi.test","parameters":{"tier":"old"}
+        })).unwrap();
+        let mut claim = api.create_object("", "persistentvolumeclaims", Some("default"), json!({
+            "metadata":{"name":"moving"}, "spec":{"storageClassName":"manual","volumeAttributesClassName":"new",
+                "accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Gi"}}}
+        }))?;
+        claim["status"] = json!({"currentVolumeAttributesClassName":"old"});
+        claim = api.update_status("", "persistentvolumeclaims", claim)?;
+        api.delete_named(GROUP, ATTRIBUTES_CLASSES, "", "old")?;
+        assert!(reconcile_attributes_class(&api, "old")?.is_some());
+        claim["status"] = json!({"modifyVolumeStatus":{"targetVolumeAttributesClassName":"old"}});
+        claim = api.update_status("", "persistentvolumeclaims", claim)?;
+        assert!(reconcile_attributes_class(&api, "old")?.is_some());
+        claim["status"] = json!({"currentVolumeAttributesClassName":"new"});
+        api.update_status("", "persistentvolumeclaims", claim)?;
+        assert!(reconcile_attributes_class(&api, "old")?.is_none());
+        let remaining = api.store().get(&key).unwrap();
+        assert!(util::is_deleting(&remaining));
+        assert_eq!(remaining["metadata"]["finalizers"], json!(["example.com/other"]));
+        Ok(())
+    }
 
     #[test]
     fn csi_block_claim_only_binds_a_block_volume() -> anyhow::Result<()> {

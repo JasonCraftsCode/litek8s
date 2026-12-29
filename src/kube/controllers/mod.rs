@@ -60,6 +60,7 @@ pub(crate) enum Kind {
     Namespace,
     LocalClaim,
     LocalVolume,
+    VolumeAttributesClass,
     /// Clean up the instances of a terminating CRD.
     CrdCleanup,
     DraClaim,
@@ -421,6 +422,9 @@ impl Manager {
                     self.enqueue(Kind::Rollout, &ns, &name);
                 }
             }
+        }
+        for key in store.keys_of_resource(csi::GROUP, csi::ATTRIBUTES_CLASSES) {
+            self.enqueue(Kind::VolumeAttributesClass, "", &key.name);
         }
         self.bound_claims = BoundClaims::default();
         for claim in store.list("", "persistentvolumeclaims", None).0 {
@@ -801,6 +805,7 @@ impl Manager {
                 }
                 self.retry_unschedulable();
             }
+            (csi::GROUP, csi::ATTRIBUTES_CLASSES) => self.enqueue(Kind::VolumeAttributesClass, "", name),
             (csi::GROUP, "storageclasses") if event.event != EventType::Deleted => {
                 if local_volume::is_default_class(obj) {
                     for claim in self.api.store().values("", "persistentvolumeclaims", None).0 {
@@ -1111,6 +1116,7 @@ impl Manager {
             Kind::CrdCleanup => api.reconcile_crd_cleanup(name),
             Kind::LocalClaim => local_volume::reconcile_claim(&api, ns, name),
             Kind::LocalVolume => local_volume::reconcile_volume(&api, name),
+            Kind::VolumeAttributesClass => csi::reconcile_attributes_class(&api, name),
             Kind::CsiClaim => csi::reconcile_claim(&api, ns, name, true),
             Kind::DraClaim => dra::reconcile_claim(&api, ns, name),
             Kind::CsiVolume => csi::reconcile_volume(&api, name),
@@ -1148,6 +1154,50 @@ mod tests {
 
     use super::*;
     use crate::kube::store::ObjectKey;
+
+    #[tokio::test]
+    async fn volume_attributes_class_protection_survives_claim_and_retained_volume() -> anyhow::Result<()> {
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let classes = "volumeattributesclasses";
+        let protection = "kubernetes.io/vac-protection";
+        let class = api.create_object(csi::GROUP, classes, None, json!({
+            "metadata":{"name":"fast"}, "driverName":"example.csi.test", "parameters":{"tier":"fast"}
+        }))?;
+        assert!(local_volume::has_finalizer(&class, protection));
+        let claim = api.create_object("", "persistentvolumeclaims", Some("default"), json!({
+            "metadata":{"name":"data"}, "spec":{"storageClassName":"manual","volumeAttributesClassName":"fast",
+                "accessModes":["ReadWriteOnce"],"resources":{"requests":{"storage":"1Gi"}}}
+        }))?;
+        assert_eq!(claim["spec"]["volumeAttributesClassName"], "fast");
+        let mut events = api.store().subscribe(None).unwrap().live;
+        api.delete_named(csi::GROUP, classes, "", "fast")?;
+        let held = || {
+            let class = api.get_object(csi::GROUP, classes, "", "fast").unwrap();
+            assert!(util::is_deleting(&class) && local_volume::has_finalizer(&class, protection));
+        };
+        let mut manager = Manager::new(api.clone());
+        manager.observe(&events.try_recv().unwrap());
+        manager.process().await;
+        assert!(manager.pending.contains_key(&WorkKey::new(Kind::VolumeAttributesClass, "", "fast")));
+        held();
+        api.create_object("", "persistentvolumes", None, json!({
+            "metadata":{"name":"disk"}, "spec":{"volumeAttributesClassName":"fast",
+                "capacity":{"storage":"1Gi"}, "accessModes":["ReadWriteOnce"],
+                "persistentVolumeReclaimPolicy":"Retain",
+                "csi":{"driver":"example.csi.test","volumeHandle":"disk"}}
+        }))?;
+        api.delete_named("", "persistentvolumeclaims", "default", "data")?;
+        manager.resync();
+        manager.process().await;
+        assert!(api.get_object("", "persistentvolumeclaims", "default", "data").is_none());
+        held();
+        api.delete_named("", "persistentvolumes", "", "disk")?;
+        manager.resync();
+        manager.process().await;
+        assert!(api.get_object("", "persistentvolumes", "", "disk").is_none());
+        assert!(api.get_object(csi::GROUP, classes, "", "fast").is_none());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn batch_timers_follow_current_objects_after_deletion() -> anyhow::Result<()> {

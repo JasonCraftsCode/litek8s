@@ -460,6 +460,12 @@ retry after ten seconds and leave the existing mount in place. The
 driver must update credentials without replacing the live mount.
 If the driver or API remains unavailable, credentials can expire.
 
+Deleting a VolumeAttributesClass leaves it terminating while a PVC requests
+it, reports it as current or targets it in an ongoing modification. A PV
+also keeps its class protected, even after the claim is deleted. Check
+retained PVs before investigating a stuck deletion. This protection works
+independently of CSI driver support for changing volume attributes.
+
 For a bound CSI volume, the built-in scheduler prefers a node where the
 driver is registered. If none is eligible, a Pod can be assigned while
 registration is pending. To require registration before placement, set

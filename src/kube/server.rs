@@ -6057,7 +6057,10 @@ impl ApiState {
     }
 
     fn adopt_storage_protection(&self, key: &ObjectKey, object: &mut Value) {
-        use super::controllers::{dra, local_volume, util};
+        use super::controllers::{csi, dra, local_volume, util};
+        if key.group == csi::GROUP && key.resource == csi::ATTRIBUTES_CLASSES && !util::is_deleting(object) {
+            csi::protect_attributes_class(object);
+        }
         if self.integrations.enable_dra && key.group == dra::GROUP && key.resource == dra::CLAIMS && !util::is_deleting(object) {
             dra::protect_reserved_claim(object);
         }
@@ -10960,6 +10963,10 @@ fn item_order(obj: &Value) -> (&str, &str) {
 }
 
 fn prepare_volume_create(rt: &ResourceType, obj: &mut Value) -> Result<(), ApiError> {
+    use super::controllers::csi;
+    if rt.group == csi::GROUP && rt.plural == csi::ATTRIBUTES_CLASSES {
+        csi::protect_attributes_class(obj);
+    }
     if rt.group.is_empty() && rt.plural == "persistentvolumes" {
         use super::controllers::local_volume;
         local_volume::default_backing(obj);

@@ -263,6 +263,13 @@ el montaje. El controlador debe actualizar las credenciales sin sustituir
 el montaje activo. Las credenciales pueden caducar si el controlador o
 la API siguen sin estar disponibles.
 
+Al eliminar una VolumeAttributesClass, queda pendiente la eliminación si
+algún PVC la solicita, la indica como actual o la tiene como destino de
+una modificación en curso. Un PV también protege su clase incluso después
+de eliminar el PVC. Revisa los PV retenidos si la eliminación no termina.
+Esta protección funciona independientemente de que el controlador CSI
+permita cambiar los atributos del volumen.
+
 Para un volumen CSI vinculado, el planificador integrado prefiere un nodo
 donde el controlador esté registrado. Si ninguno es apto, el Pod puede
 asignarse mientras se espera el registro. Para exigir el registro antes
