@@ -198,6 +198,10 @@ if $release; then
       profile="$root/pgo/litek8s-actors-$pgo_target.profdata.gz"
     fi
     if [[ -n $profile ]]; then add_pgo_profile "$profile" litek8s-actors; fi
+  elif [[ $manifest -ef "$root/extensions/actors/src/harness/goose/Cargo.toml" ||
+          $manifest -ef "$root/extensions/actors/src/harness/rig/Cargo.toml" ]]; then
+    # Independent SDK executables have no matching bundled PGO data.
+    if [[ -n $profile ]]; then add_pgo_profile "$profile" worker; fi
   elif [[ -n ${native_target:-}$profile ]]; then
     add_pgo_profile "$profile"
   fi

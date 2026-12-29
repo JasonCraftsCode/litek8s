@@ -9,6 +9,8 @@ mkdir -p "$tmp/dev" "$tmp/pgo" "$tmp/$actors/site-server"
 cp dev/cargo "$tmp/dev/"
 cp pgo/litek8s-actors-{x86_64,aarch64}-unknown-linux-musl.profdata.{gz,sha256} "$tmp/pgo/"
 cd "$tmp"
+mkdir -p "$actors/src/harness/"{rig,goose}
+touch "$actors/src/harness/"{rig,goose}/Cargo.toml
 touch Cargo.toml "$actors/Cargo.toml" "$actors/site-server/Cargo.toml"
 export CARGO_TARGET_DIR="$tmp/target" LITEK8S_PGO_ORDER=off
 unset LITEK8S_PGO_PROFILE CARGO_ENCODED_RUSTFLAGS RUSTFLAGS LITEK8S_SHIM_PROFILE
@@ -46,6 +48,11 @@ for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
   check "$actor" install --path "$actors"
   check "$actor" test --profile=release --manifest-path="$actors/Cargo.toml"
   LITEK8S_PGO_PROFILE="pgo/$target.profdata" check "$server" build --release --manifest-path "$actors/Cargo.toml"
+  for sdk in rig goose; do
+    check '' build --release --manifest-path "$actors/src/harness/$sdk/Cargo.toml"
+    (cd "$actors/src/harness/$sdk" && check '' test --release)
+    LITEK8S_PGO_PROFILE="pgo/$target.profdata" check "$server" build -r --manifest-path "$actors/src/harness/$sdk/Cargo.toml"
+  done
   check '' build --manifest-path "$actors/Cargo.toml"
   RUSTFLAGS=-Cprofile-generate=/training check -Cprofile-generate=/training build --release --manifest-path "$actors/Cargo.toml"
   if [[ $(uname -s) == Linux ]]; then
