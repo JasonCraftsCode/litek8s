@@ -35,9 +35,6 @@ jobs:
           sudo apt-get install -y musl-tools
           target="$(uname -m)-unknown-linux-musl"
           rustup target add "$target"
-          rustup component add llvm-tools-preview
-          gzip -dc "pgo/$target.profdata.gz" > "pgo/$target.profdata"
-          (cd pgo && sha256sum --check "$target.profdata.sha256")
           echo "CARGO_BUILD_TARGET=$target" >> "$GITHUB_ENV"
           echo "CC_${target//-/_}=musl-gcc" >> "$GITHUB_ENV"
           linker_var=${target//-/_}
@@ -55,6 +52,9 @@ jobs:
               if profile(path) != profile("Cargo.toml"):
                   raise SystemExit(f"{path} differs from the litek8s release profile")
           PYTHON
+      - name: Check actor and server PGO selection
+        if: runner.os == 'Linux'
+        run: bash extensions/actors/ci/test-pgo.sh
       - run: extensions/actors/ci/check.sh
       - name: Test the native site server and restricted gateway relay
         if: matrix.os == 'ubuntu-24.04'
