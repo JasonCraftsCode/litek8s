@@ -9,6 +9,7 @@
 //! WaitForFirstConsumer claims are provisioned on the selected node.
 
 mod affinity;
+mod capacity;
 mod topology;
 
 use std::cmp::Ordering;
@@ -812,6 +813,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     }
 
     let delayed = local_volume::DelayedVolumes::new(api, delayed);
+    let capacity = capacity::Cycle::new(api, &external_waiting);
     let (nodes, _) = api.store().list("", "nodes", None);
     let (pods, _) = api.store().list("", "pods", None);
     // Reuse the same resource reservations for placement and preemption.
@@ -904,6 +906,9 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
                 || !super::csi::driver_on_node(api, &node_name, s(class, "/provisioner"))
         }) {
             return Err("node did not support delayed CSI provisioning".into());
+        }
+        if !capacity.fits(node) {
+            return Err("node(s) did not have enough free storage".into());
         }
         Ok(waiting_for_driver)
     };
@@ -2593,6 +2598,84 @@ mod tests {
 
     fn claim_pod(claim: &str) -> Value {
         json!({"containers": [{"name": "c", "image": "x"}], "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": claim}}]})
+    }
+
+    fn capacity_cluster(nodes: &[&str], enabled: bool) -> anyhow::Result<ApiState> {
+        let mut api = new_api();
+        api.test_enable_csi();
+        let group = crate::kube::controllers::csi::GROUP;
+        api.create_object(group, "csidrivers", None, json!({
+            "metadata": {"name": "test.csi"}, "spec": {"storageCapacity": enabled, "attachRequired": false}
+        }))?;
+        api.create_object(group, "storageclasses", None, json!({
+            "metadata": {"name": "external"}, "provisioner": "test.csi", "volumeBindingMode": "WaitForFirstConsumer"
+        }))?;
+        for name in nodes {
+            add_node(&api, node(name));
+            api.create_object(group, "csinodes", None, json!({
+                "metadata": {"name": name}, "spec": {"drivers": [{"name": "test.csi", "nodeID": name}]}
+            }))?;
+        }
+        let mut claim = pvc("data", "external", "");
+        claim["spec"]["resources"]["requests"]["storage"] = json!("1Gi");
+        api.create_object("", "persistentvolumeclaims", Some("default"), claim)?;
+        add_pod(&api, "consumer", claim_pod("data"));
+        Ok(api)
+    }
+
+    fn selected_node(api: &ApiState) -> String {
+        let claim = api.get_object("", "persistentvolumeclaims", "default", "data").unwrap();
+        crate::kube::controllers::csi::selected_node(&claim).to_owned()
+    }
+
+    #[test]
+    fn csi_capacity_filters_delayed_claims_before_node_selection() -> anyhow::Result<()> {
+        let api = capacity_cluster(&["a"], true)?;
+        let group = crate::kube::controllers::csi::GROUP;
+        let publish = |name, class, topology: Value, capacity, maximum: Value| {
+            api.create_object(group, "csistoragecapacities", Some("kube-system"), json!({
+                "metadata": {"name": name}, "storageClassName": class, "nodeTopology": topology,
+                "capacity": capacity, "maximumVolumeSize": maximum
+            }))
+        };
+        let reject = || -> anyhow::Result<()> {
+            assert!(matches!(schedule(&api, "default", "consumer")?, Outcome::Unschedulable));
+            assert!(selected_node(&api).is_empty());
+            assert!(scheduled_message(&api, "consumer").contains("node(s) did not have enough free storage"));
+            Ok(())
+        };
+        reject()?;
+        publish("small", "external", json!({}), "1Mi", Value::Null)?;
+        publish("other", "another", json!({}), "2Gi", Value::Null)?;
+        publish("no-topology", "external", Value::Null, "2Gi", Value::Null)?;
+        publish("wrong-node", "external", json!({"matchLabels": {"kubernetes.io/hostname": "b"}}), "2Gi", Value::Null)?;
+        publish("limited", "external", json!({}), "2Gi", json!("512Mi"))?;
+        reject()?;
+        publish("enough", "external", json!({"matchExpressions": [
+            {"key": "kubernetes.io/hostname", "operator": "In", "values": ["a"]}
+        ]}), "1Mi", json!("1Gi"))?;
+        schedule(&api, "default", "consumer")?;
+        assert_eq!(selected_node(&api), "a");
+        Ok(())
+    }
+
+    #[test]
+    fn csi_capacity_skips_opted_out_drivers_and_existing_volumes() -> anyhow::Result<()> {
+        let api = capacity_cluster(&["a"], false)?;
+        schedule(&api, "default", "consumer")?;
+        assert_eq!(selected_node(&api), "a");
+
+        let api = capacity_cluster(&["a"], true)?;
+        api.create_object("", "persistentvolumes", None, json!({
+            "metadata": {"name": "existing"}, "spec": {"storageClassName": "external",
+            "accessModes": ["ReadWriteOnce"], "capacity": {"storage": "1Gi"},
+            "csi": {"driver": "test.csi", "volumeHandle": "id"}}
+        }))?;
+        schedule(&api, "default", "consumer")?;
+        let claim = api.get_object("", "persistentvolumeclaims", "default", "data").unwrap();
+        assert_eq!(claim["spec"]["volumeName"], "existing");
+        assert!(selected_node(&api).is_empty());
+        Ok(())
     }
 
     #[test]

@@ -589,6 +589,23 @@ pub(crate) fn matching_volume(
     node: Option<&Value>,
 ) -> Option<Value> {
     let requested = s(claim, "/spec/volumeName");
+    let candidates = if requested.is_empty() {
+        api.store().list("", "persistentvolumes", None).0
+    } else {
+        api.get_object("", "persistentvolumes", "", requested)
+            .into_iter()
+            .collect()
+    };
+    matching_candidate(claim, node, candidates.iter()).cloned()
+}
+
+/// Use the same matching rules when the scheduler simulates binding on each node.
+pub(super) fn matching_candidate<'a>(
+    claim: &Value,
+    node: Option<&Value>,
+    candidates: impl Iterator<Item = &'a Value>,
+) -> Option<&'a Value> {
+    let requested = s(claim, "/spec/volumeName");
     let (ns, name) = util::ns_name(claim);
     let uid = util::uid(claim);
     let want = claim
@@ -599,25 +616,17 @@ pub(crate) fn matching_volume(
     let selector =
         crate::kube::selector::LabelSelector::from_object(claim.pointer("/spec/selector"))
             .unwrap_or_default();
-    let candidates = if requested.is_empty() {
-        api.store().list("", "persistentvolumes", None).0
-    } else {
-        api.get_object("", "persistentvolumes", "", requested)
-            .into_iter()
-            .collect()
-    };
     // A restore must wait for the CSI provisioner to reserve restored data
     // for this claim generation. A free volume may contain unrelated data.
     let needs_reservation = binding_completed(claim)
         || crate::kube::defaults::snapshot_source(claim).is_some();
     candidates
-        .into_iter()
         .filter_map(|pv| {
-            if driver(&pv).is_empty()
-                || util::is_deleting(&pv)
-                || volume_mode(&pv) != volume_mode(claim)
-                || s(&pv, "/spec/storageClassName") != s(claim, "/spec/storageClassName")
-                || node.is_some_and(|n| !super::scheduler::volume_fits_node(&pv, n))
+            if driver(pv).is_empty()
+                || util::is_deleting(pv)
+                || volume_mode(pv) != volume_mode(claim)
+                || s(pv, "/spec/storageClassName") != s(claim, "/spec/storageClassName")
+                || node.is_some_and(|n| !super::scheduler::volume_fits_node(pv, n))
             {
                 return None;
             }
@@ -632,7 +641,7 @@ pub(crate) fn matching_volume(
             }
             // A retry can complete the status write for the existing
             // reservation. Never adopt a replacement by name alone.
-            if needs_reservation && (!prebound || uid.is_empty() || s(&pv, "/spec/claimRef/uid") != uid) {
+            if needs_reservation && (!prebound || uid.is_empty() || s(pv, "/spec/claimRef/uid") != uid) {
                 return None;
             }
             let capacity = pv
@@ -643,11 +652,11 @@ pub(crate) fn matching_volume(
             if capacity < want
                 || modes
                     .is_some_and(|m| volume_modes.is_none_or(|v| !m.iter().all(|x| v.contains(x))))
-                || (requested.is_empty() && !selector.matches(&pv))
+                || (requested.is_empty() && !selector.matches(pv))
             {
                 return None;
             }
-            Some((!prebound, capacity, util::name(&pv), pv))
+            Some((!prebound, capacity, util::name(pv), pv))
         })
         .min_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)))
         .map(|(_, _, _, pv)| pv)
