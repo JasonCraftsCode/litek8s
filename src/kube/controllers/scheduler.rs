@@ -1241,10 +1241,13 @@ fn set_nomination(api: &ApiState, pod: &Value, node: &str) -> Result<Option<Valu
 }
 
 fn set_scheduled(api: &ApiState, mut pod: Value, status: &str, reason: &str, message: &str) -> Result<(), ApiError> {
+    let generation = util::i(&pod, "/metadata/generation");
     for _ in 0..5 {
         let mut conditions = util::conditions_of(&pod);
         let existing = util::condition(&pod, "PodScheduled");
-        if existing.is_some_and(|c| s(c, "/status") == status && s(c, "/reason") == reason && s(c, "/message") == message) {
+        if existing.is_some_and(|c| s(c, "/status") == status && s(c, "/reason") == reason
+            && s(c, "/message") == message && util::i(c, "/observedGeneration") == generation)
+        {
             return Ok(());
         }
         let transition = existing.filter(|c| s(c, "/status") == status)
@@ -1252,7 +1255,8 @@ fn set_scheduled(api: &ApiState, mut pod: Value, status: &str, reason: &str, mes
             .map(str::to_owned)
             .unwrap_or_else(|| util::rfc3339(util::now()));
         conditions.retain(|c| c["type"] != "PodScheduled");
-        let mut condition = json!({"type": "PodScheduled", "status": status, "lastProbeTime": null, "lastTransitionTime": transition});
+        let mut condition = json!({"type": "PodScheduled", "status": status, "observedGeneration": generation,
+            "lastProbeTime": null, "lastTransitionTime": transition});
         if !reason.is_empty() {
             condition["reason"] = json!(reason);
             condition["message"] = json!(message);
@@ -1266,6 +1270,7 @@ fn set_scheduled(api: &ApiState, mut pod: Value, status: &str, reason: &str, mes
                 let (ns, name) = util::ns_name(&pod);
                 match api.get_object("", "pods", &ns, &name) {
                     Some(fresh) if util::uid(&fresh) == util::uid(&pod)
+                        && util::i(&fresh, "/metadata/generation") == generation
                         && owns(api, &fresh["spec"]) && util::is_active(&fresh)
                         && s(&fresh, "/spec/nodeName") == s(&pod, "/spec/nodeName") => pod = fresh,
                     _ => return Ok(()),
@@ -2353,7 +2358,18 @@ mod tests {
         add_node(&api, node("a"));
         add_pod(&api, "big", json!({"containers": [container("4", "1Mi")]}));
         assert!(matches!(schedule(&api, "default", "big").unwrap(), Outcome::Unschedulable));
+        let mut pod = get_pod(&api, "big").unwrap();
+        let condition = util::condition(&pod, "PodScheduled").unwrap().clone();
+        assert_eq!(condition["observedGeneration"], 1);
         assert!(matches!(schedule(&api, "default", "big").unwrap(), Outcome::Unschedulable));
+        assert_eq!(get_pod(&api, "big").unwrap(), pod);
+        pod["spec"]["containers"][0]["image"] = json!("updated");
+        api.update_object("", "pods", pod).unwrap();
+        assert!(matches!(schedule(&api, "default", "big").unwrap(), Outcome::Unschedulable));
+        let updated = get_pod(&api, "big").unwrap();
+        let refreshed = util::condition(&updated, "PodScheduled").unwrap();
+        assert_eq!(refreshed["observedGeneration"], 2);
+        assert_eq!(refreshed["lastTransitionTime"], condition["lastTransitionTime"]);
         assert_eq!(scheduled_message(&api, "big"), "0/1 nodes are available: Insufficient cpu.");
         let evs = events(&api, "FailedScheduling");
         assert_eq!(evs.len(), 1);
