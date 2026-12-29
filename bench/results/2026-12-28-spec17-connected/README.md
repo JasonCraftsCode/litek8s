@@ -47,3 +47,20 @@ Use an Apple Silicon host with QEMU 11.1.1 and HVF, Python 3.12, Bash 5, Zig 0.1
 The replay uses the repository-bound checks and the external observer for both adapters. Leave `ACTORS_REVIEW_EXPORT` unset for the paired replay. To retain one private export for a separate timeline, run one guest with that variable set to a fresh file in a private directory. The launcher checks its SHA-256 against the site report.
 
 The [build script](../../../extensions/actors/tests/site/review_pod_build.sh) uses optimized releases, size optimization, one codegen unit and independent server and actor PGO profiles. Each guest had one vCPU, 512 MiB configured RAM, no swap, two 8 GiB disks and a 6 GiB LUKS2 filesystem. The kernel was 6.8.0-147-generic with crun 1.14.1 and nftables 1.1.6. The [stager](../../../extensions/actors/tests/site/review_pod_stage.py) adapts the [archived installation](../2026-12-28-spec17-actor-pgo/signing.tar.xz) for ARM64 and builds fresh images with disposable keys. Use only the generated archives with the launcher. The first Rig attempt exposed an HTTP envelope rejection before plan delivery. The first two successful runs used the fixed listener in `ec052c1a` and the same optimized actor artifact. Fresh keys, independent build inputs and later source changes can change the hashes.
+
+## Managed Goose
+
+The [first successful Job](goose-managed.json) and [repeat](goose-repeat.json) used the [managed Goose worker](../../../extensions/actors/deploy/skills.md) on ARM64. Both sites enrolled two synthetic text skills and approved only `stock-check`. Each Job loaded that skill, read the two Git files and the reference, proposed the same stock change, requested a test and finished. The scripted model checked the exact skill result. All seven turns were free, both tests remained pending and both workers reached verified cleanup. The [repeat timeline](timeline-goose-managed.json) covers D1 and D2 only. These Jobs did not run an offline build, publish code or contact a paid provider.
+
+An earlier startup failed when the async runtime tried to create a socket. The worker now uses a single-thread runtime without a network driver. The sandbox remains in force. The separate [Linux SDK trial](goose-sdk.jsonl) verified a full dialogue, denial on message six and an empty catalog with no loader. The stock CLI remains disabled.
+
+To repeat on Apple Silicon, prepare `BENCH_WORK` and `GATEWAY` as in [replay.sh](replay.sh). Use Bash 5, Zig 0.15 and the ARM64 Linux musl Rust target. Run from the repository root.
+
+```sh
+site=extensions/actors/tests/site
+out=$(mktemp -d "$BENCH_WORK/goose.XXXXXX")
+"$site/review_pod_build.sh" "$out/build" goose-managed
+python3 -IB "$site/review_pod_stage.py" --goose --document --artifacts "$out/build" \
+  --gateway "$GATEWAY" --shim "$out/build/litek8s-shim" --archive "$out/goose.tar"
+"$site/review_pod_run.sh" "$out/goose.tar" "$out/goose.json"
+```

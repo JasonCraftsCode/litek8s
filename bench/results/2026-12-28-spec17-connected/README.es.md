@@ -47,3 +47,20 @@ Usa un equipo Apple Silicon con QEMU 11.1.1 y HVF, Python 3.12, Bash 5, Zig 0.15
 La reproducción usa los controles de repositorio y el observador externo para ambos adaptadores. Deja `ACTORS_REVIEW_EXPORT` sin definir para reproducir la pareja. Para conservar una exportación privada destinada a una cronología independiente, ejecuta una sola máquina con esa variable apuntando a un archivo nuevo en un directorio privado. El lanzador verifica el SHA-256 frente al informe del sitio.
 
 El [script de compilación](../../../extensions/actors/tests/site/review_pod_build.sh) usa versiones optimizadas para tamaño, una unidad de generación de código y perfiles PGO independientes para el servidor y los actores. Cada máquina tenía una vCPU, 512 MiB de RAM configurada, dos discos de 8 GiB, un sistema de archivos LUKS2 de 6 GiB y ningún espacio de intercambio. El núcleo fue 6.8.0-147-generic con crun 1.14.1 y nftables 1.1.6. El [preparador](../../../extensions/actors/tests/site/review_pod_stage.py) adapta la [instalación archivada](../2026-12-28-spec17-actor-pgo/signing.tar.xz) para ARM64 y crea imágenes nuevas con claves desechables. Usa el lanzador solo con los archivos generados. El primer intento de Rig reveló un rechazo del formato HTTP antes de entregar el plan. Las dos primeras ejecuciones correctas usaron la corrección del receptor en `ec052c1a` y el mismo artefacto optimizado de actores. Las claves nuevas, las entradas independientes de compilación y los cambios posteriores del código pueden alterar los resúmenes.
+
+## Goose gestionado
+
+El [primer Job completado](goose-managed.json) y la [repetición](goose-repeat.json) usaron el [trabajador de Goose gestionado](../../../extensions/actors/deploy/skills.es.md) en ARM64. Ambos sitios inscribieron dos habilidades de texto sintéticas y aprobaron solo `stock-check`. Cada Job cargó esa habilidad, leyó los dos archivos de Git y la referencia, propuso el mismo cambio de existencias, solicitó una prueba y terminó. El modelo programado comprobó el texto exacto recibido. Los siete turnos fueron gratuitos, ambas pruebas quedaron pendientes y se verificó la limpieza de los dos trabajadores. La [cronología de la repetición](timeline-goose-managed.json) solo cubre D1 y D2. Estos Jobs no ejecutaron compilaciones sin conexión, no publicaron código ni contactaron con un proveedor de pago.
+
+Un primer arranque falló cuando el entorno asíncrono intentó crear un socket. El trabajador usa ahora un solo hilo sin controlador de red. El aislamiento sigue activo. El [ensayo independiente del SDK en Linux](goose-sdk.jsonl) verificó un diálogo completo, la denegación en el sexto mensaje y un catálogo vacío sin cargador. La CLI original sigue deshabilitada.
+
+Para repetirlo en Apple Silicon, prepara `BENCH_WORK` y `GATEWAY` según [replay.sh](replay.sh). Usa Bash 5, Zig 0.15 y el destino Rust para Linux musl ARM64. Ejecuta los comandos desde la raíz del repositorio.
+
+```sh
+site=extensions/actors/tests/site
+out=$(mktemp -d "$BENCH_WORK/goose.XXXXXX")
+"$site/review_pod_build.sh" "$out/build" goose-managed
+python3 -IB "$site/review_pod_stage.py" --goose --document --artifacts "$out/build" \
+  --gateway "$GATEWAY" --shim "$out/build/litek8s-shim" --archive "$out/goose.tar"
+"$site/review_pod_run.sh" "$out/goose.tar" "$out/goose.json"
+```

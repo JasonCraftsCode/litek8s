@@ -1,0 +1,3 @@
+{"harness": "goose-managed@1", "revoked": false, "empty": false, "verified": 15}
+{"harness": "goose-managed@1", "revoked": true, "empty": false, "verified": 6}
+{"harness": "goose-managed@1", "revoked": false, "empty": true, "verified": 5}

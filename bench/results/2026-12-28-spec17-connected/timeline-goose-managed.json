@@ -1,0 +1,168 @@
+{
+  "coverage": "D1-D2-only",
+  "reviewSha256": "fdc982206f91286e35b8eba1864ae7dc22d1342f51c977f0fb73d7c865868a40",
+  "siteSha256": "ebfec3605207bdd30c3cddfb5f6f8bec0ac7d16f443bc1249b2f14517cd0ae30",
+  "siteEvidence": "pinned-observer-summary",
+  "nullMetrics": "unmeasured",
+  "siteQualified": false,
+  "publicationAuthorized": false,
+  "timeline": [
+    {
+      "stage": "D1",
+      "event": "approved",
+      "intentSha256": "625642fd2d6b44ddeaca87620314a800c6cde6099862905a95fb0f81773ea746",
+      "actorRef": "2193dcd4e0dff0fe01bd668e7c7eb24eaf64ad72122f1f837239085968e05b48",
+      "ownerRef": "1b847c5a780f9c7604ed3a31380c8d8862eb9d5faeb735f0e6d08e085da2f881",
+      "grantRevision": 1,
+      "policyRevision": 27,
+      "parentRefs": [
+        {
+          "id": "8105cf8fe60fddd3cc4cb7db2df43e11cd98e17fdb32722562282fa3e53d1723",
+          "restrictive": true
+        },
+        {
+          "id": "22ac5c1264afe4def5f858dc9b4c7240856751cd365f8f260a7dbf986fdbdd55",
+          "restrictive": true
+        }
+      ],
+      "reviewerRefs": [
+        "3ce717e8e08e63938f0d207022cfea19547f82b251b8712815cfa55c12856afa"
+      ],
+      "independentVotes": 1,
+      "budgetRef": "56ec9b7e251753d7e3f8e36c1878e503e8db71c240733eed806c466a84abaab7",
+      "maximumMicros": 0,
+      "model": "code-review",
+      "catalogDigest": "sha256:5f614f6d982a5349edaa968f936d0b42eacc20312fa5b01939e4fe328ced8a69",
+      "snapshotDigest": "sha256:a9642a9f2c81e5870355f742aeb27e86b0b22a26a23b9358ce2522b0da6b1681",
+      "skillDigests": [
+        "sha256:837a02dbbcfb541b954ce78ac342fa20af757dedbb210ae0b6fc5c556f2b6361"
+      ],
+      "approvedBase": "fcf76b04b589ef68a1c7da90818fbea99933a599",
+      "repositoryRef": "93024d4b3f736b2069e1a1f1c82c8e6c6a08c5015fdac3b9980c0004b75e254f"
+    },
+    {
+      "stage": "D1-D2",
+      "event": "connectedJob",
+      "adapter": "goose-managed@1",
+      "run": "review-408c08803dfa799da09f90fe1390af12ef99416c52ba87db7285adfff9c286a1",
+      "attempt": "r-408c08803dfa799da09f90fe1390af12",
+      "generation": 1,
+      "jobRef": "6daee4e328aa5215f3eec1388851f9f5160be46efd9b7bd56dbf983732a32fbe",
+      "podRef": "67c73dd206cac84761466341604ec59bd8098fdad5d946bc019cd2f2c9b4c04f",
+      "resourceScope": "worker-pod-cgroup-v2-eth0-tx-sampled",
+      "pollMillis": 25,
+      "cpuMillis": 36,
+      "peakMemoryBytes": 1630208,
+      "outboundBytes": 66526,
+      "toolChargesMicros": null
+    },
+    {
+      "stage": "D1-D2",
+      "event": "modelTurn",
+      "turn": 1,
+      "providerRef": "eeb6ea44e0a19ef58a6f1a89dabf7a3911cad55aea4eb6efb05d2fb0733c1854",
+      "requestDigest": "1c569c13b21bb3df0326f597674c0045582c4968f373df8ee4fbdcc745d1051c",
+      "responseDigest": "140eb6a629ee72deb546a28913cd24decd11686ff29a6ab45c1689c7c8af3697",
+      "inputTokens": 10,
+      "outputTokens": 4,
+      "totalTokens": 14,
+      "chargedMicros": 0
+    },
+    {
+      "stage": "D1-D2",
+      "event": "modelTurn",
+      "turn": 2,
+      "providerRef": "895bb1ec4fa949094d6e5cb8db21fec4357db2ae09adcd4a9f638bfa51463dc3",
+      "requestDigest": "1a384ab3c17f09d10240dde346654eacbdaf74814cfc4771dc24344776415959",
+      "responseDigest": "4cf942062e082963ec2efb8912f217181bc3f4f7000828899ca7333201b41eac",
+      "inputTokens": 11,
+      "outputTokens": 4,
+      "totalTokens": 15,
+      "chargedMicros": 0
+    },
+    {
+      "stage": "D1-D2",
+      "event": "modelTurn",
+      "turn": 3,
+      "providerRef": "0e74069d1aea8044f08ca318e2c7ddda526504443d451f1993bc7f6cdd766025",
+      "requestDigest": "a6c06b936c4db6886adc79c9a16b3e1af11c5ab7b9fe3f38d1965d8113f48acd",
+      "responseDigest": "b18be29e3980a1a43f73522a45172b0bcee2b74135b82cfc979d955f6c8e9016",
+      "inputTokens": 12,
+      "outputTokens": 4,
+      "totalTokens": 16,
+      "chargedMicros": 0
+    },
+    {
+      "stage": "D1-D2",
+      "event": "modelTurn",
+      "turn": 4,
+      "providerRef": "512f996e25262e2e53b8b9c1ed0b39be91362aa145576cdbfd491b2e85ed2f5d",
+      "requestDigest": "519c5c16bfd65326c751d25798c7bf9196aefce2dcfe78a571e72aec40ba0294",
+      "responseDigest": "0090881e61e009013ca4c0384d42e977c0fca922a039bc0ec015fea986ff64f5",
+      "inputTokens": 13,
+      "outputTokens": 4,
+      "totalTokens": 17,
+      "chargedMicros": 0
+    },
+    {
+      "stage": "D1-D2",
+      "event": "modelTurn",
+      "turn": 5,
+      "providerRef": "87c1d48bab04e8040ff9dd39179e569e4c6a10fd7f75270209a730e2fd58f1e5",
+      "requestDigest": "ca4e6823030cfcf143827c69c41df9084c598a4285a441e189c5648fef82b9a8",
+      "responseDigest": "d37c87cc7417d0edcef57f10b13c017474efb2a190d9d5c4088afd2b8f25f720",
+      "inputTokens": 14,
+      "outputTokens": 4,
+      "totalTokens": 18,
+      "chargedMicros": 0
+    },
+    {
+      "stage": "D1-D2",
+      "event": "modelTurn",
+      "turn": 6,
+      "providerRef": "4dd0bc8998707b1e70e3ba2a21d37664ead83ba8bb640a2996fa60015650c380",
+      "requestDigest": "d98d531f9a38d71d5a67ae9052b90649f4f19ffbcc36357d1ff27a0968d39636",
+      "responseDigest": "630ffde03e136e36d615668e570e50ad79e039e080109533e82f1f89b28b2d4e",
+      "inputTokens": 15,
+      "outputTokens": 4,
+      "totalTokens": 19,
+      "chargedMicros": 0
+    },
+    {
+      "stage": "D1-D2",
+      "event": "modelTurn",
+      "turn": 7,
+      "providerRef": "d904648d937c671f564b5b7b707c6b021770b5600358bdb09f8842a26e6226f3",
+      "requestDigest": "19712e98127bc4352691f12baff85421b0e902863f9935015d753d3c4aee99b6",
+      "responseDigest": "d8aec64b1f6de190357b2b74a1f5468b08f64b870ef3e83c15334b141091137d",
+      "inputTokens": 16,
+      "outputTokens": 4,
+      "totalTokens": 20,
+      "chargedMicros": 0
+    },
+    {
+      "stage": "D2",
+      "event": "proposedPatch",
+      "patchDigest": "sha256:c2dfebf7019d3c12297c69b00d916b2e87702b20acf5150665c95bd45091a252",
+      "inspectedBase": "fcf76b04b589ef68a1c7da90818fbea99933a599",
+      "inspectedHead": "738f52bb79041abb5becb68def8fc998f687342d",
+      "originalSha256": "40c9bd0475f6f662c0cb21ea7ff0ad2b58ae0dddb3c50280bb7da3e1798f8578",
+      "proposedSha256": "78cfee8b7b66ca9c1bc9b1ecafeed72b538669e3820c7f62de502c80c91c9d15"
+    },
+    {
+      "stage": "D2",
+      "event": "testRequested",
+      "recipe": "rust-test@3",
+      "status": "pending",
+      "reference": "sha256:cf20b5f6c6393726038ea614f50dffe15ef9e73e5dc85d83b1e564155f112499"
+    },
+    {
+      "stage": "D2",
+      "event": "jobCleaned",
+      "observationDigests": [
+        "5eb831b127fbffe5d30b47f02e87fd3932cc6d18685455f97dd732a606b0d540",
+        "c39c4c7eac802e8ed7a30d41e6d57248f50cc92653f4c627ed2130c154b9b109"
+      ]
+    }
+  ]
+}
