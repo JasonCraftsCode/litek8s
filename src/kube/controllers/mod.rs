@@ -881,6 +881,17 @@ impl Manager {
                 self.enqueue_csi_volumes();
                 self.retry_unschedulable();
             }
+            (csi::GROUP, "csistoragecapacities") if self.api.integrations().enable_csi
+                && event.event != EventType::Deleted
+                && (event.event == EventType::Added || self.changed(event, &[
+                    "/capacity", "/maximumVolumeSize", "/nodeTopology", "/storageClassName",
+                ])) => {
+                // A driver's namespace need not match the pending claim's.
+                let class = util::s(obj, "/storageClassName");
+                if !class.is_empty() {
+                    self.retry_storage_class(class);
+                }
+            }
             _ => {}
         }
     }
@@ -1882,6 +1893,36 @@ mod tests {
         assert!(restore["metadata"].get("deletionTimestamp").is_some());
         assert_eq!(restore["metadata"]["finalizers"], json!(["example.com/restore"]));
         assert!(api.get_object("", "namespaces", "", namespace).is_some());
+    }
+
+    #[test]
+    fn csi_capacity_events_retry_pending_claims_only_for_the_advertised_class() {
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        api.test_enable_csi();
+        let mut manager = Manager::new(Arc::new(api));
+        for class in ["fast", "slow"] {
+            for (plural, spec) in [
+                ("persistentvolumeclaims", json!({"storageClassName":class})),
+                ("pods", json!({"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":class}}]})),
+            ] {
+                manager.api.store().create(ObjectKey::new("", plural, "tenant", class), json!({
+                    "metadata":{"name":class,"namespace":"tenant"},"spec":spec
+                })).unwrap();
+            }
+        }
+        let fast = WorkKey::new(Kind::Schedule, "tenant", "fast");
+        let slow = WorkKey::new(Kind::Schedule, "tenant", "slow");
+        for event in [EventType::Added, EventType::Modified, EventType::Deleted] {
+            manager.queue.clear();
+            manager.unschedulable.insert(("tenant".into(), "fast".into()));
+            manager.unschedulable.insert(("tenant".into(), "slow".into()));
+            manager.observe(&WatchEvent {
+                rv: 1, key: ObjectKey::new(csi::GROUP, "csistoragecapacities", "driver", "pool"),
+                event, object: json!({"storageClassName":"fast","capacity":"2Gi","nodeTopology":{}}),
+            });
+            assert_eq!(manager.queue.contains(&fast), event != EventType::Deleted);
+            assert!(!manager.queue.contains(&slow));
+        }
     }
 
     #[test]
