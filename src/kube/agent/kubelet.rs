@@ -190,6 +190,16 @@ pub(super) async fn pods_stream<R: PodRuntime>(agent: Arc<Agent<R>>, link: Arc<s
     }
 }
 
+pub(super) async fn metrics_stream<R: PodRuntime>(agent: Arc<Agent<R>>, link: Arc<super::Link>, stream: u32, resource: bool) {
+    let data = if resource { resource_metrics(&agent).await } else { kubelet_metrics(&agent) };
+    if data.len() > protocol::MAX_KUBELET_METRICS_BYTES {
+        return super::finish(&link, stream, None, Some("kubelet metrics too large".into())).await;
+    }
+    if link.tx.send(Frame::Data { stream, channel: 1, bytes: data.into() }).await.is_ok() {
+        super::finish(&link, stream, None, None).await;
+    }
+}
+
 /// Node identity and the number of Pods with a live sandbox on this agent.
 fn kubelet_metrics<R: PodRuntime>(agent: &Agent<R>) -> String {
     let node = agent.config().node_name.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
@@ -300,17 +310,20 @@ async fn kubelet_pod_proxy_authorizes_the_exact_node_and_port() -> anyhow::Resul
     let proxy = grant_token(&api, "proxy", "get", "nodes/proxy", "n1:10250")?;
     let bare = grant_token(&api, "bare", "get", "nodes/proxy", "n1")?;
     let direct = grant_token(&api, "direct", "get", "nodes/pods", "n1:10250")?;
+    let metrics = grant_token(&api, "metrics", "get", "nodes/metrics", "n1:10250")?;
     let node = grant_token(&api, "node", "get", "nodes", "n1:10250")?;
     for (token, target, allowed) in [
         (&proxy, "n1:10250", true), (&proxy, "n2:10250", false), (&proxy, "n1", false),
         (&bare, "n1", true), (&bare, "n1:10250", false),
-        (&direct, "n1:10250", false), (&node, "n1:10250", false),
+        (&direct, "n1:10250", false), (&node, "n1:10250", false), (&metrics, "n1:10250", false),
     ] {
-        let path = format!("/api/v1/nodes/{target}/proxy/pods");
         let mut headers = hyper::HeaderMap::new();
         headers.insert(hyper::header::AUTHORIZATION, format!("Bearer {token}").parse()?);
-        let result = authn::check(&api, &hyper::Method::GET, &path, &Default::default(), &headers, &Default::default(), None).await;
-        assert_eq!(result.err().map(|e| e.code), (!allowed).then_some(StatusCode::FORBIDDEN), "{target}");
+        for suffix in ["pods", "metrics", "metrics/resource"] {
+            let path = format!("/api/v1/nodes/{target}/proxy/{suffix}");
+            let result = authn::check(&api, &hyper::Method::GET, &path, &Default::default(), &headers, &Default::default(), None).await;
+            assert_eq!(result.err().map(|e| e.code), (!allowed).then_some(StatusCode::FORBIDDEN), "{path}");
+        }
     }
     Ok(())
 }
@@ -371,7 +384,7 @@ async fn kubelet_pod_proxy_reports_worker_phase_during_pre_stop() -> anyhow::Res
     for path in [
         "/api/v2/nodes/n1/proxy/pods",
         "/api/v1/nodes/n1:10255/proxy/pods", "/api/v1/nodes/https:n1:10250/proxy/pods",
-        "/api/v1/nodes/n1/proxy/pods/other", "/api/v1/nodes/n1/proxy/metrics",
+        "/api/v1/nodes/n1/proxy/pods/other", "/api/v1/nodes/n1/proxy/metrics/cadvisor",
     ] {
         assert!(route(&api, path, &request, None).await.is_err(), "{path}");
     }
@@ -407,12 +420,56 @@ async fn kubelet_pod_proxy_requires_the_requested_agents_capability() -> anyhow:
     for (name, code) in [
         ("missing", StatusCode::NOT_FOUND), ("old", StatusCode::SERVICE_UNAVAILABLE), ("offline", StatusCode::SERVICE_UNAVAILABLE),
     ] {
-        let path = format!("/api/v1/nodes/{name}:10250/proxy/pods");
-        let response = route(&api, &path, &request, None).await;
-        assert_eq!(response.err().unwrap().code, code, "{name}");
+        for suffix in ["pods", "metrics", "metrics/resource"] {
+            let path = format!("/api/v1/nodes/{name}:10250/proxy/{suffix}");
+            let response = route(&api, &path, &request, None).await;
+            assert_eq!(response.err().unwrap().code, code, "{path}");
+        }
     }
     assert_eq!(api.hub.stream_count(), 0);
     task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn kubelet_proxy_reads_agent_metrics_on_fixed_get_routes() -> anyhow::Result<()> {
+    use crate::kube::server::{Req, route};
+    use http_body_util::BodyExt;
+    use hyper::Method;
+
+    let root = tempfile::tempdir()?;
+    let (api, agent) = super::podcert_e2e::connected_agent(root.path()).await;
+    let get = Req::for_test(Method::GET, "timeout=45s", "", b"");
+    for target in ["n1:10250", "n1"] {
+        for suffix in ["metrics", "metrics/resource"] {
+            let path = format!("/api/v1/nodes/{target}/proxy/{suffix}");
+            let response = route(&api, &path, &get, None).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[hyper::header::CONTENT_TYPE], "text/plain; version=0.0.4");
+            let body = response.into_body().collect().await?.to_bytes();
+            let text = std::str::from_utf8(&body)?;
+            if suffix == "metrics" {
+                assert_eq!(text, kubelet_metrics(&agent));
+                assert!(text.contains("kubelet_node_name{node=\"n1\"} 1"));
+            } else {
+                for metric in ["node_cpu_usage_seconds_total", "node_memory_working_set_bytes"] {
+                    let mut sample = text.lines().find(|line| line.starts_with(metric)).unwrap().split_whitespace();
+                    assert_eq!(sample.next(), Some(metric));
+                    assert!(sample.next().unwrap().parse::<f64>()? >= 0.0);
+                    assert!(sample.next().unwrap().parse::<i64>()? > 0);
+                }
+            }
+            let post = Req::for_test(Method::POST, "", "", b"");
+            assert!(route(&api, &path, &post, None).await.is_err());
+        }
+    }
+    for path in [
+        "/api/v1/nodes/n1:10255/proxy/metrics", "/api/v1/nodes/https:n1:10250/proxy/metrics",
+        "/api/v1/nodes/n1/proxy/metrics/resource/extra", "/api/v1/nodes/n1/proxy/stats/summary",
+    ] {
+        assert!(route(&api, path, &get, None).await.is_err(), "{path}");
+    }
+    assert_eq!(api.hub.stream_count(), 0);
     Ok(())
 }
 

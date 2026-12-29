@@ -1312,6 +1312,7 @@ impl<R: PodRuntime> Agent<R> {
         features.extend([
             protocol::MACHINE_FEATURE,
             protocol::KUBELET_PODS_FEATURE,
+            protocol::KUBELET_METRICS_FEATURE,
             protocol::POD_EVENTS_FEATURE,
             protocol::LOAD_BALANCER_OWNER_FEATURE,
             protocol::VOLUME_RECLAIM_FEATURE,
@@ -1684,6 +1685,9 @@ impl<R: PodRuntime> Agent<R> {
             }
             Message::KubeletPods { stream } => {
                 self.spawn_stream(link, stream, move |agent, link, _| kubelet::pods_stream(agent, link, stream));
+            }
+            Message::KubeletMetrics { stream, resource } => {
+                self.spawn_stream(link, stream, move |agent, link, _| kubelet::metrics_stream(agent, link, stream, resource));
             }
             Message::RolloutSample { stream, pod_uid, port, signal } => {
                 self.spawn_stream(link, stream, move |agent, link, _| obs::rollout_sample(agent, link, stream, pod_uid, port, signal));

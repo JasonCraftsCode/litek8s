@@ -209,14 +209,19 @@ bearer token with `get` on `nodes/healthz` or `nodes/proxy` for that node.
 Use `nodes/healthz` for a probe that only needs the health check. The API
 server's own health checks are separate.
 
-For a read-only inventory from the connected node agent, use
-`GET /api/v1/nodes/<node>/proxy/pods` or include the kubelet port as
-`<node>:10250`. This API request needs `get` on `nodes/proxy`. A
-`resourceNames` restriction must match the exact name including the
-port if specified. The response lists each worker's Pod name, namespace,
-UID, IP and phase, including Pods still running a preStop hook.
-Other node proxy paths and ports are unsupported. An unavailable or
-older agent returns HTTP 503.
+The API server supports three read-only routes to the connected node agent.
+
+- `GET /api/v1/nodes/<node>/proxy/metrics` returns the kubelet gauges.
+- `GET /api/v1/nodes/<node>/proxy/metrics/resource` returns CPU and memory
+  samples for the node, Pods and containers in Prometheus text format.
+- `GET /api/v1/nodes/<node>/proxy/pods` lists each worker's Pod name,
+  namespace, UID, IP and phase, including Pods still running a preStop hook.
+
+All three require `get` on `nodes/proxy`. You can also use `<node>:10250`.
+A `resourceNames` restriction must match the exact name including the port
+if specified. Other node proxy paths and ports are unsupported. The proxy
+returns HTTP 503 if the agent is unavailable, lacks the requested capability,
+takes longer than five seconds or returns more than 4 MiB of metrics.
 
 The API server's Prometheus endpoints use the API listener's TLS and
 authorization. `--prometheus-listen 127.0.0.1:PORT` offers a loopback-only

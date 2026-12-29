@@ -34,6 +34,9 @@ pub const MACHINE_FEATURE: &str = "machine";
 pub const KUBELET_PODS_FEATURE: &str = "kubelet-pods-v1";
 pub(crate) const MAX_KUBELET_PODS: usize = 4096;
 pub(crate) const MAX_KUBELET_PODS_BYTES: usize = 1024 * 1024;
+/// The agent can serve its two Prometheus endpoints over the node connection.
+pub const KUBELET_METRICS_FEATURE: &str = "kubelet-metrics-v1";
+pub(crate) const MAX_KUBELET_METRICS_BYTES: usize = 4 * 1024 * 1024;
 /// One bounded, sandbox-local application sample for a rollout.
 pub const ROLLOUT_SAMPLE_FEATURE: &str = "rollout-sample-v1";
 /// The agent sends [`Message::PodEvent`]s.
@@ -339,6 +342,8 @@ pub enum Message {
     /// One JSON array of KubeletPod on stdout, followed by StreamDone.
     /// No path, address, HTTP headers or credentials cross this boundary.
     KubeletPods { stream: u32 },
+    /// One Prometheus text frame for /metrics or /metrics/resource.
+    KubeletMetrics { stream: u32, resource: bool },
     Resize { stream: u32, width: u16, height: u16 },
     /// The client went away: stop the stream.
     Cancel { stream: u32 },

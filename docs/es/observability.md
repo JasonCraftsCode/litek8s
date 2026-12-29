@@ -219,15 +219,20 @@ se requiere `get` sobre `nodes/pods` o `nodes/proxy`. Las sondas de
 para una sonda que solo comprueba el estado. Las comprobaciones de estado
 del servidor de API son independientes.
 
-Para consultar el inventario del agente conectado al nodo, usa
-`GET /api/v1/nodes/<nodo>/proxy/pods` o incluye el puerto de kubelet
-como `<nodo>:10250`. Esta solicitud a la API requiere `get` sobre
-`nodes/proxy`. Si restringes el acceso mediante `resourceNames`, el
-nombre debe coincidir exactamente, incluido el puerto si se especifica.
-La respuesta indica el nombre, espacio de nombres, UID, IP y fase de cada
-Pod del agente, incluidos los que aún ejecutan un hook preStop.
-No se admiten otras rutas ni puertos del proxy de nodos. Si el agente
-no está disponible o es de una versión anterior, la API devuelve HTTP 503.
+El servidor de API admite tres rutas de solo lectura al agente conectado al nodo.
+
+- `GET /api/v1/nodes/<nodo>/proxy/metrics` devuelve los indicadores de kubelet.
+- `GET /api/v1/nodes/<nodo>/proxy/metrics/resource` devuelve muestras de CPU
+  y memoria del nodo, los Pods y los contenedores en formato de texto de Prometheus.
+- `GET /api/v1/nodes/<nodo>/proxy/pods` indica el nombre, espacio de nombres,
+  UID, IP y fase de cada Pod del agente, incluidos los que aún ejecutan un hook preStop.
+
+Las tres rutas requieren `get` sobre `nodes/proxy`. También puedes usar
+`<nodo>:10250`. Si restringes el acceso mediante `resourceNames`, el nombre
+debe coincidir exactamente, incluido el puerto si se especifica. No se admiten
+otras rutas ni puertos del proxy de nodos. El proxy devuelve HTTP 503 si el
+agente no está disponible, no admite la operación, tarda más de cinco segundos
+o devuelve más de 4 MiB de métricas.
 
 Los endpoints de Prometheus del servidor de API usan el mismo TLS y la
 misma autorización que la API. `--prometheus-listen 127.0.0.1:PORT` abre un
