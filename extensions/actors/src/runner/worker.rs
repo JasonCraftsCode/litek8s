@@ -1,6 +1,6 @@
-//! Fixed synthetic task. Neither the Pod spec nor the gateway supplies
-//! business arguments. The coordinator already knows the exact proposal
-//! reviewed for this attempt and independently checks it at every call.
+//! The immutable image pins the gateway, trust roots and worker revision.
+//! The coordinator releases approved inputs only to a verified attempt.
+//! Older images can still carry their fixed synthetic proposal.
 use crate::{api, contract::Proposal, inventory::INITIAL_STOCK};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Certificate, Client};
@@ -25,7 +25,8 @@ const CA: &str = "/etc/actors/gateway-ca.pem";
 #[serde(deny_unknown_fields)]
 struct Task {
     bridge: SocketAddrV4,
-    proposal: Proposal,
+    #[serde(default)]
+    proposal: Option<Proposal>,
 }
 
 trait Gateway {
@@ -145,23 +146,63 @@ fn result(p: &Proposal, response: &Value) -> Result<()> {
     Ok(())
 }
 
+async fn ready(gateway: &impl Gateway, status: Value) -> Result<Value> {
+    for _ in 0..300 {
+        match gateway.submit(&status).await? {
+            (200, v) if v["ready"] == true => return Ok(v),
+            (503, _) => gateway.wait().await,
+            _ => bail!("gateway readiness denied"),
+        }
+    }
+    bail!("readiness polling limit reached")
+}
+
 async fn execute(gateway: &impl Gateway, attempt: &str, p: &Proposal) -> Result<()> {
     p.validate()?;
-    let status = json!({"attempt":attempt});
+    ready(gateway, json!({"attempt":attempt})).await?;
+    inventory(gateway, attempt, p).await
+}
+
+async fn download(
+    gateway: &impl Gateway,
+    attempt: &str,
+    deadline: i64,
+    harness: &str,
+) -> Result<Value> {
+    let request = json!({"attempt":attempt,"worker":{"kind":"ready","harness":harness}});
+    let response = ready(gateway, request).await?;
+    let plan = &response["plan"];
+    ensure!(
+        response == json!({"ready":true,"plan":plan})
+            && plan["run"].as_str().is_some_and(super::identifier)
+            && plan["attempt"] == attempt
+            && plan["generation"].as_i64().is_some_and(|g| g > 0)
+            && plan["harness"] == harness
+            && plan["deadline"] == deadline
+            && deadline > time::OffsetDateTime::now_utc().unix_timestamp(),
+        "wrong or expired worker plan"
+    );
+    Ok(plan.clone())
+}
+
+async fn start(gateway: &impl Gateway, attempt: &str, deadline: i64, task: Task) -> Result<()> {
+    if let Some(p) = task.proposal {
+        return execute(gateway, attempt, &p).await;
+    }
+    let plan = download(gateway, attempt, deadline, "inventory@1").await?;
+    ensure!(
+        plan.as_object().is_some_and(|f| f.len() == 6),
+        "unexpected inventory plan"
+    );
+    let proposal: Proposal = serde_json::from_value(plan["input"].clone())?;
+    proposal.validate()?;
+    inventory(gateway, attempt, &proposal).await
+}
+
+async fn inventory(gateway: &impl Gateway, attempt: &str, p: &Proposal) -> Result<()> {
     let mut bound = None;
     let proposal = json!({"attempt":attempt,"proposal":p});
-    let mut ready = false;
     for _ in 0..300 {
-        if !ready {
-            match gateway.submit(&status).await? {
-                (200, v) if v["ready"] == true => ready = true,
-                (503, _) => {
-                    gateway.wait().await;
-                    continue;
-                }
-                _ => bail!("gateway readiness denied"),
-            }
-        }
         // Without an operationId this call can only propose, look up a
         // previous proposal by its stable key, or read synthetic stock.
         let (code, reply) = match gateway.submit(&proposal).await {
@@ -226,7 +267,7 @@ pub async fn run(attempt: &str, deadline: i64, bridge: SocketAddrV4) -> Result<(
     );
     timeout(
         Duration::from_secs(seconds as u64),
-        execute(&listener, attempt, &task.proposal),
+        start(&listener, attempt, deadline, task),
     )
     .await
     .context("deadline reached, reconcile any uncertain effect")?
@@ -268,6 +309,48 @@ mod tests {
             json!({"operationId":"op41","digest":"a".repeat(64),"status":state}),
         ))
     }
+    #[tokio::test]
+    async fn verified_attempt_downloads_only_its_approved_proposal() -> Result<()> {
+        let task = || serde_json::from_value(json!({"bridge":"10.1.0.1:8443"})).unwrap();
+        let deadline = time::OffsetDateTime::now_utc().unix_timestamp() + 100;
+        let plan = json!({"attempt":"a","run":"run-1","generation":1,"deadline":deadline,
+            "harness":"inventory@1","input":proposal()});
+        for (key, value) in [
+            ("attempt", json!("b")),
+            ("run", json!("")),
+            ("generation", json!(0)),
+            ("deadline", json!(deadline - 1)),
+            ("harness", json!("rig@1")),
+            ("unexpected", json!(true)),
+            ("input", json!({})),
+        ] {
+            let mut invalid = plan.clone();
+            invalid[key] = value;
+            let g = mock(vec![Some((200, json!({"ready":true,"plan":invalid})))]);
+            assert!(start(&g, "a", deadline, task()).await.is_err());
+            assert_eq!(g.calls.borrow().len(), 1);
+        }
+        let g = mock(vec![
+            Some((503, json!({}))),
+            Some((200, json!({"ready":true,"plan":plan}))),
+            response(200, "approved"),
+            response(200, "completed"),
+        ]);
+        start(&g, "a", deadline, task()).await?;
+        let calls = g.calls.borrow();
+        assert_eq!(
+            calls[0],
+            json!({"attempt":"a","worker":{"kind":"ready","harness":"inventory@1"}})
+        );
+        assert_eq!(calls[1], calls[0]);
+        assert_eq!(calls[2], json!({"attempt":"a","proposal":proposal()}));
+        assert_eq!(
+            calls[3],
+            json!({"attempt":"a","proposal":proposal(),"operationId":"op41"})
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn poll_same_key_until_review_and_never_retry_dispatch() {
         for last in [None, response(202, "unknown"), response(200, "completed")] {
