@@ -1949,14 +1949,15 @@ impl<R: PodRuntime> Worker<R> {
             match self.prepare_dra().await {
                 Ok(prepared) => self.dra = Some(prepared),
                 Err(error) => {
-                    // Report the local identity conflict without copying
-                    // arbitrary driver error text into namespace events.
-                    if let Some(conflict) = error.downcast_ref::<super::dra::PreviousClaim>() {
-                        self.agent.pod_event(
-                            &self.ns, &self.name, &self.uid, "Warning",
-                            "FailedPrepareDynamicResources", conflict.to_string(),
-                        ).await;
-                    }
+                    // Only the local identity conflict has a message safe
+                    // to publish. Driver errors can contain private details.
+                    let warning = error.downcast_ref::<super::dra::PreviousClaim>()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "Failed to prepare dynamic resources for this Pod".into());
+                    self.agent.pod_event(
+                        &self.ns, &self.name, &self.uid, "Warning",
+                        "FailedPrepareDynamicResources", warning,
+                    ).await;
                     self.blocked = Some(("ContainerCreating".into(), format!("DRA preparation failed: {error:#}")));
                     self.wake_in(Duration::from_secs(3));
                     return;
@@ -6351,6 +6352,41 @@ mod tests {
             "metadata": {"uid": "pod-1", "name": "job", "namespace": "app"},
             "spec": {"restartPolicy": "Always", "containers": [{"name": "app", "image": "cached:test"}]},
         })
+    }
+
+    #[tokio::test]
+    async fn missing_dra_driver_emits_preparation_warning_without_creating_a_claim_record() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let agent = Agent::new(FakeRuntime::default(), AgentConfig {
+            node_name: "test".into(), root_dir: root.path().into(), node: json!({"metadata":{"name":"test"}}),
+            node_ip: "10.0.0.1".into(), devices: Default::default(), enable_csi: false,
+            enable_dra: true, service_dataplane: Default::default(),
+        });
+        let mut frames = agent.install_test_link();
+        agent.pod_events.store(true, std::sync::atomic::Ordering::Relaxed);
+        let dra = agent.dra.as_ref().unwrap();
+        dra.welcomed(true);
+        let mut pod = lifecycle_pod();
+        pod["spec"]["resourceClaims"] = json!([{"name":"gpu","resourceClaimName":"card"}]);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut worker = new_worker(agent.clone(), pod, tx);
+        let respond = async {
+            let Some(Frame::Control(Message::Get {id, resource, ..})) = frames.recv().await else {
+                panic!("expected claim context lookup");
+            };
+            assert_eq!(resource, "dra-claim-context");
+            agent.link().unwrap().pending.lock().unwrap().remove(&id).unwrap().send(Some(json!({
+                "claims":[{"alias":"gpu","name":"card","namespace":"app","uid":"card-1","drivers":["gpu.example.com"]}]
+            }))).unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(worker.step(), respond) }).await?;
+        assert!(worker.blocked.as_ref().is_some_and(|(_, msg)| msg.contains("not registered")), "{:?}", worker.blocked);
+        assert!(!dra.has_claims("pod-1"));
+        assert!(matches!(frames.try_recv(), Ok(Frame::Control(Message::PodEvent {
+            reason, event_type, uid, message, ..
+        })) if reason == "FailedPrepareDynamicResources" && event_type == "Warning"
+            && uid == "pod-1" && !message.contains("gpu.example.com")));
+        Ok(())
     }
 
     #[test]
