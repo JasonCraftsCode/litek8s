@@ -480,6 +480,19 @@ impl ClientCa {
 
     fn issue_client(&self, user: &str, group: Option<&str>, uid: Option<&str>, lifetime: i64) -> Result<(String, String)> {
         let key = KeyPair::generate()?;
+        let cert = self.sign_client(&key, user, group, uid, lifetime, true)?;
+        Ok((cert, key.serialize_pem()))
+    }
+
+    pub(super) fn sign_client_request(&self, der: &[u8], lifetime: i64, encipherment: bool) -> Result<Option<String>> {
+        let Some((user, key)) = super::x509::client_request(der) else { return Ok(None) };
+        self.sign_client(&key, user, None, None, lifetime, encipherment).map(Some)
+    }
+
+    fn sign_client(
+        &self, key: &impl rcgen::PublicKeyData, user: &str, group: Option<&str>, uid: Option<&str>,
+        lifetime: i64, encipherment: bool,
+    ) -> Result<String> {
         let mut params = CertificateParams::new(Vec::<String>::new())?;
         params.distinguished_name.push(DnType::CommonName, user);
         if let Some(g) = group {
@@ -490,12 +503,14 @@ impl ClientCa {
         }
         params.use_authority_key_identifier_extension = true;
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-        params.key_usages = vec![KeyUsagePurpose::DigitalSignature, KeyUsagePurpose::KeyEncipherment];
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        if encipherment {
+            params.key_usages.push(KeyUsagePurpose::KeyEncipherment);
+        }
         let now = chrono::Utc::now().timestamp();
         params.not_before = time::OffsetDateTime::from_unix_timestamp(now - 60)?;
         params.not_after = time::OffsetDateTime::from_unix_timestamp(now + lifetime)?;
-        let cert = params.signed_by(&key, &self.issuer, &self.key)?;
-        Ok((cert.pem(), key.serialize_pem()))
+        Ok(params.signed_by(key, &self.issuer, &self.key)?.pem())
     }
 
     pub(super) fn issue_kubelet(&self, node: &str, ips: &[std::net::IpAddr]) -> Result<(String, String)> {

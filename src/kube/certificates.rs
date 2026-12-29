@@ -136,6 +136,48 @@ pub(super) fn prepare_csr_status(obj: &mut Value, old: &Value, approval: bool) -
     Ok(())
 }
 
+pub(super) const CLIENT_SIGNER: &str = "kubernetes.io/kube-apiserver-client";
+
+/// Directly issue only short-lived client credentials with a verified key.
+/// Unsupported profiles remain available to an external signer.
+pub(super) fn issue_client(ca: &super::tls::ClientCa, csr: &mut Value) -> anyhow::Result<()> {
+    use super::controllers::util;
+    if s(csr, "/spec/signerName") != CLIENT_SIGNER || !s(csr, "/status/certificate").is_empty()
+        || !util::condition_true(csr, "Approved") || ["Denied", "Failed"].iter().any(|t| util::condition(csr, t).is_some())
+    {
+        return Ok(());
+    }
+    let Some(usages) = csr["spec"]["usages"].as_array() else { return Ok(()) };
+    if !usages.iter().any(|v| v == "client auth") || !usages.iter().any(|v| v == "digital signature")
+        || usages.iter().any(|v| !matches!(v.as_str(), Some("client auth" | "digital signature" | "key encipherment")))
+    {
+        return Ok(());
+    }
+    let lifetime = match csr["spec"].get("expirationSeconds") {
+        Some(v) => match v.as_i64() {
+            Some(seconds @ 600..) => seconds.min(3600),
+            _ => return Ok(()),
+        },
+        None => 3600,
+    };
+    let Ok(request) = b64(csr, "/spec/request") else { return Ok(()) };
+    if request.len() > MAX_KEY_FIELD {
+        return Ok(());
+    }
+    let Ok(pem) = std::str::from_utf8(&request) else { return Ok(()) };
+    let Ok(blocks) = x509::pem_blocks(pem) else { return Ok(()) };
+    let [block] = blocks.as_slice() else { return Ok(()) };
+    if block.label != "CERTIFICATE REQUEST" || block.has_headers
+        || !pem.trim().starts_with("-----BEGIN CERTIFICATE REQUEST-----") || !pem.trim().ends_with("-----END CERTIFICATE REQUEST-----")
+    {
+        return Ok(());
+    }
+    if let Some(cert) = ca.sign_client_request(&block.der, lifetime, usages.iter().any(|v| v == "key encipherment"))? {
+        csr["status"]["certificate"] = json!(base64::engine::general_purpose::STANDARD.encode(cert));
+    }
+    Ok(())
+}
+
 /// Serve the requested apiVersion, the typed PCR status, and the PCR spec
 /// fields supported in that version.
 pub fn serve_as(rt: &ResourceType, mut obj: Value) -> Value {
@@ -679,6 +721,57 @@ mod tests {
         p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let c = p.self_signed(&key).unwrap();
         (c.pem(), c, key)
+    }
+
+    #[test]
+    fn csr_local_signer_rejects_privileged_or_unverified_requests() -> anyhow::Result<()> {
+        use base64::engine::general_purpose::STANDARD;
+        let ca = super::super::tls::ClientCa::derive([7; 32])?;
+        let key = rcgen::KeyPair::generate()?;
+        let mut params = rcgen::CertificateParams::default();
+        params.distinguished_name.push(rcgen::DnType::CommonName, "alice");
+        let valid = params.serialize_request(&key)?;
+        let profile = json!({
+            "spec":{"signerName":CLIENT_SIGNER,"request":STANDARD.encode(valid.pem()?),"usages":["client auth","digital signature"]},
+            "status":{"conditions":[{"type":"Approved","status":"True"}]}
+        });
+        let unsigned = |mut obj: Value| {
+            issue_client(&ca, &mut obj).unwrap();
+            assert!(obj["status"]["certificate"].is_null());
+        };
+        for condition in ["Denied", "Failed"] {
+            let mut obj = profile.clone();
+            obj["status"]["conditions"].as_array_mut().unwrap().push(json!({"type":condition,"status":"True"}));
+            unsigned(obj);
+        }
+        for (field, value) in [
+            ("usages", json!(["digital signature","client auth","server auth"])),
+            ("signerName", json!("example.org/custom")), ("expirationSeconds", json!(599)),
+        ] {
+            let mut obj = profile.clone();
+            obj["spec"][field] = value;
+            unsigned(obj);
+        }
+        let mut corrupted = valid.der().to_vec();
+        *corrupted.last_mut().unwrap() ^= 1;
+        let mut group = params.clone();
+        group.distinguished_name.push(rcgen::DnType::OrganizationName, "system:masters");
+        let mut system = params.clone();
+        system.distinguished_name.push(rcgen::DnType::CommonName, "system:node:worker");
+        let mut extension = params;
+        extension.subject_alt_names.push(rcgen::SanType::DnsName("worker".try_into()?));
+        for request in [
+            x509::pem_encode("CERTIFICATE REQUEST", &corrupted), group.serialize_request(&key)?.pem()?,
+            system.serialize_request(&key)?.pem()?, extension.serialize_request(&key)?.pem()?,
+        ] {
+            let mut obj = profile.clone();
+            obj["spec"]["request"] = json!(STANDARD.encode(request));
+            unsigned(obj);
+        }
+        let mut control = profile;
+        issue_client(&ca, &mut control)?;
+        assert!(!s(&control, "/status/certificate").is_empty());
+        Ok(())
     }
 
     #[test]

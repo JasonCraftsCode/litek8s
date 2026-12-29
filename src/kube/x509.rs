@@ -351,6 +351,47 @@ pub fn verify_csr(der: &[u8]) -> Result<PublicKey, String> {
     Ok(key)
 }
 
+/// The local client signer accepts one plain CN and no other attributes.
+/// In particular, never copy groups, UIDs, SANs or requested extensions.
+pub(super) fn client_request(der: &[u8]) -> Option<(&str, impl rcgen::PublicKeyData)> {
+    struct VerifiedKey(Vec<u8>, &'static rcgen::SignatureAlgorithm);
+    impl rcgen::PublicKeyData for VerifiedKey {
+        fn der_bytes(&self) -> &[u8] { &self.0 }
+        fn algorithm(&self) -> &rcgen::SignatureAlgorithm { self.1 }
+    }
+
+    let key = verify_csr(der).ok()?;
+    let mut info = Seq(sequence(der).ok()?.expect(SEQUENCE).ok()?.value);
+    if info.expect(INTEGER).ok()?.value != [0] {
+        return None;
+    }
+    let mut subject = Seq(info.expect(SEQUENCE).ok()?.value);
+    let mut attribute = sequence(subject.expect(0x31).ok()?.value).ok()?;
+    if !subject.0.is_empty() || attribute.expect(OID).ok()?.value != [0x55, 0x04, 0x03] {
+        return None;
+    }
+    let name = attribute.next().ok()?;
+    if !matches!(name.tag, 0x0c | 0x13) || !attribute.0.is_empty() {
+        return None;
+    }
+    let user = std::str::from_utf8(name.value).ok()?;
+    if user.is_empty() || user.len() > 64 || user.starts_with("system:") || user.trim() != user || user.contains(char::is_control) {
+        return None;
+    }
+    info.expect(SEQUENCE).ok()?; // verified SubjectPublicKeyInfo
+    if !matches!(info.0, [] | [0xa0, 0]) {
+        return None;
+    }
+    let algorithm = match key.key_type {
+        KeyType::Rsa(_) => &rcgen::PKCS_RSA_SHA256,
+        KeyType::EcP256 => &rcgen::PKCS_ECDSA_P256_SHA256,
+        KeyType::EcP384 => &rcgen::PKCS_ECDSA_P384_SHA384,
+        KeyType::Ed25519 => &rcgen::PKCS_ED25519,
+        _ => return None,
+    };
+    Some((user, VerifiedKey(key.key, algorithm)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

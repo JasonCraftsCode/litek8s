@@ -5314,6 +5314,9 @@ impl ApiState {
                 self.validate_cleanup_update(&key, &old, &new).map_err(|e| ApiError::from_store(e, rt, name))?;
                 return Ok(json_response(StatusCode::OK, &dry_run_object(rt, sub, new)));
             }
+            if sub == Some("approval") && requested.is_some() && super::controllers::util::condition_true(&obj, "Approved") {
+                self.issue_approved_client(&attrs, &mut new)?;
+            }
             let new = self.to_storage(rt, new).await?;
             let _service_ips = self.lock_service_ips(rt, &new, Some(&old)).await?;
             let storage_rt = self.event_storage_type(rt, &key);
@@ -5489,6 +5492,7 @@ impl ApiState {
                 pod_subresource_version(rt, sub, name, &old, resource_version(&target))?;
             }
             let prior = if sub == Some("status") && is_persistent_volume_claim(rt) { &old } else { &claimed };
+            let approving = sub == Some("approval") && explicit_rv.is_some() && super::controllers::util::condition_true(&target, "Approved");
             let incoming = target.pointer("/metadata/managedFields").cloned().filter(|m| Some(m) != prior.pointer("/metadata/managedFields"));
             let mut allocation = self.service_allocation(req.dry_run());
             let prepared = self.prepare_update_with_peer(rt, prior, target, sub, name, peer)?;
@@ -5534,6 +5538,9 @@ impl ApiState {
             if req.dry_run() {
                 self.validate_cleanup_update(&storage_key, &old, &new).map_err(|e| ApiError::from_store(e, rt, name))?;
                 return Ok(json_response(StatusCode::OK, &dry_run_object(rt, sub, new)));
+            }
+            if approving {
+                self.issue_approved_client(&attrs, &mut new)?;
             }
             let new = self.to_storage(rt, new).await?;
             let _service_ips = self.lock_service_ips(rt, &new, Some(&old)).await?;
@@ -6891,6 +6898,31 @@ impl ApiState {
         }
         if !errors.is_empty() {
             return Err(ApiError::invalid_fields(a.rt, a.name, &errors));
+        }
+        Ok(())
+    }
+
+    /// Only combine review and issuance for a versioned, explicit approval
+    /// by a principal already allowed to sign and publish the certificate.
+    /// Commit both together so a conflict cannot release a stale credential.
+    fn issue_approved_client(&self, a: &admission::Attributes<'_>, obj: &mut Value) -> Result<(), ApiError> {
+        use super::{authn, certificates, controllers::util, rbac};
+        let (Some(old), Some(user), Some(tls)) = (a.old, a.user, self.tls()) else { return Ok(()) };
+        if !certificates::is_csr(a.rt) || self.authz.mode != rbac::Mode::Rbac || user.is_anonymous()
+            || util::condition(old, "Approved").is_some() || util::is_deleting(old)
+            || util::s(old, "/spec/signerName") != certificates::CLIENT_SIGNER
+        {
+            return Ok(());
+        }
+        let allowed = |verb, resource, name| {
+            let scope = rbac::Attributes::resource(verb, certificates::GROUP, resource, "", name);
+            authn::authorization_decision(self, user, &scope).allowed
+        };
+        if allowed("update", "certificatesigningrequests/status", a.name)
+            && (allowed("sign", "signers", certificates::CLIENT_SIGNER) || allowed("sign", "signers", "kubernetes.io/*"))
+        {
+            certificates::issue_client(tls.client_ca(), obj)
+                .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", "unable to issue client certificate"))?;
         }
         Ok(())
     }
@@ -14726,6 +14758,86 @@ mod tests {
             assert_eq!(err.code, StatusCode::UNPROCESSABLE_ENTITY);
         }
         assert_eq!(read(), approved);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn csr_client_issuance_requires_an_authorized_fresh_approval() -> anyhow::Result<()> {
+        use super::super::{certificates::GROUP, rbac, x509};
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use rustls::pki_types::{CertificateDer, UnixTime, pem::PemObject};
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_RSA_SHA256)?;
+        let mut params = rcgen::CertificateParams::default();
+        params.distinguished_name.push(rcgen::DnType::CommonName, "alice");
+        let request = params.serialize_request(&key)?;
+        for mode in [rbac::Mode::AlwaysAllow, rbac::Mode::RbacAudit, rbac::Mode::Rbac] {
+            let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+            api.set_authorization_mode(mode);
+            let api = Arc::new(api);
+            let rt = api.builtin(GROUP, "certificatesigningrequests");
+            let mut csr = api.create_object(GROUP, &rt.plural, None, json!({
+                "metadata":{"name":"client"}, "spec":{"signerName":"kubernetes.io/kube-apiserver-client",
+                    "usages":["client auth","digital signature","key encipherment"],"expirationSeconds":1800,"request":STANDARD.encode(request.pem()?)}
+            }))?;
+            let read = || api.get_object(GROUP, &rt.plural, "", "client").unwrap();
+            csr["status"] = json!({"conditions":[{"type":"Approved","status":"True"}]});
+            let mut put = storage_test_request(Method::PUT, "application/json", &csr);
+            put.user = Some(rbac::UserInfo { username:"operator".into(), groups:vec![rbac::MASTERS.into()], ..Default::default() });
+            put.query.insert("dryRun".into(), "All".into());
+            api.update(&rt, None, "client", Some("approval"), &put).await?;
+            assert!(!super::super::controllers::util::condition_true(&read(), "Approved"));
+            put.query.clear();
+            if mode == rbac::Mode::Rbac {
+                // A delegated reviewer may approve a request for an external
+                // signer without gaining the ability to use the cluster CA.
+                api.create_object(rbac::GROUP, "clusterroles", None, json!({
+                    "metadata":{"name":"client-review"},
+                    "rules":[{"apiGroups":[GROUP],"resources":["signers"],"verbs":["approve"],
+                        "resourceNames":["kubernetes.io/kube-apiserver-client"]}]
+                }))?;
+                api.create_object(rbac::GROUP, "clusterrolebindings", None, json!({
+                    "metadata":{"name":"client-review"},
+                    "roleRef":{"apiGroup":rbac::GROUP,"kind":"ClusterRole","name":"client-review"},
+                    "subjects":[{"apiGroup":rbac::GROUP,"kind":"User","name":"reviewer"}]
+                }))?;
+                let mut other = api.create_object(GROUP, &rt.plural, None, json!({
+                    "metadata":{"name":"delegated"}, "spec":csr["spec"]
+                }))?;
+                other["status"] = csr["status"].clone();
+                let mut review = storage_test_request(Method::PUT, "application/json", &other);
+                review.user = Some(rbac::UserInfo { username:"reviewer".into(), ..Default::default() });
+                api.update(&rt, None, "delegated", Some("approval"), &review).await?;
+                let stored = api.get_object(GROUP, &rt.plural, "", "delegated").unwrap();
+                assert!(super::super::controllers::util::condition_true(&stored, "Approved"));
+                assert!(stored["status"]["certificate"].is_null());
+            }
+            api.update(&rt, None, "client", Some("approval"), &put).await?;
+            let issued = read();
+            assert!(super::super::controllers::util::condition_true(&issued, "Approved"));
+            if mode != rbac::Mode::Rbac {
+                assert!(issued["status"]["certificate"].is_null());
+                continue;
+            }
+            let pem = STANDARD.decode(issued["status"]["certificate"].as_str().expect("issued client certificate"))?;
+            let leaf = CertificateDer::from_pem_slice(&pem)?;
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(CertificateDer::from_pem_slice(api.tls().unwrap().client_ca().cert_pem().as_bytes())?)?;
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots), Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+            ).build()?;
+            verifier.verify_client_cert(&leaf, &[], UnixTime::now())?;
+            let parsed = x509::parse_certificate(&leaf).unwrap();
+            assert_eq!(parsed.public_key.spki, key.public_key_der());
+            assert!(!parsed.is_ca);
+            assert!(parsed.not_after - parsed.not_before <= 1860);
+            let identity = tls::certificate_identity(&leaf).unwrap().unwrap();
+            assert_eq!(identity.user, "alice");
+            assert!(identity.groups.is_empty());
+            let mut again = storage_test_request(Method::PUT, "application/json", &issued);
+            again.user = put.user;
+            api.update(&rt, None, "client", Some("approval"), &again).await?;
+            assert_eq!(read()["status"]["certificate"], issued["status"]["certificate"]);
+        }
         Ok(())
     }
 
