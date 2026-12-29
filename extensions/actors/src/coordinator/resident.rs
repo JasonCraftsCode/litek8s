@@ -147,7 +147,30 @@ impl Transport for Local {
         handoff: Option<gateway::Handoff<'_>>,
     ) -> Result<Reply> {
         // Gateway and recovery handlers already run in bounded blocking slots.
-        self.dispatch("POST", path, body.clone(), handoff)
+        let response = self.dispatch("POST", path, body.clone(), handoff)?;
+        if response.0 != 201 || !matches!(handoff, Some(gateway::Handoff::Readiness(_))) {
+            return Ok(response);
+        }
+        // This private continuation never crosses Agentgateway. Drop the
+        // journal lock for provider I/O and recheck the entire lease before
+        // releasing the answer. Never retry a lost provider response.
+        let ticket = response.1;
+        let provider = self
+            .site
+            .review_config()
+            .context("missing review route")?
+            .provider()?;
+        let completion = provider
+            .infer(
+                ticket["id"].as_str().context("operation")?,
+                ticket["input"].as_str().context("input")?,
+                &ticket["surface"],
+                ticket["history"].as_array().context("history")?,
+            )
+            .await?;
+        let mut result = body.clone();
+        result["completion"] = completion;
+        self.dispatch("POST", path, result, handoff)
     }
 }
 

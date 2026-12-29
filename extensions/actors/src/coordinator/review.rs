@@ -1,5 +1,6 @@
 //! A private review can propose a patch and request a test. Its approval
 //! never authorizes inventory claims, publication or executing a recipe.
+mod channel;
 use super::*;
 use crate::{
     connector::https::{Endpoint, Peer},

@@ -211,7 +211,9 @@ impl Coordinator {
                 let ready = match handoff {
                     Some(gateway::Handoff::Readiness(p))
                         if fields.len() == usize::from(tool_scope)
-                            || (fields.len() == 1 && worker.is_some()) =>
+                            || (fields.len()
+                                == 1 + usize::from(fields.contains_key("completion"))
+                                && worker.is_some()) =>
                     {
                         p.ready(s.db, tenant, attempt, s.now)
                     }
@@ -240,6 +242,17 @@ impl Coordinator {
                         if self.managed(&assignment, s.now).is_err() {
                             Queue::cancel(s.db, tenant, &assignment.run)?;
                             return Ok(refuse(503, "unverified_management"));
+                        }
+                        if assignment.run.starts_with("review-") {
+                            let Some(request) = worker else {
+                                return Ok(denied());
+                            };
+                            return self.review_worker(
+                                s,
+                                &assignment,
+                                request,
+                                body.get("completion"),
+                            );
                         }
                         if tool_scope || worker.is_some() {
                             let launch = s.get(&assignment.run)?;
