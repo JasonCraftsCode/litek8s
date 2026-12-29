@@ -174,6 +174,16 @@ class RegressionReview(unittest.TestCase):
         for i in (941, 944, 1051):
             self.assertIn(rows[i]["state"], ("open", "candidate"))
 
+    def test_force_delete_preserves_failure_and_independent_cleanup_controls(self):
+        rows = review.review()
+        row = rows[1011]
+        self.assertEqual((row["state"], row["assessed"], row["ci_passed"]), ("capability", "failed", 10))
+        self.assertIn("NodeUnprepareResources", row["reason"])
+        self.assertIn("reservation", row["reason"])
+        self.assertIn("both UIDs", row["reopen"])
+        for i in (1012, 1017, 1040):
+            self.assertIn(rows[i]["state"], ("open", "candidate"))
+
     def test_optional_node_operations_keep_the_unset_control(self):
         rows = review.review()
         for i in (999, 1000, 1002, 1003):
