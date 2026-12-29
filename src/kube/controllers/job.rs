@@ -108,6 +108,8 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
     }
     let succeeded_pods: Vec<&Value> = pods.iter().filter(|p| util::phase(p) == "Succeeded").collect();
     let active: Vec<&Value> = pods.iter().filter(|p| util::is_active(p)).collect();
+    let terminating: Vec<_> = pods.iter().filter(|p| util::is_deleting(p) && !util::is_terminal(p)).collect();
+    let wait_for_failure = s(&job, "/spec/podReplacementPolicy") == "Failed" || !job["spec"]["podFailurePolicy"].is_null();
 
     let succeeded_indexes: BTreeSet<i64> = succeeded_pods.iter().filter_map(|p| pod_index(p)).collect();
     let succeeded = if indexed { succeeded_indexes.len() as i64 } else { succeeded_pods.len() as i64 };
@@ -211,11 +213,15 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
                 None => parallelism,
             };
             let want = parallelism.min(remaining).max(0);
-            let missing = want - active.len() as i64;
+            // A terminating Pod is no longer active, but under Failed it
+            // still occupies a parallelism slot and its completion index.
+            let held = if wait_for_failure { terminating.as_slice() } else { &[] };
+            let missing = want - (active.len() + held.len()) as i64;
             if missing > 0 {
                 let template = job.pointer("/spec/template").cloned().unwrap_or_else(|| json!({}));
                 let mut free_indexes = (0..completions.unwrap_or(0)).filter(|idx| {
-                    !succeeded_indexes.contains(idx) && !failed_indexes.contains(idx) && !active.iter().any(|p| pod_index(p) == Some(*idx))
+                    !succeeded_indexes.contains(idx) && !failed_indexes.contains(idx)
+                        && !active.iter().chain(held).any(|p| pod_index(p) == Some(*idx))
                 });
                 for _ in 0..missing {
                     let mut pod = util::pod_from_template(&template, &job, &[]);
@@ -261,7 +267,7 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
     }
     status["succeeded"] = json!(succeeded);
     status["failed"] = json!(failed);
-    status["terminating"] = json!(0);
+    status["terminating"] = json!(terminating.len());
     status["uncountedTerminatedPods"] = json!({});
     if indexed {
         status["completedIndexes"] = json!(format_indexes(&succeeded_indexes));
@@ -516,6 +522,49 @@ mod tests {
         // Finished: nothing more happens and no TTL means no requeue.
         assert_eq!(reconcile_job(&api), None);
         assert!(active_pods(&api).is_empty());
+    }
+
+    #[test]
+    fn failed_replacement_policy_waits_for_terminal_pod() {
+        for (policy, expected) in [("Failed", 0), ("TerminatingOrFailed", 1)] {
+            let api = api();
+            create_job(&api, json!({"podReplacementPolicy":policy,"backoffLimit":1}));
+            reconcile_job(&api);
+            let mut pod = active_pods(&api).pop().unwrap();
+            pod["metadata"]["finalizers"] = json!(["example.org/hold"]);
+            let pod = api.update_object("", "pods", pod).unwrap();
+            api.delete_current("", "pods", &pod).unwrap();
+            reconcile_job(&api);
+            assert_eq!(active_pods(&api).len(), expected, "{policy}");
+            assert_eq!(job(&api)["status"]["terminating"], 1);
+            let terminating = api.get_object("", "pods", "default", &util::name(&pod)).unwrap();
+            fail(&api, &terminating, 143);
+            reconcile_job(&api);
+            assert_eq!(active_pods(&api).len(), 1);
+            reconcile_job(&api);
+            let status = &job(&api)["status"];
+            assert_eq!(status["terminating"], 0);
+            assert_eq!(status["failed"], 1);
+            assert_eq!(status["active"], 1);
+        }
+    }
+
+    #[test]
+    fn indexed_job_does_not_reuse_a_terminating_index() {
+        let api = api();
+        let j = create_job(&api, json!({
+            "completions":3, "parallelism":1, "completionMode":"Indexed",
+            "podFailurePolicy":{"rules":[{"action":"Ignore","onExitCodes":{"operator":"In","values":[42]}}]}
+        }));
+        assert_eq!(j["spec"]["podReplacementPolicy"], "Failed");
+        reconcile_job(&api);
+        let mut first = active_pods(&api).pop().unwrap();
+        first["metadata"]["finalizers"] = json!(["example.org/hold"]);
+        let first = api.update_object("", "pods", first).unwrap();
+        api.delete_current("", "pods", &first).unwrap();
+        set_spec(&api, |spec| spec["parallelism"] = json!(2));
+        reconcile_job(&api);
+        assert_eq!(active_pods(&api).iter().map(pod_index).collect::<Vec<_>>(), [Some(1)]);
     }
 
     #[test]
