@@ -10085,9 +10085,15 @@ impl ApiState {
         if super::certificates::is_csr(attrs.rt) {
             super::certificates::prepare_csr(obj, attrs.old, attrs.user)
                 .map_err(|error| ApiError::invalid(attrs.rt, attrs.name, error))?;
-            if let Some(old) = attrs.old && matches!(attrs.sub, Some("approval" | "status")) {
-                super::certificates::prepare_csr_status(obj, old, attrs.sub == Some("approval"))
-                    .map_err(|error| ApiError::invalid(attrs.rt, attrs.name, error))?;
+            if let Some(old) = attrs.old {
+                if matches!(attrs.sub, Some("approval" | "status")) {
+                    super::certificates::prepare_csr_status(obj, old, attrs.sub == Some("approval"))
+                        .map_err(|error| ApiError::invalid(attrs.rt, attrs.name, error))?;
+                } else if let Some(status) = old.get("status") {
+                    obj["status"] = status.clone();
+                } else if let Some(fields) = obj.as_object_mut() {
+                    fields.remove("status");
+                }
             }
         }
         super::isolation::admit(self, attrs, obj)?;

@@ -2026,6 +2026,30 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn csr_ordinary_update_restores_status_after_webhook_mutation() {
+        use crate::kube::{certificates::GROUP, server::{Req, route}};
+        let api = api();
+        let plural = "certificatesigningrequests";
+        let original = api.create_object(GROUP, plural, None, json!({
+            "metadata":{"name":"client"}, "spec":{"signerName":"example.org/client","usages":["client auth"]}
+        })).unwrap();
+        let hook = server(Duration::ZERO, Box::new(|_, body| {
+            let ops = json!([
+                {"op":"add","path":"/metadata/labels","value":{"reviewed":"yes"}},
+                {"op":"add","path":"/status","value":{"conditions":[{"type":"Approved","status":"True"}]}}
+            ]);
+            review(body, json!({"allowed":true,"patchType":"JSONPatch","patch":b64_patch(ops)}))
+        })).await;
+        let rules = json!([{"operations":["UPDATE"],"apiGroups":[GROUP],"apiVersions":["v1"],"resources":[plural]}]);
+        webhook_config(&api, true, "csr", json!([url_hook("csr.example.org", &hook, "/mutate", json!({"rules":rules}))]));
+        let req = Req::for_test(hyper::Method::PUT, "", "application/json", original.to_string().as_bytes());
+        route(&api, &format!("/apis/{GROUP}/v1/{plural}/client"), &req, None).await.unwrap();
+        let stored = api.get_object(GROUP, plural, "", "client").unwrap();
+        assert_eq!(stored["metadata"]["labels"]["reviewed"], "yes");
+        assert_eq!(stored["status"], original["status"]);
+    }
+
+    #[tokio::test]
     async fn dra_ordinary_put_preserves_mutated_and_concurrent_status() {
         const GROUP: &str = "resource.k8s.io";
         const CLAIMS: &str = "resourceclaims";
