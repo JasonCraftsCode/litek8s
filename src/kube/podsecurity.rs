@@ -26,6 +26,7 @@ const ENFORCE: &str = "pod-security.kubernetes.io/enforce";
 const WARN: &str = "pod-security.kubernetes.io/warn";
 const AUDIT: &str = "pod-security.kubernetes.io/audit";
 const LATEST: u8 = 37;
+const APPARMOR_PREFIX: &str = "container.apparmor.security.beta.kubernetes.io/";
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Policy {
@@ -176,6 +177,59 @@ fn harden_container(c: &mut Value) {
     if !caps.get("drop").is_some_and(|d| d.as_array().is_some_and(|d| !d.is_empty())) {
         caps.insert("drop".into(), json!(["ALL"]));
     }
+}
+
+fn apparmor_profile(annotation: &str) -> Option<Value> {
+    match annotation {
+        "runtime/default" => Some(json!({"type": "RuntimeDefault"})),
+        "unconfined" => Some(json!({"type": "Unconfined"})),
+        "" => Some(Value::Null),
+        _ => {
+            let name = annotation.strip_prefix("localhost/")?;
+            // The upstream Localhost field is limited to PATH_MAX - 1 bytes.
+            (!name.is_empty() && name.trim() == name && name.len() <= 4095)
+                .then(|| json!({"type": "Localhost", "localhostProfile": name}))
+        }
+    }
+}
+
+/// Mirror the Pod create strategy after mutation. Persist the profile in
+/// the immutable spec so later annotation edits cannot change confinement.
+pub(super) fn apply_apparmor_annotations(pod: &mut Value) -> Result<(), String> {
+    let Some(annotations) = pod.pointer("/metadata/annotations").and_then(Value::as_object) else { return Ok(()) };
+    let mut profiles: Map<String, Value> = annotations.iter()
+        .filter_map(|(key, value)| Some((key.strip_prefix(APPARMOR_PREFIX)?.to_owned(), value.clone())))
+        .collect();
+    if profiles.is_empty() || pod.pointer("/spec/os/name").is_some_and(|os| os == "windows") {
+        return Ok(());
+    }
+    let inherited = pod.pointer("/spec/securityContext/appArmorProfile").cloned().unwrap_or_default();
+    for field in ["initContainers", "containers", "ephemeralContainers"] {
+        let containers = pod.get_mut("spec").and_then(|spec| spec.get_mut(field)).and_then(Value::as_array_mut);
+        for (index, container) in containers.into_iter().flatten().enumerate() {
+            let Some(name) = container["name"].as_str() else { continue };
+            let Some(annotation) = profiles.remove(name) else { continue };
+            let profile = annotation.as_str().and_then(apparmor_profile)
+                .ok_or_else(|| format!("metadata.annotations[{APPARMOR_PREFIX}{name}]: Invalid value: invalid AppArmor profile"))?;
+            let security = &container["securityContext"];
+            if !security.is_null() && !security.is_object() {
+                return Err(format!("spec.{field}[{index}].securityContext: Invalid value: must be an object"));
+            }
+            let explicit = &container["securityContext"]["appArmorProfile"];
+            if !explicit.is_null() || profile.is_null() {
+                let effective = if explicit.is_null() { &inherited } else { explicit };
+                if effective != &profile {
+                    return Err(format!("spec.{field}[{index}].securityContext.appArmorProfile: Forbidden: AppArmor annotation and field must match"));
+                }
+            } else if profile != inherited {
+                container["securityContext"]["appArmorProfile"] = profile;
+            }
+        }
+    }
+    if let Some(name) = profiles.keys().next() {
+        return Err(format!("metadata.annotations[{APPARMOR_PREFIX}{name}]: Invalid value: container not found"));
+    }
+    Ok(())
 }
 
 /// A new pod of an untrusted namespace, before the API server's own
@@ -385,7 +439,7 @@ fn violations_at(level: Level, minor: u8, pod: &Value) -> Vec<String> {
         .and_then(Value::as_object)
         .into_iter()
         .flatten()
-        .any(|(k, v)| k.starts_with("container.apparmor.security.beta.kubernetes.io/") && v.as_str().is_some_and(|v| !v.is_empty() && v != "runtime/default" && !v.starts_with("localhost/")));
+        .any(|(k, v)| k.starts_with(APPARMOR_PREFIX) && v.as_str().is_some_and(|v| !v.is_empty() && v != "runtime/default" && !v.starts_with("localhost/")));
     if unconfined_apparmor(pod_sc) || containers.iter().any(|c| unconfined_apparmor(&sc(c))) || apparmor_annotations {
         out.push("forbidden AppArmor profile (pod or containers must not set appArmorProfile.type to \"Unconfined\")".into());
     }
@@ -516,6 +570,38 @@ mod tests {
 
     fn bare() -> Value {
         json!({"metadata": {"name": "p"}, "spec": {"containers": [{"name": "c", "image": "busybox"}]}})
+    }
+
+    #[test]
+    fn apparmor_annotation_overrides_inheritance_but_cannot_replace_an_explicit_profile() {
+        let mut pod = bare();
+        let key = format!("{APPARMOR_PREFIX}c");
+        pod["spec"]["securityContext"]["appArmorProfile"] = json!({"type": "RuntimeDefault"});
+        pod["metadata"]["annotations"][&key] = json!("runtime/default");
+        apply_apparmor_annotations(&mut pod).unwrap();
+        assert!(pod["spec"]["containers"][0].get("securityContext").is_none());
+
+        pod["metadata"]["annotations"][&key] = json!("unconfined");
+        apply_apparmor_annotations(&mut pod).unwrap();
+        assert_eq!(pod["spec"]["containers"][0]["securityContext"]["appArmorProfile"]["type"], "Unconfined");
+        assert!(violations(Level::Baseline, &pod).iter().any(|v| v.contains("AppArmor")));
+        apply_apparmor_annotations(&mut pod).unwrap();
+        pod["metadata"]["annotations"][&key] = json!("localhost/a");
+        assert!(apply_apparmor_annotations(&mut pod).unwrap_err().contains("must match"));
+    }
+
+    #[test]
+    fn apparmor_annotation_rejects_unknown_containers_and_invalid_profiles() {
+        let mut pod = bare();
+        let key = format!("{APPARMOR_PREFIX}c");
+        for invalid in ["localhost/", "localhost/ padded", "other"] {
+            pod["metadata"]["annotations"][&key] = json!(invalid);
+            assert!(apply_apparmor_annotations(&mut pod).is_err());
+        }
+        pod["metadata"]["annotations"] = json!({format!("{APPARMOR_PREFIX}missing"): "localhost/test"});
+        assert!(apply_apparmor_annotations(&mut pod).unwrap_err().contains("container not found"));
+        pod["spec"]["os"]["name"] = json!("windows");
+        apply_apparmor_annotations(&mut pod).unwrap();
     }
 
     #[test]

@@ -4402,6 +4402,7 @@ fn finish_pod_create(rt: &ResourceType, name: &str, pod: &mut Value) -> Result<(
         return Ok(());
     }
     default_pod_fields(pod);
+    super::podsecurity::apply_apparmor_annotations(pod).map_err(|err| ApiError::invalid_fields(rt, name, &[err]))?;
     if !pod_scheduling_gates(pod).is_empty() {
         if pod_node_assignment(pod).is_some() {
             return Err(ApiError::invalid_fields(rt, name, &[
@@ -11533,6 +11534,36 @@ mod tests {
         let mut checkpoint = std::pin::pin!(list_work_checkpoint(None, &mut started));
         assert!(futures_util::poll!(&mut checkpoint).is_pending());
         checkpoint.await.unwrap();
+    }
+
+    #[test]
+    fn apparmor_annotations_set_the_named_containers_profile_on_create() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let mut pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "annotated", "annotations": {
+                "container.apparmor.security.beta.kubernetes.io/app": "localhost/example",
+                "container.apparmor.security.beta.kubernetes.io/init": "runtime/default"
+            }},
+            "spec": {
+                "initContainers": [{"name": "init", "image": "busybox"}],
+                "containers": [
+                    {"name": "other", "image": "busybox"},
+                    {"name": "app", "image": "busybox", "securityContext": {"runAsUser": 1000}}
+                ]
+            }
+        }))?;
+        let profile = json!({"type": "Localhost", "localhostProfile": "example"});
+        let app = &pod["spec"]["containers"][1]["securityContext"];
+        assert_eq!(app["appArmorProfile"], profile);
+        assert_eq!(app["runAsUser"], 1000);
+        assert!(pod["spec"]["containers"][0]["securityContext"]["appArmorProfile"].is_null());
+        assert_eq!(pod["spec"]["initContainers"][0]["securityContext"]["appArmorProfile"]["type"], "RuntimeDefault");
+
+        // Metadata edits must not retarget an admitted container.
+        pod["metadata"]["annotations"]["container.apparmor.security.beta.kubernetes.io/app"] = json!("localhost/other");
+        let updated = api.update_object("", "pods", pod)?;
+        assert_eq!(updated["spec"]["containers"][1]["securityContext"]["appArmorProfile"], profile);
+        Ok(())
     }
 
     #[test]
