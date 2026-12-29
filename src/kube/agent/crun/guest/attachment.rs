@@ -17,12 +17,16 @@ const ATTACH_CONFIG: &str = "attach.json";
 
 #[derive(Deserialize, Serialize)]
 struct AttachOptions {
+    #[serde(default)]
+    keep_stdin_open: bool,
     stdin: bool,
     tty: bool,
 }
 
 pub(super) fn prepare(dir: &Path, spec: &ContainerSpec) -> Result<()> {
-    write_json(&dir.join(ATTACH_CONFIG), &AttachOptions { stdin: spec.stdin, tty: spec.tty })
+    write_json(&dir.join(ATTACH_CONFIG), &AttachOptions {
+        stdin: spec.stdin, tty: spec.tty, keep_stdin_open: spec.stdin && !spec.stdin_once,
+    })
 }
 
 fn attach_options(dir: &Path) -> Result<AttachOptions> {
@@ -48,7 +52,7 @@ impl GuestCrun {
         ensure!(!stdin || options.stdin, "guest container was started without stdin");
         let socket = socket_path(&dir).context("locate the guest attach socket")?;
         let connection = attach::connect(&socket, Duration::from_millis(500)).await.context("connect to the guest attach socket")?;
-        Ok(session(id, connection, stdin))
+        Ok(session(id, connection, stdin, options.keep_stdin_open))
     }
 
     pub(crate) async fn exec_exit_code(&self, id: &str) -> Result<Option<i64>> {

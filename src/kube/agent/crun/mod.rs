@@ -84,6 +84,9 @@ const CREATING_MARKER: &str = ".creating";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ContainerMeta {
+    /// Persist stdin policy across agent restarts. Older attempts used close-on-EOF.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    keep_stdin_open: bool,
     #[serde(default, skip_serializing_if = "Monitor::legacy")]
     monitor: Monitor,
     id: String,
@@ -1176,6 +1179,7 @@ impl CrunPods {
         }
         std::fs::write(dir.join("config.json"), serde_json::to_vec(&config)?)?;
         Ok(ContainerMeta {
+            keep_stdin_open: spec.stdin && !spec.stdin_once,
             monitor: Monitor::CURRENT,
             id: id.to_string(),
             name: spec.name.clone(),
@@ -2154,7 +2158,7 @@ impl PodRuntime for CrunPods {
             if !meta.monitor.legacy() {
                 anyhow::ensure!(monitor_lifecycle::pid(&self.container_dir(id), &meta)?.is_some(), "monitor exited");
                 let connection = crate::docker::attach::connect(&Self::attach_socket(id), Duration::from_millis(500)).await?;
-                return Ok(attachment::session(id, connection, stdin));
+                return Ok(attachment::session(id, connection, stdin, meta.keep_stdin_open));
             }
             // Older host monitors only offered a log-follow fallback.
             let output = self.logs(id, LogOptions { follow: true, tail_lines: None, timestamps: false, since_seconds: None });
@@ -2517,6 +2521,7 @@ mod device_plugin_teardown_tests {
         std::fs::write(&events, "populated 1\nfrozen 0\n")?;
         let file = bundle.join("meta.json");
         write_json(&file, &ContainerMeta {
+            keep_stdin_open: false,
             monitor: Monitor::Legacy,
             id: id.into(), name: "app".into(), labels: HashMap::from([(LABEL_POD_UID.into(), "holding".into())]),
             sandbox: "sandbox".into(), image_id: "image".into(), cgroup: "/litek8s/podholding/live".into(), process: Value::Null,
@@ -2652,6 +2657,7 @@ mod device_plugin_teardown_tests {
         let events = cgroup.join("cgroup.events");
         std::fs::write(&events, "populated 1\nfrozen 0\n")?;
         write_json(&bundle.join("meta.json"), &ContainerMeta {
+            keep_stdin_open: false,
             monitor: Monitor::Legacy,
             id: id.into(), name: "app".into(), labels: HashMap::from([(LABEL_POD_UID.into(), "holding".into())]),
             sandbox: "sandbox".into(), image_id: "image".into(), cgroup: "/litek8s/podholding/shim-dead".into(), process: Value::Null,
@@ -2827,6 +2833,7 @@ mod tests {
         pods.image_store().register(&[MONITOR_IMAGE.into()], br#"{"rootfs":{"diff_ids":[]}}"#)?;
         let image_id = pods.image_store().get(MONITOR_IMAGE).unwrap().id;
         let meta = ContainerMeta {
+            keep_stdin_open: false,
             monitor: Monitor::CURRENT, id: "attempt".into(), name: "app".into(),
             labels: HashMap::from([(super::super::runtime::LABEL_ATTEMPT.to_string(), "7".into())]),
             sandbox: "sandbox".into(), image_id,
@@ -3192,6 +3199,7 @@ test ! -f "$0.fail"
         let original = json!({"requests":{"cpu":"100m"}, "limits":{"cpu":"200m","memory":"32Mi"}});
         let desired = json!({"requests":{"cpu":"150m"}, "limits":{"cpu":"300m","memory":"16Mi"}});
         let meta = ContainerMeta {
+            keep_stdin_open: false,
             monitor: Monitor::Legacy,
             id: id.into(), name: "app".into(), labels: HashMap::new(), sandbox: "sandbox".into(),
             image_id: "image".into(), cgroup: "/litek8s/podsandbox/workload".into(), process: Value::Null,
@@ -3335,6 +3343,7 @@ test ! -f "$0.fail"
         write_json(
             &committed_ctr.join("meta.json"),
             &ContainerMeta {
+                keep_stdin_open: false,
                 monitor: Monitor::Legacy,
                 id: "ctr-existing".into(),
                 name: "app".into(),
@@ -3362,6 +3371,7 @@ test ! -f "$0.fail"
         let legacy_staged = root.path().join("containers").join(format!("{CREATING_PREFIX}random"));
         std::fs::create_dir_all(&legacy_staged).unwrap();
         write_json(&legacy_staged.join("meta.json"), &ContainerMeta {
+            keep_stdin_open: false,
             monitor: Monitor::Legacy,
             id: "ctr-legacy".into(),
             name: "app".into(),
@@ -3385,6 +3395,7 @@ test ! -f "$0.fail"
         write_json(
             &prelaunch_with_meta.join("meta.json"),
             &ContainerMeta {
+                keep_stdin_open: false,
                 monitor: Monitor::Legacy,
                 id: "ctr-prelaunch-meta".into(),
                 name: "app".into(),
@@ -3440,6 +3451,7 @@ test ! -f "$0.fail"
         let dir = pods.container_dir(id);
         std::fs::create_dir_all(&dir).unwrap();
         let meta = ContainerMeta {
+            keep_stdin_open: false,
             monitor: Monitor::Legacy,
             id: id.into(),
             name: "init".into(),
@@ -3527,6 +3539,7 @@ test ! -f "$0.fail"
         write_json(
             &dir.join("meta.json"),
             &ContainerMeta {
+                keep_stdin_open: false,
                 monitor: Monitor::Legacy,
                 id: id.into(),
                 name: "app".into(),

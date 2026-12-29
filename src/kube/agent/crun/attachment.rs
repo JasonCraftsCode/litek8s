@@ -9,7 +9,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use futures_util::stream;
+use futures_util::{StreamExt, stream};
 use hyper::body::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::UnixStream;
@@ -76,10 +76,12 @@ pub(super) async fn resize(socket: &Path, rows: u16, cols: u16) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn session(attempt: &str, connection: UnixStream, stdin: bool) -> ExecSession {
+pub(super) fn session(attempt: &str, connection: UnixStream, stdin: bool, keep_stdin_open: bool) -> ExecSession {
     let (reader, mut writer) = connection.into_split();
+    let detach = Arc::new(tokio::sync::Notify::new());
     let (input, input_task): (Pin<Box<dyn AsyncWrite + Send>>, _) = if stdin {
         let (input, mut source, eof) = input_pipe();
+        let detach = detach.clone();
         let task = InputTask(tokio::spawn(async move {
             let _ = async {
                 let mut bytes = [0; 16 * 1024];
@@ -87,7 +89,13 @@ pub(super) fn session(attempt: &str, connection: UnixStream, stdin: bool) -> Exe
                     let len = source.read(&mut bytes).await?;
                     if len == 0 {
                         if eof.load(Ordering::Acquire) {
-                            writer.write_all(&attach::frame(1, b"")).await?;
+                            if keep_stdin_open {
+                                // Detach only after forwarding all buffered bytes. The
+                                // container can then accept stdin from another session.
+                                detach.notify_one();
+                            } else {
+                                writer.write_all(&attach::frame(1, b"")).await?;
+                            }
                         }
                         return Ok::<_, std::io::Error>(());
                     }
@@ -111,6 +119,7 @@ pub(super) fn session(attempt: &str, connection: UnixStream, stdin: bool) -> Exe
             None => bail!("guest attach socket disconnected before container exit"),
         }
     });
+    let output = output.take_until(detach.notified_owned());
     ExecSession { id: format!("{ATTACH_ID_PREFIX}{attempt}"), output: Box::pin(output), input }
 }
 
@@ -118,15 +127,28 @@ pub(super) fn session(attempt: &str, connection: UnixStream, stdin: bool) -> Exe
 mod tests {
     use super::*;
     use super::super::GUEST_ATTACH_SOCKET;
-    use futures_util::StreamExt;
     use tokio::net::UnixListener;
 
     const ATTEMPT: &str = "0123456789abcdef0123456789abcdef";
 
     #[tokio::test]
+    async fn persistent_stdin_attach_drains_input_then_detaches_without_container_eof() -> Result<()> {
+        let (client, mut shim) = UnixStream::pair()?;
+        let mut session = session(ATTEMPT, client, true, true);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            session.input.write_all(b"hello").await?;
+            session.input.shutdown().await?;
+            assert_eq!(attach::read_frame_checked(&mut shim).await?, Some((0, b"hello".to_vec())));
+            assert_eq!(attach::read_frame_checked(&mut shim).await?, None, "sent EOF to the container");
+            assert!(session.output.next().await.is_none(), "attach waited for container exit");
+            Ok::<_, anyhow::Error>(())
+        }).await?
+    }
+
+    #[tokio::test]
     async fn guest_attach_preserves_stdin_eof_and_output_channels() -> Result<()> {
         let (guest, mut shim) = UnixStream::pair()?;
-        let mut session = session(ATTEMPT, guest, true);
+        let mut session = session(ATTEMPT, guest, true, false);
         assert_eq!(attach_attempt(&session.id)?, Some(ATTEMPT));
         assert!(attach_attempt("attach-../attach.sock").is_err());
         session.input.write_all(b"ping").await?;
@@ -145,7 +167,7 @@ mod tests {
     #[tokio::test]
     async fn guest_attach_disconnect_drops_the_socket_without_stdin_eof() -> Result<()> {
         let (guest, mut shim) = UnixStream::pair()?;
-        let session = session(ATTEMPT, guest, true);
+        let session = session(ATTEMPT, guest, true, false);
         drop(session);
         let frame = tokio::time::timeout(Duration::from_secs(1), attach::read_frame_checked(&mut shim)).await??;
         assert_eq!(frame, None);
