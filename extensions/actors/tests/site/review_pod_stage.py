@@ -35,7 +35,7 @@ def setup(base, guest, pi):
     (source / "repro").rename(home / "repro")
     site = home / "extensions/actors/tests/site"
     site.mkdir(parents=True)
-    for name in ("cost", "live", "builds", "review_model"):
+    for name in ("cost", "live", "builds"):
         shutil.copy(HERE / f"{name}.py", site)
     for folder in [home / "repro", source / "build"]:
         for path in folder.rglob("*"):
@@ -52,7 +52,7 @@ def setup(base, guest, pi):
         shutil.copytree(ACTORS / folder, fixture / folder, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     shutil.copy(fixture / "deploy/verify_host.py", fixture)
     shutil.copy(ACTORS / "src/pilot/repository/stock.json", fixture)
-    for name in ("review_pod_guest.sh", "review_pod_trial.py", "review_pod_observer.py"):
+    for name in ("review_pod_guest.sh", "review_pod_trial.py", "review_pod_observer.py", "review_model.py"):
         shutil.copy(HERE / name, fixture)
     for path in fixture.iterdir():
         if path.suffix in {".sh", ".py"}:
@@ -85,6 +85,11 @@ def disk""")
     # Require synthesized edits to compile before copying a guest image.
     for path in fixture.glob("*.py"):
         compile(path.read_text(), str(path), "exec")
+    # Dependencies must be importable before the installed site adds its own search path.
+    subprocess.run([sys.executable, "-IB", "-c",
+                    ("import sys; sys.path.insert(0, '.'); from review_model import listener; "
+                     "from review_pod_observer import observe, report; import review_pod_trial")],
+                   cwd=fixture, check=True)
     (guest / "registry").mkdir()
     echo = home / "repro/tools/echo.py"
     replace(echo, "'amd64'", "'arm64'")
