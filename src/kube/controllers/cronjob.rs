@@ -27,6 +27,19 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
     let is_finished = |j: &Value| util::condition_true(j, "Complete") || util::condition_true(j, "Failed");
     let mut active: Vec<&Value> = jobs.iter().filter(|j| !is_finished(j)).collect();
 
+    // Check the original children before history cleanup or Replace deletes any.
+    // A Job with a reused name or changed owner is still present in the API.
+    if let Some(Value::Array(previous)) = cj.pointer("/status/active") {
+        for reference in previous {
+            let job_name = s(reference, "/name");
+            if !job_name.is_empty() && !jobs.iter().any(|job| job["metadata"]["uid"] == reference["uid"])
+                && api.get_object("batch", "jobs", ns, job_name).is_none()
+            {
+                util::record_event(api, &cj, "Normal", "MissingJob", &format!("Active job went missing: {job_name}"), "cronjob-controller");
+            }
+        }
+    }
+
     // History limits, oldest first.
     for (failed, limit) in [(false, i(&cj, "/spec/successfulJobsHistoryLimit").unwrap_or(3)), (true, i(&cj, "/spec/failedJobsHistoryLimit").unwrap_or(1))] {
         let mut done: Vec<&Value> = jobs
@@ -52,6 +65,7 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
         .unwrap_or(now);
     let suspended = cj.pointer("/spec/suspend").and_then(Value::as_bool) == Some(true);
 
+    let created;
     if !suspended {
         let mut earliest = last;
         if let Some(deadline) = i(&cj, "/spec/startingDeadlineSeconds") {
@@ -68,8 +82,8 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
                 }
                 let job_name = format!("{name}-{}", scheduled.timestamp() / 60);
                 if !jobs.iter().any(|j| util::name(j) == job_name) {
-                    let created = api.create_object("batch", "jobs", Some(ns), job_for(&cj, &job_name, scheduled))?;
-                    active_refs_push(&mut status, &created);
+                    created = api.create_object("batch", "jobs", Some(ns), job_for(&cj, &job_name, scheduled))?;
+                    active.push(&created);
                 }
                 status["lastScheduleTime"] = json!(util::rfc3339(scheduled));
             }
@@ -80,20 +94,12 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
         .iter()
         .map(|j| json!({"apiVersion": "batch/v1", "kind": "Job", "name": util::name(j), "namespace": ns, "uid": util::uid(j)}))
         .collect();
-    let mut merged = refs;
-    if let Some(Value::Array(created)) = status.get("active") {
-        for r in created {
-            if !merged.iter().any(|m| m["uid"] == r["uid"]) && jobs.iter().all(|j| util::uid(j) != r["uid"]) {
-                merged.push(r.clone());
-            }
-        }
-    }
-    if merged.is_empty() {
+    if refs.is_empty() {
         if let Some(m) = status.as_object_mut() {
             m.remove("active");
         }
     } else {
-        status["active"] = json!(merged);
+        status["active"] = Value::Array(refs);
     }
     let last_success = jobs
         .iter()
@@ -110,19 +116,6 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
     let next = schedule.next_after(now.max(last)).unwrap_or(now + ChronoDuration::hours(1));
     let wait = (next - util::now()).num_milliseconds().max(0) as u64 + 200;
     Ok(Some(Duration::from_millis(wait)))
-}
-
-fn active_refs_push(status: &mut Value, job: &Value) {
-    if !status.get("active").is_some_and(Value::is_array) {
-        status["active"] = json!([]);
-    }
-    status["active"].as_array_mut().unwrap().push(json!({
-        "apiVersion": "batch/v1",
-        "kind": "Job",
-        "name": util::name(job),
-        "namespace": s(job, "/metadata/namespace"),
-        "uid": util::uid(job),
-    }));
 }
 
 fn job_for(cj: &Value, name: &str, scheduled: DateTime<Utc>) -> Value {
@@ -557,6 +550,51 @@ mod tests {
         assert!(active.contains(&"tick-old".to_string()));
     }
 
+    fn missing_job_events(api: &ApiState) -> Vec<Value> {
+        api.store().list("", "events", Some("default")).0.into_iter().filter(|e| e["reason"] == "MissingJob").collect()
+    }
+
+    #[test]
+    fn deleted_active_job_is_removed_and_reported_once() {
+        let api = api();
+        let cron = create_cj(&api, json!({"schedule": "*/1 * * * ?", "concurrencyPolicy": "Forbid"}));
+        set_last_schedule(&api, this_minute() - ChronoDuration::minutes(2));
+        reconcile_cj(&api);
+        let active = cj(&api)["status"]["active"].clone();
+        assert_eq!(active.as_array().unwrap().len(), 1);
+        let name = active[0]["name"].as_str().unwrap();
+        api.delete_named("batch", "jobs", "default", name).unwrap();
+        assert!(api.get_object("batch", "jobs", "default", name).is_none());
+
+        reconcile_cj(&api);
+        assert!(cj(&api)["status"].get("active").is_none());
+        reconcile_cj(&api);
+        let events = missing_job_events(&api);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], "Normal");
+        assert_eq!(events[0]["message"], format!("Active job went missing: {name}"));
+        assert_eq!(events[0]["involvedObject"]["uid"], util::uid(&cron));
+        assert_eq!(events[0]["involvedObject"]["kind"], "CronJob");
+    }
+
+    #[test]
+    fn reused_job_name_tracks_only_the_current_uid_without_missing_event() {
+        let api = api();
+        let cron = create_cj(&api, json!({"schedule": "* * * * *", "suspend": true}));
+        let job = job_for(&cron, "tick-old", util::now());
+        let old = api.create_object("batch", "jobs", Some("default"), job.clone()).unwrap();
+        reconcile_cj(&api);
+        assert_eq!(cj(&api)["status"]["active"][0]["uid"], util::uid(&old));
+        api.delete_named("batch", "jobs", "default", "tick-old").unwrap();
+        let new = api.create_object("batch", "jobs", Some("default"), job).unwrap();
+        assert_ne!(util::uid(&old), util::uid(&new));
+        reconcile_cj(&api);
+        let active = cj(&api)["status"]["active"].clone();
+        assert_eq!(active.as_array().unwrap().len(), 1);
+        assert_eq!(active[0]["uid"], util::uid(&new));
+        assert!(missing_job_events(&api).is_empty());
+    }
+
     #[test]
     fn forbid_skips_while_a_job_runs() {
         let api = api();
@@ -574,6 +612,7 @@ mod tests {
 
         finish_job(&api, "tick-old", "Complete", Some(&util::rfc3339(minute)));
         reconcile_cj(&api);
+        assert!(missing_job_events(&api).is_empty());
         assert_eq!(job_names(&api), [job_name_at(minute), "tick-old".to_string()]);
         let st = cj(&api)["status"].clone();
         assert_eq!(st["lastSuccessfulTime"], util::rfc3339(minute));
@@ -586,9 +625,13 @@ mod tests {
         let api = api();
         create_cj(&api, json!({"schedule": "* * * * *", "concurrencyPolicy": "Replace"}));
         let minute = this_minute();
-        set_last_schedule(&api, minute - ChronoDuration::minutes(2));
+        set_last_schedule(&api, minute);
         api.create_object("batch", "jobs", Some("default"), job_for(&cj(&api), "tick-old", minute)).unwrap();
         reconcile_cj(&api);
+        assert_eq!(cj(&api)["status"]["active"][0]["name"], "tick-old");
+        set_last_schedule(&api, minute - ChronoDuration::minutes(2));
+        reconcile_cj(&api);
+        assert!(missing_job_events(&api).is_empty());
         assert_eq!(job_names(&api), [job_name_at(minute)]);
         let st = cj(&api)["status"].clone();
         assert_eq!(st["active"].as_array().unwrap().len(), 1);
