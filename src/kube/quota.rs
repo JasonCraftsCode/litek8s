@@ -69,13 +69,14 @@ fn uses_cross_namespace_pod_affinity(pod: &Value) -> bool {
 /// Whether `pod` falls in the quota's scopes (`spec.scopes`, `scopeSelector`).
 fn pod_in_scope(quota: &Value, pod: &Value) -> bool {
     let terminating = pod.pointer("/spec/activeDeadlineSeconds").and_then(Value::as_i64).is_some_and(|d| d >= 0);
-    let scope_ok = |scope: &str, op: &str, values: &[&str]| -> bool {
+    matches_scopes(quota, |scope, op, values| {
         match scope {
             "Terminating" => terminating,
             "NotTerminating" => !terminating,
             "BestEffort" => best_effort(pod),
             "NotBestEffort" => !best_effort(pod),
             "CrossNamespacePodAffinity" => uses_cross_namespace_pod_affinity(pod),
+            "VolumeAttributesClass" => false,
             "PriorityClass" => {
                 let class = s(pod, "/spec/priorityClassName");
                 match op {
@@ -88,7 +89,34 @@ fn pod_in_scope(quota: &Value, pod: &Value) -> bool {
             }
             _ => true,
         }
-    };
+    })
+}
+
+fn claim_in_scope(quota: &Value, claim: &Value) -> bool {
+    let names = [
+        s(claim, "/spec/volumeAttributesClassName"),
+        s(claim, "/status/currentVolumeAttributesClassName"),
+        s(claim, "/status/modifyVolumeStatus/targetVolumeAttributesClassName"),
+    ];
+    let classes = names.iter().filter(|name| !name.is_empty());
+    let has_class = classes.clone().next().is_some();
+    matches_scopes(quota, |scope, op, values| {
+        if scope != "VolumeAttributesClass" {
+            return false;
+        }
+        // Kubernetes tests each referenced class separately, including for NotIn.
+        // A claim without any references is evaluated as an empty label set.
+        match op {
+            "Exists" => has_class,
+            "DoesNotExist" => !has_class,
+            "In" => classes.clone().any(|name| values.contains(name)),
+            "NotIn" => !has_class || classes.clone().any(|name| !values.contains(name)),
+            _ => false,
+        }
+    })
+}
+
+fn matches_scopes(quota: &Value, scope_ok: impl Fn(&str, &str, &[&str]) -> bool) -> bool {
     for scope in quota.pointer("/spec/scopes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
         if !scope_ok(scope, "Exists", &[]) {
             return false;
@@ -157,7 +185,9 @@ fn usage_amount(quota: &Value, group: &str, plural: &str, obj: &Value, resource:
     if is_pod && ((!pod_counts(obj) && resource != "count/pods") || !pod_in_scope(quota, obj)) {
         return 0;
     }
-    if !is_pod && scoped(quota) {
+    if !is_pod && scoped(quota)
+        && !(group.is_empty() && plural == "persistentvolumeclaims" && claim_in_scope(quota, obj))
+    {
         return 0;
     }
     if let Some((g, p)) = counted(resource) {
@@ -427,6 +457,85 @@ mod tests {
         assert_eq!(exceeded(&store, "", "pods", "default", &pod).as_deref(), Some(
             "exceeded quota: compute, requested: requests.cpu=100u, used: requests.cpu=200u, limited: requests.cpu=250u"
         ));
+    }
+
+    fn class_quota(class: &str) -> Value {
+        json!({"metadata": {"name": class, "namespace": "default"}, "spec": {
+            "hard": {"persistentvolumeclaims": "1", "requests.storage": "5Gi"},
+            "scopeSelector": {"matchExpressions": [
+                {"scopeName": "VolumeAttributesClass", "operator": "In", "values": [class]}
+            ]}
+        }})
+    }
+
+    fn class_claim(name: &str, class: &str) -> Value {
+        json!({"metadata": {"name": name}, "spec": {
+            "storageClassName": "", "volumeAttributesClassName": class, "accessModes": ["ReadWriteOnce"],
+            "resources": {"requests": {"storage": "1Gi"}}
+        }})
+    }
+
+    #[test]
+    fn volume_attributes_class_quota_enforces_and_releases_claims() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let quota = api.create_object("", "resourcequotas", Some("default"), class_quota("gold"))?;
+        let usage = || json!(used(api.store(), &quota));
+        let empty = json!({"persistentvolumeclaims": "0", "requests.storage": "0"});
+        let create = |name, class| api.create_object("", "persistentvolumeclaims", Some("default"), class_claim(name, class));
+        assert_eq!(usage(), empty);
+        create("first", "gold")?;
+        create("other", "silver")?;
+        assert_eq!(usage(), json!({"persistentvolumeclaims": "1", "requests.storage": "1Gi"}));
+        let err = create("second", "gold").expect_err("only one gold claim is allowed");
+        assert!(err.is_forbidden() && err.message.contains("persistentvolumeclaims=1"), "{err}");
+        api.delete_named("", "persistentvolumeclaims", "default", "first")?;
+        assert_eq!(usage(), empty);
+        create("second", "gold")?;
+        Ok(())
+    }
+
+    #[test]
+    fn volume_attributes_class_quota_counts_each_referenced_class_once() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let usage = |class| json!(used(api.store(), &class_quota(class)));
+        let full = json!({"persistentvolumeclaims": "1", "requests.storage": "1Gi"});
+        let empty = json!({"persistentvolumeclaims": "0", "requests.storage": "0"});
+        let mut claim = api.create_object("", "persistentvolumeclaims", Some("default"), class_claim("moving", "gold"))?;
+        claim["status"] = json!({"phase": "Bound", "currentVolumeAttributesClassName": "gold"});
+        claim = api.update_status("", "persistentvolumeclaims", claim)?;
+        assert_eq!(usage("gold"), full);
+        assert_eq!(usage("silver"), empty);
+        claim["spec"]["volumeAttributesClassName"] = json!("silver");
+        claim = api.update_object("", "persistentvolumeclaims", claim)?;
+        assert_eq!(usage("gold"), full);
+        assert_eq!(usage("silver"), full);
+        claim["status"]["currentVolumeAttributesClassName"] = json!("silver");
+        api.update_status("", "persistentvolumeclaims", claim)?;
+        assert_eq!(usage("gold"), empty);
+        assert_eq!(usage("silver"), full);
+        Ok(())
+    }
+
+    #[test]
+    fn volume_attributes_class_quota_matches_each_selector_against_references() {
+        let matches = |claim: &Value, op, values: &[&str]| {
+            let quota = json!({"spec": {"scopeSelector": {"matchExpressions": [
+                {"scopeName": "VolumeAttributesClass", "operator": op, "values": values}
+            ]}}});
+            usage_amount(&quota, "", "persistentvolumeclaims", claim, "persistentvolumeclaims") == 1000
+        };
+        let mut claim = class_claim("moving", "");
+        assert!(matches(&claim, "DoesNotExist", &[]));
+        assert!(matches(&claim, "NotIn", &["gold"]));
+        assert!(!matches(&claim, "Exists", &[]));
+        claim["status"] = json!({"modifyVolumeStatus": {"targetVolumeAttributesClassName": "gold"}});
+        assert!(matches(&claim, "In", &["gold"]));
+        assert!(matches(&claim, "Exists", &[]));
+        assert!(!matches(&claim, "DoesNotExist", &[]));
+        assert!(!matches(&claim, "NotIn", &["gold"]));
+        claim["spec"]["volumeAttributesClassName"] = json!("silver");
+        assert!(matches(&claim, "NotIn", &["gold"]));
+        assert!(matches(&claim, "In", &["gold", "silver"]));
     }
 
     #[test]
