@@ -146,7 +146,21 @@ class RegressionReview(unittest.TestCase):
             self.assertEqual(rows[i]["state"], "capability")
             self.assertGreater(rows[i]["ci_passed"], 0)
         self.assertEqual(rows[1362]["assessed"], "failed")
-        for i in (1361, 1367, 1372, 2025, 2065):
+        for i in (1361, 1367, 1372, 2064, 2065):
+            self.assertIn(rows[i]["state"], ("open", "candidate"))
+        for i in (2025, 2026):
+            self.assertEqual(rows[i]["state"], "capability")
+            self.assertIn("Bound", rows[i]["reason"])
+
+    def test_disruption_requires_the_observed_host_layout(self):
+        rows = review.review()
+        for i in (1253, 1254, 1886, 1887, 2083, 2308):
+            self.assertEqual(rows[i]["state"], "fixture")
+            self.assertIn("UID", rows[i]["reason"])
+            self.assertEqual(rows[i]["ci_passed"], 22)
+        self.assertEqual(rows[1253]["assessed"], "skipped")
+        # Ordinary restart reads and CSI filesystem binds use different paths.
+        for i in (1255, 1317, 1318, 1335, 2093, 2317):
             self.assertIn(rows[i]["state"], ("open", "candidate"))
 
     def test_feature_labels_leave_default_controls_runnable(self):
