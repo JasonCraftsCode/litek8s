@@ -104,7 +104,14 @@ class RegressionReview(unittest.TestCase):
             self.assertIn("UDP", rows[i]["reason"])
         for i in (305, 306, 307, 410, 413):
             self.assertEqual(rows[i]["state"], "candidate")
-        self.assertIn(rows[448]["state"], ("open", "candidate"))
+
+    def test_peer_nodeport_policy_is_specific_to_pod_clients(self):
+        row = review.review()[448]
+        self.assertEqual(row["assessed"], "failed")
+        self.assertEqual(row["state"], "capability")
+        self.assertIn("TCP NodePort", row["reason"])
+        self.assertIn("External peer traffic was refused", row["reason"])
+        self.assertIn("S11", row["reopen"])
 
     def test_fixture_limits_preserve_the_original_failure_and_controls(self):
         rows = review.review()
