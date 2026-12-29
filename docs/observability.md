@@ -175,6 +175,17 @@ format:
 | `/api/v1/status/buildinfo` | reports Prometheus 2.53 (Grafana picks its features by it) |
 | `/federate` | `match[]`: the latest sample of every matching series, text format |
 
+### API server health observations
+
+The non-resource URL `GET /metrics/slis` serves Prometheus text separately
+from `/metrics`. It reports `process_start_time_seconds`, using the time of
+metrics initialization when process information is unavailable.
+After probes run, `kubernetes_healthcheck` gives the last result (1 or 0)
+and `kubernetes_healthchecks_total` counts successes and errors by check
+and endpoint. The integrated server records ping for healthz and livez,
+storage readiness for readyz and leader readiness when HA is configured.
+Only checks that actually ran contribute observations.
+
 ### Resource metrics API (`kubectl top`)
 
 The API server serves `metrics.k8s.io/v1beta1`, what metrics-server

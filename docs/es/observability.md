@@ -184,6 +184,18 @@ de Prometheus:
 | `/api/v1/status/buildinfo` | informa Prometheus 2.53 (Grafana elige sus funciones según eso) |
 | `/federate` | `match[]`: la última muestra de cada serie que coincide, en formato de texto |
 
+### Observaciones de salud del servidor API
+
+La URL ajena a recursos `GET /metrics/slis` ofrece texto de Prometheus
+por separado de `/metrics`. Publica `process_start_time_seconds` y usa
+la hora de inicio de las métricas si faltan datos del proceso.
+Tras las sondas, `kubernetes_healthcheck` indica el último resultado
+(1 o 0) y `kubernetes_healthchecks_total` cuenta los éxitos y errores por
+comprobación y ruta. El servidor integrado registra ping para healthz
+y livez, la disponibilidad del almacenamiento para readyz y la del líder
+cuando hay alta disponibilidad. Solo se registran las comprobaciones
+que se ejecutaron.
+
 ### API de métricas de recursos (`kubectl top`)
 
 El API server sirve `metrics.k8s.io/v1beta1`, lo que sirve metrics-server,

@@ -6,6 +6,8 @@
 //! kube-apiserver's names and labels, so the request load a client puts on
 //! litek8s compares directly with a real cluster's (bench/ argocd phases).
 
+mod slis;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::pin::Pin;
@@ -118,6 +120,7 @@ struct Histogram {
 
 #[derive(Default)]
 pub struct Metrics {
+    health: slis::Health,
     requests: [Histogram; VERBS.len()],
     watches: Arc<AtomicI64>,
     relists: AtomicU64,

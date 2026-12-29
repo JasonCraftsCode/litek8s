@@ -3459,13 +3459,25 @@ pub(crate) async fn route(state: &Arc<ApiState>, path: &str, req: &Req, seat: Op
             "enableRolloutPolicy": state.integrations.enable_rollout_policy,
         }))),
         ["version"] if get => Ok(json_response(StatusCode::OK, &discovery::version())),
-        ["readyz", ..] if get && state.ha().is_some_and(|c| !c.ready()) => {
-            Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "this server has no cluster leader"))
+        ["readyz", ..] if get => {
+            if let Some(cluster) = state.ha() {
+                let ready = cluster.ready();
+                state.metrics.observe_health("leader", "readyz", ready);
+                if !ready {
+                    return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "this server has no cluster leader"));
+                }
+            }
+            let ready = state.storage_ready();
+            state.metrics.observe_health("storage", "readyz", ready);
+            if !ready {
+                return Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "API storage is not ready"));
+            }
+            Ok(text_response("ok"))
         }
-        ["readyz", ..] if get && !state.storage_ready() => {
-            Err(ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable", "API storage is not ready"))
+        [probe, ..] if get && matches!(*probe, "healthz" | "livez") => {
+            state.metrics.observe_health("ping", probe, true);
+            Ok(text_response("ok"))
         }
-        [probe, ..] if get && matches!(*probe, "healthz" | "livez" | "readyz") => Ok(text_response("ok")),
         ["api"] if get && aggregated => Ok(json_response_typed(
             StatusCode::OK,
             &discovery::aggregated(state, true),
@@ -3532,8 +3544,9 @@ pub(crate) async fn route(state: &Arc<ApiState>, path: &str, req: &Req, seat: Op
             }
             None => Err(ApiError::not_found_path()),
         },
-        ["metrics"] if get => {
-            let mut resp = Response::new(full(state.render_metrics()));
+        ["metrics"] | ["metrics", "slis"] if get => {
+            let body = if segs.len() == 2 { state.metrics.render_slis() } else { state.render_metrics() };
+            let mut resp = Response::new(full(body));
             resp.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/plain; version=0.0.4"));
             Ok(resp)
         }
@@ -14595,6 +14608,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn health_slis_track_actual_probe_results_separately_from_main_metrics() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let api = Arc::new(ApiState::open(Some(dir.path()), "127.0.0.1:0".into(), false)?);
+        let req = Req::for_test(Method::GET, "", "", b"");
+        let scrape = async || -> anyhow::Result<String> {
+            let response = route(&api, "/metrics/slis", &req, None).await?;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[CONTENT_TYPE], "text/plain; version=0.0.4");
+            Ok(String::from_utf8(response.into_body().collect().await?.to_bytes().to_vec())?)
+        };
+        let initial = scrape().await?;
+        assert!(initial.lines().any(|line| line.starts_with("process_start_time_seconds ")));
+        assert!(!initial.contains("kubernetes_healthcheck{"));
+        route(&api, "/readyz", &req, None).await?;
+        route(&api, "/livez", &req, None).await?;
+        let healthy = scrape().await?;
+        assert!(healthy.contains(r#"kubernetes_healthcheck{name="storage",type="readyz"} 1"#));
+        assert!(healthy.contains(r#"kubernetes_healthchecks_total{name="ping",type="livez",status="success"} 1"#));
+        assert!(!healthy.contains("apiserver_request_total"));
+        assert_eq!(healthy, scrape().await?);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn wal_append_failure_rejects_collection_deletes_and_readiness() -> anyhow::Result<()> {
         use hyper::client::conn::http1::{SendRequest, handshake};
         use tokio::net::TcpStream;
@@ -14646,6 +14683,11 @@ mod tests {
 
         assert_eq!(request(&mut client, Method::GET, "/readyz").await?.0, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(request(&mut client, Method::GET, "/livez").await?.0, StatusCode::OK);
+        let slis = api.metrics.render_slis();
+        assert!(slis.contains(r#"kubernetes_healthcheck{name="storage",type="readyz"} 0"#));
+        for status in ["success", "error"] {
+            assert!(slis.contains(&format!(r#"kubernetes_healthchecks_total{{name="storage",type="readyz",status="{status}"}} 1"#)));
+        }
         let (status, integrations) = request(&mut client, Method::GET, "/litek8s/v1/integrations").await?;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(integrations["storageReady"], false);
