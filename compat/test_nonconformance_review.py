@@ -83,6 +83,19 @@ class RegressionReview(unittest.TestCase):
             self.assertEqual(rows[i]["ci_reason_skip"], 44)
             self.assertEqual(rows[i]["ci_passed"], 0)
 
+    def test_control_plane_boundaries_preserve_failures_and_ci_evidence(self):
+        rows = review.review()
+        for i, state, passes in ((79, "capability", 24), (86, "component", 44),
+                                 (190, "fixture", 0), (223, "fixture", 0),
+                                 (243, "legacy", 44), (298, "capability", 44)):
+            self.assertEqual(rows[i]["state"], state)
+            self.assertEqual(rows[i]["assessed"], "failed")
+            self.assertEqual(rows[i]["ci_passed"], passes)
+        self.assertIn("ScaledToZero", rows[223]["reason"])
+        self.assertNotIn("ScaledToZero", rows[190]["reason"])
+        for i in (208, 292, 295, 297):
+            self.assertIn(rows[i]["state"], ("open", "candidate"))
+
     def test_udp_port_boundaries_do_not_hide_cluster_ip_coverage(self):
         rows = review.review()
         for i in (303, 308, 334, 336, 337, 408, 412, 415, 416, 417, 421, 438):
