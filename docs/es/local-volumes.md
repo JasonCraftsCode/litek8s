@@ -12,6 +12,12 @@ del nodo. Incluye los archivos y la identidad del servidor en un
 
 ## Vinculación y almacenamiento subyacente
 
+Omite `storageClassName` para aceptar la StorageClass predeterminada.
+Si no existe al crear la solicitud, se le puede asignar una más adelante
+mientras siga sin vincular y no pida un volumen concreto. Usa
+`storageClassName: ""` para impedir esa asignación incluso si el clúster
+adquiere una clase predeterminada.
+
 Una solicitud con `spec.volumeName` solicita un PV específico. Un PV también puede reservarse para una solicitud configurando `spec.claimRef.namespace` y `spec.claimRef.name` y dejando el UID sin establecer. Una reserva compatible tiene prioridad sobre la provisión, incluyendo para `WaitForFirstConsumer`. Una reserva incompatible mantiene la solicitud pendiente para el administrador. La vinculación registra el UID de la solicitud en el PV. Una solicitud vinculada existente restaura una reserva eliminada en su PV. La ausencia de un PV o una identidad conflictiva establece la fase de la solicitud a `Lost` y mantiene su `spec.volumeName`.
 
 Para un volumen estático sin reserva, usa el mismo `storageClassName` en

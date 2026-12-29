@@ -802,6 +802,14 @@ impl Manager {
                 self.retry_unschedulable();
             }
             (csi::GROUP, "storageclasses") if event.event != EventType::Deleted => {
+                if local_volume::is_default_class(obj) {
+                    for claim in self.api.store().values("", "persistentvolumeclaims", None).0 {
+                        if local_volume::needs_default_class(&claim) {
+                            let (ns, name) = util::ns_name(&claim);
+                            self.enqueue(Kind::LocalClaim, &ns, &name);
+                        }
+                    }
+                }
                 if util::s(obj, "/provisioner") == local_volume::NO_PROVISIONER {
                     self.retry_static_claims(name);
                 }
@@ -1299,6 +1307,51 @@ mod tests {
         index.set(b.clone(), "new-disk");
         assert!(!index.claims_by_volume.contains_key("disk"));
         assert_eq!(index.claims_by_volume["new-disk"], BTreeSet::from([b]));
+    }
+
+    #[tokio::test]
+    async fn default_storage_class_requeues_only_unassigned_claims() {
+        const KEY: &str = "storageclass.kubernetes.io/is-default-class";
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false).unwrap());
+        let mut local = api.get_object(csi::GROUP, "storageclasses", "", "local-path").unwrap();
+        local["metadata"]["annotations"][KEY] = json!("false");
+        api.update_object(csi::GROUP, "storageclasses", local).unwrap();
+        for (name, spec) in [
+            ("pending", json!({})),
+            ("opt-out", json!({"storageClassName": ""})),
+            ("chosen", json!({"storageClassName": "other"})),
+            ("prebound", json!({"volumeName": "reserved"})),
+            ("legacy", json!({})),
+        ] {
+            let mut obj = json!({"metadata": {"name": name}, "spec": spec});
+            obj["spec"]["accessModes"] = json!(["ReadWriteOnce"]);
+            obj["spec"]["resources"] = json!({"requests":{"storage":"1Gi"}});
+            if name == "legacy" {
+                obj["metadata"]["annotations"] = json!({"volume.beta.kubernetes.io/storage-class":"other"});
+            }
+            api.create_object("", "persistentvolumeclaims", Some("default"), obj).unwrap();
+        }
+        let get = |name| api.get_object("", "persistentvolumeclaims", "default", name).unwrap();
+        let before = get("pending");
+        assert!(before["spec"]["storageClassName"].is_null());
+        let class = api.create_object(csi::GROUP, "storageclasses", None, json!({
+            "metadata": {"name":"new-default", "annotations":{(KEY):"true"}}, "provisioner":"fake-1"
+        })).unwrap();
+        let mut manager = Manager::new(api.clone());
+        manager.observe(&WatchEvent {
+            rv: 1, key: ObjectKey::new(csi::GROUP, "storageclasses", "", "new-default"),
+            event: EventType::Added, object: class,
+        });
+        manager.process().await;
+        let after = get("pending");
+        assert_eq!(after["spec"]["storageClassName"], "new-default");
+        assert_eq!(before["metadata"]["uid"], after["metadata"]["uid"]);
+        assert_eq!(after["status"]["phase"], "Pending");
+        assert_eq!(get("opt-out")["spec"]["storageClassName"], "");
+        assert_eq!(get("chosen")["spec"]["storageClassName"], "other");
+        for name in ["prebound", "legacy"] {
+            assert!(get(name)["spec"]["storageClassName"].is_null());
+        }
     }
 
     #[tokio::test]

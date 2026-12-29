@@ -8113,23 +8113,15 @@ impl ApiState {
                 }
             }
             ("", "PersistentVolumeClaim") => {
+                use super::controllers::local_volume;
                 defaults::pvc(obj, old);
-                if old.is_none() && obj.pointer("/spec/storageClassName").is_none_or(Value::is_null) {
-                    let classes = self.store.list("storage.k8s.io", "storageclasses", None).0;
-                    let default = classes.iter().filter(|class| {
-                        ["storageclass.kubernetes.io~1is-default-class", "storageclass.beta.kubernetes.io~1is-default-class"]
-                            .iter().any(|key| class.pointer(&format!("/metadata/annotations/{key}")).and_then(Value::as_str) == Some("true"))
-                    }).max_by(|left, right| {
-                        left.pointer("/metadata/creationTimestamp").and_then(Value::as_str)
-                            .cmp(&right.pointer("/metadata/creationTimestamp").and_then(Value::as_str))
-                            .then_with(|| name_of(right).cmp(&name_of(left)))
-                    });
-                    if let Some(class) = default {
-                        obj["spec"]["storageClassName"] = json!(name_of(class));
-                    }
-                }
                 if old.is_none() {
-                    super::controllers::local_volume::default_claim_protection(self, obj);
+                    if local_volume::class_unspecified(obj)
+                        && let Some(class) = local_volume::default_class_name(self)
+                    {
+                        obj["spec"]["storageClassName"] = json!(class);
+                    }
+                    local_volume::default_claim_protection(self, obj);
                 }
             }
             ("", "PersistentVolume") if old.is_none() => {

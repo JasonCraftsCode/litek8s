@@ -10,6 +10,11 @@ server identity in an [offline recovery set](recovery.md).
 
 ## Binding and backing
 
+Omit `storageClassName` to accept the default StorageClass. If there is
+no default at creation, an unbound claim without a requested volume can
+receive one later. Use `storageClassName: ""` to opt out even when the
+cluster gains a default.
+
 A claim with `spec.volumeName` requests a particular PV. A PV can also
 reserve itself for a claim by setting `spec.claimRef.namespace` and
 `spec.claimRef.name` and leaving the UID unset. A compatible reservation

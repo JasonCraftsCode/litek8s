@@ -22,6 +22,39 @@ pub(crate) const LOCAL_BACKING: &str = "storage.litek8s.dev/local-backing";
 const DECLARED_PATH: &str = "declared-path";
 const LEGACY_RUNTIME: &str = "legacy-runtime";
 
+pub(super) fn is_default_class(class: &Value) -> bool {
+    let annotations = &class["metadata"]["annotations"];
+    annotations["storageclass.kubernetes.io/is-default-class"] == "true"
+        || annotations["storageclass.beta.kubernetes.io/is-default-class"] == "true"
+}
+
+/// Admission and later reconciliation must pick the same class. Prefer
+/// the most recently created default, then the lexically first name.
+pub(crate) fn default_class_name(api: &ApiState) -> Option<String> {
+    api.store()
+        .values(super::csi::GROUP, "storageclasses", None)
+        .0
+        .filter(is_default_class)
+        .max_by(|left, right| {
+            s(left, "/metadata/creationTimestamp")
+                .cmp(s(right, "/metadata/creationTimestamp"))
+                .then_with(|| s(right, "/metadata/name").cmp(s(left, "/metadata/name")))
+        })
+        .map(|class| s(&class, "/metadata/name").to_owned())
+}
+
+pub(crate) fn class_unspecified(claim: &Value) -> bool {
+    claim["spec"]["storageClassName"].is_null()
+        && claim["metadata"]["annotations"].get("volume.beta.kubernetes.io/storage-class").is_none()
+}
+
+pub(super) fn needs_default_class(claim: &Value) -> bool {
+    class_unspecified(claim)
+        && s(claim, "/spec/volumeName").is_empty()
+        && !binding_completed(claim)
+        && !util::is_deleting(claim)
+}
+
 fn provisioner(pv: &Value) -> &str {
     pv.pointer("/metadata/annotations")
         .and_then(|annotations| annotations.get(PV_PROVISIONER))
@@ -1019,6 +1052,15 @@ pub(crate) fn reconcile_claim(
         })
     {
         bind(api, &claim, pv)?;
+    } else if needs_default_class(&claim)
+        && let Some(class) = default_class_name(api)
+    {
+        // A reserved PV gets the first chance to bind. Otherwise write
+        // the class with the claim's resourceVersion and let its update
+        // drive the normal binding, provisioning and scheduling paths.
+        claim["spec"]["storageClassName"] = json!(class);
+        default_claim_protection(api, &mut claim);
+        api.update_object("", "persistentvolumeclaims", claim)?;
     }
     Ok(None)
 }
@@ -1136,6 +1178,39 @@ mod tests {
 
     fn open(dir: Option<&std::path::Path>) -> ApiState {
         ApiState::open(dir, "127.0.0.1:0".into(), false).unwrap()
+    }
+
+    #[test]
+    fn retroactive_class_assignment_preserves_explicit_intent_and_completed_claims() {
+        let api = open(None);
+        let claim = json!({"metadata": {"name":"waiting"}, "spec": {
+            "accessModes":["ReadWriteOnce"], "resources":{"requests":{"storage":"1Gi"}}
+        }});
+        let mut legacy = claim.clone();
+        legacy["metadata"]["annotations"] = json!({"volume.beta.kubernetes.io/storage-class":""});
+        let created = api.create_object("", "persistentvolumeclaims", Some("default"), legacy).unwrap();
+        assert!(created["spec"]["storageClassName"].is_null());
+        assert!(!needs_default_class(&created));
+        for patch in [
+            json!({"status":{"phase":"Bound"}}),
+            json!({"status":{"phase":"Lost"}}),
+            json!({"metadata":{"annotations":{"pv.kubernetes.io/bind-completed":"yes"}}}),
+            json!({"metadata":{"deletionTimestamp":"2026-12-01T00:00:00Z"}}),
+        ] {
+            assert!(!needs_default_class(&patch));
+        }
+
+        // A pending claim can predate the current default after a restart.
+        let key = crate::kube::store::ObjectKey::new("", "persistentvolumeclaims", "default", "pending");
+        let mut waiting = claim;
+        waiting["metadata"] = json!({"name":"pending", "namespace":"default","uid":"pending-uid"});
+        api.store().create(key, waiting).unwrap();
+        reconcile_claim(&api, "default", "pending").unwrap();
+        let current = api.get_object("", "persistentvolumeclaims", "default", "pending").unwrap();
+        assert_eq!(current["spec"]["storageClassName"], "local-path");
+        assert!(has_finalizer(&current, CLAIM_PROTECTION));
+        reconcile_claim(&api, "default", "pending").unwrap();
+        assert_eq!(api.get_object("", "persistentvolumeclaims", "default", "pending").unwrap(), current);
     }
 
     fn volume(api: &ApiState, name: &str, policy: &str) -> Value {
