@@ -86,6 +86,11 @@ class RegressionReview(unittest.TestCase):
         for i in (1875, 2072, 2296):
             self.assertEqual(rows[i]["state"], "fixture")
             self.assertIn("crictl", rows[i]["reason"])
+        self.assertEqual(rows[1306]["state"], "capability")
+        self.assertEqual(rows[1306]["assessed"], "failed")
+        self.assertEqual(rows[1306]["ci_passed"], 22)
+        self.assertIn("SELinux", rows[1306]["reason"])
+        self.assertIn("crictl", rows[1306]["reason"])
         # PV availability needs no client mount. Ordinary subpath reads and
         # liveness restarts need neither crictl nor an induced stale bind.
         for i in (2577, 2075, 2081, 2306):
