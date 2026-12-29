@@ -3823,6 +3823,11 @@ impl<R: PodRuntime> Worker<R> {
         } else {
             None
         };
+        // Inherit limits for the runtime only. Keep the container's own
+        // requirements in the resize journal and in containerStatuses.
+        let budget = &self.pod["spec"]["resources"];
+        let cpu_limit = |resources| resize::cpu_limit(resources).filter(|n| *n > 0)
+            .or_else(|| resize::cpu_limit(budget));
         let mut run = ContainerSpec {
             name: self.container_name(c),
             image: c.image().to_string(),
@@ -3859,18 +3864,22 @@ impl<R: PodRuntime> Worker<R> {
                 crate::kube::resources::oom_score_adj(&self.pod["spec"], granted, minimum, capacity)
             }),
             memory_limit: if let Some(resources) = &resources {
-                resize::memory_limit(resources)
+                resize::memory_limit(resources).or_else(|| resize::memory_limit(budget))
             } else {
                 limit("memory").map(|m| (m / 1000) as i64)
                     .filter(|m| *m >= 6 * 1024 * 1024 || self.agent.runtime().scheme() == "containerd")
             },
             nano_cpus: if let Some(resources) = &resources {
-                resize::cpu_limit(resources)
+                cpu_limit(resources)
             } else {
                 limit("cpu").map(|m| (m * 1_000_000) as i64)
             },
             cpu_request_milli: if let Some(resources) = &resources {
-                Some(resize::cpu_request(resources))
+                Some(if resources["requests"].get("cpu").is_none() {
+                    cpu_limit(resources).unwrap_or_default() / 1_000_000
+                } else {
+                    resize::cpu_request(resources)
+                })
             } else {
                 spec.pointer("/resources/requests/cpu")
                     .or_else(|| spec.pointer("/resources/limits/cpu"))
@@ -9100,6 +9109,38 @@ mod tests {
 
     fn resize_test_ready(status: &Value) -> bool {
         status["containerStatuses"].as_array().is_some_and(|entries| entries.iter().all(|entry| entry["ready"] == true))
+    }
+
+    #[tokio::test]
+    async fn pod_level_limits_apply_to_unlimited_children_without_changing_resize_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = resize_test_agent(dir.path());
+        let mut frames = agent.install_test_link();
+        let budget = json!({"cpu":"200m","memory":"256Mi"});
+        agent.upsert(json!({
+            "metadata": {"uid":"budget","name":"budget","namespace":"demo","generation":1},
+            "spec": {"resources":{"requests":budget,"limits":budget},"containers": [
+                {"name":"main","image":"cached:test"},
+                {"name":"helper","image":"cached:test","resources":{"limits":{"cpu":"50m","memory":"0"}}},
+                {"name":"other","image":"cached:test","resources":{"limits":{"cpu":"0","memory":"64Mi"}}}
+            ]}
+        }));
+        let status = wait_for_pod_status(&mut frames, "containers with Pod limits", |status| {
+            status["phase"] == "Running" && resize_test_ready(status)
+        }).await;
+        let started = agent.runtime().containers.lock().unwrap();
+        for (index, cpu, memory) in [(0, 200, 256), (1, 50, 256), (2, 200, 64)] {
+            let child = &status["containerStatuses"][index];
+            let id = child["containerID"].as_str().unwrap().split_once("://").unwrap().1;
+            let attempt = &started[id];
+            assert_eq!(attempt.nano_cpus, Some(cpu * 1_000_000));
+            assert_eq!(attempt.memory_limit, Some(memory * 1024 * 1024));
+            assert_eq!(attempt.cpu_request_milli, Some(if index == 2 { 0 } else { cpu }));
+            assert_eq!(attempt.pod_resources.as_ref(), Some(&child["resources"]));
+        }
+        assert!(status["containerStatuses"][0]["resources"]["limits"].is_null());
+        assert!(status["conditions"].as_array().unwrap().iter()
+            .all(|condition| !s(condition, "/type").starts_with("PodResize")));
     }
 
     #[tokio::test]
