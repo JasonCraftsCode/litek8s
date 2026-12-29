@@ -75,6 +75,17 @@ class RegressionReview(unittest.TestCase):
         self.assertEqual(rows[169]["state"], "candidate")
         self.assertEqual(rows[179]["assessed"], "failed")
 
+    def test_dra_capability_gaps_preserve_independent_controls(self):
+        rows = review.review()
+        for i in (938, 943, 947, 951, 954, 990, 991, 994, 1004, 1005, 1045, 1052):
+            self.assertEqual(rows[i]["state"], "capability")
+            self.assertEqual(rows[i]["ci_passed"], 10)
+            self.assertEqual(rows[i]["assessed"], "failed")
+        # Plugin precedence and invalid names can be tested without translating
+        # extended requests. The simple v1beta1 case needs no alternatives.
+        for i in (941, 944, 1051):
+            self.assertIn(rows[i]["state"], ("open", "candidate"))
+
     def test_optional_node_operations_keep_the_unset_control(self):
         rows = review.review()
         for i in (999, 1000, 1002, 1003):
