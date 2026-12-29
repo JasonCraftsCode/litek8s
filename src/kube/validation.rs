@@ -1192,7 +1192,10 @@ fn service(obj: &Value, old: Option<&Value>, errs: &mut Vec<String>) {
     }
     for (port, index) in super::service::allocated_ports(obj) {
         if !(30000..=32767).contains(&port) {
-            errs.push(format!("{}: Invalid value: {port}: must be between 30000 and 32767", super::server::service_port_field(index)));
+            errs.push(format!(
+                "{}: Invalid value: {port}: provided port is not in the valid range. The range of valid ports is 30000-32767",
+                super::server::service_port_field(index)
+            ));
         }
     }
     if health(obj) != 0 && ports.iter().any(|p| p.get("nodePort").and_then(Value::as_i64) == Some(health(obj))) {

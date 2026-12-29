@@ -12150,6 +12150,26 @@ mod tests {
     }
 
     #[test]
+    fn service_ports_report_node_port_range_on_create_and_update() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let service = |port| json!({
+            "metadata": {"name": "range"},
+            "spec": {"type": "NodePort", "ports": [{"port": 80, "nodePort": port}]}
+        });
+        let created = api.create_object("", "services", Some("default"), service(29999)).unwrap_err();
+        let mut valid = api.create_object("", "services", Some("default"), service(30000)).unwrap();
+        valid["spec"]["ports"][0]["nodePort"] = json!(32768);
+        let updated = api.update_object("", "services", valid).unwrap_err();
+        for (port, err) in [(29999, created), (32768, updated)] {
+            assert_eq!(err.code, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(err.reason, "Invalid");
+            assert!(err.message.contains(&format!(
+                "spec.ports[0].nodePort: Invalid value: {port}: provided port is not in the valid range. The range of valid ports is 30000-32767"
+            )), "{}", err.message);
+        }
+    }
+
+    #[test]
     fn service_ports_keep_health_checks_reserved() {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
         api.create_object("", "services", Some("default"), json!({
