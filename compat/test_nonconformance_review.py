@@ -102,6 +102,18 @@ class RegressionReview(unittest.TestCase):
             self.assertIn("[Feature:OffByDefault]", rows[i]["spec"])
             self.assertIn(rows[i]["state"], ("open", "candidate"))
 
+    def test_embedded_publish_barrier_is_specific_to_consumers(self):
+        rows = review.review()
+        for i in (1124, 1185, 1191, 1212, 1216, 1236):
+            self.assertEqual(rows[i]["state"], "fixture")
+            self.assertIn("mock/service/node.go", rows[i]["evidence"])
+            self.assertGreater(rows[i]["ci_passed"], 0)
+        # A permanent stage error never requires a mount. Snapshot control
+        # tests use the same hook driver without publishing to a workload.
+        self.assertEqual(rows[1211]["state"], "candidate")
+        for i in (1223, 1224):
+            self.assertIn(rows[i]["state"], ("open", "candidate"))
+
     def test_junit_evidence(self):
         for xml, expected in [
                 ('<testcase status="passed"/>', "passed"),
