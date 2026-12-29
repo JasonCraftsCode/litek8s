@@ -293,6 +293,39 @@ impl Coordinator {
             .review_config()
             .is_some_and(|cfg| cfg.approved(s, place, &r).is_ok()))
     }
+    pub(super) fn review_inbox(
+        &self,
+        s: &Site<'_>,
+        c: &Caller,
+        items: &mut Vec<Value>,
+    ) -> Result<()> {
+        let (Some(cfg), Some(place)) = (self.review_config(), self.cfg.placement.as_ref()) else {
+            return Ok(());
+        };
+        if !cfg.live(s) {
+            return Ok(());
+        }
+        let mut stmt=s.db.prepare("SELECT record FROM review_runs WHERE tenant=?1
+            AND json_extract(record,'$.status')='pending' AND json_extract(record,'$.draft.deadline')>?2
+            ORDER BY rowid DESC LIMIT 100")?;
+        for raw in stmt.query_map(params![c.tenant, s.now], |r| r.get::<_, String>(0))? {
+            let r: Review = serde_json::from_str(&raw?)?;
+            if ((c.role == "reviewer"
+                && r.reviewer(&s.a, &c.subject)
+                && !r.votes.contains(&c.subject))
+                || (c.role == "requester" && c.subject == cfg.requester))
+                && cfg.current(s, place, &r).is_ok()
+            {
+                // Only return a reference in lists. The approved task is
+                // visible to a reviewer through the individual detail route.
+                items.push(
+                    json!({"requestId":r.intent["run"]["run"],"digest":r.digest,"revision":1,
+                    "profile":"review","status":r.status,"expires":r.draft.deadline}),
+                );
+            }
+        }
+        Ok(())
+    }
     pub(super) fn review_management(
         &self,
         s: &Site<'_>,
@@ -330,11 +363,21 @@ impl Coordinator {
         if !cfg.live(s) {
             return Ok(denied());
         }
-        if method == "POST" && parts == ["runs"] && c.role == "requester" && *who == cfg.requester {
+        if method == "POST"
+            && matches!(parts, ["runs"] | ["access", "preview"])
+            && c.role == "requester"
+            && *who == cfg.requester
+        {
             let draft: Draft = parse(body)?;
             let Ok((intent, b, _)) = cfg.resolve_draft(s, place, &draft) else {
                 return Ok(refuse(503, "unavailable"));
             };
+            if parts == ["access", "preview"] {
+                return Ok((
+                    200,
+                    json!({"dispatch":false,"intent":intent,"digest":digest(&intent)?}),
+                ));
+            }
             if let Some(old) = load(s, &b.run)? {
                 return Ok(
                     if old.intent == intent && digest(&old.draft)? == digest(&draft)? {

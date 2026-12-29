@@ -135,12 +135,13 @@ fn catalog(read_only: bool) -> Result<ListToolsResult, ErrorData> {
     if !read_only {
         let mut document: Value = serde_json::from_str(OPENAPI)
             .map_err(|_| ErrorData::internal_error("Catalog unavailable", None))?;
+        let review = document["components"]["schemas"]["ReviewRun"].take();
         let proposal = document["components"]["schemas"]["Proposal"].take();
         let schema = proposal
             .as_object()
             .ok_or_else(|| ErrorData::internal_error("Missing proposal schema", None))?;
         let preview = json!({
-            "type":"object", "oneOf":[schema,{
+            "type":"object", "oneOf":[schema,review,{
                 "type":"object","required":["profile"],"additionalProperties":false,
                 "properties":{
                     "profile":{"type":"string","enum":["action","review","test","plugin"]},

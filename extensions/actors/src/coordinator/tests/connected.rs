@@ -65,7 +65,18 @@ fn reviewed_channel_rejects_extra_tools_replays_and_late_completions() -> Result
             bad[field] = value;
             call(&c, "requester", "runs", bad, 503)?;
         }
+        let preview = call(&c, "requester", "access/preview", draft.clone(), 200)?;
+        assert_eq!(preview["dispatch"], false);
+        assert_eq!(
+            call(&c, "reviewer", "requests", Value::Null, 200)?["items"],
+            json!([])
+        );
         let start = call(&c, "requester", "runs", draft.clone(), 202)?;
+        assert_eq!(preview["digest"], start["digest"]);
+        assert_eq!(
+            call(&c, "reviewer", "requests", Value::Null, 200)?["items"][0]["requestId"],
+            start["runId"]
+        );
         assert_eq!(start["intent"]["omitted"], json!(["shell"]));
         assert_eq!(start, call(&c, "requester", "runs", draft, 200)?);
         assert_eq!(

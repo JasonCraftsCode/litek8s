@@ -157,46 +157,13 @@
         }
       },
       "Run": {
-        "type": "object",
-        "properties": {
-          "requestKey": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/InventoryRun"
           },
-          "actor": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128
-          },
-          "actorVersion": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 9007199254740991
-          },
-          "profile": {
-            "type": "string",
-            "enum": [
-              "trusted"
-            ]
-          },
-          "deadline": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 9007199254740991
-          },
-          "proposal": {
-            "$ref": "#/components/schemas/Proposal"
+          {
+            "$ref": "#/components/schemas/ReviewRun"
           }
-        },
-        "additionalProperties": false,
-        "required": [
-          "requestKey",
-          "actor",
-          "actorVersion",
-          "profile",
-          "deadline",
-          "proposal"
         ]
       },
       "Receipt": {
@@ -1142,6 +1109,9 @@
             "required": [
               "profile"
             ]
+          },
+          {
+            "$ref": "#/components/schemas/ReviewRun"
           }
         ]
       },
@@ -3694,6 +3664,115 @@
           "unresolved",
           "stopVerified"
         ]
+      },
+      "InventoryRun": {
+        "type": "object",
+        "properties": {
+          "requestKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "actor": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "actorVersion": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "profile": {
+            "type": "string",
+            "enum": [
+              "trusted"
+            ]
+          },
+          "deadline": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "proposal": {
+            "$ref": "#/components/schemas/Proposal"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "requestKey",
+          "actor",
+          "actorVersion",
+          "profile",
+          "deadline",
+          "proposal"
+        ]
+      },
+      "ReviewRun": {
+        "type": "object",
+        "description": "Private connected review. Resolves one pinned Job and a zero-charge model route. A test request stays in the review inbox.",
+        "properties": {
+          "requestKey": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "actor": {
+            "const": "agent/support"
+          },
+          "actorVersion": {
+            "const": 1
+          },
+          "profile": {
+            "const": "review"
+          },
+          "harness": {
+            "enum": [
+              "rig@1",
+              "pi@1"
+            ]
+          },
+          "input": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "deadline": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "tools": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": {
+              "enum": [
+                "read_file",
+                "propose_patch",
+                "request_test"
+              ]
+            }
+          },
+          "optionalTools": {
+            "type": "array",
+            "maxItems": 16,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "maxLength": 64
+            }
+          }
+        },
+        "required": [
+          "requestKey",
+          "actor",
+          "actorVersion",
+          "profile",
+          "input",
+          "deadline",
+          "tools"
+        ],
+        "additionalProperties": false
       }
     },
     "securitySchemes": {

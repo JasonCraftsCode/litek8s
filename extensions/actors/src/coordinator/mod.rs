@@ -968,6 +968,9 @@ impl Coordinator {
                 if !s.a.can_invoke(who) {
                     return Ok(denied());
                 }
+                if body["profile"] == "review" && body.get("requestKey").is_some() {
+                    return self.review_management(s, c, method, parts, body);
+                }
                 if body.get("profile").is_some() {
                     return Ok((200, environment::preview(&body).context("invalid_input")?));
                 }
@@ -1003,6 +1006,7 @@ impl Coordinator {
                         items.push(s.consequences(&o)?)
                     }
                 }
+                self.review_inbox(s, c, &mut items)?;
                 let mut inbox = json!({"items":items});
                 if matches!(role, "owner" | "reviewer") {
                     let incidents = oversight::inbox(s, c)?;
