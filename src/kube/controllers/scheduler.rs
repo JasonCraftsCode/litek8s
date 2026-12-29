@@ -663,10 +663,10 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         return blocked_by_prerequisite(api, &pod, &error.message);
     }
     use super::dra;
-    let (pod, dra_claims) = if dra::has_claims(&pod) {
-        if !api.integrations().enable_dra {
-            return blocked_by_prerequisite(api, &pod, "Dynamic Resource Allocation is disabled");
-        }
+    if !api.integrations().enable_dra && dra::has_claims(&pod) {
+        return blocked_by_prerequisite(api, &pod, "Dynamic Resource Allocation is disabled");
+    }
+    let (pod, dra_claims) = if dra::needs_allocation(&pod) {
         let pod = match dra::resolve_templates(api, &pod)? {
             Ok(pod) => pod,
             Err(reason) => return blocked_by_prerequisite(api, &pod, &reason),

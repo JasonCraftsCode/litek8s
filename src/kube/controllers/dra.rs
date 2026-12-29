@@ -31,6 +31,35 @@ pub(crate) fn has_claims(pod: &Value) -> bool {
     !list(pod, "/spec/resourceClaims").is_empty()
 }
 
+/// A template may explicitly produce no claim. Missing or ambiguous status
+/// still requires resolution, and a direct reference always takes precedence.
+fn skipped_template_status<'a>(pod: &'a Value, entry: &Value) -> Option<&'a Value> {
+    if s(entry, "/resourceClaimTemplateName").is_empty() || !entry["resourceClaimName"].is_null() {
+        return None;
+    }
+    let mut matching = list(pod, "/status/resourceClaimStatuses")
+        .iter()
+        .filter(|status| status["name"] == entry["name"]);
+    let status = matching.next()?;
+    (status["resourceClaimName"].is_null() && matching.next().is_none()).then_some(status)
+}
+
+fn required_claims(pod: &Value) -> impl Iterator<Item = &Value> {
+    list(pod, "/spec/resourceClaims")
+        .iter()
+        .filter(|entry| skipped_template_status(pod, entry).is_none())
+}
+
+pub(crate) fn needs_allocation(pod: &Value) -> bool {
+    required_claims(pod).next().is_some()
+}
+
+/// A change to status after assignment cannot bypass preparation of an
+/// existing allocation. The node still needs its verified claim contexts.
+pub(crate) fn needs_preparation(pod: &Value) -> bool {
+    has_claims(pod) && (pod_protected(pod) || needs_allocation(pod))
+}
+
 fn claim_name<'a>(pod: &'a Value, entry: &'a Value) -> Option<&'a str> {
     if let Some(name) = entry.get("resourceClaimName").and_then(Value::as_str) {
         return Some(name);
@@ -68,7 +97,9 @@ pub(crate) fn validate_pod(pod: &Value, old: Option<&Value>, enabled: bool) -> R
     }
     if !s(pod, "/spec/nodeName").is_empty()
         && !pod_protected(pod)
-        && old.is_none_or(|old| s(old, "/spec/nodeName") != s(pod, "/spec/nodeName"))
+        // Only an existing Pod with persisted nil statuses can be assigned
+        // by the scheduler without a reservation and cleanup finalizer.
+        && old.is_none_or(|old| s(old, "/spec/nodeName") != s(pod, "/spec/nodeName") && needs_allocation(old))
     {
         validate_external_binding(pod)?;
     }
@@ -198,6 +229,10 @@ pub(crate) fn resolve_templates(
     for entry in list(pod, "/spec/resourceClaims") {
         let template = s(entry, "/resourceClaimTemplateName");
         if template.is_empty() {
+            continue;
+        }
+        if let Some(status) = skipped_template_status(pod, entry) {
+            statuses.push(status.clone());
             continue;
         }
         let alias = s(entry, "/name");
@@ -717,7 +752,7 @@ impl Claims {
         let mut allocated = Vec::new();
         let mut pending = Vec::new();
         let mut seen = BTreeSet::new();
-        for entry in list(pod, "/spec/resourceClaims") {
+        for entry in required_claims(pod) {
             let name =
                 claim_name(pod, entry).ok_or_else(|| "unresolved Pod ResourceClaim".to_string())?;
             if !seen.insert(name) {
@@ -1166,7 +1201,7 @@ pub(crate) fn node_claims(api: &ApiState, pod: &Value) -> Result<Vec<Value>, Str
         .get_object("", "nodes", "", s(pod, "/spec/nodeName"))
         .ok_or_else(|| "Pod node is missing".to_string())?;
     let mut claims = Vec::new();
-    for entry in list(pod, "/spec/resourceClaims") {
+    for entry in required_claims(pod) {
         let name =
             claim_name(pod, entry).ok_or_else(|| "unresolved Pod ResourceClaim".to_string())?;
         let claim = api
@@ -1277,6 +1312,80 @@ mod tests {
     fn schedule(api: &ApiState, name: &str) -> Value {
         super::super::scheduler::schedule(api, "default", name).unwrap();
         api.get_object("", "pods", "default", name).unwrap()
+    }
+
+    #[test]
+    fn dra_only_explicit_nil_template_status_can_run_without_devices() {
+        let api = api(None);
+        let mut node = create(&api, "", "nodes", None, json!({"metadata": {"name": "plain"}}));
+        node["status"]["conditions"] = json!([{"type": "Ready", "status": "True"}]);
+        api.update_status("", "nodes", node).unwrap();
+        pod(&api, "consumer", json!({"name": "gpu", "resourceClaimTemplateName": "missing"}));
+        let mut pending = schedule(&api, "consumer");
+        assert!(pending["spec"]["nodeName"].is_null());
+        assert!(Claims::load(&api, &pending).is_err());
+        for status in [
+            json!({"name": "another"}),
+            json!({"name": "gpu", "resourceClaimName": ""}),
+            json!({"name": "gpu", "resourceClaimName": "missing"}),
+        ] {
+            pending["status"]["resourceClaimStatuses"] = json!([status]);
+            assert!(resolve_templates(&api, &pending).unwrap().is_err());
+        }
+        pending["status"]["resourceClaimStatuses"] = json!([{"name": "gpu"}, {"name": "gpu"}]);
+        assert!(needs_allocation(&pending));
+        // A nil pointer is omitted by the Go client's JSON encoder.
+        pending["status"]["resourceClaimStatuses"] = json!([{"name": "gpu"}]);
+        api.update_status("", "pods", pending).unwrap();
+        let bound = schedule(&api, "consumer");
+        assert_eq!(bound["spec"]["nodeName"], "plain");
+        assert!(!pod_protected(&bound));
+        assert!(!needs_preparation(&bound));
+        assert!(validate_external_binding(&bound).is_err());
+        assert!(validate_pod(&bound, None, true).is_err());
+        assert!(api.store().list(GROUP, CLAIMS, None).0.is_empty());
+    }
+
+    #[test]
+    fn dra_nil_template_keeps_other_claims_and_their_checks() {
+        let api = api(None);
+        setup(&api);
+        create(&api, GROUP, "resourceslices", None, slice("cards", 1, 1, "gpu-a"));
+        create(&api, GROUP, "resourceclaimtemplates", Some("default"), json!({
+            "metadata": {"name": "template"}, "spec": {"spec": claim_spec()},
+        }));
+        let mut consumer = create(&api, "", "pods", Some("default"), json!({
+            "metadata": {"name": "consumer"},
+            "spec": {
+                "containers": [{"name": "test", "image": "busybox", "resources": {"claims": [{"name": "unused"}, {"name": "gpu"}]}}],
+                "resourceClaims": [
+                    {"name": "unused", "resourceClaimTemplateName": "missing"},
+                    {"name": "gpu", "resourceClaimTemplateName": "template"},
+                ],
+            },
+        }));
+        let skipped = json!({"name": "unused", "resourceClaimName": null});
+        consumer["status"]["resourceClaimStatuses"] = json!([skipped]);
+        api.update_status("", "pods", consumer).unwrap();
+        let mut bound = schedule(&api, "consumer");
+        assert_eq!(bound["spec"]["nodeName"], "node-b");
+        let preserved = &bound["status"]["resourceClaimStatuses"][0];
+        assert_eq!(preserved["name"], "unused");
+        assert!(preserved["resourceClaimName"].is_null());
+        assert!(needs_preparation(&bound));
+        let contexts = node_claims(&api, &bound).unwrap();
+        assert_eq!(contexts.len(), 1);
+        assert_eq!(contexts[0]["alias"], "gpu");
+        let name = s(&contexts[0], "/name");
+        let mut changed = bound.clone();
+        changed["status"]["resourceClaimStatuses"][1] = json!({"name": "gpu"});
+        assert!(needs_preparation(&changed));
+        assert!(node_claims(&api, &changed).is_err());
+        bound["metadata"]["uid"] = json!("different");
+        assert!(node_claims(&api, &bound).unwrap_err().contains("different owner"));
+        bound["spec"]["resourceClaims"][1] = json!({"name": "gpu", "resourceClaimName": name});
+        bound["status"]["resourceClaimStatuses"][1] = json!({"name": "gpu"});
+        assert!(node_claims(&api, &bound).unwrap_err().contains("not reserved"));
     }
 
     #[test]

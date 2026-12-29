@@ -1912,7 +1912,7 @@ impl<R: PodRuntime> Worker<R> {
                 }
             }
         }
-        if self.dra.is_none() && crate::kube::controllers::dra::has_claims(&self.pod) {
+        if self.dra.is_none() && crate::kube::controllers::dra::needs_preparation(&self.pod) {
             match self.prepare_dra().await {
                 Ok(prepared) => self.dra = Some(prepared),
                 Err(error) => {
@@ -2598,7 +2598,7 @@ impl<R: PodRuntime> Worker<R> {
             && preparation != StartPreparation::Observe
             && !self.terminal && !self.deleting()
             && self.sandbox.is_some() && self.volumes_cover_mounts()
-            && (self.dra.is_some() || !crate::kube::controllers::dra::has_claims(&self.pod))
+            && (self.dra.is_some() || !crate::kube::controllers::dra::needs_preparation(&self.pod))
             && self.agent.external_policy_ready()
             && let Some((generation, services)) = self.agent.service_environment(&self.ns)
         {
