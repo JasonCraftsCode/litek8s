@@ -862,17 +862,18 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
     let mut affinity = affinity::Cycle::new(api, &pod, &nodes, &placements.assigned);
     let mut affinity_blocked = false;
     let has_affinity_scores = affinity.has_scores();
-    let score_preferences = soft_spread.is_some() || has_affinity_scores;
+    let score_preferences = soft_spread.is_some() || has_affinity_scores || capacity.active();
     let mut reasons: Vec<String> = Vec::new();
     let owner = controller_uid(&pod);
     struct Placement<'a> {
         waiting_for_driver: bool,
+        storage_score: i64,
         score: (usize, f64, usize),
         node: &'a Value,
         claims: Vec<Value>,
     }
     let mut best: Option<Placement> = None;
-    let volume_constraints = |node: &Value| -> Result<bool, String> {
+    let volume_constraints = |node: &Value| -> Result<(bool, i64), String> {
         let node_name = util::name(node);
         if local_volumes.iter().any(|pv| local_volume::backing(pv).is_none_or(|source| !source.fits_node(pv, node))) {
             return Err("node(s) had volume node affinity conflict".into());
@@ -907,10 +908,8 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         }) {
             return Err("node did not support delayed CSI provisioning".into());
         }
-        if !capacity.fits(node) {
-            return Err("node(s) did not have enough free storage".into());
-        }
-        Ok(waiting_for_driver)
+        let storage_score = capacity.score(node).ok_or("node(s) did not have enough free storage")?;
+        Ok((waiting_for_driver, storage_score))
     };
     for node in &nodes {
         let node_name = s(node, "/metadata/name");
@@ -918,8 +917,8 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             reasons.push("node did not report the required workload guard".into());
             continue;
         }
-        let waiting_for_driver = match volume_constraints(node) {
-            Ok(waiting) => waiting,
+        let (waiting_for_driver, storage_score) = match volume_constraints(node) {
+            Ok(result) => result,
             Err(reason) => {
                 reasons.push(reason);
                 continue;
@@ -974,7 +973,7 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
                 return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "InternalError", reason));
             }
         };
-        let candidate = Placement { waiting_for_driver, score, node, claims: plan };
+        let candidate = Placement { waiting_for_driver, storage_score, score, node, claims: plan };
         if score_preferences {
             candidates.push(candidate);
         } else if best.as_ref().is_none_or(|p| (waiting_for_driver, score) < (p.waiting_for_driver, p.score)) {
@@ -996,16 +995,15 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         } else {
             Vec::new()
         };
-        // The affinity scores are already weighted. Kubernetes gives both
-        // plugins a default weight of two.
+        // Affinity is already weighted. Spread has weight two and VolumeBinding one.
         const SPREAD_WEIGHT: i64 = 2;
-        let preference = |index| {
-            SPREAD_WEIGHT * spread_scores.get(index).copied().unwrap_or(0)
+        let preference = |index, storage_score: i64| {
+            storage_score + SPREAD_WEIGHT * spread_scores.get(index).copied().unwrap_or(0)
                 + affinity_scores.get(index).copied().unwrap_or(0)
         };
         best = candidates.into_iter().enumerate()
             .min_by(|(i, a), (j, b)| {
-                preference(*j).cmp(&preference(*i))
+                preference(*j, b.storage_score).cmp(&preference(*i, a.storage_score))
                     .then_with(|| a.score.partial_cmp(&b.score).unwrap_or(Ordering::Equal))
             })
             .map(|(_, candidate)| candidate);
@@ -2656,6 +2654,35 @@ mod tests {
         ]}), "1Mi", json!("1Gi"))?;
         schedule(&api, "default", "consumer")?;
         assert_eq!(selected_node(&api), "a");
+        Ok(())
+    }
+
+    #[test]
+    fn csi_capacity_scores_competing_pools_again_for_new_claims() -> anyhow::Result<()> {
+        let api = capacity_cluster(&["a", "b"], true)?;
+        // The ordinary load tie-break favors a. Both have the driver and both fit.
+        add_pod(&api, "resident", json!({"nodeName": "b", "containers": [container("10m", "1Mi")]}));
+        let group = crate::kube::controllers::csi::GROUP;
+        let publish = |name, capacity| api.create_object(group, "csistoragecapacities", Some("default"), json!({
+            "metadata": {"name": name}, "storageClassName": "external",
+            "nodeTopology": {"matchLabels": {"kubernetes.io/hostname": name}},
+            "capacity": capacity, "maximumVolumeSize": "5Gi"
+        }));
+        let mut first = publish("a", "10Gi")?;
+        publish("b", "100Gi")?;
+        schedule(&api, "default", "consumer")?;
+        assert_eq!(selected_node(&api), "b");
+        for (name, expected) in [("second", "b"), ("third", "a")] {
+            if name == "third" {
+                first["capacity"] = json!("200Gi");
+                api.update_object(group, "csistoragecapacities", first.clone())?;
+            }
+            api.create_object("", "persistentvolumeclaims", Some("default"), pvc(name, "external", ""))?;
+            add_pod(&api, name, claim_pod(name));
+            schedule(&api, "default", name)?;
+            let claim = api.get_object("", "persistentvolumeclaims", "default", name).unwrap();
+            assert_eq!(crate::kube::controllers::csi::selected_node(&claim), expected);
+        }
         Ok(())
     }
 

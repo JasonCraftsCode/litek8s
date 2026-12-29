@@ -10,6 +10,30 @@ use crate::kube::{controllers::csi, selector::LabelSelector, validation};
 struct Pool {
     topology: LabelSelector,
     limit: i128,
+    capacity: i128,
+}
+
+#[derive(Default)]
+struct Class {
+    requested: i128,
+    capacity: i128,
+}
+
+/// Kubernetes 1.37's default VolumeBinding shape is linear from 100 at
+/// zero utilization to 0 at full utilization. Classes get equal weight.
+fn score(classes: &HashMap<&str, Class>) -> i64 {
+    if classes.is_empty() {
+        return 0;
+    }
+    let total: i64 = classes.values().map(|class| {
+        if class.requested >= class.capacity {
+            0
+        } else {
+            100 - (class.requested * 100 / class.capacity) as i64
+        }
+    }).sum();
+    let count = classes.len() as i64;
+    (total + count / 2) / count
 }
 
 #[derive(Default)]
@@ -53,28 +77,67 @@ impl<'a> Cycle<'a> {
             let Some(topology) = LabelSelector::from_object(Some(topology)) else { continue };
             let limit = object.get("maximumVolumeSize").filter(|v| !v.is_null()).unwrap_or(&object["capacity"]);
             if let Some(limit) = bytes(limit) {
-                cycle.pools.entry(class.into()).or_default().push(Pool { topology, limit });
+                let capacity = bytes(&object["capacity"]).unwrap_or_default();
+                cycle.pools.entry(class.into()).or_default().push(Pool { topology, limit, capacity });
             }
         }
         cycle.volumes = api.store().list("", "persistentvolumes", None).0;
         cycle
     }
 
-    pub(super) fn fits(&self, node: &Value) -> bool {
+    pub(super) fn active(&self) -> bool {
+        !self.claims.is_empty()
+    }
+
+    pub(super) fn score(&self, node: &Value) -> Option<i64> {
+        if !self.active() {
+            return Some(0);
+        }
+        let mut bindings = HashMap::<_, Class>::new();
+        let mut provisions = HashMap::<_, Class>::new();
         // A matching PV consumes no new capacity and can cover only one claim.
         let mut chosen = HashSet::new();
         for &(claim, class, requested) in &self.claims {
             let available = self.volumes.iter().filter(|v| !chosen.contains(s(v, "/metadata/name")));
             if let Some(pv) = csi::matching_candidate(claim, Some(node), available) {
                 chosen.insert(s(pv, "/metadata/name"));
+                let entry = bindings.entry(class).or_default();
+                entry.requested += requested;
+                entry.capacity += bytes(&pv["spec"]["capacity"]["storage"]).unwrap_or_default();
                 continue;
             }
-            if !self.pools.get(class).into_iter().flatten()
-                .any(|pool| pool.limit >= requested && pool.topology.matches(node))
-            {
-                return false;
-            }
+            let pool = self.pools.get(class)?.iter()
+                .find(|pool| pool.limit >= requested && pool.topology.matches(node))?;
+            // Several claims can share one pool. Add their requests, but
+            // count available space only once. The per-volume limit is only a filter.
+            let entry = provisions.entry(class).or_default();
+            entry.requested += requested;
+            entry.capacity = pool.capacity;
         }
-        true
+        Some(score(if bindings.is_empty() { &provisions } else { &bindings }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn dynamic_claims_share_pool_capacity_and_classes_have_equal_weight() {
+        let claim = json!({});
+        let pool = |capacity| Pool { topology: LabelSelector::default(), limit: 100, capacity };
+        let mut cycle = Cycle {
+            claims: vec![(&claim, "one", 10), (&claim, "one", 20)],
+            pools: HashMap::from([("one".into(), vec![pool(100)]), ("two".into(), vec![pool(20)])]),
+            volumes: Vec::new(),
+        };
+        assert_eq!(cycle.score(&json!({})), Some(70));
+        cycle.claims.push((&claim, "two", 3));
+        assert_eq!(cycle.score(&json!({})), Some(78));
+        cycle.claims.push((&claim, "two", 30));
+        assert_eq!(cycle.score(&json!({})), Some(35));
+        cycle.claims.push((&claim, "two", 101));
+        assert_eq!(cycle.score(&json!({})), None);
     }
 }
