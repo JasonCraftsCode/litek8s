@@ -728,7 +728,7 @@ impl<R: PodRuntime> Agent<R> {
         Ok(self.legacy_scratch(uid, name).await?.unwrap_or_else(|| microvm_empty_dir_volume(uid, name)))
     }
 
-    /// Make every volume of `pod` available; errors read like the kubelet's
+    /// Prepare volumes for `pod`; errors read like the kubelet's
     /// (they end up in the pod's waiting reason).
     pub(crate) async fn prepare_volumes(&self, pod: &Value, pod_dir: &Path, node: &Value, microvm: bool) -> Result<HashMap<String, Prepared>, String> {
         let ns = s(pod, "/metadata/namespace");
@@ -746,9 +746,9 @@ impl<R: PodRuntime> Agent<R> {
             if volume.get("image").is_some_and(|source| !source.is_null()) {
                 continue;
             }
-            // The kubelet does not publish a volume no container mounts, so an
-            // unused inline volume cannot block the Pod on the driver.
-            if volume.get("csi").is_some_and(|source| !source.is_null()) && !mounted.contains(&name) {
+            // A declaration alone must not publish a CSI volume or claim.
+            // An ephemeral container can request it on a later preparation.
+            if !mounted.contains(&name) && (!volume["csi"].is_null() || !volume["persistentVolumeClaim"].is_null()) {
                 continue;
             }
             let dir = pod_dir.join("volumes").join(&name);
@@ -1483,7 +1483,8 @@ mod tests {
         }).await?;
 
         let pod = json!({"metadata": {"namespace": "default", "name": "consumer", "uid": "pod-id"},
-            "spec": {"nodeName": "worker", "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data"}}]}});
+            "spec": {"nodeName": "worker", "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "data"}}],
+                "containers": [{"name": "app", "image": "busybox", "volumeMounts": [{"name": "data", "mountPath": "/data"}]}]}});
         api.store().create(crate::kube::store::ObjectKey::new("", "pods", "default", "consumer"), pod.clone()).unwrap();
         let claim = api.create_object("", "persistentvolumeclaims", Some("default"), json!({
             "metadata": {"name": "data", "annotations": {"pv.kubernetes.io/bind-completed": "yes"}},
@@ -1594,6 +1595,28 @@ mod tests {
             pod["spec"]["volumes"] = json!([volume]);
             let prepared = agent.prepare_volumes(&pod, root.path(), &json!({}), false).await.unwrap();
             assert!(matches!(prepared.get("data"), Some(Prepared::Named { claim: None, .. })));
+        }
+    }
+
+    #[tokio::test]
+    async fn unused_claim_needs_no_lookup_until_a_container_requests_it() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = agent_with(super::super::podcert_e2e::FakeRuntime::default(), &root);
+        let mut pod = json!({
+            "metadata": {"namespace": "default", "name": "consumer", "uid": "pod-id"},
+            "spec": {
+                "containers": [{"name": "app", "image": "busybox"}],
+                "volumes": [{"name": "data", "persistentVolumeClaim": {"claimName": "disk"}}]
+            }
+        });
+        // A disconnected agent proves the unused claim never reaches lookup or publication.
+        let prepared = agent.prepare_volumes(&pod, root.path(), &json!({}), false).await.unwrap();
+        assert!(prepared.is_empty());
+        for (kind, request) in [("initContainers", "volumeMounts"), ("ephemeralContainers", "volumeDevices")] {
+            pod["spec"][kind] = json!([{"name": "reader", (request): [{"name": "data"}]}]);
+            let err = agent.prepare_volumes(&pod, root.path(), &json!({}), false).await.unwrap_err();
+            assert_eq!(err, "not connected to the API server");
+            pod["spec"][kind] = json!([]);
         }
     }
 
