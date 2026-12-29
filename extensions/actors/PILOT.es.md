@@ -86,14 +86,14 @@ Las siete pruebas de límites superaron la auditoría firmada en Fedora 45 x86_6
 Usa un binario de confianza de Node 24 y una instalación autónoma de `@earendil-works/pi-coding-agent` 1.12.0 con sus dependencias. Asigna a `NODE_BIN` la ruta absoluta del ejecutable y a `PI_SDK` el directorio del paquete. El comando siguiente crea un inventario de ambos sin ejecutarlos.
 
 ```sh
-dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml -- \
+dev/cargo run --release --locked --manifest-path extensions/actors/Cargo.toml -- \
   pi-trial --node "$NODE_BIN" --sdk "$PI_SDK"
 ```
 
 Compara las mediciones `nodeSha256` y `sdkSha256` con la instalación aprobada. Asigna a `NODE_PIN` y `SDK_PIN` los valores hexadecimales verificados. El resumen del SDK incluye la ruta relativa ordenada y el resumen del contenido de cada archivo preparado. El inventario excluye los comandos auxiliares del gestor de paquetes bajo `.bin` y rechaza los demás enlaces simbólicos. Cambiar una dependencia transitiva modifica el resumen.
 
 ```sh
-dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml -- \
+dev/cargo run --release --locked --manifest-path extensions/actors/Cargo.toml -- \
   pi-trial --node "$NODE_BIN" --sdk "$PI_SDK" \
   --node-sha256 "$NODE_PIN" --sdk-sha256 "$SDK_PIN"
 dev/cargo test --locked --manifest-path extensions/actors/Cargo.toml --lib harness::
@@ -106,7 +106,7 @@ Cada caso ejecuta el SDK en un proceso nuevo con `sandbox-exec` de macOS y los p
 En Apple arm64, asigna a `GOOSE_BIN` la ruta absoluta de `Goose.app/Contents/Resources/bin/goose` de la [versión de escritorio 1.64.0](https://github.com/aaif-goose/goose/releases/tag/v1.64.0). El comando verifica el resumen exacto del binario y el equipo de Apple Developer ID `5N2JF58U87`. El archivo tar independiente tiene una firma ad hoc y no supera esta comprobación.
 
 ```sh
-dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml -- \
+dev/cargo run --release --locked --manifest-path extensions/actors/Cargo.toml -- \
   goose-trial --goose "$GOOSE_BIN" \
   --goose-sha256 e1680d8719b5ea570a7569a39a2b64db9b747851cca4041938f220b88b0a44a7
 ```
@@ -122,15 +122,15 @@ El [manifiesto del proceso](src/harness/rig/Cargo.toml) fija los SDK de Rust `ri
 ```sh
 rig_dir=$(mktemp -d)
 rig_manifest=extensions/actors/src/harness/rig/Cargo.toml
-CARGO_TARGET_DIR="$rig_dir" dev/cargo build --locked --manifest-path "$rig_manifest"
-CARGO_TARGET_DIR="$rig_dir" dev/cargo test --locked --manifest-path "$rig_manifest"
-worker="$rig_dir/debug/actors-rig-worker"
+CARGO_TARGET_DIR="$rig_dir" dev/cargo build --release --locked --manifest-path "$rig_manifest"
+CARGO_TARGET_DIR="$rig_dir" dev/cargo test --release --locked --manifest-path "$rig_manifest"
+worker="$rig_dir/release/actors-rig-worker"
 worker_pin=$(shasum -a 256 "$worker" | cut -d' ' -f1)
-dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml -- \
+dev/cargo run --release --locked --manifest-path extensions/actors/Cargo.toml -- \
   rig-trial --worker "$worker" --worker-sha256 "$worker_pin"
 ```
 
-El proceso recorre los estados de Rig `CallModel`, `CallTools` y `Done` con un máximo de cuatro turnos. El controlador comprueba las definiciones de herramientas serializadas y la llamada pendiente exacta antes de entregar cada resultado. El proceso no tiene herramientas locales, credenciales de modelo, búsqueda de proyectos ni conexión de red. La [ejecución observada](tests/evidence/native-harness.json) coincidió con los siete casos del proceso y con el caso independiente del registro. Esta prueba del SDK usa entradas simuladas y límites explícitos. Aún se necesitan una imagen cualificada para producción y un proveedor real.
+El proceso recorre los estados de Rig `CallModel`, `CallTools` y `Done` con un máximo de ocho turnos. El controlador comprueba las definiciones de herramientas serializadas y la llamada pendiente exacta antes de entregar cada resultado. El proceso no tiene herramientas locales, credenciales de modelo, búsqueda de proyectos ni conexión de red. La [ejecución observada](tests/evidence/native-harness.json) coincidió con los siete casos del proceso y con el caso independiente del registro. Esta prueba del SDK usa entradas simuladas y límites explícitos. Aún se necesitan una imagen cualificada para producción y un proveedor real.
 
 ## Comparar las pruebas registradas de los SDK
 
@@ -152,10 +152,12 @@ Las [observaciones guardadas](tests/evidence/native-harness.json) identifican el
 
 El cambio del registro conservó la revisión publicada. Los agentes usaron el espacio de prueba independientemente de los ensayos de Git y de la máquina virtual. ZeroClaw, la implementación independiente de Pi en Rust con licencia restringida y los perfiles conectados siguen sin cualificar.
 
+El controlador y Rig usaron compilaciones de Rust `release` con `opt-level = "s"` y `codegen-units = 1`. Node informó `Release` sin depuración. El registro incluye los resúmenes SHA-256 de los tres ejecutables.
+
 | Tarea de revisión medida | Archivos preparados | Bytes preparados | Primera herramienta, inicial / repetición (ms) | CPU del proceso, inicial / repetición (ms) | Memoria física máxima del proceso, inicial / repetición (bytes) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Pi con Node 24.21.0 | 16 294 | 192 340 051 | 883,469 / 479,560 | 607,075 / 591,161 | 144 886 336 / 141 724 224 |
-| Proceso de Rig | 1 | 4 218 864 | 76,230 / 8,299 | 9,086 / 7,369 | 1 655 120 / 1 622 352 |
+| Pi con Node 24.21.0 | 16 294 | 192 340 184 | 923,273 / 447,099 | 568,162 / 562,171 | 143 444 448 / 144 034 320 |
+| Proceso de Rig | 1 | 1 781 584 | 109,182 / 7,643 | 7,983 / 6,938 | 1 605 968 / 1 589 584 |
 
 El reloj comienza al lanzar el proceso tras la preparación. Cada repetición inicia un proceso nuevo después de los demás casos y conserva las cachés del anfitrión. Darwin midió el tiempo de CPU y la memoria física máxima hasta el último mensaje privado. Ninguna ejecución usó una imagen OCI ni una máquina virtual, por lo que faltan las mediciones de imagen y memoria de la máquina invitada. Estas dos muestras no permiten determinar el percentil 95 en frío y en caliente ni clasificar el rendimiento.
 

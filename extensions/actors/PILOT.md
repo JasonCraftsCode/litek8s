@@ -86,14 +86,14 @@ All seven resource probes passed the signed audit on Fedora 45 x86_64 with KVM. 
 Use a trusted Node 24 binary and an installed, self-contained `@earendil-works/pi-coding-agent` 1.12.0 package, including dependencies. Set `NODE_BIN` to the absolute executable path and `PI_SDK` to the package directory. The following command inventories both without starting either.
 
 ```sh
-dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml -- \
+dev/cargo run --release --locked --manifest-path extensions/actors/Cargo.toml -- \
   pi-trial --node "$NODE_BIN" --sdk "$PI_SDK"
 ```
 
 Check the measured `nodeSha256` and `sdkSha256` against the approved installation. Set `NODE_PIN` and `SDK_PIN` to those verified hexadecimal values. The SDK digest covers the sorted relative path and content digest of each staged file. The inventory excludes package-manager command shims under `.bin` and rejects other symlinks. Changing a transitive dependency changes the pin.
 
 ```sh
-dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml -- \
+dev/cargo run --release --locked --manifest-path extensions/actors/Cargo.toml -- \
   pi-trial --node "$NODE_BIN" --sdk "$PI_SDK" \
   --node-sha256 "$NODE_PIN" --sdk-sha256 "$SDK_PIN"
 dev/cargo test --locked --manifest-path extensions/actors/Cargo.toml --lib harness::
@@ -106,7 +106,7 @@ Each worker case runs a fresh SDK process under macOS `sandbox-exec` and Node pe
 For Apple arm64, set `GOOSE_BIN` to the absolute path of `Goose.app/Contents/Resources/bin/goose` from the [1.64.0 desktop release](https://github.com/aaif-goose/goose/releases/tag/v1.64.0). The command checks the exact binary hash and Apple Developer ID team `5N2JF58U87`. The standalone tarball has an ad-hoc signature and fails this check.
 
 ```sh
-dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml -- \
+dev/cargo run --release --locked --manifest-path extensions/actors/Cargo.toml -- \
   goose-trial --goose "$GOOSE_BIN" \
   --goose-sha256 e1680d8719b5ea570a7569a39a2b64db9b747851cca4041938f220b88b0a44a7
 ```
@@ -122,15 +122,15 @@ The [worker manifest](src/harness/rig/Cargo.toml) pins the Rust `rig-agent` and 
 ```sh
 rig_dir=$(mktemp -d)
 rig_manifest=extensions/actors/src/harness/rig/Cargo.toml
-CARGO_TARGET_DIR="$rig_dir" dev/cargo build --locked --manifest-path "$rig_manifest"
-CARGO_TARGET_DIR="$rig_dir" dev/cargo test --locked --manifest-path "$rig_manifest"
-worker="$rig_dir/debug/actors-rig-worker"
+CARGO_TARGET_DIR="$rig_dir" dev/cargo build --release --locked --manifest-path "$rig_manifest"
+CARGO_TARGET_DIR="$rig_dir" dev/cargo test --release --locked --manifest-path "$rig_manifest"
+worker="$rig_dir/release/actors-rig-worker"
 worker_pin=$(shasum -a 256 "$worker" | cut -d' ' -f1)
-dev/cargo run --locked --manifest-path extensions/actors/Cargo.toml -- \
+dev/cargo run --release --locked --manifest-path extensions/actors/Cargo.toml -- \
   rig-trial --worker "$worker" --worker-sha256 "$worker_pin"
 ```
 
-The worker drives Rig's `CallModel`, `CallTools` and `Done` states with four turns at most. The controller verifies the serialized tool definitions and exact pending call before sending any result. The worker has no local tool, model credential, project discovery or network connection. The [observed run](tests/evidence/native-harness.json) matched all seven worker cases and the separate registry case. This is a bounded test of the SDK with scripted input. A qualified production worker image and a live provider are still required.
+The worker drives Rig's `CallModel`, `CallTools` and `Done` states with eight turns at most. The controller verifies the serialized tool definitions and exact pending call before sending any result. The worker has no local tool, model credential, project discovery or network connection. The [observed run](tests/evidence/native-harness.json) matched all seven worker cases and the separate registry case. This is a bounded test of the SDK with scripted input. A qualified production worker image and a live provider are still required.
 
 ## Compare the captured SDK trials
 
@@ -152,10 +152,12 @@ The [saved observations](tests/evidence/native-harness.json) identify the Node b
 
 The registry switch preserved the published revision. The harnesses used the fixture workspace independently of the Git and VM trials. ZeroClaw, the separate restricted-license Rust Pi implementation and connected profiles remain unqualified.
 
+The controller and Rig used Rust `release` builds with `opt-level = "s"` and `codegen-units = 1`. Node reported `Release` with debugging disabled. The capture includes SHA-256 digests of all three executables.
+
 | Measured review task | Staged files | Staged bytes | First tool, initial / repeat (ms) | Worker CPU, initial / repeat (ms) | Peak worker footprint, initial / repeat (bytes) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Pi with Node 24.21.0 | 16,294 | 192,340,051 | 883.469 / 479.560 | 607.075 / 591.161 | 144,886,336 / 141,724,224 |
-| Rig worker | 1 | 4,218,864 | 76.230 / 8.299 | 9.086 / 7.369 | 1,655,120 / 1,622,352 |
+| Pi with Node 24.21.0 | 16,294 | 192,340,184 | 923.273 / 447.099 | 568.162 / 562.171 | 143,444,448 / 144,034,320 |
+| Rig worker | 1 | 1,781,584 | 109.182 / 7.643 | 7.983 / 6.938 | 1,605,968 / 1,589,584 |
 
 The clock starts at process launch after staging. Each repeat starts a fresh process after the other cases, with host caches left intact. Darwin supplied CPU and peak physical footprint through the last private frame. Neither run used an OCI image or VM, so image and guest memory measurements are absent. These two samples cannot establish cold and warm p95 or a performance ranking.
 

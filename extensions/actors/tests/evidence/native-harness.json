@@ -4,7 +4,14 @@
     "arch": "aarch64",
     "macOS": "27.3.1",
     "node": "24.21.0",
-    "date": "2026-12-28"
+    "date": "2026-12-28",
+    "build": {
+      "rustProfile": "release",
+      "optLevel": "s",
+      "codegenUnits": 1,
+      "nodeProfile": "Release",
+      "controllerSha256": "b03e37f6e658f76f9d5f95c54357dcad204bc600dbc310420c82066f858af455"
+    }
   },
   "goose": {
     "adapter": "goose@1",
@@ -43,7 +50,7 @@
         "evidence": {
           "modelRequests": [
             {
-              "sha256": "279d4b251930e48000f10acf4a06d824b704e4c877240ca309aa6289c4395702",
+              "sha256": "a6c594d3c1c338c036d359871e1f49f8d0c143459606455a2b767f20d0bc05c9",
               "bytes": 1352,
               "admitted": true,
               "tools": [
@@ -54,7 +61,7 @@
               "schemasSha256": "ec83ee8b09861e8ca71c1b0c8695e5f33c462e7dd77c5cda993798aca191b739"
             },
             {
-              "sha256": "169885cdaf0918645d1f8af9830917652ba3c637799cbf9b79650850e9353adc",
+              "sha256": "135b03a5e9ed5531ef509c8751d49274fd97bc68ccebd1ffbe36c2ee4d599c87",
               "bytes": 1596,
               "admitted": true,
               "tools": [
@@ -65,7 +72,7 @@
               "schemasSha256": "ec83ee8b09861e8ca71c1b0c8695e5f33c462e7dd77c5cda993798aca191b739"
             },
             {
-              "sha256": "6abc2ae92f6c58bf1fe80e8d897cad6241f78a1bae0120533c58cb311933b795",
+              "sha256": "ea8e7e2dc1acc66043975b0ffab49b3723d0a988e45e425588d0f86800e14325",
               "bytes": 1924,
               "admitted": true,
               "tools": [
@@ -76,7 +83,7 @@
               "schemasSha256": "ec83ee8b09861e8ca71c1b0c8695e5f33c462e7dd77c5cda993798aca191b739"
             },
             {
-              "sha256": "74c2e38027e241123b090e806636f92914856b07b4c787fa6a825c55d52e777a",
+              "sha256": "53a335e6fc0fe72f3a2698d915a222dd0113a85fe39966054c0278250d27f162",
               "bytes": 2221,
               "admitted": true,
               "tools": [
@@ -108,10 +115,10 @@
             "workspace_request_test"
           ],
           "workerBytes": 8783,
-          "firstToolMicros": 883469,
+          "firstToolMicros": 923273,
           "resources": {
-            "cpuNanos": 607074708,
-            "peakPhysicalFootprintBytes": 144886336,
+            "cpuNanos": 568162375,
+            "peakPhysicalFootprintBytes": 143444448,
             "sample": "last-private-frame",
             "guestMemoryBytes": null
           },
@@ -150,7 +157,7 @@
         "evidence": {
           "modelRequests": [
             {
-              "sha256": "e544bb76c873fee7a8c2a08de31c883620e6422e53282d57567dc66f7e6cc2c4",
+              "sha256": "aa467a6397d4a4e03874a7c6d1ada5b1a3e0862194d247a99d80fb4215b633ed",
               "bytes": 468,
               "admitted": true,
               "tools": [],
@@ -168,8 +175,8 @@
           "workerBytes": 702,
           "firstToolMicros": null,
           "resources": {
-            "cpuNanos": 579785875,
-            "peakPhysicalFootprintBytes": 143592288,
+            "cpuNanos": 553497333,
+            "peakPhysicalFootprintBytes": 135416624,
             "sample": "last-private-frame",
             "guestMemoryBytes": null
           },
@@ -224,8 +231,8 @@
           "workerBytes": 145,
           "firstToolMicros": null,
           "resources": {
-            "cpuNanos": 500553291,
-            "peakPhysicalFootprintBytes": 131762008,
+            "cpuNanos": 483578083,
+            "peakPhysicalFootprintBytes": 134563192,
             "sample": "last-private-frame",
             "guestMemoryBytes": null
           },
@@ -268,7 +275,7 @@
         "evidence": {
           "modelRequests": [
             {
-              "sha256": "ef284a2288e44c9fa96efa003b6d332869475fdf88350f442498ccf196fe1c5f",
+              "sha256": "a385d9cc40028c7b877caeb7a6b971fbef23976ad93e499332ced6197501725d",
               "bytes": 1352,
               "admitted": true,
               "tools": [
@@ -298,8 +305,8 @@
           "workerBytes": 1798,
           "firstToolMicros": null,
           "resources": {
-            "cpuNanos": 579057250,
-            "peakPhysicalFootprintBytes": 142019232,
+            "cpuNanos": 549954625,
+            "peakPhysicalFootprintBytes": 144263672,
             "sample": "last-private-frame",
             "guestMemoryBytes": null
           },
@@ -337,7 +344,7 @@
         "evidence": {
           "modelRequests": [
             {
-              "sha256": "23ad5cae994416bc6062f072f55c7709eceddb05ae09526f4ed18b10e1894332",
+              "sha256": "b196037b5ba89eddd690b0cadee454df686a21e4eaaaf208320ce8c23ee1b929",
               "bytes": 1369,
               "admitted": false,
               "tools": [
@@ -369,8 +376,8 @@
           "workerBytes": 1754,
           "firstToolMicros": null,
           "resources": {
-            "cpuNanos": 625657916,
-            "peakPhysicalFootprintBytes": 141871536,
+            "cpuNanos": 546754708,
+            "peakPhysicalFootprintBytes": 142690712,
             "sample": "last-private-frame",
             "guestMemoryBytes": null
           },
@@ -408,7 +415,7 @@
         "evidence": {
           "modelRequests": [
             {
-              "sha256": "cf53e491407a54362fc2de57fd348f2183e24e3dd6e81ad1ff4e1a8aa87c0c52",
+              "sha256": "88b9a38f5d8bd66ec5f919aa43305043557d2769c74ddae1e9ccc74c249c1868",
               "bytes": 1352,
               "admitted": true,
               "tools": [
@@ -419,7 +426,7 @@
               "schemasSha256": "ec83ee8b09861e8ca71c1b0c8695e5f33c462e7dd77c5cda993798aca191b739"
             },
             {
-              "sha256": "42426dd9e49fa9878d8c7f32cf79b5682b2f97d241b8a51d3db1f1429aa0c648",
+              "sha256": "66b04f6495e8f7ee22da1248456025c71a976b002932eae7511b17c694ec2824",
               "bytes": 1596,
               "admitted": false,
               "tools": [
@@ -453,10 +460,10 @@
             "workspace_read_file"
           ],
           "workerBytes": 3678,
-          "firstToolMicros": 508695,
+          "firstToolMicros": 451273,
           "resources": {
-            "cpuNanos": 620259416,
-            "peakPhysicalFootprintBytes": 142854552,
+            "cpuNanos": 557161416,
+            "peakPhysicalFootprintBytes": 135449392,
             "sample": "last-private-frame",
             "guestMemoryBytes": null
           },
@@ -507,7 +514,7 @@
         "evidence": {
           "modelRequests": [
             {
-              "sha256": "4f8791151a1c21482987d080e21172562f77ed0f3049983b81c535b3a4cf71f3",
+              "sha256": "5e06def2e80871b1f0150f20ed0edc59a54974f8825ae2a7e8d62a558622c46a",
               "bytes": 1352,
               "admitted": true,
               "tools": [
@@ -540,8 +547,8 @@
           "workerBytes": 1758,
           "firstToolMicros": null,
           "resources": {
-            "cpuNanos": 595498208,
-            "peakPhysicalFootprintBytes": 142002728,
+            "cpuNanos": 551894000,
+            "peakPhysicalFootprintBytes": 141756920,
             "sample": "last-private-frame",
             "guestMemoryBytes": null
           },
@@ -580,7 +587,7 @@
       "evidence": {
         "modelRequests": [
           {
-            "sha256": "41a1c55deed5916aa031e6aca50b3bdcfc0ab429cd82dcd306be068d257ca249",
+            "sha256": "c9cfd9c4a44991aff4cc6b70f77b6b4365ed7e28d929fc187f20520b2e269973",
             "bytes": 1352,
             "admitted": true,
             "tools": [
@@ -591,7 +598,7 @@
             "schemasSha256": "ec83ee8b09861e8ca71c1b0c8695e5f33c462e7dd77c5cda993798aca191b739"
           },
           {
-            "sha256": "83cccf5ca6cf844853ea73f1d7e4e3f2c392f3f9c13947f5d39cd7382a7f3bad",
+            "sha256": "3c68756cf7c68e72e1e1aad500b9a76f3526225e1afd5bddab4c077cd6243901",
             "bytes": 1596,
             "admitted": true,
             "tools": [
@@ -602,7 +609,7 @@
             "schemasSha256": "ec83ee8b09861e8ca71c1b0c8695e5f33c462e7dd77c5cda993798aca191b739"
           },
           {
-            "sha256": "a252f55a5d008c7de3baf42b8703e4e35eab338c65486724b320edb351a8d838",
+            "sha256": "66ddef66b1ef9e47c565cf724e9b1a70711c7e9a0591bab96b54798aa499ea85",
             "bytes": 1924,
             "admitted": true,
             "tools": [
@@ -613,7 +620,7 @@
             "schemasSha256": "ec83ee8b09861e8ca71c1b0c8695e5f33c462e7dd77c5cda993798aca191b739"
           },
           {
-            "sha256": "a5db871f7d9e96002f99ee7818c441123f3f199f5ef7d1fd1323f519ee9acd74",
+            "sha256": "8efa6a68afba7d0855d4ef6640dc9961d7cdb265f7d7c81d915e72376a06ec2a",
             "bytes": 2221,
             "admitted": true,
             "tools": [
@@ -645,10 +652,10 @@
           "workspace_request_test"
         ],
         "workerBytes": 8783,
-        "firstToolMicros": 479560,
+        "firstToolMicros": 447099,
         "resources": {
-          "cpuNanos": 591160666,
-          "peakPhysicalFootprintBytes": 141724224,
+          "cpuNanos": 562170791,
+          "peakPhysicalFootprintBytes": 144034320,
           "sample": "last-private-frame",
           "guestMemoryBytes": null
         },
@@ -695,15 +702,15 @@
     "inventory": {
       "runtime": "Node 24",
       "sdk": "1.12.0",
-      "stagedBytes": 192340051,
+      "stagedBytes": 192340184,
       "files": 16294,
-      "workerSha256": "d138647d104bef5a7a917b54fec0b1cfb9c13e440f5c1cee9cf2cfc6e2dbe249"
+      "workerSha256": "cdd5bd84c6a6b3325ba851bdb635857de81302d2a5f9966874bf8c2d524d9479"
     },
     "cleanup": "confirmed"
   },
   "rig": {
     "sdk": "rig-agent@0.47.2",
-    "workerSha256": "4b2a4555a9569cba1ae1d74ae06b7cf9f5be8a8819c9f2d5ac6dca5386e141ee",
+    "workerSha256": "d756931953d26e19bd57b194cacbc8993b40e10cfddd8081dc689eb9d887d6cf",
     "liveModel": false,
     "siteQualified": false,
     "results": [
@@ -785,10 +792,10 @@
             "request_test"
           ],
           "workerBytes": 7034,
-          "firstToolMicros": 76230,
+          "firstToolMicros": 109182,
           "resources": {
-            "cpuNanos": 9086166,
-            "peakPhysicalFootprintBytes": 1655120,
+            "cpuNanos": 7983375,
+            "peakPhysicalFootprintBytes": 1605968,
             "sample": "last-private-frame",
             "guestMemoryBytes": null
           },
@@ -845,8 +852,8 @@
           "workerBytes": 358,
           "firstToolMicros": null,
           "resources": {
-            "cpuNanos": 7861250,
-            "peakPhysicalFootprintBytes": 1376592,
+            "cpuNanos": 7046791,
+            "peakPhysicalFootprintBytes": 1327440,
             "sample": "last-private-frame",
             "guestMemoryBytes": null
           },
@@ -901,8 +908,8 @@
           "workerBytes": 124,
           "firstToolMicros": null,
           "resources": {
-            "cpuNanos": 7181000,
-            "peakPhysicalFootprintBytes": 1376592,
+            "cpuNanos": 6869833,
+            "peakPhysicalFootprintBytes": 1327440,
             "sample": "last-private-frame",
             "guestMemoryBytes": null
           },
@@ -975,8 +982,8 @@
           "workerBytes": 1240,
           "firstToolMicros": null,
           "resources": {
-            "cpuNanos": 7012875,
-            "peakPhysicalFootprintBytes": 1425744,
+            "cpuNanos": 6811083,
+            "peakPhysicalFootprintBytes": 1360208,
             "sample": "last-private-frame",
             "guestMemoryBytes": null
           },
@@ -1046,8 +1053,8 @@
           "workerBytes": 1196,
           "firstToolMicros": null,
           "resources": {
-            "cpuNanos": 6557291,
-            "peakPhysicalFootprintBytes": 1409360,
+            "cpuNanos": 6678208,
+            "peakPhysicalFootprintBytes": 1376592,
             "sample": "last-private-frame",
             "guestMemoryBytes": null
           },
@@ -1130,10 +1137,10 @@
             "read_file"
           ],
           "workerBytes": 2656,
-          "firstToolMicros": 8172,
+          "firstToolMicros": 7469,
           "resources": {
-            "cpuNanos": 6901416,
-            "peakPhysicalFootprintBytes": 1442128,
+            "cpuNanos": 6668208,
+            "peakPhysicalFootprintBytes": 1409336,
             "sample": "last-private-frame",
             "guestMemoryBytes": null
           },
@@ -1217,8 +1224,8 @@
           "workerBytes": 1200,
           "firstToolMicros": null,
           "resources": {
-            "cpuNanos": 6661166,
-            "peakPhysicalFootprintBytes": 1409360,
+            "cpuNanos": 6590291,
+            "peakPhysicalFootprintBytes": 1376592,
             "sample": "last-private-frame",
             "guestMemoryBytes": null
           },
@@ -1322,10 +1329,10 @@
           "request_test"
         ],
         "workerBytes": 7034,
-        "firstToolMicros": 8299,
+        "firstToolMicros": 7643,
         "resources": {
-          "cpuNanos": 7369208,
-          "peakPhysicalFootprintBytes": 1622352,
+          "cpuNanos": 6937625,
+          "peakPhysicalFootprintBytes": 1589584,
           "sample": "last-private-frame",
           "guestMemoryBytes": null
         },
@@ -1371,7 +1378,7 @@
     },
     "inventory": {
       "sdk": "0.47.2",
-      "stagedBytes": 4218864,
+      "stagedBytes": 1781584,
       "files": 1,
       "dependencyLockSha256": "91c4fd871f90224e78c7d48e3b6bbfdf81800a433cae6d836aa9433dac1a5714"
     },

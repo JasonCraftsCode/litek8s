@@ -100,8 +100,10 @@ fn main() -> Result<()> {
     ask(
         json!({"kind":"discovery","names":definitions.iter().map(|t|t.name.as_str()).collect::<Vec<_>>()}),
     )?;
-    let mut run = AgentRun::new("Review the approved files.")
-        .max_turns(4)
+    let task = text(&plan, "input")?;
+    ensure!(!task.is_empty() && task.len() <= 4096, "invalid_task");
+    let mut run = AgentRun::new(task.to_owned())
+        .max_turns(8)
         .max_invalid_tool_call_retries(0);
     loop {
         match run.next_step()? {
@@ -110,7 +112,7 @@ fn main() -> Result<()> {
                 history,
                 turn,
             } => {
-                ensure!(turn <= 4 && history.len() <= 6, "history_limit");
+                ensure!(turn <= 8 && history.len() <= 14, "history_limit");
                 run.advertise_tools(turn, definitions.clone());
                 let body = serde_json::to_string(
                     &json!({"model":plan["model"],"history":history,"turn":turn,

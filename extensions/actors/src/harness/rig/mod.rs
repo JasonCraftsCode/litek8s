@@ -49,7 +49,7 @@ struct Request {
     tools: Vec<Value>,
 }
 
-pub(super) fn capture(bytes: &str, turn: usize) -> Result<Vec<u8>> {
+pub(crate) fn capture(bytes: &str, turn: usize) -> Result<Vec<u8>> {
     ensure!(
         bytes.len() <= 32768 && !bytes.contains("unapproved-project-instructions"),
         "invalid_rig_context"

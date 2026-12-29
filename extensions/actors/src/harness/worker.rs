@@ -27,7 +27,7 @@ impl Driver {
             Self::Pi => "pi@1.12.0",
         }
     }
-    fn alias(self, tool: &Tool) -> String {
+    pub(crate) fn alias(self, tool: &Tool) -> String {
         match self {
             Self::Goose => format!("{}__{}", tool.server, tool.name),
             Self::Rig => tool.name.clone(),

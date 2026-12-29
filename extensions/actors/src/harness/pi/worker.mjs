@@ -1,5 +1,5 @@
-// Native Pi 1.12.0 SDK worker for the isolated qualification trial.
-// The controller supplies a closed catalog, scripts inference, and checks
+// Native Pi 1.12.0 SDK worker for the isolated qualification trial and connected Job.
+// The controller supplies a closed catalog, mediates inference, and checks
 // each serialized request independently. Never pass a project or credential.
 import { createInterface } from 'node:readline';
 import { createServer } from 'node:net';
@@ -105,7 +105,10 @@ const { session } = await createAgentSession({
 });
 try {
   await ask({kind: 'discovery', names: session.getActiveToolNames()});
-  await session.prompt('Review the approved files.');
+  if (typeof plan.input !== 'string' || !plan.input || Buffer.byteLength(plan.input) > 4096) {
+    throw Error('invalid_task');
+  }
+  await session.prompt(plan.input);
   const last = session.messages.at(-1);
   if (last?.role !== 'assistant' || last.stopReason !== 'stop') {
     throw Error('abnormal_stop ' + (last?.errorMessage ?? last?.stopReason));

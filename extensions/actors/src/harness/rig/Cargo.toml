@@ -13,3 +13,7 @@ serde_json = "1"
 [profile.dev]
 debug = 0
 strip = "none"
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1

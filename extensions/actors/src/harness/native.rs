@@ -295,7 +295,7 @@ async fn exercise(
         tools[1]["parameters"]["properties"]["path"]["enum"] =
             json!(["src/lib.rs", "tests/stock.rs"]);
     }
-    io.reply(json!({"model":"code-review","tools":tools}))
+    io.reply(json!({"model":"code-review","tools":tools,"input":"Review the approved files."}))
         .await?;
     let discovery = io.next("discovery").await?;
     if id == "missing-required-tool" {

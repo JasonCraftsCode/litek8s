@@ -48,7 +48,7 @@ struct Request {
 
 /// Extract aliases and schemas from the native serialized provider body.
 /// Fail closed on hosted tools or unexpected provider options.
-pub(super) fn capture(body: &str) -> Result<Vec<u8>> {
+pub(crate) fn capture(body: &str) -> Result<Vec<u8>> {
     ensure!(
         body.len() <= 32768 && !body.contains("unapproved-project-instructions"),
         "pi_input_leak"
@@ -60,7 +60,7 @@ pub(super) fn capture(body: &str) -> Result<Vec<u8>> {
             && !request.store
             && request.stream_options == json!({"include_usage":true})
             && request.max_completion_tokens == 256
-            && (2..=8).contains(&request.messages.len())
+            && (2..=16).contains(&request.messages.len())
             && request.messages[0]["role"] == "system"
             && request.messages[1]["role"] == "user",
         "pi_provider_options_changed"
