@@ -1,4 +1,4 @@
-//! Scheduling and lifetime of exclusive DRA devices.
+//! Scheduling and lifetime of DRA device allocations.
 
 pub(crate) mod api;
 
@@ -663,6 +663,7 @@ struct Request {
     name: String,
     selectors: Vec<Selector>,
     count: Option<usize>,
+    admin: bool,
 }
 
 struct PendingClaim {
@@ -766,7 +767,6 @@ impl Claims {
                     || !list(request, "/tolerations").is_empty()
                     || !list(request, "/derivedAttributes").is_empty()
                     || request.get("capacity").is_some_and(|value| !value.is_null())
-                    || request.get("adminAccess").and_then(Value::as_bool) == Some(true)
                 {
                     return Err(format!(
                         "ResourceClaim {name:?} uses an unsupported device request"
@@ -805,6 +805,7 @@ impl Claims {
                     name: req_name.into(),
                     selectors,
                     count,
+                    admin: request["adminAccess"] == true,
                 });
             }
             if requests.is_empty() || requests.len() > MAX_CLAIM_RESULTS {
@@ -901,6 +902,7 @@ impl Claims {
             .flat_map(|claim| {
                 list(claim, "/status/allocation/devices/results")
                     .iter()
+                    .filter(|result| result["adminAccess"] != true)
                     .map(DeviceId::allocated)
             })
             .collect();
@@ -947,7 +949,12 @@ impl Claims {
                 for device in selected.next().unwrap_or_default() {
                     let id = device.id;
                     terms.push(device.node_term);
-                    results.push(json!({"driver": id.driver, "pool": id.pool, "device": id.device, "request": request.name}));
+                    let mut result = json!({"driver": id.driver, "pool": id.pool, "device": id.device, "request": request.name});
+                    if request.admin {
+                        // Admission checks the namespace label again on the new grant.
+                        result["adminAccess"] = json!(true);
+                    }
+                    results.push(result);
                 }
             }
             claim["status"]["allocation"] = json!({
@@ -1016,7 +1023,10 @@ fn choose<'a>(
         let current = &mut candidates[request];
         let device = current.all.as_deref().unwrap_or(inventory)[index];
         let id = device.id;
-        if used.contains(&id) {
+        // Administrative allocations still match selectors, topology and
+        // taints, but never take or release an ordinary claim's reservation.
+        let exclusive = !current.request.admin;
+        if exclusive && used.contains(&id) {
             continue;
         }
         if current.all.is_none() && !current.request.selectors.is_empty() {
@@ -1031,13 +1041,17 @@ fn choose<'a>(
             }
         }
         *remaining -= 1;
-        used.insert(id);
+        if exclusive {
+            used.insert(id);
+        }
         selected[request].push(device);
         if choose(inventory, candidates, selected, used, request, index + 1, remaining)? {
             return Ok(true);
         }
         selected[request].pop();
-        used.remove(&id);
+        if exclusive {
+            used.remove(&id);
+        }
     }
     Ok(false)
 }
@@ -1572,7 +1586,7 @@ mod tests {
         };
         let (a, b) = (device("a"), device("b"));
         let mut selected = vec![vec![], vec![]];
-        let request = Request { name: "fixture".into(), selectors: Vec::new(), count: Some(1) };
+        let request = Request { name: "fixture".into(), selectors: Vec::new(), count: Some(1), admin: false };
         let mut candidates = [
             Candidates { request: &request, count: 1, all: Some(vec![a, b]), checked: BTreeMap::new() },
             Candidates { request: &request, count: 1, all: Some(vec![a]), checked: BTreeMap::new() },
@@ -1604,6 +1618,61 @@ mod tests {
 
     fn claim(api: &ApiState, name: &str, spec: Value) -> Value {
         create(api, GROUP, CLAIMS, Some("default"), json!({"metadata": {"name": name}, "spec": spec}))
+    }
+
+    #[test]
+    fn dra_admin_monitor_shares_devices_without_relaxing_ordinary_exclusivity() {
+        for admin_first in [false, true] {
+            let api = api(None);
+            setup(&api);
+            let mut ns = api.get_object("", "namespaces", "", "default").unwrap();
+            ns["metadata"]["labels"]["resource.kubernetes.io/admin-access"] = json!("true");
+            api.update_object("", "namespaces", ns).unwrap();
+            create(&api, GROUP, "resourceslices", None, slice("inventory", 1, 1, "gpu"));
+            let mut monitor = claim_spec();
+            monitor["devices"]["requests"][0]["adminAccess"] = json!(true);
+            monitor["devices"]["requests"][0]["allocationMode"] = json!("All");
+            claim(&api, "monitor", monitor);
+            for name in ["worker", "contender"] {
+                claim(&api, name, claim_spec());
+            }
+            let order = if admin_first { ["monitor", "worker"] } else { ["worker", "monitor"] };
+            for name in order {
+                pod_for(&api, name, &[name]);
+                assert_eq!(schedule(&api, name)["spec"]["nodeName"], "node-b", "{name}");
+                let stored = api.get_object(GROUP, CLAIMS, "default", name).unwrap();
+                let results = list(&stored, "/status/allocation/devices/results");
+                assert_eq!(results.len(), 1);
+                assert_eq!(results[0]["device"], "gpu");
+                assert_eq!(results[0]["adminAccess"] == true, name == "monitor");
+            }
+            pod_for(&api, "contender", &["contender"]);
+            assert!(schedule(&api, "contender")["spec"]["nodeName"].is_null());
+        }
+    }
+
+    #[test]
+    fn dra_admin_allocation_rechecks_the_label_before_granting_access() {
+        let api = api(None);
+        setup(&api);
+        let mut ns = api.get_object("", "namespaces", "", "default").unwrap();
+        let label = "resource.kubernetes.io/admin-access";
+        ns["metadata"]["labels"][label] = json!("true");
+        let mut ns = api.update_object("", "namespaces", ns).unwrap();
+        create(&api, GROUP, "resourceslices", None, slice("inventory", 1, 1, "gpu"));
+        let mut spec = claim_spec();
+        spec["devices"]["requests"][0]["adminAccess"] = json!(true);
+        claim(&api, "monitor", spec);
+        let pod = pod_for(&api, "monitor", &["monitor"]);
+        let node = api.get_object("", "nodes", "", "node-b").unwrap();
+        let plan = Claims::load(&api, &pod).unwrap().on_node(&node).unwrap();
+        ns["metadata"]["labels"][label] = json!("false");
+        api.update_object("", "namespaces", ns).unwrap();
+        let denied = reserve(&api, &pod, plan).unwrap_err();
+        assert!(denied.message.contains("status.allocation.devices.results[0].adminAccess: Forbidden"), "{denied}");
+        let stored = api.get_object(GROUP, CLAIMS, "default", "monitor").unwrap();
+        assert!(allocation(&stored).is_none());
+        assert!(!reserved_for(&stored, &pod["metadata"]["uid"]));
     }
 
     fn pod_for(api: &ApiState, name: &str, claims: &[&str]) -> Value {
