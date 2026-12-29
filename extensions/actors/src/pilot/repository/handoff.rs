@@ -78,7 +78,8 @@ impl Export {
         let repository = intent.get("repository");
         if let Some(pin) = repository {
             ensure!(
-                *pin == stock_repository() && intent["snapshotDigest"] == STOCK_SNAPSHOT,
+                *pin == stock_repository()
+                    && snapshot.clone().repository_snapshot().digest()? == STOCK_SNAPSHOT,
                 "repository_pin_changed"
             );
             if request.is_some() || intent.get("testScope").is_some() {

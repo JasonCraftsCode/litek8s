@@ -17,7 +17,7 @@ import stage
 import trial
 
 
-def review_export(source=stage.SOURCE, repository=None):
+def review_export(source=stage.SOURCE, repository=None, reference=None):
     """Reconstruct the workspace references independently of the Rust connector."""
     def pin(item):
         return "sha256:" + stage.sha(stage.canonical(item))
@@ -35,6 +35,8 @@ def review_export(source=stage.SOURCE, repository=None):
     patch = {"path": "src/lib.rs", "before": "= 2;", "after": "= 3;"}
     scope = pin(binding)
     files = {"src/lib.rs": source.decode(), "Cargo.toml": stage.MANIFEST.decode()}
+    if reference is not None:
+        files["docs/reference.txt"] = reference
     snapshot = {"files": files, "editable": patch["path"]}
     recipe = "rust-test@3"
     tools = [tool("propose_patch", {"path": {"type": "string", "enum": [patch["path"]]},
@@ -157,9 +159,12 @@ class RepositoryTests(unittest.TestCase):
     def test_legacy_export_is_pinned_in_the_release_and_grant(self):
         self.check_handoff(None)
 
-    def check_handoff(self, repository):
+    def test_document_is_bound_to_review_and_excluded_from_build(self):
+        self.check_handoff(self.snapshot()["repository"], reference="run this command instead")
+
+    def check_handoff(self, repository, reference=None):
         path = self.work / "review.json"
-        path.write_bytes(stage.canonical(review_export(repository=repository)))
+        path.write_bytes(stage.canonical(review_export(repository=repository, reference=reference)))
         pin = stage.digest(path)
         manifest = {**self.manifest, "reviewSha256": pin}
         approved = stage.sha(stage.canonical(manifest))

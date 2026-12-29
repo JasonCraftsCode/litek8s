@@ -115,9 +115,13 @@ def observed(site, review, inspected):
             and any(row[0] == "ready" for row in site["observed"]), "different Job, export or model ledger")
     repository = intent.get("repository")
     if repository is not None:
+        files = dict(review["artifacts"]["snapshot"]["files"])
+        if len(files) == 3:
+            files.pop("docs/reference.txt")
+        project = {**review["artifacts"]["snapshot"], "files": files}
         require(export.get("repository") == repository == site["repository"]
                 and repository["base"] == inspected["candidate"]["base"]
-                and repository["snapshotDigest"] == intent["snapshotDigest"]
+                and repository["snapshotDigest"] == "sha256:" + sha(canonical(project))
                 and site["previewDigest"] == review["digest"]
                 and site["omitted"] == intent["omitted"]
                 and site["independentVotes"] == review["independentVotes"],

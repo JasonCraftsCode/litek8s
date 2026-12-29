@@ -171,7 +171,9 @@ def review(site):
             and ("request_test" not in tools or "propose_patch" in tools), "invalid review tools")
     snapshot = selection["snapshot"]
     require(isinstance(snapshot, dict) and set(snapshot) == {"files", "editable"}
-            and isinstance(snapshot["files"], dict) and len(snapshot["files"]) == 2
+            and isinstance(snapshot["files"], dict) and snapshot["editable"] != "docs/reference.txt"
+            and (len(snapshot["files"]) == 2
+                 or (len(snapshot["files"]) == 3 and "docs/reference.txt" in snapshot["files"]))
             and snapshot["editable"] in snapshot["files"], "invalid snapshot")
     for name, content in snapshot["files"].items():
         require(len(name) <= 256 and all(re.fullmatch(r"[A-Za-z0-9_.-]+", part) and part not in (".", "..", ".git")
@@ -180,8 +182,11 @@ def review(site):
                 and len(json.dumps(content, ensure_ascii=False).encode()) <= 4096, "invalid snapshot file")
     if "repository" in selection:
         repository = selection["repository"]
-        pin = hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(",", ":"),
-                                        ensure_ascii=False).encode()).hexdigest()
+        project = dict(snapshot["files"])
+        if len(project) == 3:
+            project.pop("docs/reference.txt")
+        pin = hashlib.sha256(json.dumps({**snapshot, "files": project}, sort_keys=True,
+                                        separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
         require(repository == {"id": "example/stock", "base": "fcf76b04b589ef68a1c7da90818fbea99933a599",
                                "snapshotDigest": "sha256:" + pin}
                 and pin == "9cf119f62ff023485affa951a37e6f40e31329a7c28d48f54f7da91b775fae79",

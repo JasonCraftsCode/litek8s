@@ -46,11 +46,12 @@ impl Config {
                 && self.requester.starts_with("user/"),
             "unavailable review harness or identity"
         );
-        let snapshot = self.snapshot.digest()?;
+        self.snapshot.digest()?;
         if let Some(repository) = &self.repository {
             ensure!(
                 *repository == crate::pilot::repository::stock_repository()
-                    && repository["snapshotDigest"] == snapshot,
+                    && repository["snapshotDigest"]
+                        == self.snapshot.clone().repository_snapshot().digest()?,
                 "unverified repository base"
             );
         }

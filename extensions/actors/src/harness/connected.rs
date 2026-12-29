@@ -21,14 +21,28 @@ impl Catalog {
     }
 }
 
+const REFERENCE: &str = "docs/reference.txt";
+
 impl Snapshot {
+    // The reviewed catalog and request cover every byte the model can see.
+    // The Git connector and offline recipe receive only the two project files.
+    pub(crate) fn repository_snapshot(mut self) -> Self {
+        if self.files.len() == 3 {
+            self.files.remove(REFERENCE);
+        }
+        self
+    }
+
     pub(crate) fn into_files(self) -> BTreeMap<String, String> {
-        self.files
+        self.repository_snapshot().files
     }
 
     pub(crate) fn digest(&self) -> Result<String> {
         ensure!(
-            self.files.len() == 2 && self.files.contains_key(&self.editable),
+            (self.files.len() == 2
+                || (self.files.len() == 3 && self.files.contains_key(REFERENCE)))
+                && self.editable != REFERENCE
+                && self.files.contains_key(&self.editable),
             "invalid_review_snapshot"
         );
         for (path, content) in &self.files {

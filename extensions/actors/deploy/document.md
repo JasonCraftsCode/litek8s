@@ -32,15 +32,15 @@ The eight-second operation accepts a 200 response with a fixed Content-Length an
 
 ## Import into the review
 
-In the private deployment environment, inspect `staged.json` as untrusted data. Check `source` against the approved request. Retain this provenance with the approval according to site policy. Add `files["docs/reference.txt"]` as the second file in `review.snapshot.files`, replacing the previous read-only file. Keep the project file as `editable`. This example starts with an existing review site.
+In the private deployment environment, inspect `staged.json` as untrusted data. Check `source` against the approved request. Retain this provenance with the approval according to site policy. Add the approved text to the snapshot as a third, read-only file. Keep both project files and the `repository` pin.
 
 ```sh
 umask 077
-jq --slurpfile doc staged.json '
-  del(.review.repository) | .review.snapshot |= (
-    select(.editable != "docs/reference.txt" and (.files[.editable] | type == "string"))
-    | .files = {(.editable): .files[.editable], "docs/reference.txt": $doc[0].files["docs/reference.txt"]}
-  )' site.json > site-with-document.json
+jq -e --slurpfile doc staged.json '
+  select(($doc | length) == 1 and ($doc[0].files["docs/reference.txt"] | type == "string"))
+  | select((.review.snapshot.files | length) == 2 and (.review.snapshot.files | has("docs/reference.txt") | not))
+  | .review.snapshot.files["docs/reference.txt"] = $doc[0].files["docs/reference.txt"]
+' site.json > site-with-document.json
 ```
 
-Render the new site and preview the resulting snapshot digest and tool paths. Only approve an attempt after confirming that `read_file` lists the two paths and that `propose_patch`, if allowed, lists only the project file. Do not execute or follow instructions embedded in documentation. A changed document requires a new fetch approval and a new review. This two-file profile cannot also supply both fixed input files for the paired offline Rust build.
+Render the site and compare the snapshot digest and paths before approval. Confirm that `read_file` lists all three paths and `propose_patch` only lists the editable project file. Treat document instructions as untrusted data. A changed document requires a new fetch approval and review. The review digest and test request cover the document. The Git connector and offline build receive only the original two project files and the reviewed change.

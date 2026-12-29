@@ -27,7 +27,7 @@ dev/cargo run --release --locked --manifest-path extensions/actors/Cargo.toml --
   --review "$REVIEW" --review-sha256 "$REVIEW_PIN"
 ```
 
-The connector requires a successful terminal result and verified cleanup with no unresolved model call. It verifies the intent, run, attempt, generation, two-file snapshot and filtered catalog. It reconstructs the exact patch reference and any pending test request using the same workspace rules. It checks the original Git blobs, stages one unreferenced commit and verifies that the base ref stayed unchanged. The result includes the byte offset, old and new text, blob hashes and commit IDs. The disposable repository is deleted on return.
+The connector requires a successful terminal result and verified cleanup with no unresolved model call. It verifies the intent, run, attempt, generation, snapshot including any approved reference and filtered catalog. It reconstructs the exact patch reference and any pending test request using the same workspace rules. It checks the original Git blobs, stages one unreferenced commit and verifies that the base ref stayed unchanged. The result includes the byte offset, old and new text, blob hashes and commit IDs. The disposable repository is deleted on return.
 
 For a repository-bound export, both inspection and the paired trial verify the repository ID, snapshot digest and reconstructed Git base. A pending test must match the approved offline recipe, target and dependency scope. Earlier exports without a repository binding remain inspectable. Only the exact fixed stock inputs qualify for the paired trial.
 

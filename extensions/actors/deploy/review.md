@@ -1,6 +1,6 @@
 # Run a connected review in a trusted Job
 
-[Español](review.es.md) · [Site deployment](README.md) · [Worker images](worker.md) · [Offline handoff](review-export.md)
+[Español](review.es.md) · [Site deployment](README.md) · [Worker images](worker.md) · [Offline handoff](review-export.md) · [Timeline](review-timeline.md)
 
 Use a disposable, enrolled `shop-8` site. This profile runs one pinned Rig or Pi SDK with a private, zero-charge model. The coordinator owns the transcript, checks the tool calls and holds the model credential. Agentgateway authenticates each worker request. The worker has no cluster API token, model credential, checkout, terminal or permission to run tests. Host enforcement and the independent verifier are still required.
 
@@ -22,7 +22,7 @@ jq --slurpfile stock stock-base.json '
 python3 -IB deploy/render.py trusted-http review-site.json > review-install.json
 ```
 
-Render and install with the normal [trusted site procedure](README.md). Use only disposable, nonsensitive text. The snapshot is present in the coordinator ConfigMap and the private journal contains inputs, outputs and the tool transcript. Each of the two files must fit in 4 KiB of JSON. Only one path accepts an edit. A [separately approved documentation import](document.md) can occupy the read-only slot in a different snapshot. Omit the stock `repository` pin for that separate review. That snapshot is ineligible for the stock build.
+Render and install with the normal [trusted site procedure](README.md). Use only disposable, nonsensitive text. The snapshot is present in the coordinator ConfigMap and the private journal contains inputs, outputs and the tool transcript. Each file must fit in 4 KiB of JSON. Only one path accepts an edit. An optional [separately approved reference](document.md) adds a third read-only path without changing the Git inputs.
 
 Install `model-ca.pem` and `model-client.pem` (client leaf followed by its private key) in the coordinator TLS Secret. The renderer allows TCP to one private IPv4 address and port only from the coordinator. Use a distinct model identity and origin. The server certificate must cover the IP. The [test model](../tests/site/review_model.py) implements the pinned, nonstreaming `POST /v1/chat/completions` profile. It must enforce zero charges, up to 32,768 prompt tokens and 2,048 completion tokens per turn. The coordinator allows eight turns, verifies usage and retains an unresolved reservation after an uncertain response. No paid service, automatic provider retry or hosted tool is enabled.
 

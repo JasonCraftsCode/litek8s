@@ -1,6 +1,6 @@
 # Ejecutar una revisión conectada en un Job de confianza
 
-[English](review.md) · [Despliegue del sitio](README.es.md) · [Imágenes de trabajo](worker.es.md) · [Traspaso sin conexión](review-export.es.md)
+[English](review.md) · [Despliegue del sitio](README.es.md) · [Imágenes de trabajo](worker.es.md) · [Traspaso sin conexión](review-export.es.md) · [Cronología](review-timeline.es.md)
 
 Usa un sitio desechable `shop-8` ya inscrito. Este perfil ejecuta una versión fijada del SDK de Rig o Pi con un modelo privado y gratuito. El coordinador mantiene la conversación, comprueba las llamadas a herramientas y custodia la credencial del modelo. Agentgateway autentica cada solicitud. El trabajador carece de token de la API del clúster, credencial del modelo, copia del repositorio, terminal y permiso para ejecutar pruebas. Se requieren los controles del host y el verificador independiente.
 
@@ -22,7 +22,7 @@ jq --slurpfile stock stock-base.json '
 python3 -IB deploy/render.py trusted-http review-site.json > review-install.json
 ```
 
-Genera e instala los recursos mediante el [procedimiento del sitio de confianza](README.es.md). Usa solo texto desechable sin datos confidenciales. La instantánea está en el ConfigMap del coordinador y el diario privado contiene entradas, salidas y la conversación con las herramientas. Cada archivo debe ocupar como máximo 4 KiB en JSON. Solo se puede editar una ruta. En otra instantánea, el archivo de solo lectura puede proceder de una [importación de documentación aprobada por separado](document.es.md). Omite el campo `repository` de inventario en esa revisión independiente. Esa instantánea no es apta para la compilación de inventario.
+Genera e instala los recursos mediante el [procedimiento del sitio de confianza](README.es.md). Usa solo texto desechable sin datos confidenciales. La instantánea está en el ConfigMap del coordinador y el diario privado contiene entradas, salidas y la conversación con las herramientas. Cada archivo debe ocupar como máximo 4 KiB en JSON. Solo se puede editar una ruta. Una [referencia aprobada por separado](document.es.md) puede añadirse como tercer archivo de solo lectura sin alterar los archivos de Git.
 
 Instala `model-ca.pem` y `model-client.pem` (certificado de cliente seguido de la clave privada) en el Secret TLS del coordinador. Solo el coordinador obtiene una ruta TCP al puerto y la IPv4 privada seleccionados. Usa un origen y una identidad distintos para el modelo. El certificado del servidor debe cubrir la IP. El [modelo de prueba](../tests/site/review_model.py) implementa el perfil fijo sin flujo continuo de `POST /v1/chat/completions`. Debe imponer un coste cero y límites de 32 768 tokens de entrada y 2048 de salida por turno. El coordinador permite ocho turnos, verifica el uso y conserva la reserva ante una respuesta incierta. Quedan deshabilitados los servicios de pago, los reintentos automáticos y las herramientas alojadas por el proveedor.
 

@@ -117,6 +117,14 @@ class Deployment(unittest.TestCase):
         rendered = index(render(self.site, "trusted-http"))
         config = json.loads(rendered["ConfigMap", "actors-coordinator"]["data"]["config.json"])
         self.assertEqual(config["execution"]["review"]["repository"], repo)
+        files["private.txt"] = "hidden"
+        with self.assertRaises(ValueError):
+            render(self.site, "trusted-http")
+        del files["private.txt"]
+        files["docs/reference.txt"] = "read-only documentation"
+        rendered = index(render(self.site, "trusted-http"))
+        config = json.loads(rendered["ConfigMap", "actors-coordinator"]["data"]["config.json"])
+        self.assertEqual(config["execution"]["review"]["snapshot"]["files"], files)
         pinned = repo["base"]
         repo["base"] = "f" * 40
         with self.assertRaises(ValueError):

@@ -32,15 +32,15 @@ La operación dura como máximo ocho segundos y acepta una respuesta 200 con Con
 
 ## Importar en la revisión
 
-En el entorno privado de despliegue, inspecciona `staged.json` como datos no fiables. Contrasta `source` con la solicitud aprobada y conserva esa procedencia con la aprobación según la política del sitio. Añade `files["docs/reference.txt"]` como segundo archivo de `review.snapshot.files`, sustituyendo al archivo anterior de solo lectura. Conserva el archivo del proyecto como `editable`. Este ejemplo parte de un sitio de revisión existente.
+En el entorno privado de despliegue, inspecciona `staged.json` como datos no fiables. Contrasta `source` con la solicitud aprobada y conserva esa procedencia con la aprobación según la política del sitio. Añade el texto aprobado a la instantánea como tercer archivo de solo lectura. Conserva los dos archivos del proyecto y la referencia `repository`.
 
 ```sh
 umask 077
-jq --slurpfile doc staged.json '
-  del(.review.repository) | .review.snapshot |= (
-    select(.editable != "docs/reference.txt" and (.files[.editable] | type == "string"))
-    | .files = {(.editable): .files[.editable], "docs/reference.txt": $doc[0].files["docs/reference.txt"]}
-  )' site.json > site-with-document.json
+jq -e --slurpfile doc staged.json '
+  select(($doc | length) == 1 and ($doc[0].files["docs/reference.txt"] | type == "string"))
+  | select((.review.snapshot.files | length) == 2 and (.review.snapshot.files | has("docs/reference.txt") | not))
+  | .review.snapshot.files["docs/reference.txt"] = $doc[0].files["docs/reference.txt"]
+' site.json > site-with-document.json
 ```
 
-Genera la configuración del sitio nuevo y revisa la vista previa del resumen de la instantánea y las rutas de las herramientas. Aprueba el intento solo tras confirmar que `read_file` incluye ambas rutas y que `propose_patch`, si se permite, solo incluye el archivo del proyecto. No ejecutes ni sigas instrucciones incluidas en la documentación. Si el documento cambia, solicita una nueva aprobación de descarga y una revisión nueva. Este perfil de dos archivos no puede incluir también los dos archivos fijos de la compilación combinada de Rust sin conexión.
+Genera la configuración y compara el resumen de la instantánea y las rutas antes de aprobarla. `read_file` debe mostrar las tres rutas. Solo el archivo editable del proyecto debe figurar en `propose_patch`. Trata las instrucciones del documento como datos no fiables. Un cambio exige una nueva aprobación de descarga y revisión. El resumen de la revisión y la solicitud de prueba incluyen el documento. El conector de Git y la compilación sin conexión reciben únicamente los dos archivos originales del proyecto y el cambio revisado.

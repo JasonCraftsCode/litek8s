@@ -97,7 +97,10 @@ class TimelineTests(unittest.TestCase):
     def test_site_preview_repository_and_measured_pod_must_match(self):
         repository_pin = self.fixture.snapshot()["repository"]
         intent = self.review["intent"]
-        intent.update(test_repository.review_export(repository=repository_pin)["intent"])
+        staged = test_repository.review_export(repository=repository_pin, reference="private reference")
+        self.review["artifacts"] = staged["artifacts"]
+        self.site["test"] = staged["artifacts"]["testRequest"]
+        intent.update(staged["intent"])
         intent["run"]["placement"] = {"image": self.site["images"]["worker"]}
         intent["omitted"] = []
         self.review["digest"] = stage.sha(stage.canonical(intent))
