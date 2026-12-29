@@ -1,6 +1,7 @@
 //! Governed development pilot against scripted providers. No user checkout,
 //! network, VM or repository credentials are opened by this rehearsal.
 mod build;
+pub mod document;
 pub mod model;
 mod publish;
 pub mod repository;

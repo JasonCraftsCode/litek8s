@@ -34,6 +34,13 @@ enum Command {
         #[arg(long)]
         git_sha256: String,
     },
+    /// Stage one approved public document for a later, separate review.
+    DocumentStage {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        approved: String,
+    },
     /// Inspect one connected review export without starting a build or publishing.
     RepositoryStage {
         #[arg(long)]
@@ -165,6 +172,9 @@ async fn run() -> Result<()> {
         }
         Command::RepositoryTrial { git, git_sha256 } => {
             pilot::repository::trial(&git, &git_sha256)?
+        }
+        Command::DocumentStage { config, approved } => {
+            pilot::document::stage(&config, &approved).await?
         }
         Command::RepositoryStage {
             git,
