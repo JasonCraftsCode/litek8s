@@ -24,6 +24,8 @@ The supported profile includes counts and `All` requests, CEL selectors over the
 
 The API server keeps allocation and reservation state in the configured object store. The node agent writes `dra-claims.json` inside its node data directory before sending prepare RPCs. Preserve this file, the driver's state inside its plugin directory, and the CDI directory across restarts. After containers stop, the agent retries incomplete unprepare operations and confirms cleanup to the API. The last consumer releases the allocation. Named claims remain available for reuse, while Pod-owned claims are deleted.
 
+The node blocks a replacement ResourceClaim with the same namespace and name but a different UID until the previous claim leaves its journal. This also applies after a restart or an interrupted cleanup.
+
 Before recording a new preparation, the agent checks that all required uncached drivers are registered. A missing driver blocks preparation without creating a new cleanup record. If a prepare call might already have reached the driver, the agent keeps the record across restarts. In that case a completed or deleted Pod can stay protected until the driver reconnects and acknowledges cleanup.
 
 For rollback, stop creating device workloads and remove the consumers while the driver and both DRA flags are still active. Confirm that the claims have no allocation or reservations before deleting them. Remove the driver, templates, classes, and inventory, then restart with `--disable-dra`. Moving a claim's prepared devices to a replacement node requires a fresh allocation after the original node has completed cleanup.

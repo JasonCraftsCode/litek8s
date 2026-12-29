@@ -1916,6 +1916,14 @@ impl<R: PodRuntime> Worker<R> {
             match self.prepare_dra().await {
                 Ok(prepared) => self.dra = Some(prepared),
                 Err(error) => {
+                    // Report the local identity conflict without copying
+                    // arbitrary driver error text into namespace events.
+                    if let Some(conflict) = error.downcast_ref::<super::dra::PreviousClaim>() {
+                        self.agent.pod_event(
+                            &self.ns, &self.name, &self.uid, "Warning",
+                            "FailedPrepareDynamicResources", conflict.to_string(),
+                        ).await;
+                    }
                     self.blocked = Some(("ContainerCreating".into(), format!("DRA preparation failed: {error:#}")));
                     self.wake_in(Duration::from_secs(3));
                     return;

@@ -51,6 +51,19 @@ struct Entry {
 
 type Journal = BTreeMap<String, Entry>;
 
+#[derive(Debug)]
+pub(super) struct PreviousClaim(wire::Claim);
+
+impl std::fmt::Display for PreviousClaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "old ResourceClaim with same name {} and different UID {} still exists",
+            self.0.name, self.0.uid
+        )
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Prepared(BTreeMap<String, Vec<wire::Device>>);
 
@@ -199,6 +212,15 @@ impl NodeResources {
         let mut journal = self.load()?;
         let mut changed = false;
         for ctx in &contexts {
+            // The API can reuse a name while this node still owes the
+            // driver an unprepare for a previous incarnation of the claim.
+            if let Some(old) = journal.values().find(|entry| {
+                entry.claim.namespace == ctx.claim.namespace
+                    && entry.claim.name == ctx.claim.name
+                    && entry.claim.uid != ctx.claim.uid
+            }) {
+                return Err(anyhow::Error::msg(PreviousClaim(old.claim.clone())));
+            }
             let entry = journal
                 .entry(ctx.claim.uid.clone())
                 .or_insert_with(|| Entry {
@@ -426,6 +448,49 @@ mod tests {
             "drivers": ["gpu.example.com"],
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn dra_reused_claim_name_waits_for_old_uid_cleanup_after_restart() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let old = context("gpu").claim;
+        let restarted = NodeResources::new(root.path());
+        restarted.welcomed(true);
+        for (unpreparing, cached) in [(false, None), (false, Some(vec![])), (true, None)] {
+            NodeResources::new(root.path()).save(&BTreeMap::from([(
+                old.uid.clone(),
+                Entry {
+                    claim: old.clone(),
+                    pods: BTreeSet::from(["old-pod".into()]),
+                    unpreparing,
+                    drivers: BTreeMap::from([("gpu.example.com".into(), cached)]),
+                },
+            )]))?;
+            let mut replacement = context("gpu");
+            replacement.claim.uid = "new-uid".into();
+            let err = restarted.prepare("new-pod", vec![replacement]).await.err().unwrap();
+            let warning = err.downcast_ref::<PreviousClaim>().expect("expected claim conflict");
+            assert_eq!(
+                warning.to_string(),
+                "old ResourceClaim with same name claim and different UID claim-uid still exists"
+            );
+            assert!(restarted.has_claims("old-pod"));
+            assert!(!restarted.has_claims("new-pod"));
+            assert_eq!(restarted.load()?[&old.uid].unpreparing, unpreparing);
+        }
+
+        // Other namespaces and reuse after cleanup reach driver lookup.
+        for namespace in ["other", "default"] {
+            if namespace == "default" {
+                restarted.save(&Journal::new())?;
+            }
+            let mut replacement = context("gpu");
+            replacement.claim.namespace = namespace.into();
+            replacement.claim.uid = "new-uid".into();
+            let err = restarted.prepare("new-pod", vec![replacement]).await.err().unwrap();
+            assert!(err.to_string().contains("is not registered"), "{err}");
+        }
+        Ok(())
     }
 
     #[tokio::test]
