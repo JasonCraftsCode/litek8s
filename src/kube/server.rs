@@ -12384,6 +12384,37 @@ mod tests {
     }
 
     #[test]
+    fn pod_resource_names_reject_unqualified_extensions_before_storage() {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
+        let pod = || json!({
+            "metadata":{"name":"resources"},
+            "spec":{"containers":[{"name":"app","image":"example"}],
+                    "initContainers":[{"name":"init","image":"example"}]}
+        });
+        for (field, list, resource) in [
+            ("containers", "requests", "invalid_resource_name"),
+            ("containers", "limits", "requests.example.org/gpu"),
+            ("initContainers", "requests", "bad_domain/gpu"),
+            ("initContainers", "limits", "pods"),
+        ] {
+            let mut invalid = pod();
+            invalid["spec"][field][0]["resources"][list][resource] = json!("1");
+            let err = api.create_object("", "pods", Some("default"), invalid).unwrap_err();
+            assert_eq!(err.code, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(err.reason, "Invalid");
+            assert!(err.message.contains(&format!("spec.{field}[0].resources.{list}")), "{err:?}");
+            assert!(err.message.contains(resource), "{err:?}");
+            assert!(api.get_object("", "pods", "default", "resources").is_none());
+        }
+        let mut valid = pod();
+        valid["spec"]["containers"][0]["resources"]["limits"] = json!({
+            "cpu":"1","memory":"64Mi","ephemeral-storage":"1Gi",
+            "hugepages-2Mi":"2Mi","example.org/gpu":"1","kubernetes.io/custom":"1"
+        });
+        api.create_object("", "pods", Some("default"), valid).unwrap();
+    }
+
+    #[test]
     fn service_ports_report_node_port_range_on_create_and_update() {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
         let service = |port| json!({

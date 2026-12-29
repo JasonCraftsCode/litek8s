@@ -144,6 +144,14 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
             }
             for field in ["initContainers", "containers"] {
                 for (i, c) in obj.pointer(&format!("/spec/{field}")).and_then(Value::as_array).into_iter().flatten().enumerate() {
+                    for list in ["requests", "limits"] {
+                        if let Some(resources) = c.get("resources").and_then(|r| r.get(list)).and_then(Value::as_object) {
+                            for name in resources.keys() {
+                                let path = format!("spec.{field}[{i}].resources.{list}[{name}]");
+                                validate_container_resource_name(name, &path, &mut errs);
+                            }
+                        }
+                    }
                     let limits = c.pointer("/resources/limits").and_then(Value::as_object);
                     for (res, req) in c.pointer("/resources/requests").and_then(Value::as_object).into_iter().flatten() {
                         let limit = limits.and_then(|l| l.get(res));
@@ -173,6 +181,20 @@ pub fn validate(group: &str, kind: &str, obj: &Value, old: Option<&Value>) -> Ve
     errs
 }
 
+/// Validate a resource key and report whether extended-resource rules apply.
+fn validate_container_resource_name(name: &str, path: &str, errs: &mut Vec<String>) -> bool {
+    for message in is_qualified_name(name) {
+        errs.push(format!("{path}: Invalid value: {}: {message}", quote(name)));
+    }
+    let extended = name.split_once('/').is_some_and(|(prefix, _)| prefix != "kubernetes.io" && !prefix.ends_with(".kubernetes.io"));
+    if !name.contains('/') && !matches!(name, "cpu" | "memory" | "ephemeral-storage") && !name.starts_with("hugepages-") {
+        errs.push(format!("{path}: Invalid value: {}: must be a standard resource for containers", quote(name)));
+    } else if extended && (name.starts_with("requests.") || !is_qualified_name(&format!("requests.{name}")).is_empty()) {
+        errs.push(format!("{path}: Invalid value: {}: does not follow the extended resource name standard", quote(name)));
+    }
+    extended
+}
+
 fn runtime_class_overhead(obj: &Value, errs: &mut Vec<String>) {
     let Some(fixed) = obj.pointer("/overhead/podFixed").filter(|value| !value.is_null()) else { return };
     let Some(resources) = fixed.as_object() else {
@@ -183,15 +205,7 @@ fn runtime_class_overhead(obj: &Value, errs: &mut Vec<String>) {
     let zero = Value::from(0);
     for (name, value) in resources {
         let path = format!("overhead.podFixed[{name}]");
-        for message in is_qualified_name(name) {
-            errs.push(format!("{path}: Invalid value: {}: {message}", quote(name)));
-        }
-        let extended = name.split_once('/').is_some_and(|(prefix, _)| prefix != "kubernetes.io" && !prefix.ends_with(".kubernetes.io"));
-        if !name.contains('/') && !matches!(name.as_str(), "cpu" | "memory" | "ephemeral-storage") && !name.starts_with("hugepages-") {
-            errs.push(format!("{path}: Invalid value: {}: must be a standard resource for containers", quote(name)));
-        } else if extended && (name.starts_with("requests.") || !is_qualified_name(&format!("requests.{name}")).is_empty()) {
-            errs.push(format!("{path}: Invalid value: {}: does not follow the extended resource name standard", quote(name)));
-        }
+        let extended = validate_container_resource_name(name, &path, errs);
         let sign = quantity::cmp_exact(value, &zero);
         if !sign.is_some_and(|order| order.is_ge())
             || !quantity::cmp_exact(value, &max).is_some_and(|order| order.is_le())
