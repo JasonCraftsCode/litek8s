@@ -12,6 +12,10 @@ pub(super) fn endpoint_slice_service(slice: &Value) -> &str {
     super::controllers::util::s(slice, "/metadata/labels/kubernetes.io~1service-name")
 }
 
+pub(super) fn uses_default_proxy(service: &Value) -> bool {
+    service["metadata"]["labels"].get("service.kubernetes.io/service-proxy-name").is_none()
+}
+
 pub(crate) fn is_load_balancer(service: &Value) -> bool {
     service.pointer("/spec/type").and_then(Value::as_str) == Some("LoadBalancer")
 }
@@ -148,7 +152,7 @@ pub(crate) fn listener_ports<'a>(
     let mut ports = BTreeMap::new();
     for service in services
         .into_iter()
-        .filter(|service| has_node_ports(service))
+        .filter(|service| has_node_ports(service) && uses_default_proxy(service))
     {
         if needs_health_check(service)
             && let Some(port) = port_number(service, "/spec/healthCheckNodePort")

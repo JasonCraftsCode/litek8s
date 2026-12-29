@@ -730,7 +730,9 @@ impl Proxy {
     pub(crate) fn update(&self, namespace: String, name: String, service: Option<Value>, endpoints: Option<Value>) {
         let mut services = self.services.lock().unwrap();
         let key = (namespace, name);
-        let entry = service.map(|svc| (svc, endpoints));
+        // A proxy-name label transfers even an existing route. The separate
+        // Service cache still needs the object for container environment links.
+        let entry = service.filter(service::uses_default_proxy).map(|svc| (svc, endpoints));
         if let Some(stage) = services.staged.as_mut().filter(|stage| stage.state != SyncState::LegacyUpdates) {
             stage.entries.insert(key, entry);
             return;
@@ -1593,6 +1595,30 @@ mod tests {
             "-A LITEK8S-SERVICES -d 10.43.0.20/32 -p tcp -m tcp --dport 80 -j DNAT --to-destination 10.42.1.2:8090",
             "-A LITEK8S-SERVICES -d 10.43.0.20/32 -p tcp -m tcp --dport 81 -j DNAT --to-destination 10.42.2.2:8090",
         ]);
+    }
+
+    #[test]
+    fn service_proxy_name_transfers_and_restores_bundled_routes() {
+        let proxy = Proxy::new("local".into(), "192.0.2.10", None);
+        let mut svc = json!({"spec": {
+            "type": "NodePort", "clusterIP": "10.43.1.1", "ports": [{"port": 80, "nodePort": 30080}]
+        }});
+        let endpoints = json!({"subsets": [{
+            "addresses": [{"ip": "10.42.1.8", "nodeName": "local"}], "ports": [{"port": 8080}]
+        }]});
+        let assert_routes = |svc: &Value, enabled: bool| {
+            proxy.update("ns".into(), "web".into(), Some(svc.clone()), Some(endpoints.clone()));
+            assert_eq!(proxy.rules(None).contains("10.43.1.1"), enabled);
+            assert_eq!(service::listener_ports([svc], LoadBalancerOwner::Bundled, true).contains_key(&30080), enabled);
+            assert_eq!(proxy.port_target(30080, PortKind::NodePort, [192, 0, 2, 99].into(), None).backends.len(), usize::from(enabled));
+        };
+        assert_routes(&svc, true);
+        svc["metadata"]["labels"]["service.kubernetes.io/service-proxy-name"] = json!("foo-bar");
+        assert_routes(&svc, false);
+        svc["metadata"]["labels"]["service.kubernetes.io/service-proxy-name"] = json!("");
+        assert_routes(&svc, false);
+        svc["metadata"]["labels"] = json!({});
+        assert_routes(&svc, true);
     }
 
     #[test]
