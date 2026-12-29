@@ -10,7 +10,7 @@ docker build --platform "linux/$ARCH" -f gateway/Dockerfile -t "agentgateway:1.8
 
 Asigna a `gatewayImage` en los [ajustes del sitio](../deploy/site.example.json) la referencia del registro con el digest OCI aprobado. Verifica la suma del ejecutable por separado. El [servidor nativo del sitio](../site-server/README.es.md) reenvía el flujo TCP del puente protegido a un Pod local listo de `agentgateway.actors-system.svc:9443`. TLS termina en ese Pod. Conserva la dirección del puente del Job y emite el certificado `listener.pem` para esa IP.
 
-Crea el Secret `actors-agentgateway-tls` en `actors-system` con `listener.pem`, `listener.key`, la cadena y clave del cliente dedicado `agentgateway.pem` y `agentgateway.key`, `signer-ca.pem` para el servicio de entrada del coordinador y las claves públicas `cluster-jwks.json`. Mantén la clave de firma, las credenciales del proveedor y los tokens de la API de Kubernetes fuera de este Pod. Su política de red admite TCP entrante por 9443 desde la dirección del puente y salidas de DNS y TCP por 19444 hacia el coordinador.
+Crea el Secret `actors-agentgateway-tls` en `actors-system` con `listener.pem`, `listener.key`, la cadena y clave del cliente dedicado `agentgateway.pem` y `agentgateway.key`, `signer-ca.pem` para el servicio de entrada del coordinador y las claves públicas `cluster-jwks.json`. Mantén la clave opcional de continuación MCP, las credenciales del proveedor y los tokens de la API de Kubernetes fuera de este Pod. Su política de red admite TCP entrante por 9443 desde la dirección del puente y salidas de DNS y TCP por 19444 hacia el coordinador.
 
 Desde `extensions/actors`, valida la configuración con una copia privada de los archivos del Secret en `$KEYS`. Usa el binario verificado y un SHA-256 de confianza obtenido de forma independiente. Asigna a `existingBridge` la configuración `startupConfig` ya confirmada antes de la validación.
 
@@ -22,7 +22,7 @@ python3 -IB deploy/render.py trusted-http "$SITE" > "$PRIVATE/execution.json"
 
 El comando comprueba la versión, la revisión y el resumen del ejecutable y ejecuta `--validate-only`. El resultado utiliza el montaje de instalación en `/etc/actors/tls`. El generador incluye la misma configuración en el ConfigMap `actors-agentgateway`. Despliega la lista revisada. El Pod arranca con `-f /etc/actors/config.json`.
 
-El proxy comprueba el token del Job, sustituye las cabeceras no fiables y reenvía el token verificado y el JSON por mTLS a `actors-gateway.actors-system.svc:19444`. Usa el [bridge.json del coordinador](../deploy/README.es.md) para fijar únicamente `service/agentgateway`. El coordinador vuelve a verificar el token y la asignación vigente antes de firmar la solicitud y verificar el permiso de envío dentro del proceso. Rechaza tokens sin los atributos del Job exigidos.
+El proxy comprueba el token del Job, sustituye las cabeceras no fiables y reenvía el token verificado y el JSON por mTLS a `actors-gateway.actors-system.svc:19444`. Usa el [bridge.json del coordinador](../deploy/README.es.md) para fijar únicamente `service/agentgateway`. El coordinador vuelve a verificar el token y la asignación vigente antes de pasar al conector un valor tipado vinculado a la solicitud. Rechaza tokens sin los atributos del Job exigidos.
 
 La [prueba local](../tests/common/agentgateway.rs) usa credenciales temporales y una asignación sintética. Ejecútala desde la raíz del repositorio con el binario verificado de la versión correspondiente.
 
@@ -32,7 +32,7 @@ ACTORS_AGENTGATEWAY="$GATEWAY" dev/cargo test --release --locked \
   --test connector agentgateway::real_gateway_to_private_inventory -- --exact
 ```
 
-Comprueba que haya pasado una prueba. Se verifican el proxy y los saltos TLS. El sitio aún necesita pruebas vigentes del host, la admisión, la proyección y el bloqueo de accesos directos. Retira la ruta y detén los trabajadores antes de cambiar credenciales. Rota por separado la confianza del firmante y de la pasarela y repite las pruebas de rechazo.
+Comprueba que haya pasado una prueba. Se verifican el proxy y los saltos TLS. El sitio aún necesita pruebas vigentes del host, la admisión, la proyección y el bloqueo de accesos directos. Retira la ruta y detén los trabajadores antes de cambiar credenciales. Rota por separado la confianza del coordinador y de la pasarela y repite las pruebas de rechazo.
 
 ## Ejecución MCP privada opcional
 
@@ -45,7 +45,7 @@ La pasarela reenvía las solicitudes HTTP al coordinador sin traducir MCP. Ningu
 
 ## Comparar los dos procesos de entrada de forma aislada
 
-El [servidor directo en Rust](../tests/common/direct_gateway.rs) solo existe en el binario de pruebas de integración opcionales. El despliegue, el generador de configuración y los comandos instalados siguen requiriendo Agentgateway. La comparación crea identidades temporales de prueba y dos puertos de bucle local para el servidor de entrada y el firmante. Nunca lee la configuración de un clúster. Inicia un único proceso de entrada por sitio desechable y lo destruye antes de crear el siguiente sitio. Estos servicios locales prueban el protocolo de forma aislada. El coordinador instalado invoca directamente sus módulos de firma y conexión.
+El [servidor directo en Rust](../tests/common/direct_gateway.rs) solo existe en el binario de pruebas de integración opcionales. El despliegue, el generador de configuración y los comandos instalados siguen requiriendo Agentgateway. La comparación crea identidades temporales de prueba y dos puertos de bucle local para el servidor de entrada y el firmante. Nunca lee la configuración de un clúster. Inicia un único proceso de entrada por sitio desechable y lo destruye antes de crear el siguiente sitio. Estos servicios locales prueban el protocolo de forma aislada. El coordinador instalado pasa valores privados de Rust al conector. Las pruebas locales con firmas que siguen cubren solo el protocolo de red. No uses sus tiempos para estimar el coste del coordinador instalado.
 
 Desde la raíz del repositorio, asigna a `ACTORS_AGENTGATEWAY` la ruta del ejecutable verificado y ejecuta
 

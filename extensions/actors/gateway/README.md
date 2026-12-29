@@ -10,7 +10,7 @@ docker build --platform "linux/$ARCH" -f gateway/Dockerfile -t "agentgateway:1.8
 
 Set `gatewayImage` in the [site settings](../deploy/site.example.json) to the resulting registry reference with the approved OCI digest. Verify the executable checksum separately. The [native site server](../site-server/README.md) forwards the protected bridge’s TCP stream to a ready local Pod of `agentgateway.actors-system.svc:9443`. TLS terminates in that Pod. Keep the Job’s bridge address unchanged and issue the `listener.pem` certificate for that IP.
 
-Supply Secret `actors-agentgateway-tls` in `actors-system` with `listener.pem`, `listener.key`, the dedicated client chain and key `agentgateway.pem` and `agentgateway.key`, `signer-ca.pem` for the coordinator's gateway listener, and public `cluster-jwks.json`. Keep the assertion key, provider credentials and Kubernetes API tokens out of this Pod. Its network policy allows inbound TCP 9443 from the bridge address and outbound DNS and TCP 19444 to the coordinator.
+Supply Secret `actors-agentgateway-tls` in `actors-system` with `listener.pem`, `listener.key`, the dedicated client chain and key `agentgateway.pem` and `agentgateway.key`, `signer-ca.pem` for the coordinator's gateway listener, and public `cluster-jwks.json`. Keep the optional MCP continuation key, provider credentials and Kubernetes API tokens out of this Pod. Its network policy allows inbound TCP 9443 from the bridge address and outbound DNS and TCP 19444 to the coordinator.
 
 From `extensions/actors`, validate the listener against a private copy of the Secret files in `$KEYS`. Use the verified binary and an independently trusted SHA-256. Set `existingBridge` to the confirmed `startupConfig` before validation.
 
@@ -22,7 +22,7 @@ python3 -IB deploy/render.py trusted-http "$SITE" > "$PRIVATE/execution.json"
 
 The validation command checks the executable version, revision and digest and runs `--validate-only`. Its output uses the installed mount at `/etc/actors/tls`. The renderer includes that same listener in ConfigMap `actors-agentgateway`. Deploy the reviewed List. The Pod starts with `-f /etc/actors/config.json`.
 
-The proxy checks the Job token, replaces untrusted headers and forwards the verified bearer and JSON over mTLS to `actors-gateway.actors-system.svc:19444`. Use the [coordinator’s dedicated bridge.json](../deploy/README.md#gateway-handoff) to pin only `service/agentgateway`. The coordinator verifies the token and live assignment again before signing the request and checking the claim in process. Tokens missing the required Job claims fail closed.
+The proxy checks the Job token, replaces untrusted headers and forwards the verified bearer and JSON over mTLS to `actors-gateway.actors-system.svc:19444`. Use the [coordinator’s dedicated bridge.json](../deploy/README.md#gateway-handoff) to pin only `service/agentgateway`. The coordinator verifies the token and live assignment again before passing a typed request binding to the connector. Tokens missing the required Job claims fail closed.
 
 The [loopback test](../tests/common/agentgateway.rs) uses temporary credentials and a synthetic assignment. Run it from the repository root with the matching pinned release binary.
 
@@ -32,7 +32,7 @@ ACTORS_AGENTGATEWAY="$GATEWAY" dev/cargo test --release --locked \
   --test connector agentgateway::real_gateway_to_private_inventory -- --exact
 ```
 
-Check the output for one passing test. This verifies the proxy and TLS hops. A site still needs current host, admission, projection and bypass proofs. Withdraw the route and drain workers before changing credentials. Rotate the signer and gateway trust independently and repeat the denial tests.
+Check the output for one passing test. This verifies the proxy and TLS hops. A site still needs current host, admission, projection and bypass proofs. Withdraw the route and drain workers before changing credentials. Rotate the coordinator and gateway trust independently and repeat the denial tests.
 
 ## Optional private MCP execution
 
@@ -45,7 +45,7 @@ The gateway passes these HTTP requests to the coordinator without MCP translatio
 
 ## Compare the two ingress processes in isolation
 
-The [direct Rust listener](../tests/common/direct_gateway.rs) exists only in the opt-in integration test binary. The deployment, configuration renderer and installed commands still require Agentgateway. The comparison creates temporary test identities and two loopback ports for the listener and signer. It never reads a cluster configuration. It starts exactly one ingress process per disposable site and destroys it before creating the next site. These loopback listeners exercise the protocol in isolation. The installed coordinator invokes its signing and connector modules directly.
+The [direct Rust listener](../tests/common/direct_gateway.rs) exists only in the opt-in integration test binary. The deployment, configuration renderer and installed commands still require Agentgateway. The comparison creates temporary test identities and two loopback ports for the listener and signer. It never reads a cluster configuration. It starts exactly one ingress process per disposable site and destroys it before creating the next site. These loopback listeners exercise the protocol in isolation. The installed coordinator passes private Rust values to the connector. The signed loopback tests below cover the network protocol only. Do not use their timings to estimate the installed coordinator’s cost.
 
 From the checkout root, set `ACTORS_AGENTGATEWAY` to the verified release executable and run
 

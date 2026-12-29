@@ -2,7 +2,7 @@
 
 [Español](README.es.md) · [Design](../../../docs/specs/17-actor-extensions.md) · [Qualification gates](../../../docs/specs/17a-actor-implementation.md)
 
-For this isolated Linux trial, the [native site server](../site-server/README.md) hosts the verifier and relays traffic to a separate Agentgateway Pod. The coordinator Pod runs approval, request signing, Job reconciliation and provider dispatch together. Inventory is the test application. Workers run as temporary Jobs. Start with management only. The renderer neither contacts a cluster nor creates credentials. A rendered plan cannot qualify a site.
+For this isolated Linux trial, the [native site server](../site-server/README.md) hosts the verifier and relays traffic to a separate Agentgateway Pod. The coordinator Pod runs approval, request validation, Job reconciliation and provider dispatch together. Inventory is the test application. Workers run as temporary Jobs. Start with management only. The renderer neither contacts a cluster nor creates credentials. A rendered plan cannot qualify a site.
 
 ## Prepare and inspect management
 
@@ -15,7 +15,7 @@ python3 deploy/render.py management "$SITE" > "$TRIAL/management.json"
 
 Inspect the generated Kubernetes List. There is one coordinator, one ClusterIP Service, a Recreate rollout, one PVC and no cluster credential. The coordinator egress policy denies outbound connections. Grant private client access only from namespaces labeled `actors.litek8s.dev/client=true`. Verify enforcement after admission. TCP readiness alone does not establish mTLS or journal health.
 
-Use a disposable kubeconfig. Verify its context and the `kube-system` UID independently. Apply only reviewed objects to this fixture. The operator creates each dedicated namespace and provisions the referenced Secrets before starting the Deployments. Never copy the operator kubeconfig, signing keys for the host or gateway, or provider credentials into a Job. Installation grants no actor rights.
+Use a disposable kubeconfig. Verify its context and the `kube-system` UID independently. Apply only reviewed objects to this fixture. The operator creates each dedicated namespace and provisions the referenced Secrets before starting the Deployments. Never copy the operator kubeconfig, host or MCP signing keys, or provider credentials into a Job. Installation grants no actor rights.
 
 ### Credential layout
 
@@ -62,11 +62,12 @@ Keep the active operator and owner enrollment. In `actors-coordinator-tls/server
 
 Add these files to `actors-coordinator-tls`.
 
-- `cluster-jwks.json` holds the enrolled Kubernetes public keys. `gateway-key.pem` is the coordinator’s P-256 PKCS#8 assertion key. Provide the matching public `gateway-jwks.json` with key ID `bridge-1` and the independent public `verifier-jwks.json`.
+- `cluster-jwks.json` holds the enrolled Kubernetes public keys. Provide `verifier-jwks.json` for independent site proofs. Remove `gateway-key.pem` and `gateway-jwks.json` from this Secret and regenerate the configuration without `gatewayKeys`, `signingKey` or `keyId`.
+- Only with `executionMcp: true`, provide an independent P-256 PKCS#8 `mcp-continuation.pem`. The renderer sets `continuationKey` and `continuationKeyId` for signed MCP request state returned to clients. Drain outstanding continuations before rotation.
 - `inventory-client.pem` and `reconciliation-client.pem` each combine a separate client chain and private key. Provide `inventory-ca.pem` and `reconciliation-ca.pem` for the same inventory origin.
 - `bridge.json` and its three TLS files authorize requests from Agentgateway. Never copy these server files to the gateway Pod.
 
-The two Pods use distinct ServiceAccounts, read-only root filesystems and separate network policies. Only the execution coordinator projects a ten-minute Kubernetes API token for `litek8s-actors-runner`. Its egress policy allows DNS, inventory and the bundled API at `10.43.0.1:443` and the bridge IP on port 6443. Confirm those addresses and actual policy enforcement. A compromised coordinator could access its journal, signing key, inventory rights and Job permissions. Module checks do not isolate credentials within the process.
+The two Pods use distinct ServiceAccounts, read-only root filesystems and separate network policies. Only the execution coordinator projects a ten-minute Kubernetes API token for `litek8s-actors-runner`. Its egress policy allows DNS, inventory and the bundled API at `10.43.0.1:443` and the bridge IP on port 6443. Confirm those addresses and actual policy enforcement. A compromised coordinator could access its journal, any MCP continuation key, inventory rights and Job permissions. Module checks do not isolate credentials within the process.
 
 For an uncertain operation, authenticate as `service/recovery` on the management endpoint and send `POST /v1alpha1/operations/{id}/close` with only the current `revision`. Check the receipt and outstanding holds. The worker and gateway cannot use this route.
 
@@ -134,7 +135,7 @@ In `actors-coordinator-tls` supply this `bridge.json` and the files it names. Is
 
 The [native relay](../../../src/kube/egress/gateway/relay.rs) forwards the worker’s TLS stream to a ready local Agentgateway Pod. Agentgateway validates the projection, replaces untrusted identity headers and forwards the token and ordinary JSON over mTLS. Verify a readiness read with `POST /v1alpha1/operations` and `{"attempt":"a-..."}`. Until the coordinator binds a verified Pod the response may be 503. Retry only that read within the deadline. For inventory add `proposal` and later `operationId` at the top level. Never retry dispatch automatically.
 
-The [combined execution path](../src/coordinator/resident.rs) checks the projection and live assignment, signs the exact method, route, path and canonical body, then checks the assertion and claims the operation in process. The journal consumes a nonce once. The inventory service never receives the Job bearer. A copied bearer can still be reused while the trusted Pod is live. This trial cannot qualify sender-bound or untrusted workloads.
+The [combined execution path](../src/coordinator/resident.rs) checks the projected token and live assignment. It passes a private Rust value binding the method, route, path and canonical body to that assignment. The binding expires within ten seconds and no later than the projection or assignment. The journal checks current authority and consumes a unique nonce in the claim transaction. The inventory service never receives the Job bearer. A copied bearer can still be reused while the trusted Pod is live. This trial cannot qualify sender-bound or untrusted workloads.
 
 ## Check and reverse
 

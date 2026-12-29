@@ -27,7 +27,7 @@ Usar el [servidor del sitio](../../../extensions/actors/site-server/README.es.md
 | --- | --- | --- |
 | `coordinator` | Ofrecer API y MCP, aplicar decisiones y registrar auditoría y costes. | Único escritor del diario. La gestión sola no requiere credenciales del clúster ni de la aplicación. |
 | Módulo ejecutor | Conciliar Jobs, verificar evidencias del Pod y confirmar limpieza. | El coordinador usa la ServiceAccount limitada del ejecutor y lee evidencias con firma independiente. |
-| Módulos de pasarela y conector | Vincular identidad y solicitud, reclamar una sola vez y conciliar resultados. | El coordinador guarda la clave de firma y las credenciales separadas de inventario y conciliación. |
+| Módulos de pasarela y conector | Vincular identidad y solicitud, reclamar una sola vez y conciliar resultados. | El coordinador guarda credenciales separadas de inventario y conciliación. Solo el estado opcional de continuación MCP requiere una clave de firma. |
 | Adaptador stdio opcional | Conectar un cliente MCP local a las mismas herramientas de actores. Terminar al cerrar la sesión. | Usar una credencial de actor dedicada. Sin kubeconfig ni sesión de revisor heredada. |
 | CLI opcional | Consultar acceso, solicitar cambios, revisar, revocar y exportar mediante la misma API. | Usar la autoridad del solicitante autenticado. Una decisión humana requiere una sesión independiente del revisor. |
 

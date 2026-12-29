@@ -2,7 +2,7 @@
 
 [English](README.md) · [Diseño](../../../docs/es/specs/17-actor-extensions.md) · [Criterios de validación](../../../docs/es/specs/17a-actor-implementation.md)
 
-En este ensayo aislado para Linux, el [servidor nativo del sitio](../site-server/README.es.md) aloja el verificador y reenvía el tráfico a un Pod independiente de Agentgateway. El Pod del coordinador reúne la aprobación, la firma de solicitudes, la conciliación de Jobs y los envíos al proveedor. El inventario es la aplicación de prueba. Los trabajadores se ejecutan en Jobs temporales. Empieza solo con gestión. El generador no contacta con el clúster ni crea credenciales. Un plan generado no acredita la seguridad del sitio.
+En este ensayo aislado para Linux, el [servidor nativo del sitio](../site-server/README.es.md) aloja el verificador y reenvía el tráfico a un Pod independiente de Agentgateway. El Pod del coordinador reúne la aprobación, la validación de solicitudes, la conciliación de Jobs y los envíos al proveedor. El inventario es la aplicación de prueba. Los trabajadores se ejecutan en Jobs temporales. Empieza solo con gestión. El generador no contacta con el clúster ni crea credenciales. Un plan generado no acredita la seguridad del sitio.
 
 ## Preparar y revisar la gestión
 
@@ -62,11 +62,12 @@ Conserva la inscripción activa del operador y del propietario. En `actors-coord
 
 Añade estos archivos a `actors-coordinator-tls`.
 
-- `cluster-jwks.json` contiene las claves públicas de Kubernetes inscritas. `gateway-key.pem` es la clave P-256 PKCS#8 de firma del coordinador. Proporciona el conjunto público correspondiente `gateway-jwks.json` con identificador `bridge-1` y el conjunto público independiente `verifier-jwks.json`.
+- `cluster-jwks.json` contiene las claves públicas de Kubernetes inscritas. Proporciona `verifier-jwks.json` para las pruebas independientes del sitio. Elimina `gateway-key.pem` y `gateway-jwks.json` de este Secret y regenera la configuración sin `gatewayKeys`, `signingKey` ni `keyId`.
+- Solo con `executionMcp: true`, proporciona una clave P-256 PKCS#8 independiente en `mcp-continuation.pem`. El generador configura `continuationKey` y `continuationKeyId` para firmar el estado de la solicitud MCP devuelto al cliente. Finaliza las continuaciones pendientes antes de rotar la clave.
 - `inventory-client.pem` y `reconciliation-client.pem` contienen cada uno una cadena de cliente y su clave privada independientes. Proporciona `inventory-ca.pem` y `reconciliation-ca.pem` para el mismo origen de inventario.
 - `bridge.json` y sus tres archivos TLS autorizan solicitudes de Agentgateway. Nunca copies estos archivos del servidor al Pod de la pasarela.
 
-Los dos Pods usan ServiceAccounts distintas, sistemas de archivos raíz de solo lectura y políticas de red separadas. Solo el coordinador de ejecución recibe un token proyectado de diez minutos para la API de Kubernetes como `litek8s-actors-runner`. Su política de salida permite DNS, inventario y la API integrada en `10.43.0.1:443` y en la IP del puente por el puerto 6443. Confirma esas direcciones y la aplicación efectiva de la política. Un ataque que controle el coordinador podría acceder al diario, la clave de firma y los permisos de inventario y de Jobs. Las comprobaciones de los módulos no aíslan las credenciales dentro del proceso.
+Los dos Pods usan ServiceAccounts distintas, sistemas de archivos raíz de solo lectura y políticas de red separadas. Solo el coordinador de ejecución recibe un token proyectado de diez minutos para la API de Kubernetes como `litek8s-actors-runner`. Su política de salida permite DNS, inventario y la API integrada en `10.43.0.1:443` y en la IP del puente por el puerto 6443. Confirma esas direcciones y la aplicación efectiva de la política. Un ataque que controle el coordinador podría acceder al diario, la clave opcional de continuación MCP y los permisos de inventario y de Jobs. Las comprobaciones de los módulos no aíslan las credenciales dentro del proceso.
 
 Para una operación incierta, autentícate como `service/recovery` en la ruta de gestión y envía `POST /v1alpha1/operations/{id}/close` solo con la `revision` actual. Comprueba el comprobante y las reservas pendientes. El trabajador y la pasarela no pueden usar esta ruta.
 
@@ -134,7 +135,7 @@ En `actors-coordinator-tls` incluye este `bridge.json` y los archivos indicados.
 
 El [reenvío nativo](../../../src/kube/egress/gateway/relay.rs) dirige el flujo TLS del trabajador a un Pod local listo de Agentgateway. Agentgateway valida la proyección, sustituye las cabeceras de identidad no fiables y reenvía el token y el JSON por mTLS. Comprueba la disponibilidad mediante `POST /v1alpha1/operations` y `{"attempt":"a-..."}`. Hasta que el coordinador vincule un Pod verificado, la respuesta puede ser 503. Reintenta solo esa lectura dentro del plazo. Para el inventario añade `proposal` y después `operationId` en el nivel superior. Nunca reintentes el envío automáticamente.
 
-La [ejecución combinada](../src/coordinator/resident.rs) comprueba la proyección y la asignación vigente, firma el método, la ruta, la dirección y el cuerpo canónico exactos y después verifica la firma y reclama la operación dentro del proceso. El diario consume cada nonce una sola vez. El inventario nunca recibe el token del Job. Un token copiado puede reutilizarse mientras el Pod de confianza siga activo. El ensayo no valida cargas vinculadas al remitente ni cargas no fiables.
+La [ejecución combinada](../src/coordinator/resident.rs) comprueba el token proyectado y la asignación vigente. Un valor privado de Rust vincula el método, la ruta, la dirección y el cuerpo canónico a esa asignación. El vínculo caduca en diez segundos como máximo y nunca después del token o la asignación. El diario comprueba los permisos vigentes y consume un nonce único en la transacción de adjudicación. El inventario nunca recibe el token del Job. Un token copiado puede reutilizarse mientras el Pod de confianza siga activo. El ensayo no valida cargas vinculadas al remitente ni cargas no fiables.
 
 ## Comprobar y revertir
 

@@ -27,7 +27,7 @@ Use the [site server](../../extensions/actors/site-server/README.md) for protect
 | --- | --- | --- |
 | `coordinator` | Serve the actor API and MCP, enforce decisions and maintain audit and costs. | Sole journal writer. Management alone requires no cluster or application credentials. |
 | Runner module | Reconcile Jobs, verify Pod evidence and confirm cleanup. | The coordinator uses the scoped runner ServiceAccount and reads independently signed evidence. |
-| Gateway and connector modules | Bind a projected identity to an approved request, claim once and reconcile results. | Request signing key and separate inventory and reconciliation credentials inside the coordinator. |
+| Gateway and connector modules | Bind a projected identity to an approved request, claim once and reconcile results. | Separate inventory and reconciliation credentials in the coordinator. Only optional MCP continuation state needs a signing key. |
 | Optional stdio adapter | Connect a local MCP client to the same actor tools. Exit with the session. | Use a dedicated actor credential. No kubeconfig or inherited reviewer session. |
 | Optional CLI | Inspect access, request changes, review, revoke and export over the same API. | Use the authenticated caller's authority. A human decision needs a separate reviewer session. |
 
