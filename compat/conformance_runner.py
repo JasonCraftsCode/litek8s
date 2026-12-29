@@ -32,6 +32,8 @@ def arguments():
     parser.add_argument("--version", default=os.environ.get("CONFORMANCE_VERSION") or DEFAULT_VERSION,
                         choices=RELEASES, help=f"pinned suite version (default {DEFAULT_VERSION})")
     parser.add_argument("--target", default="cluster", help="label for the results")
+    parser.add_argument("--node-os-distro", choices=("debian", "ubuntu", "gci", "coreos", "windows", "custom"),
+                        help="actual node distribution for upstream OS-specific tests (defaults to e2e.test's choice)")
     parser.add_argument("--nodes", type=int, help="parallel Ginkgo workers (1 for named non-conformance suites, otherwise 8)")
     parser.add_argument("--seed", type=int, default=int(time.time()), help="Ginkgo random seed")
     parser.add_argument("--non-conformance", choices=nonconformance.suites(),
@@ -148,9 +150,12 @@ def phase_command(binary, args, phase, path, *, kubeconfig, dry_run=False):
         command.append("--dry-run")
     else:
         command.extend(["--fail-on-empty", f"--procs={args.nodes if phase == 'parallel' else 1}"])
-    return command + [binary / "e2e.test", "--", f"--kubeconfig={kubeconfig}",
-                      f"--kubectl-path={binary / 'kubectl'}", "--provider=skeleton",
-                      "--disable-log-dump", "--dump-logs-on-failure=false", f"--report-dir={path}"]
+    command.extend([binary / "e2e.test", "--", f"--kubeconfig={kubeconfig}",
+                    f"--kubectl-path={binary / 'kubectl'}", "--provider=skeleton",
+                    "--disable-log-dump", "--dump-logs-on-failure=false", f"--report-dir={path}"])
+    if args.node_os_distro:
+        command.append(f"--node-os-distro={args.node_os_distro}")
+    return command
 
 
 def preflight(binary, args, out):
@@ -235,6 +240,7 @@ def main():
         "client_platform": client,
         "runtime": args.runtime,
         "network_profile": args.network_profile,
+        "node_os_distro": args.node_os_distro,
         "node_count": None,
         "seed": args.seed,
         "parallel_workers": args.nodes,

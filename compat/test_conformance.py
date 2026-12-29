@@ -357,6 +357,16 @@ class ProfileTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
+    def test_node_distro_reaches_e2e_only_when_requested(self):
+        for options in ([], ["--node-os-distro=ubuntu"]):
+            with patch("sys.argv", ["runner", "--focus", "AppArmor", *options]):
+                args = runner.arguments()
+            for dry_run in (True, False):
+                command = runner.phase_command(Path("bin"), args, "parallel", Path("report"),
+                                               kubeconfig="config", dry_run=dry_run)
+                flags = command[command.index("--") + 1:]
+                self.assertEqual([flag for flag in flags if flag.startswith("--node-os-distro")], options)
+
     def test_corrupt_cache_cannot_be_used(self):
         with tempfile.TemporaryDirectory() as work:
             artifact = Path(work) / "archive"
