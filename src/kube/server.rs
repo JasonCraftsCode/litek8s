@@ -3849,12 +3849,12 @@ async fn resource_request(
         (&Method::PUT, Some(name), Some("finalize")) if rt.group.is_empty() && rt.plural == "namespaces" => {
             state.update(rt, ns, name, target.sub.as_deref(), req).await
         }
-        (&Method::GET, Some(name), Some("approval")) if rt.plural == "certificatesigningrequests" => state.get(rt, ns, name, req).await,
-        (&Method::PUT, Some(name), Some("approval")) if rt.plural == "certificatesigningrequests" => {
-            state.update(rt, ns, name, Some("status"), req).await
+        (&Method::GET, Some(name), Some("approval")) if super::certificates::is_csr(rt) => state.get(rt, ns, name, req).await,
+        (&Method::PUT, Some(name), Some("approval")) if super::certificates::is_csr(rt) => {
+            state.update(rt, ns, name, Some("approval"), req).await
         }
-        (&Method::PATCH, Some(name), Some("approval")) if rt.plural == "certificatesigningrequests" => {
-            state.patch(rt, ns, name, Some("status"), req).await
+        (&Method::PATCH, Some(name), Some("approval")) if super::certificates::is_csr(rt) => {
+            state.patch(rt, ns, name, Some("approval"), req).await
         }
         (&Method::PUT, Some(name), Some("ephemeralcontainers" | "resize")) if is_pods(rt) => {
             state.update(rt, ns, name, target.sub.as_deref(), req).await
@@ -5249,7 +5249,7 @@ impl ApiState {
         let fenced_storage = is_persistent_volume_claim(rt) || !publication_keys.is_empty();
         let protected = is_pod_spec_preserving_subresource(rt, sub);
         let allow_zero_rv = protected || fenced_storage || is_service(rt);
-        let fenced = dra_api::versioned(rt) || is_pods(rt) || fenced_storage || is_service(rt);
+        let fenced = dra_api::versioned(rt) || is_pods(rt) || fenced_storage || is_service(rt) || super::certificates::is_csr(rt);
         if is_device_taint_rule(rt) && requested.is_none_or(|rv| rv == 0) {
             return Err(ApiError::invalid(rt, name, "metadata.resourceVersion: must be specified for an update"));
         }
@@ -5294,6 +5294,7 @@ impl ApiState {
             };
             let (new, submitted) = self.admit_write_tracked(&attrs, new, &mut allocation).await?;
             self.authorize_dra_status(&attrs, req, &new)?;
+            self.authorize_csr_update(&attrs, &new)?;
             let mut new = self.finalize_admitted_pvc(rt, Some(&old), sub, new)?;
             super::node_authz::restrict_update(req.user.as_ref(), rt, &old, &mut new, sub)?;
             let expected = req.user.as_ref().and_then(super::node_authz::node_name).and_then(|_| resource_version(&old)).or(expected);
@@ -5510,6 +5511,7 @@ impl ApiState {
             };
             let (new, submitted) = self.admit_write_tracked(&attrs, new, &mut allocation).await?;
             self.authorize_dra_status(&attrs, req, &new)?;
+            self.authorize_csr_update(&attrs, &new)?;
             let mut new = self.finalize_admitted_pvc(rt, Some(prior), sub, new)?;
             super::node_authz::restrict_update(req.user.as_ref(), rt, &old, &mut new, sub)?;
             keep_claim_volume_uid(rt, &mut new, claim_volume_uid(rt, &old))?;
@@ -6893,6 +6895,28 @@ impl ApiState {
         Ok(())
     }
 
+    /// Permission to update the subresource does not grant access to every signer.
+    fn authorize_csr_update(self: &Arc<Self>, a: &admission::Attributes<'_>, obj: &Value) -> Result<(), ApiError> {
+        if !super::certificates::is_csr(a.rt) {
+            return Ok(());
+        }
+        let (Some(old), Some(user)) = (a.old, a.user) else { return Ok(()) };
+        let verb = match a.sub {
+            Some("approval") => "approve",
+            Some("status") if old["status"] != obj["status"] => "sign",
+            _ => return Ok(()),
+        };
+        let signer = super::controllers::util::s(old, "/spec/signerName");
+        let scope = |name: &str| super::rbac::Attributes::resource(verb, &a.rt.group, "signers", "", name);
+        let exact = scope(signer);
+        if let Some((domain, _)) = signer.split_once('/')
+            && !super::authn::authorization_decision(self, user, &exact).allowed
+        {
+            return super::authn::authorize(self, user, &scope(&format!("{domain}/*")));
+        }
+        super::authn::authorize(self, user, &exact)
+    }
+
     fn authorize_dra_status(self: &Arc<Self>, a: &admission::Attributes<'_>, req: &Req, obj: &Value) -> Result<(), ApiError> {
         if !is_dra_claim_status(a.rt, a.sub) {
             return Ok(());
@@ -7008,7 +7032,7 @@ impl ApiState {
                 peer: None,
             });
         }
-        if sub == Some("status") {
+        if sub == Some("status") || (sub == Some("approval") && super::certificates::is_csr(rt)) {
             let mut result = old.clone();
             let result_fields = result.as_object_mut().unwrap();
             if let Some(status) = new.as_object_mut().unwrap().remove("status") {
@@ -10029,6 +10053,10 @@ impl ApiState {
         if super::certificates::is_csr(attrs.rt) {
             super::certificates::prepare_csr(obj, attrs.old, attrs.user)
                 .map_err(|error| ApiError::invalid(attrs.rt, attrs.name, error))?;
+            if let Some(old) = attrs.old && matches!(attrs.sub, Some("approval" | "status")) {
+                super::certificates::prepare_csr_status(obj, old, attrs.sub == Some("approval"))
+                    .map_err(|error| ApiError::invalid(attrs.rt, attrs.name, error))?;
+            }
         }
         super::isolation::admit(self, attrs, obj)?;
         if is_pods(attrs.rt) {
@@ -14649,6 +14677,55 @@ mod tests {
         assert_eq!(updated["metadata"]["labels"]["updated"], "true");
         assert_eq!(updated["spec"], created["spec"]);
         assert_eq!(updated["metadata"]["generation"], created["metadata"]["generation"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn csr_approval_and_status_require_separate_signer_permissions() -> anyhow::Result<()> {
+        use super::super::{certificates::GROUP, rbac};
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.set_authorization_mode(rbac::Mode::Rbac);
+        let api = Arc::new(api);
+        let rt = api.builtin(GROUP, "certificatesigningrequests");
+        let original = api.create_object(GROUP, &rt.plural, None, json!({
+            "metadata":{"name":"client"}, "spec":{"signerName":"example.org/client", "usages":["client auth"]}
+        }))?;
+        let mut approval = original.clone();
+        approval["status"] = json!({"conditions":[{"type":"Approved","status":"True"}],"certificate":"ZmFrZQ=="});
+        let mut put = storage_test_request(Method::PUT, "application/json", &approval);
+        put.user = Some(rbac::UserInfo { username:"reviewer".into(), ..Default::default() });
+        let err = api.update(&rt, None, "client", Some("approval"), &put).await.unwrap_err();
+        assert_eq!(err.code, StatusCode::FORBIDDEN);
+
+        api.create_object(rbac::GROUP, "clusterroles", None, json!({
+            "metadata":{"name":"review"},
+            "rules":[{"apiGroups":[GROUP],"resources":["signers"],"verbs":["approve"],"resourceNames":["example.org/*"]}]
+        }))?;
+        api.create_object(rbac::GROUP, "clusterrolebindings", None, json!({
+            "metadata":{"name":"review"},
+            "roleRef":{"apiGroup":rbac::GROUP,"kind":"ClusterRole","name":"review"},
+            "subjects":[{"apiGroup":rbac::GROUP,"kind":"User","name":"reviewer"}]
+        }))?;
+        api.update(&rt, None, "client", Some("approval"), &put).await?;
+        let read = || api.get_object(GROUP, &rt.plural, "", "client").unwrap();
+        let approved = read();
+        assert_eq!(approved["status"]["conditions"][0]["type"], "Approved");
+        assert!(approved["status"]["certificate"].is_null());
+        let mut patch = storage_test_request(Method::PATCH, "application/merge-patch+json", &json!({
+            "status":{"certificate":"ZmFrZQ=="}
+        }));
+        patch.user = put.user;
+        let err = api.patch(&rt, None, "client", Some("status"), &patch).await.unwrap_err();
+        assert_eq!(err.code, StatusCode::FORBIDDEN);
+        let mut undo = storage_test_request(Method::PATCH, "application/merge-patch+json", &json!({
+            "status":{"conditions":[]}
+        }));
+        undo.user = Some(rbac::UserInfo { groups:vec![rbac::MASTERS.into()], ..Default::default() });
+        for sub in ["status", "approval"] {
+            let err = api.patch(&rt, None, "client", Some(sub), &undo).await.unwrap_err();
+            assert_eq!(err.code, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        assert_eq!(read(), approved);
         Ok(())
     }
 

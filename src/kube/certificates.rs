@@ -85,6 +85,57 @@ pub(super) fn prepare_csr(obj: &mut Value, old: Option<&Value>, user: Option<&su
     Ok(())
 }
 
+/// The approval endpoint owns decisions, while signers publish certificates
+/// through status. Neither endpoint may undo a terminal condition.
+pub(super) fn prepare_csr_status(obj: &mut Value, old: &Value, approval: bool) -> Result<(), String> {
+    use super::controllers::util;
+    let mut conditions = match obj.pointer("/status/conditions") {
+        Some(Value::Array(values)) => values.clone(),
+        None | Some(Value::Null) => Vec::new(),
+        _ => return Err("status.conditions: expected a list".into()),
+    };
+    if approval {
+        obj["status"] = old.get("status").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
+    } else if !s(old, "/status/certificate").is_empty() && obj["status"]["certificate"] != old["status"]["certificate"] {
+        return Err("status.certificate: cannot replace an issued certificate".into());
+    }
+    let now = util::rfc3339(util::now());
+    let mut seen = std::collections::BTreeSet::new();
+    for condition in &mut conditions {
+        let kind = s(condition, "/type").to_owned();
+        if kind.is_empty() || !seen.insert(kind.clone()) {
+            return Err("status.conditions: condition types must be nonempty and unique".into());
+        }
+        let prior = util::condition(old, &kind);
+        if !approval && matches!(kind.as_str(), "Approved" | "Denied") {
+            *condition = prior.ok_or_else(|| format!("status.conditions: {kind} requires approval"))?.clone();
+            continue;
+        }
+        if matches!(kind.as_str(), "Approved" | "Denied" | "Failed") && condition["status"] != "True" {
+            return Err(format!("status.conditions: {kind} must have status True"));
+        }
+        if condition["lastUpdateTime"].is_null() {
+            condition["lastUpdateTime"] = json!(now);
+        }
+        if condition["lastTransitionTime"].is_null() {
+            condition["lastTransitionTime"] = prior.filter(|p| p["status"] == condition["status"])
+                .and_then(|p| p.get("lastTransitionTime")).cloned().unwrap_or_else(|| json!(now));
+        }
+    }
+    if seen.contains("Approved") && seen.contains("Denied") {
+        return Err("status.conditions: Approved and Denied are mutually exclusive".into());
+    }
+    for kind in ["Approved", "Denied", "Failed"] {
+        if !seen.contains(kind) && util::condition(old, kind).is_some() {
+            return Err(format!("status.conditions: cannot remove {kind}"));
+        }
+    }
+    if !conditions.is_empty() {
+        obj["status"]["conditions"] = Value::Array(conditions);
+    }
+    Ok(())
+}
+
 /// Serve the requested apiVersion, the typed PCR status, and the PCR spec
 /// fields supported in that version.
 pub fn serve_as(rt: &ResourceType, mut obj: Value) -> Value {
