@@ -68,6 +68,21 @@ class RegressionReview(unittest.TestCase):
         for i in (2577, 2075, 2081, 2306):
             self.assertIn(rows[i]["state"], ("open", "candidate"))
 
+    def test_component_and_locality_requirements_keep_original_results(self):
+        rows = review.review()
+        for i in (224, 296, 312, 313, 314, 340, 551):
+            self.assertEqual(rows[i]["state"], "component")
+        for i in (225, 550, 552):
+            self.assertEqual(rows[i]["state"], "fixture")
+        for i in (431, 432, 910, 1072, 1073, 1074, *range(470, 477)):
+            self.assertEqual(rows[i]["state"], "capability")
+        self.assertEqual(rows[296]["assessed"], "skipped")
+        self.assertEqual(rows[1072]["assessed"], "failed")
+        self.assertIn("runningpods", rows[1072]["reason"])
+        for i in range(470, 477):
+            self.assertEqual(rows[i]["ci_reason_skip"], 44)
+            self.assertEqual(rows[i]["ci_passed"], 0)
+
     def test_node_prerequisites_preserve_outcomes_and_negative_controls(self):
         rows = review.review()
         for i in (99, 429, 549, 553, 559, 911, 912, 932, 1078, 1083, 1150):
