@@ -200,3 +200,22 @@ async fn private_mtls_turn_preserves_tool_data_and_correlates_usage() -> Result<
     );
     Ok(())
 }
+
+#[test]
+fn skill_loading_rejects_unapproved_names_arguments_and_wider_schemas() -> Result<()> {
+    let skill = Tool::load_skill(vec!["stock-check".into()])?;
+    let mut surface = json!({"model":"code-review","tools":[{"name":"load_skill","parameters":skill.input_schema}]});
+    let turn = Turn::new("op", "review", &surface, &[])?;
+    turn.accept(call("load_skill", r#"{"name":"stock-check"}"#))?;
+    for args in [
+        r#"{"name":"local"}"#,
+        r#"{"name":"stock-check/file"}"#,
+        r#"{"name":"stock-check","args":"extra"}"#,
+        r#"{"name":"stock-check","name":"local"}"#,
+    ] {
+        assert!(turn.accept(call("load_skill", args)).is_err());
+    }
+    surface["tools"][0]["parameters"]["additionalProperties"] = json!(true);
+    assert!(Turn::new("op", "review", &surface, &[]).is_err());
+    Ok(())
+}

@@ -7,6 +7,7 @@ use super::*;
 #[serde(rename_all = "lowercase")]
 pub enum Driver {
     Goose,
+    GooseManaged,
     Rig,
     Pi,
 }
@@ -14,6 +15,7 @@ pub enum Driver {
 impl Driver {
     pub fn resolve(revision: &str) -> Result<Self> {
         match revision {
+            "goose-managed@1" => Ok(Self::GooseManaged),
             "goose@1" => Ok(Self::Goose),
             "rig@1" => Ok(Self::Rig),
             "pi@1" => Ok(Self::Pi),
@@ -22,6 +24,7 @@ impl Driver {
     }
     pub fn inventory(self) -> &'static str {
         match self {
+            Self::GooseManaged => "goose@1.64.0/oi-kit-agent@0.1.0-alpha.17",
             Self::Goose => "goose@1.64.0",
             Self::Rig => "rig-agent@0.47.2",
             Self::Pi => "pi@1.12.0",
@@ -30,7 +33,7 @@ impl Driver {
     pub(crate) fn alias(self, tool: &Tool) -> String {
         match self {
             Self::Goose => format!("{}__{}", tool.server, tool.name),
-            Self::Rig => tool.name.clone(),
+            Self::Rig | Self::GooseManaged => tool.name.clone(),
             Self::Pi => format!("{}_{}", tool.server, tool.name),
         }
     }
@@ -88,6 +91,9 @@ impl Worker {
         settings["mode"] = match self.driver {
             Driver::Goose => {
                 json!({"entry":"run","automaticSessionNaming":false,"extensions":false,"skills":false})
+            }
+            Driver::GooseManaged => {
+                json!({"entry":"oi-kit-agent","extensions":false,"skills":"coordinator"})
             }
             Driver::Rig => json!({"entry":"rig-agent","historyLimit":32,"interactive":false}),
             Driver::Pi => {

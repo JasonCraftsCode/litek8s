@@ -34,8 +34,8 @@ fn setup(root: &Path) -> Result<(Coordinator, EncodingKey)> {
         "generation":1,"tlsConfig":"unused","clusterKeys":"unused",
         "inventory":peer("delivery",8443)?,"reconciliation":peer("recovery",8443)?,
         "review":{"harness":"rig@1","image":image,"requester":"user/ana","owner":"user/mira",
-            "tools":["read_file","propose_patch","request_test"],"model":peer("model",8444)?,
-            "snapshot":{"files":{"src/lib.rs":"base","Cargo.toml":"private"},"editable":"src/lib.rs"}}
+            "tools":["read_file","propose_patch","request_test","load_skill"],"model":peer("model",8444)?,
+            "snapshot":{"skills":{"stock-check":"Check the stock.","other":"Do not expose."},"files":{"src/lib.rs":"base","Cargo.toml":"private"},"editable":"src/lib.rs"}}
     }))?;
     let peers = runtime.peers()?;
     runtime
@@ -256,5 +256,38 @@ fn reviewed_channel_rejects_extra_tools_replays_and_late_completions() -> Result
         );
         assert_eq!(send(&c, ready, None)?.0, 403);
     }
+    Ok(())
+}
+
+#[test]
+fn review_only_admits_explicitly_selected_skills() -> Result<()> {
+    let trial = tempfile::tempdir()?;
+    let (c, _) = setup(trial.path())?;
+    let now = i64::try_from(identity::now()?)?;
+    let draft = json!({"requestKey":"skills","actor":SUPPORT,"actorVersion":1,"profile":"review",
+        "input":"Review","deadline":now+240,"tools":["load_skill"],"skills":["stock-check"]});
+    for (field, value) in [
+        ("skills", json!([])),
+        ("skills", json!(["other", "other"])),
+        ("skills", json!(["local"])),
+        ("tools", json!([])),
+        ("optionalTools", json!(["load_skill"])),
+    ] {
+        let mut bad = draft.clone();
+        bad[field] = value;
+        call(&c, "requester", "access/preview", bad, 503)?;
+    }
+    let preview = call(&c, "requester", "access/preview", draft.clone(), 200)?;
+    assert_eq!(
+        preview["intent"]["skills"],
+        json!({"stock-check":crate::environment::digest(&"Check the stock.")?})
+    );
+    assert!(!preview.to_string().contains("Check the stock."));
+    assert!(!preview.to_string().contains("Do not expose."));
+    let submitted = call(&c, "requester", "runs", draft.clone(), 202)?;
+    assert_eq!(preview["digest"], submitted["digest"]);
+    let mut changed = draft;
+    changed["skills"] = json!(["other"]);
+    call(&c, "requester", "runs", changed, 409)?;
     Ok(())
 }

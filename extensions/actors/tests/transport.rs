@@ -421,10 +421,17 @@ async fn streamable_http_and_api_call_the_same_scoped_handler() -> Result<()> {
         catalog["result"]["tools"][0]["inputSchema"]["oneOf"][1]["properties"]["profile"]["enum"],
         json!(["action", "review", "test", "plugin"])
     );
+    let review = &catalog["result"]["tools"][0]["inputSchema"]["oneOf"][2]["properties"];
     assert_eq!(
-        catalog["result"]["tools"][0]["inputSchema"]["oneOf"][2]["properties"]["harness"]["enum"],
-        json!(["rig@1", "pi@1"])
+        review["harness"]["enum"],
+        json!(["rig@1", "pi@1", "goose-managed@1"])
     );
+    assert_eq!(
+        review["tools"]["items"]["enum"],
+        json!(["read_file", "propose_patch", "request_test", "load_skill"])
+    );
+    assert_eq!(review["skills"]["maxItems"], 8);
+    assert_eq!(review["skills"]["uniqueItems"], true);
     let names = |catalog: Value| {
         catalog["result"]["tools"]
             .as_array()

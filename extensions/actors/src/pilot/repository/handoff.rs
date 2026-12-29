@@ -60,6 +60,15 @@ impl Export {
                 && intent["catalogDigest"] == pin(&catalog)?,
             "inconsistent_review_export"
         );
+        let skills = snapshot.skill_pins()?;
+        ensure!(
+            if skills.is_empty() {
+                intent.get("skills").is_none()
+            } else {
+                intent["skills"] == json!(skills)
+            },
+            "skill_pin_changed"
+        );
         let patch = &artifacts["patch"];
         let proposal = snapshot.mcp(&binding, &catalog, None, &tool("propose_patch", patch))?;
         let request = artifacts.get("testRequest");

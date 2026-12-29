@@ -195,7 +195,8 @@ async fn download(
 async fn start(gateway: &impl Gateway, attempt: &str, deadline: i64, task: Task) -> Result<()> {
     if let Some(harness) = task.harness {
         ensure!(
-            task.proposal.is_none() && matches!(harness.as_str(), "rig@1" | "pi@1"),
+            task.proposal.is_none()
+                && matches!(harness.as_str(), "rig@1" | "pi@1" | "goose-managed@1"),
             "unsupported worker image"
         );
         return connected::run(gateway, attempt, deadline, &harness).await;

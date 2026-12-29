@@ -85,6 +85,7 @@ pub fn sdk(revision: &str) -> Result<()> {
         "invalid SDK working directory"
     );
     let mut command = match revision {
+        "goose-managed@1" => Command::new("/opt/actors/actors-goose-worker"),
         "rig@1" => Command::new("/opt/actors/actors-rig-worker"),
         "pi@1" => Command::new("/opt/actors/node"),
         _ => bail!("unsupported adapter"),

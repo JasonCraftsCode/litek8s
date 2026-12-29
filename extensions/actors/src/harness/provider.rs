@@ -1,7 +1,9 @@
 //! A private, zero-charge chat route for the connected editing trial. The site
 //! enrolls one mTLS peer. No destination, credentials or provider options
 //! can be supplied by an adapter or returned to the worker.
-use super::{Bounds, Tool};
+#[cfg(test)]
+use super::Bounds;
+use super::Tool;
 use crate::{
     api,
     connector::https::{Endpoint, Peer},
@@ -88,12 +90,7 @@ impl Turn {
             let alias = function["name"].as_str().context("invalid_model_tool")?;
             let name = alias.strip_prefix("workspace_").unwrap_or(alias);
             let schema = &function["parameters"];
-            let properties = &schema["properties"];
-            let limits = Bounds {
-                paths: serde_json::from_value(properties["path"]["enum"].clone())?,
-                recipes: serde_json::from_value(properties["recipe"]["enum"].clone())?,
-            };
-            let tool = Tool::bounded(name, &limits)?;
+            let tool = Tool::from_schema(name, schema)?;
             ensure!(
                 function == &json!({"name":alias,"parameters":tool.input_schema})
                     && !aliases.contains_key(name)

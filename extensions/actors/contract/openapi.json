@@ -3729,7 +3729,8 @@
           "harness": {
             "enum": [
               "rig@1",
-              "pi@1"
+              "pi@1",
+              "goose-managed@1"
             ]
           },
           "input": {
@@ -3749,8 +3750,19 @@
               "enum": [
                 "read_file",
                 "propose_patch",
-                "request_test"
+                "request_test",
+                "load_skill"
               ]
+            }
+          },
+          "skills": {
+            "description": "Exact subset of the operator's text skills. Required and nonempty with load_skill. No optional skill loading.",
+            "type": "array",
+            "maxItems": 8,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9-]{0,47}$"
             }
           },
           "optionalTools": {

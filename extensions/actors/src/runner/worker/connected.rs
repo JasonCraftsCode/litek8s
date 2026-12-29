@@ -118,6 +118,7 @@ impl<G: Gateway> Session<'_, G> {
             );
             api::parse_object(raw.as_bytes())?;
             let bytes = match driver {
+                Driver::GooseManaged => serde_jcs::to_vec(&api::parse_object(raw.as_bytes())?)?,
                 Driver::Rig => rig::capture(raw, turn)?,
                 Driver::Pi => pi::capture(raw)?,
                 _ => bail!("unsupported worker"),
@@ -253,6 +254,7 @@ async fn drive(
         frame["revision"] == harness
             && frame["denied"] == true
             && match driver {
+                Driver::GooseManaged => frame["sdk"] == "0.1.0-alpha.17",
                 Driver::Rig => frame["sdk"] == "0.47.2",
                 Driver::Pi => frame["node"].as_str().is_some_and(|s| s.starts_with("24.")),
                 _ => false,

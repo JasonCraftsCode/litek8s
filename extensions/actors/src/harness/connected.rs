@@ -8,6 +8,8 @@ use super::*;
 pub(crate) struct Snapshot {
     files: BTreeMap<String, String>,
     editable: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    skills: BTreeMap<String, String>,
 }
 
 impl Catalog {
@@ -24,9 +26,26 @@ impl Catalog {
 const REFERENCE: &str = "docs/reference.txt";
 
 impl Snapshot {
+    // The operator enrolls plain text. Requests can only narrow this set,
+    // never provide bodies, local directories, arguments or installation hooks.
+    pub(crate) fn select(&self, names: &[String]) -> Result<Self> {
+        let mut selected = self.clone();
+        selected.skills.retain(|name, _| names.contains(name));
+        ensure!(selected.skills.len() == names.len(), "unavailable_skills");
+        Ok(selected)
+    }
+
+    pub(crate) fn skill_pins(&self) -> Result<BTreeMap<String, String>> {
+        self.skills
+            .iter()
+            .map(|(name, text)| Ok((name.clone(), digest(text)?)))
+            .collect()
+    }
+
     // The reviewed catalog and request cover every byte the model can see.
     // The Git connector and offline recipe receive only the two project files.
     pub(crate) fn repository_snapshot(mut self) -> Self {
+        self.skills.clear();
         if self.files.len() == 3 {
             self.files.remove(REFERENCE);
         }
@@ -52,14 +71,32 @@ impl Snapshot {
                 "invalid_review_file"
             );
         }
+        if !self.skills.is_empty() {
+            Tool::load_skill(self.skills.keys().cloned().collect())?;
+            for body in self.skills.values() {
+                ensure!(
+                    !body.trim().is_empty()
+                        && serde_json::to_vec(body)?.len() <= 2048
+                        && !body
+                            .chars()
+                            .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r')),
+                    "invalid_skill_text"
+                );
+            }
+        }
         digest(self)
     }
 
     pub(crate) fn catalog(&self, binding: &Binding, tools: &[String]) -> Result<Catalog> {
         self.digest()?;
         let mut limits = BTreeMap::new();
+        let mut load = false;
         for name in tools {
             let (paths, recipes) = match name.as_str() {
+                "load_skill" if !load => {
+                    load = true;
+                    continue;
+                }
                 "read_file" => (Some(self.files.keys().cloned().collect()), None),
                 "propose_patch" => (Some(vec![self.editable.clone()]), None),
                 "request_test" => (None, Some(vec!["rust-test@3".into()])),
@@ -72,7 +109,15 @@ impl Snapshot {
                 "duplicate_tool"
             );
         }
-        Catalog::new(binding, 19, "code-review", &limits)
+        let mut catalog = Catalog::new(binding, 19, "code-review", &limits)?;
+        if load {
+            catalog
+                .tools
+                .push(Tool::load_skill(self.skills.keys().cloned().collect())?);
+        } else {
+            ensure!(self.skills.is_empty(), "unrequested_skills");
+        }
+        Ok(catalog)
     }
 
     pub(crate) fn mcp(
@@ -124,6 +169,11 @@ impl Snapshot {
         };
         let mut outcome = json!({});
         let text = match name {
+            "load_skill" => self
+                .skills
+                .get(args["name"].as_str().context("missing_skill")?)
+                .context("unknown_skill")?
+                .clone(),
             "read_file" => workspace
                 .read(args["path"].as_str().context("invalid_path")?)?
                 .to_owned(),

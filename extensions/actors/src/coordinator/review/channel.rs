@@ -155,10 +155,12 @@ impl Coordinator {
                         return Ok(denied());
                     }
                 }
-                let Ok(out) = cfg
-                    .snapshot
-                    .mcp(&binding, &catalog, session.patch.as_ref(), rpc)
-                else {
+                let Ok(out) = cfg.snapshot.select(&r.draft.skills)?.mcp(
+                    &binding,
+                    &catalog,
+                    session.patch.as_ref(),
+                    rpc,
+                ) else {
                     return Ok(denied());
                 };
                 if discovery {

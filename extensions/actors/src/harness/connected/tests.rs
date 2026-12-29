@@ -3,6 +3,7 @@ use crate::environment::demo_binding;
 
 fn fixture() -> Snapshot {
     Snapshot {
+        skills: BTreeMap::new(),
         files: BTreeMap::from([
             ("src/lib.rs".into(), "pub const STOCK: u8 = 2;".into()),
             ("tests/stock.rs".into(), "assert_eq!(STOCK, 3);".into()),
@@ -173,5 +174,74 @@ fn reference_is_pinned_and_read_only_and_does_not_enter_git() -> Result<()> {
     assert_ne!(reviewed, snapshot.digest()?);
     snapshot.editable = REFERENCE.into();
     assert!(snapshot.digest().is_err());
+    Ok(())
+}
+
+#[test]
+fn skills_are_named_data_and_never_project_files() -> Result<()> {
+    let binding = demo_binding();
+    let mut snapshot = fixture();
+    let base = snapshot.digest()?;
+    snapshot
+        .skills
+        .insert("stock-check".into(), "Review the stock.".into());
+    snapshot
+        .skills
+        .insert("internal".into(), "Private text".into());
+    let selected = snapshot.select(&["stock-check".into()])?;
+    assert_eq!(selected.clone().repository_snapshot().digest()?, base);
+    assert!(snapshot.select(&["other".into()]).is_err());
+    assert!(
+        snapshot
+            .select(&["internal".into(), "internal".into()])
+            .is_err()
+    );
+    let tools = ["load_skill".into()];
+    let catalog = selected.catalog(&binding, &tools)?;
+    catalog.verify_schemas()?;
+    assert_eq!(
+        catalog.tools[0].input_schema["properties"]["name"]["enum"],
+        json!(["stock-check"])
+    );
+    let requested = call("load_skill", json!({"name":"stock-check"}));
+    let reply = selected.mcp(&binding, &catalog, None, &requested)?;
+    assert_eq!(
+        reply["response"]["result"]["content"][0]["text"],
+        "Review the stock."
+    );
+    assert!(snapshot.mcp(&binding, &catalog, None, &requested).is_err());
+    for bad in [
+        json!({"name":"internal"}),
+        json!({"name":"stock-check/secret"}),
+        json!({"name":"stock-check","args":"extra"}),
+        json!({"name":"../stock-check"}),
+        json!({}),
+    ] {
+        assert!(
+            selected
+                .mcp(&binding, &catalog, None, &call("load_skill", bad))
+                .is_err()
+        );
+    }
+    let empty = snapshot.select(&[])?;
+    assert_eq!(empty.digest()?, base);
+    assert!(empty.catalog(&binding, &tools).is_err());
+    assert!(empty.catalog(&binding, &[])?.tools.is_empty());
+    for bad in ["", "../x", "Ω", "name/file", "Bad", "bad name"] {
+        let mut altered = selected.clone();
+        altered.skills.insert(bad.into(), "No".into());
+        assert!(altered.digest().is_err());
+    }
+    for text in [" ".to_owned(), "a\0b".into(), "x".repeat(2047)] {
+        let mut altered = selected.clone();
+        altered.skills.insert("stock-check".into(), text);
+        assert!(altered.digest().is_err());
+    }
+    let mut changed = selected.clone();
+    changed
+        .skills
+        .insert("stock-check".into(), "Changed".into());
+    assert_ne!(selected.skill_pins()?, changed.skill_pins()?);
+    assert_ne!(selected.digest()?, changed.digest()?);
     Ok(())
 }

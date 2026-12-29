@@ -126,7 +126,7 @@
     "17-policy-input.schema.json": "30ebac5e8fb8b91e01619d34621881b56de46c0454f33dbafe0cd7856a59541f",
     "17-policy-result.schema.json": "93a62296d37d4f30b0eea5519edfe4c681a66457bdc4c743a5ea016cd216331d",
     "17-warehouse-input.schema.json": "5a839d37ee3422d357c7f49096d9006c242fab02c05c410c22b355d1ac55ca0a",
-    "openapi.json": "e5250cab1da28d5ef7e693cb64198ae8ee4b8f7d4dfee31311e643826d782ad2",
+    "openapi.json": "aa41101d19543f6b3180bbc46dc2cb907282f72cf6334eca3ef88a3ad5bbc3e2",
     "17-oversight-cases.json": "74da71ffa252168aebb58d169186cd40bace9d7fa5863f83a4b3bcc248102882",
     "17-notification-route.yaml": "c131d7e16af8abaf59b0a9df2614fee2ab9ebbf9f8a555dbe315918e5067d776"
   }

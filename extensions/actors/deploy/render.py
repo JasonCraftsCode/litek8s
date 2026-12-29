@@ -162,19 +162,26 @@ def review(site):
             {"requester", "owner", "image", "harness", "tools", "snapshot", "modelAddress"},
             "invalid review profile")
     require(selection["image"] == site["placement"]["image"]
-            and selection["harness"] in ("rig@1", "pi@1")
+            and selection["harness"] in ("rig@1", "pi@1", "goose-managed@1")
             and all(isinstance(selection[k], str) and re.fullmatch(r"user/[A-Za-z0-9._-]{1,128}", selection[k])
                     for k in ("requester", "owner")), "invalid adapter or subject")
     tools = selection["tools"]
-    require(isinstance(tools, list) and all(t in ("read_file", "propose_patch", "request_test") for t in tools)
+    require(isinstance(tools, list) and all(t in ("read_file", "propose_patch", "request_test", "load_skill") for t in tools)
             and len(set(tools)) == len(tools)
             and ("request_test" not in tools or "propose_patch" in tools), "invalid review tools")
     snapshot = selection["snapshot"]
-    require(isinstance(snapshot, dict) and set(snapshot) == {"files", "editable"}
+    require(isinstance(snapshot, dict) and set(snapshot) - {"skills"} == {"files", "editable"}
             and isinstance(snapshot["files"], dict) and snapshot["editable"] != "docs/reference.txt"
             and (len(snapshot["files"]) == 2
                  or (len(snapshot["files"]) == 3 and "docs/reference.txt" in snapshot["files"]))
             and snapshot["editable"] in snapshot["files"], "invalid snapshot")
+    skills = snapshot.get("skills", {})
+    require(isinstance(skills, dict) and len(skills) <= 8
+            and bool(skills) == ("load_skill" in tools), "invalid skill catalog")
+    for name, content in skills.items():
+        require(re.fullmatch(r"[a-z][a-z0-9-]{0,47}", name) and isinstance(content, str) and content.strip()
+                and not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", content)
+                and len(json.dumps(content, ensure_ascii=False).encode()) <= 2048, "invalid skill")
     for name, content in snapshot["files"].items():
         require(len(name) <= 256 and all(re.fullmatch(r"[A-Za-z0-9_.-]+", part) and part not in (".", "..", ".git")
                                         for part in name.split("/"))
@@ -185,7 +192,7 @@ def review(site):
         project = dict(snapshot["files"])
         if len(project) == 3:
             project.pop("docs/reference.txt")
-        pin = hashlib.sha256(json.dumps({**snapshot, "files": project}, sort_keys=True,
+        pin = hashlib.sha256(json.dumps({"editable": snapshot["editable"], "files": project}, sort_keys=True,
                                         separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
         require(repository == {"id": "example/stock", "base": "fcf76b04b589ef68a1c7da90818fbea99933a599",
                                "snapshotDigest": "sha256:" + pin}

@@ -105,6 +105,25 @@ class Deployment(unittest.TestCase):
             with self.assertRaises(ValueError):
                 render(changed, "trusted-http")
 
+    def test_skill_enrollment_is_explicit_and_coordinator_only(self):
+        review = self.site["review"] = {
+            "requester": "user/ana", "owner": "user/mira", "image": self.site["placement"]["image"],
+            "harness": "goose-managed@1", "tools": ["load_skill"],
+            "snapshot": {"files": {"src/lib.rs": "text", "Cargo.toml": "manifest"}, "editable": "src/lib.rs"},
+            "modelAddress": "10.42.0.1:19447"}
+        for invalid in [{}, {"../skill": "text"}, {"a": " "}, {"a": "x"*2047}, {"local": {"path": "/tmp"}},
+                        {f"skill-{i}": "text" for i in range(9)}]:
+            review["snapshot"]["skills"] = invalid
+            with self.assertRaises(ValueError):
+                render(self.site, "trusted-http")
+        review["snapshot"]["skills"] = {"stock-check": "Check the approved stock."}
+        rendered = index(render(self.site, "trusted-http"))
+        for key, resource in rendered.items():
+            self.assertEqual("Check the approved stock." in json.dumps(resource), key == ("ConfigMap", "actors-coordinator"))
+        review["tools"] = []
+        with self.assertRaises(ValueError):
+            render(self.site, "trusted-http")
+
     def test_stock_review_binds_the_base_and_exact_two_files(self):
         stock = json.loads((DEPLOY.parent / "src/pilot/repository/stock.json").read_text())
         repo = {"id": "example/stock", "base": "fcf76b04b589ef68a1c7da90818fbea99933a599",

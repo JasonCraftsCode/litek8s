@@ -107,7 +107,7 @@ def observed(site, review, inspected):
     assignment = intent["run"]
     usage = review["usage"]
     require(site["exportSha256"] == export["sha256"] and site["run"] == export["run"] == assignment["run"]
-            and site["profile"] == intent["harness"] and site["profile"] in ("rig@1", "pi@1")
+            and site["profile"] == intent["harness"] and site["profile"] in ("rig@1", "pi@1", "goose-managed@1")
             and site["images"]["worker"] == assignment["placement"]["image"]
             and site["test"] == export["testRequest"] and site["test"]["status"] == "pending"
             and site["usage"] == usage and 0 < len(usage) <= count(intent["maximumTurns"]) <= 8
@@ -118,7 +118,7 @@ def observed(site, review, inspected):
         files = dict(review["artifacts"]["snapshot"]["files"])
         if len(files) == 3:
             files.pop("docs/reference.txt")
-        project = {**review["artifacts"]["snapshot"], "files": files}
+        project = {"editable": review["artifacts"]["snapshot"]["editable"], "files": files}
         require(export.get("repository") == repository == site["repository"]
                 and repository["base"] == inspected["candidate"]["base"]
                 and repository["snapshotDigest"] == "sha256:" + sha(canonical(project))
@@ -146,6 +146,9 @@ def observed(site, review, inspected):
         "jobRef": principal(site["jobUid"]), "podRef": principal(site["podUid"]),
         **measurements(site), "toolChargesMicros": None,
     }]
+    require(site.get("skills") == intent.get("skills"), "different approved skills")
+    if "skills" in intent:
+        events[0]["skillDigests"] = sorted(intent["skills"].values())
     events[0]["approvedBase"] = repository["base"] if repository else None
     events[0]["repositoryRef"] = principal(repository["id"]) if repository else None
     requests = set()

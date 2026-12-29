@@ -40,7 +40,7 @@ impl Config {
         peers: (Peer, Peer),
     ) -> Result<()> {
         ensure!(
-            matches!(self.harness.as_str(), "rig@1" | "pi@1")
+            matches!(self.harness.as_str(), "rig@1" | "pi@1" | "goose-managed@1")
                 && self.image == place.image
                 && self.owner.starts_with("user/")
                 && self.requester.starts_with("user/"),
@@ -62,9 +62,11 @@ impl Config {
             .collect::<BTreeSet<_>>();
         ensure!(
             tools.len() == self.tools.len()
-                && tools
-                    .iter()
-                    .all(|t| matches!(*t, "read_file" | "propose_patch" | "request_test"))
+                && tools.iter().all(|t| matches!(
+                    *t,
+                    "read_file" | "propose_patch" | "request_test" | "load_skill"
+                ))
+                && tools.contains("load_skill") == !self.snapshot.skill_pins()?.is_empty()
                 && (!tools.contains("request_test") || tools.contains("propose_patch")),
             "invalid review capabilities"
         );
@@ -122,6 +124,8 @@ struct Draft {
     tools: Vec<String>,
     #[serde(default)]
     optional_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    skills: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -220,6 +224,8 @@ impl Config {
                 .chain(&d.optional_tools)
                 .all(|t| t.len() <= 64 && seen.insert(t))
                 && seen.len() <= 16
+                && !d.optional_tools.iter().any(|t| t == "load_skill")
+                && d.tools.iter().any(|t| t == "load_skill") == !d.skills.is_empty()
                 && d.tools.iter().all(|t| self.tools.contains(t)),
             "unavailable"
         );
@@ -256,15 +262,19 @@ impl Config {
             generation: 1,
             expires_at: d.deadline,
         };
-        let catalog = self.snapshot.catalog(&binding, &tools)?;
+        let selected = self.snapshot.select(&d.skills)?;
+        let catalog = selected.catalog(&binding, &tools)?;
         let driver = Driver::resolve(&self.harness)?;
         Worker::project(driver, &catalog)?;
         let mut intent = json!({"requester":self.requester,"owner":self.owner,"actor":SUPPORT,"profile":"review","binding":binding,
             "run":{"run":binding.run,"attempt":binding.attempt,"generation":1,"deadline":d.deadline,"placement":place},
             "generation":s.generation,"authority":s.a.basis("review"),"harness":self.harness,"upstream":driver.inventory(),
-            "catalog":catalog,"catalogDigest":environment::digest(&catalog)?,"snapshotDigest":self.snapshot.digest()?,
+            "catalog":catalog,"catalogDigest":environment::digest(&catalog)?,"snapshotDigest":selected.digest()?,
             "input":d.input,"omitted":omitted,"provider":self.provider()?.pin(),"destination":self.provider()?.peer().origin(),
             "maximumMicros":0,"maximumTurns":MAX_TURNS,"reviewQuorum":s.a.quorum()});
+        if !d.skills.is_empty() {
+            intent["skills"] = json!(selected.skill_pins()?);
+        }
         intent["payer"] = json!(s.a.payer);
         if let Some(repository) = &self.repository {
             intent["repository"] = repository.clone();
@@ -447,9 +457,11 @@ impl Coordinator {
                         && r.session.pending.is_none()
                         && r.session.patch.is_some()
                         && r.intent["authority"] == s.a.basis("review")
-                        && r.intent["snapshotDigest"] == cfg.snapshot.digest()?
+                        && let Ok(selected) = cfg.snapshot.select(&r.draft.skills)
+                        && r.intent["snapshotDigest"] == selected.digest()?
                     {
-                        v["artifacts"] = json!({"output":output,"patch":r.session.patch,"snapshot":cfg.snapshot});
+                        v["artifacts"] =
+                            json!({"output":output,"patch":r.session.patch,"snapshot":selected});
                         if let Some(test) = &r.session.test {
                             v["artifacts"]["testRequest"] = test.clone();
                         }

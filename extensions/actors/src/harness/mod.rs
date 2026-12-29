@@ -42,6 +42,40 @@ pub(crate) struct Bounds {
 }
 
 impl Tool {
+    fn load_skill(names: Vec<String>) -> Result<Self> {
+        ensure!(
+            (1..=8).contains(&names.len())
+                && names.windows(2).all(|pair| pair[0] < pair[1])
+                && names.iter().all(|n| (1..=48).contains(&n.len())
+                    && n.starts_with(|c: char| c.is_ascii_lowercase())
+                    && n.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')),
+            "invalid_skill_names"
+        );
+        Ok(Self {
+            server: SERVER.into(),
+            audience: AUDIENCE.into(),
+            protocol: PROTOCOL.into(),
+            name: "load_skill".into(),
+            input_schema: json!({"type":"object","additionalProperties":false,"required":["name"],
+                "properties":{"name":{"type":"string","enum":names}}}),
+        })
+    }
+
+    fn from_schema(name: &str, schema: &Value) -> Result<Self> {
+        let properties = &schema["properties"];
+        if name == "load_skill" {
+            return Self::load_skill(serde_json::from_value(properties["name"]["enum"].clone())?);
+        }
+        Self::bounded(
+            name,
+            &Bounds {
+                paths: serde_json::from_value(properties["path"]["enum"].clone())?,
+                recipes: serde_json::from_value(properties["recipe"]["enum"].clone())?,
+            },
+        )
+    }
+
     fn bounded(name: &str, limits: &Bounds) -> Result<Self> {
         let schema = match (name, &limits.paths, &limits.recipes) {
             ("read_file" | "propose_patch", Some(paths), None) => {
@@ -200,13 +234,9 @@ impl Catalog {
     pub(crate) fn verify_schemas(&self) -> Result<()> {
         let mut names = BTreeSet::new();
         for tool in &self.tools {
-            let properties = &tool.input_schema["properties"];
-            let bounds = Bounds {
-                paths: serde_json::from_value(properties["path"]["enum"].clone())?,
-                recipes: serde_json::from_value(properties["recipe"]["enum"].clone())?,
-            };
             ensure!(
-                names.insert(&tool.name) && *tool == Tool::bounded(&tool.name, &bounds)?,
+                names.insert(&tool.name)
+                    && *tool == Tool::from_schema(&tool.name, &tool.input_schema)?,
                 "invalid_schema"
             );
         }
