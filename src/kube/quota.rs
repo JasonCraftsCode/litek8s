@@ -51,6 +51,21 @@ fn best_effort(pod: &Value) -> bool {
         .all(|c| !has_compute_budget(&c["resources"]))
 }
 
+fn uses_cross_namespace_pod_affinity(pod: &Value) -> bool {
+    // An empty selector matches every namespace. An empty namespace list alone is local.
+    let cross_namespace = |term: &Value| {
+        term["namespaces"].as_array().is_some_and(|names| !names.is_empty())
+            || term["namespaceSelector"].is_object()
+    };
+    ["podAffinity", "podAntiAffinity"].into_iter().any(|kind| {
+        let affinity = &pod["spec"]["affinity"][kind];
+        let required = affinity["requiredDuringSchedulingIgnoredDuringExecution"].as_array();
+        let preferred = affinity["preferredDuringSchedulingIgnoredDuringExecution"].as_array();
+        required.into_iter().flatten().any(cross_namespace)
+            || preferred.into_iter().flatten().any(|weighted| cross_namespace(&weighted["podAffinityTerm"]))
+    })
+}
+
 /// Whether `pod` falls in the quota's scopes (`spec.scopes`, `scopeSelector`).
 fn pod_in_scope(quota: &Value, pod: &Value) -> bool {
     let terminating = pod.pointer("/spec/activeDeadlineSeconds").and_then(Value::as_i64).is_some_and(|d| d >= 0);
@@ -60,6 +75,7 @@ fn pod_in_scope(quota: &Value, pod: &Value) -> bool {
             "NotTerminating" => !terminating,
             "BestEffort" => best_effort(pod),
             "NotBestEffort" => !best_effort(pod),
+            "CrossNamespacePodAffinity" => uses_cross_namespace_pod_affinity(pod),
             "PriorityClass" => {
                 let class = s(pod, "/spec/priorityClassName");
                 match op {
@@ -411,6 +427,54 @@ mod tests {
         assert_eq!(exceeded(&store, "", "pods", "default", &pod).as_deref(), Some(
             "exceeded quota: compute, requested: requests.cpu=100u, used: requests.cpu=200u, limited: requests.cpu=250u"
         ));
+    }
+
+    #[test]
+    fn cross_namespace_affinity_quota_tracks_usage_admission_and_release() {
+        let store = Store::open(None).unwrap();
+        let quota = json!({"metadata": {"name": "affinity", "namespace": "default"},
+            "spec": {"hard": {"pods": "2"}, "scopeSelector": {"matchExpressions": [
+                {"scopeName": "CrossNamespacePodAffinity", "operator": "Exists"}
+            ]}}});
+        store.create(ObjectKey::new("", "resourcequotas", "default", "affinity"), quota.clone()).unwrap();
+        let key = |name: &str| ObjectKey::new("", "pods", "default", name);
+        let pod = |term: Value| json!({"spec": {"affinity": {"podAntiAffinity": {
+            "requiredDuringSchedulingIgnoredDuringExecution": [term]
+        }}}});
+        let local = pod(json!({"topologyKey": "region"}));
+        let named = pod(json!({"topologyKey": "region", "namespaces": ["ns1"]}));
+        let selected = pod(json!({"topologyKey": "region", "namespaceSelector": {"matchLabels": {"team": "ads"}}}));
+        for (name, obj, count) in [("local", &local, "0"), ("named", &named, "1"), ("selected", &selected, "2")] {
+            assert!(exceeded(&store, "", "pods", "default", obj).is_none());
+            store.create(key(name), obj.clone()).unwrap();
+            assert_eq!(used(&store, &quota)["pods"], count);
+        }
+        assert!(exceeded(&store, "", "pods", "default", &local).is_none());
+        assert!(exceeded(&store, "", "pods", "default", &named).is_some());
+        for name in ["named", "selected"] {
+            store.delete(&key(name), None).unwrap();
+        }
+        assert_eq!(used(&store, &quota)["pods"], "0");
+    }
+
+    #[test]
+    fn cross_namespace_affinity_checks_required_and_weighted_terms() {
+        let quota = json!({"spec": {"scopes": ["CrossNamespacePodAffinity"]}});
+        assert!(!pod_in_scope(&quota, &json!({"spec": {}})));
+        for kind in ["podAffinity", "podAntiAffinity"] {
+            let mut pod = json!({"spec": {"affinity": {(kind): {
+                "requiredDuringSchedulingIgnoredDuringExecution": [{"namespaces": [], "namespaceSelector": null}],
+                "preferredDuringSchedulingIgnoredDuringExecution": [{"weight": 1, "podAffinityTerm": {}}]
+            }}}});
+            assert!(!pod_in_scope(&quota, &pod));
+            pod["spec"]["affinity"][kind]["preferredDuringSchedulingIgnoredDuringExecution"][0]["podAffinityTerm"] =
+                json!({"namespaceSelector": {}});
+            assert!(pod_in_scope(&quota, &pod));
+            pod["spec"]["affinity"][kind] = json!({
+                "requiredDuringSchedulingIgnoredDuringExecution": [{}, {"namespaces": ["default"]}]
+            });
+            assert!(pod_in_scope(&quota, &pod));
+        }
     }
 
     #[test]
