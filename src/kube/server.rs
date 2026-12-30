@@ -8294,6 +8294,9 @@ impl ApiState {
             }
             ("", "PersistentVolume") if old.is_none() => {
                 use super::controllers::local_volume;
+                if !obj["spec"].is_null() && !obj["spec"].is_object() {
+                    return Err(ApiError::invalid_fields(rt, &name, &["spec: expected an object".into()]));
+                }
                 if obj["spec"]["volumeMode"].is_null() {
                     obj["spec"]["volumeMode"] = json!("Filesystem");
                 }
@@ -11256,7 +11259,9 @@ fn validate_volume_update(
                     "metadata.annotations[{}]: {error}", super::controllers::local_volume::LOCAL_BACKING
                 )]));
             }
-            if has_local_source(old) || has_local_source(new) {
+            if has_local_source(old) || has_local_source(new)
+                || old["spec"]["nfs"].is_object() || new["spec"]["nfs"].is_object()
+            {
                 if !source_fields(old).eq(source_fields(new)) {
                     return Err(ApiError::invalid_fields(
                         rt,
@@ -15428,6 +15433,34 @@ mod tests {
             accept: String::new(), content_type: content_type.into(), body: Bytes::from(value.to_string()),
             headers: hyper::HeaderMap::new(), upgrade: std::sync::Mutex::new(None), user: None, impersonator: None, etcd_forwarded: false, peer: None,
         }
+    }
+
+    #[test]
+    fn nfs_pv_source_and_mode_cannot_change_under_a_grant() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let rt = api.builtin("", "persistentvolumes");
+        let pv = api.create_object("", "persistentvolumes", None, json!({
+            "metadata": {"name":"export"}, "spec": {
+                "nfs": {"server":"10.0.0.1","path":"/data"},
+                "capacity":{"storage":"1Gi"},"accessModes":["ReadWriteMany"]
+            }
+        }))?;
+        for (key, replacement) in [
+            ("nfs", json!({"server":"10.0.0.2","path":"/other"})),
+            ("nfs", Value::Null),
+            ("volumeMode", json!("Block")),
+        ] {
+            let mut changed = pv.clone();
+            changed["spec"][key] = replacement;
+            assert!(validate_volume_update(&rt, &pv, &changed, "export", None).is_err(), "{key}");
+        }
+        let mut reserved = pv.clone();
+        reserved["spec"]["claimRef"] = json!({"name":"data","namespace":"default"});
+        validate_volume_update(&rt, &pv, &reserved, "export", None)?;
+        assert!(api.create_object("", "persistentvolumes", None, json!({
+            "metadata":{"name":"bad"}, "spec":"invalid"
+        })).is_err());
+        Ok(())
     }
 
     #[test]
