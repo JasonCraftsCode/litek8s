@@ -1153,17 +1153,16 @@ fn preempt<'a>(
             && spread.is_none_or(|spread| spread.has_hard_labels(node))
     };
     let nominated = s(pod, "/status/nominatedNodeName");
+    let preempted = |peer: &Value| {
+        priority(peer) < mine && !util::is_terminal(peer) && util::is_deleting(peer)
+            && util::condition(peer, "DisruptionTarget").is_some_and(|condition| {
+                s(condition, "/status") == "True" && s(condition, "/reason") == "PreemptionByScheduler"
+            })
+    };
     // A nomination delays a new attempt while the previous victims drain.
     if let Some(peers) = placements.assigned.get(nominated)
         && nodes.iter().any(|node| s(node, "/metadata/name") == nominated && eligible_node(node))
-        && peers.iter().any(|peer| {
-            priority(peer) < mine
-                && !util::is_terminal(peer)
-                && util::is_deleting(peer)
-                && util::condition(peer, "DisruptionTarget").is_some_and(|condition| {
-                    s(condition, "/status") == "True" && s(condition, "/reason") == "PreemptionByScheduler"
-                })
-        })
+        && peers.iter().copied().any(preempted)
     {
         return Ok(None);
     }
@@ -1186,12 +1185,15 @@ fn preempt<'a>(
         // Pod remains an affinity peer.
         let assigned = || placements.assigned.get(node_name.as_str()).into_iter().flatten().copied();
         let nominations = || placements.nominations.get(node_name.as_str()).into_iter().flatten().copied();
+        // Simulate capacity after earlier victims leave. Equal and higher
+        // nominations already reserve their share. Placement and binding
+        // still charge draining Pods until the runtime releases them.
+        let reclaiming = assigned().any(preempted);
         let mut on_node: Vec<&Value> = assigned()
-            .filter(|p| !util::is_terminal(p) && (check_affinity || !util::is_deleting(p)))
+            .filter(|p| !util::is_terminal(p) && (!util::is_deleting(p) || (check_affinity && !preempted(p))))
             .collect();
-        // Terminating Pods keep exclusive extended resources while the runtime drains.
         let draining = assigned()
-            .filter(|p| util::is_deleting(p) && !util::is_terminal(p));
+            .filter(|p| util::is_deleting(p) && !util::is_terminal(p) && !preempted(p));
         let fits = |on: &[&'a Value], victims: &[&Value]| {
             let active = || on.iter().copied().filter(|p| util::is_active(p)).chain(nominations());
             // All claim users must be in this same node's simulated victim set.
@@ -1252,7 +1254,7 @@ fn preempt<'a>(
                 }
             }
         }
-        if !victims.is_empty() && best.as_ref().is_none_or(|(_, v)| victims.len() < v.len()) {
+        if (reclaiming || !victims.is_empty()) && best.as_ref().is_none_or(|(_, v)| victims.len() < v.len()) {
             best = Some((node_name, victims));
         }
     }
@@ -3493,6 +3495,71 @@ mod tests {
         schedule(&api, "default", "preemptor").unwrap();
         assert_eq!(node_of(&api, "preemptor"), "a");
         assert_eq!(events(&api, "Preempted").len(), 2);
+    }
+
+    #[test]
+    fn higher_priority_nominations_can_take_over_draining_victims() {
+        let api = new_api();
+        let mut worker = node("a");
+        worker["status"]["allocatable"]["example.com/slot"] = json!("2");
+        add_node(&api, worker);
+        let spec = |priority| json!({
+            "priority": priority,
+            "containers": [{"name": "app", "image": "x", "resources": {"limits": {"example.com/slot": "1"}}}]
+        });
+        for name in ["low-a", "low-b"] {
+            let mut resident = spec(1);
+            resident["nodeName"] = json!("a");
+            api.create_object("", "pods", Some("default"), json!({
+                "metadata": {"name": name, "finalizers": ["example.com/drain"]}, "spec": resident
+            })).unwrap();
+        }
+        let nomination = |name| s(&get_pod(&api, name).unwrap(), "/status/nominatedNodeName").to_owned();
+        for (name, priority) in [("mid-a", 2), ("mid-b", 2), ("high", 3)] {
+            add_pod(&api, name, spec(priority));
+            schedule(&api, "default", name).unwrap();
+            assert_eq!(nomination(name), "a", "{name}");
+            assert_eq!(node_of(&api, name), "");
+        }
+        assert_eq!(events(&api, "Preempted").len(), 2);
+        for name in ["low-a", "low-b"] {
+            assert!(util::is_deleting(&get_pod(&api, name).unwrap()));
+        }
+        // An additional peer cannot double-book the same future capacity.
+        add_pod(&api, "mid-c", spec(2));
+        schedule(&api, "default", "mid-c").unwrap();
+        assert_eq!(nomination("mid-c"), "");
+        schedule(&api, "default", "high").unwrap();
+        assert_eq!(node_of(&api, "high"), "");
+        for name in ["low-a", "low-b"] {
+            api.store().delete(&ObjectKey::new("", "pods", "default", name), None).unwrap();
+        }
+        for name in ["mid-a", "mid-b", "high"] {
+            schedule(&api, "default", name).unwrap();
+        }
+        assert_eq!(node_of(&api, "high"), "a");
+        assert_eq!(["mid-a", "mid-b"].iter().filter(|name| node_of(&api, name) == "a").count(), 1);
+        assert_eq!(events(&api, "Preempted").len(), 2);
+    }
+
+    #[test]
+    fn preemption_does_not_nominate_capacity_held_by_ordinary_deletion() {
+        let api = new_api();
+        let mut worker = node("a");
+        worker["status"]["allocatable"]["example.com/slot"] = json!("1");
+        add_node(&api, worker);
+        let containers = json!([{"name": "app", "image": "x", "resources": {"limits": {"example.com/slot": "1"}}}]);
+        api.create_object("", "pods", Some("default"), json!({
+            "metadata": {"name": "resident", "finalizers": ["example.com/drain"]},
+            "spec": {"nodeName": "a", "containers": containers}
+        })).unwrap();
+        api.delete_named("", "pods", "default", "resident").unwrap();
+        add_pod(&api, "high", json!({"priority": 3, "containers": containers}));
+        schedule(&api, "default", "high").unwrap();
+        let high = get_pod(&api, "high").unwrap();
+        assert_eq!(s(&high, "/status/nominatedNodeName"), "");
+        assert_eq!(node_of(&api, "high"), "");
+        assert!(events(&api, "Preempted").is_empty());
     }
 
     #[test]
