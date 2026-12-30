@@ -378,6 +378,10 @@ class RegressionReview(unittest.TestCase):
             self.assertEqual(rows[i]["state"], "candidate" if i == 1112 else "fixture")
             self.assertIn("embedded NodePublish", rows[i]["reason"])
             self.assertEqual(rows[i]["assessed"], "blocked")
+        self.assertEqual(rows[831]["assessed"], "failed")
+        self.assertEqual(rows[831]["state"], "candidate")
+        self.assertEqual(rows[831]["pass_config"], "B-scale")
+        self.assertEqual(rows[831]["pass_revision"], "23086f62")
         self.assertIn("1000", rows[831]["reason"])
         for i in (1177, 2328, 2391):
             self.assertEqual(rows[i]["state"], "candidate")

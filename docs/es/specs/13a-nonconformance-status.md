@@ -6390,24 +6390,43 @@ y selección de clase predeterminada.
 | 190, 223 | Posteriores a 1.33.13. El [adaptador de prueba](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/framework/autoscaling/autoscaling_utils.go#L874) desactiva la verificación TLS. Conservar el [transporte verificado](../../../src/kube/aggregator.rs) y exigir un entorno de confianza. El 223 también necesita aceptar el mínimo cero y recuperarse desde cero. Todos los informes de estos dos y 550–552 fueron indeterminados. |
 | 1530–1532 | Ambas versiones limitan [el grupo](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/volume_provisioning.go#L333-L397) a cinco proveedores. La muestra registró 22, 22 y 23 omisiones explícitas, respectivamente. La selección local asignó la clase solo a la solicitud pendiente apta. Exigir un proveedor admitido y una clase dinámica funcional para las pruebas oficiales. |
 
+### Recolección de Pods terminados a escala
+
+Ambas versiones [crean 1.000 Pods y exigen que queden 100](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/pod_gc.go#L35-L109).
+Las 159 entradas históricas de 831 carecían de resultado. En
+`25422ea4` quedaron los 1.000. Solo para S04, iniciar un clúster
+B-scale vacío con `SPEC12_BUNDLED_OPTIONS=--terminated-pod-gc-threshold=100`.
+Verificar el argumento del servidor y excluir otras cargas terminadas
+porque el umbral se aplica a todos los espacios de nombres en conjunto.
+
+En `23086f62` dos observadores coincidieron en los 3.000 eventos. La primera
+eliminación ocurrió 20,003 s tras el primer fallo. El recolector eliminó
+900 Pods en 83,770 s. Una consulta independiente en RV 3125 identificó los
+100 Pods Failed que después eliminó la limpieza del espacio de nombres.
+El límite superior del p95 de creación y actualización fue de 2,5 ms.
+El RSS máximo observado del servidor fue de 54,85 MiB. Ninguna máquina
+registró OOM. Solo se ejecutó 831 en tres máquinas Fedora nuevas con crun,
+semilla 137003 y un trabajador. Pasaron la comprobación en vivo, JUnit
+estricto y el desmontaje. SHA-256 del informe
+`6476731a1a886b6510514c70f30059ef2bb141c60d8fbae5ee2df4e7f3c11aa8`.
+
 ### Punto de control
 
-**1.377 candidatos de litek8s, 28 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
-De los 629 éxitos de la campaña, 113 coinciden con los 861
+**1.378 candidatos de litek8s, 27 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+De los 630 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 410 tienen éxitos nuevos y 1.367 una decisión de alcance.
+casos iniciales, 411 tienen éxitos nuevos y 1.366 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
-| Integrada | 1.063 | 125 | 1.188 |
+| Integrada | 1.064 | 124 | 1.188 |
 | Ampliada | 314 | 42 | 356 |
-| Subtotal planificado | 1.377 | 167 | 1.544 |
+| Subtotal planificado | 1.378 | 166 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
-De los 1.219 casos reabiertos, diez pasaron con el proxy externo y
-veinte con el auxiliar CSI. Sigue en revisión uno de los 31 fallos P0.
-Los 23 casos B18 previamente abiertos cuentan ahora con éxitos
-integrados verificados en `300eaf6d`.
+De los 1.219 casos reabiertos, 31 tienen nuevos éxitos (1 B-scale, 20 E-mock-hook, 10 E-proxy-137).
+Sigue en revisión uno de los 31 fallos P0. Los 23 casos B18 previamente
+abiertos cuentan con éxitos integrados verificados en `300eaf6d`.
 
-**Siguiente lote.** Verificar la limpieza de instantáneas en 1221 y 1222. Repetir 1192 y 1193 en la compilación final.
+**Siguiente lote.** Comprobar los montajes CSI sin etiqueta en 1137. Repetir 1192 y 1193 en la compilación final.

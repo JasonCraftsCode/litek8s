@@ -5979,23 +5979,41 @@ node metrics, autoscaler inputs and default class selection.
 | 190, 223 | New since 1.33.13. The [adapter fixture](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/framework/autoscaling/autoscaling_utils.go#L874) disables TLS verification. Preserve [verified transport](../../src/kube/aggregator.rs) and require a trusted fixture. Case 223 also needs zero as an accepted minimum and recovery from zero. All reports for these two and 550–552 were unspecified. |
 | 1530–1532 | Both pins restrict [the enclosing group](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/volume_provisioning.go#L333-L397) to five providers. The sample recorded 22, 22 and 23 explicit skips respectively. Local default selection assigned only the eligible pending claim. Require an eligible provider and working dynamic class for the upstream tests. |
 
+### Terminated Pod collection at scale
+
+Both pins [create 1,000 Pods and require 100 survivors](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/pod_gc.go#L35-L109).
+All 159 historical entries for 831 were unspecified. The run on
+`25422ea4` retained all 1,000. For S04 alone, start an empty B-scale
+cluster with `SPEC12_BUNDLED_OPTIONS=--terminated-pod-gc-threshold=100`.
+Check the server argument and exclude other terminal workloads because
+the threshold applies across namespaces.
+
+On `23086f62` two watches agreed on all 3,000 events. The first deletion
+came 20.003 s after the first failure. GC removed 900 Pods over 83.770 s.
+An independent list at RV 3125 identified the exact 100 Failed Pods later
+removed by namespace cleanup. Create and update p95 bounds were 2.5 ms
+or less. Server RSS peaked at 54.85 MiB in samples. No guest reported OOM.
+Only 831 ran on three fresh Fedora crun guests with seed 137003 and one
+worker. The live check, strict JUnit and teardown passed. Report SHA-256
+`6476731a1a886b6510514c70f30059ef2bb141c60d8fbae5ee2df4e7f3c11aa8`.
+
 ### Checkpoint
 
-**1,377 litek8s candidates, 28 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
-Of 629 campaign passes, 113 overlap the 861 credited
+**1,378 litek8s candidates, 27 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
+Of 630 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 410 have new passes and 1,367 have scope decisions.
+1,777 cases, 411 have new passes and 1,366 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
-| Bundled | 1,063 | 125 | 1,188 |
+| Bundled | 1,064 | 124 | 1,188 |
 | Extended | 314 | 42 | 356 |
-| Planned subtotal | 1,377 | 167 | 1,544 |
+| Planned subtotal | 1,378 | 166 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-Of 1,219 reopened cases, ten passed with the external proxy and twenty
-with the CSI helper. One of 31 P0 failures remains under review. All 23
-previously open B18 cases now have verified bundled passes on `300eaf6d`.
+Of 1,219 reopened cases, 31 have new passes (1 B-scale, 20 E-mock-hook, 10 E-proxy-137).
+One of 31 P0 failures remains under review. All 23 previously open B18
+cases have verified bundled passes on `300eaf6d`.
 
-**Next batch.** Check snapshot cleanup in 1221 and 1222. Repeat 1192 and 1193 on the release build.
+**Next batch.** Check unlabeled CSI mounts in 1137. Repeat 1192 and 1193 on the release build.
