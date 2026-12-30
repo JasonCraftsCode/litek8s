@@ -54,6 +54,19 @@ class DeploymentTests(unittest.TestCase):
         for i in (1182, 1183, 1184, 1186):
             self.assertIn("external resizer", rows[i]["extensions"])
 
+    def test_blank_local_filesystems_require_device_preparation(self):
+        rows = self.query("--ids", "2608,2609,2610,2611,2612,2613,2614,2615,2616")
+        for i in range(2609, 2616):
+            row = rows[i]
+            self.assertIn("blockfswithoutformat", row["spec"])
+            self.assertEqual(row["profile"], "bundled")
+            self.assertEqual(row["assessed_outcome"], "failed")
+            self.assertEqual(row["setup"], "feature")
+            self.assertIn("blank", row["setup_note"])
+            self.assertIn("disposable loop device", row["setup_note"])
+        for i in (2608, 2616):
+            self.assertEqual(rows[i]["setup"], "bundled")
+
     def test_restart_readback_and_csi_cleanup_require_different_workers(self):
         groups = ("2093,2130,2167,2204,2241,2317", "1552,1553,1554")
         rows = self.query("--ids", ",".join(groups) + ",2092,2564")

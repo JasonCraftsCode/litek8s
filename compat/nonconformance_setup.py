@@ -191,6 +191,11 @@ def requirements(row):
         return "extension", "Image credential provider", "Configure the node credential executable and a private registry."
     if i in (1073, 1074):
         return "feature", "NFS server and node clients", "Requires NFS mount support and a controlled server outage."
+    if 2609 <= i <= 2615:
+        return ("feature", "Local PV filesystem preparation",
+                "Requires native formatting and mounting of a blank, explicitly assigned disposable loop device. "
+                "A prepared directory or preformatted filesystem exercises a different case. "
+                "Verify reuse without reformatting and unmount after the last consumer.")
     if i in (99, 468):
         return "fixture", "kube-proxy", "Requires an independently managed proxy with the specified restart controls."
     if i in (100, 294, 296, 467):
