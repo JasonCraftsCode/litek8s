@@ -7,6 +7,13 @@ import nonconformance_review as review
 
 
 class RegressionReview(unittest.TestCase):
+    def test_local_affinity_transition_requires_ingress_local_choices(self):
+        rows = review.review()
+        self.assertIn("Local traffic policy", rows[339]["spec"])
+        self.assertIn("multiple Ready backends on the ingress node", rows[339]["requirement"])
+        self.assertIn("Cluster traffic policy", rows[338]["spec"])
+        self.assertNotIn("on the ingress node", rows[338]["requirement"])
+
     def test_direct_port_forward_fixture_limits_the_read_assertion(self):
         rows = review.review()
         direct = [row for row in rows if row["spec"].endswith("should support forwarding over websockets")]
