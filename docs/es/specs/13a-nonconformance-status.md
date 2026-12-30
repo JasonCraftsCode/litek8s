@@ -78,33 +78,41 @@ seleccionadas durante una simulación.
 ### Revisar exclusiones anteriores
 
 La [cola de revisión](../../../compat/nonconformance-revisit-v1.37.3.csv)
-incluye los 1.396 ID originales y el 327. Use
-`python3 compat/nonconformance_review.py --revisit --csv` para ver los
-pendientes en orden. Añada `--state candidate` para ver solo los éxitos
-posteriores de esta cola. Una selección vacía devuelve un código distinto
-de cero. La cola conserva el alcance anterior y no cambia la selección
-real ni el resultado. Mantenga aparte los 23 casos sin verificar de B18.
+reabre 1.218 de los 1.396 ID originales y el caso 327. Los otros 178
+requieren confirmación antes de aceptar su exclusión. La columna
+`review_state` distingue el trabajo activo de las confirmaciones y los
+éxitos posteriores. `prior_scope` conserva el motivo de la revisión.
 
-Empiece por los 31 fallos P0 de la tabla. Después revise 148 casos de
-entornos locales, 329 de capacidades pendientes, 565 de proveedores
-incluido OpenStack local, 60 comparaciones de componentes, 86 funciones
-opcionales y 178 exclusiones probables. El primer grupo ya incluye 11 de
-los 340 casos de capacidades. Use entornos locales aislados. Registre los
-controles equivalentes por separado. Para incluir un ID en la regresión,
-verifique la selección exacta de Kubernetes, las aserciones en una
-ejecución real de litek8s y la limpieza.
+```sh
+python3 compat/nonconformance_review.py --revisit --csv
+python3 compat/nonconformance_review.py --revisit confirm --csv
+python3 compat/nonconformance_review.py --revisit all --state candidate --csv
+```
+
+El primer comando devuelve los casos activos en orden. El segundo
+selecciona solo las confirmaciones pendientes y el tercero los éxitos
+posteriores de ambas colas. Una selección vacía devuelve un código
+distinto de cero. Esta revisión no modifica la selección de pruebas.
+
+Tras los 31 fallos P0, priorice NodePort UDP, NFS nativo, volúmenes
+locales y cambios de recursos de Pods. Los 340 casos de capacidades
+incluyen 11 del grupo inicial. Prepare entornos locales aislados para
+Windows, SELinux, CSI, reinicios, 327, OpenStack y CoreDNS. Investigue
+después los demás proveedores y las funciones opcionales. Registre los
+controles equivalentes por separado. Para acreditar un éxito verifique
+la selección exacta, las aserciones de Kubernetes en litek8s y la limpieza.
 
 | ID P0 | Primera decisión o requisito |
 | --- | --- |
-| 1011 | Conservar la reserva del dispositivo durante la limpieza tras el borrado forzado, la sustitución con el mismo nombre y el reinicio. |
-| 2609–2615 | Usar discos vacíos desechables asignados. Verificar remontaje, datos y grupo propietario. Rechazar dispositivos ocupados o dudosos y separar el modo de bloque sin formato. |
 | 303, 308 | Probar el [reenvío externo](../kubernetes-integrations.md#reenvío-externo-de-tráfico-de-services). Observar tráfico UDP continuo por NodePort al cambiar el puerto de destino y sustituir el servidor. |
 | 448 | Comprobar la política Local de TCP del proxy externo con un destino en terminación. Conservar el acceso entre nodos de S11 en el modo integrado. |
+| 1123, 1124, 1212, 1213 | El simulador integrado registra llamadas sin montar. Conservar la comprobación del montaje. Exigir publicación real, evidencia del GID y ambas secuencias de reintento de preparación. |
+| 1011 | Conservar la reserva del dispositivo durante la limpieza tras el borrado forzado, la sustitución con el mismo nombre y el reinicio. |
+| 2609–2615 | Usar discos vacíos desechables asignados. Verificar remontaje, datos y grupo propietario. Rechazar dispositivos ocupados o dudosos y separar el modo de bloque sin formato. |
 | 1176, 1178, 1180, 1181 | Conservar nombres únicos frente a escrituras tardías de estado. Comparar el ciclo de vida por UID aparte de las búsquedas por nombre de Kubernetes. |
 | 429, 549, 559 | Distinguir la recuperación de cadenas de kubelet, el complemento de credenciales y la inspección del espacio de montajes de kubelet de los controles del agente integrado. |
 | 911, 932 | Exigir espacios de nombres de usuario reales y asignaciones distintas en el host antes de probar el Pod restringido. |
 | 172, 179, 189 | Verificar la compatibilidad con la propiedad opcional de archivos proyectados para certificados, tokens y paquetes de confianza. |
-| 1123, 1124, 1212, 1213 | El simulador integrado registra llamadas sin montar. Conservar la comprobación del montaje. Exigir publicación real, evidencia del GID y ambas secuencias de reintento de preparación. |
 | 924–926, 1136 | Verificar SELinux en modo obligatorio y las etiquetas del nodo. Separar el reetiquetado de emptyDir de las opciones de montaje CSI. |
 
 Los 159 informes archivados de Kubernetes incluyen 44 éxitos para cada
@@ -5324,7 +5332,7 @@ El SHA-256 del proceso auxiliar independiente fue
 
 ### Punto de control
 
-**1.324 candidatos distintos de litek8s, 1.397 exclusiones y 23 casos abiertos.**
+**1.324 candidatos de litek8s, 1.219 revisiones activas, 178 exclusiones pendientes de confirmación y 23 casos B18 sin verificar.**
 De los 576 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
 casos iniciales, 357 tienen éxitos nuevos y 1.397 una decisión de alcance.
@@ -5337,4 +5345,7 @@ Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 | Subtotal planificado | 1.324 | 220 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
-La **siguiente ejecución** requiere verificación independiente de los 23 casos pendientes de B18.
+**Siguiente lote.** Verificar 303, 308 y 448 con kube-proxy externo.
+Conservar los fallos del proxy integrado. Seguir con CSI 1123, 1124,
+1212 y 1213, DRA 1011 y volúmenes locales 2609–2615. La reapertura
+no aporta éxitos. Los 23 casos B18 quedan fuera de ambas colas.

@@ -71,32 +71,41 @@ property. Ginkgo also marks selected tests as passed during a dry run.
 ### Reconsider previous exclusions
 
 The [review queue](../../compat/nonconformance-revisit-v1.37.3.csv)
-covers the original 1,396 IDs plus 327. Use
-`python3 compat/nonconformance_review.py --revisit --csv` for outstanding
-work in order. Add `--state candidate` to see only later passes from this
-queue. An empty selection exits nonzero. The queue preserves the prior
-scope. It changes neither the live selection nor the verdict. Keep the
-23 unverified B18 cases separate.
+reopens 1,218 of the original 1,396 IDs plus case 327. The other 178
+need confirmation before accepting their exclusion. The `review_state`
+column distinguishes active work, confirmations and later passes.
+`prior_scope` preserves the original category.
 
-Start with the 31 P0 failures below. Then review 148 local fixture cases,
-329 remaining capability cases, 565 provider cases including local
-OpenStack, 60 component comparisons, 86 opt-in checks and 178 likely
-exclusions. The first group already includes 11 of the 340 capability
-cases. Use isolated local environments. Record equivalent controls
-separately. Require exact upstream selection, live assertions on litek8s
-and verified cleanup before moving an ID to the regression set.
+```sh
+python3 compat/nonconformance_review.py --revisit --csv
+python3 compat/nonconformance_review.py --revisit confirm --csv
+python3 compat/nonconformance_review.py --revisit all --state candidate --csv
+```
+
+The first command returns active cases in order. The second selects
+only pending confirmations and the third selects later passes from
+both queues. An empty selection exits nonzero. The queue does not
+change the live test selection.
+
+After the 31 P0 failures, prioritize UDP NodePort, native NFS, local
+volumes and Pod resizing. The 340 capability cases include 11 in the
+first group. Qualify isolated local fixtures for Windows, SELinux, CSI,
+restarts, 327, OpenStack and CoreDNS. Then investigate the remaining
+providers and opt-in features. Keep equivalent controls separate. Require
+exact selection, live upstream assertions on litek8s and verified cleanup
+before crediting a pass.
 
 | P0 IDs | First decision or prerequisite |
 | --- | --- |
-| 1011 | Preserve ownership during device cleanup across forced deletion, same-name replacement and restart. |
-| 2609–2615 | Use assigned disposable blank disks. Check remount, data and group ownership. Reject busy or ambiguous devices and keep raw block mode separate. |
 | 303, 308 | Try [external forwarding](../kubernetes-integrations.md#external-service-forwarding). Observe continuous UDP NodePort traffic through a target port change and backend replacement. |
 | 448 | Check the external proxy's TCP Local policy with a terminating endpoint. Preserve bundled S11 peer access. |
+| 1123, 1124, 1212, 1213 | The embedded mock records calls without a mount. Preserve the mount check. Require real publication, GID evidence and both stage retry sequences. |
+| 1011 | Preserve ownership during device cleanup across forced deletion, same-name replacement and restart. |
+| 2609–2615 | Use assigned disposable blank disks. Check remount, data and group ownership. Reject busy or ambiguous devices and keep raw block mode separate. |
 | 1176, 1178, 1180, 1181 | Keep unique attachment names for late status writes. Compare lifecycle by UID separately from upstream name lookups. |
 | 429, 549, 559 | Distinguish kubelet chain recovery, a node credential plugin and kubelet mount namespace inspection from the integrated agent's controls. |
 | 911, 932 | Require real user namespaces and distinct host mappings before attempting the restricted Pod case. |
 | 172, 179, 189 | Establish support for optional projected file ownership across certificates, tokens and trust bundles. |
-| 1123, 1124, 1212, 1213 | The embedded mock records calls without a mount. Preserve the mount check. Require real publication, GID evidence and both stage retry sequences. |
 | 924–926, 1136 | Verify enforcing SELinux and observed labels on the worker, then separate emptyDir relabeling from CSI mount options. |
 
 The 159 archived Kubernetes reports include 44 passes apiece for 303,
@@ -4990,7 +4999,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 
 ### Checkpoint
 
-**1,324 distinct litek8s candidates, 1,397 exclusions and 23 open cases.**
+**1,324 litek8s candidates, 1,219 active reviews, 178 exclusions awaiting confirmation and 23 unverified B18 cases.**
 Of 576 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
 1,777 cases, 357 have new passes and 1,397 have scope decisions.
@@ -5003,4 +5012,7 @@ These figures span revisions. No full sweep ran.
 | Planned subtotal | 1,324 | 220 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-**Next run** requires separate verification of the 23 open B18 cases.
+**Next batch.** Verify 303, 308 and 448 with external kube-proxy.
+Keep the bundled proxy failures on record. Continue with CSI 1123,
+1124, 1212 and 1213, DRA 1011 and local volumes 2609–2615. Reopening
+adds zero passes. The 23 B18 cases remain outside both queues.

@@ -1,15 +1,35 @@
 """The review must not turn filtered CI entries or exclusions into passes."""
 
+import csv
 import hashlib
 from pathlib import Path
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 import nonconformance_review as review
 
 
 class RegressionReview(unittest.TestCase):
+    def test_revisit_cli_separates_reopened_work_and_confirmations(self):
+        def export(*args):
+            output = StringIO()
+            with patch("sys.argv", ["review", "--revisit", *args, "--csv"]), redirect_stdout(output):
+                review.main()
+            return {row["id"]: row["review_state"] for row in csv.DictReader(StringIO(output.getvalue()))}
+
+        active = export()
+        confirm = export("confirm")
+        self.assertEqual(set(active.values()), {"active"})
+        self.assertEqual(set(confirm.values()), {"confirm"})
+        self.assertTrue(active.keys().isdisjoint(confirm))
+        self.assertEqual(active | confirm, export("all"))
+        self.assertEqual(set(active) | set(confirm),
+                         {str(row["id"]) for row in review.review() if row["state"] in review.EXCLUSIONS})
+
     def test_revisit_queue_preserves_original_scope_and_live_evidence(self):
         rows = review.review()
         queue = review.revisit(review.read("revisit"), rows)
@@ -18,7 +38,12 @@ class RegressionReview(unittest.TestCase):
         self.assertEqual(sum(r["phase"] == "P0 failures" for r in queue), 31)
         self.assertEqual(sum(r["prior_scope"] == "capability" for r in queue), 340)
         self.assertEqual(sum(r["phase"] == "Confirm exclusions" for r in queue), 178)
-        self.assertEqual([r["id"] for r in queue[:11]], [1011, *range(2609, 2616), 303, 308, 448])
+        self.assertEqual([r["id"] for r in queue[:15]],
+                         [303, 308, 448, 1123, 1124, 1212, 1213, 1011, *range(2609, 2616)])
+        self.assertEqual(sum(r["queue"] == "active" for r in queue), 1219)
+        self.assertEqual(sum(r["queue"] == "confirm" for r in queue), 178)
+        self.assertEqual([r["id"] for r in queue if r["queue"] == "active" and r["prior_scope"] == "pattern"],
+                         [1176, 1178, 1180, 1181, 1179])
         self.assertIn(327, {r["id"] for r in queue if r["phase"] == "Local fixtures"})
         for row in queue:
             self.assertEqual({k: row[k] for k in rows[row["id"]]}, rows[row["id"]])
@@ -28,11 +53,13 @@ class RegressionReview(unittest.TestCase):
                 dict(id=1, state="fixture", pass_revision=""),
                 dict(id=2, state="open", pass_revision=""),
                 dict(id=3, state="candidate", pass_revision="")]
-        group = dict(phase="Local fixtures", action="Pilot local fixture", area="CSI",
+        group = dict(queue="active", phase="Local fixtures", action="Pilot local fixture", area="CSI",
                      prior_scope="fixture", ids="0,1")
-        self.assertEqual([r["id"] for r in review.revisit([group], rows)], [0, 1])
+        joined = review.revisit([group], rows)
+        self.assertEqual([(r["id"], r["review_state"]) for r in joined], [(0, "credited"), (1, "active")])
         for changes in (dict(ids="0"), dict(ids="1,1"), dict(ids="1,2"), dict(ids="1,3"),
-                        dict(ids="1,4"), dict(prior_scope="component"), dict(area="")):
+                        dict(ids="1,4"), dict(prior_scope="component"), dict(area=""),
+                        dict(queue="confirm"), dict(queue="other")):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 review.revisit([dict(group, **changes)], rows)
 
