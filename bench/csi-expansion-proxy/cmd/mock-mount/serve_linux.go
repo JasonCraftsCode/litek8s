@@ -72,6 +72,30 @@ func detachVolume(source, target string) error {
 
 var mockName = regexp.MustCompile(`^csi-mock-[a-z0-9][a-z0-9.-]*$`)
 
+// An isolated tmpfs lets the kernel apply real context mounts. Never
+// forward arbitrary mount options from a test PV to the guest kernel.
+var fileContext = regexp.MustCompile(`^context="system_u:object_r:container_file_t:s0(:c[0-9]+(,c[0-9]+)*)?"$`)
+
+func stageVolume(source string, flags []string) error {
+	data := "size=16m,mode=0777"
+	mode := uintptr(syscall.MS_NOSUID | syscall.MS_NODEV)
+	labeled := false
+	for _, flag := range flags {
+		switch {
+		case flag == "noexec":
+			mode |= syscall.MS_NOEXEC
+		case flag == "noatime":
+			mode |= syscall.MS_NOATIME
+		case !labeled && fileContext.MatchString(flag):
+			data += "," + flag
+			labeled = true
+		default:
+			return fmt.Errorf("unsupported fixture mount flag %q", flag)
+		}
+	}
+	return syscall.Mount("tmpfs", source, "tmpfs", mode, data)
+}
+
 func main() {
 	syscall.Umask(0077)
 	if len(os.Args) != 2 || !mockName.MatchString(os.Args[1]) {
@@ -96,6 +120,10 @@ func main() {
 		log.Fatal(err)
 	}
 	f := mockmount.New(os.Args[1], source, bindVolume, detachVolume)
+	if os.Getenv("SPEC13A_SELINUX_TMPFS") == "1" {
+		f.Stage = stageVolume
+		f.Unstage = func(source string) error { return syscall.Unmount(source, 0) }
+	}
 	listener, err := net.Listen("unix", filepath.Join(dir, "csi.sock"))
 	if err != nil {
 		log.Fatal(err)

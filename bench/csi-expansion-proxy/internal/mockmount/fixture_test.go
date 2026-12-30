@@ -81,14 +81,14 @@ func TestOnlyMockPodFilesystemTargets(t *testing.T) {
 func TestFailedDetachKeepsThePublication(t *testing.T) {
 	const target = "/var/lib/kubelet/pods/pod-1/volumes/kubernetes.io~csi/pvc-test/mount"
 	f := New("csi-mock-test", "/data", nil, func(string, string) error { return fmt.Errorf("busy") })
-	f.target, f.volume, f.staged = target, "volume1", true
+	f.targets, f.volume, f.staged = map[string]bool{target: true}, "volume1", true
 	forward := func() error { t.Fatal("upstream must not remove a still mounted publication"); return nil }
 	req, err := proto.Marshal(&csi.NodeUnpublishVolumeRequest{VolumeId: f.volume, TargetPath: target})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Handle(context.Background(), "/csi.v1.Node/NodeUnpublishVolume", req, forward); status.Code(err) != codes.Internal || f.target != target {
-		t.Fatalf("expected failed detach to keep the mount: %v %s", err, f.target)
+	if err := f.Handle(context.Background(), "/csi.v1.Node/NodeUnpublishVolume", req, forward); status.Code(err) != codes.Internal || !f.targets[target] {
+		t.Fatalf("expected failed detach to keep the mount: %v %v", err, f.targets)
 	}
 }
 
