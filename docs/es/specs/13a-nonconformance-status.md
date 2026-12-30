@@ -4678,7 +4678,7 @@ El SHA-256 del proceso auxiliar independiente fue
 | PGO c0972547 | `/var/tmp/lk13a-c0972547.7Kj0KwXY/CONTENTS.sha256` | `043a945b6ac0c80ac8f9c9d9b0eba585c919ee5e85986187c16ce3e36b36cfa5` |
 | 1290 de069611 | `/var/tmp/lk-1290.asb4FmdL/CONTENTS.sha256` | `451285b57d9d95d50afe4532a64385db1cc41672d33f196ef6a9e69882380d0f` |
 
-### Punto de control
+### Vigésimo quinto punto de control
 
 **1.279 candidatos distintos de litek8s, 1.397 exclusiones y 68 casos abiertos.**
 De los 531 éxitos de la campaña, 113 coinciden con los 861
@@ -4693,5 +4693,140 @@ Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 | Subtotal planificado | 1.279 | 265 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
-La **siguiente ejecución** comprueba el historial de Jobs, la sobrecarga de
-RuntimeClass, el desalojo por prioridad y la asignación de dispositivos.
+## 2026-12-30 · Ciclo de vida del almacenamiento y planificación
+
+Estos diagnósticos de v1.37.3 usaron la semilla 137003 y un solo
+proceso de prueba en máquinas aisladas de Fedora. Los pares de códigos
+de salida corresponden al ejecutor y al verificador en vivo.
+
+### PVC Unused con montajes reales
+
+Tras `202639bf`, los casos 1113 y 1116–1119 pasaron en `5ae348ce`
+con salidas 0 / 0 y la política temporal de propagación. Cubrieron
+consumidores en ejecución y terminados, referencias múltiples,
+eliminación y reutilización. Los seis consumidores llegaron a Running
+con montajes visibles en los nodos y llamadas de publicación y retirada
+que coincidieron con los UID de Pod. La muestra adicional del espacio
+de nombres del contenedor no captó el Pod de corta duración.
+
+El espejo no tenía pause:3.10.2. El resumen de la imagen alternativa
+coincidió con el índice fijado. Cinco sockets inactivos provocaron el
+código 1 en los primeros controles y el proceso global. La retirada
+protegida, los mismos controles en las tres máquinas y el desmontaje
+tuvieron éxito.
+
+Los casos 1114 y 1115 pasaron por separado en la misma revisión sin
+la política, con salidas 0 / 0. La solicitud enlazada sin referencias
+indicó Unused=True. Un Pod Pending sin asignar cambió el valor a False
+y su eliminación restauró True. En ninguno de los dos casos hubo conexión,
+preparación ni publicación de volumen. Dos sockets inactivos provocaron
+el código 1 del control inicial y del proceso global. La retirada protegida,
+los controles finales y el desmontaje tuvieron éxito.
+
+### Sobrecarga de RuntimeClass en un recurso manual
+
+El caso 1092 pasó en `6e1784d6` con salidas 0 / 0 tras corregir la
+actualización de estado de Node en `90c1ce66` y el latido en
+`6e1784d6`. La actualización con versión cero anunció 1.000 unidades
+de example.com/beardsecond en la versión 191. La cantidad asignable
+se actualizó en la 199. El consumidor de 700 unidades se ejecutó.
+Una solicitud de 200 con una sobrecarga de 250 quedó en Pending por
+falta de unidades de ese recurso.
+
+El primer control del entorno y el proceso global devolvieron 1.
+La cantidad asignable todavía mostraba 1k justo después de retirar la
+capacidad. Ambos campos quedaron limpios en el siguiente latido, versión
+261. Desaparecieron RuntimeClass, Pods y eventos. Comprobar ambos campos
+tras la convergencia en ejecuciones posteriores.
+
+### Consumidores de DRA en containerd
+
+Los siete casos de E61 pasaron en `5ae348ce` con salidas 0 / 0.
+Se verificaron 21 configuraciones OCI en 11 Pods de prueba. Los avisos
+transitorios de planificación se resolvieron sin intervención.
+Se retiraron las siete solicitudes, nueve segmentos, sockets de los
+complementos y archivos CDI.
+
+| ID | Comportamiento verificado |
+| --- | --- |
+| 1027, 1035 | Parámetros de clase y solicitud y solicitud externa simple. |
+| 1029, 1030 | Una solicitud compartida entre nueve contenedores y tres reservas simultáneas de Pods. |
+| 1031, 1046 | Contenedores de inicio con solicitudes en el Pod y externas. |
+| 1032 | Una solicitud en el Pod compartida entre tres contenedores. |
+
+### Historial de fallos de CronJob
+
+El caso 89 pasó en `c0972547` con salidas 0 / 0 en 112,072 segundos.
+A las 01:27 y 01:28 UTC los contenedores de los Pods con OnFailure
+salieron con código 1 y se reiniciaron una vez. Ambos Jobs registraron
+FailureTarget y después Failed con BackoffLimitExceeded pese a tener
+cero Pods fallidos. El primer Pod desapareció antes de que su Job
+llegara a Failed. El primer Job desapareció tras fallar el segundo.
+Quedó un único Job fallido hasta retirar el CronJob. El inventario
+final coincidió con el inicial.
+
+### Límites CSI durante la planificación
+
+Los casos 1206–1208 pasaron en `79e60181` tras `b313fd42` con
+salidas 0 / 0. El simulador desplegado usó la política temporal de
+propagación. Los tres competidores recibieron el rechazo esperado
+por cantidad de volúmenes mientras el controlador estaba al límite.
+
+| ID | Límite | Ocupantes | Competidor tras liberarse una plaza |
+| --- | --- | --- | --- |
+| 1206 | 1 | Persistente | Efímero, conectado sin publicación |
+| 1207 | 1 | Efímero | Persistente, conectado sin publicación |
+| 1208 | 2 | Dos persistentes | Se ejecutó y después se retiró la publicación |
+
+El control adicional devolvió 1 en los tres casos. Exigía que cada
+competidor siguiera sin asignar durante toda la limpieza. La primera
+discrepancia apareció en 1207 en la versión 346. La prueba original
+termina al comprobar la condición de límite de volúmenes. Cuando
+se libera una plaza es correcto volver a planificar. Conservar el
+resultado del control excesivo y comprobar el rechazo solo mientras
+no quede capacidad. Tres sockets inactivos provocaron el fallo inicial
+del entorno. La retirada protegida, los controles finales y el desmontaje
+tuvieron éxito.
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `5ae348ce` | `a4884f40eae9284a08d6a03a9df1750784cf2571` | `6195784f22e04a9a73f2721b9bf5fdde7c9f56122dc9e89e4b50e803f6afb599` |
+| `79e60181` | `b676d62796ac671d3f2da169e0b3e7dbe5fe18e5` | `b91e59cd2fd92a957a3d4524a04ce159b977a5e4c7bf4e9a4e48578e933ac62a` |
+| `6e1784d6` | `912f400ecfa352bf93d222910e6b4716c8c847f0` | `c215d7cc9933ec4f21b3b5ea338a99ce1f02849b903e983d1511a9da9ff399c2` |
+| `c0972547` | `4e3a16e36ce0fda2d51250c9accb0bda7ff07756` | `e6d7a20c0131e9a65a4940590addf5c4c17307a79d3054dde29f3a3f124e512a` |
+| `ffb02fee` | `2f37042aece8a6c29bfb73517c829b90f05df082` | `53d28c1b3ffdc2ed6265e641cba94a11f065de1bb8ca0264702a163449433375` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| MAP 1113,1116,1117,1118,1119 5ae348ce | `/var/tmp/lk-unused.Q3mcuCoa/CONTENTS.sha256` | `54207c11699e8a3851c861da8209ff27fb0fdfb0371002810f0aa0ef0566d8ab` |
+| 1114,1115 5ae348ce | `/var/tmp/lk-pending.tqMqMRpH/CONTENTS.sha256` | `021845ae128a97e5ee4b7f067a3e57e73189cb7a9304fc6e8391ac12c2cb3d15` |
+| 1027,1029,1030,1031,1032,1035,1046 5ae348ce | `/var/tmp/lkdraclaims.DamI1CJd/CONTENTS.sha256` | `d78438d09f037bead0210de0173afdea40fba3bdaadf2517ed0a73e8a2e1b4ff` |
+| MAP 1206,1207,1208 79e60181 | `/var/tmp/lk-limits.KQhqpgRf/CONTENTS.sha256` | `213413078af7536969dfb307c8ab48fa458270e2d93dfbac0f51e53ceb67885e` |
+| PGO ffb02fee | `/var/tmp/lk13a-ffb02fee.uX8yijRo/CONTENTS.sha256` | `38f2c51253d41c0df4df675374c9067339d37870bf9de359a696482987f98db5` |
+| 1092 6e1784d6 | `/var/tmp/lk-over1092.vs3POrli/CONTENTS.sha256` | `7c8472b5fa52cb6974a472e6ab2234b232f6fe884991dbd9004c41a1cbb49240` |
+| 89 c0972547 | `/var/tmp/lk-cron89.H9a10M03/CONTENTS.sha256` | `711d9a3c4309a62ad92e81f4ec6c5be7997f64b67a83616094ebfa69fbd0b40a` |
+
+### Punto de control
+
+**1.298 candidatos distintos de litek8s, 1.397 exclusiones y 49 casos abiertos.**
+De los 550 éxitos de la campaña, 113 coinciden con los 861
+[éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
+casos iniciales, 331 tienen éxitos nuevos y 1.397 una decisión de alcance.
+Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
+
+| Ruta | Con éxito | Sin éxito | Total |
+| --- | ---: | ---: | ---: |
+| Integrada | 1.029 | 169 | 1.198 |
+| Ampliada | 269 | 77 | 346 |
+| Subtotal planificado | 1.298 | 246 | 1.544 |
+| Revisión | 0 | 1.200 | 1.200 |
+
+La **siguiente ejecución** comprueba el desalojo por prioridad, los metadatos
+de dispositivos y la afinidad de LoadBalancer con varios destinos locales.

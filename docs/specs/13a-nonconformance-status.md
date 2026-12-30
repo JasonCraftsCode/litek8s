@@ -4387,7 +4387,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | PGO c0972547 | `/var/tmp/lk13a-c0972547.7Kj0KwXY/CONTENTS.sha256` | `043a945b6ac0c80ac8f9c9d9b0eba585c919ee5e85986187c16ce3e36b36cfa5` |
 | 1290 de069611 | `/var/tmp/lk-1290.asb4FmdL/CONTENTS.sha256` | `451285b57d9d95d50afe4532a64385db1cc41672d33f196ef6a9e69882380d0f` |
 
-### Checkpoint
+### Twenty-fifth checkpoint
 
 **1,279 distinct litek8s candidates, 1,397 exclusions and 68 open cases.**
 Of 531 campaign passes, 113 overlap the 861 credited
@@ -4402,5 +4402,130 @@ These figures span revisions. No full sweep ran.
 | Planned subtotal | 1,279 | 265 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-**Next run** checks Job history, RuntimeClass overhead, priority
-preemption and device allocation.
+## 2026-12-30 · Storage lifecycle and scheduling
+
+These v1.37.3 diagnostics used seed 137003 and one worker on isolated
+Fedora guests. Exit pairs refer to the driver and live checker.
+
+### PVC Unused with real mounts
+
+After `202639bf`, cases 1113 and 1116–1119 passed on `5ae348ce`
+with exits 0 / 0 and the temporary propagation policy. This covered
+Running and terminal consumers, multiple references, deletion and
+reuse. All six consumers reached Running with node-visible mounts
+and publish and unpublish calls matching the Pod UIDs. The additional
+container namespace sample missed the short-lived terminal Pod.
+
+The mirror missed pause:3.10.2. The fallback digest matched the
+pinned index. Five stale sockets caused the initial guest checks and
+wrapper to exit 1. Guarded removal, unchanged checks on all three
+guests and teardown then succeeded.
+
+Cases 1114 and 1115 passed separately on the same revision without
+the policy, exits 0 / 0. The unreferenced bound claim reported
+Unused=True. A Pending unscheduled Pod changed it to False, then
+deletion restored True. Neither case attached, staged or published
+a volume. Two stale sockets caused the first check and wrapper to
+exit 1. Guarded removal, final guest checks and teardown succeeded.
+
+### RuntimeClass overhead on a manual resource
+
+Case 1092 passed on `6e1784d6` with exits 0 / 0 after the Node status
+update fix in `90c1ce66` and the heartbeat fix in `6e1784d6`. The
+version-zero update advertised 1,000 units of example.com/beardsecond
+at resource version 191. Allocatable followed at 199. The 700-unit
+filler ran. A request for 200 plus overhead of 250 remained Pending
+for insufficient units of that resource.
+
+The initial fixture check and wrapper exited 1. Allocatable still
+showed 1k immediately after capacity removal. Both fields were clear
+at the next heartbeat, version 261. RuntimeClass, Pods and events were
+gone. Verify both fields after convergence on subsequent runs.
+
+### DRA consumers on containerd
+
+All seven E61 cases passed on `5ae348ce` with exits 0 / 0.
+The fixture verified 21 OCI configurations in 11 test Pods.
+Transient scheduling warnings resolved without intervention.
+All seven claims, nine slices, plugin sockets and CDI files cleared.
+
+| IDs | Verified behavior |
+| --- | --- |
+| 1027, 1035 | Class and claim parameters and simple external claim. |
+| 1029, 1030 | One claim shared by nine containers and three concurrent Pod reservations. |
+| 1031, 1046 | Init containers with inline and external claims. |
+| 1032 | One inline claim shared by three containers. |
+
+### Failed CronJob history
+
+Case 89 passed on `c0972547` with exits 0 / 0 in 112.072 seconds.
+At 01:27 and 01:28 UTC the OnFailure Pods exited 1 and restarted
+exactly once. Both Jobs recorded FailureTarget then Failed with
+BackoffLimitExceeded despite zero failed Pods. The first Pod
+disappeared before its Job became Failed. The first Job disappeared
+after the second failed. Exactly one failed Job remained until
+CronJob cleanup. Final inventory matched the baseline.
+
+### CSI limits during scheduling
+
+Cases 1206–1208 passed on `79e60181` after `b313fd42` with exits
+0 / 0. The deployed mock used the temporary propagation policy.
+All three competitors received the expected volume-count rejection
+while the driver was full.
+
+| ID | Limit | Occupants | Competitor after a slot opened |
+| --- | --- | --- | --- |
+| 1206 | 1 | Persistent | Ephemeral, attached without publication |
+| 1207 | 1 | Ephemeral | Persistent, attached without publication |
+| 1208 | 2 | Two persistent | Ran, then unpublished |
+
+The supplemental check exited 1 for all three. It required each
+competitor to stay unscheduled throughout cleanup. The first mismatch
+was in 1207 at resource version 346. The upstream check ends at
+the volume limit condition. Once an occupant releases a slot,
+scheduling again is correct. Preserve the overstrict check result
+and verify rejection only while full. Three stale sockets caused
+the initial fixture failure. Guarded removal, final guest checks
+and teardown succeeded.
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `5ae348ce` | `a4884f40eae9284a08d6a03a9df1750784cf2571` | `6195784f22e04a9a73f2721b9bf5fdde7c9f56122dc9e89e4b50e803f6afb599` |
+| `79e60181` | `b676d62796ac671d3f2da169e0b3e7dbe5fe18e5` | `b91e59cd2fd92a957a3d4524a04ce159b977a5e4c7bf4e9a4e48578e933ac62a` |
+| `6e1784d6` | `912f400ecfa352bf93d222910e6b4716c8c847f0` | `c215d7cc9933ec4f21b3b5ea338a99ce1f02849b903e983d1511a9da9ff399c2` |
+| `c0972547` | `4e3a16e36ce0fda2d51250c9accb0bda7ff07756` | `e6d7a20c0131e9a65a4940590addf5c4c17307a79d3054dde29f3a3f124e512a` |
+| `ffb02fee` | `2f37042aece8a6c29bfb73517c829b90f05df082` | `53d28c1b3ffdc2ed6265e641cba94a11f065de1bb8ca0264702a163449433375` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| MAP 1113,1116,1117,1118,1119 5ae348ce | `/var/tmp/lk-unused.Q3mcuCoa/CONTENTS.sha256` | `54207c11699e8a3851c861da8209ff27fb0fdfb0371002810f0aa0ef0566d8ab` |
+| 1114,1115 5ae348ce | `/var/tmp/lk-pending.tqMqMRpH/CONTENTS.sha256` | `021845ae128a97e5ee4b7f067a3e57e73189cb7a9304fc6e8391ac12c2cb3d15` |
+| 1027,1029,1030,1031,1032,1035,1046 5ae348ce | `/var/tmp/lkdraclaims.DamI1CJd/CONTENTS.sha256` | `d78438d09f037bead0210de0173afdea40fba3bdaadf2517ed0a73e8a2e1b4ff` |
+| MAP 1206,1207,1208 79e60181 | `/var/tmp/lk-limits.KQhqpgRf/CONTENTS.sha256` | `213413078af7536969dfb307c8ab48fa458270e2d93dfbac0f51e53ceb67885e` |
+| PGO ffb02fee | `/var/tmp/lk13a-ffb02fee.uX8yijRo/CONTENTS.sha256` | `38f2c51253d41c0df4df675374c9067339d37870bf9de359a696482987f98db5` |
+| 1092 6e1784d6 | `/var/tmp/lk-over1092.vs3POrli/CONTENTS.sha256` | `7c8472b5fa52cb6974a472e6ab2234b232f6fe884991dbd9004c41a1cbb49240` |
+| 89 c0972547 | `/var/tmp/lk-cron89.H9a10M03/CONTENTS.sha256` | `711d9a3c4309a62ad92e81f4ec6c5be7997f64b67a83616094ebfa69fbd0b40a` |
+
+### Checkpoint
+
+**1,298 distinct litek8s candidates, 1,397 exclusions and 49 open cases.**
+Of 550 campaign passes, 113 overlap the 861 credited
+[historical passes](../../compat/NONCONFORMANCE.md). Of the original
+1,777 cases, 331 have new passes and 1,397 have scope decisions.
+These figures span revisions. No full sweep ran.
+
+| Route | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 1,029 | 169 | 1,198 |
+| Extended | 269 | 77 | 346 |
+| Planned subtotal | 1,298 | 246 | 1,544 |
+| Review | 0 | 1,200 | 1,200 |
+
+**Next run** checks preemption, device metadata and LoadBalancer
+affinity with multiple local backends.
