@@ -528,6 +528,40 @@ async fn port_forward_websocket_routes_pairs_and_closes_quiet_streams() -> anyho
     }).await?
 }
 
+#[tokio::test]
+async fn port_forward_websocket_drains_all_chunks_before_close() -> anyhow::Result<()> {
+    use tokio::io::AsyncReadExt;
+
+    // The upstream v4 port-forward client can succeed on the first 10 bytes.
+    // Queue all 100 bytes and EOF, then force the relay to wait for the reader.
+    let open: super::spdy::Opener = Arc::new(|port| Box::pin(async move {
+        assert_eq!(port, 80);
+        let handle = StreamHandle::echo_upper_for_tests();
+        for digit in b'0'..=b'9' {
+            assert!(handle.send(0, Bytes::from(vec![digit; 10])).await);
+        }
+        handle.close_input().await;
+        Ok(handle)
+    }));
+    let (server, mut client) = tokio::io::duplex(16);
+    let mut received = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::try_join!(forward_channels(server, vec![80], open), async {
+            client.read_to_end(&mut received).await?;
+            Ok::<_, anyhow::Error>(())
+        })
+    }).await??;
+
+    let mut expected = vec![0x82, 3, 0, 80, 0, 0x82, 3, 1, 80, 0];
+    for digit in b'0'..=b'9' {
+        expected.extend([0x82, 11, 0]);
+        expected.extend([digit; 10]);
+    }
+    expected.extend([0x88, 2, 3, 232]); // Normal close (1000).
+    assert_eq!(received, expected);
+    Ok(())
+}
+
 #[test]
 fn port_forward_websocket_negotiates_direct_channels_and_prefers_tunnel() {
     assert_eq!(port_protocol(PORT_CHANNELS).unwrap(), PORT_CHANNELS);
