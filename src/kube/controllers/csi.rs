@@ -2420,6 +2420,43 @@ mod tests {
     }
 
     #[test]
+    fn csi_expansion_request_without_a_resizer_preserves_bound_capacity() -> anyhow::Result<()> {
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.test_enable_csi();
+        api.create_object(GROUP, "storageclasses", None, json!({
+            "metadata": {"name": "external"}, "provisioner": "test.csi",
+            "allowVolumeExpansion": true
+        }))?;
+        let (mut claim, mut pv) = claim_and_volume(&api, "ReadWriteOnce")?;
+        claim["spec"]["storageClassName"] = json!("external");
+        pv["spec"]["storageClassName"] = json!("external");
+        let claim = api.update_object("", "persistentvolumeclaims", claim)?;
+        let pv = api.update_object("", "persistentvolumes", pv)?;
+        bind(&api, &claim, pv)?;
+        let get = || api.get_object("", "persistentvolumeclaims", "default", "data").unwrap();
+        let mut bound = get();
+        assert_eq!(bound["status"]["capacity"]["storage"], "1Gi");
+        bound["spec"]["resources"]["requests"]["storage"] = json!("6Gi");
+        api.update_object("", "persistentvolumeclaims", bound)?;
+
+        // Admission accepts the request. Only the external resizer can
+        // initiate expansion or confirm a larger volume.
+        for _ in 0..2 {
+            reconcile_claim(&api, "default", "data", true)?;
+            reconcile_volume(&api, "disk")?;
+            let current = get();
+            assert_eq!(current["spec"]["resources"]["requests"]["storage"], "6Gi");
+            assert_eq!(current["status"]["phase"], "Bound");
+            assert_eq!(current["status"]["capacity"]["storage"], "1Gi");
+            assert!(util::condition(&current, "Resizing").is_none());
+            assert!(util::condition(&current, "FileSystemResizePending").is_none());
+            let pv = api.get_object("", "persistentvolumes", "", "disk").unwrap();
+            assert_eq!(pv["spec"]["capacity"]["storage"], "1Gi");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn reconcile_preserves_resizer_allocation_and_confirmed_capacity() -> anyhow::Result<()> {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
         let (claim, pv) = claim_and_volume(&api, "ReadWriteOnce")?;
