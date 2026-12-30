@@ -6447,6 +6447,35 @@ eliminación. Pasaron las comprobaciones en vivo, JUnit estricto y la
 limpieza. SHA-256 del informe
 `9fb7f23efc681c620daf27e40a28895449f9195bb0fc743e2baafd6575606679`.
 
+### Limpieza de dispositivos ante fallos parciales
+
+El [caso de eliminación forzada](#requisitos-de-dispositivos-y-volúmenes-locales)
+1011 sigue fallando. El UID anterior en el registro del nodo puede
+retrasar un reemplazo local. No impide que otra solicitud obtenga el
+dispositivo en otro nodo. Las [confirmaciones de terminación](../../../src/kube/server.rs)
+también exigen que el UID coincida con un Pod existente. Antes de eliminar
+el Pod hay que persistir el nodo, los UID del Pod y de la solicitud y las
+asignaciones exclusivas. El planificador debe tener en cuenta esas
+asignaciones y el agente debe reenviar las confirmaciones tras reconectar.
+Probar reinicios antes y después de la confirmación con otra solicitud
+en competencia. Conservar el finalizador hasta disponer de esta transferencia.
+
+Dos [pruebas del agente](../../../src/kube/agent/dra/mod.rs) reprodujeron
+fallos independientes durante esta revisión.
+
+- `42bd9d11` excluye de la limpieza los controladores no invocados cuando
+  falla una preparación previa. La prueba de reinicio fallaba por la
+  ausencia del segundo controlador pese a una sola RPC. Las llamadas
+  de resultado incierto siguen necesitando limpieza.
+- `5dd00d8c` continúa la limpieza aunque falte un controlador. La prueba
+  contaba cero llamadas al siguiente. Ahora verifica un fallo de RPC,
+  progreso parcial persistente, retirada de una referencia compartida,
+  reinicio y finalización tras reconectar.
+
+Pasaron los 68 controles locales de Rust. Ninguno añade un éxito de la
+batería original. Retirar las cargas con dispositivos antes de volver
+a una versión anterior.
+
 ### Punto de control
 
 **1.379 candidatos de litek8s, 13 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**

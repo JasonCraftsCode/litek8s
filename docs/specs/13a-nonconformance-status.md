@@ -6030,6 +6030,33 @@ No attachment RPC occurred. Unpublish and unstage succeeded after
 deletion began. Live checks, strict JUnit and cleanup passed.
 Report SHA-256 `9fb7f23efc681c620daf27e40a28895449f9195bb0fc743e2baafd6575606679`.
 
+### Device cleanup under partial failure
+
+The [force-delete case](#device-and-local-volume-prerequisites) 1011
+remains failed. A matching old UID in the node journal can delay a
+replacement on that node. It cannot protect a device from another
+claim scheduled elsewhere. [Pod termination acknowledgements](../../src/kube/server.rs)
+also require the old Pod UID to match a live object. The next design
+must persist the node, Pod UID, claim UID and exclusive allocations before
+deletion, include those allocations in scheduler decisions and replay
+cleanup acknowledgements on reconnect. Test restart on both sides of
+the acknowledgement with a competing claim. Preserve the finalizer
+until this handoff exists.
+
+Two [agent regressions](../../src/kube/agent/dra/mod.rs) reproduced
+independent failures during this review.
+
+- `42bd9d11` excludes uncalled drivers from cleanup after an earlier
+  prepare fails. The restart test previously failed on an unregistered
+  second driver despite only one RPC. Uncertain calls still require cleanup.
+- `5dd00d8c` continues cleanup after an unavailable driver. The test
+  previously counted zero calls to the next driver. It now verifies a
+  failed RPC, durable partial success, removal of a shared reference,
+  restart and eventual completion after reconnection.
+
+All 68 targeted Rust checks passed together. These are local controls.
+Neither adds an upstream pass. Drain device workloads before downgrade.
+
 ### Checkpoint
 
 **1,379 litek8s candidates, 13 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
