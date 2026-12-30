@@ -196,7 +196,7 @@ def requirements(row):
             # empty_dir.go passes nil to createEmptyDirModePod for the default control.
             return "bundled", "", "Check mode 0777 on Linux with emptyDir.mode omitted. Explicit modes require feature support."
         if 2360 <= i <= 2363 or 2423 <= i <= 2426:
-            return ("fixture", "Dedicated NFS export and SELinux worker",
+            return ("fixture", "External NFS provisioner, dedicated export and SELinux worker",
                     "Verify the upstream external provisioner, dedicated RWOP export and node registration. "
                     "Require SSH, a restartable worker, label and protocol checks and real NFS readback.")
         if 1997 <= i <= 2000:

@@ -6810,18 +6810,54 @@ las huellas de JUnit y ambos pilotos interrumpidos.
 | evidence/reports.json | `4699681e4148a5da054cd91a2a919546a1eefcde4ec04b9315949a0d7756f9aa` |
 | SHA256SUMS | `072d7c4975461ac334e383229e5bcba30f4acbda889492e5abc9cbb274be24af` |
 
+### Almacenamiento dedicado en un nodo con SELinux obligatorio
+
+Otro invitado Fedora Cloud 45-1.4 aarch64 verificó 16 casos más. Ejecutó
+el kernel 7.2.11-300.fc45, política dirigida 45.23-1, container-selinux
+2.251.0-1 y policycoreutils 3.11-2 siempre en modo obligatorio. Tenía dos
+CPU, 2 GiB de RAM, sistema Btrfs, datos del agente en ext4, containerd
+2.4.3 con SELinux, runc 1.6.1, crictl 1.29.0 y CNI de puente. Se fijó el
+puerto de transmisión en 127.0.0.1:10010. El primer piloto de dispositivo
+local falló con el puerto aleatorio de la distribución. Consulta el
+[procedimiento de registro](../runtime-integrations.md#registro-de-sistemas-de-archivos-dedicados).
+
+| Casos | Revisión | Evidencia del invitado desechable |
+| --- | --- | --- |
+| 2050–2053 | `7f6be4f1` | El entorno verificó el nuevo archivo de respaldo de 20 MiB, su tamaño, contenido de ceros y ausencia de firmas y montajes antes de formatear solo ese dispositivo como ext4. El agente comprobó el UID del PV, la ruta directa y el UUID. Cuatro dispositivos nuevos reutilizaron el mismo número de bucle. |
+| 2360–2363, 2423–2426 | `e9ac38e9` | El aprovisionador original v4.0.8 creó ocho exportaciones RWOP dedicadas. Se verificaron la versión del montaje TCP (3 o 4.0), la política de archivos predeterminada `nfs_t:s0`, los niveles de los procesos, la lectura y la recuperación externa. Fedora ya permitía el acceso. No se cambiaron etiquetas NFS ni valores booleanos. Se instaló nfs-utils 2.9.2-1.rc1. |
+| 1997–2000 | `1d60f679` | El destino original 2.7 con privilegios creó un LUN desechable por prueba con respaldo en archivo. El administrador del invitado usó iscsi-initiator-utils 6.2.1.12-1 para iniciar sesión por la interfaz de bucle local, registrar el sistema ext2 existente para el controlador ext4, verificar el desmontaje, cerrar la sesión y borrar su registro. La imagen reutilizó un UUID. El agente exigió además el IQN, portal y LUN activos. |
+
+Cada grupo ejecutó las pruebas originales v1.37.3 con semilla 137003,
+un nodo, proveedor local y SSH al agente reiniciable por separado con
+alias `kubelet.service`. Se probaron ambos modos de eliminación y ambas
+transiciones MCS. El reemplazo leyó los 64 bytes originales. El primer
+proceso usó `s0:c0,c1` y el siguiente ese nivel o `s0:c98,c99`. Los
+contextos de montaje de los dispositivos coincidieron con los consumidores.
+NFS conservó su etiqueta. Se comprobaron las paradas del agente, los montajes,
+las etiquetas efectivas y la ausencia final de Pods, PVC, PV, adjuntos,
+entornos aislados y montajes. Los pilotos con compilaciones mixtas no
+recibieron crédito. El [registro de casos](../../../compat/nonconformance-selinux-v1.37.3.csv)
+recoge los hashes JUnit verificados. Son compilaciones de desarrollo.
+
+Los tres casos condicionales de emptyDir aún requieren que el lector
+original vea `/sys/fs/selinux/enforce`. La política del invitado permite
+que `container_t` busque en directorios de tipo `security_t`, pero no que
+lea archivos de ese tipo, como este archivo del kernel. Exponer selinuxfs
+no bastaría para activar la comprobación. La evidencia independiente de
+denegación se mantiene aparte.
+
 ### Punto de control
 
-**1.518 candidatos de litek8s, 31 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
-De los 770 éxitos de la campaña, 113 coinciden con los 861
+**1.534 candidatos de litek8s, 15 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
+De los 786 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 551 tienen éxitos nuevos y 1.226 una decisión de alcance.
+casos iniciales, 567 tienen éxitos nuevos y 1.210 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Casos pendientes al inicio | Casos |
 | --- | ---: |
-| Éxitos nuevos | 551 |
-| Falta el entorno o la plataforma | 655 |
+| Éxitos nuevos | 567 |
+| Falta el entorno o la plataforma | 639 |
 | Capacidad no admitida | 251 |
 | Combinación excluida | 168 |
 | Función opcional desactivada de forma predeterminada | 89 |
@@ -6829,8 +6865,8 @@ Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 | Legado, omisión incondicional o API retirada | 15 |
 | **Total** | **1.777** |
 
-De las 1.226 decisiones de alcance, 1.195 siguen confirmadas. Quedan
-activos los 30 casos de SELinux descritos arriba y el
+De las 1.210 decisiones de alcance, 1.195 siguen confirmadas. Quedan
+activos los 14 casos de SELinux (924–926, 1150–1158, 1168 y 1169) y el
 [1011](#limpieza-de-dispositivos-ante-fallos-parciales), pendiente de que
 una reserva independiente sobreviva a la eliminación forzada.
 
@@ -6843,11 +6879,11 @@ Estas comprobaciones no certifican la versión final.
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.133 | 48 | 1.181 |
-| Ampliada | 385 | 23 | 408 |
-| Subtotal planificado | 1.518 | 71 | 1.589 |
-| Revisión | 0 | 1.155 | 1.155 |
+| Ampliada | 401 | 23 | 424 |
+| Subtotal planificado | 1.534 | 71 | 1.605 |
+| Revisión | 0 | 1.139 | 1.139 |
 
-De los 1.219 casos reabiertos, 171 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 24 E-local-restart).
+De los 1.219 casos reabiertos, 187 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart).
 Siguen en revisión cuatro de los 31 fallos P0. Los 23 casos B18 previamente
 abiertos cuentan con éxitos integrados verificados en `300eaf6d`.
 

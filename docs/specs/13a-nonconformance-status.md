@@ -6373,18 +6373,52 @@ indexes live JUnit hashes and both interrupted pilots.
 | evidence/reports.json | `4699681e4148a5da054cd91a2a919546a1eefcde4ec04b9315949a0d7756f9aa` |
 | SHA256SUMS | `072d7c4975461ac334e383229e5bcba30f4acbda889492e5abc9cbb274be24af` |
 
+### Dedicated storage on an enforcing worker
+
+A separate Fedora Cloud 45-1.4 aarch64 guest verified 16 more cases.
+It ran kernel 7.2.11-300.fc45, targeted policy 45.23-1, container-selinux
+2.251.0-1 and policycoreutils 3.11-2 with enforcement active throughout.
+The guest had two CPUs, 2 GiB RAM, Btrfs system storage, ext4 worker data,
+containerd 2.4.3 with SELinux, runc 1.6.1, crictl 1.29.0 and bridge CNI.
+The streaming listener was pinned to 127.0.0.1:10010. A first local-device
+pilot failed with the distribution's random port. See the
+[registration procedure](../runtime-integrations.md#register-dedicated-filesystems).
+
+| Cases | Revision | Evidence from the disposable guest |
+| --- | --- | --- |
+| 2050–2053 | `7f6be4f1` | The fixture verified the new 20 MiB loop backing file, size, all-zero contents, absence of signatures and mounts, then formatted only that device as ext4. The agent checked the PV UID, direct path and UUID. Four fresh devices reused the same loop number. |
+| 2360–2363, 2423–2426 | `e9ac38e9` | The upstream provisioner v4.0.8 created eight dedicated RWOP exports. Confirmed the actual TCP mount version (3 or 4.0), default `nfs_t:s0` file policy, process levels, readback and external reclaim. Fedora already permitted access. No NFS relabel or boolean change. Installed nfs-utils 2.9.2-1.rc1. |
+| 1997–2000 | `1d60f679` | The privileged upstream 2.7 target created one disposable file-backed LUN per test. The guest administrator used iscsi-initiator-utils 6.2.1.12-1 to log in via loopback, register the existing ext2 filesystem for the ext4 driver, verify unmount, log out and remove each session record. The target image reused a UUID. The worker also required the active IQN, portal and LUN. |
+
+Each group ran the original v1.37.3 specs with seed 137003, one worker,
+local provider and SSH to an independently restartable agent aliased as
+`kubelet.service`. Both deletion modes and both MCS transitions ran.
+The replacement read the original 64 bytes. The first process used
+`s0:c0,c1`, the next either that level or `s0:c98,c99`. Device mount
+contexts matched the consumers. NFS retained its filesystem label.
+Checked worker stops, mount records, effective labels and empty Pod,
+PVC, PV, attachment, sandbox and mount inventories. Mixed-build pilots
+received no credit. The [case ledger](../../compat/nonconformance-selinux-v1.37.3.csv)
+records the verified JUnit hashes. These are development builds.
+
+The three conditional emptyDir cases still require the upstream reader
+to see `/sys/fs/selinux/enforce`. The guest's installed policy grants
+`container_t` directory search but no file read on `security_t`, the type
+of that kernel file. Exposing selinuxfs alone would not enable the assertion.
+Keep the independent denial evidence separate.
+
 ### Checkpoint
 
-**1,518 litek8s candidates, 31 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
-Of 770 campaign passes, 113 overlap the 861 credited
+**1,534 litek8s candidates, 15 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
+Of 786 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 551 have new passes and 1,226 have scope decisions.
+1,777 cases, 567 have new passes and 1,210 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Original backlog | Cases |
 | --- | ---: |
-| New passes | 551 |
-| Missing fixture or platform | 655 |
+| New passes | 567 |
+| Missing fixture or platform | 639 |
 | Unsupported capability | 251 |
 | Excluded combination | 168 |
 | Optional feature disabled by default | 89 |
@@ -6392,8 +6426,8 @@ These figures span revisions. No full sweep ran.
 | Legacy, unconditional skip or removed API | 15 |
 | **Total** | **1,777** |
 
-Of the 1,226 scope decisions, 1,195 remain confirmed. The 30 SELinux
-cases above remain active alongside
+Of the 1,210 scope decisions, 1,195 remain confirmed. The 14 SELinux
+cases (924–926, 1150–1158, 1168 and 1169) remain active alongside
 [1011](#device-cleanup-under-partial-failure), pending an independent
 reservation that survives force-deletion.
 
@@ -6405,11 +6439,11 @@ all 159 cached reports. These checks do not certify the release build.
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,133 | 48 | 1,181 |
-| Extended | 385 | 23 | 408 |
-| Planned subtotal | 1,518 | 71 | 1,589 |
-| Review | 0 | 1,155 | 1,155 |
+| Extended | 401 | 23 | 424 |
+| Planned subtotal | 1,534 | 71 | 1,605 |
+| Review | 0 | 1,139 | 1,139 |
 
-Of 1,219 reopened cases, 171 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 24 E-local-restart).
+Of 1,219 reopened cases, 187 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart).
 Four of 31 P0 failures remain under review. All 23 previously open B18
 cases have verified bundled passes on `300eaf6d`.
 

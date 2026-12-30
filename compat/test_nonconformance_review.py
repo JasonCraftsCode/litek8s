@@ -37,7 +37,6 @@ class RegressionReview(unittest.TestCase):
         targets = {924, 925, 926, *range(1135, 1176), 1306, *restarts} - {1137}
         self.assertEqual(len(targets), 88)
         outstanding = {924, 925, 926, *range(1150, 1159), 1168, 1169}
-        outstanding.update(start + i for start in (1997, 2050, 2360, 2423) for i in range(4))
         self.assertEqual({i for i in targets if str(i) in active}, outstanding)
         rows = review.review()
         queue = review.revisit(review.read("revisit"), rows)
@@ -51,7 +50,7 @@ class RegressionReview(unittest.TestCase):
                          {*range(1150, 1159), 1168, 1169})
         self.assertEqual({i for i, r in evidence.items() if r["verification"] == "control"}, {1137})
         self.assertEqual({i for i, r in evidence.items() if r["verification"] == "credited"}, targets - outstanding)
-        self.assertEqual(len(live), 73)
+        self.assertEqual(len(live), 89)
         for result in live:
             self.assertRegex(result["junit_sha256"], r"^[0-9a-f]{64}$")
         for r in reopened:
