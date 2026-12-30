@@ -21,6 +21,12 @@ class DeploymentTests(unittest.TestCase):
             catalog.main()
         return {int(r["id"]): r for r in csv.DictReader(io.StringIO(out.getvalue()))}
 
+    def test_cbor_fixture_uses_the_image_manifest_despite_the_test_title(self):
+        row = self.query("--ids", "12")[12]
+        self.assertIn("1.17 sample-apiserver", row["spec"])
+        self.assertIn("sample-apiserver:1.29.2", row["requirement"])
+        self.assertEqual(row["phase"], "serial")
+
     def test_dynamic_nfs_rejection_needs_only_the_external_provisioner(self):
         rows = self.query("--ids", "2328,2387,2391,2450")
         focus = io.StringIO()
