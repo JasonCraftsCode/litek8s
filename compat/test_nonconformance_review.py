@@ -25,7 +25,7 @@ class RegressionReview(unittest.TestCase):
         active = export()
         confirmed = export("confirmed")
         self.assertEqual(set(confirmed.values()), {"confirmed"})
-        self.assertEqual(len(confirmed), 178 + 31 + 472 + 89 + 90 + 41 + 45)
+        self.assertEqual(len(confirmed), 178 + 31 + 472 + 89 + 90 + 41 + 45 + 69)
         self.assertTrue({"429", "559", "1176", "1178", "1179", "1180", "1181"} <= confirmed.keys())
         self.assertTrue({"1011", "549"} <= active.keys())
         self.assertTrue({str(i) for i in range(2609, 2616)} <= confirmed.keys())
@@ -399,10 +399,15 @@ class RegressionReview(unittest.TestCase):
 
     def test_pod_budget_changes_are_separate_from_container_resize(self):
         rows = review.review()
-        for i in (580, 610, 611, 642, 690, 697, 698):
-            self.assertEqual(rows[i]["state"], "capability")
-            self.assertEqual(rows[i]["ci_passed"], 23)
-            self.assertEqual(rows[i]["assessed"], "failed")
+        queue = review.revisit(review.read("revisit"), rows)
+        budgets = [r for r in queue if r["area"] == "Pod resizing"]
+        self.assertEqual(len(budgets), 69)
+        for r in budgets:
+            self.assertEqual(r["state"], "capability")
+            self.assertEqual(r["review_state"], "confirmed")
+            self.assertIn("InPlacePodLevelResourcesVerticalScaling", r["spec"])
+            self.assertEqual(r["ci_passed"], 23)
+            self.assertEqual(r["assessed"], "failed")
         for i in (576, 606, 649, 677, 702, 717):
             self.assertIn(rows[i]["state"], ("open", "candidate"))
 

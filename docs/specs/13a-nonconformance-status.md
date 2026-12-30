@@ -5817,9 +5817,32 @@ retain their original outcomes. The other 38 were incompatible.
 | 32 blank filesystem cases, including 2609–2615 | Both pins [supply a loop device](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/utils/local.go#L147-L157). The [worker](../../src/kube/agent/volumes.rs) requires an existing directory for local filesystems. Reopen with verified device identity, exclusive ownership, blank-media detection and remount recovery. Preformatting would bypass the first mount. |
 | 2585 | Requires [local filesystem growth](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/local_volume_resize.go#L89-L133) on an enlarged device. Require a capacity check after remount before accepting support. |
 
+### Pod budgets on the resize endpoint
+
+The [Pod budget matrix](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/pod_level_resources_resize.go)
+is absent from v1.33.13. Its [feature gate](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/features/kube_features.go#L1693-L1696)
+was alpha in 1.35 and enabled by default in 1.36. Each of the 69
+excluded cases has 23 archived upstream passes and a local failure.
+
+On a disposable API server built from `23086f62`, a strategic merge
+patch to `pods/resize` changed a container CPU request from 100m to 150m.
+The [same endpoint](../../src/kube/resize.rs) rejected both changing an
+existing Pod request from 200m to 300m and adding 300m to a Pod without
+a budget. Both stored specs were unchanged. This isolates admission
+from node behavior. Five resize tests also passed locally.
+
+Confirm these as missing runtime support. The 36 Guaranteed and 28
+Burstable matrix cases need separate Pod and container grants, restart
+handling and reversal. Cases 694–697 cover equivalent settings and
+missing requests or limits. Case 698 needs admission followed by a
+node refusal below live memory usage and recovery. Removing the API
+guard would allow an unenforced budget. Reopen with parent cgroup
+updates, allocation status and recovery after restart. Keep the
+[container controls](#container-resize-and-reversal) and 702 separate.
+
 ### Checkpoint
 
-**1,376 litek8s candidates, 422 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
+**1,376 litek8s candidates, 353 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
 Of 628 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
 1,777 cases, 409 have new passes and 1,368 have scope decisions.

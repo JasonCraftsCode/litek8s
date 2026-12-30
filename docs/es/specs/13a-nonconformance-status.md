@@ -6216,9 +6216,35 @@ resultados originales. Los otros 38 eran incompatibles.
 | 32 casos con dispositivos vacíos en modo Filesystem, incluidos 2609–2615 | Ambas versiones [entregan un dispositivo de bucle](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/utils/local.go#L147-L157). El [agente](../../../src/kube/agent/volumes.rs) exige un directorio existente. Reabrir cuando se verifiquen identidad, propiedad exclusiva, detección de discos vacíos y recuperación al volver a montar. El formateo previo omitiría el primer montaje. |
 | 2585 | Exige [ampliar el sistema de archivos local](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/local_volume_resize.go#L89-L133) tras ampliar el dispositivo. Verificar la capacidad después de volver a montar. |
 
+### Recursos del Pod en la API de redimensionamiento
+
+La [matriz de recursos del Pod](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/pod_level_resources_resize.go)
+no figura en v1.33.13. Su [opción](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/features/kube_features.go#L1693-L1696)
+era alfa en 1.35 y se activó por defecto en 1.36. Cada uno de los
+69 casos excluidos tiene 23 éxitos archivados en CI y un fallo local.
+
+En un servidor de API desechable compilado desde `23086f62`, un parche
+de fusión estratégica en `pods/resize` cambió la solicitud de CPU de un
+contenedor de 100m a 150m. La [misma API](../../../src/kube/resize.rs)
+rechazó tanto cambiar la solicitud del Pod de 200m a 300m como añadir
+300m a un Pod sin solicitud propia. Ambas especificaciones almacenadas
+quedaron intactas. Así se aísla la admisión del comportamiento del nodo.
+También pasaron cinco pruebas locales de redimensionamiento.
+
+Se confirma la falta de soporte en el entorno de ejecución. Los 36 casos
+Guaranteed y 28 Burstable de la matriz requieren asignaciones separadas
+para Pod y contenedores, gestión de reinicios y reversión. Los casos
+694–697 cubren ajustes equivalentes y solicitudes o límites ausentes.
+El 698 requiere admisión seguida del rechazo en el nodo por reducir la
+memoria por debajo del uso actual y posterior recuperación. Retirar la
+restricción permitiría aceptar un límite sin aplicarlo. Reabrir cuando se
+actualice el cgroup padre, se informe de la asignación y se recupere el
+estado tras reiniciar. Mantener aparte los [controles de contenedores](#redimensionamiento-y-reversión-de-contenedores)
+y el 702.
+
 ### Punto de control
 
-**1.376 candidatos de litek8s, 422 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+**1.376 candidatos de litek8s, 353 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
 De los 628 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
 casos iniciales, 409 tienen éxitos nuevos y 1.368 una decisión de alcance.
