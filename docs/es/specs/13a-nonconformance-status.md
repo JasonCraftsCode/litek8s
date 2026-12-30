@@ -71,6 +71,9 @@ exclusión. Para verificar los hashes y reproducir los recuentos, guardar
 los XML enlazados bajo `<archivo>/<tarea>/<compilación>/junit_01.xml`
 con el nombre completo de la tarea y pasar `--verify-archive <archivo>`
 a la herramienta de revisión.
+Cada informe debe contener una sola suite de Ginkgo con una única
+propiedad `DryRun=false`. Ginkgo también marca como exitosas las pruebas
+seleccionadas durante una simulación.
 
 ### Archivos del complemento de dispositivos de ejemplo
 

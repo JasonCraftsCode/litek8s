@@ -1,5 +1,8 @@
 """The review must not turn filtered CI entries or exclusions into passes."""
 
+import hashlib
+from pathlib import Path
+import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
@@ -335,6 +338,30 @@ class RegressionReview(unittest.TestCase):
         self.assertEqual(rows[1211]["state"], "candidate")
         for i in (1223, 1224):
             self.assertIn(rows[i]["state"], ("open", "candidate"))
+
+    def test_archive_requires_live_evidence_even_when_digest_matches(self):
+        cases = [dict(spec="example", junit_suffix="")]
+        history = [dict(passed=1, failed=0, reason_skip=0, unspecified=0)]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "job/1/junit_01.xml"
+            path.parent.mkdir(parents=True)
+            for flags in (["false"], ["true"], [], ["true", "false"]):
+                with self.subTest(flags=flags):
+                    suite = ET.Element("testsuite")
+                    props = ET.SubElement(suite, "properties")
+                    for flag in flags:
+                        ET.SubElement(props, "property", name="DryRun", value=flag)
+                    ET.SubElement(suite, "testcase", name="[It] example", status="passed")
+                    data = ET.tostring(suite)
+                    path.write_bytes(data)
+                    reports = [dict(source="job/1/artifacts/junit_01.xml",
+                                    sha256=hashlib.sha256(data).hexdigest())]
+                    if flags == ["false"]:
+                        review.verify_archive(root, cases, reports, history)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "DryRun"):
+                            review.verify_archive(root, cases, reports, history)
 
     def test_junit_evidence(self):
         for xml, expected in [

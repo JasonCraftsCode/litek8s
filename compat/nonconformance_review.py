@@ -64,8 +64,16 @@ def verify_archive(directory, cases, reports, history):
         data = path.read_bytes()
         if hashlib.sha256(data).hexdigest() != report["sha256"]:
             raise ValueError(f"report digest mismatch for {path}")
+        root = ET.fromstring(data)
+        suites = root.findall("testsuite") if root.tag == "testsuites" else [root]
+        if len(suites) != 1 or suites[0].tag != "testsuite":
+            raise ValueError(f"expected one Ginkgo testsuite in {path}")
+        # Ginkgo marks selected tests as passed even during inventory preflight.
+        flags = suites[0].findall("properties/property[@name='DryRun']")
+        if len(flags) != 1 or flags[0].get("value") != "false":
+            raise ValueError(f"expected a single DryRun=false in {path}")
         seen = set()
-        for test in ET.fromstring(data).iter("testcase"):
+        for test in suites[0].findall("testcase"):
             i = names.get(test.get("name", "").removeprefix("[It] "))
             if i is None:
                 continue

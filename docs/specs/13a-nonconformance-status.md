@@ -65,6 +65,8 @@ reason is `unspecified`. Neither missing evidence nor age establishes
 an exclusion. To verify the hashes and reproduce the counts, store the
 linked XML files under `<archive>/<job>/<build>/junit_01.xml` using the
 full job name and pass `--verify-archive <archive>` to the review tool.
+Each report must contain one Ginkgo suite with a single `DryRun=false`
+property. Ginkgo also marks selected tests as passed during a dry run.
 
 ### Sample device files
 
