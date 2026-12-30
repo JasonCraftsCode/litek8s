@@ -771,6 +771,15 @@ pub fn bootstrap_objects() -> Vec<(&'static str, Value)> {
         ("clusterroles", role("litek8s:security-viewer", json!({}), json!([
             {"nonResourceURLs": [super::security::PATH], "verbs": ["get"]},
         ]))),
+        // Upstream bootstrap policy for an out-of-tree provisioner. Installing
+        // the role grants nothing until an administrator binds it.
+        ("clusterroles", role("system:persistent-volume-provisioner", json!({}), json!([
+            {"apiGroups": [""], "resources": ["persistentvolumes"], "verbs": ["get", "list", "watch", "create", "delete"]},
+            {"apiGroups": [""], "resources": ["persistentvolumeclaims"], "verbs": ["get", "list", "watch", "update"]},
+            {"apiGroups": ["storage.k8s.io"], "resources": ["storageclasses"], "verbs": ro},
+            {"apiGroups": [""], "resources": ["events"], "verbs": ["watch"]},
+            {"apiGroups": ["", "events.k8s.io"], "resources": ["events"], "verbs": ["create", "update", "patch"]},
+        ]))),
         ("clusterroles", role("cluster-admin", json!({}), json!([
             {"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]},
             {"nonResourceURLs": ["*"], "verbs": ["*"]},
@@ -1072,6 +1081,29 @@ mod tests {
         assert!(!p.authorize(&ana, &Attributes::resource("get", "", "secrets", "kube-system", "s")).allowed);
         let root = UserInfo { username: "x".into(), groups: vec![MASTERS.into()], ..Default::default() };
         assert!(p.authorize(&root, &Attributes::resource("delete", "", "nodes", "", "n")).allowed);
+    }
+
+    #[test]
+    fn external_provisioner_permissions_require_a_binding() {
+        let (roles, bindings): (Vec<_>, Vec<_>) = bootstrap_objects().into_iter()
+            .partition(|(kind, _)| *kind == "clusterroles");
+        let roles: Vec<_> = roles.into_iter().map(|(_, obj)| obj).collect();
+        let mut bindings: Vec<_> = bindings.into_iter().map(|(_, obj)| obj).collect();
+        let account = UserInfo { username: "system:serviceaccount:storage:controller".into(), ..Default::default() };
+        let discovery = Attributes::resource("get", "storage.k8s.io", "storageclasses", "", "");
+        assert!(!Policy::from_objects(&roles, &[], &bindings, &[]).authorize(&account, &discovery).allowed);
+        bindings.push(json!({"roleRef":{"kind":"ClusterRole","name":"system:persistent-volume-provisioner"},
+            "subjects":[{"kind":"ServiceAccount","namespace":"storage","name":"controller"}]}));
+        let policy = Policy::from_objects(&roles, &[], &bindings, &[]);
+        assert!(policy.authorize(&account, &discovery).allowed);
+        for (verb, resource, allowed) in [
+            ("create", "persistentvolumes", true), ("delete", "persistentvolumes", true),
+            ("update", "persistentvolumeclaims", true), ("watch", "events", true),
+            ("update", "persistentvolumes", false), ("delete", "persistentvolumeclaims", false),
+            ("get", "secrets", false),
+        ] {
+            assert_eq!(policy.authorize(&account, &Attributes::resource(verb, "", resource, "", "")).allowed, allowed);
+        }
     }
 
     #[test]
