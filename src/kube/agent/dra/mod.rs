@@ -47,6 +47,10 @@ struct Entry {
     /// None records a driver that may have seen Prepare before a crash or
     /// timeout. Unprepare also covers these entries.
     drivers: BTreeMap<String, Option<Vec<wire::Device>>>,
+    /// Part of the claim's driver set, but no outstanding RPC obligation.
+    /// Older journals conservatively treat all drivers as attempted.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    inactive: BTreeSet<String>,
 }
 
 type Journal = BTreeMap<String, Entry>;
@@ -232,14 +236,13 @@ impl NodeResources {
                     claim: ctx.claim.clone(),
                     pods: BTreeSet::new(),
                     unpreparing: false,
-                    drivers: ctx
-                        .drivers
-                        .iter()
-                        .map(|name| (name.clone(), None))
-                        .collect(),
+                    drivers: BTreeMap::new(),
+                    inactive: ctx.drivers.clone(),
                 });
             ensure!(
-                entry.claim == ctx.claim && entry.drivers.keys().eq(&ctx.drivers),
+                entry.claim == ctx.claim
+                    && entry.drivers.len() + entry.inactive.len() == ctx.drivers.len()
+                    && ctx.drivers.iter().all(|d| entry.drivers.contains_key(d) || entry.inactive.contains(d)),
                 "DRA claim identity or drivers changed"
             );
             changed |= entry.pods.insert(pod.into());
@@ -253,30 +256,40 @@ impl NodeResources {
                 changed = true;
             }
         }
-        if changed {
+        if changed || contexts.iter().any(|ctx| !journal[&ctx.claim.uid].inactive.is_empty()) {
             // Resolve every uncached driver before creating a durable
             // obligation. No Prepare can have run for this request yet.
             // A lookup failure leaves earlier claims and uncertain RPCs
             // intact on disk. Recheck the socket at dispatch below.
             for ctx in &contexts {
-                for (name, devices) in &journal[&ctx.claim.uid].drivers {
-                    if devices.is_none() {
+                for name in &ctx.drivers {
+                    if journal[&ctx.claim.uid].drivers.get(name).is_none_or(Option::is_none) {
                         self.plugin(name).await?;
                     }
                 }
             }
-            self.save(&journal)?;
         }
         let mut prepared = Prepared::default();
         for context in contexts {
             let uid = &context.claim.uid;
             let mut devices = Vec::new();
             for name in context.drivers {
-                if let Some(cached) = journal[uid].drivers[&name].as_ref() {
+                if let Some(Some(cached)) = journal[uid].drivers.get(&name) {
                     devices.extend(cached.iter().cloned());
                     continue;
                 }
                 let plugin = self.plugin(&name).await?;
+                // Record intent before dispatch, but never wait for cleanup
+                // from a later driver if an earlier RPC fails.
+                let entry = journal.get_mut(uid).unwrap();
+                if entry.inactive.remove(&name) {
+                    entry.drivers.insert(name.clone(), None);
+                    changed = true;
+                }
+                if changed {
+                    self.save(&journal)?;
+                    changed = false;
+                }
                 let response: wire::PrepareResponse = rpc(
                     &plugin.client,
                     &format!("/k8s.io.kubelet.pkg.apis.dra.{}/NodePrepareResources", plugin.service),
@@ -315,6 +328,10 @@ impl NodeResources {
                 self.save(&journal)?;
             }
             prepared.0.insert(context.alias, devices);
+        }
+        if changed {
+            // All devices were cached, but a new consumer still needs a reference.
+            self.save(&journal)?;
         }
         Ok(prepared)
     }
@@ -469,6 +486,7 @@ mod tests {
                     pods: BTreeSet::from(["old-pod".into()]),
                     unpreparing,
                     drivers: BTreeMap::from([("gpu.example.com".into(), cached)]),
+                    inactive: BTreeSet::new(),
                 },
             )]))?;
             let mut replacement = context("gpu");
@@ -650,6 +668,7 @@ mod tests {
                     pods: BTreeSet::from([pod_uid.into()]),
                     unpreparing: false,
                     drivers: BTreeMap::from([("gpu.example.com".into(), Some(vec![]))]),
+                    inactive: BTreeSet::new(),
                 },
             )]))
             .unwrap();
@@ -969,10 +988,30 @@ mod tests {
         exercise_driver(&["v1beta1.DRAPlugin", "v1.DRAPlugin"], "v1").await;
     }
 
-    async fn exercise_driver(services: &[&str], expected_version: &'static str) {
-        let root = tempfile::tempdir().unwrap();
-        let kubelet = root.path().join("kubelet");
-        let plugins = kubelet.join("plugins");
+    async fn driver_manager(root: &Path, services: &[&str]) -> NodeResources {
+        let manager = NodeResources::at_test_root(root);
+        let path = root.join("plugins/gpu.sock");
+        manager.welcomed(true);
+        let plugin = manager
+            .connect_driver(wire::PluginInfo {
+                kind: "DRAPlugin".into(),
+                name: "gpu.example.com".into(),
+                endpoint: path.to_str().unwrap().into(),
+                services: services.iter().copied().map(str::to_string).collect(),
+            })
+            .unwrap();
+        manager
+            .registered
+            .write()
+            .await
+            .insert(plugin.name.clone(), Arc::new(plugin));
+        manager
+    }
+
+    async fn start_driver(root: &Path, expected_version: &'static str) -> (
+        tokio::task::JoinHandle<()>, Arc<AtomicUsize>, Arc<AtomicUsize>,
+    ) {
+        let plugins = root.join("plugins");
         std::fs::create_dir_all(&plugins).unwrap();
         let path = plugins.join("gpu.sock");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
@@ -1068,25 +1107,40 @@ mod tests {
             })
         };
 
-        let open = || async {
-            let mut manager = NodeResources::new(root.path());
-            manager.kubelet = kubelet.clone();
-            manager.welcomed(true);
-            let plugin = manager
-                .connect_driver(wire::PluginInfo {
-                    kind: "DRAPlugin".into(),
-                    name: "gpu.example.com".into(),
-                    endpoint: path.to_str().unwrap().into(),
-                    services: services.iter().copied().map(str::to_string).collect(),
-                })
-                .unwrap();
-            manager
-                .registered
-                .write()
-                .await
-                .insert(plugin.name.clone(), Arc::new(plugin));
-            manager
-        };
+        (server, prepare, unprepare)
+    }
+
+    #[tokio::test]
+    async fn dra_failed_prepare_does_not_require_cleanup_from_an_uncalled_driver() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (server, prepare, unprepare) = start_driver(root.path(), "v1").await;
+        let first = driver_manager(root.path(), &["v1.DRAPlugin"]).await;
+        let mut mixed = context("gpu");
+        mixed.drivers.insert("later.example.com".into());
+        // Both registrations are live during preflight. The first RPC
+        // fails before the second driver can possibly receive a request.
+        let plugin = first.plugin("gpu.example.com").await?;
+        first.registered.write().await.insert("later.example.com".into(), plugin);
+        let error = first.prepare("pod-a", vec![mixed]).await.err().unwrap();
+        assert!(error.to_string().contains("interrupted"));
+        assert_eq!(prepare.load(Ordering::Relaxed), 1);
+        drop(first);
+
+        let restarted = driver_manager(root.path(), &["v1.DRAPlugin"]).await;
+        // The uncertain first driver still owes cleanup. It fails once.
+        assert!(restarted.cleanup("pod-a", || false).await.is_err());
+        assert!(restarted.has_claims("pod-a"));
+        restarted.cleanup("pod-a", || false).await?;
+        assert_eq!(unprepare.load(Ordering::Relaxed), 2);
+        NodeResources::verify_disabled(root.path())?;
+        server.abort();
+        Ok(())
+    }
+
+    async fn exercise_driver(services: &[&str], expected_version: &'static str) {
+        let root = tempfile::tempdir().unwrap();
+        let (server, prepare, unprepare) = start_driver(root.path(), expected_version).await;
+        let open = || driver_manager(root.path(), services);
         let first = open().await;
         assert!(first.prepare("pod-a", vec![context("gpu")]).await.is_err());
         assert!(first.load().unwrap()["claim-uid"].drivers["gpu.example.com"].is_none());
