@@ -813,9 +813,27 @@ impl<R: PodRuntime> Worker<R> {
                 eprintln!("node-agent: removing image volumes of Pod {}: {error:#}", self.uid);
                 tokio::time::sleep(CLEANUP_RETRY).await;
             }
-            for (_, prepared) in volumes.into_iter().flatten() {
-                if let Prepared::Named { volume, claim: None, .. } = prepared {
-                    let _ = self.agent.runtime().remove_volume(&volume).await;
+            let rt = self.agent.runtime();
+            if let Some(prepared) = volumes {
+                for volume in prepared.into_values() {
+                    if let Prepared::Named { volume, claim: None, .. } = volume {
+                        let _ = rt.remove_volume(&volume).await;
+                    }
+                }
+            } else if !self.microvm && matches!(rt.scheme(), "containerd" | "crun") {
+                // A Pod deleted while the worker was down goes straight to
+                // teardown. Recover its published emptyDirs without preparing
+                // volumes again. Scratch names alone only carry a UID prefix.
+                let expected: HashSet<_> = self.pod["spec"]["volumes"].as_array().into_iter().flatten()
+                    .filter(|v| v["emptyDir"].is_object())
+                    .map(|v| volumes::empty_dir_volume(&self.uid, s(v, "/name")))
+                    .collect();
+                if !expected.is_empty()
+                    && let Ok(owned) = rt.list_volumes(&format!("{LABEL_POD_UID}={}", self.uid)).await
+                {
+                    for volume in owned.into_iter().filter(|v| expected.contains(v)) {
+                        let _ = rt.remove_volume(&volume).await;
+                    }
                 }
             }
             let check_mounts = super::pod_dir_overlaps_kubelet(&self.agent.config().root_dir);
@@ -7713,6 +7731,38 @@ mod tests {
         until("both old containers to be removed", || runtime.removed.lock().unwrap().len() == 2).await;
         agent.tell(uid, PodMsg::Delete { force: true });
         until("worker teardown", || !agent.has_worker(uid)).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn teardown_after_restart_collects_only_the_deleting_pods_empty_dir() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut runtime = FakeRuntime::default();
+        runtime.cri = true;
+        let agent = Agent::new(runtime, AgentConfig {
+            node_name: "test".into(), root_dir: root.path().into(), node: json!({"metadata": {"name": "test"}}),
+            node_ip: "10.0.0.1".into(), devices: Default::default(), enable_csi: false,
+            enable_dra: false, service_dataplane: Default::default(),
+        });
+        let uid = "12345678-original";
+        let mut pod = lifecycle_pod();
+        pod["metadata"]["uid"] = json!(uid);
+        pod["metadata"]["deletionTimestamp"] = json!(now_str());
+        pod["spec"]["volumes"] = json!([
+            {"name":"probe", "emptyDir":{}},
+            {"name":"data", "persistentVolumeClaim":{"claimName":"data"}}
+        ]);
+        let other = [volumes::pv_volume_name("data"), volumes::empty_dir_volume("87654321-other", "probe")];
+        let rt = agent.runtime();
+        rt.volumes.lock().unwrap().extend(other.clone());
+        rt.volumes.lock().unwrap().push(volumes::empty_dir_volume(uid, "probe"));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut worker = new_worker(agent.clone(), pod, tx);
+        assert!(worker.volumes.is_none());
+        tokio::time::timeout(Duration::from_secs(2), worker.teardown(false, false, &mut rx)).await?;
+        assert_eq!(*rt.volumes.lock().unwrap(), other);
+        assert_eq!(*rt.volume_queries.lock().unwrap(), [format!("{LABEL_POD_UID}={uid}")]);
+        assert!(rt.ensured.lock().unwrap().is_empty());
         Ok(())
     }
 
