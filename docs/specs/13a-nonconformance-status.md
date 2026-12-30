@@ -5089,6 +5089,37 @@ fixture. The plan filter rejects bundled replay and the older proxy.
 | kube-proxy v1.37.3 | `d7b43ad09a18b5e32c92b804a33a3775d865bda1f09a8a2a56aee47844fcc1c7` |
 | Fedora `/var/tmp/lk-proxy137.r0NnGeUm/CONTENTS.sha256` (552 entries) | `fee63f427cfb5a99191a30d95d164c7b04391f088022fee62dc023216f8840e4` |
 
+### Device and local volume prerequisites
+
+Six focused Rust controls passed at `7e32e0ca`. No new upstream pass
+or exclusion follows from these checks.
+
+- **1011.** The [1.34+ test](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L509-L568)
+  passed in 10 archived CI reports. It requires immediate Pod removal
+  followed by claim deletion and same-name replacement while the old
+  device remains prepared. The node journal blocks a replacement UID
+  after restart. The [controller](../../src/kube/controllers/dra.rs#L1144-L1192)
+  releases a reservation when the protected Pod disappears. Removing
+  its finalizer early could let a second claim reserve a device still
+  in use. Keep the failure open until the scheduler can track ownership
+  through deletion and restart, independently of the Pod and claim.
+  The controls covered journal recovery, unprepare after finalizer
+  removal and contention across WAL replay.
+- **2609–2615.** Both [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/persistent_volumes-local.go#L92-L108)
+  and [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/persistent_volumes-local.go#L92-L108)
+  supply a blank loop device in Filesystem mode. There were 44 CI
+  passes each for 2609–2611 and 2614–2615 and 23 each for 2612–2613.
+  [Upstream](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/local/local.go#L354-L380)
+  formats and mounts the device. The [static local path](../../src/kube/controllers/local_volume.rs#L288-L308)
+  requires a directory. Preformatting would repeat the already covered
+  prepared filesystem cases. Controls verified claim UID and node
+  checks, rejection of unsupported backing and separate raw Block
+  rejection. No disks were modified. Start with 2610 on an explicitly
+  assigned disposable loop device, then 2615 for persistence, 2609
+  and 2614 for reads and sharing, and 2611–2613 for group ownership.
+  Require exclusive device identity, proof of blank backing before
+  formatting, reuse without formatting and release after the last user.
+
 ### Checkpoint
 
 **1,327 litek8s candidates, 1,216 active reviews, 178 exclusions awaiting confirmation and 23 unverified B18 cases.**
@@ -5109,4 +5140,5 @@ of 31 P0 failures remain under review. The 23 B18 cases remain outside
 both queues.
 
 **Next batch.** Verify the CSI mount in 1124, then 1123, 1212 and 1213.
-Check device ownership in 1011 and disposable disk lifecycle in 2609–2615.
+While 1011 and 2609–2615 need new lifecycle support, pilot 415 with
+the verified external proxy. Check ClusterIP before UDP NodePort.

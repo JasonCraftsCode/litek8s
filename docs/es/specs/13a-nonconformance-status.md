@@ -5430,6 +5430,39 @@ El filtro del plan rechaza el proxy integrado y la versión externa anterior.
 | kube-proxy v1.37.3 | `d7b43ad09a18b5e32c92b804a33a3775d865bda1f09a8a2a56aee47844fcc1c7` |
 | Fedora `/var/tmp/lk-proxy137.r0NnGeUm/CONTENTS.sha256` (552 entradas) | `fee63f427cfb5a99191a30d95d164c7b04391f088022fee62dc023216f8840e4` |
 
+### Requisitos de dispositivos y volúmenes locales
+
+Pasaron seis controles específicos de Rust en `7e32e0ca`. No se
+acreditan nuevos éxitos ni exclusiones de Kubernetes por estos controles.
+
+- **1011.** La [prueba para 1.34 y posteriores](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L509-L568)
+  pasó en 10 informes de CI archivados. Exige la desaparición inmediata
+  del Pod, el borrado de la solicitud y su sustitución con el mismo nombre
+  mientras el dispositivo anterior sigue preparado. El registro del nodo
+  bloquea el UID nuevo tras reiniciar. El [controlador](../../../src/kube/controllers/dra.rs#L1144-L1192)
+  libera la reserva cuando desaparece el Pod protegido. Retirar el
+  finalizador antes de tiempo podría permitir que otra solicitud reserve
+  un dispositivo en uso. Mantenga el fallo abierto hasta que el
+  planificador pueda conservar la asignación durante el borrado y el
+  reinicio sin depender del Pod ni de la solicitud. Se verificaron la
+  recuperación del registro, la liberación tras retirar el finalizador
+  y la contención tras reproducir el WAL.
+- **2609–2615.** Tanto [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/persistent_volumes-local.go#L92-L108)
+  como [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/persistent_volumes-local.go#L92-L108)
+  entregan un dispositivo de bucle vacío en modo Filesystem. Se registraron
+  44 éxitos de CI por caso en 2609–2611 y 2614–2615 y 23 en 2612–2613.
+  [Kubernetes](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/local/local.go#L354-L380)
+  formatea y monta el dispositivo. La [ruta local estática](../../../src/kube/controllers/local_volume.rs#L288-L308)
+  exige un directorio. Formatear de antemano repetiría los casos ya
+  cubiertos con sistemas de archivos preparados. Los controles verificaron
+  el UID de la solicitud, el nodo, el rechazo de soportes incompatibles
+  y el rechazo independiente del modo Block. No se modificaron discos.
+  Empiece con 2610 en un dispositivo de bucle desechable asignado
+  expresamente. Siga con 2615 para persistencia, 2609 y 2614 para lectura
+  y uso compartido y 2611–2613 para grupos. Verifique el uso exclusivo,
+  la identidad del dispositivo, que esté vacío antes de formatearlo, que
+  se reutilice sin formatear y que se libere tras el último usuario.
+
 ### Punto de control
 
 **1.327 candidatos de litek8s, 1.216 revisiones activas, 178 exclusiones pendientes de confirmación y 23 casos B18 sin verificar.**
@@ -5450,5 +5483,6 @@ de los 31 fallos P0 siguen en revisión. Los 23 casos B18 quedan fuera
 de ambas colas.
 
 **Siguiente lote.** Verificar el montaje CSI en 1124 y luego 1123, 1212
-y 1213. Revisar la propiedad de los dispositivos en 1011 y el ciclo de
-vida de los discos desechables en 2609–2615.
+y 1213. Mientras 1011 y 2609–2615 requieren cambios de ciclo de vida,
+probar 415 con el proxy externo verificado. Comprobar ClusterIP antes
+de NodePort UDP.
