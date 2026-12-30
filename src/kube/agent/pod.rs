@@ -9292,6 +9292,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pod_resize_adopts_partially_expanded_children_and_reverses_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = resize_test_agent(dir.path());
+        let runtime = agent.runtime();
+        let (server, mut frames) = resize_test_link(&agent, json!({}));
+        let budget = |cpu| json!({"requests":{"cpu":cpu},"limits":{"cpu":cpu}});
+        let uid = "partial-budget";
+        let mut pod = json!({"metadata":{"uid":uid,"name":"resize","namespace":"demo","generation":1},
+            "spec":{"resources":budget("100m"),"containers":[
+                {"name":"first","image":"cached:test"},{"name":"second","image":"cached:test"}
+            ]}});
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(agent.clone(), pod.clone(), tx.clone(), rx));
+        let original = wait_for_pod_status(&mut frames, "both children to start", resize_test_ready).await;
+        let id = |i: usize| original["containerStatuses"][i]["containerID"].as_str().unwrap().strip_prefix("crun://").unwrap();
+        let cpu = |i| runtime.containers.lock().unwrap()[id(i)].nano_cpus;
+        let sandbox = agent.views.lock().unwrap()[uid].sandbox.clone().unwrap();
+        runtime.listed.lock().unwrap().push(RuntimeContainer {
+            id: sandbox, state: RuntimeContainerState::Running,
+            labels: HashMap::from([(LABEL_POD_UID.into(), uid.into()), (LABEL_ROLE.into(), "sandbox".into())]),
+        });
+        *runtime.blocked_resize.lock().unwrap() = Some(id(1).into());
+        pod["metadata"]["generation"] = json!(2);
+        pod["spec"]["resources"] = budget("200m");
+        tx.send(PodMsg::Update(pod.clone())).unwrap();
+        let failed = wait_for_pod_status(&mut frames, "one child update to fail", |status| {
+            status["conditions"].as_array().unwrap().iter().any(|c| c["type"] == "PodResizeInProgress" && c["reason"] == "Error")
+        }).await;
+        assert_eq!(failed["resources"], budget("200m"));
+        assert_eq!(failed["containerStatuses"], original["containerStatuses"]);
+        assert_eq!((cpu(0), cpu(1)), (Some(200_000_000), Some(100_000_000)));
+        worker.abort();
+        let _ = worker.await;
+        pod["status"] = failed;
+        *runtime.blocked_resize.lock().unwrap() = None;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let worker = tokio::spawn(run(agent.clone(), pod.clone(), tx.clone(), rx));
+        for (generation, target, quota) in [(2, "200m", 200_000_000), (3, "100m", 100_000_000)] {
+            if generation == 3 {
+                pod["metadata"]["generation"] = json!(generation);
+                pod["spec"]["resources"] = budget(target);
+                tx.send(PodMsg::Update(pod.clone())).unwrap();
+            }
+            let done = wait_for_pod_status(&mut frames, "both children to match the parent", |status| {
+                status["observedGeneration"] == generation && resize_test_ready(status)
+                    && status["conditions"].as_array().unwrap().iter().all(|c| !s(c, "/type").starts_with("PodResize"))
+            }).await;
+            assert_eq!(done["resources"], budget(target));
+            assert_eq!(done["containerStatuses"], original["containerStatuses"]);
+            assert_eq!((cpu(0), cpu(1)), (Some(quota), Some(quota)));
+        }
+        tx.send(PodMsg::Delete { force: true }).unwrap();
+        worker.await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn pod_resize_budget_recovers_after_memory_refusal_without_restarting() {
         let dir = tempfile::tempdir().unwrap();
         let agent = resize_test_agent(dir.path());
