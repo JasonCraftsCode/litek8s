@@ -3982,6 +3982,13 @@ impl<R: PodRuntime> Worker<R> {
                 supplemental_groups.push(g as u32);
             }
         }
+        for gid in volumes.into_iter().flat_map(|v| v.values())
+            .filter_map(|volume| volume.claim()?.supplemental_gid)
+        {
+            if !supplemental_groups.contains(&gid) {
+                supplemental_groups.push(gid);
+            }
+        }
         let mut plugin_mounts = device_spec.mounts;
         plugin_mounts.append(&mut mounts);
         if let Some(dra) = &self.dra {

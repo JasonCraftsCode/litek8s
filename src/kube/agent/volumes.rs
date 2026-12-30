@@ -117,6 +117,7 @@ pub(crate) struct ClaimMount {
     claim_uid: String,
     pub(super) pv_uid: String,
     pub(crate) read_only: bool,
+    pub(super) supplemental_gid: Option<u32>,
     csi_source: Option<(String, String)>,
 }
 
@@ -132,6 +133,14 @@ impl Prepared {
             _ => None,
         }
     }
+}
+
+// Kubelet adds a mounted PV's group to each container in the Pod. This
+// grants process membership only. Never chown files on the shared export.
+fn nfs_supplemental_gid(pv: &Value) -> Option<u32> {
+    pv.pointer("/spec/nfs")?.as_object()?;
+    s(pv, "/metadata/annotations/pv.beta.kubernetes.io~1gid")
+        .parse().ok().filter(|&gid| gid != u32::MAX)
 }
 
 pub(crate) fn pv_volume_name(pv: &str) -> String {
@@ -801,6 +810,7 @@ impl<R: PodRuntime> Agent<R> {
         let mut binding = ClaimMount {
             name: claim.to_string(), claim_uid: s(&pvc, "/metadata/uid").to_string(),
             pv_uid: s(&pv_obj, "/metadata/uid").to_string(), read_only, csi_source: None,
+            supplemental_gid: nfs_supplemental_gid(&pv_obj),
         };
         if has_csi {
             self.validate_csi_binding(ns, claim, &pvc, &pv_obj).await?;
@@ -1508,6 +1518,20 @@ mod tests {
         assert!(prepare_static_mount("docker", path, None).is_err());
         assert!(prepare_static_mount("crun", path, Some("Directory")).is_err());
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn nfs_pv_gid_is_a_valid_numeric_group_on_the_volume_only() {
+        let mut pv = json!({"spec":{"nfs":{"server":"10.0.0.1","path":"/data"}}});
+        assert_eq!(nfs_supplemental_gid(&pv), None);
+        for value in ["-1", "4294967295", "4294967296", "group", "1,2"] {
+            pv["metadata"]["annotations"]["pv.beta.kubernetes.io/gid"] = json!(value);
+            assert_eq!(nfs_supplemental_gid(&pv), None);
+        }
+        pv["metadata"]["annotations"]["pv.beta.kubernetes.io/gid"] = json!("777");
+        assert_eq!(nfs_supplemental_gid(&pv), Some(777));
+        pv["spec"] = json!({"hostPath":{"path":"/data"}});
+        assert_eq!(nfs_supplemental_gid(&pv), None);
     }
 
     #[test]
