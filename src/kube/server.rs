@@ -123,6 +123,8 @@ pub struct ApiServerConfig {
     pub network: join::ClusterNetwork,
     /// The join secret (or a whole token); default: kept in the data dir.
     pub token: Option<String>,
+    /// Cluster-wide limit for terminated Pod history. Zero disables collection.
+    pub terminated_pod_gc_threshold: usize,
     /// Heartbeat grace and default eviction delays.
     pub lifecycle: super::controllers::NodeLifecycle,
     /// UDP port of the WireGuard pod overlay; `None` disables the overlay.
@@ -234,6 +236,7 @@ pub struct ApiState {
     /// The local node agent's directory when it is not inside `disk_root`
     /// (a server installed with `install server`): walked too.
     pub(crate) node_disk_root: Option<PathBuf>,
+    pub(crate) terminated_pod_gc_threshold: usize,
     pub(crate) lifecycle: super::controllers::NodeLifecycle,
     pub(crate) metrics: Metrics,
     /// Where pods on other nodes reach this server over the pod overlay
@@ -327,6 +330,7 @@ impl ApiState {
             node_port_offset: 0,
             disk_root: None,
             node_disk_root: None,
+            terminated_pod_gc_threshold: 0,
             lifecycle: super::controllers::NodeLifecycle::default(),
             metrics: Metrics::default(),
             overlay_endpoint: std::sync::OnceLock::new(),
@@ -854,6 +858,10 @@ async fn serve_inner(
             "authorizationMode": config.authorization_mode.as_str(),
             "kubernetesAuthentication": config.token_auth.kubernetes_authentication,
         });
+        // Keep the identity of clusters created before opt-in Pod GC.
+        if config.terminated_pod_gc_threshold > 0 {
+            settings["terminatedPodGCThreshold"] = json!(config.terminated_pod_gc_threshold);
+        }
         // Existing clusters recorded their identity before the DRA flag existed.
         if config.integrations.enable_dra {
             settings["dra"] = json!(true);
@@ -963,6 +971,7 @@ async fn serve_inner(
         .then(|| config.node_dir.clone().or_else(|| config.data_dir.as_ref().map(|d| d.join("node-agent"))))
         .flatten()
         .filter(|n| state.disk_root.as_ref().is_none_or(|root| !n.starts_with(root)));
+    state.terminated_pod_gc_threshold = config.terminated_pod_gc_threshold;
     state.lifecycle = config.lifecycle.clone();
     state.set_authorization_mode(config.authorization_mode);
     if !ha_mode && let Err(error) = super::isolation::verify_restore(&state) {

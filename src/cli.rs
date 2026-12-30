@@ -510,6 +510,8 @@ enum Command {
         service_cidr_v6: Option<String>,
         #[arg(long, env = "LITEK8S_TOKEN", hide_env_values = true, help = "Join secret (or a whole token) instead of the stored or a generated one")]
         token: Option<String>,
+        #[arg(long, default_value_t = 0, help = "Keep this many terminated Pods cluster-wide (0 disables collection)")]
+        terminated_pod_gc_threshold: usize,
         #[arg(long, default_value = "40s", value_parser = parse_duration, help = "Mark a node Unknown when it has not heartbeated for this long (e.g. 40s, 5m)")]
         node_monitor_grace_period: Duration,
         #[arg(long, default_value_t = 300, help = "tolerationSeconds every pod gets for the not-ready taint")]
@@ -1076,6 +1078,7 @@ pub async fn run() -> Result<()> {
             node_cidr_mask_size_v6,
             service_cidr_v6,
             token,
+            terminated_pod_gc_threshold,
             node_monitor_grace_period,
             default_not_ready_toleration_seconds,
             default_unreachable_toleration_seconds,
@@ -1167,6 +1170,7 @@ pub async fn run() -> Result<()> {
                     service_cidr_v6,
                 },
                 token,
+                terminated_pod_gc_threshold,
                 lifecycle: crate::kube::controllers::NodeLifecycle {
                     grace: node_monitor_grace_period,
                     not_ready_toleration_secs: default_not_ready_toleration_seconds,

@@ -20,6 +20,64 @@ fn all_namespaces(api: &ApiState) -> HashSet<String> {
     namespaces
 }
 
+/// Keep only a compact sort key for each finished Pod. Live Jobs can
+/// still derive completion counts and indexes from their Pods.
+pub(super) fn terminated_pods(api: &ApiState) -> Requeue {
+    let limit = api.terminated_pod_gc_threshold;
+    if limit == 0 {
+        return None;
+    }
+    let mut history = Vec::new();
+    for pod in api.store().values("", "pods", None).0 {
+        if !util::is_terminal(&pod) || util::is_deleting(&pod) {
+            continue;
+        }
+        let (ns, name) = util::ns_name(&pod);
+        if let Some((kind, owner)) = util::controller_of(&pod)
+            && kind == "Job"
+            && let Some(job) = api.get_object("batch", "jobs", &ns, &owner)
+            && util::controlled_by(&pod, &util::uid(&job))
+            && !super::job::finished(&job)
+        {
+            continue;
+        }
+        // API creation times are UTC with second precision. Follow
+        // Kubernetes' eviction, creation time and name ordering.
+        let evicted = util::phase(&pod) == "Failed" && pod["status"]["reason"] == "Evicted";
+        let created = util::s(&pod, "/metadata/creationTimestamp").to_owned();
+        history.push((!evicted, created, name, ns, resource_version(&pod)));
+    }
+    if history.len() <= limit {
+        return None;
+    }
+    let excess = history.len() - limit;
+    history.sort_unstable();
+
+    // Bound writes per turn so a backlog cannot monopolize the manager.
+    const BATCH: usize = 64;
+    let mut retry = false;
+    for (_, _, name, ns, rv) in history.into_iter().take(excess.min(BATCH)) {
+        let Some(pod) = api.get_object("", "pods", &ns, &name) else { continue };
+        if resource_version(&pod) != rv {
+            retry = true;
+            continue;
+        }
+        if let Err(error) = api.delete_current("", "pods", &pod)
+            && !error.is_not_found()
+        {
+            retry = true;
+            if !error.is_conflict() {
+                eprintln!("controllers: collecting terminated Pod {ns}/{name}: {error}");
+            }
+        }
+    }
+    if retry {
+        Some(Duration::from_secs(5))
+    } else {
+        (excess > BATCH).then_some(Duration::from_millis(250))
+    }
+}
+
 /// Process a batch of deletions, keyed by the namespace they happened in.
 pub(crate) fn collect(api: &ApiState, deleted: &BTreeMap<String, HashSet<String>>) -> Vec<WorkKey> {
     let all_deleted: HashSet<&str> = deleted.values().flatten().map(String::as_str).collect();
@@ -236,6 +294,106 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Weak};
+
+    #[tokio::test]
+    async fn terminated_pod_gc_recovers_a_backlog_on_resync() -> anyhow::Result<()> {
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.terminated_pod_gc_threshold = 100;
+        let api = Arc::new(api);
+        for n in 0..1000 {
+            let name = format!("pod-{n:04}");
+            let ns = if n % 2 == 0 { "default" } else { "other" };
+            api.store().create(ObjectKey::new("", "pods", ns, &name), json!({
+                "apiVersion":"v1", "kind":"Pod",
+                "metadata":{"name":name,"namespace":ns,"uid":name,"creationTimestamp":"2026-01-01T00:00:00Z"},
+                "spec":{"schedulerName":"custom"}, "status":{"phase":"Failed"}
+            })).unwrap();
+        }
+        let mut manager = super::super::Manager::new(api.clone());
+        manager.resync();
+        for _ in 0..20 {
+            manager.process().await;
+            if api.store().keys_of_resource("", "pods").len() == 100 {
+                break;
+            }
+            for key in manager.pending.keys().cloned().collect::<Vec<_>>() {
+                manager.after(Duration::ZERO, key);
+            }
+        }
+        let kept = api.store().keys_of_resource("", "pods");
+        assert_eq!(kept.len(), 100);
+        assert!(kept.iter().all(|key| key.name.as_str() >= "pod-0900"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn terminated_pod_gc_is_opt_in_and_respects_job_accounting_and_finalizers() -> anyhow::Result<()> {
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let key = |name| ObjectKey::new("", "pods", "default", name);
+        let job = api.store().create(ObjectKey::new("batch", "jobs", "default", "batch"), json!({
+            "apiVersion":"batch/v1","kind":"Job","metadata":{"namespace":"default","name":"batch","uid":"j"}
+        })).unwrap();
+        for (name, phase, day) in [
+            ("active", "Running", 1), ("batch", "Succeeded", 1), ("a", "Succeeded", 2),
+            ("b", "Failed", 2), ("old", "Succeeded", 1), ("evicted", "Failed", 3),
+        ] {
+            let mut pod = json!({
+                "apiVersion":"v1","kind":"Pod",
+                "metadata":{"name":name,"namespace":"default","uid":name,
+                            "creationTimestamp":format!("2026-01-0{day}T00:00:00Z")},
+                "status":{"phase":phase}
+            });
+            match name {
+                "evicted" => pod["status"]["reason"] = json!("Evicted"),
+                "batch" => pod["metadata"]["ownerReferences"] = json!([util::owner_ref(&job)]),
+                "old" => pod["metadata"]["finalizers"] = json!(["example.com/cleanup"]),
+                _ => {}
+            }
+            api.store().create(key(name), pod).unwrap();
+        }
+        assert_eq!(terminated_pods(&api), None);
+        assert_eq!(api.store().keys_of_resource("", "pods").len(), 6);
+
+        api.terminated_pod_gc_threshold = 3;
+        assert_eq!(terminated_pods(&api), None);
+        assert!(api.store().get(&key("evicted")).is_none());
+        assert!(!util::is_deleting(&api.store().get(&key("old")).unwrap()));
+
+        api.terminated_pod_gc_threshold = 1;
+        assert_eq!(terminated_pods(&api), None);
+        assert!(util::is_deleting(&api.store().get(&key("old")).unwrap()));
+        assert!(api.store().get(&key("a")).is_none());
+        // A Pod waiting on its finalizer must not push out another survivor.
+        assert_eq!(terminated_pods(&api), None);
+        for name in ["active", "batch", "b"] {
+            assert!(!util::is_deleting(&api.store().get(&key(name)).unwrap()));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn terminated_pod_gc_coalesces_completions_without_resetting_the_timer() -> anyhow::Result<()> {
+        use crate::kube::store::{EventType, WatchEvent};
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.terminated_pod_gc_threshold = 10;
+        let mut manager = super::super::Manager::new(Arc::new(api));
+        let work = WorkKey::new(Kind::TerminatedPods, "", "");
+        let mut event = WatchEvent {
+            rv: 1, event: EventType::Modified,
+            key: ObjectKey::new("", "pods", "default", "pod"),
+            object: json!({"status":{"phase":"Running"}}),
+        };
+        manager.observe(&event);
+        assert!(!manager.pending.contains_key(&work));
+        event.object["status"]["phase"] = json!("Succeeded");
+        manager.observe(&event);
+        let first = manager.pending[&work];
+        event.key.name = "another".into();
+        event.object["status"]["phase"] = json!("Failed");
+        manager.observe(&event);
+        assert_eq!(manager.pending[&work], first);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn background_gc_retries_a_pod_status_conflict() -> anyhow::Result<()> {

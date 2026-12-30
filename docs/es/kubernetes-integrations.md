@@ -489,6 +489,18 @@ La prueba ejecuta continuamente a través del Pod original montado. Verifica la 
 
 ## Controladores de cargas de trabajo
 
+Para limitar el historial de Pods, inicia `litek8s apiserver` con
+`--terminated-pod-gc-threshold=N`. El valor predeterminado, cero, desactiva
+esta limpieza. Un valor positivo conserva hasta N Pods aptos en fase Failed
+o Succeeded entre **todos los espacios de nombres**. El controlador revisa
+el historial al arrancar y agrupa las nuevas terminaciones durante 20 segundos.
+Elimina primero los Pods desalojados y después los más antiguos, en lotes de
+hasta 64. También se pierde el acceso a sus registros mediante la API de Pods.
+Los Jobs sin terminar conservan sus Pods para calcular el progreso. Los
+borrados pendientes quedan fuera del límite y los finalizadores pueden
+demorar la eliminación. Usa el mismo límite en todos los servidores de API.
+Con varios servidores y etcd externo, elígelo al crear el clúster.
+
 El controlador HPA integrado reconcilia `autoscaling/v1` y `autoscaling/v2` de forma predeterminada. El controlador utiliza la descubrimiento para resolver un objetivo dentro del namespace del HPA y leer y escribir su subrecurso `/scale`. Esto cubre las cargas de trabajo integradas y los CRDs que son servidos por litek8s. Para un objetivo personalizado, habilita `subresources.scale` en la versión del CRD que se está sirviendo y establece `specReplicasPath` y `statusReplicasPath` para los campos de réplicas enteros. Establece `labelSelectorPath` para el campo de cadena que selecciona los Pods de la carga de trabajo. El controlador de la carga de trabajo es responsable de mantener ese selector y de reconciliar el campo de réplicas con Pods reales. Utiliza `--hpa-controller=disabled` para mantener los objetos HPA y el `/scale` manual disponibles con la reconciliación integrada deshabilitada. El controlador muestrea CPU y memoria utilizando el proveedor de métricas de recursos seleccionado. Se necesitan solicitudes de recursos para los objetivos de utilización. Se tienen en cuenta las mediciones obsoletas y faltantes de manera conservativa al considerar la reducción de escala. litek8s rechaza exponentes numéricos de rango fuera del rango de 32 bits firmados en la creación y reemplazo de JSON, la fusión de JSON y las uniones estratégicas, el resultado de las "JSON Patch", y la anotación de métricas en `autoscaling/v1`. Kubernetes v1.33 limita algunos exponentes más grandes a ese rango.
 
 Una APIService agregada seleccionada para métricas necesita verificación de TLS en el backend y autorización delegada para la cuenta de servicio del HPA. Cuando el servidor de API se ejecuta con `--kubernetes-authentication`, la revisión de tokens delegada debe solicitar el público `https://metrics.k8s.io`. Cuando el HPA es responsable del recuento de réplicas, se debe omitir este campo en la reconciliación periódica de Git. El controlador integrado también admite métricas personalizadas de Pod y Objetos, y métricas externas de un APIService verificado. El adaptador seleccionado mantiene su función como fuente del HPA durante una falla, y las métricas fallidas bloquean la escalada. Para ejecutar un controlador HPA estándar, configure `--hpa-controller=disabled` antes de iniciarlo. Consulte [adaptadores de métricas HPA](specs/12-hpa-adapters.md) para la configuración de autenticación delegada y el fixture de carga de trabajo de la cola.

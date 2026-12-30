@@ -100,6 +100,7 @@ impl Server {
             advertise_address: Some("127.0.0.1".into()),
             network: Default::default(),
             token: join.map(|(_, t)| t.to_string()),
+            terminated_pod_gc_threshold: 0,
             lifecycle: Default::default(),
             wireguard_port: None,
             listener: Some(listener),

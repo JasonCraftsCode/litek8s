@@ -1684,6 +1684,7 @@ async fn inner_apiserver(o: InnerOptions) -> Result<()> {
         advertise_address: None,
         network: crate::kube::join::ClusterNetwork::default(),
         token: None,
+        terminated_pod_gc_threshold: 0,
         lifecycle: crate::kube::controllers::NodeLifecycle::default(),
         // One node: no pod overlay; more: WireGuard between the cells.
         wireguard_port: o.wireguard_port,

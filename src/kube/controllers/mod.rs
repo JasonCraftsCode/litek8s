@@ -87,6 +87,8 @@ pub(crate) enum Kind {
     Pdb,
     /// Evict pods a node's NoExecute taints no longer let run.
     Taints,
+    /// Enforce the configured cluster-wide Pod history limit.
+    TerminatedPods,
     /// Retry a conflicted background delete or owner reference update.
     GarbageCollect,
     /// Foreground deletion (`group|resource|name`).
@@ -377,6 +379,13 @@ impl Manager {
         self.timers.entry(at).or_default().push(key);
     }
 
+    fn schedule_pod_gc(&mut self) {
+        if self.api.terminated_pod_gc_threshold > 0 {
+            // Coalesce bursts of completions without postponing an earlier sweep.
+            self.after(Duration::from_secs(20), WorkKey::new(Kind::TerminatedPods, "", ""));
+        }
+    }
+
     fn lease_renewed(&mut self, name: &str, lease: &Value) {
         let renew = util::s(lease, "/spec/renewTime");
         let changed = self.health.get(name).is_none_or(|h| h.renew_time != renew);
@@ -502,6 +511,9 @@ impl Manager {
                 let (ns, name) = util::ns_name(&pod);
                 self.enqueue(Kind::Schedule, &ns, &name);
             }
+        }
+        if api.terminated_pod_gc_threshold > 0 {
+            self.enqueue(Kind::TerminatedPods, "", "");
         }
         self.start_gc_scan();
     }
@@ -665,6 +677,9 @@ impl Manager {
                     self.cancel_timer(&work);
                 }
                 self.queue.insert(work);
+                if kind == Kind::Job && (event.event == EventType::Deleted || job::finished(obj)) {
+                    self.schedule_pod_gc();
+                }
                 if kind == Kind::Job {
                     self.enqueue_owner(ns, obj);
                 }
@@ -678,6 +693,9 @@ impl Manager {
                 }
                 if event.event != EventType::Deleted && ephemeral_volume::requested(obj) {
                     self.enqueue(Kind::EphemeralVolume, ns, name);
+                }
+                if event.event != EventType::Deleted && util::is_terminal(obj) && !util::is_deleting(obj) {
+                    self.schedule_pod_gc();
                 }
                 if event.event != EventType::Deleted && job::tracked(obj) {
                     self.enqueue(Kind::JobTracking, ns, name);
@@ -1193,6 +1211,7 @@ impl Manager {
             Kind::PolicyStatus => policy_status::reconcile(&api, name),
             Kind::Pdb => misc::reconcile_pdb(&api, ns, name),
             Kind::Taints => scheduler::evict_for_taints(&api, name),
+            Kind::TerminatedPods => Ok(gc::terminated_pods(&api)),
             Kind::GarbageCollect => Ok(gc::retry_dependent(&api, ns, name)),
             Kind::Foreground => gc::foreground(&api, ns, name),
         };

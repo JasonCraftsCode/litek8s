@@ -50,7 +50,7 @@ fn stopped(pod: &Value) -> bool {
     util::is_deleting(pod) && i(pod, "/metadata/deletionGracePeriodSeconds") == Some(0)
 }
 
-fn finished(job: &Value) -> bool {
+pub(super) fn finished(job: &Value) -> bool {
     util::condition_true(job, "Complete") || util::condition_true(job, "Failed")
 }
 

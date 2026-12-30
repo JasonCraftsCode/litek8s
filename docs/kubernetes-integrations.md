@@ -943,6 +943,17 @@ the writer's container identity and data checksum.
 
 ## Workload controllers
 
+To limit Pod history, start `litek8s apiserver` with
+`--terminated-pod-gc-threshold=N`. The default, zero, disables this
+collector. A positive value keeps up to N eligible Failed or Succeeded
+Pods across **all namespaces**. The controller checks existing history
+at startup and groups new completions for 20 seconds. It removes evicted
+Pods first, then the oldest, in batches of up to 64. This also removes
+access to their logs through the Pod API. Pods of unfinished Jobs stay
+available for accounting. Pending deletions do not count toward the limit
+and finalizers can delay removal. Set the same limit on every API server.
+For multi-server external etcd, choose it when creating the cluster.
+
 The built-in HPA controller reconciles `autoscaling/v1` and `autoscaling/v2`
 HPAs by default. The controller uses discovery to
 resolve a namespaced target in the HPA's namespace and reads and writes its
