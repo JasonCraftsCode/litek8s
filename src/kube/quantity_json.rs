@@ -29,7 +29,10 @@ const CONTAINERS: Fields = Array(&Object(&[(
 )]));
 const POD: Fields = Object(&[(
     "spec",
-    Object(&[("containers", CONTAINERS), ("initContainers", CONTAINERS)]),
+    Object(&[
+        ("containers", CONTAINERS), ("initContainers", CONTAINERS),
+        ("resources", Object(&[("requests", CPU_MEMORY), ("limits", CPU_MEMORY)])),
+    ]),
 )]);
 const POD_TEMPLATE: Fields = Object(&[("spec", Object(&[("template", POD)]))]);
 const LIMIT_RANGE: Fields = Object(&[(
@@ -199,7 +202,7 @@ fn invalid_quantity_number() -> serde_json::Error {
 }
 
 fn resource_fields(rt: &ResourceType, sub: Option<&str>) -> Option<Fields> {
-    if sub.is_some() || rt.custom {
+    if sub.is_some() && !(sub == Some("resize") && rt.group.is_empty() && rt.plural == "pods") || rt.custom {
         return None;
     }
     Some(

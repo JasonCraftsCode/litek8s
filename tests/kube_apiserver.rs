@@ -4050,6 +4050,55 @@ async fn pod_resize_reports_single_limit_range_error_for_equal_request_and_limit
 }
 
 #[tokio::test]
+async fn pod_resize_budget_admission_preserves_identity_and_validates_combined_patch() -> Result<()> {
+    let addr = start().await?;
+    resize_worker(&addr).await?;
+    let pods = "/api/v1/namespaces/default/pods";
+    let media = "application/strategic-merge-patch+json";
+    for (name, initial) in [("existing", json!({"requests":{"cpu":"200m"}})), ("added", json!({}))] {
+        let pod = json!({"metadata":{"name":name}, "spec":{"nodeName":"worker","resources":initial,
+            "containers":[{"name":"app","image":"nginx","resources":{"requests":{"cpu":"100m"}}}]}});
+        let (code, original) = post(&addr, pods, pod).await?;
+        assert_eq!(code, 201, "{original}");
+        let resize = format!("{pods}/{name}/resize");
+        let body = json!({"spec":{"resources":{"requests":{"cpu":"300m"}}}});
+        let (code, updated) = call(&addr, "PATCH", &resize, media, &body.to_string()).await?;
+        assert_eq!(code, 200, "{updated}");
+        assert_eq!(updated["metadata"]["uid"], original["metadata"]["uid"]);
+        assert_eq!(updated["metadata"]["generation"], 2);
+        assert_eq!(updated["spec"]["resources"]["requests"]["cpu"], "300m");
+        assert_eq!(updated["status"]["allocatedResources"]["cpu"], if name == "existing" { "200m" } else { "100m" });
+        let same = json!({"spec":{"resources":{"requests":{"cpu":"0.3"}}}});
+        let (code, unchanged) = call(&addr, "PATCH", &resize, media, &same.to_string()).await?;
+        assert_eq!(code, 200, "{unchanged}");
+        assert_eq!(unchanged["metadata"]["generation"], 2);
+        for (spec, expected) in [
+            (json!({"resources":{"requests":{"cpu":"50m"}}}), 422),
+            (json!({"resources":{"requests":{"cpu":null}}}), 422),
+            (json!({"resources":{"requests":{"cpu":"2"}}}), 403),
+            (json!({"resources":{"requests":{"cpu":"-1m"}}}), 422),
+            (json!({"resources":{"requests":{"cpu":"100m","example.com/device":"1"}}}), 422),
+            (json!({"resources":{"limits":{"cpu":"200m"}}}), 422),
+            (json!({"resources":{"limits":{"cpu":"300m","memory":"64Mi"}}}), 422),
+            (json!({"resources":{"limits":{"cpu":"400m"}},"containers":[{"name":"app","resources":{"limits":{"cpu":"500m"}}}]}), 422),
+        ] {
+            let (code, denied) = call(&addr, "PATCH", &resize, media, &json!({"spec":spec}).to_string()).await?;
+            assert_eq!(code, expected, "{denied}");
+            assert_eq!(get(&addr, &resize).await?.1["spec"], updated["spec"]);
+        }
+        let combined = json!({"spec":{"resources":{"limits":{"memory":"64Mi"},"requests":{"cpu":"500m"}},
+            "containers":[{"name":"app","image":"ignored","resources":{"requests":{"cpu":"400m","memory":"8Mi"}}}]}});
+        let (code, result) = call(&addr, "PATCH", &resize, media, &combined.to_string()).await?;
+        assert_eq!(code, 200, "{result}");
+        assert_eq!(result["metadata"]["generation"], 3);
+        assert_eq!(result["spec"]["containers"][0]["image"], "nginx");
+        assert_eq!(result["spec"]["resources"]["requests"]["memory"], "8Mi");
+        assert_eq!(result["status"]["allocatedResources"], updated["status"]["allocatedResources"]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn pod_resize_strategic_patch_updates_only_container_cpu_and_memory() -> Result<()> {
     let addr = start().await?;
     resize_worker(&addr).await?;

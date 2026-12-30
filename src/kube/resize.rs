@@ -1,4 +1,4 @@
-//! Container CPU and memory resize, shared by the Pod API, scheduler and node agent.
+//! Pod and container CPU and memory resize, shared by the Pod API, scheduler and node agent.
 
 use std::{cmp::Ordering, sync::Mutex};
 
@@ -83,7 +83,7 @@ fn qos(spec: &Value) -> &'static str {
     spec.as_object().map_or("BestEffort", super::defaults::qos_class)
 }
 
-/// The resize strategy retains the stored Pod outside container resources.
+/// The resize strategy retains the stored Pod outside Pod and container resources.
 /// Matching by position rejects strategic patches that reorder, add or remove containers.
 pub(super) fn prepare(old: &Value, submitted: &Value) -> Result<Value, Vec<String>> {
     if old
@@ -98,13 +98,9 @@ pub(super) fn prepare(old: &Value, submitted: &Value) -> Result<Value, Vec<Strin
     {
         return Err(vec!["spec: Forbidden: windows pods cannot be resized".into()]);
     }
-    if ["requests", "limits"].iter().any(|field| {
-        fields(&old["spec"]["resources"][*field]).next().is_some()
-            || fields(&submitted["spec"]["resources"][*field])
-                .next()
-                .is_some()
-    }) {
-        return Err(vec!["spec.resources: Forbidden: Pod-level resources during container resize are unsupported".into()]);
+    let submitted_budget = &submitted["spec"]["resources"];
+    if !submitted_budget.is_null() && !submitted_budget.is_object() {
+        return Err(vec!["spec.resources: Invalid value: expected resource requirements".into()]);
     }
     if list(&old["status"]["containerStatuses"])
         .iter()
@@ -188,6 +184,36 @@ pub(super) fn prepare(old: &Value, submitted: &Value) -> Result<Value, Vec<Strin
             }
         }
     }
+    // A client predating Pod-level resources can omit the entire field.
+    // Default after merging all container changes so the peak is computed
+    // from the new app and init requirements, without RuntimeClass overhead.
+    let prior = &old["spec"]["resources"];
+    if submitted_budget.is_object() {
+        result["spec"]["resources"] = submitted_budget.clone();
+    }
+    resources::default_pod_level_resources(&mut result);
+    let budget = &result["spec"]["resources"];
+    validate_resources("spec", prior, budget).map_err(|error| vec![error])?;
+    if budget.is_object() {
+        validate_budget(&result["spec"]).map_err(|error| vec![error])?;
+    }
+    if !resources_equal(prior, budget) {
+        changed = true;
+        if !util::s(old, "/spec/nodeName").is_empty() && !util::is_terminal(old) {
+            // An empty applied budget distinguishes a first addition from
+            // an initial start with an already admitted Pod-level budget.
+            if old["status"].get("resources").is_none() {
+                result["status"]["resources"] = prior.as_object().cloned().unwrap_or_default().into();
+            }
+            if old["status"].get("allocatedResources").is_none() {
+                result["status"]["allocatedResources"] = resources::allocation(&old["spec"]);
+            }
+        }
+    } else if prior.is_object() {
+        result["spec"]["resources"] = prior.clone();
+    } else if let Some(spec) = result["spec"].as_object_mut() {
+        spec.remove("resources");
+    }
     if qos(&old["spec"]) != qos(&result["spec"]) {
         return Err(vec![
             "spec: Invalid value: Pod QOS Class may not change as a result of resizing".into(),
@@ -201,6 +227,29 @@ pub(super) fn prepare(old: &Value, submitted: &Value) -> Result<Value, Vec<Strin
         result["metadata"]["generation"] = json!(generation + 1);
     }
     Ok(result)
+}
+
+fn validate_budget(spec: &Value) -> Result<(), String> {
+    let budget = &spec["resources"];
+    if budget.get("claims").is_some_and(|claims| !claims.is_array() || !list(claims).is_empty()) {
+        return Err("spec.resources.claims: Forbidden: resource claims are not supported at Pod level".into());
+    }
+    for name in RESOURCES {
+        if let Some(request) = budget["requests"].get(name).and_then(resources::nanos_of)
+            && let Some(peak) = spec.as_object().and_then(|fields| resources::container_request_peak(fields, name))
+            && request < peak
+        {
+            return Err(format!("spec.resources.requests.{name}: Invalid value: must cover aggregate container requests"));
+        }
+        if let Some(limit) = budget["limits"].get(name) {
+            for (index, container) in list(&spec["containers"]).iter().enumerate() {
+                if quantity::cmp_exact(&container["resources"]["limits"][name], limit) == Some(Ordering::Greater) {
+                    return Err(format!("spec.containers[{index}].resources.limits.{name}: Invalid value: must be less than or equal to Pod limit"));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Admission compares the whole Pod with the Node's capacity. Competition
@@ -233,6 +282,13 @@ pub(super) fn validate_node(api: &ApiState, old: &Value, pod: &Value) -> Result<
             "UnsupportedPlatform",
             format!("pod resize is only supported on linux nodes, node {node_name:?} is {os:?}"),
         ));
+    }
+
+    if pod["spec"]["resources"].is_object()
+        && let Some(runtime) = node["status"]["nodeInfo"]["containerRuntimeVersion"].as_str()
+        && !runtime.starts_with("crun://")
+    {
+        return Err(denied("UnsupportedPlatform", format!("Pod-level resize is unsupported by runtime {runtime:?}")));
     }
 
     let (cpu, memory) = scheduler::pod_requests(&pod["spec"]);
@@ -351,7 +407,7 @@ pub(super) fn apply_config(config: &Value) -> Value {
         object.retain(|field, _| matches!(field.as_str(), "apiVersion" | "kind" | "spec"));
     }
     if let Some(spec) = result.get_mut("spec").and_then(Value::as_object_mut) {
-        spec.retain(|field, _| CONTAINERS.iter().any(|(containers, _)| containers == field));
+        spec.retain(|field, _| field == "resources" || CONTAINERS.iter().any(|(containers, _)| containers == field));
         for (field, _) in CONTAINERS {
             for item in spec
                 .get_mut(field)
