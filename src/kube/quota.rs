@@ -213,12 +213,15 @@ fn usage_amount(quota: &Value, group: &str, plural: &str, obj: &Value, resource:
             if s(obj, "/spec/type") == "LoadBalancer" { 1000 } else { 0 }
         }
         ("", "persistentvolumeclaims", r) => {
-            let storage = obj.pointer("/spec/resources/requests/storage").and_then(quantity::milli_of).unwrap_or(0);
             let class = s(obj, "/spec/storageClassName");
-            if r == "requests.storage" {
-                storage
-            } else if r == format!("{class}.storageclass.storage.k8s.io/requests.storage") {
-                storage
+            if r == "requests.storage" || r == format!("{class}.storageclass.storage.k8s.io/requests.storage") {
+                // A smaller recovery request cannot release the driver's
+                // outstanding reservation until allocatedResources changes.
+                let Some(request) = obj.pointer("/spec/resources/requests/storage").and_then(quantity::milli_of) else {
+                    return 0;
+                };
+                let allocated = obj.pointer("/status/allocatedResources/storage").and_then(quantity::milli_of);
+                request.max(allocated.unwrap_or(0))
             } else if r == format!("{class}.storageclass.storage.k8s.io/persistentvolumeclaims") {
                 1000
             } else {
@@ -461,6 +464,46 @@ mod tests {
         assert_eq!(exceeded(&store, "", "pods", "default", &pod).as_deref(), Some(
             "exceeded quota: compute, requested: requests.cpu=100u, used: requests.cpu=200u, limited: requests.cpu=250u"
         ));
+    }
+
+    #[test]
+    fn pvc_resize_recovery_keeps_quota_until_the_allocation_changes() -> anyhow::Result<()> {
+        const CLASS_KEY: &str = "fast.storageclass.storage.k8s.io/requests.storage";
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let quota = api.create_object("", "resourcequotas", Some("default"), json!({
+            "metadata": {"name": "capacity"},
+            "spec": {"hard": {"requests.storage": "9Gi", (CLASS_KEY): "9Gi"}},
+        }))?;
+        let claim = |name, size| json!({"metadata": {"name": name}, "spec": {
+            "accessModes": ["ReadWriteOnce"], "storageClassName": "fast",
+            "resources": {"requests": {"storage": size}}
+        }});
+        let create = |name, size| api.create_object("", "persistentvolumeclaims", Some("default"), claim(name, size));
+        let mut pvc = create("data", "9Gi")?;
+        pvc["status"] = json!({
+            "phase": "Bound", "capacity": {"storage": "1Gi"},
+            "allocatedResources": {"storage": "9Gi"},
+            "allocatedResourceStatuses": {"storage": "NodeResizeInfeasible"}
+        });
+        let mut pvc = api.update_status("", "persistentvolumeclaims", pvc)?;
+        pvc["spec"]["resources"]["requests"]["storage"] = json!("5Gi");
+        let mut pvc = api.update_object("", "persistentvolumeclaims", pvc)?;
+        let usage = || json!(used(api.store(), &quota));
+        assert_eq!(usage(), json!({"requests.storage": "9Gi", (CLASS_KEY): "9Gi"}));
+        let error = create("other", "4Gi").expect_err("the driver still reserves 9Gi");
+        assert!(error.is_forbidden() && error.message.contains(CLASS_KEY), "{error}");
+
+        pvc["status"] = json!({
+            "phase": "Bound", "capacity": {"storage": "5Gi"}, "allocatedResources": {"storage": "5Gi"}
+        });
+        let mut pvc = api.update_status("", "persistentvolumeclaims", pvc)?;
+        assert_eq!(usage(), json!({"requests.storage": "5Gi", (CLASS_KEY): "5Gi"}));
+        pvc["spec"]["resources"]["requests"]["storage"] = json!("6Gi");
+        api.update_object("", "persistentvolumeclaims", pvc)?;
+        assert_eq!(usage()["requests.storage"], "6Gi");
+        create("other", "3Gi")?;
+        assert_eq!(usage()[CLASS_KEY], "9Gi");
+        Ok(())
     }
 
     fn class_quota(class: &str) -> Value {
