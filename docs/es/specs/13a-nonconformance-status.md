@@ -6410,9 +6410,25 @@ semilla 137003 y un trabajador. Pasaron la comprobación en vivo, JUnit
 estricto y el desmontaje. SHA-256 del informe
 `6476731a1a886b6510514c70f30059ef2bb141c60d8fbae5ee2df4e7f3c11aa8`.
 
+### Límites del entorno de red
+
+Se revisaron 13 exclusiones en v1.33.13 y v1.37.3. Cuatro controles
+específicos en `9154b67d` verificaron la selección de DNS del Pod y la
+gestión externa del estado de LoadBalancer. Se conservan los fallos y
+omisiones originales.
+
+| Casos | Evidencia y condiciones para repetir |
+| --- | --- |
+| 224, 225 | Ambas versiones necesitan un Deployment de DNS escalable. El primero sustituye y elimina la configuración del escalador y comprueba la recuperación. El segundo también exige que crezca el clúster. Las máquinas fijas carecen de ambos escaladores. Los 159 informes de cada caso carecían de resultado. |
+| 312–314 | Cada uno tiene 22 éxitos históricos. [El cliente](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/dns_common.go#L73-L129) usa el resolvedor predeterminado para dominios delegados, PTR y nombres externos. El [servidor integrado](../../../src/kube/dns.rs) ignora el Corefile. Un Pod DNS aparte por sí solo no redirige ClusterFirst. Exigir un complemento DNS predeterminado operativo, cambios en las respuestas y restauración de la configuración tras reiniciar. |
+| 327, 426 | El primero tiene 44 éxitos históricos pero ninguno de los dos núcleos expone la tabla necesaria y faltan las herramientas en la imagen fijada. El segundo necesita una ruta IPv6 pública, ausente en Fedora. Todos sus informes carecían de resultado. |
+| 334, 336, 337, 340 | Solo 334 y 340 tuvieron éxitos históricos, 23 cada uno. Ambas versiones necesitan un proveedor real de LoadBalancer. Para los tres primeros, comprobar UDP al cambiar el tipo de Service o sustituir el servidor. Para 340 comprobar la limpieza del proveedor y la retirada del finalizador. kube-proxy externo por sí solo no gestiona la entrada ni la limpieza del proveedor. |
+| 433 | 44 éxitos históricos. Incluso con el estado Ready de diagnóstico el segundo rango siguió inutilizable. Exigir reconciliación de ServiceCIDR, asignación y tráfico por ambos rangos. |
+| 470 | 44 omisiones explícitas. La [prueba de capacidad](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/topology_hints.go#L55) usa Auto y zonas con igual CPU. Exigir un asignador y cinco respuestas locales consecutivas. Las preferencias explícitas de trafficDistribution de 471–476 son independientes. |
+
 ### Punto de control
 
-**1.378 candidatos de litek8s, 27 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+**1.378 candidatos de litek8s, 14 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
 De los 630 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
 casos iniciales, 411 tienen éxitos nuevos y 1.366 una decisión de alcance.

@@ -5997,9 +5997,24 @@ Only 831 ran on three fresh Fedora crun guests with seed 137003 and one
 worker. The live check, strict JUnit and teardown passed. Report SHA-256
 `6476731a1a886b6510514c70f30059ef2bb141c60d8fbae5ee2df4e7f3c11aa8`.
 
+### Network fixture boundaries
+
+Rechecked 13 exclusions against v1.33.13 and v1.37.3. Four focused
+controls on `9154b67d` verified Pod DNS selection and external
+LoadBalancer status ownership. Retain the original failures and skips.
+
+| Cases | Evidence and conditions for a rerun |
+| --- | --- |
+| 224, 225 | Both pins need a scalable DNS Deployment. The first replaces and deletes the autoscaler configuration and tests recovery. The second also needs actual cluster growth. The fixed guests have neither autoscaler. All 159 reports were unspecified for each. |
+| 312–314 | Each has 22 archived passes. [The client](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/dns_common.go#L73-L129) uses its default resolver for stub domains, PTR and external names. The [built-in server](../../src/kube/dns.rs) ignores the Corefile. A separate DNS Pod alone cannot redirect ClusterFirst. Require a working default DNS add-on, changed answers and restored configuration after restart. |
+| 327, 426 | See [the executor audit](#conntrack-observation) and [route check](#network-prerequisites). The first has 44 historical passes but neither guest kernel exposes the required table and the pinned image lacks the tools. The second needs public IPv6 routing, absent on Fedora. All its reports were unspecified. |
+| 334, 336, 337, 340 | Only 334 and 340 had archived passes, 23 each. Both versions need a real LoadBalancer provider. Verify UDP across Service type changes or backend replacement for the first three. For 340 verify provider cleanup and finalizer removal. External kube-proxy alone owns neither provider ingress nor cleanup. |
+| 433 | 44 historical passes. Even setting diagnostic Ready status left the second range unusable. Require actual ServiceCIDR reconciliation, allocation and traffic through both ranges. |
+| 470 | 44 explicit skips. The [capacity-based test](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/topology_hints.go#L55) uses Auto and equal-CPU zones. Require an allocator and five consecutive local replies. Explicit trafficDistribution preferences in 471–476 are independent. |
+
 ### Checkpoint
 
-**1,378 litek8s candidates, 27 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
+**1,378 litek8s candidates, 14 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
 Of 630 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
 1,777 cases, 411 have new passes and 1,366 have scope decisions.
