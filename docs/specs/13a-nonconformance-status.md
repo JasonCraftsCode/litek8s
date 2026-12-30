@@ -5457,24 +5457,71 @@ policy removal and release of the guests and all 11 ports were verified.
 Fedora `/var/tmp/lk-stagepath.esI7lW9H/CONTENTS.sha256` covers 336 entries.
 SHA-256 `c52f3f247dc906e2a692b9fd1eef02258db829126b533ff824112e0448e671e6`.
 
+### PVC quota during resize recovery
+
+Cases 1191–1195 each have 44 archived CI passes. The [v1.33.13 matrix](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/csimock/csi_volume_expansion.go#L410-L454)
+already injected final and infeasible errors on the controller or node.
+The [v1.37.3 matrix](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_volume_expansion.go#L431-L590)
+also checks the final quota for successful recovery. It does not test
+admission while a larger allocation is outstanding. The [upstream evaluator](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/quota/v1/evaluator/core/persistent_volume_claims.go#L218-L247)
+charges whole bytes for the larger of the request and the allocation.
+
+Three independent [quota regressions](../../src/kube/quota.rs) reproduced
+gaps in the local API. These controls earn no upstream credit.
+
+- `4970f235` keeps 9Gi charged after a request falls to 5Gi while
+  the driver still reserves 9Gi. A second claim must wait for space.
+- `479b6ced` checks positive usage changes after admission. A dry-run
+  patch that took two claims over 6Gi previously returned HTTP 200.
+  Live patches, allocation changes and moves into a full class now
+  reject the increase. Recovery and unchanged counts still work.
+- `d9d21f55` charges 2 bytes per 1001m request and compares large
+  storage limits without floating-point rounding. All 23 quota tests
+  passed, including a limit of 9,007,199,254,740,993 bytes.
+
+On a fresh Fedora crun fixture at `cedd528a` with helper `4d7777ef`,
+seed 137003 and one worker per selection, all three consumers reached
+Running. Device and inode matched across source, Pod and container.
+The driver, Ginkgo, live checker and strict JUnit agreed on each result.
+
+- **1191 failed.** The first PermissionDenied preceded the change from
+  9Gi to 5Gi by 1.865 seconds. All 14 node calls requested 9Gi. With no
+  controller expansion, the PV and allocation stayed at 9Gi, the PVC
+  at 1Gi and the status at NodeResizeInProgress until the [timeout](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_volume_expansion.go#L845-L856).
+- **1192 passed.** After four InvalidArgument responses at 9Gi the node
+  succeeded at 5Gi without controller expansion. PV, PVC and allocation
+  converged at 5Gi and the resize conditions cleared.
+- **1193 passed.** Five controller calls succeeded at 9Gi. Four node
+  calls returned InvalidArgument. A 5Gi request could not undo controller
+  expansion. The PV and allocation held at 9Gi, PVC capacity at 1Gi and
+  NodeResizeError persisted through deletion. This case creates no quota.
+
+The watches caught premature quota release in both node-only cases.
+In 1191 usage fell to 5Gi at resource version 353 with 9Gi still allocated.
+In 1192 usage fell at 1037 before the allocation changed at 1040. These
+runs predate the three quota fixes. Teardown released the mounts,
+policies, sockets, guests, disks, processes and all 11 ports.
+Fedora `/var/tmp/lk-recovery.bqx1Y8OL/CONTENTS.sha256` covers 658 files.
+SHA-256 `ccb8b0eb2c86a99bfe61416a85e092543e26ecb5f08a229517bd1e5d96fdb8b8`.
+
 ### Checkpoint
 
-**1,369 litek8s candidates, 1,197 active reviews, 178 exclusions awaiting confirmation and 0 open cases.**
-Of 621 campaign passes, 113 overlap the 861 credited
+**1,371 litek8s candidates, 1,195 active reviews, 178 exclusions awaiting confirmation and 0 open cases.**
+Of 623 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 402 have new passes and 1,375 have scope decisions.
+1,777 cases, 404 have new passes and 1,373 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,063 | 125 | 1,188 |
-| Extended | 306 | 50 | 356 |
-| Planned subtotal | 1,369 | 175 | 1,544 |
+| Extended | 308 | 48 | 356 |
+| Planned subtotal | 1,371 | 173 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-Of 1,219 reopened cases, ten passed with the external proxy and twelve
+Of 1,219 reopened cases, ten passed with the external proxy and fourteen
 with the CSI helper. Of 31 P0 failures, 24 remain under review. All 23
 previously open B18 cases now have verified bundled passes on `300eaf6d`.
 
-**Next batch.** Check 1191–1193 with node expansion errors. Track the
-allocated size separately from the reduced request and confirmed capacity.
+**Next batch.** Retry 1191 on the patched worker and check quota while
+the request differs from the allocation. Then verify 1194 and 1195.

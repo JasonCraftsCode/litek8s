@@ -5825,25 +5825,77 @@ retirada de la política y la liberación de las máquinas y los 11 puertos.
 En Fedora `/var/tmp/lk-stagepath.esI7lW9H/CONTENTS.sha256` cubre 336 entradas.
 SHA-256 `c52f3f247dc906e2a692b9fd1eef02258db829126b533ff824112e0448e671e6`.
 
+### Cuota de PVC durante la recuperación de una ampliación
+
+Los casos 1191–1195 tienen 44 éxitos históricos en CI cada uno. La
+[matriz de v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/csimock/csi_volume_expansion.go#L410-L454)
+ya inyectaba errores finales y de inviabilidad en el controlador o el nodo.
+La [matriz de v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_volume_expansion.go#L431-L590)
+también comprueba la cuota final tras una recuperación exitosa. No comprueba
+la admisión mientras sigue vigente una asignación mayor. El [evaluador de Kubernetes](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/quota/v1/evaluator/core/persistent_volume_claims.go#L218-L247)
+contabiliza en bytes enteros el mayor valor entre la solicitud y la asignación.
+
+Tres [pruebas de cuota](../../../src/kube/quota.rs) independientes reprodujeron
+defectos de la API local. Estos controles no suman éxitos de Kubernetes.
+
+- `4970f235` mantiene el cargo de 9Gi si la solicitud baja a 5Gi mientras
+  el controlador aún reserva 9Gi. Otro PVC debe esperar a que haya espacio.
+- `479b6ced` comprueba los aumentos de uso tras la admisión. Un parche en
+  simulación que elevaba el total de dos PVC por encima de 6Gi antes
+  devolvía HTTP 200. Se rechazan aumentos excesivos en parches reales,
+  cambios de asignación y traslados a clases llenas. Se permiten la
+  recuperación y los recuentos sin cambios.
+- `d9d21f55` contabiliza 2 bytes por solicitud de 1001m y compara límites
+  grandes sin redondeo de coma flotante. Pasaron las 23 pruebas de cuota,
+  incluida una con límite de 9.007.199.254.740.993 bytes.
+
+En un entorno nuevo de Fedora con crun en `cedd528a`, auxiliar `4d7777ef`,
+semilla 137003 y un ejecutor por selección, los tres consumidores llegaron
+a Running. Coincidieron dispositivo e inodo en origen, Pod y contenedor.
+El controlador de pruebas, Ginkgo, la verificación en vivo y JUnit estricto
+coincidieron en cada resultado.
+
+- **1191 falló.** El primer PermissionDenied se produjo 1,865 segundos
+  antes del cambio de 9Gi a 5Gi. Las 14 llamadas al nodo pidieron 9Gi.
+  Sin ampliación del controlador, el PV y la asignación quedaron en 9Gi,
+  el PVC en 1Gi y el estado en NodeResizeInProgress hasta [agotar el plazo](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_volume_expansion.go#L845-L856).
+- **1192 pasó.** Tras cuatro respuestas InvalidArgument a 9Gi el nodo
+  logró ampliar a 5Gi sin ampliación del controlador. PV, PVC y asignación
+  convergieron en 5Gi y se borraron las condiciones de ampliación.
+- **1193 pasó.** Cinco llamadas al controlador tuvieron éxito a 9Gi.
+  Cuatro llamadas al nodo devolvieron InvalidArgument. La solicitud de 5Gi
+  no pudo revertir la ampliación del controlador. El PV y la asignación
+  siguieron en 9Gi, la capacidad del PVC en 1Gi y NodeResizeError persistió
+  hasta el borrado. Este caso no crea cuota.
+
+Los registros mostraron una liberación prematura de cuota en ambos casos
+de ampliación exclusiva en el nodo. En 1191 el uso bajó a 5Gi en la versión
+353 con 9Gi aún asignados. En 1192 bajó en 1037 antes del cambio de
+asignación en 1040. Estas ejecuciones preceden a las tres correcciones
+de cuota. La limpieza liberó montajes, políticas, sockets, máquinas
+virtuales, discos, procesos y los 11 puertos.
+En Fedora `/var/tmp/lk-recovery.bqx1Y8OL/CONTENTS.sha256` abarca 658 archivos.
+SHA-256 `ccb8b0eb2c86a99bfe61416a85e092543e26ecb5f08a229517bd1e5d96fdb8b8`.
+
 ### Punto de control
 
-**1.369 candidatos de litek8s, 1.197 revisiones activas, 178 exclusiones pendientes de confirmación y 0 casos abiertos.**
-De los 621 éxitos de la campaña, 113 coinciden con los 861
+**1.371 candidatos de litek8s, 1.195 revisiones activas, 178 exclusiones pendientes de confirmación y 0 casos abiertos.**
+De los 623 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 402 tienen éxitos nuevos y 1.375 una decisión de alcance.
+casos iniciales, 404 tienen éxitos nuevos y 1.373 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.063 | 125 | 1.188 |
-| Ampliada | 306 | 50 | 356 |
-| Subtotal planificado | 1.369 | 175 | 1.544 |
+| Ampliada | 308 | 48 | 356 |
+| Subtotal planificado | 1.371 | 173 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
 De los 1.219 casos reabiertos, diez pasaron con el proxy externo y
-doce con el auxiliar CSI. Siguen en revisión 24 de los 31 fallos P0.
+catorce con el auxiliar CSI. Siguen en revisión 24 de los 31 fallos P0.
 Los 23 casos B18 previamente abiertos cuentan ahora con éxitos
 integrados verificados en `300eaf6d`.
 
-**Siguiente lote.** Comprobar 1191–1193 con errores de ampliación en el nodo.
-Distinguir el tamaño asignado de la solicitud reducida y la capacidad confirmada.
+**Siguiente lote.** Reintentar 1191 con la corrección y comprobar la cuota mientras
+la solicitud difiera de la asignación. Después verificar 1194 y 1195.
