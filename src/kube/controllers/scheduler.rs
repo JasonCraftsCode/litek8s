@@ -113,6 +113,12 @@ pub(crate) fn pod_requests(spec: &Value) -> (i128, i128) {
 }
 
 fn accounted_pod_requests(pod: &Value, include_desired: bool) -> (i128, i128) {
+    // An impossible request must not starve other Pods. Retain both the
+    // grant and the actuated usage, and reserve a new generation immediately.
+    let include_desired = include_desired && !util::condition(pod, "PodResizePending").is_some_and(|c| {
+        c["status"] == "True" && c["reason"] == "Infeasible"
+            && c.get("observedGeneration").is_none_or(|g| *g == pod["metadata"]["generation"])
+    });
     let cpu = resources::resident(pod, "cpu", include_desired);
     let memory = resources::units(resources::resident_nanos(pod, "memory", include_desired));
     (cpu, memory)
@@ -2115,6 +2121,24 @@ mod tests {
         assert!(scheduled_message(&api, "replacement").contains("Insufficient example.com/device"));
         schedule(&api, "default", "preemptor").unwrap();
         assert_eq!(node_of(&api, "preemptor"), "a");
+    }
+
+    #[test]
+    fn pod_resize_infeasible_growth_only_reserves_held_resources_until_superseded() {
+        let mut pod = json!({
+            "metadata":{"generation":2},
+            "spec":{"containers":[{"name":"app"}],"overhead":{"cpu":"10m"},
+                "resources":{"requests":{"cpu":"3","memory":"64Mi"}}},
+            "status":{"resources":{"requests":{"cpu":"200m","memory":"32Mi"}},
+                "allocatedResources":{"cpu":"110m","memory":"48Mi"},
+                "conditions":[{"type":"PodResizePending","status":"True","reason":"Infeasible","observedGeneration":2}]}
+        });
+        assert_eq!(accounted_pod_requests(&pod, true), (210, 48 * 1024 * 1024));
+        pod["status"]["conditions"][0]["reason"] = json!("Deferred");
+        assert_eq!(accounted_pod_requests(&pod, true), (3010, 64 * 1024 * 1024));
+        pod["status"]["conditions"][0]["reason"] = json!("Infeasible");
+        pod["metadata"]["generation"] = json!(3);
+        assert_eq!(accounted_pod_requests(&pod, true), (3010, 64 * 1024 * 1024));
     }
 
     #[test]

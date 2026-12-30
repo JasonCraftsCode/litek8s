@@ -1,6 +1,6 @@
 //! Pod and container CPU and memory resize, shared by the Pod API, scheduler and node agent.
 
-use std::{cmp::Ordering, sync::Mutex};
+use std::cmp::Ordering;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -578,9 +578,9 @@ pub(crate) fn allocate(
     encoded: &str,
     fence: &CommitFence,
 ) -> Option<Value> {
-    // Each node normally has one session. Serialize grants across reconnects.
-    static GRANTS: Mutex<()> = Mutex::new(());
-    let _grant = GRANTS.lock().unwrap();
+    // A previously infeasible request may fit after a capacity change.
+    // Serialize its new grant with bindings and competing worker sessions.
+    let _grant = api.try_lock_pod_placement()?;
     let request: Value = serde_json::from_str(encoded).ok()?;
     let name = request.get("name")?.as_str()?;
     for _ in 0..8 {

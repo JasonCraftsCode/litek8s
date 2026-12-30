@@ -5638,6 +5638,11 @@ impl ApiState {
         Err(ApiError::from_store(StoreError::Conflict, rt, name))
     }
 
+    /// Synchronous node callbacks retry when a bind or admission is in flight.
+    pub(super) fn try_lock_pod_placement(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        self.isolation_write.try_lock().ok()
+    }
+
     /// Webhook validation can race another Pod consuming the same quota.
     /// Serialize only the final check and commit with creation and binding.
     async fn lock_resize_quota(
