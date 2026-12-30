@@ -298,6 +298,13 @@ impl NodeVolumes {
             inline: false,
         };
         let admitted = !block && self.check_context(&journal, &intent, pv)?;
+        // A live publication proves the shared stage succeeded. A journal
+        // intent alone cannot establish that after an interrupted RPC.
+        let reuse_stage = label.mount.is_some() && journal.iter().any(|m| {
+            !m.unpublished && !m.inline && m.pv_uid == intent.pv_uid
+                && m.driver == intent.driver && m.id == intent.id && m.staging == intent.staging
+                && self.published.lock().unwrap().contains_key(Path::new(&m.target))
+        });
         // A UID-bearing record takes precedence over any ambiguous legacy entry.
         // Keep a recorded alternate even after the standard path becomes free.
         let recorded = [&alternate, &legacy_alternate, &standard]
@@ -357,7 +364,7 @@ impl NodeVolumes {
         let mut context = string_map(pv.pointer("/spec/csi/volumeAttributes"));
         context.remove(SERVICE_ACCOUNT_TOKENS);
         let publish_context = string_map(inputs.pointer("/publishContext"));
-        if driver.stage && refresh.is_none() {
+        if driver.stage && refresh.is_none() && !reuse_stage {
             let staged = rpc::<wire::Empty>(
                 &driver.client,
                 "/csi.v1.Node/NodeStageVolume",
@@ -401,7 +408,7 @@ impl NodeVolumes {
             block::pin(&target).await?;
         } else if refresh.is_some() {
             #[cfg(target_os = "linux")]
-            subpath::ensure_published(&target)?;
+            subpath::finish_publish(&target, None, label, _operation).await?;
         } else {
             // Verify the opened root in the calling thread's mount namespace.
             #[cfg(target_os = "linux")]

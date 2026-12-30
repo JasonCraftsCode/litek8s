@@ -49,15 +49,18 @@ impl Label {
         use std::os::fd::AsRawFd;
         let root = std::fs::File::open(format!("/proc/self/fd/{}", root.as_raw_fd()))?;
         if let Some(label) = &self.mount {
-            let mounts = std::fs::read_to_string("/proc/thread-self/mountinfo")?;
+            let data = std::fs::read("/proc/thread-self/mountinfo")?;
+            let mounts = String::from_utf8_lossy(&data);
+            let prefix = format!("{id} ");
             let entry = mounts
                 .lines()
-                .find(|line| line.starts_with(&format!("{id} ")))
+                .find(|line| line.starts_with(&prefix))
                 .context("missing CSI mount")?;
             ensure!(
-                entry
-                    .split_once(" - ")
-                    .is_some_and(|(_, opts)| opts.contains("context=")),
+                entry.split_once(" - ").is_some_and(|(_, opts)| opts
+                    .split_ascii_whitespace()
+                    .nth(2)
+                    .is_some_and(|flags| flags.split(',').any(|f| f.starts_with("context=")))),
                 "CSI driver did not install an SELinux mount context"
             );
             let mut bytes = [0u8; 4096];
@@ -100,16 +103,15 @@ impl NodeVolumes {
     fn count(&self, metric: &str, pv: &Value) {
         let modes = pv["spec"]["accessModes"].as_array();
         let mode = [
-            ("ReadWriteOnce", "RWO"),
-            ("ReadOnlyMany", "ROX"),
             ("ReadWriteMany", "RWX"),
+            ("ReadOnlyMany", "ROX"),
+            ("ReadWriteOnce", "RWO"),
             ("ReadWriteOncePod", "RWOP"),
         ]
         .into_iter()
-        .filter(|(name, _)| modes.is_some_and(|m| m.iter().any(|v| v == name)))
-        .map(|(_, short)| short)
-        .collect::<Vec<_>>()
-        .join(",");
+        .find(|(name, _)| modes.is_some_and(|m| m.iter().any(|v| v == name)))
+        .map_or("", |(_, short)| short)
+        .to_owned();
         let labels = vec![
             (
                 "__name__".into(),
@@ -149,6 +151,37 @@ impl NodeVolumes {
         Ok(first && intent.mount_label.is_some())
     }
 
+    /// A directly assigned RWOP Pod may be blocked before receiving any
+    /// publication secrets. Compare against the current local holder without
+    /// granting the waiting Pod permission to publish or stage.
+    pub(in crate::kube::agent) async fn exclusive_error(
+        &self,
+        pv: &Value,
+        owner: &str,
+        requested: Option<&str>,
+    ) -> Result<String> {
+        let _guard = self.operations.lock().await;
+        let journal = self.load()?;
+        let mismatch = journal.iter().any(|m| {
+            !m.inline
+                && m.pod == owner
+                && m.driver == s(pv, "/spec/csi/driver")
+                && m.id == s(pv, "/spec/csi/volumeHandle")
+                && m.pv_uid.as_deref() == Some(s(pv, "/metadata/uid"))
+                && m.mount_label.is_some()
+                && m.mount_label.as_deref() != requested
+        });
+        if mismatch {
+            self.count("volume_context_mismatch_errors", pv);
+            Ok(Conflict.to_string())
+        } else {
+            Ok(
+                "volume uses the ReadWriteOncePod access mode and is already in use by another pod"
+                    .into(),
+            )
+        }
+    }
+
     pub(super) fn admitted(&self, pv: &Value) {
         self.count("volumes_admitted", pv);
     }
@@ -179,5 +212,50 @@ fn selinux_mount_requires_explicit_options_and_preserves_existing_flags() -> Res
     assert!(Label::new(&inputs, &pod, false).recursive.is_some());
     inputs["seLinuxMount"] = json!(false);
     assert!(Label::new(&inputs, &pod, true).recursive.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn selinux_journal_preserves_conflicts_until_unstage() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pv = serde_json::json!({"metadata":{"uid":"pv1"},"spec":{"accessModes":["ReadWriteOnce","ReadWriteMany"],
+        "csi":{"driver":"example.csi","volumeHandle":"id"}}});
+    let mount: Mount = serde_json::from_value(serde_json::json!({
+        "pod":"p1","pv_uid":"pv1","driver":"example.csi","id":"id","staging":"stage",
+        "target":"target","unpublished":true,"mount_label":"system_u:object_r:container_file_t:s0:c1,c2"
+    }))?;
+    NodeVolumes::new(dir.path()).save(&[mount.clone()])?;
+    let volumes = NodeVolumes::new(dir.path());
+    let journal = volumes.load()?;
+    let mut next = mount.clone();
+    next.pod = "p2".into();
+    assert!(!volumes.check_context(&journal, &next, &pv)?);
+    next.mount_label = None;
+    assert!(
+        volumes
+            .check_context(&journal, &next, &pv)
+            .unwrap_err()
+            .is::<Conflict>()
+    );
+    assert!(
+        volumes
+            .exclusive_error(&pv, "p1", None)
+            .await?
+            .contains("conflicting SELinux")
+    );
+    assert!(
+        volumes
+            .exclusive_error(&pv, "other", None)
+            .await?
+            .contains("ReadWriteOncePod")
+    );
+    let metrics = volumes.selinux_counts.lock().unwrap();
+    assert_eq!(metrics.len(), 1);
+    let (labels, count) = metrics.first_key_value().unwrap();
+    assert!(labels.contains(&("access_mode".into(), "RWX".into())));
+    assert_eq!(*count, 2);
+    drop(metrics);
+    volumes.save(&[])?;
+    assert!(volumes.check_context(&volumes.load()?, &mount, &pv)?);
     Ok(())
 }

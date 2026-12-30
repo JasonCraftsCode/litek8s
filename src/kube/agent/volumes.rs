@@ -771,6 +771,20 @@ impl<R: PodRuntime> Agent<R> {
             binding.csi_source = Some((s(&pv_obj, "/spec/csi/driver").into(), s(&pv_obj, "/spec/csi/volumeHandle").into()));
             let csi = self.csi.as_ref().ok_or("CSI is disabled on this node")?;
             let read_only = read_only || pv_obj.pointer("/spec/csi/readOnly").and_then(Value::as_bool) == Some(true);
+            let owner = csi::exclusive_consumer(&pv_obj);
+            if !block && super::selinux::enabled() && !owner.is_empty() && owner != uid
+                && (csi::read_write_once_pod(&pv_obj) || csi::read_write_once_pod(&pvc))
+            {
+                let dir = self.config().root_dir.join("pods").join(uid);
+                let requested = if pod["spec"]["securityContext"]["seLinuxChangePolicy"] == "Recursive" {
+                    None
+                } else {
+                    super::selinux::volume_label(pod, &dir, s(volume, "/name"), true).map_err(|e| e.to_string())?
+                };
+                let message = csi.exclusive_error(&pv_obj, owner, requested.as_deref()).await.map_err(|e| e.to_string())?;
+                self.pod_event(ns, s(pod, "/metadata/name"), uid, "Warning", "FailedMount", message.clone()).await;
+                return Err(message);
+            }
             let inputs = self.csi_inputs(pod, s(volume, "/name"), Some(&binding)).await?;
             let path = match csi.publish(pod, &pv_obj, &inputs, read_only).await {
                 Err(error) if error.is::<super::csi::selinux::Conflict>() => {

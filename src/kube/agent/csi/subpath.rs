@@ -54,11 +54,11 @@ pub(super) async fn finish_publish(
     let target = target.to_owned();
     tokio::task::spawn_blocking(move || {
         let _operation = operation;
+        label.finish(&root, mount)?;
         if let Some(group) = group {
             super::super::volume_group::apply_filesystem_group(&root, group)
                 .context("apply fsGroup to CSI filesystem")?;
         }
-        label.finish(&root, mount)?;
         ensure!(publish_mount_id(&root, &target)? == mount, "CSI publish mount changed");
         Ok(())
     }).await?
