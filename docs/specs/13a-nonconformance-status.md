@@ -6585,27 +6585,134 @@ All Mac-run guest disks, networks, SSH keys and kubeconfigs were removed.
 | busybox (containerd) | `690925c6f3493b235eb590113f8c481564dcd4f1962cf7d5b321f185980721ef` |
 | busybox (crun) | `ab06da67222b483428ae6f6c48ba213a76b09f988e9544a8c07cbb766e87fa03` |
 
+**Fedora KVM, Linux amd64, 2026-12-30.** The first eight verified
+runs added 14 distinct cases (10 P0) without repeating any arm64
+pass. The unmodified v1.37.3 binary ran with seed 137003 and one
+Ginkgo worker. Driver, exact checker and cleanup all returned zero.
+No selected case skipped. The first 2359 setup stopped before a live
+test. Its next attempt failed during injection because CRI chose a
+random streaming port. Cleanup initially required a directory even on
+an unused worker. A separate check found no resources or mounts.
+Configure containerd streaming on loopback port 10010. The first
+2367 JUnit passed but the outer driver exit was lost. Only the
+independently observed rerun earns credit.
+
+| Fixture | v3 | v4.0 | Verified behavior |
+| --- | --- | --- | --- |
+| E103 / E104 | 2359 | 2422 | The injector wrote and checked index.html. A replacement client checked its contents on the same PV. |
+| E103 / E104 | 2367, 2368 | 2430, 2431 | Two distinct exports, readback and rewrite after recreation on another worker and on the same worker. |
+| E103 / E104 | 2369–2371 | 2432–2434 | Concurrent clients on one or two workers. The upstream read-only pair checks startup only. The static controls separately verified write denial. |
+| E105 / E106 | 2364 | 2427 | Local provider with SSH, distinct worker PID after restart, same API PID and mount ID, seeded 64-byte readback. |
+
+Use three Fedora Cloud 45-1.4 guests, one vCPU, separate 8 GiB system
+and data disks, 2 GiB RAM for package setup and 512 MiB with default
+zram for tests. Use SELinux enforcing with container-selinux,
+containerd 2.4.3 with SELinux, runc 1.6.1 and bridge CNI. Give the
+driver a fresh Ubuntu guest. The upstream nfs-provisioner v4.0.8 ran
+Ganesha. Each four-case group recorded 11 mounts on five exports.
+The raw and static controls also passed on both builds with a dedicated
+Ubuntu KVM server and two crun workers. The export allowed only the two
+clients, with synchronous writes and root squashing. After root write
+denial, UID and GID 1000 worked. Grant withdrawal, unavailable export,
+independent Pod startup, restart, survivor I/O and Retain were checked.
+All guests, credentials, tunnels and disks were removed.
+
+The first build used the verified archive and reverse patch check.
+The second used the source-only diff to `97a4afd5`. Five changed blob
+pairs and 343 unchanged source files matched. Other build inputs stayed
+at `f34ad272`. The first batch did not include the subPath changes.
+The Fedora ledger and manifest cover the scoped reports, frozen runner,
+observer output, actual process hashes and teardown.
+
+| Linux amd64 | SHA-256 |
+| --- | --- |
+| v1.37.3 | `57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33` |
+| e2e.test | `8cc673218a2768e651d477de460ecb10cf3eed5ac645d64de610f47076075671` |
+| f34ad272 tar.gz | `369760927a795f7aa4e4d5de30289d4798c90e6db306584300de17bf9e60cce4` |
+| f34ad272..97a4afd5 src | `95fa6d322622cbbc8280deb810416a338c98ef434532a05a93e7745639d8cd6b` |
+| Ubuntu | `04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94` |
+| nfs-provisioner v4.0.8 | `c825f3d5e28bde099bd7a3daace28772d412c9157ad47fa752a9ad0baafc118d` |
+| evidence/verified.csv | `7a0091360b1fa4ead720db30b135a54d42d01b8a19c3c629b759c69eebe7a2ef` |
+| SHA256SUMS | `bbb91df8e74c65979988da8b5d10ba5fd9a7d890c3085c7a3b67b5bfb58b4cf6` |
+
+**Block controls and stale handles on arm64.** A later Ubuntu cluster
+used the E102 image with crun and the `45109dc1` worker. The 2387
+and 2450 runs both bound a static Block pair. The upstream event wait
+timed out and both tests passed their Pending assertion. The only
+observed cause was rejection of the requested SELinux label. Record
+both as unverified even though JUnit, driver and checker were green.
+Verify a FailedMount event for the actual device before assigning credit.
+
+After restarting the private LAN switch and installing `f2d8cf43`, a
+separate client requesting a raw NFS device received FailedMount. An
+unrelated Pod declaring unused Block and inline volumes ran without
+publishing either. The v4.0 bind restrictions, read-only denial,
+release and server-side retention also passed. The Linux fixture
+reproduced ESTALE when a directory was replaced by a
+file. The fix in `3f76eebc` rechecked mount ownership and replaced the
+stale slot on both protocols. The shared mount helpers subsequently passed 141 Linux
+tests and three privileged mount checks. These controls add no credit.
+
+With a running crun client on `f2d8cf43`, replacing the directory on
+the server caused a temporary CreateContainerError on restart, even when
+the reported inode numbers matched. After the refresh in `dc769176`,
+three replacements per protocol read the new contents on the first
+restart without a failed start event. All six checks used the same
+private server and one authorized worker. The final worker SHA-256 was
+`fc228df6c02d2d32d4a914392059ceb364faab8feb1b548741178a204e81c12f`.
+No mounts or workload resources remained at teardown.
+
+**Second Fedora KVM batch.** Eight further runs with the same enforcing
+guest profile verified 20 new IDs (6 P0) on `45109dc1`. Individual runs
+used one Ginkgo worker, grouped runs used two. All used the skeleton
+provider and seed 137003. All three exit codes were zero. No selected
+skip. All 680 source checksums and the reverse patch check matched.
+The live PGO release used 64 code generation units. The default build
+also succeeded but did not run these cases.
+
+| Fixture | v3 | v4.0 | Evidence |
+| --- | --- | --- | --- |
+| E107 / E108 | 2387 | 2450 | Bound Block pairs, actual device requests, FailedMount for raw block access, no SELinux rejection and no publication. |
+| E109 / E110 | 2358 | 2421 | Executed the supplied script on the dynamically provisioned volume. |
+| E111 / E112 | 2344–2351 | 2407–2414 | Multiple subPaths, files, existing and new directories and read-only mounts. |
+
+The 18 positive cases used 20 consumer Pod UIDs, 18 exports and 28
+subPath binds. All grants, mounts, guests, keys, tunnels, switches and
+disks were removed. Across the arm64 and first two Fedora batches,
+68 distinct cases passed, including 25 P0s. Two failed and 34 remained
+unrun. Keep the two Ubuntu Block observations separate from the Fedora
+passes. The earlier missing driver exit is recorded as incomplete.
+
+| Linux amd64 | SHA-256 |
+| --- | --- |
+| Fedora Cloud 45-1.4 | `50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0` |
+| 45109dc1 tar.gz | `c52249d29023f04a7a08b8716b04668447731df7fb6ef7aaed83c6f8b77ce728` |
+| PGO ×64 | `db3fbceb1f997ec0cd583c2b4887133716de1f60c9b3a0195f549c186636de04` |
+| PGO ×1 | `5253eb5cbed00cbf7f83266a556e62cd82c89afd88b3f3626ce0e2f1a5de34d0` |
+| evidence/attempts.csv | `3f7f627c60ed127082ff435f43cb44ae31941f3dcb0fc1b5eafb431f8c5285cd` |
+| SHA256SUMS | `b3f75a32489adce55d5f71ae92433271584d3cd362f551640a7a31f0cac44b6c` |
+
 ### Checkpoint
 
-**1,582 litek8s candidates, 71 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
-Of 834 campaign passes, 113 overlap the 861 credited
+**1,616 litek8s candidates, 37 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
+Of 868 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 615 have new passes and 1,162 have scope decisions.
+1,777 cases, 649 have new passes and 1,128 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Original backlog | Cases |
 | --- | ---: |
-| New passes | 615 |
+| New passes | 649 |
 | Missing fixture or platform | 636 |
-| Unsupported capability | 217 |
+| Unsupported capability | 183 |
 | Excluded combination | 168 |
 | Optional feature disabled by default | 89 |
 | Missing component | 37 |
 | Legacy, unconditional skip or removed API | 15 |
 | **Total** | **1,777** |
 
-Of the 1,162 scope decisions, 1,091 remain confirmed. The active reviews cover
-70 NFS cases and
+Of the 1,128 scope decisions, 1,091 remain confirmed. The active reviews cover
+36 NFS cases and
 [1011](#device-cleanup-under-partial-failure) pending an
 independent reservation that survives force-deletion.
 
@@ -6617,11 +6724,11 @@ all 159 cached reports. These checks do not certify the release build.
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,133 | 45 | 1,178 |
-| Extended | 449 | 23 | 472 |
-| Planned subtotal | 1,582 | 68 | 1,650 |
-| Review | 0 | 1,094 | 1,094 |
+| Extended | 483 | 23 | 506 |
+| Planned subtotal | 1,616 | 68 | 1,684 |
+| Review | 0 | 1,060 | 1,060 |
 
-Of 1,219 reopened cases, 235 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 34 native NFS).
+Of 1,219 reopened cases, 269 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 68 native NFS).
 One of 31 P0 failures remains under review. All 23 previously open B18
 cases have verified bundled passes on `300eaf6d`.
 

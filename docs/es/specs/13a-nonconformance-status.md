@@ -7040,27 +7040,144 @@ kubeconfigs de los invitados del Mac.
 | busybox (containerd) | `690925c6f3493b235eb590113f8c481564dcd4f1962cf7d5b321f185980721ef` |
 | busybox (crun) | `ab06da67222b483428ae6f6c48ba213a76b09f988e9544a8c07cbb766e87fa03` |
 
+**KVM de Fedora, Linux amd64, 2026-12-30.** Las primeras ocho ejecuciones
+verificadas añadieron 14 casos distintos (10 P0) sin repetir éxitos de
+arm64. El binario v1.37.3 sin modificar usó la semilla 137003 y un proceso
+de Ginkgo. El ejecutor, la verificación exacta y la limpieza devolvieron
+cero. No se omitieron casos seleccionados. La primera preparación de 2359
+se detuvo antes de ejecutar la prueba. El siguiente intento falló durante
+la escritura porque CRI eligió un puerto aleatorio. La limpieza exigía un
+directorio incluso en un nodo sin usar. Se comprobó por separado que no
+quedaban recursos ni montajes. Configurar el servicio de transmisión de
+containerd en el puerto 10010 de la interfaz local. El primer JUnit de 2367
+pasó pero se perdió el código de salida del ejecutor. Solo se contabiliza
+la repetición con observaciones independientes.
+
+| Entorno | v3 | v4.0 | Comportamiento verificado |
+| --- | --- | --- | --- |
+| E103 / E104 | 2359 | 2422 | El primer Pod escribió y comprobó index.html. Otro cliente verificó el contenido en el mismo PV. |
+| E103 / E104 | 2367, 2368 | 2430, 2431 | Dos exportaciones distintas, lectura y nueva escritura tras recrear el Pod en otro nodo y en el mismo nodo. |
+| E103 / E104 | 2369–2371 | 2432–2434 | Clientes simultáneos en uno o dos nodos. La pareja de solo lectura comprueba el arranque. Los controles estáticos verificaron por separado la denegación de escritura. |
+| E105 / E106 | 2364 | 2427 | Proveedor local con SSH, nuevo PID del agente tras el reinicio, mismo PID de la API e identificador de montaje, lectura de 64 bytes generados con semilla. |
+
+Usar tres invitados Fedora Cloud 45-1.4 con una CPU virtual, discos de
+sistema y datos de 8 GiB cada uno, 2 GiB de RAM para instalar paquetes y
+512 MiB con zram predeterminado para las pruebas. Usar SELinux en modo
+obligatorio con container-selinux, containerd 2.4.3 con SELinux, runc
+1.6.1 y CNI de puente. Ejecutar cada lote desde un invitado Ubuntu nuevo.
+El aprovisionador oficial nfs-provisioner v4.0.8 utilizó Ganesha. Cada
+grupo de cuatro casos registró 11 montajes en cinco exportaciones. Los
+controles directos y estáticos pasaron con ambas compilaciones, un servidor
+Ubuntu KVM dedicado y dos clientes crun. Solo se autorizó a ambos clientes
+con escrituras síncronas y root_squash. Tras denegarse la escritura como
+root se usaron UID y GID 1000. Se comprobaron la falta de autorización, la
+caída del servicio, el arranque de otro Pod, el reinicio, el acceso del
+cliente restante y Retain. Se eliminaron invitados, credenciales, túneles y
+discos.
+
+Se verificaron el archivo de la primera compilación y el parche inverso.
+La segunda aplicó solo los cambios de código fuente de `97a4afd5`. Se
+verificaron los cinco pares de objetos modificados y los 343 archivos
+fuente intactos. El resto de la compilación procedía de `f34ad272`.
+El primer lote no incluía cambios de subPath. El registro y el manifiesto
+de Fedora abarcan los informes, el ejecutor, las observaciones, los
+resúmenes de los procesos y la limpieza.
+
+| Linux amd64 | SHA-256 |
+| --- | --- |
+| v1.37.3 | `57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33` |
+| e2e.test | `8cc673218a2768e651d477de460ecb10cf3eed5ac645d64de610f47076075671` |
+| f34ad272 tar.gz | `369760927a795f7aa4e4d5de30289d4798c90e6db306584300de17bf9e60cce4` |
+| f34ad272..97a4afd5 src | `95fa6d322622cbbc8280deb810416a338c98ef434532a05a93e7745639d8cd6b` |
+| Ubuntu | `04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94` |
+| nfs-provisioner v4.0.8 | `c825f3d5e28bde099bd7a3daace28772d412c9157ad47fa752a9ad0baafc118d` |
+| evidence/verified.csv | `7a0091360b1fa4ead720db30b135a54d42d01b8a19c3c629b759c69eebe7a2ef` |
+| SHA256SUMS | `bbb91df8e74c65979988da8b5d10ba5fd9a7d890c3085c7a3b67b5bfb58b4cf6` |
+
+**Controles de bloques y referencias obsoletas en arm64.** Otro clúster
+Ubuntu utilizó la imagen E102 con crun y el agente de `45109dc1`.
+En 2387 y 2450 se enlazaron PV y PVC estáticos en modo Block. Venció
+la espera del evento y ambas pruebas comprobaron la fase Pending.
+La única causa observada fue el rechazo de la etiqueta SELinux solicitada.
+Ambas ejecuciones quedan sin verificar aunque JUnit, el ejecutor y el
+comprobador indicaron éxito. Antes de contabilizarlas se debe comprobar
+el evento FailedMount del dispositivo solicitado.
+
+Tras reiniciar el conmutador de la red privada e instalar `f2d8cf43`,
+otro cliente solicitó un dispositivo de bloques NFS y recibió FailedMount.
+Un Pod con volúmenes de bloques y en línea sin usar arrancó sin publicar
+ninguno. También se verificaron las restricciones del montaje v4.0, la
+denegación de escritura, la liberación y la retención en el servidor.
+La prueba Linux reprodujo ESTALE al sustituir un
+directorio por un archivo. La corrección `3f76eebc` volvió a comprobar
+la identidad del montaje y sustituyó el destino obsoleto en ambas versiones. Las funciones
+compartidas pasaron 141 pruebas Linux y tres comprobaciones de montaje
+con privilegios. Estos controles no suman éxitos.
+
+Con un cliente activo en crun y `f2d8cf43`, la sustitución del directorio
+en el servidor provocó un CreateContainerError temporal al reiniciar,
+incluso con números de inodo iguales. Tras actualizar la referencia en
+`dc769176`, tres sustituciones por protocolo permitieron leer los nuevos
+datos al primer reinicio sin eventos de fallo de arranque. Las seis
+pruebas usaron el mismo servidor privado y un nodo autorizado. El SHA-256
+del agente final fue
+`fc228df6c02d2d32d4a914392059ceb364faab8feb1b548741178a204e81c12f`.
+Al finalizar no quedaban montajes ni recursos de las cargas de prueba.
+
+**Segundo lote KVM de Fedora.** Otras ocho ejecuciones con el mismo
+perfil de SELinux verificaron 20 casos nuevos (6 P0) en `45109dc1`.
+Las ejecuciones individuales usaron un proceso de Ginkgo y las agrupadas
+dos. Todas usaron el proveedor skeleton y la semilla 137003. Los tres
+códigos de salida fueron cero. Ningún caso seleccionado se omitió.
+Coincidieron las 680 sumas de verificación y el parche inverso. La
+compilación PGO utilizada empleó 64 unidades de generación de código.
+También se compiló la configuración predeterminada sin ejecutar estos
+casos con ella.
+
+| Entorno | v3 | v4.0 | Evidencia |
+| --- | --- | --- | --- |
+| E107 / E108 | 2387 | 2450 | Pares Block enlazados, solicitudes de dispositivo reales, FailedMount por acceso en modo de bloques, sin rechazo de SELinux ni publicación. |
+| E109 / E110 | 2358 | 2421 | Ejecución del script suministrado en el volumen aprovisionado dinámicamente. |
+| E111 / E112 | 2344–2351 | 2407–2414 | Múltiples subPaths, archivos, directorios existentes y nuevos y montajes de solo lectura. |
+
+Los 18 casos positivos utilizaron 20 UID de Pods consumidores, 18
+exportaciones y 28 montajes de subPath. Se retiraron permisos, montajes,
+invitados, claves, túneles, conmutadores y discos. Entre arm64 y los
+dos primeros lotes de Fedora pasaron 68 casos distintos, 25 de ellos P0.
+Fallaron dos y quedaron 34 sin ejecutar. Las dos observaciones de Block
+en Ubuntu se mantienen separadas de los éxitos en Fedora. El intento
+sin código de salida del ejecutor figura como incompleto.
+
+| Linux amd64 | SHA-256 |
+| --- | --- |
+| Fedora Cloud 45-1.4 | `50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0` |
+| 45109dc1 tar.gz | `c52249d29023f04a7a08b8716b04668447731df7fb6ef7aaed83c6f8b77ce728` |
+| PGO ×64 | `db3fbceb1f997ec0cd583c2b4887133716de1f60c9b3a0195f549c186636de04` |
+| PGO ×1 | `5253eb5cbed00cbf7f83266a556e62cd82c89afd88b3f3626ce0e2f1a5de34d0` |
+| evidence/attempts.csv | `3f7f627c60ed127082ff435f43cb44ae31941f3dcb0fc1b5eafb431f8c5285cd` |
+| SHA256SUMS | `b3f75a32489adce55d5f71ae92433271584d3cd362f551640a7a31f0cac44b6c` |
+
 ### Punto de control
 
-**1.582 candidatos de litek8s, 71 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
-De los 834 éxitos de la campaña, 113 coinciden con los 861
+**1.616 candidatos de litek8s, 37 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
+De los 868 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 615 tienen éxitos nuevos y 1.162 una decisión de alcance.
+casos iniciales, 649 tienen éxitos nuevos y 1.128 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Casos pendientes al inicio | Casos |
 | --- | ---: |
-| Éxitos nuevos | 615 |
+| Éxitos nuevos | 649 |
 | Falta el entorno o la plataforma | 636 |
-| Capacidad no admitida | 217 |
+| Capacidad no admitida | 183 |
 | Combinación excluida | 168 |
 | Función opcional desactivada de forma predeterminada | 89 |
 | Falta un componente | 37 |
 | Legado, omisión incondicional o API retirada | 15 |
 | **Total** | **1.777** |
 
-De las 1.162 decisiones de alcance, 1.091 siguen confirmadas. Continúan en revisión
-70 casos NFS y el
+De las 1.128 decisiones de alcance, 1.091 siguen confirmadas. Continúan en revisión
+36 casos NFS y el
 [1011](#limpieza-de-dispositivos-ante-fallos-parciales), pendiente de que
 una reserva independiente sobreviva a la eliminación forzada.
 
@@ -7073,11 +7190,11 @@ Estas comprobaciones no certifican la versión final.
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.133 | 45 | 1.178 |
-| Ampliada | 449 | 23 | 472 |
-| Subtotal planificado | 1.582 | 68 | 1.650 |
-| Revisión | 0 | 1.094 | 1.094 |
+| Ampliada | 483 | 23 | 506 |
+| Subtotal planificado | 1.616 | 68 | 1.684 |
+| Revisión | 0 | 1.060 | 1.060 |
 
-De los 1.219 casos reabiertos, 235 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 34 de NFS nativo).
+De los 1.219 casos reabiertos, 269 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 68 de NFS nativo).
 Sigue en revisión uno de los 31 fallos P0. Los 23 casos B18 previamente
 abiertos cuentan con éxitos integrados verificados en `300eaf6d`.
 

@@ -128,13 +128,19 @@ class RegressionReview(unittest.TestCase):
         self.assertEqual({int(c["id"]) for c in cases}, original)
         self.assertEqual(len(cases), 104)
         attempts = review.read("nfs-attempts")
+        catalog = review.read("catalog")
         self.assertEqual({int(a["id"]) for a in attempts} - original, {2328, 2391, 2577})
         for a in attempts:
-            self.assertIn(a["outcome"], {"passed", "failed", "repeat", "skipped"})
+            self.assertIn(a["outcome"], {"passed", "failed", "repeat", "skipped", "incomplete", "unverified"})
+            self.assertIn(a["platform"], {"linux-amd64", "linux-arm64"})
+            self.assertRegex(a["junit_sha256"], r"^[0-9a-f]{64}$")
+            self.assertRegex(a["build_sha256"], r"^[0-9a-f]{64}$")
+            self.assertEqual(a["phase"], catalog[int(a["id"])]["phase"])
             if a["outcome"] in ("passed", "repeat"):
                 self.assertEqual((a["checker"], a["driver"]), ("0", "0"))
-                self.assertRegex(a["junit_sha256"], r"^[0-9a-f]{64}$")
-                self.assertRegex(a["build_sha256"], r"^[0-9a-f]{64}$")
+                self.assertGreater(float(a["seconds"]), 0)
+            if a["outcome"] == "incomplete":
+                self.assertFalse(a["driver"] and a["checker"])
             if int(a["id"]) not in original:
                 self.assertEqual(a["outcome"], "repeat")
         for c in cases:
@@ -142,7 +148,9 @@ class RegressionReview(unittest.TestCase):
             records = [a for a in attempts if a["id"] == c["id"]]
             passes = [a for a in records if a["outcome"] == "passed"]
             self.assertEqual(len(records), int(c["attempts"]))
-            expected = ("passed" if passes else "failed" if any(a["outcome"] == "failed" for a in records)
+            outcomes = {a["outcome"] for a in records}
+            expected = ("passed" if passes else "failed" if "failed" in outcomes
+                        else "unverified" if outcomes & {"unverified", "incomplete"}
                         else "skipped" if records else "unrun")
             self.assertEqual(c["outcome"], expected)
             self.assertEqual(c["priority"], rows[i]["priority"])
@@ -151,6 +159,14 @@ class RegressionReview(unittest.TestCase):
             self.assertEqual(rows[i]["state"], "candidate" if passes else "capability")
             if passes:
                 self.assertEqual(c["fixture"], rows[i]["pass_config"])
+
+    def test_nfs_block_credit_requires_a_verified_rejection(self):
+        attempts = review.read("nfs-attempts")
+        for i in ("2387", "2450"):
+            pair = [a for a in attempts if a["id"] == i]
+            self.assertEqual([(a["platform"], a["outcome"]) for a in pair[:2]],
+                             [("linux-arm64", "unverified"), ("linux-amd64", "passed")])
+            self.assertTrue(all(a["driver"] == a["checker"] == "0" for a in pair[:2]))
 
     def test_windows_guard_includes_the_hybrid_linux_client(self):
         queue = review.revisit(review.read("revisit"), review.review())
@@ -301,7 +317,7 @@ class RegressionReview(unittest.TestCase):
         for i in (1961, 2007, 2330, 2378, 2445):
             self.assertEqual(rows[i]["state"], "pattern")
         for i in (1965, 2008, 2329, 2395, 2387, 2450):
-            self.assertEqual(rows[i]["state"], "candidate" if i in (2329, 2395) else "capability")
+            self.assertEqual(rows[i]["state"], "capability" if i in (1965, 2008) else "candidate")
             self.assertEqual(rows[i]["assessed"], "incompatible")
             self.assertIn("drivers/in_tree.go", rows[i]["evidence"])
         self.assertEqual(rows[1965]["ci_unspecified"], 159)
