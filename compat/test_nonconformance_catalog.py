@@ -118,6 +118,13 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual(rows[i]["bundled_pass"], "unproven")
         self.assertEqual(rows[178]["setup"], "bundled")
 
+    def test_pod_gc_requires_an_isolated_cluster_with_the_exact_threshold(self):
+        row = self.query("--ids", "831")[831]
+        self.assertEqual(row["setup"], "bundled")
+        self.assertIn("--terminated-pod-gc-threshold=100 ", row["setup_note"])
+        self.assertIn("no other terminated Pods", row["setup_note"])
+        self.assertEqual(row["assessed_outcome"], "failed")
+
     def test_component_checks_require_the_upstream_process_or_pod(self):
         rows = self.query("--ids", "429,467,559")
         for i, observed in ((429, "KUBE-IPTABLES-HINT"), (467, "kube-apiserver"), (559, "pidof kubelet")):

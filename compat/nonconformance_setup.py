@@ -147,6 +147,10 @@ def requirements(row):
         return ("feature", "AtomicWriteVolumeUserFields",
                 "Requires the v1.37 alpha gate on the API server and Linux worker. "
                 "Verify defaultUser and per-item user ownership. Pod runAsUser alone cannot apply these overrides.")
+    if i == 831:
+        return ("bundled", "",
+                "Use a fresh isolated cluster with --terminated-pod-gc-threshold=100 on the API server "
+                "and no other terminated Pods. Verify 100 of 1000 Failed Pods remain before cleanup.")
     if p in ("csi", "csi-mock"):
         return storage(i, row)
     if p == "dra":
