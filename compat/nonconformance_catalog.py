@@ -75,6 +75,8 @@ def selection_fixture(row):
         return None
     if row["profile"] == "unsupported":
         control = setup.annotate(row)
+        if control["setup"] == "fixture" and control["extensions"] == "Registered local ext4 device":
+            return "local-ext4-selinux"
         if control["setup"] == "fixture" and control["extensions"] == "Disposable loop device":
             return "local-loop-control"
         if control["setup"] == "fixture" and control["extensions"] == "NFS server Pod":

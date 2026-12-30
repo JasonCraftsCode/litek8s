@@ -195,6 +195,11 @@ def requirements(row):
         if i == 1536:
             # empty_dir.go passes nil to createEmptyDirModePod for the default control.
             return "bundled", "", "Check mode 0777 on Linux with emptyDir.mode omitted. Explicit modes require feature support."
+        if 2050 <= i <= 2053:
+            return ("fixture", "Registered local ext4 device",
+                    "Require an isolated enforcing worker and SSH to kubelet.service. Provision only the "
+                    "new disposable loop device as ext4 and register its filesystem UUID against the PV UID. "
+                    "Verify the real device mount, worker restart, replacement labels, data and teardown.")
         if i in (2064, 2065):
             # Neither consumer mounts the loop device as a filesystem.
             return ("fixture", "Disposable loop device",

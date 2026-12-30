@@ -161,6 +161,18 @@ class DeploymentTests(unittest.TestCase):
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 catalog.main()
 
+    def test_selinux_device_restarts_need_a_dedicated_registered_device(self):
+        rows = self.query("--ids", "2050,2051,2052,2053,2064")
+        focus = io.StringIO()
+        with patch("sys.argv", ["catalog", "--focus", "--ids", "2050,2051,2052,2053"]), contextlib.redirect_stdout(focus):
+            catalog.main()
+        self.assertEqual({i for i, r in rows.items() if re.search(focus.getvalue().strip(), r["spec"])},
+                         set(range(2050, 2054)))
+        for i in range(2050, 2054):
+            self.assertIn("filesystem UUID", rows[i]["setup_note"])
+        with patch("sys.argv", ["catalog", "--focus", "--ids", "2050,2064"]), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            catalog.main()
+
     def test_local_loop_controls_require_a_bound_filesystem_claim(self):
         rows = self.query("--ids", "2025,2026,2064,2065")
         focus = io.StringIO()
