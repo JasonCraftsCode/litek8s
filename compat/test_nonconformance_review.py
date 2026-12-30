@@ -438,7 +438,14 @@ class RegressionReview(unittest.TestCase):
         self.assertEqual(rows[1184]["pass_revision"], "cedd528a")
         self.assertEqual(rows[1184]["assessed"], "blocked")
         self.assertIn("no NodeExpandVolume", rows[1184]["reopen"])
-        for i in (1182, 1183, 1186, 1191, 1215, 1216):
+        for i, attach in ((1183, "on"), (1182, "off")):
+            self.assertEqual(rows[i]["state"], "candidate")
+            self.assertEqual(rows[i]["assessed"], "blocked")
+            self.assertEqual(rows[i]["pass_config"], "E-mock-hook")
+            self.assertEqual(rows[i]["pass_revision"], "cedd528a")
+            self.assertIn(f"attach={attach}", rows[i]["reopen"])
+            self.assertIn("NodeExpandVolume", rows[i]["reopen"])
+        for i in (1186, 1191, 1215, 1216):
             self.assertEqual(rows[i]["state"], "fixture")
             self.assertIn("mock/service/node.go", rows[i]["evidence"])
             self.assertGreater(rows[i]["ci_passed"], 0)

@@ -5363,25 +5363,78 @@ were released. Fedora `/var/tmp/lk-expand.5adW26re/CONTENTS.sha256`
 covers 332 entries. SHA-256
 `7a629c303d74ab3e0de666090fec716894428775738584080bbcfbe2abca01a1`.
 
+### P0 checks that depend on upstream components
+
+The setup filter in `39a3c799` now names the missing component for each
+case. In addition to the Pod-managed API server for 467, case 429
+(46 archived CI passes) checks kube-proxy routing and the kubelet's
+`KUBE-IPTABLES-HINT` chain in [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/network/networking.go#L548-L625)
+and [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/networking.go#L548-L624).
+The bundled proxy owns different chains. Case 559 (44 archived CI
+passes) requires a separate kubelet for the final mount namespace
+checks. The [inline lookup](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/node/mount_propagation.go#L191-L199)
+moved to a [helper](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/kubelet.go#L793-L805)
+that still runs `pidof kubelet`. The three cases retain their prior results.
+
+### CSI node expansion and Pod replacement
+
+Cases 1182 (attach off) and 1183 (attach on) each have 44 archived CI
+passes. Both [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/csimock/csi_volume_expansion.go#L96-L199)
+and [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_volume_expansion.go#L101-L204)
+create a second Pod on the same claim and check capacity without
+waiting for that Pod to run. The [wait helper](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/volume_expand.go#L556-L580)
+accepts either a pending filesystem resize or no resize condition.
+
+The [local control](../../src/kube/agent/csi/expansion.rs) in `d7956c18`
+replaces the writer during a resize, keeping its name and changing its
+UID. A late completion from the old UID leaves capacity unchanged. The
+replacement resumes the plan and confirms the new size. All 35 CSI
+agent tests passed. This control earns no upstream credit.
+
+Both cases passed independently on fresh Fedora fixtures with
+`cedd528a` and mount helper `4d7777ef`. In each run the controller
+returned `node_expansion_required=true`. NodeExpandVolume succeeded,
+the PV and PVC grew from 1Gi to 6Gi and resize conditions cleared
+before deletion of the original Pod. The request trace ended at 256
+bytes. The live journal and filesystem confirmed the full staging
+path and mount identity.
+
+| Case | Attachment | Replacement on the same PVC |
+| --- | --- | --- |
+| 1183 | Attached and detached | New UID, unscheduled, deleted Pending |
+| 1182 | `attachRequired=false`, no attachment RPCs | New UID, scheduled on `lk2`, deleted Pending |
+
+Count both as online expansion with the mock driver. Neither run
+demonstrated a published volume or a running container on the second
+Pod, or physical filesystem growth. Driver, Ginkgo, live checker and
+strict JUnit exited 0 for both. Both fixtures drained and released
+their policies, guests, disks and ports. Fedora manifest SHA-256 values
+are recorded below.
+
+- 1183 `/var/tmp/lk-nodeexpand.cbvWdolO/CONTENTS.sha256`
+  `3100a2e23d20e8bd5de3b3693245d5ea8add088ef97518b269628cf200701a4e`
+- 1182 `/var/tmp/lk-nodeexpand-off.jNaJ7fKx/CONTENTS.sha256`
+  `71b9eb3f30dcfaa13e3f5b0c69cb095823f48be16696e8aeccbcb13c4e1e5938`
+
 ### Checkpoint
 
-**1,366 litek8s candidates, 1,200 active reviews, 178 exclusions awaiting confirmation and 0 open cases.**
-Of 618 campaign passes, 113 overlap the 861 credited
+**1,368 litek8s candidates, 1,198 active reviews, 178 exclusions awaiting confirmation and 0 open cases.**
+Of 620 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 399 have new passes and 1,378 have scope decisions.
+1,777 cases, 401 have new passes and 1,376 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,063 | 125 | 1,188 |
-| Extended | 303 | 53 | 356 |
-| Planned subtotal | 1,366 | 178 | 1,544 |
+| Extended | 305 | 51 | 356 |
+| Planned subtotal | 1,368 | 176 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-Of 1,219 reopened cases, ten passed with the external proxy and nine
+Of 1,219 reopened cases, ten passed with the external proxy and eleven
 with the CSI helper. Of 31 P0 failures, 24 remain under review. All 23
 previously open B18 cases now have verified bundled passes on `300eaf6d`.
 
-**Next batch.** Check 1183 and 1182 with node expansion. Record both
-Pod UIDs and expansion timing relative to the first deletion. Distinguish
-creation of the replacement from a verified running consumer.
+**Next batch.** Check 1186 with the hook that rejects a missing staging
+path. Deletion does not wait for the first Pod to terminate. Verify the
+order of publication and release for each UID.

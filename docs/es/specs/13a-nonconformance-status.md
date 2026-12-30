@@ -5725,26 +5725,82 @@ y los 11 puertos. En Fedora `/var/tmp/lk-expand.5adW26re/CONTENTS.sha256`
 cubre 332 entradas. SHA-256
 `7a629c303d74ab3e0de666090fec716894428775738584080bbcfbe2abca01a1`.
 
+### Comprobaciones P0 que dependen de componentes de Kubernetes
+
+El filtro de preparación de `39a3c799` identifica el componente que falta
+en cada caso. Además del servidor de API gestionado como Pod para 467,
+el caso 429 (46 éxitos históricos en CI) comprueba el enrutamiento de
+kube-proxy y la cadena `KUBE-IPTABLES-HINT` de kubelet en [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/network/networking.go#L548-L625)
+y [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/networking.go#L548-L624).
+El proxy integrado gestiona otras cadenas. El caso 559 (44 éxitos en CI)
+requiere un kubelet independiente para comprobar el espacio de nombres
+de montajes al final. La [búsqueda directa](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/node/mount_propagation.go#L191-L199)
+pasó a una [función auxiliar](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/kubelet.go#L793-L805)
+que sigue ejecutando `pidof kubelet`. Se mantienen los tres resultados.
+
+### Ampliación CSI en el nodo y sustitución del Pod
+
+Los casos 1182 (sin conexión al nodo) y 1183 (con conexión) tienen
+44 éxitos históricos en CI cada uno. Tanto [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/csimock/csi_volume_expansion.go#L96-L199)
+como [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_volume_expansion.go#L101-L204)
+crean un segundo Pod con el mismo PVC y comprueban la capacidad sin
+esperar a que arranque. La [función de espera](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/volume_expand.go#L556-L580)
+acepta tanto una ampliación pendiente del sistema de archivos como la
+ausencia de condiciones de ampliación.
+
+El [control local](../../../src/kube/agent/csi/expansion.rs) de `d7956c18`
+sustituye al escritor durante la ampliación y conserva el nombre con un
+UID nuevo. Un aviso tardío del UID anterior deja intacta la capacidad.
+El sustituto retoma el plan y confirma el nuevo tamaño. Pasaron las 35
+pruebas del agente CSI. Este control no suma éxitos de Kubernetes.
+
+Ambos casos pasaron por separado en entornos nuevos de Fedora con
+`cedd528a` y el auxiliar de montaje `4d7777ef`. En cada ejecución el
+controlador devolvió `node_expansion_required=true`. NodeExpandVolume
+tuvo éxito, el PV y el PVC crecieron de 1Gi a 6Gi y las condiciones
+de ampliación desaparecieron antes del borrado del Pod original.
+La traza de la solicitud se cortó a los 256 bytes. El registro en vivo
+y el sistema de archivos confirmaron la ruta completa de preparación
+y la identidad del montaje.
+
+| Caso | Conexión del volumen | Sustituto con el mismo PVC |
+| --- | --- | --- |
+| 1183 | Conexión y desconexión | UID nuevo, sin nodo asignado, borrado en Pending |
+| 1182 | `attachRequired=false`, sin RPC de conexión | UID nuevo, asignado a `lk2`, borrado en Pending |
+
+Ambos casos cuentan como ampliación en línea con el controlador simulado.
+Ninguno demostró la publicación del volumen ni el arranque de un contenedor
+en el segundo Pod, ni el crecimiento físico del sistema de archivos.
+El controlador de pruebas, Ginkgo, el verificador en vivo y JUnit estricto
+terminaron con código 0 en ambos casos. Ambos entornos quedaron vacíos y
+se liberaron las políticas, máquinas virtuales, discos y puertos. Los
+manifiestos de Fedora tienen los siguientes valores SHA-256.
+
+- 1183 `/var/tmp/lk-nodeexpand.cbvWdolO/CONTENTS.sha256`
+  `3100a2e23d20e8bd5de3b3693245d5ea8add088ef97518b269628cf200701a4e`
+- 1182 `/var/tmp/lk-nodeexpand-off.jNaJ7fKx/CONTENTS.sha256`
+  `71b9eb3f30dcfaa13e3f5b0c69cb095823f48be16696e8aeccbcb13c4e1e5938`
+
 ### Punto de control
 
-**1.366 candidatos de litek8s, 1.200 revisiones activas, 178 exclusiones pendientes de confirmación y 0 casos abiertos.**
-De los 618 éxitos de la campaña, 113 coinciden con los 861
+**1.368 candidatos de litek8s, 1.198 revisiones activas, 178 exclusiones pendientes de confirmación y 0 casos abiertos.**
+De los 620 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 399 tienen éxitos nuevos y 1.378 una decisión de alcance.
+casos iniciales, 401 tienen éxitos nuevos y 1.376 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.063 | 125 | 1.188 |
-| Ampliada | 303 | 53 | 356 |
-| Subtotal planificado | 1.366 | 178 | 1.544 |
+| Ampliada | 305 | 51 | 356 |
+| Subtotal planificado | 1.368 | 176 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
 De los 1.219 casos reabiertos, diez pasaron con el proxy externo y
-nueve con el auxiliar CSI. Siguen en revisión 24 de los 31 fallos P0.
+once con el auxiliar CSI. Siguen en revisión 24 de los 31 fallos P0.
 Los 23 casos B18 previamente abiertos cuentan ahora con éxitos
 integrados verificados en `300eaf6d`.
 
-**Siguiente lote.** Comprobar 1183 y 1182 con ampliación en el nodo.
-Registrar ambos UID y el momento de la ampliación respecto al borrado
-del primer Pod. Distinguir la creación del sustituto de su arranque.
+**Siguiente lote.** Comprobar 1186 con el gancho que rechaza la ausencia
+de la ruta de preparación. El borrado no espera a que termine el primer
+Pod. Verificar el orden de publicación y liberación de cada UID.
