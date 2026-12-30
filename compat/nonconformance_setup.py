@@ -97,8 +97,11 @@ def storage(i, row):
         # csimock/base.go disables the resizer manifest for this negative control.
         details.append("Keep allowVolumeExpansion enabled and omit the external resizer. "
                        "Verify the 6Gi request, unchanged PV and PVC capacity and no Resizing condition for two minutes.")
-    elif "volume-expand" in spec or "volume-modify" in spec or 1182 <= i <= 1196:
+    elif "volume-expand" in spec or "volume-modify" in spec or 1182 <= i <= 1196 or i in (1362, 1367, 1372):
         parts.append("external resizer")
+    if i in (1275, 1320):
+        details.append("Verify allowVolumeExpansion=false and a running consumer. "
+                       "Require Forbidden from StorageClass policy. A volume-mode rejection alone is insufficient.")
     if i == 1306:
         details.append("Needs crictl and a CRI runtime for the upstream disruption helper.")
     if "volume-modify" in spec:
@@ -107,6 +110,10 @@ def storage(i, row):
         parts.append("volume populator CRD and controller")
     if "Generic Ephemeral-volume" in spec or "Ephemeral Snapshot" in spec:
         details.append("Verify a Pod-owned PVC and its backing volume.")
+    if i in (1250, 1251, 1252, 1362):
+        details.append("Requires raw block expansion support, including the device path for NodeExpandVolume. "
+                       "Verify device size and preserved data independently of PVC status.")
+        return "feature", ", ".join(parts), " ".join(details)
     if "SELinux" in spec or 1135 <= i <= 1175:
         details.append("Requires SELinux-enabled nodes.")
     return "extension", ", ".join(parts), " ".join(details)

@@ -54,6 +54,23 @@ class DeploymentTests(unittest.TestCase):
         for i in (1182, 1183, 1184, 1186):
             self.assertIn("external resizer", rows[i]["extensions"])
 
+    def test_hostpath_resize_distinguishes_raw_devices_and_class_rejection(self):
+        rows = self.query("--ids", "1247,1250,1251,1252,1275,1287,1288,1289,1320,1362,1367,1372")
+        self.assertEqual(rows[1247]["setup"], "excluded")
+        for i in (1250, 1251, 1252, 1362):
+            self.assertEqual(rows[i]["setup"], "feature", i)
+            self.assertIn("device size", rows[i]["setup_note"])
+        for i in (1275, 1320):
+            self.assertEqual(rows[i]["setup"], "extension", i)
+            self.assertIn("allowVolumeExpansion=false", rows[i]["setup_note"])
+            self.assertIn("Forbidden", rows[i]["setup_note"])
+        for i in (1287, 1288, 1289, 1367, 1372):
+            self.assertEqual(rows[i]["setup"], "extension", i)
+        for i in (1250, 1251, 1252, 1287, 1288, 1289, 1362, 1367, 1372):
+            self.assertIn("external resizer", rows[i]["extensions"])
+        for i in (1362, 1367, 1372):
+            self.assertIn("Pod-owned PVC", rows[i]["setup_note"])
+
     def test_blank_local_filesystems_require_device_preparation(self):
         rows = self.query("--ids", "2608,2609,2610,2611,2612,2613,2614,2615,2616")
         for i in range(2609, 2616):
