@@ -4003,7 +4003,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | 1317,1318 local 79e60181 | `/var/tmp/lk1317.li5cxf45/CONTENTS.sha256` | `e9a11be31e82d892a30eebe26b02b4893ab9cd93458f003f9558ac21b92d7c94` |
 | 2215 aff32ff2 | `/var/tmp/lk2215.RWX4juRJ/CONTENTS.sha256` | `9ba0b0d1d307a9cbc52619e39ae98b4c426113dc9a90ff2b695c6b855eeb631f` |
 
-### Checkpoint
+### Twenty-second checkpoint
 
 **1,216 distinct litek8s candidates, 1,396 exclusions and 132 open cases.**
 Of 468 campaign passes, 113 overlap the 861 credited
@@ -4016,6 +4016,140 @@ These figures span revisions. No full sweep ran.
 | Bundled | 993 | 205 | 1,198 |
 | Extended | 223 | 123 | 346 |
 | Planned subtotal | 1,216 | 328 | 1,544 |
+| Review | 0 | 1,200 | 1,200 |
+
+## 2026-12-30 · Device allocation and worker verification
+
+These v1.37.3 diagnostics used seed 137003 and one worker on isolated
+Fedora guests. Exit pairs refer to the driver and live checker.
+
+### Sample device plugin
+
+With the [disposable fixture](#sample-device-files) in `67b986a9`,
+case 941 passed on `5ae348ce` with exits 0 / 0. The preflight initially
+rejected the pinned installation packages. After correcting that
+check, the test ran once. The plugin won while ten DRA devices were
+available on lk1. All 58 observations matched device and inode
+64769/85146 in the plugin, on the guest and in the Running consumer.
+No extended resource claim status appeared.
+
+After drain there were no outstanding allocations, active sample
+sockets or CDI entries. Dev-1, checkpoint metadata and a capacity of
+two with zero allocatable remained until guest destruction. Keep
+this case isolated.
+
+### Claim scheduling and worker readiness
+
+All five cases passed on `a0437e15` with exits 0 / 0. Temporary
+residue cleared without intervention. No driver registrations,
+CDI entries, test objects or journal obligations remained.
+
+| IDs | Fix | Verification |
+| --- | --- | --- |
+| 971, 1026 | `a0437e15` | Both status updates succeeded before scheduling. The Pods ran without generated claims. |
+| 987, 1021 | `fd39c88b` | Both Pods remained unscheduled and reported the CEL runtime error for the original selector. |
+| 1018 | `0b6b72db` | The assigned Pod stayed Pending for 20.013 seconds with no allocation, successful preparation or container start. |
+
+### Restarting all containers
+
+Cases 705–709 passed on `aff32ff2` with exits 0 / 0. Each Pod
+kept its UID, IP and network and IPC namespaces. The
+AllContainersRestarting condition cleared after a single reset in
+95–197 ms. No process or shim remained.
+
+| ID | Trigger | Verified outcome |
+| --- | --- | --- |
+| 705 | Exit 42 | Two containers restarted once each. |
+| 706 | Exit 1 then 42 | The source restarted twice and its sibling once. |
+| 707 | Regular container exited 42 | All four containers restarted. |
+| 708 | Sidecar exited 42 | All four containers restarted. |
+| 709 | Init container exited 42 | Init and sidecar startup repeated before regular startup. |
+
+### Rebinding and expanding a retained volume
+
+Case 1187 passed on `aff32ff2` with exits 0 / 0. Both consumers
+verified real mount roots and per-UID publish and unpublish calls.
+The retained volume moved from Released to Available. The rebound
+claim initially reported 1 GiB and reached 6 GiB after NodeExpandVolume.
+Resize conditions and the old capacity annotation cleared. One dead
+socket on lk1 caused exit 1 in the initial guest check and wrapper.
+Guarded cleanup, the same checks and teardown succeeded.
+
+### Aggregated OpenAPI and CBOR
+
+Cases 49, 47 and 12 passed on `a0437e15` with exits 0 / 0 and
+observability enabled. Case 49 round-tripped all 25 eligible versions
+of 27 index entries, including metrics.k8s.io/v1beta1, after
+`b265703f`. Case 47 verified the live v1beta1 Flunder, FlunderList,
+FlunderSpec and FlunderStatus schemas after `60bb4af4`. The
+registration disappeared before the next test.
+
+Both serial cases used sample-apiserver:1.29.2 with etcd:3.7.0-0
+and zero restarts. The 1.17 label in case 12 is historical. The
+[v1.33.13 manifest](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/utils/image/manifest.go#L228)
+and [v1.37.3 manifest](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/utils/image/manifest.go#L216)
+select the same image. `e6a77f59` corrects the setup guidance.
+Generated and dynamic clients each saw a 415 and a successful
+subsequent dry run. The original index returned byte for byte.
+Keep the historical deployment timeout visible pending the other
+two B36 attempts.
+
+### Local Block rejection across five backings
+
+Cases 2066, 2104, 2141, 2178 and 2290 passed on `aff32ff2` with
+exits 0 / 0. The first preflight lacked a verification script and
+stopped before Ginkgo. The replacement fixture ran each case once.
+
+| ID | Local backing |
+| --- | --- |
+| 2066 | ext4 on a loop device |
+| 2104 | Bind-mounted directory |
+| 2141 | Link to a bind-mounted directory |
+| 2178 | Link to a directory |
+| 2290 | tmpfs |
+
+All five static Block claims bound before Pod creation. On the node
+selected by affinity, each consumer stayed Pending with FailedMount
+because raw block volumes require a CSI driver. No volume was
+published. All loop devices, mounts and backing files were released.
+Use these with the directory control 2215 to check rejection only.
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `5ae348ce` | `a4884f40eae9284a08d6a03a9df1750784cf2571` | `6195784f22e04a9a73f2721b9bf5fdde7c9f56122dc9e89e4b50e803f6afb599` |
+| `aff32ff2` | `d753b44943cec7d7c86382da4bfd871b9b52c385` | `1201990ae1468826ecd8a177a9b17e4e4e54102fc71afba34dbefd4c50141bb5` |
+| `a0437e15` | `c422277bb7ba118644b7e469ab2e7ebf0c67ba32` | `f3d0d97251a8f8b29ffebe213bce9d4139d8a24dd38b0faf4c756c10a8441c59` |
+| `ac1c23eb` | `51c171997dc846b3cc2307c386a545d42de6db0b` | `e5879938814fd409757fba0f5d142248331b17600726dd1beee2e087443b5dcd` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| PGO ac1c23eb | `/var/tmp/lk13a-ac1c23eb.7wVEzGbn/CONTENTS.sha256` | `13ff4c0ef701f265287cdb98a0ecaba9bbae00c712e9384892e40dffa24bcc8f` |
+| 705,706,707,708,709 aff32ff2 | `/var/tmp/lk-restart705.oKBTqoV8/CONTENTS.sha256` | `d5e58521f65266c6c91aac74906b6cb7b0c39ffd2304bc84090e11be6be18708` |
+| MAP 1187 aff32ff2 | `/var/tmp/lk-1187.jl1KtGGQ/CONTENTS.sha256` | `9cfd54f7c33f8f9788ea0a562a555ac54c4d488b89b37489799473ece3345d0a` |
+| 941 5ae348ce | `/var/tmp/lk941.bYvDDFfC/CONTENTS.sha256` | `59477d674bbe251c7ae06e768586945fe931fea383e4615648d1dc07558eed66` |
+| 12,47,49 a0437e15 | `/var/tmp/lk-openapi49.ZIGWaovs/CONTENTS.sha256` | `7e8fed4e211a26efb39a92ef60a2f4d5d2879c245b89ecb186dc0246834266ae` |
+| 971,987,1018,1021,1026 a0437e15 | `/var/tmp/lkdra5.m3mivf63/CONTENTS.sha256` | `e374d3dd3bdeb3be34369d7fcd8f90e1b932655e1a7fd362cdd57adc7f9cbf16` |
+| 2066,2104,2141,2178,2290 aff32ff2 | `/var/tmp/lk-block5.Mz5B4qAb/CONTENTS.sha256` | `2d9f2502deee98edf2235f65337b6e9ae1d218efd1d607e90f034ef5876cc06f` |
+
+### Checkpoint
+
+**1,236 distinct litek8s candidates, 1,396 exclusions and 112 open cases.**
+Of 488 campaign passes, 113 overlap the 861 credited
+[historical passes](../../compat/NONCONFORMANCE.md). Of the original
+1,777 cases, 269 have new passes and 1,396 have scope decisions.
+These figures span revisions. No full sweep ran.
+
+| Route | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 1,008 | 190 | 1,198 |
+| Extended | 228 | 118 | 346 |
+| Planned subtotal | 1,236 | 308 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
 **Next run** checks Job history, RuntimeClass overhead, priority

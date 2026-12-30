@@ -4273,7 +4273,7 @@ El SHA-256 del proceso auxiliar independiente fue
 | 1317,1318 local 79e60181 | `/var/tmp/lk1317.li5cxf45/CONTENTS.sha256` | `e9a11be31e82d892a30eebe26b02b4893ab9cd93458f003f9558ac21b92d7c94` |
 | 2215 aff32ff2 | `/var/tmp/lk2215.RWX4juRJ/CONTENTS.sha256` | `9ba0b0d1d307a9cbc52619e39ae98b4c426113dc9a90ff2b695c6b855eeb631f` |
 
-### Punto de control
+### Vigésimo segundo punto de control
 
 **1.216 candidatos distintos de litek8s, 1.396 exclusiones y 132 casos abiertos.**
 De los 468 éxitos de la campaña, 113 coinciden con los 861
@@ -4286,6 +4286,148 @@ Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 | Integrada | 993 | 205 | 1.198 |
 | Ampliada | 223 | 123 | 346 |
 | Subtotal planificado | 1.216 | 328 | 1.544 |
+| Revisión | 0 | 1.200 | 1.200 |
+
+## 2026-12-30 · Asignación de dispositivos y verificación de nodos
+
+Los diagnósticos v1.37.3 usaron la semilla 137003 y un proceso en
+máquinas aisladas de Fedora. Los pares de códigos corresponden al
+ejecutor y al verificador en vivo.
+
+### Complemento de dispositivos de ejemplo
+
+Con el [entorno desechable](#archivos-del-complemento-de-dispositivos-de-ejemplo)
+de `67b986a9`, el caso 941 pasó en `5ae348ce` con códigos 0 / 0.
+La comprobación previa rechazó inicialmente los paquetes de instalación
+fijados. Tras corregirla, se ejecutó la prueba una sola vez. El
+complemento obtuvo la asignación con diez dispositivos DRA disponibles
+en lk1. Las 58 observaciones confirmaron el dispositivo e inodo
+64769/85146 en el complemento, la máquina y el consumidor en ejecución.
+No apareció ningún estado de solicitud de recurso ampliado.
+
+Tras la limpieza no quedaban asignaciones pendientes, sockets activos
+del ejemplo ni entradas CDI. Dev-1, los metadatos y una capacidad de
+dos con cero asignables permanecieron hasta destruir las máquinas.
+Mantener este caso aislado.
+
+### Programación de solicitudes y disponibilidad del nodo
+
+Los cinco casos pasaron en `a0437e15` con códigos 0 / 0. Los restos
+temporales desaparecieron sin intervención. No quedaron registros de
+controladores, entradas CDI, objetos de prueba ni tareas pendientes
+en el diario.
+
+| IDs | Corrección | Verificación |
+| --- | --- | --- |
+| 971, 1026 | `a0437e15` | Ambas actualizaciones de estado tuvieron éxito antes de la programación. Los Pods se ejecutaron sin solicitudes generadas. |
+| 987, 1021 | `fd39c88b` | Ambos Pods quedaron sin programar e informaron del error de ejecución de CEL para el selector original. |
+| 1018 | `0b6b72db` | El Pod asignado quedó Pending durante 20,013 segundos sin asignación de dispositivos, preparación correcta ni inicio de contenedor. |
+
+### Reinicio de todos los contenedores
+
+Los casos 705–709 pasaron en `aff32ff2` con códigos 0 / 0. Cada Pod
+conservó su UID, IP y espacios de nombres de red e IPC. La condición
+AllContainersRestarting desapareció tras un único ciclo en 95–197 ms.
+No quedaron procesos ni auxiliares.
+
+| ID | Causa | Resultado verificado |
+| --- | --- | --- |
+| 705 | Salida 42 | Dos contenedores se reiniciaron una vez cada uno. |
+| 706 | Salida 1 y después 42 | El contenedor de origen se reinició dos veces y su compañero una. |
+| 707 | Contenedor normal con salida 42 | Se reiniciaron los cuatro contenedores. |
+| 708 | Contenedor auxiliar con salida 42 | Se reiniciaron los cuatro contenedores. |
+| 709 | Contenedor de inicio con salida 42 | Se repitió el inicio de los contenedores de inicio y auxiliar antes del arranque normal. |
+
+### Nueva vinculación y ampliación de un volumen retenido
+
+El caso 1187 pasó en `aff32ff2` con códigos 0 / 0. Ambos consumidores
+verificaron raíces de montaje reales y llamadas de publicación y
+retirada por UID. El volumen retenido pasó de Released a Available.
+La solicitud vinculada de nuevo indicó primero 1 GiB y llegó a 6 GiB
+tras NodeExpandVolume. Se retiraron las condiciones de ampliación y
+la anotación de capacidad anterior. Un socket inactivo en lk1 provocó
+el código 1 en el primer control de las máquinas y en el proceso
+global. La limpieza protegida, los mismos controles y el desmontaje
+tuvieron éxito.
+
+### OpenAPI agregado y CBOR
+
+Los casos 49, 47 y 12 pasaron en `a0437e15` con salidas 0 / 0 y
+observabilidad activa. Tras `b265703f`, el caso 49 verificó la ida y
+vuelta de las 25 versiones elegibles de las 27 entradas del índice,
+incluida metrics.k8s.io/v1beta1. Tras `60bb4af4`, el 47 verificó los
+esquemas reales v1beta1 de Flunder, FlunderList, FlunderSpec y
+FlunderStatus. El registro desapareció antes de la prueba siguiente.
+
+Ambos casos en serie usaron sample-apiserver:1.29.2 con etcd:3.7.0-0
+y ningún reinicio. La etiqueta 1.17 del caso 12 es histórica. El
+[manifiesto de v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/utils/image/manifest.go#L228)
+y el [de v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/utils/image/manifest.go#L216)
+seleccionan la misma imagen. `e6a77f59` corrige las instrucciones.
+Tanto el cliente generado como el dinámico recibieron un 415 y la
+siguiente simulación tuvo éxito. Se recuperó el índice original byte
+por byte. Conservar el antecedente de tiempo agotado en el despliegue
+hasta completar los otros dos intentos de B36.
+
+### Rechazo de Block local con cinco tipos de almacenamiento
+
+Los casos 2066, 2104, 2141, 2178 y 2290 pasaron en `aff32ff2` con
+salidas 0 / 0. Faltaba un script de verificación en la primera
+comprobación, que se detuvo antes de Ginkgo. El entorno de reemplazo
+ejecutó cada caso una sola vez.
+
+| ID | Almacenamiento local |
+| --- | --- |
+| 2066 | ext4 en un dispositivo de bucle |
+| 2104 | Directorio con montaje de enlace |
+| 2141 | Enlace a un directorio con montaje de enlace |
+| 2178 | Enlace a un directorio |
+| 2290 | tmpfs |
+
+Las cinco solicitudes Block estáticas se enlazaron antes de crear el
+Pod. En el nodo elegido por afinidad, cada consumidor quedó en Pending
+con FailedMount porque los volúmenes de bloque sin formato requieren
+un controlador CSI. No se publicó ningún volumen. Se liberaron todos
+los dispositivos de bucle, montajes y archivos de respaldo. Usar estos
+casos junto con el control de directorio 2215 solo para verificar el rechazo.
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `5ae348ce` | `a4884f40eae9284a08d6a03a9df1750784cf2571` | `6195784f22e04a9a73f2721b9bf5fdde7c9f56122dc9e89e4b50e803f6afb599` |
+| `aff32ff2` | `d753b44943cec7d7c86382da4bfd871b9b52c385` | `1201990ae1468826ecd8a177a9b17e4e4e54102fc71afba34dbefd4c50141bb5` |
+| `a0437e15` | `c422277bb7ba118644b7e469ab2e7ebf0c67ba32` | `f3d0d97251a8f8b29ffebe213bce9d4139d8a24dd38b0faf4c756c10a8441c59` |
+| `ac1c23eb` | `51c171997dc846b3cc2307c386a545d42de6db0b` | `e5879938814fd409757fba0f5d142248331b17600726dd1beee2e087443b5dcd` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| PGO ac1c23eb | `/var/tmp/lk13a-ac1c23eb.7wVEzGbn/CONTENTS.sha256` | `13ff4c0ef701f265287cdb98a0ecaba9bbae00c712e9384892e40dffa24bcc8f` |
+| 705,706,707,708,709 aff32ff2 | `/var/tmp/lk-restart705.oKBTqoV8/CONTENTS.sha256` | `d5e58521f65266c6c91aac74906b6cb7b0c39ffd2304bc84090e11be6be18708` |
+| MAP 1187 aff32ff2 | `/var/tmp/lk-1187.jl1KtGGQ/CONTENTS.sha256` | `9cfd54f7c33f8f9788ea0a562a555ac54c4d488b89b37489799473ece3345d0a` |
+| 941 5ae348ce | `/var/tmp/lk941.bYvDDFfC/CONTENTS.sha256` | `59477d674bbe251c7ae06e768586945fe931fea383e4615648d1dc07558eed66` |
+| 12,47,49 a0437e15 | `/var/tmp/lk-openapi49.ZIGWaovs/CONTENTS.sha256` | `7e8fed4e211a26efb39a92ef60a2f4d5d2879c245b89ecb186dc0246834266ae` |
+| 971,987,1018,1021,1026 a0437e15 | `/var/tmp/lkdra5.m3mivf63/CONTENTS.sha256` | `e374d3dd3bdeb3be34369d7fcd8f90e1b932655e1a7fd362cdd57adc7f9cbf16` |
+| 2066,2104,2141,2178,2290 aff32ff2 | `/var/tmp/lk-block5.Mz5B4qAb/CONTENTS.sha256` | `2d9f2502deee98edf2235f65337b6e9ae1d218efd1d607e90f034ef5876cc06f` |
+
+### Punto de control
+
+**1.236 candidatos distintos de litek8s, 1.396 exclusiones y 112 casos abiertos.**
+De los 488 éxitos de la campaña, 113 coinciden con los 861
+[éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
+casos iniciales, 269 tienen éxitos nuevos y 1.396 una decisión de alcance.
+Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
+
+| Ruta | Con éxito | Sin éxito | Total |
+| --- | ---: | ---: | ---: |
+| Integrada | 1.008 | 190 | 1.198 |
+| Ampliada | 228 | 118 | 346 |
+| Subtotal planificado | 1.236 | 308 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
 La **siguiente ejecución** comprueba el historial de Jobs, la sobrecarga de
