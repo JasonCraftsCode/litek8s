@@ -17503,6 +17503,36 @@ mod tests {
         assert!(api.get_object(SNAPSHOT_GROUP, SNAPSHOTS, "localns", "backup").is_none());
     }
 
+    #[test]
+    fn service_restart_preserves_cluster_ip_ownership_and_allocation() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let open = || ApiState::open(Some(dir.path()), "127.0.0.1:0".into(), false);
+        let service = |name| json!({
+            "metadata": {"name": name},
+            "spec": {"ports": [{"port": 80}]}
+        });
+        let first = open()?.create_object("", "services", Some("default"), service("first"))?;
+        let ip = first["spec"]["clusterIP"].as_str().unwrap();
+        let api = open()?;
+        // A fresh allocation might happen to avoid a lost reservation.
+        // Ask for the original address explicitly before allocating a new one.
+        let mut duplicate = service("second");
+        duplicate["spec"]["clusterIP"] = json!(ip);
+        let err = api.create_object("", "services", Some("default"), duplicate).unwrap_err();
+        assert!(err.message.contains("already allocated"), "{err}");
+        let second = api.create_object("", "services", Some("default"), service("second"))?;
+        assert_ne!(second["spec"]["clusterIP"].as_str().unwrap(), ip);
+        drop(api);
+
+        let reopened = open()?;
+        for expected in [first, second] {
+            let actual = reopened.get_object("", "services", "default", &name_of(&expected)).unwrap();
+            assert_eq!(actual["metadata"]["uid"], expected["metadata"]["uid"]);
+            assert_eq!(actual["spec"]["clusterIP"], expected["spec"]["clusterIP"]);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn service_ip_commit_rechecks_a_concurrent_owner_and_allows_reuse() {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false).unwrap();
