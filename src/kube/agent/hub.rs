@@ -2579,6 +2579,41 @@ fn waiting_events(pod: &Value, status: &Value) -> Vec<(&'static str, &'static st
     out
 }
 
+/// Derive events from committed transitions, including across worker reconnects.
+fn resize_event(pod: &Value, status: &Value) -> Option<(&'static str, &'static str, String)> {
+    fn active(status: &Value) -> Option<&Value> {
+        status["conditions"].as_array()?.iter().find(|c| {
+            c["status"] == "True" && matches!(util::s(c, "/type"), "PodResizePending" | "PodResizeInProgress")
+        })
+    }
+    let prior = active(&pod["status"]);
+    let current = active(status);
+    let generation = status.get("observedGeneration")?;
+    if generation != &pod["metadata"]["generation"] || util::is_deleting(pod) {
+        return None;
+    }
+    if let Some(c) = current {
+        if prior.is_some_and(|old| ["type", "reason", "observedGeneration"].iter().all(|key| old[*key] == c[*key])) {
+            return None;
+        }
+        let (kind, reason) = match util::s(c, "/reason") {
+            "Deferred" => ("Warning", "ResizeDeferred"),
+            "Infeasible" => ("Warning", "ResizeInfeasible"),
+            "Error" => ("Warning", "ResizeError"),
+            _ => ("Normal", "ResizeStarted"),
+        };
+        let message = c["message"].as_str().filter(|message| !message.is_empty())
+            .map(str::to_owned).unwrap_or_else(|| format!("Pod resize started for generation {generation}"));
+        return Some((kind, reason, message));
+    }
+    if prior?["type"] == "PodResizeInProgress" && status["phase"] == "Running"
+        && crate::kube::resize::resources_equal(&status["resources"], &pod["spec"]["resources"])
+    {
+        return Some(("Normal", "ResizeCompleted", format!("Pod resize completed for generation {generation}")));
+    }
+    None
+}
+
 /// Replace only node-owned conditions. Controllers can update readiness
 /// gates independently, even while this report is in flight.
 fn apply_pod_status(api: &ApiState, node: &str, ns: &str, name: &str, uid: &str, reported: Value, fence: &CommitFence) {
@@ -2632,7 +2667,7 @@ fn apply_pod_status(api: &ApiState, node: &str, ns: &str, name: &str, uid: &str,
                     util::record_event_counted_fenced(api, &pod, "Normal", "Created", &format!("Created container: {name}"), "kubelet", &fence);
                     util::record_event_counted_fenced(api, &pod, "Normal", "Started", &format!("Started container {name}"), "kubelet", &fence);
                 }
-                for (type_, reason, message) in waiting {
+                for (type_, reason, message) in waiting.into_iter().chain(resize_event(&pod, &status)) {
                     util::record_event_counted_fenced(api, &pod, type_, reason, &message, "kubelet", &fence);
                 }
                 return;
@@ -3122,6 +3157,38 @@ mod tests {
             let current = api.get_object("", "pods", "default", "app").unwrap();
             assert_eq!(util::condition(&current, "AllContainersRestarting").unwrap()["status"], status);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pod_resize_events_follow_committed_transitions_only() -> anyhow::Result<()> {
+        let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        let pod = api.create_object("", "pods", Some("default"), json!({
+            "metadata":{"name":"app"},"spec":{"containers":[{"name":"app","image":"busybox"}]}
+        }))?;
+        let bound = api.bind_scheduled_pod(pod, "worker")?;
+        let uid = util::uid(&bound);
+        let report = |conditions: Value| {
+            let status = json!({"phase":"Running", "observedGeneration":1, "conditions":conditions});
+            apply_pod_status(&api, "worker", "default", "app", &uid, status, &CommitFence::default());
+        };
+        let count = |reason: &str| api.store().list("", "events", Some("default")).0.iter()
+            .filter(|e| e["reason"] == reason).map(|e| e["count"].as_u64().unwrap_or(1)).sum::<u64>();
+        report(json!([]));
+        assert_eq!(count("ResizeCompleted"), 0);
+        for _ in 0..2 {
+            report(json!([{"type":"PodResizePending","status":"True","reason":"Deferred","observedGeneration":1}]));
+        }
+        assert_eq!(count("ResizeDeferred"), 1);
+        report(json!([{"type":"PodResizeInProgress","status":"True","observedGeneration":1}]));
+        report(json!([{"type":"PodResizeInProgress","status":"True","reason":"Error","observedGeneration":1,
+            "message":"memory limit (10240) below current usage"}]));
+        assert_eq!(count("ResizeStarted"), 1);
+        assert_eq!(count("ResizeError"), 1);
+        assert_eq!(count("ResizeCompleted"), 0);
+        report(json!([]));
+        report(json!([]));
+        assert_eq!(count("ResizeCompleted"), 1);
         Ok(())
     }
 
