@@ -6037,9 +6037,30 @@ eventos OOM en las máquinas virtuales.
 En Fedora `/var/tmp/lk-final.b7IZ5TDY/CONTENTS.sha256` abarca 659 archivos.
 SHA-256 `5cf84e73d15512e18172bc84bd28b2753afeed5c326049f203844ed9b0a3e76a`.
 
+### Pruebas reabiertas que dependen de nombres y componentes de Kubernetes
+
+La segunda revisión confirma 31 exclusiones, incluidos seis fallos P0.
+Los resultados originales, las referencias al código y las condiciones
+de reapertura se conservan en la [revisión por caso](../../../compat/nonconformance_review.py).
+Estas decisiones no añaden éxitos en vivo.
+
+| ID | Comparación de Kubernetes v1.33.13 y v1.37.3 | Por qué no se puede ejecutar aquí la comprobación original |
+| --- | --- | --- |
+| 1176, 1178–1181 | Las pruebas [anteriores](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/csimock/csi_attach_volume.go#L93) y [actuales](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_attach_volume.go#L92) calculan el nombre a partir del identificador del volumen, el controlador y el nodo. La versión posterior añade el cambio de política de 1181. | Reutilizar un nombre permite que un parche de estado tardío sin versión afecte al objeto nuevo. Las cinco búsquedas fallaron en litek8s. Las pruebas locales de cambio de política y parche tardío pasaron en `e8f95aca`. |
+| 429, 559 | Ambas versiones exigen comprobaciones específicas de kubelet. | El kube-proxy externo no proporciona la cadena de identificación de kubelet. El espacio de nombres real del agente pasó el control independiente de montajes, pero la búsqueda original exige el PID de kubelet. |
+| 100, 467, 2679 | Ambas versiones requieren respectivamente un proceso kubelet por SSH, Pods eliminables de kube-apiserver o [manifiestos estáticos de kind](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/static_pods.go#L115-L139). | Reiniciar el agente integrado o el servidor probaría otro ciclo de vida. |
+| 553, 1078–1081, 1083 | La [prueba del espacio de nombres de usuario](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/kubelet_in_userns.go#L45-L54) no figura en v1.33.13. Ambas versiones consultan [registros de la unidad kubelet](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/kubelet.go#L493-L569). | El agente carece de PID y diario de kubelet. Dos resultados filtrados vacíos e idénticos no aportarían evidencia. |
+| 294, 296, 2681–2683, 2687–2689, 2693–2699 | Ambas versiones buscan [Pods del plano de control](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/framework/metrics/metrics_grabber.go#L102-L142). Las [pruebas de almacenamiento](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/volume_metrics.go#L386-L558) consultan al gestor de controladores. | El planificador y los controladores de volúmenes se ejecutan en el servidor. Un controlador HPA independiente no puede proporcionar las métricas de su trabajo. |
+
+El archivo de CI registra 46 éxitos para 429, 23 para cada caso 1176
+y 1181 y 22 para cada caso 100 y 467. Los casos 553, 1078–1081, 1083,
+2679, 2694 y 2699 solo tienen entradas sin resultado específico.
+Los otros 17 casos tienen 44 éxitos cada uno. Las exclusiones se basan
+en los requisitos anteriores.
+
 ### Punto de control
 
-**1.374 candidatos de litek8s, 1.192 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+**1.374 candidatos de litek8s, 1.161 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
 De los 626 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
 casos iniciales, 407 tienen éxitos nuevos y 1.370 una decisión de alcance.
@@ -6053,7 +6074,7 @@ Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 | Revisión | 0 | 1.200 | 1.200 |
 
 De los 1.219 casos reabiertos, diez pasaron con el proxy externo y
-diecisiete con el auxiliar CSI. Siguen en revisión 24 de los 31 fallos P0.
+diecisiete con el auxiliar CSI. Siguen en revisión 18 de los 31 fallos P0.
 Los 23 casos B18 previamente abiertos cuentan ahora con éxitos
 integrados verificados en `300eaf6d`.
 

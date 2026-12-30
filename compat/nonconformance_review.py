@@ -150,8 +150,12 @@ def revisit(groups, rows):
     for group in groups:
         prior = group["prior_scope"]
         confirmed = group["action"] == "Confirmed exclusion"
-        expected = "confirm" if confirmed or group["action"] == "Verify exclusion" else "active"
-        if group["queue"] != expected:
+        # A second review can confirm an exclusion in either original
+        # queue. The phase still identifies where the review began.
+        confirmation_phase = group["phase"] == "Confirm exclusions"
+        expected = "confirm" if confirmation_phase else "active"
+        verifying = group["action"] == "Verify exclusion"
+        if group["queue"] != expected or (not confirmed and verifying != confirmation_phase):
             raise ValueError(f"invalid revisit queue for {group['ids']}")
         if prior not in EXCLUSIONS or not all(group[k].strip() for k in ("phase", "action", "area")):
             raise ValueError(f"invalid revisit group for {group['ids']}")

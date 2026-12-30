@@ -24,10 +24,9 @@ class RegressionReview(unittest.TestCase):
         active = export()
         confirmed = export("confirmed")
         self.assertEqual(set(confirmed.values()), {"confirmed"})
-        self.assertEqual(len(confirmed), 178)
-        # Attachment identity is a product decision, unlike the driver
-        # and suite mismatches in the pattern confirmation queue.
-        self.assertTrue({"1176", "1178", "1179", "1180", "1181"} <= active.keys())
+        self.assertEqual(len(confirmed), 178 + 31)
+        self.assertTrue({"429", "559", "1176", "1178", "1179", "1180", "1181"} <= confirmed.keys())
+        self.assertTrue({"1011", "2609", "549"} <= active.keys())
         self.assertEqual(set(active.values()), {"active"})
         self.assertTrue(confirmed.keys().isdisjoint(active))
         self.assertEqual(active | confirmed, export("all"))
@@ -78,9 +77,16 @@ class RegressionReview(unittest.TestCase):
                      prior_scope="fixture", ids="0,1")
         joined = review.revisit([group], rows)
         self.assertEqual([(r["id"], r["review_state"]) for r in joined], [(0, "credited"), (1, "active")])
+        # A review can confirm a reopened exclusion while keeping the
+        # original queue and phase. It cannot overrule a verified pass.
+        resolved = dict(group, action="Confirmed exclusion", ids="1")
+        joined = review.revisit([dict(group, ids="0"), resolved], rows)
+        self.assertEqual([(r["queue"], r["review_state"]) for r in joined],
+                         [("active", "credited"), ("active", "confirmed")])
         for changes in (dict(ids="0"), dict(ids="1,1"), dict(ids="1,2"), dict(ids="1,3"),
                         dict(ids="1,4"), dict(prior_scope="component"), dict(area=""),
-                        dict(queue="confirm"), dict(queue="other"),
+                        dict(queue="confirm"), dict(queue="other"), dict(action="Verify exclusion"),
+                        dict(action="Confirmed exclusion"),
                         dict(action="Confirmed exclusion", queue="confirm")):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 review.revisit([dict(group, **changes)], rows)

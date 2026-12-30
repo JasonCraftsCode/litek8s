@@ -5649,9 +5649,29 @@ of all 11 ports were verified. No guest OOM events occurred.
 Fedora `/var/tmp/lk-final.b7IZ5TDY/CONTENTS.sha256` covers 659 files.
 SHA-256 `5cf84e73d15512e18172bc84bd28b2753afeed5c326049f203844ed9b0a3e76a`.
 
+### Reopened checks tied to upstream object names and components
+
+The second review confirms 31 exclusions, including six P0 failures.
+Their original results, source locations and conditions for reopening
+remain in the [case review](../../compat/nonconformance_review.py).
+These decisions add no live passes.
+
+| IDs | Comparison of Kubernetes v1.33.13 and v1.37.3 | Why the original assertion cannot run here |
+| --- | --- | --- |
+| 1176, 1178–1181 | Both [older](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/csimock/csi_attach_volume.go#L93) and [pinned](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_attach_volume.go#L92) tests derive the attachment name from handle, driver and node. The later suite adds the 1181 policy toggle. | Reusing a name lets a late versionless status patch affect a replacement. All five lookups failed on litek8s. The local policy transition and stale patch tests passed on `e8f95aca`. |
+| 429, 559 | Both versions require [kubelet-specific checks](#p0-checks-that-depend-on-upstream-components). | External kube-proxy cannot supply the kubelet hint chain. The real agent namespace passed the separate mount control, but the upstream lookup requires a kubelet PID. |
+| 100, 467, 2679 | Both suites target a kubelet process over SSH, deletable kube-apiserver Pods or [kind static manifests](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/static_pods.go#L115-L139), respectively. | Restarting the integrated agent or server would exercise a different lifecycle. |
+| 553, 1078–1081, 1083 | The [user namespace test](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/kubelet_in_userns.go#L45-L54) is absent from v1.33.13. Both versions query [kubelet unit logs](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/kubelet.go#L493-L569). | The agent has no kubelet PID or kubelet journal. Matching two empty filtered results would give no evidence. |
+| 294, 296, 2681–2683, 2687–2689, 2693–2699 | Both versions discover [control plane Pods](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/framework/metrics/metrics_grabber.go#L102-L142). The [storage assertions](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/volume_metrics.go#L386-L558) read the controller manager. | The scheduler and volume controllers run in the server. A separate HPA controller cannot supply metrics for their work. |
+
+The CI archive has 46 passes for 429, 23 each for 1176 and 1181,
+and 22 each for 100 and 467. Cases 553, 1078–1081, 1083, 2679, 2694
+and 2699 have only unspecified entries. The other 17 cases have 44
+passes each. The exclusions follow from the prerequisites above.
+
 ### Checkpoint
 
-**1,374 litek8s candidates, 1,192 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
+**1,374 litek8s candidates, 1,161 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
 Of 626 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
 1,777 cases, 407 have new passes and 1,370 have scope decisions.
@@ -5665,7 +5685,7 @@ These figures span revisions. No full sweep ran.
 | Review | 0 | 1,200 | 1,200 |
 
 Of 1,219 reopened cases, ten passed with the external proxy and seventeen
-with the CSI helper. Of 31 P0 failures, 24 remain under review. All 23
+with the CSI helper. Of 31 P0 failures, 18 remain under review. All 23
 previously open B18 cases now have verified bundled passes on `300eaf6d`.
 
 **Next batch.** Revisit 1215 and 1216. Verify claim and volume protection
