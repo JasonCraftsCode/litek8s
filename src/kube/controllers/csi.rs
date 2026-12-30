@@ -909,7 +909,13 @@ fn claim_uses_class(claim: &Value, name: &str) -> bool {
 /// Class references can outlive both the PVC's requested setting and the
 /// PVC itself. Check all namespaces and retained PVs even with CSI disabled.
 pub(super) fn reconcile_attributes_class(api: &ApiState, name: &str) -> Result<super::Requeue, ApiError> {
-    let Some(mut class) = api.get_object(GROUP, ATTRIBUTES_CLASSES, "", name) else { return Ok(None) };
+    let Some(class) = api.get_object(GROUP, ATTRIBUTES_CLASSES, "", name) else { return Ok(None) };
+    reconcile_class_version(api, name, class)
+}
+
+/// Use the exact marked version for the initial check. An intervening
+/// change must be resolved by normal reconciliation.
+pub(crate) fn reconcile_class_version(api: &ApiState, name: &str, mut class: Value) -> Result<super::Requeue, ApiError> {
     let deleting = util::is_deleting(&class);
     if !set_finalizer(&mut class, VAC_PROTECTION, !deleting) {
         return Ok(None);

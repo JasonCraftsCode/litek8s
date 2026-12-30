@@ -6152,7 +6152,16 @@ impl ApiState {
             let mut marked = old;
             marked["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
             marked["metadata"]["deletionGracePeriodSeconds"] = json!(0);
-            return self.mark_for_deletion(key, marked, expected, precondition, None);
+            let stored = self.mark_for_deletion(key, marked, expected, precondition, None)?;
+            use super::controllers::csi;
+            // Unused attributes classes can complete deletion even when
+            // the API listener is running without a controller worker.
+            // The deletion is committed. Referenced or concurrently changed
+            // classes retain protection for the normal controller retry.
+            if key.group == csi::GROUP && key.resource == csi::ATTRIBUTES_CLASSES {
+                let _ = csi::reconcile_class_version(self, &key.name, stored.clone());
+            }
+            return Ok(stored);
         }
         let gone = match self.store.mutate(MutationKind::Delete, key.clone(), None, expected, precondition) {
             Err(StoreError::NotFound) if marked_force => return Ok(old),
