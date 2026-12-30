@@ -5548,9 +5548,39 @@ All 159 entries for each of 401, 411 and 2743 are unspecified. The
 unconditional skips in the pinned source establish those exclusions.
 These seven source checks add no live results.
 
+### Confirmed storage pattern exclusions
+
+All 163 pattern checks in the confirmation queue have an upstream
+guard that excludes the exact driver and test combination. The
+[scope entries](../../compat/nonconformance-scope-v1.37.3.csv) list
+each guard and reopening condition. The five active attachment naming
+cases use a different part of the same category and remain open for review.
+
+- **27 CSI hostpath.** Compared driver capabilities, volume mode,
+  snapshot type, binding and volume source against the test bodies.
+  Snapshot support alone cannot supply a missing SnapshotType in 1344.
+- **14 iSCSI and 66 local.** The suite excludes pre-provisioned pairs,
+  repeats mixed modes only for block patterns, or requires unsupported
+  sharing, cloning or snapshots. The local block fsGroup guard in
+  2597–2599 runs after setup. A setup failure does not reach the assertion.
+- **28 NFS.** v1.33.13 registered one in-tree NFS driver. v1.37.3 splits
+  v3 and v4.0. Neither declares snapshot, clone or online expansion.
+  The arbitrary data source check requires CSI, and the multiple
+  ephemeral volume check excludes immediate binding.
+- **12 inline.** Six read-only source requests return nil. Four
+  reconstruction tests exclude hostPath by name. The newer network
+  disruption checks 1897 and 1918 also exclude both hostPath variants.
+- **16 provider combinations.** v1.33.13 used runtime provider and SSH
+  checks. In v1.37.3 the framework enforces every provider label.
+  Neither OpenStack nor vSphere intersects the disruptive suite's list.
+
+The source audit compared both pins and checked all 163 IDs against
+v1.37.3. Of these, 102 have archived skips with reasons and 61 have
+only unspecified entries. No live pass or new skip is inferred.
+
 ### Checkpoint
 
-**1,371 litek8s candidates, 1,195 active reviews, 171 exclusions awaiting confirmation and 0 open cases.**
+**1,371 litek8s candidates, 1,195 active reviews, 8 exclusions awaiting confirmation and 0 open cases.**
 Of 623 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
 1,777 cases, 404 have new passes and 1,373 have scope decisions.

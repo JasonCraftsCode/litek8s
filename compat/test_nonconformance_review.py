@@ -24,7 +24,12 @@ class RegressionReview(unittest.TestCase):
         active = export()
         confirm = export("confirm")
         confirmed = export("confirmed")
-        self.assertEqual(confirmed, {str(i): "confirmed" for i in (9, 10, 175, 176, 401, 411, 2743)})
+        self.assertEqual(set(confirmed.values()), {"confirmed"})
+        self.assertEqual(set(confirm), {"243", "1546", "1550", "1551", "2573", "2700", "2701", "2702"})
+        self.assertEqual(len(confirmed), 170)
+        # Attachment identity is a product decision, unlike the driver
+        # and suite mismatches in the pattern confirmation queue.
+        self.assertTrue({"1176", "1178", "1179", "1180", "1181"} <= active.keys())
         self.assertEqual(set(active.values()), {"active"})
         self.assertEqual(set(confirm.values()), {"confirm"})
         self.assertTrue(active.keys().isdisjoint(confirm))

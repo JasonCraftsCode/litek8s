@@ -5929,9 +5929,41 @@ carecen de resultado específico. Las omisiones incondicionales del
 código de referencia justifican esas exclusiones. Estas siete revisiones
 del código no añaden resultados en vivo.
 
+### Exclusiones confirmadas de patrones de almacenamiento
+
+En los 163 casos de patrones de la cola de confirmación, una condición
+de Kubernetes excluye la combinación concreta de controlador y prueba.
+Las [decisiones de alcance](../../../compat/nonconformance-scope-v1.37.3.csv)
+indican cada condición y cuándo reabrir el caso. Los cinco casos activos
+sobre nombres de adjuntos pertenecen a la misma categoría y siguen en revisión.
+
+- **27 de CSI hostpath.** Se cotejaron capacidades, modo de volumen,
+  tipo de instantánea, enlace y origen con el código de cada prueba.
+  Admitir instantáneas no aporta el SnapshotType ausente en 1344.
+- **14 de iSCSI y 66 locales.** La batería excluye pares preaprovisionados,
+  reserva los modos mixtos para patrones de bloques o requiere uso
+  compartido, clonación o instantáneas sin soporte. En 2597–2599 se omite
+  fsGroup en bloques locales después de la preparación. Un fallo de
+  preparación no alcanza la comprobación.
+- **28 de NFS.** v1.33.13 registraba un controlador integrado de NFS.
+  v1.37.3 separa v3 y v4.0. Ninguno declara instantáneas, clonación ni
+  ampliación en línea. El origen arbitrario requiere CSI y la prueba de
+  varios volúmenes efímeros excluye el enlace inmediato.
+- **12 en línea.** Seis solicitudes de origen de solo lectura devuelven
+  nil. Cuatro pruebas de reconstrucción excluyen hostPath por nombre.
+  Las pruebas más recientes de interrupción de red 1897 y 1918 también
+  excluyen ambas variantes de hostPath.
+- **16 combinaciones de proveedores.** v1.33.13 comprobaba el proveedor
+  y SSH en ejecución. En v1.37.3 se exige cada etiqueta de proveedor.
+  Ni OpenStack ni vSphere figuran en la lista de la batería disruptiva.
+
+La revisión comparó ambas versiones y verificó los 163 ID en v1.37.3.
+De ellos, 102 tienen omisiones históricas con motivo y 61 solo entradas
+sin resultado específico. No se infieren éxitos ni omisiones en vivo.
+
 ### Punto de control
 
-**1.371 candidatos de litek8s, 1.195 revisiones activas, 171 exclusiones pendientes de confirmación y 0 casos abiertos.**
+**1.371 candidatos de litek8s, 1.195 revisiones activas, 8 exclusiones pendientes de confirmación y 0 casos abiertos.**
 De los 623 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
 casos iniciales, 404 tienen éxitos nuevos y 1.373 una decisión de alcance.
