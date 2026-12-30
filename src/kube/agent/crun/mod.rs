@@ -126,6 +126,8 @@ struct SandboxMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shared_guest_ip: Option<std::net::Ipv4Addr>,
     host_network: bool,
+    #[serde(default)]
+    host_ipc: bool,
     netns: Option<String>,
     ipc: String,
     host_ports: Vec<(u16, u16, String)>,
@@ -1161,11 +1163,11 @@ impl CrunPods {
             user,
             hostname: &sandbox.hostname,
             netns: sandbox.netns.clone(),
-            ipcns: Some(sandbox.ipc.clone()),
+            ipcns: Some(if sandbox.host_ipc { "/proc/1/ns/ipc".into() } else { sandbox.ipc.clone() }),
             own_uts: !sandbox.host_network,
             pid,
             etc_files,
-            shm: Some(sandbox_dir.join("shm").to_string_lossy().to_string()),
+            shm: Some(if sandbox.host_ipc { "/dev/shm".into() } else { sandbox_dir.join("shm").to_string_lossy().to_string() }),
             mounts: mounts()?,
             cgroups_path: cgroup.clone(),
         };
@@ -1745,6 +1747,9 @@ impl PodRuntime for CrunPods {
                     let existing: HashMap<String, String> = read_json(&label_path)
                         .with_context(|| format!("cannot verify ownership of scratch volume {name}"))?;
                     anyhow::ensure!(existing.get(LABEL_POD_UID) == Some(uid), "scratch volume {name} belongs to another Pod");
+                    if labels.contains_key(super::runtime::LABEL_EMPTY_DIR_PUBLISH) && !existing.contains_key(super::runtime::LABEL_EMPTY_DIR_PUBLISH) {
+                        write_json(&label_path, &labels)?;
+                    }
                 }
                 false
             }
@@ -1760,6 +1765,8 @@ impl PodRuntime for CrunPods {
             return Ok(());
         }
         let dir = self.volume_dir(name);
+        #[cfg(target_os = "linux")]
+        super::runtime::unpublish_empty_dir(&dir, name)?;
         // Serialize PV reclaim with guest launch, export publication and
         // teardown, including recovery after the Pod has left the API.
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1832,6 +1839,7 @@ impl PodRuntime for CrunPods {
             ip_v6: None,
             shared_guest_ip: None,
             host_network: spec.host_network,
+            host_ipc: spec.host_ipc,
             netns: (!spec.host_network).then(|| format!("{}/litek8s-{short}", net::NETNS_DIR)),
             ipc: format!("{RUN_DIR}/ipc/{short}"),
             host_ports: spec.host_ports.clone(),

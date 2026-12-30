@@ -134,6 +134,44 @@ pub(crate) fn empty_dir_volume(uid: &str, name: &str) -> String {
     format!("litek8s-ed-{}-{name}", &uid[..8.min(uid.len())])
 }
 
+// Keep the runtime's existing store and ownership metadata. Publish a
+// bind at the kubelet path for node tools and same-node hostPath users.
+#[cfg(target_os = "linux")]
+pub(super) fn empty_dir_publication(dir: &Path, uid: &str, volume: &str, remove: bool) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use super::crun::sys;
+    let Some(name) = volume.strip_prefix(&empty_dir_volume(uid, "")) else { return Ok(()) };
+    anyhow::ensure!([uid, name].iter().all(|part| !part.is_empty() && *part != "." && *part != ".." && !part.contains('/')),
+        "invalid emptyDir identity");
+    let root = Path::new("/var/lib/kubelet");
+    let target = root.join("pods").join(uid).join("volumes/kubernetes.io~empty-dir").join(name);
+    if remove && !target.try_exists()? {
+        return Ok(());
+    }
+    super::csi::checked_dir(root, &target)?;
+    let source = dir.symlink_metadata()?;
+    anyhow::ensure!(source.is_dir(), "invalid emptyDir source");
+    let current = target.symlink_metadata()?;
+    if (source.dev(), source.ino()) == (current.dev(), current.ino()) {
+        if remove {
+            sys::unmount_image_volume(&target)?;
+        }
+    } else {
+        super::csi::ensure_unmounted_tree(&target)?;
+        anyhow::ensure!(target.read_dir()?.next().is_none(), "occupied emptyDir path");
+        if !remove {
+            sys::bind(dir, &target)?;
+        }
+    }
+    if remove {
+        std::fs::remove_dir(&target)?;
+        for parent in target.ancestors().skip(1).take(3) {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
+    Ok(())
+}
+
 fn empty_dir_labels(labels: &mut HashMap<String, String>, source: &Value, group: Option<u32>) -> Result<(), String> {
     use super::runtime::{LABEL_EMPTY_DIR_GROUP, LABEL_TMPFS, LABEL_TMPFS_BYTES};
     if let Some(group) = group {
@@ -842,6 +880,9 @@ impl<R: PodRuntime> Agent<R> {
                     let mut labels = HashMap::from([(LABEL_POD_UID.to_string(), uid.to_string()), (super::runtime::LABEL_NODE.to_string(), self.config().node_name.clone())]);
                     if !microvm {
                         empty_dir_labels(&mut labels, ed, fs_group)?;
+                        if super::selinux::enabled() && matches!(self.runtime().scheme(), "crun" | "containerd") {
+                            labels.insert(super::runtime::LABEL_EMPTY_DIR_PUBLISH.into(), "true".into());
+                        }
                     }
                     let fresh = self
                         .runtime()

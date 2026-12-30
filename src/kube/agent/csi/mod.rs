@@ -941,7 +941,7 @@ fn safe_component(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-fn checked_dir(root: &Path, path: &Path) -> Result<()> {
+pub(super) fn checked_dir(root: &Path, path: &Path) -> Result<()> {
     let rel = path
         .strip_prefix(root)
         .context("CSI path is outside the kubelet root")?;

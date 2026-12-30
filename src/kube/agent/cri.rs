@@ -847,6 +847,14 @@ impl PodRuntime for CriPods {
             .root
             .join("volumes")
             .join(format!("{name}.labels"));
+        if !fresh && let Some(uid) = labels.get(LABEL_POD_UID) {
+            let previous: HashMap<String, String> = serde_json::from_slice(&std::fs::read(&metadata)?)?;
+            ensure!(dir.symlink_metadata()?.is_dir() && previous.get(LABEL_POD_UID) == Some(uid),
+                "cannot verify ownership of CRI scratch volume");
+            if labels.contains_key(runtime::LABEL_EMPTY_DIR_PUBLISH) && !previous.contains_key(runtime::LABEL_EMPTY_DIR_PUBLISH) {
+                write_atomic(&metadata, &serde_json::to_vec(&labels)?)?;
+            }
+        }
         if fresh || !metadata.exists() {
             write_atomic(&metadata, &serde_json::to_vec(&labels)?)?;
         }
@@ -856,6 +864,8 @@ impl PodRuntime for CriPods {
 
     async fn remove_volume(&self, name: &str) -> Result<()> {
         let dir = self.volume_dir(name)?;
+        #[cfg(target_os = "linux")]
+        runtime::unpublish_empty_dir(&dir, name)?;
         if sys::is_mount_point(&dir) {
             sys::unmount(&dir);
         }

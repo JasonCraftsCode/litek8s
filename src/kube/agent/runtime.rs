@@ -87,6 +87,7 @@ pub(super) const LABEL_SERVICE_ENV_HASH: &str = "litek8s.container.service-env-h
 /// share one runtime).
 pub const LABEL_NODE: &str = "litek8s.node";
 /// A volume backed by memory (`emptyDir.medium: Memory`).
+pub(super) const LABEL_EMPTY_DIR_PUBLISH: &str = "litek8s.empty-dir-publish";
 pub const LABEL_TMPFS: &str = "litek8s.tmpfs";
 pub(super) const LABEL_TMPFS_BYTES: &str = "litek8s.tmpfs-bytes";
 pub(super) const LABEL_EMPTY_DIR_GROUP: &str = "litek8s.empty-dir-group";
@@ -113,6 +114,25 @@ pub(super) fn prepare_native_volume(dir: &std::path::Path, labels: &HashMap<Stri
         let root = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(dir)?;
         fchown(&root, None, Some(group.parse()?))?;
         root.set_permissions(std::fs::Permissions::from_mode(if memory { 0o3777 } else { 0o2777 }))?;
+    }
+    #[cfg(target_os = "linux")]
+    if labels.contains_key(LABEL_EMPTY_DIR_PUBLISH) && let Some(uid) = labels.get(LABEL_POD_UID)
+        && let Some(volume) = dir.file_name().and_then(|n| n.to_str()) {
+        super::volumes::empty_dir_publication(dir, uid, volume, false)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn unpublish_empty_dir(dir: &std::path::Path, name: &str) -> Result<()> {
+    if name.starts_with("litek8s-ed-") && dir.try_exists()? {
+        let path = dir.with_file_name(format!("{name}.labels"));
+        if path.try_exists()? {
+            let labels: HashMap<String, String> = serde_json::from_slice(&std::fs::read(path)?)?;
+            if labels.contains_key(LABEL_EMPTY_DIR_PUBLISH) && let Some(uid) = labels.get(LABEL_POD_UID) {
+                super::volumes::empty_dir_publication(dir, uid, name, true)?;
+            }
+        }
     }
     Ok(())
 }
