@@ -668,8 +668,8 @@ before unpublishing.
 
 ### Unsupported volume sources
 
-A mounted volume needs a backing the node understands. An in-tree NFS,
-iSCSI or FlexVolume source now
+Linux workers can mount [registered NFS exports](runtime-integrations.md#native-nfs-on-linux).
+An unsupported iSCSI or FlexVolume source
 blocks volume preparation with an explicit error. Earlier builds could
 write to local scratch space for those sources. Before upgrading affected
 Pods, copy out data you need and verify storage on the intended backend.

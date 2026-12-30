@@ -241,17 +241,83 @@ a record does not revoke a running mount.
   `nosuid`. They require a single compatible file label. Recursive policy
   is unsupported on these devices. The agent applies writable `fsGroup`
   initialization once and retains a recovery record outside the filesystem.
-* For an NFS export, install `nfs-utils` on Fedora. In `nfs-exports` use
-  `{"server":"10.0.0.2","path":"/exports/data","version":"4.0"}`. Add
-  `"readOnly":true` if set on the PV. Use a dedicated, UID-prebound
-  `ReadWriteOncePod` export with exactly `vers=3` or `vers=4.0`. The worker
-  accepts the corresponding legacy mount-options annotation. It requires
-  TCP, `nodev` and `nosuid`. As in Kubernetes, NFS retains the server's
-  ownership and the node's NFS label. MCS does not isolate data shared
-  through NFS. Use a trusted private network, stable addresses, server
-  access controls and a policy that already permits the required NFS I/O.
-  Keep the server available until unmount. The external provisioner retains
-  responsibility for reclaim.
+
+## Native NFS on Linux
+
+Use crun or containerd on a rootful worker with kernel NFS support and
+`/sbin/mount.nfs` (`nfs-common` on Ubuntu, `nfs-utils` on Fedora).
+Only NFS clients need the helper. For v3 also make rpcbind, mountd and
+locking services reachable. Use a private network and limit server exports
+to trusted clients. The server controls ownership and permissions. The
+agent does not apply recursive `fsGroup` or SELinux changes. Check that node
+policy permits NFS. MCS does not separate users of a shared export.
+
+For example, an administrator can publish this static volume and claim.
+
+```yaml
+apiVersion: v1
+kind: PersistentVolume
+metadata: {name: shared}
+spec:
+  capacity: {storage: 2Gi}
+  storageClassName: ""
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain
+  mountOptions: [vers=4.0]
+  nfs: {server: 10.0.0.2, path: /exports/data}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: data}
+spec:
+  storageClassName: ""
+  volumeName: shared
+  accessModes: [ReadWriteMany]
+  resources: {requests: {storage: 1Gi}}
+```
+
+Binding verifies capacity, access modes and identity. It gives no worker
+permission to contact the server. On **each eligible node**, under
+`--node-dir`, create the required directory as root with mode 0700 and
+atomically install root-owned regular JSON files with mode 0600. Keep
+these directories outside Pod access. Use the PV UID, not the claim UID.
+
+* For a claim, including one created by a generic ephemeral volume, put
+  `{"server":"10.0.0.2","path":"/exports/data","version":"4.0"}`
+  in `nfs-exports/<PV-UID>.json`. External provisioners own export creation
+  and reclaim. Arrange registration for each new PV before starting I/O.
+* For an inline Pod volume such as
+  `{name: data, nfs: {server: 10.0.0.2, path: /exports/data, readOnly: true}}`,
+  put `[{"server":"10.0.0.2","path":"/exports/data","version":"4.0","read_only":true}]`
+  in `nfs-inline/<namespace>.json`. Every Pod allowed to use inline NFS
+  in that namespace can request the listed sources. Remove the grant
+  before reusing the namespace name. Each registration file is limited to 4 KiB.
+
+Use an IPv4 literal and an absolute export path (`/` or components of
+letters, digits, dots, hyphens and underscores). Set `version` to `3` or
+`4.0` as a string. The node supplies the version when omitted from the PV
+or for inline NFS. An explicit `vers=` or `nfsvers=` must match. Use one
+option per entry in `mountOptions`. The equivalent legacy comma-separated
+annotation is supported. TCP, hard mounts, `nodev` and `nosuid` are the
+defaults. For `relatime`, `noexec` or `sync`, add the sorted list of these
+explicit options to the grant, for example `"options":["relatime"]`.
+Set `"read_only":true` for source `readOnly` or PV option `ro`. A read-only
+claim reference or container mount also restricts that consumer. Other
+options are rejected. Use crun for native NFS `subPath`. Docker, microVMs
+and raw NFS devices are unsupported.
+
+Each requested Pod volume has a separate mount. Inspect
+`/proc/self/mountinfo` for `pods/<UID>/nfs-volumes/<name>/mount` on the
+worker. On restart the agent checks the saved intent, server, export,
+protocol and flags. Pod removal detaches that mount after container
+removal. It never erases the export. Removing registration alone does
+not revoke an existing mount. A mount attempt times out after 20 seconds.
+Hard-mounted application I/O can still wait for the server to recover.
+
+For a disposable writable export reachable with both versions, run
+`LITEK8S_NFS_SERVER=10.0.0.2 LITEK8S_NFS_PATH=/exports/test bench/fixture-tests.sh nfs`
+on a disposable Linux client. It requires root or noninteractive sudo,
+jq and util-linux. This checks native mounts in a private mount namespace.
 
 ## Containerd
 

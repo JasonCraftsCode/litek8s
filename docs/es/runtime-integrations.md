@@ -258,17 +258,89 @@ Borrar el registro no revoca un montaje activo.
   Estos dispositivos no admiten la política recursiva. El agente inicializa
   `fsGroup` una vez en montajes de escritura y conserva un registro de
   recuperación fuera del sistema de archivos.
-* Para una exportación NFS instala `nfs-utils` en Fedora. En `nfs-exports`
-  usa `{"server":"10.0.0.2","path":"/exports/data","version":"4.0"}`.
-  Añade `"readOnly":true` si figura en el PV. Usa una exportación dedicada
-  `ReadWriteOncePod` con reserva previa por UID y solo `vers=3` o `vers=4.0`.
-  El agente admite la anotación antigua de opciones de montaje. Requiere TCP,
-  `nodev` y `nosuid`. Como en Kubernetes, NFS conserva la propiedad definida
-  en el servidor y la etiqueta NFS del nodo. MCS no aísla datos compartidos
-  por NFS. Usa una red privada de confianza, direcciones estables, controles
-  de acceso del servidor y una política que ya permita las operaciones NFS.
-  Mantén el servidor disponible hasta desmontar el volumen. El aprovisionador
-  externo conserva la responsabilidad de recuperarlo.
+
+## NFS nativo en Linux
+
+Usa crun o containerd en un nodo con privilegios de root, soporte de NFS
+en el kernel y `/sbin/mount.nfs` (`nfs-common` en Ubuntu o `nfs-utils`
+en Fedora). Solo los clientes NFS necesitan la herramienta. Para v3,
+permite también el acceso a rpcbind, mountd y los servicios de bloqueo.
+Usa una red privada y limita las exportaciones a clientes de confianza.
+El servidor controla los propietarios y permisos. El agente no cambia
+`fsGroup` ni las etiquetas SELinux de forma recursiva. Comprueba que la
+política del nodo permita NFS. MCS no separa a los usuarios de una
+exportación compartida.
+
+Por ejemplo, un administrador puede publicar este volumen estático y su PVC.
+
+```yaml
+apiVersion: v1
+kind: PersistentVolume
+metadata: {name: shared}
+spec:
+  capacity: {storage: 2Gi}
+  storageClassName: ""
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain
+  mountOptions: [vers=4.0]
+  nfs: {server: 10.0.0.2, path: /exports/data}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: data}
+spec:
+  storageClassName: ""
+  volumeName: shared
+  accessModes: [ReadWriteMany]
+  resources: {requests: {storage: 1Gi}}
+```
+
+La vinculación comprueba capacidad, modos de acceso e identidad. No
+autoriza al nodo a contactar con el servidor. En **cada nodo apto**, bajo
+`--node-dir`, crea el directorio como root con modo 0700 e instala de
+forma atómica archivos JSON regulares de root con modo 0600. Impide el
+acceso de los Pods a estos directorios. Usa el UID del PV, no el de la PVC.
+
+* Para una PVC, incluso la de un volumen efímero genérico, escribe
+  `{"server":"10.0.0.2","path":"/exports/data","version":"4.0"}`
+  en `nfs-exports/<UID-del-PV>.json`. El aprovisionador externo gestiona
+  la creación y recuperación de la exportación. Registra cada nuevo PV
+  antes de iniciar las operaciones de E/S.
+* Para un volumen en línea como
+  `{name: data, nfs: {server: 10.0.0.2, path: /exports/data, readOnly: true}}`,
+  escribe `[{"server":"10.0.0.2","path":"/exports/data","version":"4.0","read_only":true}]`
+  en `nfs-inline/<espacio-de-nombres>.json`. Cualquier Pod autorizado para
+  usar NFS en línea en ese espacio puede solicitar los orígenes indicados.
+  Elimina el permiso antes de reutilizar el nombre del espacio. Cada archivo
+  admite hasta 4 KiB.
+
+Usa una dirección IPv4 literal y una ruta absoluta (`/` o componentes con
+letras, dígitos, puntos, guiones y guiones bajos). Indica `version` como
+cadena `3` o `4.0`. El nodo elige esa versión si el PV la omite o el
+volumen está en línea. Las opciones explícitas `vers=` o `nfsvers=` deben
+coincidir. Usa una opción por elemento en `mountOptions`. Se admite la
+anotación antigua equivalente separada por comas. Se usan TCP, montajes
+`hard`, `nodev` y `nosuid`. Para `relatime`, `noexec` o `sync`, añade la
+lista ordenada de esas opciones explícitas al registro, por ejemplo
+`"options":["relatime"]`. Indica `"read_only":true` si el origen tiene
+`readOnly` o el PV usa `ro`. Una referencia a la PVC o un montaje de
+contenedor de solo lectura también limita a ese consumidor. Se rechazan
+las demás opciones. Usa crun para `subPath` de NFS. No se admiten Docker,
+microVM ni dispositivos de bloques NFS.
+
+Cada volumen solicitado de un Pod tiene su propio montaje. En el nodo busca
+`pods/<UID>/nfs-volumes/<nombre>/mount` en `/proc/self/mountinfo`. Al
+reiniciar, el agente verifica el registro guardado, el servidor, la ruta,
+el protocolo y las opciones. Tras eliminar los contenedores, el agente
+desmonta el volumen del Pod sin borrar la exportación. Quitar el permiso
+no revoca un montaje activo. El intento de montaje tiene un límite de 20
+segundos. Con un montaje `hard`, la E/S de las aplicaciones puede quedar
+a la espera de que vuelva el servidor.
+
+Para una exportación desechable con escritura y ambas versiones, ejecuta
+`LITEK8S_NFS_SERVER=10.0.0.2 LITEK8S_NFS_PATH=/exports/test bench/fixture-tests.sh nfs`
+en un cliente Linux desechable. Requiere root o sudo sin interacción,
+jq y util-linux. Comprueba los montajes en un espacio de montaje privado.
 
 ## containerd
 
