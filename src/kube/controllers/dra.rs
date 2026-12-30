@@ -418,8 +418,10 @@ fn eligible_devices<'a>(slices: &'a [Value], node: &Value) -> Vec<Device<'a>> {
             let Some(basic) = device.get("basic").and_then(Value::as_object) else {
                 continue;
             };
+            if basic.get("taints").is_some_and(|taints| !taints.is_array()) {
+                continue;
+            }
             if [
-                "taints",
                 "consumesCounters",
                 "nodeName",
                 "nodeSelector",
@@ -713,6 +715,7 @@ pub(crate) fn validate_claim_status(obj: &Value, old: &Value) -> Result<(), Stri
 struct Request {
     name: String,
     selectors: Vec<Selector>,
+    tolerations: Vec<Value>,
     count: Option<usize>,
     admin: bool,
 }
@@ -816,7 +819,7 @@ impl Claims {
                 if req_name.is_empty()
                     || !request_names.insert(req_name)
                     || !list(request, "/firstAvailable").is_empty()
-                    || !list(request, "/tolerations").is_empty()
+                    || !supported_tolerations(request)
                     || !list(request, "/derivedAttributes").is_empty()
                     || request.get("capacity").is_some_and(|value| !value.is_null())
                 {
@@ -856,6 +859,7 @@ impl Claims {
                 requests.push(Request {
                     name: req_name.into(),
                     selectors,
+                    tolerations: list(request, "/tolerations").to_vec(),
                     count,
                     admin: request["adminAccess"] == true,
                 });
@@ -902,18 +906,6 @@ impl Claims {
         })
     }
 
-    fn tainted(&self, id: DeviceId<'_>) -> bool {
-        // This allocator does not support tolerations. Keep tainted devices
-        // out of new placements without disturbing already prepared Pods.
-        self.taint_rules.iter().any(|rule| {
-            matches!(s(rule, "/spec/taint/effect"), "NoSchedule" | "NoExecute")
-                && rule.pointer("/spec/deviceSelector").and_then(Value::as_object).is_some_and(|selector| {
-                    [("driver", id.driver), ("pool", id.pool), ("device", id.device)]
-                        .into_iter().all(|(key, want)| selector.get(key).and_then(Value::as_str).is_none_or(|v| v == want))
-                })
-        })
-    }
-
     pub fn on_node(&self, node: &Value) -> Result<Vec<Value>, AllocationError> {
         let reject = |reason: String| Err(AllocationError::Unschedulable(reason));
         if node
@@ -939,15 +931,17 @@ impl Claims {
                     "a ResourceClaim may allocate at most {MAX_CLAIM_RESULTS} DRA devices"
                 ));
             }
-            if results.iter().any(|device| self.tainted(DeviceId::allocated(device))) {
+            if results.iter().any(|device| {
+                !supported_tolerations(device)
+                    || !rules_allow(&self.taint_rules, DeviceId::allocated(device), list(device, "/tolerations"))
+            }) {
                 return reject("allocated ResourceClaim devices are tainted".into());
             }
         }
         if self.pending.is_empty() {
             return Ok(plan);
         }
-        let mut inventory = eligible_devices(&self.slices, node);
-        inventory.retain(|device| !self.tainted(device.id));
+        let inventory = eligible_devices(&self.slices, node);
         let mut used: BTreeSet<_> = self
             .all_claims
             .iter()
@@ -984,7 +978,9 @@ impl Claims {
                 if claim_results > MAX_CLAIM_RESULTS {
                     return reject(format!("a ResourceClaim may allocate at most {MAX_CLAIM_RESULTS} DRA devices"));
                 }
-                candidates.push(Candidates { request, count, all, checked: BTreeMap::new() });
+                candidates.push(Candidates {
+                    request, count, all, rules: &self.taint_rules, checked: BTreeMap::new(),
+                });
             }
         }
         let mut selected = vec![Vec::new(); candidates.len()];
@@ -1005,6 +1001,9 @@ impl Claims {
                     if request.admin {
                         // Admission checks the namespace label again on the new grant.
                         result["adminAccess"] = json!(true);
+                    }
+                    if !request.tolerations.is_empty() {
+                        result["tolerations"] = json!(request.tolerations);
                     }
                     results.push(result);
                 }
@@ -1041,7 +1040,59 @@ fn matches_selectors(request: &Request, id: DeviceId<'_>, device: &Value) -> Res
     Ok(true)
 }
 
+// Timed tolerations require eviction support. Never turn a finite grant
+// into an unlimited one or a malformed key or effect into a wildcard.
+fn supported_tolerations(request: &Value) -> bool {
+    let Some(raw) = request.get("tolerations").filter(|v| !v.is_null()) else { return true };
+    let Some(entries) = raw.as_array() else { return false };
+    entries.len() <= 16 && entries.iter().all(|t| {
+        let key = s(t, "/key");
+        let value = s(t, "/value");
+        t.is_object()
+            && t["tolerationSeconds"].is_null()
+            && ["key", "value", "effect", "operator"].iter().all(|&k| t[k].is_null() || t[k].is_string())
+            && (key.is_empty() || cel::lib::is_qualified_name(key).is_empty())
+            && matches!(s(t, "/effect"), "" | "NoSchedule" | "NoExecute")
+            && match s(t, "/operator") {
+                "Exists" => value.is_empty(),
+                "" | "Equal" => !key.is_empty() && cel::lib::is_label_value(value).is_empty(),
+                _ => false,
+            }
+    })
+}
+
+fn tolerates(tolerations: &[Value], taint: &Value) -> bool {
+    let effect = s(taint, "/effect");
+    if effect == "None" {
+        return true;
+    }
+    if !matches!(effect, "NoSchedule" | "NoExecute") || s(taint, "/key").is_empty() {
+        return false;
+    }
+    tolerations.iter().any(|t| {
+        let key = s(t, "/key");
+        let wanted = s(t, "/effect");
+        (wanted.is_empty() || wanted == effect)
+            && (key.is_empty() || key == s(taint, "/key"))
+            && match s(t, "/operator") {
+                "Exists" => true,
+                "" | "Equal" => !key.is_empty() && s(t, "/value") == s(taint, "/value"),
+                _ => false,
+            }
+    })
+}
+
+fn rules_allow(rules: &[Value], id: DeviceId<'_>, tolerations: &[Value]) -> bool {
+    !rules.iter().any(|rule| {
+        rule.pointer("/spec/deviceSelector").and_then(Value::as_object).is_some_and(|selector| {
+            [("driver", id.driver), ("pool", id.pool), ("device", id.device)]
+                .into_iter().all(|(key, want)| selector.get(key).and_then(Value::as_str).is_none_or(|v| v == want))
+        }) && !tolerates(tolerations, &rule["spec"]["taint"])
+    })
+}
+
 struct Candidates<'a> {
+    rules: &'a [Value],
     request: &'a Request,
     count: usize,
     all: Option<Vec<Device<'a>>>,
@@ -1081,11 +1132,19 @@ fn choose<'a>(
         if exclusive && used.contains(&id) {
             continue;
         }
-        if current.all.is_none() && !current.request.selectors.is_empty() {
+        // All must include every selector match. Test taints here so an
+        // untolerated member blocks the request instead of shrinking it.
+        let taints = list(device.spec, "/basic/taints");
+        if !current.rules.is_empty() || !taints.is_empty()
+            || (current.all.is_none() && !current.request.selectors.is_empty())
+        {
             let selectable = match current.checked.entry(index) {
                 std::collections::btree_map::Entry::Occupied(hit) => *hit.get(),
                 std::collections::btree_map::Entry::Vacant(slot) => {
-                    *slot.insert(matches_selectors(current.request, id, device.spec)?)
+                    let tolerations = &current.request.tolerations;
+                    *slot.insert(rules_allow(current.rules, id, tolerations)
+                        && taints.iter().all(|t| tolerates(tolerations, t))
+                        && (current.all.is_some() || matches_selectors(current.request, id, device.spec)?))
                 }
             };
             if !selectable {
@@ -1786,10 +1845,10 @@ mod tests {
         };
         let (a, b) = (device("a"), device("b"));
         let mut selected = vec![vec![], vec![]];
-        let request = Request { name: "fixture".into(), selectors: Vec::new(), count: Some(1), admin: false };
+        let request = Request { name: "fixture".into(), selectors: Vec::new(), tolerations: Vec::new(), count: Some(1), admin: false };
         let mut candidates = [
-            Candidates { request: &request, count: 1, all: Some(vec![a, b]), checked: BTreeMap::new() },
-            Candidates { request: &request, count: 1, all: Some(vec![a]), checked: BTreeMap::new() },
+            Candidates { request: &request, rules: &[], count: 1, all: Some(vec![a, b]), checked: BTreeMap::new() },
+            Candidates { request: &request, rules: &[], count: 1, all: Some(vec![a]), checked: BTreeMap::new() },
         ];
         assert!(choose(&[], &mut candidates, &mut selected, &mut BTreeSet::new(), 0, 0, &mut 10).unwrap());
         assert_eq!(selected[0][0].id.device, "b");
@@ -1818,6 +1877,99 @@ mod tests {
 
     fn claim(api: &ApiState, name: &str, spec: Value) -> Value {
         create(api, GROUP, CLAIMS, Some("default"), json!({"metadata": {"name": name}, "spec": spec}))
+    }
+
+    #[test]
+    fn dra_device_tolerations_allow_only_matching_effects() {
+        for (effect, other) in [("NoSchedule", "NoExecute"), ("NoExecute", "NoSchedule")] {
+            let api = api(None);
+            setup(&api);
+            let mut inventory = slice("inventory", 1, 1, "gpu");
+            inventory["spec"]["devices"][0]["basic"]["taints"] = json!([{
+                "key": "example.com/taint", "value": "tainted", "effect": effect
+            }]);
+            create(&api, GROUP, "resourceslices", None, inventory);
+            for (name, tolerations) in [
+                ("absent", json!([])),
+                ("wrong", json!([{"operator":"Exists", "effect":other}])),
+                ("value", json!([{"key":"example.com/taint", "value":"other"}])),
+                ("limited", json!([{"operator":"Exists", "effect":"NoExecute", "tolerationSeconds":5}])),
+                ("matching", json!([{"operator":"Exists", "effect":effect}])),
+            ] {
+                let mut spec = claim_spec();
+                spec["devices"]["requests"][0]["tolerations"] = tolerations.clone();
+                claim(&api, name, spec);
+                pod_for(&api, name, &[name]);
+                let scheduled = schedule(&api, name);
+                let stored = api.get_object(GROUP, CLAIMS, "default", name).unwrap();
+                if name == "matching" {
+                    assert_eq!(scheduled["spec"]["nodeName"], "node-b", "{effect}");
+                    let results = list(&stored, "/status/allocation/devices/results");
+                    assert_eq!(results.len(), 1);
+                    assert_eq!(results[0]["tolerations"], tolerations);
+                } else {
+                    assert!(scheduled["spec"]["nodeName"].is_null(), "{name}");
+                    assert!(allocation(&stored).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dra_device_tolerations_reject_malformed_wildcards() {
+        for invalid in [
+            json!({"operator":"Exists", "key":false}),
+            json!({"operator":"Exists", "effect":[]}),
+            json!({"operator":"Exists", "value":"ignored"}),
+            json!({"operator":"Equal", "value":"gpu"}),
+            json!({"operator":"Exists", "tolerationSeconds":0}),
+        ] {
+            assert!(!supported_tolerations(&json!({"tolerations":[invalid]})), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn dra_device_tolerations_do_not_leak_across_requests_or_drop_all_members() {
+        let api = api(None);
+        setup(&api);
+        create(&api, GROUP, "resourceslices", None, slice_with("pool", vec![
+            device("plain", json!({})),
+            device("special", json!({"taints": [{"key":"lab", "value":"gpu", "effect":"NoExecute"}]})),
+        ]));
+        create(&api, GROUP, "devicetaintrules", None, json!({
+            "metadata":{"name":"maintenance"},
+            "spec":{"deviceSelector":{"device":"special"}, "taint":{"key":"busy","effect":"NoSchedule"}}
+        }));
+        let mut all = json!({"name":"all", "deviceClassName":"gpu.example.com", "allocationMode":"All",
+            "tolerations":[{"key":"lab", "value":"gpu"}]});
+        claim(&api, "partial", json!({"devices":{"requests":[all]}}));
+        pod_for(&api, "partial", &["partial"]);
+        assert!(schedule(&api, "partial")["spec"]["nodeName"].is_null());
+
+        all["tolerations"].as_array_mut().unwrap().push(json!({"key":"busy", "operator":"Exists"}));
+        all["allocationMode"] = json!("ExactCount");
+        all["name"] = json!("flexible");
+        claim(&api, "pair", json!({"devices":{"requests":[
+            all, {"name":"ordinary", "deviceClassName":"gpu.example.com"}
+        ]}}));
+        pod_for(&api, "pair", &["pair"]);
+        assert_eq!(schedule(&api, "pair")["spec"]["nodeName"], "node-b");
+        let stored = api.get_object(GROUP, CLAIMS, "default", "pair").unwrap();
+        let results = list(&stored, "/status/allocation/devices/results");
+        assert_eq!(results[0]["device"], "special");
+        assert_eq!(results[0]["tolerations"][0]["operator"], "Equal");
+        assert_eq!(results[1]["device"], "plain");
+        assert!(results[1].get("tolerations").is_none());
+
+        // A second consumer must use the grant's saved tolerations.
+        pod_for(&api, "reuse", &["pair"]);
+        assert_eq!(schedule(&api, "reuse")["spec"]["nodeName"], "node-b");
+        create(&api, GROUP, "devicetaintrules", None, json!({
+            "metadata":{"name":"new-rule"},
+            "spec":{"deviceSelector":{"device":"special"}, "taint":{"key":"new","effect":"NoSchedule"}}
+        }));
+        pod_for(&api, "late", &["pair"]);
+        assert!(schedule(&api, "late")["spec"]["nodeName"].is_null());
     }
 
     #[test]
