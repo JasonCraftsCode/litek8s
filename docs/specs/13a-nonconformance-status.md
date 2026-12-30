@@ -68,6 +68,42 @@ full job name and pass `--verify-archive <archive>` to the review tool.
 Each report must contain one Ginkgo suite with a single `DryRun=false`
 property. Ginkgo also marks selected tests as passed during a dry run.
 
+### Reconsider previous exclusions
+
+The [review queue](../../compat/nonconformance-revisit-v1.37.3.csv)
+covers the original 1,396 IDs plus 327. Use
+`python3 compat/nonconformance_review.py --revisit --csv` for outstanding
+work in order. Add `--state candidate` to see only later passes from this
+queue. An empty selection exits nonzero. The queue preserves the prior
+scope. It changes neither the live selection nor the verdict. Keep the
+23 unverified B18 cases separate.
+
+Start with the 31 P0 failures below. Then review 148 local fixture cases,
+329 remaining capability cases, 565 provider cases including local
+OpenStack, 60 component comparisons, 86 opt-in checks and 178 likely
+exclusions. The first group already includes 11 of the 340 capability
+cases. Use isolated local environments. Record equivalent controls
+separately. Require exact upstream selection, live assertions on litek8s
+and verified cleanup before moving an ID to the regression set.
+
+| P0 IDs | First decision or prerequisite |
+| --- | --- |
+| 1011 | Preserve ownership during device cleanup across forced deletion, same-name replacement and restart. |
+| 2609–2615 | Use assigned disposable blank disks. Check remount, data and group ownership. Reject busy or ambiguous devices and keep raw block mode separate. |
+| 303, 308 | Try [external forwarding](../kubernetes-integrations.md#external-service-forwarding). Observe continuous UDP NodePort traffic through a target port change and backend replacement. |
+| 448 | Check the external proxy's TCP Local policy with a terminating endpoint. Preserve bundled S11 peer access. |
+| 1176, 1178, 1180, 1181 | Keep unique attachment names for late status writes. Compare lifecycle by UID separately from upstream name lookups. |
+| 429, 549, 559 | Distinguish kubelet chain recovery, a node credential plugin and kubelet mount namespace inspection from the integrated agent's controls. |
+| 911, 932 | Require real user namespaces and distinct host mappings before attempting the restricted Pod case. |
+| 172, 179, 189 | Establish support for optional projected file ownership across certificates, tokens and trust bundles. |
+| 1123, 1124, 1212, 1213 | The embedded mock records calls without a mount. Preserve the mount check. Require real publication, GID evidence and both stage retry sequences. |
+| 924–926, 1136 | Verify enforcing SELinux and observed labels on the worker, then separate emptyDir relabeling from CSI mount options. |
+
+The 159 archived Kubernetes reports include 44 passes apiece for 303,
+308 and 448. The v1.33.13 suite already covers backend replacement and
+Local fallback. The target port case is present in v1.37.3. These
+observations give no litek8s pass credit.
+
 ### Sample device files
 
 Case 941 checks device-plugin allocation with DRA available. Case

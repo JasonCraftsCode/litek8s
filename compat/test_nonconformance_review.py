@@ -10,6 +10,32 @@ import nonconformance_review as review
 
 
 class RegressionReview(unittest.TestCase):
+    def test_revisit_queue_preserves_original_scope_and_live_evidence(self):
+        rows = review.review()
+        queue = review.revisit(review.read("revisit"), rows)
+        self.assertEqual(len(queue), 1397)
+        self.assertEqual(len({r["id"] for r in queue}), len(queue))
+        self.assertEqual(sum(r["phase"] == "P0 failures" for r in queue), 31)
+        self.assertEqual(sum(r["prior_scope"] == "capability" for r in queue), 340)
+        self.assertEqual(sum(r["phase"] == "Confirm exclusions" for r in queue), 178)
+        self.assertEqual([r["id"] for r in queue[:11]], [1011, *range(2609, 2616), 303, 308, 448])
+        self.assertIn(327, {r["id"] for r in queue if r["phase"] == "Local fixtures"})
+        for row in queue:
+            self.assertEqual({k: row[k] for k in rows[row["id"]]}, rows[row["id"]])
+
+    def test_revisit_retains_later_passes_and_rejects_invalid_assignments(self):
+        rows = [dict(id=0, state="candidate", pass_revision="12345678"),
+                dict(id=1, state="fixture", pass_revision=""),
+                dict(id=2, state="open", pass_revision=""),
+                dict(id=3, state="candidate", pass_revision="")]
+        group = dict(phase="Local fixtures", action="Pilot local fixture", area="CSI",
+                     prior_scope="fixture", ids="0,1")
+        self.assertEqual([r["id"] for r in review.revisit([group], rows)], [0, 1])
+        for changes in (dict(ids="0"), dict(ids="1,1"), dict(ids="1,2"), dict(ids="1,3"),
+                        dict(ids="1,4"), dict(prior_scope="component"), dict(area="")):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                review.revisit([dict(group, **changes)], rows)
+
     def test_catalog_evidence_stays_separate_from_later_passes(self):
         rows = review.review()
         original = review.read("catalog")

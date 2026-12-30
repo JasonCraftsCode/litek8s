@@ -131,6 +131,26 @@ def review(archive=None):
     return rows
 
 
+def revisit(groups, rows):
+    """Join the fixed reconsideration order to current verdicts without changing them."""
+    remaining = {str(row["id"]): row for row in rows if row["state"] in EXCLUSIONS or row["pass_revision"]}
+    queue = []
+    for group in groups:
+        prior = group["prior_scope"]
+        if prior not in EXCLUSIONS or not all(group[k].strip() for k in ("phase", "action", "area")):
+            raise ValueError(f"invalid revisit group for {group['ids']}")
+        for item in group["ids"].split(","):
+            row = remaining.pop(item, None)
+            if row is None or row["state"] not in (prior, "candidate"):
+                raise ValueError(f"duplicate, unknown or mismatched revisit ID {item}")
+            queue.append(dict(row, phase=group["phase"], action=group["action"],
+                              area=group["area"], prior_scope=prior))
+    missing = [i for i, row in remaining.items() if row["state"] in EXCLUSIONS]
+    if missing:
+        raise ValueError(f"missing revisit IDs: {','.join(missing)}")
+    return queue
+
+
 def filter_plan(plan, rows, state):
     """Keep the fixture and instructions for each selected group, in plan order."""
     remaining = {str(row["id"]): row for row in rows}
@@ -163,13 +183,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verify-archive", type=Path, help="verify local Kubernetes CI JUnit files")
     parser.add_argument("--state", choices=STATES)
+    parser.add_argument("--revisit", action="store_true",
+                        help="show previous exclusions in review order, omitting later passes unless --state candidate")
     parser.add_argument("--plan", type=Path, metavar="CSV",
                         help="filter the complete fixture plan by --state open or candidate, preserving setup and gates")
     parser.add_argument("--ids", help="comma-separated catalog IDs")
     parser.add_argument("--csv", action="store_true")
     args = parser.parse_args()
     rows = review(args.verify_archive)
-    if args.plan:
+    if args.revisit:
+        if args.plan or args.ids is not None:
+            parser.error("--revisit cannot be combined with --plan or --ids")
+        rows = revisit(read("revisit"), rows)
+        if not args.state:
+            rows = [r for r in rows if r["state"] != "candidate"]
+    elif args.plan:
         if args.ids is not None or not args.csv or args.state not in ("open", "candidate"):
             parser.error("--plan requires --csv and --state open or candidate without --ids")
         with args.plan.open(newline="") as source:
