@@ -25,7 +25,7 @@ class RegressionReview(unittest.TestCase):
         active = export()
         confirmed = export("confirmed")
         self.assertEqual(set(confirmed.values()), {"confirmed"})
-        self.assertEqual(len(confirmed), 1325)
+        self.assertEqual(len(confirmed), 1339)
         self.assertTrue({"429", "559", "1176", "1178", "1179", "1180", "1181"} <= confirmed.keys())
         self.assertIn("1011", active)
         self.assertTrue({"938", "990", "991", "1004", "1005", "1045", "1052", "1053"} <= confirmed.keys())
@@ -93,19 +93,17 @@ class RegressionReview(unittest.TestCase):
         providers = [r for r in queue if r["phase"] == "Providers"]
         for r in providers:
             with self.subTest(case=r["id"]):
+                self.assertEqual(r["review_state"], "confirmed")
                 if r["area"] == "Local OpenStack and Cinder":
                     if r["id"] in (1530, 1531, 1532):
-                        self.assertEqual(r["review_state"], "active")
                         self.assertIn("DynamicProvisioner Default", r["spec"])
                     else:
-                        self.assertEqual(r["review_state"], "confirmed")
                         if r["id"] == 1534:
                             self.assertEqual(r["assessed"], "unverified")
                         else:
                             self.assertIn("[Driver: cinder] [Provider:openstack]", r["spec"])
                             self.assertIn("kubernetes.io/cinder", r["reason"])
                     continue
-                self.assertEqual(r["review_state"], "confirmed")
                 if r["area"] == "GCE local SSD":
                     self.assertIn("gce-localssd-scsi-fs", r["spec"])
                     self.assertIn("google-local-ssds-scsi-fs", r["reason"])

@@ -5962,9 +5962,26 @@ Confirm these limits for the current scheduling profile. Keep 992 and
 newer tests distinguish NoExecute and NoSchedule. Neither tests eviction.
 For 1011 retain the active investigation into reservation lifetime.
 
+### API diagnostics, autoscaling and default storage
+
+On an isolated `23086f62` API server, all three verbose health reads
+returned `ok`. Discovery lacked internal.apiserver.k8s.io. Metrics
+included classic `litek8s_apiserver_request_duration_seconds` buckets.
+Six focused controls on `f1813c21` passed for health measurements,
+node metrics, autoscaler inputs and default class selection.
+
+| Cases | Evidence and scope |
+| --- | --- |
+| 79, 86 | Both pins need StorageVersion identity collection and specific control plane health checks respectively. The sample had 24 and 44 passes. Reopen with the internal API and GC for 79 or actual named hooks for 86. |
+| 298 | New since 1.33.13 with 44 passes. The [server](../../src/kube/server.rs) always emits text. Require native spans alongside classic buckets in delimited protobuf. |
+| 431, 432, 1072 | Both pins request host logs via the node proxy or a runtime runningpods count before and after deletion. Each has 44 passes. The fixed reads offer inventory and metrics. Keep these failures until the requested handlers and access checks exist. |
+| 550–552 | Both versions need system container samples even at zero additional Pods. Reopen with actual runtime statistics and capacity for the 100-Pod variants. |
+| 190, 223 | New since 1.33.13. The [adapter fixture](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/framework/autoscaling/autoscaling_utils.go#L874) disables TLS verification. Preserve [verified transport](../../src/kube/aggregator.rs) and require a trusted fixture. Case 223 also needs zero as an accepted minimum and recovery from zero. All reports for these two and 550–552 were unspecified. |
+| 1530–1532 | Both pins restrict [the enclosing group](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/volume_provisioning.go#L333-L397) to five providers. The sample recorded 22, 22 and 23 explicit skips respectively. Local default selection assigned only the eligible pending claim. Require an eligible provider and working dynamic class for the upstream tests. |
+
 ### Checkpoint
 
-**1,377 litek8s candidates, 42 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
+**1,377 litek8s candidates, 28 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
 Of 629 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
 1,777 cases, 410 have new passes and 1,367 have scope decisions.

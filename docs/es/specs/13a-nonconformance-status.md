@@ -6372,9 +6372,27 @@ Los casos nuevos distinguen NoExecute y NoSchedule. Ninguno prueba el
 desalojo. Mantener activa la investigación del 1011 sobre la duración
 de las reservas.
 
+### Diagnósticos de API, autoescalado y almacenamiento predeterminado
+
+En un servidor de API aislado de `23086f62`, las tres consultas detalladas
+de salud devolvieron `ok`. El descubrimiento no incluyó internal.apiserver.k8s.io.
+Las métricas incluían intervalos clásicos de
+`litek8s_apiserver_request_duration_seconds`. Pasaron seis controles en
+`f1813c21` de medición de salud, métricas de nodo, entradas del escalador
+y selección de clase predeterminada.
+
+| Casos | Evidencia y alcance |
+| --- | --- |
+| 79, 86 | Ambas versiones necesitan recolección de identidades de StorageVersion y comprobaciones específicas de salud del plano de control, respectivamente. La muestra tuvo 24 y 44 éxitos. Reabrir con la API interna y recolección para 79 o los procesos reales indicados para 86. |
+| 298 | Posterior a 1.33.13 con 44 éxitos. El [servidor](../../../src/kube/server.rs) siempre emite texto. Exigir rangos nativos junto con intervalos clásicos en protobuf delimitado. |
+| 431, 432, 1072 | Ambas versiones solicitan registros del host por el proxy de nodo o el recuento real de runningpods antes y después del borrado. Cada caso tiene 44 éxitos. Las consultas permitidas ofrecen inventario y métricas. Conservar los fallos hasta disponer de las rutas y controles de acceso requeridos. |
+| 550–552 | Ambas versiones necesitan muestras de contenedores del sistema incluso sin Pods adicionales. Reabrir con estadísticas reales y capacidad para las variantes de 100 Pods. |
+| 190, 223 | Posteriores a 1.33.13. El [adaptador de prueba](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/framework/autoscaling/autoscaling_utils.go#L874) desactiva la verificación TLS. Conservar el [transporte verificado](../../../src/kube/aggregator.rs) y exigir un entorno de confianza. El 223 también necesita aceptar el mínimo cero y recuperarse desde cero. Todos los informes de estos dos y 550–552 fueron indeterminados. |
+| 1530–1532 | Ambas versiones limitan [el grupo](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/volume_provisioning.go#L333-L397) a cinco proveedores. La muestra registró 22, 22 y 23 omisiones explícitas, respectivamente. La selección local asignó la clase solo a la solicitud pendiente apta. Exigir un proveedor admitido y una clase dinámica funcional para las pruebas oficiales. |
+
 ### Punto de control
 
-**1.377 candidatos de litek8s, 42 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+**1.377 candidatos de litek8s, 28 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
 De los 629 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
 casos iniciales, 410 tienen éxitos nuevos y 1.367 una decisión de alcance.

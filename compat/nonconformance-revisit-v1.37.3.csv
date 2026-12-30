@@ -10,7 +10,9 @@ active,P0 failures,Confirmed exclusion,Other components,component,559
 active,P0 failures,Confirmed exclusion,Other components,component,"911,932"
 active,P0 failures,Confirmed exclusion,Off by default,opt_in,"172,179,189"
 active,P0 failures,Confirmed exclusion,SELinux enforcing and restart controls,fixture,"924,925,926,1136"
-active,Capabilities,Assess product support,Networking and node proxy,capability,"334,336,337,408,412,415,416,417,421,431,432,433,438,439,470,471,472,473,474,475,476"
+active,Capabilities,Assess product support,Networking and node proxy,capability,"334,336,337,408,412,415,416,417,421"
+active,Capabilities,Confirmed exclusion,Networking and node proxy,capability,"431,432"
+active,Capabilities,Assess product support,Networking and node proxy,capability,"433,438,439,470,471,472,473,474,475,476"
 active,Capabilities,Confirmed exclusion,NFS,capability,"1073,1074,1533,2329,2332,2338,2339,2340,2341,2342,2343,2344,2345,2346,2347,2348,2349,2350,2351,2352,2353,2354,2355,2356,2357,2358,2359,2364,2367,2368,2369,2370,2371,2374,2375,2376,2379,2380,2381,2383,2384,2385,2386,2387,2388,2389,2390,2392,2395,2401,2402,2403,2404,2405,2406,2407,2408,2409,2410,2411,2412,2413,2414,2415,2416,2417,2418,2419,2420,2421,2422,2427,2430,2431,2432,2433,2434,2437,2438,2439,2442,2443,2444,2446,2447,2448,2449,2450,2451,2452,2453,2564,2565,2566,2574,2575,2576,2578,2579,2580,2581,2582,2583,2584"
 active,Capabilities,Confirmed exclusion,Local volumes,capability,"2013,2014,2015,2020,2022,2025,2026,2027,2028,2029,2030,2031,2032,2033,2034,2035,2036,2037,2038,2039,2040,2041,2042,2043,2044,2045,2046,2047,2048,2049,2054,2059,2061,2585,2595,2596,2600,2601"
 active,Capabilities,Confirmed exclusion,Pod resizing,capability,"580,581,582,583,584,585,590,591,592,593,594,595,600,601,602,603,604,605,610,611,612,613,614,615,620,621,622,623,624,625,630,631,632,633,634,635,642,643,644,645,646,647,648,656,657,658,659,660,661,662,670,671,672,673,674,675,676,684,685,686,687,688,689,690,694,695,696,697,698"
@@ -20,9 +22,9 @@ active,Capabilities,Confirmed exclusion,Device allocation,capability,"1004,1005,
 active,Capabilities,Confirmed exclusion,CSI,capability,"1250,1251,1252"
 active,Capabilities,Confirmed exclusion,CSI,capability,1306
 active,Capabilities,Confirmed exclusion,CSI,capability,1362
-active,Capabilities,Assess product support,API and node diagnostics,capability,"79,298"
+active,Capabilities,Confirmed exclusion,API and node diagnostics,capability,"79,298"
 active,Capabilities,Confirmed exclusion,API and node diagnostics,capability,910
-active,Capabilities,Assess product support,API and node diagnostics,capability,1072
+active,Capabilities,Confirmed exclusion,API and node diagnostics,capability,1072
 active,Capabilities,Confirmed exclusion,iSCSI,capability,"1934,1935,1936,1937,1938,1939,1940,1941,1942,1943,1944,1945,1946,1947,1948,1949,1950,1951,1952,1953,1954,1955,1956,1957,1958,1959,1960,1965,1967,1970,1971,1972,1973,1974,1975,1976,1977,1978,1979,1980,1981,1982,1983,1984,1985,1986,1987,1988,1989,1990,1991,1992,1993,1994,1995,1996,2001,2006,2008,2011,2012"
 active,Local fixtures,Confirmed exclusion,Native Windows,fixture,"1075,1076,1082,2705,2706,2707,2708,2709,2710,2711,2712,2713,2714,2715,2716,2717,2718,2719,2720,2721,2722,2723,2724,2725,2726,2727,2728,2729,2730,2731,2732,2733,2734,2735,2736,2737,2738,2739,2740,2741,2742"
 active,Local fixtures,Confirmed exclusion,SELinux enforcing and restart controls,fixture,1135
@@ -31,18 +33,22 @@ active,Local fixtures,Confirmed exclusion,SELinux enforcing and restart controls
 active,Local fixtures,Pilot local fixture,CSI fault injection and cleanup,fixture,"1112,1182,1183,1184,1185,1186,1191,1192,1193,1194,1195,1215,1216,1221,1222,1234,1235,1236"
 active,Local fixtures,Confirmed exclusion,Worker restart and mount recovery,fixture,"1253,1254,1875,1886,1887,2072,2083,2084,2110,2121,2122,2147,2158,2159,2184,2195,2196,2221,2232,2233,2296,2307,2308"
 active,Local fixtures,Pilot local fixture,Conntrack accounting,fixture,327
-active,Providers,Pilot local fixture,Local OpenStack and Cinder,fixture,"1530,1531,1532"
+active,Providers,Confirmed exclusion,Local OpenStack and Cinder,fixture,"1530,1531,1532"
 active,Providers,Confirmed exclusion,Local OpenStack and Cinder,fixture,"1534,1776,1777,1778,1779,1780,1781,1782,1783,1784,1785,1786,1787,1788,1789,1790,1791,1792,1793,1794,1795,1796,1797,1798,1799,1800,1801,1802,1803,1804,1805,1806,1807,1808,1809,1810,1811,1812,1813,1814,1815,1816,1817,1818,1819,1820,1821,1822,1823,1824,1825,1826,1827,1828,1829,1830,1831,1832,1833,1834,1835,1836,1842,1843,1844,1845,1846,1847,1848,1849,1850,1851,1852,1853,1854,1855,1856,1857,1858,1859,1860,1861,1862,1863,1864,1865,1866,1867,1868,1869"
 active,Components,Check equivalent behavior,CoreDNS,component,"312,313,314"
-active,Local fixtures,Pilot local fixture,"Scaling, metrics and IPv6",fixture,"190,223,225,426,550,552,831"
+active,Local fixtures,Confirmed exclusion,"Scaling, metrics and IPv6",fixture,"190,223"
+active,Local fixtures,Pilot local fixture,"Scaling, metrics and IPv6",fixture,"225,426"
+active,Local fixtures,Confirmed exclusion,"Scaling, metrics and IPv6",fixture,"550,552"
+active,Local fixtures,Pilot local fixture,"Scaling, metrics and IPv6",fixture,831
 active,Components,Confirmed exclusion,Attachment naming,pattern,1179
-active,Components,Check equivalent behavior,Other components,component,"86,99"
+active,Components,Confirmed exclusion,Other components,component,86
+active,Components,Check equivalent behavior,Other components,component,99
 active,Components,Confirmed exclusion,Other components,component,100
 active,Components,Check equivalent behavior,Other components,component,224
 active,Components,Confirmed exclusion,Other components,component,"294,296"
 active,Components,Check equivalent behavior,Other components,component,340
 active,Components,Confirmed exclusion,Other components,component,467
-active,Components,Check equivalent behavior,Other components,component,551
+active,Components,Confirmed exclusion,Other components,component,551
 active,Components,Confirmed exclusion,Other components,component,553
 active,Components,Confirmed exclusion,Other components,component,912
 active,Components,Confirmed exclusion,Other components,component,"1078,1079,1080,1081,1083"
