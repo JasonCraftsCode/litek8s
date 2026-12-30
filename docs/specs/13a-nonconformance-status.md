@@ -5317,25 +5317,71 @@ and 11 ports were released. Fedora
 `/var/tmp/lk-noexpand.4nnPm7lM/CONTENTS.sha256` covers 334 entries.
 SHA-256 `4ac99e577095b26792a90ca38c764b0d8516078d3e0eef925ee0bb01525d4376`.
 
+### P0 disk and restart requirements
+
+The [blank disk cases](#device-and-local-volume-prerequisites) 2609–2615
+need native filesystem preparation. In `89065557` the setup filter
+distinguishes these seven failures from directory and preformatted
+backings. The historical bundled profile stays unchanged.
+
+The [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/utils/utils.go#L241-L310)
+and [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/utils/utils.go#L242-L311)
+helpers inspect per-Pod device links before stopping the worker. Cases
+1253 and 1254 have 22 archived CI passes each. The integrated node
+publishes under the plugin directory without those links. Recovery of
+the device pins passed [separate controls](#h03-restart-controls).
+The setup filter in `9dc5158f` distinguishes those requirements from
+readback, subPath removal and SELinux checks on restart.
+
+Case 467 also has 22 archived CI passes. Both [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/network/service.go#L1204-L1242)
+and [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/service.go#L1240-L1278)
+require permission to delete API server Pods. The [local regression](../../src/kube/server.rs)
+in `94b58a0a` reopens persistent storage, verifies rejection of a duplicate
+ClusterIP, allocates a second address and checks both UIDs and addresses
+after another restart. Ten focused Rust controls passed. These controls
+and setup corrections add no upstream passes.
+
+### CSI controller expansion without restarting the Pod
+
+Case 1184 has 44 archived CI passes. Both [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/csimock/csi_volume_expansion.go#L90-L179)
+and [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_volume_expansion.go#L95-L184)
+enable resizing and leave node expansion off. The Fedora run used
+`cedd528a`, the `4d7777ef` mount helper, seed 137003 and one worker.
+The provisioner, attacher and external resizer v2.2.0 were present.
+
+The request grew from 1Gi to 6Gi at resource version 330. The PVC
+reported `Resizing` at 331. The PV reached 6Gi at 334 and the PVC at
+335. One ControllerExpandVolume returned 6,442,450,944 bytes with
+`node_expansion_required=false`. No NodeExpandVolume call followed.
+The Pod UID, container ID and mount identity stayed stable. This checks
+CSI capacity reporting with the mock. It does not measure physical
+filesystem growth.
+
+Driver, Ginkgo, live checker and strict JUnit exited 0. Unpublish,
+unstage, detach and deletion succeeded. The policy, guests and 11 ports
+were released. Fedora `/var/tmp/lk-expand.5adW26re/CONTENTS.sha256`
+covers 332 entries. SHA-256
+`7a629c303d74ab3e0de666090fec716894428775738584080bbcfbe2abca01a1`.
+
 ### Checkpoint
 
-**1,365 litek8s candidates, 1,201 active reviews, 178 exclusions awaiting confirmation and 0 open cases.**
-Of 617 campaign passes, 113 overlap the 861 credited
+**1,366 litek8s candidates, 1,200 active reviews, 178 exclusions awaiting confirmation and 0 open cases.**
+Of 618 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 398 have new passes and 1,379 have scope decisions.
+1,777 cases, 399 have new passes and 1,378 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,063 | 125 | 1,188 |
-| Extended | 302 | 54 | 356 |
-| Planned subtotal | 1,365 | 179 | 1,544 |
+| Extended | 303 | 53 | 356 |
+| Planned subtotal | 1,366 | 178 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-Of 1,219 reopened cases, ten passed with the external proxy and eight
+Of 1,219 reopened cases, ten passed with the external proxy and nine
 with the CSI helper. Of 31 P0 failures, 24 remain under review. All 23
 previously open B18 cases now have verified bundled passes on `300eaf6d`.
 
-**Next batch.** Check 1184 with the resizer and no node expansion.
-Require the PV and PVC to reach 6Gi with the same Pod UID. Revisit
-1215 and 1216 when volume protection can outlive Pod deletion.
+**Next batch.** Check 1183 and 1182 with node expansion. Record both
+Pod UIDs and expansion timing relative to the first deletion. Distinguish
+creation of the replacement from a verified running consumer.

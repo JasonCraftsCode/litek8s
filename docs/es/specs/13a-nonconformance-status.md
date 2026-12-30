@@ -5674,27 +5674,77 @@ sus discos y los 11 puertos. En Fedora
 `/var/tmp/lk-noexpand.4nnPm7lM/CONTENTS.sha256` cubre 334 entradas.
 SHA-256 `4ac99e577095b26792a90ca38c764b0d8516078d3e0eef925ee0bb01525d4376`.
 
+### Requisitos P0 de discos y reinicios
+
+Los [casos de discos vacíos](#requisitos-de-dispositivos-y-volúmenes-locales)
+2609–2615 requieren preparación nativa del sistema de archivos. En
+`89065557` el filtro de configuración distingue estos siete fallos de los
+directorios y los sistemas de archivos ya formateados. Se conserva el
+perfil integrado histórico.
+
+Las funciones de [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/utils/utils.go#L241-L310)
+y [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/utils/utils.go#L242-L311)
+inspeccionan los enlaces de dispositivos de cada Pod antes de parar el
+agente. Los casos 1253 y 1254 tienen 22 éxitos de CI archivados cada uno.
+El nodo integrado publica en el directorio del complemento sin esos enlaces.
+La recuperación de las referencias de dispositivo pasó los
+[controles independientes](#controles-de-reinicio-h03). El filtro de
+`9dc5158f` distingue esos requisitos de los de lectura de datos, retirada
+de subPath y comprobación de SELinux tras reiniciar.
+
+El caso 467 también tiene 22 éxitos de CI archivados. Tanto [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/network/service.go#L1204-L1242)
+como [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/service.go#L1240-L1278)
+requieren permiso para eliminar los Pods del servidor de API. La
+[prueba local](../../../src/kube/server.rs) de `94b58a0a` vuelve a abrir
+el almacenamiento persistente, verifica el rechazo de una ClusterIP
+duplicada, asigna otra dirección y comprueba ambos UID y direcciones
+tras otro reinicio. Pasaron diez controles de Rust. Ni los controles
+ni las correcciones de configuración añaden éxitos de la batería original.
+
+### Ampliación del controlador CSI sin reiniciar el Pod
+
+El caso 1184 tiene 44 éxitos de CI archivados. Tanto [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/csimock/csi_volume_expansion.go#L90-L179)
+como [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_volume_expansion.go#L95-L184)
+activan el redimensionamiento sin ampliación en el nodo. En Fedora se
+usaron `cedd528a`, el auxiliar de montaje de `4d7777ef`, semilla 137003
+y un ejecutor. Estaban presentes el aprovisionador, el encargado de
+conexión y el redimensionador externo v2.2.0.
+
+La solicitud creció de 1Gi a 6Gi en la versión de recurso 330. El PVC
+indicó `Resizing` en 331. El PV alcanzó 6Gi en 334 y el PVC en 335.
+Una llamada ControllerExpandVolume devolvió 6.442.450.944 bytes con
+`node_expansion_required=false`. No hubo llamadas NodeExpandVolume.
+Se conservaron el UID del Pod, el ID del contenedor y la identidad del
+montaje. Esta prueba comprueba la capacidad que informa el simulador CSI.
+No mide el crecimiento físico del sistema de archivos.
+
+El ejecutor, Ginkgo, el verificador en vivo y JUnit estricto terminaron
+con código 0. Se verificaron la retirada de la publicación y del montaje,
+la desconexión y la eliminación. Se liberaron la política, los invitados
+y los 11 puertos. En Fedora `/var/tmp/lk-expand.5adW26re/CONTENTS.sha256`
+cubre 332 entradas. SHA-256
+`7a629c303d74ab3e0de666090fec716894428775738584080bbcfbe2abca01a1`.
+
 ### Punto de control
 
-**1.365 candidatos de litek8s, 1.201 revisiones activas, 178 exclusiones pendientes de confirmación y 0 casos abiertos.**
-De los 617 éxitos de la campaña, 113 coinciden con los 861
+**1.366 candidatos de litek8s, 1.200 revisiones activas, 178 exclusiones pendientes de confirmación y 0 casos abiertos.**
+De los 618 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 398 tienen éxitos nuevos y 1.379 una decisión de alcance.
+casos iniciales, 399 tienen éxitos nuevos y 1.378 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.063 | 125 | 1.188 |
-| Ampliada | 302 | 54 | 356 |
-| Subtotal planificado | 1.365 | 179 | 1.544 |
+| Ampliada | 303 | 53 | 356 |
+| Subtotal planificado | 1.366 | 178 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
 De los 1.219 casos reabiertos, diez pasaron con el proxy externo y
-ocho con el auxiliar CSI. Siguen en revisión 24 de los 31 fallos P0.
+nueve con el auxiliar CSI. Siguen en revisión 24 de los 31 fallos P0.
 Los 23 casos B18 previamente abiertos cuentan ahora con éxitos
 integrados verificados en `300eaf6d`.
 
-**Siguiente lote.** Verificar el caso 1184 con el redimensionador y sin
-ampliación en el nodo. Exigir que el PV y el PVC alcancen 6Gi sin cambiar
-el UID del Pod. Repetir 1215 y 1216 cuando la protección del volumen
-pueda sobrevivir al borrado del Pod.
+**Siguiente lote.** Comprobar 1183 y 1182 con ampliación en el nodo.
+Registrar ambos UID y el momento de la ampliación respecto al borrado
+del primer Pod. Distinguir la creación del sustituto de su arranque.
