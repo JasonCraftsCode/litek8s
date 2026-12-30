@@ -6602,11 +6602,33 @@ del proxy integrado ni el asignador Auto de 470. SHA-256 del informe
 
 ### Punto de control
 
-**1.391 candidatos de litek8s, 1 revisión activa, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+**1.391 candidatos de litek8s, 1 revisión activa, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
 De los 643 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
 casos iniciales, 424 tienen éxitos nuevos y 1.353 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
+
+| Casos pendientes al inicio | Casos |
+| --- | ---: |
+| Éxitos nuevos | 424 |
+| Falta el entorno o la plataforma | 697 |
+| Capacidad no admitida | 321 |
+| Combinación excluida | 168 |
+| Función opcional desactivada de forma predeterminada | 89 |
+| Falta un componente | 63 |
+| Legado, omisión incondicional o API retirada | 15 |
+| **Total** | **1.777** |
+
+De las 1.353 decisiones de alcance, 1.352 se confirmaron en la segunda
+revisión. La restante es [1011](#limpieza-de-dispositivos-ante-fallos-parciales),
+un fallo reproducido incluido en los 321 casos de capacidad. Mantenerlo
+visible hasta que una reserva independiente sobreviva a la eliminación forzada.
+
+El seguimiento desde `b8cc0401` añadió 17 candidatos, uno integrado
+y 16 ampliados. En `b4085e4b` pasaron la compilación con dependencias
+fijadas y los 350 controles de Rust seleccionados en conjunto. Los
+recuentos históricos coincidieron con los 159 informes archivados.
+Estas comprobaciones no certifican la versión final.
 
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
@@ -6619,4 +6641,4 @@ De los 1.219 casos reabiertos, 44 tienen nuevos éxitos (1 B-scale, 2 E-DRA-CRI,
 Sigue en revisión uno de los 31 fallos P0. Los 23 casos B18 previamente
 abiertos cuentan con éxitos integrados verificados en `300eaf6d`.
 
-**Siguiente lote.** Mantener el fallo de 1011 hasta independizar la reserva del dispositivo. Repetir 1192 y 1193 en la compilación final.
+**Siguiente lote.** Mantener el fallo de 1011 hasta independizar la reserva del dispositivo. Repetir 1192 y 1193 por su inestabilidad anterior y 992 y 994 tras los cambios de limpieza de DRA en la compilación final.

@@ -6176,11 +6176,32 @@ remain outside these results. Report SHA-256
 
 ### Checkpoint
 
-**1,391 litek8s candidates, 1 active review, 0 exclusions awaiting confirmation and 0 open cases.**
+**1,391 litek8s candidates, 1 active review, 0 exclusions awaiting confirmation and 0 unclassified cases.**
 Of 643 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
 1,777 cases, 424 have new passes and 1,353 have scope decisions.
 These figures span revisions. No full sweep ran.
+
+| Original backlog | Cases |
+| --- | ---: |
+| New passes | 424 |
+| Missing fixture or platform | 697 |
+| Unsupported capability | 321 |
+| Excluded combination | 168 |
+| Optional feature disabled by default | 89 |
+| Missing component | 63 |
+| Legacy, unconditional skip or removed API | 15 |
+| **Total** | **1,777** |
+
+Of the 1,353 scope decisions, 1,352 were confirmed on second review.
+The remaining one is [1011](#device-cleanup-under-partial-failure),
+a reproduced failure included in the 321 capability cases. Keep it
+visible until an independent reservation survives force-deletion.
+
+The focused follow-up since `b8cc0401` added 17 candidates, one
+bundled and 16 extended. On `b4085e4b` the locked build and all 350
+selected Rust checks passed together. The historical counts matched
+all 159 cached reports. These checks do not certify the release build.
 
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
@@ -6193,4 +6214,4 @@ Of 1,219 reopened cases, 44 have new passes (1 B-scale, 2 E-DRA-CRI, 21 E-mock-h
 One of 31 P0 failures remains under review. All 23 previously open B18
 cases have verified bundled passes on `300eaf6d`.
 
-**Next batch.** Keep 1011 failed pending independent device ownership. Repeat 1192 and 1193 on the release build.
+**Next batch.** Keep 1011 failed pending independent device ownership. On the release build repeat 1192 and 1193 for earlier instability and 992 and 994 after the DRA cleanup changes.
