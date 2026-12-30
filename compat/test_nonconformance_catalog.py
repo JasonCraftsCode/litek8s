@@ -182,6 +182,13 @@ class DeploymentTests(unittest.TestCase):
             with self.subTest(ids=ids), patch("sys.argv", ["catalog", "--focus", "--ids", ids]), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 catalog.main()
 
+    def test_registered_iscsi_restarts_exclude_other_storage(self):
+        with patch("sys.argv", ["catalog", "--focus", "--ids", "1997,1998,1999,2000"]), contextlib.redirect_stdout(io.StringIO()):
+            catalog.main()
+        for ids in ("1996", "1997,2050", "1997,2360"):
+            with self.subTest(ids=ids), patch("sys.argv", ["catalog", "--focus", "--ids", ids]), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                catalog.main()
+
     def test_local_loop_controls_require_a_bound_filesystem_claim(self):
         rows = self.query("--ids", "2025,2026,2064,2065")
         focus = io.StringIO()

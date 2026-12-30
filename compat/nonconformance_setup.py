@@ -199,6 +199,10 @@ def requirements(row):
             return ("fixture", "Dedicated NFS export and SELinux worker",
                     "Verify the upstream external provisioner, dedicated RWOP export and node registration. "
                     "Require SSH, a restartable worker, label and protocol checks and real NFS readback.")
+        if 1997 <= i <= 2000:
+            return ("fixture", "Registered iSCSI LUN",
+                    "Isolate the privileged target Pod. Verify the node initiator session, LUN and filesystem "
+                    "registration, enforcing worker restart over SSH, labels, data, unmount and logout.")
         if 2050 <= i <= 2053:
             return ("fixture", "Registered local ext4 device",
                     "Require an isolated enforcing worker and SSH to kubelet.service. Provision only the "

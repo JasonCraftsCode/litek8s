@@ -77,6 +77,8 @@ def selection_fixture(row):
         control = setup.annotate(row)
         if control["setup"] == "fixture" and control["extensions"] == "Dedicated NFS export and SELinux worker":
             return "nfs3-selinux" if int(row["id"]) < 2400 else "nfs4-selinux"
+        if control["setup"] == "fixture" and control["extensions"] == "Registered iSCSI LUN":
+            return "iscsi-selinux"
         if control["setup"] == "fixture" and control["extensions"] == "Registered local ext4 device":
             return "local-ext4-selinux"
         if control["setup"] == "fixture" and control["extensions"] == "Disposable loop device":
