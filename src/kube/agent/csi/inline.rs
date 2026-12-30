@@ -60,6 +60,7 @@ impl NodeVolumes {
             staging: String::new(),
             target: path_str(&target)?.into(),
             unpublished: false,
+            mount_label: None,
             inline: true,
             block_pv: None,
             pv_uid: None,
@@ -103,7 +104,7 @@ impl NodeVolumes {
         if refresh.is_some() {
             subpath::ensure_published(&target)?;
         } else {
-            subpath::finish_publish(&target, driver.filesystem_group(pod, inputs, source["readOnly"] == true)?, _operation).await?;
+            subpath::finish_publish(&target, driver.filesystem_group(pod, inputs, source["readOnly"] == true)?, selinux::Label::new(inputs, pod, false), _operation).await?;
         }
         self.record_publication(&target, driver_name, None);
         Ok(target)
@@ -306,6 +307,7 @@ mod tests {
             staging: String::new(),
             target: target.to_str().unwrap().into(),
             unpublished,
+            mount_label: None,
             inline: true,
             block_pv: None,
             pv_uid: None,

@@ -319,6 +319,7 @@ pub(in crate::kube::agent) fn volume_context(
     let mut result = json!({
         "podInfoOnMount": driver.as_ref().and_then(|d| d.pointer("/spec/podInfoOnMount")).and_then(Value::as_bool).unwrap_or(false),
         "readWriteOncePod": exclusive,
+        "seLinuxMount": driver.as_ref().is_some_and(|d| d["spec"]["seLinuxMount"] == true),
         "applyFSGroup": apply_fs_group(driver.as_ref(), s(&pv, "/spec/csi/fsType"), Some(&pv)),
     });
     if csi::attach_required(api, name) {

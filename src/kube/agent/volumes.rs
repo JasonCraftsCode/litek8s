@@ -692,10 +692,17 @@ impl<R: PodRuntime> Agent<R> {
             request["volume"] = Value::String(name.to_owned());
             "csi-inline-volume-context"
         };
-        let inputs = self.lookup(resource, s(pod, "/metadata/namespace"), &request.to_string()).await?
+        let mut inputs = self.lookup(resource, s(pod, "/metadata/namespace"), &request.to_string()).await?
             .ok_or("CSI volume is unavailable for this Pod")?;
         if let Some(error) = inputs["error"].as_str() {
             return Err(error.to_owned());
+        }
+        if super::selinux::enabled() && matches!(self.runtime().scheme(), "crun" | "containerd") {
+            let dir = self.config().root_dir.join("pods").join(util::uid(pod));
+            let file = super::selinux::volume_label(pod, &dir, name, false).map_err(|e| format!("{e:#}"))?;
+            let explicit = super::selinux::volume_label(pod, &dir, name, true).map_err(|e| format!("{e:#}"))?;
+            inputs["fileLabel"] = serde_json::json!(file);
+            inputs["explicitLabel"] = Value::Bool(explicit.is_some());
         }
         Ok(inputs)
     }
@@ -765,7 +772,14 @@ impl<R: PodRuntime> Agent<R> {
             let csi = self.csi.as_ref().ok_or("CSI is disabled on this node")?;
             let read_only = read_only || pv_obj.pointer("/spec/csi/readOnly").and_then(Value::as_bool) == Some(true);
             let inputs = self.csi_inputs(pod, s(volume, "/name"), Some(&binding)).await?;
-            let path = csi.publish(pod, &pv_obj, &inputs, read_only).await.map_err(|e| e.to_string())?;
+            let path = match csi.publish(pod, &pv_obj, &inputs, read_only).await {
+                Err(error) if error.is::<super::csi::selinux::Conflict>() => {
+                    let message = format!("{error} {pv}");
+                    self.pod_event(ns, s(pod, "/metadata/name"), uid, "Warning", "FailedMount", message.clone()).await;
+                    return Err(message);
+                }
+                result => result.map_err(|e| e.to_string())?,
+            };
             self.track_claim(uid, crate::obs::node::ClaimRef {
                 namespace: ns.to_string(), claim: claim.to_string(), path: path.clone(),
                 capacity: capacity.map(|c| c as u64), usage: None, block,

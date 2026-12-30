@@ -45,16 +45,20 @@ pub(super) fn ensure_published(target: &Path) -> Result<()> {
 pub(super) async fn finish_publish(
     target: &Path,
     group: Option<super::super::runtime::FilesystemGroup>,
+    label: super::selinux::Label,
     operation: tokio::sync::OwnedMutexGuard<()>,
 ) -> Result<()> {
-    let Some(group) = group else { return ensure_published(target) };
+    if group.is_none() && label == Default::default() { return ensure_published(target) }
     let (root, mount) = open_publish_root(target)
         .context("CSI NodePublishVolume completed but its mount is not visible on the node")?;
     let target = target.to_owned();
     tokio::task::spawn_blocking(move || {
         let _operation = operation;
-        super::super::volume_group::apply_filesystem_group(&root, group)
-            .context("apply fsGroup to CSI filesystem")?;
+        if let Some(group) = group {
+            super::super::volume_group::apply_filesystem_group(&root, group)
+                .context("apply fsGroup to CSI filesystem")?;
+        }
+        label.finish(&root, mount)?;
         ensure!(publish_mount_id(&root, &target)? == mount, "CSI publish mount changed");
         Ok(())
     }).await?
@@ -636,7 +640,7 @@ mod tests {
             only_on_mismatch: false,
         };
         let operations = std::sync::Arc::new(tokio::sync::Mutex::new(()));
-        let err = finish_publish(dir.path(), Some(group), operations.lock_owned().await).await.unwrap_err();
+        let err = finish_publish(dir.path(), Some(group), Default::default(), operations.lock_owned().await).await.unwrap_err();
         assert!(format!("{err:#}").contains("CSI publish mount is missing"));
         assert_eq!(dir.path().metadata()?.mode() & 0o2777, 0o700);
         Ok(())

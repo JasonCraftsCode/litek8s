@@ -116,6 +116,7 @@ async fn metrics_reannounce_on_reconnect_and_send_empty_ticks() {
 /// Count each verified CSI publish target once, even when Pods share a PVC.
 pub(super) fn volume_manager_metrics<R: PodRuntime>(agent: &Agent<R>) -> Vec<(Labels, f64)> {
     let Some(csi) = &agent.csi else { return Vec::new() };
+    let counts = csi.selinux_counts.lock().unwrap();
     csi.published_counts().into_iter().map(|(driver, count)| {
         let labels = vec![
             ("__name__".into(), "volume_manager_total_volumes".into()),
@@ -123,7 +124,7 @@ pub(super) fn volume_manager_metrics<R: PodRuntime>(agent: &Agent<R>) -> Vec<(La
             ("state".into(), "actual_state_of_world".into()),
         ];
         (labels, count as f64)
-    }).collect()
+    }).chain(counts.iter().map(|(k,v)| (k.clone(), *v as f64))).collect()
 }
 
 async fn sample_loop<R: PodRuntime>(agent: Arc<Agent<R>>) {

@@ -4,6 +4,7 @@
 mod block;
 pub(super) mod expansion;
 mod inline;
+pub(super) mod selinux;
 mod stats;
 pub(super) mod server;
 #[cfg(target_os = "linux")]
@@ -74,6 +75,8 @@ struct Mount {
     deferred_pv: Option<String>,
     #[serde(default)]
     inline: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mount_label: Option<String>,
 }
 
 impl Mount {
@@ -96,6 +99,7 @@ impl Mount {
             && self.id == other.id
             && self.staging == other.staging
             && self.inline == other.inline
+            && self.mount_label == other.mount_label
             && self.block_pv == other.block_pv
     }
 }
@@ -111,6 +115,7 @@ pub(super) fn ensure_unmounted_tree(path: &Path) -> Result<()> {
 pub(super) struct NodeVolumes {
     kubelet: PathBuf,
     journal: PathBuf,
+    pub(super) selinux_counts: Mutex<BTreeMap<crate::obs::tsdb::Labels, u64>>,
     drivers: tokio::sync::RwLock<BTreeMap<String, Arc<Driver>>>,
     operations: Arc<tokio::sync::Mutex<()>>,
     /// Successful publications by target. The cleanup journal also contains pending intents.
@@ -142,6 +147,7 @@ impl NodeVolumes {
     pub fn new(agent_dir: &Path) -> Self {
         Self {
             kubelet: "/var/lib/kubelet".into(),
+            selinux_counts: Default::default(),
             journal: agent_dir.join("csi-mounts.json"),
             drivers: Default::default(),
             operations: Default::default(),
@@ -262,9 +268,11 @@ impl NodeVolumes {
             .get(driver_name)
             .cloned()
             .context("CSI driver is not registered on this node")?;
+        let label = if block { selinux::Label::default() } else { selinux::Label::new(inputs, pod, true) };
         let mut capability = driver.volume_capability(pv, inputs["readWriteOncePod"] == true);
         if let Some(wire::AccessType::Mount(mount)) = &mut capability.access_type {
             mount.volume_mount_group = driver.mount_group(pod)?;
+            label.apply(&mut mount.flags)?;
         }
         let _operation = self.operations.clone().lock_owned().await;
 
@@ -286,8 +294,10 @@ impl NodeVolumes {
             block_pv: block.then(|| pv_name.to_owned()),
             pv_uid: Some(pv_uid.to_owned()),
             deferred_pv: None,
+            mount_label: label.mount.clone(),
             inline: false,
         };
+        let admitted = !block && self.check_context(&journal, &intent, pv)?;
         // A UID-bearing record takes precedence over any ambiguous legacy entry.
         // Keep a recorded alternate even after the standard path becomes free.
         let recorded = [&alternate, &legacy_alternate, &standard]
@@ -338,6 +348,9 @@ impl NodeVolumes {
             self.record_mount(journal, &intent)?
         };
 
+        if admitted {
+            self.admitted(pv);
+        }
         if block {
             self.check_block_target(&target)?;
         }
@@ -392,7 +405,7 @@ impl NodeVolumes {
         } else {
             // Verify the opened root in the calling thread's mount namespace.
             #[cfg(target_os = "linux")]
-            subpath::finish_publish(&target, driver.filesystem_group(pod, inputs, readonly)?, _operation).await?;
+            subpath::finish_publish(&target, driver.filesystem_group(pod, inputs, readonly)?, label, _operation).await?;
         }
         self.record_publication(&target, driver_name, (!block).then_some(intent.id));
         Ok(target)
@@ -1057,6 +1070,7 @@ mod tests {
                 block_pv: None,
                 pv_uid: None,
                 deferred_pv: None,
+                mount_label: None,
                 inline: false,
             }])
             .unwrap();
