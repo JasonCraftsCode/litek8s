@@ -5520,6 +5520,18 @@ independientes de LoadBalancer para 334, 336 y 337. En Fedora
 `/var/tmp/lk-nodeport.ZCXEiKB4/CONTENTS.sha256` cubre 1.055 entradas.
 SHA-256 `c8e150215949960d46dcebad354721ecc79a42e9b139b21ba245da9c18f89277`.
 
+### Control de sustitución de VolumeAttachment
+
+Los casos 1176 y 1178–1181 usan un [nombre calculado](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/framework/volume/fixtures.go#L213-L235)
+que se repite al volver a conectar el mismo volumen al mismo nodo.
+El [control local](../../../src/kube/controllers/csi.rs)
+`late_status_patch_cannot_mark_a_reattached_volume_ready` retira la primera
+conexión y crea otra con la misma especificación y un UID distinto.
+Un parche de estado sin versión dirigido al nombre anterior recibió 404
+y dejó intacta la nueva conexión. El mismo parche dirigido al nombre
+vigente estableció `attached=true`. Se conserva el nombre único por
+conexión. Este control no acredita ninguno de los cinco casos.
+
 ### Punto de control
 
 **1.338 candidatos de litek8s, 1.205 revisiones activas, 178 exclusiones pendientes de confirmación y 23 casos B18 sin verificar.**

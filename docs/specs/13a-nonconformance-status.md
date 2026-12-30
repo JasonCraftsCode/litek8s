@@ -5176,6 +5176,18 @@ bundled failures and the separate LoadBalancer prerequisites for 334,
 covers 1,055 entries. SHA-256
 `c8e150215949960d46dcebad354721ecc79a42e9b139b21ba245da9c18f89277`.
 
+### VolumeAttachment replacement control
+
+Cases 1176 and 1178–1181 use a [calculated name](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/framework/volume/fixtures.go#L213-L235)
+that repeats when the same volume is attached to the same node again.
+The [local regression](../../src/kube/controllers/csi.rs)
+`late_status_patch_cannot_mark_a_reattached_volume_ready` retires the first
+attachment and creates another with an identical spec and a new UID.
+A versionless status patch to the old name returned 404 and left the
+replacement unchanged. The same patch to the current name set
+`attached=true`. Retain per-attachment names. This control gives no
+upstream credit for any of the five cases.
+
 ### Checkpoint
 
 **1,338 litek8s candidates, 1,205 active reviews, 178 exclusions awaiting confirmation and 23 unverified B18 cases.**

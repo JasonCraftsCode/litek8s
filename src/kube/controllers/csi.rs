@@ -3395,6 +3395,51 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn late_status_patch_cannot_mark_a_reattached_volume_ready() -> anyhow::Result<()> {
+        use crate::kube::server::{Req, route};
+        use std::sync::Arc;
+
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.test_enable_csi();
+        let api = Arc::new(api);
+        let (claim, pv) = claim_and_volume(&api, "ReadWriteOnce")?;
+        bind(&api, &claim, pv)?;
+        node_and_driver(&api, "work")?;
+        let start = |name: &str| -> anyhow::Result<Value> {
+            api.create_object("", "pods", Some("default"), json!({
+                "metadata": {"name": name},
+                "spec": {"nodeName": "work", "containers": [{"name": "app", "image": "busybox",
+                    "volumeMounts": [{"name": "disk", "mountPath": "/data"}]}],
+                    "volumes": [{"name": "disk", "persistentVolumeClaim": {"claimName": "data"}}]}
+            }))?;
+            reconcile_volume(&api, "disk")?;
+            let mut attachments = api.store().list(GROUP, "volumeattachments", None).0;
+            assert_eq!(attachments.len(), 1);
+            Ok(attachments.pop().unwrap())
+        };
+        let old = start("first")?;
+        let pod = api.get_object("", "pods", "default", "first").unwrap();
+        util::write_status(&api, "", "pods", &pod, json!({"phase": "Succeeded"}))?;
+        api.finish_pod_deletion("work", "default", "first", &util::uid(&pod), true, false);
+        reconcile_volume(&api, "disk")?;
+        assert!(api.store().list(GROUP, "volumeattachments", None).0.is_empty());
+
+        let new = start("second")?;
+        assert_eq!(new["spec"], old["spec"]);
+        assert_ne!(util::uid(&old), util::uid(&new));
+        // A sidecar can address the old name without a UID or resourceVersion.
+        let path = |obj: &Value| format!("/apis/storage.k8s.io/v1/volumeattachments/{}/status", util::name(obj));
+        let patch = Req::for_test(hyper::Method::PATCH, "", "application/merge-patch+json",
+            br#"{"status":{"attached":true}}"#);
+        assert!(route(&api, &path(&old), &patch, None).await.unwrap_err().is_not_found());
+        let current = || api.get_object(GROUP, "volumeattachments", "", &util::name(&new)).unwrap();
+        assert_eq!(current(), new);
+        assert!(route(&api, &path(&new), &patch, None).await?.status().is_success());
+        assert_eq!(current()["status"]["attached"], true);
+        Ok(())
+    }
+
     #[test]
     fn same_name_replacement_keeps_the_published_attachment() -> anyhow::Result<()> {
         let api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
