@@ -930,6 +930,18 @@ impl<R: PodRuntime> Agent<R> {
                     .map_err(|e| format!("{e:#}"))?;
                 Prepared::Named { volume: v, fresh, claim: None, read_only: false }
             };
+            if !microvm && super::selinux::enabled() && matches!(self.runtime().scheme(), "crun" | "containerd") {
+                let root = match &prepared {
+                    Prepared::Named { volume, .. } => self.runtime().volume_path(volume),
+                    Prepared::Dir(dir) => Some(dir.clone()),
+                    _ => None,
+                };
+                if let Some(root) = root && let Some(label) = super::selinux::volume_label(pod, pod_dir, &name, false)
+                    .map_err(|e| format!("{e:#}"))? {
+                    tokio::task::spawn_blocking(move || super::selinux::relabel(&root, &label)).await
+                        .map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?;
+                }
+            }
             out.insert(name, prepared);
         }
         Ok(out)

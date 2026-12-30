@@ -279,6 +279,8 @@ async fn microvm_cancel_during_process_start_settles_before_cleanup() {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SandboxSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selinux: Option<super::selinux::Labels>,
     #[serde(skip)]
     pub(super) boot_cancel: BootCancellation,
     pub name: String,
@@ -418,6 +420,8 @@ pub enum SupplementalGroupsPolicy {
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ContainerSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selinux: Option<super::selinux::Labels>,
     pub name: String,
     pub image: String,
     pub entrypoint: Option<Vec<String>>,
@@ -1812,6 +1816,7 @@ impl PodRuntime for NodeRuntime {
             "this Linux node cannot run Windows Pods");
         anyhow::ensure!(pod.pointer("/spec/hostUsers").and_then(serde_json::Value::as_bool) != Some(false),
             "this node does not support Pod user namespaces");
+        super::selinux::validate(pod, !matches!(self, NodeRuntime::Docker(_)))?;
         each!(self, rt => rt.validate_pod(pod))
     }
     fn validate_runtime_pod(&self, pod: &serde_json::Value, handler: &str) -> Result<()> {

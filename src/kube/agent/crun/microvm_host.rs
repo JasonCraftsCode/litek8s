@@ -64,7 +64,7 @@ impl CrunPods {
     /// the entire export tree so the guest can see only the merged root.
     pub(crate) fn vm_prepare_rootfs(&self, image: &image::Image, scratch: &Path, rootfs: &Path) -> Result<()> {
         ensure!(!scratch.starts_with(rootfs), "microVM overlay scratch cannot be inside the exported rootfs");
-        Self::mount_rootfs(image, scratch, rootfs)
+        Self::mount_rootfs(image, scratch, rootfs, None)
     }
 }
 

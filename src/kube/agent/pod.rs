@@ -2642,6 +2642,8 @@ impl<R: PodRuntime> Worker<R> {
             None
         };
         let spec = SandboxSpec {
+            selinux: super::selinux::labels(&self.pod, &Value::Null, &self.dir,
+                !self.microvm && matches!(self.agent.runtime().scheme(), "crun" | "containerd"))?,
             boot_cancel: super::runtime::BootCancellation(boot_cancel),
             name: format!("k8s_POD_{}_{}_{}", self.name, self.ns, &self.uid[..8.min(self.uid.len())]),
             fqdn,
@@ -3869,8 +3871,13 @@ impl<R: PodRuntime> Worker<R> {
             };
             mounts.push(MountSpec { source, target, read_only, propagation });
         }
+        let selinux = super::selinux::labels(&self.pod, spec, &self.dir,
+            !self.microvm && matches!(self.agent.runtime().scheme(), "crun" | "containerd")).map_err(|e| format!("{e:#}"))?;
         // The termination message file, read back when the container exits.
         if let Some(path) = self.termination_file(c) {
+            if let Some(label) = &selinux {
+                super::selinux::relabel(&path, &label.file).map_err(|e| format!("{e:#}"))?;
+            }
             let target = match s(spec, "/terminationMessagePath") {
                 "" => "/dev/termination-log".to_string(),
                 t => t.to_string(),
@@ -3882,6 +3889,9 @@ impl<R: PodRuntime> Worker<R> {
         for (file, target) in [("etc-hosts", "/etc/hosts"), ("resolv.conf", "/etc/resolv.conf")] {
             let path = self.dir.join(file);
             if path.exists() && !mounts.iter().any(|m: &MountSpec| m.target == target) {
+                if let Some(label) = &selinux {
+                    super::selinux::relabel(&path, &label.file).map_err(|e| format!("{e:#}"))?;
+                }
                 mounts.push(MountSpec { source: MountSource::Bind(path.to_string_lossy().to_string()), target: target.into(), read_only: false, propagation: Propagation::Private });
             }
         }
@@ -3959,6 +3969,7 @@ impl<R: PodRuntime> Worker<R> {
         let budget = if can_resize { self.applied_budget() } else { &self.pod["spec"]["resources"] };
         let limits = resources.as_ref().map(|r| ContainerLimits::resolve(r, budget));
         let mut run = ContainerSpec {
+            selinux,
             name: self.container_name(c),
             image: c.image().to_string(),
             entrypoint: None,

@@ -265,6 +265,32 @@ pub(super) fn labels(
     Ok(Some(label))
 }
 
+/// Call only for runtime-owned roots, never a Pod-provided bind source.
+pub(super) fn relabel(path: &Path, label: &str) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let root = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+        super::volume_group::relabel(&root, label).with_context(|| format!("label {}", path.display()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    bail!("SELinux unavailable for {} ({label})", path.display())
+}
+
+pub(super) fn volume_label(pod: &Value, dir: &Path, name: &str, explicit_only: bool) -> Result<Option<String>> {
+    let mut files = BTreeSet::new();
+    for c in containers(pod) {
+        if c["volumeMounts"].as_array().into_iter().flatten().any(|m| m["name"] == name)
+            && (!explicit_only || !options(pod, c).is_null())
+            && let Some(label) = labels(pod, c, dir, true)?
+        {
+            files.insert(label.file);
+        }
+    }
+    ensure!(files.len() <= 1, "multiple SELinux labels found for volume {name}");
+    Ok(files.pop_first())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

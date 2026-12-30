@@ -115,12 +115,39 @@ fn mount_id(file: &File) -> Result<u64> {
 }
 
 fn set_group_within_mount(file: &File, gid: u32, mask: u32, root_mount: u64, local_depth: Option<usize>) -> Result<()> {
+    visit(file, root_mount, local_depth, &|file| {
+        let mode = if file.metadata()?.is_dir() { mask | 0o2110 } else { mask };
+        // SAFETY: the file is open and the sentinel preserves the current UID.
+        if unsafe { libc::fchown(file.as_raw_fd(), libc::uid_t::MAX, gid) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("set the volume group");
+        }
+        let permissions = file.metadata()?.mode() & 0o7777;
+        file.set_permissions(fs::Permissions::from_mode(permissions | mode))
+            .context("set volume group permissions")
+    })
+}
+
+pub(super) fn relabel(file: &File, label: &str) -> Result<()> {
+    let meta = file.metadata()?;
+    ensure!(identity(&meta) != identity(&fs::metadata("/")?) &&
+        (meta.is_dir() || meta.is_file() && meta.nlink() == 1), "unsafe SELinux volume root");
+    visit(file, mount_id(file)?, Some(0), &|file| {
+        // SAFETY: file is pinned for the call. The label length excludes any terminator.
+        let rc = unsafe { libc::fsetxattr(file.as_raw_fd(), c"security.selinux".as_ptr(),
+            label.as_ptr().cast(), label.len(), 0) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error()).context("set volume SELinux context");
+        }
+        Ok(())
+    })
+}
+
+fn visit(file: &File, root_mount: u64, local_depth: Option<usize>, apply: &impl Fn(&File) -> Result<()>) -> Result<()> {
     ensure!(
         local_depth.is_none_or(|depth| depth <= 256),
         "volume exceeds directory traversal limit"
     );
     let metadata = file.metadata()?;
-    let mode = if metadata.is_dir() { mask | 0o2110 } else { mask };
     if metadata.is_dir() {
         let path = format!("/proc/self/fd/{}", file.as_raw_fd());
         for entry in fs::read_dir(path)? {
@@ -143,17 +170,11 @@ fn set_group_within_mount(file: &File, gid: u32, mask: u32, root_mount: u64, loc
                 && mount_id(&child)? == root_mount
             {
                 let pinned = format!("/proc/self/fd/{}", child.as_raw_fd());
-                set_group_within_mount(&File::open(pinned)?, gid, mask, root_mount, local_depth.map(|depth| depth + 1))?;
+                visit(&File::open(pinned)?, root_mount, local_depth.map(|depth| depth + 1), apply)?;
             }
         }
     }
-    // SAFETY: the file is open and the sentinel preserves the current UID.
-    if unsafe { libc::fchown(file.as_raw_fd(), libc::uid_t::MAX, gid) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("set the volume group");
-    }
-    let permissions = file.metadata()?.mode() & 0o7777;
-    file.set_permissions(fs::Permissions::from_mode(permissions | mode))
-        .context("set volume group permissions")
+    apply(file)
 }
 
 #[cfg(test)]

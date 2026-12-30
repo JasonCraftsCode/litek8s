@@ -728,6 +728,10 @@ fn config_with_oom_policy(p: &BundleParams, can_lower: impl FnOnce() -> bool) ->
         "mounts": mounts(p),
         "linux": linux,
     });
+    if let Some(labels) = &spec.selinux {
+        config["process"]["selinuxLabel"] = json!(labels.process);
+        config["linux"]["mountLabel"] = json!(labels.file);
+    }
     if p.own_uts {
         config["hostname"] = json!(p.hostname);
     }
@@ -823,6 +827,21 @@ mod tests {
             let bundle = config_with_oom_policy(&params(&spec, &image), || false).unwrap();
             assert_eq!(bundle["process"]["oomScoreAdj"].as_i64(), (score >= 0).then_some(i64::from(score)));
         }
+    }
+
+    #[test]
+    fn selinux_oci_process_and_mount_labels_are_distinct() -> Result<()> {
+        let image = ImageConfig { cmd: Some(vec!["id".into()]), ..Default::default() };
+        let mut spec = ContainerSpec::default();
+        assert!(config(&params(&spec, &image))?["process"].get("selinuxLabel").is_none());
+        spec.selinux = Some(crate::kube::agent::selinux::Labels {
+            process: "system_u:system_r:container_t:s0:c1,c2".into(),
+            file: "system_u:object_r:container_file_t:s0:c1,c2".into(),
+        });
+        let bundle = config(&params(&spec, &image))?;
+        assert_eq!(bundle["process"]["selinuxLabel"], "system_u:system_r:container_t:s0:c1,c2");
+        assert_eq!(bundle["linux"]["mountLabel"], "system_u:object_r:container_file_t:s0:c1,c2");
+        Ok(())
     }
 
     #[test]

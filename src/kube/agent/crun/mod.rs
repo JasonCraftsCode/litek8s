@@ -454,6 +454,12 @@ impl CrunPods {
         node_dir: &Path, pod_cidr: &str, cluster_cidr: &str, mtu: u32, cni: Option<cni::Network>, overlay_services: bool,
     ) -> Result<Self> {
         available().map_err(anyhow::Error::msg)?;
+        let crun = find_crun().context("crun not found")?;
+        if super::selinux::enabled() {
+            let version = tokio::process::Command::new(&crun).arg("--version").output().await?;
+            anyhow::ensure!(version.status.success() && String::from_utf8_lossy(&version.stdout)
+                .split_whitespace().any(|flag| flag == "+SELINUX"), "this node requires crun built with SELinux");
+        }
         let root = node_dir.join("crun");
         std::fs::create_dir_all(root.join("volumes"))?;
         let state_root = Self::prepare_execution_dirs(&root)?;
@@ -480,7 +486,7 @@ impl CrunPods {
             inner: Arc::new(Inner {
                 inventory: Mutex::new(()),
                 watching: Default::default(),
-                crun: find_crun().context("crun not found")?,
+                crun,
                 cgroup_root: PathBuf::from(CGROUP_ROOT),
                 state_root,
                 images: Some(Arc::new(image::ImageStore::open(&root.join("images"))?)),
@@ -1091,13 +1097,13 @@ impl CrunPods {
     fn create_container(&self, id: &str, dir: &Path, sandbox: &SandboxMeta, spec: &ContainerSpec, pid: spec::PidNamespace) -> Result<ContainerMeta> {
         // If GC removed the image, the worker retries with the Pod's pull policy.
         let image = self.node_image_store()?.get(&spec.image).context("image is no longer in the local store")?;
-        Self::mount_rootfs(&image, dir, &dir.join("rootfs"))?;
+        Self::mount_rootfs(&image, dir, &dir.join("rootfs"), spec.selinux.as_ref())?;
         self.configure_container(ContainerBundle {
             id, dir, sandbox, spec, pid, image: &image.config, image_id: &image.id,
         }, || self.resolve_mounts(spec, dir))
     }
 
-    fn mount_rootfs(image: &image::Image, scratch: &Path, rootfs: &Path) -> Result<()> {
+    fn mount_rootfs(image: &image::Image, scratch: &Path, rootfs: &Path, labels: Option<&super::selinux::Labels>) -> Result<()> {
         let upper = scratch.join("upper");
         let work = scratch.join("work");
         for directory in [&upper, &work, rootfs] {
@@ -1107,6 +1113,9 @@ impl CrunPods {
         let mut options = sys::overlay_options(&lowers, &upper, &work)?;
         if sys::in_user_namespace() {
             options.push_str(",userxattr");
+        }
+        if let Some(labels) = labels {
+            options.push_str(&format!(",context=\"{}\"", labels.file));
         }
         sys::mount_overlay(rootfs, &options)
     }
@@ -1876,6 +1885,11 @@ impl PodRuntime for CrunPods {
             meta.ip = ip.map(|i| i.to_string());
             let gateway = self.gateway_ip().context("no Pod gateway is configured")?;
             Self::pod_files(spec, &dir, meta.ip.as_deref(), &gateway)?;
+            if let Some(labels) = &spec.selinux {
+                for name in ["shm", "resolv.conf", "hostname", "hosts"] {
+                    super::selinux::relabel(&dir.join(name), &labels.file)?;
+                }
+            }
             write_json(&dir.join("meta.json"), &meta)?;
             Ok::<_, anyhow::Error>(())
         }
