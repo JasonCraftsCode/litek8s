@@ -5604,24 +5604,70 @@ for NFS and FlexVolume. It does not exercise the upstream assertions.
 All 178 exclusions in the confirmation queue have now been checked.
 An empty `--revisit confirm` selection exits nonzero as designed.
 
+### CSI resize recovery after a final error
+
+Kubernetes [distinguishes final CSI errors](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/csi/csi_client.go#L899-L920)
+from uncertain outcomes. After a [request change](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/util/operationexecutor/node_expander.go#L90-L98)
+another [final failure](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/util/operationexecutor/node_expander.go#L182-L199)
+can hand recovery back to the resizer. The 1191 regression failed locally
+before `b9ab2673`. The [worker and API](../../src/kube/agent/csi/expansion.rs)
+now record NodeResizeError on a final failure. With a changed request
+and a repeated final failure, NodeResizeInfeasible lets the external
+resizer reconsider the allocation. The worker never lowers it directly.
+Uncertain outcomes still retry. Upgrade the server before the worker
+to handle the new report. All 36 CSI agent tests passed.
+
+On Fedora the patched `cedd528a` build matched the native source tree
+of `b9ab2673` (`6b7612e0df59d3ff4d2febbcb524e494ba3d8fb7`).
+The crun fixture used helper `4d7777ef`, the unmodified v1.37.3 suite,
+seed 137003 and one worker. The first failure in each case preceded the
+smaller request by at least 1.89 seconds.
+
+- **1191 passed.** Two node calls returned PermissionDenied at 9Gi.
+  The second triggered NodeResizeInfeasible. Node expansion succeeded
+  at 5Gi without a controller expansion call.
+- **1194 passed.** Five controller calls returned PermissionDenied at
+  11Gi with ControllerResizeInProgress. Controller and node then
+  expanded to 4Gi.
+- **1195 passed.** Two controller calls returned InvalidArgument at
+  11Gi with ControllerResizeInfeasible. Both stages succeeded at 4Gi.
+
+Quota held until allocation changed. Each row shows the resource
+versions in the watches. The final charge covered one claim. PV and
+PVC capacities matched the allocation and resize conditions cleared.
+
+| ID | Smaller request | New allocation | Reduced quota | Final size |
+| --- | ---: | ---: | ---: | ---: |
+| 1191 | 354 | 358 | 359 | 5Gi |
+| 1194 | 768 | 771 | 772 | 4Gi |
+| 1195 | 1170 | 1171 | 1172 | 4Gi |
+
+All three consumers ran on lk1. Source, publication and container agreed
+on device and inode. Driver, Ginkgo, live checker and strict JUnit exited
+0 for each ID. Unpublish, unstage, detach, fixture cleanup and release
+of all 11 ports were verified. No guest OOM events occurred.
+Fedora `/var/tmp/lk-final.b7IZ5TDY/CONTENTS.sha256` covers 659 files.
+SHA-256 `5cf84e73d15512e18172bc84bd28b2753afeed5c326049f203844ed9b0a3e76a`.
+
 ### Checkpoint
 
-**1,371 litek8s candidates, 1,195 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
-Of 623 campaign passes, 113 overlap the 861 credited
+**1,374 litek8s candidates, 1,192 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
+Of 626 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 404 have new passes and 1,373 have scope decisions.
+1,777 cases, 407 have new passes and 1,370 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,063 | 125 | 1,188 |
-| Extended | 308 | 48 | 356 |
-| Planned subtotal | 1,371 | 173 | 1,544 |
+| Extended | 311 | 45 | 356 |
+| Planned subtotal | 1,374 | 170 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-Of 1,219 reopened cases, ten passed with the external proxy and fourteen
+Of 1,219 reopened cases, ten passed with the external proxy and seventeen
 with the CSI helper. Of 31 P0 failures, 24 remain under review. All 23
 previously open B18 cases now have verified bundled passes on `300eaf6d`.
 
-**Next batch.** Retry 1191 on the patched worker and check quota while
-the request differs from the allocation. Then verify 1194 and 1195.
+**Next batch.** Revisit 1215 and 1216. Verify claim and volume protection
+across restarts before allowing Pod deletion after unpublish. Recheck
+1192 and 1193 on the final build with the recovery fixes.

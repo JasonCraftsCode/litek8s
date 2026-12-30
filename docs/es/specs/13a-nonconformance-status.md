@@ -5988,25 +5988,75 @@ NFS y FlexVolume. No ejercita las comprobaciones de Kubernetes. Se han
 verificado las 178 exclusiones de la cola de confirmación. La selección
 vacía de `--revisit confirm` devuelve un código distinto de cero por diseño.
 
+### Recuperación de la ampliación CSI tras un error final
+
+Kubernetes [distingue los errores finales de CSI](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/csi/csi_client.go#L899-L920)
+de los resultados inciertos. Tras un [cambio de solicitud](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/util/operationexecutor/node_expander.go#L90-L98)
+otro [fallo final](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/util/operationexecutor/node_expander.go#L182-L199)
+puede devolver la recuperación al componente de ampliación. La prueba
+local de regresión de 1191 falló antes de `b9ab2673`. El [agente y la API](../../../src/kube/agent/csi/expansion.rs)
+ahora registran NodeResizeError tras un fallo final. Si cambia la
+solicitud y se repite el fallo final, NodeResizeInfeasible permite
+al componente externo reconsiderar la asignación. El agente nunca la
+reduce directamente. Los resultados inciertos se vuelven a intentar.
+Actualizar el servidor antes del agente para procesar el nuevo informe.
+Pasaron las 36 pruebas del agente CSI.
+
+En Fedora la compilación de `cedd528a` con el parche coincidió con el árbol
+de código nativo de `b9ab2673` (`6b7612e0df59d3ff4d2febbcb524e494ba3d8fb7`).
+El entorno crun utilizó el auxiliar `4d7777ef`, la batería v1.37.3 sin
+modificar, la semilla 137003 y un ejecutor. El primer fallo de cada caso
+precedió a la solicitud menor en al menos 1,89 segundos.
+
+- **1191 pasó.** Dos llamadas al nodo devolvieron PermissionDenied a 9Gi.
+  La segunda provocó NodeResizeInfeasible. La ampliación en el nodo
+  tuvo éxito a 5Gi sin una llamada de ampliación al controlador.
+- **1194 pasó.** Cinco llamadas al controlador devolvieron PermissionDenied
+  a 11Gi con ControllerResizeInProgress. El controlador y el nodo
+  ampliaron después a 4Gi.
+- **1195 pasó.** Dos llamadas al controlador devolvieron InvalidArgument
+  a 11Gi con ControllerResizeInfeasible. Ambas etapas tuvieron éxito a 4Gi.
+
+La cuota se mantuvo hasta que cambió la asignación. Cada fila muestra
+las versiones de recurso observadas. El cargo final cubrió un PVC.
+Las capacidades de PV y PVC coincidieron con la asignación y se borraron
+las condiciones de ampliación.
+
+| ID | Solicitud menor | Nueva asignación | Cuota reducida | Tamaño final |
+| --- | ---: | ---: | ---: | ---: |
+| 1191 | 354 | 358 | 359 | 5Gi |
+| 1194 | 768 | 771 | 772 | 4Gi |
+| 1195 | 1170 | 1171 | 1172 | 4Gi |
+
+Los tres consumidores se ejecutaron en lk1. Coincidieron dispositivo
+e inodo en origen, publicación y contenedor. El controlador de pruebas,
+Ginkgo, la verificación en vivo y JUnit estricto devolvieron 0 para cada
+ID. Se verificaron la retirada de la publicación, el desmontaje, la
+desconexión, la limpieza y la liberación de los 11 puertos. No hubo
+eventos OOM en las máquinas virtuales.
+En Fedora `/var/tmp/lk-final.b7IZ5TDY/CONTENTS.sha256` abarca 659 archivos.
+SHA-256 `5cf84e73d15512e18172bc84bd28b2753afeed5c326049f203844ed9b0a3e76a`.
+
 ### Punto de control
 
-**1.371 candidatos de litek8s, 1.195 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
-De los 623 éxitos de la campaña, 113 coinciden con los 861
+**1.374 candidatos de litek8s, 1.192 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+De los 626 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 404 tienen éxitos nuevos y 1.373 una decisión de alcance.
+casos iniciales, 407 tienen éxitos nuevos y 1.370 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.063 | 125 | 1.188 |
-| Ampliada | 308 | 48 | 356 |
-| Subtotal planificado | 1.371 | 173 | 1.544 |
+| Ampliada | 311 | 45 | 356 |
+| Subtotal planificado | 1.374 | 170 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
 De los 1.219 casos reabiertos, diez pasaron con el proxy externo y
-catorce con el auxiliar CSI. Siguen en revisión 24 de los 31 fallos P0.
+diecisiete con el auxiliar CSI. Siguen en revisión 24 de los 31 fallos P0.
 Los 23 casos B18 previamente abiertos cuentan ahora con éxitos
 integrados verificados en `300eaf6d`.
 
-**Siguiente lote.** Reintentar 1191 con la corrección y comprobar la cuota mientras
-la solicitud difiera de la asignación. Después verificar 1194 y 1195.
+**Siguiente lote.** Revisar 1215 y 1216. Verificar la protección del PVC y el PV
+tras reinicios antes de permitir el borrado del Pod tras retirar la publicación.
+Volver a comprobar 1192 y 1193 en la compilación final con las correcciones.
