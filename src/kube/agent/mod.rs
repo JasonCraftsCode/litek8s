@@ -42,6 +42,7 @@ pub mod overlay;
 mod pod;
 mod podcert;
 mod pressure;
+mod selinux;
 mod shared_starts;
 #[cfg(test)]
 mod podcert_e2e;

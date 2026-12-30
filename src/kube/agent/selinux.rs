@@ -1,0 +1,319 @@
+//! Container policy defaults and Pod-lifetime MCS reservations.
+//! The node owns one runtime store. Reserve before publishing any volumes,
+//! and release with the UID directory only after runtime cleanup.
+use std::{collections::BTreeSet, fs, io::Write, path::Path, sync::OnceLock};
+
+use anyhow::{Context, Result, bail, ensure};
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Labels {
+    pub process: String,
+    pub file: String,
+}
+
+fn containers(pod: &Value) -> impl Iterator<Item = &Value> {
+    ["initContainers", "containers", "ephemeralContainers"]
+        .into_iter()
+        .flat_map(|field| pod["spec"][field].as_array().into_iter().flatten())
+}
+
+fn options<'a>(pod: &'a Value, container: &'a Value) -> &'a Value {
+    container
+        .pointer("/securityContext/seLinuxOptions")
+        .filter(|v| !v.is_null())
+        .unwrap_or(&pod["spec"]["securityContext"]["seLinuxOptions"])
+}
+
+fn fields(options: &Value) -> Result<[&str; 4]> {
+    ensure!(
+        options.is_null() || options.is_object(),
+        "invalid seLinuxOptions"
+    );
+    let mut fields = [""; 4];
+    for (i, key) in ["user", "role", "type", "level"].iter().enumerate() {
+        if options[key].is_null() {
+            continue;
+        }
+        let value = options[key]
+            .as_str()
+            .context("SELinux context fields must be strings")?;
+        // These values also enter a quoted mount option. Never allow an
+        // extra context field, quote, escape, or option to be injected.
+        ensure!(
+            value.bytes().all(|c| c.is_ascii_alphanumeric()
+                || c == b'_'
+                || (i == 3 && b":,.-".contains(&c))),
+            "invalid SELinux {key}"
+        );
+        fields[i] = value;
+    }
+    Ok(fields)
+}
+
+impl Labels {
+    fn defaults(text: &str) -> Result<Self> {
+        let read = |key: &str| -> Result<String> {
+            let label = text
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .find(|(name, _)| name.trim() == key)
+                .context("missing container SELinux policy label")?
+                .1
+                .trim()
+                .trim_matches('"');
+            ensure!(
+                label.splitn(4, ':').filter(|s| !s.is_empty()).count() == 4,
+                "invalid SELinux container policy"
+            );
+            Ok(label.into())
+        };
+        Ok(Self {
+            process: read("process")?,
+            file: read("file")?,
+        })
+    }
+
+    fn resolve(&self, opts: &Value, level: &str) -> Result<Self> {
+        let [user, role, ty, requested] = fields(opts)?;
+        let level = if requested.is_empty() {
+            level
+        } else {
+            requested
+        };
+        let replace = |default: &str, overrides: [&str; 4]| {
+            default
+                .splitn(4, ':')
+                .zip(overrides)
+                .map(|(d, v)| if v.is_empty() { d } else { v })
+                .collect::<Vec<_>>()
+                .join(":")
+        };
+        // OpenContainers InitLabels changes only user and level on files.
+        Ok(Self {
+            process: replace(&self.process, [user, role, ty, level]),
+            file: replace(&self.file, [user, "", "", level]),
+        })
+    }
+
+    fn check(&self) -> Result<()> {
+        for label in [&self.process, &self.file] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open("/sys/fs/selinux/context")?
+                .write_all(label.as_bytes())
+                .with_context(|| format!("SELinux policy rejected {label:?}"))?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn enabled() -> bool {
+    static ACTIVE: OnceLock<bool> = OnceLock::new();
+    *ACTIVE
+        .get_or_init(|| cfg!(target_os = "linux") && Path::new("/sys/fs/selinux/enforce").exists())
+}
+
+fn policy() -> Result<&'static Labels> {
+    static POLICY: OnceLock<Labels> = OnceLock::new();
+    ensure!(
+        enabled() && fs::read_to_string("/sys/fs/selinux/enforce")?.trim() == "1",
+        "SELinux is not enforcing"
+    );
+    if let Some(policy) = POLICY.get() {
+        return Ok(policy);
+    }
+    let config = fs::read_to_string("/etc/selinux/config")?;
+    let name = config
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(key, _)| key.trim() == "SELINUXTYPE")
+        .context("missing SELINUXTYPE")?
+        .1
+        .trim();
+    ensure!(
+        name.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)),
+        "invalid SELINUXTYPE"
+    );
+    let path = format!("/etc/selinux/{name}/contexts/lxc_contexts");
+    let source = [
+        "/etc/containers/selinux/contexts",
+        "/usr/share/containers/selinux/contexts",
+        &path,
+    ]
+    .into_iter()
+    .find(|p| Path::new(p).is_file())
+    .context("install container-selinux policy")?;
+    let labels = Labels::defaults(&fs::read_to_string(source)?)?;
+    labels.check()?;
+    Ok(POLICY.get_or_init(|| labels))
+}
+
+pub(super) fn validate(pod: &Value, supported: bool) -> Result<()> {
+    let policy = &pod["spec"]["securityContext"]["seLinuxChangePolicy"];
+    ensure!(
+        policy.is_null() || policy == "Recursive" || policy == "MountOption",
+        "invalid seLinuxChangePolicy"
+    );
+    for c in std::iter::once(&Value::Null).chain(containers(pod)) {
+        let opts = options(pod, c);
+        if !opts.is_null() {
+            ensure!(
+                supported && enabled(),
+                "seLinuxOptions requires an SELinux-enabled Linux runtime"
+            );
+            fields(opts)?;
+            ensure!(
+                c["securityContext"]["privileged"] != true,
+                "privileged containers cannot enforce seLinuxOptions"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+struct Reservation {
+    level: String,
+    explicit: BTreeSet<String>,
+}
+
+fn reserve(dir: &Path, pod: &Value) -> Result<String> {
+    const RECORD: &str = ".selinux.json";
+    fs::create_dir_all(dir)?;
+    let parent = dir.parent().context("missing Pod directory")?;
+    let lock = fs::File::open(parent)?;
+    lock.lock()?;
+    let read = |path: &Path| -> Result<Option<Reservation>> {
+        match fs::read(path.join(RECORD)) {
+            Ok(data) => Ok(Some(
+                serde_json::from_slice(&data).context("invalid MCS reservation")?,
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    };
+    let mut explicit = BTreeSet::new();
+    for container in std::iter::once(&Value::Null).chain(containers(pod)) {
+        let level = fields(options(pod, container))?[3];
+        if !level.is_empty() {
+            explicit.insert(level.to_owned());
+        }
+    }
+    let level = if let Some(previous) = read(dir)? {
+        if previous.explicit == explicit {
+            return Ok(previous.level);
+        }
+        previous.level
+    } else {
+        let mut used = explicit.clone();
+        for entry in fs::read_dir(parent)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && let Some(other) = read(&entry.path())?
+            {
+                used.extend(other.explicit);
+                used.insert(other.level);
+            }
+        }
+        allocate(&used)?
+    };
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(
+        &mut tmp,
+        &Reservation {
+            level: level.clone(),
+            explicit,
+        },
+    )?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(dir.join(RECORD))?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(level)
+}
+
+fn allocate(used: &BTreeSet<String>) -> Result<String> {
+    // The standard container policy reserves two distinct categories
+    // from c0..c1023. Never reuse a live pair on random collision.
+    for _ in 0..4096 {
+        let a = OsRng.next_u32() % 1024;
+        let b = OsRng.next_u32() % 1024;
+        if a != b {
+            let level = format!("s0:c{},c{}", a.min(b), a.max(b));
+            if !used.contains(&level) {
+                return Ok(level);
+            }
+        }
+    }
+    bail!("cannot allocate a free SELinux MCS category pair")
+}
+
+pub(super) fn labels(
+    pod: &Value,
+    container: &Value,
+    dir: &Path,
+    native: bool,
+) -> Result<Option<Labels>> {
+    if !native || !enabled() || container["securityContext"]["privileged"] == true {
+        return Ok(None);
+    }
+    let label = policy()?.resolve(options(pod, container), &reserve(dir, pod)?)?;
+    label.check()?;
+    Ok(Some(label))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn selinux_policy_inherits_or_replaces_whole_context() -> Result<()> {
+        let defaults = Labels::defaults(
+            "process = \"system_u:system_r:container_t:s0\"\nfile=\"system_u:object_r:container_file_t:s0\"",
+        )?;
+        let pod = json!({"spec":{"securityContext":{"seLinuxOptions":{"user":"user_u","role":"r","type":"test_t","level":"s0:c1,c3"}},
+            "containers":[{}],"initContainers":[{"securityContext":{"seLinuxOptions":{"type":"init_t"}}}],
+            "ephemeralContainers":[{"securityContext":{"seLinuxOptions":{"level":"s0:c2,c4"}}}] }});
+        let resolved = containers(&pod)
+            .map(|c| defaults.resolve(options(&pod, c), "s0:c5,c6"))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(resolved[0].process, "system_u:system_r:init_t:s0:c5,c6");
+        assert_eq!(resolved[1].process, "user_u:r:test_t:s0:c1,c3");
+        assert_eq!(
+            resolved[1].file,
+            "user_u:object_r:container_file_t:s0:c1,c3"
+        );
+        assert_eq!(
+            resolved[2].file,
+            "system_u:object_r:container_file_t:s0:c2,c4"
+        );
+        assert!(validate(&pod, false).is_err());
+        for bad in [
+            json!({"level":"s0\",rw"}),
+            json!({"type":"t:s0"}),
+            json!({"user":42}),
+        ] {
+            assert!(defaults.resolve(&bad, "s0").is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selinux_reservations_survive_reconstruction_and_reject_corruption() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let pod = json!({"spec":{"containers":[{}]}});
+        let a = root.path().join("a");
+        let level = reserve(&a, &pod)?;
+        assert_eq!(reserve(&a, &pod)?, level);
+        assert_ne!(reserve(&root.path().join("b"), &pod)?, level);
+        fs::write(a.join(".selinux.json"), "broken")?;
+        assert!(reserve(&root.path().join("c"), &pod).is_err());
+        fs::remove_dir_all(a)?;
+        reserve(&root.path().join("c"), &pod)?;
+        Ok(())
+    }
+}
