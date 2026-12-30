@@ -4,7 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Write,
+    io::{Read, Write},
     path::Path,
     sync::OnceLock,
 };
@@ -104,16 +104,32 @@ impl Labels {
         })
     }
 
-    fn check(&self) -> Result<()> {
-        for label in [&self.process, &self.file] {
-            fs::OpenOptions::new()
-                .write(true)
-                .open("/sys/fs/selinux/context")?
-                .write_all(label.as_bytes())
-                .with_context(|| format!("SELinux policy rejected {label:?}"))?;
-        }
+    fn check(&mut self) -> Result<()> {
+        self.process = canonical(&self.process)?;
+        self.file = canonical(&self.file)?;
         Ok(())
     }
+}
+
+// selinuxfs returns the policy's canonical context on the same descriptor.
+// For example, c1,c0 and c0.c1 both name the pair c0,c1. Compare and
+// reserve the same representation as security.selinux on the mounted inode.
+fn canonical(label: &str) -> Result<String> {
+    let mut context = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/sys/fs/selinux/context")?;
+    context
+        .write_all(label.as_bytes())
+        .with_context(|| format!("SELinux policy rejected {label:?}"))?;
+    let mut checked = String::new();
+    context.read_to_string(&mut checked)?;
+    let checked = checked.trim_end_matches('\0');
+    ensure!(
+        checked.splitn(4, ':').count() == 4,
+        "invalid response from SELinux policy"
+    );
+    Ok(checked.into())
 }
 
 pub(super) fn enabled() -> bool {
@@ -153,7 +169,7 @@ fn policy() -> Result<&'static Labels> {
     .into_iter()
     .find(|p| Path::new(p).is_file())
     .context("install container-selinux policy")?;
-    let labels = Labels::defaults(&fs::read_to_string(source)?)?;
+    let mut labels = Labels::defaults(&fs::read_to_string(source)?)?;
     labels.check()?;
     Ok(POLICY.get_or_init(|| labels))
 }
@@ -190,6 +206,24 @@ struct Reservation {
 }
 
 fn reserve(dir: &Path, pod: &Value) -> Result<String> {
+    let mut explicit = BTreeSet::new();
+    for c in std::iter::once(&Value::Null).chain(containers(pod)) {
+        let opts = options(pod, c);
+        if !fields(opts)?[3].is_empty() {
+            let checked = canonical(&policy()?.resolve(opts, "")?.file)?;
+            explicit.insert(
+                checked
+                    .splitn(4, ':')
+                    .nth(3)
+                    .context("missing MCS level")?
+                    .to_owned(),
+            );
+        }
+    }
+    reserve_levels(dir, explicit)
+}
+
+fn reserve_levels(dir: &Path, explicit: BTreeSet<String>) -> Result<String> {
     const RECORD: &str = ".selinux.json";
     fs::create_dir_all(dir)?;
     let parent = dir.parent().context("missing Pod directory")?;
@@ -217,30 +251,32 @@ fn reserve(dir: &Path, pod: &Value) -> Result<String> {
             Err(e) => Err(e.into()),
         }
     };
-    let mut explicit = BTreeSet::new();
-    for container in std::iter::once(&Value::Null).chain(containers(pod)) {
-        let level = fields(options(pod, container))?[3];
-        if !level.is_empty() {
-            explicit.insert(level.to_owned());
+    let previous = read(dir)?;
+    if let Some(record) = &previous
+        && record.explicit == explicit
+    {
+        return Ok(record.level.clone());
+    }
+    let mut used = explicit.clone();
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        if entry.path() != dir
+            && entry.file_type()?.is_dir()
+            && let Some(other) = read(&entry.path())?
+        {
+            // Explicit levels may intentionally be shared. A runtime-assigned
+            // pair, however, is private even if requested later by name.
+            ensure!(
+                !explicit.contains(&other.level),
+                "requested MCS level is reserved by another Pod"
+            );
+            used.extend(other.explicit);
+            used.insert(other.level);
         }
     }
-    let level = if let Some(previous) = read(dir)? {
-        if previous.explicit == explicit {
-            return Ok(previous.level);
-        }
-        previous.level
-    } else {
-        let mut used = explicit.clone();
-        for entry in fs::read_dir(parent)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir()
-                && let Some(other) = read(&entry.path())?
-            {
-                used.extend(other.explicit);
-                used.insert(other.level);
-            }
-        }
-        allocate(&used)?
+    let level = match previous {
+        Some(record) => record.level,
+        None => allocate(&used)?,
     };
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     serde_json::to_writer(
@@ -507,6 +543,19 @@ mod tests {
         fs::remove_dir_all(&a)?;
         reserve_volume(&b, "1:9", "a")?;
         assert!(reserve_volume(&b, "1:8", "b").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn selinux_explicit_sharing_cannot_take_a_private_reservation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let shared = BTreeSet::from(["s0:c0,c1".to_owned()]);
+        let private = reserve_levels(&root.path().join("a"), shared.clone())?;
+        let b = root.path().join("b");
+        let another = reserve_levels(&b, shared.clone())?;
+        assert_ne!(private, another);
+        assert!(reserve_levels(&b, BTreeSet::from([private])).is_err());
+        assert_eq!(reserve_levels(&b, shared)?, another);
         Ok(())
     }
 
