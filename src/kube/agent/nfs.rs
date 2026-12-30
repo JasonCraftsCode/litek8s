@@ -52,11 +52,79 @@ fn mounted_at(table: &str, target: &Path) -> Result<Option<u64>> {
     Ok(id)
 }
 
+fn mount_device(table: &str, id: u64) -> Result<&str> {
+    let prefix = format!("{id} ");
+    table
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix)?.split_ascii_whitespace().nth(1))
+        .context("missing NFS mount device")
+}
+
 fn mount_table() -> Result<String> {
     Ok(String::from_utf8_lossy(&fs::read(MOUNTINFO)?).into_owned())
 }
 
+// NFS does not provide renameat2(RENAME_NOREPLACE). Create exactly one
+// component below the pinned directory and leave permission inheritance to
+// the server. The common resolver reopens from the root with openat2.
+fn mkdir(parent: &File, name: &std::ffi::OsStr, mode: libc::mode_t) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let name = CString::new(name.as_encoded_bytes())?;
+    // SAFETY: parent is the opened directory and name a single normal component.
+    if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), mode) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 impl Publication {
+    // Containerd needs a stable host path. Give it a bind of the opened
+    // inode, never the manifest's relative path. Hard NFS lookups can stall
+    // in the kernel, so limit concurrent lookups and keep the Pod lock in
+    // the lookup thread even when the caller times out or is cancelled.
+    pub(super) async fn pin(
+        &self,
+        container: &str,
+        index: usize,
+        relative: &str,
+    ) -> Result<PathBuf> {
+        static LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+        ensure!(registered::component(container), "invalid NFS container");
+        let dir = self.target.parent().context("missing NFS directory")?;
+        let lock = File::open(dir.parent().context("missing NFS Pod directory")?)?;
+        lock.try_lock().context("NFS Pod publication busy")?;
+        self.verify(&self.export)?;
+        let slots = dir.join("volume-subpaths").join(container);
+        csi::checked_dir(dir, &slots)?;
+        let target = slots.join(index.to_string());
+        let table = mount_table()?;
+        if let Some(id) = mounted_at(&table, &target)? {
+            ensure!(
+                mount_device(&table, id)? == mount_device(&table, self.mount)?,
+                "NFS subPath mount changed"
+            );
+        }
+        let source = self.target.clone();
+        let path = PathBuf::from(relative);
+        let read_only = self.read_only;
+        let permit = LOOKUPS.try_acquire().context("NFS subPath capacity busy")?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("nfs-subpath".into())
+            .spawn(move || {
+                let result = csi::pin_subpath(&source, &path, &target, read_only, mkdir);
+                drop(lock);
+                drop(permit);
+                let _ = tx.send(result.map(|()| target));
+            })?;
+        timeout(Duration::from_secs(20), rx)
+            .await
+            .context("NFS subPath timed out")??
+    }
+
     pub(super) fn verify(&self, export: &NfsExport) -> Result<()> {
         ensure!(
             export == &self.export
@@ -73,6 +141,10 @@ impl Intent {
     }
 
     fn check_mount(&self, mounts: &str, id: u64) -> Result<()> {
+        self.check_target(mounts, id, false)
+    }
+
+    fn check_target(&self, mounts: &str, id: u64, subpath: bool) -> Result<()> {
         let prefix = format!("{id} ");
         let line = mounts
             .lines()
@@ -80,7 +152,8 @@ impl Intent {
             .context("NFS mount is gone")?;
         let (left, right) = line.split_once(" - ").context("invalid NFS mountinfo")?;
         let mut fields = left.split_ascii_whitespace();
-        ensure!(fields.nth(3) == Some("/"), "unexpected NFS subtree");
+        let root = fields.nth(3).context("missing NFS root")?;
+        ensure!(subpath || root == "/", "unexpected NFS subtree");
         let flags = fields.nth(1).context("missing NFS mount flags")?;
         let has = |v| flags.split(',').any(|f| f == v);
         ensure!(
@@ -95,9 +168,18 @@ impl Intent {
         }
         let mut fields = right.split_ascii_whitespace();
         let version = &self.export.version;
+        let kind = fields.next();
+        let source = fields.next().context("missing NFS source")?;
+        let expected = self.source();
+        // Linux appends the pinned object's path to the displayed NFS
+        // source. Require a component boundary and the export's device.
         ensure!(
-            fields.next() == Some(if version == "3" { "nfs" } else { "nfs4" })
-                && fields.next() == Some(self.source().as_str()),
+            kind == Some(if version == "3" { "nfs" } else { "nfs4" })
+                && (source == expected
+                    || subpath
+                        && source
+                            .strip_prefix(expected.trim_end_matches('/'))
+                            .is_some_and(|suffix| suffix.starts_with('/'))),
             "NFS source changed"
         );
         let options = fields.next().context("missing NFS options")?;
@@ -297,21 +379,52 @@ pub(super) fn unpublish(pod: &Path) -> Result<()> {
     for entry in base.read_dir()? {
         let entry = entry?;
         ensure!(entry.file_type()?.is_dir(), "invalid NFS volume entry");
-        let dir = entry.path();
-        let target = dir.canonicalize()?.join("mount");
+        let dir = entry.path().canonicalize()?;
         let table = mount_table()?;
-        if let Some(id) = mounted_at(&table, &target)? {
-            let intent: Intent = serde_json::from_slice(&fs::read(dir.join("intent.json"))?)?;
-            intent.check_mount(&table, id)?;
-            let path = CString::new(target.as_os_str().as_encoded_bytes())?;
-            // SAFETY: the path is NUL-terminated. After container removal,
-            // detach only this UID's verified mount, without waiting for RPC.
-            if unsafe { libc::umount2(path.as_ptr(), libc::UMOUNT_NOFOLLOW | libc::MNT_DETACH) }
-                != 0
-            {
-                return Err(std::io::Error::last_os_error()).context("detach NFS volume");
+        let detach = |target: &Path, subpath| -> Result<()> {
+            if let Some(id) = mounted_at(&table, target)? {
+                let intent: Intent = serde_json::from_slice(&fs::read(dir.join("intent.json"))?)?;
+                if subpath {
+                    let root = mounted_at(&table, &dir.join("mount"))?
+                        .context("NFS subPath without an export")?;
+                    intent.check_mount(&table, root)?;
+                    ensure!(
+                        mount_device(&table, id)? == mount_device(&table, root)?,
+                        "foreign NFS bind"
+                    );
+                }
+                intent.check_target(&table, id, subpath)?;
+                let path = CString::new(target.as_os_str().as_encoded_bytes())?;
+                // SAFETY: the path is NUL-terminated. After container removal,
+                // detach only this UID's verified mount, without waiting for RPC.
+                if unsafe { libc::umount2(path.as_ptr(), libc::UMOUNT_NOFOLLOW | libc::MNT_DETACH) }
+                    != 0
+                {
+                    return Err(std::io::Error::last_os_error()).context("detach NFS volume");
+                }
+            }
+            Ok(())
+        };
+        // Enumerate the local slot parents only. Stat or canonicalize on a
+        // bind target would contact the server during an outage.
+        let slots = dir.join("volume-subpaths");
+        if slots.try_exists()? {
+            ensure!(
+                slots.symlink_metadata()?.is_dir(),
+                "invalid NFS subPath directory"
+            );
+            for container in slots.read_dir()? {
+                let container = container?;
+                ensure!(
+                    container.file_type()?.is_dir(),
+                    "invalid NFS subPath container"
+                );
+                for slot in container.path().read_dir()? {
+                    detach(&slot?.path(), true)?;
+                }
             }
         }
+        detach(&dir.join("mount"), false)?;
     }
     csi::ensure_unmounted_tree(&base)
 }
@@ -330,6 +443,15 @@ fn nfs_recovery_matches_export_protocol_mount_flags_and_identity() -> Result<()>
     };
     let table = "72 1 0:76 / /mnt rw,nodev,nosuid shared:12 - nfs4 10.0.0.2:/export/one rw,vers=4.0,proto=tcp";
     intent.check_mount(table, 72)?;
+    let child = table.replace("/one ", "/one/child ");
+    intent.check_target(&child, 72, true)?;
+    assert!(intent.check_mount(&child, 72).is_err());
+    assert!(
+        intent
+            .check_target(&table.replace("/one ", "/one-more "), 72, true)
+            .is_err()
+    );
+    assert_eq!(mount_device(table, 72)?, "0:76");
     assert!(intent.check_mount(table, 7).is_err());
     for (from, to) in [
         ("nodev", "dev"),
@@ -450,6 +572,25 @@ async fn native_nfs_publication_lifecycle() -> Result<()> {
                 .raw_os_error(),
             Some(libc::EROFS)
         );
+        let relative = leaf.to_str().unwrap();
+        let slot = ro.pin("reader", 0, relative).await?;
+        assert_eq!(fs::read_to_string(&slot)?, version);
+        assert_eq!(ro.pin("reader", 0, relative).await?, slot);
+        assert!(ro.pin("reader", 1, "../outside").await.is_err());
+        assert!(ro.pin("reader", 1, "missing-on-read-only").await.is_err());
+        let nested = format!("{relative}-dir");
+        let dir = rw.pin("writer", 0, &nested).await?;
+        assert!(dir.is_dir());
+        assert!(rw.pin("writer", 1, "/etc").await.is_err());
+        let link = rw.target.join(format!("{relative}-link"));
+        std::os::unix::fs::symlink("/etc", &link)?;
+        assert!(
+            rw.pin("writer", 1, link.file_name().unwrap().to_str().unwrap())
+                .await
+                .is_err()
+        );
+        fs::remove_file(link)?;
+        fs::remove_dir(rw.target.join(nested))?;
         let (handle, _) = file.keep()?;
         drop(handle);
         super::remove_pod_dir(&writer, false, true)?;
@@ -458,6 +599,9 @@ async fn native_nfs_publication_lifecycle() -> Result<()> {
         let again = mount(&writer, false).await?;
         assert_eq!(fs::read_to_string(again.target.join(&leaf))?, version);
         fs::remove_file(again.target.join(leaf))?;
+        // Deletion on the server can make a pinned inode stale. Teardown
+        // must work without trying to read or stat that inode again.
+        assert!(mounted_at(&mount_table()?, &slot)?.is_some());
         super::remove_pod_dir(&reader, false, true)?;
         super::remove_pod_dir(&writer, false, true)?;
         csi::ensure_unmounted_tree(&root)?;

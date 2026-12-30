@@ -17,18 +17,27 @@ use super::super::crun::sys::bind;
 // Mount namespaces can differ between threads in the same process.
 const MOUNTINFO: &str = "/proc/thread-self/mountinfo";
 
-pub(super) fn prepare(
+type MakeDirectory = fn(&File, &OsStr, libc::mode_t) -> io::Result<()>;
+
+pub(super) fn prepare(published: &Path, relative: &Path, target: &Path, read_only: bool) -> Result<()> {
+    prepare_with(published, relative, target, read_only, mkdir_with_mode)
+}
+
+// This is a Linux mount primitive. The caller owns the mount, publication
+// lock, slot identity and cleanup, independently of the CSI journal.
+pub(in crate::kube::agent) fn prepare_with(
     published: &Path,
     relative: &Path,
     target: &Path,
     read_only: bool,
+    mkdir: MakeDirectory,
 ) -> Result<()> {
     // Open first and keep one descriptor. A mount check of the pathname can
     // succeed, then the mount can disappear before open, and the path would
     // name the placeholder directory underneath.
     let (root, mount) = open_publish_root(published)?;
     let source =
-        open_subpath(&root, relative, read_only).context("resolve CSI subPath within volume")?;
+        open_with(&root, relative, read_only, mkdir).context("resolve subPath within volume")?;
     let current = publish_mount_id(&root, published)?;
     ensure!(current == mount, "CSI publish mount is missing");
     bind_subpath(&source, target, mount)
@@ -126,7 +135,12 @@ fn open_beneath(base: &File, relative: &Path, flags: i32) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd as i32) })
 }
 
+#[cfg(test)]
 fn open_subpath(base: &File, relative: &Path, read_only: bool) -> io::Result<File> {
+    open_with(base, relative, read_only, mkdir_with_mode)
+}
+
+fn open_with(base: &File, relative: &Path, read_only: bool, mkdir: MakeDirectory) -> io::Result<File> {
     match open_beneath(base, relative, libc::O_PATH) {
         Err(error) if error.kind() == io::ErrorKind::NotFound && !read_only => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -149,14 +163,14 @@ fn open_subpath(base: &File, relative: &Path, read_only: bool) -> io::Result<Fil
                 }
                 // SAFETY: the umask now belongs to this thread alone.
                 unsafe { libc::umask(0) };
-                create_subpath(base, relative)
+                create_subpath(base, relative, mkdir)
             })?
             .join()
             .map_err(|_| io::Error::other("CSI subPath directory creation panicked"))?
     })
 }
 
-fn create_subpath(base: &File, relative: &Path) -> io::Result<File> {
+fn create_subpath(base: &File, relative: &Path, mkdir: MakeDirectory) -> io::Result<File> {
     // Linux mkdirat inherits setgid from the parent. Supply the ordinary
     // mode and sticky bit without modifying any existing directory.
     let mode = directory_mode(base.metadata()?.mode());
@@ -178,7 +192,7 @@ fn create_subpath(base: &File, relative: &Path) -> io::Result<File> {
             }
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             Err(_) => {
-                mkdir_with_mode(&parent, name, mode)?;
+                mkdir(&parent, name, mode)?;
                 parent = open_beneath(base, &prefix, flags)?;
             }
         }

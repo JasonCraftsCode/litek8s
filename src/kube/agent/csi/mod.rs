@@ -9,6 +9,8 @@ mod stats;
 pub(super) mod server;
 #[cfg(target_os = "linux")]
 mod subpath;
+#[cfg(target_os = "linux")]
+pub(super) use subpath::prepare_with as pin_subpath;
 #[cfg(test)]
 mod block_tests;
 mod wire;

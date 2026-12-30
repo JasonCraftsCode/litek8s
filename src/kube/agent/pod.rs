@@ -3843,12 +3843,12 @@ impl<R: PodRuntime> Worker<R> {
                 #[cfg(target_os = "linux")]
                 Prepared::Nfs { publication, .. } => {
                     publication.verify(&publication.export).map_err(|e| e.to_string())?;
-                    let path = publication.target.to_str().ok_or("non-UTF8 NFS mount")?.to_owned();
-                    if sub.is_empty() {
-                        MountSource::Bind(path)
+                    let path = if sub.is_empty() {
+                        publication.target.clone()
                     } else {
-                        MountSource::HostPath { path, subpath: Some(sub), create_dir: false }
-                    }
+                        publication.pin(&c.name, index, &sub).await.map_err(|e| subpath_error(&e))?
+                    };
+                    MountSource::Bind(path.to_str().ok_or("non-UTF8 NFS mount")?.to_owned())
                 }
                 #[cfg(target_os = "linux")]
                 Prepared::Device { publication, .. } => {
