@@ -2,12 +2,15 @@
 //! The node owns one runtime store. Reserve before publishing any volumes,
 //! and release with the UID directory only after runtime cleanup.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fs,
     io::{Read, Write},
     path::Path,
     sync::OnceLock,
 };
+
+#[cfg(any(test, target_os = "linux"))]
+use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail, ensure};
 use rand_core::{OsRng, RngCore};

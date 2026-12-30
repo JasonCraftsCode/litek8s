@@ -739,6 +739,10 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         }
         // A named PV determines the backing even if its class has changed.
         let class = if pv.is_none() { super::csi::class(api, &pvc) } else { None };
+        if pv.as_ref().is_some_and(|v| matches!(local_volume::backing(v),
+            Some(local_volume::Backing::Nfs(_) | local_volume::Backing::Iscsi(_)))) {
+            exclusive_claims.insert(claim_name.clone(), util::uid(&pvc));
+        }
         if api.integrations().enable_csi {
             let external = pv.as_ref().is_some_and(|pv| !super::csi::driver(pv).is_empty())
                 || class.as_ref().is_some_and(super::csi::external_class);

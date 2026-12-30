@@ -15,12 +15,15 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::{crun, csi, registered, runtime::FilesystemGroup, selinux, volume_group};
+use crate::kube::controllers::local_volume::IscsiTarget;
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Device {
     path: PathBuf,
     uuid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    iscsi: Option<IscsiTarget>,
 }
 
 fn check_ext4(file: &File, uuid: &str) -> Result<()> {
@@ -66,6 +69,58 @@ impl Device {
     }
 }
 
+// Verify the kernel's active session and SCSI address, even when the same
+// device node and filesystem UUID are reused by another target.
+fn verify_session(sys: &Path, rdev: u64, target: &IscsiTarget) -> Result<()> {
+    let dev = format!("{}:{}", libc::major(rdev), libc::minor(rdev));
+    let scsi = sys
+        .join("dev/block")
+        .join(dev)
+        .join("device")
+        .canonicalize()?;
+    let address = scsi
+        .file_name()
+        .and_then(|v| v.to_str())
+        .context("invalid SCSI device")?;
+    let fields: Vec<u32> = address
+        .split(':')
+        .map(str::parse)
+        .collect::<Result<_, _>>()?;
+    ensure!(
+        fields.len() == 4 && fields[3] == u32::from(target.lun),
+        "wrong iSCSI LUN"
+    );
+    let session = scsi
+        .ancestors()
+        .filter_map(|p| {
+            p.file_name()?
+                .to_str()?
+                .strip_prefix("session")?
+                .parse::<u32>()
+                .ok()
+        })
+        .next()
+        .context("device is not attached over iSCSI")?;
+    let class = sys.join("class");
+    let name =
+        fs::read_to_string(class.join(format!("iscsi_session/session{session}/targetname")))?;
+    let connection = class.join(format!("iscsi_connection/connection{session}:0"));
+    let address = fs::read_to_string(connection.join("address"))?;
+    let port = fs::read_to_string(connection.join("port"))?;
+    ensure!(
+        name.trim() == target.iqn
+            && address.trim() == target.target_portal.ip().to_string()
+            && port.trim().parse::<u16>()? == target.target_portal.port(),
+        "unexpected iSCSI session"
+    );
+    Ok(())
+}
+
+pub(super) enum Source {
+    Local(PathBuf),
+    Iscsi(IscsiTarget),
+}
+
 fn fd_path(file: &File) -> String {
     format!("/proc/self/fd/{}", file.as_raw_fd())
 }
@@ -86,6 +141,7 @@ pub(crate) struct Publication {
     mount: u64,
     rdev: u64,
     uuid: String,
+    pub(super) iscsi: Option<IscsiTarget>,
 }
 
 impl Publication {
@@ -96,6 +152,9 @@ impl Publication {
                 && current.symlink_metadata()?.rdev() == self.rdev,
             "local device changed"
         );
+        if let Some(target) = &self.iscsi {
+            verify_session(Path::new("/sys"), self.rdev, target)?;
+        }
         let root = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -170,14 +229,22 @@ pub(super) fn publish(
     pod: &Path,
     name: &str,
     pv_uid: &str,
-    path: &Path,
+    source: Source,
     context: String,
     read_only: bool,
     group: Option<FilesystemGroup>,
 ) -> Result<Publication> {
     let (_lock, device): (_, Device) = registered::load(pod, "local-devices", name, pv_uid)?;
+    let path = match &source {
+        Source::Local(path) if device.iscsi.is_none() => path,
+        Source::Iscsi(target) if device.iscsi.as_ref() == Some(target) => &device.path,
+        _ => anyhow::bail!("PV does not match registered device transport"),
+    };
     let file = device.open(path)?;
     let rdev = file.metadata()?.rdev();
+    if let Some(target) = &device.iscsi {
+        verify_session(Path::new("/sys"), rdev, target)?;
+    }
     let intent = Intent {
         pv_uid: pv_uid.into(),
         device,
@@ -218,6 +285,7 @@ pub(super) fn publish(
     Ok(Publication {
         source: intent.device.path,
         uuid: intent.device.uuid,
+        iscsi: intent.device.iscsi,
         rdev,
         target,
         mount,
@@ -249,6 +317,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn iscsi_recovery_checks_the_live_transport_and_lun() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir()?;
+        let sys = tmp.path();
+        let device = sys.join("dev/block/8:0");
+        let scsi = sys.join("devices/session5/target7:0:0/7:0:0:1");
+        let session = sys.join("class/iscsi_session/session5");
+        let connection = sys.join("class/iscsi_connection/connection5:0");
+        for dir in [&device, &scsi, &session, &connection] {
+            fs::create_dir_all(dir)?;
+        }
+        symlink(&scsi, device.join("device"))?;
+        fs::write(session.join("targetname"), "iqn.2026-01.example:disk\n")?;
+        fs::write(connection.join("address"), "10.10.0.4\n")?;
+        fs::write(connection.join("port"), "3260\n")?;
+        let target = IscsiTarget {
+            target_portal: "10.10.0.4:3260".parse()?,
+            iqn: "iqn.2026-01.example:disk".into(),
+            lun: 1,
+            read_only: false,
+        };
+        let dev = libc::makedev(8, 0);
+        verify_session(sys, dev, &target)?;
+        assert!(
+            verify_session(
+                sys,
+                dev,
+                &IscsiTarget {
+                    lun: 0,
+                    ..target.clone()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            verify_session(
+                sys,
+                dev,
+                &IscsiTarget {
+                    iqn: "iqn.2026-01.example:other".into(),
+                    ..target.clone()
+                }
+            )
+            .is_err()
+        );
+        fs::write(connection.join("address"), "10.10.0.5")?;
+        assert!(verify_session(sys, dev, &target).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn local_device_registration_checks_exact_superblock_identity() -> Result<()> {
         let file = tempfile::tempfile()?;
         let uuid = "11223344-5566-7788-99aa-bbccddeeff00";
@@ -267,6 +386,7 @@ mod tests {
         let dev = Device {
             path: "/dev/null".into(),
             uuid: String::new(),
+            iscsi: None,
         };
         assert!(
             dev.open(Path::new("/dev/other"))

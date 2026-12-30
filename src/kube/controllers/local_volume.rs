@@ -219,14 +219,55 @@ fn nfs_export(pv: &Value) -> Option<NfsExport> {
     })
 }
 
+// Pre-attached, single-path iSCSI. Neither binding nor scheduling can
+// authorize discovery, login, formatting or logout on a worker.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct IscsiTarget {
+    pub target_portal: std::net::SocketAddrV4,
+    pub iqn: String,
+    // The v1 protobuf representation omits LUN zero.
+    #[serde(default)]
+    pub lun: u16,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+fn iscsi_target(pv: &Value) -> Option<IscsiTarget> {
+    let mut source = pv.pointer("/spec/iscsi")?.as_object()?.clone();
+    let spec = &pv["spec"];
+    if !filesystem(pv)
+        || source_fields(pv).count() != 1
+        || spec["accessModes"] != json!(["ReadWriteOncePod"])
+        || !spec["volumeAttributesClassName"].is_null()
+        || !provisioner(pv).is_empty()
+        || !matches!(s(pv, "/spec/persistentVolumeReclaimPolicy"), "" | "Retain")
+        || !spec["mountOptions"].is_null() && !spec["mountOptions"].as_array().is_some_and(Vec::is_empty)
+        || pv.pointer("/metadata/annotations/volume.beta.kubernetes.io~1mount-options").is_some()
+        || source.remove("fsType").is_some_and(|v| v != "" && v != "ext4")
+        || source.remove("iscsiInterface").is_some_and(|v| v != "" && v != "default")
+    {
+        return None;
+    }
+    let target: IscsiTarget = serde_json::from_value(Value::Object(source)).ok()?;
+    let ip = target.target_portal.ip();
+    (target.iqn.starts_with("iqn.")
+        && target.iqn.len() <= 223
+        && target.iqn.bytes().all(|c| c.is_ascii_alphanumeric() || b".:-".contains(&c))
+        && target.target_portal.port() != 0
+        && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast())
+        .then_some(target)
+}
+
 fn handles_binding(pv: &Value) -> bool {
-    is_local(pv) || nfs_export(pv).is_some()
+    is_local(pv) || nfs_export(pv).is_some() || iscsi_target(pv).is_some()
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Backing<'a> {
     Managed(&'a str),
     Nfs(NfsExport),
+    Iscsi(IscsiTarget),
     LegacyRuntime,
     UnselectedLocal,
     Path {
@@ -265,6 +306,9 @@ pub(crate) fn backing(pv: &Value) -> Option<Backing<'_>> {
     }
     if let Some(export) = nfs_export(pv) {
         return Some(Backing::Nfs(export));
+    }
+    if let Some(target) = iscsi_target(pv) {
+        return Some(Backing::Iscsi(target));
     }
     checked_source(pv)
 }
@@ -382,7 +426,7 @@ impl Backing<'_> {
                 *owner == s(node, "/metadata/name")
                     && *owner == s(node, "/metadata/labels/kubernetes.io~1hostname")
             }
-            Backing::Path { .. } | Backing::Nfs(_) | Backing::LegacyRuntime | Backing::UnselectedLocal => {
+            Backing::Path { .. } | Backing::Nfs(_) | Backing::Iscsi(_) | Backing::LegacyRuntime | Backing::UnselectedLocal => {
                 super::scheduler::volume_fits_node(pv, node)
             }
         }
@@ -697,9 +741,8 @@ pub(super) fn available_static_volume(pv: &Value) -> bool {
         .is_empty()
         && pv["spec"]["volumeAttributesClassName"].is_null()
         && provisioner(pv).is_empty()
-        && is_local(pv)
         && !util::is_deleting(pv)
-        && matches!(backing(pv), Some(Backing::Path { .. }))
+        && (is_local(pv) && matches!(backing(pv), Some(Backing::Path { .. })) || iscsi_target(pv).is_some())
 }
 
 fn static_selector(claim: &Value) -> Option<crate::kube::selector::LabelSelector> {
@@ -1203,7 +1246,7 @@ fn volume_phase(api: &ApiState, mut pv: Value, phase: &str) -> Result<Value, Api
 pub(super) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requeue, ApiError> {
     let Some(mut pv) = api
         .get_object("", "persistentvolumes", "", name)
-        .filter(|pv| (has_local_source(pv) && pv.pointer("/spec/csi").is_none_or(Value::is_null)) || (pv["spec"]["nfs"].is_object() && source_fields(pv).count() == 1))
+        .filter(|pv| (has_local_source(pv) && pv.pointer("/spec/csi").is_none_or(Value::is_null)) || ((pv["spec"]["nfs"].is_object() || pv["spec"]["iscsi"].is_object()) && source_fields(pv).count() == 1))
     else {
         return Ok(None);
     };
@@ -1419,6 +1462,34 @@ mod tests {
     fn get_claim(api: &ApiState) -> Value {
         api.get_object("", "persistentvolumeclaims", "default", "data")
             .unwrap()
+    }
+
+    #[test]
+    fn iscsi_static_binding_requires_a_supported_single_lun_source() {
+        let api = open(None);
+        api.create_object("", "persistentvolumeclaims", Some("default"), json!({
+            "metadata": {"name":"data"},
+            "spec": {"accessModes":["ReadWriteOncePod"], "storageClassName":"disk",
+                     "resources":{"requests":{"storage":"1Gi"}}}
+        })).unwrap();
+        let pv = api.create_object("", "persistentvolumes", None, json!({
+            "metadata": {"name":"disk"},
+            "spec":{"accessModes":["ReadWriteOncePod"], "capacity":{"storage":"1Gi"},
+                    "storageClassName":"disk", "persistentVolumeReclaimPolicy":"Retain",
+                    "iscsi":{"targetPortal":"10.0.0.2:3260","iqn":"iqn.2026-01.example:disk"}}
+        })).unwrap();
+        reconcile_volume(&api,"disk").unwrap();
+        reconcile_claim(&api,"default","data").unwrap();
+        assert!(mountable(&get_pv(&api,"disk"), &get_claim(&api)));
+        for (key,value) in [
+            ("lun",json!(-1)), ("fsType",json!("xfs")), ("targetPortal",json!("server:3260")),
+            ("iqn",json!("iqn.invalid/../other")), ("portals",json!(["10.0.0.3:3260"])),
+            ("secretRef",json!({"name":"chap"})), ("chapAuthSession",json!(true))
+        ] {
+            let mut invalid = pv.clone();
+            invalid["spec"]["iscsi"][key] = value;
+            assert!(backing(&invalid).is_none(),"{key}");
+        }
     }
 
     #[test]

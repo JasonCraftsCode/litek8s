@@ -630,10 +630,13 @@ impl<R: PodRuntime> Agent<R> {
         let source = local_mount_source(&pv, &pvc, &node)?;
         match (prepared, source) {
             #[cfg(target_os = "linux")]
+            (Prepared::Device { publication, .. }, Backing::Iscsi(target)) if publication.iscsi.as_ref()==Some(&target) =>
+                publication.verify(&publication.source).map_err(|e| e.to_string()),
+            #[cfg(target_os = "linux")]
             (Prepared::Nfs { publication, .. }, Backing::Nfs(export)) =>
                 publication.verify(&export).map_err(|e| e.to_string()),
             #[cfg(target_os = "linux")]
-            (Prepared::Device { publication, .. }, Backing::Path { path, .. }) if pv["spec"]["local"].is_object() =>
+            (Prepared::Device { publication, .. }, Backing::Path { path, .. }) if pv["spec"]["local"].is_object() && publication.iscsi.is_none() =>
                 publication.verify(Path::new(path)).map_err(|e| e.to_string()),
             (Prepared::Named { .. }, Backing::Managed(_)) => Ok(()),
             (Prepared::Named { volume, .. }, Backing::LegacyRuntime) => {
@@ -818,7 +821,40 @@ impl<R: PodRuntime> Agent<R> {
             return Ok(prepared);
         }
         let volume_node = self.current_volume_node().await?;
-        let (prepared, data) = match local_mount_source(&pv_obj, &pvc, &volume_node)? {
+        let backing = local_mount_source(&pv_obj, &pvc, &volume_node)?;
+        #[cfg(target_os = "linux")]
+        if matches!(self.runtime().scheme(), "crun" | "containerd") && super::selinux::enabled() {
+            let device = match &backing {
+                Backing::Iscsi(target) if csi::read_write_once_pod(&pvc) => {
+                    binding.read_only |= target.read_only;
+                    Some(super::local_device::Source::Iscsi(target.clone()))
+                }
+                Backing::Path { path, .. } if pv_obj["spec"]["local"].is_object()
+                    && std::fs::symlink_metadata(path).is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_block_device(&m.file_type())) =>
+                    Some(super::local_device::Source::Local(PathBuf::from(path))),
+                _ => None,
+            };
+            if let Some(device) = device {
+                let name = s(volume, "/name").to_owned();
+                let dir = self.config().root_dir.join("pods").join(uid);
+                let label = super::selinux::volume_label(pod, &dir, &name, false)
+                    .map_err(|e| e.to_string())?.ok_or("registered device requires a container file label")?;
+                if pod["spec"]["securityContext"]["seLinuxChangePolicy"] == "Recursive" {
+                    return Err("registered devices require SELinux mount labeling".into());
+                }
+                let read_only = binding.read_only;
+                let group = filesystem_group(pod, read_only)?;
+                let pv_uid = binding.pv_uid.clone();
+                let publication = tokio::task::spawn_blocking(move ||
+                    super::local_device::publish(&dir, &name, &pv_uid, device, label, read_only, group))
+                    .await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?;
+                self.track_claim(uid, crate::obs::node::ClaimRef { namespace: ns.to_string(), claim: claim.to_string(),
+                    path: publication.target.clone(), capacity: capacity.map(|c| c as u64), usage: None, block: false });
+                return Ok(Prepared::Device { publication, claim: binding });
+            }
+        }
+        let (prepared, data) = match backing {
+            Backing::Iscsi(_) => return Err("registered iSCSI requires a dedicated RWOP device on an SELinux worker".into()),
             Backing::Managed(_) => {
                 let v = pv_volume_name(pv);
                 let fresh = self.runtime().ensure_volume(&v, HashMap::from([("litek8s.pv".to_string(), pv.to_string())]))
@@ -855,27 +891,6 @@ impl<R: PodRuntime> Agent<R> {
             Backing::Path { path, host_path_type } => {
                 let host_path_type = static_host_path_type(&pv_obj, host_path_type);
                 let runtime = self.runtime().scheme();
-                #[cfg(target_os = "linux")]
-                if host_path_type.is_none() && matches!(runtime, "crun" | "containerd") && super::selinux::enabled()
-                    && std::fs::symlink_metadata(path).is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_block_device(&m.file_type()))
-                {
-                    let name = s(volume, "/name").to_owned();
-                    let dir = self.config().root_dir.join("pods").join(uid);
-                    let label = super::selinux::volume_label(pod, &dir, &name, false)
-                        .map_err(|e| e.to_string())?.ok_or("registered local device requires a container file label")?;
-                    if pod["spec"]["securityContext"]["seLinuxChangePolicy"] == "Recursive" {
-                        return Err("registered local devices require SELinux mount labeling".into());
-                    }
-                    let group = filesystem_group(pod, read_only)?;
-                    let path = PathBuf::from(path);
-                    let pv_uid = binding.pv_uid.clone();
-                    let publication = tokio::task::spawn_blocking(move ||
-                        super::local_device::publish(&dir, &name, &pv_uid, &path, label, read_only, group))
-                        .await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?;
-                    self.track_claim(uid, crate::obs::node::ClaimRef { namespace: ns.to_string(), claim: claim.to_string(),
-                        path: publication.target.clone(), capacity: capacity.map(|c| c as u64), usage: None, block: false });
-                    return Ok(Prepared::Device { publication, claim: binding });
-                }
                 prepare_static_mount(runtime, path, host_path_type)?;
                 let data = (runtime != "docker").then(|| PathBuf::from(path));
                 #[cfg(target_os = "linux")]
