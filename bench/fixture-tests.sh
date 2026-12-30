@@ -14,6 +14,15 @@ case ${1:-} in
             kube::agent::csi::subpath::tests::csi_subpath_bind_pins_inode_and_cleans_up
         )
         ;;
+    nfs)
+        [[ $(uname -s) == Linux ]] || { echo "NFS tests require Linux" >&2; exit 1; }
+        : "${LITEK8S_NFS_SERVER:?Set the disposable server IPv4 address}"
+        : "${LITEK8S_NFS_PATH:?Set a dedicated writable export path for both versions}"
+        if ((EUID != 0)); then runner=(sudo -n); fi
+        runner+=(unshare --mount --propagation private env
+            "LITEK8S_NFS_SERVER=$LITEK8S_NFS_SERVER" "LITEK8S_NFS_PATH=$LITEK8S_NFS_PATH")
+        tests=(kube::agent::nfs::native_nfs_publication_lifecycle)
+        ;;
     etcd)
         : "${LITEK8S_REWRITE_FIXTURE_DIR:?Run bench/etcd-encryption-e2e.sh encrypted}"
         : "${LITEK8S_REWRITE_FIXTURE_PORT:?Missing disposable etcd port}"
@@ -23,7 +32,7 @@ case ${1:-} in
             kube::etcd::migration::tests::rewrite_reports_an_oversized_event_pair_without_changing_either_row
         )
         ;;
-    *) echo "usage: $0 mounts|etcd" >&2; exit 2 ;;
+    *) echo "usage: $0 mounts|nfs|etcd" >&2; exit 2 ;;
 esac
 
 # Pass --cfg to this test crate only, without rebuilding its dependencies.

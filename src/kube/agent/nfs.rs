@@ -403,3 +403,65 @@ fn nfs_teardown_obeys_busy_and_retained_consumers() -> Result<()> {
     assert!(!pod.exists());
     Ok(())
 }
+
+/// Run only in a disposable, private mount namespace with a real server.
+/// Never let TempDir recursively delete a still-mounted export on failure.
+#[cfg(litek8s_fixture = "nfs")]
+#[tokio::test]
+async fn native_nfs_publication_lifecycle() -> Result<()> {
+    use serde_json::json;
+    use std::io::Write;
+
+    let mut request = NfsExport::source(&json!({
+        "server":std::env::var("LITEK8S_NFS_SERVER")?,
+        "path":std::env::var("LITEK8S_NFS_PATH")?,
+    }))
+    .context("invalid fixture export")?;
+    let root = tempfile::tempdir()?.keep();
+    let registry = root.join("nfs-exports");
+    fs::create_dir(&registry)?;
+    let writer = root.join("pods/writer");
+    let reader = root.join("pods/reader");
+    let grant = registry.join("pv.json");
+    let (_stop, cancel) = watch::channel(false);
+    let auth = || Authorization::Claim {
+        uid: "pv",
+        exclusive: false,
+    };
+    for version in ["3", "4.0"] {
+        request.version = version.to_string();
+        fs::write(&grant, serde_json::to_vec(&request)?)?;
+        let mount = |pod, ro| publish(pod, "data", auth(), request.clone(), ro, cancel.clone());
+        let (rw, ro) = tokio::try_join!(mount(&writer, false), mount(&reader, true))?;
+        assert_ne!(rw.mount, ro.mount);
+        assert_eq!(mount(&writer, false).await?.mount, rw.mount);
+        assert!(mount(&writer, true).await.is_err());
+        let mut file = tempfile::NamedTempFile::new_in(&rw.target)?;
+        file.write_all(version.as_bytes())?;
+        file.as_file().sync_all()?;
+        let leaf = file.path().file_name().unwrap().to_owned();
+        let remote = ro.target.join(&leaf);
+        assert_eq!(fs::read_to_string(&remote)?, version);
+        assert_eq!(
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&remote)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EROFS)
+        );
+        let (handle, _) = file.keep()?;
+        drop(handle);
+        super::remove_pod_dir(&writer, false, true)?;
+        ro.verify(&request)?;
+        assert_eq!(fs::read_to_string(&remote)?, version);
+        let again = mount(&writer, false).await?;
+        assert_eq!(fs::read_to_string(again.target.join(&leaf))?, version);
+        fs::remove_file(again.target.join(leaf))?;
+        super::remove_pod_dir(&reader, false, true)?;
+        super::remove_pod_dir(&writer, false, true)?;
+        csi::ensure_unmounted_tree(&root)?;
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
