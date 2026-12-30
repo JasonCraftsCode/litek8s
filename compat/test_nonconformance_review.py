@@ -240,11 +240,17 @@ class RegressionReview(unittest.TestCase):
 
     def test_udp_port_boundaries_do_not_hide_cluster_ip_coverage(self):
         rows = review.review()
-        for i in (334, 336, 337, 408, 412, 415, 416, 417, 421, 438):
+        for i in (334, 336, 337):
             self.assertEqual(rows[i]["state"], "capability")
             self.assertEqual(rows[i]["assessed"], "failed")
             self.assertIn("UDP", rows[i]["reason"])
+        for i in (408, 412, 415, 416, 417, 421, 438):
+            self.assertEqual(rows[i]["state"], "candidate")
+            self.assertEqual(rows[i]["assessed"], "failed")
+            self.assertEqual(rows[i]["pass_config"], "E-proxy-137")
+            self.assertIn("UDP", rows[i]["reason"])
         for i in (305, 306, 307, 410, 413):
+            self.assertEqual(rows[i]["pass_config"], "")
             self.assertEqual(rows[i]["state"], "candidate")
 
     def test_reopened_service_passes_require_the_verified_external_proxy(self):

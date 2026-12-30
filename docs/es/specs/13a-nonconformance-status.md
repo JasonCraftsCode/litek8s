@@ -5491,25 +5491,54 @@ integrado habitual sigue creando un directorio sin montaje.
 En Fedora `/var/tmp/lk-csihook.AUzQQbvm/CONTENTS.sha256` cubre 659 archivos.
 SHA-256 `a807d07cb95c2acff88908b95b9e9d3dea57d1d391775d4e51ad923b59dc503d`.
 
+### Entrega y retirada de NodePort UDP
+
+Las [comprobaciones detalladas](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/networking.go#L162-L526)
+y la [actualización con dos protocolos](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/service.go#L1350-L1415)
+también figuran en las pruebas de [red](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/network/networking.go#L162-L526)
+y [Services](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/network/service.go#L1314-L1379)
+de v1.33.13. La muestra de CI contiene 68 éxitos por caso salvo 421
+(47) y 438 (44). Ejecute cada caso por separado con el [proxy externo](#kube-proxy-externo-v1373).
+Tres invitados nuevos con crun en Fedora ejecutaron `cedd528a` con
+una vCPU, 512 MiB de RAM y dos discos de 8 GiB cada uno. La suite
+v1.37.3 usó la semilla 137003 y un ejecutor.
+
+| Perfil | ID | Tráfico verificado | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| E-proxy-137 | 415 | El Pod alcanzó los tres destinos UDP por ClusterIP y después por NodePort. | 0 / 0 |
+| E-proxy-137 | 412 | El cliente de la red del nodo alcanzó los tres por ambas rutas. | 0 / 0 |
+| E-proxy-137 | 408 | El cliente que también era destino alcanzó los tres, incluido él mismo. | 0 / 0 |
+| E-proxy-137 | 417 | El cliente de la red del nodo alcanzó los Pods normales por NodePort UDP. | 0 / 0 |
+| E-proxy-137 | 421 | Todos respondieron antes del borrado. Ninguna de las diez solicitudes posteriores obtuvo respuesta. | 0 / 0 |
+| E-proxy-137 | 416 | HTTP y UDP alcanzaron los tres destinos de la red del nodo por ambas rutas. | 0 / 0 |
+| E-proxy-137 | 438 | TCP conservó el NodePort 30000 y UDP recibió el 30001. Ambos funcionaron en el puerto 80 del Service. | 0 / 0 |
+
+Pasaron los siete casos en Ginkgo, la verificación en vivo y JUnit
+estricto. Se limpió el proxy y se liberaron los invitados y los 13
+puertos del entorno. Conserve los fallos integrados y los requisitos
+independientes de LoadBalancer para 334, 336 y 337. En Fedora
+`/var/tmp/lk-nodeport.ZCXEiKB4/CONTENTS.sha256` cubre 1.055 entradas.
+SHA-256 `c8e150215949960d46dcebad354721ecc79a42e9b139b21ba245da9c18f89277`.
+
 ### Punto de control
 
-**1.331 candidatos de litek8s, 1.212 revisiones activas, 178 exclusiones pendientes de confirmación y 23 casos B18 sin verificar.**
-De los 583 éxitos de la campaña, 113 coinciden con los 861
+**1.338 candidatos de litek8s, 1.205 revisiones activas, 178 exclusiones pendientes de confirmación y 23 casos B18 sin verificar.**
+De los 590 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 364 tienen éxitos nuevos y 1.390 una decisión de alcance.
+casos iniciales, 371 tienen éxitos nuevos y 1.383 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
-| Integrada | 1.040 | 155 | 1.195 |
-| Ampliada | 291 | 58 | 349 |
-| Subtotal planificado | 1.331 | 213 | 1.544 |
+| Integrada | 1.040 | 148 | 1.188 |
+| Ampliada | 298 | 58 | 356 |
+| Subtotal planificado | 1.338 | 206 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
-De los 1.219 casos reabiertos, tres pasaron con el proxy externo y
+De los 1.219 casos reabiertos, diez pasaron con el proxy externo y
 cuatro con el auxiliar CSI. Siguen en revisión 24 de los 31 fallos P0.
 Los 23 casos B18 quedan fuera de ambas colas.
 
-**Siguiente lote.** Probar 415 con el proxy externo verificado. Comprobar
-ClusterIP antes de NodePort UDP. Si pasa, seguir con los clientes de
-nodo y de destino, la retirada del puerto y la combinación de TCP y UDP.
+**Siguiente lote.** Comprobar la recuperación tras agotar la capacidad
+CSI en 1234–1236. Verificar la secuencia de llamadas, el montaje y el
+historial completo de la anotación de selección de nodo.

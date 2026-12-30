@@ -5147,25 +5147,53 @@ mock still creates a directory without a mount.
 Fedora `/var/tmp/lk-csihook.AUzQQbvm/CONTENTS.sha256` covers 659 files.
 SHA-256 `a807d07cb95c2acff88908b95b9e9d3dea57d1d391775d4e51ad923b59dc503d`.
 
+### UDP NodePort delivery and withdrawal
+
+The [granular checks](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/networking.go#L162-L526)
+and [mixed-protocol update](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/service.go#L1350-L1415)
+also appear in [v1.33.13 networking](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/network/networking.go#L162-L526)
+and [Services](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/network/service.go#L1314-L1379).
+The archived CI sample contains 68 passes per case except 421 (47)
+and 438 (44). Run each separately on the [external proxy](#external-kube-proxy-v1373).
+Three fresh Fedora crun guests ran `cedd528a` with one vCPU, 512 MiB
+RAM and two 8 GiB disks each. The v1.37.3 suite used seed 137003 and
+one worker.
+
+| Profile | ID | Verified traffic | Driver / checker |
+| --- | --- | --- | --- |
+| E-proxy-137 | 415 | The Pod reached all three UDP backends via ClusterIP and then NodePort. | 0 / 0 |
+| E-proxy-137 | 412 | The host-network client reached all three over both paths. | 0 / 0 |
+| E-proxy-137 | 408 | The endpoint client reached all three, including itself. | 0 / 0 |
+| E-proxy-137 | 417 | The host-network client reached ordinary Pod backends via UDP NodePort. | 0 / 0 |
+| E-proxy-137 | 421 | All backends replied before deletion. None of ten subsequent requests got a reply. | 0 / 0 |
+| E-proxy-137 | 416 | HTTP and UDP reached all three host-network endpoints through both paths. | 0 / 0 |
+| E-proxy-137 | 438 | TCP kept NodePort 30000 and UDP acquired 30001. Both worked on Service port 80. | 0 / 0 |
+
+All seven passed Ginkgo, live and strict JUnit checks. Proxy cleanup,
+guest teardown and release of all 13 fixture ports succeeded. Keep the
+bundled failures and the separate LoadBalancer prerequisites for 334,
+336 and 337. Fedora `/var/tmp/lk-nodeport.ZCXEiKB4/CONTENTS.sha256`
+covers 1,055 entries. SHA-256
+`c8e150215949960d46dcebad354721ecc79a42e9b139b21ba245da9c18f89277`.
+
 ### Checkpoint
 
-**1,331 litek8s candidates, 1,212 active reviews, 178 exclusions awaiting confirmation and 23 unverified B18 cases.**
-Of 583 campaign passes, 113 overlap the 861 credited
+**1,338 litek8s candidates, 1,205 active reviews, 178 exclusions awaiting confirmation and 23 unverified B18 cases.**
+Of 590 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 364 have new passes and 1,390 have scope decisions.
+1,777 cases, 371 have new passes and 1,383 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
-| Bundled | 1,040 | 155 | 1,195 |
-| Extended | 291 | 58 | 349 |
-| Planned subtotal | 1,331 | 213 | 1,544 |
+| Bundled | 1,040 | 148 | 1,188 |
+| Extended | 298 | 58 | 356 |
+| Planned subtotal | 1,338 | 206 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-Of 1,219 reopened cases, three passed with the external proxy and four
+Of 1,219 reopened cases, ten passed with the external proxy and four
 with the CSI helper. Of 31 P0 failures, 24 remain under review. The
 23 B18 cases remain outside both queues.
 
-**Next batch.** Pilot 415 with the verified external proxy. Check
-ClusterIP before UDP NodePort. If successful, follow with node and
-endpoint clients, port withdrawal and mixed TCP and UDP.
+**Next batch.** Verify CSI capacity recovery in 1234–1236. Check the
+call sequence, mount and complete selected-node annotation history.
