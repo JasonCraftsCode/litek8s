@@ -6082,9 +6082,31 @@ local y una segunda comprobación lo excluye.
 
 Los 93 casos de OpenStack y Cinder siguen activos para evaluar un entorno local.
 
+### Funciones opcionales y controles predeterminados
+
+La segunda revisión confirmó 89 exclusiones en 15 opciones. Cada prueba
+exige la función activa y falta su implementación en litek8s.
+Los [valores predeterminados de v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/features/kube_features.go)
+desactivan las 15. Solo la elección coordinada, los registros separados
+del Pod y la salud de CSI figuran también en la [tabla de v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/features/kube_features.go).
+Los 159 informes carecen de resultado específico para cada ID. La decisión
+se basa en los requisitos del código. No se modificaron resultados en vivo.
+
+| ID | Implementación necesaria |
+| --- | --- |
+| 172, 179, 189, 1521–1522, 1528–1529, 2662–2663, 2667–2668, 2672–2673, 2677–2678 | Propietarios explícitos en la escritura atómica de archivos, con prioridad por elemento. La propiedad ordinaria del Pod se comprueba por separado. |
+| 21–26, 125–126, 132, 996–998, 1009–1010, 1085–1086, 1104–1108 | Elección mediante LeaseCandidate o API Workload y PodGroup con controladores y planificación. El [registro](../../../src/kube/registry.rs) ofrece Lease y PriorityClass. |
+| 513–530, 934, 936–937, 955–963, 984–986, 999–1000, 1002–1003 | Contabilidad de dispositivos frente a recursos asignables, solicitudes de estado de conjuntos, grupos de compatibilidad u operaciones opcionales del nodo. El [asignador](../../../src/kube/controllers/dra.rs) filtra asignaciones, contadores y omisiones no admitidos. Mantener aparte el control 1001 sin valor explícito. |
+| 165–167, 715, 806–808, 1537–1538 | Recreate de StatefulSet, desalojo por prioridad durante el cambio de tamaño, ajuste de volúmenes en memoria o modos explícitos de emptyDir. Una sustitución gradual o [ajustar solo el contenedor](../../../src/kube/resize.rs) no realiza esas operaciones. |
+| 703–704, 850, 1084 | Vista de Pods asignados, [sonda HTTP/2 sin cifrado](../../../src/kube/agent/probe.rs) o flujos independientes de registros de contenedor. |
+| 1109–1111 | Llamadas de salud del almacenamiento y del volumen CSI con transiciones de estado. El caso 1112 exige por separado una llamada de estadísticas con la salud del volumen desactivada. |
+
+Reabrir cada grupo cuando la API y sus consumidores admitan la opción.
+Conservar la configuración original en los controles predeterminados.
+
 ### Punto de control
 
-**1.374 candidatos de litek8s, 689 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+**1.374 candidatos de litek8s, 600 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
 De los 626 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
 casos iniciales, 407 tienen éxitos nuevos y 1.370 una decisión de alcance.
@@ -6098,7 +6120,7 @@ Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 | Revisión | 0 | 1.200 | 1.200 |
 
 De los 1.219 casos reabiertos, diez pasaron con el proxy externo y
-diecisiete con el auxiliar CSI. Siguen en revisión 18 de los 31 fallos P0.
+diecisiete con el auxiliar CSI. Siguen en revisión 15 de los 31 fallos P0.
 Los 23 casos B18 previamente abiertos cuentan ahora con éxitos
 integrados verificados en `300eaf6d`.
 

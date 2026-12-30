@@ -5692,9 +5692,31 @@ list includes local and a second check excludes it.
 
 The 93 OpenStack and Cinder cases stay active for a local fixture review.
 
+### Optional features and default controls
+
+The second review confirmed 89 exclusions across 15 gates. Each test
+needs the enabled behavior and lacks a corresponding litek8s implementation.
+The [v1.37.3 defaults](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/features/kube_features.go)
+disable all 15. Only coordinated election, split Pod logs and CSI health
+also appear in the [v1.33.13 gate table](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/features/kube_features.go).
+All 159 reports have unspecified outcomes for each ID. The decision
+rests on source requirements. No live outcome changed.
+
+| IDs | Required implementation |
+| --- | --- |
+| 172, 179, 189, 1521–1522, 1528–1529, 2662–2663, 2667–2668, 2672–2673, 2677–2678 | [Atomic file ownership overrides](#projected-credentials-and-file-ownership), including per-item precedence. Ordinary Pod ownership remains covered separately. |
+| 21–26, 125–126, 132, 996–998, 1009–1010, 1085–1086, 1104–1108 | LeaseCandidate election or Workload and PodGroup APIs with controller and scheduler behavior. The [registry](../../src/kube/registry.rs) serves Lease and PriorityClass. |
+| 513–530, 934, 936–937, 955–963, 984–986, 999–1000, 1002–1003 | Device accounting against allocatable resources, pool status requests, compatibility groups or optional node operations. The [allocator](../../src/kube/controllers/dra.rs) filters unsupported mappings, counters and skip requests. Keep the unset control 1001 separate. |
+| 165–167, 715, 806–808, 1537–1538 | StatefulSet Recreate, preemption during resize, resizing memory-backed volumes or explicit emptyDir modes. A rolling replacement or [container-only resize](../../src/kube/resize.rs) does not perform these operations. |
+| 703–704, 850, 1084 | An allocated-Pod view, an [HTTP/2 cleartext probe](../../src/kube/agent/probe.rs) or independent container log streams. |
+| 1109–1111 | CSI backend and volume health calls with status transitions. Case 1112 separately requires a statistics call with volume health disabled. |
+
+Reopen each group when both the API and its consumers support the
+option. Keep the default controls on the original configuration.
+
 ### Checkpoint
 
-**1,374 litek8s candidates, 689 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
+**1,374 litek8s candidates, 600 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
 Of 626 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
 1,777 cases, 407 have new passes and 1,370 have scope decisions.
@@ -5708,7 +5730,7 @@ These figures span revisions. No full sweep ran.
 | Review | 0 | 1,200 | 1,200 |
 
 Of 1,219 reopened cases, ten passed with the external proxy and seventeen
-with the CSI helper. Of 31 P0 failures, 18 remain under review. All 23
+with the CSI helper. Of 31 P0 failures, 15 remain under review. All 23
 previously open B18 cases now have verified bundled passes on `300eaf6d`.
 
 **Next batch.** Revisit 1215 and 1216. Verify claim and volume protection

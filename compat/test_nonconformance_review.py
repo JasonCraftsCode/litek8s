@@ -25,7 +25,7 @@ class RegressionReview(unittest.TestCase):
         active = export()
         confirmed = export("confirmed")
         self.assertEqual(set(confirmed.values()), {"confirmed"})
-        self.assertEqual(len(confirmed), 178 + 31 + 472)
+        self.assertEqual(len(confirmed), 178 + 31 + 472 + 89)
         self.assertTrue({"429", "559", "1176", "1178", "1179", "1180", "1181"} <= confirmed.keys())
         self.assertTrue({"1011", "2609", "549"} <= active.keys())
         self.assertEqual(set(active.values()), {"active"})
@@ -449,6 +449,12 @@ class RegressionReview(unittest.TestCase):
 
     def test_feature_labels_leave_default_controls_runnable(self):
         rows = review.review()
+        optional = [r for r in review.revisit(review.read("revisit"), rows) if r["prior_scope"] == "opt_in"]
+        self.assertEqual(len(optional), 89)
+        for r in optional:
+            self.assertEqual(r["review_state"], "confirmed")
+            gates = re.findall(r"\[FeatureGate:([^\]]+)\]", r["spec"])
+            self.assertTrue(any(gate in r["reason"] for gate in gates), r["id"])
         for i in (165, 703, 715, 806, 850, 936, 1084, 1109, 1111, 1538):
             self.assertEqual(rows[i]["state"], "opt_in")
             self.assertEqual(rows[i]["ci_unspecified"], 159)
