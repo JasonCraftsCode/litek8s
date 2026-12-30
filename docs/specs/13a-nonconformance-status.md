@@ -5862,9 +5862,32 @@ Credit only the disabled control. The report SHA-256 is
 The 354-file manifest SHA-256 is
 `e22cdb290ff6fc658e941e078c6e5eeaa2cd78ba65544bbf7a3ce6e7c60150e4`.
 
+### Node plugin, user namespace and label requirements
+
+Rechecked 93 exclusions against Kubernetes 1.33.13 and 1.37.3 and
+litek8s `23086f62`. All 159 archived outcomes were unspecified for
+92 cases. The exception is 1306 with 22 passes and 137 unspecified.
+The original failures, skips and interruption remain recorded. No new
+upstream passes are claimed.
+
+| IDs | Required behavior and decision |
+| --- | --- |
+| 549 | Both pins identify this as the [v1.24 external provider test](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/image_credential_provider.go#L47-L80). It needs a node exec plugin and a private image pulled with Always. The [agent](../../src/kube/agent/pull_secrets.rs) reads Pod pull secrets. Four local tests passed for that path. Reopen with the plugin and a test registry that exercises it. |
+| 910–912, 932 | Both pins require distinct non-host mappings and allocation in subordinate ranges for 911 and 912. Only the newer pin includes these [start counters](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/security_context.go#L388) and [Restricted Pod](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/security_context.go#L928) variants. The [common runtime](../../src/kube/agent/runtime.rs) rejects `hostUsers=false` before launch. The versioned admission control passed locally. Actual mappings, cleanup and start accounting require node support. |
+| 924–926 | Both pins check [emptyDir relabeling](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/security_context.go#L224-L321) with ordinary, hostIPC and hostPID Pods. Their final denial check depends on enforcement. Require enforcing workers with observed process and volume labels. |
+| 1135–1136, 1138–1149 | Both pins include these [14 mount scenarios](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_selinux_mount.go#L55-L410). Even the driver opt-out in 1136 requests a labeled Pod. Reopen with verified labels, recursive relabeling and policy-aware staging. Keep the interrupted 1138 result. The unlabeled 1137 is independent. |
+| 1150–1175 | Both pins check [volume manager counters and controller events](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_selinux_mount.go#L418-L443). An absent collector cannot prove a zero change. Require real conflict detection, counters and warnings. |
+| 1306 | Both pins request the level `s0:c0,c1`. The containerd run reached attachment and failed on [CRI label validation](../../src/kube/agent/cri.rs). Require label propagation through the sandbox, consumer and volume before checking subPath recovery. |
+| 44 [restart combinations](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/disruptive.go#L209-L279) | Both pins vary deletion and label reuse. The 1331–1334 controls verified recovery with SELinux inactive. Bundled crun lacks the label path. Reopen with enforcing workers and demonstrated label preservation or transition for each backing type. |
+
+These are missing components or prerequisites. Keep the launch guards.
+An OS flag cannot supply label propagation. The remaining P0 failure
+under review is 1011. Force deletion still needs an independent device
+reservation until node cleanup succeeds.
+
 ### Checkpoint
 
-**1,377 litek8s candidates, 352 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
+**1,377 litek8s candidates, 259 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
 Of 629 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
 1,777 cases, 410 have new passes and 1,367 have scope decisions.
@@ -5878,7 +5901,7 @@ These figures span revisions. No full sweep ran.
 | Review | 0 | 1,200 | 1,200 |
 
 Of 1,219 reopened cases, ten passed with the external proxy and twenty
-with the CSI helper. Of 31 P0 failures, eight remain under review. All 23
+with the CSI helper. One of 31 P0 failures remains under review. All 23
 previously open B18 cases now have verified bundled passes on `300eaf6d`.
 
 **Next batch.** Check snapshot cleanup in 1221 and 1222. Repeat 1192 and 1193 on the release build.

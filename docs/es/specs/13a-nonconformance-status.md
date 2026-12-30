@@ -6266,9 +6266,33 @@ Solo se acredita el control desactivado. El SHA-256 del informe es
 El SHA-256 del manifiesto de 354 archivos es
 `e22cdb290ff6fc658e941e078c6e5eeaa2cd78ba65544bbf7a3ce6e7c60150e4`.
 
+### Requisitos de complementos, espacios de usuario y etiquetas del nodo
+
+Se revisaron 93 exclusiones con Kubernetes 1.33.13 y 1.37.3 y litek8s
+`23086f62`. Los 159 resultados archivados eran indeterminados para
+92 casos. La excepción es el 1306 con 22 éxitos y 137 indeterminados.
+Se conservan los fallos, las omisiones y la interrupción originales.
+No se acreditan nuevos éxitos de la batería oficial.
+
+| Casos | Comportamiento requerido y decisión |
+| --- | --- |
+| 549 | Ambas versiones identifican la [prueba de proveedor externo de v1.24](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/image_credential_provider.go#L47-L80). Requiere un ejecutable de nodo y descargar una imagen privada con Always. El [agente](../../../src/kube/agent/pull_secrets.rs) lee secretos de descarga del Pod. Pasaron cuatro pruebas locales de esa ruta. Reabrir con el complemento y un registro de prueba que lo utilice. |
+| 910–912, 932 | Ambas versiones exigen asignaciones distintas a las del host y dentro de rangos subordinados para 911 y 912. Solo la nueva incluye estas variantes de [contadores de arranque](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/security_context.go#L388) y [Pod con perfil Restricted](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/common/node/security_context.go#L928). El [entorno común](../../../src/kube/agent/runtime.rs) rechaza `hostUsers=false` antes del arranque. Pasó el control local de admisión por versión. Las asignaciones reales, la limpieza y los contadores requieren soporte del nodo. |
+| 924–926 | Ambas versiones comprueban el [reetiquetado de emptyDir](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/security_context.go#L224-L321) en Pods ordinarios, con hostIPC y con hostPID. La comprobación final de denegación depende del modo obligatorio. Exigir ese modo y observar las etiquetas de procesos y volúmenes. |
+| 1135–1136, 1138–1149 | Ambas versiones incluyen estos [14 escenarios de montaje](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_selinux_mount.go#L55-L410). Incluso el 1136 con la opción desactivada en el controlador solicita un Pod etiquetado. Reabrir con etiquetas verificadas, reetiquetado recursivo y preparación según la política. Conservar la interrupción del 1138. El 1137 sin etiqueta es independiente. |
+| 1150–1175 | Ambas versiones comprueban [contadores de volúmenes y eventos del controlador](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_selinux_mount.go#L418-L443). La ausencia del recolector no demuestra una variación nula. Exigir detección real de conflictos, contadores y avisos. |
+| 1306 | Ambas versiones solicitan el nivel `s0:c0,c1`. Con containerd se conectó el volumen y falló la [validación de etiquetas CRI](../../../src/kube/agent/cri.rs). Exigir propagación de etiquetas al entorno, al consumidor y al volumen antes de comprobar la recuperación de subPath. |
+| 44 [combinaciones de reinicio](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/disruptive.go#L209-L279) | Ambas versiones varían el borrado y la reutilización de etiquetas. Los controles 1331–1334 verificaron recuperación con SELinux inactivo. El crun integrado carece de propagación de etiquetas. Reabrir en modo obligatorio y demostrar conservación o transición de etiquetas en cada tipo de almacenamiento. |
+
+Faltan componentes o requisitos previos. Mantener las protecciones de
+arranque. Una opción de distribución no proporciona las etiquetas. El
+fallo P0 que sigue en revisión es el 1011. El borrado forzado necesita
+una reserva independiente del dispositivo hasta completar la limpieza
+del nodo.
+
 ### Punto de control
 
-**1.377 candidatos de litek8s, 352 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+**1.377 candidatos de litek8s, 259 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
 De los 629 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
 casos iniciales, 410 tienen éxitos nuevos y 1.367 una decisión de alcance.
@@ -6282,7 +6306,7 @@ Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 | Revisión | 0 | 1.200 | 1.200 |
 
 De los 1.219 casos reabiertos, diez pasaron con el proxy externo y
-veinte con el auxiliar CSI. Siguen en revisión ocho de los 31 fallos P0.
+veinte con el auxiliar CSI. Sigue en revisión uno de los 31 fallos P0.
 Los 23 casos B18 previamente abiertos cuentan ahora con éxitos
 integrados verificados en `300eaf6d`.
 
