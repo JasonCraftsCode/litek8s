@@ -4553,7 +4553,7 @@ El SHA-256 del proceso auxiliar independiente fue
 | 702,809,814,822,824,827 ac1c23eb | `/var/tmp/lk-plr702.iUqV8AhB/CONTENTS.sha256` | `5511a380be2ec4f0c052315e1b3e9e9f6d0d691a9a314c2b351bff01b5b8af77` |
 | 812,813,815,816,817,818,819,825,826,828,829,830 ac1c23eb | `/var/tmp/lk-plr812.8f3EgzSq/CONTENTS.sha256` | `d6175d642ee3dcfdcb00ded06185f8f3a69206b5f6e706c9474a491aa795d929` |
 
-### Punto de control
+### Vigésimo cuarto punto de control
 
 **1.261 candidatos distintos de litek8s, 1.397 exclusiones y 86 casos abiertos.**
 De los 513 éxitos de la campaña, 113 coinciden con los 861
@@ -4566,6 +4566,131 @@ Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 | Integrada | 1.026 | 172 | 1.198 |
 | Ampliada | 235 | 111 | 346 |
 | Subtotal planificado | 1.261 | 283 | 1.544 |
+| Revisión | 0 | 1.200 | 1.200 |
+
+## 2026-12-30 · Entornos de almacenamiento y dispositivos
+
+Estos diagnósticos de v1.37.3 usaron la semilla 137003 y un solo
+proceso de prueba en máquinas aisladas de Fedora. Los pares de códigos
+de salida corresponden al ejecutor y al verificador en vivo.
+
+### Dos PV con el mismo identificador CSI
+
+El caso 1290 pasó en `de069611` con salidas 0 / 0. El PV reservado
+con Retain se enlazó a la segunda solicitud sin cambiar los nombres
+distintos de las clases. Ambos consumidores en lk3 usaron montajes
+separados del mismo volumen. El segundo montaje desapareció primero
+y la recuperación Delete acabó tras desaparecer el primero. Se limpió
+el estado de la API y del volumen. Quedó un socket inactivo del
+controlador hasta destruir la máquina.
+
+**Control independiente, salida 1.** Ambos consumidores compartieron
+un marcador. El primero mantuvo lectura y escritura tras retirar el
+segundo Pod y su solicitud. Mientras siguió el primer montaje, el
+componente de conexión rechazó liberar el segundo PV. Retirar el primer
+Pod permitió finalizar la limpieza con salida 0. Mantener la protección.
+El éxito de la prueba original no demuestra que se pueda seguir leyendo
+y escribiendo tras eliminar por completo el segundo PV.
+
+### Métricas de volúmenes
+
+Los seis controles de E52 pasaron en `5ae348ce` con salidas 0 / 0.
+Los casos 2684–2686 usaron volúmenes efímeros genéricos y 2690–2692
+usaron PVC. Las identidades de Pod y PVC, las medidas del sistema de
+archivos y los tamaños de los dos dispositivos de bloque de 2 GiB
+coincidieron con los de las máquinas. Se retiraron métricas, montajes
+y archivos de bucle. Quedaron seis sockets CSI inactivos hasta
+destruir las máquinas.
+
+### Métricas de salud de la API
+
+El caso 297 pasó tras `7195e92e` en `5ae348ce` con salidas 0 / 0.
+La prueba original analizó métricas no vacías. Consultas independientes
+antes y después devolvieron HTTP 200 con process_start_time_seconds,
+kubernetes_healthcheck y kubernetes_healthchecks_total.
+
+### Metadatos de dispositivos por nombre de solicitud
+
+La ejecución con crun en `4e9e9efb` pasó cinco de siete con salidas
+1 / 1. Los 12 montajes observados eran de solo lectura y coincidieron
+con los inodos y resúmenes SHA-256 del nodo. Desaparecieron los ocho
+ResourceSlices. El caso 1054 mantuvo dos controladores separados. Los
+casos 1055, 1057, 1058 y 1060 verificaron la decodificación v1beta1
+y la visibilidad de las solicitudes por contenedor.
+
+Los casos 1056 y 1059 fallaron en
+[dra.go:981](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L981).
+El controlador montó los metadatos con el nombre generado en lugar
+del alias del Pod. `cedd528a` sigue al
+[controlador de Kubernetes](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/controller/resourceclaim/controller.go#L1083-L1087)
+y añade resource.kubernetes.io/pod-claim-name a las solicitudes nuevas.
+Antes del cambio fallaron dos pruebas por alias ausente y obsoleto.
+Tras el cambio pasaron las 48 pruebas específicas de Rust. Repetir ambos
+casos en un entorno nuevo.
+
+### DRA con containerd externo
+
+Los casos 1047–1049, 1051 y 1020 pasaron en `5ae348ce` con salidas
+0 / 0. Mantener el grupo en E-DRA-CRI. En cada caso con dos
+controladores ambos se registraron en los tres nodos, se prepararon
+cuatro solicitudes y aparecieron los marcadores CDI esperados.
+Las pruebas ofrecieron ambas versiones RPC, solo v1 y solo v1beta1.
+Los registros no distinguieron los espacios de nombres de 1047 y
+1048 ni mostraron directamente la versión negociada. `266631ef`
+separa estos requisitos de la versión de la API de solicitudes.
+
+El caso 1051 usó una plantilla v1beta1 en el Pod. En el 1020 el
+controlador revirtió la preparación de la solicitud externa en
+1,29 segundos tras eliminar el Pod. Desaparecieron las 14 solicitudes
+y los 20 segmentos.
+
+### Entrada local y diversidad de destinos
+
+El caso 339 falló en `5ae348ce` con salidas 1 / 1. Las tres réplicas
+estaban Ready, una por nodo. La entrada en lk1 solo podía usar el
+destino local. Tras cambiar de ClientIP a None, las 4.530 respuestas
+llegaron de ese único destino. No se alcanzó el retorno a ClientIP.
+El vaciado y el desmontaje tuvieron éxito. Verificar con más de un
+destino elegible en el nodo de entrada antes de atribuir el fallo
+a la afinidad.
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `4e9e9efb` | `f98ccb1f6db063042e601c498e9cfa82452fb769` | `432f60e44326e897c1cced0ff86f4f716b6b04a134e02d97d4daf5c47d5ee656` |
+| `5ae348ce` | `a4884f40eae9284a08d6a03a9df1750784cf2571` | `6195784f22e04a9a73f2721b9bf5fdde7c9f56122dc9e89e4b50e803f6afb599` |
+| `de069611` | `5512a13d7795b7b26c4bc56fcf2e2c298737c412` | `dd567f885d2ee84d569f53411d20c988900a087e927bee528d3710aa6d58b859` |
+| `c0972547` | `4e3a16e36ce0fda2d51250c9accb0bda7ff07756` | `e6d7a20c0131e9a65a4940590addf5c4c17307a79d3054dde29f3a3f124e512a` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| 1054,1055,1056,1057,1058,1059,1060 4e9e9efb | `/var/tmp/lkdrameta.EPiRZsNs/CONTENTS.sha256` | `1a5b03d38e7bdac93d276ab93839d3e645f868273c3703940ea2569087ea4c8c` |
+| 297 5ae348ce | `/var/tmp/lk-sli297.8shCjiqI/CONTENTS.sha256` | `b14a371c6097a778beaff990d4ecb1e0e45f4e8b18f4c06e8fa2b89fe1928d21` |
+| 339 5ae348ce | `/var/tmp/lk-lb339.y19L3deN/CONTENTS.sha256` | `5bcc4c8cb3985f077a784c8775c7f46b8e09867b01978197cc3c8c33749309ad` |
+| 2684,2685,2686,2690,2691,2692 5ae348ce | `/var/tmp/lk-e52.vEOfGMeO/CONTENTS.sha256` | `e9f5ae36361486dd41c1945f53a26dfcc86b7bc1377d54aa600e429ef6adbdf9` |
+| 1047,1048,1049,1051,1020 5ae348ce | `/var/tmp/lkdracri.ZV2upC4J/CONTENTS.sha256` | `e974be469165a90381e4b7d52b185ddce1760c989bc0b8fe3028de2c79cc7b0d` |
+| PGO c0972547 | `/var/tmp/lk13a-c0972547.7Kj0KwXY/CONTENTS.sha256` | `043a945b6ac0c80ac8f9c9d9b0eba585c919ee5e85986187c16ce3e36b36cfa5` |
+| 1290 de069611 | `/var/tmp/lk-1290.asb4FmdL/CONTENTS.sha256` | `451285b57d9d95d50afe4532a64385db1cc41672d33f196ef6a9e69882380d0f` |
+
+### Punto de control
+
+**1.279 candidatos distintos de litek8s, 1.397 exclusiones y 68 casos abiertos.**
+De los 531 éxitos de la campaña, 113 coinciden con los 861
+[éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
+casos iniciales, 312 tienen éxitos nuevos y 1.397 una decisión de alcance.
+Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
+
+| Ruta | Con éxito | Sin éxito | Total |
+| --- | ---: | ---: | ---: |
+| Integrada | 1.027 | 171 | 1.198 |
+| Ampliada | 252 | 94 | 346 |
+| Subtotal planificado | 1.279 | 265 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
 La **siguiente ejecución** comprueba el historial de Jobs, la sobrecarga de

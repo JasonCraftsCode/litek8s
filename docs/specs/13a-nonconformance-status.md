@@ -4270,7 +4270,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | 702,809,814,822,824,827 ac1c23eb | `/var/tmp/lk-plr702.iUqV8AhB/CONTENTS.sha256` | `5511a380be2ec4f0c052315e1b3e9e9f6d0d691a9a314c2b351bff01b5b8af77` |
 | 812,813,815,816,817,818,819,825,826,828,829,830 ac1c23eb | `/var/tmp/lk-plr812.8f3EgzSq/CONTENTS.sha256` | `d6175d642ee3dcfdcb00ded06185f8f3a69206b5f6e706c9474a491aa795d929` |
 
-### Checkpoint
+### Twenty-fourth checkpoint
 
 **1,261 distinct litek8s candidates, 1,397 exclusions and 86 open cases.**
 Of 513 campaign passes, 113 overlap the 861 credited
@@ -4283,6 +4283,123 @@ These figures span revisions. No full sweep ran.
 | Bundled | 1,026 | 172 | 1,198 |
 | Extended | 235 | 111 | 346 |
 | Planned subtotal | 1,261 | 283 | 1,544 |
+| Review | 0 | 1,200 | 1,200 |
+
+## 2026-12-30 · Storage and device fixtures
+
+These v1.37.3 diagnostics used seed 137003 and one worker on isolated
+Fedora guests. Exit pairs refer to the driver and live checker.
+
+### Two PVs with one CSI handle
+
+Case 1290 passed on `de069611` with exits 0 / 0. The explicitly
+reserved Retain PV bound to the second claim with both distinct class
+names unchanged. Both consumers on lk3 used separate mounts of the
+same handle. The second mount disappeared first and Delete reclaim
+finished after the first mount disappeared. API and volume state
+drained. One inactive driver socket remained until guest destruction.
+
+**Separate control, exit 1.** Both consumers shared a marker. The
+first retained read and write access after removal of the second Pod
+and claim. While the first mount remained, the attacher refused to
+release the second PV. Removing the first Pod allowed cleanup to finish
+with exit 0. Keep the attachment protection. The upstream pass does
+not establish continued I/O after full deletion of the second PV.
+
+### Volume metrics
+
+All six E52 checks passed on `5ae348ce` with exits 0 / 0. Cases
+2684–2686 used generic ephemeral volumes and 2690–2692 used PVCs.
+The Pod and PVC identities, filesystem measurements and two 2 GiB
+block device sizes matched the guests. Metrics, mounts and loop
+backings cleared. Six inactive CSI sockets remained until the
+guests were destroyed.
+
+### API health metrics
+
+Case 297 passed after `7195e92e` on `5ae348ce` with exits 0 / 0.
+The upstream parser found nonempty metrics. Independent scrapes before
+and after returned HTTP 200 with process_start_time_seconds,
+kubernetes_healthcheck and kubernetes_healthchecks_total.
+
+### Device metadata by claim name
+
+The crun run on `4e9e9efb` passed five of seven with exits 1 / 1.
+All 12 observed mounts were read-only and matched host inodes and
+SHA-256 digests. The eight ResourceSlices disappeared. Case 1054
+kept two drivers separate. Cases 1055, 1057, 1058 and 1060 verified
+v1beta1 decoding and per-container request visibility.
+
+Cases 1056 and 1059 failed at
+[dra.go:981](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L981).
+The driver mounted metadata under the generated name instead of
+the Pod alias. `cedd528a` follows the
+[upstream controller](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/controller/resourceclaim/controller.go#L1083-L1087)
+and sets resource.kubernetes.io/pod-claim-name on new claims.
+Two regressions failed with missing and stale aliases before the
+change. All 48 focused Rust tests passed afterward. Recheck both
+cases on a fresh fixture.
+
+### DRA with external containerd
+
+Cases 1047–1049, 1051 and 1020 passed on `5ae348ce` with exits 0 / 0.
+Keep this group on E-DRA-CRI. In each two-driver case both drivers
+registered on all three nodes, four claims were prepared and the
+expected CDI markers appeared. The upstream offerings were both
+RPC versions, v1 alone and v1beta1 alone. Logs did not distinguish
+the namespaces for 1047 and 1048 or directly record the negotiated
+RPC version. `266631ef` separates these requirements from the claim
+API version.
+
+Case 1051 used a v1beta1 inline template. In 1020 the driver
+unprepared the external claim within 1.29 seconds of Pod deletion.
+All 14 claims and 20 slices disappeared.
+
+### Local ingress and backend diversity
+
+Case 339 failed on `5ae348ce` with exits 1 / 1. All three replicas
+were Ready, one on each node. The ingress on lk1 could use only the
+local endpoint. The transition from ClientIP to None left all 4,530
+responses on that backend. The return to ClientIP was never reached.
+Drain and teardown succeeded. Verify with more than one eligible
+backend on the ingress before attributing the failure to affinity.
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `4e9e9efb` | `f98ccb1f6db063042e601c498e9cfa82452fb769` | `432f60e44326e897c1cced0ff86f4f716b6b04a134e02d97d4daf5c47d5ee656` |
+| `5ae348ce` | `a4884f40eae9284a08d6a03a9df1750784cf2571` | `6195784f22e04a9a73f2721b9bf5fdde7c9f56122dc9e89e4b50e803f6afb599` |
+| `de069611` | `5512a13d7795b7b26c4bc56fcf2e2c298737c412` | `dd567f885d2ee84d569f53411d20c988900a087e927bee528d3710aa6d58b859` |
+| `c0972547` | `4e3a16e36ce0fda2d51250c9accb0bda7ff07756` | `e6d7a20c0131e9a65a4940590addf5c4c17307a79d3054dde29f3a3f124e512a` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| 1054,1055,1056,1057,1058,1059,1060 4e9e9efb | `/var/tmp/lkdrameta.EPiRZsNs/CONTENTS.sha256` | `1a5b03d38e7bdac93d276ab93839d3e645f868273c3703940ea2569087ea4c8c` |
+| 297 5ae348ce | `/var/tmp/lk-sli297.8shCjiqI/CONTENTS.sha256` | `b14a371c6097a778beaff990d4ecb1e0e45f4e8b18f4c06e8fa2b89fe1928d21` |
+| 339 5ae348ce | `/var/tmp/lk-lb339.y19L3deN/CONTENTS.sha256` | `5bcc4c8cb3985f077a784c8775c7f46b8e09867b01978197cc3c8c33749309ad` |
+| 2684,2685,2686,2690,2691,2692 5ae348ce | `/var/tmp/lk-e52.vEOfGMeO/CONTENTS.sha256` | `e9f5ae36361486dd41c1945f53a26dfcc86b7bc1377d54aa600e429ef6adbdf9` |
+| 1047,1048,1049,1051,1020 5ae348ce | `/var/tmp/lkdracri.ZV2upC4J/CONTENTS.sha256` | `e974be469165a90381e4b7d52b185ddce1760c989bc0b8fe3028de2c79cc7b0d` |
+| PGO c0972547 | `/var/tmp/lk13a-c0972547.7Kj0KwXY/CONTENTS.sha256` | `043a945b6ac0c80ac8f9c9d9b0eba585c919ee5e85986187c16ce3e36b36cfa5` |
+| 1290 de069611 | `/var/tmp/lk-1290.asb4FmdL/CONTENTS.sha256` | `451285b57d9d95d50afe4532a64385db1cc41672d33f196ef6a9e69882380d0f` |
+
+### Checkpoint
+
+**1,279 distinct litek8s candidates, 1,397 exclusions and 68 open cases.**
+Of 531 campaign passes, 113 overlap the 861 credited
+[historical passes](../../compat/NONCONFORMANCE.md). Of the original
+1,777 cases, 312 have new passes and 1,397 have scope decisions.
+These figures span revisions. No full sweep ran.
+
+| Route | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 1,027 | 171 | 1,198 |
+| Extended | 252 | 94 | 346 |
+| Planned subtotal | 1,279 | 265 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
 **Next run** checks Job history, RuntimeClass overhead, priority
