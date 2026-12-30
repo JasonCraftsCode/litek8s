@@ -65,6 +65,21 @@ def storage(i, row):
                 "Requires volume metrics from the specified component. A storage driver alone is insufficient.")
     if not mock and i in HOSTPATH_EXCLUSIONS:
         return "excluded", "", "Upstream excludes this exact hostpath pattern. Use a supported variant separately."
+    if i in (1253, 1254, 1255, 1317, 1318) or 1331 <= i <= 1335:
+        # The disruptive and subPath suites use storage/utils/pod.go KubeletCommand.
+        restart = ("Use isolated SSH workers with kubelet.service controlling the real agent. "
+                   "Require a new PID, heartbeat and Ready after restart. ")
+        if i in (1253, 1254):
+            check = ("Verify per-Pod volumeDevices links and plugin paths named for the Pod UID before "
+                     "shutdown and their removal after recovery. The integrated agent lacks the Pod links.")
+        elif i in (1255, 1335):
+            check = "Keep the same Pod and container and read back the original bytes after restart."
+        elif i in (1317, 1318):
+            check = "Verify both the volume and subPath mounts by Pod UID before shutdown and removal after restart."
+        else:
+            check = ("Use enforcing SELinux. Verify the replacement Pod's requested label and access "
+                     "to the same ReadWriteOncePod claim after recovery.")
+        return "fixture", "CSI hostpath, external provisioner, worker restart", restart + check
     parts = ["Upstream CSI mock" if mock else "CSI hostpath"]
     details = ["Verify CSI support on the server and nodes."]
     if mock:

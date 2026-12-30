@@ -67,6 +67,29 @@ class DeploymentTests(unittest.TestCase):
         for i in (2608, 2616):
             self.assertEqual(rows[i]["setup"], "bundled")
 
+    def test_hostpath_csi_restart_setup_distinguishes_device_cleanup_from_readback(self):
+        rows = self.query("--ids", "1253,1254,1255,1299,1317,1318,1331,1332,1333,1334,1335")
+        self.assertEqual(rows[1299]["setup"], "extension")
+        for i, row in rows.items():
+            if i == 1299:
+                continue
+            self.assertEqual(row["assessed_outcome"], "skipped")
+            self.assertEqual(row["setup"], "fixture")
+            self.assertIn("CSI hostpath", row["extensions"])
+            self.assertIn("kubelet.service", row["setup_note"])
+            self.assertIn("heartbeat", row["setup_note"])
+            if i in (1253, 1254):
+                self.assertIn("volumeDevices", row["setup_note"])
+                self.assertIn("Pod UID", row["setup_note"])
+            elif i in (1255, 1335):
+                self.assertIn("read back", row["setup_note"])
+                self.assertNotIn("volumeDevices", row["setup_note"])
+            elif i in (1317, 1318):
+                self.assertIn("subPath", row["setup_note"])
+            else:
+                self.assertIn("ReadWriteOncePod", row["setup_note"])
+                self.assertIn("SELinux", row["setup_note"])
+
     def test_restart_readback_and_csi_cleanup_require_different_workers(self):
         groups = ("2093,2130,2167,2204,2241,2317", "1552,1553,1554")
         rows = self.query("--ids", ",".join(groups) + ",2092,2564")
