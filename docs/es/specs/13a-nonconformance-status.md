@@ -36,6 +36,11 @@ abierto aún requiere investigación. Registrar un éxito en `pass_revision`
 solo tras verificar la selección, la aserción y la limpieza. Conservar
 todos los intentos a continuación.
 
+El CSV de casos conserva el resultado original en `catalog_x86_64`, la
+revisión en `catalog_revision` y las observaciones en `catalog_note`.
+Compare estos campos con `assessed` y `pass_revision`. Por ejemplo,
+el caso 500 agotó el tiempo en el catálogo y luego pasó en `cedd528a`.
+
 Cada decisión indica el requisito, las líneas de código en
 kubernetes/kubernetes v1.37.3 y una condición de reapertura. Incluyen
 omisiones incondicionales (`disabled`), API retiradas (`removed`),
@@ -5136,11 +5141,14 @@ alta disponibilidad de las cargas que requieren varios nodos disponibles.
 
 Cada uno de los 23 casos pendientes de B18 tiene 23 éxitos y 136
 entradas sin especificar en los 159 informes archivados de Kubernetes.
-Solo son resultados de Kubernetes. El intento local se detuvo antes
-de ejecutar las pruebas y no hay resultados de litek8s que verificar.
-Mantenerlos abiertos hasta disponer de evidencia independiente con los
-ID exactos, las comprobaciones y la limpieza. Quedan fuera tanto de
-los candidatos como del recuento de exclusiones.
+Solo son resultados de Kubernetes. Según el catálogo de litek8s, la
+vinculación del volumen bloqueó el primer intento en `25422ea4`. En
+`e6a3b3da`, un rechazo genérico del montaje produjo éxitos en JUnit sin
+demostrar el comportamiento requerido. El último intento se detuvo antes
+de la ejecución. Los demás éxitos de estos casos en los informes locales
+conservados tienen `DryRun=true` y solo confirman la selección. Mantener
+los casos abiertos hasta disponer de evidencia independiente de los ID
+exactos, las comprobaciones y la limpieza.
 
 ### Motivos de las 1.397 exclusiones del conjunto de regresión
 

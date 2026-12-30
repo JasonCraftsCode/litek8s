@@ -117,7 +117,9 @@ def review(archive=None):
                          pass_revision=revision, **{f"ci_{k}": int(record[k]) for k in OUTCOMES},
                          reason=group.get("reason", ""), evidence=group.get("source", ""),
                          reopen=group.get("reopen", ""), requirement=case["requirement"],
-                         source=case["source"], spec=case["spec"]))
+                         source=case["source"], spec=case["spec"],
+                         catalog_x86_64=case["x86_64"], catalog_revision=case["revision"],
+                         catalog_note=case["note"]))
     return rows
 
 

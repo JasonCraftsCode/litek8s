@@ -7,6 +7,21 @@ import nonconformance_review as review
 
 
 class RegressionReview(unittest.TestCase):
+    def test_catalog_evidence_stays_separate_from_later_passes(self):
+        rows = review.review()
+        original = review.read("catalog")
+        for i in (2068, 500, 1534):
+            with self.subTest(case=i):
+                self.assertEqual(rows[i]["catalog_revision"], original[i]["revision"])
+                self.assertEqual(rows[i]["catalog_note"], original[i]["note"])
+                self.assertEqual(rows[i]["catalog_x86_64"], original[i]["x86_64"])
+        self.assertEqual(rows[2068]["assessed"], "unverified")
+        self.assertIn("generic subPath rejection", rows[2068]["catalog_note"])
+        self.assertEqual(rows[500]["assessed"], "interrupted")
+        self.assertEqual(rows[500]["pass_revision"], "cedd528a")
+        self.assertEqual(rows[1534]["catalog_x86_64"], "passed")
+        self.assertEqual(rows[1534]["assessed"], "unverified")
+
     def test_local_affinity_transition_requires_ingress_local_choices(self):
         rows = review.review()
         self.assertIn("Local traffic policy", rows[339]["spec"])

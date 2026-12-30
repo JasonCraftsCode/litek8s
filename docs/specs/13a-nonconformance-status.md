@@ -34,6 +34,11 @@ recheck the original assertion on the release build. An open case still
 needs investigation. Record a new pass in `pass_revision` only after
 verifying selection, assertion and cleanup. Keep all attempts below.
 
+The case CSV preserves the original result in `catalog_x86_64`, its
+build in `catalog_revision` and any caveats in `catalog_note`. Compare
+these with `assessed` and `pass_revision`. For example, case 500 timed
+out in the catalog and later passed on `cedd528a`.
+
 Scope decisions name the specific prerequisite, source lines in
 kubernetes/kubernetes v1.37.3 and a condition for reopening. They cover
 unconditional skips (`disabled`), retired APIs (`removed`), combinations
@@ -4813,10 +4818,13 @@ isolated from workloads that require several schedulable nodes.
 
 The 23 remaining B18 cases each have 23 passes and 136 unspecified
 entries in the 159 archived Kubernetes reports. These are upstream
-results only. The local attempt stopped before test execution and
-there is no litek8s result to verify. Retain the cases as open pending
-independent execution evidence with the exact IDs, assertions and
-cleanup. They remain outside the candidate set and the exclusion count.
+results only. In the litek8s catalog, volume binding blocked the first
+attempt on `25422ea4`. On `e6a3b3da`, a generic mount rejection produced
+green JUnit entries without establishing the required behavior. The
+latest attempt stopped before execution. The other matching passes in
+the retained workspace reports all have `DryRun=true` and confirm only
+test selection. Keep these cases open until independent evidence covers
+the exact IDs, assertions and cleanup.
 
 ### Why 1,397 cases are outside the regression set
 
