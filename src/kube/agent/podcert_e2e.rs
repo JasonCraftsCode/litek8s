@@ -596,9 +596,13 @@ pub(super) async fn start_agent(root: &Path) -> (Arc<ApiState>, Arc<FakeRuntime>
 }
 
 pub(super) async fn connected_agent(root: &Path) -> (Arc<ApiState>, Arc<Agent<FakeRuntime>>) {
+    connected_agent_with_runtime(root, FakeRuntime::default()).await
+}
+
+async fn connected_agent_with_runtime(root: &Path, runtime: FakeRuntime) -> (Arc<ApiState>, Arc<Agent<FakeRuntime>>) {
     let api = Arc::new(ApiState::open(None, "127.0.0.1:6443".into(), false).unwrap());
     let agent = Agent::new(
-        FakeRuntime::default(),
+        runtime,
         AgentConfig { node_name: "n1".into(), root_dir: root.to_path_buf(), node: json!({"metadata": {"name": "n1"}}), node_ip: "10.0.0.5".into(), devices: Default::default(), enable_csi: false, enable_dra: false, service_dataplane: Default::default() },
     );
     tokio::spawn(super::run_local(api.clone(), agent.clone(), 6443));
@@ -608,8 +612,26 @@ pub(super) async fn connected_agent(root: &Path) -> (Arc<ApiState>, Arc<Agent<Fa
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pod_gets_its_certificate_and_trust_bundle() {
+    check_certificate_projection(FakeRuntime::default(), json!({}), 0o644).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_certificate_projection_preserves_ownership_on_rotation() {
+    // Exercise a real ownership transfer as root and the full mode checks otherwise.
+    let (uid, gid) = match unsafe { libc::geteuid() } {
+        0 => (1001, 1002),
+        uid => (uid, unsafe { libc::getegid() }),
+    };
+    check_certificate_projection(FakeRuntime::with_resize(), json!({"runAsUser": uid}), 0o600).await;
+    let cri = FakeRuntime { cri: true, ..Default::default() };
+    check_certificate_projection(cri, json!({"runAsUser": uid, "fsGroup": gid}), 0o640).await;
+}
+
+async fn check_certificate_projection(runtime: FakeRuntime, security: Value, mode: u32) {
+    use std::os::unix::fs::MetadataExt;
     let root = tempfile::tempdir().unwrap();
-    let (api, rt) = start_agent(root.path()).await;
+    let (api, agent) = connected_agent_with_runtime(root.path(), runtime).await;
+    let rt = agent.runtime().clone();
 
     const SIGNER: &str = "podidentity.podcert.ate.dev/identity";
     let (ca1, ca1_key) = ca("ca-1");
@@ -626,6 +648,7 @@ async fn pod_gets_its_certificate_and_trust_bundle() {
         "metadata": {"name": "worker"},
         "spec": {
             "nodeName": "n1", "serviceAccountName": "worker",
+            "securityContext": security,
             "containers": [{"name": "atelet", "image": "ate/atelet", "volumeMounts": [{"name": "identity", "mountPath": "/var/run/identity", "readOnly": true}]}],
             "volumes": [{"name": "identity", "projected": {"sources": [
                 {"podCertificate": {"signerName": SIGNER, "keyType": "ECDSAP256", "credentialBundlePath": "credential-bundle.pem", "keyPath": "key.pem", "certificateChainPath": "chain.pem"}},
@@ -658,6 +681,19 @@ async fn pod_gets_its_certificate_and_trust_bundle() {
     // The signer issues: the container starts with its files.
     assert_eq!(sign_pending(&api, SIGNER, &ca1, &ca1_key), 1);
     let dir = eventually("the container", || mounted(&rt, "/var/run/identity")).await;
+    let check_permissions = || {
+        for file in ["credential-bundle.pem", "key.pem", "chain.pem", "trust-bundle.pem", "egress.pem"] {
+            let meta = std::fs::metadata(dir.join(file)).unwrap();
+            assert_eq!(meta.mode() & 0o777, mode, "{file}");
+            if let Some(uid) = security["runAsUser"].as_u64() {
+                assert_eq!(u64::from(meta.uid()), uid, "{file}");
+            }
+            if let Some(gid) = security["fsGroup"].as_u64() {
+                assert_eq!(u64::from(meta.gid()), gid, "{file}");
+            }
+        }
+    };
+    check_permissions();
     let read = |f: &str| std::fs::read_to_string(dir.join(f)).unwrap_or_default();
     let bundle = read("credential-bundle.pem");
     let blocks = x509::pem_blocks(&bundle).unwrap();
@@ -682,6 +718,7 @@ async fn pod_gets_its_certificate_and_trust_bundle() {
     })
     .await;
     assert!(bundle.contains(&x509::pem_encode("CERTIFICATE", ca2.der())));
+    check_permissions();
     // The certificate was not asked for again.
     let (pcrs, _) = api.store().list(certificates::GROUP, "podcertificaterequests", Some("default"));
     assert_eq!(pcrs.len(), 1);

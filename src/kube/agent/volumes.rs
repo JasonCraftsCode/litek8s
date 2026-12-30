@@ -382,9 +382,9 @@ fn resource_ref(pod: &Value, container_name: &str, resource: &str, divisor: Opti
     ((value + divisor - 1) / divisor).to_string()
 }
 
-/// Kubelet's FsUserFrom uses a private token only when every container has
+/// Kubelet's FsUserFrom sets a credential owner only when every container has
 /// the same explicit effective UID. An image's default user is not enough.
-fn token_owner(pod: &Value) -> Option<u32> {
+fn credential_owner(pod: &Value) -> Option<u32> {
     let pod_user = pod.pointer("/spec/securityContext/runAsUser").and_then(Value::as_u64);
     let mut owner = None;
     for container in ["/spec/containers", "/spec/initContainers", "/spec/ephemeralContainers"]
@@ -399,17 +399,17 @@ fn token_owner(pod: &Value) -> Option<u32> {
     owner.and_then(|uid| uid.try_into().ok())
 }
 
-fn write_token(dir: &Path, path: &str, token: &[u8], mode: u32, pod: &Value) -> Result<(), String> {
-    let uid = token_owner(pod);
+fn write_credential(dir: &Path, path: &str, data: &[u8], mode: u32, pod: &Value) -> Result<(), String> {
+    let uid = credential_owner(pod);
     let gid = pod.pointer("/spec/securityContext/fsGroup").and_then(Value::as_u64).map(|g| g as u32);
     if uid.is_none() && gid.is_none() {
-        return write_file(dir, path, token, mode);
+        return write_file(dir, path, data, mode);
     }
     // publish() adds group read for fsGroup. Require ownership before
-    // publication so a failed chown cannot expose a token to other users.
-    write_file(dir, path, token, 0o600)?;
+    // publication so a failed chown cannot expose credentials to other users.
+    write_file(dir, path, data, 0o600)?;
     let file = dir.join(path.trim_start_matches('/'));
-    std::os::unix::fs::chown(&file, uid, gid).map_err(|e| format!("setting service account token owner: {e}"))
+    std::os::unix::fs::chown(&file, uid, gid).map_err(|e| format!("setting projected credential owner: {e}"))
 }
 
 fn write_file(dir: &Path, rel: &str, data: &[u8], mode: u32) -> Result<(), String> {
@@ -991,6 +991,16 @@ impl<R: PodRuntime> Agent<R> {
         let mut renew_at = None;
         let ns = s(pod, "/metadata/namespace");
         let stage = stage.to_path_buf();
+        // The kubelet applies the same ownership and mode to tokens,
+        // PodCertificate files and trust bundles, including during rotation.
+        let credential = |path: &str, data: &[u8]| {
+            if matches!(self.runtime().scheme(), "crun" | "containerd") {
+                write_credential(&stage, path, data, mode, pod)
+            } else {
+                // Docker Desktop owns the mapping between host and VM users.
+                write_file(&stage, path, data, mode)
+            }
+        };
         for (i, source) in src.get("sources").and_then(Value::as_array).into_iter().flatten().enumerate() {
             if let Some(cm) = source.get("configMap") {
                 let cm_name = s(cm, "/name");
@@ -1025,12 +1035,7 @@ impl<R: PodRuntime> Agent<R> {
                     .and_then(|t| t.get("token").and_then(Value::as_str).map(str::to_string))
                     .ok_or("failed to get a service account token")?;
                 let path = tok.get("path").and_then(Value::as_str).unwrap_or("token");
-                if matches!(self.runtime().scheme(), "crun" | "containerd") {
-                    write_token(&stage, path, token.as_bytes(), mode, pod)?;
-                } else {
-                    // Docker Desktop owns the mapping between host and VM users.
-                    write_file(&stage, path, token.as_bytes(), mode)?;
-                }
+                credential(path, token.as_bytes())?;
                 let due = projected_token_due(&token).unwrap_or_else(|| chrono::Utc::now().timestamp() + 300);
                 renew_at = Some(renew_at.map_or(due, |previous: i64| previous.min(due)));
 
@@ -1039,13 +1044,13 @@ impl<R: PodRuntime> Agent<R> {
                 let issued = super::podcert::ensure(&LinkPcrApi(self, pod), pod_dir, pod, &format!("{volume}-{i}"), pc, now).await?;
                 let path = |field: &str| pc.get(field).and_then(Value::as_str).filter(|p| !p.is_empty());
                 if let Some(p) = path("credentialBundlePath") {
-                    write_file(&stage, p, format!("{}{}", issued.key_pem, issued.chain_pem).as_bytes(), mode)?;
+                    credential(p, format!("{}{}", issued.key_pem, issued.chain_pem).as_bytes())?;
                 }
                 if let Some(p) = path("keyPath") {
-                    write_file(&stage, p, issued.key_pem.as_bytes(), mode)?;
+                    credential(p, issued.key_pem.as_bytes())?;
                 }
                 if let Some(p) = path("certificateChainPath") {
-                    write_file(&stage, p, issued.chain_pem.as_bytes(), mode)?;
+                    credential(p, issued.chain_pem.as_bytes())?;
                 }
             } else if let Some(ctb) = source.get("clusterTrustBundle") {
                 let optional = ctb.get("optional").and_then(Value::as_bool) == Some(true);
@@ -1061,7 +1066,7 @@ impl<R: PodRuntime> Agent<R> {
                         None => format!("no ClusterTrustBundle for signer \"{}\" matches the label selector", s(ctb, "/signerName")),
                     });
                 }
-                write_file(&stage, s(ctb, "/path"), pem.as_bytes(), mode)?;
+                credential(s(ctb, "/path"), pem.as_bytes())?;
             }
         }
         Ok(renew_at)
@@ -1463,15 +1468,15 @@ mod tests {
         use serde_json::json;
         let app = json!({"securityContext":{"runAsUser":1000}});
         let mut pod = json!({"spec":{"containers":[app, {}]}});
-        assert_eq!(token_owner(&pod), None);
+        assert_eq!(credential_owner(&pod), None);
         pod["spec"]["securityContext"] = json!({"runAsUser":1000});
-        assert_eq!(token_owner(&pod), Some(1000));
+        assert_eq!(credential_owner(&pod), Some(1000));
         pod["spec"]["initContainers"] = json!([{"securityContext":{"runAsUser":0}}]);
-        assert_eq!(token_owner(&pod), None);
+        assert_eq!(credential_owner(&pod), None);
         pod["spec"]["initContainers"] = json!([app]);
-        assert_eq!(token_owner(&pod), Some(1000));
+        assert_eq!(credential_owner(&pod), Some(1000));
         pod["spec"]["ephemeralContainers"] = json!([{"securityContext":{"runAsUser":1001}}]);
-        assert_eq!(token_owner(&pod), None);
+        assert_eq!(credential_owner(&pod), None);
     }
 
     #[test]
@@ -1490,7 +1495,7 @@ mod tests {
                 "containers": [{"name": "app"}]
             }});
             let stage = begin_write(dir.path()).unwrap();
-            write_token(&stage, "sa/token", b"sample", 0o644, &pod).unwrap();
+            write_credential(&stage, "sa/token", b"sample", 0o644, &pod).unwrap();
             write_file(&stage, "namespace", b"ns", 0o644).unwrap();
             publish(dir.path(), &stage, group).unwrap();
             let file = std::fs::metadata(dir.path().join("sa/token")).unwrap();
