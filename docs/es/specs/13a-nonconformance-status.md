@@ -6426,23 +6426,44 @@ omisiones originales.
 | 433 | 44 éxitos históricos. Incluso con el estado Ready de diagnóstico el segundo rango siguió inutilizable. Exigir reconciliación de ServiceCIDR, asignación y tráfico por ambos rangos. |
 | 470 | 44 omisiones explícitas. La [prueba de capacidad](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/topology_hints.go#L55) usa Auto y zonas con igual CPU. Exigir un asignador y cinco respuestas locales consecutivas. Las preferencias explícitas de trafficDistribution de 471–476 son independientes. |
 
+### Control CSI sin etiqueta
+
+El caso 1137 pasó por separado en `23086f62` con el ayudante E-mock-hook
+`4d7777ef`, semilla 137003 y un trabajador. Ambas versiones comprueban
+[la ausencia de opciones de montaje](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_selinux_mount.go#L283-L316)
+sin solicitar contexto para el Pod ni para el contenedor. Las 159
+entradas históricas carecían de resultado. Fedora alojó máquinas nuevas
+con Ubuntu 24.04.5 LTS. El parámetro de distribución coincidió con las
+máquinas. AppArmor estaba activo y SELinux inactivo. Este resultado
+solo cubre el control sin etiqueta.
+
+El volumen ReadWriteOncePod usó un controlador con `attachRequired=false`
+y `seLinuxMount=true`. Las solicitudes de preparación y publicación del
+volumen 4 indicaron ext4 sin opciones y devolvieron OK. En lk2 el
+contenedor en Running, la publicación y el respaldo compartieron
+dispositivo e inodo 64769:262225. No hubo RPC de conexión. La retirada
+de la publicación y el desmontaje se completaron tras iniciar la
+eliminación. Pasaron las comprobaciones en vivo, JUnit estricto y la
+limpieza. SHA-256 del informe
+`9fb7f23efc681c620daf27e40a28895449f9195bb0fc743e2baafd6575606679`.
+
 ### Punto de control
 
-**1.378 candidatos de litek8s, 14 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
-De los 630 éxitos de la campaña, 113 coinciden con los 861
+**1.379 candidatos de litek8s, 13 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+De los 631 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 411 tienen éxitos nuevos y 1.366 una decisión de alcance.
+casos iniciales, 412 tienen éxitos nuevos y 1.365 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.064 | 124 | 1.188 |
-| Ampliada | 314 | 42 | 356 |
-| Subtotal planificado | 1.378 | 166 | 1.544 |
+| Ampliada | 315 | 41 | 356 |
+| Subtotal planificado | 1.379 | 165 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
-De los 1.219 casos reabiertos, 31 tienen nuevos éxitos (1 B-scale, 20 E-mock-hook, 10 E-proxy-137).
+De los 1.219 casos reabiertos, 32 tienen nuevos éxitos (1 B-scale, 21 E-mock-hook, 10 E-proxy-137).
 Sigue en revisión uno de los 31 fallos P0. Los 23 casos B18 previamente
 abiertos cuentan con éxitos integrados verificados en `300eaf6d`.
 
-**Siguiente lote.** Comprobar los montajes CSI sin etiqueta en 1137. Repetir 1192 y 1193 en la compilación final.
+**Siguiente lote.** Comprobar 992 y 994 con containerd. Repetir 1192 y 1193 en la compilación final.

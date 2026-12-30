@@ -6012,23 +6012,41 @@ LoadBalancer status ownership. Retain the original failures and skips.
 | 433 | 44 historical passes. Even setting diagnostic Ready status left the second range unusable. Require actual ServiceCIDR reconciliation, allocation and traffic through both ranges. |
 | 470 | 44 explicit skips. The [capacity-based test](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/topology_hints.go#L55) uses Auto and equal-CPU zones. Require an allocator and five consecutive local replies. Explicit trafficDistribution preferences in 471–476 are independent. |
 
+### Unlabeled CSI mount control
+
+Case 1137 passed alone on `23086f62` with the E-mock-hook helper
+`4d7777ef`, seed 137003 and one worker. Both pinned versions exercise
+[the absence of mount flags](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_selinux_mount.go#L283-L316)
+without requesting a Pod or container context. All 159 archived
+entries were unspecified. Fedora hosted fresh Ubuntu 24.04.5 LTS
+guests. The distro flag matched the guests. AppArmor was active and
+SELinux was inactive. This result covers only the unlabeled control.
+
+The ReadWriteOncePod volume used a driver with `attachRequired=false`
+and `seLinuxMount=true`. Stage and publish requests for handle 4 both
+specified ext4 with empty flags and returned OK. On lk2 the Running
+container, publication and backing shared device and inode 64769:262225.
+No attachment RPC occurred. Unpublish and unstage succeeded after
+deletion began. Live checks, strict JUnit and cleanup passed.
+Report SHA-256 `9fb7f23efc681c620daf27e40a28895449f9195bb0fc743e2baafd6575606679`.
+
 ### Checkpoint
 
-**1,378 litek8s candidates, 14 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
-Of 630 campaign passes, 113 overlap the 861 credited
+**1,379 litek8s candidates, 13 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
+Of 631 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 411 have new passes and 1,366 have scope decisions.
+1,777 cases, 412 have new passes and 1,365 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,064 | 124 | 1,188 |
-| Extended | 314 | 42 | 356 |
-| Planned subtotal | 1,378 | 166 | 1,544 |
+| Extended | 315 | 41 | 356 |
+| Planned subtotal | 1,379 | 165 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-Of 1,219 reopened cases, 31 have new passes (1 B-scale, 20 E-mock-hook, 10 E-proxy-137).
+Of 1,219 reopened cases, 32 have new passes (1 B-scale, 21 E-mock-hook, 10 E-proxy-137).
 One of 31 P0 failures remains under review. All 23 previously open B18
 cases have verified bundled passes on `300eaf6d`.
 
-**Next batch.** Check unlabeled CSI mounts in 1137. Repeat 1192 and 1193 on the release build.
+**Next batch.** Check 992 and 994 on containerd. Repeat 1192 and 1193 on the release build.

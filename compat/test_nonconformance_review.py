@@ -376,7 +376,7 @@ class RegressionReview(unittest.TestCase):
         self.assertEqual(rows[1179]["assessed"], "blocked")
         self.assertIn("404", rows[1180]["reason"])
         for i in (1112, 1137):
-            self.assertEqual(rows[i]["state"], "candidate" if i == 1112 else "fixture")
+            self.assertEqual(rows[i]["state"], "candidate")
             self.assertIn("embedded NodePublish", rows[i]["reason"])
             self.assertEqual(rows[i]["assessed"], "blocked")
         self.assertEqual(rows[831]["assessed"], "failed")
@@ -405,7 +405,9 @@ class RegressionReview(unittest.TestCase):
             self.assertEqual(rows[i]["state"], "fixture")
         self.assertEqual(rows[1331]["assessed"], "skipped")
         self.assertEqual(rows[1136]["assessed"], "failed")
-        self.assertEqual(rows[1137]["state"], "fixture")
+        self.assertEqual(rows[1137]["pass_config"], "E-mock-hook")
+        self.assertEqual(rows[1137]["pass_revision"], "23086f62")
+        self.assertIn("No SELinux enforcement claim", rows[1137]["reopen"])
         self.assertIn("unlabeled Pod", rows[1137]["reason"])
 
     def test_optional_ownership_is_separate_from_ordinary_projection(self):
