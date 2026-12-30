@@ -336,6 +336,20 @@ impl NodeResources {
         Ok(prepared)
     }
 
+    async fn unprepare(&self, name: &str, claim: &wire::Claim) -> Result<()> {
+        let plugin = self.plugin(name).await?;
+        let response: wire::UnprepareResponse = rpc(
+            &plugin.client,
+            &format!("/k8s.io.kubelet.pkg.apis.dra.{}/NodeUnprepareResources", plugin.service),
+            wire::Claims { claims: vec![claim.clone()] },
+        )
+        .await
+        .with_context(|| format!("DRA driver {name:?} NodeUnprepareResources"))?;
+        let result = claim_result(response.claims, &claim.uid)?;
+        ensure!(result.error.is_empty(), "DRA driver {name:?}: {}", result.error);
+        Ok(())
+    }
+
     pub async fn cleanup(&self, pod: &str, still_live: impl FnOnce() -> bool) -> Result<()> {
         let _guard = self.operations.lock().await;
         if still_live() {
@@ -347,6 +361,7 @@ impl NodeResources {
             .filter(|(_, entry)| entry.pods.contains(pod))
             .map(|(uid, _)| uid.clone())
             .collect();
+        let mut first_error = None;
         for uid in claims {
             if journal[&uid].pods.len() > 1 {
                 journal.get_mut(&uid).unwrap().pods.remove(pod);
@@ -357,30 +372,28 @@ impl NodeResources {
                 journal.get_mut(&uid).unwrap().unpreparing = true;
                 self.save(&journal)?;
             }
-            // Leave the complete entry until all drivers have acknowledged.
-            // The RPCs are idempotent and must tolerate an interrupted retry.
-            for name in journal[&uid].drivers.keys() {
-                let plugin = self.plugin(name).await?;
-                let response: wire::UnprepareResponse = rpc(
-                    &plugin.client,
-                    &format!("/k8s.io.kubelet.pkg.apis.dra.{}/NodeUnprepareResources", plugin.service),
-                    wire::Claims {
-                        claims: vec![journal[&uid].claim.clone()],
-                    },
-                )
-                .await
-                .with_context(|| format!("DRA driver {name:?} NodeUnprepareResources"))?;
-                let result = claim_result(response.claims, &uid)?;
-                ensure!(
-                    result.error.is_empty(),
-                    "DRA driver {name:?}: {}",
-                    result.error
-                );
+            // A missing or failing plugin cannot release this claim, but
+            // other plugins and claims can still make progress. Journal
+            // failures remain fatal. An interrupted RPC is safe to retry.
+            let drivers: Vec<_> = journal[&uid].drivers.keys().cloned().collect();
+            for name in drivers {
+                if let Err(error) = self.unprepare(&name, &journal[&uid].claim).await {
+                    first_error.get_or_insert(error);
+                    continue;
+                }
+                let entry = journal.get_mut(&uid).unwrap();
+                entry.drivers.remove(&name);
+                entry.inactive.insert(name);
+                if !entry.drivers.is_empty() {
+                    self.save(&journal)?;
+                }
             }
-            journal.remove(&uid);
-            self.save(&journal)?;
+            if journal[&uid].drivers.is_empty() {
+                journal.remove(&uid);
+                self.save(&journal)?;
+            }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     pub async fn orphans(&self, live: &HashSet<String>, worker_exists: impl Fn(&str) -> bool) {
@@ -1133,6 +1146,48 @@ mod tests {
         restarted.cleanup("pod-a", || false).await?;
         assert_eq!(unprepare.load(Ordering::Relaxed), 2);
         NodeResources::verify_disabled(root.path())?;
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dra_cleanup_progress_survives_an_unavailable_first_driver() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (server, _, unprepare) = start_driver(root.path(), "v1").await;
+        let manager = driver_manager(root.path(), &["v1.DRAPlugin"]).await;
+        // Simulate an old journal with uncertain RPCs. The unavailable
+        // plugin must not block the next driver or a separate shared claim.
+        std::fs::write(&manager.journal, json!({
+            "claim-uid": {
+                "claim": context("gpu").claim, "pods": ["a"],
+                "drivers": {"absent.example.com": null, "gpu.example.com": null}
+            },
+            "shared": {
+                "claim": {"name": "shared", "namespace": "default", "uid": "shared"},
+                "pods": ["a", "b"], "drivers": {"gpu.example.com": []}
+            }
+        }).to_string())?;
+        for attempt in 1..=2 {
+            let error = manager.cleanup("a", || false).await.unwrap_err();
+            assert!(error.to_string().contains("absent.example.com"));
+            assert_eq!(unprepare.load(Ordering::Relaxed), attempt);
+            let journal = manager.load()?;
+            assert!(journal["claim-uid"].unpreparing);
+            assert_eq!(journal["shared"].pods, BTreeSet::from(["b".to_string()]));
+        }
+        drop(manager);
+        let restarted = driver_manager(root.path(), &["v1.DRAPlugin"]).await;
+        assert!(restarted.cleanup("a", || false).await.is_err());
+        assert_eq!(unprepare.load(Ordering::Relaxed), 2);
+        let journal = restarted.load()?;
+        assert_eq!(journal["claim-uid"].drivers, BTreeMap::from([("absent.example.com".into(), None)]));
+        assert!(restarted.has_claims("a"));
+        let plugin = restarted.plugin("gpu.example.com").await?;
+        restarted.registered.write().await.insert("absent.example.com".into(), plugin);
+        restarted.cleanup("a", || false).await?;
+        assert_eq!(unprepare.load(Ordering::Relaxed), 3);
+        assert!(!restarted.has_claims("a"));
+        assert!(restarted.has_claims("b"));
         server.abort();
         Ok(())
     }

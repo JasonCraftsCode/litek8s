@@ -36,6 +36,8 @@ The node blocks a replacement ResourceClaim with the same namespace and name but
 
 Before recording a new preparation, the agent checks that all required uncached drivers are registered. A missing driver blocks preparation without creating a new cleanup record. If a prepare call might already have reached the driver, the agent keeps the record across restarts. In that case a completed or deleted Pod can stay protected until the driver reconnects and acknowledges cleanup. Drivers that the agent has yet to call do not block cleanup. Older journal entries count every listed driver as potentially prepared. Drain all device workloads before rolling back to an agent that cannot distinguish these states.
 
+If one driver fails to release its devices, the agent continues cleanup for other drivers and claims. It records successful releases across restarts and retains protection until all required drivers acknowledge cleanup.
+
 For rollback, stop creating device workloads and remove the consumers while the driver and both DRA flags are still active. Confirm that the claims have no allocation or reservations before deleting them. Remove the driver, templates, classes, and inventory, then restart with `--disable-dra`. Moving a claim's prepared devices to a replacement node requires a fresh allocation after the original node has completed cleanup.
 
 ## Live compatibility fixture

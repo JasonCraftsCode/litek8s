@@ -44,6 +44,8 @@ El nodo bloquea un ResourceClaim de reemplazo con el mismo espacio de nombres y 
 
 Antes de registrar una nueva preparación, el agente comprueba que estén registrados todos los controladores necesarios sin resultados en caché. Si falta uno, la preparación se bloquea sin crear un nuevo registro de limpieza. Si una solicitud de preparación pudo haber llegado al controlador, el agente conserva el registro incluso tras un reinicio. En ese caso, un Pod completado o eliminado puede seguir protegido hasta que el controlador se vuelva a conectar y confirme la limpieza. Los controladores que el agente aún no ha invocado no bloquean la limpieza. En las entradas antiguas del registro, cada controlador enumerado puede haber preparado dispositivos. Retira todas las cargas con dispositivos antes de volver a una versión del agente que no distinga estos estados.
 
+Si un controlador no puede liberar sus dispositivos, el agente continúa la limpieza de los demás controladores y solicitudes. Conserva las liberaciones correctas entre reinicios y mantiene la protección hasta que todos los controladores necesarios confirmen la limpieza.
+
 Para revertir, detén la creación de cargas de dispositivos y elimina los consumidores mientras el controlador y ambas banderas DRA estén activos. Confirme que las solicitudes no tengan asignaciones ni reservas antes de eliminarlas. Elimine el controlador, plantillas, clases e inventario, y luego reinicie con `--disable-dra`. Mover los dispositivos preparados de una solicitud a un nodo de reemplazo requiere una nueva asignación una vez que el nodo original haya completado la limpieza.
 
 ## Entorno de pruebas de compatibilidad en vivo
