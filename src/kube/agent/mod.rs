@@ -699,7 +699,9 @@ fn remove_pod_dir(path: &Path, check_mounts: bool, removal_confirmed: bool) -> a
         anyhow::ensure!(removal_confirmed, "local device still in use");
         local_device::unpublish(path)?;
     }
-    if check_mounts {
+    // Native subPath slots can live beside the backend directories even
+    // with a private node root. Check after every backend has detached.
+    if check_mounts || path.join("volume-subpaths").try_exists()? {
         anyhow::ensure!(removal_confirmed, "container removal has not finished");
         csi::ensure_unmounted_tree(path)?;
     }

@@ -12,7 +12,7 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 
 use super::super::mount_slot::{
-    MOUNTINFO, directory_mode, is_mounted, open_beneath, open_publish_root,
+    MOUNTINFO, NFS_PREFIX, directory_mode, is_mounted, open_beneath, open_publish_root,
     pin_subpath, publish_mount_id, remove_slot, unmount,
 };
 
@@ -258,8 +258,16 @@ fn cleanup_dir(dir: &Path, mounts: &[u8], depth: usize) -> Result<()> {
         "unexpected CSI subPath directory {}",
         dir.display()
     );
+    let mut shared = false;
     for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
+        let entry = entry?;
+        if depth == 3 && entry.file_name().as_bytes().starts_with(NFS_PREFIX.as_bytes()) {
+            // The native publisher checks its own mount identity under its
+            // Pod lock. Even a stat of one of its binds can wait for RPC.
+            shared = true;
+            continue;
+        }
+        let path = entry.path();
         if depth > 1 {
             cleanup_dir(&path, mounts, depth - 1)?;
         } else {
@@ -270,7 +278,9 @@ fn cleanup_dir(dir: &Path, mounts: &[u8], depth: usize) -> Result<()> {
             remove_slot(&path)?;
         }
     }
-    fs::remove_dir(dir)?;
+    if !shared {
+        fs::remove_dir(dir)?;
+    }
     Ok(())
 }
 
@@ -399,6 +409,20 @@ mod tests {
         let err = finish_publish(dir.path(), Some(group), Default::default(), operations.lock_owned().await).await.unwrap_err();
         assert!(format!("{err:#}").contains("CSI publish mount is missing"));
         assert_eq!(dir.path().metadata()?.mode() & 0o2777, 0o700);
+        Ok(())
+    }
+
+    #[test]
+    fn csi_subpath_cleanup_leaves_native_slots_to_their_owner() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("volume-subpaths");
+        let native = root.join("nfs~data/app/0");
+        fs::create_dir_all(&native)?;
+        fs::create_dir_all(root.join("nfs-data/app/0"))?;
+        cleanup(&root)?;
+        cleanup(&root)?;
+        assert!(native.is_dir());
+        assert!(!root.join("nfs-data").exists());
         Ok(())
     }
 

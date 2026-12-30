@@ -99,6 +99,51 @@ fn refresh_slot(target: &Path, id: u64) -> Result<()> {
     Ok(())
 }
 
+// Use the Pod's volume-subpaths tree for node tooling. Never move an
+// existing bind during an upgrade, or adopt two trees for one volume.
+// Called under the publication lock with a canonical local volume directory.
+fn slot_root(dir: &Path, table: &str) -> Result<PathBuf> {
+    let pod = dir
+        .parent()
+        .and_then(Path::parent)
+        .context("missing NFS Pod")?;
+    let volume = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("missing NFS volume")?;
+    ensure!(registered::component(volume), "invalid NFS volume name");
+    let legacy = dir.join("volume-subpaths");
+    let root = pod.join("volume-subpaths");
+    let name = format!("{}{volume}", mount_slot::NFS_PREFIX);
+    let local_dir = |path: &Path| -> Result<bool> {
+        ensure!(
+            mounted_at(table, path)?.is_none(),
+            "unexpected NFS slot parent mount"
+        );
+        match path.symlink_metadata() {
+            Ok(meta) => {
+                ensure!(meta.is_dir(), "invalid NFS slot parent");
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    };
+    let old = local_dir(&legacy)?;
+    // Older workers accepted components longer than Kubernetes volume names.
+    if name.len() > 255 {
+        return Ok(legacy);
+    }
+    let current = root.join(name);
+    let exists = local_dir(&root)? && local_dir(&current)?;
+    if old {
+        ensure!(!exists, "ambiguous NFS subPath ownership");
+        Ok(legacy)
+    } else {
+        Ok(current)
+    }
+}
+
 impl Publication {
     // Containerd needs a stable host path. Give it a bind of the opened
     // inode, never the manifest's relative path. Hard NFS lookups can stall
@@ -116,10 +161,19 @@ impl Publication {
         let lock = File::open(dir.parent().context("missing NFS Pod directory")?)?;
         lock.try_lock().context("NFS Pod publication busy")?;
         self.verify(&self.export)?;
-        let slots = dir.join("volume-subpaths").join(container);
-        checked_dir(dir, &slots)?;
-        let target = slots.join(index.to_string());
         let table = mount_table()?;
+        let slots = slot_root(dir, &table)?.join(container);
+        ensure!(
+            mounted_at(&table, &slots)?.is_none(),
+            "unexpected NFS container mount"
+        );
+        checked_dir(
+            dir.parent()
+                .and_then(Path::parent)
+                .context("missing NFS Pod")?,
+            &slots,
+        )?;
+        let target = slots.join(index.to_string());
         let existing = mounted_at(&table, &target)?;
         if let Some(id) = existing {
             ensure!(
@@ -437,7 +491,7 @@ pub(super) fn unpublish(pod: &Path) -> Result<()> {
         };
         // Enumerate the local slot parents only. Stat or canonicalize on a
         // bind target would contact the server during an outage.
-        let slots = dir.join("volume-subpaths");
+        let slots = slot_root(&dir, &table)?;
         if slots.try_exists()? {
             ensure!(
                 slots.symlink_metadata()?.is_dir(),
@@ -446,7 +500,8 @@ pub(super) fn unpublish(pod: &Path) -> Result<()> {
             for container in slots.read_dir()? {
                 let container = container?;
                 ensure!(
-                    container.file_type()?.is_dir(),
+                    mounted_at(&table, &container.path())?.is_none()
+                        && container.file_type()?.is_dir(),
                     "invalid NFS subPath container"
                 );
                 for slot in container.path().read_dir()? {
@@ -458,6 +513,31 @@ pub(super) fn unpublish(pod: &Path) -> Result<()> {
     }
     mount_slot::ensure_unmounted_tree(&base)
 }
+
+#[test]
+fn nfs_pod_slots_recover_legacy_binds_and_refuse_ambiguous_ownership() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let pod = tmp.path().canonicalize()?;
+    let dir = pod.join("nfs-volumes/data");
+    fs::create_dir_all(&dir)?;
+    let root = pod.join("volume-subpaths");
+    let current = root.join("nfs~data");
+    let legacy = dir.join("volume-subpaths");
+    assert_eq!(slot_root(&dir, "")?, current);
+    fs::create_dir_all(legacy.join("app/0"))?;
+    assert_eq!(slot_root(&dir, "")?, legacy);
+    fs::create_dir_all(current.join("app/0"))?;
+    assert!(unpublish(&pod).is_err());
+    fs::remove_dir_all(&legacy)?;
+    assert_eq!(slot_root(&dir, "")?, current);
+    let table = format!("1 0 0:1 / {} rw - tmpfs tmpfs rw", root.display());
+    assert!(slot_root(&dir, &table).is_err());
+    fs::rename(&root, pod.join("other"))?;
+    std::os::unix::fs::symlink("other", root)?;
+    assert!(unpublish(&pod).is_err());
+    Ok(())
+}
+
 #[test]
 fn nfs_recovery_matches_export_protocol_mount_flags_and_identity() -> Result<()> {
     let intent = Intent {
@@ -604,10 +684,20 @@ async fn native_nfs_publication_lifecycle() -> Result<()> {
         );
         let relative = leaf.to_str().unwrap();
         let slot = ro.pin("reader", 0, relative).await?;
+        assert_eq!(
+            slot,
+            reader
+                .canonicalize()?
+                .join("volume-subpaths/nfs~data/reader/0")
+        );
         let pinned = mounted_at(&mount_table()?, &slot)?.context("missing file bind")?;
         assert_eq!(fs::read_to_string(&slot)?, version);
         assert_eq!(ro.pin("reader", 0, relative).await?, slot);
         assert_eq!(mounted_at(&mount_table()?, &slot)?, Some(pinned));
+        mount_slot::unmount(&slot)?;
+        assert_eq!(mounted_at(&mount_table()?, &slot)?, None);
+        assert_eq!(ro.pin("reader", 0, relative).await?, slot);
+        assert_eq!(fs::read_to_string(&slot)?, version);
         assert!(ro.pin("reader", 1, "../outside").await.is_err());
         assert!(ro.pin("reader", 1, "missing-on-read-only").await.is_err());
         let nested = format!("{relative}-dir");

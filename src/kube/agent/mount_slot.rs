@@ -18,6 +18,10 @@ use super::crun::sys::bind;
 // Mount namespaces can differ between threads in the same process.
 pub(super) const MOUNTINFO: &str = "/proc/thread-self/mountinfo";
 
+// CSI uses the literal Pod volume name. '~' is not a valid name character,
+// so native subPaths can share the Pod's slot root without sharing teardown.
+pub(super) const NFS_PREFIX: &str = "nfs~";
+
 type MakeDirectory = fn(&File, &OsStr, libc::mode_t) -> io::Result<()>;
 
 pub(super) fn pin_subpath(
