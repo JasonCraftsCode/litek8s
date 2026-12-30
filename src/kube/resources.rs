@@ -153,13 +153,17 @@ pub(crate) fn allocation(spec: &Value) -> Value {
     }).collect())
 }
 
-pub(super) fn limit_nanos(spec: &Value, resource: &str) -> i128 {
-    let limit = pod_level(spec, "limits", resource).unwrap_or_else(|| {
-        let Some(fields) = spec.as_object() else { return 0 };
-        container_peak(fields, |_, container| {
+/// LimitRanger checks the spec before adding RuntimeClass overhead.
+pub(super) fn budget_limits(spec: &Value, resource: &str) -> Option<i128> {
+    pod_level(spec, "limits", resource).or_else(|| {
+        container_peak(spec.as_object()?, |_, container| {
             container["resources"]["limits"].get(resource).and_then(nanos_of)
-        }).unwrap_or(0)
-    });
+        })
+    })
+}
+
+pub(super) fn limit_nanos(spec: &Value, resource: &str) -> i128 {
+    let limit = budget_limits(spec, resource).unwrap_or(0);
     if limit == 0 { 0 } else { limit.saturating_add(overhead(spec, resource)) }
 }
 

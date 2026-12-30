@@ -1416,10 +1416,50 @@ pub(super) fn default_limit_range_resources(pod: &mut Value, ranges: &[Value]) {
     }
 }
 
+/// Pod rules apply to the aggregate workload, before overhead and
+/// independently of the defaults and constraints on each container.
+fn pod_limit_range_errors(pod: &Value, item: &Value, errors: &mut Vec<String>) {
+    use super::resources::{budget_limits, container_request_peak, nanos_of};
+    let spec = &pod["spec"];
+    for name in ["cpu", "memory"] {
+        let request = spec["resources"]["requests"].get(name).and_then(nanos_of)
+            .or_else(|| spec.as_object().and_then(|fields| container_request_peak(fields, name)));
+        let limit = budget_limits(spec, name);
+        let show = |amount| super::quota::format_nanos(name, amount);
+        if let Some(min) = item["min"].get(name).and_then(nanos_of) {
+            if request.is_none_or(|amount| amount < min) {
+                errors.push(format!("minimum {name} usage per Pod is {}, but request is {}", show(min), show(request.unwrap_or(0))));
+            } else if let Some(amount) = limit.filter(|&amount| amount < min) {
+                errors.push(format!("minimum {name} usage per Pod is {}, but limit is {}", show(min), show(amount)));
+            }
+        }
+        if let Some(max) = item["max"].get(name).and_then(nanos_of) {
+            match limit {
+                None => errors.push(format!("maximum {name} usage per Pod is {}. No limit is specified", show(max))),
+                Some(amount) if amount > max => errors.push(format!("maximum {name} usage per Pod is {}, but limit is {}", show(max), show(amount))),
+                _ if request.is_some_and(|amount| amount > max) =>
+                    errors.push(format!("maximum {name} usage per Pod is {}, but request is {}", show(max), show(request.unwrap()))),
+                _ => {}
+            }
+        }
+        if let Some(ratio) = item["maxLimitRequestRatio"].get(name).and_then(nanos_of) {
+            let (req, lim) = (request.unwrap_or(0), limit.unwrap_or(0));
+            if req == 0 || lim == 0 || lim.saturating_mul(1_000_000_000) > req.saturating_mul(ratio) {
+                errors.push(format!("{name} max limit to request ratio per Pod is {}", show(ratio)));
+            }
+        }
+    }
+}
+
 /// Check LimitRange bounds on the effective container resources.
 pub(super) fn limit_range_errors(pod: &Value, ranges: &[Value]) -> Vec<String> {
     let items = container_limits(ranges);
     let mut errs = Vec::new();
+    for item in ranges.iter().flat_map(|r| r["spec"]["limits"].as_array().into_iter().flatten())
+        .filter(|item| item["type"] == "Pod")
+    {
+        pod_limit_range_errors(pod, item, &mut errs);
+    }
     if items.is_empty() {
         return errs;
     }

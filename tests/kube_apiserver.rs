@@ -4099,6 +4099,44 @@ async fn pod_resize_budget_admission_preserves_identity_and_validates_combined_p
 }
 
 #[tokio::test]
+async fn pod_resize_budget_respects_quota_limit_ranges_and_runtime() -> Result<()> {
+    let addr = start().await?;
+    resize_worker(&addr).await?;
+    let ns = "/api/v1/namespaces/default";
+    let media = "application/merge-patch+json";
+    let resize = format!("{ns}/pods/app/resize");
+    let patch = |cpu: &str, limit: &str| json!({"spec":{"resources":{
+        "requests":{"cpu":cpu},"limits":{"cpu":limit}
+    }}}).to_string();
+    let pod = json!({"metadata":{"name":"app"},"spec":{"nodeName":"worker",
+        "resources":{"requests":{"cpu":"100m"},"limits":{"cpu":"200m"}},
+        "containers":[{"name":"app","image":"nginx"}]}});
+    assert_eq!(post(&addr, &format!("{ns}/pods"), pod).await?.0, 201);
+    let quota = json!({"metadata":{"name":"budget"},"spec":{"hard":{"requests.cpu":"300m"}}});
+    assert_eq!(post(&addr, &format!("{ns}/resourcequotas"), quota).await?.0, 201);
+    let range = json!({"metadata":{"name":"bounds"},"spec":{"limits":[{
+        "type":"Pod","min":{"cpu":"50m"},"max":{"cpu":"500m"},"maxLimitRequestRatio":{"cpu":"4"}
+    }]}});
+    assert_eq!(post(&addr, &format!("{ns}/limitranges"), range).await?.0, 201);
+    for (cpu, limit, cause) in [
+        ("400m", "400m", "quota"), ("40m", "100m", "minimum"),
+        ("200m", "600m", "maximum"), ("100m", "500m", "ratio"),
+    ] {
+        let (code, denied) = call(&addr, "PATCH", &resize, media, &patch(cpu, limit)).await?;
+        assert_eq!(code, 403, "{denied}");
+        assert!(denied["message"].as_str().unwrap().contains(cause), "{denied}");
+    }
+    let (code, resized) = call(&addr, "PATCH", &resize, media, &patch("300m", "500m")).await?;
+    assert_eq!(code, 200, "{resized}");
+    let runtime = json!({"status":{"nodeInfo":{"containerRuntimeVersion":"containerd://2.0"}}});
+    assert_eq!(call(&addr, "PATCH", "/api/v1/nodes/worker/status", media, &runtime.to_string()).await?.0, 200);
+    let (code, denied) = call(&addr, "PATCH", &resize, media, &patch("200m", "300m")).await?;
+    assert_eq!(code, 403, "{denied}");
+    assert_eq!(denied["details"]["causes"][0]["reason"], "UnsupportedPlatform");
+    Ok(())
+}
+
+#[tokio::test]
 async fn pod_resize_strategic_patch_updates_only_container_cpu_and_memory() -> Result<()> {
     let addr = start().await?;
     resize_worker(&addr).await?;
