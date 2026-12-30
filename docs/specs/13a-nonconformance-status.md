@@ -6197,6 +6197,36 @@ and all 69 distinct IDs. Static controls 702, 809, 814, 822, 824 and 827
 and container controls 719–731 and 734–747 were checked separately.
 Selection and local regressions earn no campaign credit.
 
+#### Initial Fedora amd64 runs
+
+On the Fedora baseline with the source tree of `8d81d419`, 634 and 697
+failed at line 688 of the stock test before the resize patch. The Pod
+lacked `status.allocatedResources`. Case 634 expected 80m and 95Mi,
+and 697 expected 2m. Baseline report SHA-256
+`649eaf983e46a65d4e8efc0a6096ccdee656f0edab29eeb6ccc5ba5c32ab798c`.
+
+On disposable KVM guests the changes through `db662cc0` passed all 69
+cases and 33 controls. The changes through `e9c588f9` passed the ten
+pilots and all 33 controls. Stock JUnit selection, `--check-live`,
+exit codes and cleanup were verified. Two attempts with a UDP port
+collision were discarded and repeated on fresh guests. All 17 fixtures
+were removed with no sign of OOM. The sole source difference from those
+revisions was an older `src/kube/agent/dra/mod.rs`. Keep these reports
+separate from exact revision credit. Summary SHA-256
+`396e3dd1da2d1e81587c6f7028dbe90d4becdba94c683be91b1d1c7196b1c96b`.
+
+| Cases | Initial report SHA-256 | Repeat report SHA-256 |
+| --- | --- | --- |
+| 580, 581, 630, 631, 632 | `ab13fdf6d7034274fd74dc75aac7758f2687a6e904b94d87f3a1e48d711e9e89` | `08fdeadbdec52a67b213cb44d7df14ed8143d0adbbf5945279f5f911e10afea4` |
+| 642, 694, 696, 697 | `7674087d6dc08d09a7475f11428785e7b86235b9dd10627c7390c4ecd593c43f` | `fdb694d7fa83116c0d2e36a72c99face9f0d847ab40ee755bc63ad58775500ea` |
+| 698 | `070a543b09367558b7d43607525f1337b062d15b11234902e006b52b1066ea07` | `d1676414be9c2cfa4bc0c542493e96529e61996d58b060ba54c3686dc8b190a8` |
+| 582, 590, 594, 602, 610, 614, 622, 633, 644, 648, 659, 670, 674, 685, 689 | `861ce2091ba173a933cb840a9a0770ec264dd04727a787d753ef91c48f30bcbc` | — |
+| 583, 591, 595, 603, 611, 615, 623, 634, 645, 656, 660, 671, 675, 686, 690 | `6315c36e43fee17690139496aecb5590cba33d7c068c8a31569b54ca7b22cfc6` | — |
+| 584, 592, 600, 604, 612, 620, 624, 635, 646, 657, 661, 672, 676, 687, 695 | `f2bec672775b70cc3229644fb16adc0efd3001beb30fcbada8a0d703697015a2` | — |
+| 585, 593, 601, 605, 613, 621, 625, 643, 647, 658, 662, 673, 684, 688 | `e003e8db82221fdc63ab7d344d45e2641383dc27c5ba89700351bdf3f19f6f08` | — |
+| 702, 809, 814, 822, 824, 827 | `749dcb183da97dfb3fe15ce42a436147e1bbee4925fb43a1d335db7d17f63923` | `2955fd13bed96fa7474abe580175809ec8a07c3ad87858047c0a51cf8430ebb4` |
+| 719–731, 734–747 | `3cedec83c23c3c59c94f7b5bb9738820121475a7fc8ab67e59285ca382abe75a` | `35ef3253df761966e6d4e449f8122076a76b73e67200d48735711790d59d4eb5` |
+
 ### Checkpoint
 
 **1,391 litek8s candidates, 70 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
