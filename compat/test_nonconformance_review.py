@@ -36,12 +36,31 @@ class RegressionReview(unittest.TestCase):
                     for i in range(4)}
         targets = {924, 925, 926, *range(1135, 1176), 1306, *restarts} - {1137}
         self.assertEqual(len(targets), 88)
-        self.assertTrue({str(i) for i in targets} <= active.keys())
+        outstanding = {924, 925, 926, *range(1150, 1159), 1168, 1169}
+        outstanding.update(start + i for start in (1997, 2050, 2360, 2423) for i in range(4))
+        self.assertEqual({i for i in targets if str(i) in active}, outstanding)
         rows = review.review()
         queue = review.revisit(review.read("revisit"), rows)
         reopened = [r for r in queue if r["action"] == "Implement and verify SELinux"]
         self.assertEqual({r["id"] for r in reopened}, targets)
-        self.assertTrue(all(r["state"] == r["prior_scope"] and not r["pass_revision"] for r in reopened))
+        live = review.read("selinux")
+        evidence = {int(r["id"]): r for r in live}
+        self.assertEqual(len(live), len(evidence))
+        self.assertEqual({i for i, r in evidence.items() if r["verification"] == "conditional"}, {924, 925, 926})
+        self.assertEqual({i for i, r in evidence.items() if r["verification"] == "native-gauge"},
+                         {*range(1150, 1159), 1168, 1169})
+        self.assertEqual({i for i, r in evidence.items() if r["verification"] == "control"}, {1137})
+        self.assertEqual({i for i, r in evidence.items() if r["verification"] == "credited"}, targets - outstanding)
+        self.assertEqual(len(live), 73)
+        for result in live:
+            self.assertRegex(result["junit_sha256"], r"^[0-9a-f]{64}$")
+        for r in reopened:
+            if r["id"] in outstanding:
+                self.assertEqual(r["state"], r["prior_scope"])
+                self.assertFalse(r["pass_revision"])
+            else:
+                self.assertEqual(r["review_state"], "credited")
+                self.assertEqual(r["pass_revision"], evidence[r["id"]]["revision"])
         self.assertEqual(rows[1137]["pass_revision"], "23086f62")
         self.assertNotIn("1137", confirmed)
         self.assertTrue({"1250", "1251", "1252", "1253", "1254", "1362", "1875", "1886", "2308"} <= confirmed.keys())
@@ -257,7 +276,7 @@ class RegressionReview(unittest.TestCase):
         for i in (1875, 2072, 2296):
             self.assertEqual(rows[i]["state"], "fixture")
             self.assertIn("crictl", rows[i]["reason"])
-        self.assertEqual(rows[1306]["state"], "capability")
+        self.assertEqual(rows[1306]["state"], "candidate")
         self.assertEqual(rows[1306]["assessed"], "failed")
         self.assertEqual(rows[1306]["ci_passed"], 22)
         self.assertIn("SELinux", rows[1306]["reason"])
@@ -423,8 +442,9 @@ class RegressionReview(unittest.TestCase):
             self.assertEqual(rows[i]["state"], "component")
         self.assertEqual(rows[559]["ci_passed"], 44)
         self.assertEqual(rows[559]["assessed"], "failed")
-        for i in (924, 1136, 1331):
-            self.assertEqual(rows[i]["state"], "fixture")
+        self.assertEqual(rows[924]["state"], "fixture")
+        for i in (1136, 1331):
+            self.assertEqual(rows[i]["state"], "candidate")
         self.assertEqual(rows[1331]["assessed"], "skipped")
         self.assertEqual(rows[1136]["assessed"], "failed")
         self.assertEqual(rows[1137]["pass_config"], "E-mock-hook")
