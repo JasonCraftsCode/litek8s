@@ -7157,27 +7157,94 @@ sin código de salida del ejecutor figura como incompleto.
 | evidence/attempts.csv | `3f7f627c60ed127082ff435f43cb44ae31941f3dcb0fc1b5eafb431f8c5285cd` |
 | SHA256SUMS | `b3f75a32489adce55d5f71ae92433271584d3cd362f551640a7a31f0cac44b6c` |
 
+**Tercer lote KVM de Fedora.** En `dc769176` pasaron 30 de los 32 casos
+seleccionados (22 P0). Fallaron dos y no se omitió ninguno en 20
+ejecuciones. Se usó el mismo entorno Fedora con SELinux en modo
+obligatorio y containerd 2.4.3. Cada ejecución tuvo un invitado Ubuntu
+nuevo con dos vCPU y 3 GiB. El binario amd64 v1.37.3 sin modificar usó
+la semilla 137003 y el proveedor skeleton, salvo las interrupciones del
+nodo con el proveedor local y SSH. Se verificaron 683 entradas del código
+y del ejecutor antes y después de las pruebas, el parche inverso, las
+sumas de los procesos de nodo y API, JUnit, la selección exacta y la
+limpieza. La compilación musl con PGO usó 64 unidades de generación de
+código. Pasaron las 12 pruebas unitarias de NFS.
+
+| Entorno | v3 | v4.0 | Comportamiento verificado |
+| --- | --- | --- | --- |
+| E111 / E112 | 2338–2342 | 2401–2405 | Desmontaje tras borrar el directorio. Los destinos no válidos produjeron CreateContainerConfigError para subPath antes de iniciar el contenedor. |
+| E111 / E112 | 2352, 2353, 2356 | 2415, 2416, 2419 | Reinicio y estabilización de clientes de archivos y directorios. Un cliente de solo lectura no pudo escribir. |
+| E113 / E114 | 2385, 2386, 2388, 2389 | 2448, 2449, 2451, 2452 | Clientes en línea y estáticos ejecutaron scripts y leyeron index.html con un segundo Pod sobre la misma exportación del servidor del kernel. |
+| E115 / E116 | 2374, 2390 | 2437, 2453 | Solicitudes enlazadas, Pods en ejecución sin referencias al volumen y verificación independiente de la ausencia de publicaciones bajo los UID reales. |
+| E117 / E118 | 2354 | 2417 | Parada real del agente, borrado forzoso y reinicio. Existían la raíz NFS y el subPath antes del borrado. No quedaron montajes globales ni del UID. |
+
+El conmutador de v3 se detuvo al comprobar la estabilidad tras el
+reinicio. Ambos clientes ya se habían reiniciado. Al restaurar el
+conmutador privado en su puerto reservado se renovaron las concesiones
+y terminó la ejecución original. Se retiraron los invitados, las
+credenciales, las redes, los montajes y los discos.
+
+El borrado normal en 2355 y 2418 falló en storage/utils/utils.go:216.
+La raíz y el montaje de subPath de NFS ya habían desaparecido. El UID
+conservó un emptyDir ext4 de la sonda de actividad hasta la recogida de
+huérfanos un minuto después. Al reiniciar, el agente puede recibir un
+Pod en proceso de borrado sin preparar los volúmenes. Una prueba de
+regresión reprodujo el problema. Con `f88cfe44`, el agente comprueba la
+etiqueta con el UID completo y los emptyDirs declarados tras retirar
+los contenedores. Pasaron la regresión y otras 15 pruebas de limpieza.
+Si falla el inventario del runtime, se mantiene la recogida de huérfanos.
+
+Mantener 2343 y 2406 sin ejecutar. La prueba original en
+testsuites/subpath.go:1093 exige
+`/var/lib/kubelet/pods/<UID>/volume-subpaths/*/*/*`. Los destinos
+nativos están bajo `pods/<UID>/nfs-volumes/<volume>/volume-subpaths`.
+Un control por protocolo retiró solo el montaje del subPath, conservó
+la raíz, reinició una vez la aplicación, leyó la marca inicial a través
+del montaje recuperado y comprobó una marca nueva desde el servidor.
+Ningún control cuenta como éxito de la suite. Antes de repetir la prueba
+original hay que evaluar si el agente puede usar las rutas estándar
+conservando la propiedad y la recuperación de los montajes existentes.
+Para 1073 y 1074, comparar la espera del borrado de la suite con la
+limpieza del nodo cuando hay E/S pendiente del cliente. Mantener la
+limpieza inmediata al confirmar el runtime la retirada.
+
+| Linux amd64 | SHA-256 |
+| --- | --- |
+| dc769176 tar.gz | `3802fb6054c51df54bf8bfa7478d2757f4ae586ea2d2cd6dbe4180abccbcfe36` |
+| sources.sha256 | `19e7e8c05e90d69b8f5b84c49cfc8b9039f0133f5bd72bcb48b10a64a906efeb` |
+| PGO ×64 | `01d0f5a52c388663238c59f8ff439a4f0ddef95ee231ec4c97a7ac5b4ffc87a4` |
+| shim | `e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4` |
+| evidence/attempts.csv | `f823d9105bbca188939034c8c5bb84bb360a4d5e509424a4faddac4e5781c3da` |
+| evidence/index.json | `5b737a45c575c715e3dcb94ce21aee99032769984edabfd3f752de9224e56ec2` |
+| SHA256SUMS | `355bd134f7fec3ff38e8ab80acb534a06d3b8c285a2574d5545aace85a5ea495` |
+
+Hasta este lote se ejecutaron 102 de los 104 casos iniciales. Hubo
+98 éxitos distintos (47 P0), cuatro fallos (1073, 1074, 2355, 2418),
+ninguna omisión entre los seleccionados y dos casos sin ejecutar
+(2343, 2406). Los 115 registros incluyen nueve fallos, cinco repeticiones,
+dos resultados sin verificar y uno incompleto. Solo se contabilizan los
+98 éxitos verificados.
+
 ### Punto de control
 
-**1.616 candidatos de litek8s, 37 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
-De los 868 éxitos de la campaña, 113 coinciden con los 861
+**1.646 candidatos de litek8s, 7 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
+De los 898 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 649 tienen éxitos nuevos y 1.128 una decisión de alcance.
+casos iniciales, 679 tienen éxitos nuevos y 1.098 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Casos pendientes al inicio | Casos |
 | --- | ---: |
-| Éxitos nuevos | 649 |
+| Éxitos nuevos | 679 |
 | Falta el entorno o la plataforma | 636 |
-| Capacidad no admitida | 183 |
+| Capacidad no admitida | 153 |
 | Combinación excluida | 168 |
 | Función opcional desactivada de forma predeterminada | 89 |
 | Falta un componente | 37 |
 | Legado, omisión incondicional o API retirada | 15 |
 | **Total** | **1.777** |
 
-De las 1.128 decisiones de alcance, 1.091 siguen confirmadas. Continúan en revisión
-36 casos NFS y el
+De las 1.098 decisiones de alcance, 1.091 siguen confirmadas. Continúan en revisión
+6 casos NFS y el
 [1011](#limpieza-de-dispositivos-ante-fallos-parciales), pendiente de que
 una reserva independiente sobreviva a la eliminación forzada.
 
@@ -7190,12 +7257,12 @@ Estas comprobaciones no certifican la versión final.
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.133 | 45 | 1.178 |
-| Ampliada | 483 | 23 | 506 |
-| Subtotal planificado | 1.616 | 68 | 1.684 |
-| Revisión | 0 | 1.060 | 1.060 |
+| Ampliada | 513 | 23 | 536 |
+| Subtotal planificado | 1.646 | 68 | 1.714 |
+| Revisión | 0 | 1.030 | 1.030 |
 
-De los 1.219 casos reabiertos, 269 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 68 de NFS nativo).
+De los 1.219 casos reabiertos, 299 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 98 de NFS nativo).
 Sigue en revisión uno de los 31 fallos P0. Los 23 casos B18 previamente
 abiertos cuentan con éxitos integrados verificados en `300eaf6d`.
 
-**Siguiente lote.** Repetir los grupos NFS abiertos con SELinux en modo obligatorio, el protocolo y el servidor reales. Mantener el fallo de 1011 hasta independizar la reserva del dispositivo. Repetir 1192 y 1193 por su inestabilidad anterior y 992 y 994 tras los cambios de limpieza de DRA en la compilación final.
+**Siguiente lote.** Investigar los tiempos de borrado de NFS y la compatibilidad con las rutas de subPath de la suite. Mantener el fallo de 1011 hasta independizar la reserva del dispositivo. Repetir 1192 y 1193 por su inestabilidad anterior y 992 y 994 tras los cambios de limpieza de DRA en la compilación final.

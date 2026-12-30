@@ -6692,27 +6692,87 @@ passes. The earlier missing driver exit is recorded as incomplete.
 | evidence/attempts.csv | `3f7f627c60ed127082ff435f43cb44ae31941f3dcb0fc1b5eafb431f8c5285cd` |
 | SHA256SUMS | `b3f75a32489adce55d5f71ae92433271584d3cd362f551640a7a31f0cac44b6c` |
 
+**Third Fedora KVM batch.** On `dc769176`, 30 of the 32 selected cases
+passed (22 P0). Two failed and none skipped in 20 driver runs. The
+same enforcing Fedora setup used containerd 2.4.3 and a fresh Ubuntu
+driver guest per run with two vCPUs and 3 GiB. The unmodified amd64
+v1.37.3 binary used seed 137003, skeleton for ordinary cases and local
+with SSH for worker disruption. The checks covered 683 source and
+runner entries before and after testing, the reverse patch, the running
+worker and API hashes, JUnit, exact selection and cleanup. The musl
+PGO build used 64 code generation units. All 12 NFS unit tests passed.
+
+| Fixture | v3 | v4.0 | Verified behavior |
+| --- | --- | --- | --- |
+| E111 / E112 | 2338–2342 | 2401–2405 | Unmount after directory removal. Invalid targets produced CreateContainerConfigError for subPath before the container ran. |
+| E111 / E112 | 2352, 2353, 2356 | 2415, 2416, 2419 | File and directory clients restarted and stabilized. A separate read-only client could not write. |
+| E113 / E114 | 2385, 2386, 2388, 2389 | 2448, 2449, 2451, 2452 | Inline and static clients executed scripts and read index.html through a second Pod on the same kernel server export. |
+| E115 / E116 | 2374, 2390 | 2437, 2453 | Bound claims, Running Pods with no references to the volume and independent checks for absent publications under the actual Pod UIDs. |
+| E117 / E118 | 2354 | 2417 | Real worker stop, force deletion and restart. Both the NFS root and subPath were present before deletion. No UID or global mounts leaked. |
+
+The v3 switch exited during the restart stability check. Both clients
+had already restarted. Restoring the private switch on its reserved port
+allowed leases to advance and the original run to finish. All guests,
+credentials, networks, mounts and disks were removed.
+
+Graceful deletion in 2355 and 2418 failed at storage/utils/utils.go:216.
+The NFS root and bind were gone. The UID still had a separate ext4
+emptyDir for the liveness probe until orphan collection about a minute
+later. A restarted worker can receive a deleting Pod without preparing
+volumes. A regression reproduced the leftover scratch store. With
+`f88cfe44`, the worker checks the full UID label and the declared
+emptyDirs after runtime removal. The regression and 15 other teardown
+tests passed. If runtime inventory fails, orphan collection still applies.
+
+Keep 2343 and 2406 unrun. The stock test at testsuites/subpath.go:1093
+requires `/var/lib/kubelet/pods/<UID>/volume-subpaths/*/*/*`. The native
+slots live below `pods/<UID>/nfs-volumes/<volume>/volume-subpaths`.
+On each protocol a separate control detached the actual bind, retained
+the root, restarted the application once, read the sentinel through the
+restored bind and verified a new marker from the server. Neither control
+earns upstream credit. For a stock replay, first establish whether the
+worker can support the standard slot layout while preserving ownership
+and recovery for existing mounts. For 1073 and 1074, compare the
+upstream deletion wait with worker cleanup under outstanding client I/O.
+Keep immediate cleanup when the runtime confirms removal.
+
+| Linux amd64 | SHA-256 |
+| --- | --- |
+| dc769176 tar.gz | `3802fb6054c51df54bf8bfa7478d2757f4ae586ea2d2cd6dbe4180abccbcfe36` |
+| sources.sha256 | `19e7e8c05e90d69b8f5b84c49cfc8b9039f0133f5bd72bcb48b10a64a906efeb` |
+| PGO ×64 | `01d0f5a52c388663238c59f8ff439a4f0ddef95ee231ec4c97a7ac5b4ffc87a4` |
+| shim | `e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4` |
+| evidence/attempts.csv | `f823d9105bbca188939034c8c5bb84bb360a4d5e509424a4faddac4e5781c3da` |
+| evidence/index.json | `5b737a45c575c715e3dcb94ce21aee99032769984edabfd3f752de9224e56ec2` |
+| SHA256SUMS | `355bd134f7fec3ff38e8ab80acb534a06d3b8c285a2574d5545aace85a5ea495` |
+
+Through this batch, 102 of the 104 original IDs ran. There were 98
+distinct passes (47 P0), four failures (1073, 1074, 2355, 2418), no
+selected skips and two unrun cases (2343, 2406). The 115 execution
+records include nine failures, five repeats, two unverified results
+and one incomplete result. Only the 98 verified passes count.
+
 ### Checkpoint
 
-**1,616 litek8s candidates, 37 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
-Of 868 campaign passes, 113 overlap the 861 credited
+**1,646 litek8s candidates, 7 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
+Of 898 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 649 have new passes and 1,128 have scope decisions.
+1,777 cases, 679 have new passes and 1,098 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Original backlog | Cases |
 | --- | ---: |
-| New passes | 649 |
+| New passes | 679 |
 | Missing fixture or platform | 636 |
-| Unsupported capability | 183 |
+| Unsupported capability | 153 |
 | Excluded combination | 168 |
 | Optional feature disabled by default | 89 |
 | Missing component | 37 |
 | Legacy, unconditional skip or removed API | 15 |
 | **Total** | **1,777** |
 
-Of the 1,128 scope decisions, 1,091 remain confirmed. The active reviews cover
-36 NFS cases and
+Of the 1,098 scope decisions, 1,091 remain confirmed. The active reviews cover
+6 NFS cases and
 [1011](#device-cleanup-under-partial-failure) pending an
 independent reservation that survives force-deletion.
 
@@ -6724,12 +6784,12 @@ all 159 cached reports. These checks do not certify the release build.
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,133 | 45 | 1,178 |
-| Extended | 483 | 23 | 506 |
-| Planned subtotal | 1,616 | 68 | 1,684 |
-| Review | 0 | 1,060 | 1,060 |
+| Extended | 513 | 23 | 536 |
+| Planned subtotal | 1,646 | 68 | 1,714 |
+| Review | 0 | 1,030 | 1,030 |
 
-Of 1,219 reopened cases, 269 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 68 native NFS).
+Of 1,219 reopened cases, 299 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 98 native NFS).
 One of 31 P0 failures remains under review. All 23 previously open B18
 cases have verified bundled passes on `300eaf6d`.
 
-**Next batch.** Recheck open NFS groups on an enforcing worker with the actual protocol and server. Keep 1011 failed pending independent device ownership. On the release build repeat 1192 and 1193 for earlier instability and 992 and 994 after the DRA cleanup changes.
+**Next batch.** Investigate NFS deletion timing and support for the upstream subPath layout. Keep 1011 failed pending independent device ownership. On the release build repeat 1192 and 1193 for earlier instability and 992 and 994 after the DRA cleanup changes.
