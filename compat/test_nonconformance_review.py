@@ -434,10 +434,16 @@ class RegressionReview(unittest.TestCase):
 
     def test_dra_capability_gaps_preserve_independent_controls(self):
         rows = review.review()
-        for i in (938, 943, 947, 951, 954, 990, 991, 994, 1004, 1005, 1045, 1052):
+        for i in (938, 943, 947, 951, 954, 990, 991, 1004, 1005, 1045, 1052):
             self.assertEqual(rows[i]["state"], "capability")
             self.assertEqual(rows[i]["ci_passed"], 10)
             self.assertEqual(rows[i]["assessed"], "failed")
+        for i in (992, 994):
+            self.assertEqual(rows[i]["assessed"], "failed")
+            self.assertEqual(rows[i]["ci_passed"], 10)
+            self.assertEqual(rows[i]["state"], "candidate")
+            self.assertEqual(rows[i]["pass_revision"], "f1813c21")
+            self.assertEqual(rows[i]["pass_config"], "E-DRA-CRI")
         # Plugin precedence and invalid names can be tested without translating
         # extended requests. The simple v1beta1 case needs no alternatives.
         for i in (941, 944, 1051):

@@ -6476,23 +6476,43 @@ Pasaron los 68 controles locales de Rust. Ninguno añade un éxito de la
 batería original. Retirar las cargas con dispositivos antes de volver
 a una versión anterior.
 
+### Tolerancias de dispositivos DRA
+
+La [batería anterior](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/dra/dra.go#L1371-L1386)
+cubría NoSchedule. En v1.37.3 tanto [NoSchedule](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L2888)
+como [NoExecute](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L3069)
+comprueban tolerancias Exists sin clave. Cada caso tenía 10 éxitos
+históricos. El asignador antes rechazaba las solicitudes. En `f1813c21`
+ambos casos pasaron juntos en tres máquinas KVM nuevas de Fedora con
+E-DRA-CRI, containerd y CDI, semilla 137003 y un trabajador.
+
+Los diez dispositivos de cada caso tenían el efecto esperado. La
+plantilla, la solicitud generada y la asignación conservaron la tolerancia.
+El caso 992 usó device-0 en lk3 y el 994 usó device-0 en lk1. Cada
+contenedor Ready tenía la marca CDI de su solicitud y `user_a=b`.
+Tras la liberación se limpiaron los registros, directorios CDI, sockets
+y objetos de la API. Pasaron el verificador en vivo, JUnit estricto y
+el desmontaje. Esto cubre la asignación inicial. El desalojo de 991
+sigue excluido. La ejecución precede a los [cambios de limpieza](#limpieza-de-dispositivos-ante-fallos-parciales).
+SHA-256 del informe `6de5f463db85ea28077d6b3b897e6a4bde442e6eb837a23ce00d31af28654b4d`.
+
 ### Punto de control
 
-**1.379 candidatos de litek8s, 13 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
-De los 631 éxitos de la campaña, 113 coinciden con los 861
+**1.381 candidatos de litek8s, 11 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+De los 633 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 412 tienen éxitos nuevos y 1.365 una decisión de alcance.
+casos iniciales, 414 tienen éxitos nuevos y 1.363 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.064 | 124 | 1.188 |
-| Ampliada | 315 | 41 | 356 |
-| Subtotal planificado | 1.379 | 165 | 1.544 |
-| Revisión | 0 | 1.200 | 1.200 |
+| Ampliada | 317 | 41 | 358 |
+| Subtotal planificado | 1.381 | 165 | 1.546 |
+| Revisión | 0 | 1.198 | 1.198 |
 
-De los 1.219 casos reabiertos, 32 tienen nuevos éxitos (1 B-scale, 21 E-mock-hook, 10 E-proxy-137).
+De los 1.219 casos reabiertos, 34 tienen nuevos éxitos (1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 10 E-proxy-137).
 Sigue en revisión uno de los 31 fallos P0. Los 23 casos B18 previamente
 abiertos cuentan con éxitos integrados verificados en `300eaf6d`.
 
-**Siguiente lote.** Comprobar 992 y 994 con containerd. Repetir 1192 y 1193 en la compilación final.
+**Siguiente lote.** Comprobar la limpieza de instantáneas en 1221 y 1222. Repetir 1192 y 1193 en la compilación final.

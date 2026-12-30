@@ -6057,23 +6057,43 @@ independent failures during this review.
 All 68 targeted Rust checks passed together. These are local controls.
 Neither adds an upstream pass. Drain device workloads before downgrade.
 
+### DRA device tolerations
+
+The [earlier suite](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/dra/dra.go#L1371-L1386)
+covered NoSchedule. In v1.37.3 both [NoSchedule](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L2888)
+and [NoExecute](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/dra/dra.go#L3069)
+exercise keyless Exists tolerations. Each case had 10 archived passes.
+The allocator previously rejected the requests. On `f1813c21` the
+two cases passed together on three fresh Fedora KVM guests with
+E-DRA-CRI, containerd and CDI, seed 137003 and one worker.
+
+For each case all ten devices carried the expected effect. The
+template, generated claim and allocation retained the toleration.
+Case 992 used device-0 on lk3 and 994 used device-0 on lk1. Each
+Ready container had the claim-specific CDI marker and `user_a=b`.
+After unprepare, the journals, CDI directories, driver sockets and API
+objects cleared. The live checker, strict JUnit and teardown passed.
+This covers initial placement. Eviction in 991 remains excluded.
+The run predates the [cleanup changes](#device-cleanup-under-partial-failure).
+Report SHA-256 `6de5f463db85ea28077d6b3b897e6a4bde442e6eb837a23ce00d31af28654b4d`.
+
 ### Checkpoint
 
-**1,379 litek8s candidates, 13 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
-Of 631 campaign passes, 113 overlap the 861 credited
+**1,381 litek8s candidates, 11 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
+Of 633 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 412 have new passes and 1,365 have scope decisions.
+1,777 cases, 414 have new passes and 1,363 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,064 | 124 | 1,188 |
-| Extended | 315 | 41 | 356 |
-| Planned subtotal | 1,379 | 165 | 1,544 |
-| Review | 0 | 1,200 | 1,200 |
+| Extended | 317 | 41 | 358 |
+| Planned subtotal | 1,381 | 165 | 1,546 |
+| Review | 0 | 1,198 | 1,198 |
 
-Of 1,219 reopened cases, 32 have new passes (1 B-scale, 21 E-mock-hook, 10 E-proxy-137).
+Of 1,219 reopened cases, 34 have new passes (1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 10 E-proxy-137).
 One of 31 P0 failures remains under review. All 23 previously open B18
 cases have verified bundled passes on `300eaf6d`.
 
-**Next batch.** Check 992 and 994 on containerd. Repeat 1192 and 1193 on the release build.
+**Next batch.** Check snapshot cleanup in 1221 and 1222. Repeat 1192 and 1193 on the release build.
