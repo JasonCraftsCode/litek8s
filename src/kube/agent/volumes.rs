@@ -41,6 +41,8 @@ pub(crate) enum Prepared {
     GuestMemory { size_limit: Option<u64>, fs_group: Option<u32> },
     HostPath(String),
     #[cfg(target_os = "linux")]
+    Nfs { publication: super::nfs::Publication, claim: ClaimMount },
+    #[cfg(target_os = "linux")]
     Device { publication: super::local_device::Publication, claim: ClaimMount },
     Static {
         path: String,
@@ -123,7 +125,7 @@ impl Prepared {
         match self {
             Self::Named { claim, .. } | Self::Csi { claim, .. } | Self::CsiBlock { claim, .. } => claim.as_ref(),
             #[cfg(target_os = "linux")]
-            Self::Device { claim, .. } => Some(claim),
+            Self::Device { claim, .. } | Self::Nfs { claim, .. } => Some(claim),
             Self::Static { claim, .. } => Some(claim),
             _ => None,
         }
@@ -628,6 +630,9 @@ impl<R: PodRuntime> Agent<R> {
         let source = local_mount_source(&pv, &pvc, &node)?;
         match (prepared, source) {
             #[cfg(target_os = "linux")]
+            (Prepared::Nfs { publication, .. }, Backing::Nfs(export)) =>
+                publication.verify(&export).map_err(|e| e.to_string()),
+            #[cfg(target_os = "linux")]
             (Prepared::Device { publication, .. }, Backing::Path { path, .. }) if pv["spec"]["local"].is_object() =>
                 publication.verify(Path::new(path)).map_err(|e| e.to_string()),
             (Prepared::Named { .. }, Backing::Managed(_)) => Ok(()),
@@ -825,6 +830,26 @@ impl<R: PodRuntime> Agent<R> {
                 let v = pv_volume_name(pv);
                 let data = self.existing_legacy_volume(pv, &v).await?;
                 (Prepared::Named { volume: v, fresh: false, claim: Some(binding), read_only: false }, data)
+            }
+            #[cfg(not(target_os = "linux"))]
+            Backing::Nfs(_) => return Err("registered NFS exports require Linux".into()),
+            #[cfg(target_os = "linux")]
+            Backing::Nfs(export) => {
+                if !matches!(self.runtime().scheme(), "containerd" | "crun") || !super::selinux::enabled()
+                    || !csi::read_write_once_pod(&pvc)
+                {
+                    return Err("registered NFS requires a dedicated RWOP export on an SELinux worker".into());
+                }
+                let name = s(volume, "/name").to_owned();
+                let dir = self.config().root_dir.join("pods").join(uid);
+                let pv_uid = binding.pv_uid.clone();
+                let read_only = read_only || export.read_only;
+                binding.read_only = read_only;
+                let publication = tokio::task::spawn_blocking(move ||
+                    super::nfs::publish(&dir, &name, &pv_uid, export, read_only))
+                    .await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?;
+                let data = Some(publication.target.clone());
+                (Prepared::Nfs { publication, claim: binding }, data)
             }
             Backing::UnselectedLocal => unreachable!("local_mount_source rejects unselected backing"),
             Backing::Path { path, host_path_type } => {

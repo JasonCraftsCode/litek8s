@@ -4,7 +4,6 @@
 use std::{
     ffi::CString,
     fs::{self, File, OpenOptions},
-    io::Write,
     os::{
         fd::AsRawFd,
         unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt},
@@ -15,38 +14,13 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::{crun, csi, runtime::FilesystemGroup, selinux, volume_group};
+use super::{crun, csi, registered, runtime::FilesystemGroup, selinux, volume_group};
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Device {
     path: PathBuf,
     uuid: String,
-}
-
-fn component(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 253
-        && s != "."
-        && s != ".."
-        && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-}
-
-fn trusted(path: &Path, directory: bool) -> Result<()> {
-    let meta = path.symlink_metadata()?;
-    ensure!(
-        meta.uid() == 0
-            && meta.mode() & 0o022 == 0
-            && if directory {
-                meta.is_dir()
-            } else {
-                meta.is_file() && meta.len() <= 4096
-            },
-        "unsafe local device registration {}",
-        path.display()
-    );
-    Ok(())
 }
 
 fn check_ext4(file: &File, uuid: &str) -> Result<()> {
@@ -75,7 +49,7 @@ impl Device {
                 && requested
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .is_some_and(component),
+                    .is_some_and(registered::component),
             "PV does not name the registered local device"
         );
         let pinned = OpenOptions::new()
@@ -201,21 +175,7 @@ pub(super) fn publish(
     read_only: bool,
     group: Option<FilesystemGroup>,
 ) -> Result<Publication> {
-    ensure!(
-        component(pv_uid) && component(name),
-        "invalid local PV identity"
-    );
-    let node = pod
-        .parent()
-        .and_then(Path::parent)
-        .context("missing node directory")?;
-    let registry = node.join("local-devices");
-    trusted(&registry, true).context("local block filesystems require node registration")?;
-    let lock = File::open(&registry)?;
-    lock.lock()?;
-    let registration = registry.join(format!("{pv_uid}.json"));
-    trusted(&registration, false).context("unregistered local PV")?;
-    let device: Device = serde_json::from_slice(&fs::read(registration)?)?;
+    let (_lock, device): (_, Device) = registered::load(pod, "local-devices", name, pv_uid)?;
     let file = device.open(path)?;
     let rdev = file.metadata()?.rdev();
     let intent = Intent {
@@ -225,21 +185,8 @@ pub(super) fn publish(
         context,
         read_only,
     };
-    let dir = pod.join("device-volumes").join(name);
-    let target = dir.join("mount");
-    csi::checked_dir(pod, &target)?;
-    let record = dir.join("intent.json");
-    if record.try_exists()? {
-        let old: Intent = serde_json::from_slice(&fs::read(&record)?)?;
-        ensure!(old == intent, "local PV publication identity changed");
-    } else {
-        csi::ensure_unmounted_tree(&target)?;
-        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-        tmp.write_all(&serde_json::to_vec(&intent)?)?;
-        tmp.as_file().sync_all()?;
-        tmp.persist_noclobber(record)?;
-        File::open(&dir)?.sync_all()?;
-    }
+    let target = registered::record(pod, "device-volumes", name, &intent)?;
+    let dir = target.parent().unwrap();
     if !crun::sys::is_mount_point(&target) {
         intent.mount(&file, &target)?;
     }
@@ -334,7 +281,7 @@ mod tests {
                 .contains("block device")
         );
         for name in [".", "..", "a/b", ""] {
-            assert!(!component(name));
+            assert!(!registered::component(name));
         }
     }
 }

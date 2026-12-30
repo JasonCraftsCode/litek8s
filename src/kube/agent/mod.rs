@@ -35,6 +35,10 @@ mod kube_router;
 mod kubelet;
 #[cfg(target_os = "linux")]
 mod local_device;
+#[cfg(target_os = "linux")]
+mod nfs;
+#[cfg(target_os = "linux")]
+mod registered;
 #[cfg(any(target_os = "linux", test))]
 pub mod microvm;
 pub mod netpol;
@@ -682,6 +686,11 @@ fn remove_pod_dir(path: &Path, check_mounts: bool, removal_confirmed: bool) -> a
     if path.join("local-volumes").try_exists()? {
         anyhow::ensure!(removal_confirmed, "local volume still in use");
         selinux::unpublish_local(path)?;
+    }
+    #[cfg(target_os = "linux")]
+    if path.join("nfs-volumes").try_exists()? {
+        anyhow::ensure!(removal_confirmed, "NFS export still in use");
+        nfs::unpublish(path)?;
     }
     #[cfg(target_os = "linux")]
     if path.join("device-volumes").try_exists()? {

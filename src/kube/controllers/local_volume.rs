@@ -162,9 +162,71 @@ pub(crate) fn backing_update_error(old: &Value, new: &Value) -> Option<&'static 
     None
 }
 
+// The normal reservation controller can finish a provisioner's prebind
+// without adopting external reclaim. Mount authorization remains node-local.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NfsExport {
+    pub server: std::net::Ipv4Addr,
+    pub path: String,
+    pub version: String,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+fn nfs_export(pv: &Value) -> Option<NfsExport> {
+    let source = pv.pointer("/spec/nfs")?.as_object()?;
+    let spec = &pv["spec"];
+    if source_fields(pv).count() != 1
+        || !filesystem(pv)
+        || s(pv, "/spec/claimRef/uid").is_empty()
+        || spec["accessModes"] != json!(["ReadWriteOncePod"])
+        || !spec["volumeAttributesClassName"].is_null()
+        || source.keys().any(|k| !matches!(k.as_str(), "server" | "path" | "readOnly"))
+    {
+        return None;
+    }
+    let server = source.get("server")?.as_str()?.parse::<std::net::Ipv4Addr>().ok()?;
+    let path = source.get("path")?.as_str()?;
+    if server.is_unspecified() || server.is_multicast() || server.is_broadcast()
+        || path.len() > 1024
+        || !path.strip_prefix('/')?.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
+    {
+        return None;
+    }
+    let legacy = pv.pointer("/metadata/annotations/volume.beta.kubernetes.io~1mount-options");
+    let options = match spec.get("mountOptions") {
+        None | Some(Value::Null) => legacy?.as_str()?,
+        Some(Value::Array(a)) if a.len() == 1 && legacy.is_none_or(|v| v == &a[0]) => a[0].as_str()?,
+        _ => return None,
+    };
+    let version = match options {
+        "vers=3" => "3",
+        "vers=4.0" => "4.0",
+        _ => return None,
+    };
+    Some(NfsExport {
+        server,
+        path: path.to_owned(),
+        version: version.to_owned(),
+        read_only: match source.get("readOnly") {
+            None => false,
+            Some(value) => value.as_bool()?,
+        },
+    })
+}
+
+fn handles_binding(pv: &Value) -> bool {
+    is_local(pv) || nfs_export(pv).is_some()
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Backing<'a> {
     Managed(&'a str),
+    Nfs(NfsExport),
     LegacyRuntime,
     UnselectedLocal,
     Path {
@@ -200,6 +262,9 @@ pub(crate) fn source_fields(pv: &Value) -> impl Iterator<Item = (&String, &Value
 pub(crate) fn backing(pv: &Value) -> Option<Backing<'_>> {
     if !filesystem(pv) {
         return None;
+    }
+    if let Some(export) = nfs_export(pv) {
+        return Some(Backing::Nfs(export));
     }
     checked_source(pv)
 }
@@ -317,7 +382,7 @@ impl Backing<'_> {
                 *owner == s(node, "/metadata/name")
                     && *owner == s(node, "/metadata/labels/kubernetes.io~1hostname")
             }
-            Backing::Path { .. } | Backing::LegacyRuntime | Backing::UnselectedLocal => {
+            Backing::Path { .. } | Backing::Nfs(_) | Backing::LegacyRuntime | Backing::UnselectedLocal => {
                 super::scheduler::volume_fits_node(pv, node)
             }
         }
@@ -862,7 +927,7 @@ pub(super) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), A
     if !binding_completed(claim) && crate::kube::defaults::snapshot_source(claim).is_some() {
         return Ok(());
     }
-    if !is_local(&pv) {
+    if !handles_binding(&pv) {
         return Ok(());
     }
     let pv_name = util::name(&pv);
@@ -956,7 +1021,7 @@ pub(super) fn local_claim_source(api: &ApiState, claim: &Value, pv: Option<&Valu
         return true;
     }
     if let Some(pv) = pv {
-        return is_local(pv);
+        return handles_binding(pv);
     }
     if let Some(class) = super::csi::class(api, claim) {
         if super::csi::external_class(&class) {
@@ -1138,7 +1203,7 @@ fn volume_phase(api: &ApiState, mut pv: Value, phase: &str) -> Result<Value, Api
 pub(super) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requeue, ApiError> {
     let Some(mut pv) = api
         .get_object("", "persistentvolumes", "", name)
-        .filter(|pv| has_local_source(pv) && pv.pointer("/spec/csi").is_none_or(Value::is_null))
+        .filter(|pv| (has_local_source(pv) && pv.pointer("/spec/csi").is_none_or(Value::is_null)) || (pv["spec"]["nfs"].is_object() && source_fields(pv).count() == 1))
     else {
         return Ok(None);
     };
@@ -1160,7 +1225,7 @@ pub(super) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
         if backing(&pv).is_some() || static_block(&pv) {
             pv = protect(api, "persistentvolumes", pv, VOLUME_PROTECTION, true)?;
         }
-        if !is_local(&pv) {
+        if !handles_binding(&pv) {
             return Ok(None);
         }
         if uid.is_empty() {
@@ -1199,7 +1264,7 @@ pub(super) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
     {
         return Ok(None);
     }
-    if !is_local(&pv) {
+    if !handles_binding(&pv) {
         protect(api, "persistentvolumes", pv, VOLUME_PROTECTION, false)?;
         return Ok(None);
     }
@@ -1354,6 +1419,45 @@ mod tests {
     fn get_claim(api: &ApiState) -> Value {
         api.get_object("", "persistentvolumeclaims", "default", "data")
             .unwrap()
+    }
+
+    #[test]
+    fn nfs_prebind_preserves_external_reclaim_and_rejects_unknown_options() {
+        let api = open(None);
+        let pvc = api.create_object("", "persistentvolumeclaims", Some("default"), json!({
+            "metadata": {"name":"data"},
+            "spec": {"accessModes":["ReadWriteOncePod"], "storageClassName":"external",
+                     "resources":{"requests":{"storage":"1Gi"}}}
+        })).unwrap();
+        let mut pv = api.create_object("", "persistentvolumes", None, json!({
+            "metadata": {"name":"export","annotations":{
+                "pv.kubernetes.io/provisioned-by":"example.com/nfs",
+                "volume.beta.kubernetes.io/mount-options":"vers=3"}},
+            "spec":{"accessModes":["ReadWriteOncePod"], "capacity":{"storage":"1Gi"},
+                    "storageClassName":"external", "persistentVolumeReclaimPolicy":"Delete",
+                    "claimRef":{"namespace":"default","name":"data","uid":pvc["metadata"]["uid"]},
+                    "nfs":{"server":"10.0.0.2","path":"/export/private"}}
+        })).unwrap();
+        reconcile_claim(&api,"default","data").unwrap();
+        let bound = get_pv(&api, "export");
+        assert!(mountable(&bound, &get_claim(&api)));
+        assert!(!has_finalizer(&bound, RECLAIM_FINALIZER));
+        assert_eq!(nfs_export(&bound).unwrap().version,"3");
+        pv["spec"]["mountOptions"] = json!(["vers=4.0"]);
+        assert!(backing(&pv).is_none());
+        pv["metadata"]["annotations"] = json!({});
+        assert_eq!(nfs_export(&pv).unwrap().version,"4.0");
+        for (key,value) in [
+            ("claimRef",json!({})),("accessModes",json!(["ReadWriteMany"])),
+            ("nfs",json!({"server":"server","path":"/export"})),
+            ("nfs",json!({"server":"10.0.0.2","path":"/../x"})),
+            ("mountOptions",json!(["vers=3,soft"])),("mountOptions",json!(["vers=3","suid"])),
+            ("hostPath",json!({"path":"/"})),("volumeMode",json!("Block"))
+        ] {
+            let mut invalid=pv.clone();
+            invalid["spec"][key]=value;
+            assert!(backing(&invalid).is_none(),"{key}");
+        }
     }
 
     #[test]
