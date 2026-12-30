@@ -197,6 +197,18 @@ fn sync_endpoints(api: &ApiState, svc: &Value, pods: &[Value]) -> Result<(), Api
         }
     }
 
+    // The older Auto annotation takes precedence. Its capacity-based
+    // allocation is distinct from trafficDistribution's per-endpoint hints.
+    let annotations = &svc["metadata"]["annotations"];
+    let topology = annotations.get("service.kubernetes.io/topology-aware-hints")
+        .or_else(|| annotations.get("service.kubernetes.io/topology-mode"))
+        .and_then(Value::as_str);
+    let preference = s(svc, "/spec/trafficDistribution");
+    let prefer_local = matches!(preference, "PreferClose" | "PreferSameZone" | "PreferSameNode")
+        && !matches!(topology, Some("Auto" | "auto"));
+    // Node updates already enqueue Services. Share one lookup per node
+    // across ports and IP families for this reconciliation only.
+    let mut zones = std::collections::HashMap::new();
     let mut wanted = Vec::new();
     for family in families {
         let start = wanted.len();
@@ -210,6 +222,23 @@ fn sync_endpoints(api: &ApiState, svc: &Value, pods: &[Value]) -> Result<(), Api
                 let terminating = util::is_deleting(p);
                 let ready = publish_not_ready || (serving && !terminating);
                 e["conditions"] = json!({"ready": ready, "serving": serving, "terminating": terminating});
+                let node = s(p, "/spec/nodeName");
+                if prefer_local && !node.is_empty() {
+                    let zone = zones.entry(node).or_insert_with(|| {
+                        api.get_object("", "nodes", "", node)
+                            .map(|n| s(&n, "/metadata/labels/topology.kubernetes.io~1zone").to_string())
+                            .unwrap_or_default()
+                    });
+                    if !zone.is_empty() {
+                        e["zone"] = json!(zone);
+                        if ready {
+                            e["hints"]["forZones"] = json!([{"name": zone}]);
+                        }
+                    }
+                    if ready && preference == "PreferSameNode" {
+                        e["hints"]["forNodes"] = json!([{"name": node}]);
+                    }
+                }
                 Some(e)
             }).collect();
             if endpoints.is_empty() { continue; }
@@ -642,6 +671,61 @@ mod tests {
         reconcile_service(&api, "default", "web").unwrap();
         assert_eq!(s(&slices(&api, "web")[0], "/metadata/resourceVersion"), rv);
         assert_eq!(s(&endpoints(&api, "web").unwrap(), "/metadata/resourceVersion"), ep_rv);
+    }
+
+    #[test]
+    fn traffic_distribution_tracks_ready_endpoints_and_node_labels() {
+        let api = api();
+        let mut node = api.create_object("", "nodes", None, json!({
+            "apiVersion": "v1", "kind": "Node", "metadata": {"name": "worker", "labels": {"topology.kubernetes.io/zone": "east"}}
+        })).unwrap();
+        let mut svc = service(&api, "web", json!({
+            "selector": {"app": "web"}, "ports": [{"port": 80}], "trafficDistribution": "PreferSameNode"
+        }));
+        for (name, ready, ip) in [("a", true, "10.42.0.1"), ("b", false, "10.42.0.2")] {
+            let pod = api.create_object("", "pods", Some("default"), json!({
+                "apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "labels": {"app": "web"}},
+                "spec": {"nodeName": "worker", "containers": [{"name": "c", "image": "nginx:1"}]}
+            })).unwrap();
+            let status = json!({"phase": "Running", "podIP": ip, "conditions": [{"type": "Ready", "status": if ready { "True" } else { "False" }}]});
+            util::write_status(&api, "", "pods", &pod, status).unwrap();
+        }
+        let reconcile = || {
+            reconcile_service(&api, "default", "web").unwrap();
+            slices(&api, "web").remove(0)
+        };
+        let sl = reconcile();
+        let ready = &sl["endpoints"][0];
+        assert_eq!(ready["zone"], "east");
+        assert_eq!(ready["hints"], json!({"forNodes": [{"name": "worker"}], "forZones": [{"name": "east"}]}));
+        assert!(sl["endpoints"][1].get("hints").is_none());
+        assert!(endpoints(&api, "web").unwrap()["subsets"][0]["addresses"][0].get("hints").is_none());
+        assert_eq!(reconcile(), sl);
+
+        node["metadata"]["labels"]["topology.kubernetes.io/zone"] = json!("west");
+        node = api.update_object("", "nodes", node).unwrap();
+        assert_eq!(reconcile()["endpoints"][0]["hints"]["forZones"][0]["name"], "west");
+        node["metadata"]["labels"] = json!({});
+        node = api.update_object("", "nodes", node).unwrap();
+        assert_eq!(reconcile()["endpoints"][0]["hints"], json!({"forNodes": [{"name": "worker"}]}));
+
+        svc["spec"]["trafficDistribution"] = json!("PreferSameZone");
+        svc = api.update_object("", "services", svc).unwrap();
+        assert!(reconcile()["endpoints"][0].get("hints").is_none());
+        node["metadata"]["labels"]["topology.kubernetes.io/zone"] = json!("east");
+        api.update_object("", "nodes", node).unwrap();
+        for mode in ["PreferSameZone", "PreferClose"] {
+            svc["spec"]["trafficDistribution"] = json!(mode);
+            svc = api.update_object("", "services", svc).unwrap();
+            assert_eq!(reconcile()["endpoints"][0]["hints"], json!({"forZones": [{"name": "east"}]}));
+        }
+        svc["metadata"]["annotations"] = json!({"service.kubernetes.io/topology-mode": "Auto"});
+        svc = api.update_object("", "services", svc).unwrap();
+        assert!(reconcile()["endpoints"][0].get("hints").is_none());
+        svc["metadata"]["annotations"] = json!({});
+        svc["spec"].as_object_mut().unwrap().remove("trafficDistribution");
+        api.update_object("", "services", svc).unwrap();
+        assert!(reconcile()["endpoints"][0].get("hints").is_none());
     }
 
     #[test]
