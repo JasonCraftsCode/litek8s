@@ -98,7 +98,7 @@ pub(super) fn set_volume_group(file: File, gid: u32, mask: u32) -> Result<()> {
     set_group_within_mount(&file, gid, mask, root_mount, None)
 }
 
-fn mount_id(file: &File) -> Result<u64> {
+pub(super) fn mount_id(file: &File) -> Result<u64> {
     // SAFETY: statx writes to the supplied initialized structure.
     let mut info: libc::statx = unsafe { std::mem::zeroed() };
     let rc = unsafe {

@@ -132,6 +132,46 @@ fn canonical(label: &str) -> Result<String> {
     Ok(checked.into())
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn verify_mount_context(root: &fs::File, id: u64, label: &str) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let data = std::fs::read("/proc/thread-self/mountinfo")?;
+    let mounts = String::from_utf8_lossy(&data);
+    let prefix = format!("{id} ");
+    let entry = mounts
+        .lines()
+        .find(|line| line.starts_with(&prefix))
+        .context("missing volume mount")?;
+    ensure!(
+        entry.split_once(" - ").is_some_and(|(_, opts)| opts
+            .split_ascii_whitespace()
+            .nth(2)
+            .is_some_and(|flags| flags.split(',').any(|f| f.starts_with("context=")))),
+        "volume does not have an SELinux mount context"
+    );
+    let mut bytes = [0u8; 4096];
+    // SAFETY: the descriptor and writable byte buffer remain live for the call.
+    let n = unsafe {
+        libc::fgetxattr(
+            root.as_raw_fd(),
+            c"security.selinux".as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+        )
+    };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error()).context("read volume mount label");
+    }
+    ensure!(
+        bytes[..n as usize]
+            .strip_suffix(&[0])
+            .unwrap_or(&bytes[..n as usize])
+            == label.as_bytes(),
+        "filesystem has the wrong SELinux context"
+    );
+    Ok(())
+}
+
 pub(super) fn enabled() -> bool {
     static ACTIVE: OnceLock<bool> = OnceLock::new();
     *ACTIVE

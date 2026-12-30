@@ -3108,6 +3108,8 @@ impl<R: PodRuntime> Worker<R> {
                 }
                 let source = match prepared {
                     Prepared::Named { volume, claim: Some(claim), .. } => json!(["named", volume, claim.read_only]),
+                    #[cfg(target_os = "linux")]
+                    Prepared::Device { publication, claim } => json!(["device", publication.identity(), claim.pv_uid, claim.read_only]),
                     Prepared::Static { path, host_path_type, claim, .. } => json!(["static", path, host_path_type, claim.read_only]),
                     Prepared::Csi { path, read_only, .. } => json!(["csi", path.to_string_lossy(), read_only]),
                     Prepared::CsiBlock { path, read_only, .. } => json!(["csi-block", path.to_string_lossy(), read_only]),
@@ -3132,6 +3134,8 @@ impl<R: PodRuntime> Worker<R> {
                 return false;
             };
             let expected = match prepared {
+                #[cfg(target_os = "linux")]
+                Prepared::Device { publication, .. } if !subpath => publication.target.clone(),
                 Prepared::Static { path, .. } if !subpath => PathBuf::from(path),
                 Prepared::Named { volume, claim: Some(_), .. } => {
                     let Some(path) = self.agent.runtime().volume_path(volume).and_then(|path| path.canonicalize().ok()) else {
@@ -3832,6 +3836,16 @@ impl<R: PodRuntime> Worker<R> {
                 },
                 // Keep the base and relative path separate. Only the runtime
                 // on the mount host can resolve and pin the selected object.
+                #[cfg(target_os = "linux")]
+                Prepared::Device { publication, .. } => {
+                    publication.verify(&publication.source).map_err(|e| e.to_string())?;
+                    let path = publication.target.to_str().ok_or("non-UTF8 device mount")?.to_owned();
+                    if sub.is_empty() {
+                        MountSource::Bind(path)
+                    } else {
+                        MountSource::HostPath { path, subpath: Some(sub), create_dir: false }
+                    }
+                }
                 Prepared::HostPath(path) | Prepared::Static { path, host_path_type: None, .. } => {
                     #[cfg(target_os = "linux")]
                     let path = if super::selinux::enabled()
