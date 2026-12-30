@@ -5578,9 +5578,35 @@ The source audit compared both pins and checked all 163 IDs against
 v1.37.3. Of these, 102 have archived skips with reasons and 61 have
 only unspecified entries. No live pass or new skip is inferred.
 
+### Confirmed legacy exclusions
+
+All eight tests exist in v1.33.13 and v1.37.3. Several still pass on
+upstream clusters. These decisions reflect the required implementation.
+
+- **243** lists ComponentStatus and fetches each name. The API has
+  been deprecated since 1.19. The integrated control plane lacks the
+  separate scheduler and controller-manager listeners used by the
+  upstream probes. The archive has 44 passes.
+- **1546** exercises GitRepo wrapper mounts. The gate defaulted off in
+  1.33 and was locked off in 1.36. An init container exercises a
+  different volume lifecycle.
+- **1550, 1551, 2700–2702** require FlexVolume executables for mount,
+  attach, detach or resize. The native worker rejects this deprecated
+  source. Case 1551 has 24 archived passes and 20 reasoned skips.
+- **2573** has 44 archived passes. The test writes a marker, deletes
+  the claim, waits for the same in-tree NFS PV to become Available,
+  binds a second claim and checks that the directory is empty. Neither
+  the NFS plugin nor the deprecated Recycle controller is present.
+
+The [worker control](../../src/kube/agent/volumes.rs)
+`unsupported_volume_sources_never_substitute_scratch_storage` passed
+for NFS and FlexVolume. It does not exercise the upstream assertions.
+All 178 exclusions in the confirmation queue have now been checked.
+An empty `--revisit confirm` selection exits nonzero as designed.
+
 ### Checkpoint
 
-**1,371 litek8s candidates, 1,195 active reviews, 8 exclusions awaiting confirmation and 0 open cases.**
+**1,371 litek8s candidates, 1,195 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
 Of 623 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
 1,777 cases, 404 have new passes and 1,373 have scope decisions.

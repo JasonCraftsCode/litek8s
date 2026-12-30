@@ -5,7 +5,7 @@ import hashlib
 from pathlib import Path
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from unittest.mock import patch
 import xml.etree.ElementTree as ET
@@ -22,21 +22,30 @@ class RegressionReview(unittest.TestCase):
             return {row["id"]: row["review_state"] for row in csv.DictReader(StringIO(output.getvalue()))}
 
         active = export()
-        confirm = export("confirm")
         confirmed = export("confirmed")
         self.assertEqual(set(confirmed.values()), {"confirmed"})
-        self.assertEqual(set(confirm), {"243", "1546", "1550", "1551", "2573", "2700", "2701", "2702"})
-        self.assertEqual(len(confirmed), 170)
+        self.assertEqual(len(confirmed), 178)
         # Attachment identity is a product decision, unlike the driver
         # and suite mismatches in the pattern confirmation queue.
         self.assertTrue({"1176", "1178", "1179", "1180", "1181"} <= active.keys())
         self.assertEqual(set(active.values()), {"active"})
-        self.assertEqual(set(confirm.values()), {"confirm"})
-        self.assertTrue(active.keys().isdisjoint(confirm))
-        self.assertTrue(confirmed.keys().isdisjoint(active | confirm))
-        self.assertEqual(active | confirm | confirmed, export("all"))
-        self.assertEqual(set(active) | set(confirm) | set(confirmed),
+        self.assertTrue(confirmed.keys().isdisjoint(active))
+        self.assertEqual(active | confirmed, export("all"))
+        self.assertEqual(set(active) | set(confirmed),
                          {str(row["id"]) for row in review.review() if row["state"] in review.EXCLUSIONS})
+        with redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit) as exit_status:
+            export("confirm")
+        self.assertNotEqual(exit_status.exception.code, 0)
+        self.assertIn("no matching cases", errors.getvalue())
+
+        # A future change to the supported legacy sources can reopen
+        # their decisions without changing the underlying catalog.
+        read = review.read
+        groups = read("revisit")
+        legacy = next(g for g in groups if g["queue"] == "confirm" and g["prior_scope"] == "legacy")
+        legacy["action"] = "Verify exclusion"
+        with patch.object(review, "read", side_effect=lambda name: groups if name == "revisit" else read(name)):
+            self.assertEqual(export("confirm"), {i: "confirm" for i in legacy["ids"].split(",")})
 
     def test_revisit_queue_preserves_original_scope_and_live_evidence(self):
         rows = review.review()

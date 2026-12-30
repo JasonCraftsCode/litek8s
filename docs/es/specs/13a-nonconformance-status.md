@@ -5961,9 +5961,36 @@ La revisión comparó ambas versiones y verificó los 163 ID en v1.37.3.
 De ellos, 102 tienen omisiones históricas con motivo y 61 solo entradas
 sin resultado específico. No se infieren éxitos ni omisiones en vivo.
 
+### Exclusiones confirmadas de funciones heredadas
+
+Las ocho pruebas existen en v1.33.13 y v1.37.3. Varias aún pasan en
+clústeres de Kubernetes. La decisión depende de la implementación exigida.
+
+- **243** enumera los ComponentStatus y consulta cada nombre. La API
+  está obsoleta desde 1.19. El plano de control integrado carece de los
+  servicios de salud separados del planificador y el gestor de
+  controladores que usan las sondas. El archivo registra 44 éxitos.
+- **1546** comprueba montajes de GitRepo. La opción se desactivó por
+  defecto en 1.33 y quedó bloqueada en 1.36. Un contenedor de inicio
+  ejercita otro ciclo de vida del volumen.
+- **1550, 1551, 2700–2702** requieren ejecutables FlexVolume para el
+  montaje, la conexión, la desconexión o la ampliación. El agente nativo
+  rechaza este origen obsoleto. El caso 1551 tiene 24 éxitos históricos
+  y 20 omisiones con motivo.
+- **2573** tiene 44 éxitos históricos. La prueba escribe un marcador,
+  borra el PVC, espera que el mismo PV de NFS integrado vuelva a
+  Available, enlaza otro PVC y comprueba que el directorio esté vacío.
+  Faltan el complemento NFS y el controlador obsoleto Recycle.
+
+El [control del agente](../../../src/kube/agent/volumes.rs)
+`unsupported_volume_sources_never_substitute_scratch_storage` pasó para
+NFS y FlexVolume. No ejercita las comprobaciones de Kubernetes. Se han
+verificado las 178 exclusiones de la cola de confirmación. La selección
+vacía de `--revisit confirm` devuelve un código distinto de cero por diseño.
+
 ### Punto de control
 
-**1.371 candidatos de litek8s, 1.195 revisiones activas, 8 exclusiones pendientes de confirmación y 0 casos abiertos.**
+**1.371 candidatos de litek8s, 1.195 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
 De los 623 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
 casos iniciales, 404 tienen éxitos nuevos y 1.373 una decisión de alcance.
