@@ -173,6 +173,11 @@ def requirements(row):
         return ("fixture", "containerd CRI, runc, CNI in the recorded run",
                 "Built-in HPA on 2 vCPU, 2.5 GiB nodes. Retest at equal capacity with crun to establish a bundled pass.")
     if p == "infrastructure":
+        if any(start <= i < start + 4 for start in (2089, 2126, 2163, 2200, 2237, 2313)):
+            return ("fixture", "Local SELinux PV worker restart",
+                    "Use an isolated enforcing worker with container-selinux and a dedicated local filesystem "
+                    "or directory provisioned as container_file_t. SSH must stop and start the actual agent "
+                    "via kubelet.service. Verify the new PID, heartbeat, replacement label, access and cleanup.")
         if i in (2093, 2130, 2167, 2204, 2241, 2317):
             return ("fixture", "Local PV worker restart",
                     "Use isolated SSH workers with kubelet.service controlling the actual node agent. "

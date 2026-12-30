@@ -68,6 +68,7 @@ def selection_fixture(row):
     if row["profile"] == "infrastructure":
         control = setup.annotate(row)
         if control["setup"] == "fixture" and control["extensions"] in {
+            "Local SELinux PV worker restart",
             "Local PV worker restart", "Default CSI worker restart",
         }:
             return control["extensions"]
