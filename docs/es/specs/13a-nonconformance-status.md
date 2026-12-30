@@ -6169,9 +6169,34 @@ la migración, la conexión, los datos tras reconectar y la recuperación
 del volumen. Siguen activos 1530–1532. Exigen un proveedor admitido pero
 la clase predeterminada puede usar CSI nativo. No se añadió ningún éxito.
 
+### Requisitos del nodo Windows
+
+El [agente](../../../src/kube/agent/mod.rs) en `23086f62` registra Linux.
+En `node_admission_rejects_a_preassigned_pod_for_another_os`, el Pod
+Linux arrancó y el Pod Windows falló con PodOSNotSupported antes de
+crear el entorno aislado. La [prueba de WSL 2](../platforms.md) usó
+contenedores Linux. Esta revisión carece del soporte nativo de containerd
+y HNS de `65fd08b5` y `1e352f04` en `feat/native-platforms`.
+
+Se confirman 41 exclusiones de entorno para esta revisión. Ambas versiones
+de Kubernetes requieren un [nodo Windows para los registros de eventos](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/kubelet.go#L580-L623)
+en 1075, 1076 y 1082. Los casos 2705–2742 [exigen Windows](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/windows/framework.go#L31-L45),
+incluso el cliente Linux de [2707](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/windows/hybrid_network.go#L43-L85).
+Los archivos correspondientes en v1.33.13 también lo exigen, salvo el
+[nuevo caso 2740 de limpieza de subPath](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/windows/subpath_cleanup.go#L40-L44).
+De los 41 casos, 25 tienen nueve éxitos archivados de CI cada uno, tres
+solo tienen omisiones justificadas y resultados sin especificar, y 13
+carecen de resultados específicos.
+
+Reabrir con una compilación que verifique un Pod Windows nativo, CRI y
+redes. Revisar los requisitos adicionales de cada caso en el registro de
+decisiones, incluidos los registros de eventos, HostProcess, DirectX y la
+pertenencia a un dominio cuando corresponda. No se acreditó ninguna
+ejecución en Windows ni ningún éxito de Kubernetes.
+
 ### Punto de control
 
-**1.376 candidatos de litek8s, 508 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+**1.376 candidatos de litek8s, 467 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
 De los 628 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
 casos iniciales, 409 tienen éxitos nuevos y 1.368 una decisión de alcance.

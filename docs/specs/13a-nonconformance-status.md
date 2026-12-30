@@ -5773,9 +5773,32 @@ verify migration, then attachment, data across reattachment and reclaim.
 Keep 1530–1532 active. Their provider guard still applies but the default
 class can use native CSI. No upstream pass was added.
 
+### Windows worker requirements
+
+The [worker](../../src/kube/agent/mod.rs) in `23086f62` registers Linux.
+In `node_admission_rejects_a_preassigned_pod_for_another_os`, a Linux
+Pod ran and a Windows Pod failed with PodOSNotSupported before sandbox
+creation. The [WSL 2 smoke test](../platforms.md) used Linux containers.
+Native containerd and HNS support in `65fd08b5` and `1e352f04` on
+`feat/native-platforms` is absent here.
+
+Confirm 41 fixture exclusions for this revision. Both Kubernetes pins
+require a [Windows node for event logs](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/kubelet.go#L580-L623)
+in 1075, 1076 and 1082. Cases 2705–2742 have [Windows guards](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/windows/framework.go#L31-L45),
+including the Linux client in [2707](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/windows/hybrid_network.go#L43-L85).
+The corresponding files in v1.33.13 have the guard too, except for the
+[new subPath cleanup case 2740](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/windows/subpath_cleanup.go#L40-L44).
+Of these 41 cases, 25 have nine archived CI passes each, three have only
+reasoned skips and unspecified outcomes, and 13 have no specific outcome.
+
+Reopen on a build with a verified native Windows Pod, CRI and networking.
+Check each case's additional prerequisites in the decision register,
+including event logs, HostProcess, DirectX and domain membership where
+required. No Windows execution or upstream pass was credited here.
+
 ### Checkpoint
 
-**1,376 litek8s candidates, 508 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
+**1,376 litek8s candidates, 467 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
 Of 628 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
 1,777 cases, 409 have new passes and 1,368 have scope decisions.

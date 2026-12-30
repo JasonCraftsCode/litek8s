@@ -25,7 +25,7 @@ class RegressionReview(unittest.TestCase):
         active = export()
         confirmed = export("confirmed")
         self.assertEqual(set(confirmed.values()), {"confirmed"})
-        self.assertEqual(len(confirmed), 178 + 31 + 472 + 89 + 90)
+        self.assertEqual(len(confirmed), 178 + 31 + 472 + 89 + 90 + 41)
         self.assertTrue({"429", "559", "1176", "1178", "1179", "1180", "1181"} <= confirmed.keys())
         self.assertTrue({"1011", "2609", "549"} <= active.keys())
         self.assertEqual(set(active.values()), {"active"})
@@ -68,6 +68,16 @@ class RegressionReview(unittest.TestCase):
                 self.assertEqual(row["state"], row["prior_scope"])
                 self.assertFalse(row["pass_revision"])
                 self.assertTrue(row["evidence"] and row["reason"] and row["reopen"])
+
+    def test_windows_guard_includes_the_hybrid_linux_client(self):
+        queue = review.revisit(review.read("revisit"), review.review())
+        windows = {r["id"]: r for r in queue if r["area"] == "Native Windows"}
+        self.assertEqual(set(windows), {1075, 1076, 1082, *range(2705, 2743)})
+        self.assertIn("Linux Pod", windows[2707]["reason"])
+        self.assertIn("hybrid_network.go", windows[2707]["evidence"])
+        for r in windows.values():
+            self.assertEqual(r["review_state"], "confirmed")
+            self.assertIn("Windows", r["reopen"])
 
     def test_provider_exclusions_require_provider_hardware_or_migration(self):
         queue = review.revisit(review.read("revisit"), review.review())
