@@ -5877,6 +5877,33 @@ virtuales, discos, procesos y los 11 puertos.
 En Fedora `/var/tmp/lk-recovery.bqx1Y8OL/CONTENTS.sha256` abarca 658 archivos.
 SHA-256 `ccb8b0eb2c86a99bfe61416a85e092543e26ecb5f08a229517bd1e5d96fdb8b8`.
 
+### Ampliación de bloques y política de StorageClass
+
+Los casos 1250–1252 y 1362 tienen 44 éxitos históricos en CI cada uno.
+Tanto [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/testsuites/volume_expand.go#L156-L261)
+como [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/volume_expand.go#L164-L349)
+cubren ampliaciones con y sin consumidor en ejecución. La matriz más
+reciente añade la recreación en el mismo nodo tras la ampliación del
+controlador (1251). Las pruebas de volúmenes efímeros genéricos
+[anteriores](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/testsuites/ephemeral.go#L225-L260)
+y [actuales](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/ephemeral.go#L226-L277)
+también amplían un PVC del Pod (1362). Los cuatro casos requieren
+soporte para dispositivos de bloques sin formato. La [llamada al nodo](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/csi/expander.go#L104-L116)
+usa la ruta del dispositivo. El agente actual requiere un sistema de
+archivos montado. Excluir estos casos hasta que un controlador demuestre
+el aumento real de capacidad del dispositivo y la conservación de datos.
+El filtro en `1ac1f30c` registra este requisito y el componente de
+ampliación para los PVC efímeros genéricos.
+
+Los controles negativos 1275 y 1320 solo comprueban Forbidden tras
+arrancar el consumidor con la ampliación desactivada. Una prueba de API
+local detectó una respuesta engañosa en modo de bloques. En `2003da1e`
+ambos modos informan primero de la [política de la clase](https://github.com/kubernetes/kubernetes/blob/v1.37.3/plugin/pkg/admission/storage/persistentvolume/resize/admission.go#L95-L126).
+Al activar la ampliación se acepta la solicitud del sistema de archivos
+y se sigue rechazando la de bloques. Pasaron las 145 pruebas específicas
+de Rust. Volver a verificar el motivo en ambos candidatos históricos en
+la ejecución final. Esta revisión no suma éxitos en vivo.
+
 ### Punto de control
 
 **1.371 candidatos de litek8s, 1.195 revisiones activas, 178 exclusiones pendientes de confirmación y 0 casos abiertos.**

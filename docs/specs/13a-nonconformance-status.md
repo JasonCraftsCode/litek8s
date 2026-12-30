@@ -5504,6 +5504,30 @@ policies, sockets, guests, disks, processes and all 11 ports.
 Fedora `/var/tmp/lk-recovery.bqx1Y8OL/CONTENTS.sha256` covers 658 files.
 SHA-256 `ccb8b0eb2c86a99bfe61416a85e092543e26ecb5f08a229517bd1e5d96fdb8b8`.
 
+### Raw block expansion and StorageClass policy
+
+Cases 1250–1252 and 1362 each have 44 historical CI passes. Both
+[v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/testsuites/volume_expand.go#L156-L261)
+and [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/volume_expand.go#L164-L349)
+cover offline and online growth. The newer matrix adds same-node
+recreation after controller resize (1251). Both [older](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/testsuites/ephemeral.go#L225-L260)
+and [current](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/ephemeral.go#L226-L277)
+generic ephemeral tests also resize a Pod-owned claim (1362).
+All four require raw block support. The [node call](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/volume/csi/expander.go#L104-L116)
+uses the device path. The current worker requires a mounted filesystem.
+Keep these cases out of the regression set until a driver demonstrates
+actual device growth and preserved data. The setup filter in `1ac1f30c`
+now records that requirement and the resizer for generic ephemeral claims.
+
+The negative controls 1275 and 1320 only check for Forbidden after the
+consumer runs with expansion disabled. A local API test exposed a
+misleading response for block mode. In `2003da1e` both modes now report
+the [class policy](https://github.com/kubernetes/kubernetes/blob/v1.37.3/plugin/pkg/admission/storage/persistentvolume/resize/admission.go#L95-L126)
+first. With expansion enabled the filesystem request succeeds and block
+growth remains forbidden. All 145 focused Rust tests passed. Recheck
+the error reason for both historical candidates in the final sweep.
+This audit adds no live passes.
+
 ### Checkpoint
 
 **1,371 litek8s candidates, 1,195 active reviews, 178 exclusions awaiting confirmation and 0 open cases.**
