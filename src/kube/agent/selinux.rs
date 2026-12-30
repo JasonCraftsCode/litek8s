@@ -165,11 +165,13 @@ pub(super) fn validate(pod: &Value, supported: bool) -> Result<()> {
                 supported && enabled(),
                 "seLinuxOptions requires an SELinux-enabled Linux runtime"
             );
-            fields(opts)?;
-            ensure!(
-                c["securityContext"]["privileged"] != true,
-                "privileged containers cannot enforce seLinuxOptions"
-            );
+            let [user, role, ty, _] = fields(opts)?;
+            if c["securityContext"]["privileged"] == true {
+                ensure!(
+                    user.is_empty() && role.is_empty() && (ty.is_empty() || ty == "spc_t"),
+                    "privileged containers cannot enforce a confined SELinux process domain"
+                );
+            }
         }
     }
     Ok(())
@@ -257,10 +259,24 @@ pub(super) fn labels(
     dir: &Path,
     native: bool,
 ) -> Result<Option<Labels>> {
-    if !native || !enabled() || container["securityContext"]["privileged"] == true {
+    if !native || !enabled() {
         return Ok(None);
     }
-    let label = policy()?.resolve(options(pod, container), &reserve(dir, pod)?)?;
+    let opts = options(pod, container);
+    let privileged = container["securityContext"]["privileged"] == true;
+    if privileged && opts.is_null() {
+        return Ok(None);
+    }
+    let mut label = policy()?.resolve(opts, &reserve(dir, pod)?)?;
+    if privileged {
+        // Privileged containers run in the policy's super-privileged
+        // domain. Keep the requested MCS level on the volume, even when
+        // the CRI runtime substitutes its own privileged process context.
+        label.process = format!(
+            "system_u:system_r:spc_t:{}",
+            label.process.splitn(4, ':').nth(3).unwrap()
+        );
+    }
     label.check()?;
     Ok(Some(label))
 }
@@ -270,24 +286,40 @@ pub(super) fn relabel(path: &Path, label: &str) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let root = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
-        super::volume_group::relabel(&root, label).with_context(|| format!("label {}", path.display()))
+        let root = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        super::volume_group::relabel(&root, label)
+            .with_context(|| format!("label {}", path.display()))
     }
     #[cfg(not(target_os = "linux"))]
     bail!("SELinux unavailable for {} ({label})", path.display())
 }
 
-pub(super) fn volume_label(pod: &Value, dir: &Path, name: &str, explicit_only: bool) -> Result<Option<String>> {
+pub(super) fn volume_label(
+    pod: &Value,
+    dir: &Path,
+    name: &str,
+    explicit_only: bool,
+) -> Result<Option<String>> {
     let mut files = BTreeSet::new();
     for c in containers(pod) {
-        if c["volumeMounts"].as_array().into_iter().flatten().any(|m| m["name"] == name)
-            && (!explicit_only || !options(pod, c).is_null())
+        if c["volumeMounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|m| m["name"] == name)
+            && (!explicit_only || fields(options(pod, c))?.iter().any(|v| !v.is_empty()))
             && let Some(label) = labels(pod, c, dir, true)?
         {
             files.insert(label.file);
         }
     }
-    ensure!(files.len() <= 1, "multiple SELinux labels found for volume {name}");
+    ensure!(
+        files.len() <= 1,
+        "multiple SELinux labels found for volume {name}"
+    );
     Ok(files.pop_first())
 }
 

@@ -3877,6 +3877,10 @@ impl<R: PodRuntime> Worker<R> {
         }
         let selinux = super::selinux::labels(&self.pod, spec, &self.dir,
             !self.microvm && matches!(self.agent.runtime().scheme(), "crun" | "containerd")).map_err(|e| format!("{e:#}"))?;
+        if selinux.is_some() && spec["securityContext"]["privileged"] == true {
+            self.agent.pod_event(&self.ns, &self.name, &self.uid, "Warning", "PrivilegedSELinux",
+                format!("Container {} is privileged. SELinux volume labels apply, but the privileged process domain does not provide MCS isolation.", s(spec, "/name"))).await;
+        }
         // The termination message file, read back when the container exits.
         if let Some(path) = self.termination_file(c) {
             if let Some(label) = &selinux {
