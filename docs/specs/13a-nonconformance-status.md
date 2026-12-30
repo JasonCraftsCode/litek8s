@@ -6752,27 +6752,58 @@ selected skips and two unrun cases (2343, 2406). The 115 execution
 records include nine failures, five repeats, two unverified results
 and one incomplete result. Only the 98 verified passes count.
 
+**Graceful deletion on Fedora KVM.** The first reruns of 2355 (E117,
+v3) and 2418 (E118, v4.0) passed on `f88cfe44`. Each used the third
+batch profile, the local provider with SSH, seed 137003 and one Ginkgo
+worker. The unmodified tests requested 30 seconds of grace. Driver,
+exact checker and cleanup returned zero. Both SSH checks found no UID
+mounts or subPath entries. Independent samples confirmed the NFS root,
+subPath and probe emptyDir while the worker was stopped. The first
+samples with all three gone were 2.713 s and 2.380 s after service
+start respectively. Both PIDs changed, leases advanced and no mounts
+reappeared in the next nine seconds.
+
+All 683 source hashes and both reverse patch checks matched. Reversing
+the change to pod.rs reproduced the third batch source. Both build
+shells ended early. Reattaching to the original jobs confirmed zero
+exit codes for the PGO build and the focused regression. No test
+retries. All owned guests, disks, switches, keys and grants were removed.
+
+**Original NFS set.** Of 104 planned cases, 102 ran and 100 passed
+across revisions, including all 49 P0s. 1073 and 1074 failed. No
+selected case skipped. 2343 and 2406 remain unrun. The 117 execution
+records preserve all nine failed attempts, five repeats including the
+three outside controls, two unverified results and one incomplete run.
+
+| Linux amd64 | SHA-256 |
+| --- | --- |
+| f88cfe44 tar.gz | `22de5b28a3b93031ac92d76cc794ec2fc23a2ec6ab83ad14ea3bc66e8ba812d9` |
+| sources.sha256 | `1da186142cc62fc77132d068ede3289a96458f5f14abaf498994c9163caf62e4` |
+| PGO ×64 | `1a1209e150295fd9ceba5eb8e1fba5aa6f322b97a57fa98c1da6a66b7d4d63f6` |
+| evidence/attempts.csv | `05d8432d5b5deedb2ca0f2caefaf52c3df9e67f585ea6b193f8822bb55d03835` |
+| SHA256SUMS | `888170c7612f13833006da1d7a5fc84f14824ea59dd59a83634f9c96975d26ff` |
+
 ### Checkpoint
 
-**1,646 litek8s candidates, 7 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
-Of 898 campaign passes, 113 overlap the 861 credited
+**1,648 litek8s candidates, 5 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
+Of 900 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 679 have new passes and 1,098 have scope decisions.
+1,777 cases, 681 have new passes and 1,096 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Original backlog | Cases |
 | --- | ---: |
-| New passes | 679 |
+| New passes | 681 |
 | Missing fixture or platform | 636 |
-| Unsupported capability | 153 |
+| Unsupported capability | 151 |
 | Excluded combination | 168 |
 | Optional feature disabled by default | 89 |
 | Missing component | 37 |
 | Legacy, unconditional skip or removed API | 15 |
 | **Total** | **1,777** |
 
-Of the 1,098 scope decisions, 1,091 remain confirmed. The active reviews cover
-6 NFS cases and
+Of the 1,096 scope decisions, 1,091 remain confirmed. The active reviews cover
+4 NFS cases and
 [1011](#device-cleanup-under-partial-failure) pending an
 independent reservation that survives force-deletion.
 
@@ -6784,11 +6815,11 @@ all 159 cached reports. These checks do not certify the release build.
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,133 | 45 | 1,178 |
-| Extended | 513 | 23 | 536 |
-| Planned subtotal | 1,646 | 68 | 1,714 |
-| Review | 0 | 1,030 | 1,030 |
+| Extended | 515 | 23 | 538 |
+| Planned subtotal | 1,648 | 68 | 1,716 |
+| Review | 0 | 1,028 | 1,028 |
 
-Of 1,219 reopened cases, 299 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 98 native NFS).
+Of 1,219 reopened cases, 301 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 100 native NFS).
 One of 31 P0 failures remains under review. All 23 previously open B18
 cases have verified bundled passes on `300eaf6d`.
 

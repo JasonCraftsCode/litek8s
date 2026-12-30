@@ -21,7 +21,7 @@ id,priority,fixture,outcome,attempts,pass_revision
 2352,P1,E-NFS-subpath-3,passed,1,dc769176
 2353,P1,E-NFS-subpath-3,passed,1,dc769176
 2354,P0,E-NFS-subpath-restart-3,passed,1,dc769176
-2355,P0,E-NFS-subpath-restart-3,failed,1,
+2355,P0,E-NFS-subpath-restart-3,passed,2,f88cfe44
 2356,P0,E-NFS-subpath-3,passed,1,dc769176
 2357,P0,E-NFS-native-3,passed,1,97a4afd5
 2358,P1,E-NFS-exec-3,passed,1,45109dc1
@@ -65,7 +65,7 @@ id,priority,fixture,outcome,attempts,pass_revision
 2415,P1,E-NFS-subpath-4,passed,1,dc769176
 2416,P1,E-NFS-subpath-4,passed,1,dc769176
 2417,P0,E-NFS-subpath-restart-4,passed,1,dc769176
-2418,P0,E-NFS-subpath-restart-4,failed,1,
+2418,P0,E-NFS-subpath-restart-4,passed,2,f88cfe44
 2419,P0,E-NFS-subpath-4,passed,1,dc769176
 2420,P0,E-NFS-native-4,passed,1,97a4afd5
 2421,P1,E-NFS-exec-4,passed,1,45109dc1

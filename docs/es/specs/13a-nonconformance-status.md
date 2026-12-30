@@ -7224,27 +7224,62 @@ ninguna omisión entre los seleccionados y dos casos sin ejecutar
 dos resultados sin verificar y uno incompleto. Solo se contabilizan los
 98 éxitos verificados.
 
+**Borrado normal en Fedora KVM.** La primera repetición de 2355 (E117,
+v3) y 2418 (E118, v4.0) pasó en `f88cfe44`. Se usó el perfil del tercer
+lote, el proveedor local con SSH, la semilla 137003 y un proceso de
+Ginkgo. Las pruebas sin modificar solicitaron 30 segundos de gracia.
+El ejecutor, el verificador de la selección y la limpieza devolvieron
+cero. Las comprobaciones por SSH no encontraron montajes del UID ni
+entradas de subPath. Muestras independientes confirmaron que la raíz
+NFS, el subPath y el emptyDir de la sonda seguían montados con el
+agente detenido. Las primeras muestras sin los tres montajes se tomaron
+2,713 s y 2,380 s después del arranque del servicio, respectivamente.
+Cambiaron los PID, avanzaron las concesiones y los montajes no
+reaparecieron en los nueve segundos siguientes.
+
+Coincidieron las 683 sumas de los archivos y ambos parches inversos.
+Al revertir el cambio en pod.rs se recuperó el código del tercer lote.
+Las dos sesiones de compilación terminaron antes de tiempo. Al retomar
+los procesos originales se confirmó la salida cero de la compilación
+PGO y de la prueba de regresión. No hubo reintentos. Se retiraron todos
+los invitados, discos, conmutadores, claves y permisos de la prueba.
+
+**Conjunto NFS original.** De los 104 casos previstos se ejecutaron
+102 y pasaron 100 en varias revisiones, incluidos los 49 P0. Fallaron
+1073 y 1074. No se omitió ningún caso seleccionado. Quedan sin ejecutar
+2343 y 2406. Los 117 registros conservan los nueve intentos fallidos,
+cinco repeticiones que incluyen los tres controles externos, dos
+resultados sin verificar y una ejecución incompleta.
+
+| Linux amd64 | SHA-256 |
+| --- | --- |
+| f88cfe44 tar.gz | `22de5b28a3b93031ac92d76cc794ec2fc23a2ec6ab83ad14ea3bc66e8ba812d9` |
+| sources.sha256 | `1da186142cc62fc77132d068ede3289a96458f5f14abaf498994c9163caf62e4` |
+| PGO ×64 | `1a1209e150295fd9ceba5eb8e1fba5aa6f322b97a57fa98c1da6a66b7d4d63f6` |
+| evidence/attempts.csv | `05d8432d5b5deedb2ca0f2caefaf52c3df9e67f585ea6b193f8822bb55d03835` |
+| SHA256SUMS | `888170c7612f13833006da1d7a5fc84f14824ea59dd59a83634f9c96975d26ff` |
+
 ### Punto de control
 
-**1.646 candidatos de litek8s, 7 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
-De los 898 éxitos de la campaña, 113 coinciden con los 861
+**1.648 candidatos de litek8s, 5 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
+De los 900 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 679 tienen éxitos nuevos y 1.098 una decisión de alcance.
+casos iniciales, 681 tienen éxitos nuevos y 1.096 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Casos pendientes al inicio | Casos |
 | --- | ---: |
-| Éxitos nuevos | 679 |
+| Éxitos nuevos | 681 |
 | Falta el entorno o la plataforma | 636 |
-| Capacidad no admitida | 153 |
+| Capacidad no admitida | 151 |
 | Combinación excluida | 168 |
 | Función opcional desactivada de forma predeterminada | 89 |
 | Falta un componente | 37 |
 | Legado, omisión incondicional o API retirada | 15 |
 | **Total** | **1.777** |
 
-De las 1.098 decisiones de alcance, 1.091 siguen confirmadas. Continúan en revisión
-6 casos NFS y el
+De las 1.096 decisiones de alcance, 1.091 siguen confirmadas. Continúan en revisión
+4 casos NFS y el
 [1011](#limpieza-de-dispositivos-ante-fallos-parciales), pendiente de que
 una reserva independiente sobreviva a la eliminación forzada.
 
@@ -7257,11 +7292,11 @@ Estas comprobaciones no certifican la versión final.
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.133 | 45 | 1.178 |
-| Ampliada | 513 | 23 | 536 |
-| Subtotal planificado | 1.646 | 68 | 1.714 |
-| Revisión | 0 | 1.030 | 1.030 |
+| Ampliada | 515 | 23 | 538 |
+| Subtotal planificado | 1.648 | 68 | 1.716 |
+| Revisión | 0 | 1.028 | 1.028 |
 
-De los 1.219 casos reabiertos, 299 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 98 de NFS nativo).
+De los 1.219 casos reabiertos, 301 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 100 de NFS nativo).
 Sigue en revisión uno de los 31 fallos P0. Los 23 casos B18 previamente
 abiertos cuentan con éxitos integrados verificados en `300eaf6d`.
 
