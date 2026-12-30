@@ -230,7 +230,12 @@ def requirements(row):
                 "Requires native formatting and mounting of a blank, explicitly assigned disposable loop device. "
                 "A prepared directory or preformatted filesystem exercises a different case. "
                 "Verify reuse without reformatting and unmount after the last consumer.")
-    if i in (99, 468):
+    if i == 99:
+        return ("fixture", "kube-proxy",
+                "Use --provider=local and disposable SSH guests with a supervised external kube-proxy. "
+                "Check the nonempty ExternalIP list or InternalIP fallback. Verify a new PID, health on "
+                "port 10256 and Service recovery on each target.")
+    if i == 468:
         return "fixture", "kube-proxy", "Requires an independently managed proxy with the specified restart controls."
     if i == 429:
         return ("fixture", "kubelet and iptables kube-proxy",

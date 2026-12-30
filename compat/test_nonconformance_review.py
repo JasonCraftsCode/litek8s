@@ -384,6 +384,14 @@ class RegressionReview(unittest.TestCase):
         for i in (1177, 2328, 2391):
             self.assertEqual(rows[i]["state"], "candidate")
 
+    def test_proxy_restart_requires_real_ssh_targets(self):
+        row = review.review()[99]
+        self.assertEqual(row["assessed"], "skipped")
+        self.assertEqual(row["ci_passed"], 22)
+        self.assertIn("InternalIP", row["reason"])
+        self.assertIn("framework/node/resource.go:286", row["evidence"])
+        self.assertIn("PID", row["reopen"])
+
     def test_node_prerequisites_preserve_outcomes_and_negative_controls(self):
         rows = review.review()
         for i in (99, 429, 549, 553, 559, 911, 912, 932, 1078, 1083, 1150):
