@@ -4736,7 +4736,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | 12 a0437e15 | `/var/tmp/b36.jHlcQkVJ/CONTENTS.sha256` | `5f65cb87e91da7efcfc62fc9285138a3a336f78f9ba4d1f40d2f56d201072ddc` |
 | 1056,1059 cedd528a | `/var/tmp/lkdratpl.rIHs1iAl/CONTENTS.sha256` | `dd9f8efaded0c00561fc7b28708dfebc50637bbaaf5c781839fb7af7d41cd962` |
 
-### Checkpoint
+### Twenty-eighth checkpoint
 
 **1,321 distinct litek8s candidates, 1,397 exclusions and 26 open cases.**
 Of 573 campaign passes, 113 overlap the 861 credited
@@ -4751,4 +4751,121 @@ These figures span revisions. No full sweep ran.
 | Planned subtotal | 1,321 | 223 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-**Next run** checks Local affinity, the Cluster rollout and DNS at scale.
+## 2026-12-30 · LoadBalancer traffic
+
+These v1.37.3 diagnostics used one worker, seed 137003 and isolated
+Fedora guests. Exit pairs refer to the driver and live checker.
+
+### Local affinity with three eligible backends
+
+Case 339 passed on `5ae348ce` with exits 0 / 0. The same build had
+returned one backend for all 4,530 requests with one Pod per node.
+Local policy left only the ingress node's Pod eligible.
+
+For B70 set `SPEC12_BUNDLED_HA=1` on three disposable guests. Verify
+that each serves healthy, Ready APIs with Raft and the same cluster
+UID. Before execution reserve lk2 and lk3 with
+`node-role.kubernetes.io/control-plane:NoSchedule`. Confirm that lk1
+owns the ingress and hosts all three Ready backends. Remove the two
+taints before teardown. Leave the Service and replicas unchanged.
+
+The first batch after each transition retained the prior behavior.
+In the confirming batches, backend logs showed 9, 5 and 1 requests
+with None and all 15 on the second backend with ClientIP. The client
+report omitted individual responses. Both taints and all guests were
+removed.
+
+### Cluster rollout traffic
+
+Case 343 passed on `cedd528a` with exits 0 / 0. All 51 host samples
+showed no competing guests or builds. Host idle capacity before the
+test was 26.55 of 28 CPUs, just below the earlier 26.6 cutoff. Guest
+idle exceeded 99%. Initial and final HTTP checks succeeded. Every
+revision reached three Ready Pods. Each interval independently met
+the upstream 95% requirement with no HTTP errors.
+
+| Revision | Successful / total | Network errors | Success |
+| --- | ---: | ---: | ---: |
+| 1 | 4013 / 4035 | 22 | 99.45% |
+| 2 | 2219 / 2240 | 21 | 99.06% |
+| 3 | 3891 / 3909 | 18 | 99.54% |
+| 4 | 2276 / 2293 | 17 | 99.26% |
+| 5 | 3382 / 3395 | 13 | 99.62% |
+
+These are the upstream counters. The 91 network errors remain
+unattributed. Samples showed two or three Ready endpoints through
+the rollouts. The LAN observer saw 13 TCP resets during the intervals
+without consistent alignment to endpoint changes. The retained
+counters have no individual request timestamps or error details.
+Capture the client errors alongside endpoint transitions on the
+release run before attributing the losses. No guest OOM occurred and
+all guests and private ports were released.
+
+### Regression selection
+
+The revised [Local affinity fixture](#local-affinity-with-three-eligible-backends)
+moves 339 from B20 to B70. The pinned binary selected 44 cases
+in B20 and one in B70. `19653ee6` distinguishes Local from
+Cluster placement in the catalog. Keep the high-availability setup
+isolated from workloads that require several schedulable nodes.
+
+### Unverified local storage cases
+
+The 23 remaining B18 cases each have 23 passes and 136 unspecified
+entries in the 159 archived Kubernetes reports. These are upstream
+results only. The local attempt stopped before test execution and
+there is no litek8s result to verify. Retain the cases as open pending
+independent execution evidence with the exact IDs, assertions and
+cleanup. They remain outside the candidate set and the exclusion count.
+
+### Why 1,397 cases are outside the regression set
+
+These are scope decisions. They include 694 P0 cases, so retain
+their priority when a prerequisite changes. The [decision register](../../compat/nonconformance-scope-v1.37.3.csv)
+gives the source and reopening condition for each ID. For example,
+a local CSI volume cannot validate Azure Disk migration. A working
+migration fixture would justify reopening the affected tests.
+
+| State | Cases | P0 | Example reason |
+| --- | ---: | ---: | --- |
+| `fixture` | 721 | 426 | The upstream driver requires a specific provider and real storage operations. |
+| `capability` | 340 | 126 | Native NFS and iSCSI require volume paths beyond the current worker implementation. |
+| `pattern` | 168 | 131 | A recreation test excludes pre-provisioned volumes. |
+| `opt_in` | 89 | 3 | The feature defaults off upstream and the required DRA accounting or API is absent. |
+| `component` | 64 | 7 | The test scrapes a standalone controller-manager Pod. |
+| `legacy` | 8 | 1 | The worker does not install FlexVolume executables. |
+| `disabled` | 5 | 0 | An unconditional upstream skip prevents the assertion. |
+| `removed` | 2 | 0 | The discovery table names retired SelfSubjectReview versions. |
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `5ae348ce` | `a4884f40eae9284a08d6a03a9df1750784cf2571` | `6195784f22e04a9a73f2721b9bf5fdde7c9f56122dc9e89e4b50e803f6afb599` |
+| `cedd528a` | `9b22f1a1b9773a8d68cb9503ed548a96ed661525` | `c4ec205194047cc4ea60ca6e26ff21f1f578dc947ad953b8bdb04de3a394422c` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| 339 5ae348ce | `/var/tmp/lk-ha339.1xPhE5oz/CONTENTS.sha256` | `2b66bb540fc169ded0cb88af9fa1b9fcad3672d11d5bfd2fd0736f52edbec09d` |
+| 343 cedd528a | `/var/tmp/lk-cedd343.KwIzqfRf/CONTENTS.sha256` | `ea950969c48ac29cd24b649198df2923eccc92dd2edfcf03ef7ade2d76b2c6d3` |
+
+### Checkpoint
+
+**1,323 distinct litek8s candidates, 1,397 exclusions and 24 open cases.**
+Of 575 campaign passes, 113 overlap the 861 credited
+[historical passes](../../compat/NONCONFORMANCE.md). Of the original
+1,777 cases, 356 have new passes and 1,397 have scope decisions.
+These figures span revisions. No full sweep ran.
+
+| Route | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 1,039 | 159 | 1,198 |
+| Extended | 284 | 62 | 346 |
+| Planned subtotal | 1,323 | 221 | 1,544 |
+| Review | 0 | 1,200 | 1,200 |
+
+**Next run** checks DNS at scale in isolation.

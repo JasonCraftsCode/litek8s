@@ -5056,7 +5056,7 @@ El SHA-256 del proceso auxiliar independiente fue
 | 12 a0437e15 | `/var/tmp/b36.jHlcQkVJ/CONTENTS.sha256` | `5f65cb87e91da7efcfc62fc9285138a3a336f78f9ba4d1f40d2f56d201072ddc` |
 | 1056,1059 cedd528a | `/var/tmp/lkdratpl.rIHs1iAl/CONTENTS.sha256` | `dd9f8efaded0c00561fc7b28708dfebc50637bbaaf5c781839fb7af7d41cd962` |
 
-### Punto de control
+### Vigésimo octavo punto de control
 
 **1.321 candidatos distintos de litek8s, 1.397 exclusiones y 26 casos abiertos.**
 De los 573 éxitos de la campaña, 113 coinciden con los 861
@@ -5071,4 +5071,126 @@ Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 | Subtotal planificado | 1.321 | 223 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
-La **siguiente ejecución** comprueba la afinidad Local, la actualización con Cluster y DNS a escala.
+## 2026-12-30 · Tráfico de LoadBalancer
+
+Estos diagnósticos de v1.37.3 usaron un proceso, la semilla 137003 y
+máquinas aisladas en Fedora. Los pares de salidas corresponden al
+ejecutor y al verificador en vivo.
+
+### Afinidad Local con tres destinos elegibles
+
+El caso 339 pasó en `5ae348ce` con salidas 0 / 0. La misma compilación
+había devuelto un único destino en las 4.530 peticiones con un Pod por
+nodo. La política Local solo permitía el Pod del nodo de entrada.
+
+Para B70 use `SPEC12_BUNDLED_HA=1` en tres máquinas desechables.
+Verifique que cada una sirva una API sana y lista con Raft y el mismo
+UID de clúster. Antes de la ejecución reserve lk2 y lk3 mediante
+`node-role.kubernetes.io/control-plane:NoSchedule`. Confirme que lk1 tenga
+la dirección de entrada y los tres destinos Ready. Retire ambas marcas
+antes del desmontaje. Mantenga el Service y las réplicas sin cambios.
+
+El primer lote tras cada transición conservó el comportamiento previo.
+En los lotes de confirmación, los registros de los destinos mostraron
+9, 5 y 1 peticiones con None y las 15 en el segundo destino con ClientIP.
+El informe del cliente omitió las respuestas individuales. Se retiraron
+ambas marcas y se eliminaron todas las máquinas.
+
+### Tráfico durante la actualización con Cluster
+
+El caso 343 pasó en `cedd528a` con salidas 0 / 0. Ninguna de las 51
+muestras del host mostró otras máquinas o compilaciones en competencia.
+La capacidad libre antes de la prueba era de 26,55 de 28 CPU, justo por
+debajo del corte anterior de 26,6. En las máquinas superaba el 99 %.
+Las comprobaciones HTTP inicial y final pasaron. Cada revisión alcanzó
+tres Pods Ready. Cada intervalo cumplió por separado el requisito del
+95 % de Kubernetes sin errores HTTP.
+
+| Revisión | Éxitos / total | Errores de red | Éxito |
+| --- | ---: | ---: | ---: |
+| 1 | 4013 / 4035 | 22 | 99,45 % |
+| 2 | 2219 / 2240 | 21 | 99,06 % |
+| 3 | 3891 / 3909 | 18 | 99,54 % |
+| 4 | 2276 / 2293 | 17 | 99,26 % |
+| 5 | 3382 / 3395 | 13 | 99,62 % |
+
+Los datos provienen de los contadores de Kubernetes. Se desconoce la
+causa de los 91 errores de red. Las muestras mostraron dos o tres
+destinos Ready durante las actualizaciones. El observador de la LAN
+registró 13 restablecimientos TCP en esos intervalos sin coincidencia
+sistemática con los cambios de destino. Los contadores conservados
+carecen de horas y errores por petición. En la ejecución de publicación
+se deben capturar los errores del cliente junto con los cambios de
+destino antes de atribuir las pérdidas. No se agotó la memoria y se
+liberaron todas las máquinas y los puertos privados.
+
+### Selección de regresión
+
+El [entorno de afinidad Local](#afinidad-local-con-tres-destinos-elegibles)
+traslada 339 de B20 a B70. El binario fijado seleccionó exactamente
+44 casos en B20 y uno en B70. `19653ee6` distingue la ubicación de
+los destinos con Local y Cluster en el catálogo. Aislar el entorno de
+alta disponibilidad de las cargas que requieren varios nodos disponibles.
+
+### Casos de almacenamiento local sin verificar
+
+Cada uno de los 23 casos pendientes de B18 tiene 23 éxitos y 136
+entradas sin especificar en los 159 informes archivados de Kubernetes.
+Solo son resultados de Kubernetes. El intento local se detuvo antes
+de ejecutar las pruebas y no hay resultados de litek8s que verificar.
+Mantenerlos abiertos hasta disponer de evidencia independiente con los
+ID exactos, las comprobaciones y la limpieza. Quedan fuera tanto de
+los candidatos como del recuento de exclusiones.
+
+### Motivos de las 1.397 exclusiones del conjunto de regresión
+
+Son decisiones de alcance. Incluyen 694 casos P0 que conservan su
+prioridad si cambia algún requisito. El [registro de decisiones](../../../compat/nonconformance-scope-v1.37.3.csv)
+indica la fuente y la condición de reapertura de cada ID. Por ejemplo,
+un volumen CSI local no valida la migración de Azure Disk. Un entorno
+de migración operativo justificaría reabrir las pruebas afectadas.
+
+| Estado | Casos | P0 | Ejemplo de motivo |
+| --- | ---: | ---: | --- |
+| `fixture` | 721 | 426 | El controlador de Kubernetes requiere un proveedor específico y operaciones reales de almacenamiento. |
+| `capability` | 340 | 126 | NFS e iSCSI nativos requieren operaciones de volumen que el nodo aún no implementa. |
+| `pattern` | 168 | 131 | Una prueba de recreación excluye volúmenes preaprovisionados. |
+| `opt_in` | 89 | 3 | La función viene desactivada en Kubernetes y falta la contabilidad de DRA o la API requerida. |
+| `component` | 64 | 7 | La prueba recoge métricas de un Pod independiente de controller-manager. |
+| `legacy` | 8 | 1 | El nodo no instala ejecutables de FlexVolume. |
+| `disabled` | 5 | 0 | Una omisión incondicional de Kubernetes impide la comprobación. |
+| `removed` | 2 | 0 | La tabla de descubrimiento menciona versiones retiradas de SelfSubjectReview. |
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `5ae348ce` | `a4884f40eae9284a08d6a03a9df1750784cf2571` | `6195784f22e04a9a73f2721b9bf5fdde7c9f56122dc9e89e4b50e803f6afb599` |
+| `cedd528a` | `9b22f1a1b9773a8d68cb9503ed548a96ed661525` | `c4ec205194047cc4ea60ca6e26ff21f1f578dc947ad953b8bdb04de3a394422c` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| 339 5ae348ce | `/var/tmp/lk-ha339.1xPhE5oz/CONTENTS.sha256` | `2b66bb540fc169ded0cb88af9fa1b9fcad3672d11d5bfd2fd0736f52edbec09d` |
+| 343 cedd528a | `/var/tmp/lk-cedd343.KwIzqfRf/CONTENTS.sha256` | `ea950969c48ac29cd24b649198df2923eccc92dd2edfcf03ef7ade2d76b2c6d3` |
+
+### Punto de control
+
+**1.323 candidatos distintos de litek8s, 1.397 exclusiones y 24 casos abiertos.**
+De los 575 éxitos de la campaña, 113 coinciden con los 861
+[éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
+casos iniciales, 356 tienen éxitos nuevos y 1.397 una decisión de alcance.
+Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
+
+| Ruta | Con éxito | Sin éxito | Total |
+| --- | ---: | ---: | ---: |
+| Integrada | 1.039 | 159 | 1.198 |
+| Ampliada | 284 | 62 | 346 |
+| Subtotal planificado | 1.323 | 221 | 1.544 |
+| Revisión | 0 | 1.200 | 1.200 |
+
+La **siguiente ejecución** comprueba DNS a escala de forma aislada.
