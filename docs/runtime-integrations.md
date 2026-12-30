@@ -299,12 +299,23 @@ letters, digits, dots, hyphens and underscores). Set `version` to `3` or
 or for inline NFS. An explicit `vers=` or `nfsvers=` must match. Use one
 option per entry in `mountOptions`. The equivalent legacy comma-separated
 annotation is supported. TCP, hard mounts, `nodev` and `nosuid` are the
-defaults. For `relatime`, `noexec` or `sync`, add the sorted list of these
-explicit options to the grant, for example `"options":["relatime"]`.
+worker defaults. Include explicitly requested `relatime`, `sync`, `nodev`,
+`nosuid` and `noexec` in the grant as a sorted list, for example
+`"options":["relatime"]`. Use crun for explicit `noexec`, `nosuid` or
+`nodev`. The CRI interface cannot require those flags on a container bind.
+Containerd may drop them even when they appear on the worker mount.
 Set `"read_only":true` for source `readOnly` or PV option `ro`. A read-only
 claim reference or container mount also restricts that consumer. Other
-options are rejected. Use crun for native NFS `subPath`. Docker, microVMs
-and raw NFS devices are unsupported.
+options are rejected. Docker, microVMs and raw NFS devices are unsupported.
+
+Both runtimes support `subPath` on Linux with `openat2`. The worker pins
+the file or directory below the export before starting the container.
+For new directories the server controls permission inheritance. An
+unavailable server can stall kernel lookups. The worker limits subPath
+lookups to eight at a time and returns an error after 20 seconds. A stalled
+lookup retains its slot and Pod lock until it returns. The worker adds the
+numeric `pv.beta.kubernetes.io/gid` of a mounted NFS PV to the Pod's
+supplemental groups. Restrict PV administration to trusted operators.
 
 Each requested Pod volume has a separate mount. Inspect
 `/proc/self/mountinfo` for `pods/<UID>/nfs-volumes/<name>/mount` on the

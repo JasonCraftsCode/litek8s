@@ -320,13 +320,26 @@ cadena `3` o `4.0`. El nodo elige esa versión si el PV la omite o el
 volumen está en línea. Las opciones explícitas `vers=` o `nfsvers=` deben
 coincidir. Usa una opción por elemento en `mountOptions`. Se admite la
 anotación antigua equivalente separada por comas. Se usan TCP, montajes
-`hard`, `nodev` y `nosuid`. Para `relatime`, `noexec` o `sync`, añade la
-lista ordenada de esas opciones explícitas al registro, por ejemplo
-`"options":["relatime"]`. Indica `"read_only":true` si el origen tiene
+`hard`, `nodev` y `nosuid` en el nodo. Incluye las opciones explícitas
+`relatime`, `sync`, `nodev`, `nosuid` y `noexec` en el registro como lista
+ordenada, por ejemplo `"options":["relatime"]`. Usa crun si solicitas
+`noexec`, `nosuid` o `nodev`. La interfaz CRI no permite exigir estas
+opciones al montar el volumen en el contenedor. Containerd puede
+descartarlas aunque estén presentes en el nodo. Indica `"read_only":true` si el origen tiene
 `readOnly` o el PV usa `ro`. Una referencia a la PVC o un montaje de
 contenedor de solo lectura también limita a ese consumidor. Se rechazan
-las demás opciones. Usa crun para `subPath` de NFS. No se admiten Docker,
-microVM ni dispositivos de bloques NFS.
+las demás opciones. No se admiten Docker, microVM ni dispositivos de
+bloques NFS.
+
+Ambos entornos admiten `subPath` en Linux con `openat2`. El agente fija
+el archivo o directorio dentro de la exportación antes de iniciar el
+contenedor. El servidor controla la herencia de permisos de directorios
+nuevos. Si el servidor deja de responder, se pueden bloquear las consultas
+del kernel. El agente permite ocho consultas simultáneas de subPath y
+devuelve un error tras 20 segundos. Cada consulta bloqueada conserva su
+plaza y el bloqueo del Pod hasta que termina. El agente añade el valor
+numérico de `pv.beta.kubernetes.io/gid` del PV NFS montado a los grupos
+suplementarios del Pod. Limita la administración de PV a personal de confianza.
 
 Cada volumen solicitado de un Pod tiene su propio montaje. En el nodo busca
 `pods/<UID>/nfs-volumes/<nombre>/mount` en `/proc/self/mountinfo`. Al
