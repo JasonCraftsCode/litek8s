@@ -353,6 +353,59 @@ async fn csi_failed_unstage_does_not_strand_an_independent_volume() -> Result<()
 }
 
 #[tokio::test]
+async fn csi_restage_after_failed_unstage_transfers_cleanup_to_the_last_consumer() -> Result<()> {
+    let pv = json!({"metadata":{"name":"disk","uid":"pv-uid"},
+        "spec":{"csi":{"driver":"test.csi","volumeHandle":"disk"}}});
+    // Exercise the node side of both upstream two-consumer cases. The API
+    // decides when the second consumer can actually be scheduled.
+    for code in [3, 4] {
+        let mut driver = TestDriver::start()?;
+        let mut staging = None;
+        for uid in ["first", "second"] {
+            let node = driver.open();
+            let pod = json!({"metadata":{"uid":uid}});
+            let result = node.publish(&pod, &pv, &json!({}), false).await;
+            // The recorder completes the RPC without creating a real mount.
+            #[cfg(target_os = "linux")]
+            assert!(format!("{:#}", result.unwrap_err()).contains("CSI publish mount is missing"));
+            #[cfg(not(target_os = "linux"))]
+            result?;
+            let (method, payload) = driver.calls.try_recv()?;
+            assert_eq!(method, "NodeStageVolume");
+            let stage = wire::Stage::decode(payload)?;
+            assert_eq!(stage.id, "disk");
+            let (method, payload) = driver.calls.try_recv()?;
+            assert_eq!(method, "NodePublishVolume");
+            let publish = wire::Publish::decode(payload)?;
+            assert_eq!(publish.staging, stage.staging);
+            assert_eq!(staging.get_or_insert(stage.staging), &publish.staging);
+            if uid == "first" {
+                driver.next_unstage_status.store(code, Ordering::Relaxed);
+                let err = node.cleanup_pod(uid).await.unwrap_err();
+                assert_eq!(err.downcast_ref::<GrpcStatus>().unwrap().code, code);
+                assert!(node.has_mounts(uid));
+            } else {
+                // Retrying the old journal entry must leave the new stage alone.
+                node.cleanup_pod("first").await?;
+                assert!(!node.has_mounts("first"));
+                assert!(node.has_mounts(uid));
+                assert!(driver.calls.is_empty());
+                node.cleanup_pod(uid).await?;
+            }
+            let (method, payload) = driver.calls.try_recv()?;
+            assert_eq!(method, "NodeUnpublishVolume");
+            assert_eq!(wire::Unmount::decode(payload)?.path, publish.target);
+            let (method, payload) = driver.calls.try_recv()?;
+            assert_eq!(method, "NodeUnstageVolume");
+            assert_eq!(wire::Unmount::decode(payload)?.path, publish.staging);
+            assert!(driver.calls.is_empty());
+        }
+        NodeVolumes::verify_disabled(driver.dir.path())?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn csi_stage_rejection_keeps_earlier_uncertain_and_shared_stages() -> Result<()> {
     let mut driver = TestDriver::start()?;
     let pv = json!({
