@@ -6242,24 +6242,48 @@ actualice el cgroup padre, se informe de la asignación y se recupere el
 estado tras reiniciar. Mantener aparte los [controles de contenedores](#redimensionamiento-y-reversión-de-contenedores)
 y el 702.
 
+### Estadísticas CSI sin salud del volumen
+
+La rama desactivada de `test/e2e/storage/csimock/csi_node_volume_health.go`
+en [1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/csimock/csi_node_volume_health.go#L70-L132)
+y [1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_node_volume_health.go#L80-L132)
+exige una consulta de estadísticas correcta. Los 159 resultados archivados
+eran indeterminados. El auxiliar de montaje resuelve el bloqueo de
+publicación del controlador integrado. El agente de `ef51d475` consulta
+los sistemas de archivos publicados si el controlador lo permite.
+
+E76 ejecutó solo el 1112 en tres invitados nuevos sobre Fedora con
+el auxiliar `4d7777ef`, musl PGO, shim separado, crun, semilla 137003
+y un proceso. El consumidor Running en lk2 compartía dispositivo e inodo
+`64769:262225` con el origen y la ruta publicada. Tras 21,8 segundos
+una llamada NodeGetVolumeStats devolvió OK para el identificador 4
+en la ruta del Pod. Las tres trazas mostraron cero llamadas a
+NodeGetVolumeHealth. Se completaron la retirada, el desmontaje, la
+desconexión y el borrado. Pasaron la comprobación en vivo y JUnit
+estricto. La limpieza retiró la política, montajes, sockets e invitados.
+Solo se acredita el control desactivado. El SHA-256 del informe es
+`9da85b25dda081c17b257dfda4f41dcea8949fa2de6ae025b524b44a3804e4ed`.
+El SHA-256 del manifiesto de 354 archivos es
+`e22cdb290ff6fc658e941e078c6e5eeaa2cd78ba65544bbf7a3ce6e7c60150e4`.
+
 ### Punto de control
 
-**1.376 candidatos de litek8s, 353 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
-De los 628 éxitos de la campaña, 113 coinciden con los 861
+**1.377 candidatos de litek8s, 352 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+De los 629 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 409 tienen éxitos nuevos y 1.368 una decisión de alcance.
+casos iniciales, 410 tienen éxitos nuevos y 1.367 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.063 | 125 | 1.188 |
-| Ampliada | 313 | 43 | 356 |
-| Subtotal planificado | 1.376 | 168 | 1.544 |
+| Ampliada | 314 | 42 | 356 |
+| Subtotal planificado | 1.377 | 167 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
 De los 1.219 casos reabiertos, diez pasaron con el proxy externo y
-diecinueve con el auxiliar CSI. Siguen en revisión ocho de los 31 fallos P0.
+veinte con el auxiliar CSI. Siguen en revisión ocho de los 31 fallos P0.
 Los 23 casos B18 previamente abiertos cuentan ahora con éxitos
 integrados verificados en `300eaf6d`.
 
-**Siguiente lote.** Verificar 1112 con la salud del volumen desactivada. Repetir 1192 y 1193 en la compilación final.
+**Siguiente lote.** Verificar la limpieza de instantáneas en 1221 y 1222. Repetir 1192 y 1193 en la compilación final.

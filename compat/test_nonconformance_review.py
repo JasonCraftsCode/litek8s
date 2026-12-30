@@ -369,7 +369,7 @@ class RegressionReview(unittest.TestCase):
         self.assertEqual(rows[1179]["assessed"], "blocked")
         self.assertIn("404", rows[1180]["reason"])
         for i in (1112, 1137):
-            self.assertEqual(rows[i]["state"], "fixture")
+            self.assertEqual(rows[i]["state"], "candidate" if i == 1112 else "fixture")
             self.assertIn("embedded NodePublish", rows[i]["reason"])
             self.assertEqual(rows[i]["assessed"], "blocked")
         self.assertIn("1000", rows[831]["reason"])
@@ -491,7 +491,9 @@ class RegressionReview(unittest.TestCase):
             self.assertIn("[Feature:OffByDefault]", rows[i]["spec"])
             self.assertNotEqual(rows[i]["state"], "opt_in")
         self.assertIn(rows[854]["state"], ("open", "candidate"))
-        self.assertEqual(rows[1112]["state"], "fixture")
+        self.assertEqual(rows[1112]["state"], "candidate")
+        self.assertEqual(rows[1112]["pass_revision"], "ef51d475")
+        self.assertEqual(rows[1112]["pass_config"], "E-mock-hook")
         self.assertIn("NodeGetVolumeStats without NodeGetVolumeHealth", rows[1112]["reopen"])
 
     def test_embedded_publish_barrier_is_specific_to_consumers(self):

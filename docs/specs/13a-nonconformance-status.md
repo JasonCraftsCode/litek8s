@@ -5840,23 +5840,45 @@ guard would allow an unenforced budget. Reopen with parent cgroup
 updates, allocation status and recovery after restart. Keep the
 [container controls](#container-resize-and-reversal) and 702 separate.
 
+### CSI statistics without volume health
+
+The disabled branch of `test/e2e/storage/csimock/csi_node_volume_health.go`
+in [1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/csimock/csi_node_volume_health.go#L70-L132)
+and [1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_node_volume_health.go#L80-L132)
+still needs a successful statistics request. The 159 archived results
+were unspecified. The mount helper resolves the embedded publish barrier.
+The agent in `ef51d475` queries published filesystems on capable drivers.
+
+E76 ran only 1112 on three fresh Fedora-hosted guests with the
+`4d7777ef` helper, musl PGO, separate shim, crun, seed 137003 and one
+worker. The Running consumer on lk2 shared device and inode
+`64769:262225` with the backing and publish paths. After 21.8 seconds
+one NodeGetVolumeStats returned OK for handle 4 at that Pod's path.
+All three traces showed zero NodeGetVolumeHealth calls. Unpublish,
+unstage, detach and deletion succeeded. The live check and strict
+JUnit passed. Teardown released the policy, mounts, sockets and guests.
+Credit only the disabled control. The report SHA-256 is
+`9da85b25dda081c17b257dfda4f41dcea8949fa2de6ae025b524b44a3804e4ed`.
+The 354-file manifest SHA-256 is
+`e22cdb290ff6fc658e941e078c6e5eeaa2cd78ba65544bbf7a3ce6e7c60150e4`.
+
 ### Checkpoint
 
-**1,376 litek8s candidates, 353 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
-Of 628 campaign passes, 113 overlap the 861 credited
+**1,377 litek8s candidates, 352 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
+Of 629 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 409 have new passes and 1,368 have scope decisions.
+1,777 cases, 410 have new passes and 1,367 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,063 | 125 | 1,188 |
-| Extended | 313 | 43 | 356 |
-| Planned subtotal | 1,376 | 168 | 1,544 |
+| Extended | 314 | 42 | 356 |
+| Planned subtotal | 1,377 | 167 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-Of 1,219 reopened cases, ten passed with the external proxy and nineteen
+Of 1,219 reopened cases, ten passed with the external proxy and twenty
 with the CSI helper. Of 31 P0 failures, eight remain under review. All 23
 previously open B18 cases now have verified bundled passes on `300eaf6d`.
 
-**Next batch.** Verify 1112 with volume health disabled. Repeat 1192 and 1193 on the release build.
+**Next batch.** Check snapshot cleanup in 1221 and 1222. Repeat 1192 and 1193 on the release build.
