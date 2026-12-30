@@ -742,6 +742,66 @@ mod tests {
     }
 
     #[test]
+    fn csi_expand_replacement_resumes_without_accepting_the_old_pods_report() -> Result<()> {
+        let (api, pod) = setup()?;
+        let request = |pod: &Value, report| {
+            let uid = util::uid(pod);
+            let query = serde_json::to_string(&Request {
+                consumer: Consumer {
+                    pod: "writer",
+                    uid: &uid,
+                    claim: "data",
+                },
+                report,
+            })
+            .unwrap();
+            handle(&api, "node-a", "default", &query, &Default::default()).unwrap()
+        };
+        let mut pvc = claim(&api);
+        pvc["spec"]["resources"]["requests"]["storage"] = json!("128Mi");
+        api.update_object("", "persistentvolumeclaims", pvc)?;
+        let mut pv = disk(&api);
+        pv["spec"]["capacity"]["storage"] = json!("128Mi");
+        api.update_object("", "persistentvolumes", pv)?;
+        let mut pvc = claim(&api);
+        pvc["status"]["allocatedResources"] = json!({"storage": "128Mi"});
+        pvc["status"]["allocatedResourceStatuses"] = json!({"storage": PENDING});
+        api.update_status("", "persistentvolumeclaims", pvc)?;
+        let plan: Plan = serde_json::from_value(request(&pod, None))?;
+        let report = |outcome| {
+            Some(Report {
+                resize: plan.resize.clone(),
+                outcome,
+            })
+        };
+        assert_eq!(request(&pod, report(Outcome::InProgress)), true);
+
+        // Replace the writer on the same node with the same name and claim.
+        // Only the Pod UID distinguishes a delayed completion from a new one.
+        api.delete_named("", "pods", "default", "writer")?;
+        api.finish_pod_deletion("node-a", "default", "writer", &util::uid(&pod), true, false);
+        let replacement = api.create_object(
+            "",
+            "pods",
+            Some("default"),
+            json!({
+                "metadata": {"name": "writer"}, "spec": pod["spec"]
+            }),
+        )?;
+        assert_ne!(util::uid(&pod), util::uid(&replacement));
+        csi::reconcile_volume(&api, "disk")?;
+        let resumed: Plan = serde_json::from_value(request(&replacement, None))?;
+        assert_eq!(resumed.resize, plan.resize);
+        assert_eq!(request(&pod, report(Outcome::Complete)), false);
+        assert_eq!(s(&claim(&api), CLAIM_SIZE), "64Mi");
+        assert_eq!(s(&claim(&api), RESIZE_STATUS), IN_PROGRESS);
+        assert_eq!(request(&replacement, report(Outcome::Complete)), true);
+        assert_eq!(s(&claim(&api), CLAIM_SIZE), "128Mi");
+        assert!(claim(&api).pointer(RESIZE_STATUS).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn csi_expand_legacy_and_recovery_targets() {
         let mut pv = json!({"spec": {"capacity": {"storage": "128Mi"}}});
         let mut claim = json!({"status": {
