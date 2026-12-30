@@ -217,11 +217,12 @@ fn usage_amount(quota: &Value, group: &str, plural: &str, obj: &Value, resource:
             if r == "requests.storage" || r == format!("{class}.storageclass.storage.k8s.io/requests.storage") {
                 // A smaller recovery request cannot release the driver's
                 // outstanding reservation until allocatedResources changes.
-                let Some(request) = obj.pointer("/spec/resources/requests/storage").and_then(quantity::milli_of) else {
+                let Some(request) = obj.pointer("/spec/resources/requests/storage").and_then(resources::nanos_of) else {
                     return 0;
                 };
-                let allocated = obj.pointer("/status/allocatedResources/storage").and_then(quantity::milli_of);
-                request.max(allocated.unwrap_or(0))
+                let allocated = obj.pointer("/status/allocatedResources/storage").and_then(resources::nanos_of);
+                // Charge whole bytes per claim before summing across a namespace.
+                resources::units(request.max(allocated.unwrap_or(0))) * 1000
             } else if r == format!("{class}.storageclass.storage.k8s.io/persistentvolumeclaims") {
                 1000
             } else {
@@ -348,7 +349,14 @@ fn exceeded_by(store: &Store, group: &str, plural: &str, ns: &str, obj: &Value, 
                 continue;
             }
             let cur = namespace_usage(store, quota, ns, resource);
-            let max = if pod_resource_key(resource).is_some() { resources::nanos_of(hard) } else { quantity::milli_of(hard) }.unwrap_or(0);
+            let max = if pod_resource_key(resource).is_some() {
+                resources::nanos_of(hard)
+            } else if resource == "requests.storage" || resource.ends_with(".storageclass.storage.k8s.io/requests.storage") {
+                // Do not round a fractional quota limit up to the next byte.
+                resources::nanos_of(hard).map(|n| n / resources::NANOS_PER_MILLI)
+            } else {
+                quantity::milli_of(hard)
+            }.unwrap_or(0);
             if cur.saturating_add(delta) > max {
                 requested.push(format!("{resource}={}", format_usage(resource, delta)));
                 used_list.push(format!("{resource}={}", format_usage(resource, cur)));
@@ -480,6 +488,27 @@ mod tests {
         assert_eq!(exceeded(&store, "", "pods", "default", &pod).as_deref(), Some(
             "exceeded quota: compute, requested: requests.cpu=100u, used: requests.cpu=200u, limited: requests.cpu=250u"
         ));
+    }
+
+    #[test]
+    fn pvc_quota_rounds_each_storage_reservation_up_to_whole_bytes() {
+        let mut pvc = json!({"spec": {"storageClassName": "fast",
+            "resources": {"requests": {"storage": "1001m"}}}});
+        let usage = |claim: &Value, key: &str| usage_amount(&Value::Null, "", "persistentvolumeclaims", claim, key);
+        for key in ["requests.storage", "fast.storageclass.storage.k8s.io/requests.storage"] {
+            assert_eq!(usage(&pvc, key), 2_000);
+        }
+        pvc["status"]["allocatedResources"]["storage"] = json!("2.000000001");
+        assert_eq!(usage(&pvc, "requests.storage"), 3_000);
+        pvc["spec"]["resources"]["requests"]["storage"] = json!("9007199254740993");
+        assert_eq!(usage(&pvc, "requests.storage"), 9_007_199_254_740_993_000);
+        let store = Store::open(None).unwrap();
+        let quota = json!({"metadata": {"name": "exact", "namespace": "default"},
+            "spec": {"hard": {"requests.storage": "9007199254740993"}}});
+        store.create(ObjectKey::new("", "resourcequotas", "default", "exact"), quota).unwrap();
+        assert!(exceeded(&store, "", "persistentvolumeclaims", "default", &pvc).is_none());
+        pvc["spec"]["resources"]["requests"]["storage"] = json!("9007199254740993.1");
+        assert!(exceeded(&store, "", "persistentvolumeclaims", "default", &pvc).is_some());
     }
 
     #[test]
