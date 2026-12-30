@@ -25,9 +25,10 @@ class RegressionReview(unittest.TestCase):
         active = export()
         confirmed = export("confirmed")
         self.assertEqual(set(confirmed.values()), {"confirmed"})
-        self.assertEqual(len(confirmed), 178 + 31 + 472 + 89 + 90 + 41)
+        self.assertEqual(len(confirmed), 178 + 31 + 472 + 89 + 90 + 41 + 45)
         self.assertTrue({"429", "559", "1176", "1178", "1179", "1180", "1181"} <= confirmed.keys())
-        self.assertTrue({"1011", "2609", "549"} <= active.keys())
+        self.assertTrue({"1011", "549"} <= active.keys())
+        self.assertTrue({str(i) for i in range(2609, 2616)} <= confirmed.keys())
         self.assertEqual(set(active.values()), {"active"})
         self.assertTrue(confirmed.keys().isdisjoint(active))
         self.assertEqual(active | confirmed, export("all"))
@@ -454,6 +455,8 @@ class RegressionReview(unittest.TestCase):
         for i in (2025, 2026):
             self.assertEqual(rows[i]["state"], "capability")
             self.assertIn("Bound", rows[i]["reason"])
+            self.assertIn("spec.volumeName", rows[i]["reason"])
+            self.assertIn("framework/pv/pv.go", rows[i]["evidence"])
 
     def test_disruption_requires_the_observed_host_layout(self):
         rows = review.review()

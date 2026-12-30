@@ -6194,9 +6194,31 @@ decisiones, incluidos los registros de eventos, HostProcess, DirectX y la
 pertenencia a un dominio cuando corresponda. No se acreditó ninguna
 ejecución en Windows ni ningún éxito de Kubernetes.
 
+### Controles de dispositivos locales tras admitir la vinculación explícita
+
+En `23086f62`, una API aislada sin nodo recibió tres PVC, cada uno seguido
+de un PV local estático compatible con afinidad de nombre de nodo.
+La solicitud Filesystem se vinculó automáticamente. También se vinculó
+la solicitud Block que nombraba su PV. La solicitud Block sin nombre de
+volumen quedó Pending. Cinco pruebas verificaron afinidad, UID, validación
+del soporte, vinculación explícita y rechazo del dispositivo antes de
+preparar la ruta. No se abrió ni formateó ningún disco.
+
+Se confirman 45 exclusiones para la [implementación local estática](../../../src/kube/controllers/local_volume.rs).
+Todos tienen éxitos archivados, 22 casos en 44 ejecuciones cada uno, 16
+en 23 y siete en 22. Los siete fallos en 2609–2615 conservan sus
+resultados originales. Los otros 38 eran incompatibles.
+
+| Casos | Comportamiento requerido y decisión |
+| --- | --- |
+| 2025, 2026 | Tanto la [versión anterior](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/framework/volume_resource.go) como la [actual](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/framework/volume_resource.go#L266-L287) omiten el nombre de volumen y llaman a [CreatePVCPV](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/framework/pv/pv.go#L346-L376) sin vinculación previa. Necesitan vinculación automática Block antes de comprobar el modo incorrecto o el dispositivo sin usar. Conservar los controles Filesystem 2064 y 2065 y el de vinculación explícita 2066. |
+| 2013–2015, 2020, 2022, 2027, 2595–2596, 2600–2601 | Necesitan publicación y limpieza reales de dispositivos de bloques. La vinculación por sí sola no permite E/S. Reservar la selección automática para dispositivos que el nodo pueda publicar. |
+| 32 casos con dispositivos vacíos en modo Filesystem, incluidos 2609–2615 | Ambas versiones [entregan un dispositivo de bucle](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/utils/local.go#L147-L157). El [agente](../../../src/kube/agent/volumes.rs) exige un directorio existente. Reabrir cuando se verifiquen identidad, propiedad exclusiva, detección de discos vacíos y recuperación al volver a montar. El formateo previo omitiría el primer montaje. |
+| 2585 | Exige [ampliar el sistema de archivos local](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/local_volume_resize.go#L89-L133) tras ampliar el dispositivo. Verificar la capacidad después de volver a montar. |
+
 ### Punto de control
 
-**1.376 candidatos de litek8s, 467 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+**1.376 candidatos de litek8s, 422 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
 De los 628 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
 casos iniciales, 409 tienen éxitos nuevos y 1.368 una decisión de alcance.
@@ -6210,7 +6232,7 @@ Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 | Revisión | 0 | 1.200 | 1.200 |
 
 De los 1.219 casos reabiertos, diez pasaron con el proxy externo y
-diecinueve con el auxiliar CSI. Siguen en revisión 15 de los 31 fallos P0.
+diecinueve con el auxiliar CSI. Siguen en revisión ocho de los 31 fallos P0.
 Los 23 casos B18 previamente abiertos cuentan ahora con éxitos
 integrados verificados en `300eaf6d`.
 

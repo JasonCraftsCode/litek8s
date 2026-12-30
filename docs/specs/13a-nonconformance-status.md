@@ -5796,9 +5796,30 @@ Check each case's additional prerequisites in the decision register,
 including event logs, HostProcess, DirectX and domain membership where
 required. No Windows execution or upstream pass was credited here.
 
+### Local device controls after prebinding support
+
+On `23086f62`, an isolated API with no worker received three PVCs,
+each followed by a matching static local PV with hostname affinity.
+A Filesystem request bound automatically. A Block request naming its PV
+also bound. The unnamed Block request stayed Pending. Five focused
+tests verified affinity, UID, backing validation, prebinding and denial
+of device use before path setup. No disk was opened or formatted.
+
+Confirm 45 exclusions for the current [static local implementation](../../src/kube/controllers/local_volume.rs).
+All have archived passes, 22 cases in 44 runs each, 16 in 23 and seven
+in 22. The [seven failures in 2609–2615](#device-and-local-volume-prerequisites)
+retain their original outcomes. The other 38 were incompatible.
+
+| Cases | Required behavior and decision |
+| --- | --- |
+| 2025, 2026 | Both [older](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/framework/volume_resource.go) and [pinned](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/framework/volume_resource.go#L266-L287) helpers omit the volume name and call [CreatePVCPV](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/framework/pv/pv.go#L346-L376) with prebinding disabled. They need automatic Block binding before the mismatch or unused-device assertion. Retain Filesystem controls 2064 and 2065 and explicit binding control 2066. |
+| 2013–2015, 2020, 2022, 2027, 2595–2596, 2600–2601 | Require actual raw device publication and cleanup. Granting a binding cannot provide I/O. Reserve automatic selection for devices that workers can publish. |
+| 32 blank filesystem cases, including 2609–2615 | Both pins [supply a loop device](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/utils/local.go#L147-L157). The [worker](../../src/kube/agent/volumes.rs) requires an existing directory for local filesystems. Reopen with verified device identity, exclusive ownership, blank-media detection and remount recovery. Preformatting would bypass the first mount. |
+| 2585 | Requires [local filesystem growth](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/local_volume_resize.go#L89-L133) on an enlarged device. Require a capacity check after remount before accepting support. |
+
 ### Checkpoint
 
-**1,376 litek8s candidates, 467 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
+**1,376 litek8s candidates, 422 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
 Of 628 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
 1,777 cases, 409 have new passes and 1,368 have scope decisions.
@@ -5812,7 +5833,7 @@ These figures span revisions. No full sweep ran.
 | Review | 0 | 1,200 | 1,200 |
 
 Of 1,219 reopened cases, ten passed with the external proxy and nineteen
-with the CSI helper. Of 31 P0 failures, 15 remain under review. All 23
+with the CSI helper. Of 31 P0 failures, eight remain under review. All 23
 previously open B18 cases now have verified bundled passes on `300eaf6d`.
 
 **Next batch.** Verify 1112 with volume health disabled. Repeat 1192 and 1193 on the release build.
