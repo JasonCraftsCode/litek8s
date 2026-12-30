@@ -164,7 +164,8 @@ def nfs_requirements(i, fixture):
     if fixture == "nfs-outage":
         return ("fixture", "NFS server and node clients",
                 "Use the local SSH provider and a registered inline export. The test expects client deletion "
-                "to fail during the outage and checks the kubelet Pod directory after recovery.")
+                "to fail during the outage and the mount to persist. Record actual UID mounts and deletion "
+                "timing separately. Successful early cleanup fails the stock assertion.")
     if fixture == "external-provisioner-rbac":
         return ("extension", "External NFS provisioner",
                 "Use the upstream role binding. Verify Filesystem PV, claim binding and external deletion. No client I/O.")
@@ -185,7 +186,9 @@ def nfs_requirements(i, fixture):
     if fixture.endswith("-worker-restart"):
         note += " Use local SSH with a separate worker service and check PID and heartbeat."
     if fixture.endswith("-cri-recovery"):
-        note += " Requires crictl and the actual kubelet volume-subpaths layout for the disruption."
+        note += (" Use a dedicated worker with --node-dir=/var/lib/kubelet and crictl on its containerd socket. "
+                 "Confirm the stock hostexec command detached the volume-subpaths bind, the NFS root survived "
+                 "and the replacement container received a restored bind.")
     return "fixture", components, note
 
 

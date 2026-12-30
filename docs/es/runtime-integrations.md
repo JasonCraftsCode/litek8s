@@ -353,6 +353,17 @@ no revoca un montaje activo. El intento de montaje tiene un límite de 20
 segundos. Con un montaje `hard`, la E/S de las aplicaciones puede quedar
 a la espera de que vuelva el servidor.
 
+Dentro de `--node-dir`, los nuevos montajes de subPath usan
+`pods/<UID>/volume-subpaths/nfs~<volumen>/<contenedor>/<índice>`.
+El prefijo los separa de los montajes CSI. Para usar herramientas que
+inspeccionan `/var/lib/kubelet/pods`, inicia un nodo dedicado con
+`--node-dir=/var/lib/kubelet`. No compartas ese directorio con otro
+agente ni con kubelet. Conserva el mismo directorio al reiniciar.
+Los montajes existentes en `nfs-volumes/<volumen>/volume-subpaths`
+permanecen allí hasta eliminar el Pod. Si existen ambas rutas para el
+mismo volumen, el agente se detiene antes de elegir una ruta ambigua.
+Comprueba mountinfo y el registro del volumen antes de intervenir.
+
 Para una exportación desechable con escritura y ambas versiones, ejecuta
 `LITEK8S_NFS_SERVER=10.0.0.2 LITEK8S_NFS_PATH=/exports/test bench/fixture-tests.sh nfs`
 en un cliente Linux desechable. Requiere root o sudo sin interacción,

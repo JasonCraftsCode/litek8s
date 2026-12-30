@@ -185,10 +185,15 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn("vers=3", rows[2359]["setup_note"])
         self.assertIn("vers=4.0", rows[2422]["setup_note"])
         self.assertIn("heartbeat", rows[2427]["setup_note"])
-        self.assertIn("crictl", rows[2343]["setup_note"])
+        for i in (2343, 2406):
+            self.assertIn("crictl", rows[i]["setup_note"])
+            self.assertIn("--node-dir=/var/lib/kubelet", rows[i]["setup_note"])
+            self.assertIn("restored bind", rows[i]["setup_note"])
+        for i in (1073, 1074):
+            self.assertIn("early cleanup fails", rows[i]["setup_note"])
         for i in (2387, 2450):
             self.assertIn("FailedMount", rows[i]["setup_note"])
-        for ids in ("2359,2422", "2359,2364", "2343,2359", "2329,1533", "2364,2427", "2330"):
+        for ids in ("2359,2422", "2359,2364", "2343,2359", "2343,2406", "2329,1533", "2364,2427", "2330"):
             with self.subTest(ids=ids), patch("sys.argv", ["catalog", "--focus", "--ids", ids]), \
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 catalog.main()

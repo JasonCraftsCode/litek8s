@@ -328,6 +328,17 @@ removal. It never erases the export. Removing registration alone does
 not revoke an existing mount. A mount attempt times out after 20 seconds.
 Hard-mounted application I/O can still wait for the server to recover.
 
+Under `--node-dir`, new subPath binds use
+`pods/<UID>/volume-subpaths/nfs~<volume>/<container>/<index>`.
+The prefix separates them from CSI binds. To use tools that inspect
+`/var/lib/kubelet/pods`, start a dedicated worker with
+`--node-dir=/var/lib/kubelet`. Never share that directory with another
+worker or kubelet. Keep the same node directory across restarts.
+Existing binds under `nfs-volumes/<volume>/volume-subpaths` stay in
+place until Pod removal. If both layouts exist for the same volume,
+the agent refuses to guess which one it owns. Check mountinfo and
+the volume intent before intervening.
+
 For a disposable writable export reachable with both versions, run
 `LITEK8S_NFS_SERVER=10.0.0.2 LITEK8S_NFS_PATH=/exports/test bench/fixture-tests.sh nfs`
 on a disposable Linux client. It requires root or noninteractive sudo,
