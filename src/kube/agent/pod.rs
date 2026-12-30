@@ -303,10 +303,10 @@ impl Container {
             return None;
         }
         let mut target = actual.clone();
-        if let Some(release) = intermediate {
-            if let Some(value) = release["requests"].get("memory") {
-                target["requests"]["memory"] = value.clone();
-            }
+        if let Some(release) = intermediate
+            && let Some(value) = release["requests"].get("memory")
+        {
+            target["requests"]["memory"] = value.clone();
         }
         for (changed, field, name) in [(cpu, "limits", "cpu"), (memory, "limits", "memory"), (request, "requests", "cpu")] {
             if changed && let Some(value) = desired[field].get(name) {
@@ -4299,7 +4299,9 @@ impl<R: PodRuntime> Worker<R> {
             "containerStatuses": self.main.iter().filter(|c| !c.ephemeral).map(|c| self.container_status(c)).collect::<Vec<_>>(),
         });
         if self.sandbox_supports_resize() {
-            if let Some(budget) = &self.applied_budget {
+            // Before the first successful setup this is only the start target.
+            // The hub retains any last confirmed budget during adoption.
+            if self.pod_cgroup_ready && let Some(budget) = &self.applied_budget {
                 status["resources"] = (**budget).clone();
             }
             let allocation = if self.resize_requested {
@@ -9398,6 +9400,28 @@ mod tests {
         assert_eq!(agent.runtime().pod_cgroups.lock().unwrap()[0]["containers"][0]["resources"], old);
         assert_eq!(agent.runtime().pod_cgroups.lock().unwrap()[0]["resources"]["limits"]["cpu"], "200m");
         assert_eq!(worker.pod["spec"]["containers"][0]["resources"]["limits"]["cpu"], "200m");
+    }
+
+    #[tokio::test]
+    async fn pod_resize_reports_the_initial_budget_only_after_parent_setup() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let agent = resize_test_agent(dir.path());
+        let mut pod = lifecycle_pod();
+        let budget = json!({"requests":{"cpu":"200m"},"limits":{"cpu":"400m"}});
+        pod["spec"]["resources"] = budget.clone();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut worker = new_worker(agent.clone(), pod, tx);
+        agent.runtime().reject_pod_cgroup.store(true, Ordering::Relaxed);
+        assert!(worker.prepare_pod_cgroup().is_err());
+        let waiting = worker.status();
+        assert_eq!(waiting["allocatedResources"], budget["requests"]);
+        assert!(waiting.get("resources").is_none());
+        agent.runtime().reject_pod_cgroup.store(false, Ordering::Relaxed);
+        worker.prepare_pod_cgroup().unwrap();
+        assert_eq!(worker.status()["resources"], budget);
+        worker.prepare_pod_cgroup().unwrap();
+        assert_eq!(agent.runtime().pod_cgroups.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
