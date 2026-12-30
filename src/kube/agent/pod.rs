@@ -3833,6 +3833,19 @@ impl<R: PodRuntime> Worker<R> {
                 // Keep the base and relative path separate. Only the runtime
                 // on the mount host can resolve and pin the selected object.
                 Prepared::HostPath(path) | Prepared::Static { path, host_path_type: None, .. } => {
+                    #[cfg(target_os = "linux")]
+                    let path = if super::selinux::enabled()
+                        && let Prepared::Static { lease: Some(lease), .. } = prepared
+                    {
+                        let target = super::selinux::local_target(&self.dir, vname).map_err(|e| e.to_string())?;
+                        if lease.matches(&target) {
+                            target.to_str().ok_or("non-UTF8 local publication")?.to_owned()
+                        } else if spec["securityContext"]["privileged"] == true && !target.exists() {
+                            path.clone()
+                        } else {
+                            return Err("local volume publication changed".into());
+                        }
+                    } else { path.clone() };
                     if sub.is_empty() {
                         MountSource::Bind(path.clone())
                     } else {

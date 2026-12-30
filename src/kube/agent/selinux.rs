@@ -359,6 +359,62 @@ pub(super) fn local_volume(root: &fs::File, dir: &Path, label: &str, managed: bo
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn local_target(dir: &Path, name: &str) -> Result<std::path::PathBuf> {
+    ensure!(
+        !name.is_empty() && !matches!(name, "." | "..") && !name.contains('/'),
+        "invalid local volume name"
+    );
+    Ok(dir.join("local-volumes").join(name))
+}
+
+/// Use the pinned inode as the runtime bind source even when the PV
+/// names a symlink. A restarted agent adopts only the recorded identity.
+#[cfg(target_os = "linux")]
+pub(super) fn publish_local(root: fs::File, dir: &Path, name: &str) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let target = local_target(dir, name)?;
+    super::csi::checked_dir(dir, &target)?;
+    let source = root.metadata()?;
+    let current = target.symlink_metadata()?;
+    if (source.dev(), source.ino()) != (current.dev(), current.ino()) {
+        super::csi::ensure_unmounted_tree(&target)?;
+        ensure!(
+            target.read_dir()?.next().is_none(),
+            "occupied local volume target"
+        );
+        super::crun::sys::bind_fd(&root.into(), &target)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn unpublish_local(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let base = dir.join("local-volumes");
+    if !base.try_exists()? {
+        return Ok(());
+    }
+    ensure!(
+        dir.symlink_metadata()?.is_dir() && base.symlink_metadata()?.is_dir(),
+        "invalid local volume root"
+    );
+    let owned: BTreeMap<String, String> =
+        serde_json::from_slice(&fs::read(dir.join(".selinux-volumes.json"))?)?;
+    for entry in fs::read_dir(&base)? {
+        let path = entry?.path();
+        let meta = path.symlink_metadata()?;
+        ensure!(meta.is_dir(), "unexpected local publication");
+        if owned.contains_key(&format!("{}:{}", meta.dev(), meta.ino())) {
+            super::crun::sys::unmount_image_volume(&path)?;
+        }
+        super::csi::ensure_unmounted_tree(&path)?;
+        fs::remove_dir(path)?;
+    }
+    fs::remove_dir(base)?;
+    Ok(())
+}
+
 /// Call only for runtime-owned roots, never a Pod-provided bind source.
 pub(super) fn relabel(path: &Path, label: &str) -> Result<()> {
     #[cfg(target_os = "linux")]

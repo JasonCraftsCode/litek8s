@@ -1011,7 +1011,7 @@ impl<R: PodRuntime> Agent<R> {
                     .map_err(|e| format!("{e:#}"))? {
                     #[cfg(target_os = "linux")]
                     let local = match &prepared {
-                        Prepared::Static { lease: Some(lease), .. } => Some((pod_dir.to_owned(), Some(lease.clone()))),
+                        Prepared::Static { lease: Some(lease), .. } => Some((pod_dir.to_owned(), Some((lease.clone(), name.clone())))),
                         Prepared::Named { claim: Some(_), .. } => Some((pod_dir.to_owned(), None)),
                         _ => None,
                     };
@@ -1022,10 +1022,12 @@ impl<R: PodRuntime> Agent<R> {
                             let mut options = std::fs::OpenOptions::new();
                             let flags = libc::O_DIRECTORY | if lease.is_none() { libc::O_NOFOLLOW } else { 0 };
                             let file = options.read(true).custom_flags(flags).open(root)?;
-                            if let Some(lease) = &lease {
+                            if let Some((lease, name)) = lease {
                                 anyhow::ensure!(lease.matches_file(&file), "local volume directory changed");
+                                super::selinux::local_volume(&file, &dir, &label, false)?;
+                                return super::selinux::publish_local(file, &dir, &name);
                             }
-                            return super::selinux::local_volume(&file, &dir, &label, lease.is_none());
+                            return super::selinux::local_volume(&file, &dir, &label, true);
                         }
                         super::selinux::relabel(&root, &label)
                     }).await

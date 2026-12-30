@@ -676,6 +676,11 @@ fn pod_dir_overlaps_kubelet(root: &Path) -> bool {
 }
 
 fn remove_pod_dir(path: &Path, check_mounts: bool, removal_confirmed: bool) -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    if path.join("local-volumes").try_exists()? {
+        anyhow::ensure!(removal_confirmed, "local volume still in use");
+        selinux::unpublish_local(path)?;
+    }
     if check_mounts {
         anyhow::ensure!(removal_confirmed, "container removal has not finished");
         csi::ensure_unmounted_tree(path)?;
