@@ -6300,7 +6300,78 @@ microVMs remain outside the verified resize path.
 * E-SEL used crun 1.29.1 and bundled networking. Enable the [CSI hook](../../compat/fixtures/spec13a-csi-hook-mount.yaml) only in the disposable cluster. Use `SPEC13A_SELINUX_TMPFS=1` on the privileged mock helper. Provision only fresh driver sockets and the dedicated registry for the test sidecars. Check both stage and publish flags, mountinfo, file and process contexts and Pod I/O. The default enables SELinuxMount. Use `--selinux-mount-rwop-only` only for 1138, 1140, 1168, 1169, 1174 and 1175. SELinuxChangePolicy and SELinuxMountReadWriteOncePod are locked on.
 * E-CSI-CRI, E-CSI-restart and E-local-restart used containerd 2.4.3 with SELinux enabled, runc 1.6.1, crictl 1.37.0 and runtime CNI. Separate API and worker services shared the isolated guest. For restarts use the local provider, private SSH and a kubelet.service alias to the real worker. Provision only the empty dedicated local PV or the fresh ext4 loop root and empty lost+found as container_file_t. The worker selected the levels. Verify process labels, same and changed file categories (c0,c1 to c98,c99), heartbeat and data. Privileged processes can run as spc_t:s0.
 * On `c1bccc4f`, both runtimes preserved distinct automatically allocated Pod levels across restart and matched init and application labels. Ubuntu 24.04 with crun 1.14.1 retained ordinary emptyDir and enforced AppArmor, and rejected explicit SELinux options. Neither this control nor native gauge scrapes add upstream credit.
-* End checks required no Pods, claims, PVs, attachments, test mounts, registration sockets, Pod directories or CSI journal entries. Remove the hook policy and binding before destroying the guests. No stock cluster comparison or amd64 live result is claimed.
+* End checks required no Pods, claims, PVs, attachments, test mounts, registration sockets, Pod directories or CSI journal entries. Remove the hook policy and binding before destroying the guests. This first run covered arm64. No stock cluster comparison was performed.
+
+### Enforcing SELinux on Fedora amd64
+
+A separate release replay used three disposable KVM guests on the linked
+Fedora host. A private build archive based on the previous Pod resize
+work received the SELinux changes through T3. The SHA-256 of the Git
+tree listing for the 356 entries under `src`, `Cargo.toml`, `Cargo.lock`,
+`build.rs`, `dev/cargo` and `bench/csi-expansion-proxy` matched
+`c7f0c665` at `c302f8a139387a40e2d9b4745f5038a920b001d233e78935aae45b64ce768830`.
+The stock v1.37.3 preflight selected 13 parallel and three serial cases.
+This replay adds no new IDs to the 58 credited above.
+
+* **924–926.** The three reports passed the live selection check. The
+  workload could not read the enforcement flag. Separate checks for
+  ordinary Pods, hostIPC and hostPID read `hello` with matching categories
+  and received `Permission denied` with different categories. All three
+  remain open.
+* **1306.** The pilot pre-created the plugin directories before the
+  agent could claim them. After correcting the fixture, the observer saw
+  the original bind mount, the underlying directory and a new mount of
+  the same source inode. The clean rerun passed.
+* **1331–1334.** All four CSI hostpath cases passed with four worker PID
+  changes, matching file hashes across replacements and both unchanged
+  and changed MCS levels. The API and CSI journal cleared. Inactive driver
+  sockets and empty mount directories remained after the suite.
+* **1135–1137, 1142 and 1149.** The first mock run stopped because the
+  fresh ext4 backing left projection symlinks unlabeled and the service
+  could not enter the helper's privileged domain. The fixture restored
+  default labels on the guest storage parents and launched the helper
+  from an authorized guest login. The rerun verified the context alongside
+  `noexec` and `noatime`, both no-context controls, one stage for two
+  same-label publications and a new stage for c98,c99. Case 1137 remains
+  credited once.
+* **1150, 1153 and 1163.** The first two still bypassed the controller
+  scrape. Independent samples showed both directions of the label and
+  change-policy conflicts, reciprocal events, FailedMount, node mismatch
+  counters and gauge removal. Case 1163 showed no mismatch increase.
+
+All 16 selected cases passed `--check-live` after retries. Eleven exercised
+their intended assertions including 1137. The other five remain open.
+There were no changes to the upstream tests or host policy. The fixture
+removed inactive sockets after checking for listeners, empty test
+directories and the admission hook. It verified empty API resources,
+mounts, registration sockets, Pod directories and CSI journals, then
+destroyed the three guests, credentials and temporary build material
+and verified port release.
+
+**Reproduction.** Each Fedora Cloud 45-1.4 guest ran kernel
+7.2.11-300.fc45.x86_64 with enforcing targeted policy 45.23-1,
+container-selinux 2.251.0-1, policycoreutils 3.11-2, one vCPU and
+separate 8 GiB Btrfs system and ext4 data disks. Two crun 1.29.1 guests
+ran with 512 MiB and bundled networking. The 2 GiB containerd 2.4.3 guest
+used SELinux-enabled CRI, runc 1.6.1, crictl 1.37.0 and bridge CNI.
+The separate API service kept PID 2041 throughout the worker restarts.
+The 1306 mount IDs changed from 2147486397 through 2147484068 to
+2147486763 while restoring inode 5801.
+
+The locked musl release build used rustc 1.100.1 and the amd64 PGO
+profile. The mock admission policy and both selectors matched the supplied
+revision. The runner and embedded reference documentation came from the
+earlier archive. Batches used one worker, seed 137003 and node OS
+`custom`. On Fedora, `/var/tmp/lk-selinux.jYJDWyEM/evidence/reports.json`
+indexes live JUnit hashes and both interrupted pilots.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| litek8s | `eb1e05000c07c66ff3c24656ca9d82d395c91448a88fd6989e3ab35f1f9828d6` |
+| litek8s-shim | `e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4` |
+| Kubernetes v1.37.3 linux-amd64 | `57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33` |
+| evidence/reports.json | `4699681e4148a5da054cd91a2a919546a1eefcde4ec04b9315949a0d7756f9aa` |
+| SHA256SUMS | `072d7c4975461ac334e383229e5bcba30f4acbda889492e5abc9cbb274be24af` |
 
 ### Checkpoint
 

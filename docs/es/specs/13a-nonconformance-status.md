@@ -6731,7 +6731,84 @@ Las [pruebas por caso](../../../compat/nonconformance-selinux-v1.37.3.csv) regis
 * E-SEL usó crun 1.29.1 y red integrada. Activa el [adaptador CSI](../../../compat/fixtures/spec13a-csi-hook-mount.yaml) solo en el clúster desechable. Usa `SPEC13A_SELINUX_TMPFS=1` en el auxiliar privilegiado. Prepara solo sockets nuevos y el registro exclusivo de los contenedores auxiliares. Verifica opciones de preparación y publicación, mountinfo, contextos de archivos y procesos y E/S del Pod. SELinuxMount está activo por defecto. Usa `--selinux-mount-rwop-only` solo para 1138, 1140, 1168, 1169, 1174 y 1175. SELinuxChangePolicy y SELinuxMountReadWriteOncePod permanecen activos obligatoriamente.
 * E-CSI-CRI, E-CSI-restart y E-local-restart usaron containerd 2.4.3 con SELinux activo, runc 1.6.1, crictl 1.37.0 y CNI del runtime. API y agente fueron servicios separados del mismo invitado. Para los reinicios usa el proveedor local, SSH privado y un alias kubelet.service del agente real. Prepara con container_file_t solo el PV exclusivo vacío o la raíz ext4 recién creada y su lost+found vacío. El agente seleccionó los niveles. Comprueba los procesos, las categorías conservadas y cambiadas (c0,c1 a c98,c99), el latido y los datos. Los procesos privilegiados pueden usar spc_t:s0.
 * En `c1bccc4f` ambos runtimes conservaron niveles automáticos distintos por Pod tras el reinicio y coincidieron las etiquetas de inicialización y aplicación. Ubuntu 24.04 con crun 1.14.1 conservó emptyDir y AppArmor en modo obligatorio y rechazó opciones explícitas de SELinux. Estos controles y las consultas nativas no suman éxitos de la batería original.
-* Al terminar se exigió la ausencia de Pods, reclamaciones, PV, adjuntos, montajes de prueba, sockets de registro, directorios de Pod y entradas del diario CSI. Retira la política de admisión del adaptador y su vinculación antes de destruir los invitados. No hubo comparación con un clúster estándar ni ejecución en amd64.
+* Al terminar se exigió la ausencia de Pods, reclamaciones, PV, adjuntos, montajes de prueba, sockets de registro, directorios de Pod y entradas del diario CSI. Retira la política de admisión del adaptador y su vinculación antes de destruir los invitados. La primera ejecución cubrió arm64. No hubo comparación con un clúster estándar.
+
+### SELinux en modo obligatorio en Fedora amd64
+
+La repetición con la compilación de lanzamiento usó tres invitados KVM
+desechables en el host Fedora vinculado. Un archivo privado de compilación
+basado en el trabajo anterior de redimensionamiento de Pods recibió los
+cambios de SELinux mediante T3. El SHA-256 del listado del árbol Git para
+las 356 entradas de `src`, `Cargo.toml`, `Cargo.lock`, `build.rs`,
+`dev/cargo` y `bench/csi-expansion-proxy` coincidió con `c7f0c665` en
+`c302f8a139387a40e2d9b4745f5038a920b001d233e78935aae45b64ce768830`.
+La selección previa original de v1.37.3 incluyó 13 casos paralelos y tres
+en serie. Esta repetición no añade ID a los 58 acreditados arriba.
+
+* **924–926.** Los tres informes superaron la verificación de selección
+  real. La carga no pudo leer el indicador del modo obligatorio. En pruebas
+  independientes con Pods ordinarios, hostIPC y hostPID se pudo leer
+  `hello` con categorías coincidentes y se obtuvo `Permission denied` con
+  categorías distintas. Los tres casos siguen abiertos.
+* **1306.** El piloto creó los directorios de los complementos antes de que
+  el agente pudiera reclamarlos. Tras corregir el entorno, se observaron
+  el montaje enlazado original, el directorio subyacente y un nuevo montaje
+  del mismo inodo de origen. La repetición limpia terminó con éxito.
+* **1331–1334.** Pasaron los cuatro casos CSI hostpath con cuatro cambios
+  de PID del agente, huellas de archivo idénticas entre reemplazos y
+  niveles MCS tanto conservados como cambiados. La API y el diario CSI
+  quedaron vacíos. Tras la batería quedaron sockets inactivos del
+  controlador y directorios de montaje vacíos.
+* **1135–1137, 1142 y 1149.** La primera ejecución del simulador se
+  interrumpió porque el nuevo ext4 dejó sin etiqueta los enlaces
+  simbólicos de las proyecciones y el servicio no pudo entrar en el
+  dominio privilegiado del auxiliar. Se restauraron las etiquetas
+  predeterminadas de los directorios padre del almacenamiento del invitado
+  y se lanzó el auxiliar desde una sesión autorizada. La repetición verificó
+  el contexto junto con `noexec` y `noatime`, ambos controles sin contexto,
+  una preparación para dos publicaciones con la misma etiqueta y una
+  preparación nueva para c98,c99. El caso 1137 se acredita una sola vez.
+* **1150, 1153 y 1163.** Los dos primeros siguieron omitiendo la consulta
+  al controlador. Las muestras independientes registraron conflictos de
+  etiqueta y política de cambio en ambos sentidos, eventos recíprocos,
+  FailedMount, contadores de discrepancias del nodo y la retirada del
+  indicador. En 1163 no aumentaron las discrepancias.
+
+Tras los reintentos, los 16 casos seleccionados superaron `--check-live`.
+Once ejecutaron las comprobaciones previstas, incluido 1137. Los otros
+cinco siguen abiertos. Se conservaron las pruebas originales y la política
+del host. Se retiraron los sockets inactivos tras comprobar que no había
+procesos escuchando, los directorios vacíos y el adaptador de admisión.
+Se verificó que no quedaran recursos de API, montajes, sockets de registro,
+directorios de Pod ni entradas del diario CSI. Se destruyeron los tres
+invitados, las credenciales y los archivos temporales de compilación y se
+verificó la liberación de los puertos.
+
+**Reproducción.** Cada invitado Fedora Cloud 45-1.4 usó kernel
+7.2.11-300.fc45.x86_64 con política dirigida 45.23-1 en modo obligatorio,
+container-selinux 2.251.0-1, policycoreutils 3.11-2, una CPU virtual y
+discos separados de 8 GiB para el sistema Btrfs y los datos ext4.
+Dos invitados crun 1.29.1 usaron 512 MiB y red integrada. El invitado
+containerd 2.4.3 de 2 GiB usó CRI con SELinux activo, runc 1.6.1,
+crictl 1.37.0 y CNI de puente. El servicio API separado conservó el PID
+2041 durante los reinicios del agente. En 1306 los ID de montaje cambiaron
+de 2147486397 a 2147484068 y después a 2147486763 al recuperar el inodo 5801.
+
+La compilación de lanzamiento musl con dependencias fijadas usó rustc
+1.100.1 y el perfil PGO de amd64. La política de admisión del simulador
+y ambos selectores coincidieron con la revisión indicada. El ejecutor y
+la documentación de referencia incorporada procedían del archivo anterior.
+Los lotes usaron un proceso, semilla 137003 y sistema del nodo `custom`.
+En Fedora, `/var/tmp/lk-selinux.jYJDWyEM/evidence/reports.json` enumera
+las huellas de JUnit y ambos pilotos interrumpidos.
+
+| Artefacto | SHA-256 |
+| --- | --- |
+| litek8s | `eb1e05000c07c66ff3c24656ca9d82d395c91448a88fd6989e3ab35f1f9828d6` |
+| litek8s-shim | `e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4` |
+| Kubernetes v1.37.3 linux-amd64 | `57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33` |
+| evidence/reports.json | `4699681e4148a5da054cd91a2a919546a1eefcde4ec04b9315949a0d7756f9aa` |
+| SHA256SUMS | `072d7c4975461ac334e383229e5bcba30f4acbda889492e5abc9cbb274be24af` |
 
 ### Punto de control
 
