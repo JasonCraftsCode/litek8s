@@ -4415,7 +4415,7 @@ El SHA-256 del proceso auxiliar independiente fue
 | 971,987,1018,1021,1026 a0437e15 | `/var/tmp/lkdra5.m3mivf63/CONTENTS.sha256` | `e374d3dd3bdeb3be34369d7fcd8f90e1b932655e1a7fd362cdd57adc7f9cbf16` |
 | 2066,2104,2141,2178,2290 aff32ff2 | `/var/tmp/lk-block5.Mz5B4qAb/CONTENTS.sha256` | `2d9f2502deee98edf2235f65337b6e9ae1d218efd1d607e90f034ef5876cc06f` |
 
-### Punto de control
+### Vigésimo tercer punto de control
 
 **1.236 candidatos distintos de litek8s, 1.396 exclusiones y 112 casos abiertos.**
 De los 488 éxitos de la campaña, 113 coinciden con los 861
@@ -4428,6 +4428,144 @@ Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 | Integrada | 1.008 | 190 | 1.198 |
 | Ampliada | 228 | 118 | 346 |
 | Subtotal planificado | 1.236 | 308 | 1.544 |
+| Revisión | 0 | 1.200 | 1.200 |
+
+## 2026-12-30 · Planificación y comprobaciones de entorno
+
+Estos diagnósticos de v1.37.3 usaron la semilla 137003 y un solo
+proceso de prueba en máquinas aisladas de Fedora. Los pares de códigos
+de salida corresponden al ejecutor y al verificador en vivo.
+
+### Zona horaria de CronJob
+
+Tras `517f4132`, el caso 94 pasó por separado en `de069611` con
+salidas 0 / 0. El único POST devolvió HTTP 422 e IsInvalid pasó
+para bad-time-zone. El código fuente situó el error en spec.timeZone.
+No se conservó el cuerpo de la respuesta. No se guardó ningún CronJob,
+Job, Pod ni evento y se eliminó el espacio de nombres. El caso solo
+comprueba el rechazo.
+
+### Ciclo de vida del controlador DRA
+
+Cinco casos pasaron en `4e9e9efb` con crun y salidas 0 / 0.
+Se revirtió la preparación de las seis solicitudes y desaparecieron
+los 11 ResourceSlices.
+
+| ID | Observación |
+| --- | --- |
+| 1016 | Los tres segmentos de los nodos coincidieron con sus UID y dispositivos. |
+| 1015 | El complemento preparó una solicitud que ningún contenedor usó. |
+| 1019 | La preparación tuvo éxito tras el fallo provocado. La prueba suma las llamadas v1 y v1beta1. No se obtuvieron recuentos individuales. |
+| 1013 | La misma solicitud sobrevivió a dos reinicios y tres identificadores de contenedor. |
+| 1022 | Cada nodo ejecutó un consumidor con su dispositivo local. |
+
+### Presupuestos de Pod en crun
+
+Tras `0dd14435` y `ac1c23eb` los seis casos pasaron con salidas
+0 / 0 y delegación de escritura en cgroup v2. Se comprobaron recursos
+admitidos, cgroups hijos y estado de los contenedores. Todos llegaron
+a Ready sin reinicios. No quedaron cgroups de Pod.
+
+| ID | QoS | cpu.max | cpu.weight | memory.max |
+| --- | --- | --- | ---: | ---: |
+| 702 | Guaranteed | 20000 100000 | 8 | 268435456 |
+| 809 | Guaranteed | 10000 100000 | 4 | 104857600 |
+| 814 | Burstable | 10000 100000 | 2 | 104857600 |
+| 822 | Burstable | max 100000 | 4 | max |
+| 824 | Guaranteed | 12000 100000 | 5 | 125829120 |
+| 827 | Guaranteed | 10000 100000 | 4 | 104857600 |
+
+Son los valores del cgroup padre. En el caso 702 no hubo evento
+ResizeCompleted al crear el Pod. Se repitió el 822 como control del
+cambio en el padre. Ambos hijos conservaron CPU y memoria sin límite.
+Solo se contabilizan cinco éxitos nuevos.
+
+### Escalado automático con solicitudes del Pod
+
+Tras `5e2f6cf3` el caso 208 pasó en `4e9e9efb` con salidas 0 / 0.
+Usar tres máquinas con crun integrado, dos CPU y 2.560 MiB cada una
+para E12. Los cinco Pods solicitaron 500m de CPU solo a nivel de Pod.
+Con un objetivo del 20 %, el uso total de 249,8m produjo un 50 % de
+utilización y las réplicas Ready pasaron de una a tres. Con 700,5m y
+46 % llegaron a cinco. Ambos eventos de escalado tuvieron éxito sin
+errores de métricas. Mantener separado el entorno histórico con containerd.
+
+En otra ejecución en serie de los casos 812, 813, 815–819, 825, 826
+y 828–830 en `ac1c23eb` pasaron los 12 con salidas 0 / 0. Los 24
+contenedores llegaron a Ready sin reinicios. Coincidieron QoS, recursos
+predeterminados, límites y pesos del padre y de los hijos. No quedaron
+cgroups. Todos los Pods mantuvieron la generación observada en uno.
+Esto solo verifica la creación y la aplicación de valores predeterminados.
+
+### Capacidad de conexión CSI agotada
+
+El caso 2562 pasó en `de069611` tras `b1ef1725` con salidas 0 / 0.
+El componente de conexión activó MutableCSINodeAllocatableCount, el
+controlador pidió actualizaciones cada diez segundos y CSINode carecía
+de valor allocatable. Las 296 lecturas coincidieron en el UID de
+VolumeAttachment, PV, solicitud, nodo y controlador. Todas devolvieron
+ResourceExhausted con código 8 y omitieron attached. Tras 124,503 segundos
+el Pod falló con VolumeAttachmentLimitExceeded. No hubo montaje ni
+arranque de contenedores. El socket del proxy desapareció sin intervención
+y todas las máquinas pasaron los controles finales.
+
+### Observación de conntrack
+
+La auditoría del caso 327 verificó las 319 entradas del manifiesto
+anterior. Los núcleos 6.8.0-147-generic y 6.8.0-155-generic carecen
+de CONFIG_NF_CONNTRACK_PROCFS. La prueba descartó los dos errores
+de detección. La inspección independiente de la única capa de
+distroless-iptables:v0.9.10 para linux/amd64 confirmó que faltan
+`which` y `conntrack`. La biblioteca compartida está presente.
+
+| Artefacto | SHA-256 |
+| --- | --- |
+| amd64 | `89f0db4ef87c640d97e77fb8cf2ec6cb48bcb9644c76e2e2e0ccafee1e8dc4d1` |
+| tar.gz | `efb3db7d4bb7fc1fa2e3de3f3aa9193d7ea99a24ce46ed06cf3298d851b16da6` |
+
+`99adc427` conserva la omisión y los 44 éxitos de CI de Kubernetes.
+Reabrir con un núcleo o imagen oficial que permita la comprobación
+original. Verificar el temporizador real de la conexión sin cambiar
+los valores globales.
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `4e9e9efb` | `f98ccb1f6db063042e601c498e9cfa82452fb769` | `432f60e44326e897c1cced0ff86f4f716b6b04a134e02d97d4daf5c47d5ee656` |
+| `de069611` | `5512a13d7795b7b26c4bc56fcf2e2c298737c412` | `dd567f885d2ee84d569f53411d20c988900a087e927bee528d3710aa6d58b859` |
+| `ac1c23eb` | `51c171997dc846b3cc2307c386a545d42de6db0b` | `e5879938814fd409757fba0f5d142248331b17600726dd1beee2e087443b5dcd` |
+| `6e1784d6` | `912f400ecfa352bf93d222910e6b4716c8c847f0` | `c215d7cc9933ec4f21b3b5ea338a99ce1f02849b903e983d1511a9da9ff399c2` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| 1016,1015,1019,1013,1022 4e9e9efb | `/var/tmp/lkdralife.7qEC85p1/CONTENTS.sha256` | `1df2fa60218a0cf12a8cdf0e5eea447f1c81bb4d8e2742a29af8981a99f72831` |
+| 208 4e9e9efb | `/var/tmp/lk208.bHqxXzSg/CONTENTS.sha256` | `9650fd2650eb63bd02f6bbc3c0c8bb8c473488673d735226b5b3d4f43d2ef1fa` |
+| PGO 6e1784d6 | `/var/tmp/lk13a-6e1784d6.GQwOTR5C/CONTENTS.sha256` | `d144cd5f3fa91b4c035bfe2610bac9992cfdcc89e6ae95067a96287d90f58496` |
+| 94 de069611 | `/var/tmp/lk-cron94.A0muYUPw/CONTENTS.sha256` | `2839e346b869b6c191893fc07b5c36394707356176b67e3cc3b3604bed280260` |
+| 2562 de069611 | `/var/tmp/lk-2562-de.jSzFipDK/CONTENTS.sha256` | `90f90b5f0df6acd6354d4fcc2d212a68c1fadf0df58fa6aa3f8924dfe4abe517` |
+| Audit 327 | `/var/tmp/lk-327-audit.GpnUER24/CONTENTS.sha256` | `890a29dd1ba579315b41a48ddc8a608cb59e0448f4717d2e11d6709d3ce3daf2` |
+| 702,809,814,822,824,827 ac1c23eb | `/var/tmp/lk-plr702.iUqV8AhB/CONTENTS.sha256` | `5511a380be2ec4f0c052315e1b3e9e9f6d0d691a9a314c2b351bff01b5b8af77` |
+| 812,813,815,816,817,818,819,825,826,828,829,830 ac1c23eb | `/var/tmp/lk-plr812.8f3EgzSq/CONTENTS.sha256` | `d6175d642ee3dcfdcb00ded06185f8f3a69206b5f6e706c9474a491aa795d929` |
+
+### Punto de control
+
+**1.261 candidatos distintos de litek8s, 1.397 exclusiones y 86 casos abiertos.**
+De los 513 éxitos de la campaña, 113 coinciden con los 861
+[éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
+casos iniciales, 294 tienen éxitos nuevos y 1.397 una decisión de alcance.
+Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
+
+| Ruta | Con éxito | Sin éxito | Total |
+| --- | ---: | ---: | ---: |
+| Integrada | 1.026 | 172 | 1.198 |
+| Ampliada | 235 | 111 | 346 |
+| Subtotal planificado | 1.261 | 283 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
 La **siguiente ejecución** comprueba el historial de Jobs, la sobrecarga de

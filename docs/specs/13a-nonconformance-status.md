@@ -4137,7 +4137,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | 971,987,1018,1021,1026 a0437e15 | `/var/tmp/lkdra5.m3mivf63/CONTENTS.sha256` | `e374d3dd3bdeb3be34369d7fcd8f90e1b932655e1a7fd362cdd57adc7f9cbf16` |
 | 2066,2104,2141,2178,2290 aff32ff2 | `/var/tmp/lk-block5.Mz5B4qAb/CONTENTS.sha256` | `2d9f2502deee98edf2235f65337b6e9ae1d218efd1d607e90f034ef5876cc06f` |
 
-### Checkpoint
+### Twenty-third checkpoint
 
 **1,236 distinct litek8s candidates, 1,396 exclusions and 112 open cases.**
 Of 488 campaign passes, 113 overlap the 861 credited
@@ -4150,6 +4150,139 @@ These figures span revisions. No full sweep ran.
 | Bundled | 1,008 | 190 | 1,198 |
 | Extended | 228 | 118 | 346 |
 | Planned subtotal | 1,236 | 308 | 1,544 |
+| Review | 0 | 1,200 | 1,200 |
+
+## 2026-12-30 · Scheduling and fixture checks
+
+These v1.37.3 diagnostics used seed 137003 and one worker on isolated
+Fedora guests. Exit pairs refer to the driver and live checker.
+
+### CronJob time zone
+
+After `517f4132`, case 94 passed alone on `de069611` with exits
+0 / 0. The only POST returned HTTP 422 and the upstream IsInvalid
+check passed for bad-time-zone. Source inspection located the error
+at spec.timeZone. The raw response body was unavailable. No CronJob,
+Job, Pod or event was stored and the namespace was deleted. This
+case checks rejection only.
+
+### DRA driver lifecycle
+
+Five cases passed on `4e9e9efb` with crun and exits 0 / 0.
+All six claims were unprepared and all 11 ResourceSlices disappeared.
+
+| ID | Observation |
+| --- | --- |
+| 1016 | Three node-owned slices matched the node UIDs and devices. |
+| 1015 | The plugin prepared a claim unused by any container. |
+| 1019 | Preparation succeeded after the injected failure. Upstream sums v1 and v1beta1 calls. Individual counts were unavailable. |
+| 1013 | A single claim survived two restarts and three container IDs. |
+| 1022 | Each node ran one consumer with its local device. |
+
+### Pod budgets on crun
+
+After `0dd14435` and `ac1c23eb` all six cases passed with exits
+0 / 0 and writable cgroup v2 delegation. The driver checked admitted
+resources, child cgroups and container status. All containers became
+Ready without restarts. No residual Pod cgroups remained.
+
+| ID | QoS | cpu.max | cpu.weight | memory.max |
+| --- | --- | --- | ---: | ---: |
+| 702 | Guaranteed | 20000 100000 | 8 | 268435456 |
+| 809 | Guaranteed | 10000 100000 | 4 | 104857600 |
+| 814 | Burstable | 10000 100000 | 2 | 104857600 |
+| 822 | Burstable | max 100000 | 4 | max |
+| 824 | Guaranteed | 12000 100000 | 5 | 125829120 |
+| 827 | Guaranteed | 10000 100000 | 4 | 104857600 |
+
+These are the parent values. There was no ResizeCompleted event
+on creation in case 702. Case 822 was a repeated control for the
+parent change. Both children kept unlimited CPU and memory. Count
+only five new passes.
+
+### Autoscaling from Pod requests
+
+After `5e2f6cf3` case 208 passed on `4e9e9efb` with exits 0 / 0.
+Use three bundled crun guests with two CPUs and 2,560 MiB each
+for E12. All five Pods requested 500m CPU at Pod level only.
+At a 20% target, total usage of 249.8m yielded 50% utilization
+and three Ready replicas from one. At 700.5m and 46%, five became
+Ready. Both rescale events succeeded without metric errors. Keep
+this separate from the historical containerd setup.
+
+A separate serial run of 812, 813, 815–819, 825, 826 and 828–830
+on `ac1c23eb` passed 12/12 with exits 0 / 0. All 24 containers became
+Ready without restarts. QoS, default resources, parent and child
+limits and weights matched. No workload cgroups remained. All Pods
+stayed at observed generation one, so this verifies creation and
+defaulting only.
+
+### Exhausted CSI attachment capacity
+
+Case 2562 passed on `de069611` after `b1ef1725` with exits 0 / 0.
+The attacher enabled MutableCSINodeAllocatableCount, the driver
+requested a ten-second refresh and CSINode had no allocatable value.
+All 296 reads matched the same attachment UID, PV, claim, node and
+driver. Each returned ResourceExhausted code 8 and omitted attached.
+After 124.503 seconds the Pod failed with VolumeAttachmentLimitExceeded.
+No mount or container start occurred. The proxy socket cleared without
+intervention and all guests passed final checks.
+
+### Conntrack observation
+
+The case 327 audit verified all 319 entries of the previous manifest.
+Kernels 6.8.0-147-generic and 6.8.0-155-generic both lack
+CONFIG_NF_CONNTRACK_PROCFS. The upstream test discarded the two
+probe errors. Independently, inspection of the sole layer of
+distroless-iptables:v0.9.10 for linux/amd64 confirmed that both
+`which` and `conntrack` are absent. The shared library is present.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| amd64 | `89f0db4ef87c640d97e77fb8cf2ec6cb48bcb9644c76e2e2e0ccafee1e8dc4d1` |
+| tar.gz | `efb3db7d4bb7fc1fa2e3de3f3aa9193d7ea99a24ce46ed06cf3298d851b16da6` |
+
+`99adc427` keeps the skip and 44 upstream passes. Reopen with
+a kernel or upstream image that supports the original probe. Verify
+the actual connection timer without changing global defaults.
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `4e9e9efb` | `f98ccb1f6db063042e601c498e9cfa82452fb769` | `432f60e44326e897c1cced0ff86f4f716b6b04a134e02d97d4daf5c47d5ee656` |
+| `de069611` | `5512a13d7795b7b26c4bc56fcf2e2c298737c412` | `dd567f885d2ee84d569f53411d20c988900a087e927bee528d3710aa6d58b859` |
+| `ac1c23eb` | `51c171997dc846b3cc2307c386a545d42de6db0b` | `e5879938814fd409757fba0f5d142248331b17600726dd1beee2e087443b5dcd` |
+| `6e1784d6` | `912f400ecfa352bf93d222910e6b4716c8c847f0` | `c215d7cc9933ec4f21b3b5ea338a99ce1f02849b903e983d1511a9da9ff399c2` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| 1016,1015,1019,1013,1022 4e9e9efb | `/var/tmp/lkdralife.7qEC85p1/CONTENTS.sha256` | `1df2fa60218a0cf12a8cdf0e5eea447f1c81bb4d8e2742a29af8981a99f72831` |
+| 208 4e9e9efb | `/var/tmp/lk208.bHqxXzSg/CONTENTS.sha256` | `9650fd2650eb63bd02f6bbc3c0c8bb8c473488673d735226b5b3d4f43d2ef1fa` |
+| PGO 6e1784d6 | `/var/tmp/lk13a-6e1784d6.GQwOTR5C/CONTENTS.sha256` | `d144cd5f3fa91b4c035bfe2610bac9992cfdcc89e6ae95067a96287d90f58496` |
+| 94 de069611 | `/var/tmp/lk-cron94.A0muYUPw/CONTENTS.sha256` | `2839e346b869b6c191893fc07b5c36394707356176b67e3cc3b3604bed280260` |
+| 2562 de069611 | `/var/tmp/lk-2562-de.jSzFipDK/CONTENTS.sha256` | `90f90b5f0df6acd6354d4fcc2d212a68c1fadf0df58fa6aa3f8924dfe4abe517` |
+| Audit 327 | `/var/tmp/lk-327-audit.GpnUER24/CONTENTS.sha256` | `890a29dd1ba579315b41a48ddc8a608cb59e0448f4717d2e11d6709d3ce3daf2` |
+| 702,809,814,822,824,827 ac1c23eb | `/var/tmp/lk-plr702.iUqV8AhB/CONTENTS.sha256` | `5511a380be2ec4f0c052315e1b3e9e9f6d0d691a9a314c2b351bff01b5b8af77` |
+| 812,813,815,816,817,818,819,825,826,828,829,830 ac1c23eb | `/var/tmp/lk-plr812.8f3EgzSq/CONTENTS.sha256` | `d6175d642ee3dcfdcb00ded06185f8f3a69206b5f6e706c9474a491aa795d929` |
+
+### Checkpoint
+
+**1,261 distinct litek8s candidates, 1,397 exclusions and 86 open cases.**
+Of 513 campaign passes, 113 overlap the 861 credited
+[historical passes](../../compat/NONCONFORMANCE.md). Of the original
+1,777 cases, 294 have new passes and 1,397 have scope decisions.
+These figures span revisions. No full sweep ran.
+
+| Route | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 1,026 | 172 | 1,198 |
+| Extended | 235 | 111 | 346 |
+| Planned subtotal | 1,261 | 283 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
 **Next run** checks Job history, RuntimeClass overhead, priority
