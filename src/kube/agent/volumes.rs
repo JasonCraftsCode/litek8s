@@ -781,7 +781,7 @@ impl<R: PodRuntime> Agent<R> {
                 } else {
                     super::selinux::volume_label(pod, &dir, s(volume, "/name"), true).map_err(|e| e.to_string())?
                 };
-                let message = csi.exclusive_error(&pv_obj, owner, requested.as_deref()).await.map_err(|e| e.to_string())?;
+                let message = csi.exclusive_error(&pv_obj, owner, uid, requested.as_deref()).await.map_err(|e| e.to_string())?;
                 self.pod_event(ns, s(pod, "/metadata/name"), uid, "Warning", "FailedMount", message.clone()).await;
                 return Err(message);
             }

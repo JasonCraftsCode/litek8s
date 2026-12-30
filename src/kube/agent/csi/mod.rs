@@ -77,6 +77,10 @@ struct Mount {
     inline: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mount_label: Option<String>,
+    // Distinguish a driver without context support from a capable driver
+    // whose current consumer asked for no context (e.g. privileged).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mount_capable: bool,
     // Potential context when only RWOP is enabled. Never applied as a mount flag.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     warning_label: Option<String>,
@@ -124,6 +128,9 @@ pub(super) struct NodeVolumes {
     operations: Arc<tokio::sync::Mutex<()>>,
     /// Successful publications by target. The cleanup journal also contains pending intents.
     published: Mutex<BTreeMap<PathBuf, Arc<stats::Publication>>>,
+    /// Waiting RWOP targets with a proven live stage. On agent restart,
+    /// retain the cleanup reference but retry the idempotent NodeStage.
+    stage_waiters: Mutex<HashSet<String>>,
     /// Mounts whose last NodeExpandVolume returned FailedPrecondition.
     expansion_blocked: Mutex<BTreeMap<String, HashSet<String>>>,
     enabled_by_server: AtomicBool,
@@ -156,6 +163,7 @@ impl NodeVolumes {
             drivers: Default::default(),
             operations: Default::default(),
             published: Default::default(),
+            stage_waiters: Default::default(),
             expansion_blocked: Default::default(),
             enabled_by_server: Default::default(),
             refresh_limits: Default::default(),
@@ -299,13 +307,14 @@ impl NodeVolumes {
             pv_uid: Some(pv_uid.to_owned()),
             deferred_pv: None,
             mount_label: label.mount.clone(),
+            mount_capable: !block && inputs["seLinuxMount"] == true,
             warning_label: label.warning.clone(),
             inline: false,
         };
         let admitted = !block && self.check_context(&journal, &intent, pv)?;
         // A live publication proves the shared stage succeeded. A journal
         // intent alone cannot establish that after an interrupted RPC.
-        let reuse_stage = label.mount.is_some() && journal.iter().any(|m| {
+        let mut reuse_stage = label.mount.is_some() && journal.iter().any(|m| {
             !m.unpublished && !m.inline && m.pv_uid == intent.pv_uid
                 && m.driver == intent.driver && m.id == intent.id && m.staging == intent.staging
                 && self.published.lock().unwrap().contains_key(Path::new(&m.target))
@@ -357,7 +366,9 @@ impl NodeVolumes {
             if driver.stage {
                 checked_dir(&self.kubelet, &staging)?;
             }
-            self.record_mount(journal, &intent)?
+            let fresh = self.record_mount(journal, &intent)?;
+            reuse_stage |= self.stage_waiters.lock().unwrap().remove(&intent.target);
+            fresh
         };
 
         if admitted {
@@ -633,6 +644,7 @@ impl NodeVolumes {
                 .position(|m| m.target == target)
                 .context("CSI journal changed during cleanup")?;
             let mount = journal[index].clone();
+            self.stage_waiters.lock().unwrap().remove(&mount.target);
             let block = if let Some(pv) = &mount.block_pv {
                 ensure!(
                     [uid, pv, &mount.driver].into_iter().all(safe_component),
@@ -1083,6 +1095,7 @@ mod tests {
                 pv_uid: None,
                 deferred_pv: None,
                 mount_label: None,
+                mount_capable: false,
                 warning_label: None,
                 inline: false,
             }])

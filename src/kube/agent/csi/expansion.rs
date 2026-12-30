@@ -1015,6 +1015,7 @@ mod tests {
             pv_uid: Some("pv-uid".into()),
             deferred_pv: None,
             mount_label: None,
+            mount_capable: false,
             warning_label: None,
             inline: false,
         };

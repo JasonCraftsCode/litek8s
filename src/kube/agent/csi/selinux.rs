@@ -166,28 +166,71 @@ impl NodeVolumes {
         &self,
         pv: &Value,
         owner: &str,
+        waiter: &str,
         requested: Option<&str>,
     ) -> Result<String> {
         let _guard = self.operations.lock().await;
-        let journal = self.load()?;
-        let mismatch = journal.iter().any(|m| {
+        let mut journal = self.load()?;
+        let holder = journal.iter().find(|m| {
             !m.inline
                 && m.pod == owner
                 && m.driver == s(pv, "/spec/csi/driver")
                 && m.id == s(pv, "/spec/csi/volumeHandle")
                 && m.pv_uid.as_deref() == Some(s(pv, "/metadata/uid"))
-                && m.mount_label.is_some()
-                && m.mount_label.as_deref() != requested
+                && (m.mount_label.is_some() || m.mount_capable)
         });
-        if mismatch {
-            self.count("volume_context_mismatch_errors", pv);
-            Ok(Conflict.to_string())
-        } else {
-            Ok(
-                "volume uses the ReadWriteOncePod access mode and is already in use by another pod"
-                    .into(),
-            )
+        if let Some(holder) = holder {
+            if holder.mount_label.as_deref() != requested {
+                self.count("volume_context_mismatch_errors", pv);
+                return Ok(Conflict.to_string());
+            }
+            // A second consumer of the same PV and label needs the stage,
+            // but must not publish until the control plane transfers ownership.
+            // Journal an unpublished reference before reporting FailedMount.
+            // Deleting either Pod then follows normal last-consumer cleanup.
+            let name = s(pv, "/metadata/name");
+            if requested.is_some()
+                && !holder.unpublished
+                && !holder.staging.is_empty()
+                && holder.deferred_pv.is_none()
+                && holder.block_pv.is_none()
+                && safe_component(waiter)
+                && safe_component(name)
+                && self
+                    .published
+                    .lock()
+                    .unwrap()
+                    .contains_key(Path::new(&holder.target))
+            {
+                let [target, alternate, legacy] = self.persistent_targets(
+                    waiter,
+                    name,
+                    holder.pv_uid.as_deref(),
+                    &holder.driver,
+                    &holder.id,
+                    false,
+                );
+                if !journal.iter().any(|m| {
+                    [&target, &alternate, &legacy]
+                        .iter()
+                        .any(|path| Path::new(&m.target) == *path)
+                }) {
+                    let target = path_str(&target)?.to_owned();
+                    journal.push(Mount {
+                        pod: waiter.into(),
+                        target: target.clone(),
+                        unpublished: true,
+                        ..holder.clone()
+                    });
+                    self.save(&journal)?;
+                    self.stage_waiters.lock().unwrap().insert(target);
+                }
+            }
         }
+        Ok(
+            "volume uses the ReadWriteOncePod access mode and is already in use by another pod"
+                .into(),
+        )
     }
 
     pub(super) fn admitted(&self, pv: &Value) {
@@ -253,13 +296,13 @@ async fn selinux_journal_preserves_conflicts_until_unstage() -> Result<()> {
     );
     assert!(
         volumes
-            .exclusive_error(&pv, "p1", None)
+            .exclusive_error(&pv, "p1", "p2", None)
             .await?
             .contains("conflicting SELinux")
     );
     assert!(
         volumes
-            .exclusive_error(&pv, "other", None)
+            .exclusive_error(&pv, "other", "p2", None)
             .await?
             .contains("ReadWriteOncePod")
     );
@@ -271,5 +314,62 @@ async fn selinux_journal_preserves_conflicts_until_unstage() -> Result<()> {
     drop(metrics);
     volumes.save(&[])?;
     assert!(volumes.check_context(&volumes.load()?, &mount, &pv)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn selinux_rwop_waiter_only_holds_a_live_matching_stage() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut node = NodeVolumes::new(dir.path());
+    node.kubelet = dir.path().to_owned();
+    let pv = serde_json::json!({"metadata":{"name":"pv","uid":"vol"},"spec":{"accessModes":["ReadWriteOncePod"],
+        "csi":{"driver":"example.csi","volumeHandle":"id"}}});
+    let holder: Mount = serde_json::from_value(serde_json::json!({
+        "pod":"owner","pv_uid":"vol","driver":"example.csi","id":"id","staging":"stage",
+        "target":"target","unpublished":false,"mount_label":"label"
+    }))?;
+    let mut privileged = holder.clone();
+    privileged.mount_label = None;
+    privileged.mount_capable = true;
+    node.save(&[privileged])?;
+    assert!(
+        node.exclusive_error(&pv, "owner", "next", Some("label"))
+            .await?
+            .contains("conflicting SELinux")
+    );
+    node.save(&[holder])?;
+    node.exclusive_error(&pv, "owner", "next", Some("label"))
+        .await?;
+    assert_eq!(node.load()?.len(), 1);
+    node.record_publication(Path::new("target"), "example.csi", None);
+    node.exclusive_error(&pv, "owner", "other", Some("different"))
+        .await?;
+    assert_eq!(node.load()?.len(), 1);
+    for _ in 0..2 {
+        assert!(
+            node.exclusive_error(&pv, "owner", "next", Some("label"))
+                .await?
+                .contains("ReadWriteOncePod")
+        );
+    }
+    let mounts = node.load()?;
+    assert_eq!(mounts.len(), 2);
+    assert!(mounts[1].unpublished);
+    assert!(
+        node.stage_waiters
+            .lock()
+            .unwrap()
+            .contains(&mounts[1].target)
+    );
+    assert!(
+        NodeVolumes::new(dir.path())
+            .stage_waiters
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    node.unpublish("next", None, false).await?;
+    assert!(node.stage_waiters.lock().unwrap().is_empty());
+    assert_eq!(node.load()?.len(), 1);
     Ok(())
 }
