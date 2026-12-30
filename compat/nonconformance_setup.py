@@ -195,6 +195,10 @@ def requirements(row):
         if i == 1536:
             # empty_dir.go passes nil to createEmptyDirModePod for the default control.
             return "bundled", "", "Check mode 0777 on Linux with emptyDir.mode omitted. Explicit modes require feature support."
+        if 2360 <= i <= 2363 or 2423 <= i <= 2426:
+            return ("fixture", "Dedicated NFS export and SELinux worker",
+                    "Verify the upstream external provisioner, dedicated RWOP export and node registration. "
+                    "Require SSH, a restartable worker, label and protocol checks and real NFS readback.")
         if 2050 <= i <= 2053:
             return ("fixture", "Registered local ext4 device",
                     "Require an isolated enforcing worker and SSH to kubelet.service. Provision only the "

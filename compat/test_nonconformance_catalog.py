@@ -173,6 +173,15 @@ class DeploymentTests(unittest.TestCase):
         with patch("sys.argv", ["catalog", "--focus", "--ids", "2050,2064"]), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             catalog.main()
 
+    def test_registered_nfs_export_runs_each_protocol_separately(self):
+        for first in (2360, 2423):
+            ids = ",".join(str(first + i) for i in range(4))
+            with patch("sys.argv", ["catalog", "--focus", "--ids", ids]), contextlib.redirect_stdout(io.StringIO()):
+                catalog.main()
+        for ids in ("2360,2423", "2360,2328", "2423,2577", "2360,2050"):
+            with self.subTest(ids=ids), patch("sys.argv", ["catalog", "--focus", "--ids", ids]), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                catalog.main()
+
     def test_local_loop_controls_require_a_bound_filesystem_claim(self):
         rows = self.query("--ids", "2025,2026,2064,2065")
         focus = io.StringIO()
