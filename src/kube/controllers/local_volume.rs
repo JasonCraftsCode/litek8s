@@ -1124,7 +1124,7 @@ fn claim_needs_protection(api: &ApiState, ns: &str, claim: &Value) -> bool {
                             || pod["metadata"]["deletionGracePeriodSeconds"] != 0
                             || super::csi::pod_protected(pod)))
             })
-    })
+    }) || super::csi::stage::holds_claim(api, claim)
 }
 
 fn volume_phase(api: &ApiState, mut pv: Value, phase: &str) -> Result<Value, ApiError> {

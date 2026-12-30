@@ -2071,7 +2071,8 @@ async fn handle_message(
                 || (resource == "runtimeclasses" && namespace.is_empty())
                 || matches!(resource.as_str(), "local-volume-reclaim" | "persistentvolumes");
             let stale_worker_read = matches!(resource.as_str(),
-                microvm_shared::RESOURCE | super::image_trust::RESOURCE | super::csi::ATTACHMENT_EXHAUSTED)
+                microvm_shared::RESOURCE | super::image_trust::RESOURCE | super::csi::ATTACHMENT_EXHAUSTED
+                | crate::kube::controllers::csi::stage::RESOURCE)
                 && api.confirm_worker_reads().await.is_err();
             let stale_object = needs_fresh && if let Some(cluster) = api.ha() {
                 cluster.read_barrier().await.is_err()
@@ -2140,6 +2141,7 @@ fn lookup_for_session(
         // Inline CSI may add its finalizer on the first attempt. Retry
         // against the protected Pod before returning its credentials.
         let mutates = resource == "podcertificaterequests/create"
+            || resource == crate::kube::controllers::csi::stage::RESOURCE
             || resource == super::csi::expansion::RESOURCE && super::csi::expansion::is_report(name);
         let Some(fence) = session_fence(api, node, uid, credential_fence) else { return (None, true) };
         let result = lookup_fenced(api, node, resource, namespace, name, pod, &fence);
@@ -2295,6 +2297,9 @@ fn lookup_fenced(
             Some(Value::Bool(super::csi::server::attachment_exhausted(api, pod)))
         }
         "csi-volume-context" if api.integrations().enable_csi => super::csi::server::volume_context(api, node, namespace, name),
+        crate::kube::controllers::csi::stage::RESOURCE
+            if api.integrations().enable_csi && namespace.is_empty() && identity.is_none() =>
+                crate::kube::controllers::csi::stage::report(api, node, name, fence),
         super::csi::expansion::RESOURCE if api.integrations().enable_csi => super::csi::expansion::handle(api, node, namespace, name, fence),
         "csi-inline-volume-context" if api.integrations().enable_csi => super::csi::server::inline_volume_context_fenced(api, node, namespace, name, fence),
         // `name`: a `clusterTrustBundle` projection (JSON).
@@ -2687,6 +2692,93 @@ mod tests {
         assert_eq!(current["status"]["phase"], "Pending");
         assert!(agent.runtime().sandboxes.lock().unwrap().is_empty());
         assert!(agent.runtime().containers.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn csi_unstage_hold_outlives_the_deleting_pod_and_server_restart() -> Result<()> {
+        use crate::kube::controllers::{csi, local_volume};
+        let root = tempfile::tempdir()?;
+        let open = || -> Result<_> {
+            let mut api = ApiState::open(Some(root.path()), "127.0.0.1:0".into(), false)?;
+            api.test_enable_csi();
+            Ok(api)
+        };
+        let api = open()?;
+        api.create_object(csi::GROUP, "csidrivers", None, json!({
+            "metadata":{"name":"test.csi"}, "spec":{"attachRequired":false}
+        }))?;
+        let claim = api.create_object("", "persistentvolumeclaims", Some("default"), json!({
+            "metadata":{"name":"data"}, "spec":{"storageClassName":"","accessModes":["ReadWriteOnce"],
+                "resources":{"requests":{"storage":"1Gi"}}}
+        }))?;
+        let pv = api.create_object("", "persistentvolumes", None, json!({
+            "metadata":{"name":"disk"}, "spec":{"capacity":{"storage":"1Gi"},"accessModes":["ReadWriteOnce"],
+                "csi":{"driver":"test.csi","volumeHandle":"handle"}}
+        }))?;
+        let pv_uid = util::uid(&pv);
+        csi::bind(&api, &claim, pv)?;
+        let create = |api: &ApiState| api.create_object("", "pods", Some("default"), json!({
+            "metadata":{"name":"consumer"}, "spec":{"nodeName":"worker",
+                "containers":[{"name":"app","image":"busybox"}],
+                "volumes":[{"name":"disk","persistentVolumeClaim":{"claimName":"data"}}]}
+        }));
+        let pod = create(&api)?;
+        csi::reconcile_volume(&api, "disk")?;
+        let request = |api: &ApiState, node: &str, action: Value| {
+            let report = json!({"pod_uid":util::uid(&pod), "pv_uid":pv_uid, "driver":"test.csi",
+                "handle":"handle", "action":action});
+            lookup(api, node, "csi-stage-cleanup", "", &report.to_string(), None).0
+        };
+        let hold = json!({"hold":"disk"});
+        let release = json!({"release":"disk"});
+        assert_ne!(request(&api, "worker", hold.clone()), Some(json!(true)));
+        api.delete_named("", "pods", "default", "consumer")?;
+        assert_ne!(request(&api, "other", hold.clone()), Some(json!(true)));
+        let mut driver = api.get_object(csi::GROUP, "csidrivers", "", "test.csi").unwrap();
+        driver["spec"]["attachRequired"] = json!(true);
+        let mut driver = api.update_object(csi::GROUP, "csidrivers", driver)?;
+        assert_ne!(request(&api, "worker", hold.clone()), Some(json!(true)));
+        driver["spec"]["attachRequired"] = json!(false);
+        api.update_object(csi::GROUP, "csidrivers", driver)?;
+        assert_eq!(request(&api, "worker", json!("probe")), Some(json!("disk")));
+        assert_eq!(request(&api, "worker", hold.clone()), Some(json!(true)));
+        assert!(api.get_object("", "pods", "default", "consumer").is_none());
+        drop(api);
+
+        let api = open()?;
+        csi::reconcile_volume(&api, "disk")?;
+        let mut other = pod["spec"].clone();
+        other["nodeName"] = json!("other");
+        let foreign = api.create_object("", "pods", Some("default"), json!({
+            "metadata":{"name":"other"}, "spec":other
+        }))?;
+        csi::reconcile_volume(&api, "disk")?;
+        let held = api.get_object("", "persistentvolumes", "", "disk").unwrap();
+        assert!(!csi::publication_authorizes(&held, &foreign, &claim, "other"));
+        api.delete_named("", "pods", "default", "other")?;
+        api.finish_pod_deletion("other", "default", "other", &util::uid(&foreign), true, false);
+        let replacement = create(&api)?;
+        assert_ne!(util::uid(&pod), util::uid(&replacement));
+        csi::reconcile_volume(&api, "disk")?;
+        let volume = || api.get_object("", "persistentvolumes", "", "disk").unwrap();
+        assert!(csi::publication_authorizes(&volume(), &replacement, &claim, "worker"));
+        assert!(!csi::publication_authorizes(&volume(), &pod, &claim, "worker"));
+        api.delete_named("", "pods", "default", "consumer")?;
+        api.finish_pod_deletion("worker", "default", "consumer", &util::uid(&replacement), true, false);
+        api.delete_named("", "persistentvolumeclaims", "default", "data")?;
+        request(&api, "other", release.clone());
+        local_volume::reconcile_claim(&api, "default", "data")?;
+        csi::reconcile_volume(&api, "disk")?;
+        assert!(api.get_object("", "persistentvolumeclaims", "default", "data").is_some());
+        assert_eq!(volume()["status"]["phase"], "Bound");
+        assert_eq!(request(&api, "worker", release.clone()), Some(json!(true)));
+        assert_eq!(request(&api, "worker", release), Some(json!(true)));
+        assert_ne!(request(&api, "worker", hold), Some(json!(true)));
+        local_volume::reconcile_claim(&api, "default", "data")?;
+        assert!(api.get_object("", "persistentvolumeclaims", "default", "data").is_none());
+        csi::reconcile_volume(&api, "disk")?;
+        assert_eq!(volume()["status"]["phase"], "Released");
         Ok(())
     }
 

@@ -1225,7 +1225,7 @@ impl<R: PodRuntime> Agent<R> {
         tokio::join!(
             async {
                 if let Some(csi) = &self.csi {
-                    csi.orphans(&live, |uid| self.has_worker(uid)).await;
+                    csi.orphans(&live, |uid| self.has_worker(uid), self.link().as_deref()).await;
                 }
             },
             async {

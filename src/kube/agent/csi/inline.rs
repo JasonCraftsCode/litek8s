@@ -63,6 +63,7 @@ impl NodeVolumes {
             inline: true,
             block_pv: None,
             pv_uid: None,
+            deferred_pv: None,
         };
         if let Some(path) = refresh {
             intent.check_republish(&self.load()?, path)?;
@@ -273,9 +274,9 @@ mod tests {
         drop(first);
 
         let restarted = node();
-        restarted.orphans(&HashSet::new(), |_| false).await;
+        restarted.orphans(&HashSet::new(), |_| false, None).await;
         assert!(restarted.has_mounts(UID));
-        restarted.orphans(&HashSet::new(), |_| false).await;
+        restarted.orphans(&HashSet::new(), |_| false, None).await;
         assert!(!restarted.has_mounts(UID));
         assert!(!restarted.kubelet.join("pods").join(UID).exists());
         for _ in 0..2 {
@@ -307,6 +308,7 @@ mod tests {
             inline: true,
             block_pv: None,
             pv_uid: None,
+            deferred_pv: None,
         };
         node.save(&[mount(false)])?;
         let pending = node.cleanup_pod(UID).await.unwrap_err();

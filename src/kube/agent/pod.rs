@@ -728,11 +728,16 @@ impl<R: PodRuntime> Worker<R> {
     async fn finish_teardown(&mut self, mut removed: bool, messages: &mut mpsc::UnboundedReceiver<PodMsg>) {
         use crate::kube::controllers::{csi, dra, util};
 
+        use std::sync::atomic::{AtomicBool, Ordering};
         let volumes = self.volumes.take();
+        // The handoff can remove the Pod's CSI finalizer, just like a
+        // stopped notice. Both must wait for device cleanup.
+        let devices_released = AtomicBool::new(false);
         let csi_cleanup = async {
             if let Some(csi) = &self.agent.csi {
                 while csi.has_mounts(&self.uid) {
-                    match csi.cleanup_pod(&self.uid).await {
+                    let can_defer = devices_released.load(Ordering::Acquire);
+                    match csi.cleanup_with_link(&self.uid, self.agent.link().as_deref(), can_defer).await {
                         Ok(()) => break,
                         Err(error) => {
                             eprintln!("node-agent: CSI cleanup {}: {error:#}", self.uid);
@@ -809,7 +814,11 @@ impl<R: PodRuntime> Worker<R> {
             // each release by removing its finalizer.
             report_due = tokio::select! {
                 () = &mut csi_cleanup, if !csi_done => { csi_done = true; true }
-                () = &mut device_cleanup, if !devices_done => { devices_done = true; true }
+                () = &mut device_cleanup, if !devices_done => {
+                    devices_done = true;
+                    devices_released.store(true, Ordering::Release);
+                    true
+                }
                 () = &mut file_cleanup, if csi_done && devices_done && dra_done && !files_done => {
                     files_done = true;
                     false
@@ -933,7 +942,7 @@ impl<R: PodRuntime> Worker<R> {
                     return;
                 }
                 if let Some(csi) = &self.agent.csi
-                    && let Err(error) = csi.cleanup_pod(&self.uid).await
+                    && let Err(error) = csi.cleanup_with_link(&self.uid, report_link, false).await
                 {
                     eprintln!("node-agent: CSI cleanup {}: {error:#}", self.uid);
                     return;

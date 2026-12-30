@@ -361,6 +361,20 @@ async fn csi_restage_after_failed_unstage_transfers_cleanup_to_the_last_consumer
     for code in [3, 4] {
         let mut driver = TestDriver::start()?;
         let mut staging = None;
+        let (tx, mut rx) = mpsc::channel(4);
+        let link = super::super::Link::new(tx);
+        let reply = |frame, action: Value, response| {
+            use super::super::protocol::{Frame, Message};
+            let Frame::Control(Message::Get { id, resource, namespace, name, pod }) = frame else {
+                panic!("expected a CSI stage report");
+            };
+            assert_eq!(resource, stage::RESOURCE);
+            assert!(namespace.is_empty() && pod.is_none());
+            assert_eq!(serde_json::from_str::<Value>(&name).unwrap(), json!({
+                "pod_uid":"first", "pv_uid":"pv-uid", "driver":"test.csi", "handle":"disk", "action":action,
+            }));
+            link.pending.lock().unwrap().remove(&id).unwrap().send(response).unwrap();
+        };
         for uid in ["first", "second"] {
             let node = driver.open();
             let pod = json!({"metadata":{"uid":uid}});
@@ -381,12 +395,25 @@ async fn csi_restage_after_failed_unstage_transfers_cleanup_to_the_last_consumer
             assert_eq!(staging.get_or_insert(stage.staging), &publish.staging);
             if uid == "first" {
                 driver.next_unstage_status.store(code, Ordering::Relaxed);
-                let err = node.cleanup_pod(uid).await.unwrap_err();
+                let (result, ()) = tokio::join!(node.cleanup_with_link(uid, Some(&link), true), async {
+                    reply(rx.recv().await.unwrap(), json!("probe"), Some(json!("disk")));
+                    let hold = rx.recv().await.unwrap();
+                    let recorded = node.load().unwrap();
+                    assert!(recorded[0].unpublished);
+                    assert_eq!(recorded[0].deferred_pv.as_deref(), Some("disk"));
+                    reply(hold, json!({"hold":"disk"}), Some(json!(true)));
+                });
+                let err = result.unwrap_err();
                 assert_eq!(err.downcast_ref::<GrpcStatus>().unwrap().code, code);
                 assert!(node.has_mounts(uid));
             } else {
                 // Retrying the old journal entry must leave the new stage alone.
-                node.cleanup_pod("first").await?;
+                assert!(node.cleanup_pod("first").await.is_err());
+                assert!(node.has_mounts("first"));
+                let (result, ()) = tokio::join!(node.cleanup_with_link("first", Some(&link), false), async {
+                    reply(rx.recv().await.unwrap(), json!({"release":"disk"}), Some(json!(true)));
+                });
+                result?;
                 assert!(!node.has_mounts("first"));
                 assert!(node.has_mounts(uid));
                 assert!(driver.calls.is_empty());
@@ -642,6 +669,7 @@ async fn csi_upgrade_reuses_the_legacy_target_for_a_single_writer() -> Result<()
             unpublished: false,
             block_pv: block.then(|| "disk".into()),
             pv_uid: None,
+            deferred_pv: None,
             inline: false,
         };
         node.save(std::slice::from_ref(&legacy))?;
@@ -719,6 +747,7 @@ async fn csi_block_cleanup_replays_a_legacy_alternate_target() -> Result<()> {
         unpublished: false,
         block_pv: Some("disk".into()),
         pv_uid: None,
+        deferred_pv: None,
         inline: false,
     }])?;
     drop(node);

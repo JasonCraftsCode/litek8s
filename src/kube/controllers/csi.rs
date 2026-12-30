@@ -1,6 +1,8 @@
 //! Bind CSI PVs and coordinate external provisioners and
 //! attachers. The sidecars own operations on the storage system.
 
+pub(crate) mod stage;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
@@ -34,7 +36,7 @@ const ATTACHMENT_CLAIM: &str = "storage.litek8s.dev/claim-binding";
 /// Pod UIDs this attachment was published for. Comma-separated.
 const ATTACHMENT_PODS: &str = "storage.litek8s.dev/pod-uids";
 /// NoAttach publications. One record per Pod, semicolon-separated:
-/// `pvUid,claimNs,claimName,claimUid,podNs,podName,podUid,node,driver`.
+/// `pvUid,claimNs,claimName,claimUid,podNs,podName,podUid,node,driver[,unstaging]`.
 const PUBLICATIONS: &str = "storage.litek8s.dev/csi-publications";
 const BOUND_BY_CONTROLLER: &str = "pv.kubernetes.io/bound-by-controller";
 
@@ -1168,6 +1170,7 @@ struct Publication {
     pod_uid: String,
     node: String,
     driver: String,
+    unstaging: bool,
 }
 
 fn publication_text(pv: &Value) -> &str {
@@ -1192,6 +1195,11 @@ fn parse_publications(pv: &Value) -> Vec<Publication> {
                 pod_uid: parts.next()?.to_string(),
                 node: parts.next()?.to_string(),
                 driver: parts.next()?.to_string(),
+                unstaging: match parts.next() {
+                    None => false,
+                    Some("unstaging") => true,
+                    _ => return None,
+                },
             })
             .filter(|p| {
                 !p.pv_uid.is_empty()
@@ -1209,7 +1217,7 @@ fn encode_publications(pubs: &[Publication]) -> String {
     pubs.iter()
         .map(|p| {
             format!(
-                "{},{},{},{},{},{},{},{},{}",
+                "{},{},{},{},{},{},{},{},{}{}",
                 p.pv_uid,
                 p.claim_ns,
                 p.claim_name,
@@ -1218,16 +1226,38 @@ fn encode_publications(pubs: &[Publication]) -> String {
                 p.pod_name,
                 p.pod_uid,
                 p.node,
-                p.driver
+                p.driver,
+                if p.unstaging { ",unstaging" } else { "" }
             )
         })
         .collect::<Vec<_>>()
         .join(";")
 }
 
+fn write_publications(pv: &mut Value, pubs: &[Publication]) -> bool {
+    let encoded = encode_publications(pubs);
+    if publication_text(&pv) != encoded {
+        if encoded.is_empty() {
+            if let Some(annotations) = pv
+                .pointer_mut("/metadata/annotations")
+                .and_then(Value::as_object_mut)
+            {
+                annotations.remove(PUBLICATIONS);
+            }
+        } else {
+            set_annotation(pv, PUBLICATIONS, &encoded);
+        }
+        return true;
+    }
+    false
+}
+
 /// NoAttach has no VolumeAttachment. The publication record is the identity
 /// that claimRef rewrite must not release before this Pod's unpublish.
 fn publication_held(api: &ApiState, publication: &Publication) -> bool {
+    if publication.unstaging {
+        return true;
+    }
     let Some(pod) = api.get_object("", "pods", &publication.pod_ns, &publication.pod_name) else {
         return false;
     };
@@ -1245,7 +1275,7 @@ pub(crate) fn publication_authorizes(pv: &Value, pod: &Value, claim: &Value, nod
     let claim_name = util::name(claim);
     let pod_name = util::name(pod);
     parse_publications(pv).iter().any(|p| {
-        p.pv_uid == pv_uid && p.claim_uid == claim_uid && p.pod_uid == pod_uid
+        !p.unstaging && p.pv_uid == pv_uid && p.claim_uid == claim_uid && p.pod_uid == pod_uid
             && p.claim_ns == claim_ns && p.pod_ns == s(pod, "/metadata/namespace")
             && p.claim_name == claim_name && p.pod_name == pod_name && p.node == node
             && p.driver == driver(pv)
@@ -1330,6 +1360,13 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
     }
     let pods = api.store().list("", "pods", Some(&ns)).0;
     let saved_consumer = exclusive_consumer(&pv).to_string();
+    let multi_node = pv
+        .pointer("/spec/accessModes")
+        .and_then(Value::as_array)
+        .is_some_and(|m| {
+            m.iter()
+                .any(|v| v == "ReadWriteMany" || v == "ReadOnlyMany")
+        });
     let mut consumers: Vec<_> = pods
         .iter()
         .filter(|pod| uses_volume(pod, &claim_name))
@@ -1345,6 +1382,7 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
                 && admitted_before_claim_deletion
                 && !conflicts
                 && !previous_claim_held
+                && (multi_node || !pubs.iter().any(|p| p.unstaging && p.pv_uid == pv_uid && p.node != node))
                 && previous.is_empty()
                 && (super::scheduler::volume_node_selector(&pv).is_none()
                     || api
@@ -1425,6 +1463,7 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
                 pod_uid,
                 node: node.clone(),
                 driver: driver.clone(),
+                unstaging: false,
             });
         }
         desired.insert(node);
@@ -1436,18 +1475,7 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
     }
     pubs.retain(|publication| publication_held(api, publication));
     let publication_blocks = pubs.iter().any(|publication| publication.pv_uid == pv_uid);
-    let encoded = encode_publications(&pubs);
-    if publication_text(&pv) != encoded {
-        if encoded.is_empty() {
-            if let Some(annotations) = pv
-                .pointer_mut("/metadata/annotations")
-                .and_then(Value::as_object_mut)
-            {
-                annotations.remove(PUBLICATIONS);
-            }
-        } else {
-            set_annotation(&mut pv, PUBLICATIONS, &encoded);
-        }
+    if write_publications(&mut pv, &pubs) {
         pv = api.update_object("", "persistentvolumes", pv)?;
     }
     for (node, uids) in &publishing {
@@ -1485,13 +1513,6 @@ pub(crate) fn reconcile_volume(api: &ApiState, name: &str) -> Result<super::Requ
         }
     }
     if publishing.values().any(|uids| !uids.is_empty()) && attach_required(api, &driver) {
-        let multi_node = pv
-            .pointer("/spec/accessModes")
-            .and_then(Value::as_array)
-            .is_some_and(|m| {
-                m.iter()
-                    .any(|v| v == "ReadWriteMany" || v == "ReadOnlyMany")
-            });
         for (node, uids) in &publishing {
             if !driver_on_node(api, node, &driver)
                 || current.contains_key(node)

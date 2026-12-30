@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::kube::controllers::csi::stage;
 use crate::kube::grpc::{GrpcClient, GrpcStatus};
 
 use super::protocol::Message;
@@ -65,6 +66,10 @@ struct Mount {
     block_pv: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pv_uid: Option<String>,
+    // Persist before requesting handoff. Even a lost response requires
+    // matching the PV and acknowledging release before forgetting it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deferred_pv: Option<String>,
     #[serde(default)]
     inline: bool,
 }
@@ -281,6 +286,7 @@ impl NodeVolumes {
             unpublished: false,
             block_pv: block.then(|| pv_name.to_owned()),
             pv_uid: Some(pv_uid.to_owned()),
+            deferred_pv: None,
             inline: false,
         };
         // A UID-bearing record takes precedence over any ambiguous legacy entry.
@@ -401,6 +407,7 @@ impl NodeVolumes {
                 old.same_publication(intent) && old.pv_uid == intent.pv_uid,
                 "CSI mount path belongs to a different volume"
             );
+            ensure!(old.deferred_pv.is_none(), "CSI publication is awaiting stage cleanup");
             old.unpublished = false;
             false
         } else {
@@ -493,9 +500,16 @@ impl NodeVolumes {
         Ok(())
     }
 
-    pub async fn cleanup_pod(&self, uid: &str) -> Result<()> {
+    #[cfg(test)]
+    async fn cleanup_pod(&self, uid: &str) -> Result<()> {
+        self.cleanup_with_link(uid, None, false).await
+    }
+
+    pub(super) async fn cleanup_with_link(
+        &self, uid: &str, link: Option<&super::Link>, can_defer: bool,
+    ) -> Result<()> {
         let _operation = self.operations.lock().await;
-        self.unpublish(uid).await
+        self.unpublish(uid, link, can_defer).await
     }
 
     pub async fn prepare_subpath(
@@ -541,7 +555,40 @@ impl NodeVolumes {
         self.kubelet.join("pods").join(uid).join("volume-subpaths")
     }
 
-    async fn unpublish(&self, uid: &str) -> Result<()> {
+    async fn stage_request(link: &super::Link, mount: &Mount, action: stage::Action) -> Result<Option<Value>> {
+        let query = serde_json::to_string(&stage::Request {
+            pod_uid: mount.pod.clone(),
+            pv_uid: mount.pv_uid.clone().context("CSI stage is missing its PV UID")?,
+            driver: mount.driver.clone(),
+            handle: mount.id.clone(),
+            action,
+        })?;
+        tokio::time::timeout(Duration::from_secs(5), link.get(stage::RESOURCE, "", &query)).await?
+    }
+
+    // Only transfer the last remaining obligation, after unpublish of
+    // every volume and a failed NodeUnstageVolume. Keep retrying locally.
+    async fn defer_unstage(&self, journal: &mut [Mount], uid: &str, link: &super::Link) -> Result<()> {
+        let mut remaining = journal.iter().enumerate().filter(|(_, m)| m.pod == uid);
+        let Some((i, mount)) = remaining.next() else { return Ok(()) };
+        if remaining.next().is_some() || !mount.unpublished || mount.inline
+            || mount.staging.is_empty() || mount.pv_uid.is_none()
+        {
+            return Ok(());
+        }
+        if mount.deferred_pv.is_none() {
+            let Some(Value::String(name)) = Self::stage_request(link, mount, stage::Action::Probe).await?
+            else { return Ok(()) };
+            journal[i].deferred_pv = Some(name);
+            self.save(journal)?;
+        }
+        if let Some(name) = &journal[i].deferred_pv {
+            Self::stage_request(link, &journal[i], stage::Action::Hold(name.clone())).await?;
+        }
+        Ok(())
+    }
+
+    async fn unpublish(&self, uid: &str, link: Option<&super::Link>, can_defer: bool) -> Result<()> {
         let mut journal = self.load()?;
         let targets: Vec<_> = journal
             .iter()
@@ -653,7 +700,7 @@ impl NodeVolumes {
                     &driver.client,
                     "/csi.v1.Node/NodeUnstageVolume",
                     wire::Unmount {
-                        id: mount.id,
+                        id: mount.id.clone(),
                         path: mount.staging.clone(),
                     },
                 )
@@ -671,16 +718,33 @@ impl NodeVolumes {
                     let _ = std::fs::remove_dir(&mount.staging);
                 }
             }
+            if let Some(name) = &mount.deferred_pv {
+                // A new journaled consumer of this PV owns the shared stage.
+                // Never transfer that responsibility to a different PV.
+                ensure!(!shared || journal.iter().enumerate().any(|(i, other)| {
+                    i != index && other.staging == mount.staging && other.pv_uid == mount.pv_uid
+                }), "CSI stage is shared with another PV");
+                let link = link.context("CSI stage release needs the API server")?;
+                let ack = Self::stage_request(link, &mount, stage::Action::Release(name.clone())).await?;
+                ensure!(ack == Some(Value::Bool(true)), "CSI stage release was not acknowledged");
+            }
             journal.remove(index);
             self.save(&journal)?;
         }
         match unstage_error {
-            Some(error) => Err(error),
+            Some(error) => {
+                if can_defer && let Some(link) = link
+                    && let Err(report) = self.defer_unstage(&mut journal, uid, link).await
+                {
+                    eprintln!("node-agent: CSI stage handoff {uid}: {report:#}");
+                }
+                Err(error)
+            }
             None => Ok(()),
         }
     }
 
-    pub async fn orphans(&self, known: &HashSet<String>, active: impl Fn(&str) -> bool + Send) {
+    pub async fn orphans(&self, known: &HashSet<String>, active: impl Fn(&str) -> bool + Send, link: Option<&super::Link>) {
         let Ok(journal) = self.load() else { return };
         let orphans: HashSet<_> = journal
             .into_iter()
@@ -694,7 +758,7 @@ impl NodeVolumes {
             if active(&uid) {
                 continue;
             }
-            if let Err(error) = self.unpublish(&uid).await {
+            if let Err(error) = self.unpublish(&uid, link, false).await {
                 eprintln!("node-agent: CSI orphan cleanup {uid}: {error:#}");
             }
         }
@@ -992,6 +1056,7 @@ mod tests {
                 unpublished: false,
                 block_pv: None,
                 pv_uid: None,
+                deferred_pv: None,
                 inline: false,
             }])
             .unwrap();

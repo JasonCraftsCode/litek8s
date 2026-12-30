@@ -1013,6 +1013,7 @@ mod tests {
             unpublished: false,
             block_pv: None,
             pv_uid: Some("pv-uid".into()),
+            deferred_pv: None,
             inline: false,
         };
         let mut other = super::super::Mount { pod: "other".into(),
