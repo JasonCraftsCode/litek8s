@@ -69,6 +69,7 @@ enum Outcome {
     InProgress,
     Complete,
     Infeasible(u32),
+    Failed(u32),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -134,6 +135,7 @@ fn target(claim: &Value, pv: &Value) -> Option<Goal> {
 enum NodeExpandFailure {
     InUse,
     Infeasible(u32),
+    Final(u32),
     Retry,
 }
 
@@ -141,6 +143,9 @@ fn classify_node_expand(code: u32, recovery: bool) -> NodeExpandFailure {
     match code {
         FAILED_PRECONDITION => NodeExpandFailure::InUse,
         3 | 5 | 11 if recovery => NodeExpandFailure::Infeasible(code),
+        // CSI final errors rule out a still-running operation. Cancellation,
+        // timeout, resource exhaustion, abort and unavailability do not.
+        2 | 6 | 7 | 12 | 13 | 15 | 16 if recovery => NodeExpandFailure::Final(code),
         _ => NodeExpandFailure::Retry,
     }
 }
@@ -201,8 +206,25 @@ fn handle_request(
                 status["allocatedResourceStatuses"]["storage"] = json!(IN_PROGRESS);
             }
             Outcome::Complete => finish(&mut status, &goal.capacity),
-            Outcome::Infeasible(code @ (3 | 5 | 11)) if recovery => {
-                status["allocatedResourceStatuses"]["storage"] = json!("NodeResizeInfeasible");
+            Outcome::Infeasible(code) | Outcome::Failed(code) if recovery => {
+                let previous_error = util::condition_true(&claim, "NodeResizeError");
+                let infeasible = match (report.outcome, classify_node_expand(code, recovery)) {
+                    (Outcome::Infeasible(_), NodeExpandFailure::Infeasible(_)) => true,
+                    (Outcome::Failed(_), NodeExpandFailure::Final(_)) if s(&claim, RESIZE_STATUS) == IN_PROGRESS => {
+                        // A final error alone doesn't make this size infeasible.
+                        // If the request changed and the old target failed again,
+                        // let the resizer decide whether it can lower the allocation.
+                        previous_error && claim.pointer("/spec/resources/requests/storage")
+                            .and_then(|size| quantity::cmp_exact(size, &goal.capacity))
+                            .is_some_and(|order| !order.is_eq())
+                    }
+                    _ => return Ok(absent),
+                };
+                if infeasible {
+                    status["allocatedResourceStatuses"]["storage"] = json!("NodeResizeInfeasible");
+                } else if previous_error {
+                    return Ok(json!(true));
+                }
                 let mut conditions = util::conditions_of(&claim);
                 conditions.retain(|c| c["type"] != "NodeResizeError");
                 conditions.push(json!({
@@ -512,6 +534,7 @@ impl NodeVolumes {
                         return Ok(Attempt::Settled);
                     }
                     NodeExpandFailure::Infeasible(code) => Outcome::Infeasible(code),
+                    NodeExpandFailure::Final(code) => Outcome::Failed(code),
                     NodeExpandFailure::Retry => return Err(error),
                 }
             }
@@ -526,7 +549,7 @@ impl NodeVolumes {
                     "FileSystemResizeSuccessful",
                     format!("Expanded the filesystem for PVC {}", request.consumer.claim),
                 ),
-                Outcome::Infeasible(code) => (
+                Outcome::Infeasible(code) | Outcome::Failed(code) => (
                     "Warning",
                     "FileSystemResizeFailed",
                     format!(
@@ -546,7 +569,7 @@ impl NodeVolumes {
                     message,
                 )
                 .await;
-            Ok(Attempt::Settled)
+            Ok(if matches!(outcome, Outcome::Failed(_)) { Attempt::Refresh } else { Attempt::Settled })
         } else {
             Ok(Attempt::Refresh)
         }
@@ -802,6 +825,59 @@ mod tests {
     }
 
     #[test]
+    fn csi_expand_final_error_hands_a_changed_request_back_to_the_resizer() -> Result<()> {
+        let (api, pod) = setup()?;
+        let uid = util::uid(&pod);
+        let request = |report| {
+            let query = json!({
+                "consumer": {"pod": "writer", "uid": uid, "claim": "data"},
+                "report": report,
+            });
+            handle(&api, "node-a", "default", &query.to_string(), &Default::default())
+        };
+        let mut pvc = claim(&api);
+        pvc["spec"]["resources"]["requests"]["storage"] = json!("9Gi");
+        api.update_object("", "persistentvolumeclaims", pvc)?;
+        let mut pv = disk(&api);
+        pv["spec"]["capacity"]["storage"] = json!("9Gi");
+        api.update_object("", "persistentvolumes", pv)?;
+        let mut pvc = claim(&api);
+        pvc["status"]["allocatedResources"] = json!({"storage": "9Gi"});
+        pvc["status"]["allocatedResourceStatuses"] = json!({"storage": IN_PROGRESS});
+        api.update_status("", "persistentvolumeclaims", pvc)?;
+        let plan = request(Value::Null).unwrap();
+        let failed = |code| request(json!({"resize": plan["resize"], "outcome": {"failed": code}}));
+        assert_eq!(failed(7), Some(json!(true)));
+        assert!(util::condition_true(&claim(&api), "NodeResizeError"));
+        assert_eq!(failed(7), Some(json!(true)));
+        assert_eq!(s(&claim(&api), RESIZE_STATUS), IN_PROGRESS);
+
+        let mut pvc = claim(&api);
+        pvc["spec"]["resources"]["requests"]["storage"] = json!("5Gi");
+        api.update_object("", "persistentvolumeclaims", pvc)?;
+        assert_eq!(failed(14), Some(json!(false)));
+        assert_eq!(s(&claim(&api), RESIZE_STATUS), IN_PROGRESS);
+        assert_eq!(failed(7), Some(json!(true)));
+        let mut pvc = claim(&api);
+        assert_eq!(s(&pvc, RESIZE_STATUS), "NodeResizeInfeasible");
+        assert_eq!(s(&pvc, ALLOCATED), "9Gi");
+        assert_eq!(s(&pvc, CLAIM_SIZE), "64Mi");
+        assert_eq!(request(Value::Null), Some(Value::Null));
+
+        // Only the external resizer can authorize a smaller target.
+        pvc["status"]["allocatedResources"]["storage"] = json!("5Gi");
+        pvc["status"]["allocatedResourceStatuses"]["storage"] = json!(PENDING);
+        api.update_status("", "persistentvolumeclaims", pvc)?;
+        assert_eq!(failed(7), Some(json!(false)));
+        let next = request(Value::Null).unwrap();
+        assert_eq!(next["resize"]["capacity"], "5Gi");
+        assert_eq!(request(json!({"resize": next["resize"], "outcome": "complete"})), Some(json!(true)));
+        assert_eq!(s(&claim(&api), CLAIM_SIZE), "5Gi");
+        assert!(!util::condition_true(&claim(&api), "NodeResizeError"));
+        Ok(())
+    }
+
+    #[test]
     fn csi_expand_legacy_and_recovery_targets() {
         let mut pv = json!({"spec": {"capacity": {"storage": "128Mi"}}});
         let mut claim = json!({"status": {
@@ -920,7 +996,11 @@ mod tests {
         assert!(matches!(classify_node_expand(FAILED_PRECONDITION, false), NodeExpandFailure::InUse));
         assert!(matches!(classify_node_expand(3, true), NodeExpandFailure::Infeasible(3)));
         assert!(matches!(classify_node_expand(3, false), NodeExpandFailure::Retry));
-        assert!(matches!(classify_node_expand(14, true), NodeExpandFailure::Retry));
+        assert!(matches!(classify_node_expand(7, true), NodeExpandFailure::Final(7)));
+        assert!(matches!(classify_node_expand(7, false), NodeExpandFailure::Retry));
+        for code in [1, 4, 8, 10, 14] {
+            assert!(matches!(classify_node_expand(code, true), NodeExpandFailure::Retry));
+        }
 
         let dir = tempfile::tempdir().unwrap();
         let volumes = NodeVolumes::new(dir.path());
