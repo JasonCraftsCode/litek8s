@@ -106,6 +106,9 @@ impl Publication {
                 mount_device(&table, id)? == mount_device(&table, self.mount)?,
                 "NFS subPath mount changed"
             );
+            let intent: Intent = serde_json::from_slice(&fs::read(dir.join("intent.json"))?)?;
+            intent.check_mount(&table, self.mount)?;
+            intent.check_target(&table, id, true)?;
         }
         let source = self.target.clone();
         let path = PathBuf::from(relative);
@@ -592,7 +595,13 @@ async fn native_nfs_publication_lifecycle() -> Result<()> {
                 .is_err()
         );
         fs::remove_file(link)?;
-        fs::remove_dir(rw.target.join(nested))?;
+        // Model a restart after the exported subdirectory was replaced.
+        // A bind may still exist even when getattr on it returns ESTALE.
+        fs::remove_dir(rw.target.join(&nested))?;
+        fs::write(rw.target.join(&nested), b"replacement")?;
+        let replacement = rw.pin("writer", 0, &nested).await?;
+        assert_eq!(fs::read(replacement)?, b"replacement");
+        fs::remove_file(rw.target.join(nested))?;
         let (handle, _) = file.keep()?;
         drop(handle);
         super::remove_pod_dir(&writer, false, true)?;

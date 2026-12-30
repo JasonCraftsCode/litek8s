@@ -454,9 +454,16 @@ fn bind_subpath(source: &File, target: &Path, root_mount: u64) -> Result<()> {
     );
     let mounts = fs::read(MOUNTINFO)?;
     if is_mounted(&mounts, target) {
-        let current = fs::metadata(target)?;
-        if (current.dev(), current.ino()) == (metadata.dev(), metadata.ino()) {
-            return Ok(());
+        match fs::metadata(target) {
+            Ok(current) if (current.dev(), current.ino()) == (metadata.dev(), metadata.ino()) => {
+                return Ok(());
+            }
+            Ok(_) => {}
+            // A remote file handle can expire while the bind remains in
+            // mountinfo. Replace that slot just like a changed inode. Never
+            // treat a timeout or permission error as permission to unmount.
+            Err(error) if error.raw_os_error() == Some(libc::ESTALE) => {}
+            Err(error) => return Err(error.into()),
         }
         unmount(target)?;
     }
