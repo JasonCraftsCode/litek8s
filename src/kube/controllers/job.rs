@@ -54,6 +54,26 @@ fn finished(job: &Value) -> bool {
     util::condition_true(job, "Complete") || util::condition_true(job, "Failed")
 }
 
+// For OnFailure, retries can all happen inside a single Pod. The restart
+// threshold is inclusive, unlike the separate failed Pod count.
+fn restart_limit_reached(job: &Value, pods: &[Value], limit: i64) -> bool {
+    if s(job, "/spec/template/spec/restartPolicy") != "OnFailure" {
+        return false;
+    }
+    let mut remaining = limit.max(1);
+    for pod in pods.iter().filter(|p| matches!(util::phase(p), "Pending" | "Running")) {
+        for field in ["initContainerStatuses", "containerStatuses"] {
+            for container in pod["status"][field].as_array().into_iter().flatten() {
+                remaining -= i(container, "/restartCount").unwrap_or(0).max(0);
+                if remaining <= 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn pod_index(pod: &Value) -> Option<i64> {
     pod.pointer("/metadata/annotations")
         .and_then(|a| a.get(INDEX_ANNOTATION))
@@ -213,7 +233,10 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
     });
     let mut requeue = None;
 
-    if complete {
+    let backoff_target = util::condition(&job, "FailureTarget")
+        .is_some_and(|c| c["status"] == "True" && c["reason"] == "BackoffLimitExceeded");
+    let exhausted = backoff_target || restart_limit_reached(&job, &pods, backoff_limit);
+    if complete && !exhausted {
         for pod in &active {
             let _ = api.delete_named("", "pods", ns, &util::name(pod));
         }
@@ -227,13 +250,10 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
         status["completionTime"] = json!(util::rfc3339(now));
         status["active"] = json!(0);
         status["ready"] = json!(0);
-    } else if fail_job.is_some() || (per_index_limit.is_none() && failed > backoff_limit) || deadline_exceeded || failed_by_indexes {
-        for pod in &active {
-            let _ = api.delete_named("", "pods", ns, &util::name(pod));
-        }
+    } else if exhausted || fail_job.is_some() || (per_index_limit.is_none() && failed > backoff_limit) || deadline_exceeded || failed_by_indexes {
         let (reason, message) = if let Some(msg) = &fail_job {
             ("PodFailurePolicy", msg.as_str())
-        } else if deadline_exceeded {
+        } else if deadline_exceeded && !exhausted {
             ("DeadlineExceeded", "Job was active longer than specified deadline")
         } else if too_many_failed_indexes {
             ("MaxFailedIndexesExceeded", "Job has exceeded the specified maximal number of failed indexes")
@@ -243,7 +263,23 @@ pub(crate) fn reconcile(api: &ApiState, ns: &str, name: &str) -> Result<Requeue,
             ("BackoffLimitExceeded", "Job has reached the specified backoff limit")
         };
         util::set_condition(&mut conditions, "FailureTarget", "True", reason, message);
-        util::set_condition(&mut conditions, "Failed", "True", reason, message);
+        if exhausted && !backoff_target {
+            // Persist the decision before deleting the only evidence of the
+            // restarts. A retry must not start another Pod with a fresh count.
+            job["status"]["conditions"] = json!(conditions);
+            job = api.update_status("batch", "jobs", job)?;
+        }
+        for pod in &active {
+            match api.delete_current("", "pods", pod) {
+                Err(e) if !e.is_not_found() => return Err(e),
+                _ => {}
+            }
+        }
+        if exhausted && (!active.is_empty() || !terminating.is_empty()) {
+            requeue = Some(Duration::from_secs(1));
+        } else {
+            util::set_condition(&mut conditions, "Failed", "True", reason, message);
+        }
         status["active"] = json!(0);
         status["ready"] = json!(0);
     } else if suspended {
@@ -507,7 +543,9 @@ mod tests {
 
     fn create_job(api: &ApiState, spec: Value) -> Value {
         let mut spec = spec;
-        spec["template"] = json!({"spec": {"restartPolicy": "Never", "containers": [{"name": "main", "image": "busybox"}]}});
+        if spec["template"].is_null() {
+            spec["template"] = json!({"spec": {"restartPolicy": "Never", "containers": [{"name": "main", "image": "busybox"}]}});
+        }
         let job = json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": "pi"}, "spec": spec});
         api.create_object("batch", "jobs", Some("default"), job).unwrap()
     }
@@ -771,6 +809,58 @@ mod tests {
         assert!(util::condition_true(&job(&api), "Complete"));
         assert!(active_pods(&api).is_empty());
         assert_eq!(job(&api)["status"]["succeeded"], 2);
+    }
+
+    #[test]
+    fn on_failure_restarts_exhaust_backoff_across_active_pods() {
+        for limit in [0, 1, 3] {
+            let api = api();
+            create_job(&api, json!({"backoffLimit": limit, "parallelism": 2, "completions": 2,
+                "template": {"spec": {"restartPolicy": "OnFailure",
+                    "initContainers": [{"name": "setup", "image": "busybox"}],
+                    "containers": [{"name": "main", "image": "busybox"}]}}
+            }));
+            reconcile_job(&api);
+            let pods = active_pods(&api);
+            assert_eq!(pods.len(), 2);
+            util::write_status(&api, "", "pods", &pods[0], json!({
+                "phase": "Pending", "initContainerStatuses": [{"name": "setup", "restartCount": (limit - 1).max(0)}]
+            })).unwrap();
+            reconcile_job(&api);
+            assert!(!util::condition_true(&job(&api), "FailureTarget"));
+            util::write_status(&api, "", "pods", &pods[1], json!({
+                "phase": "Running", "containerStatuses": [{"name": "main", "restartCount": 1}]
+            })).unwrap();
+            reconcile_job(&api);
+            assert_eq!(condition_of(&job(&api), "FailureTarget"), Some(("True".into(), "BackoffLimitExceeded".into())));
+            assert!(!util::condition_true(&job(&api), "Failed"));
+            assert!(active_pods(&api).is_empty());
+            reconcile_job(&api);
+            assert_eq!(condition_of(&job(&api), "Failed"), Some(("True".into(), "BackoffLimitExceeded".into())));
+            assert!(active_pods(&api).is_empty());
+        }
+    }
+
+    #[test]
+    fn completed_pod_restarts_do_not_exhaust_job_backoff() {
+        let job = json!({"spec": {"template": {"spec": {"restartPolicy": "OnFailure"}}}});
+        let pods = ["Succeeded", "Failed"].map(|phase| json!({"status": {
+            "phase": phase, "containerStatuses": [{"restartCount": 3}]
+        }}));
+        assert!(!restart_limit_reached(&job, &pods, 1));
+    }
+
+    #[test]
+    fn never_jobs_ignore_container_restarts() {
+        let api = api();
+        create_job(&api, json!({"backoffLimit": 1}));
+        reconcile_job(&api);
+        util::write_status(&api, "", "pods", &active_pods(&api)[0], json!({
+            "phase": "Running", "containerStatuses": [{"name": "main", "restartCount": 2}]
+        })).unwrap();
+        reconcile_job(&api);
+        assert_eq!(active_pods(&api).len(), 1);
+        assert!(!util::condition_true(&job(&api), "FailureTarget"));
     }
 
     #[test]
