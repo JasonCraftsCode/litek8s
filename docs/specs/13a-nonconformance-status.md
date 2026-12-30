@@ -4997,6 +4997,41 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | Preflight 500 cedd528a | `/var/tmp/lk-cedd500.8wCECoKP/CONTENTS.sha256` | `2a5399695394fecf93ed036a38afe2d14171dce6b57c96ffa44445b2e3e1b4d2` |
 | 500 cedd528a | `/var/tmp/lk-func500.v9RxC50k/CONTENTS.sha256` | `d9c2af475dda41d0df31f9b360368fbe13f6fdf567cbb1b7e555d9d827d34c16` |
 
+## 2026-12-30 · External NodePort lifecycle
+
+Three disposable Fedora nodes ran litek8s `cedd528a` with exclusive
+external Service routing and kube-proxy v1.33.13 in iptables mode.
+The unmodified v1.37.3 suite selected 303, 308 and 448 with seed
+137003 and one worker. No tests skipped.
+
+| Profile | IDs | Live result | Driver / checker |
+| --- | --- | --- | --- |
+| E-proxy | 303, 308, 448 | 303 failed. 308 and 448 passed their assertions. | 1 / 1 |
+
+- **303.** Service, EndpointSlice and DNAT changed to port 9090.
+  The client kept receiving replies from 8080 and none from 9090.
+  A UDP client reusing its source port can keep reaching the old port.
+  The [v1.33.13 cleanup](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/proxy/conntrack/cleanup.go#L108-L144)
+  compares only the reply IP for NodePorts. The
+  [v1.37.3 cleanup](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/proxy/conntrack/cleanup.go#L112-L154)
+  also checks the port. Compare these versions on the same litek8s build.
+  Both use netlink. The missing guest conntrack CLI limits observation.
+- **308.** The same client switched from `pod-server-1` to `pod-server-2`
+  when the backend changed.
+- **448.** The terminating local endpoint remained serving and handled
+  ten hostname requests. Keep this external routing result separate from
+  bundled S11 peer access.
+
+Ginkgo, summary and strict JUnit checks also exited 1. Drain, fixture
+checks and teardown exited 0. Proxy cleanup encountered missing `ipset`
+on lk1. Destruction of the guests and release of resources were verified.
+Install `ipset` in advance on all three nodes for the repeat. No pass
+credit from this mixed run.
+
+Private Fedora manifest `/var/tmp/lk-eproxy.JkTHAn31/CONTENTS.sha256`
+covers 313 entries. SHA-256
+`ad2dd284fe9e3ebb5483ce0889ed50df8cdec6902d47d676a412802e40a7a026`.
+
 ### Checkpoint
 
 **1,324 litek8s candidates, 1,219 active reviews, 178 exclusions awaiting confirmation and 23 unverified B18 cases.**

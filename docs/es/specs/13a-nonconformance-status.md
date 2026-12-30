@@ -5330,6 +5330,43 @@ El SHA-256 del proceso auxiliar independiente fue
 | Comprobación previa 500 cedd528a | `/var/tmp/lk-cedd500.8wCECoKP/CONTENTS.sha256` | `2a5399695394fecf93ed036a38afe2d14171dce6b57c96ffa44445b2e3e1b4d2` |
 | 500 cedd528a | `/var/tmp/lk-func500.v9RxC50k/CONTENTS.sha256` | `d9c2af475dda41d0df31f9b360368fbe13f6fdf567cbb1b7e555d9d827d34c16` |
 
+## 2026-12-30 · Ciclo de vida de NodePort externo
+
+Tres nodos desechables de Fedora ejecutaron litek8s `cedd528a` con
+enrutamiento exclusivo de Services mediante kube-proxy v1.33.13 en modo
+iptables. La suite v1.37.3 sin modificar seleccionó 303, 308 y 448 con
+la semilla 137003 y un ejecutor. No hubo omisiones.
+
+| Perfil | ID | Resultado real | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| E-proxy | 303, 308, 448 | Falló 303. Pasaron las aserciones de 308 y 448. | 1 / 1 |
+
+- **303.** Service, EndpointSlice y DNAT cambiaron al puerto 9090. El
+  cliente siguió recibiendo respuestas desde 8080 y ninguna desde 9090.
+  Un cliente UDP que reutiliza su puerto de origen puede seguir llegando
+  al puerto anterior. La [limpieza de v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/proxy/conntrack/cleanup.go#L108-L144)
+  solo compara la IP de respuesta de NodePort. La
+  [limpieza de v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/pkg/proxy/conntrack/cleanup.go#L112-L154)
+  también comprueba el puerto. Comparar ambas versiones con la misma
+  compilación de litek8s. Ambas usan netlink. La falta de la herramienta
+  conntrack en el invitado limita la observación.
+- **308.** El mismo cliente pasó de `pod-server-1` a `pod-server-2`
+  cuando cambió el servidor.
+- **448.** El destino local en terminación siguió atendiendo y recibió
+  diez solicitudes de nombre de host. Separar el enrutamiento externo del
+  acceso entre nodos de S11 con el proxy integrado.
+
+Ginkgo, el resumen y la validación estricta de JUnit también devolvieron
+1. El vaciado, las comprobaciones del entorno y el desmontaje devolvieron
+0. Faltaba `ipset` en lk1 durante la limpieza del proxy. Se verificaron la
+destrucción de los invitados y la liberación de recursos. Instalar
+`ipset` en los tres nodos antes de repetir. No se acreditan éxitos de
+esta ejecución mixta.
+
+El manifiesto privado de Fedora `/var/tmp/lk-eproxy.JkTHAn31/CONTENTS.sha256`
+cubre 313 entradas. SHA-256
+`ad2dd284fe9e3ebb5483ce0889ed50df8cdec6902d47d676a412802e40a7a026`.
+
 ### Punto de control
 
 **1.324 candidatos de litek8s, 1.219 revisiones activas, 178 exclusiones pendientes de confirmación y 23 casos B18 sin verificar.**
