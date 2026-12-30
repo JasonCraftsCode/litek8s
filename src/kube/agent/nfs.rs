@@ -68,6 +68,37 @@ fn mkdir(parent: &File, name: &std::ffi::OsStr, mode: libc::mode_t) -> std::io::
     Ok(())
 }
 
+// The server can recycle an inode number before the client's attribute
+// cache expires. Force a getattr on the existing bind before comparing
+// inode numbers. Only replace a verified stale slot, never a busy mount.
+fn refresh_slot(target: &Path, id: u64) -> Result<()> {
+    let path = CString::new(target.as_os_str().as_encoded_bytes())?;
+    // SAFETY: statx accepts a zeroed result buffer and a NUL-terminated path.
+    let mut info: libc::statx = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_statx,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW | libc::AT_STATX_FORCE_SYNC,
+            libc::STATX_BASIC_STATS,
+            &raw mut info,
+        )
+    };
+    if rc != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESTALE) {
+            return Err(error).context("refresh NFS subPath");
+        }
+        ensure!(
+            mounted_at(&mount_table()?, target)? == Some(id),
+            "NFS bind changed"
+        );
+        mount_slot::unmount(target)?;
+    }
+    Ok(())
+}
+
 impl Publication {
     // Containerd needs a stable host path. Give it a bind of the opened
     // inode, never the manifest's relative path. Hard NFS lookups can stall
@@ -89,7 +120,8 @@ impl Publication {
         checked_dir(dir, &slots)?;
         let target = slots.join(index.to_string());
         let table = mount_table()?;
-        if let Some(id) = mounted_at(&table, &target)? {
+        let existing = mounted_at(&table, &target)?;
+        if let Some(id) = existing {
             ensure!(
                 mount_device(&table, id)? == mount_device(&table, self.mount)?,
                 "NFS subPath mount changed"
@@ -106,7 +138,12 @@ impl Publication {
         std::thread::Builder::new()
             .name("nfs-subpath".into())
             .spawn(move || {
-                let result = mount_slot::pin_subpath(&source, &path, &target, read_only, mkdir);
+                let result = existing
+                    .map(|id| refresh_slot(&target, id))
+                    .transpose()
+                    .and_then(|_| {
+                        mount_slot::pin_subpath(&source, &path, &target, read_only, mkdir)
+                    });
                 drop(lock);
                 drop(permit);
                 let _ = tx.send(result.map(|()| target));
@@ -567,8 +604,10 @@ async fn native_nfs_publication_lifecycle() -> Result<()> {
         );
         let relative = leaf.to_str().unwrap();
         let slot = ro.pin("reader", 0, relative).await?;
+        let pinned = mounted_at(&mount_table()?, &slot)?.context("missing file bind")?;
         assert_eq!(fs::read_to_string(&slot)?, version);
         assert_eq!(ro.pin("reader", 0, relative).await?, slot);
+        assert_eq!(mounted_at(&mount_table()?, &slot)?, Some(pinned));
         assert!(ro.pin("reader", 1, "../outside").await.is_err());
         assert!(ro.pin("reader", 1, "missing-on-read-only").await.is_err());
         let nested = format!("{relative}-dir");
@@ -583,6 +622,15 @@ async fn native_nfs_publication_lifecycle() -> Result<()> {
                 .is_err()
         );
         fs::remove_file(link)?;
+        // A replacement directory can have the same inode number but a
+        // different generation. A fresh container must see the new data.
+        let entry = rw.target.join(&nested);
+        fs::remove_dir(&entry)?;
+        fs::create_dir(&entry)?;
+        fs::write(entry.join("marker"), version)?;
+        let repinned = rw.pin("writer", 0, &nested).await?;
+        assert_eq!(fs::read_to_string(repinned.join("marker"))?, version);
+        fs::remove_file(entry.join("marker"))?;
         // Model a restart after the exported subdirectory was replaced.
         // A bind may still exist even when getattr on it returns ESTALE.
         fs::remove_dir(rw.target.join(&nested))?;
