@@ -230,6 +230,16 @@ class RegressionReview(unittest.TestCase):
         for i in (941, 944, 1051):
             self.assertIn(rows[i]["state"], ("open", "candidate"))
 
+    def test_dra_node_protocols_are_independent_of_the_claim_api(self):
+        rows = review.review()
+        for i, stable, beta in ((1047, True, True), (1048, True, False), (1049, False, True)):
+            requirement = rows[i]["requirement"]
+            self.assertEqual("v1.DRAPlugin" in requirement, stable)
+            self.assertEqual("v1beta1.DRAPlugin" in requirement, beta)
+            self.assertIn("four external claims", requirement)
+        self.assertIn("resource.k8s.io/v1beta1", rows[1051]["requirement"])
+        self.assertIn("external claim", rows[1020]["requirement"])
+
     def test_force_delete_preserves_failure_and_independent_cleanup_controls(self):
         rows = review.review()
         row = rows[1011]
