@@ -76,7 +76,7 @@ class RegressionReview(unittest.TestCase):
         nfs = [r for r in queue if r["area"] == "NFS"]
         self.assertEqual(len(nfs), 104)
         self.assertEqual(sum(r["priority"] == "P0" for r in nfs), 49)
-        self.assertEqual({str(r["id"]) for r in nfs}, set(active) - {"1011"})
+        self.assertEqual({str(r["id"]) for r in nfs if r["review_state"] == "active"}, set(active) - {"1011"})
         self.assertEqual({r["id"] for r in nfs if r["assessed"] == "failed"}, {1073, 1074, 1533})
         self.assertTrue({"2328", "2391", "2577"}.isdisjoint(confirmed))
         self.assertTrue({str(i) for i in range(2609, 2616)} <= confirmed.keys())
@@ -120,6 +120,37 @@ class RegressionReview(unittest.TestCase):
                 self.assertEqual(row["state"], row["prior_scope"])
                 self.assertFalse(row["pass_revision"])
                 self.assertTrue(row["evidence"] and row["reason"] and row["reopen"])
+
+    def test_native_nfs_replays_preserve_scope_and_distinct_attempts(self):
+        rows = review.review()
+        original = {r["id"] for r in review.revisit(review.read("revisit"), rows) if r["area"] == "NFS"}
+        cases = review.read("nfs")
+        self.assertEqual({int(c["id"]) for c in cases}, original)
+        self.assertEqual(len(cases), 104)
+        attempts = review.read("nfs-attempts")
+        self.assertEqual({int(a["id"]) for a in attempts} - original, {2328, 2391, 2577})
+        for a in attempts:
+            self.assertIn(a["outcome"], {"passed", "failed", "repeat", "skipped"})
+            if a["outcome"] in ("passed", "repeat"):
+                self.assertEqual((a["checker"], a["driver"]), ("0", "0"))
+                self.assertRegex(a["junit_sha256"], r"^[0-9a-f]{64}$")
+                self.assertRegex(a["build_sha256"], r"^[0-9a-f]{64}$")
+            if int(a["id"]) not in original:
+                self.assertEqual(a["outcome"], "repeat")
+        for c in cases:
+            i = int(c["id"])
+            records = [a for a in attempts if a["id"] == c["id"]]
+            passes = [a for a in records if a["outcome"] == "passed"]
+            self.assertEqual(len(records), int(c["attempts"]))
+            expected = ("passed" if passes else "failed" if any(a["outcome"] == "failed" for a in records)
+                        else "skipped" if records else "unrun")
+            self.assertEqual(c["outcome"], expected)
+            self.assertEqual(c["priority"], rows[i]["priority"])
+            self.assertEqual(c["pass_revision"], rows[i]["pass_revision"])
+            self.assertEqual([a["revision"] for a in passes], [c["pass_revision"]] if c["pass_revision"] else [])
+            self.assertEqual(rows[i]["state"], "candidate" if passes else "capability")
+            if passes:
+                self.assertEqual(c["fixture"], rows[i]["pass_config"])
 
     def test_windows_guard_includes_the_hybrid_linux_client(self):
         queue = review.revisit(review.read("revisit"), review.review())
@@ -270,7 +301,7 @@ class RegressionReview(unittest.TestCase):
         for i in (1961, 2007, 2330, 2378, 2445):
             self.assertEqual(rows[i]["state"], "pattern")
         for i in (1965, 2008, 2329, 2395, 2387, 2450):
-            self.assertEqual(rows[i]["state"], "capability")
+            self.assertEqual(rows[i]["state"], "candidate" if i in (2329, 2395) else "capability")
             self.assertEqual(rows[i]["assessed"], "incompatible")
             self.assertIn("drivers/in_tree.go", rows[i]["evidence"])
         self.assertEqual(rows[1965]["ci_unspecified"], 159)
@@ -284,7 +315,7 @@ class RegressionReview(unittest.TestCase):
     def test_native_publication_and_stale_binds_have_specific_guards(self):
         rows = review.review()
         for i in (2564, 2566, 2574, 2575, 2578, 2580, 2584):
-            self.assertEqual(rows[i]["state"], "capability")
+            self.assertEqual(rows[i]["state"], "candidate")
             self.assertIn("NFS", rows[i]["reason"])
         for i in (1875, 2072, 2296):
             self.assertEqual(rows[i]["state"], "fixture")
@@ -414,7 +445,7 @@ class RegressionReview(unittest.TestCase):
     def test_fixture_limits_preserve_the_original_failure_and_controls(self):
         rows = review.review()
         for i, detail in ((433, "ServiceCIDR"), (1533, "NFS")):
-            self.assertEqual(rows[i]["state"], "capability")
+            self.assertEqual(rows[i]["state"], "candidate" if i == 1533 else "capability")
             self.assertIn(detail, rows[i]["reason"])
             self.assertEqual(rows[i]["assessed"], "failed")
         self.assertEqual(rows[439]["assessed"], "failed")

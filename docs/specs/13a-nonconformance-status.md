@@ -6506,27 +6506,107 @@ runner output, audit extracts, status reads, trace, fixture sources and
 checksums. SHA-256
 `09056650d2a9848c7ed251ea36a823ab5a0daff864478eca860ce4300a89928c`.
 
+### Native NFS client verification
+
+The [NFS inventory](../../compat/nonconformance-nfs-v1.37.3.csv) reopens
+the 104 original IDs, including 49 P0s. None of the earlier failures
+was P0. The three failures were 1533 (P1) and 1073–1074 (P2).
+The other 101 originally lacked a compatible setup. Keep the old CI
+sample, binding controls and exclusion reasons. A successful replay
+moves its original reason and source to the replay table. The
+[attempt log](../../compat/nonconformance-nfs-attempts-v1.37.3.csv)
+records each result, worker digest, JUnit hash and both exit codes.
+
+**Linux arm64, 2026-12-30.** 34 distinct passes (9 P0), three failures
+and 67 unrun. No selected skip. There were 45 case executions in 18
+driver runs. Six failed executions include the earlier attempts at 1533
+and 2576 and both 2359 attempts. Five successful repeats add no credit.
+
+| Fixture | Newly verified on `97a4afd5` | Assertion and backing |
+| --- | --- | --- |
+| E98 | 1533 | Stock external provisioner, 1500Mi Filesystem PV, binding, release and external deletion. No consumer. |
+| E99 | 2329, 2332, 2357, 2375, 2376, 2379, 2380, 2381, 2383, 2384 | NFS v3. Two PVs on one export, writer and replacement reader with mount options, file sizes and checksums, immediate and delayed generic ephemeral claims. |
+| E100 | 2392, 2395, 2420, 2438, 2439, 2442, 2443, 2444, 2446, 2447 | Same assertions with the nfs driver and TCP vers=4.0. |
+| E101 | 2574–2576, 2578–2584 | Stock server on /exports, v3. Transition timestamps, writing with supplemental group 777, prebinding in both directions, repeated PVC references and unequal PV and PVC counts. |
+| E102 | 2564–2566 | Same server. Private SSH and local provider stopped the real worker three times. Verified 64-byte readback, graceful and force deletion while stopped and disappearance of the UID mounts. |
+
+The matching v1.37.3 binary ran unmodified with seed 137003 and one
+Ginkgo worker via the Spec 13 driver. Each run used a fresh driver VM.
+Three disposable Ubuntu arm64 guests on each private QEMU/HVF LAN used
+one vCPU, 512 MiB and separate 8 GiB system and data disks. E98–E100
+used containerd 2.1.6. E101–E102 used crun 1.14.1. For local-provider
+runs the driver generated a guest-only SSH key and used a service alias
+to the independent agent on each worker. No API process was restarted
+by the tests. Follow the [registration instructions](../runtime-integrations.md#native-nfs-on-linux).
+Watch the actual server Pod IP and PV UID, install the exact grant on
+eligible nodes and compare the export, flags, version and Pod UID to
+mountinfo. Check selection, JUnit, both exits, reclaim and empty mount
+and resource inventories before destroying the fixture.
+
+* On the interim crun build, 2359 could not export the backing directory.
+  Ganesha reported operation not permitted obtaining a file handle.
+  Containerd on `f34ad272` provisioned and bound it, but the injector
+  requested an SELinux label on a worker without SELinux. Keep the
+  existing syscall and label requirements. The first failed fixture
+  retained a StorageClass until destruction.
+* On `f34ad272`, 1533 found a nil PV mode. Its failed cleanup left a
+  released PV for operator cleanup. The rerun verified deletion by the
+  provisioner. The original 2576 writer mounted v3 but lacked group 777.
+  Its replacement passed with the PV group. 2328, 2391 and 2577 repeated
+  their old controls. 2576 and 2395 passed again on `45109dc1`.
+* Both inline clients in 1073 and 1074 reached the real mount. After
+  stopping nfsd, both failed at kubelet.go:424 because deletion succeeded.
+  The tests require an error and a lingering mount before recovery.
+  The worker detaches its own target after container removal. Both UID
+  mounts disappeared. The later checks also assume NodeExternalIP and
+  a kubelet-specific mount layout. Keep these cases open.
+
+**Local controls only.** A dedicated guest exported /srv/nfsytj with
+root squashing to two worker addresses only. Verified cross-worker writes
+and reads over each version, Pod replacement, read-only denial, unchanged
+mount IDs after agent restart, PVC protection, Retain, cancellation and
+recovery during outage with an unrelated Pod running. On `710b4ee3`
+the private Linux fixture pinned files and directories, rejected escaping
+subPaths and removed stale binds after deletion. Containerd on `caab29b6`
+read both protocols across nodes through subPaths. On `45109dc1` crun
+retained nosuid, nodev and noexec on both the writable v4.0 subPath and
+read-only root. CRI cannot promise those explicit bind restrictions.
+All Mac-run guest disks, networks, SSH keys and kubeconfigs were removed.
+
+| Linux arm64 | SHA-256 |
+| --- | --- |
+| v1.37.3 test archive | `cf465aeedf7385879e94e57f512d08502ec4f51d6b41fe8e60502382517eb8da` |
+| kubectl | `da160b41491cc5c5e575d78bb665810fb900f70fad666d834094b24ec56d304f` |
+| Ubuntu E98–E101 | `50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e` |
+| Ubuntu E102, 1073–1074 | `ea34206e23c020547e9545654f3ac9369bfd6e02b5d29e0686b143a14cbe73a7` |
+| nfs-provisioner (containerd) | `c825f3d5e28bde099bd7a3daace28772d412c9157ad47fa752a9ad0baafc118d` |
+| nfs-provisioner (crun) | `ebc36365e98a5836752b49660918eb130f59e91e1809905870da5718b63bd718` |
+| volume/nfs (crun) | `82e749540d1ab6923c8f3f5f2d28412981f6aec36d0870b764043da199b65af2` |
+| busybox (containerd) | `690925c6f3493b235eb590113f8c481564dcd4f1962cf7d5b321f185980721ef` |
+| busybox (crun) | `ab06da67222b483428ae6f6c48ba213a76b09f988e9544a8c07cbb766e87fa03` |
+
 ### Checkpoint
 
-**1,548 litek8s candidates, 1 active review, 0 exclusions awaiting confirmation and 0 unclassified cases.**
-Of 800 campaign passes, 113 overlap the 861 credited
+**1,582 litek8s candidates, 71 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
+Of 834 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 581 have new passes and 1,196 have scope decisions.
+1,777 cases, 615 have new passes and 1,162 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Original backlog | Cases |
 | --- | ---: |
-| New passes | 581 |
+| New passes | 615 |
 | Missing fixture or platform | 636 |
-| Unsupported capability | 251 |
+| Unsupported capability | 217 |
 | Excluded combination | 168 |
 | Optional feature disabled by default | 89 |
 | Missing component | 37 |
 | Legacy, unconditional skip or removed API | 15 |
 | **Total** | **1,777** |
 
-Of the 1,196 scope decisions, 1,195 remain confirmed. Only
-[1011](#device-cleanup-under-partial-failure) remains active pending an
+Of the 1,162 scope decisions, 1,091 remain confirmed. The active reviews cover
+70 NFS cases and
+[1011](#device-cleanup-under-partial-failure) pending an
 independent reservation that survives force-deletion.
 
 The earlier focused follow-up since `b8cc0401` added 17 candidates, one
@@ -6537,12 +6617,12 @@ all 159 cached reports. These checks do not certify the release build.
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,133 | 45 | 1,178 |
-| Extended | 415 | 23 | 438 |
-| Planned subtotal | 1,548 | 68 | 1,616 |
-| Review | 0 | 1,128 | 1,128 |
+| Extended | 449 | 23 | 472 |
+| Planned subtotal | 1,582 | 68 | 1,650 |
+| Review | 0 | 1,094 | 1,094 |
 
-Of 1,219 reopened cases, 201 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status).
+Of 1,219 reopened cases, 235 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 34 native NFS).
 One of 31 P0 failures remains under review. All 23 previously open B18
 cases have verified bundled passes on `300eaf6d`.
 
-**Next batch.** Keep 1011 failed pending independent device ownership. On the release build repeat 1192 and 1193 for earlier instability and 992 and 994 after the DRA cleanup changes.
+**Next batch.** Recheck open NFS groups on an enforcing worker with the actual protocol and server. Keep 1011 failed pending independent device ownership. On the release build repeat 1192 and 1193 for earlier instability and 992 and 994 after the DRA cleanup changes.

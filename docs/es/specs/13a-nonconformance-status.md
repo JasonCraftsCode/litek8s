@@ -6958,27 +6958,109 @@ extractos de auditoría, lecturas del estado, la traza, el código del
 entorno y las sumas de comprobación. SHA-256
 `09056650d2a9848c7ed251ea36a823ab5a0daff864478eca860ce4300a89928c`.
 
+### Verificación del cliente NFS nativo
+
+El [inventario NFS](../../../compat/nonconformance-nfs-v1.37.3.csv) reabre
+los 104 identificadores originales, entre ellos 49 P0. Ninguno de los
+tres fallos anteriores era P0. Fallaron 1533 (P1) y 1073–1074 (P2).
+Los otros 101 carecían de un entorno compatible. Se conservan la muestra
+de CI, los controles de enlace y los motivos de exclusión. Cuando un caso
+pasa, su motivo y fuente originales pasan a la tabla de repeticiones.
+El [registro de intentos](../../../compat/nonconformance-nfs-attempts-v1.37.3.csv)
+incluye los resultados, los hashes del binario y de JUnit y ambos códigos
+de salida.
+
+**Linux arm64, 2026-12-30.** 34 éxitos distintos (9 P0), tres fallos y
+67 sin ejecutar. Ningún caso seleccionado se omitió. Hubo 45 ejecuciones
+en 18 sesiones. Los seis intentos fallidos incluyen los primeros de
+1533 y 2576 y ambos de 2359. Cinco repeticiones correctas no suman casos.
+
+| Entorno | Nuevos éxitos en `97a4afd5` | Comprobación y almacenamiento |
+| --- | --- | --- |
+| E98 | 1533 | El aprovisionador externo original creó un PV Filesystem de 1500Mi, se enlazó y liberó, y el aprovisionador lo eliminó. Sin consumidor. |
+| E99 | 2329, 2332, 2357, 2375, 2376, 2379, 2380, 2381, 2383, 2384 | NFS v3. Dos PV sobre una exportación, escritura y lectura por otro Pod con opciones de montaje, tamaños y sumas de verificación, PVC efímeras genéricas de enlace inmediato y diferido. |
+| E100 | 2392, 2395, 2420, 2438, 2439, 2442, 2443, 2444, 2446, 2447 | Las mismas comprobaciones con el controlador nfs y TCP vers=4.0. |
+| E101 | 2574–2576, 2578–2584 | Servidor original en /exports, v3. Marcas de transición, escritura con grupo suplementario 777, enlace previo en ambos sentidos, referencias repetidas a una PVC y cantidades desiguales de PV y PVC. |
+| E102 | 2564–2566 | Mismo servidor. El proveedor local detuvo el agente real tres veces por SSH privado. Se verificaron la lectura de 64 bytes, el borrado normal y forzado durante la parada y la desaparición de los montajes por UID. |
+
+El binario v1.37.3 sin modificar se ejecutó con semilla 137003 y un proceso
+Ginkgo mediante el controlador de la especificación 13, con una máquina
+virtual nueva para cada ejecución. Cada red privada QEMU/HVF tenía tres
+invitados Ubuntu arm64 con una vCPU, 512 MiB y dos discos independientes
+de 8 GiB. E98–E100 usaron containerd 2.1.6 y E101–E102 crun 1.14.1.
+Para el proveedor local, el controlador generó una clave SSH exclusiva
+del invitado. Cada trabajador usó un alias de servicio del agente
+independiente. Las pruebas no reiniciaron la API. Consulta el
+[registro de exportaciones](../runtime-integrations.md#nfs-nativo-en-linux).
+Observa la IP del servidor y el UID del PV, instala el permiso exacto en
+los nodos aptos y contrasta la exportación, las opciones, la versión y el
+UID del Pod con mountinfo. Comprueba la selección, JUnit, ambos códigos de
+salida, la recuperación y los inventarios vacíos antes de destruir el entorno.
+
+* En la compilación provisional con crun, Ganesha no pudo obtener el
+  identificador de archivo para exportar el directorio en 2359. Con
+  containerd en `f34ad272` el volumen se creó y enlazó, pero el inyector
+  solicitó una etiqueta SELinux en un nodo sin SELinux. Se mantienen
+  los requisitos de llamadas al sistema y etiquetas. El primer entorno
+  conservó una StorageClass hasta su destrucción.
+* En `f34ad272`, 1533 detectó un modo de PV nulo. La limpieza dejó un
+  PV liberado para su retirada manual. La repetición confirmó el borrado
+  por el aprovisionador. El primer escritor de 2576 montó v3 pero faltaba
+  el grupo 777. Pasó con el grupo del PV. Se repitieron los controles
+  2328, 2391 y 2577. 2576 y 2395 volvieron a pasar en `45109dc1`.
+* Los clientes en línea de 1073 y 1074 montaron la exportación real.
+  Tras detener nfsd, ambos fallaron en kubelet.go:424 porque el borrado
+  tuvo éxito. Se exige un error y que el montaje persista hasta la
+  recuperación. El agente desmonta su destino tras retirar el contenedor.
+  Desaparecieron ambos montajes. Las comprobaciones siguientes también
+  requieren NodeExternalIP y rutas específicas de kubelet. Siguen abiertos.
+
+**Solo controles locales.** Un invitado exportó /srv/nfsytj con
+root_squash únicamente a dos direcciones. Se verificaron escritura y
+lectura entre nodos con ambas versiones, sustitución del Pod, denegación
+de escritura, identidad tras reiniciar el agente, protección de PVC,
+Retain, cancelación y recuperación durante la caída con otro Pod en marcha.
+En `710b4ee3` la prueba privada fijó archivos y directorios, rechazó
+subPaths que salían de la exportación y retiró montajes obsoletos tras
+el borrado. Con `caab29b6` containerd leyó ambas versiones entre nodos por
+subPath. Con `45109dc1` crun mantuvo nosuid, nodev y noexec tanto en el
+subPath v4.0 escribible como en la raíz de solo lectura. CRI no garantiza
+esas restricciones explícitas. Se eliminaron discos, redes, claves SSH y
+kubeconfigs de los invitados del Mac.
+
+| Linux arm64 | SHA-256 |
+| --- | --- |
+| v1.37.3 archivo de pruebas | `cf465aeedf7385879e94e57f512d08502ec4f51d6b41fe8e60502382517eb8da` |
+| kubectl | `da160b41491cc5c5e575d78bb665810fb900f70fad666d834094b24ec56d304f` |
+| Ubuntu E98–E101 | `50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e` |
+| Ubuntu E102, 1073–1074 | `ea34206e23c020547e9545654f3ac9369bfd6e02b5d29e0686b143a14cbe73a7` |
+| nfs-provisioner (containerd) | `c825f3d5e28bde099bd7a3daace28772d412c9157ad47fa752a9ad0baafc118d` |
+| nfs-provisioner (crun) | `ebc36365e98a5836752b49660918eb130f59e91e1809905870da5718b63bd718` |
+| volume/nfs (crun) | `82e749540d1ab6923c8f3f5f2d28412981f6aec36d0870b764043da199b65af2` |
+| busybox (containerd) | `690925c6f3493b235eb590113f8c481564dcd4f1962cf7d5b321f185980721ef` |
+| busybox (crun) | `ab06da67222b483428ae6f6c48ba213a76b09f988e9544a8c07cbb766e87fa03` |
+
 ### Punto de control
 
-**1.548 candidatos de litek8s, 1 revisión activa, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
-De los 800 éxitos de la campaña, 113 coinciden con los 861
+**1.582 candidatos de litek8s, 71 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
+De los 834 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 581 tienen éxitos nuevos y 1.196 una decisión de alcance.
+casos iniciales, 615 tienen éxitos nuevos y 1.162 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Casos pendientes al inicio | Casos |
 | --- | ---: |
-| Éxitos nuevos | 581 |
+| Éxitos nuevos | 615 |
 | Falta el entorno o la plataforma | 636 |
-| Capacidad no admitida | 251 |
+| Capacidad no admitida | 217 |
 | Combinación excluida | 168 |
 | Función opcional desactivada de forma predeterminada | 89 |
 | Falta un componente | 37 |
 | Legado, omisión incondicional o API retirada | 15 |
 | **Total** | **1.777** |
 
-De las 1.196 decisiones de alcance, 1.195 siguen confirmadas. Solo
-sigue activo el
+De las 1.162 decisiones de alcance, 1.091 siguen confirmadas. Continúan en revisión
+70 casos NFS y el
 [1011](#limpieza-de-dispositivos-ante-fallos-parciales), pendiente de que
 una reserva independiente sobreviva a la eliminación forzada.
 
@@ -6991,12 +7073,12 @@ Estas comprobaciones no certifican la versión final.
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.133 | 45 | 1.178 |
-| Ampliada | 415 | 23 | 438 |
-| Subtotal planificado | 1.548 | 68 | 1.616 |
-| Revisión | 0 | 1.128 | 1.128 |
+| Ampliada | 449 | 23 | 472 |
+| Subtotal planificado | 1.582 | 68 | 1.650 |
+| Revisión | 0 | 1.094 | 1.094 |
 
-De los 1.219 casos reabiertos, 201 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status).
+De los 1.219 casos reabiertos, 235 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status, 34 de NFS nativo).
 Sigue en revisión uno de los 31 fallos P0. Los 23 casos B18 previamente
 abiertos cuentan con éxitos integrados verificados en `300eaf6d`.
 
-**Siguiente lote.** Mantener el fallo de 1011 hasta independizar la reserva del dispositivo. Repetir 1192 y 1193 por su inestabilidad anterior y 992 y 994 tras los cambios de limpieza de DRA en la compilación final.
+**Siguiente lote.** Repetir los grupos NFS abiertos con SELinux en modo obligatorio, el protocolo y el servidor reales. Mantener el fallo de 1011 hasta independizar la reserva del dispositivo. Repetir 1192 y 1193 por su inestabilidad anterior y 992 y 994 tras los cambios de limpieza de DRA en la compilación final.
