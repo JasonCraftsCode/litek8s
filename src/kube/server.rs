@@ -5390,6 +5390,7 @@ impl ApiState {
             }
             let new = self.to_storage(rt, new).await?;
             let _service_ips = self.lock_service_ips(rt, &new, Some(&old)).await?;
+            let _resize = self.lock_resize_quota(rt, sub, &old, &new).await?;
             let storage_rt = self.event_storage_type(rt, &key);
             let new = self.event_api_version(&storage_rt, new);
             match self.commit_http_update(&storage_rt, key, new, expected, prepared.peer.as_ref()).await {
@@ -5617,6 +5618,7 @@ impl ApiState {
             }
             let new = self.to_storage(rt, new).await?;
             let _service_ips = self.lock_service_ips(rt, &new, Some(&old)).await?;
+            let _resize = self.lock_resize_quota(rt, sub, &old, &new).await?;
             let storage_rt = self.event_storage_type(rt, &storage_key);
             let new = self.event_api_version(&storage_rt, new);
             match self
@@ -5634,6 +5636,26 @@ impl ApiState {
             }
         }
         Err(ApiError::from_store(StoreError::Conflict, rt, name))
+    }
+
+    /// Webhook validation can race another Pod consuming the same quota.
+    /// Serialize only the final check and commit with creation and binding.
+    async fn lock_resize_quota(
+        &self, rt: &ResourceType, sub: Option<&str>, old: &Value, pod: &Value,
+    ) -> Result<Option<tokio::sync::MutexGuard<'_, ()>>, ApiError> {
+        if !is_pods(rt) || sub != Some("resize") {
+            return Ok(None);
+        }
+        let lock = self.isolation_write.lock().await;
+        let ns = super::controllers::util::s(old, "/metadata/namespace");
+        let key = key_for(rt, Some(ns), &name_of(old));
+        // The fenced update must retry on a new version before checking its delta.
+        if self.store.resource_version_of(&key) == resource_version(old)
+            && let Some(message) = super::quota::resize_exceeded(&self.store, ns, old, pod)
+        {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "Forbidden", message));
+        }
+        Ok(Some(lock))
     }
 
     fn pod_namespace_revision(&self, key: &ObjectKey, pod: &Value) -> Result<Option<(ObjectKey, u64)>, StoreError> {
@@ -12634,6 +12656,44 @@ mod tests {
                 assert_ne!(service["spec"]["ports"][0]["nodePort"], port);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn pod_resize_rechecks_quota_after_validating_webhook() -> anyhow::Result<()> {
+        use super::super::admission::tests::{review, server, url_hook, webhook_config};
+        let api = Arc::new(ApiState::open(None, "127.0.0.1:0".into(), false)?);
+        let make_pod = |name: &str| json!({"metadata":{"name":name},"spec":{
+            "resources":{"requests":{"cpu":"100m"}},"containers":[{"name":"app","image":"nginx"}]
+        }});
+        let mut first = api.create_object("", "pods", Some("default"), make_pod("first"))?;
+        let peer = api.create_object("", "pods", Some("default"), make_pod("second"))?;
+        api.create_object("", "resourcequotas", Some("default"), json!({
+            "metadata":{"name":"budget"},"spec":{"hard":{"requests.cpu":"500m"}}
+        }))?;
+        let other_resize = {
+            let api = api.clone();
+            Box::new(move |_: &str, request: &Value| {
+                // Both resizes fit at admission. The peer commits first.
+                let mut next = peer.clone();
+                next["spec"]["resources"]["requests"]["cpu"] = json!("300m");
+                api.store.update(ObjectKey::new("", "pods", "default", "second"), next, resource_version(&peer)).unwrap();
+                review(request, json!({"allowed":true}))
+            })
+        };
+        let webhook = server(Duration::ZERO, other_resize).await;
+        webhook_config(&api, false, "resize-quota", json!([url_hook("resize.spec12.test", &webhook, "/check", json!({
+            "rules":[{"operations":["UPDATE"],"apiGroups":[""],"apiVersions":["v1"],"resources":["pods/resize"]}]
+        }))]));
+        first["spec"]["resources"]["requests"]["cpu"] = json!("300m");
+        let mut put = writer_test_request(Method::PUT, "/api/v1/namespaces/default/pods/first/resize");
+        put.content_type = "application/json".into();
+        put.body = Bytes::from(first.to_string());
+        let result = api.update(&api.builtin("", "pods"), Some("default"), "first", Some("resize"), &put).await;
+        let request = |name| api.get_object("", "pods", "default", name).unwrap()["spec"]["resources"]["requests"]["cpu"].clone();
+        assert_eq!(request("second"), "300m");
+        assert_eq!(result.unwrap_err().code, StatusCode::FORBIDDEN);
+        assert_eq!(request("first"), "100m");
+        Ok(())
     }
 
     #[tokio::test]
