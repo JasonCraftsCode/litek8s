@@ -225,6 +225,38 @@ Las [precondiciones de tiempo de ejecución y red](runtime-integrations.md) incl
 
 Trasladar las cargas de trabajo de CRI al almacén de imágenes de Kubernetes de containerd, ya sea a través del runtime o mediante un registro. La API de Docker y la carga de imágenes de desarrollo aún utilizan el almacén de imágenes crun.
 
+## Etiquetas SELinux de los volúmenes
+
+Consulta los [requisitos del nodo](runtime-integrations.md#selinux-en-nodos-linux).
+Usa la misma etiqueta de archivo en los contenedores que montan un volumen.
+El agente etiqueta los archivos gestionados, incluido `emptyDir`, antes de usarlos.
+Para PV locales estáticos con sistema de archivos, prepara un árbol exclusivo
+con el tipo de archivo de la política de contenedores (normalmente
+`container_file_t`). Evita rutas solapadas y datos ajenos. El agente fija el
+directorio y comprueba los tipos antes de cambiar categorías. Nunca reetiqueta
+`hostPath` de forma recursiva. Prepara los sockets del controlador por separado
+con una política adecuada para él y sus contenedores auxiliares.
+
+Un PV con sistema de archivos, etiqueta explícita y `CSIDriver.spec.seLinuxMount:
+true` usa por defecto la opción de montaje de SELinux. El controlador debe
+conservar las demás opciones y aplicar el contexto al preparar y publicar el
+volumen. El agente verifica el montaje publicado y la etiqueta de su raíz.
+Los contextos incompatibles bloquean la publicación hasta liberar el montaje
+anterior. `spec.securityContext.seLinuxChangePolicy: Recursive` selecciona el
+reetiquetado de archivos, que también se usa cuando el controlador no admite
+contextos de montaje. Usa etiquetas compatibles al compartir almacenamiento de
+escritura. El reetiquetado recursivo puede cambiar el acceso de otros usuarios
+y no aísla escritores simultáneos incompatibles. Los dispositivos de bloques sin
+sistema de archivos carecen de etiqueta de sistema de archivos.
+
+Kubernetes 1.37 activa por defecto los montajes SELinux en todos los modos de
+acceso. Durante una transición, `--selinux-mount-rwop-only` en el servidor API
+los limita a ReadWriteOncePod. Retira los consumidores antes del cambio.
+Consulta los eventos `FailedMount`, `SELinuxLabelConflict` y
+`SELinuxChangePolicyConflict`, los contadores del nodo `volume_manager_selinux_*`
+y el indicador integrado `selinux_warning_controller_selinux_volume_conflict`
+en `/metrics`.
+
 ## CSI y StorageClasses locales
 
 Las StorageClasses nuevas usan `reclaimPolicy: Delete` y

@@ -185,6 +185,33 @@ The bundled Linux amd64 test profile uses Alpine kernel `6.18.67-0-virt`. In the
 
 The upstream Kubernetes and Kata comparison uses a disposable KVM fixture and verifies Kata sandbox, KVM process, and guest boot identity. [Pinned comparison procedure](../bench/SPEC15-KATA.md)
 
+## SELinux on Linux workers
+
+On enforcing nodes, install the distribution's targeted policy and container contexts
+(`selinux-policy-targeted`, `container-selinux` and `policycoreutils` on Fedora).
+Use filesystems with `security.selinux` xattrs and a worker identity allowed to
+validate contexts in selinuxfs, mount volumes and label its own files. Check
+`getenforce`, `sestatus`, `ps -eZ` and `ls -Zd` on the worker. Never solve a
+denial by disabling enforcement or relabeling the host tree.
+
+* Direct crun needs `+SELINUX` in `crun --version`.
+* For containerd 2.x, set `enable_selinux = true` under
+  `[plugins.'io.containerd.cri.v1.runtime']` and use the standard 1,024 categories.
+  Confirm `enableSelinux` in `crictl info` after restarting containerd. The worker
+  checks the runtime's verbose CRI status before labeled starts.
+* Linux without SELinux keeps its existing runtime and AppArmor behavior.
+  Explicit SELinux options require a supported runtime. An active permissive
+  policy cannot launch labeled workloads. The microVM profile remains unsupported.
+
+The worker uses installed process and file defaults. A container's
+`securityContext.seLinuxOptions` replaces the Pod's entire option set. Keep the
+worker's Pod data directory across restarts. It holds private MCS reservations,
+including the level shared by the sandbox and containers without a level override.
+Run a single allocator per runtime store. Coordinate explicit levels and storage
+access across nodes. Privileged containers can bypass MCS isolation. A level may
+still select their volume label, and containerd may run them as `spc_t:s0`.
+Requests for a confined privileged domain fail.
+
 ## Containerd
 
 Use a dedicated containerd 2.x instance with CRI v1, a local Unix socket, cgroup v2 and a configured CNI network. The reference configuration uses containerd 2.1.6, runc 1.3.4 and CNI plugins 1.8.0. Run the containerd HTTP streaming server on a fixed loopback address. The default litek8s streaming address is `127.0.0.1:10010`. Set `--cri-stream-address` to the address you configured on containerd if it differs. [Containerd CRI configuration](https://github.com/containerd/containerd/blob/v2.1.6/docs/cri/config.md)
@@ -206,7 +233,7 @@ CRI exec probes send `timeoutSeconds` as the command deadline and allow two extr
 
 Each container spends its own shutdown budget on `preStop`. Native sidecars wait for application containers and stop in reverse declaration order while grace remains. A shorter deletion grace takes effect during shutdown. Explicit zero-grace deletion skips hooks and permits a two-second runtime stop window. [Kubernetes v1.33.13 termination order](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/kubelet/kuberuntime/kuberuntime_termination_order.go) · [Kubelet stop grace](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/kubelet/kuberuntime/kuberuntime_container.go#L776-L793)
 
-The first CRI profile rejects Pod user namespaces, SELinux settings, custom `procMount`, `Localhost` seccomp, strict supplemental group policy and litek8s' untrusted-namespace profile. CRI WebSocket v4 streams have no independent stdin EOF signal. Interactive TTYs and commands that finish without waiting for stdin EOF are supported with the reference containerd streaming endpoint.
+The first CRI profile rejects Pod user namespaces, custom `procMount`, `Localhost` seccomp, strict supplemental group policy and litek8s' untrusted-namespace profile. CRI WebSocket v4 streams have no independent stdin EOF signal. Interactive TTYs and commands that finish without waiting for stdin EOF are supported with the reference containerd streaming endpoint.
 
 Pull Pod images from a registry, or import them separately with `ctr --namespace k8s.io images import`. The `litek8s dev` Docker API uses its existing image store. In a containerd cluster, use Kubernetes `imagePullSecrets` for private images and configure CA trust and registry mirrors on containerd.
 

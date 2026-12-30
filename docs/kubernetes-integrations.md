@@ -421,6 +421,34 @@ Pull CRI workloads into containerd's Kubernetes image store through the
 runtime or via a registry. The Docker API and dev image loading still
 use the crun image store.
 
+## SELinux volume ownership
+
+Follow the [worker prerequisites](runtime-integrations.md#selinux-on-linux-workers).
+Use a common file label for all containers mounting one volume. The worker labels
+managed files including `emptyDir` before use. For static local filesystem PVs,
+provision a dedicated tree with the policy's container file type (normally
+`container_file_t`). Keep paths disjoint and free of unrelated data. The worker
+pins the directory and checks file types before changing categories. It never
+recursively labels `hostPath`. Provision driver sockets separately with a policy
+appropriate for the driver and its sidecars.
+
+An explicitly labeled filesystem PV with `CSIDriver.spec.seLinuxMount: true`
+uses the SELinux mount option by default. The driver must preserve other flags
+and apply the context at staging and publication. The worker verifies the
+published mount and root label. Conflicting contexts block publication until
+the previous stage is released. `spec.securityContext.seLinuxChangePolicy:
+Recursive` selects file relabeling, as do drivers without mount support.
+Use compatible labels on shared writable filesystems. Recursive relabeling can
+change access for other users and cannot isolate concurrent incompatible writers.
+Raw block devices have no filesystem label.
+
+Kubernetes 1.37 defaults to SELinux mounts across access modes. The API server's
+`--selinux-mount-rwop-only` limits context mounts to ReadWriteOncePod during a
+transition. Drain existing consumers before switching. Inspect `FailedMount`,
+`SELinuxLabelConflict` and `SELinuxChangePolicyConflict` events, node
+`volume_manager_selinux_*` counters and the integrated
+`selinux_warning_controller_selinux_volume_conflict` gauge at `/metrics`.
+
 ## CSI and local StorageClasses
 
 New StorageClasses default to `reclaimPolicy: Delete` and

@@ -196,6 +196,36 @@ El perfil de prueba incluido para Linux amd64 usa el kernel de Alpine `6.18.67-0
 
 La comparación con Kubernetes upstream y Kata utiliza un entorno de prueba KVM desechable y verifica la identidad del sandbox de Kata, del proceso KVM y del arranque del invitado. [Procedimiento de comparación con versiones fijadas](../../bench/SPEC15-KATA.md)
 
+## SELinux en nodos Linux
+
+En nodos en modo obligatorio, instala la política dirigida y los contextos de
+contenedores de la distribución (`selinux-policy-targeted`, `container-selinux`
+y `policycoreutils` en Fedora). Usa sistemas de archivos con atributos
+`security.selinux`. El agente necesita permiso para validar contextos en
+selinuxfs, montar volúmenes y etiquetar sus propios archivos. Comprueba
+`getenforce`, `sestatus`, `ps -eZ` y `ls -Zd` en el nodo. Ante una denegación,
+mantén la política activa y conserva las etiquetas del árbol del host.
+
+* crun directo requiere `+SELINUX` en `crun --version`.
+* Para containerd 2.x, configura `enable_selinux = true` en
+  `[plugins.'io.containerd.cri.v1.runtime']` con las 1024 categorías habituales.
+  Comprueba `enableSelinux` en `crictl info` tras reiniciar containerd. El agente
+  verifica el estado detallado de CRI antes de iniciar cargas etiquetadas.
+* Linux sin SELinux conserva el comportamiento del runtime y de AppArmor.
+  Las opciones explícitas de SELinux requieren un runtime compatible. Una
+  política activa en modo permisivo impide iniciar cargas etiquetadas. El
+  perfil de microVM sigue sin admitirlas.
+
+El agente usa los contextos de proceso y archivo instalados. Las opciones
+`securityContext.seLinuxOptions` del contenedor sustituyen todas las del Pod.
+Conserva el directorio de datos de los Pods entre reinicios. Contiene las
+reservas MCS privadas, incluido el nivel compartido por el sandbox y los
+contenedores sin nivel propio. Usa un único asignador por almacén del runtime.
+Coordina los niveles explícitos y el acceso al almacenamiento entre nodos.
+Los contenedores con privilegios pueden eludir el aislamiento MCS. Un nivel
+puede seleccionar la etiqueta del volumen aunque containerd ejecute el proceso
+con `spc_t:s0`. Se rechaza la petición de un dominio confinado con privilegios.
+
 ## containerd
 
 Utilice una instancia dedicada de containerd 2.x con CRI v1, un socket Unix local, cgroup v2 y una red CNI configurada. La configuración de referencia utiliza containerd 2.1.6, runc 1.3.4 y plugins CNI 1.8.0. Ejecute el servidor de streaming HTTP de containerd en una dirección de bucle de retorno fija. La dirección de streaming predeterminada de litek8s es `127.0.0.1:10010`. Establezca la opción `--cri-stream-address` con la dirección que haya configurado en containerd si difiere. [Configuración de containerd CRI](https://github.com/containerd/containerd/blob/v2.1.6/docs/cri/config.md)
@@ -230,7 +260,7 @@ Si fallan todos, descarta la muestra. [Reintentos de sondas en Kubernetes v1.33.
 
 Cada contenedor utiliza su propio presupuesto de apagado en `preStop`. Los sidecars nativos esperan a los contenedores de la aplicación y se detienen en el orden inverso de la declaración, mientras que el tiempo de gracia permanece. Un tiempo de gracia de eliminación más corto entra en vigor durante el apagado. La eliminación explícita con cero tiempo de gracia omite los hooks y permite una ventana de parada de dos segundos. [Orden de terminación de Kubernetes v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/kubelet/kuberuntime/kuberuntime_termination_order.go) · [Parada de Kubelet con tiempo de gracia](https://github.com/kubernetes/kubernetes/blob/v1.33.13/pkg/kubelet/kuberuntime/kuberuntime_container.go#L776-L793)
 
-El primer perfil CRI rechaza los espacios de nombres de usuario Pod, la configuración SELinux, `procMount`, `Localhost` seccomp personalizados, la estricta política de grupo suplementaria y el perfil de espacio de nombres no confiable de litek8s. Los flujos de WebSocket v4 de CRI no tienen señal EOF de stdin independiente. Los TTY interactivos y los comandos que terminan sin esperar a stdin EOF son compatibles con el punto final de transmisión containerd de referencia.
+El primer perfil CRI rechaza los espacios de nombres de usuario Pod, `procMount`, `Localhost` seccomp personalizados, la estricta política de grupo suplementaria y el perfil de espacio de nombres no confiable de litek8s. Los flujos de WebSocket v4 de CRI no tienen señal EOF de stdin independiente. Los TTY interactivos y los comandos que terminan sin esperar a stdin EOF son compatibles con el punto final de transmisión containerd de referencia.
 
 Extrae imágenes de un registro, o importa imágenes individualmente con `ctr --namespace k8s.io images import`. La API Docker `litek8s dev` utiliza su propio almacén de imágenes. En un cluster de containerd, utiliza las `imagePullSecrets` de Kubernetes para imágenes privadas y configura la confianza de CA y espejos de registro en containerd.
 
