@@ -333,7 +333,10 @@ bloques NFS.
 
 Ambos entornos admiten `subPath` en Linux con `openat2`. El agente fija
 el archivo o directorio dentro de la exportación antes de iniciar el
-contenedor. El servidor controla la herencia de permisos de directorios
+contenedor. Sustituir una entrada en el servidor no cambia el destino
+del contenedor en ejecución. Al reiniciar el contenedor, el agente
+actualiza la referencia con `statx` y sustituye el montaje obsoleto tras
+comprobar su identidad. El servidor controla la herencia de permisos de directorios
 nuevos. Si el servidor deja de responder, se pueden bloquear las consultas
 del kernel. El agente permite ocho consultas simultáneas de subPath y
 devuelve un error tras 20 segundos. Cada consulta bloqueada conserva su

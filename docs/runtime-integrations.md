@@ -310,6 +310,9 @@ options are rejected. Docker, microVMs and raw NFS devices are unsupported.
 
 Both runtimes support `subPath` on Linux with `openat2`. The worker pins
 the file or directory below the export before starting the container.
+Replacing an entry on the server does not retarget a running container.
+On container restart the worker refreshes the old handle with `statx`
+and replaces a stale bind after checking its mount identity.
 For new directories the server controls permission inheritance. An
 unavailable server can stall kernel lookups. The worker limits subPath
 lookups to eight at a time and returns an error after 20 seconds. A stalled
