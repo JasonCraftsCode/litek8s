@@ -3848,7 +3848,10 @@ impl<R: PodRuntime> Worker<R> {
                     } else {
                         publication.pin(&c.name, index, &sub).await.map_err(|e| subpath_error(&e))?
                     };
-                    MountSource::Bind(path.to_str().ok_or("non-UTF8 NFS mount")?.to_owned())
+                    MountSource::Nfs {
+                        path: path.to_str().ok_or("non-UTF8 NFS mount")?.to_owned(),
+                        noexec: publication.export.options.iter().any(|o| o == "noexec"),
+                    }
                 }
                 #[cfg(target_os = "linux")]
                 Prepared::Device { publication, .. } => {

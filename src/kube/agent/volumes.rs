@@ -767,6 +767,11 @@ impl<R: PodRuntime> Agent<R> {
         if !matches!(self.runtime().scheme(), "crun" | "containerd") {
             return Err(format!("nfs volume {name:?} requires crun or containerd"));
         }
+        if self.runtime().scheme() == "containerd"
+            && export.options.iter().any(|opt| matches!(opt.as_str(), "noexec" | "nosuid" | "nodev"))
+        {
+            return Err("CRI cannot enforce explicit NFS noexec, nosuid or nodev bind options".into());
+        }
         let uid = s(pod, "/metadata/uid");
         if !super::registered::component(uid) {
             return Err("invalid NFS Pod identity".into());

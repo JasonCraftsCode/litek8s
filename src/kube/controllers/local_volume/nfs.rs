@@ -92,8 +92,8 @@ pub(super) fn nfs_export(pv: &Value) -> Option<NfsExport> {
                 export.version = "4.0".into()
             }
             "ro" => export.read_only = true,
-            "hard" | "proto=tcp" | "nosuid" | "nodev" => {}
-            "relatime" | "noexec" | "sync" => export.options.push(option.into()),
+            "hard" | "proto=tcp" => {}
+            "relatime" | "noexec" | "sync" | "nosuid" | "nodev" => export.options.push(option.into()),
             _ => return None,
         }
     }

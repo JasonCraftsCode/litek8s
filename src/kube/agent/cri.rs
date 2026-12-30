@@ -531,6 +531,7 @@ impl CriPods {
     fn mount(&self, mount: &MountSpec) -> Result<api::Mount> {
         let host_path = match &mount.source {
             MountSource::Bind(path)
+            | MountSource::Nfs { path, noexec: false }
             | MountSource::ExistingBind(path)
             | MountSource::HostPath {
                 path,
@@ -550,6 +551,7 @@ impl CriPods {
             MountSource::HostPath {
                 subpath: Some(_), ..
             } => bail!(runtime::DAEMON_HOST_SUBPATH_LIMIT),
+            MountSource::Nfs { noexec: true, .. } => bail!("CRI cannot request a noexec bind"),
             MountSource::Image { .. } => bail!("image volumes require the crun runtime"),
             MountSource::GuestMemory { .. } => bail!("guest memory volumes require the microVM runtime"),
             MountSource::Volume { name, subpath } => {

@@ -1057,6 +1057,7 @@ impl CrunPods {
                     };
                     (source, spec::MountKind::Bind)
                 }
+                MountSource::Nfs { path, noexec } => (path.clone(), spec::MountKind::Nfs { noexec: *noexec }),
                 MountSource::ExistingBind(path) => {
                     std::fs::metadata(path).with_context(|| format!("device plugin bind source {path}"))?;
                     (path.clone(), spec::MountKind::Bind)

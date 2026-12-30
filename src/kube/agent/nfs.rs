@@ -199,8 +199,10 @@ impl Intent {
             self.export.version
         );
         for option in &self.export.options {
-            flags.push(',');
-            flags.push_str(option);
+            if !matches!(option.as_str(), "nosuid" | "nodev") {
+                flags.push(',');
+                flags.push_str(option);
+            }
         }
         flags
     }
