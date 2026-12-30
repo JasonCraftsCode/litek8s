@@ -6545,23 +6545,41 @@ JUnit estricto, vaciado y desmontaje pasaron con semilla 137003 y un
 trabajador. Persiste la limitación del proxy integrado.
 SHA-256 del informe `b9c9621390d8b87267bf819ede651dc823e033bcc4e7f1480c0a69cd0b1d3a73`.
 
+### Recuperación del proxy supervisado
+
+El caso 99 pasó por separado en `f1813c21` con E-proxy-restart. Ambas
+versiones usan [la dirección alternativa del nodo](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/framework/node/resource.go#L286)
+para alcanzar trabajadores sin ExternalIP. El [bucle de reinicio](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/apps/daemon_restart.go#L361)
+necesita destinos reales. Hubo 22 éxitos históricos. Usar el proveedor
+local y un kube-proxy v1.37.3 con supervisión independiente en cada
+máquina desechable. Permitir un reinicio intencional por instancia.
+
+Diez Pods de pausa llegaron a Ready. SSH alcanzó las tres máquinas.
+Tras una señal SIGTERM por instancia, lk1, lk2 y lk3 cambiaron de PID y
+recuperaron la salud en 1,396, 1,462 y 1,460 segundos respectivamente.
+Los tres se resincronizaron y enrutaron tráfico TLS de Service.
+Pasaron los controles en vivo, JUnit estricto, el vaciado, el inventario
+y el desmontaje con semilla 137003 y un trabajador.
+El resultado solo cubre el proxy externo.
+SHA-256 del informe `6db461e793172564bb0b0f5085fbda2b4253667d3dd9f726e561e7b938a73f7e`.
+
 ### Punto de control
 
-**1.384 candidatos de litek8s, 8 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
-De los 636 éxitos de la campaña, 113 coinciden con los 861
+**1.385 candidatos de litek8s, 7 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+De los 637 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 417 tienen éxitos nuevos y 1.360 una decisión de alcance.
+casos iniciales, 418 tienen éxitos nuevos y 1.359 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.064 | 123 | 1.187 |
-| Ampliada | 320 | 39 | 359 |
-| Subtotal planificado | 1.384 | 162 | 1.546 |
+| Ampliada | 321 | 38 | 359 |
+| Subtotal planificado | 1.385 | 161 | 1.546 |
 | Revisión | 0 | 1.198 | 1.198 |
 
-De los 1.219 casos reabiertos, 37 tienen nuevos éxitos (1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137).
+De los 1.219 casos reabiertos, 38 tienen nuevos éxitos (1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart).
 Sigue en revisión uno de los 31 fallos P0. Los 23 casos B18 previamente
 abiertos cuentan con éxitos integrados verificados en `300eaf6d`.
 
-**Siguiente lote.** Comprobar la recuperación del proxy supervisado en 99. Repetir 1192 y 1193 en la compilación final.
+**Siguiente lote.** Comprobar la distribución del tráfico en 471–476. Repetir 1192 y 1193 en la compilación final.

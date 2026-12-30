@@ -6122,23 +6122,40 @@ Ginkgo, live checks, strict JUnit, drain and teardown passed with seed
 137003 and one worker. The bundled proxy limitation remains.
 Report SHA-256 `b9c9621390d8b87267bf819ede651dc823e033bcc4e7f1480c0a69cd0b1d3a73`.
 
+### Supervised proxy recovery
+
+Case 99 passed alone on `f1813c21` with E-proxy-restart. Both pins use
+[the node address fallback](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/framework/node/resource.go#L286)
+to reach workers without an ExternalIP. The [restart loop](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/apps/daemon_restart.go#L361)
+needs actual targets. There were 22 historical passes. Use provider
+local and one independently supervised upstream kube-proxy v1.37.3
+per disposable guest. Permit one intentional restart per instance.
+
+Ten pause Pods reached Ready. SSH reached all three guests. After
+one SIGTERM each, lk1, lk2 and lk3 changed PID and recovered health
+in 1.396, 1.462 and 1.460 seconds respectively. All three resynchronized
+and routed TLS Service traffic. Live checks, strict JUnit, drain,
+inventory and teardown passed with seed 137003 and one worker.
+This result covers the external proxy only.
+Report SHA-256 `6db461e793172564bb0b0f5085fbda2b4253667d3dd9f726e561e7b938a73f7e`.
+
 ### Checkpoint
 
-**1,384 litek8s candidates, 8 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
-Of 636 campaign passes, 113 overlap the 861 credited
+**1,385 litek8s candidates, 7 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
+Of 637 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 417 have new passes and 1,360 have scope decisions.
+1,777 cases, 418 have new passes and 1,359 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,064 | 123 | 1,187 |
-| Extended | 320 | 39 | 359 |
-| Planned subtotal | 1,384 | 162 | 1,546 |
+| Extended | 321 | 38 | 359 |
+| Planned subtotal | 1,385 | 161 | 1,546 |
 | Review | 0 | 1,198 | 1,198 |
 
-Of 1,219 reopened cases, 37 have new passes (1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137).
+Of 1,219 reopened cases, 38 have new passes (1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart).
 One of 31 P0 failures remains under review. All 23 previously open B18
 cases have verified bundled passes on `300eaf6d`.
 
-**Next batch.** Check supervised proxy recovery in 99. Repeat 1192 and 1193 on the release build.
+**Next batch.** Check traffic distribution in 471–476. Repeat 1192 and 1193 on the release build.
