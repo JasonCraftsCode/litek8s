@@ -43,6 +43,16 @@ class DeploymentTests(unittest.TestCase):
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 catalog.main()
 
+    def test_csi_unlabeled_control_checks_mount_flags_only(self):
+        rows = self.query("--ids", "1135,1136,1137,1138,1150")
+        self.assertIn("without SELinux context", rows[1137]["spec"])
+        self.assertIn("ReadWriteOncePod", rows[1137]["setup_note"])
+        self.assertIn("mount flags", rows[1137]["setup_note"])
+        self.assertIn("node-visible publication", rows[1137]["setup_note"])
+        self.assertEqual(rows[1137]["assessed_outcome"], "blocked")
+        for i in (1135, 1136, 1138, 1150):
+            self.assertIn("Requires SELinux-enabled nodes", rows[i]["setup_note"])
+
     def test_csi_disabled_resizer_control_keeps_storage_class_expansion(self):
         rows = self.query("--ids", "1182,1183,1184,1185,1186")
         control = rows[1185]

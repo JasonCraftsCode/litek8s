@@ -114,7 +114,11 @@ def storage(i, row):
         details.append("Requires raw block expansion support, including the device path for NodeExpandVolume. "
                        "Verify device size and preserved data independently of PVC status.")
         return "feature", ", ".join(parts), " ".join(details)
-    if "SELinux" in spec or 1135 <= i <= 1175:
+    if i == 1137:
+        details.append("Use the actual supported --node-os-distro and a mount-capable hook driver with "
+                       "seLinuxMount enabled. Verify an unlabeled Running Pod using ReadWriteOncePod and "
+                       "empty stage and publish mount flags. This control cannot demonstrate SELinux enforcement.")
+    elif "SELinux" in spec or 1135 <= i <= 1175:
         details.append("Requires SELinux-enabled nodes.")
     return "extension", ", ".join(parts), " ".join(details)
 
