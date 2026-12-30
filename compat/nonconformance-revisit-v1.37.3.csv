@@ -15,9 +15,9 @@ active,Capabilities,Confirmed exclusion,NFS,capability,"1073,1074,1533,2329,2332
 active,Capabilities,Confirmed exclusion,Local volumes,capability,"2013,2014,2015,2020,2022,2025,2026,2027,2028,2029,2030,2031,2032,2033,2034,2035,2036,2037,2038,2039,2040,2041,2042,2043,2044,2045,2046,2047,2048,2049,2054,2059,2061,2585,2595,2596,2600,2601"
 active,Capabilities,Confirmed exclusion,Pod resizing,capability,"580,581,582,583,584,585,590,591,592,593,594,595,600,601,602,603,604,605,610,611,612,613,614,615,620,621,622,623,624,625,630,631,632,633,634,635,642,643,644,645,646,647,648,656,657,658,659,660,661,662,670,671,672,673,674,675,676,684,685,686,687,688,689,690,694,695,696,697,698"
 active,Capabilities,Assess product support,Device allocation,capability,"938,939,940,942,943,945,946,947,948,949,951,952,953,954,990,991,992,994,1004,1005,1006,1007,1008,1045,1050,1052,1053"
-active,Capabilities,Assess product support,CSI,capability,"1250,1251,1252"
+active,Capabilities,Confirmed exclusion,CSI,capability,"1250,1251,1252"
 active,Capabilities,Confirmed exclusion,CSI,capability,1306
-active,Capabilities,Assess product support,CSI,capability,1362
+active,Capabilities,Confirmed exclusion,CSI,capability,1362
 active,Capabilities,Assess product support,API and node diagnostics,capability,"79,298"
 active,Capabilities,Confirmed exclusion,API and node diagnostics,capability,910
 active,Capabilities,Assess product support,API and node diagnostics,capability,1072
@@ -27,7 +27,7 @@ active,Local fixtures,Confirmed exclusion,SELinux enforcing and restart controls
 active,Local fixtures,Pilot local fixture,SELinux enforcing and restart controls,fixture,1137
 active,Local fixtures,Confirmed exclusion,SELinux enforcing and restart controls,fixture,"1138,1139,1140,1141,1142,1143,1144,1145,1146,1147,1148,1149,1331,1332,1333,1334,1997,1998,1999,2000,2050,2051,2052,2053,2089,2090,2091,2092,2126,2127,2128,2129,2163,2164,2165,2166,2200,2201,2202,2203,2237,2238,2239,2240,2313,2314,2315,2316,2360,2361,2362,2363,2423,2424,2425,2426"
 active,Local fixtures,Pilot local fixture,CSI fault injection and cleanup,fixture,"1112,1182,1183,1184,1185,1186,1191,1192,1193,1194,1195,1215,1216,1221,1222,1234,1235,1236"
-active,Local fixtures,Pilot local fixture,Worker restart and mount recovery,fixture,"1253,1254,1875,1886,1887,2072,2083,2084,2110,2121,2122,2147,2158,2159,2184,2195,2196,2221,2232,2233,2296,2307,2308"
+active,Local fixtures,Confirmed exclusion,Worker restart and mount recovery,fixture,"1253,1254,1875,1886,1887,2072,2083,2084,2110,2121,2122,2147,2158,2159,2184,2195,2196,2221,2232,2233,2296,2307,2308"
 active,Local fixtures,Pilot local fixture,Conntrack accounting,fixture,327
 active,Providers,Pilot local fixture,Local OpenStack and Cinder,fixture,"1530,1531,1532"
 active,Providers,Confirmed exclusion,Local OpenStack and Cinder,fixture,"1534,1776,1777,1778,1779,1780,1781,1782,1783,1784,1785,1786,1787,1788,1789,1790,1791,1792,1793,1794,1795,1796,1797,1798,1799,1800,1801,1802,1803,1804,1805,1806,1807,1808,1809,1810,1811,1812,1813,1814,1815,1816,1817,1818,1819,1820,1821,1822,1823,1824,1825,1826,1827,1828,1829,1830,1831,1832,1833,1834,1835,1836,1842,1843,1844,1845,1846,1847,1848,1849,1850,1851,1852,1853,1854,1855,1856,1857,1858,1859,1860,1861,1862,1863,1864,1865,1866,1867,1868,1869"

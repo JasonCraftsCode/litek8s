@@ -5916,9 +5916,32 @@ No network device or export was mounted in this control.
   the source under test. Keep the 165 per-case decisions and original
   failures in the register.
 
+### Raw block expansion and worker mount layout
+
+- **1250–1252 and 1362.** Each has 44 archived passes. Both pins cover
+  offline, online and ephemeral growth. The [same-node recreation](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/volume_expand.go#L349-L405)
+  in 1251 is new since 1.33.13. The [admission control](../../src/kube/controllers/csi.rs)
+  rejected Block growth even after expansion was enabled for the class.
+  The filesystem request succeeded. All ten focused binding, resize
+  and recovery tests passed on `23086f62`. Keep all four failures.
+  Reopen with device-path expansion and independent capacity and data
+  checks. Simulated CSI hostpath growth cannot prove a larger device.
+- **23 restart cases.** Each has 22 archived passes. Both pins look
+  for Pod UID device links (1253–1254) or two types of UID-bearing
+  mount before graceful or forced deletion (14 cases). The seven
+  [stale bind checks](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/subpath.go#L1093-L1155)
+  added since 1.33.13 also use crictl. The [block targets](../../src/kube/agent/csi/mod.rs)
+  are under plugins. [crun](../../src/kube/agent/crun/subpath.rs)
+  stages subpaths under the container bundle. [CRI](../../src/kube/agent/cri.rs)
+  passes the prepared source path. Neither offers the required pair
+  of host mounts. Four focused tests passed on `f1813c21` for journal
+  replay and subpath handling. Keep the [independent recovery evidence](#h03-restart-controls).
+  Reopen when the actual device links or binds can be verified before
+  disruption and after restart. Synthetic paths would mask leaks.
+
 ### Checkpoint
 
-**1,377 litek8s candidates, 94 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
+**1,377 litek8s candidates, 67 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
 Of 629 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
 1,777 cases, 410 have new passes and 1,367 have scope decisions.

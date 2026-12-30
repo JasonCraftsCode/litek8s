@@ -6322,9 +6322,34 @@ El control no montó dispositivos ni exportaciones de red.
   recuperación y limpieza. Sustituir por CSI cambia la fuente probada.
   Conservar en el registro las 165 decisiones y los fallos originales.
 
+### Ampliación de bloques y rutas de montaje del nodo
+
+- **1250–1252 y 1362.** Cada uno tiene 44 éxitos archivados. Ambas
+  versiones cubren ampliación sin conexión, en línea y efímera. La
+  [recreación en el mismo nodo](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/volume_expand.go#L349-L405)
+  del 1251 es posterior a 1.33.13. El [control de admisión](../../../src/kube/controllers/csi.rs)
+  rechazó el crecimiento de Block incluso tras habilitarlo en la clase.
+  La solicitud de sistema de archivos tuvo éxito. Pasaron las diez
+  pruebas de enlace, ampliación y recuperación en `23086f62`. Mantener
+  los cuatro fallos. Reabrir con ampliación por ruta de dispositivo y
+  comprobaciones independientes de capacidad y datos. El crecimiento
+  simulado de CSI hostpath no demuestra un dispositivo más grande.
+- **23 casos de reinicio.** Cada uno tiene 22 éxitos archivados. Ambas
+  versiones buscan enlaces de dispositivo con UID de Pod (1253–1254) o
+  dos tipos de montaje con UID antes del borrado normal o forzado
+  (14 casos). Las siete [pruebas de montajes obsoletos](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/testsuites/subpath.go#L1093-L1155)
+  posteriores a 1.33.13 también usan crictl. Los [destinos de bloque](../../../src/kube/agent/csi/mod.rs)
+  están bajo plugins. [crun](../../../src/kube/agent/crun/subpath.rs)
+  prepara subrutas en el directorio del contenedor. [CRI](../../../src/kube/agent/cri.rs)
+  pasa la ruta de origen preparada. Ninguno ofrece el par de montajes
+  del host exigido. Pasaron cuatro pruebas de recuperación del registro
+  y subrutas en `f1813c21`. Conservar la [evidencia independiente](#controles-de-reinicio-h03).
+  Reabrir cuando se puedan verificar los enlaces o montajes reales antes
+  de la interrupción y tras el reinicio. Rutas ficticias ocultarían fugas.
+
 ### Punto de control
 
-**1.377 candidatos de litek8s, 94 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+**1.377 candidatos de litek8s, 67 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
 De los 629 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
 casos iniciales, 410 tienen éxitos nuevos y 1.367 una decisión de alcance.
