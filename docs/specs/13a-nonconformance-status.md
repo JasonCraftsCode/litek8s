@@ -5714,25 +5714,57 @@ rests on source requirements. No live outcome changed.
 Reopen each group when both the API and its consumers support the
 option. Keep the default controls on the original configuration.
 
+### CSI unstage recovery
+
+E75 repeated [1215 after the deletion timeout](#csi-cleanup-after-a-failed-unstage)
+and ran 1216 for the first time with the mount helper. Both
+[v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/csimock/csi_node_stage_error_cases.go#L236-L320)
+and [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_node_stage_error_cases.go#L236-L320)
+need the replacement to run before unstage can succeed. Each has 23
+archived CI passes. On `cedd528a`, waiting for unstage kept the first
+Pod alive for the full 300 seconds in 1215.
+
+On Fedora, `e8f95aca` transferred pending cleanup to the PV after
+unpublish. In each case unstage failed twice. The claim was protected
+when the first Pod disappeared. Two distinct Pod UIDs reached Running
+on lk1 with matching backing, publish and container mount identities.
+The second Pod staged the same volume again. Its unpublish and unstage
+succeeded. Neither case made controller attachment calls.
+
+| ID | Error | Backing device and inode | Resource versions in order, PV hold → first Pod deletion → publication cleared → PVC deletion |
+| --- | --- | --- | --- |
+| 1215 | InvalidArgument | `64769:262225` | 292 → 293 → 319 → 321 |
+| 1216 | DeadlineExceeded | `64769:262226` | 607 → 608 → 633 → 635 |
+
+The deletion events retained old finalizer lists. Verify release by
+publication clearance, actual deletion and empty inventories. Upgrade
+controllers before agents and clear holds before rollback. An older
+controller can miss a pending hold. A lost worker can delay claim release.
+
+Both extended runs used the musl PGO build with a separate shim, helper
+`4d7777ef`, unmodified v1.37.3, seed 137003 and one worker. Driver,
+Ginkgo, live checks and strict JUnit all exited 0. The policy, binding,
+mounts, sockets, guests and disks were removed. The private manifest
+`/var/tmp/lk-unstage.TB3oACve/CONTENTS.sha256` covers 504 files.
+Its SHA-256 is `b94264a14f372ae3c3966eff7530d7f6de28ba3190bb81181afe9d5112614698`.
+
 ### Checkpoint
 
-**1,374 litek8s candidates, 600 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
-Of 626 campaign passes, 113 overlap the 861 credited
+**1,376 litek8s candidates, 598 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
+Of 628 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 407 have new passes and 1,370 have scope decisions.
+1,777 cases, 409 have new passes and 1,368 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,063 | 125 | 1,188 |
-| Extended | 311 | 45 | 356 |
-| Planned subtotal | 1,374 | 170 | 1,544 |
+| Extended | 313 | 43 | 356 |
+| Planned subtotal | 1,376 | 168 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-Of 1,219 reopened cases, ten passed with the external proxy and seventeen
+Of 1,219 reopened cases, ten passed with the external proxy and nineteen
 with the CSI helper. Of 31 P0 failures, 15 remain under review. All 23
 previously open B18 cases now have verified bundled passes on `300eaf6d`.
 
-**Next batch.** Revisit 1215 and 1216. Verify claim and volume protection
-across restarts before allowing Pod deletion after unpublish. Recheck
-1192 and 1193 on the final build with the recovery fixes.
+**Next batch.** Verify 1112 with volume health disabled. Repeat 1192 and 1193 on the release build.

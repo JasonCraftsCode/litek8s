@@ -517,7 +517,11 @@ class RegressionReview(unittest.TestCase):
             self.assertIn("5Gi" if i == 1191 else "4Gi", rows[i]["reopen"])
         self.assertIn("14 node retries", rows[1191]["reason"])
         for i in (1215, 1216):
-            self.assertEqual(rows[i]["state"], "fixture")
+            self.assertEqual(rows[i]["state"], "candidate")
+            self.assertEqual(rows[i]["pass_revision"], "e8f95aca")
+            self.assertEqual(rows[i]["pass_config"], "E-mock-hook")
+            self.assertEqual(rows[i]["assessed"], "blocked")
+            self.assertIn("restaging", rows[i]["reopen"])
             self.assertIn("mock/service/node.go", rows[i]["evidence"])
             self.assertGreater(rows[i]["ci_passed"], 0)
         # A permanent stage error never requires a mount. Snapshot control

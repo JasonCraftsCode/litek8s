@@ -6104,26 +6104,63 @@ se basa en los requisitos del código. No se modificaron resultados en vivo.
 Reabrir cada grupo cuando la API y sus consumidores admitan la opción.
 Conservar la configuración original en los controles predeterminados.
 
+### Recuperación de NodeUnstageVolume
+
+E75 repitió [1215 tras agotarse la espera de borrado](#limpieza-csi-tras-un-error-al-retirar-el-volumen)
+y ejecutó 1216 por primera vez con el auxiliar de montaje. Tanto
+[v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/csimock/csi_node_stage_error_cases.go#L236-L320)
+como [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_node_stage_error_cases.go#L236-L320)
+requieren que el sustituto arranque antes de que el controlador pueda
+retirar el volumen. Cada caso tiene 23 éxitos archivados de CI. En
+`cedd528a`, esperar la retirada mantuvo el primer Pod durante los 300
+segundos de espera en 1215.
+
+En Fedora, `e8f95aca` trasladó la limpieza pendiente al PV tras retirar
+la publicación. En cada caso fallaron dos llamadas a NodeUnstageVolume.
+El PVC seguía protegido cuando desapareció el primer Pod. Dos UID de Pod
+distintos llegaron a Running en lk1. Coincidieron las identidades del
+almacenamiento, la publicación y el montaje del contenedor. El segundo
+Pod volvió a preparar el mismo volumen. Al final se retiraron con éxito
+la publicación y el volumen. No hubo llamadas de conexión del controlador.
+
+| ID | Error | Dispositivo e inodo | Versiones en orden, retención del PV → borrado del primer Pod → publicación retirada → borrado del PVC |
+| --- | --- | --- | --- |
+| 1215 | InvalidArgument | `64769:262225` | 292 → 293 → 319 → 321 |
+| 1216 | DeadlineExceeded | `64769:262226` | 607 → 608 → 633 → 635 |
+
+Los eventos de borrado conservaron las listas de finalizadores anteriores.
+Verificar la liberación mediante la retirada de la publicación, el borrado
+efectivo y los inventarios vacíos. Actualizar los controladores antes que
+los agentes y eliminar las retenciones antes de revertir la actualización.
+Un controlador anterior podría ignorar una retención pendiente. La pérdida
+de un nodo puede retrasar la liberación del PVC.
+
+Ambas ejecuciones ampliadas usaron musl PGO con shim separado, auxiliar
+`4d7777ef`, v1.37.3 sin cambios, semilla 137003 y un proceso. El controlador,
+Ginkgo, las comprobaciones en vivo y JUnit estricto terminaron con código 0.
+Se retiraron la política, su vínculo, los montajes, los sockets, las máquinas
+y los discos. El manifiesto privado
+`/var/tmp/lk-unstage.TB3oACve/CONTENTS.sha256` cubre 504 archivos.
+Su SHA-256 es `b94264a14f372ae3c3966eff7530d7f6de28ba3190bb81181afe9d5112614698`.
+
 ### Punto de control
 
-**1.374 candidatos de litek8s, 600 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
-De los 626 éxitos de la campaña, 113 coinciden con los 861
+**1.376 candidatos de litek8s, 598 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+De los 628 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 407 tienen éxitos nuevos y 1.370 una decisión de alcance.
+casos iniciales, 409 tienen éxitos nuevos y 1.368 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.063 | 125 | 1.188 |
-| Ampliada | 311 | 45 | 356 |
-| Subtotal planificado | 1.374 | 170 | 1.544 |
+| Ampliada | 313 | 43 | 356 |
+| Subtotal planificado | 1.376 | 168 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
 De los 1.219 casos reabiertos, diez pasaron con el proxy externo y
-diecisiete con el auxiliar CSI. Siguen en revisión 15 de los 31 fallos P0.
+diecinueve con el auxiliar CSI. Siguen en revisión 15 de los 31 fallos P0.
 Los 23 casos B18 previamente abiertos cuentan ahora con éxitos
 integrados verificados en `300eaf6d`.
 
-**Siguiente lote.** Revisar 1215 y 1216. Verificar la protección del PVC y el PV
-tras reinicios antes de permitir el borrado del Pod tras retirar la publicación.
-Volver a comprobar 1192 y 1193 en la compilación final con las correcciones.
+**Siguiente lote.** Verificar 1112 con la salud del volumen desactivada. Repetir 1192 y 1193 en la compilación final.
