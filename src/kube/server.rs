@@ -8294,6 +8294,12 @@ impl ApiState {
             }
             ("", "PersistentVolume") if old.is_none() => {
                 use super::controllers::local_volume;
+                if obj["spec"]["volumeMode"].is_null() {
+                    obj["spec"]["volumeMode"] = json!("Filesystem");
+                }
+                if obj["spec"]["persistentVolumeReclaimPolicy"].is_null() || obj["spec"]["persistentVolumeReclaimPolicy"] == "" {
+                    obj["spec"]["persistentVolumeReclaimPolicy"] = json!("Retain");
+                }
                 if obj.pointer("/status/phase").is_none() {
                     let bound = if local_volume::is_local(obj) {
                         obj.pointer("/spec/claimRef/uid").and_then(Value::as_str).is_some_and(|uid| !uid.is_empty())
@@ -15433,6 +15439,8 @@ mod tests {
                 "capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"]},
         }))?;
         assert_eq!(pv["status"]["phase"], "Available");
+        assert_eq!(pv["spec"]["volumeMode"], "Filesystem");
+        assert_eq!(pv["spec"]["persistentVolumeReclaimPolicy"], "Retain");
         let valid_time = |pv: &Value| pv["status"]["lastPhaseTransitionTime"].as_str()
             .is_some_and(|t| chrono::DateTime::parse_from_rfc3339(t).is_ok());
         assert!(valid_time(&pv));
