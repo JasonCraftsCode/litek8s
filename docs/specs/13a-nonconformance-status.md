@@ -6401,8 +6401,8 @@ PVC, PV, attachment, sandbox and mount inventories. Mixed-build pilots
 received no credit. The [case ledger](../../compat/nonconformance-selinux-v1.37.3.csv)
 records the verified JUnit hashes. These are development builds.
 
-The three conditional emptyDir cases still require the upstream reader
-to see `/sys/fs/selinux/enforce`. The guest's installed policy grants
+At this stage the three conditional emptyDir cases required the upstream
+reader to see `/sys/fs/selinux/enforce`. The guest's installed policy grants
 `container_t` directory search but no file read on `security_t`, the type
 of that kernel file. Exposing selinuxfs alone would not enable the assertion.
 Keep the independent denial evidence separate.
@@ -6442,18 +6442,82 @@ The six guests and the local storage guest were destroyed. The default
 Rust suite passed 2,050 tests with five existing ignored tests. The 99
 compatibility tests and the Go tunnel and mock-mount race tests passed.
 
+### Enforcing emptyDir denials · 2026-12-30
+
+**88 of 88 verified across revisions.** The unmodified v1.37.3 tests for
+924 (ordinary), 925 (hostIPC) and 926 (hostPID) each executed the
+[conditional denial assertion](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/security_context.go#L315-L320).
+The earlier crun results remain conditional controls. Case 1137 keeps its
+original credit. Only the final three-case report earns new credit here.
+
+A read-only bind of the kernel flag alone still gave the confined process
+`Permission denied`. For E-SEL-status, the guest exposes only the current
+enforcement bit through a [read-only FUSE view](../../compat/fixtures/spec13a-selinux-status.c).
+The helper drops groups, UID and GID privileges, has no effective
+capabilities and sets `no_new_privs` before opening the real selinuxfs
+inode. It measures the payload for size-aware readers and reads the kernel
+again for each request. No values are cached or supplied on error. Only
+the view has `container_file_t:s0`. The kernel file kept `security_t:s0`.
+Use this extra visibility only in a dedicated disposable guest.
+
+* Fedora Cloud 45 arm64, kernel `7.2.11-300.fc45.aarch64`, targeted policy
+  45.23-1, container-selinux 2.251.0-1, containerd 2.4.3, runc 1.6.1,
+  FUSE 3.18.3. Two CPUs, 2 GiB, Btrfs for kubelet volumes and ext4 for
+  litek8s data. This was a diagnostic run on `1d60f679` with bridge CNI,
+  `runtime/none`, seed 137003 and one worker.
+* In the guest, install `fuse3`, `fuse3-devel`, `gcc`, `pkgconf-pkg-config`
+  and `audit`. Build with
+  `gcc -O2 -Wall -Wextra -Werror spec13a-selinux-status.c -o enforcing $(pkg-config --cflags --libs fuse3)`.
+  Run as a root systemd service before creating Pods. Check the mount
+  and compare the bytes to the kernel file. For the SELinux-enabled
+  containerd runtime, use `ctr oci spec` as `base_runtime_spec` with one
+  extra bind from `/run/enforce-view` to `/sys/fs/selinux` using
+  `bind,ro,nosuid,nodev,noexec`. The view contains only `enforce` and
+  rejects write opens with `EROFS`. No production configuration changed.
+* Capture `openat` records with `auditctl -a always,exit -F arch=b64 -S openat -F subj_type=container_t`.
+  Ensure task auditing is active before starting containerd. In tracefs
+  register `r:lk_selinux/permission selinux_inode_permission result=$retval:s32`
+  in `kprobe_events` and enable it in a fresh instance with filter
+  `result == -13`. Collect only the run interval. Alongside `--check-live`
+  for `924,925,926`, run the [verifier](../../compat/fixtures/spec13a-selinux-verify.py)
+  with the raw audit log, helper journal (`-o cat`) and instance trace,
+  in that order. Reject lost events or an incomplete sequence.
+
+Two three-case runs passed both checks. In each sequence the writer and
+a second Pod read the same `container_file_t:s0:c0,c1` inode. Under
+`container_t:s0:c2,c3` the third Pod read byte `0x31` and then got
+`EACCES` opening `/mounted_volume/TEST`. The SELinux hook returned
+`-13` for that exact PID. Final evidence in execution order follows.
+
+| Inode | Create and read audit IDs | Flag audit ID / PID | Denial audit ID / PID |
+| ---: | --- | --- | --- |
+| 73 | 5130, 5187, 5228 | 5303 / 9883 | 5332 / 9903 |
+| 42 | 5413, 5470, 5511 | 5586 / 10683 | 5615 / 10702 |
+| 165 | 5684, 5741, 5782 | 5915 / 11300 | 5944 / 11319 |
+
+The final JUnit SHA-256 was
+`e2fa066bf28e584a0dd566eb8789d75dd9e73a5e13d3e1cc5b04ba72db51a7d4`.
+Enforcement stayed active. Policy and boolean digests matched before
+and after. No trace or audit events were lost. Pods, CRI containers and
+sandboxes, volume directories, claims, PVs and attachments cleared.
+The probe and view were removed and the guest destroyed.
+The local evidence bundle `selinux-924-926.zip` contains the original
+runner output, audit extracts, status reads, trace, fixture sources and
+checksums. SHA-256
+`09056650d2a9848c7ed251ea36a823ab5a0daff864478eca860ce4300a89928c`.
+
 ### Checkpoint
 
-**1,545 litek8s candidates, 4 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
-Of 797 campaign passes, 113 overlap the 861 credited
+**1,548 litek8s candidates, 1 active review, 0 exclusions awaiting confirmation and 0 unclassified cases.**
+Of 800 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 578 have new passes and 1,199 have scope decisions.
+1,777 cases, 581 have new passes and 1,196 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Original backlog | Cases |
 | --- | ---: |
-| New passes | 578 |
-| Missing fixture or platform | 639 |
+| New passes | 581 |
+| Missing fixture or platform | 636 |
 | Unsupported capability | 251 |
 | Excluded combination | 168 |
 | Optional feature disabled by default | 89 |
@@ -6461,10 +6525,9 @@ These figures span revisions. No full sweep ran.
 | Legacy, unconditional skip or removed API | 15 |
 | **Total** | **1,777** |
 
-Of the 1,199 scope decisions, 1,195 remain confirmed. The three SELinux
-cases (924–926) remain active alongside
-[1011](#device-cleanup-under-partial-failure), pending an independent
-reservation that survives force-deletion.
+Of the 1,196 scope decisions, 1,195 remain confirmed. Only
+[1011](#device-cleanup-under-partial-failure) remains active pending an
+independent reservation that survives force-deletion.
 
 The earlier focused follow-up since `b8cc0401` added 17 candidates, one
 bundled and 16 extended. On `b4085e4b` the locked build and all 350
@@ -6473,13 +6536,13 @@ all 159 cached reports. These checks do not certify the release build.
 
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
-| Bundled | 1,133 | 48 | 1,181 |
-| Extended | 412 | 23 | 435 |
-| Planned subtotal | 1,545 | 71 | 1,616 |
+| Bundled | 1,133 | 45 | 1,178 |
+| Extended | 415 | 23 | 438 |
+| Planned subtotal | 1,548 | 68 | 1,616 |
 | Review | 0 | 1,128 | 1,128 |
 
-Of 1,219 reopened cases, 198 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics).
-Four of 31 P0 failures remain under review. All 23 previously open B18
+Of 1,219 reopened cases, 201 have new passes (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status).
+One of 31 P0 failures remains under review. All 23 previously open B18
 cases have verified bundled passes on `300eaf6d`.
 
 **Next batch.** Keep 1011 failed pending independent device ownership. On the release build repeat 1192 and 1193 for earlier instability and 992 and 994 after the DRA cleanup changes.

@@ -36,8 +36,7 @@ class RegressionReview(unittest.TestCase):
                     for i in range(4)}
         targets = {924, 925, 926, *range(1135, 1176), 1306, *restarts} - {1137}
         self.assertEqual(len(targets), 88)
-        outstanding = {924, 925, 926}
-        self.assertEqual({i for i in targets if str(i) in active}, outstanding)
+        self.assertTrue(active.keys().isdisjoint(map(str, targets)))
         rows = review.review()
         queue = review.revisit(review.read("revisit"), rows)
         reopened = [r for r in queue if r["action"] == "Implement and verify SELinux"]
@@ -45,30 +44,31 @@ class RegressionReview(unittest.TestCase):
         live = review.read("selinux")
         evidence = {int(r["id"]): r for r in live}
         self.assertEqual(len(live), len(evidence))
-        self.assertEqual({i for i, r in evidence.items() if r["verification"] == "conditional"}, {924, 925, 926})
         controls = review.read("selinux-controls")
         gauges = {*range(1150, 1159), 1168, 1169}
         self.assertEqual({int(r["id"]) for r in controls if r["verification"] == "native-gauge"}, gauges)
         self.assertEqual({int(r["id"]) for r in controls if r["verification"] == "repeat"}, set(range(2050, 2054)))
         self.assertEqual({int(r["id"]) for r in controls if r["verification"] == "initial-observation"}, {1154})
-        self.assertEqual(len(controls), 16)
+        empty_dirs = {924, 925, 926}
+        self.assertEqual({int(r["id"]) for r in controls if r["verification"] == "conditional"}, empty_dirs)
+        for i in empty_dirs:
+            self.assertEqual(rows[i]["pass_config"], "E-SEL-status")
+            self.assertEqual(evidence[i]["runtime"], "containerd")
+        self.assertEqual({r["prior_scope"] for r in reopened if r["id"] in empty_dirs}, {"fixture"})
+        self.assertEqual(len(controls), 19)
         for control in controls:
             self.assertNotEqual(control["junit_sha256"], evidence[int(control["id"])]["junit_sha256"])
         for i in gauges:
             self.assertEqual(rows[i]["pass_config"], "E-SEL-metrics")
         self.assertEqual({r["prior_scope"] for r in reopened if r["id"] in gauges}, {"component"})
         self.assertEqual({i for i, r in evidence.items() if r["verification"] == "control"}, {1137})
-        self.assertEqual({i for i, r in evidence.items() if r["verification"] == "credited"}, targets - outstanding)
+        self.assertEqual({i for i, r in evidence.items() if r["verification"] == "credited"}, targets)
         self.assertEqual(len(live), 89)
         for result in live + controls:
             self.assertRegex(result["junit_sha256"], r"^[0-9a-f]{64}$")
         for r in reopened:
-            if r["id"] in outstanding:
-                self.assertEqual(r["state"], r["prior_scope"])
-                self.assertFalse(r["pass_revision"])
-            else:
-                self.assertEqual(r["review_state"], "credited")
-                self.assertEqual(r["pass_revision"], evidence[r["id"]]["revision"])
+            self.assertEqual(r["review_state"], "credited")
+            self.assertEqual(r["pass_revision"], evidence[r["id"]]["revision"])
         self.assertEqual(rows[1137]["pass_revision"], "23086f62")
         self.assertNotIn("1137", confirmed)
         self.assertTrue({"1250", "1251", "1252", "1253", "1254", "1362", "1875", "1886", "2308"} <= confirmed.keys())
@@ -450,8 +450,7 @@ class RegressionReview(unittest.TestCase):
             self.assertEqual(rows[i]["state"], "component")
         self.assertEqual(rows[559]["ci_passed"], 44)
         self.assertEqual(rows[559]["assessed"], "failed")
-        self.assertEqual(rows[924]["state"], "fixture")
-        for i in (1136, 1150, 1331):
+        for i in (924, 925, 926, 1136, 1150, 1331):
             self.assertEqual(rows[i]["state"], "candidate")
         self.assertEqual(rows[1331]["assessed"], "skipped")
         self.assertEqual(rows[1136]["assessed"], "failed")

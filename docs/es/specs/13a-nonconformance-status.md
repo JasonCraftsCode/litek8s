@@ -6839,8 +6839,8 @@ entornos aislados y montajes. Los pilotos con compilaciones mixtas no
 recibieron crédito. El [registro de casos](../../../compat/nonconformance-selinux-v1.37.3.csv)
 recoge los hashes JUnit verificados. Son compilaciones de desarrollo.
 
-Los tres casos condicionales de emptyDir aún requieren que el lector
-original vea `/sys/fs/selinux/enforce`. La política del invitado permite
+En esa etapa, los tres casos condicionales de emptyDir requerían que el
+lector original viera `/sys/fs/selinux/enforce`. La política del invitado permite
 que `container_t` busque en directorios de tipo `security_t`, pero no que
 lea archivos de ese tipo, como este archivo del kernel. Exponer selinuxfs
 no bastaría para activar la comprobación. La evidencia independiente de
@@ -6885,18 +6885,91 @@ pruebas con cinco omisiones preexistentes. Pasaron las 99 pruebas de
 compatibilidad y las pruebas de Go con detección de carreras del túnel
 y del programa de montaje simulado.
 
+### Denegaciones en emptyDir con SELinux activo · 2026-12-30
+
+**88 de 88 verificados en varias revisiones.** Las pruebas originales de
+v1.37.3 para 924 (normal), 925 (hostIPC) y 926 (hostPID) ejecutaron la
+[comprobación condicional de denegación](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/node/security_context.go#L315-L320).
+Los resultados anteriores de crun se conservan como controles condicionales.
+El caso 1137 mantiene su crédito original. Solo el informe final de los
+tres casos aporta éxitos nuevos.
+
+Con un montaje de solo lectura del indicador del núcleo, el proceso
+confinado recibió `Permission denied`. En E-SEL-status, la máquina invitada
+expone solo el bit de estado actual mediante una
+[vista FUSE de solo lectura](../../../compat/fixtures/spec13a-selinux-status.c).
+El auxiliar descarta los grupos suplementarios, cambia a un UID y un GID
+sin privilegios, queda sin capacidades efectivas y activa `no_new_privs`
+antes de abrir el inodo real de selinuxfs. Mide la longitud para los
+lectores que consultan el tamaño y vuelve a leer el núcleo en cada
+solicitud. No guarda valores en caché ni los sustituye ante errores.
+Solo la vista usa `container_file_t:s0`. El archivo del núcleo conservó
+`security_t:s0`. Limitar esta visibilidad a una máquina desechable dedicada.
+
+* Fedora Cloud 45 arm64, núcleo `7.2.11-300.fc45.aarch64`, política
+  targeted 45.23-1, container-selinux 2.251.0-1, containerd 2.4.3,
+  runc 1.6.1 y FUSE 3.18.3. Dos CPU, 2 GiB, Btrfs para los volúmenes
+  de kubelet y ext4 para los datos de litek8s. Ejecución diagnóstica en
+  `1d60f679` con puente CNI, `runtime/none`, semilla 137003 y un trabajador.
+* Instalar `fuse3`, `fuse3-devel`, `gcc`, `pkgconf-pkg-config` y `audit`
+  en la máquina invitada. Compilar con
+  `gcc -O2 -Wall -Wextra -Werror spec13a-selinux-status.c -o enforcing $(pkg-config --cflags --libs fuse3)`.
+  Ejecutar como servicio de systemd con usuario root antes de crear los
+  Pods. Comprobar el montaje y comparar los bytes con el archivo del
+  núcleo. Para containerd con SELinux activo, usar `ctr oci spec` como
+  `base_runtime_spec` con un montaje adicional de `/run/enforce-view` en
+  `/sys/fs/selinux` con `bind,ro,nosuid,nodev,noexec`. La vista solo contiene
+  `enforce` y rechaza las aperturas de escritura con `EROFS`. No se cambió
+  la configuración de producción.
+* Capturar `openat` con `auditctl -a always,exit -F arch=b64 -S openat -F subj_type=container_t`.
+  Comprobar que la auditoría de tareas esté activa antes de iniciar
+  containerd. En tracefs registrar
+  `r:lk_selinux/permission selinux_inode_permission result=$retval:s32`
+  en `kprobe_events` y activarlo en una instancia nueva con el filtro
+  `result == -13`. Recoger solo el intervalo de la prueba. Además de
+  `--check-live` para `924,925,926`, ejecutar el
+  [verificador](../../../compat/fixtures/spec13a-selinux-verify.py)
+  con el registro de auditoría sin procesar, el diario del auxiliar
+  (`-o cat`) y la traza de la instancia, en ese orden. Rechazar pérdidas
+  de eventos o secuencias incompletas.
+
+Dos ejecuciones de tres casos pasaron ambas comprobaciones. En cada
+secuencia el escritor y un segundo Pod leyeron el mismo inodo con
+`container_file_t:s0:c0,c1`. Con `container_t:s0:c2,c3` el tercer Pod
+leyó el byte `0x31` y recibió `EACCES` al abrir `/mounted_volume/TEST`.
+La función de SELinux devolvió `-13` para ese mismo PID. La tabla recoge
+las pruebas finales en orden de ejecución.
+
+| Inodo | Auditoría de creación y lecturas | Auditoría del indicador / PID | Auditoría de denegación / PID |
+| ---: | --- | --- | --- |
+| 73 | 5130, 5187, 5228 | 5303 / 9883 | 5332 / 9903 |
+| 42 | 5413, 5470, 5511 | 5586 / 10683 | 5615 / 10702 |
+| 165 | 5684, 5741, 5782 | 5915 / 11300 | 5944 / 11319 |
+
+El SHA-256 del JUnit final fue
+`e2fa066bf28e584a0dd566eb8789d75dd9e73a5e13d3e1cc5b04ba72db51a7d4`.
+SELinux permaneció en modo estricto. Las sumas de la política y los
+booleanos coincidieron antes y después. No se perdieron eventos de traza
+ni de auditoría. Se eliminaron los Pods, los contenedores y entornos CRI,
+los directorios de volúmenes, los PVC, los PV y los VolumeAttachment.
+Se retiraron la sonda y la vista y se destruyó la máquina invitada.
+El archivo local `selinux-924-926.zip` contiene la salida original,
+extractos de auditoría, lecturas del estado, la traza, el código del
+entorno y las sumas de comprobación. SHA-256
+`09056650d2a9848c7ed251ea36a823ab5a0daff864478eca860ce4300a89928c`.
+
 ### Punto de control
 
-**1.545 candidatos de litek8s, 4 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
-De los 797 éxitos de la campaña, 113 coinciden con los 861
+**1.548 candidatos de litek8s, 1 revisión activa, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
+De los 800 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 578 tienen éxitos nuevos y 1.199 una decisión de alcance.
+casos iniciales, 581 tienen éxitos nuevos y 1.196 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Casos pendientes al inicio | Casos |
 | --- | ---: |
-| Éxitos nuevos | 578 |
-| Falta el entorno o la plataforma | 639 |
+| Éxitos nuevos | 581 |
+| Falta el entorno o la plataforma | 636 |
 | Capacidad no admitida | 251 |
 | Combinación excluida | 168 |
 | Función opcional desactivada de forma predeterminada | 89 |
@@ -6904,8 +6977,8 @@ Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 | Legado, omisión incondicional o API retirada | 15 |
 | **Total** | **1.777** |
 
-De las 1.199 decisiones de alcance, 1.195 siguen confirmadas. Quedan
-activos los tres casos de SELinux (924–926) y el
+De las 1.196 decisiones de alcance, 1.195 siguen confirmadas. Solo
+sigue activo el
 [1011](#limpieza-de-dispositivos-ante-fallos-parciales), pendiente de que
 una reserva independiente sobreviva a la eliminación forzada.
 
@@ -6917,13 +6990,13 @@ Estas comprobaciones no certifican la versión final.
 
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
-| Integrada | 1.133 | 48 | 1.181 |
-| Ampliada | 412 | 23 | 435 |
-| Subtotal planificado | 1.545 | 71 | 1.616 |
+| Integrada | 1.133 | 45 | 1.178 |
+| Ampliada | 415 | 23 | 438 |
+| Subtotal planificado | 1.548 | 68 | 1.616 |
 | Revisión | 0 | 1.128 | 1.128 |
 
-De los 1.219 casos reabiertos, 198 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics).
-Siguen en revisión cuatro de los 31 fallos P0. Los 23 casos B18 previamente
+De los 1.219 casos reabiertos, 201 tienen nuevos éxitos (69 B, 1 B-scale, 2 E-DRA-CRI, 21 E-mock-hook, 2 E-mock-snapshot, 11 E-proxy-137, 1 E-proxy-restart, 6 E-proxy-zones, 29 E-SEL, 1 E-CSI-CRI, 4 E-CSI-restart, 28 E-local-restart, 8 E-NFS-restart, 4 E-iSCSI-restart, 11 E-SEL-metrics, 3 E-SEL-status).
+Sigue en revisión uno de los 31 fallos P0. Los 23 casos B18 previamente
 abiertos cuentan con éxitos integrados verificados en `300eaf6d`.
 
 **Siguiente lote.** Mantener el fallo de 1011 hasta independizar la reserva del dispositivo. Repetir 1192 y 1193 por su inestabilidad anterior y 992 y 994 tras los cambios de limpieza de DRA en la compilación final.
