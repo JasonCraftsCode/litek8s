@@ -1313,7 +1313,9 @@ impl<R: PodRuntime> Agent<R> {
                 if !workers.contains_key(&name)
                     && orphan_pod_dir_may_be_removed(&name, &known, &live, overlaps, journal.as_ref())
                 {
-                    let _ = remove_pod_dir(&entry.path(), overlaps, true);
+                    // Native NFS targets live below the Pod directory even
+                    // when the node directory is disjoint from the kubelet.
+                    let _ = remove_pod_dir(&entry.path(), overlaps, !live.contains(&name));
                 }
             }
         }

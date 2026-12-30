@@ -17,7 +17,7 @@ pub(super) fn component(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
 }
 
-fn trusted(path: &Path, directory: bool) -> Result<()> {
+pub(super) fn trusted(path: &Path, directory: bool) -> Result<()> {
     let meta = path.symlink_metadata()?;
     ensure!(
         meta.uid() == 0

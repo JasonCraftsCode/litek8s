@@ -41,7 +41,7 @@ pub(crate) enum Prepared {
     GuestMemory { size_limit: Option<u64>, fs_group: Option<u32> },
     HostPath(String),
     #[cfg(target_os = "linux")]
-    Nfs { publication: super::nfs::Publication, claim: ClaimMount },
+    Nfs { publication: super::nfs::Publication, claim: Option<ClaimMount> },
     #[cfg(target_os = "linux")]
     Device { publication: super::local_device::Publication, claim: ClaimMount },
     Static {
@@ -125,7 +125,9 @@ impl Prepared {
         match self {
             Self::Named { claim, .. } | Self::Csi { claim, .. } | Self::CsiBlock { claim, .. } => claim.as_ref(),
             #[cfg(target_os = "linux")]
-            Self::Device { claim, .. } | Self::Nfs { claim, .. } => Some(claim),
+            Self::Device { claim, .. } => Some(claim),
+            #[cfg(target_os = "linux")]
+            Self::Nfs { claim, .. } => claim.as_ref(),
             Self::Static { claim, .. } => Some(claim),
             _ => None,
         }
@@ -749,6 +751,25 @@ impl<R: PodRuntime> Agent<R> {
         Ok(Some(next))
     }
 
+    #[cfg(target_os = "linux")]
+    async fn publish_nfs(&self, pod: &Value, name: &str, auth: super::nfs::Authorization<'_>,
+        export: local_volume::NfsExport, read_only: bool) -> Result<super::nfs::Publication, String>
+    {
+        if !matches!(self.runtime().scheme(), "crun" | "containerd") {
+            return Err(format!("nfs volume {name:?} requires crun or containerd"));
+        }
+        let uid = s(pod, "/metadata/uid");
+        if !super::registered::component(uid) {
+            return Err("invalid NFS Pod identity".into());
+        }
+        let cancel = self.workers.lock().unwrap().get_mut(uid)
+            .map(|worker| worker.cancel_boot.get_or_insert_with(|| tokio::sync::watch::channel(false).0).subscribe())
+            .ok_or("NFS Pod worker is gone")?;
+        let dir = self.config().root_dir.join("pods").join(uid);
+        super::nfs::publish(&dir, name, auth, export, read_only, cancel).await
+            .map_err(|e| format!("nfs volume {name:?}: {e:#}"))
+    }
+
     async fn prepare_claim_volume(&self, pod: &Value, volume: &Value, claim: &str, microvm: bool) -> Result<Prepared, String> {
         let ns = s(pod, "/metadata/namespace");
         let uid = s(pod, "/metadata/uid");
@@ -871,21 +892,13 @@ impl<R: PodRuntime> Agent<R> {
             Backing::Nfs(_) => return Err("registered NFS exports require Linux".into()),
             #[cfg(target_os = "linux")]
             Backing::Nfs(export) => {
-                if !matches!(self.runtime().scheme(), "containerd" | "crun") || !super::selinux::enabled()
-                    || !csi::read_write_once_pod(&pvc)
-                {
-                    return Err("registered NFS requires a dedicated RWOP export on an SELinux worker".into());
-                }
-                let name = s(volume, "/name").to_owned();
-                let dir = self.config().root_dir.join("pods").join(uid);
-                let pv_uid = binding.pv_uid.clone();
-                let read_only = read_only || export.read_only;
-                binding.read_only = read_only;
-                let publication = tokio::task::spawn_blocking(move ||
-                    super::nfs::publish(&dir, &name, &pv_uid, export, read_only))
-                    .await.map_err(|e| e.to_string())?.map_err(|e| format!("{e:#}"))?;
-                let data = Some(publication.target.clone());
-                (Prepared::Nfs { publication, claim: binding }, data)
+                let auth = super::nfs::Authorization::Claim {
+                    uid: &binding.pv_uid, exclusive: csi::read_write_once_pod(&pvc),
+                };
+                let publication = self.publish_nfs(pod, s(volume, "/name"), auth, export, read_only).await?;
+                binding.read_only = publication.read_only;
+                // The local usage collector must never walk or stat a remote export.
+                (Prepared::Nfs { publication, claim: Some(binding) }, None)
             }
             Backing::UnselectedLocal => unreachable!("local_mount_source rejects unselected backing"),
             Backing::Path { path, host_path_type } => {
@@ -965,6 +978,27 @@ impl<R: PodRuntime> Agent<R> {
             // An ephemeral container can request it on a later preparation.
             if !mounted.contains(&name) && (!volume["csi"].is_null() || !volume["persistentVolumeClaim"].is_null() || !volume["ephemeral"].is_null()) {
                 continue;
+            }
+            if !volume["nfs"].is_null() {
+                if !mounted.contains(&name) {
+                    continue;
+                }
+                check_volume_mode(pod, &name, "Filesystem")?;
+                if microvm || volume.as_object().is_none_or(|fields| fields.iter()
+                    .any(|(k, v)| k != "name" && k != "nfs" && !v.is_null())) {
+                    return Err(format!("invalid nfs volume {name:?}"));
+                }
+                #[cfg(not(target_os = "linux"))]
+                return Err(format!("nfs volume {name:?} requires Linux"));
+                #[cfg(target_os = "linux")]
+                {
+                    let export = local_volume::NfsExport::source(&volume["nfs"])
+                        .ok_or_else(|| format!("invalid nfs volume {name:?}"))?;
+                    let auth = super::nfs::Authorization::Inline { namespace: ns };
+                    let publication = self.publish_nfs(pod, &name, auth, export, false).await?;
+                    out.insert(name, Prepared::Nfs { publication, claim: None });
+                    continue;
+                }
             }
             let dir = pod_dir.join("volumes").join(&name);
             let default_mode = |src: &Value| src.get("defaultMode").and_then(Value::as_u64).map(|m| m as u32).unwrap_or(0o644);

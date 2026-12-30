@@ -3109,7 +3109,7 @@ impl<R: PodRuntime> Worker<R> {
                 let source = match prepared {
                     Prepared::Named { volume, claim: Some(claim), .. } => json!(["named", volume, claim.read_only]),
                     #[cfg(target_os = "linux")]
-                    Prepared::Nfs { publication, claim } => json!(["nfs", publication.export, claim.pv_uid, claim.read_only]),
+                    Prepared::Nfs { publication, claim: Some(claim) } => json!(["nfs", publication.export, claim.pv_uid, claim.read_only]),
                     #[cfg(target_os = "linux")]
                     Prepared::Device { publication, claim } => json!(["device", publication.identity(), claim.pv_uid, claim.read_only]),
                     Prepared::Static { path, host_path_type, claim, .. } => json!(["static", path, host_path_type, claim.read_only]),
@@ -3909,6 +3909,8 @@ impl<R: PodRuntime> Worker<R> {
             let read_only = read_only || matches!(prepared, Prepared::Dir(_))
                 || matches!(prepared, Prepared::Image(..) | Prepared::Csi { read_only: true, .. } | Prepared::Named { read_only: true, .. })
                 || prepared.claim().is_some_and(|claim| claim.read_only);
+            #[cfg(target_os = "linux")]
+            let read_only = read_only || matches!(prepared, Prepared::Nfs { publication, .. } if publication.read_only);
             let propagation = if matches!(prepared, Prepared::Image(..)) {
                 Propagation::Private
             } else {
