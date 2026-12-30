@@ -5120,25 +5120,52 @@ or exclusion follows from these checks.
   Require exclusive device identity, proof of blank backing before
   formatting, reuse without formatting and release after the last user.
 
+### Embedded CSI callback verification
+
+Four independent v1.37.3 selections passed on isolated Fedora KVM
+guests with litek8s `cedd528a`, the [mount fixture](#embedded-csi-mock-with-a-disposable-filesystem)
+from `4d7777ef`, seed 137003 and one worker. Retain the original
+[fsGroup](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_fsgroup_mount.go#L40-L86)
+and [retry](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_node_stage_error_cases.go#L55-L170)
+callbacks. The archived CI sample has 44 passes per group case and
+23 per retry case.
+
+| Profile | ID | Observed behavior | Driver / checker |
+| --- | --- | --- | --- |
+| E-mock-hook | 1124 | Both stage and publish carried the Pod group 18825. | 0 / 0 |
+| E-mock-hook | 1123 | Both RPCs omitted the group. The mounted filesystem matched Pod group 11806. | 0 / 0 |
+| E-mock-hook | 1212 | Three `DeadlineExceeded` stage responses, then success. | 0 / 0 |
+| E-mock-hook | 1213 | Three `InvalidArgument` stage responses, then success. | 0 / 0 |
+
+Each Pod reached Running. Device and inode matched across the source,
+mount target and consumer. Ginkgo and strict JUnit checks passed without
+skips. Unpublish and unstage succeeded before graceful helper shutdown.
+The policies, guests, disks, credentials and 11 ports were released.
+Credit only these four selections with the helper. The ordinary embedded
+mock still creates a directory without a mount.
+
+Fedora `/var/tmp/lk-csihook.AUzQQbvm/CONTENTS.sha256` covers 659 files.
+SHA-256 `a807d07cb95c2acff88908b95b9e9d3dea57d1d391775d4e51ad923b59dc503d`.
+
 ### Checkpoint
 
-**1,327 litek8s candidates, 1,216 active reviews, 178 exclusions awaiting confirmation and 23 unverified B18 cases.**
-Of 579 campaign passes, 113 overlap the 861 credited
+**1,331 litek8s candidates, 1,212 active reviews, 178 exclusions awaiting confirmation and 23 unverified B18 cases.**
+Of 583 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
-1,777 cases, 360 have new passes and 1,394 have scope decisions.
+1,777 cases, 364 have new passes and 1,390 have scope decisions.
 These figures span revisions. No full sweep ran.
 
 | Route | With a pass | Without a pass | Total |
 | --- | ---: | ---: | ---: |
 | Bundled | 1,040 | 155 | 1,195 |
-| Extended | 287 | 62 | 349 |
-| Planned subtotal | 1,327 | 217 | 1,544 |
+| Extended | 291 | 58 | 349 |
+| Planned subtotal | 1,331 | 213 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-Of 1,219 reopened cases, three passed with the external proxy and 28
-of 31 P0 failures remain under review. The 23 B18 cases remain outside
-both queues.
+Of 1,219 reopened cases, three passed with the external proxy and four
+with the CSI helper. Of 31 P0 failures, 24 remain under review. The
+23 B18 cases remain outside both queues.
 
-**Next batch.** Verify the CSI mount in 1124, then 1123, 1212 and 1213.
-While 1011 and 2609–2615 need new lifecycle support, pilot 415 with
-the verified external proxy. Check ClusterIP before UDP NodePort.
+**Next batch.** Pilot 415 with the verified external proxy. Check
+ClusterIP before UDP NodePort. If successful, follow with node and
+endpoint clients, port withdrawal and mixed TCP and UDP.

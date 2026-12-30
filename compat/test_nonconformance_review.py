@@ -409,7 +409,14 @@ class RegressionReview(unittest.TestCase):
 
     def test_embedded_publish_barrier_is_specific_to_consumers(self):
         rows = review.review()
-        for i in (1124, 1185, 1191, 1212, 1216, 1236):
+        for i in (1123, 1124, 1212, 1213):
+            self.assertEqual(rows[i]["state"], "candidate")
+            self.assertEqual(rows[i]["assessed"], "failed")
+            self.assertEqual(rows[i]["pass_revision"], "cedd528a")
+            self.assertEqual(rows[i]["pass_config"], "E-mock-hook")
+            self.assertIn("mock/service/node.go", rows[i]["evidence"])
+            self.assertGreater(rows[i]["ci_passed"], 0)
+        for i in (1185, 1191, 1216, 1236):
             self.assertEqual(rows[i]["state"], "fixture")
             self.assertIn("mock/service/node.go", rows[i]["evidence"])
             self.assertGreater(rows[i]["ci_passed"], 0)

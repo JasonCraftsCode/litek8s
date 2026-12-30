@@ -5463,26 +5463,53 @@ acreditan nuevos éxitos ni exclusiones de Kubernetes por estos controles.
   la identidad del dispositivo, que esté vacío antes de formatearlo, que
   se reutilice sin formatear y que se libere tras el último usuario.
 
+### Verificación de llamadas CSI integradas
+
+Cuatro selecciones independientes de v1.37.3 pasaron en invitados KVM
+aislados de Fedora con litek8s `cedd528a`, el [entorno de montaje](#simulador-csi-integrado-con-un-sistema-de-archivos-desechable)
+de `4d7777ef`, semilla 137003 y un ejecutor. Conserve las llamadas
+originales de [fsGroup](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_fsgroup_mount.go#L40-L86)
+y [reintentos](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/csimock/csi_node_stage_error_cases.go#L55-L170).
+La muestra de CI archivada contiene 44 éxitos por caso de grupo y 23
+por caso de reintento.
+
+| Perfil | ID | Comportamiento observado | Ejecutor / verificador |
+| --- | --- | --- | --- |
+| E-mock-hook | 1124 | La preparación y la publicación recibieron el grupo 18825 del Pod. | 0 / 0 |
+| E-mock-hook | 1123 | Ambas RPC omitieron el grupo. El sistema de archivos montado tenía el grupo 11806 del Pod. | 0 / 0 |
+| E-mock-hook | 1212 | Tres respuestas `DeadlineExceeded` durante la preparación y luego éxito. | 0 / 0 |
+| E-mock-hook | 1213 | Tres respuestas `InvalidArgument` durante la preparación y luego éxito. | 0 / 0 |
+
+Todos los Pods llegaron a Running. El dispositivo y el inodo coincidieron
+en el origen, el destino del montaje y el consumidor. Ginkgo y JUnit
+estricto pasaron sin omisiones. Se deshicieron la publicación y la
+preparación antes del cierre ordenado del auxiliar. Se liberaron las
+políticas, los invitados, los discos, las credenciales y los 11 puertos.
+Solo se acreditan estas cuatro selecciones con el auxiliar. El simulador
+integrado habitual sigue creando un directorio sin montaje.
+
+En Fedora `/var/tmp/lk-csihook.AUzQQbvm/CONTENTS.sha256` cubre 659 archivos.
+SHA-256 `a807d07cb95c2acff88908b95b9e9d3dea57d1d391775d4e51ad923b59dc503d`.
+
 ### Punto de control
 
-**1.327 candidatos de litek8s, 1.216 revisiones activas, 178 exclusiones pendientes de confirmación y 23 casos B18 sin verificar.**
-De los 579 éxitos de la campaña, 113 coinciden con los 861
+**1.331 candidatos de litek8s, 1.212 revisiones activas, 178 exclusiones pendientes de confirmación y 23 casos B18 sin verificar.**
+De los 583 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
-casos iniciales, 360 tienen éxitos nuevos y 1.394 una decisión de alcance.
+casos iniciales, 364 tienen éxitos nuevos y 1.390 una decisión de alcance.
 Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 
 | Ruta | Con éxito | Sin éxito | Total |
 | --- | ---: | ---: | ---: |
 | Integrada | 1.040 | 155 | 1.195 |
-| Ampliada | 287 | 62 | 349 |
-| Subtotal planificado | 1.327 | 217 | 1.544 |
+| Ampliada | 291 | 58 | 349 |
+| Subtotal planificado | 1.331 | 213 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
-De los 1.219 casos reabiertos, tres pasaron con el proxy externo y 28
-de los 31 fallos P0 siguen en revisión. Los 23 casos B18 quedan fuera
-de ambas colas.
+De los 1.219 casos reabiertos, tres pasaron con el proxy externo y
+cuatro con el auxiliar CSI. Siguen en revisión 24 de los 31 fallos P0.
+Los 23 casos B18 quedan fuera de ambas colas.
 
-**Siguiente lote.** Verificar el montaje CSI en 1124 y luego 1123, 1212
-y 1213. Mientras 1011 y 2609–2615 requieren cambios de ciclo de vida,
-probar 415 con el proxy externo verificado. Comprobar ClusterIP antes
-de NodePort UDP.
+**Siguiente lote.** Probar 415 con el proxy externo verificado. Comprobar
+ClusterIP antes de NodePort UDP. Si pasa, seguir con los clientes de
+nodo y de destino, la retirada del puerto y la combinación de TCP y UDP.
