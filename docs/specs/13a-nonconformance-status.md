@@ -5669,9 +5669,32 @@ and 22 each for 100 and 467. Cases 553, 1078–1081, 1083, 2679, 2694
 and 2699 have only unspecified entries. The other 17 cases have 44
 passes each. The exclusions follow from the prerequisites above.
 
+### Provider and hardware requirements
+
+The second review confirmed 472 fixture exclusions, including 272 P0
+cases. Each ID retains a reason, source and reopening condition in the
+[decision register](../../compat/nonconformance-scope-v1.37.3.csv).
+The original outcomes were 458 incompatible and 14 skipped. No new live
+run was credited. External cloud accounts are outside the local test plan.
+
+For 434 IDs, the intersection of all provider lists excludes local.
+Kubernetes v1.33.13 checked providers at runtime. In v1.37.3 the
+[framework](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/framework/ginkgowrapper.go#L353-L364)
+enforces each list. This matters for 98, 101 and 568, where the SSH
+list includes local and a second check excludes it.
+
+| Cases | Required evidence and historical coverage |
+| --- | --- |
+| 119 Azure Disk, 61 Azure File, 100 vSphere | Both [older](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/drivers/in_tree.go#L965) and [pinned](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/drivers/in_tree.go#L970) drivers select in-tree provisioners. Reopen with provider-specific CSI migration and working storage. The Hetzner mock supplies neither. Respectively 101, 52 and 88 IDs have archived skips with reasons. |
+| 138 GCE persistent disks | Both pins use [the PD CSI driver](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/drivers/csi.go#L981-L1016). Reopen with observable PD operations. 84 IDs have 22 CI passes each, 24 have reasoned skips and 30 have no specific outcome. |
+| 38 GCE local SSD | Both pins select a mounted SCSI filesystem SSD under [the GCE device directory](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/utils/local.go#L278-L281). A directory on the guest disk cannot verify this hardware. 34 IDs have 22 reasoned skips each and four have no specific outcome. |
+| 16 other provider checks | 37, 38, 87, 98 and 101 need control plane operations. 104, 140, 142, 316, 568 and 1071 require provider-specific networking, registry or node setup. 1065–1067 need NVIDIA hardware, 1535 needs EBS rejection and 2703 needs PD shutdown recovery. Thirteen have upstream passes. |
+
+The 93 OpenStack and Cinder cases stay active for a local fixture review.
+
 ### Checkpoint
 
-**1,374 litek8s candidates, 1,161 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
+**1,374 litek8s candidates, 689 active reviews, 0 exclusions awaiting confirmation and 0 open cases.**
 Of 626 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
 1,777 cases, 407 have new passes and 1,370 have scope decisions.

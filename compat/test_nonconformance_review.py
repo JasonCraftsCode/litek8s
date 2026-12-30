@@ -3,6 +3,7 @@
 import csv
 import hashlib
 from pathlib import Path
+import re
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -24,7 +25,7 @@ class RegressionReview(unittest.TestCase):
         active = export()
         confirmed = export("confirmed")
         self.assertEqual(set(confirmed.values()), {"confirmed"})
-        self.assertEqual(len(confirmed), 178 + 31)
+        self.assertEqual(len(confirmed), 178 + 31 + 472)
         self.assertTrue({"429", "559", "1176", "1178", "1179", "1180", "1181"} <= confirmed.keys())
         self.assertTrue({"1011", "2609", "549"} <= active.keys())
         self.assertEqual(set(active.values()), {"active"})
@@ -67,6 +68,25 @@ class RegressionReview(unittest.TestCase):
                 self.assertEqual(row["state"], row["prior_scope"])
                 self.assertFalse(row["pass_revision"])
                 self.assertTrue(row["evidence"] and row["reason"] and row["reopen"])
+
+    def test_provider_exclusions_require_an_incompatible_provider_or_gce_disk(self):
+        queue = review.revisit(review.read("revisit"), review.review())
+        providers = [r for r in queue if r["phase"] == "Providers"]
+        for r in providers:
+            with self.subTest(case=r["id"]):
+                if r["area"] == "Local OpenStack and Cinder":
+                    self.assertEqual(r["review_state"], "active")
+                    continue
+                self.assertEqual(r["review_state"], "confirmed")
+                if r["area"] == "GCE local SSD":
+                    self.assertIn("gce-localssd-scsi-fs", r["spec"])
+                    self.assertIn("google-local-ssds-scsi-fs", r["reason"])
+                    continue
+                tags = re.findall(r"\[Provider:([^\]]+)\]", r["spec"])
+                self.assertTrue(tags)
+                allowed = set.intersection(*(set(tag.split(",")) for tag in tags))
+                self.assertTrue(allowed)
+                self.assertLessEqual(allowed, {"gce", "aws", "azure", "vsphere"})
 
     def test_revisit_retains_later_passes_and_rejects_invalid_assignments(self):
         rows = [dict(id=0, state="candidate", pass_revision="12345678"),

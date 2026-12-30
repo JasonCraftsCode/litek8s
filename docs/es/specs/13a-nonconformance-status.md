@@ -6058,9 +6058,33 @@ y 1181 y 22 para cada caso 100 y 467. Los casos 553, 1078–1081, 1083,
 Los otros 17 casos tienen 44 éxitos cada uno. Las exclusiones se basan
 en los requisitos anteriores.
 
+### Requisitos de proveedor y hardware
+
+La segunda revisión confirmó 472 exclusiones por requisitos del entorno,
+incluidos 272 casos P0. Cada ID conserva un motivo, una referencia al
+código y una condición de reapertura en el [registro de decisiones](../../../compat/nonconformance-scope-v1.37.3.csv).
+Los resultados originales fueron 458 incompatibles y 14 omitidos. No se
+añadieron éxitos en vivo. Las cuentas de nube externas quedan fuera del
+plan local de pruebas.
+
+Para 434 ID, la intersección de todas las listas de proveedores excluye
+el entorno local. Kubernetes v1.33.13 comprobaba los proveedores durante
+la ejecución. En v1.37.3 el [marco de pruebas](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/framework/ginkgowrapper.go#L353-L364)
+aplica cada lista. En 98, 101 y 568 la lista de SSH admite el entorno
+local y una segunda comprobación lo excluye.
+
+| Casos | Evidencia necesaria y cobertura histórica |
+| --- | --- |
+| 119 Azure Disk, 61 Azure File, 100 vSphere | Los controladores [anteriores](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/storage/drivers/in_tree.go#L965) y [actuales](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/drivers/in_tree.go#L970) seleccionan aprovisionadores integrados. Reabrir con migración CSI del proveedor y almacenamiento operativo. La simulación de Hetzner no proporciona ninguno de los dos. Hay omisiones con motivo para 101, 52 y 88 ID respectivamente. |
+| 138 discos persistentes de GCE | Ambas versiones usan [el controlador CSI de PD](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/drivers/csi.go#L981-L1016). Reabrir con operaciones observables de PD. 84 ID tienen 22 éxitos de CI cada uno, 24 tienen omisiones con motivo y 30 carecen de resultado específico. |
+| 38 SSD locales de GCE | Ambas versiones seleccionan un SSD SCSI con sistema de archivos montado en [el directorio de dispositivos de GCE](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/storage/utils/local.go#L278-L281). Un directorio en el disco virtual no verifica este hardware. 34 ID tienen 22 omisiones con motivo cada uno y cuatro carecen de resultado específico. |
+| 16 pruebas de otros proveedores | 37, 38, 87, 98 y 101 necesitan operaciones del plano de control. 104, 140, 142, 316, 568 y 1071 requieren red, registro o nodos del proveedor. 1065–1067 necesitan hardware NVIDIA, 1535 requiere rechazo de EBS y 2703 recuperación de PD tras un apagado. Trece tienen éxitos en Kubernetes. |
+
+Los 93 casos de OpenStack y Cinder siguen activos para evaluar un entorno local.
+
 ### Punto de control
 
-**1.374 candidatos de litek8s, 1.161 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
+**1.374 candidatos de litek8s, 689 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos abiertos.**
 De los 626 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
 casos iniciales, 407 tienen éxitos nuevos y 1.370 una decisión de alcance.
