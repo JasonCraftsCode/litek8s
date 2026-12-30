@@ -78,7 +78,11 @@ def storage(i, row):
         parts.append("external provisioner")
     if "snapshot" in spec.lower() or 1221 <= i <= 1224:
         parts.append("snapshot CRDs, controller and CSI snapshotter")
-    if "volume-expand" in spec or "volume-modify" in spec or 1182 <= i <= 1196:
+    if i == 1185:
+        # csimock/base.go disables the resizer manifest for this negative control.
+        details.append("Keep allowVolumeExpansion enabled and omit the external resizer. "
+                       "Verify the 6Gi request, unchanged PV and PVC capacity and no Resizing condition for two minutes.")
+    elif "volume-expand" in spec or "volume-modify" in spec or 1182 <= i <= 1196:
         parts.append("external resizer")
     if i == 1306:
         details.append("Needs crictl and a CRI runtime for the upstream disruption helper.")

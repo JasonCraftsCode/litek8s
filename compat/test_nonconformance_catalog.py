@@ -43,6 +43,17 @@ class DeploymentTests(unittest.TestCase):
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 catalog.main()
 
+    def test_csi_disabled_resizer_control_keeps_storage_class_expansion(self):
+        rows = self.query("--ids", "1182,1183,1184,1185,1186")
+        control = rows[1185]
+        self.assertIn("resizingOnDriver=off, resizingOnSC=on", control["spec"])
+        self.assertIn("external provisioner", control["extensions"])
+        self.assertNotIn("external resizer", control["extensions"])
+        self.assertIn("allowVolumeExpansion", control["setup_note"])
+        self.assertIn("Resizing", control["setup_note"])
+        for i in (1182, 1183, 1184, 1186):
+            self.assertIn("external resizer", rows[i]["extensions"])
+
     def test_restart_readback_and_csi_cleanup_require_different_workers(self):
         groups = ("2093,2130,2167,2204,2241,2317", "1552,1553,1554")
         rows = self.query("--ids", ",".join(groups) + ",2092,2564")
