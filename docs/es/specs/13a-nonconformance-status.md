@@ -79,20 +79,21 @@ seleccionadas durante una simulación.
 
 La [cola de revisión](../../../compat/nonconformance-revisit-v1.37.3.csv)
 reabre 1.218 de los 1.396 ID originales y el caso 327. Los otros 178
-requieren confirmación antes de aceptar su exclusión. La columna
-`review_state` distingue el trabajo activo de las confirmaciones y los
-éxitos posteriores. `prior_scope` conserva el motivo de la revisión.
+requieren una segunda revisión de su exclusión. Se conservan la cola
+original (`queue`) y la categoría anterior (`prior_scope`). La columna
+`review_state` indica el progreso actual.
 
 ```sh
 python3 compat/nonconformance_review.py --revisit --csv
 python3 compat/nonconformance_review.py --revisit confirm --csv
+python3 compat/nonconformance_review.py --revisit confirmed --csv
 python3 compat/nonconformance_review.py --revisit all --state candidate --csv
 ```
 
-El primer comando devuelve los casos activos en orden. El segundo
-selecciona solo las confirmaciones pendientes y el tercero los éxitos
-posteriores de ambas colas. Una selección vacía devuelve un código
-distinto de cero. Esta revisión no modifica la selección de pruebas.
+Los comandos seleccionan casos activos, confirmaciones pendientes,
+exclusiones confirmadas y éxitos posteriores, respectivamente. Una
+selección vacía devuelve un código distinto de cero. Estos filtros no
+modifican la selección de pruebas en vivo.
 
 Tras los 31 fallos P0, priorice NodePort UDP, NFS nativo, volúmenes
 locales y cambios de recursos de Pods. Los 340 casos de capacidades
@@ -5904,9 +5905,33 @@ y se sigue rechazando la de bloques. Pasaron las 145 pruebas específicas
 de Rust. Volver a verificar el motivo en ambos candidatos históricos en
 la ejecución final. Esta revisión no suma éxitos en vivo.
 
+### Exclusiones confirmadas de pruebas desactivadas y API retiradas
+
+- **9 y 10.** Ambas versiones omiten las pruebas de carga por
+  inestabilidad antes de comprobar equidad o prioridad. Véase
+  `test/e2e/apimachinery/flowcontrol.go` en las líneas 107 y 192 de
+  v1.33.13 y 109 y 194 de v1.37.3.
+- **401 y 411.** Ambas versiones omiten SCTP desde el nodo antes de la
+  primera solicitud porque DialFromNode carece de soporte (incidencia
+  96482). El soporte del núcleo no cambia esto. Las comprobaciones
+  desde Pods son independientes.
+- **2743.** En v1.33.13 la prueba de reinicio de Windows seleccionaba un
+  nodo. En v1.37.3 `test/e2e/windows/reboot_node.go:56` omite la prueba
+  sin condiciones antes de la selección, incluso en Windows.
+- **175 y 176.** Ambas versiones conservan las omisiones de descubrimiento
+  en `test/e2e/auth/selfsubjectreviews.go:73,90,106`. Ambos módulos de API
+  sitúan la retirada de v1alpha1 en 1.32 y la de v1beta1 en 1.33. Mantener
+  el recurso v1 servido por el [registro](../../../src/kube/registry.rs).
+
+El archivo de CI registra 44 omisiones con motivo por caso para 9, 10,
+175 y 176. Las 159 entradas de cada uno de los casos 401, 411 y 2743
+carecen de resultado específico. Las omisiones incondicionales del
+código de referencia justifican esas exclusiones. Estas siete revisiones
+del código no añaden resultados en vivo.
+
 ### Punto de control
 
-**1.371 candidatos de litek8s, 1.195 revisiones activas, 178 exclusiones pendientes de confirmación y 0 casos abiertos.**
+**1.371 candidatos de litek8s, 1.195 revisiones activas, 171 exclusiones pendientes de confirmación y 0 casos abiertos.**
 De los 623 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
 casos iniciales, 404 tienen éxitos nuevos y 1.373 una decisión de alcance.

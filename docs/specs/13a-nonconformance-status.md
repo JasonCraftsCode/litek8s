@@ -72,20 +72,19 @@ property. Ginkgo also marks selected tests as passed during a dry run.
 
 The [review queue](../../compat/nonconformance-revisit-v1.37.3.csv)
 reopens 1,218 of the original 1,396 IDs plus case 327. The other 178
-need confirmation before accepting their exclusion. The `review_state`
-column distinguishes active work, confirmations and later passes.
-`prior_scope` preserves the original category.
+require a second check of their exclusions. The original `queue` and
+`prior_scope` stay fixed. Use `review_state` for current progress.
 
 ```sh
 python3 compat/nonconformance_review.py --revisit --csv
 python3 compat/nonconformance_review.py --revisit confirm --csv
+python3 compat/nonconformance_review.py --revisit confirmed --csv
 python3 compat/nonconformance_review.py --revisit all --state candidate --csv
 ```
 
-The first command returns active cases in order. The second selects
-only pending confirmations and the third selects later passes from
-both queues. An empty selection exits nonzero. The queue does not
-change the live test selection.
+The commands select active cases, pending confirmations, confirmed
+exclusions and later passes, respectively. An empty selection exits
+nonzero. These filters leave the live test selection unchanged.
 
 After the 31 P0 failures, prioritize UDP NodePort, native NFS, local
 volumes and Pod resizing. The 340 capability cases include 11 in the
@@ -5528,9 +5527,30 @@ growth remains forbidden. All 145 focused Rust tests passed. Recheck
 the error reason for both historical candidates in the final sweep.
 This audit adds no live passes.
 
+### Confirmed exclusions for disabled tests and removed APIs
+
+- **9 and 10.** Both versions skip the load tests for flakiness before
+  exercising fairness or priority. See `test/e2e/apimachinery/flowcontrol.go`
+  at lines 107 and 192 in v1.33.13 and 109 and 194 in v1.37.3.
+- **401 and 411.** Both versions skip node-originated SCTP before the
+  first request because DialFromNode lacks support (issue 96482).
+  Kernel support cannot change this. The Pod-originated checks are separate.
+- **2743.** In v1.33.13 the Windows reboot test selected a node.
+  In v1.37.3 `test/e2e/windows/reboot_node.go:56` unconditionally skips
+  before selection, even on Windows.
+- **175 and 176.** Both versions retain the discovery skips in
+  `test/e2e/auth/selfsubjectreviews.go:73,90,106`. Both API modules
+  place removal of v1alpha1 in 1.32 and v1beta1 in 1.33. Keep the v1
+  resource served by the [registry](../../src/kube/registry.rs).
+
+The CI archive records 44 reasoned skips each for 9, 10, 175 and 176.
+All 159 entries for each of 401, 411 and 2743 are unspecified. The
+unconditional skips in the pinned source establish those exclusions.
+These seven source checks add no live results.
+
 ### Checkpoint
 
-**1,371 litek8s candidates, 1,195 active reviews, 178 exclusions awaiting confirmation and 0 open cases.**
+**1,371 litek8s candidates, 1,195 active reviews, 171 exclusions awaiting confirmation and 0 open cases.**
 Of 623 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
 1,777 cases, 404 have new passes and 1,373 have scope decisions.

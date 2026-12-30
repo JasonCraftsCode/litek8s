@@ -149,7 +149,8 @@ def revisit(groups, rows):
     queue = []
     for group in groups:
         prior = group["prior_scope"]
-        expected = "confirm" if group["action"] == "Verify exclusion" else "active"
+        confirmed = group["action"] == "Confirmed exclusion"
+        expected = "confirm" if confirmed or group["action"] == "Verify exclusion" else "active"
         if group["queue"] != expected:
             raise ValueError(f"invalid revisit queue for {group['ids']}")
         if prior not in EXCLUSIONS or not all(group[k].strip() for k in ("phase", "action", "area")):
@@ -158,8 +159,11 @@ def revisit(groups, rows):
             row = remaining.pop(item, None)
             if row is None or row["state"] not in (prior, "candidate"):
                 raise ValueError(f"duplicate, unknown or mismatched revisit ID {item}")
+            if confirmed and row["state"] == "candidate":
+                raise ValueError(f"confirmed exclusion conflicts with a pass for {item}")
+            state = "confirmed" if confirmed else group["queue"]
             queue.append(dict(row, queue=group["queue"],
-                              review_state="credited" if row["state"] == "candidate" else group["queue"],
+                              review_state="credited" if row["state"] == "candidate" else state,
                               phase=group["phase"], action=group["action"],
                               area=group["area"], prior_scope=prior))
     missing = [i for i, row in remaining.items() if row["state"] in EXCLUSIONS]
@@ -201,8 +205,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verify-archive", type=Path, help="verify local Kubernetes CI JUnit files")
     parser.add_argument("--state", choices=STATES)
-    parser.add_argument("--revisit", nargs="?", const="active", choices=("active", "confirm", "all"),
-                        help="show reopened cases (default), pending confirmations or both in review order")
+    parser.add_argument("--revisit", nargs="?", const="active", choices=("active", "confirm", "confirmed", "all"),
+                        help="show reopened cases (default), pending or confirmed exclusions, or all in review order")
     parser.add_argument("--plan", type=Path, metavar="CSV",
                         help="filter the complete fixture plan by --state open or candidate, preserving setup and gates")
     parser.add_argument("--ids", help="comma-separated catalog IDs")
@@ -214,7 +218,9 @@ def main():
             parser.error("--revisit cannot be combined with --plan or --ids")
         rows = revisit(read("revisit"), rows)
         if args.revisit != "all":
-            rows = [r for r in rows if r["queue"] == args.revisit]
+            # A later pass still belongs to its original review queue.
+            key = "queue" if args.state == "candidate" else "review_state"
+            rows = [r for r in rows if r[key] == args.revisit]
         if args.state != "candidate":
             rows = [r for r in rows if r["review_state"] != "credited"]
     elif args.plan:

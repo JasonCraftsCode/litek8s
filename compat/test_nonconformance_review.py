@@ -23,11 +23,14 @@ class RegressionReview(unittest.TestCase):
 
         active = export()
         confirm = export("confirm")
+        confirmed = export("confirmed")
+        self.assertEqual(confirmed, {str(i): "confirmed" for i in (9, 10, 175, 176, 401, 411, 2743)})
         self.assertEqual(set(active.values()), {"active"})
         self.assertEqual(set(confirm.values()), {"confirm"})
         self.assertTrue(active.keys().isdisjoint(confirm))
-        self.assertEqual(active | confirm, export("all"))
-        self.assertEqual(set(active) | set(confirm),
+        self.assertTrue(confirmed.keys().isdisjoint(active | confirm))
+        self.assertEqual(active | confirm | confirmed, export("all"))
+        self.assertEqual(set(active) | set(confirm) | set(confirmed),
                          {str(row["id"]) for row in review.review() if row["state"] in review.EXCLUSIONS})
 
     def test_revisit_queue_preserves_original_scope_and_live_evidence(self):
@@ -47,6 +50,10 @@ class RegressionReview(unittest.TestCase):
         self.assertIn(327, {r["id"] for r in queue if r["phase"] == "Local fixtures"})
         for row in queue:
             self.assertEqual({k: row[k] for k in rows[row["id"]]}, rows[row["id"]])
+            if row["review_state"] == "confirmed":
+                self.assertEqual(row["state"], row["prior_scope"])
+                self.assertFalse(row["pass_revision"])
+                self.assertTrue(row["evidence"] and row["reason"] and row["reopen"])
 
     def test_revisit_retains_later_passes_and_rejects_invalid_assignments(self):
         rows = [dict(id=0, state="candidate", pass_revision="12345678"),
@@ -59,7 +66,8 @@ class RegressionReview(unittest.TestCase):
         self.assertEqual([(r["id"], r["review_state"]) for r in joined], [(0, "credited"), (1, "active")])
         for changes in (dict(ids="0"), dict(ids="1,1"), dict(ids="1,2"), dict(ids="1,3"),
                         dict(ids="1,4"), dict(prior_scope="component"), dict(area=""),
-                        dict(queue="confirm"), dict(queue="other")):
+                        dict(queue="confirm"), dict(queue="other"),
+                        dict(action="Confirmed exclusion", queue="confirm")):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 review.revisit([dict(group, **changes)], rows)
 
