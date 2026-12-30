@@ -5178,7 +5178,7 @@ El SHA-256 del proceso auxiliar independiente fue
 | 339 5ae348ce | `/var/tmp/lk-ha339.1xPhE5oz/CONTENTS.sha256` | `2b66bb540fc169ded0cb88af9fa1b9fcad3672d11d5bfd2fd0736f52edbec09d` |
 | 343 cedd528a | `/var/tmp/lk-cedd343.KwIzqfRf/CONTENTS.sha256` | `ea950969c48ac29cd24b649198df2923eccc92dd2edfcf03ef7ade2d76b2c6d3` |
 
-### Punto de control
+### Vigésimo noveno punto de control
 
 **1.323 candidatos distintos de litek8s, 1.397 exclusiones y 24 casos abiertos.**
 De los 575 éxitos de la campaña, 113 coinciden con los 861
@@ -5193,4 +5193,99 @@ Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 | Subtotal planificado | 1.323 | 221 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
-La **siguiente ejecución** comprueba DNS a escala de forma aislada.
+## 2026-12-30 · DNS a escala
+
+El caso 500 aparece tanto en [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/network/dns_scale_records.go#L59-L102)
+como en [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/dns_scale_records.go#L59-L102).
+Las 159 entradas archivadas de CI carecían de resultado específico.
+Un único proceso crea Services alternando dos espacios de nombres hasta
+llegar a 5.000 en cada uno. La prueba consulta entonces 500 nombres.
+Cada uno debe resolver únicamente a su ClusterIP asignada. La creación
+de Services por sí sola no verifica DNS.
+
+El intento anterior en `25422ea4` se detuvo cerca de 2.769 Services
+tras 1.200 segundos. `f1b3071b` indexó las direcciones asignadas para
+evitar decodificar todos los Services al asignar y confirmar cada
+dirección. La repetición específica usó `cedd528a`, un proceso y la
+semilla 137003.
+
+### Capacidad y aislamiento
+
+La primera comprobación previa verificó tres nodos Ready, DNS del
+clúster operativo y 65.532 direcciones libres de Service. La comprobación
+de uso exclusivo del host detectó otras tres máquinas en las 117 muestras
+de 116 minutos. Consumían entre 0,82 y 14,49 CPU lógicas. Se desmontó el
+entorno y se liberaron los puertos. El ejecutor no llegó a iniciarse.
+No se creó ni se consultó ningún Service de la prueba.
+
+Otra comprobación detectó siete núcleos físicos con poca actividad,
+30,1 GiB de memoria disponible y 477 GiB de almacenamiento libre. Las
+otras máquinas podían usar cualquier CPU. Una prueba funcional con
+afinidad de CPU en las nuevas máquinas permite verificar las respuestas
+DNS en esas condiciones. Reservar las comparaciones de velocidad y
+recursos para un host dedicado.
+
+### Resultado funcional
+
+El caso 500 pasó con crun integrado mientras otras tres máquinas
+compartían el host. Cada nodo KVM tenía dos CPU virtuales, 2.560 MiB
+de RAM y discos independientes de 48 GiB para el sistema y los datos.
+El ejecutor tenía dos CPU virtuales, 3.072 MiB y un disco de 48 GiB.
+Los pares de CPU de los nodos eran 3/5, 4/11 y 7/13. El ejecutor usó
+9/23. Solo las máquinas de prueba recibieron afinidad y una prioridad
+inferior de CPU y de E/S. Quedaron al menos 25,3 GiB disponibles en
+el host. No se agotó la memoria de las máquinas.
+
+El observador registró en orden los 10.000 Services numerados con
+10.000 direcciones distintas, 5.000 por espacio de nombres. La ventana
+de creación duró 497,736 segundos. Pasaron las 500 comprobaciones DNS,
+con 500 conexiones exec a Pods en los 23,797 segundos de la fase de
+consultas. El ejecutor, Ginkgo en serie, el verificador en vivo, la
+validación JUnit, el vaciado y el desmontaje terminaron con código 0.
+
+### Límites de la evidencia
+
+Los observadores de Services y espacios de nombres se detuvieron
+durante la eliminación masiva. Las comprobaciones independientes del
+estado final confirmaron los UID y direcciones originales de los
+Services y la salud del clúster. La prueba validó cada respuesta DNS
+internamente. No se registraron las respuestas individuales por separado.
+Se liberaron todas las máquinas, procesos y 11 puertos privados.
+
+Usar este caso para regresión funcional en un clúster ampliado.
+El éxito junto con el inventario comprueba la unicidad de direcciones
+y la resolución DNS bajo carga. Mantener las mediciones de tiempo
+separadas de las referencias de rendimiento en un host dedicado.
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `cedd528a` | `9b22f1a1b9773a8d68cb9503ed548a96ed661525` | `c4ec205194047cc4ea60ca6e26ff21f1f578dc947ad953b8bdb04de3a394422c` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| Comprobación previa 500 cedd528a | `/var/tmp/lk-cedd500.8wCECoKP/CONTENTS.sha256` | `2a5399695394fecf93ed036a38afe2d14171dce6b57c96ffa44445b2e3e1b4d2` |
+| 500 cedd528a | `/var/tmp/lk-func500.v9RxC50k/CONTENTS.sha256` | `d9c2af475dda41d0df31f9b360368fbe13f6fdf567cbb1b7e555d9d827d34c16` |
+
+### Punto de control
+
+**1.324 candidatos distintos de litek8s, 1.397 exclusiones y 23 casos abiertos.**
+De los 576 éxitos de la campaña, 113 coinciden con los 861
+[éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
+casos iniciales, 357 tienen éxitos nuevos y 1.397 una decisión de alcance.
+Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
+
+| Ruta | Con éxito | Sin éxito | Total |
+| --- | ---: | ---: | ---: |
+| Integrada | 1.040 | 158 | 1.198 |
+| Ampliada | 284 | 62 | 346 |
+| Subtotal planificado | 1.324 | 220 | 1.544 |
+| Revisión | 0 | 1.200 | 1.200 |
+
+La **siguiente ejecución** requiere verificación independiente de los 23 casos pendientes de B18.

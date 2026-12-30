@@ -4853,7 +4853,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | 339 5ae348ce | `/var/tmp/lk-ha339.1xPhE5oz/CONTENTS.sha256` | `2b66bb540fc169ded0cb88af9fa1b9fcad3672d11d5bfd2fd0736f52edbec09d` |
 | 343 cedd528a | `/var/tmp/lk-cedd343.KwIzqfRf/CONTENTS.sha256` | `ea950969c48ac29cd24b649198df2923eccc92dd2edfcf03ef7ade2d76b2c6d3` |
 
-### Checkpoint
+### Twenty-ninth checkpoint
 
 **1,323 distinct litek8s candidates, 1,397 exclusions and 24 open cases.**
 Of 575 campaign passes, 113 overlap the 861 credited
@@ -4868,4 +4868,93 @@ These figures span revisions. No full sweep ran.
 | Planned subtotal | 1,323 | 221 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-**Next run** checks DNS at scale in isolation.
+## 2026-12-30 · DNS at scale
+
+Case 500 appears in both [v1.33.13](https://github.com/kubernetes/kubernetes/blob/v1.33.13/test/e2e/network/dns_scale_records.go#L59-L102)
+and [v1.37.3](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/network/dns_scale_records.go#L59-L102).
+All 159 archived CI entries were unspecified. The single creation
+worker alternates between two namespaces until each holds 5,000
+Services. The test then samples 500 names. Each must resolve to
+exactly its assigned ClusterIP. Service creation alone provides no
+DNS verdict.
+
+The earlier attempt on `25422ea4` stopped near 2,769 Services after
+1,200 seconds. `f1b3071b` indexed address ownership to avoid decoding
+the entire Service collection during allocation and commit. The
+focused rerun used `cedd528a`, one worker and seed 137003.
+
+### Capacity and isolation
+
+The first preflight verified three Ready nodes, working cluster DNS and
+65,532 free Service addresses. The dedicated-host check saw three other
+guests in all 117 samples over 116 minutes. Their use ranged from 0.82
+to 14.49 logical CPUs. The fixture was dismantled and its ports released.
+The driver never started. No test Service was created or queried.
+
+A separate capacity check found seven quiet physical cores, 30.1 GiB
+available memory and 477 GiB free storage. The other guests could use
+any CPU. A functional check with CPU affinity on the new guests can
+verify DNS responses under those conditions. Reserve speed and resource
+comparisons for a dedicated host.
+
+### Functional result
+
+Case 500 passed on bundled crun with three other guests on the host.
+The three KVM nodes each had two vCPUs, 2,560 MiB RAM and separate
+48 GiB OS and data disks. The driver had two vCPUs, 3,072 MiB and
+one 48 GiB disk. The node CPU pairs were 3/5, 4/11 and 7/13, and
+the driver used 9/23. Only the test guests were pinned and given
+lower CPU and I/O priority. At least 25.3 GiB of host memory remained
+available. No guest OOM was observed.
+
+The observer recorded all 10,000 numbered Services in order with
+10,000 distinct addresses, 5,000 in each namespace. The creation
+window was 497.736 seconds. All 500 DNS assertions passed, with
+500 successful Pod exec connections in the 23.797-second helper
+window. Driver, serial Ginkgo, live checker, JUnit validation, drain
+and teardown exited 0.
+
+### Evidence limits
+
+The Service and namespace observers stopped during bulk deletion.
+Independent end-state checks confirmed the original Service UIDs and
+addresses and a healthy cluster. The test validated each DNS result
+internally. The individual answers were not recorded separately. All
+owned guests, processes and 11 private ports were released.
+
+Use this case for functional regression on an enlarged cluster.
+A pass checks address uniqueness and DNS resolution under load when
+paired with the inventory checks. Keep the timing samples separate
+from any dedicated-host performance baseline.
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `cedd528a` | `9b22f1a1b9773a8d68cb9503ed548a96ed661525` | `c4ec205194047cc4ea60ca6e26ff21f1f578dc947ad953b8bdb04de3a394422c` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| Preflight 500 cedd528a | `/var/tmp/lk-cedd500.8wCECoKP/CONTENTS.sha256` | `2a5399695394fecf93ed036a38afe2d14171dce6b57c96ffa44445b2e3e1b4d2` |
+| 500 cedd528a | `/var/tmp/lk-func500.v9RxC50k/CONTENTS.sha256` | `d9c2af475dda41d0df31f9b360368fbe13f6fdf567cbb1b7e555d9d827d34c16` |
+
+### Checkpoint
+
+**1,324 distinct litek8s candidates, 1,397 exclusions and 23 open cases.**
+Of 576 campaign passes, 113 overlap the 861 credited
+[historical passes](../../compat/NONCONFORMANCE.md). Of the original
+1,777 cases, 357 have new passes and 1,397 have scope decisions.
+These figures span revisions. No full sweep ran.
+
+| Route | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 1,040 | 158 | 1,198 |
+| Extended | 284 | 62 | 346 |
+| Planned subtotal | 1,324 | 220 | 1,544 |
+| Review | 0 | 1,200 | 1,200 |
+
+**Next run** requires separate verification of the 23 open B18 cases.
