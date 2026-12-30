@@ -73,7 +73,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::cni;
 use super::runtime::{
-    ByteStream, ContainerInfo, ContainerSpec, ExecSession, LABEL_HASH, LABEL_POD_UID, LogOptions, MachineInfo, MountSource, PodRuntime, RuntimeContainer, RuntimeContainerState,
+    ByteStream, ContainerInfo, ContainerLimits, ContainerSpec, ResourceTarget, ExecSession, LABEL_HASH, LABEL_POD_UID, LogOptions, MachineInfo, MountSource, PodRuntime, RuntimeContainer, RuntimeContainerState,
     RuntimeHandlers, SandboxInfo, SandboxSpec,
 };
 
@@ -101,6 +101,8 @@ struct ContainerMeta {
     process: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pod_resources: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    applied_limits: Option<ContainerLimits>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     restarting_for_resize: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1190,6 +1192,7 @@ impl CrunPods {
             cgroup,
             process: config["process"].clone(),
             pod_resources: spec.pod_resources.clone(),
+            applied_limits: spec.pod_resources.as_ref().map(|_| ContainerLimits::from_spec(spec)),
             restarting_for_resize: false,
             resource_update_fields: Vec::new(),
         })
@@ -1318,10 +1321,10 @@ impl CrunPods {
     }
 }
 
-fn resize_settings(actual: &Value, desired: &Value, interrupted: &[String]) -> Value {
-    use crate::kube::resize;
-    let settings = |resources| {
-        spec::workload_resources(resize::memory_limit(resources), resize::cpu_limit(resources), Some(resize::cpu_request(resources)))
+fn resize_settings(actual: ResourceTarget<'_>, desired: ResourceTarget<'_>, interrupted: &[String]) -> Value {
+    let settings = |target: ResourceTarget<'_>| {
+        spec::workload_resources(Some(target.limits.memory), Some(target.limits.nano_cpus),
+            Some(target.limits.cpu_request(target.declared)))
     };
     let old = settings(actual);
     let new = settings(desired);
@@ -1352,8 +1355,16 @@ fn check_memory_resize(cgroup: &Path, limit: i64) -> Result<()> {
 }
 
 #[cfg(test)]
+fn declared_target(declared: &Value) -> ResourceTarget<'_> {
+    ResourceTarget { declared, limits: ContainerLimits::resolve(declared, &Value::Null) }
+}
+
+#[cfg(test)]
 #[test]
 fn pod_resize_cgroup_settings_handle_equivalence_and_memory_usage() -> Result<()> {
+    let resize_settings = |old: &Value, new: &Value, fields: &[String]| {
+        resize_settings(declared_target(old), declared_target(new), fields)
+    };
     let cpu = |req, limit| json!({"requests":{"cpu":req}, "limits":{"cpu":limit}});
     // Both configurations hit the minimum effective quota.
     assert_eq!(resize_settings(&cpu("2m", "10m"), &cpu("1m", "5m"), &[]), json!({}));
@@ -1974,6 +1985,7 @@ impl PodRuntime for CrunPods {
                 started_at,
                 image_id: meta.image_id,
                 pod_resources: meta.pod_resources,
+                applied_limits: meta.applied_limits,
                 restarting_for_resize: meta.restarting_for_resize,
                 resource_update_pending: !meta.resource_update_fields.is_empty(),
                 ..Default::default()
@@ -2007,12 +2019,16 @@ impl PodRuntime for CrunPods {
         !microvm_id(id)
     }
 
+    fn check_pod_resize(&self, uid: &str, spec: &Value) -> Result<()> {
+        pod_cgroup::check_resize(&self.inner.cgroup_root, uid, spec)
+    }
+
     fn apply_pod_cgroup(&self, uid: &str, spec: &Value) -> Result<()> {
         pod_cgroup::apply(&self.inner.cgroup_root, uid, spec)
             .with_context(|| format!("configure Pod {uid} cgroup"))
     }
 
-    async fn update_resources(&self, id: &str, actual: &Value, desired: &Value, spec_hash: &str) -> Result<()> {
+    async fn update_resources(&self, id: &str, actual: ResourceTarget<'_>, desired: ResourceTarget<'_>, spec_hash: &str) -> Result<()> {
         anyhow::ensure!(!microvm_id(id), "microVM containers do not support in-place resize");
         let Some(mut meta) = self.read_container_meta_strict(id)? else { bail!("container {id} not found") };
         anyhow::ensure!(self.container_running(&meta)?, "container {id} exited before resize");
@@ -2035,7 +2051,8 @@ impl PodRuntime for CrunPods {
 
         // If the agent stops before this commit, the same resource update
         // can be issued again. Container identity and logs survive it.
-        meta.pod_resources = Some(desired.clone());
+        meta.pod_resources = Some(desired.declared.clone());
+        meta.applied_limits = Some(desired.limits);
         meta.labels.insert(LABEL_HASH.into(), spec_hash.into());
         meta.resource_update_fields.clear();
         write_json(&meta_path, &meta)
@@ -2531,6 +2548,7 @@ mod device_plugin_teardown_tests {
             monitor: Monitor::Legacy,
             id: id.into(), name: "app".into(), labels: HashMap::from([(LABEL_POD_UID.into(), "holding".into())]),
             sandbox: "sandbox".into(), image_id: "image".into(), cgroup: "/litek8s/podholding/live".into(), process: Value::Null,
+            applied_limits: None,
             pod_resources: None,
             restarting_for_resize: false,
             resource_update_fields: Vec::new(),
@@ -2667,6 +2685,7 @@ mod device_plugin_teardown_tests {
             monitor: Monitor::Legacy,
             id: id.into(), name: "app".into(), labels: HashMap::from([(LABEL_POD_UID.into(), "holding".into())]),
             sandbox: "sandbox".into(), image_id: "image".into(), cgroup: "/litek8s/podholding/shim-dead".into(), process: Value::Null,
+            applied_limits: None,
             pod_resources: None,
             restarting_for_resize: false,
             resource_update_fields: Vec::new(),
@@ -2844,6 +2863,7 @@ mod tests {
             labels: HashMap::from([(super::super::runtime::LABEL_ATTEMPT.to_string(), "7".into())]),
             sandbox: "sandbox".into(), image_id,
             cgroup: "/litek8s/podsandbox/attempt".into(), process: Value::Null,
+            applied_limits: None,
             pod_resources: None, restarting_for_resize: false, resource_update_fields: Vec::new(),
         };
         let dir = pods.container_dir(&meta.id);
@@ -3252,6 +3272,7 @@ test ! -f "$0.fail"
             monitor: Monitor::Legacy,
             id: id.into(), name: "app".into(), labels: HashMap::new(), sandbox: "sandbox".into(),
             image_id: "image".into(), cgroup: "/litek8s/podsandbox/workload".into(), process: Value::Null,
+            applied_limits: None,
             pod_resources: Some(original.clone()), restarting_for_resize: false, resource_update_fields: Vec::new(),
         };
         let bundle = pods.container_dir(id);
@@ -3267,7 +3288,7 @@ test ! -f "$0.fail"
         assert!(runtime.supports_resize());
         let fault = root.path().join("crun.fail");
         std::fs::write(&fault, "")?;
-        assert!(runtime.update_resources(id, &original, &desired, "resize:compatible").await.is_err());
+        assert!(runtime.update_resources(id, declared_target(&original), declared_target(&desired), "resize:compatible").await.is_err());
         let interrupted = runtime.inspect(id).await?.unwrap();
         assert!(interrupted.resource_update_pending);
         assert_eq!(interrupted.pod_resources.as_ref(), Some(&original));
@@ -3276,7 +3297,7 @@ test ! -f "$0.fail"
         assert_eq!(sent["memory"]["limit"], 16_777_216);
 
         std::fs::remove_file(fault)?;
-        runtime.update_resources(id, &original, &original, "resize:compatible").await?;
+        runtime.update_resources(id, declared_target(&original), declared_target(&original), "resize:compatible").await?;
         let sent: Value = read_json(&root.path().join("crun.last-update")).context("missing rollback payload")?;
         assert_eq!(sent["cpu"]["quota"], 20_000);
         assert_eq!(sent["memory"]["limit"], 33_554_432);
@@ -3401,6 +3422,7 @@ test ! -f "$0.fail"
                 image_id: "img".into(),
                 cgroup: "/litek8s/podsb_existing/ctr-existing".into(),
                 process: Value::Null,
+                applied_limits: None,
                 pod_resources: None,
                 restarting_for_resize: false,
                 resource_update_fields: Vec::new(),
@@ -3429,6 +3451,7 @@ test ! -f "$0.fail"
             image_id: "img".into(),
             cgroup: "/litek8s/podsb_existing/ctr-legacy".into(),
             process: Value::Null,
+            applied_limits: None,
             pod_resources: None,
             restarting_for_resize: false,
             resource_update_fields: Vec::new(),
@@ -3453,6 +3476,7 @@ test ! -f "$0.fail"
                 image_id: "img".into(),
                 cgroup: "/litek8s/podsb_existing/ctr-prelaunch-meta".into(),
                 process: Value::Null,
+                applied_limits: None,
                 pod_resources: None,
                 restarting_for_resize: false,
                 resource_update_fields: Vec::new(),
@@ -3509,6 +3533,7 @@ test ! -f "$0.fail"
             image_id: "img".into(),
             cgroup: format!("/litek8s/podsb_1/{id}"),
             process: Value::Null,
+            applied_limits: None,
             pod_resources: None,
             restarting_for_resize: false,
             resource_update_fields: Vec::new(),
@@ -3597,6 +3622,7 @@ test ! -f "$0.fail"
                 image_id: "img".into(),
                 cgroup: rel_cgroup,
                 process: Value::Null,
+                applied_limits: None,
                 pod_resources: None,
                 restarting_for_resize: false,
                 resource_update_fields: Vec::new(),

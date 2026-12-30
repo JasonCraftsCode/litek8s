@@ -65,14 +65,17 @@ pub(crate) fn requirements(container: &Value) -> Value {
     requirements
 }
 
-pub(crate) fn restart_required(container: &Value, actual: &Value, desired: &Value) -> bool {
+pub(crate) fn restart_required(
+    container: &Value, actual: &Value, desired: &Value,
+    before: super::agent::runtime::ContainerLimits, after: super::agent::runtime::ContainerLimits,
+) -> bool {
     list(&container["resizePolicy"]).iter().any(|policy| {
-        policy["restartPolicy"] == "RestartContainer"
-            && policy["resourceName"].as_str().is_some_and(|name| {
-                ["requests", "limits"].iter().any(|field| {
-                    !quantities_equal(actual[*field].get(name), desired[*field].get(name))
-                })
-            })
+        policy["restartPolicy"] == "RestartContainer" && match policy["resourceName"].as_str() {
+            Some("cpu") => before.nano_cpus != after.nano_cpus || cpu_request(actual) != cpu_request(desired),
+            Some("memory") => before.memory != after.memory
+                || resources::memory_request_bytes(actual) != resources::memory_request_bytes(desired),
+            _ => false,
+        }
     })
 }
 

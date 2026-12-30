@@ -36,6 +36,43 @@ use hyper::body::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
+/// Effective child cgroup limits. Zero denotes unlimited. Keep these
+/// separate from the container's declared requirements in API status.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerLimits {
+    pub nano_cpus: i64,
+    pub memory: i64,
+}
+
+impl ContainerLimits {
+    pub(super) fn resolve(declared: &serde_json::Value, budget: &serde_json::Value) -> Self {
+        use crate::kube::resize;
+        Self {
+            nano_cpus: resize::cpu_limit(declared).filter(|n| *n > 0)
+                .or_else(|| resize::cpu_limit(budget)).unwrap_or(0),
+            memory: resize::memory_limit(declared).or_else(|| resize::memory_limit(budget)).unwrap_or(0),
+        }
+    }
+
+    pub(super) fn from_spec(spec: &ContainerSpec) -> Self {
+        Self { nano_cpus: spec.nano_cpus.unwrap_or(0), memory: spec.memory_limit.unwrap_or(0) }
+    }
+
+    pub(super) fn cpu_request(self, declared: &serde_json::Value) -> i64 {
+        if declared["requests"].get("cpu").is_none() {
+            self.nano_cpus / 1_000_000
+        } else {
+            crate::kube::resize::cpu_request(declared)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ResourceTarget<'a> {
+    pub declared: &'a serde_json::Value,
+    pub limits: ContainerLimits,
+}
+
 pub const LABEL_POD_UID: &str = "litek8s.pod.uid";
 pub const LABEL_POD_NAME: &str = "litek8s.pod.name";
 pub const LABEL_POD_NAMESPACE: &str = "litek8s.pod.namespace";
@@ -536,6 +573,7 @@ pub struct ContainerInfo {
     pub configured_mounts: Vec<(String, String)>,
     /// Requirements last applied to this attempt, independent of Pod spec.
     pub pod_resources: Option<serde_json::Value>,
+    pub applied_limits: Option<ContainerLimits>,
     pub restarting_for_resize: bool,
     pub resource_update_pending: bool,
 }
@@ -669,12 +707,16 @@ pub trait PodRuntime: Send + Sync + 'static {
     fn supports_resize_for(&self, _id: &str) -> bool {
         self.supports_resize()
     }
+    /// Check live Pod memory before restarting or shrinking any children.
+    fn check_pod_resize(&self, _uid: &str, _spec: &serde_json::Value) -> Result<()> {
+        bail!("runtime does not support Pod resize")
+    }
     /// Apply the granted Pod budget when this runtime manages the parent cgroup.
     fn apply_pod_cgroup(&self, _uid: &str, _spec: &serde_json::Value) -> Result<()> {
         Ok(())
     }
     fn update_resources(
-        &self, _id: &str, _actual: &serde_json::Value, _desired: &serde_json::Value, _spec_hash: &str,
+        &self, _id: &str, _actual: ResourceTarget<'_>, _desired: ResourceTarget<'_>, _spec_hash: &str,
     ) -> impl Future<Output = Result<()>> + Send {
         async { bail!("runtime does not support container resize") }
     }
@@ -1840,10 +1882,13 @@ impl PodRuntime for NodeRuntime {
     fn supports_resize_for(&self, id: &str) -> bool {
         each!(self, rt => rt.supports_resize_for(id))
     }
+    fn check_pod_resize(&self, uid: &str, spec: &serde_json::Value) -> Result<()> {
+        each!(self, rt => rt.check_pod_resize(uid, spec))
+    }
     fn apply_pod_cgroup(&self, uid: &str, spec: &serde_json::Value) -> Result<()> {
         each!(self, rt => rt.apply_pod_cgroup(uid, spec))
     }
-    async fn update_resources(&self, id: &str, actual: &serde_json::Value, desired: &serde_json::Value, spec_hash: &str) -> Result<()> {
+    async fn update_resources(&self, id: &str, actual: ResourceTarget<'_>, desired: ResourceTarget<'_>, spec_hash: &str) -> Result<()> {
         each!(self, rt => rt.update_resources(id, actual, desired, spec_hash).await)
     }
     fn mark_resize_restart(&self, id: &str) -> Result<()> {

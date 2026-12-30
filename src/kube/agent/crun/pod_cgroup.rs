@@ -36,13 +36,25 @@ fn enable_children(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn apply(root: &Path, uid: &str, spec: &Value) -> Result<()> {
+fn directory(root: &Path, uid: &str) -> Result<std::path::PathBuf> {
     ensure!(
         !uid.is_empty() && !uid.contains('/'),
         "invalid Pod cgroup UID"
     );
+    Ok(root.join("litek8s").join(format!("pod{}", uid.replace('-', "_"))))
+}
+
+pub(super) fn check_resize(root: &Path, uid: &str, spec: &Value) -> Result<()> {
+    let dir = directory(root, uid)?;
+    if dir.try_exists()? && let Some(amount) = limit(spec, "memory") {
+        super::check_memory_resize(&dir, i64::try_from(units(amount)).context("Pod memory limit too large")?)?;
+    }
+    Ok(())
+}
+
+pub(super) fn apply(root: &Path, uid: &str, spec: &Value) -> Result<()> {
+    let dir = directory(root, uid)?;
     let parent = root.join("litek8s");
-    let dir = parent.join(format!("pod{}", uid.replace('-', "_")));
     enable_children(root)?;
     fs::create_dir_all(&parent)?;
     enable_children(&parent)?;
@@ -64,15 +76,69 @@ pub(super) fn apply(root: &Path, uid: &str, spec: &Value) -> Result<()> {
         }
         None => "max".into(),
     };
+    // Read every control before changing any. Memory goes last so
+    // rollback never requires lowering a live memory ceiling.
+    let mut changes = Vec::new();
     for (file, value) in [
         ("cpu.weight", weight.to_string()),
         ("cpu.max", format!("{quota} 100000")),
         ("memory.max", memory),
     ] {
         let path = dir.join(file);
-        if fs::read_to_string(&path)?.trim() != value {
-            fs::write(&path, value).with_context(|| format!("apply Pod {file}"))?;
+        let prior = fs::read_to_string(&path)?;
+        if prior.trim() != value {
+            changes.push((path, prior, value));
+        }
+    }
+    for (index, (path, _, value)) in changes.iter().enumerate() {
+        if let Err(error) = fs::write(path, value) {
+            let mut failures = Vec::new();
+            for (control, prior, _) in changes[..index].iter().rev() {
+                if let Err(e) = fs::write(control, prior.trim()) {
+                    failures.push(format!("restore {}: {e}", control.display()));
+                }
+            }
+            let detail = failures.join(", ");
+            return Err(error).with_context(|| format!("apply Pod {} {detail}", path.display()));
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pod_resize_checks_live_parent_and_preserves_controls_on_failure() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = directory(root.path(), "example")?;
+        fs::create_dir_all(&dir)?;
+        for d in [root.path(), dir.parent().unwrap(), &dir] {
+            fs::write(d.join("cgroup.subtree_control"), "cpu memory")?;
+        }
+        fs::write(dir.join("cpu.weight"), "4")?;
+        fs::write(dir.join("cpu.max"), "10000 100000")?;
+        fs::write(dir.join("memory.max"), "31457280")?;
+        fs::write(dir.join("memory.current"), "20971520")?;
+        let budget = |mem| json!({"containers":[{}], "resources":{
+            "requests":{"cpu":"200m","memory":mem}, "limits":{"cpu":"200m","memory":mem}
+        }});
+        let check = |mem| check_resize(root.path(), "example", &budget(mem));
+        let update = |mem| apply(root.path(), "example", &budget(mem));
+        assert!(check("10Ki").unwrap_err().to_string().contains("memory limit (10240) below current usage"));
+        assert!(update("10Ki").is_err());
+        assert_eq!(fs::read_to_string(dir.join("memory.max"))?, "31457280");
+        assert_eq!(fs::read_to_string(dir.join("cpu.weight"))?, "4");
+        check("35Mi")?;
+        fs::remove_file(dir.join("cpu.max"))?;
+        assert!(update("35Mi").is_err());
+        assert_eq!(fs::read_to_string(dir.join("cpu.weight"))?, "4");
+        fs::write(dir.join("cpu.max"), "10000 100000")?;
+        update("35Mi")?;
+        assert_eq!(fs::read_to_string(dir.join("memory.max"))?, "36700160");
+        assert_eq!(fs::read_to_string(dir.join("cpu.max"))?, "20000 100000");
+        Ok(())
+    }
 }

@@ -313,10 +313,12 @@ impl PodRuntime for FakeRuntime {
                 _ => None,
             })
             .collect();
+        let applied_limits = self.containers.lock().unwrap().get(id).map(super::runtime::ContainerLimits::from_spec);
         let restarting_for_resize = self.resize_restarts.lock().unwrap().iter().any(|attempt| attempt == id);
         Ok(Some(ContainerInfo {
             state,
             pod_resources: self.containers.lock().unwrap().get(id).and_then(|spec| spec.pod_resources.clone()),
+            applied_limits,
             restarting_for_resize,
             exit_code: (state == RuntimeContainerState::Exited && restarting_for_resize).then_some(0),
             unstarted_service_env_hash: labels.get(LABEL_SERVICE_ENV_HASH).cloned().filter(|_| unstarted),
@@ -338,6 +340,10 @@ impl PodRuntime for FakeRuntime {
         self.resize
     }
 
+    fn check_pod_resize(&self, _: &str, _: &Value) -> Result<()> {
+        Ok(())
+    }
+
     fn apply_pod_cgroup(&self, _uid: &str, spec: &Value) -> Result<()> {
         if self.reject_pod_cgroup.load(std::sync::atomic::Ordering::Relaxed) {
             bail!("failed to apply Pod limit");
@@ -346,7 +352,7 @@ impl PodRuntime for FakeRuntime {
         Ok(())
     }
 
-    async fn update_resources(&self, id: &str, _: &Value, desired: &Value, spec_hash: &str) -> Result<()> {
+    async fn update_resources(&self, id: &str, _: super::runtime::ResourceTarget<'_>, desired: super::runtime::ResourceTarget<'_>, spec_hash: &str) -> Result<()> {
         if self.blocked_resize.lock().unwrap().as_deref() == Some(id) {
             bail!("memory limit (16777216) below current usage (25000000)");
         }
@@ -355,7 +361,13 @@ impl PodRuntime for FakeRuntime {
             *failures -= 1;
             bail!("memory limit (16777216) below current usage (25000000)");
         }
-        self.containers.lock().unwrap().get_mut(id).expect("running attempt").pod_resources = Some(desired.clone());
+        let mut attempts = self.containers.lock().unwrap();
+        let spec = attempts.get_mut(id).expect("running attempt");
+        spec.pod_resources = Some(desired.declared.clone());
+        spec.nano_cpus = Some(desired.limits.nano_cpus).filter(|n| *n > 0);
+        spec.memory_limit = Some(desired.limits.memory).filter(|n| *n > 0);
+        spec.cpu_request_milli = Some(desired.limits.cpu_request(desired.declared));
+        drop(attempts);
         if let Some(container) = self.listed.lock().unwrap().iter_mut().find(|c| c.id == id) {
             container.labels.insert(LABEL_HASH.into(), spec_hash.into());
         }
