@@ -6174,9 +6174,32 @@ The bundled proxy limitation and the separate Auto allocator in 470
 remain outside these results. Report SHA-256
 `e13c0484b3ddd57690e0f9a1186ab749b781b9eaa931b3d5009e4127b0a898e7`.
 
+### Reopening Pod CPU and memory resizing
+
+Reopen the 69 [Pod budget cases](#pod-budgets-on-the-resize-endpoint)
+on bundled crun. Keep each earlier local failure and its 23 upstream
+CI passes. The 36 Guaranteed cases are 580–585, 590–595, 600–605,
+610–615, 620–625 and 630–635. The 28 Burstable cases are 642–648,
+656–662, 670–676 and 684–690. Cases 694–697 vary equivalent or
+missing settings. Case 698 lowers a live memory ceiling below usage
+and then restores it.
+
+At `3a27e896` the API rejected the resize with HTTP 422. The focused
+regression now exercises changing and introducing a budget through
+`pods/resize`. The implementation through `e9c588f9` separates node
+grants from applied requests, stages child reductions before parent
+reductions and checks live memory before a decrease. The worker test
+at `a252a69b` recovers after just one child inherits the new limit and
+reverses the change without replacing either container.
+
+The v1.37.3 list-only selection with seed 137003 matched the ten pilots
+and all 69 distinct IDs. Static controls 702, 809, 814, 822, 824 and 827
+and container controls 719–731 and 734–747 were checked separately.
+Selection and local regressions earn no campaign credit.
+
 ### Checkpoint
 
-**1,391 litek8s candidates, 1 active review, 0 exclusions awaiting confirmation and 0 unclassified cases.**
+**1,391 litek8s candidates, 70 active reviews, 0 exclusions awaiting confirmation and 0 unclassified cases.**
 Of 643 campaign passes, 113 overlap the 861 credited
 [historical passes](../../compat/NONCONFORMANCE.md). Of the original
 1,777 cases, 424 have new passes and 1,353 have scope decisions.
@@ -6193,10 +6216,10 @@ These figures span revisions. No full sweep ran.
 | Legacy, unconditional skip or removed API | 15 |
 | **Total** | **1,777** |
 
-Of the 1,353 scope decisions, 1,352 were confirmed on second review.
-The remaining one is [1011](#device-cleanup-under-partial-failure),
-a reproduced failure included in the 321 capability cases. Keep it
-visible until an independent reservation survives force-deletion.
+Of the 1,353 scope decisions, 1,283 remain confirmed. The 70 active
+capability cases include the 69 Pod resizes and
+[1011](#device-cleanup-under-partial-failure). Keep 1011 visible
+until an independent reservation survives force-deletion.
 
 The focused follow-up since `b8cc0401` added 17 candidates, one
 bundled and 16 extended. On `b4085e4b` the locked build and all 350

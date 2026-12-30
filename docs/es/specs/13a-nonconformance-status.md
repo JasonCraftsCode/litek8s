@@ -6600,9 +6600,34 @@ Ninguna máquina registró OOM. Estos resultados no cubren la limitación
 del proxy integrado ni el asignador Auto de 470. SHA-256 del informe
 `e13c0484b3ddd57690e0f9a1186ab749b781b9eaa931b3d5009e4127b0a898e7`.
 
+### Reapertura del ajuste de CPU y memoria del Pod
+
+Se reabren los 69 casos de presupuestos del Pod con crun integrado.
+Se conserva cada fallo local anterior y sus 23 éxitos en la CI de
+Kubernetes. Los 36 casos Guaranteed son 580–585, 590–595, 600–605,
+610–615, 620–625 y 630–635. Los 28 casos Burstable son 642–648,
+656–662, 670–676 y 684–690. Los casos 694–697 varían valores
+equivalentes o ausentes. El 698 reduce el límite de memoria por
+debajo del consumo real y después lo restablece.
+
+En `3a27e896` la API rechazaba el ajuste con HTTP 422. La prueba de
+regresión ahora modifica e introduce presupuestos mediante
+`pods/resize`. La implementación hasta `e9c588f9` separa las asignaciones
+del nodo de las solicitudes aplicadas, reduce los límites de los hijos
+antes que los del padre y comprueba el consumo antes de reducir la
+memoria. La prueba del agente en `a252a69b` recupera un ajuste cuando
+solo un hijo ha heredado el nuevo límite y revierte el cambio sin
+reemplazar ninguno de los dos contenedores.
+
+La selección sin ejecución de v1.37.3 con semilla 137003 coincidió con
+los diez casos piloto y con los 69 identificadores distintos. Se
+comprobaron por separado los controles estáticos 702, 809, 814, 822,
+824 y 827 y los de contenedores 719–731 y 734–747. La selección y las
+pruebas locales no añaden éxitos a la campaña.
+
 ### Punto de control
 
-**1.391 candidatos de litek8s, 1 revisión activa, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
+**1.391 candidatos de litek8s, 70 revisiones activas, 0 exclusiones pendientes de confirmación y 0 casos sin clasificar.**
 De los 643 éxitos de la campaña, 113 coinciden con los 861
 [éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
 casos iniciales, 424 tienen éxitos nuevos y 1.353 una decisión de alcance.
@@ -6619,10 +6644,10 @@ Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 | Legado, omisión incondicional o API retirada | 15 |
 | **Total** | **1.777** |
 
-De las 1.353 decisiones de alcance, 1.352 se confirmaron en la segunda
-revisión. La restante es [1011](#limpieza-de-dispositivos-ante-fallos-parciales),
-un fallo reproducido incluido en los 321 casos de capacidad. Mantenerlo
-visible hasta que una reserva independiente sobreviva a la eliminación forzada.
+De las 1.353 decisiones de alcance, 1.283 siguen confirmadas. Los 70
+casos activos de capacidad incluyen los 69 ajustes del Pod y el
+[1011](#limpieza-de-dispositivos-ante-fallos-parciales). Mantener visible
+el 1011 hasta que una reserva independiente sobreviva a la eliminación forzada.
 
 El seguimiento desde `b8cc0401` añadió 17 candidatos, uno integrado
 y 16 ampliados. En `b4085e4b` pasaron la compilación con dependencias

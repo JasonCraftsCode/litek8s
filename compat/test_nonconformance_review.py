@@ -25,7 +25,7 @@ class RegressionReview(unittest.TestCase):
         active = export()
         confirmed = export("confirmed")
         self.assertEqual(set(confirmed.values()), {"confirmed"})
-        self.assertEqual(len(confirmed), 1352)
+        self.assertEqual(len(confirmed), 1283)
         self.assertTrue({"224", "225", "312", "313", "314", "327", "334", "336", "337", "340", "426", "433", "470"} <= confirmed.keys())
         self.assertTrue({"429", "559", "1176", "1178", "1179", "1180", "1181"} <= confirmed.keys())
         self.assertIn("1011", active)
@@ -434,10 +434,14 @@ class RegressionReview(unittest.TestCase):
         rows = review.review()
         queue = review.revisit(review.read("revisit"), rows)
         budgets = [r for r in queue if r["area"] == "Pod resizing"]
+        guaranteed = {i + j for i in range(580, 631, 10) for j in range(6)}
+        burstable = {i + j for i in range(642, 685, 14) for j in range(7)}
         self.assertEqual(len(budgets), 69)
+        self.assertEqual({r["id"] for r in budgets}, guaranteed | burstable | set(range(694, 699)))
         for r in budgets:
-            self.assertEqual(r["state"], "capability")
-            self.assertEqual(r["review_state"], "confirmed")
+            self.assertEqual(r["prior_scope"], "capability")
+            self.assertEqual(r["review_state"], "credited" if r["pass_revision"] else "active")
+            self.assertEqual(r["state"], "candidate" if r["pass_revision"] else "capability")
             self.assertIn("InPlacePodLevelResourcesVerticalScaling", r["spec"])
             self.assertEqual(r["ci_passed"], 23)
             self.assertEqual(r["assessed"], "failed")
