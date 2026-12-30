@@ -739,10 +739,6 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
         }
         // A named PV determines the backing even if its class has changed.
         let class = if pv.is_none() { super::csi::class(api, &pvc) } else { None };
-        if pv.as_ref().is_some_and(|v| matches!(local_volume::backing(v),
-            Some(local_volume::Backing::Nfs(_) | local_volume::Backing::Iscsi(_)))) {
-            exclusive_claims.insert(claim_name.clone(), util::uid(&pvc));
-        }
         if api.integrations().enable_csi {
             let external = pv.as_ref().is_some_and(|pv| !super::csi::driver(pv).is_empty())
                 || class.as_ref().is_some_and(super::csi::external_class);
@@ -804,6 +800,11 @@ pub(crate) fn schedule(api: &ApiState, ns: &str, name: &str) -> Result<Outcome, 
             }
             if !local_volume::bound_to(&pv, &pvc) {
                 return blocked_by_prerequisite(api, &pod, "pod has an unbound local persistentvolumeclaim");
+            }
+            if pv["spec"]["iscsi"].is_object()
+                || pv["spec"]["nfs"].is_object() && super::csi::read_write_once_pod(&pvc)
+            {
+                exclusive_claims.insert(claim_name.clone(), util::uid(&pvc));
             }
             local_volumes.push(pv);
         } else {
@@ -2995,6 +2996,32 @@ mod tests {
         add_pod(&api, "q", claim_pod("data"));
         schedule(&api, "default", "q").unwrap();
         assert_eq!(scheduled_message(&api, "q"), "0/2 nodes are available: node is unschedulable, node(s) had volume node affinity conflict.");
+    }
+
+    #[test]
+    fn nfs_allows_shared_consumers_on_different_nodes_but_preserves_rwop() -> anyhow::Result<()> {
+        for mode in ["ReadWriteMany", "ReadWriteOncePod"] {
+            let api = new_api();
+            api.create_object("", "persistentvolumes", None, json!({
+                "metadata":{"name":"export"}, "spec":{"storageClassName":"shared",
+                    "capacity":{"storage":"2Gi"}, "accessModes":[mode],
+                    "nfs":{"server":"192.168.77.90","path":"/"}}}))?;
+            let mut claim = pvc("data", "shared", "export");
+            claim["spec"]["accessModes"] = json!([mode]);
+            api.create_object("", "persistentvolumeclaims", Some("default"), claim)?;
+            local_volume::reconcile_claim(&api, "default", "data")?;
+            for host in ["a", "b"] {
+                add_node(&api, node(host));
+                let mut spec = claim_pod("data");
+                spec["nodeSelector"] = json!({"kubernetes.io/hostname":host});
+                spec["containers"][0]["volumeMounts"] = json!([{"name":"data","mountPath":"/mnt"}]);
+                add_pod(&api, host, spec);
+                schedule(&api, "default", host)?;
+            }
+            assert_eq!(node_of(&api, "a"), "a");
+            assert_eq!(node_of(&api, "b"), if mode == "ReadWriteMany" { "b" } else { "" });
+        }
+        Ok(())
     }
 
     #[test]

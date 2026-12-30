@@ -162,62 +162,9 @@ pub(crate) fn backing_update_error(old: &Value, new: &Value) -> Option<&'static 
     None
 }
 
-// The normal reservation controller can finish a provisioner's prebind
-// without adopting external reclaim. Mount authorization remains node-local.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct NfsExport {
-    pub server: std::net::Ipv4Addr,
-    pub path: String,
-    pub version: String,
-    #[serde(default)]
-    pub read_only: bool,
-}
-
-fn nfs_export(pv: &Value) -> Option<NfsExport> {
-    let source = pv.pointer("/spec/nfs")?.as_object()?;
-    let spec = &pv["spec"];
-    if source_fields(pv).count() != 1
-        || !filesystem(pv)
-        || s(pv, "/spec/claimRef/uid").is_empty()
-        || spec["accessModes"] != json!(["ReadWriteOncePod"])
-        || !spec["volumeAttributesClassName"].is_null()
-        || source.keys().any(|k| !matches!(k.as_str(), "server" | "path" | "readOnly"))
-    {
-        return None;
-    }
-    let server = source.get("server")?.as_str()?.parse::<std::net::Ipv4Addr>().ok()?;
-    let path = source.get("path")?.as_str()?;
-    if server.is_unspecified() || server.is_multicast() || server.is_broadcast()
-        || path.len() > 1024
-        || !path.strip_prefix('/')?.split('/').all(|part| {
-            !matches!(part, "" | "." | "..")
-                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-        })
-    {
-        return None;
-    }
-    let legacy = pv.pointer("/metadata/annotations/volume.beta.kubernetes.io~1mount-options");
-    let options = match spec.get("mountOptions") {
-        None | Some(Value::Null) => legacy?.as_str()?,
-        Some(Value::Array(a)) if a.len() == 1 && legacy.is_none_or(|v| v == &a[0]) => a[0].as_str()?,
-        _ => return None,
-    };
-    let version = match options {
-        "vers=3" => "3",
-        "vers=4.0" => "4.0",
-        _ => return None,
-    };
-    Some(NfsExport {
-        server,
-        path: path.to_owned(),
-        version: version.to_owned(),
-        read_only: match source.get("readOnly") {
-            None => false,
-            Some(value) => value.as_bool()?,
-        },
-    })
-}
+mod nfs;
+pub(crate) use nfs::NfsExport;
+use nfs::nfs_export;
 
 // Pre-attached, single-path iSCSI. Neither binding nor scheduling can
 // authorize discovery, login, formatting or logout on a worker.
@@ -260,7 +207,9 @@ fn iscsi_target(pv: &Value) -> Option<IscsiTarget> {
 }
 
 fn handles_binding(pv: &Value) -> bool {
-    is_local(pv) || nfs_export(pv).is_some() || iscsi_target(pv).is_some()
+    is_local(pv)
+        || nfs_export(pv).is_some() && (filesystem(pv) || static_block(pv))
+        || iscsi_target(pv).is_some()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -317,11 +266,12 @@ pub(crate) fn backing(pv: &Value) -> Option<Backing<'_>> {
 // the agent a mount source. Reuse path and affinity validation without any I/O.
 fn static_block(pv: &Value) -> bool {
     volume_mode(pv) == "Block"
-        && static_local(pv)
         && provisioner(pv).is_empty()
-        && !Path::new(s(pv, "/spec/local/path")).starts_with("/var/lib/litek8s/volumes")
         && pv["spec"]["volumeAttributesClassName"].is_null()
-        && matches!(checked_source(pv), Some(Backing::Path { .. }))
+        && (nfs_export(pv).is_some()
+            || static_local(pv)
+                && !Path::new(s(pv, "/spec/local/path")).starts_with("/var/lib/litek8s/volumes")
+                && matches!(checked_source(pv), Some(Backing::Path { .. })))
 }
 
 fn prebound_block(pv: &Value, claim: &Value) -> bool {
@@ -742,7 +692,9 @@ pub(super) fn available_static_volume(pv: &Value) -> bool {
         && pv["spec"]["volumeAttributesClassName"].is_null()
         && provisioner(pv).is_empty()
         && !util::is_deleting(pv)
-        && (is_local(pv) && matches!(backing(pv), Some(Backing::Path { .. })) || iscsi_target(pv).is_some())
+        && (is_local(pv) && matches!(backing(pv), Some(Backing::Path { .. }))
+            || filesystem(pv) && nfs_export(pv).is_some()
+            || iscsi_target(pv).is_some())
 }
 
 fn static_selector(claim: &Value) -> Option<crate::kube::selector::LabelSelector> {
@@ -989,7 +941,8 @@ pub(super) fn bind(api: &ApiState, claim: &Value, mut pv: Value) -> Result<(), A
         || (util::is_deleting(&pv) && !bound_to(&pv, claim))
         // An explicit request for a free PV must satisfy the claim. An
         // existing matching reservation is completed as in syncUnboundClaim.
-        || ((requested.is_empty() || free && !binding_completed(claim)) && !fits_claim(&pv, claim))
+        || ((requested.is_empty() || (free || pv["spec"]["nfs"].is_object()) && !binding_completed(claim))
+            && !fits_claim(&pv, claim))
     {
         return Ok(());
     }
@@ -1493,6 +1446,41 @@ mod tests {
     }
 
     #[test]
+    fn nfs_filesystem_binding_is_shared_and_retained() -> anyhow::Result<()> {
+        for request in ["automatic", "named", "reserved"] {
+            let api = open(None);
+            let mut claim = json!({"metadata":{"name":"data"}, "spec":{
+                "storageClassName":"", "selector":{"matchLabels":{"pool":"shared"}},
+                "accessModes":["ReadWriteMany"], "resources":{"requests":{"storage":"1500Mi"}}
+            }});
+            let mut pv = json!({"metadata":{"name":"export","labels":{"pool":"shared"}},
+                "spec":{"accessModes":["ReadWriteMany","ReadOnlyMany"], "capacity":{"storage":"2Gi"},
+                    "persistentVolumeReclaimPolicy":"Retain","nfs":{"server":"192.168.77.90","path":"/exports"}}});
+            match request {
+                "named" => claim["spec"]["volumeName"] = json!("export"),
+                "reserved" => pv["spec"]["claimRef"] = json!({"namespace":"default","name":"data"}),
+                _ => {}
+            }
+            api.create_object("", "persistentvolumeclaims", Some("default"), claim)?;
+            api.create_object("", "persistentvolumes", None, pv)?;
+            reconcile_volume(&api, "export")?;
+            reconcile_claim(&api, "default", "data")?;
+            let bound = get_pv(&api, "export");
+            let pvc = get_claim(&api);
+            assert!(mountable(&bound, &pvc), "{request}: {}", pvc["status"]);
+            assert!(bound["spec"]["nodeAffinity"].is_null());
+            assert!(super::super::csi::selected_node(&pvc).is_empty());
+            assert!(has_finalizer(&pvc, CLAIM_PROTECTION));
+            assert!(!has_finalizer(&bound, RECLAIM_FINALIZER));
+            api.delete_named("", "persistentvolumeclaims", "default", "data")?;
+            reconcile_claim(&api, "default", "data")?;
+            reconcile_volume(&api, "export")?;
+            assert_eq!(get_pv(&api, "export")["status"]["phase"], "Released");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn nfs_prebind_preserves_external_reclaim_and_rejects_unknown_options() {
         let api = open(None);
         let pvc = api.create_object("", "persistentvolumeclaims", Some("default"), json!({
@@ -1519,7 +1507,7 @@ mod tests {
         pv["metadata"]["annotations"] = json!({});
         assert_eq!(nfs_export(&pv).unwrap().version,"4.0");
         for (key,value) in [
-            ("claimRef",json!({})),("accessModes",json!(["ReadWriteMany"])),
+            ("accessModes",json!(["ReadWriteOncePod","ReadWriteMany"])),
             ("nfs",json!({"server":"server","path":"/export"})),
             ("nfs",json!({"server":"10.0.0.2","path":"/../x"})),
             ("mountOptions",json!(["vers=3,soft"])),("mountOptions",json!(["vers=3","suid"])),
