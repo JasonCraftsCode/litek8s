@@ -96,6 +96,14 @@ class RegressionReview(unittest.TestCase):
         for i in (2577, 2075, 2081, 2306):
             self.assertIn(rows[i]["state"], ("open", "candidate"))
 
+    def test_public_ipv6_requires_a_route_beyond_the_dual_stack_cluster(self):
+        case = review.review()[426]
+        self.assertEqual(case["state"], "fixture")
+        self.assertEqual(case["assessed"], "failed")
+        self.assertIn("2001:4860:4860::8888", case["reason"])
+        self.assertIn("public IPv6", case["reopen"])
+        self.assertEqual(case["ci_unspecified"], 159)
+
     def test_component_and_locality_requirements_keep_original_results(self):
         rows = review.review()
         for i in (224, 296, 312, 313, 314, 340, 551):
