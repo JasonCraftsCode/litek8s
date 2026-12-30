@@ -38,7 +38,7 @@ class DeploymentTests(unittest.TestCase):
             self.assertEqual(rows[i]["setup"], "extension")
             self.assertEqual(rows[i]["assessed_outcome"], "incompatible")
             self.assertIn("ProvisioningFailed", rows[i]["setup_note"])
-        for ids in ("2328,1536", "2328,2387", "2450"):
+        for ids in ("2328,1536", "2328,2387", "2450,2391"):
             with self.subTest(ids=ids), patch("sys.argv", ["catalog", "--focus", "--ids", ids]), \
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 catalog.main()
@@ -156,7 +156,7 @@ class DeploymentTests(unittest.TestCase):
                 self.assertEqual(rows[i]["setup"], "fixture")
                 self.assertEqual(rows[i]["assessed_outcome"], "incompatible")
                 self.assertIn("heartbeat", rows[i]["setup_note"])
-        for ids in ("2093,1552", "2093,2092", "1554,2564", "2564", "2093,2064"):
+        for ids in ("2093,1552", "2093,2092", "1554,2564", "2564,2364", "2093,2064"):
             with self.subTest(ids=ids), patch("sys.argv", ["catalog", "--focus", "--ids", ids]), \
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 catalog.main()
@@ -172,6 +172,18 @@ class DeploymentTests(unittest.TestCase):
             self.assertIn("filesystem UUID", rows[i]["setup_note"])
         with patch("sys.argv", ["catalog", "--focus", "--ids", "2050,2064"]), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             catalog.main()
+
+    def test_native_nfs_is_limited_to_the_reopened_inventory(self):
+        rows = self.query()
+        with catalog.CATALOG.with_name("nonconformance-revisit-v1.37.3.csv").open() as source:
+            original = {int(i) for r in csv.DictReader(source) if r["area"] == "NFS" for i in r["ids"].split(",")}
+        fixtures = {"nfs-outage", "external-provisioner-rbac", "nfs-static", "nfs-static-restart"}
+        fixtures.update(f"nfs{v}-{mode}" for v in (3, 4) for mode in ("native", "worker-restart", "cri-recovery"))
+        self.assertEqual({i for i, row in rows.items() if catalog.selection_fixture(row) in fixtures}, original)
+        for ids in ("2359,2422", "2359,2364", "2343,2359", "2329,1533", "2364,2427", "2330"):
+            with self.subTest(ids=ids), patch("sys.argv", ["catalog", "--focus", "--ids", ids]), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                catalog.main()
 
     def test_registered_nfs_export_runs_each_protocol_separately(self):
         for first in (2360, 2423):
@@ -212,7 +224,7 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual([i for i, r in rows.items() if re.search(focus.getvalue().strip(), r["spec"])], [2577])
         self.assertEqual(rows[2577]["setup"], "fixture")
         self.assertEqual(rows[2577]["assessed_outcome"], "incompatible")
-        for ids in ("2576", "2578", "2577,2328", "2577,2064"):
+        for ids in ("2576,2577", "2577,2578", "2577,2328", "2577,2064"):
             with self.subTest(ids=ids), patch("sys.argv", ["catalog", "--focus", "--ids", ids]), \
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 catalog.main()
