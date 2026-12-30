@@ -151,6 +151,35 @@ pub(crate) fn empty_dir_volume(uid: &str, name: &str) -> String {
     format!("litek8s-ed-{}-{name}", &uid[..8.min(uid.len())])
 }
 
+pub(super) fn checked_dir(root: &Path, path: &Path) -> anyhow::Result<()> {
+    use anyhow::{Context, bail, ensure};
+    use std::path::Component;
+    let rel = path
+        .strip_prefix(root)
+        .context("volume path is outside the volume root")?;
+    std::fs::create_dir_all(root)?;
+    ensure!(
+        std::fs::symlink_metadata(root)?.is_dir(),
+        "volume root is not a directory"
+    );
+    let mut current = root.to_path_buf();
+    for component in rel.components() {
+        let Component::Normal(component) = component else {
+            bail!("invalid volume path component")
+        };
+        current.push(component);
+        match std::fs::create_dir(&current) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => ensure!(
+                std::fs::symlink_metadata(&current)?.is_dir(),
+                "volume path traverses a symlink or non-directory"
+            ),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
 // Keep the runtime's existing store and ownership metadata. Publish a
 // bind at the kubelet path for node tools and same-node hostPath users.
 #[cfg(target_os = "linux")]
@@ -165,7 +194,7 @@ pub(super) fn empty_dir_publication(dir: &Path, uid: &str, volume: &str, remove:
     if remove && !target.try_exists()? {
         return Ok(());
     }
-    super::csi::checked_dir(root, &target)?;
+    checked_dir(root, &target)?;
     let source = dir.symlink_metadata()?;
     anyhow::ensure!(source.is_dir(), "invalid emptyDir source");
     let current = target.symlink_metadata()?;
@@ -174,7 +203,7 @@ pub(super) fn empty_dir_publication(dir: &Path, uid: &str, volume: &str, remove:
             sys::unmount_image_volume(&target)?;
         }
     } else {
-        super::csi::ensure_unmounted_tree(&target)?;
+        super::mount_slot::ensure_unmounted_tree(&target)?;
         anyhow::ensure!(target.read_dir()?.next().is_none(), "occupied emptyDir path");
         if !remove {
             sys::bind(dir, &target)?;

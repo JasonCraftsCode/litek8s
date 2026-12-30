@@ -1,51 +1,33 @@
 //! Resolve CSI subpaths below the published mount and bind the opened inode
 //! to a node-owned path before handing it to the container runtime.
 
-use std::borrow::Cow;
 use std::ffi::{CStr, CString, OsStr};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 
-use super::super::crun::sys::bind;
-
-// Mount namespaces can differ between threads in the same process.
-const MOUNTINFO: &str = "/proc/thread-self/mountinfo";
-
-type MakeDirectory = fn(&File, &OsStr, libc::mode_t) -> io::Result<()>;
+use super::super::mount_slot::{
+    MOUNTINFO, directory_mode, is_mounted, open_beneath, open_publish_root,
+    pin_subpath, publish_mount_id, remove_slot, unmount,
+};
 
 pub(super) fn prepare(published: &Path, relative: &Path, target: &Path, read_only: bool) -> Result<()> {
-    prepare_with(published, relative, target, read_only, mkdir_with_mode)
+    pin_subpath(published, relative, target, read_only, mkdir_with_mode)
 }
 
-// This is a Linux mount primitive. The caller owns the mount, publication
-// lock, slot identity and cleanup, independently of the CSI journal.
-pub(in crate::kube::agent) fn prepare_with(
-    published: &Path,
-    relative: &Path,
-    target: &Path,
-    read_only: bool,
-    mkdir: MakeDirectory,
-) -> Result<()> {
-    // Open first and keep one descriptor. A mount check of the pathname can
-    // succeed, then the mount can disappear before open, and the path would
-    // name the placeholder directory underneath.
-    let (root, mount) = open_publish_root(published)?;
-    let source =
-        open_with(&root, relative, read_only, mkdir).context("resolve subPath within volume")?;
-    let current = publish_mount_id(&root, published)?;
-    ensure!(current == mount, "CSI publish mount is missing");
-    bind_subpath(&source, target, mount)
+fn published_root(target: &Path) -> Result<(File, u64)> {
+    open_publish_root(target)
+        .context("CSI publish mount is missing")
+        .context("CSI NodePublishVolume completed but its mount is not visible on the node")
 }
 
 pub(super) fn ensure_published(target: &Path) -> Result<()> {
-    open_publish_root(target)
-        .context("CSI NodePublishVolume completed but its mount is not visible on the node")?;
+    published_root(target)?;
     Ok(())
 }
 
@@ -58,8 +40,7 @@ pub(super) async fn finish_publish(
     operation: tokio::sync::OwnedMutexGuard<()>,
 ) -> Result<()> {
     if group.is_none() && label == Default::default() { return ensure_published(target) }
-    let (root, mount) = open_publish_root(target)
-        .context("CSI NodePublishVolume completed but its mount is not visible on the node")?;
+    let (root, mount) = published_root(target)?;
     let target = target.to_owned();
     tokio::task::spawn_blocking(move || {
         let _operation = operation;
@@ -73,137 +54,9 @@ pub(super) async fn finish_publish(
     }).await?
 }
 
-fn open_publish_root(published: &Path) -> Result<(File, u64)> {
-    let root = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
-        .open(published)
-        .with_context(|| format!("open CSI publish mount {}", published.display()))?;
-    let mount = publish_mount_id(&root, published)?;
-    Ok((root, mount))
-}
-
-fn publish_mount_id(root: &File, published: &Path) -> Result<u64> {
-    let id = descriptor_mount_id(root)?;
-    let published = published.canonicalize()?;
-    let mounts = fs::read(MOUNTINFO)?;
-    ensure!(
-        mount_points(&mounts).any(|(mount, point)| mount == id && mount_path(&point) == published),
-        "CSI publish mount is missing"
-    );
-    Ok(id)
-}
-
-fn descriptor_mount_id(file: &File) -> io::Result<u64> {
-    let text = fs::read(format!("/proc/thread-self/fdinfo/{}", file.as_raw_fd()))?;
-    for line in text.split(|byte| *byte == b'\n') {
-        let Some(rest) = line.strip_prefix(b"mnt_id:") else {
-            continue;
-        };
-        let id = std::str::from_utf8(rest.trim_ascii_start())
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        return id
-            .parse()
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "descriptor has no mount id",
-    ))
-}
-
-fn open_beneath(base: &File, relative: &Path, flags: i32) -> io::Result<File> {
-    let path = CString::new(relative.as_os_str().as_encoded_bytes())?;
-    // SAFETY: open_how is a Linux UAPI struct with integer fields.
-    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = (libc::O_CLOEXEC | flags) as u64;
-    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS | libc::RESOLVE_NO_XDEV;
-    // SAFETY: base stays open and path and how are valid for this syscall.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            base.as_raw_fd(),
-            path.as_ptr(),
-            &how,
-            size_of_val(&how),
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: openat2 returned a new, owned descriptor.
-    Ok(unsafe { File::from_raw_fd(fd as i32) })
-}
-
 #[cfg(test)]
 fn open_subpath(base: &File, relative: &Path, read_only: bool) -> io::Result<File> {
-    open_with(base, relative, read_only, mkdir_with_mode)
-}
-
-fn open_with(base: &File, relative: &Path, read_only: bool, mkdir: MakeDirectory) -> io::Result<File> {
-    match open_beneath(base, relative, libc::O_PATH) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound && !read_only => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "CSI subPath is missing on a read-only volume",
-            ));
-        }
-        result => return result,
-    }
-    // Set the permissions at creation. Reopening a newly created name for
-    // chmod could change a different inode after a concurrent rename. Use a
-    // short-lived thread with a private umask for the mkdir calls.
-    std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .spawn_scoped(scope, || {
-                // SAFETY: CLONE_FS gives this thread private cwd, root and umask.
-                if unsafe { libc::unshare(libc::CLONE_FS) } != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                // SAFETY: the umask now belongs to this thread alone.
-                unsafe { libc::umask(0) };
-                create_subpath(base, relative, mkdir)
-            })?
-            .join()
-            .map_err(|_| io::Error::other("CSI subPath directory creation panicked"))?
-    })
-}
-
-fn create_subpath(base: &File, relative: &Path, mkdir: MakeDirectory) -> io::Result<File> {
-    // Linux mkdirat inherits setgid from the parent. Supply the ordinary
-    // mode and sticky bit without modifying any existing directory.
-    let mode = directory_mode(base.metadata()?.mode());
-    let mut parent = base.try_clone()?;
-    let mut prefix = PathBuf::new();
-    for component in relative.components() {
-        let Component::Normal(name) = component else {
-            continue;
-        };
-        prefix.push(name);
-        let flags = if prefix == relative {
-            libc::O_PATH
-        } else {
-            libc::O_PATH | libc::O_DIRECTORY
-        };
-        match open_beneath(base, &prefix, flags) {
-            Ok(opened) => {
-                parent = opened;
-            }
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            Err(_) => {
-                mkdir(&parent, name, mode)?;
-                parent = open_beneath(base, &prefix, flags)?;
-            }
-        }
-    }
-    // Re-resolve the entire name from the volume root after creation. A
-    // concurrent rename or symlink replacement cannot redirect this lookup.
-    open_beneath(base, relative, libc::O_PATH)
-}
-
-fn directory_mode(mode: u32) -> libc::mode_t {
-    mode & (libc::S_ISUID | libc::S_ISGID | libc::S_ISVTX | 0o777)
+    super::super::mount_slot::open_with(base, relative, read_only, mkdir_with_mode)
 }
 
 fn mkdir_with_mode(parent: &File, name: &OsStr, mode: libc::mode_t) -> io::Result<()> {
@@ -390,116 +243,6 @@ fn created_directory_handle(mut events: &[u8], thread: libc::pid_t) -> Option<&[
     None
 }
 
-fn mount_points(mounts: &[u8]) -> impl Iterator<Item = (u64, Cow<'_, [u8]>)> {
-    mounts.split(|byte| *byte == b'\n').filter_map(|line| {
-        let mut fields = line.split(|byte| *byte == b' ');
-        let id = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
-        let point = fields.nth(3)?;
-        Some((id, unescape_mount_path(point)))
-    })
-}
-
-fn unescape_mount_path(point: &[u8]) -> Cow<'_, [u8]> {
-    if !point.contains(&b'\\') {
-        return Cow::Borrowed(point);
-    }
-    let mut result = Vec::with_capacity(point.len());
-    let mut rest = point;
-    while let Some((&first, tail)) = rest.split_first() {
-        if first == b'\\'
-            && let [a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7', following @ ..] = tail
-        {
-            result.push((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'));
-            rest = following;
-        } else {
-            result.push(first);
-            rest = tail;
-        }
-    }
-    Cow::Owned(result)
-}
-
-fn mount_path(point: &[u8]) -> &Path {
-    Path::new(OsStr::from_bytes(point))
-}
-
-fn is_mounted(mounts: &[u8], path: &Path) -> bool {
-    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_owned());
-    mount_points(mounts).any(|(_, point)| mount_path(&point) == canonical)
-}
-
-pub(super) fn ensure_unmounted_tree(path: &Path) -> Result<()> {
-    let path = match path.canonicalize() {
-        Ok(path) => path,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    let mounts = fs::read(MOUNTINFO)?;
-    ensure!(
-        !mount_points(&mounts).any(|(_, point)| mount_path(&point).starts_with(&path)),
-        "a mount remains under {}", path.display(),
-    );
-    Ok(())
-}
-
-fn bind_subpath(source: &File, target: &Path, root_mount: u64) -> Result<()> {
-    ensure!(
-        descriptor_mount_id(source)? == root_mount,
-        "CSI subPath left the publish mount"
-    );
-    let metadata = source.metadata()?;
-    ensure!(
-        metadata.is_dir() || metadata.is_file(),
-        "CSI subPath must be a directory or regular file"
-    );
-    let mounts = fs::read(MOUNTINFO)?;
-    if is_mounted(&mounts, target) {
-        match fs::metadata(target) {
-            Ok(current) if (current.dev(), current.ino()) == (metadata.dev(), metadata.ino()) => {
-                return Ok(());
-            }
-            Ok(_) => {}
-            // A remote file handle can expire while the bind remains in
-            // mountinfo. Replace that slot just like a changed inode. Never
-            // treat a timeout or permission error as permission to unmount.
-            Err(error) if error.raw_os_error() == Some(libc::ESTALE) => {}
-            Err(error) => return Err(error.into()),
-        }
-        unmount(target)?;
-    }
-    remove_slot(target)?;
-    if metadata.is_dir() {
-        fs::create_dir(target)?;
-    } else {
-        File::create_new(target)?;
-    }
-    // Bind via the pinned descriptor in this thread's mount namespace,
-    // without resolving the user path again.
-    bind(
-        Path::new(&format!("/proc/thread-self/fd/{}", source.as_raw_fd())),
-        target,
-    )
-}
-
-fn unmount(path: &Path) -> Result<()> {
-    let target = CString::new(path.as_os_str().as_encoded_bytes())?;
-    // SAFETY: target is a valid C string. A busy bind must block CSI unpublish.
-    if unsafe { libc::umount2(target.as_ptr(), 0) } != 0 {
-        return Err(io::Error::last_os_error())
-            .with_context(|| format!("unmount CSI subPath {}", path.display()));
-    }
-    Ok(())
-}
-
-fn remove_slot(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => fs::remove_dir(path),
-        Ok(_) => fs::remove_file(path),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
 pub(super) fn cleanup(root: &Path) -> Result<()> {
     match fs::symlink_metadata(root) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -534,17 +277,9 @@ fn cleanup_dir(dir: &Path, mounts: &[u8], depth: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(litek8s_fixture = "mounts")]
+    use super::super::super::{crun::sys::bind, mount_slot::{bind_subpath, descriptor_mount_id, ensure_unmounted_tree}};
     use std::os::unix::fs::{PermissionsExt, symlink};
-
-    #[test]
-    fn mountinfo_keeps_escaped_and_stacked_paths() {
-        let mounts = br"10 2 0:4 / /path\040with\134slash rw - tmpfs none rw
-11 10 0:5 / /path\040with\134slash ro - tmpfs none ro
-";
-        let parsed: Vec<_> = mount_points(mounts).map(|(id, path)| (id, mount_path(&path).to_owned())).collect();
-        let expected = PathBuf::from(r"/path with\slash");
-        assert_eq!(parsed, vec![(10, expected.clone()), (11, expected)]);
-    }
 
     #[test]
     fn csi_subpath_opens_and_creates_only_within_the_volume() {

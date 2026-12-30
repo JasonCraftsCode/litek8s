@@ -1,5 +1,5 @@
 //! Node-only authorization and durable intents for dedicated PV mounts.
-use super::csi;
+use super::{mount_slot, volumes::checked_dir};
 use anyhow::{Context, Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -65,13 +65,13 @@ pub(super) fn record<T: DeserializeOwned + Serialize + PartialEq>(
 ) -> Result<PathBuf> {
     let dir = pod.join(directory).join(name);
     let target = dir.join("mount");
-    csi::checked_dir(pod, &target)?;
+    checked_dir(pod, &target)?;
     let record = dir.join("intent.json");
     if record.try_exists()? {
         let old: T = serde_json::from_slice(&fs::read(&record)?)?;
         ensure!(&old == intent, "PV publication identity changed");
     } else {
-        csi::ensure_unmounted_tree(&target)?;
+        mount_slot::ensure_unmounted_tree(&target)?;
         let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
         tmp.write_all(&serde_json::to_vec(&intent)?)?;
         tmp.as_file().sync_all()?;

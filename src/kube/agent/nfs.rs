@@ -12,10 +12,8 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::{process::Command, sync::watch, time::timeout};
 
-use super::{csi, registered};
+use super::{mount_slot, registered, volumes::checked_dir};
 use crate::kube::controllers::local_volume::NfsExport;
-
-const MOUNTINFO: &str = "/proc/thread-self/mountinfo";
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 struct Intent {
@@ -35,19 +33,9 @@ pub(crate) struct Publication {
 // Read the local mount table instead of stat(2) on a stalled NFS server.
 // Resolve only the local parent. Reject stacked mounts even on teardown.
 fn mounted_at(table: &str, target: &Path) -> Result<Option<u64>> {
-    let point = target
-        .to_str()
-        .context("non-UTF8 NFS target")?
-        .replace('\\', r"\134")
-        .replace(' ', r"\040")
-        .replace('\t', r"\011")
-        .replace('\n', r"\012");
-    let mut ids = table.lines().filter_map(|line| {
-        let mut fields = line.split_ascii_whitespace();
-        let id = fields.next()?;
-        (fields.nth(3)? == point).then_some(id)
-    });
-    let id = ids.next().map(str::parse).transpose()?;
+    let mut ids = mount_slot::mount_points(table.as_bytes())
+        .filter_map(|(id, point)| (mount_slot::mount_path(&point) == target).then_some(id));
+    let id = ids.next();
     ensure!(ids.next().is_none(), "stacked NFS mount");
     Ok(id)
 }
@@ -61,7 +49,7 @@ fn mount_device(table: &str, id: u64) -> Result<&str> {
 }
 
 fn mount_table() -> Result<String> {
-    Ok(String::from_utf8_lossy(&fs::read(MOUNTINFO)?).into_owned())
+    Ok(String::from_utf8_lossy(&fs::read(mount_slot::MOUNTINFO)?).into_owned())
 }
 
 // NFS does not provide renameat2(RENAME_NOREPLACE). Create exactly one
@@ -98,7 +86,7 @@ impl Publication {
         lock.try_lock().context("NFS Pod publication busy")?;
         self.verify(&self.export)?;
         let slots = dir.join("volume-subpaths").join(container);
-        csi::checked_dir(dir, &slots)?;
+        checked_dir(dir, &slots)?;
         let target = slots.join(index.to_string());
         let table = mount_table()?;
         if let Some(id) = mounted_at(&table, &target)? {
@@ -118,7 +106,7 @@ impl Publication {
         std::thread::Builder::new()
             .name("nfs-subpath".into())
             .spawn(move || {
-                let result = csi::pin_subpath(&source, &path, &target, read_only, mkdir);
+                let result = mount_slot::pin_subpath(&source, &path, &target, read_only, mkdir);
                 drop(lock);
                 drop(permit);
                 let _ = tx.send(result.map(|()| target));
@@ -217,7 +205,7 @@ impl Intent {
         exclusive: bool,
         cancel: watch::Receiver<bool>,
     ) -> Result<()> {
-        csi::ensure_unmounted_tree(target)?;
+        mount_slot::ensure_unmounted_tree(target)?;
         ensure!(
             target.read_dir()?.next().is_none(),
             "NFS mount target occupied"
@@ -349,11 +337,11 @@ pub(super) async fn publish(
         export,
     };
     let base = pod.join("nfs-volumes");
-    csi::checked_dir(pod, &base)?;
+    checked_dir(pod, &base)?;
     let lock = File::open(&base)?;
     lock.try_lock().context("NFS Pod publication busy")?;
     let dir = base.join(name);
-    csi::checked_dir(pod, &dir)?;
+    checked_dir(pod, &dir)?;
     let target = dir.canonicalize()?.join("mount");
     if mounted_at(&mount_table()?, &target)?.is_none() {
         registered::record(pod, "nfs-volumes", name, &intent)?;
@@ -431,7 +419,7 @@ pub(super) fn unpublish(pod: &Path) -> Result<()> {
         }
         detach(&dir.join("mount"), false)?;
     }
-    csi::ensure_unmounted_tree(&base)
+    mount_slot::ensure_unmounted_tree(&base)
 }
 #[test]
 fn nfs_recovery_matches_export_protocol_mount_flags_and_identity() -> Result<()> {
@@ -615,7 +603,7 @@ async fn native_nfs_publication_lifecycle() -> Result<()> {
         assert!(mounted_at(&mount_table()?, &slot)?.is_some());
         super::remove_pod_dir(&reader, false, true)?;
         super::remove_pod_dir(&writer, false, true)?;
-        csi::ensure_unmounted_tree(&root)?;
+        mount_slot::ensure_unmounted_tree(&root)?;
     }
     fs::remove_dir_all(root)?;
     Ok(())

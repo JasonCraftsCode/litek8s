@@ -9,8 +9,7 @@ mod stats;
 pub(super) mod server;
 #[cfg(target_os = "linux")]
 mod subpath;
-#[cfg(target_os = "linux")]
-pub(super) use subpath::prepare_with as pin_subpath;
+pub(super) use super::volumes::checked_dir;
 #[cfg(test)]
 mod block_tests;
 mod wire;
@@ -18,7 +17,7 @@ pub(super) mod registry;
 
 use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -116,7 +115,7 @@ impl Mount {
 
 pub(super) fn ensure_unmounted_tree(path: &Path) -> Result<()> {
     #[cfg(target_os = "linux")]
-    subpath::ensure_unmounted_tree(path)?;
+    super::mount_slot::ensure_unmounted_tree(path)?;
     #[cfg(not(target_os = "linux"))]
     let _ = path;
     Ok(())
@@ -978,33 +977,6 @@ fn safe_component(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-}
-
-pub(super) fn checked_dir(root: &Path, path: &Path) -> Result<()> {
-    let rel = path
-        .strip_prefix(root)
-        .context("CSI path is outside the kubelet root")?;
-    std::fs::create_dir_all(root)?;
-    ensure!(
-        std::fs::symlink_metadata(root)?.is_dir(),
-        "CSI kubelet root is not a directory"
-    );
-    let mut current = root.to_path_buf();
-    for component in rel.components() {
-        let Component::Normal(component) = component else {
-            bail!("invalid CSI path component")
-        };
-        current.push(component);
-        match std::fs::create_dir(&current) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => ensure!(
-                std::fs::symlink_metadata(&current)?.is_dir(),
-                "CSI path traverses a symlink or non-directory"
-            ),
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(())
 }
 
 fn path_str(path: &Path) -> Result<&str> {
