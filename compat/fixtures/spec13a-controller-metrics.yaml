@@ -1,0 +1,29 @@
+# Disposable Spec 13a cluster only. Build cmd/metrics-tunnel as a static
+# binary and import it as /metrics-tunnel in the indicated scratch image.
+# Replace the argument with the private API IPv4 address of this guest.
+# The pinned scraper discovers controller endpoints through the Pod name.
+# The controller itself runs inside the litek8s API server.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: kube-controller-manager-metrics-tunnel
+  namespace: kube-system
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+  - name: metrics-tunnel
+    image: localhost/spec13a/metrics-tunnel:v1
+    imagePullPolicy: Never
+    command: ["/metrics-tunnel"]
+    args: ["REPLACE_WITH_PRIVATE_API_IPV4"]
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
