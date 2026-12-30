@@ -69,12 +69,15 @@ a la herramienta de revisión.
 
 ### Archivos del complemento de dispositivos de ejemplo
 
-El caso 941 compara la asignación del complemento de dispositivos y DRA.
+El caso 941 comprueba la asignación del complemento de dispositivos
+con DRA disponible. El caso 1028 requiere una asignación del complemento
+y una solicitud DRA independiente en el mismo Pod. Ejecute cada caso
+en su propio clúster desechable.
 El [complemento de ejemplo](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/images/sample-device-plugin/sampledeviceplugin.go#L56-L76)
 crea sus archivos en `/tmp` y devuelve esas rutas como origen del montaje
 en el nodo. Su [DaemonSet](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/testing-manifests/sample-device-plugin/sample-device-plugin.yaml)
 no comparte ese directorio. Use la [política de prueba](../../../compat/fixtures/spec13a-sample-device-files.yaml)
-solo para este diagnóstico independiente en máquinas nuevas y desechables.
+solo para estos diagnósticos en máquinas nuevas y desechables.
 Da al complemento privilegiado acceso de escritura al directorio temporal
 de la máquina invitada, como en la [prueba de dispositivos](../../../bench/device-plugin-e2e.sh).
 Nunca la instale en nodos compartidos.
@@ -85,7 +88,10 @@ no existan archivos ni enlaces simbólicos en `/tmp/Dev-1` o `/tmp/Dev-2`.
 Cree la política y su vínculo antes de la prueba. Deje que Allocate cree
 el archivo. Verifique el mismo dispositivo e inodo en el complemento,
 el nodo y el consumidor en Running. Compruebe que coexista el inventario
-DRA y no haya una solicitud generada. Elimine el vínculo y luego la
+DRA y que no se genere una solicitud para el recurso del complemento.
+Para 1028 use containerd y verifique además la reserva y preparación
+de la solicitud explícita, los cambios de CDI y la liberación mediante
+unprepare. Elimine el vínculo y luego la
 política por nombre exacto. Compruebe la retirada del complemento y la
 liberación de los recursos antes de destruir las máquinas.
 

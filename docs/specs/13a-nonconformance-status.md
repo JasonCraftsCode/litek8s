@@ -63,12 +63,14 @@ full job name and pass `--verify-archive <archive>` to the review tool.
 
 ### Sample device files
 
-Case 941 compares device-plugin and DRA allocation. The upstream
+Case 941 checks device-plugin allocation with DRA available. Case
+1028 requires a plugin allocation and a separate DRA claim in the
+same Pod. Run each in its own disposable cluster. The upstream
 [sample plugin](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/images/sample-device-plugin/sampledeviceplugin.go#L56-L76)
 creates its device files under `/tmp` and returns those paths as node
 bind sources. Its [DaemonSet](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/testing-manifests/sample-device-plugin/sample-device-plugin.yaml)
 does not share that directory. Use the [fixture policy](../../compat/fixtures/spec13a-sample-device-files.yaml)
-only for this separate diagnostic on fresh disposable guests. It gives
+only for these diagnostics on fresh disposable guests. It gives
 the privileged sample plugin write access to the guest's temporary
 directory, as in the [device plugin check](../../bench/device-plugin-e2e.sh).
 Never install it on shared nodes.
@@ -78,8 +80,10 @@ objects, no sensitive files in the guest temporary directory and no
 existing files or symlinks at `/tmp/Dev-1` or `/tmp/Dev-2`. Create the
 policy and binding before the test. Leave Allocate to create the file.
 Verify that the plugin, node and Running consumer see the same device
-and inode. Check coexisting DRA inventory and absence of a generated
-claim. Delete the binding then the policy by exact name, check plugin
+and inode. Verify DRA inventory and absence of a generated claim
+for the plugin request. For 1028 use containerd and also verify the
+explicit claim reservation, preparation, CDI edits and unprepare.
+Delete the binding then the policy by exact name, check plugin
 withdrawal and allocation cleanup, then destroy the guests.
 
 ### Deployed mock CSI mounts
