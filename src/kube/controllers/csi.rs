@@ -825,16 +825,20 @@ pub(crate) fn validate_resize(
     if s(old, "/status/phase") != "Bound" {
         return Err("only bound CSI claims can be expanded");
     }
+    // The class must authorize growth independently of the worker's
+    // ability to expand this volume. Recovery can reduce the request.
+    if order == Ordering::Greater
+        && (s(old, "/spec/storageClassName") != s(new, "/spec/storageClassName")
+            || !old_class.is_some_and(|class| class["allowVolumeExpansion"] == true))
+    {
+        return Err("the StorageClass must allow volume expansion");
+    }
     if !supports_node_expansion(new) || volume.as_ref().is_some_and(|pv| !supports_node_expansion(pv)) {
         return Err("CSI expansion requires a writable ReadWriteOnce or ReadWriteOncePod filesystem");
     }
-    if order == Ordering::Greater {
-        if s(old, "/spec/storageClassName") != s(new, "/spec/storageClassName")
-            || !old_class.is_some_and(|class| class["allowVolumeExpansion"] == true)
-        {
-            return Err("the StorageClass must allow volume expansion");
-        }
-    } else if old.pointer("/status/capacity/storage").and_then(|size| quantity::cmp_exact(requested, size)) != Some(Ordering::Greater) {
+    if order == Ordering::Less
+        && old.pointer("/status/capacity/storage").and_then(|size| quantity::cmp_exact(requested, size)) != Some(Ordering::Greater)
+    {
         return Err("the storage request must be greater than the current capacity");
     }
     Ok(())
@@ -2108,6 +2112,41 @@ mod tests {
         assert_eq!(claim["metadata"]["annotations"]["volume.beta.kubernetes.io/storage-provisioner"], "test.csi");
         reconcile_claim(&api, "default", "restored", true)?;
         assert_eq!(api.get_object("", "persistentvolumeclaims", "default", "restored"), Some(claim));
+        Ok(())
+    }
+
+    #[test]
+    fn csi_resize_reports_storage_class_policy_before_volume_mode() -> anyhow::Result<()> {
+        let mut api = ApiState::open(None, "127.0.0.1:0".into(), false)?;
+        api.test_enable_csi();
+        let mut class = api.create_object(GROUP, "storageclasses", None, json!({
+            "metadata": {"name": "external"}, "provisioner": "test.csi", "allowVolumeExpansion": false
+        }))?;
+        let growth_request = |name, mode| -> anyhow::Result<Value> {
+            let mut claim = api.create_object("", "persistentvolumeclaims", Some("default"), json!({
+                "metadata": {"name": name},
+                "spec": {"storageClassName": "external", "volumeMode": mode, "accessModes": ["ReadWriteOnce"],
+                    "resources": {"requests": {"storage": "1Gi"}}}
+            }))?;
+            claim["status"] = json!({"phase": "Bound", "capacity": {"storage": "1Gi"}});
+            let mut larger = api.update_status("", "persistentvolumeclaims", claim)?;
+            larger["spec"]["resources"]["requests"]["storage"] = json!("2Gi");
+            Ok(larger)
+        };
+        let block = growth_request("block", "Block")?;
+        let fs = growth_request("fs", "Filesystem")?;
+        let update = |claim: &Value| api.update_object("", "persistentvolumeclaims", claim.clone());
+        // Upstream 1275 and 1320 only check Forbidden. Ensure it came
+        // from the class, even for an independently unsupported mode.
+        for claim in [&block, &fs] {
+            let error = update(claim).unwrap_err();
+            assert!(error.is_forbidden() && error.message.contains("StorageClass"), "{error}");
+        }
+        class["allowVolumeExpansion"] = json!(true);
+        api.update_object(GROUP, "storageclasses", class)?;
+        let error = update(&block).unwrap_err();
+        assert!(error.is_forbidden() && error.message.contains("filesystem"), "{error}");
+        update(&fs)?;
         Ok(())
     }
 
