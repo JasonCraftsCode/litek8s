@@ -106,6 +106,16 @@ class RegressionReview(unittest.TestCase):
             self.assertIn("before driver teardown", rows[i]["reopen"])
             self.assertIn("csimock/base.go", rows[i]["evidence"])
 
+    def test_conntrack_probe_skip_preserves_upstream_passes(self):
+        case = review.review()[327]
+        self.assertEqual(case["state"], "fixture")
+        self.assertEqual(case["assessed"], "skipped")
+        self.assertEqual(case["ci_passed"], 44)
+        self.assertFalse(case["pass_revision"])
+        self.assertIn("CONFIG_NF_CONNTRACK_PROCFS", case["reason"])
+        self.assertIn("distroless-iptables:v0.9.10", case["reason"])
+        self.assertIn("3600 seconds", case["reopen"])
+
     def test_public_ipv6_requires_a_route_beyond_the_dual_stack_cluster(self):
         case = review.review()[426]
         self.assertEqual(case["state"], "fixture")
