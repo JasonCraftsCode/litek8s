@@ -4512,7 +4512,7 @@ release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
 | 1092 6e1784d6 | `/var/tmp/lk-over1092.vs3POrli/CONTENTS.sha256` | `7c8472b5fa52cb6974a472e6ab2234b232f6fe884991dbd9004c41a1cbb49240` |
 | 89 c0972547 | `/var/tmp/lk-cron89.H9a10M03/CONTENTS.sha256` | `711d9a3c4309a62ad92e81f4ec6c5be7997f64b67a83616094ebfa69fbd0b40a` |
 
-### Checkpoint
+### Twenty-sixth checkpoint
 
 **1,298 distinct litek8s candidates, 1,397 exclusions and 49 open cases.**
 Of 550 campaign passes, 113 overlap the 861 credited
@@ -4527,5 +4527,118 @@ These figures span revisions. No full sweep ran.
 | Planned subtotal | 1,298 | 246 | 1,544 |
 | Review | 0 | 1,200 | 1,200 |
 
-**Next run** checks preemption, device metadata and LoadBalancer
-affinity with multiple local backends.
+## 2026-12-30 · Sharing and recovery
+
+These v1.37.3 diagnostics used seed 137003 and one worker on isolated
+Fedora guests. Exit pairs refer to the driver and live checker.
+
+### DRA reuse on containerd
+
+All six E62 cases passed on `5ae348ce` with exits 0 / 0. The fixture
+verified six registrations, CDI configurations for 15 Pods and
+preparation and release. All 11 claims, six slices, plugin sockets,
+CDI files and namespaces cleared.
+
+| ID | Observation |
+| --- | --- |
+| 1023 | The allocation cleared before claim deletion. |
+| 1024 | Creating the missing DeviceClass allowed scheduling. |
+| 1025 | Restoring the selector allowed scheduling. |
+| 1033 | Five sequential allocations did not overlap. |
+| 1034 | One claim held five concurrent reservations. |
+| 1037 | The consumer received both existing and new claims. |
+
+### CockroachDB on larger guests
+
+Case 153 passed on `5ae348ce` in 294.734 seconds with exits 0 / 0.
+The previous run had hit a guest OOM kill. Use three bundled guests
+with two CPUs and 2,560 MiB each. Available memory stayed at or above
+1,638 MiB in the samples. No warnings or OOM kills were observed.
+
+The three members bound distinct 1 GiB local-path claims, discovered
+each other through headless DNS and were Ready before and after the
+restart. The upstream UPSERT on member 0 and read on member 2 passed.
+Individual SQL output was unavailable. No Pods, volumes, claims or
+test namespaces remained.
+
+### Priority preemption under load
+
+After `be095a00`, case 1100 passed on `ffb02fee` with exits 0 / 0.
+All 30 low-priority Pods reached Ready and were chosen for graceful
+preemption. All 15 high-priority Pods received nominations before
+forced deletion and later reached Ready. Exactly 15 medium Pods were
+assigned and 15 remained unbound. None were preempted.
+
+Runner staging was corrected before execution. An auxiliary wait for
+a changed Ready timestamp timed out. Lease renewals confirmed
+heartbeats and both capacity and allocatable returned to baseline.
+All 75 Pods, PriorityClasses and workload containers cleared.
+
+### DRA driver replacement
+
+All five E63 cases passed on `5ae348ce` with containerd and exits
+0 / 0. In 1014 the old driver survived a failed update. Case 1041
+switched drivers successfully and 1042 did so with a socket path of
+105 bytes. In 1043 the pending Pod recovered after registration.
+Case 1044 reused the same socket paths with new inodes after a
+2.16-second gap.
+
+The run distinguished 11 driver Pod UIDs, verified CDI for all five
+consumers and observed preparation and release without in-place
+restarts. All five claims, seven slices, sockets, CDI files and
+namespaces cleared. Keep 1041 and 1043 in the priority set after
+their move from E08.
+
+### Direct WebSocket port forwarding
+
+Cases 227 and 231 passed on `79e60181` with exits 0 / 0 using
+`v4.channel.k8s.io` and binds to `0.0.0.0:80` and `localhost:80`.
+Both servers logged `def`. The observer recovered before the exchanges
+and saw both port announcements and a ten-byte response on channel 0.
+Its SSH connection closed during teardown. All owned ports cleared.
+
+**Use these cases for setup and initial data exchange only.** The
+[pinned comparison](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/kubectl/portforward.go#L494-L508)
+returns an error on equality. Both clients stopped at the first chunk.
+Neither demonstrated receipt of all 100 bytes. Pair them with the
+local relay test in `28b9cdb5`, which checked ten ordered chunks under
+backpressure and a normal close. All four focused Rust tests passed.
+
+### Private evidence
+
+The Fedora builds verified the patched Git trees by content. Linux musl
+release builds used Rust 1.100.1 and PGO. The separate shim SHA-256 was
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revision | Tree | Server SHA-256 |
+| --- | --- | --- |
+| `5ae348ce` | `a4884f40eae9284a08d6a03a9df1750784cf2571` | `6195784f22e04a9a73f2721b9bf5fdde7c9f56122dc9e89e4b50e803f6afb599` |
+| `79e60181` | `b676d62796ac671d3f2da169e0b3e7dbe5fe18e5` | `b91e59cd2fd92a957a3d4524a04ce159b977a5e4c7bf4e9a4e48578e933ac62a` |
+| `ffb02fee` | `2f37042aece8a6c29bfb73517c829b90f05df082` | `53d28c1b3ffdc2ed6265e641cba94a11f065de1bb8ca0264702a163449433375` |
+| `cedd528a` | `9b22f1a1b9773a8d68cb9503ed548a96ed661525` | `c4ec205194047cc4ea60ca6e26ff21f1f578dc947ad953b8bdb04de3a394422c` |
+
+| Run | Fedora manifest | SHA-256 |
+| --- | --- | --- |
+| 1023,1024,1025,1033,1034,1037 5ae348ce | `/var/tmp/lkdrareuse.YF5ZseLd/CONTENTS.sha256` | `5c35e739c676984971e7b322b26953b44d7be17c71fde029c9eaa06ba26a8ca2` |
+| 1014,1041,1042,1043,1044 5ae348ce | `/var/tmp/lkdraswap.9bL3QIFP/CONTENTS.sha256` | `e3843995303d3a33370d1e7632799f479a89d3e7a4d7a4ab30af1faad11378aa` |
+| 153 5ae348ce | `/var/tmp/lk-db153.OuyqrBzX/CONTENTS.sha256` | `56a6cfe0371168a8aba122e972c9c7d7afe971d418e10d256674137f40ee8484` |
+| 227,231 79e60181 | `/var/tmp/lk-ws227.VTYwtrD3/CONTENTS.sha256` | `b809388fa84ac23970414e8cdb83779d4599f5ecd1b96ebf6335040da4bfc4c7` |
+| PGO cedd528a | `/var/tmp/lk13a-cedd528a.RDvrMJeQ/CONTENTS.sha256` | `3691478d03d3a962d3bc90f7d7d6baa08eaba4cbc09314692365d37d7f8af702` |
+| 1100 ffb02fee | `/var/tmp/lk-1100.FLGu8ONQ/CONTENTS.sha256` | `25bd8b67ac1a7aeb1ec55a6fc9c1179a4da413d2f83d5d1f2dbbd5b88e844c38` |
+
+### Checkpoint
+
+**1,313 distinct litek8s candidates, 1,397 exclusions and 34 open cases.**
+Of 565 campaign passes, 113 overlap the 861 credited
+[historical passes](../../compat/NONCONFORMANCE.md). Of the original
+1,777 cases, 346 have new passes and 1,397 have scope decisions.
+These figures span revisions. No full sweep ran.
+
+| Route | With a pass | Without a pass | Total |
+| --- | ---: | ---: | ---: |
+| Bundled | 1,033 | 165 | 1,198 |
+| Extended | 280 | 66 | 346 |
+| Planned subtotal | 1,313 | 231 | 1,544 |
+| Review | 0 | 1,200 | 1,200 |
+
+**Next run** checks the Cluster rollout and DNS at scale.

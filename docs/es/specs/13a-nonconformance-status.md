@@ -4813,7 +4813,7 @@ El SHA-256 del proceso auxiliar independiente fue
 | 1092 6e1784d6 | `/var/tmp/lk-over1092.vs3POrli/CONTENTS.sha256` | `7c8472b5fa52cb6974a472e6ab2234b232f6fe884991dbd9004c41a1cbb49240` |
 | 89 c0972547 | `/var/tmp/lk-cron89.H9a10M03/CONTENTS.sha256` | `711d9a3c4309a62ad92e81f4ec6c5be7997f64b67a83616094ebfa69fbd0b40a` |
 
-### Punto de control
+### Vigésimo sexto punto de control
 
 **1.298 candidatos distintos de litek8s, 1.397 exclusiones y 49 casos abiertos.**
 De los 550 éxitos de la campaña, 113 coinciden con los 861
@@ -4828,5 +4828,126 @@ Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
 | Subtotal planificado | 1.298 | 246 | 1.544 |
 | Revisión | 0 | 1.200 | 1.200 |
 
-La **siguiente ejecución** comprueba el desalojo por prioridad, los metadatos
-de dispositivos y la afinidad de LoadBalancer con varios destinos locales.
+## 2026-12-30 · Uso compartido y recuperación
+
+Estos diagnósticos de v1.37.3 usaron la semilla 137003 y un solo
+proceso de prueba en máquinas aisladas de Fedora. Los pares de códigos
+de salida corresponden al ejecutor y al verificador en vivo.
+
+### Reutilización de DRA en containerd
+
+Los seis casos de E62 pasaron en `5ae348ce` con salidas 0 / 0.
+Se verificaron seis registros, configuraciones CDI de 15 Pods y
+la preparación y liberación. Se retiraron las 11 solicitudes, seis
+segmentos, sockets, archivos CDI y espacios de nombres.
+
+| ID | Observación |
+| --- | --- |
+| 1023 | Se liberó la asignación antes de retirar la solicitud. |
+| 1024 | Crear la DeviceClass ausente permitió la planificación. |
+| 1025 | Restaurar el selector permitió la planificación. |
+| 1033 | Las cinco asignaciones consecutivas no se solaparon. |
+| 1034 | Una solicitud mantuvo cinco reservas simultáneas. |
+| 1037 | El consumidor recibió tanto la solicitud existente como la nueva. |
+
+### CockroachDB en máquinas de mayor capacidad
+
+El caso 153 pasó en `5ae348ce` en 294,734 segundos con salidas 0 / 0.
+En la ejecución anterior se agotó la memoria de una máquina. Usar
+tres máquinas con la configuración integrada, dos CPU y 2.560 MiB cada
+una. Las muestras registraron al menos 1.638 MiB de memoria disponible.
+No se observaron avisos ni terminaciones por falta de memoria.
+
+Los tres miembros enlazaron solicitudes local-path distintas de 1 GiB,
+se descubrieron mediante DNS sin IP de servicio y llegaron a Ready
+antes y después del reinicio. Pasaron el UPSERT en el miembro 0 y
+la lectura en el 2. No se conservó la salida de cada consulta SQL.
+No quedaron Pods, volúmenes, solicitudes ni espacios de nombres de prueba.
+
+### Desalojo por prioridad bajo carga
+
+Tras `be095a00` el caso 1100 pasó en `ffb02fee` con salidas 0 / 0.
+Los 30 Pods de prioridad baja llegaron a Ready y fueron seleccionados
+para desalojo con período de gracia. Los 15 de prioridad alta recibieron
+nominaciones antes de la eliminación forzada y después llegaron a Ready.
+De los de prioridad media, 15 fueron asignados y 15 quedaron sin asignar.
+Ninguno sufrió desalojo.
+
+Se corrigió la preparación del ejecutor antes de la prueba. La espera
+auxiliar de un cambio de fecha en Ready agotó el tiempo. Las renovaciones
+de Lease confirmaron los latidos y la capacidad y cantidad asignable
+volvieron al valor inicial. Se retiraron los 75 Pods, las PriorityClasses
+y los contenedores de la prueba.
+
+### Sustitución del controlador DRA
+
+Los cinco casos de E63 pasaron en `5ae348ce` con containerd y salidas
+0 / 0. En 1014 el controlador anterior siguió funcionando tras una
+actualización fallida. El caso 1041 cambió de controlador con éxito
+y 1042 lo hizo con una ruta de socket de 105 bytes. En 1043 el Pod
+pendiente se recuperó tras el registro. El caso 1044 reutilizó las
+rutas de los sockets con inodos nuevos tras una pausa de 2,16 segundos.
+
+Se distinguieron 11 UID de Pods de controladores, se verificó CDI en
+los cinco consumidores y se observó la preparación y la liberación sin
+reinicios en los contenedores. Se eliminaron las cinco solicitudes,
+los siete ResourceSlices, los sockets, los archivos CDI y los espacios
+de nombres. Los casos 1041 y 1043 siguen siendo prioritarios tras su
+traslado desde E08.
+
+### Reenvío directo de puertos por WebSocket
+
+Los casos 227 y 231 pasaron en `79e60181` con salidas 0 / 0 mediante
+`v4.channel.k8s.io` en `0.0.0.0:80` y `localhost:80`. Ambos servidores
+registraron `def`. El observador se recuperó antes de los intercambios
+y vio ambos anuncios del puerto y una respuesta de diez bytes en el
+canal 0. Su conexión SSH se cerró durante el desmontaje. Se liberaron
+todos los puertos de la prueba.
+
+**Usar estos casos solo para la conexión y el intercambio inicial.** La
+[comparación de la versión fijada](https://github.com/kubernetes/kubernetes/blob/v1.37.3/test/e2e/kubectl/portforward.go#L494-L508)
+devuelve un error si hay igualdad. Ambos clientes se detuvieron en el
+primer fragmento. Ninguno demostró la recepción de los 100 bytes.
+Complementarlos con la prueba local de `28b9cdb5` que verificó diez
+fragmentos ordenados con contrapresión y un cierre normal. Pasaron
+las cuatro pruebas específicas de Rust.
+
+### Evidencia privada
+
+Se verificaron los árboles de Git por contenido al aplicar los parches en Fedora.
+La compilación de producción para Linux musl usó Rust 1.100.1 y PGO.
+El SHA-256 del proceso auxiliar independiente fue
+`e088f2302491162c5671501d20f8129d467ad3663c9e93657012d5e37e876fe4`.
+
+| Revisión | Árbol | SHA-256 del servidor |
+| --- | --- | --- |
+| `5ae348ce` | `a4884f40eae9284a08d6a03a9df1750784cf2571` | `6195784f22e04a9a73f2721b9bf5fdde7c9f56122dc9e89e4b50e803f6afb599` |
+| `79e60181` | `b676d62796ac671d3f2da169e0b3e7dbe5fe18e5` | `b91e59cd2fd92a957a3d4524a04ce159b977a5e4c7bf4e9a4e48578e933ac62a` |
+| `ffb02fee` | `2f37042aece8a6c29bfb73517c829b90f05df082` | `53d28c1b3ffdc2ed6265e641cba94a11f065de1bb8ca0264702a163449433375` |
+| `cedd528a` | `9b22f1a1b9773a8d68cb9503ed548a96ed661525` | `c4ec205194047cc4ea60ca6e26ff21f1f578dc947ad953b8bdb04de3a394422c` |
+
+| Ejecución | Manifiesto en Fedora | SHA-256 |
+| --- | --- | --- |
+| 1023,1024,1025,1033,1034,1037 5ae348ce | `/var/tmp/lkdrareuse.YF5ZseLd/CONTENTS.sha256` | `5c35e739c676984971e7b322b26953b44d7be17c71fde029c9eaa06ba26a8ca2` |
+| 1014,1041,1042,1043,1044 5ae348ce | `/var/tmp/lkdraswap.9bL3QIFP/CONTENTS.sha256` | `e3843995303d3a33370d1e7632799f479a89d3e7a4d7a4ab30af1faad11378aa` |
+| 153 5ae348ce | `/var/tmp/lk-db153.OuyqrBzX/CONTENTS.sha256` | `56a6cfe0371168a8aba122e972c9c7d7afe971d418e10d256674137f40ee8484` |
+| 227,231 79e60181 | `/var/tmp/lk-ws227.VTYwtrD3/CONTENTS.sha256` | `b809388fa84ac23970414e8cdb83779d4599f5ecd1b96ebf6335040da4bfc4c7` |
+| PGO cedd528a | `/var/tmp/lk13a-cedd528a.RDvrMJeQ/CONTENTS.sha256` | `3691478d03d3a962d3bc90f7d7d6baa08eaba4cbc09314692365d37d7f8af702` |
+| 1100 ffb02fee | `/var/tmp/lk-1100.FLGu8ONQ/CONTENTS.sha256` | `25bd8b67ac1a7aeb1ec55a6fc9c1179a4da413d2f83d5d1f2dbbd5b88e844c38` |
+
+### Punto de control
+
+**1.313 candidatos distintos de litek8s, 1.397 exclusiones y 34 casos abiertos.**
+De los 565 éxitos de la campaña, 113 coinciden con los 861
+[éxitos históricos](../../../compat/NONCONFORMANCE.md). De los 1.777
+casos iniciales, 346 tienen éxitos nuevos y 1.397 una decisión de alcance.
+Las cifras abarcan varias revisiones. No se ejecutó la batería completa.
+
+| Ruta | Con éxito | Sin éxito | Total |
+| --- | ---: | ---: | ---: |
+| Integrada | 1.033 | 165 | 1.198 |
+| Ampliada | 280 | 66 | 346 |
+| Subtotal planificado | 1.313 | 231 | 1.544 |
+| Revisión | 0 | 1.200 | 1.200 |
+
+La **siguiente ejecución** comprueba la actualización con Cluster y DNS a escala.
