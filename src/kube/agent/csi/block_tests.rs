@@ -679,6 +679,7 @@ async fn csi_upgrade_reuses_the_legacy_target_for_a_single_writer() -> Result<()
             pv_uid: None,
             deferred_pv: None,
             mount_label: None,
+            warning_label: None,
             inline: false,
         };
         node.save(std::slice::from_ref(&legacy))?;
@@ -758,6 +759,7 @@ async fn csi_block_cleanup_replays_a_legacy_alternate_target() -> Result<()> {
         pv_uid: None,
         deferred_pv: None,
         mount_label: None,
+        warning_label: None,
         inline: false,
     }])?;
     drop(node);

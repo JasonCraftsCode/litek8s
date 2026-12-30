@@ -860,6 +860,9 @@ async fn serve_inner(
             "authorizationMode": config.authorization_mode.as_str(),
             "kubernetesAuthentication": config.token_auth.kubernetes_authentication,
         });
+        if config.integrations.selinux_mount_rwop_only {
+            settings["selinuxMountRWOPOnly"] = json!(true);
+        }
         // Keep the identity of clusters created before opt-in Pod GC.
         if config.terminated_pod_gc_threshold > 0 {
             settings["terminatedPodGCThreshold"] = json!(config.terminated_pod_gc_threshold);
@@ -3480,6 +3483,7 @@ pub(crate) async fn route(state: &Arc<ApiState>, path: &str, req: &Req, seat: Op
             "cloudProvider": state.integrations.cloud_provider,
             "podRoutesOwner": state.integrations.pod_routes_owner,
             "enableRolloutPolicy": state.integrations.enable_rollout_policy,
+            "selinuxMountRWOPOnly": state.integrations.selinux_mount_rwop_only,
         }))),
         ["version"] if get => Ok(json_response(StatusCode::OK, &discovery::version())),
         ["readyz", ..] if get => {

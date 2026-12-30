@@ -77,6 +77,9 @@ struct Mount {
     inline: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mount_label: Option<String>,
+    // Potential context when only RWOP is enabled. Never applied as a mount flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    warning_label: Option<String>,
 }
 
 impl Mount {
@@ -100,6 +103,7 @@ impl Mount {
             && self.staging == other.staging
             && self.inline == other.inline
             && self.mount_label == other.mount_label
+            && self.warning_label == other.warning_label
             && self.block_pv == other.block_pv
     }
 }
@@ -295,6 +299,7 @@ impl NodeVolumes {
             pv_uid: Some(pv_uid.to_owned()),
             deferred_pv: None,
             mount_label: label.mount.clone(),
+            warning_label: label.warning.clone(),
             inline: false,
         };
         let admitted = !block && self.check_context(&journal, &intent, pv)?;
@@ -1078,6 +1083,7 @@ mod tests {
                 pv_uid: None,
                 deferred_pv: None,
                 mount_label: None,
+                warning_label: None,
                 inline: false,
             }])
             .unwrap();

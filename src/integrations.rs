@@ -119,6 +119,10 @@ pub struct ServerIntegrations {
     /// Allow Deployments to opt into rollout policies.
     #[arg(long)]
     pub enable_rollout_policy: bool,
+    /// Restrict SELinux context mounts to ReadWriteOncePod (pre-1.37 default).
+    /// Other CSI filesystems use recursive labeling and report conflicts as warnings.
+    #[arg(long)]
+    pub selinux_mount_rwop_only: bool,
     /// CSI is also a node flag on servers with a local agent.
     #[arg(skip)]
     #[serde(skip)]

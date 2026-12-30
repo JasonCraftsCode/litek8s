@@ -6,23 +6,26 @@ use super::*;
 pub(super) struct Label {
     pub mount: Option<String>,
     pub recursive: Option<String>,
+    pub warning: Option<String>,
 }
 
 impl Label {
     pub(super) fn new(inputs: &Value, pod: &Value, persistent: bool) -> Self {
         let requested = inputs["fileLabel"].as_str().filter(|v| !v.is_empty());
-        if persistent
+        let candidate = persistent
             && inputs["seLinuxMount"] == true
             && inputs["explicitLabel"] == true
-            && pod["spec"]["securityContext"]["seLinuxChangePolicy"] != "Recursive"
-        {
+            && pod["spec"]["securityContext"]["seLinuxChangePolicy"] != "Recursive";
+        let warn = candidate && inputs["selinuxMountRWOPOnly"] == true;
+        if candidate && !warn {
             Self {
                 mount: requested.map(str::to_owned),
-                recursive: None,
+                ..Default::default()
             }
         } else {
             Self {
                 recursive: requested.map(str::to_owned),
+                warning: requested.filter(|_| warn).map(str::to_owned),
                 mount: None,
             }
         }
@@ -138,6 +141,7 @@ impl NodeVolumes {
         pv: &Value,
     ) -> Result<bool> {
         let mut first = true;
+        let mut warn = false;
         for prior in journal
             .iter()
             .filter(|m| m.driver == intent.driver && m.id == intent.id && !m.inline)
@@ -146,9 +150,13 @@ impl NodeVolumes {
                 self.count("volume_context_mismatch_errors", pv);
                 return Err(Conflict.into());
             }
+            warn |= prior.warning_label != intent.warning_label;
             first = false;
         }
-        Ok(first && intent.mount_label.is_some())
+        if warn {
+            self.count("volume_context_mismatch_warnings", pv);
+        }
+        Ok(first && (intent.mount_label.is_some() || intent.warning_label.is_some()))
     }
 
     /// A directly assigned RWOP Pod may be blocked before receiving any
@@ -210,6 +218,12 @@ fn selinux_mount_requires_explicit_options_and_preserves_existing_flags() -> Res
     let recursive = json!({"spec":{"securityContext":{"seLinuxChangePolicy":"Recursive"}}});
     assert!(Label::new(&inputs, &recursive, true).recursive.is_some());
     assert!(Label::new(&inputs, &pod, false).recursive.is_some());
+    inputs["selinuxMountRWOPOnly"] = json!(true);
+    let warning = Label::new(&inputs, &pod, true);
+    assert_eq!(warning.warning, label.mount);
+    assert_eq!(warning.recursive, label.mount);
+    assert!(warning.mount.is_none());
+    assert!(Label::new(&inputs, &recursive, true).warning.is_none());
     inputs["seLinuxMount"] = json!(false);
     assert!(Label::new(&inputs, &pod, true).recursive.is_some());
     Ok(())
